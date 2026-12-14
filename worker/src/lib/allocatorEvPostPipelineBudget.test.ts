@@ -55,7 +55,7 @@ const UNSCORED_3718 = {
   prediction_blockers: ['r33_unscored:no_model_available'], plan_id: P1123,
 }
 
-type StageMode = 'missing' | 'waiting' | 'running_live' | 'running_expired' | 'error'
+type StageMode = 'missing' | 'waiting_fresh' | 'waiting_stale' | 'running_live' | 'running_expired' | 'error'
 
 function makeFixture(mode: StageMode) {
   const ops = domainDb('ops')
@@ -115,7 +115,9 @@ function makeFixture(mode: StageMode) {
   ops.sqlite.prepare(`INSERT INTO legacy_migration_cursors(task_name,status,cursor_date,cursor_key,updated_at)
     VALUES('allocator_ev_lifecycle_post_pipeline_gap_scan','complete','2026-11-17','2026-11-24',CURRENT_TIMESTAMP)`).run()
 
-  if (mode === 'waiting') {
+  if (mode === 'waiting_fresh') {
+    stage('2026-11-23', 'post_pipeline_chain', 'waiting', { updated_at: '2026-11-24 13:55:00' })
+  } else if (mode === 'waiting_stale') {
     stage('2026-11-23', 'post_pipeline_chain', 'waiting', { updated_at: '2026-11-24 10:00:00' })
   } else if (mode === 'running_live') {
     stage('2026-11-23', 'post_pipeline_chain', 'running', {
@@ -163,15 +165,15 @@ test('T5 (B8-2): normal post-pipeline states (missing, waiting, running_live) ne
     }
   }
 
-  // 2. waiting: mirrors post-verify PV1105 — observes waiting without re-queuing or charging budget across all 7 ticks
+  // 2. waiting_fresh (updated_at = NOW - 5min, inside 15-min callback grace): observe without re-queuing or charging budget
   {
-    const f = makeFixture('waiting')
+    const f = makeFixture('waiting_fresh')
     try {
       for (let tick = 1; tick <= 7; tick++) {
         const before = f.enqueued.length
         const summary = await runAllocatorEvLifecycleWatchdog(f.env, undefined, { nowMs: NOW })
-        assert.equal(f.enqueued.length - before, 0, `waiting tick ${tick} must not re-enqueue`)
-        assert.equal(f.kv.has(f.budgetKey), false, `waiting tick ${tick} must not charge budget`)
+        assert.equal(f.enqueued.length - before, 0, `waiting_fresh tick ${tick} must not re-enqueue`)
+        assert.equal(f.kv.has(f.budgetKey), false, `waiting_fresh tick ${tick} must not charge budget`)
         assert.match(summary, /recovery_observation=post_pipeline_current.*downstream_status:waiting/)
         assert.doesNotMatch(summary, /manual_redispatch_required/)
       }
@@ -197,8 +199,8 @@ test('T5 (B8-2): normal post-pipeline states (missing, waiting, running_live) ne
   }
 })
 
-test('T5 (B8-2): incomplete post-pipeline states (error, running_expired) charge 1 per redispatch and exhaust on tick 7', async () => {
-  for (const mode of ['running_expired', 'error'] as const) {
+test('T5 (B8-2): incomplete post-pipeline states (waiting_stale with ready closure, error, running_expired) charge 1 per redispatch and exhaust on tick 7', async () => {
+  for (const mode of ['waiting_stale', 'running_expired', 'error'] as const) {
     const f = makeFixture(mode)
     try {
       for (let tick = 1; tick <= 7; tick++) {
@@ -212,7 +214,9 @@ test('T5 (B8-2): incomplete post-pipeline states (error, running_expired) charge
           assert.match(summary, /post-pipeline_dispatch_incomplete.*recovery_dispatch=post_pipeline_queued/)
           assert.doesNotMatch(summary, /manual_redispatch_required/)
           // Simulate consumer failing/stalling again before next watchdog tick.
-          if (mode === 'running_expired') {
+          if (mode === 'waiting_stale') {
+            f.ops.sqlite.prepare(`UPDATE pipeline_stage_runs SET status='waiting', updated_at='2026-11-24 10:00:00' WHERE business_date='2026-11-23' AND stage='post_pipeline_chain'`).run()
+          } else if (mode === 'running_expired') {
             f.ops.sqlite.prepare(`UPDATE pipeline_stage_runs SET status='running', lease_expires_at='2026-11-24 00:00:00' WHERE business_date='2026-11-23' AND stage='post_pipeline_chain'`).run()
           } else {
             f.ops.sqlite.prepare(`UPDATE pipeline_stage_runs SET status='error', last_error='D1_ERROR: overloaded' WHERE business_date='2026-11-23' AND stage='post_pipeline_chain'`).run()

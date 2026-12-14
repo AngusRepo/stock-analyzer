@@ -1225,13 +1225,13 @@ async function runAllocatorEvLifecycleDate(
       FROM pipeline_stage_runs
      WHERE business_date=? AND stage='post_pipeline_chain'
   `).bind(businessDate).first<PostPipelineStageRow>()
-  const stageAgeMs = Date.now() - d1Utc(postPipelineStage?.updated_at)
-  const stageLeaseLive = d1Utc(postPipelineStage?.lease_expires_at) >= Date.now()
+  const stageAgeMs = ctx.nowMs - d1Utc(postPipelineStage?.updated_at)
+  const stageLeaseLive = d1Utc(postPipelineStage?.lease_expires_at) >= ctx.nowMs
   const callbackInFlight = ['queued', 'running', 'waiting'].includes(String(postPipelineStage?.status ?? ''))
     && (postPipelineStage?.status !== 'running' || stageLeaseLive)
     && Number.isFinite(stageAgeMs)
     && stageAgeMs >= 0
-    && stageAgeMs < 15 * 60_000
+    && stageAgeMs < POST_PIPELINE_WAITING_STALE_GRACE_MS
   const postVerifyReached = lifecycle && ['replay_pending_maturity', 'replay_enqueued', 'replay_complete'].includes(lifecycle.state)
   const postPipelineReached = lifecycle
     && [
@@ -1302,7 +1302,7 @@ async function runAllocatorEvLifecycleDate(
         + `post_pipeline_attempts=${Number(postPipelineStage?.attempt_count ?? 0)} `
         + `post_pipeline_error=${summaryDetail(postPipelineStage?.last_error)} recovery_dispatch=not_queued`
     }
-    return queuePostPipelineRecovery(env, ctx, businessDate, lifecycle, postPipelineStage, stageLeaseLive)
+    return queuePostPipelineRecovery(env, ctx, businessDate, lifecycle, postPipelineStage, stageLeaseLive, stageAgeMs, true)
   }
 
   const [snapshot, actionAuthority] = await Promise.all([
@@ -1367,7 +1367,7 @@ async function runAllocatorEvLifecycleDate(
       + `rejected=${snapshot.rejectedLineageRows} expected=${snapshot.expectedRows} published=${snapshot.publishedRows} actual=${snapshot.actualRows} `
       + `recommendation_max=${snapshot.recommendationMaxCreatedAt ?? 'missing'} snapshot_max=${snapshot.snapshotMaxGeneratedAt ?? 'missing'}`
   }
-  return queuePostPipelineRecovery(env, ctx, businessDate, lifecycle, postPipelineStage, stageLeaseLive)
+  return queuePostPipelineRecovery(env, ctx, businessDate, lifecycle, postPipelineStage, stageLeaseLive, stageAgeMs, snapshot.ready)
 }
 
 type PostPipelineStageRow = {
@@ -1379,6 +1379,8 @@ type PostPipelineStageRow = {
   last_error?: string | null
 }
 
+const POST_PIPELINE_WAITING_STALE_GRACE_MS = 15 * 60_000
+
 async function queuePostPipelineRecovery(
   env: Bindings,
   ctx: LifecycleTickContext,
@@ -1386,6 +1388,8 @@ async function queuePostPipelineRecovery(
   lifecycle: AllocatorEvLifecycleRow | null,
   postPipelineStage: PostPipelineStageRow | null,
   stageLeaseLive: boolean,
+  stageAgeMs: number,
+  upstreamReady: boolean,
 ): Promise<string> {
   const upstreamGate = await inspectAllocatorEvRecoveryUpstreamGate(env.KV, businessDate)
   if (!upstreamGate.ready) {
@@ -1401,14 +1405,21 @@ async function queuePostPipelineRecovery(
   const recoveryRunId = upstreamGate.pipelineRunId
   if (!recoveryRunId) throw new Error('allocator_ev_recovery_gate_invariant:pipeline_run_id_missing')
   const sameRun = postPipelineStage?.canonical_run_id === recoveryRunId
-  // Mirror post-verify PV1105: an existing same-run stage in waiting/queued/success or running with a live lease
-  // is healthy in flight; observe it without re-queuing or consuming redispatch budget every tick.
+  // If upstream closure is already ready and a same-run post-pipeline stage has stayed in `waiting`
+  // past the 15-min callback grace, the wake-up callback was lost: classify as previousIncomplete
+  // so it resumes under the 6-retry budget instead of silently returning success forever (CR F1).
+  const staleWaiting = sameRun
+    && postPipelineStage?.status === 'waiting'
+    && upstreamReady
+    && (!Number.isFinite(stageAgeMs) || stageAgeMs >= POST_PIPELINE_WAITING_STALE_GRACE_MS)
+  // Mirror post-verify PV1105: an existing same-run stage in queued/success, running with a live lease,
+  // or waiting inside grace / before upstream readiness is healthy in flight; observe without re-queuing.
   if (
     sameRun
-    && (postPipelineStage?.status === 'waiting'
-      || postPipelineStage?.status === 'queued'
+    && (postPipelineStage?.status === 'queued'
       || postPipelineStage?.status === 'success'
-      || (postPipelineStage?.status === 'running' && stageLeaseLive))
+      || (postPipelineStage?.status === 'running' && stageLeaseLive)
+      || (postPipelineStage?.status === 'waiting' && !staleWaiting))
   ) {
     return `status=success allocator EV lifecycle recovery_observation=post_pipeline_current date=${businessDate} `
       + `downstream_status=${postPipelineStage.status} run_id=${recoveryRunId}`
@@ -1419,7 +1430,9 @@ async function queuePostPipelineRecovery(
       + `run_id=${recoveryRunId} post_pipeline_status=${postPipelineStage?.status ?? 'missing'} ${deferred}`
   }
   const previousIncomplete = sameRun
-    && (postPipelineStage.status === 'error' || (postPipelineStage.status === 'running' && !stageLeaseLive))
+    && (postPipelineStage.status === 'error'
+      || (postPipelineStage.status === 'running' && !stageLeaseLive)
+      || staleWaiting)
   const redispatchKey = `allocator-ev-lifecycle:post-pipeline-redispatches:${businessDate}:${recoveryRunId}`
   const redispatches = previousIncomplete
     ? (Number.parseInt((await env.KV.get(redispatchKey)) ?? '0', 10) || 0)

@@ -9,6 +9,10 @@
                   section.key=JSON, add-only, policy unchanged). With no chain in --out and no
                   --continue-from it starts the chain at the live step (read-only KV/Worker reads);
                   otherwise it appends to the chain end / continues like prepare-change
+  prepare-risk-value  risk value-change link (board#669 / #229): update existing whitelisted
+                  trading:risk_config fields (--risk-change section.key=FROM:TO, policy and
+                  trading:config unchanged). Starts at the live step / appends / continues like
+                  prepare-risk
   prepare-opb     link that replaces the v2 relative-arms OPB block (or a v3 block, e.g. to add
                   D1b arm_reference_exposure_cap) with the v3 block read from
                   --opb-file (every v3 knob written out in the file; nothing defaulted here; the
@@ -83,11 +87,29 @@ def load_explicit_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=pairs, parse_constant=constant)
 
 
-def load_explicit_json_text(text):
-    """One --fees-set value: finite numbers only (NaN/Infinity is an error, not a float)."""
+def load_explicit_json_text(text, *, flag='--fees-set'):
+    """One numeric CLI value: finite numbers only (NaN/Infinity is an error, not a float)."""
     def constant(name):
-        raise SystemExit('non-finite number ' + name + ' in --fees-set')
+        raise SystemExit('non-finite number ' + name + ' in ' + flag)
     return json.loads(text, parse_constant=constant)
+
+
+def parse_risk_change_arg(item):
+    """Parse one `--risk-change SECTION.KEY=FROM:TO` item into `(path, {'from': frm, 'to': to})`."""
+    path, eq, pair = item.partition('=')
+    if not eq or not path:
+        raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+    frm_raw, colon, to_raw = pair.partition(':')
+    if not colon or not frm_raw or not to_raw or ':' in to_raw:
+        raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+    try:
+        frm = load_explicit_json_text(frm_raw, flag='--risk-change')
+        to = load_explicit_json_text(to_raw, flag='--risk-change')
+    except json.JSONDecodeError as exc:
+        raise SystemExit('invalid number in --risk-change: ' + str(exc)) from exc
+    if type(frm) not in (int, float) or type(to) not in (int, float):
+        raise SystemExit('--risk-change FROM and TO must be finite numbers')
+    return path, {'from': frm, 'to': to}
 
 
 def sealed_plans(paper):
@@ -249,15 +271,15 @@ def pinned_before_write(expected, current=None):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
-LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation',
-                 'prepare-circuit-scales', 'prepare-drawdown-halt')
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
+                 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees',
-                                            'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt',
-                                            'grant', 'activate'))
+    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
+                                            'prepare-opb', 'prepare-fees', 'prepare-allocation',
+                                            'prepare-circuit-scales', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -268,6 +290,8 @@ def main():
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
                         help='prepare-risk: an absent trading:risk_config field and its value')
+    parser.add_argument('--risk-change', action='append', default=[], metavar='SECTION.KEY=FROM:TO',
+                        help='prepare-risk-value: an existing whitelisted trading:risk_config field change FROM:TO')
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-fees: an absent trading:config.fees field and its value')
     parser.add_argument('--opb-file', type=Path, metavar='OPB_V3_JSON',
@@ -283,6 +307,8 @@ def main():
         raise SystemExit('--continue-from and --step go together, with ' + ' / '.join(LINK_COMMANDS) + ' only')
     if bool(args.fees_set) != (args.command == 'prepare-fees'):
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
+    if bool(args.risk_change) != (args.command == 'prepare-risk-value'):
+        raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     out = args.out.resolve()
@@ -355,7 +381,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -415,6 +441,34 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'risk_config_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-risk-value':
+        from services.l4_release_packet import prepare_policy_risk_value_packet
+        changes = {}
+        for item in args.risk_change:
+            path, spec = parse_risk_change_arg(item)
+            if path in changes:
+                raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+            changes[path] = spec
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_risk_value_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                risk_changes=changes, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_risk_value_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                risk_changes=changes, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'risk_config_changed_fields': changes, 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-opb':
         from services.l4_release_packet import prepare_policy_opb_packet

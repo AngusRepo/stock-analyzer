@@ -29,13 +29,24 @@ from services.paired_nav_journal import digest
 SCHEMA = 'l4-policy-activation-v2'
 CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
+RISK_VALUE_SCHEMA = 'l4-policy-risk-value-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA,
-           CIRCUIT_SCALES_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
+           ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
+# Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
+# Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
+RISK_VALUE_EXPOSURE_LIGHTS = (
+    'portfolio.greenTargetExposure',
+    'portfolio.yellowTargetExposure',
+    'portfolio.orangeTargetExposure',
+    'portfolio.redTargetExposure',
+    'portfolio.blackTargetExposure',
+)
+RISK_VALUE_ALLOWED_FIELDS = frozenset(RISK_VALUE_EXPOSURE_LIGHTS)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
@@ -341,6 +352,68 @@ def risk_change_document(trading_config, risk_config, *, risk_fields, engineerin
     return activation, risk
 
 
+def _is_finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def apply_risk_value_changes(risk, risk_changes):
+    """Update existing whitelisted numeric trading:risk_config fields with strict from/range/monotonicity checks."""
+    if not isinstance(risk_changes, dict) or not risk_changes:
+        raise _fail('risk_value_changes')
+    result = deepcopy(risk)
+    for path, spec in risk_changes.items():
+        if not isinstance(path, str) or path not in RISK_VALUE_ALLOWED_FIELDS:
+            raise _fail('risk_value_field_not_allowed:' + str(path))
+        if not isinstance(spec, dict) or set(spec) != {'from', 'to'}:
+            raise _fail('risk_value_spec:' + path)
+        frm, to = spec['from'], spec['to']
+        if not _is_finite_number(frm):
+            raise _fail('risk_value_from_invalid:' + path)
+        if not _is_finite_number(to) or not (0 <= to <= 1):
+            raise _fail('risk_value_range:' + path)
+        if to == frm:
+            raise _fail('risk_value_noop:' + path)
+        section, _, key = path.partition('.')
+        target = result.get(section)
+        if not isinstance(target, dict) or key not in target:
+            raise _fail('risk_value_field_missing:' + path)
+        current = target[key]
+        if not _is_finite_number(current) or current != frm:
+            raise _fail('risk_value_from_mismatch:' + path)
+        target[key] = to
+    portfolio = result.get('portfolio')
+    if not isinstance(portfolio, dict):
+        raise _fail('risk_value_lights_incomplete')
+    lights = []
+    for path in RISK_VALUE_EXPOSURE_LIGHTS:
+        key = path.partition('.')[2]
+        val = portfolio.get(key, _ABSENT)
+        if val is _ABSENT or not _is_finite_number(val) or not (0 <= val <= 1):
+            raise _fail('risk_value_lights_incomplete:' + path)
+        lights.append(val)
+    if any(lights[i] < lights[i + 1] for i in range(len(lights) - 1)):
+        raise _fail('risk_value_monotonicity')
+    return result
+
+
+def risk_value_change_document(trading_config, risk_config, *, risk_changes, engineering_receipt_checksum,
+                               source_reference):
+    """Risk value-change activation: update whitelisted existing risk_config fields; trading_config and policy stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('risk_value_change_source_policy')
+    risk = apply_risk_value_changes(risk_config, risk_changes)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': RISK_VALUE_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'risk_config_changed_fields': deepcopy(risk_changes),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, risk
+
+
 def validate_fees_fields(fields):
     """{key: value} a fees link adds: known keys only; commissionDiscountFactor a number in (0, 1]
     (the Worker validateTradingConfig domain) and equal to strategy_ab.FEE_TERMS['discount_factor'].
@@ -482,6 +555,10 @@ def declared_risk_fields(activation):
     """{'section.key': value} an activation sets in risk_config (the Worker effective view may change only there)."""
     if activation.get('schema_version') in (RISK_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
         return dict(activation.get('risk_config_added_fields') or {})
+    if activation.get('schema_version') == RISK_VALUE_SCHEMA:
+        changed = activation.get('risk_config_changed_fields') or {}
+        return {path: deepcopy(spec['to']) for path, spec in changed.items()
+                if isinstance(spec, dict) and 'to' in spec}
     if activation.get('schema_version') == SCHEMA:
         return dict(activation.get('risk_config_filled_fields') or {})
     return {}
@@ -560,6 +637,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_risk_config_checksum') != digest(next_risk)
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('risk_change')
+        config = deepcopy(trading)
+    elif activation.get('schema_version') == RISK_VALUE_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('risk_value_change_source_policy')
+        next_risk = apply_risk_value_changes(risk, activation.get('risk_config_changed_fields'))
+        if (activation.get('previous_risk_config_checksum') != digest(risk)
+                or activation.get('next_risk_config_checksum') != digest(next_risk)
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('risk_value_change')
         config = deepcopy(trading)
     elif activation.get('schema_version') == FEES_SCHEMA:
         l4 = trading.get('l4Distribution')

@@ -89,7 +89,7 @@ HTTP_WRITE_TIMEOUT_S = 120.0
 
 MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024
 CD_WORKFLOWS = ("deploy-controller.yml", "deploy-cloudflare.yml")
-ACTIVE_CD_STATUSES = frozenset({"in_progress", "waiting"})
+ACTIVE_CD_STATUSES = frozenset({"in_progress", "waiting", "queued", "requested", "pending"})
 
 REQUIRED_IMPORTS = ("polars", "pytest", "torch", "neuralforecast")
 AUX_DAILY_FIELD_SPECS = (
@@ -126,8 +126,17 @@ SECRET_ENV_NAMES = (
     "GITHUB_TOKEN",
 )
 PROJECT_ENV_NAMES = ("GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT")
-KNOWN_PROJECT_IDS = ("gen-lang-client-0602998820",)
 DEFAULT_DEPLOY_FREEZE_NOTICE = "controller／Modal deploy 凍結開始，到 bundle 封存讀回為止"
+
+
+def _default_project_ids() -> tuple[str, ...]:
+    """Read default GCP project ID from runtime_context if available (no hardcoded ID here)."""
+    try:
+        mod = importlib.import_module("runtime_context")
+        proj = str(getattr(mod, "PROJECT", "") or "").strip()
+        return (proj,) if proj else ()
+    except Exception:
+        return ()
 
 
 class TransientReadError(RuntimeError):
@@ -142,13 +151,15 @@ class StepStopped(Exception):
     """Raised internally when a step fails its pass contract."""
 
     def __init__(self, step: str, reason: str, *, evidence_files: dict[str, str] | None = None,
-                 evidence_path: Path | None = None, details: dict[str, Any] | None = None):
+                 evidence_path: Path | None = None, details: dict[str, Any] | None = None,
+                 event_status: str = "failed"):
         super().__init__(reason)
         self.step = step
         self.reason = reason
         self.evidence_files = dict(evidence_files or {})
         self.evidence_path = evidence_path
         self.details = dict(details or {})
+        self.event_status = event_status
 
 
 def _utc_now() -> str:
@@ -177,7 +188,7 @@ def _redaction_rules(env: dict[str, str] | None = None, bucket_name: str = "") -
             buckets.append(val)
     for val in sorted(buckets, key=len, reverse=True):
         rules.append((val, "<models-bucket>"))
-    projects: list[str] = list(KNOWN_PROJECT_IDS)
+    projects: list[str] = list(_default_project_ids())
     for key in PROJECT_ENV_NAMES:
         val = str(source_env.get(key) or "").strip()
         if val and val not in projects:
@@ -654,6 +665,26 @@ def _check_gcs_upload_metadata(manifest: dict[str, Any], expected_prefix: str) -
     return errors
 
 
+def _parse_trigger_result(raw_result: Any) -> tuple[str | None, str | None]:
+    """Parse Worker `active8-oof-monthly` trigger `result` (string token format or dict)."""
+    if isinstance(raw_result, dict):
+        cadence = raw_result.get("cadence")
+        status = raw_result.get("status")
+        return (
+            str(cadence) if isinstance(cadence, str) else None,
+            str(status) if isinstance(status, str) else None,
+        )
+    if isinstance(raw_result, str):
+        tokens: dict[str, str] = {}
+        for part in raw_result.split():
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k:
+                    tokens[k] = v
+        return tokens.get("cadence"), tokens.get("status")
+    return None, None
+
+
 def _read_health_source_sha(deps: ChainDeps) -> tuple[str, dict[str, Any]]:
     ctrl_url = _controller_url(deps.env)
     token = _controller_token(deps.env)
@@ -746,7 +777,10 @@ class MonthlyCaptureChainRunner:
         if self.end_date_arg and self.end_date_arg != computed_end_date:
             raise StepStopped("S0", f"end_date_mismatch:expected={computed_end_date}:actual={self.end_date_arg}")
         end_date = computed_end_date
-        run_id = self.run_id_arg or default_run_id(end_date)
+        expected_prefix = default_run_id(end_date)
+        run_id = self.run_id_arg or expected_prefix
+        if not run_id.startswith(expected_prefix):
+            raise StepStopped("S0", f"run_id_date_prefix_mismatch:expected_prefix={expected_prefix}:actual={run_id}")
         return end_date, run_id
 
     def _init_or_load_state(self, *, end_date: str, run_id: str) -> None:
@@ -961,7 +995,14 @@ class MonthlyCaptureChainRunner:
         try:
             result = self.deps.modal_wait_call(fc_id, self.deps.capture_wait_timeout_s)
         except Exception as exc:
-            raise StepStopped("S1", f"modal_wait_failed:{type(exc).__name__}:{exc}") from exc
+            # F2: wait-side transport/timeout errors are non-terminal so --resume
+            # reconnects to `fc_id` via FunctionCall.from_id without locking `run_id`.
+            raise StepStopped(
+                "S1",
+                f"modal_wait_interrupted:{type(exc).__name__}:{exc}",
+                details={"function_call_id": fc_id},
+                event_status="wait_interrupted",
+            ) from exc
 
         ev_path, ev_sha = self._save_evidence("s1_capture_result.json", {
             "function_call_id": fc_id,
@@ -1176,13 +1217,27 @@ class MonthlyCaptureChainRunner:
         if self.rehearsal:
             raise StepStopped("S3", f"rehearsal_sequence_manifest_not_ready:{manifest_path}")
 
-        prior_post = self.store.latest_step_event(run_id, "S3", statuses={"posted"})
+        prior_post = self.store.latest_step_event(run_id, "S3", statuses={"post_attempted", "posted"})
         posted_now = False
         post_response: dict[str, Any] | None = None
         if prior_post is None:
             ctrl_url = _controller_url(self.deps.env)
             token = _controller_token(self.deps.env)
             body = {"status": "success", "run_id": run_id, "run_date": end_date}
+            # F3: persist `post_attempted` BEFORE calling POST so a timeout/exception
+            # never causes --resume to send a second POST (SPEC §1.1 / §1.2 S3).
+            attempt_now = self.deps.now_utc()
+            self.store.append_event({
+                "step": "S3",
+                "run_id": run_id,
+                "authorization": self.authorization,
+                "started_at": attempt_now,
+                "finished_at": attempt_now,
+                "status": "post_attempted",
+                "reason": None,
+                "evidence_files": {},
+                "details": {"run_date": end_date},
+            })
             reply = self.deps.http_request(
                 f"{ctrl_url}/finlab/backfill/sequence-refresh",
                 method="POST",
@@ -1448,6 +1503,15 @@ class MonthlyCaptureChainRunner:
     def _run_s6(self, *, end_date: str, run_id: str) -> dict[str, Any]:
         if self.rehearsal or not self.through_trigger:
             raise StepStopped("S6", "trigger_not_authorized_for_this_mode")
+        # F1: if trigger was already attempted without passing, never auto-re-POST on --resume;
+        # operator must inspect Worker scheduler run log / ops D1 ticket first.
+        prior_attempt = self.store.latest_step_event(run_id, "S6", statuses={"trigger_attempted"})
+        if prior_attempt is not None:
+            raise StepStopped(
+                "S6",
+                "trigger_already_attempted_inspect_scheduler_run_log",
+                details={"prior_attempt_at": prior_attempt.get("started_at")},
+            )
         expected_sha = self.context.get("source_sha")
         if not expected_sha:
             s0_ev = self.store.latest_step_event(run_id, "S0", statuses={"passed"})
@@ -1463,6 +1527,18 @@ class MonthlyCaptureChainRunner:
         worker_token = _worker_token(self.deps.env)
         url = f"{worker_url}/api/admin/trigger/active8-oof-monthly?sync=1&date={end_date}"
         triggered_at = self.deps.now_utc()
+        # F1: persist `trigger_attempted` BEFORE calling POST so --resume cannot double-trigger.
+        self.store.append_event({
+            "step": "S6",
+            "run_id": run_id,
+            "authorization": self.authorization,
+            "started_at": triggered_at,
+            "finished_at": triggered_at,
+            "status": "trigger_attempted",
+            "reason": None,
+            "evidence_files": {},
+            "details": {"controller_source_sha": current_sha, "end_date": end_date},
+        })
         reply = self.deps.http_request(
             url,
             method="POST",
@@ -1481,11 +1557,11 @@ class MonthlyCaptureChainRunner:
         if reply.get("http_status") != 200 or body.get("success") is not True:
             raise StepStopped("S6", f"trigger_failed:http={reply.get('http_status')}:success={body.get('success')}",
                               evidence_files=ev_files, evidence_path=ev_path)
-        result = body.get("result") if isinstance(body.get("result"), dict) else {}
-        if result.get("cadence") != "monthly" or result.get("status") != "spawned":
+        cadence, status = _parse_trigger_result(body.get("result"))
+        if cadence != "monthly" or status != "spawned":
             raise StepStopped(
                 "S6",
-                f"trigger_result_invalid:cadence={result.get('cadence')}:status={result.get('status')}",
+                f"trigger_result_invalid:cadence={cadence}:status={status}",
                 evidence_files=ev_files,
                 evidence_path=ev_path,
             )
@@ -1497,8 +1573,8 @@ class MonthlyCaptureChainRunner:
             "details": {
                 "triggered_at": triggered_at,
                 "controller_source_sha": current_sha,
-                "cadence": "monthly",
-                "status": "spawned",
+                "cadence": cadence,
+                "status": status,
                 "deploy_freeze_notice": DEFAULT_DEPLOY_FREEZE_NOTICE,
             },
         }
@@ -1668,6 +1744,7 @@ class MonthlyCaptureChainRunner:
             started_at = self.deps.now_utc()
             step_ok = True
             stop_reason = ""
+            stop_event_status = "failed"
             stop_evidence_path: Path | None = None
             stop_evidence_files: dict[str, str] = {}
             stop_details: dict[str, Any] = {}
@@ -1692,6 +1769,7 @@ class MonthlyCaptureChainRunner:
             except StepStopped as stopped:
                 step_ok = False
                 stop_reason = stopped.reason
+                stop_event_status = stopped.event_status
                 stop_evidence_path = stopped.evidence_path
                 stop_evidence_files = stopped.evidence_files
                 stop_details = stopped.details
@@ -1706,7 +1784,7 @@ class MonthlyCaptureChainRunner:
                     "authorization": self.authorization,
                     "started_at": started_at,
                     "finished_at": self.deps.now_utc(),
-                    "status": "failed",
+                    "status": stop_event_status,
                     "reason": stop_reason,
                     "evidence_files": stop_evidence_files,
                     "details": stop_details,
@@ -1739,7 +1817,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_plan = sub.add_parser("plan", help="Read-only plan and S0 preflight check.")
-    p_plan.add_argument("--state-dir", type=Path, default=Path("/tmp/r33-monthly-capture-plan"))
+    p_plan.add_argument("--state-dir", type=Path, required=True)
     p_plan.add_argument("--end-date", default=None)
     p_plan.add_argument("--run-id", default=None)
     p_plan.add_argument("--rehearsal", action="store_true")

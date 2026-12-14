@@ -99,6 +99,7 @@ class FakeWorld:
         self.now_mono = 0.0
 
         self.seq_refresh_response: dict[str, Any] | None = None
+        self.seq_refresh_exc: Exception | None = None
         self.seq_manifest_after_polls: int = 1
         self._seq_poll_count = 0
         self.seq_manifest_override: dict[str, Any] | None = None
@@ -121,6 +122,7 @@ class FakeWorld:
         self.health_transient_failures_left = 0
         self.sha_change_after_s5: str | None = None
         self.trigger_response: dict[str, Any] | None = None
+        self.trigger_exc: Exception | None = None
 
         self.env = {
             "GCS_BUCKET_NAME": FAKE_BUCKET,
@@ -328,6 +330,8 @@ class FakeWorld:
                     "body": {"status": "ok", "provenance": {"sourceSha": self.controller_sha}},
                 }
             if url.endswith("/finlab/backfill/sequence-refresh"):
+                if self.seq_refresh_exc is not None:
+                    raise self.seq_refresh_exc
                 if self.seq_refresh_response is not None:
                     return dict(self.seq_refresh_response)
                 req_run_id = body["run_id"]
@@ -365,11 +369,16 @@ class FakeWorld:
                     },
                 }
             if "/api/admin/trigger/active8-oof-monthly" in url:
+                if self.trigger_exc is not None:
+                    raise self.trigger_exc
                 if self.trigger_response is not None:
                     return dict(self.trigger_response)
                 return {
                     "http_status": 200,
-                    "body": {"success": True, "result": {"cadence": "monthly", "status": "spawned"}},
+                    "body": {
+                        "success": True,
+                        "result": f"active8_oof_lifecycle status=spawned cadence=monthly cohort=none run_date={self.end_date}",
+                    },
                 }
             raise AssertionError(f"unexpected_http_call:{method}:{url}")
 
@@ -916,3 +925,146 @@ def test_s2_capture_check_failures_stop_at_12_and_list_source_starts(tmp_path, c
     assert marker in out
     assert "source_starts=" in out
     assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+
+
+def test_f1_s6_parses_real_string_and_dict_rejects_malformed_and_blocks_double_post(tmp_path, capsys):
+    # (a) Dict result format remains supported alongside real Dec string format
+    world_dict = FakeWorld(tmp_path / "dict")
+    world_dict.trigger_response = {
+        "http_status": 200,
+        "body": {"success": True, "result": {"cadence": "monthly", "status": "spawned"}},
+    }
+    rc_dict = chain.main(
+        ["run", "--state-dir", str(world_dict.state_dir), "--authorization", "wei-go-20270102-f1dict", "--through-trigger"],
+        deps=world_dict.make_deps(),
+    )
+    out_dict = capsys.readouterr().out
+    assert rc_dict == 0
+    assert chain.DEFAULT_DEPLOY_FREEZE_NOTICE in out_dict
+
+    # (b) Malformed string result fails at S6 (exit 16)
+    for bad_result in (
+        "active8_oof_lifecycle status=spawned cohort=none",
+        "active8_oof_lifecycle status=pending cadence=monthly cohort=none",
+        "",
+    ):
+        world_bad = FakeWorld(tmp_path / f"bad_{abs(hash(bad_result))}")
+        world_bad.trigger_response = {"http_status": 200, "body": {"success": True, "result": bad_result}}
+        rc_bad = chain.main(
+            ["run", "--state-dir", str(world_bad.state_dir), "--authorization", "wei-go-20270102-f1bad", "--through-trigger"],
+            deps=world_bad.make_deps(),
+        )
+        assert rc_bad == 16
+
+    # (c) Anti-double-POST: S6 POST times out -> `trigger_attempted` persisted BEFORE POST ->
+    #     --resume --through-trigger STOPS at S6 (exit 16) and NEVER sends a 2nd POST!
+    world_to = FakeWorld(tmp_path / "timeout")
+    world_to.trigger_exc = TimeoutError("worker trigger read timed out")
+    rc1 = chain.main(
+        ["run", "--state-dir", str(world_to.state_dir), "--authorization", "wei-go-20270102-f1to", "--through-trigger"],
+        deps=world_to.make_deps(),
+    )
+    assert rc1 == 16
+    trigger_posts_1 = sum(1 for _, u, _ in world_to.http_calls if "/api/admin/trigger/active8-oof-monthly" in u)
+    assert trigger_posts_1 == 1
+
+    world_to.trigger_exc = None
+    rc2 = chain.main(
+        ["run", "--state-dir", str(world_to.state_dir), "--resume", "--through-trigger"],
+        deps=world_to.make_deps(),
+    )
+    out2 = capsys.readouterr().out
+    assert rc2 == 16
+    assert "trigger_already_attempted_inspect_scheduler_run_log" in out2
+    trigger_posts_2 = sum(1 for _, u, _ in world_to.http_calls if "/api/admin/trigger/active8-oof-monthly" in u)
+    assert trigger_posts_2 == 1
+
+
+def test_f2_s1_wait_connection_error_is_nonterminal_and_resume_reconnects_zero_respawn(tmp_path, capsys):
+    world = FakeWorld(tmp_path)
+    world.modal_wait_exc = ConnectionError("grpc stream reset")
+    rc1 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-f2wait"],
+        deps=world.make_deps(),
+    )
+    out1 = capsys.readouterr().out
+    assert rc1 == 11
+    assert "STOPPED at S1: modal_wait_interrupted:ConnectionError" in out1
+    assert len(world.modal_spawns) == 1
+
+    state1 = json.loads((world.state_dir / "chain_state.json").read_text(encoding="utf-8"))
+    s1_statuses = [e["status"] for e in state1["events"] if e["step"] == "S1"]
+    assert s1_statuses == ["spawned", "wait_interrupted"]
+    assert "failed" not in s1_statuses
+
+    # Resume reconnects via FunctionCall.from_id (modal_wait_call) with 0 new spawns!
+    world.modal_wait_exc = None
+    rc2 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--resume"],
+        deps=world.make_deps(),
+    )
+    assert rc2 == 0
+    assert len(world.modal_spawns) == 1
+    assert world.modal_waits[-1] == (world.next_fc_id, chain.CAPTURE_WAIT_TIMEOUT_S)
+
+
+def test_f3_s3_post_timeout_records_post_attempted_and_resume_never_reposts(tmp_path):
+    world = FakeWorld(tmp_path)
+    world.seq_refresh_exc = TimeoutError("sequence-refresh gateway timeout")
+    rc1 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-f3to"],
+        deps=world.make_deps(),
+    )
+    assert rc1 == 13
+    s3_posts_1 = sum(1 for _, u, _ in world.http_calls if u.endswith("/finlab/backfill/sequence-refresh"))
+    assert s3_posts_1 == 1
+
+    state1 = json.loads((world.state_dir / "chain_state.json").read_text(encoding="utf-8"))
+    assert any(e["step"] == "S3" and e["status"] == "post_attempted" for e in state1["events"])
+
+    # Server finished spawning despite timeout; manifest arrives during resume polling -> 0 second POST!
+    world.seq_refresh_exc = None
+    world.seq_manifest_after_polls = 1
+    world._seq_poll_count = 0
+    rc2 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--resume"],
+        deps=world.make_deps(),
+    )
+    assert rc2 == 0
+    s3_posts_2 = sum(1 for _, u, _ in world.http_calls if u.endswith("/finlab/backfill/sequence-refresh"))
+    assert s3_posts_2 == 1
+
+
+def test_s1_to_s4_cleanups(tmp_path, capsys):
+    # S1: no hardcoded GCP project ID literal in tools/r33_monthly_capture_chain.py
+    src = (ROOT / "tools" / "r33_monthly_capture_chain.py").read_text(encoding="utf-8")
+    assert "gen-lang-client-" not in src
+
+    # S2: ACTIVE_CD_STATUSES covers all GitHub in-flight states
+    assert {"in_progress", "waiting", "queued", "requested", "pending"}.issubset(chain.ACTIVE_CD_STATUSES)
+
+    # S3: plan requires --state-dir (never silently checks /tmp)
+    parser = chain.build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["plan"])
+    assert exc.value.code == 2
+
+    # S4: custom --run-id must start with default_run_id(end_date)
+    world = FakeWorld(tmp_path)
+    rc_bad = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-s4bad",
+         "--run-id", "finlab-v4-3y-r33full-20261204"],
+        deps=world.make_deps(),
+    )
+    out_bad = capsys.readouterr().out
+    assert rc_bad == 10
+    assert "run_id_date_prefix_mismatch" in out_bad
+
+    # Valid suffixed run-id (e.g. ...b) passes S0 prefix check
+    world_b = FakeWorld(tmp_path / "suffix", run_id="finlab-v4-3y-r33full-20261231b")
+    rc_b = chain.main(
+        ["run", "--state-dir", str(world_b.state_dir), "--authorization", "wei-go-20270102-s4ok",
+         "--run-id", "finlab-v4-3y-r33full-20261231b"],
+        deps=world_b.make_deps(),
+    )
+    assert rc_b == 0

@@ -410,7 +410,7 @@ python tools/r33_monthly_capture_chain.py run \
 
 | 步 | 名稱 | 性質 | 關鍵動作與通過條件 |
 |---|---|---|---|
-| `S0` | preflight | 唯讀 | 依週末與 KV `holiday:*` 推算最後交易日 `end_date`（有帶 `--end-date` 必相等）；驗 `run_id` 格式含 `-3y-`、claim 不存在、worktree 乾淨且 `HEAD == controller /health provenance.sourceSha`、CD 無 `in_progress`/`waiting`、可 import `polars`/`pytest`/`torch`/`neuralforecast`、磁碟剩餘 ≥ 10 GB |
+| `S0` | preflight | 唯讀 | 依週末與 KV `holiday:*` 推算最後交易日 `end_date`（有帶 `--end-date` 必相等）；驗 `run_id` 格式含 `-3y-` 且前綴為 `finlab-v4-3y-r33full-<YYYYMMDD>`、claim 不存在、worktree 乾淨且 `HEAD == controller /health provenance.sourceSha`、CD 無 `in_progress`/`waiting`/`queued`/`requested`/`pending`、可 import `polars`/`pytest`/`torch`/`neuralforecast`、磁碟剩餘 ≥ 10 GB（`plan`/`run` 皆必填 `--state-dir`） |
 | `S1` | capture | Modal（寫 GCS） | 呼叫 `stockvision-ml/finlab_v4_training_capture`（固定 7 key payload，`years=3`、6 lane、起日 `2020-05-04`、`fundamental_training_fields_only=true`）；**spawn 後立刻將 `function_call_id` 寫入 state** 再等上限 4 h；驗 `status=success`、`exit_code=0`、`backfill_status=ready`、`source_key_blockers=[]`、`claim.state` 為 `claimed`（或同 call `reentered`）且 `source_sha == S0` |
 | `S2` | capture 檢查 | 唯讀 GCS（逐物件逾時） | 直接讀 GCS manifest、calendar、`close`/`market_value`/`foreign_net` 的 `date` 欄、aux/long 收據與 `adj_close`/`adj_open`/`manifest.json` 存在性；驗 `ready`、0 blocker、`gcs_upload` 完整且 0 skipped、6 lane 齊全、`sessions ≥ _r33_required_price_sessions()`（1532）、calendar 結尾 == `end_date`、各來源起日 ≤ `2020-05-04` 後首交易日且 aux daily／broker 不晚於 price（不符即停並列出起日表交 Wei） |
 | `S3` | sequence-refresh | Controller POST → Modal | 先讀 `universal/sequence_long/runs/<run_id>/prep/sequence_manifest.json`，已 ready 則跳過 POST；否則 POST `/finlab/backfill/sequence-refresh` 一次（驗 `spawned`、單一 capture 來源與 prefix），每 60 s 輪詢上限 45 分；`skipped` 或逾時直接停，絕不重複 POST |
@@ -428,7 +428,7 @@ python tools/r33_monthly_capture_chain.py run \
 ### 續跑（`--resume`）與演練（`--rehearsal`）
 
 - **State 檔**：`--state-dir/chain_state.json` 採 append-only 紀錄每步時間、狀態、原因與證據 sha256。
-- **續跑**：`--resume` 從第一個非 `passed` 步驟開始，對先前已 `passed` 的步驟必先唯讀重驗本機證據 sha256 與遠端狀態（失敗即停）。S1 續跑透過 `FunctionCall.from_id` 接回已記錄的 `function_call_id`，不會再 spawn；若 S1 已失敗，原 `run_id` claim 已永久佔住，必須換新 `run_id`（例如 `...b`）並向 Wei 取得新的 `--authorization` 字串。S3 逾時後續跑不會再次 POST。
+- **續跑**：`--resume` 從第一個非 `passed` 步驟開始，對先前已 `passed` 的步驟必先唯讀重驗本機證據 sha256 與遠端狀態（失敗即停）。S1 續跑透過 `FunctionCall.from_id` 接回已記錄的 `function_call_id`（等待端網路中斷／逾時僅記 `wait_interrupted` 而非 `failed`，不會鎖死 `run_id`），不會再 spawn；僅在 capture 結果本身不符 pass 條件而記為 `failed` 時，原 `run_id` claim 永久佔住，必須換新 `run_id`（例如 `...b`）並向 Wei 取得新的 `--authorization` 字串。S3 於 POST 前即寫入 `post_attempted`，逾時或例外後續跑只輪詢 manifest、絕不重複 POST；S6 於 POST 前即寫入 `trigger_attempted`，未通過時續跑直接停於 S6 交由操作者查 scheduler run log，絕不自動重送。
 - **演練（`--rehearsal`）**：固定針對已封存的 `finlab-v4-3y-r33full-20261204`（`end_date=2026-12-04`）執行 S0–S5，全程零寫入／零 spawn（S0 略過 claim 不存在檢查、S1 改讀 claim 存在、S3 只讀 manifest、S4 本機驗證後比對 GCS 收據綁定欄位而不上傳、S6 一律不跑），且禁止與 `--through-trigger` 並用。
 
 

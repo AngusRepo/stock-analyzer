@@ -475,7 +475,7 @@ def _parse_d1_proxy_from_clause(
             continue
         if _tok_is_kw(tok, "INDEXED") and j + 2 < len(tokens) and _tok_is_kw(tokens[j + 1], "BY"):
             if not _tok_is_ident_like(tokens[j + 2]):
-                raise ValueError("malformed INDEXED BY clause in SQL")
+                raise ValueError("malformed index-hint clause in SQL")
             j += 3
             continue
         if _tok_is_kw(tok, "NOT") and j + 1 < len(tokens) and _tok_is_kw(tokens[j + 1], "INDEXED"):

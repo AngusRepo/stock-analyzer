@@ -398,7 +398,11 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         deployment_fit["input_scope"] = bounds(payload)
         if 0 < max_rows < len(y):
             raise ValueError("deployment_refit_row_truncation_forbidden")
-    train_fit_idx = _subsample_indices(train_idx, max_rows=max_rows)
+    # Card #195 D: holdout validation fit uses the same 120k cap as folds (no production gate reads
+    # full-fit TabM holdout IC; outer-OOF supplies promotion evidence), while full_refit below
+    # always fits on 100% of admitted history.
+    holdout_max_rows = DEFAULT_MAX_ROWS if full_fit else max_rows
+    train_fit_idx = _subsample_indices(train_idx, max_rows=holdout_max_rows)
     scale_fallback_report: dict = {}
     x, medians, scales = _robust_standardize(x_raw[train_fit_idx], x_raw, clip_value=standardization_clip,
                                              scale_fallback=scale_fallback, fallback_report=scale_fallback_report)

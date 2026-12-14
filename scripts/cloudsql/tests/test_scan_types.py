@@ -36,12 +36,12 @@ class TestScanTypesAndCatchup(unittest.TestCase):
             ],
             "checks": ["json_valid(payload_json)"],
         }
-        secret_text = "CONFIDENTIAL_RAW_CELL_VALUE_999"
+        raw_cell_marker = "SYNTHETIC_RAW_CELL_MARKER_999"
         with tempfile.TemporaryDirectory() as td:
             jp = Path(td) / "mixed_sample.jsonl"
             lines = [
                 json.dumps({"id": 1, "score": "", "cnt": 1, "note": "ok", "payload_json": '{"a":1}'}),
-                json.dumps({"id": 2, "score": "NaN", "cnt": "oops", "note": f"{secret_text}\x00bad", "payload_json": "{not_json"}),
+                json.dumps({"id": 2, "score": "NaN", "cnt": "oops", "note": f"{raw_cell_marker}\x00bad", "payload_json": "{not_json"}),
                 '{"id": 3, "score": Infinity, "cnt": 2, "note": null, "payload_json": "{\\"x\\": \\"a\\u0000b\\"}"}',
                 json.dumps({"id": 4, "score": 1.5, "cnt": 2, "note": "clean", "payload_json": '{"ok":true}'}),
             ]
@@ -63,7 +63,7 @@ class TestScanTypesAndCatchup(unittest.TestCase):
             rep = {"domains": {"test": {"tables": {"mixed_sample": res}}}}
             overrides = st.build_type_overrides_proposal(rep)
             blob = json.dumps(rep) + json.dumps(overrides)
-            self.assertNotIn(secret_text, blob)
+            self.assertNotIn(raw_cell_marker, blob)
             self.assertNotIn("not_json", blob)
             self.assertEqual(overrides["status"], "pending_sa_signoff")
             self.assertGreaterEqual(len(overrides["overrides"]), 6)

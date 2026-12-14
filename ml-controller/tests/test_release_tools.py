@@ -1804,3 +1804,215 @@ def test_prepare_dependency_release_integration(tmp_path, monkeypatch):
     assert receipt['dependency_release'] == expected_dep
     assert packet['dependency_release'] == expected_dep
 
+
+def _del_manifest(
+    deletions: list[dict],
+    *,
+    authorization='wei-go-20261214-delete-retired-sample',
+    schema_version: str = build.DELETION_MANIFEST_SCHEMA,
+) -> bytes:
+    return json.dumps({
+        'schema_version': schema_version,
+        'authorization': authorization,
+        'deletions': deletions,
+    }, indent=2).encode('utf-8')
+
+
+def test_committed_initial_source_deletion_release_manifest_is_inert():
+    manifest_path = ROOT / build.DELETION_MANIFEST_PATH
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    assert data == {
+        'schema_version': build.DELETION_MANIFEST_SCHEMA,
+        'authorization': None,
+        'deletions': [],
+    }
+    assert build.source_deletion_check([], {}, raw, {}, '2026-12-14') is None
+
+
+def test_source_deletion_check_matrix():
+    target = 'ml-controller/services/retired_sample_module.py'
+    blob_id = 'a' * 40
+    live_blobs = {target: blob_id}
+    today = '2026-12-14'
+    entry = {'path': target, 'live_blob': blob_id, 'card': 'board#664'}
+    valid_manifest = _del_manifest([entry])
+
+    # R1: no deleted production files -> None regardless of manifest (missing, inert, or stale)
+    assert build.source_deletion_check([], {}, None, {}, today) is None
+    assert build.source_deletion_check([], {}, valid_manifest, {}, today) is None
+
+    # Valid authorized manifest passes and returns receipt summary
+    res = build.source_deletion_check([target], live_blobs, valid_manifest, {}, today)
+    assert res == {
+        'authorization': 'wei-go-20261214-delete-retired-sample',
+        'manifest_sha256': admission.sha(valid_manifest),
+        'deletions': [entry],
+    }
+
+    # R2: missing manifest or null authorization -> legacy error code
+    with pytest.raises(RuntimeError, match='controller_source_deletion_requires_separate_review'):
+        build.source_deletion_check([target], live_blobs, None, {}, today)
+    null_auth = _del_manifest([entry], authorization=None)
+    with pytest.raises(RuntimeError, match='controller_source_deletion_requires_separate_review'):
+        build.source_deletion_check([target], live_blobs, null_auth, {}, today)
+
+    # R3: bad JSON, non-dict, bad schema_version, bad auth format, future date
+    for bad in (
+        b'{not json',
+        b'[]',
+        _del_manifest([entry], schema_version='wrong-v0'),
+        _del_manifest([entry], authorization='Wei go'),
+        _del_manifest([entry], authorization='wei-go-20261214-UPPER'),
+        _del_manifest([entry], authorization='wei-go-20269999-bad-date'),
+        _del_manifest([entry], authorization='wei-go-20261215-future-del'),
+    ):
+        with pytest.raises(RuntimeError, match='controller_source_deletion_authorization_invalid'):
+            build.source_deletion_check([target], live_blobs, bad, {}, today)
+
+    # R4: extra path, missing path, duplicate path
+    extra = _del_manifest([entry, {'path': 'ml-controller/services/other.py', 'live_blob': 'b' * 40, 'card': 'board#664'}])
+    missing = _del_manifest([])
+    dup = _del_manifest([entry, entry])
+    for bad in (extra, missing, dup):
+        with pytest.raises(RuntimeError, match='controller_source_deletion_manifest_mismatch'):
+            build.source_deletion_check([target], live_blobs, bad, {}, today)
+
+    # R5: live_blob mismatch
+    wrong_blob = _del_manifest([{'path': target, 'live_blob': 'b' * 40, 'card': 'board#664'}])
+    with pytest.raises(RuntimeError, match='controller_source_deletion_blob_mismatch'):
+        build.source_deletion_check([target], live_blobs, wrong_blob, {}, today)
+
+    # R6: residual reference present
+    with pytest.raises(RuntimeError, match=f'controller_source_deletion_still_referenced:{re.escape(target)}'):
+        build.source_deletion_check([target], live_blobs, valid_manifest, {target: ['ml-controller/graphs/daily_pipeline_v2.py']}, today)
+
+
+def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
+    remote = tmp_path / 'origin.git'
+    git(tmp_path, 'init', '-q', '--bare', str(remote))
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 't@t')
+    git(repo, 'config', 'user.name', 't')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    git(repo, 'remote', 'add', 'origin', str(remote))
+
+    live_req = 'fastapi==0.121.0\n'
+    live_con = 'fastapi==0.121.0\n'
+    native_manifest = {'execution_owner_version': 'native-paper-v1:' + 'f' * 64,
+                       'runtime_admission': admission.GRANT_PREFIX + 'r-g-20261024'}
+    nav_manifest = {'approved_sources': {'allocator_source_identity': {}, 'l3_inference_source_identity': {}}}
+    tsconfig = {'include': ['src/**/*.ts', 'src/**/*.d.ts'], 'exclude': ['src/**/*.test.ts', 'src/**/*.testSupport.ts']}
+
+    write(repo, 'Dockerfile', 'FROM python:3.11-slim\nCOPY ml-controller/ /app/\nCOPY worker/ /worker/\n')
+    write(repo, '.dockerignore', '.git\n')
+    write(repo, 'ml-controller/requirements.txt', live_req)
+    write(repo, 'ml-controller/constraints.txt', live_con)
+    write(repo, 'ml-controller/services/native_paper_sandbox.py', NATIVE_HOST_SOURCE)
+    write(repo, 'ml-controller/services/native_execution_behavior_release.json', json.dumps(native_manifest))
+    write(repo, 'ml-controller/services/strategy_nav_source_release.json', json.dumps(nav_manifest))
+    write(repo, 'ml-controller/services/legacy_helper.py', 'VALUE = 1\n')
+    write(repo, 'ml-controller/services/legacy_helper_v2.py', 'VALUE = 2\n')
+    write(repo, 'ml-controller/services/consumer.py', 'from services import legacy_helper\nfrom services import legacy_helper_v2\n')
+    write(repo, 'ml-controller/tests/test_legacy.py', 'def test_ok(): assert True\n')
+    write(repo, 'ml-controller/README.md', '# notes\n')
+    write(repo, 'worker/tsconfig.json', json.dumps(tsconfig))
+    write(repo, 'worker/src/index.ts', 'export const ok = 1\n')
+    write(repo, 'infra/gcp-scheduler-jobs.json', '{"jobs": []}\n')
+    write(repo, build.DEPENDENCY_MANIFEST_PATH, json.dumps({
+        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
+        'authorization': None,
+        'base': {'requirements_sha256': None, 'constraints_sha256': None},
+        'target': {'requirements_sha256': None, 'constraints_sha256': None},
+        'changes': {},
+        'advisories': [],
+    }))
+    write(repo, build.DELETION_MANIFEST_PATH, json.dumps({
+        'schema_version': build.DELETION_MANIFEST_SCHEMA,
+        'authorization': None,
+        'deletions': [],
+    }))
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'live')
+    live_sha = git(repo, 'rev-parse', 'HEAD')
+    legacy_blob = git(repo, 'rev-parse', f'{live_sha}:ml-controller/services/legacy_helper.py')
+    git(repo, 'push', '-q', 'origin', 'main')
+
+    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
+
+    def make_admission(ad_dir: Path, head_sha: str):
+        ad_dir.mkdir(parents=True, exist_ok=True)
+        (ad_dir / 'baseline.json').write_text(json.dumps(baseline), encoding='utf-8')
+        manifest_shas = {
+            name: admission.sha(git(repo, 'show', f'{head_sha}:ml-controller/services/{name}').encode('utf-8'))
+            for name in admission.MANIFESTS
+        }
+        (ad_dir / 'admission-receipt.json').write_text(json.dumps({
+            'mode': 'reuse',
+            'preparation_source_sha': head_sha,
+            'manifest_sha256': manifest_shas,
+            'native_owner': native_manifest['execution_owner_version'],
+            'native_bundle_sha256': None,
+            'new_key': native_manifest['runtime_admission'],
+        }), encoding='utf-8')
+
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline)
+    monkeypatch.setattr(build, 'upload_coverage', lambda out, req: {'status': 'PASS', 'files': len(req), 'missing': []})
+
+    # 1) Deleting only tests/ and .md does not trigger deletion guard (production() unchanged)
+    (repo / 'ml-controller/tests/test_legacy.py').unlink()
+    (repo / 'ml-controller/README.md').unlink()
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'delete non-production')
+    nonprod_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_nonprod', nonprod_sha)
+    receipt_nonprod = build.prepare(repo, tmp_path / 'adm_nonprod', tmp_path / 'out_nonprod', live_sha)
+    assert receipt_nonprod['source_deletion'] is None
+
+    # 2) Renaming (D+A) a production file still requires manifest (--no-renames preserved)
+    git(repo, 'mv', 'ml-controller/services/legacy_helper.py', 'ml-controller/services/renamed_helper.py')
+    git(repo, 'commit', '-qm', 'rename production')
+    rename_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_rename', rename_sha)
+    with pytest.raises(RuntimeError, match='controller_source_deletion_requires_separate_review'):
+        build.prepare(repo, tmp_path / 'adm_rename', tmp_path / 'out_rename', live_sha)
+
+    # 3) Authorized deletion with residual import in consumer.py -> blocked by R6
+    auth_str = f"wei-go-{datetime.now(build.TW).strftime('%Y%m%d')}-delete-legacy-helper"
+    del_entry = {'path': 'ml-controller/services/legacy_helper.py', 'live_blob': legacy_blob, 'card': 'board#664'}
+    manifest_bytes = _del_manifest([del_entry], authorization=auth_str)
+    (repo / 'ml-controller/services/renamed_helper.py').unlink()
+    (repo / build.DELETION_MANIFEST_PATH).write_bytes(manifest_bytes)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'delete with residual import')
+    ref_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_ref', ref_sha)
+    with pytest.raises(RuntimeError, match='controller_source_deletion_still_referenced:ml-controller/services/legacy_helper.py'):
+        build.prepare(repo, tmp_path / 'adm_ref', tmp_path / 'out_ref', live_sha)
+
+    # 4) Remove residual import (keep sibling legacy_helper_v2!) -> prepare() succeeds and records source_deletion
+    write(repo, 'ml-controller/services/consumer.py', 'from services import legacy_helper_v2\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'clean delete with manifest')
+    ok_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_ok', ok_sha)
+    out_ok = tmp_path / 'out_ok'
+    receipt = build.prepare(repo, tmp_path / 'adm_ok', out_ok, live_sha)
+    packet = json.loads((out_ok / 'deployment-build-packet.json').read_bytes())
+
+    expected_del = {
+        'authorization': auth_str,
+        'manifest_sha256': admission.sha(manifest_bytes),
+        'deletions': [del_entry],
+    }
+    assert receipt['source_deletion'] == expected_del
+    assert packet['source_deletion'] == expected_del
+
+

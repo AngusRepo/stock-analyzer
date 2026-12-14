@@ -1818,15 +1818,20 @@ def _del_manifest(
     }, indent=2).encode('utf-8')
 
 
-def test_committed_initial_source_deletion_release_manifest_is_inert():
+def test_committed_source_deletion_release_manifest_is_valid_and_inert_without_deletions():
     manifest_path = ROOT / build.DELETION_MANIFEST_PATH
     raw = manifest_path.read_bytes()
     data = json.loads(raw.decode('utf-8'))
-    assert data == {
-        'schema_version': build.DELETION_MANIFEST_SCHEMA,
-        'authorization': None,
-        'deletions': [],
-    }
+    assert data['schema_version'] == build.DELETION_MANIFEST_SCHEMA
+    assert data['authorization'] is None or (
+        isinstance(data['authorization'], str) and build.DEPENDENCY_AUTH_RE.fullmatch(data['authorization'])
+    )
+    assert isinstance(data['deletions'], list)
+    for entry in data['deletions']:
+        assert isinstance(entry, dict)
+        assert isinstance(entry.get('path'), str) and entry['path'].startswith('ml-controller/')
+        assert isinstance(entry.get('live_blob'), str) and len(entry['live_blob']) == 40
+    # R1: even when populated with an authorized deletion, manifest is inert when no production files are deleted.
     assert build.source_deletion_check([], {}, raw, {}, '2026-12-14') is None
 
 

@@ -65,7 +65,7 @@ const domainMigrationTransientTables = new Set([
   'paper_retention_releases_v1',
   'core_retention_releases_v1',
   'meta_shadow_cold_stats_v1',
-  // Card #668 (ops/0032): accessed via databaseForDataDomain(env, 'ops') in adminWriteRoutes.ts;
+  // Card #668 (ops/0033): accessed via databaseForDataDomain(env, 'ops') in adminWriteRoutes.ts;
   // dataDomainRegistry.ts is a native bundle input, so register at the next re-pin.
   'artifact_expected_digests_v1',
 ])

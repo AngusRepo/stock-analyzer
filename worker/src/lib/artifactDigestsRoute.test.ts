@@ -56,9 +56,9 @@ const VALID_GEN = '1733500000000001'
 const VALID_SHA_A = 'a'.repeat(64)
 const VALID_SHA_B = 'b'.repeat(64)
 
-test('ops migration 0032 and ops.sql replay cleanly with PK SEARCH plan (0 SCAN)', () => {
+test('ops migration 0033 and ops.sql replay cleanly with PK SEARCH plan (0 SCAN)', () => {
   const migrationSql = readFileSync(
-    new URL('../../domain-migrations/ops/0032_artifact_expected_digests.sql', import.meta.url),
+    new URL('../../domain-migrations/ops/0033_artifact_expected_digests.sql', import.meta.url),
     'utf8',
   )
   const opsSchemaSql = readFileSync(
@@ -66,7 +66,7 @@ test('ops migration 0032 and ops.sql replay cleanly with PK SEARCH plan (0 SCAN)
     'utf8',
   )
 
-  for (const [label, sql] of [['migration 0032', migrationSql], ['domain-schemas/ops.sql', opsSchemaSql]] as const) {
+  for (const [label, sql] of [['migration 0033', migrationSql], ['domain-schemas/ops.sql', opsSchemaSql]] as const) {
     const db = new DatabaseSync(':memory:')
     db.exec(sql)
 
@@ -95,7 +95,7 @@ test('POST and GET /api/admin/artifact-digests enforce 201 / 200 idempotent / 40
   const db = new DatabaseSync(':memory:')
   db.exec(
     readFileSync(
-      new URL('../../domain-migrations/ops/0032_artifact_expected_digests.sql', import.meta.url),
+      new URL('../../domain-migrations/ops/0033_artifact_expected_digests.sql', import.meta.url),
       'utf8',
     ),
   )
@@ -200,7 +200,7 @@ test('POST and GET /api/admin/artifact-digests reject non-whitelist paths, bad r
   const db = new DatabaseSync(':memory:')
   db.exec(
     readFileSync(
-      new URL('../../domain-migrations/ops/0032_artifact_expected_digests.sql', import.meta.url),
+      new URL('../../domain-migrations/ops/0033_artifact_expected_digests.sql', import.meta.url),
       'utf8',
     ),
   )
@@ -260,7 +260,7 @@ test('artifact-digests routes enforce admin RBAC (401 unauth, 403 non-admin user
   const db = new DatabaseSync(':memory:')
   db.exec(
     readFileSync(
-      new URL('../../domain-migrations/ops/0032_artifact_expected_digests.sql', import.meta.url),
+      new URL('../../domain-migrations/ops/0033_artifact_expected_digests.sql', import.meta.url),
       'utf8',
     ),
   )

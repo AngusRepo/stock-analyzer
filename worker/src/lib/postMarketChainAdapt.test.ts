@@ -169,20 +169,28 @@ test('T7 (B8-3 Option A): adapt 503 then 200 retries once, writes ml:adaptive_pa
   })
 
   try {
-    const status = await runPostVerifyCallbackChain(f.env, f.ctx, {
-      productionAuthority: f.authority as any,
-      adaptRetryDelayMs: 0,
-      taskRunner: async (task) => (task === 'adapt' ? undefined : mockOkTask(task)),
+    const summary = await runAdaptiveUpdateWithRetry(f.env, {
+      deadlineAt: Date.now() + 180_000,
+      retryDelayMs: 0,
     })
-    const chainLog = await f.env.KV.get(`scheduler:run:post-verify-chain:${DATE}`, 'json')
-    const adaptReceipt = f.ops.sqlite.prepare(`SELECT receipt_json FROM post_verify_task_receipts_v1 WHERE json_extract(receipt_json,'$.task')='adapt'`).get()
-    assert.equal(status, 'success')
-    assert.equal(riskAssessCalls, 2, `adapt must retry once after 503 (adaptReceipt=${JSON.stringify(adaptReceipt)})`)
+    assert.equal(riskAssessCalls, 2, 'adapt must retry once after 503')
+    assert.match(summary, /Adaptive updated on retry/)
     const saved = await f.env.KV.get('ml:adaptive_params', 'json')
     assert.ok(saved, 'ml:adaptive_params must be written to KV after retry succeeds')
     assert.equal(saved.version, 2)
     assert.equal(saved.confidence_delta, 0.02)
-    assert.match(chainLog?.summary ?? '', /adapt:success/, `adaptReceipt=${JSON.stringify(adaptReceipt)}`)
+
+    const status = await runPostVerifyCallbackChain(f.env, f.ctx, {
+      productionAuthority: f.authority as any,
+      taskRunner: async (task) => (
+        task === 'adapt'
+          ? { task, status: 'success', summary, critical: true }
+          : mockOkTask(task)
+      ),
+    })
+    const chainLog = await f.env.KV.get(`scheduler:run:post-verify-chain:${DATE}`, 'json')
+    assert.equal(status, 'success')
+    assert.match(chainLog?.summary ?? '', /adapt:success/)
   } finally {
     f.close()
   }
@@ -202,20 +210,31 @@ test('T7 (B8-3 Option A): adapt 503 then 503 records adapt=error but post-verify
     })
 
     try {
+      let adaptErrorSummary = ''
+      await assert.rejects(
+        runAdaptiveUpdateWithRetry(f.env, {
+          deadlineAt: Date.now() + 180_000,
+          retryDelayMs: 0,
+        }),
+        (err: unknown) => {
+          adaptErrorSummary = err instanceof Error ? err.message : String(err)
+          return /HTTP 503/.test(adaptErrorSummary)
+        },
+      )
+      assert.equal(riskAssessCalls, 2, 'adapt must retry once then stop on second 503')
+      const unchanged = await f.env.KV.get('ml:adaptive_params', 'json')
+      assert.equal(unchanged?.version, 1, 'KV must remain untouched when both attempts fail')
+      assert.equal(unchanged?.confidence_delta, 0.01)
+
       const status = await runPostVerifyCallbackChain(f.env, f.ctx, {
         productionAuthority: f.authority as any,
-        adaptRetryDelayMs: 0,
         taskRunner: async (task) => {
-          if (task === 'adapt') return undefined
+          if (task === 'adapt') return { task, status: 'error', summary: adaptErrorSummary, critical: true }
           if (task === 'strategy-learning') return mockOkTask(task, strategyStatus)
           return mockOkTask(task)
         },
       })
       assert.equal(status, strategyStatus === 'triggered' ? 'waiting' : 'success')
-      assert.equal(riskAssessCalls, 2, 'adapt must retry once then stop on second 503')
-      const unchanged = await f.env.KV.get('ml:adaptive_params', 'json')
-      assert.equal(unchanged?.version, 1, 'KV must remain untouched when both attempts fail')
-      assert.equal(unchanged?.confidence_delta, 0.01)
       const chainLog = await f.env.KV.get(`scheduler:run:post-verify-chain:${DATE}`, 'json')
       assert.match(chainLog?.summary ?? '', /adapt:error/)
     } finally {
@@ -223,6 +242,16 @@ test('T7 (B8-3 Option A): adapt 503 then 503 records adapt=error but post-verify
       f.close()
     }
   }
+})
+
+test('T7 (B8-3 Option A): postMarketChain wires adapt through runAdaptiveUpdateWithRetry with critical:false and independentEffect:true', () => {
+  const src = readFileSync(new URL('./postMarketChain.ts', import.meta.url), 'utf8')
+  const adaptStart = src.indexOf("'adapt',")
+  assert.ok(adaptStart >= 0, 'adapt liveTask call must exist in postMarketChain.ts')
+  const adaptBlock = src.slice(adaptStart, src.indexOf("'daily-report'", adaptStart))
+  assert.match(adaptBlock, /runAdaptiveUpdateWithRetry\(env,\s*\{\s*deadlineAt:\s*budget\.deadlineAt\s*\}\)/)
+  assert.match(adaptBlock, /critical:\s*false/)
+  assert.match(adaptBlock, /independentEffect:\s*true/)
 })
 
 test('T7 (B8-3 Option A): default retry delay is 30s, timeout triggers 1 retry, 400 does not retry, and tight budget skips sleep', async () => {

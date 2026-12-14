@@ -827,9 +827,8 @@ export async function runPostVerifyCallbackChain(
   ctx: ChainContext,
   dependencies: {
     productionAuthority?: typeof resolveEveningChainRunAuthority
-    taskRunner?: (task: string, scoped: Bindings) => Promise<PostVerifyTaskResult | undefined>
+    taskRunner?: (task: string, scoped: Bindings) => Promise<PostVerifyTaskResult>
     taskTimeoutMs?: number
-    adaptRetryDelayMs?: number
     yieldAfterHeavyTask?: boolean
     hop?: number
   } = {},
@@ -869,10 +868,7 @@ export async function runPostVerifyCallbackChain(
       producerRan = true
       // The checkpoint observer starts its timer as the producer starts; callees size their fetches to fit inside it.
       const budget = { deadlineAt: Date.now() + taskTimeoutMs }
-      if (dependencies.taskRunner) {
-        const mocked = await dependencies.taskRunner(task, scoped)
-        if (mocked !== undefined) return { ...mocked, critical: options.critical !== false }
-      }
+      if (dependencies.taskRunner) return { ...await dependencies.taskRunner(task, scoped), critical: options.critical !== false }
       // Capture the original producer terminal return before observability or
       // a later lease check. A timeout is not cancellation; a late original
       // return must remain available to the next canonical attempt.
@@ -1024,10 +1020,7 @@ export async function runPostVerifyCallbackChain(
   // so a 5xx/timeout after 1 retry settles as a bounded non-critical ERROR instead of UNCERTAIN blocking downstream tasks.
   results.push(await liveTask(
     'adapt',
-    (env, budget) => runAdaptiveUpdateWithRetry(env, {
-      deadlineAt: budget.deadlineAt,
-      retryDelayMs: dependencies.adaptRetryDelayMs,
-    }),
+    (env, budget) => runAdaptiveUpdateWithRetry(env, { deadlineAt: budget.deadlineAt }),
     { critical: false, independentEffect: true },
   ))
   // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): no report write or channel send; the skip receipt settles the optional stage in every scope.

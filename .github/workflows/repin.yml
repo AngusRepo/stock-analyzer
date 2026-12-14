@@ -1,0 +1,397 @@
+name: repin
+
+# Automated new-grant re-pin and PR native bundle builder (board#192 PR-1, merges #80).
+# Triggered via workflow_run on main so OIDC claims always bind to refs/heads/main and the
+# privileged process B executes only merged main code. PR code runs exclusively inside sandbox A
+# (separate uid repin-sandbox, unshare --net --pid --mount, tmpfs /run, clean env allowlist, replay shims).
+# Inert until repository variable CD_REPIN_ENABLED is 'true'.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [requested]
+
+concurrency:
+  group: repin-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  detect:
+    if: >-
+      vars.CD_REPIN_ENABLED == 'true' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+      pr_number: ${{ steps.classify.outputs.pr_number }}
+      head_sha: ${{ steps.classify.outputs.head_sha }}
+      head_branch: ${{ steps.classify.outputs.head_branch }}
+      release_id: ${{ steps.classify.outputs.release_id }}
+      review: ${{ steps.classify.outputs.review }}
+      policy_chain_sha256: ${{ steps.classify.outputs.policy_chain_sha256 }}
+      live_sha: ${{ steps.classify.outputs.live_sha }}
+      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
+    steps:
+      - name: Checkout main tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR head as data worktree
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -e
+          # Fetch the PR commit into a separate worktree (pr/) read only as data, refusing any symlink or pre-existing node_modules (CR r2 N1).
+          git -C main fetch --no-tags origin "$HEAD_SHA"
+          git -C main worktree add --detach ../pr "$HEAD_SHA"
+          if [ -n "$(git -C pr ls-files -s | awk '$1=="120000"')" ]; then
+            echo "pr_symlink_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install controller requirements
+        run: |
+          set -e
+          # This job has no OIDC token and no default-branch pip cache; install controller packages for classify.
+          python -m pip install -r main/ml-controller/requirements.txt -c main/ml-controller/constraints.txt
+
+      - name: Classify PR and parse release fields
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -e
+          # Determine mode (reuse / already-repinned / new-grant) and validate PR header fields.
+          python main/ci/repin_release.py detect \
+            --source pr \
+            --pr "$PR_NUMBER" \
+            --head "$HEAD_SHA" \
+            --head-branch "$HEAD_BRANCH" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Setup Node for native bundle (#80)
+        if: steps.classify.outputs.mode == 'new-grant'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Build PR native bundle (#80)
+        id: bundle
+        if: steps.classify.outputs.mode == 'new-grant'
+        run: |
+          set -e
+          # Install lockfile deps without lifecycle scripts, then bundle nativePaperJobMain.ts.
+          (cd pr/worker && npm ci --ignore-scripts --no-audit --no-fund)
+          python main/ci/repin_release.py bundle \
+            --source pr \
+            --out "$RUNNER_TEMP/detect-bundle" \
+            --github-output "$GITHUB_OUTPUT"
+
+  repin:
+    needs: detect
+    if: needs.detect.outputs.mode == 'new-grant'
+    runs-on: ubuntu-latest
+    environment: new-grant
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Require repin repository variables
+        env:
+          REPIN_WIF_PROVIDER: ${{ vars.REPIN_WIF_PROVIDER }}
+          REPIN_SA: ${{ vars.REPIN_SA }}
+          REPIN_SECRET_WORKER_AUTH_TOKEN: ${{ vars.REPIN_SECRET_WORKER_AUTH_TOKEN }}
+          REPIN_SECRET_CONTROLLER_SECRET: ${{ vars.REPIN_SECRET_CONTROLLER_SECRET }}
+          REPIN_SECRET_KV_READ_TOKEN: ${{ vars.REPIN_SECRET_KV_READ_TOKEN }}
+          REPIN_SECRET_PUSH_PAT: ${{ vars.REPIN_SECRET_PUSH_PAT }}
+        run: |
+          set -e
+          # Fail closed if any required WIF/SA/Secret Manager variable is unset.
+          for name in REPIN_WIF_PROVIDER REPIN_SA REPIN_SECRET_WORKER_AUTH_TOKEN REPIN_SECRET_CONTROLLER_SECRET REPIN_SECRET_KV_READ_TOKEN REPIN_SECRET_PUSH_PAT; do
+            if [ -z "${!name}" ]; then
+              echo "missing_repin_var:${name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Log OIDC claims (claims only, never token)
+        run: |
+          set -e
+          # Decode only non-secret OIDC claims (ref, job_workflow_ref, environment) for R3 audit.
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+          req_tok = os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+          req = urllib.request.Request(url, headers={'Authorization': f'Bearer {req_tok}'})
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              jwt_token = json.loads(resp.read().decode('utf-8'))['value']
+          payload_b64 = jwt_token.split('.')[1]
+          payload_b64 += '=' * (-len(payload_b64) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload_b64).decode('utf-8'))
+          print(json.dumps({
+              'ref': claims.get('ref'),
+              'job_workflow_ref': claims.get('job_workflow_ref'),
+              'environment': claims.get('environment'),
+          }))
+          PY
+
+      - name: Checkout main tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read new-grant approval comment verbatim
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_GRANT_APPROVERS: ${{ vars.NEW_GRANT_APPROVERS }}
+        run: |
+          set -e
+          # Capture the exact approval comment bytes as authorization.txt without normalization.
+          python3 main/ci/new_grant_auth.py read \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --environment new-grant \
+            --out "$RUNNER_TEMP/auth"
+
+      - name: Fetch PR head and verify unchanged
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -e
+          # S1: bind head_sha/head_branch directly from workflow_run event (not detect outputs), refuse default_branch,
+          # verify branch unchanged, and refuse any tracked symlink or pre-existing node_modules (CR r2 N1).
+          if [ -z "$HEAD_BRANCH" ] || [ "$HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            echo "pr_head_branch_is_default_branch" >&2
+            exit 1
+          fi
+          remote_head="$(git -C main ls-remote origin "refs/heads/${HEAD_BRANCH}" | cut -f1)"
+          if [ "$remote_head" != "$HEAD_SHA" ]; then
+            echo "pr_head_moved_rerun" >&2
+            exit 1
+          fi
+          git -C main fetch --no-tags origin "$HEAD_SHA"
+          git -C main worktree add --detach ../pr "$HEAD_SHA"
+          if [ -n "$(git -C pr ls-files -s | awk '$1=="120000"')" ]; then
+            echo "pr_symlink_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install hash-locked repin wheels
+        run: |
+          set -e
+          # Privileged OIDC job installs only hash-pinned binary wheels from main.
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: --no-deps -r main/ci/requirements-repin.lock
+
+      - name: Setup Node and install PR worker lockfile
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Install PR worker deps inside unprivileged sandbox uid (no tokens)
+        run: |
+          set -e
+          # F1 + N1: refuse any PR .npmrc or pre-existing node_modules, use chown -h/-hR only, run npm ci under
+          # repin-sandbox with clean env -i (no OIDC/GH/GCP tokens), then kill all repin-sandbox processes before auth.
+          if [ -e pr/.npmrc ] || [ -L pr/.npmrc ] || [ -e pr/worker/.npmrc ] || [ -L pr/worker/.npmrc ]; then
+            echo "pr_npmrc_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
+            exit 1
+          fi
+          id -u repin-sandbox >/dev/null 2>&1 || sudo useradd -M -r repin-sandbox
+          npm_home="$RUNNER_TEMP/npm-sandbox-home"
+          mkdir -p "$npm_home" pr/worker/node_modules
+          chmod 755 "$RUNNER_TEMP" pr pr/worker "$npm_home"
+          runner_owner="$(id -u):$(id -g)"
+          sudo chown -h repin-sandbox:repin-sandbox "$npm_home" pr/worker pr/worker/node_modules
+          cleanup_npm_sandbox() {
+            sudo pkill -KILL -u repin-sandbox >/dev/null 2>&1 || true
+            sudo chown -hR "$runner_owner" pr/worker/node_modules || true
+            sudo chown -h "$runner_owner" pr/worker || true
+          }
+          trap cleanup_npm_sandbox EXIT
+          npm_bin="$(command -v npm)"
+          node_dir="$(dirname "$(command -v node)")"
+          (cd pr/worker && sudo -u repin-sandbox env -i PATH="${node_dir}:/usr/local/bin:/usr/bin:/bin" HOME="$npm_home" "$npm_bin" ci --ignore-scripts --no-audit --no-fund --userconfig=/dev/null)
+          cleanup_npm_sandbox
+          trap - EXIT
+          if pgrep -u repin-sandbox >/dev/null 2>&1; then
+            echo "sandbox_process_leftover" >&2
+            exit 1
+          fi
+
+      - name: Sandbox isolation selftest
+        run: |
+          set -e
+          # Verify network/IP/UDP/resolved IPC block, 0600 cred isolation, /proc environ isolation,
+          # env allowlist, and read-only host path write-probe (main/.git/hooks, main/ci, venv).
+          "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py selftest --main main --venv "$RUNNER_TEMP/venv"
+
+      - name: Authenticate read-only GCP service account
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.REPIN_WIF_PROVIDER }}
+          service_account: ${{ vars.REPIN_SA }}
+
+      - name: Verify real gha-creds files are unreadable by sandbox user
+        run: |
+          set -e
+          # F4(5): prove the real credential file(s) written by google-github-actions/auth cannot be read by repin-sandbox.
+          found=0
+          candidates=()
+          if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+            candidates+=("$GOOGLE_APPLICATION_CREDENTIALS")
+          fi
+          for f in gha-creds-*.json main/gha-creds-*.json; do
+            [ -e "$f" ] && candidates+=("$f")
+          done
+          for f in "${candidates[@]}"; do
+            [ -e "$f" ] || continue
+            found=1
+            if sudo -u repin-sandbox test -r "$f"; then
+              echo "sandbox_not_isolated:real_gha_creds_readable" >&2
+              exit 1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "sandbox_not_isolated:real_gha_creds_missing" >&2
+            exit 1
+          fi
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Fetch read-only operational credentials from Secret Manager
+        id: sm_read
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            worker_auth_token:${{ vars.REPIN_SECRET_WORKER_AUTH_TOKEN }}
+            controller_secret:${{ vars.REPIN_SECRET_CONTROLLER_SECRET }}
+            kv_read_token:${{ vars.REPIN_SECRET_KV_READ_TOKEN }}
+
+      - name: Run B orchestrator and sandboxed A replay
+        id: repin_run
+        env:
+          STOCKVISION_AUTH_TOKEN: ${{ steps.sm_read.outputs.worker_auth_token }}
+          ML_CONTROLLER_SECRET: ${{ steps.sm_read.outputs.controller_secret }}
+          CF_API_TOKEN: ${{ steps.sm_read.outputs.kv_read_token }}
+          GH_TOKEN: ${{ github.token }}
+          REPIN_PUSH: ${{ vars.REPIN_PUSH || 'true' }}
+          RELEASE_ID: ${{ needs.detect.outputs.release_id }}
+          REVIEW_PATH: ${{ needs.detect.outputs.review }}
+          POLICY_CHAIN_SHA256: ${{ needs.detect.outputs.policy_chain_sha256 }}
+          EXPECT_BUNDLE_SHA256: ${{ needs.detect.outputs.bundle_sha256 }}
+        run: |
+          set -e
+          # Execute main orchestrator B; PR code runs only inside sandbox A without credentials.
+          extra_args=()
+          if [ -n "$POLICY_CHAIN_SHA256" ]; then
+            extra_args+=(--policy-chain-sha256 "$POLICY_CHAIN_SHA256")
+          fi
+          "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py run \
+            --source pr \
+            --main main \
+            --auth "$RUNNER_TEMP/auth" \
+            --release-id "$RELEASE_ID" \
+            --review "$REVIEW_PATH" \
+            --expect-bundle-sha256 "$EXPECT_BUNDLE_SHA256" \
+            --out "$RUNNER_TEMP/repin" \
+            "${extra_args[@]}"
+          commit_sha="$(python3 -c "import json; print(json.load(open('$RUNNER_TEMP/repin/result.json'))['commit_sha'])")"
+          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch push-back PAT from Secret Manager
+        id: sm_push
+        if: vars.REPIN_PUSH != 'false'
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            push_pat:${{ vars.REPIN_SECRET_PUSH_PAT }}
+
+      - name: Remove workspace auth credential files
+        if: always()
+        run: |
+          set -e
+          # Clean any credential files written by google-github-actions/auth after all Secret Manager reads complete.
+          rm -f gha-creds-*.json main/gha-creds-*.json
+
+      - name: Push re-pin commit to PR branch (no force)
+        if: vars.REPIN_PUSH != 'false'
+        env:
+          PUSH_PAT: ${{ steps.sm_push.outputs.push_pat }}
+          COMMIT_SHA: ${{ steps.repin_run.outputs.commit_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -e
+          # F3 + N1 + S1: disable hooks, strip env secrets, refuse default_branch, pass PAT via GIT_CONFIG extraheader, fast-forward only.
+          if [ -z "$HEAD_BRANCH" ] || [ "$HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            echo "pr_head_branch_is_default_branch" >&2
+            exit 1
+          fi
+          basic_auth="$(printf 'x-access-token:%s' "$PUSH_PAT" | base64 -w0)"
+          git_bin="$(command -v git)"
+          env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" "$git_bin" -c core.hooksPath=/dev/null -C pr config user.name "stockvision-repin-bot"
+          env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" "$git_bin" -c core.hooksPath=/dev/null -C pr config user.email "stockvision-repin-bot@users.noreply.github.com"
+          if ! env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" \
+               GIT_CONFIG_COUNT=1 \
+               GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+               "$git_bin" -c core.hooksPath=/dev/null -C pr push "https://github.com/${GITHUB_REPOSITORY}.git" "${COMMIT_SHA}:refs/heads/${HEAD_BRANCH}"; then
+            echo "pr_head_moved_rerun" >&2
+            exit 1
+          fi
+
+      - name: Write sanitized job summary
+        if: always()
+        run: |
+          set -e
+          # Publish only non-secret summary fields (checks, digests, keys, commit sha).
+          if [ -f "$RUNNER_TEMP/repin/summary.md" ]; then
+            cat "$RUNNER_TEMP/repin/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

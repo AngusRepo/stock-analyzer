@@ -676,6 +676,7 @@ class PipelineStateV2(TypedDict, total=False):
     pipeline_hmm_contract: dict  # Frozen HMM version and certified input for this decision.
     paired_nav_atomic_allocation: dict      # Original sparse/OPB outputs; no native/ledger authority
     pipeline_screener_seed_context: dict    # Actual OPS/Core inputs and original merge, no historical PIT credit
+    screener_seed_drop_audit: dict          # Audit of seed rows dropped during OPS/Core merge (non-blocking telemetry)
     persona_computation: dict               # Explicit missing/failed source diagnostics
     persona_opinions_write: dict            # Formal persona_opinions D1 write status (advisory)
     pipeline_timesfm_context: dict          # Frozen release policy/version/sequence requirement shared by all slates
@@ -753,6 +754,47 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             run_date=run_date,
             captured_context=seed_context,
         )
+    seed_drop_audit_schema = "screener_seed_drop_audit_v1"
+    try:
+        from services.screener_seed_drop_audit import SCHEMA as SEED_DROP_AUDIT_SCHEMA, audit_seed_drops
+        seed_drop_audit_schema = SEED_DROP_AUDIT_SCHEMA
+        if (
+            isinstance(seed_context, dict)
+            and seed_context.get("status") == "captured"
+            and isinstance(seed_context.get("inputs"), dict)
+        ):
+            seed_drop_audit = audit_seed_drops(
+                ops_seed_rows=seed_context["inputs"].get("ops_seed_rows") or [],
+                daily_rows=seed_context["inputs"].get("daily_rows") or [],
+                stock_rows=seed_context["inputs"].get("stock_rows") or [],
+                merged_rows=screener_recs,
+            )
+        else:
+            seed_drop_audit = {
+                "schema_version": seed_drop_audit_schema,
+                "status": "unavailable",
+                "reason": "screener_seed_context_not_captured",
+            }
+    except Exception as exc:  # noqa: BLE001 - observation only; never fail seed loading
+        seed_drop_audit = {
+            "schema_version": seed_drop_audit_schema,
+            "status": "audit_failed",
+            "error": type(exc).__name__,
+        }
+    drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+    if drop_count > 0:
+        logger.warning(
+            "[Pipeline V2] screener seed dropped symbols without stock_id: count=%d symbols=%s status=%s",
+            drop_count,
+            seed_drop_audit.get("dropped_no_stock_id_symbols") or [],
+            seed_drop_audit.get("status"),
+        )
+    elif seed_drop_audit.get("status") != "balanced":
+        logger.warning(
+            "[Pipeline V2] screener seed drop audit degraded: status=%s detail=%s",
+            seed_drop_audit.get("status"),
+            seed_drop_audit.get("reason") or seed_drop_audit.get("error") or "unbalanced",
+        )
     if not screener_recs:
         missing = (
             "screener_recs_missing: daily pipeline requires latest screener "
@@ -775,6 +817,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             "active_stocks": [],
             "screener_recs": [],
             "pipeline_screener_seed_context": seed_context,
+            "screener_seed_drop_audit": seed_drop_audit,
             "screener_run_id": evidence["screener_run_id"],
             "l1_no_new_entries": evidence,
         }
@@ -789,6 +832,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
         "active_stocks": active_stocks,
         "screener_recs": screener_recs,
         "pipeline_screener_seed_context": seed_context,
+        "screener_seed_drop_audit": seed_drop_audit,
         "screener_run_id": str(screener_recs[0].get("screener_run_id") or ""),
         "decision_universe_frozen_at": _screener_universe_cutoff_utc(
             screener_recs[0].get("decision_universe_frozen_at")
@@ -3285,6 +3329,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         "alpha_skip_count": alpha_skip_count,
         "extreme_vol_admission": extreme_vol_admission,
         "liquidity_gate": liquidity_gate,
+        "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
     }
     if dispersion:
         metrics["prediction_dispersion"] = {
@@ -5407,6 +5452,7 @@ def _l1_no_new_entries_result(state: PipelineStateV2, *, run_date: str, elapsed:
             "recommendation_seed_rows": 0,
             "l4_plan_publication": {"status": "not_applicable", "reason": "l1_no_new_entries"},
             "dataset_snapshot_export": {"status": "not_applicable", "reason": "l1_no_new_entries"},
+            "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
         },
         "errors": errors,
         "advisory_errors": classified["advisory"],

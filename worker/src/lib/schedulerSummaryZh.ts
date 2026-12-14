@@ -1455,7 +1455,22 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   'ml-predict': (p) => {
     const raw = p.raw
     if (raw === 'L3 預測已完成並封存；未重新執行模型') return undefined
-    const m = /^run_id=\S+ symbols=(\d+)\/(\d+) rows=(\d+) models=(\d+) incomplete_active_model_symbols=(\d+) symbol_closure=(True|False) active_model_closure=(True|False)$/.exec(raw)
+    const seedDropClauses = (dropped?: string, auditStatus?: string): Array<string | false> => {
+      const count = dropped ? Number(dropped) : 0
+      const auditZh: Record<string, string> = {
+        unavailable: '無法取得',
+        audit_failed: '稽核失敗',
+        unbalanced: '筆數不平衡',
+      }
+      const statusText = auditStatus && auditStatus !== 'balanced'
+        ? (auditZh[auditStatus] ?? '狀態代碼見明細')
+        : undefined
+      return [
+        count > 0 && `注意：${n(count)} 檔因缺股票編號未進 seed`,
+        statusText ? `seed 稽核：${statusText}` : false,
+      ]
+    }
+    const m = /^run_id=\S+ symbols=(\d+)\/(\d+) rows=(\d+) models=(\d+) incomplete_active_model_symbols=(\d+) symbol_closure=(True|False) active_model_closure=(True|False)(?: seed_dropped_no_stock_id=(\d+))?(?: seed_drop_audit=(\w+))?$/.exec(raw)
     if (m) {
       const ok = m[6] === 'True' && m[7] === 'True'
       return join(
@@ -1463,10 +1478,15 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
         clause(`${n(m[1])}/${n(m[2])} 檔`, `${n(m[3])} 筆預測`, `${m[4]} 個模型`),
         m[6] === 'False' && '注意：個股覆蓋未完整',
         Number(m[5]) > 0 && `注意：${n(m[5])} 檔缺部分模型預測`,
+        ...seedDropClauses(m[8], m[9]),
       )
     }
-    const legacy = /^run_id=\S+ predictions=(\d+)$/.exec(raw)
-    return legacy ? `L3 預測寫入 ${n(legacy[1])} 筆（未回報個股覆蓋）` : undefined
+    const legacy = /^run_id=\S+ predictions=(\d+)(?: seed_dropped_no_stock_id=(\d+))?(?: seed_drop_audit=(\w+))?$/.exec(raw)
+    if (!legacy) return undefined
+    return join(
+      `L3 預測寫入 ${n(legacy[1])} 筆（未回報個股覆蓋）`,
+      ...seedDropClauses(legacy[2], legacy[3]),
+    )
   },
 
   recommendation: (p) => {

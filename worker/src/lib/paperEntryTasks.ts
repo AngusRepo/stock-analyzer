@@ -679,7 +679,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (!acc) return holdingPoll
   const settledCash = Number(acc.cash ?? 0)
   const { getAvailableCash: getAvailCash } = await import('./dateUtils')
-  const availableCash = await getAvailCash(paperDomainDatabase(env), paperAccountId())
+  const availableCash = await getAvailCash(paperDomainDatabase(env), paperAccountId(), { tradeDate: today, kv: env.KV })
   ;(acc as any).cash = availableCash
   if (availableCash < cfg.position.minCashToTrade) return holdingPoll
 
@@ -2277,13 +2277,36 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       authorizedTotalValue: l4AuthorizedShares * limitPrice })
     if (minPositionGate === 'below_min') {
       console.log('[Intraday] txValue below minimum', pending.symbol, txValue, minPosVal)
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_below_min_position',
+        `txValue=${Math.round(txValue)};minPosVal=${Math.round(minPosVal)}`,
+      )
       continue
     }
     if (minPositionGate === 'authorized_total') recordExecutionNote(pending.symbol, 'min_position_gate', 'min_position_by_authorized_total',
       `first=${Math.round(txValue)};authorized_shares=${l4AuthorizedShares};limit=${limitPrice};min=${minPosVal}`)
     const commission = calcCommission(txValue, cfg, shares)
     const totalCost = txValue + commission
-    if (totalCost > acc.cash || dailyBuyTotal + totalCost > DAILY_BUY_LIMIT) continue
+    if (totalCost > acc.cash) {
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_cash_insufficient',
+        `totalCost=${Math.round(totalCost)};availableCash=${Math.round(acc.cash)}`,
+      )
+      continue
+    }
+    if (dailyBuyTotal + totalCost > DAILY_BUY_LIMIT) {
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_daily_buy_limit',
+        `dailyBuyTotal=${Math.round(dailyBuyTotal)};totalCost=${Math.round(totalCost)};dailyBuyLimit=${Math.round(DAILY_BUY_LIMIT)}`,
+      )
+      continue
+    }
     const brokerReconciliation = buildPaperBrokerReconciliation({
       intent: orderIntent,
       finlabPreview: finLabExecutionPreview,

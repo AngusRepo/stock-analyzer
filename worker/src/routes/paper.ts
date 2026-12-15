@@ -1564,18 +1564,17 @@ paper.post('/buy', async (c) => {
     },
   })
 
-  // T+2 cash rule: use settled cash minus pending buys plus same-day sell offsets.
+  // T+2 cash rule: cumulative unsettled cashflow min over S = getSettlementDate(today) and future dates > S.
   const acc = await paperDomainDatabase(c.env).prepare('SELECT cash FROM paper_accounts WHERE id=?').bind(ACCOUNT_ID).first<any>()
   if (!acc) return c.json({ error: '找不到 paper account' }, 404)
   const { getAvailableCash, getSettlementDate } = await import('../lib/dateUtils')
-  const availableCash = await getAvailableCash(paperDomainDatabase(c.env), ACCOUNT_ID)
+  const settlementDate = await getSettlementDate(todayStr, c.env.KV)
+  const availableCash = await getAvailableCash(paperDomainDatabase(c.env), ACCOUNT_ID, { settlementDate })
   if (availableCash < totalCost) {
     return c.json({
       error: `可用現金不足，需 NT$${Math.round(totalCost).toLocaleString()}，目前可用 NT$${Math.round(availableCash).toLocaleString()}，帳面現金 NT$${Math.round(acc.cash).toLocaleString()}`,
     }, 400)
   }
-
-  const settlementDate = await getSettlementDate(todayStr, c.env.KV)
 
   // Guardrail: enforce manual daily buy limit.
   const MANUAL_DAILY_LIMIT = cfg.position.manualDailyLimit

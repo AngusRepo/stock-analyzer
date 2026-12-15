@@ -18,10 +18,10 @@ export type SignalStrengthBucket = (typeof SIGNAL_STRENGTH_BUCKETS)[number]
 
 export const SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN = 3
 export const SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN = 1 + SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN
-export const SIGNAL_STRENGTH_BUCKETS_MAX_FAILED_ATTEMPTS_PER_RUN = 3
 export const SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS = 15
 export const SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES = 10
 export const SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY = 'signal_strength_buckets:failed_dates_v1'
+export const R33_CUTOVER_DATE = '2026-11-20'
 
 export const EXPECTED_R33_BUY_RULE = 'ehat_gt_round_trip_cost'
 export const EXPECTED_LABEL_SCHEMA_SUFFIX = 'close-net-v4'
@@ -251,15 +251,19 @@ export function aggregateSignalStrengthBucketsForDate(
       }
     }
 
-    const buyRule = typeof parsed.signal_policy?.buy_rule === 'string'
-      ? parsed.signal_policy.buy_rule.trim()
+    // CR r2 F3: prod `forecast_data` stores `signal_policy` nested under `ensemble_v2`
+    // (`ml-controller/services/r33_ensemble.py:211`, `observabilityEvents.ts:1200`, and
+    // `predictions_run_contract.py` PINNED_PATHS `ensemble_v2.signal_policy`).
+    const signalPolicy = parsed.ensemble_v2?.signal_policy
+    const buyRule = typeof signalPolicy?.buy_rule === 'string'
+      ? signalPolicy.buy_rule.trim()
       : ''
     if (buyRule !== EXPECTED_R33_BUY_RULE) {
       // Non-R33 row (e.g. legacy conformal_lower_bound_gt_zero) -> excluded per SPEC §1.2 & §2.
       continue
     }
 
-    const cost = finiteOrNull(parsed.signal_policy?.round_trip_cost)
+    const cost = finiteOrNull(signalPolicy?.round_trip_cost)
     if (cost === null || cost <= 0) {
       return {
         ok: false,
@@ -338,7 +342,7 @@ export function aggregateSignalStrengthBucketsForDate(
     return {
       ok: true,
       status: 'skipped',
-      reason: 'no_r33_rows',
+      reason: predictionDate >= R33_CUTOVER_DATE ? 'no_r33_rows_in_r33_era' : 'no_r33_rows',
       predictionDate,
       dayRows: 0,
       maturedRows: 0,
@@ -721,6 +725,7 @@ export async function runSignalStrengthBucketsRefresh(
   const processedDates: string[] = []
   const writtenDates: string[] = []
   const skippedDates: string[] = []
+  const r33EraSkippedDates: string[] = []
   const failedDates: Array<{ date: string; reason: string }> = []
   let totalWrittenRows = 0
 
@@ -733,35 +738,29 @@ export async function runSignalStrengthBucketsRefresh(
       totalWrittenRows += res.writtenRows
     } else if (res.status === 'skipped') {
       skippedDates.push(todayCandidate)
+      if (todayCandidate >= R33_CUTOVER_DATE) r33EraSkippedDates.push(todayCandidate)
     } else {
       failedDates.push({ date: todayCandidate, reason: res.reason ?? 'unknown_error' })
     }
   }
 
-  // Slots 2..4: up to `maxCatchup` (3) catch-up dates; previously-failed dates sit at the back
-  // and failed dates do not consume healthy catch-up slots (bounded by maxFailedAttempts).
-  let catchupWritten = 0
-  let failedAttemptsThisRun = failedDates.length
-  let previouslyFailedRetried = 0
-
+  // Slots 2..4 (Wei 12/15 AQ & CR r2 F4): strict cap of `maxCatchup` (3) catch-up attempts per run
+  // regardless of outcome (ok / failed / skipped). Previously-failed dates sit at the back via KV
+  // so healthy matured catch-up dates always go first and never starve.
+  let catchupAttempts = 0
   for (const date of catchupOrdered) {
-    if (catchupWritten >= maxCatchup) break
-    const isPrevFailed = previouslyFailedSet.has(date)
-    if (isPrevFailed && previouslyFailedRetried >= 1) continue
-    if (failedAttemptsThisRun >= SIGNAL_STRENGTH_BUCKETS_MAX_FAILED_ATTEMPTS_PER_RUN) break
-
-    if (isPrevFailed) previouslyFailedRetried += 1
+    if (catchupAttempts >= maxCatchup) break
+    catchupAttempts += 1
     processedDates.push(date)
     const res = await materializeSignalStrengthBucketsForDate(env, date, { dryRun, nowIso: options.nowIso })
     if (res.status === 'ok') {
       writtenDates.push(date)
-      catchupWritten += 1
       totalWrittenRows += res.writtenRows
     } else if (res.status === 'skipped') {
       skippedDates.push(date)
+      if (date >= R33_CUTOVER_DATE) r33EraSkippedDates.push(date)
     } else {
       failedDates.push({ date, reason: res.reason ?? 'unknown_error' })
-      failedAttemptsThisRun += 1
     }
   }
 
@@ -774,6 +773,7 @@ export async function runSignalStrengthBucketsRefresh(
     + `written=${writtenDates.length}(${writtenDates.join(',') || 'none'}) `
     + `rows=${totalWrittenRows} skipped=${skippedDates.length} `
     + `failed=${failedDates.length}`
+    + (r33EraSkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33EraSkippedDates.join(',')})` : '')
     + (sessionLookupError ? ` session_lookup_error=${sessionLookupError}` : '')
     + (failedDates.length > 0 ? ` reasons=${failedDates.map((f) => `${f.date}:${f.reason}`).join(';')}` : '')
 
@@ -882,6 +882,9 @@ export async function backfillSignalStrengthBuckets(
 
   const okCount = results.filter((r) => r.status === 'ok').length
   const skipCount = results.filter((r) => r.status === 'skipped').length
+  const r33SkippedDates = results
+    .filter((r) => r.status === 'skipped' && r.predictionDate >= R33_CUTOVER_DATE)
+    .map((r) => r.predictionDate)
   const failResults = results.filter((r) => r.status === 'failed')
   const dayStats = results
     .filter((r) => r.status === 'ok')
@@ -890,6 +893,7 @@ export async function backfillSignalStrengthBuckets(
 
   const summary = `signal_strength_buckets_backfill range=${startDate}..${endDate} dry_run=${dryRun ? 1 : 0} `
     + `dates=${dates.length} ok=${okCount} written_rows=${totalWrittenRows} skipped=${skipCount} failed=${failResults.length}`
+    + (r33SkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33SkippedDates.join(',')})` : '')
     + (dayStats ? ` days=${dayStats}` : '')
     + (failResults.length > 0 ? ` reasons=${failResults.map((f) => `${f.predictionDate}:${f.reason}`).join(';')}` : '')
 

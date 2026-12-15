@@ -115,9 +115,12 @@ function createFixture() {
 
 const r33ForecastJson = (ehat: number | null, cost = 0.00585, buyRule = 'ehat_gt_round_trip_cost') =>
   JSON.stringify({
-    ensemble_v2: { forecast_return_5bar: ehat },
-    signal_policy: { buy_rule: buyRule, round_trip_cost: cost },
-    r33: { score: ehat == null ? null : ehat * 10 },
+    signal: ehat !== null && ehat > cost ? 'BUY' : 'HOLD',
+    ensemble_v2: {
+      forecast_return_5bar: ehat,
+      signal_policy: { buy_rule: buyRule, round_trip_cost: cost },
+      r33: { score: ehat == null ? null : ehat * 10 },
+    },
   })
 
 function insertPrediction(
@@ -274,7 +277,7 @@ test('compact predictions row ($rc_artifact splice) hydrates to identical bucket
 
   const refObj = JSON.stringify({ artifact_id: artifactId, checksum: archiveChecksum })
   const compactForecast = (ehat: number | null) =>
-    `{"ensemble_v2": {"forecast_return_5bar": ${ehat === null ? 'null' : ehat}}, "$rc0": "${spliceKey}", "$rc_artifact": ${refObj}}`
+    `{"signal": "BUY", "ensemble_v2": {"forecast_return_5bar": ${ehat === null ? 'null' : ehat}, "$rc0": "${spliceKey}"}, "$rc_artifact": ${refObj}}`
 
   // Seed date 2026-11-24 with compact rows, and date 2026-11-25 with identical full rows
   const samples: Array<[number, number | null, number]> = [
@@ -329,7 +332,7 @@ test('compact predictions row ($rc_artifact splice) hydrates to identical bucket
   const brokenRef = JSON.stringify({ artifact_id: `artifact:${PREDICTIONS_RUN_CONTRACT_DOMAIN}:2026-11-26:missing`, checksum: archiveChecksum })
   insertPrediction(f.learningSql, {
     stockId: 1, predictionDate: '2026-11-26',
-    forecastData: `{"ensemble_v2": {"forecast_return_5bar": 0.01}, "$rc0": "${spliceKey}", "$rc_artifact": ${brokenRef}}`,
+    forecastData: `{"signal": "BUY", "ensemble_v2": {"forecast_return_5bar": 0.01, "$rc0": "${spliceKey}"}, "$rc_artifact": ${brokenRef}}`,
     actualReturnPct: 0.01, labelSchemaVersion: 'horizon-5d-close-net-v4', labelKnownDate: '2026-12-03',
   })
   const failed = await materializeSignalStrengthBucketsForDate(f.env, '2026-11-26')
@@ -462,11 +465,13 @@ test('CR r2 F1/F2 + S7/S13/C2/C3: holiday sessions, no silent error swallow, S13
 
   // Night 1 (2026-12-04):
   // - 2026-12-04 (today slot) writes with n_matured=0
-  // - 2026-11-20 fails (v3), does NOT consume healthy catch-up slots -> 3 healthy matured dates STILL write!
+  // - Strict 1 + 3 = 4 attempt budget (CR r2 F4): 2026-11-20 fails (v3) and counts as 1 of the 3 catch-up attempts;
+  //   2026-11-23 and 2026-11-24 fill the remaining 2 catch-up attempts -> processedDates = 4, written = 3, failed = 1.
   const n1 = await runSignalStrengthBucketsRefresh(envWithKv, '2026-12-04')
   assert.equal(n1.sessionSource, 'market_trading_sessions')
   assert.equal(n1.windowDates.includes('2026-11-26'), false, 'holiday must not appear in market_trading_sessions window')
-  assert.deepEqual(n1.writtenDates, ['2026-12-04', '2026-11-23', '2026-11-24', '2026-11-25'])
+  assert.deepEqual(n1.processedDates, ['2026-12-04', '2026-11-20', '2026-11-23', '2026-11-24'])
+  assert.deepEqual(n1.writtenDates, ['2026-12-04', '2026-11-23', '2026-11-24'])
   assert.equal(n1.failedDates.length, 1)
   assert.equal(n1.failedDates[0].date, '2026-11-20')
   assert.ok(kvMap.has(SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY), 'failed date must be recorded in KV')
@@ -477,7 +482,7 @@ test('CR r2 F1/F2 + S7/S13/C2/C3: holiday sessions, no silent error swallow, S13
   ).get() as any).m
   assert.equal(maturedBefore, 0)
 
-  // Now 2026-12-04 matures on 2026-12-11 (S13 test!) and 2026-12-07 is next runDate (missed 1 night -> catch-up clears backlog!)
+  // Now 2026-12-04 matures on 2026-12-07 (S13 test!) and 2026-12-07 is next runDate
   f.marketSql.prepare(`INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES ('2026-12-04', 'canonical_market_daily', 900)`).run()
   f.learningSql.prepare(`
     UPDATE predictions
@@ -492,12 +497,25 @@ test('CR r2 F1/F2 + S7/S13/C2/C3: holiday sessions, no silent error swallow, S13
   })
 
   // Night 2 (2026-12-07):
-  // - 2026-11-20 is deprioritized to the BACK (never starves healthy matured dates!)
-  // - All 3 remaining healthy matured dates (2026-11-27, 2026-11-30, AND 2026-12-04 S13!) + today (2026-12-07) write!
+  // - 2026-11-20 is deprioritized to the BACK via KV (never starves healthy matured dates!)
+  // - Strict 1 + 3 = 4 slots: today (2026-12-07) + 3 oldest healthy matured dates (2026-11-25, 2026-11-27, 2026-11-30)
   const n2 = await runSignalStrengthBucketsRefresh(envWithKv, '2026-12-07')
   assert.deepEqual(n2.deprioritizedFailedDates, ['2026-11-20'])
-  assert.deepEqual(n2.writtenDates, ['2026-12-07', '2026-11-27', '2026-11-30', '2026-12-04'])
+  assert.deepEqual(n2.processedDates, ['2026-12-07', '2026-11-25', '2026-11-27', '2026-11-30'])
+  assert.deepEqual(n2.writtenDates, ['2026-12-07', '2026-11-25', '2026-11-27', '2026-11-30'])
   assert.equal(n2.failedDates.length, 0, '3 healthy catch-up slots filled before deprioritized bad date')
+
+  // Night 3 (2026-12-08): S13 recompute of 2026-12-04 runs BEFORE deprioritized 2026-11-20!
+  f.marketSql.prepare(`INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES ('2026-12-07', 'canonical_market_daily', 900)`).run()
+  insertPrediction(f.learningSql, {
+    stockId: 2330, predictionDate: '2026-12-08', forecastData: r33ForecastJson(1.5 * cost, cost),
+    actualReturnPct: null, labelSchemaVersion: null, labelKnownDate: null,
+  })
+  const n3 = await runSignalStrengthBucketsRefresh(envWithKv, '2026-12-08')
+  assert.deepEqual(n3.deprioritizedFailedDates, ['2026-11-20'])
+  assert.deepEqual(n3.writtenDates, ['2026-12-08', '2026-12-04'])
+  assert.equal(n3.failedDates.length, 1)
+  assert.equal(n3.failedDates[0].date, '2026-11-20')
   const maturedAfter = (f.learningSql.prepare(
     `SELECT COALESCE(SUM(n_matured), 0) AS m FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-04'`,
   ).get() as any).m
@@ -627,4 +645,82 @@ test('post-verify chain stays success when non-critical signal-strength-buckets 
   const chainLog = await env.KV.get(`scheduler:run:post-verify-chain:${runDate}`, 'json')
   assert.equal(chainLog.status, 'success')
   assert.match(chainLog.summary, /signal-strength-buckets:error/)
+})
+
+test('CR r2 F3/F4: prod nested ensemble_v2.signal_policy, R33-era skip attention, and strict 1+3 attempt cap for skipped dates', async () => {
+  const f = createFixture()
+  const cost = 0.00585
+
+  // F3 (1): Realistic prod forecast_data (signal/models/forecasts/rank_score + nested ensemble_v2.signal_policy, NO top-level signal_policy)
+  const prodForecastJson = JSON.stringify({
+    signal: 'BUY',
+    models: ['lgbm', 'catboost'],
+    forecasts: [101.2, 102.5],
+    rank_score: 0.87,
+    ensemble_v2: {
+      forecast_return_5bar: 1.6 * cost,
+      signal_policy: {
+        buy_rule: 'ehat_gt_round_trip_cost',
+        round_trip_cost: cost,
+      },
+      r33: { score: 0.0936 },
+    },
+  })
+  const prodRes = aggregateSignalStrengthBucketsForDate('2026-11-24', [
+    {
+      stock_id: 2330,
+      forecast_data: prodForecastJson,
+      actual_return_pct: 0.018,
+      verification_label_schema_version: 'horizon-5d-close-net-v4',
+    },
+  ])
+  assert.equal(prodRes.ok, true)
+  assert.equal(prodRes.status, 'ok')
+  assert.equal(prodRes.dayRows, 1)
+  assert.equal(prodRes.rows.find((r) => r.bucket === '1.5-2')!.n_rows, 1)
+
+  // F3 (2): Top-level-only signal_policy (stale shape) on R33-era date (>= 2026-11-20) must NOT match and must surface attention
+  const staleTopLevelJson = JSON.stringify({
+    ensemble_v2: { forecast_return_5bar: 1.6 * cost },
+    signal_policy: { buy_rule: 'ehat_gt_round_trip_cost', round_trip_cost: cost },
+  })
+  const r33Skip = aggregateSignalStrengthBucketsForDate('2026-11-24', [
+    {
+      stock_id: 2330,
+      forecast_data: staleTopLevelJson,
+      actual_return_pct: 0.018,
+      verification_label_schema_version: 'horizon-5d-close-net-v4',
+    },
+  ])
+  assert.equal(r33Skip.ok, true)
+  assert.equal(r33Skip.status, 'skipped')
+  assert.equal(r33Skip.reason, 'no_r33_rows_in_r33_era')
+
+  // Verify refresh AND backfill emit `attention=r33_era_skipped(...)` when an R33-era date skips,
+  // while pre-R33 dates (< 2026-11-20) stay plain `no_r33_rows` without attention!
+  insertPrediction(f.learningSql, {
+    stockId: 2330, predictionDate: '2026-11-24', forecastData: staleTopLevelJson,
+    actualReturnPct: 0.01, labelSchemaVersion: 'horizon-5d-close-net-v4', labelKnownDate: '2026-12-01',
+  })
+  const bfAttn = await backfillSignalStrengthBuckets(f.env, { startDate: '2026-11-24', endDate: '2026-11-24', dryRun: true })
+  assert.match(bfAttn.summary, /attention=r33_era_skipped\(2026-11-24\)/)
+
+  // F4: 6 skipped pre-R33 catch-up dates + today (R33-era skipped) -> strict 1 + 3 = 4 processedDates!
+  const preR33Dates = ['2026-11-11', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18']
+  for (const d of preR33Dates) {
+    f.marketSql.prepare(
+      `INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'canonical_market_daily', 900)`,
+    ).run(d)
+    insertPrediction(f.learningSql, {
+      stockId: 2330, predictionDate: d,
+      forecastData: r33ForecastJson(1.2 * cost, cost, 'conformal_lower_bound_gt_zero'),
+      actualReturnPct: 0.01, labelSchemaVersion: 'horizon-5d-close-net-v4', labelKnownDate: '2026-11-24',
+    })
+  }
+  const skippedCap = await runSignalStrengthBucketsRefresh(f.env, '2026-11-24')
+  assert.equal(skippedCap.processedDates.length, 4, `expected strict 1 today + 3 catch-up attempts, got ${skippedCap.processedDates.join(',')}`)
+  assert.deepEqual(skippedCap.processedDates, ['2026-11-24', '2026-11-11', '2026-11-12', '2026-11-13'])
+  assert.equal(skippedCap.skippedDates.length, 4)
+  assert.match(skippedCap.summary, /attention=r33_era_skipped\(2026-11-24\)/)
+  assert.doesNotMatch(skippedCap.summary, /attention=r33_era_skipped\([^)]*2026-11-11/)
 })

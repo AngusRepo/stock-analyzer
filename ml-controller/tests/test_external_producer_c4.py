@@ -2461,3 +2461,30 @@ def test_merged_c4_c6_modal_oof_colab_full_fit_blocked_by_cross_env_guard(monkey
     assert allowed["cross_env_guard"]["allowed"] is True
     assert len(full_fit_calls) == 1
     assert full_fit_calls[0]["full_fit_producer"] == "colab"
+
+
+def test_load_cohort_dispatch_handles_dict_backed_bucket_key_error_and_fails_closed_on_corrupt_json():
+    """Stub buckets that raise KeyError on missing blob(path) return None; corrupt JSON still fails closed."""
+    from services.external_producer import load_cohort_dispatch, oof_dispatch_path
+
+    class DictLookupBucket:
+        def __init__(self, payloads: dict[str, str]):
+            self.payloads = payloads
+
+        def blob(self, path: str):
+            raw = self.payloads[path]
+
+            class _Blob:
+                def exists(self) -> bool:
+                    return True
+
+                def download_as_text(self) -> str:
+                    return raw
+
+            return _Blob()
+
+    assert load_cohort_dispatch(DictLookupBucket({}), "fixture") is None
+
+    bad_path = oof_dispatch_path("fixture")
+    with pytest.raises(ValueError, match="dispatch_receipt_corrupt"):
+        load_cohort_dispatch(DictLookupBucket({bad_path: "{not-json"}), "fixture")

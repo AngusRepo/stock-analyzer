@@ -169,7 +169,10 @@ def load_cohort_dispatch(bucket: Any, cohort_id: str) -> dict[str, Any] | None:
     if bucket is None or not hasattr(bucket, "blob") or not str(cohort_id or "").strip():
         return None
     path = oof_dispatch_path(cohort_id)
-    blob = bucket.blob(path)
+    try:
+        blob = bucket.blob(path)
+    except KeyError:
+        return None
     if not blob.exists():
         return None
     try:

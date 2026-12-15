@@ -13,9 +13,8 @@ import logging
 import json
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Optional
 
 from services import kv_client
@@ -67,42 +66,19 @@ def _load_current_regime_label() -> str | None:
 
 
 ADAPTIVE_PARAMS_KV_KEY = "ml:adaptive_params"
-ADAPTIVE_PARAMS_LOOKBACK_DAYS = 7
-ADAPTIVE_PARAMS_PROBE_WAVE = 4
-
-
-def _adaptive_param_key_candidates(run_date: str | None = None) -> list[str]:
-    keys: list[str] = []
-    if run_date:
-        try:
-            run_dt = date.fromisoformat(str(run_date)[:10])
-        except ValueError:
-            run_dt = None
-        if run_dt:
-            for offset in range(0, ADAPTIVE_PARAMS_LOOKBACK_DAYS + 1):
-                keys.append(f"{ADAPTIVE_PARAMS_KV_KEY}:{(run_dt - timedelta(days=offset)).isoformat()}")
-    keys.append(ADAPTIVE_PARAMS_KV_KEY)
-    return keys
 
 
 def load_effective_adaptive_params(run_date: str | None = None) -> dict:
-    """Load KV adaptive params and resolve P8 regime overrides for ML runtime."""
-    from services.verified_read_observation import observation_active
-    raw: dict | None = None
+    """Load base KV adaptive params and resolve P8 regime overrides for ML runtime.
+
+    Card #662 (Wei 12/14 AQ): adapt is retired so dated `ml:adaptive_params:<date>`
+    keys are no longer written; live reads only the base key directly on the caller
+    thread (preserving `verified_read_observation` ContextVar scope). `run_date` is
+    retained for caller signature compatibility.
+    """
+    _ = run_date
     source_key = ADAPTIVE_PARAMS_KV_KEY
-    candidates = _adaptive_param_key_candidates(run_date)
-    # Most dated keys are 404s, so probe a wave at a time; the first hit in
-    # candidate order still wins and no wave starts after one has a hit.
-    # UI observation scopes live in a ContextVar pool threads do not inherit.
-    wave = 1 if observation_active() else ADAPTIVE_PARAMS_PROBE_WAVE
-    for start in range(0, len(candidates), wave):
-        keys = candidates[start:start + wave]
-        with ThreadPoolExecutor(max_workers=len(keys)) as pool:
-            values = list(pool.map(lambda key: kv_client.get_json(key, default=None), keys))
-        hit = next(((key, value) for key, value in zip(keys, values) if isinstance(value, dict) and value), None)
-        if hit:
-            source_key, raw = hit
-            break
+    raw = kv_client.get_json(source_key, default=None)
     if not isinstance(raw, dict) or not raw:
         raise RuntimeError(f"adaptive params missing: {source_key}")
     provenance = raw.get("provenance")

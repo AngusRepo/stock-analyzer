@@ -742,6 +742,28 @@ def serving_version_coverage(rows: list[dict[str, Any]], name: str, version: str
     }
 
 
+def _label_lag_contract_key(info: dict[str, Any] | None) -> tuple[str, str, str] | None:
+    if not isinstance(info, dict):
+        return None
+    contract = info.get("evaluation_contract")
+    if not isinstance(contract, dict):
+        return None
+    eval_sem = str(contract.get("semantic_version") or "").strip()
+    target = str(contract.get("target") or "").strip()
+    target_sem = str(contract.get("target_semantic_version") or "").strip()
+    if not (eval_sem and target and target_sem):
+        return None
+    return (eval_sem, target, target_sem)
+
+
+def _valid_lag_sample(sample: Any) -> bool:
+    return (
+        isinstance(sample, dict)
+        and bool(str(sample.get("prediction_date") or "").strip())
+        and bool(str(sample.get("known_date") or "").strip())
+    )
+
+
 def apply_serving_version_coverage(
     per_model_ic: dict[str, dict[str, Any]], coverage: dict[str, dict[str, Any]],
 ) -> None:
@@ -749,7 +771,33 @@ def apply_serving_version_coverage(
 
     `coverage[name]["unlabelled_dates"]` (sorted prediction dates of serving-version rows with no known label yet,
     read only for a model with no labelled serving date) turns a lineage / missing root cause into
-    AWAITING_LABELS_CAUSE; with no serving-version row at all the gate cause stays (a real version mismatch)."""
+    AWAITING_LABELS_CAUSE; with no serving-version row at all the gate cause stays (a real version mismatch).
+
+    When a newly introduced serving model has no historical labelled rows of its own (`label_lag_sample` is None),
+    attach `cohort_label_lag_sample` from the newest labelled serving peer sharing the exact same evaluation
+    contract & target horizon (`label_lag_sample_source="cohort_peer"`), leaving `label_lag_sample` unchanged
+    so older consumers stay backward-compatible fail-closed.
+    """
+    peer_by_contract: dict[tuple[str, str, str], tuple[tuple[str, str, str], dict[str, str]]] = {}
+    for name, facts in coverage.items():
+        sample = facts.get("label_lag_sample")
+        if not _valid_lag_sample(sample):
+            continue
+        contract_key = _label_lag_contract_key(per_model_ic.get(name))
+        if contract_key is None:
+            continue
+        rank = (str(sample["prediction_date"]), str(sample["known_date"]), str(name))
+        prev = peer_by_contract.get(contract_key)
+        if prev is None or rank > prev[0]:
+            peer_by_contract[contract_key] = (
+                rank,
+                {
+                    "prediction_date": str(sample["prediction_date"]),
+                    "known_date": str(sample["known_date"]),
+                    "peer_model": str(name),
+                },
+            )
+
     for name, facts in coverage.items():
         info = per_model_ic.get(name)
         if not isinstance(info, dict):
@@ -757,6 +805,18 @@ def apply_serving_version_coverage(
         unlabelled = list(facts.get("unlabelled_dates") or [])
         if facts.get("first_prediction_date") is None and unlabelled:
             facts["first_prediction_date"] = unlabelled[0]
+        if _valid_lag_sample(facts.get("label_lag_sample")):
+            facts["cohort_label_lag_sample"] = None
+            facts["label_lag_sample_source"] = "self"
+        else:
+            contract_key = _label_lag_contract_key(info)
+            peer_entry = peer_by_contract.get(contract_key) if contract_key is not None else None
+            if peer_entry is not None:
+                facts["cohort_label_lag_sample"] = dict(peer_entry[1])
+                facts["label_lag_sample_source"] = "cohort_peer"
+            else:
+                facts["cohort_label_lag_sample"] = None
+                facts["label_lag_sample_source"] = None
         info["serving_version_coverage"] = facts
         if (info.get("status") != "computed" and not facts.get("labelled_dates") and unlabelled
                 and info.get("root_cause") in _AWAITING_LABEL_GATE_CAUSES):

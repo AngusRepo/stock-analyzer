@@ -34,7 +34,18 @@ import {
   getPostClosePriceMap,
   INTRADAY_PRICE_DISPLAY_MAX_AGE_MS,
 } from '../lib/paperIntradayPriceCache'
-import { buildSellOrderNote, estimateSellOrderRealizedPnl, parseSellOrderNote } from '../lib/paperOrderAccounting'
+import {
+  buildSellOrderNote,
+  estimateSellOrderRealizedPnl,
+  parseSellOrderNote,
+  REALIZED_PNL_BASIS,
+  REALIZED_PNL_FALLBACK_BASIS,
+} from '../lib/paperOrderAccounting'
+import {
+  isLegacyRealizedPnlBasis,
+  REALIZED_PNL_LEGACY_UNVERSIONED,
+  sellOrderRealizedPnlBasis,
+} from '../lib/realizedPnlBasis'
 import { recordPaperExecutionEvent } from '../lib/paperExecutionEvents'
 import { runDailySnapshot, type RescoreSellParams } from '../lib/paperWorkerTasks'
 import { loadPendingBuyRunHistory, loadPendingBuySnapshot } from '../lib/pendingBuyStore'
@@ -985,10 +996,14 @@ paper.get('/orders', async (c) => {
       ? Math.round((realizedPnl / (entryPrice * shares) * 100) * 100) / 100
       : null
 
+    const basis = sellOrderRealizedPnlBasis(order)
+
     return {
       ...order,
       realized_pnl: realizedPnl,
       realized_pnl_pct: Number.isFinite(notePct) ? notePct : fallbackPct,
+      realized_pnl_basis: basis,
+      realized_pnl_legacy: isLegacyRealizedPnlBasis(basis),
     }
   })
 
@@ -999,15 +1014,61 @@ paper.get('/orders', async (c) => {
 
 paper.get('/realized', async (c) => {
   const { results: sells } = await paperDomainDatabase(c.env).prepare(
-    'SELECT symbol, price, shares, commission, tax, note, created_at FROM paper_orders WHERE account_id=? AND side=? ORDER BY created_at ASC'
+    'SELECT id, symbol, price, shares, commission, tax, note, created_at FROM paper_orders WHERE account_id=? AND side=? ORDER BY created_at ASC, id ASC'
   ).bind(ACCOUNT_ID, 'sell').all<any>()
 
   let totalPnl = 0
-  for (const sell of (sells ?? [])) {
-    totalPnl += estimateSellOrderRealizedPnl(sell) ?? 0
+  let v2Count = 0
+  let v2Pnl = 0
+  let legacyCount = 0
+  let legacyPnl = 0
+  let legacyLastOrderId: number | null = null
+  let legacyLastAt: string | null = null
+  const legacyByBasis = {
+    [REALIZED_PNL_LEGACY_UNVERSIONED]: { count: 0, pnl: 0 },
+    [REALIZED_PNL_FALLBACK_BASIS]: { count: 0, pnl: 0 },
   }
 
-  return c.json({ status: 'success', totalRealizedPnl: totalPnl, tradeCount: (sells ?? []).length })
+  for (const sell of (sells ?? [])) {
+    const pnl = estimateSellOrderRealizedPnl(sell) ?? 0
+    totalPnl += pnl
+    const basis = sellOrderRealizedPnlBasis(sell)
+    if (!isLegacyRealizedPnlBasis(basis)) {
+      v2Count += 1
+      v2Pnl += pnl
+    } else {
+      legacyCount += 1
+      legacyPnl += pnl
+      const orderId = Number(sell.id)
+      if (Number.isFinite(orderId) && (legacyLastOrderId == null || orderId >= legacyLastOrderId)) {
+        legacyLastOrderId = orderId
+        legacyLastAt = typeof sell.created_at === 'string' ? sell.created_at : null
+      }
+      if (basis === REALIZED_PNL_LEGACY_UNVERSIONED || basis === REALIZED_PNL_FALLBACK_BASIS) {
+        legacyByBasis[basis].count += 1
+        legacyByBasis[basis].pnl += pnl
+      }
+    }
+  }
+
+  return c.json({
+    status: 'success',
+    totalRealizedPnl: totalPnl,
+    tradeCount: (sells ?? []).length,
+    basisBreakdown: {
+      [REALIZED_PNL_BASIS]: { count: v2Count, pnl: v2Pnl },
+      legacy: {
+        count: legacyCount,
+        pnl: legacyPnl,
+        lastOrderId: legacyLastOrderId,
+        lastAt: legacyLastAt,
+      },
+    },
+    legacyByBasis,
+    legacyBasisNote: legacyCount > 0 && legacyLastOrderId != null
+      ? `id≤${legacyLastOrderId} 的賣單以首筆成交價計成本、未含買進手續費（未回填）`
+      : null,
+  })
 })
 
 // GET /api/paper/journal — server-side trade journal with FIFO matching.
@@ -1021,7 +1082,7 @@ paper.get('/journal', async (c) => {
 
   // FIFO matching: per-symbol buy queue
   const buyQueues = new Map<string, { price: number; shares: number; date: string }[]>()
-  const trades: { symbol: string; pnl: number; holdDays: number }[] = []
+  const trades: { symbol: string; pnl: number; holdDays: number; legacy: boolean }[] = []
 
   for (const order of allOrders) {
     if (order.side === 'buy') {
@@ -1035,6 +1096,7 @@ paper.get('/journal', async (c) => {
       const realizedPnl = estimateSellOrderRealizedPnl(order)
 
       if (realizedPnl != null) {
+        const legacy = isLegacyRealizedPnlBasis(sellOrderRealizedPnlBasis(order))
         let holdDays = Number(note.days_held ?? 0)
         while (remainShares > 0 && q.length > 0) {
           const buy = q[0]
@@ -1048,7 +1110,7 @@ paper.get('/journal', async (c) => {
           remainShares -= matched
           if (buy.shares <= 0) q.shift()
         }
-        trades.push({ symbol: order.symbol, pnl: realizedPnl, holdDays: Number.isFinite(holdDays) ? holdDays : 0 })
+        trades.push({ symbol: order.symbol, pnl: realizedPnl, holdDays: Number.isFinite(holdDays) ? holdDays : 0, legacy })
         continue
       }
 
@@ -1064,7 +1126,7 @@ paper.get('/journal', async (c) => {
         const holdDays = Math.max(1, Math.round(
           (new Date(order.created_at).getTime() - new Date(buy.date).getTime()) / 86400000
         ))
-        trades.push({ symbol: order.symbol, pnl, holdDays })
+        trades.push({ symbol: order.symbol, pnl, holdDays, legacy: true })
 
         buy.shares -= matched
         remainShares -= matched
@@ -1075,7 +1137,7 @@ paper.get('/journal', async (c) => {
       if (remainShares > 0) {
         const entryPrice = noteEntry ?? order.price
         const pnl = (order.price - entryPrice) * remainShares
-        trades.push({ symbol: order.symbol, pnl, holdDays: 0 })
+        trades.push({ symbol: order.symbol, pnl, holdDays: 0, legacy: true })
       }
     }
   }
@@ -1097,11 +1159,15 @@ paper.get('/journal', async (c) => {
     : 0
   const best = trades.reduce((a, b) => a.pnl > b.pnl ? a : b)
   const worst = trades.reduce((a, b) => a.pnl < b.pnl ? a : b)
+  const legacyBasisTrades = trades.filter(t => t.legacy).length
+  const currentBasisTrades = trades.length - legacyBasisTrades
 
   return c.json({
     status: 'success',
     metrics: {
       totalTrades: trades.length,
+      legacyBasisTrades,
+      currentBasisTrades,
       winRate,
       avgHoldDays,
       avgWin,

@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { databaseForTable } from './dataDomainRegistry'
+import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { postVerifyOwnerAckEvidence, postVerifyControllerResponse, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
 import { normalizePaperChallengerCandidate, normalizePaperChallengerDailyMetrics, normalizePromotionAuditEvent } from './paperActiveChallenger'
 
@@ -141,7 +141,7 @@ export async function verifyPostVerifyOwnerEvidence(env:Bindings,task:string,dat
     const dates=Array.isArray(proof.writtenDates)?proof.writtenDates.filter((d:unknown)=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d)):[]
     if(!dates.length)return true
     const placeholders=dates.map(()=>'?').join(',')
-    const row=await databaseForTable(env,'signal_strength_bucket_daily_v1').prepare(
+    const row=await databaseForDataDomain(env,'learning').prepare(
       `SELECT COUNT(*) AS n FROM signal_strength_bucket_daily_v1 WHERE bucket_scheme='ehat-over-cost-v1' AND prediction_date IN (${placeholders})`,
     ).bind(...dates).first<{n?:number}>()
     return Number(row?.n??0)>=dates.length*7

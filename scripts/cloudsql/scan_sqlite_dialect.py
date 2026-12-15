@@ -600,15 +600,213 @@ def get_git_head(repo_root: Path) -> str:
         return "unknown"
 
 
-def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
+_JS_REGEX_PREV_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "in",
+        "of",
+        "instanceof",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "yield",
+        "await",
+        "else",
+        "do",
+    }
+)
+
+
+def _extract_py311_fstring(
+    body: str,
+    prefix: str,
+    start_line: int,
+    out: list[tuple[int, str]],
+) -> None:
+    """Parse a Python <3.12 f-string token identically to Python 3.12+ FSTRING_* tokens (N1).
+
+    Replaces each outer `{...}` interpolation with `{expr}` (preserving newline count),
+    unescapes `{{`/`}}` to `{`/`}` (matching Py3.12 `FSTRING_MIDDLE`), and recursively extracts
+    any string literals nested inside interpolation expressions.
+    """
+    is_raw = "r" in prefix.lower()
+    buf: list[str] = []
+    i = 0
+    n = len(body)
+    cur_line = start_line
+
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = body[i + 1]
+            if not is_raw and nxt == "N" and i + 2 < n and body[i + 2] == "{":
+                end_n = body.find("}", i + 3)
+                if end_n != -1:
+                    seg = body[i : end_n + 1]
+                    cur_line += seg.count("\n")
+                    buf.append(seg)
+                    i = end_n + 1
+                    continue
+            if nxt in ("\\", "'", '"', "\n"):
+                if nxt == "\n":
+                    cur_line += 1
+                buf.append(ch)
+                buf.append(nxt)
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "{":
+            if i + 1 < n and body[i + 1] == "{":
+                buf.append("{")
+                i += 2
+                continue
+            # Start of interpolation expression `{...}`
+            interp_start_line = cur_line
+            i += 1
+            expr_start = i
+            depth = 1
+            paren_depth = 0
+            bracket_depth = 0
+            in_fmt_spec = False
+            expr_end = -1
+
+            while i < n and depth > 0:
+                ec = body[i]
+                if ec == "\n":
+                    cur_line += 1
+                    i += 1
+                    continue
+                if in_fmt_spec:
+                    if ec == "{":
+                        depth += 1
+                    elif ec == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    i += 1
+                    continue
+                if ec == "#":
+                    j = body.find("\n", i + 1)
+                    if j == -1:
+                        i = n
+                        break
+                    i = j
+                    continue
+                if ec in ('"', "'"):
+                    if body[i : i + 3] in ('"""', "'''"):
+                        q3 = body[i : i + 3]
+                        i += 3
+                        while i < n:
+                            if body[i] == "\\" and i + 1 < n:
+                                if body[i + 1] == "\n":
+                                    cur_line += 1
+                                i += 2
+                                continue
+                            if body[i : i + 3] == q3:
+                                i += 3
+                                break
+                            if body[i] == "\n":
+                                cur_line += 1
+                            i += 1
+                    else:
+                        q1 = ec
+                        i += 1
+                        while i < n:
+                            if body[i] == "\\" and i + 1 < n:
+                                if body[i + 1] == "\n":
+                                    cur_line += 1
+                                i += 2
+                                continue
+                            if body[i] == q1:
+                                i += 1
+                                break
+                            if body[i] == "\n":
+                                cur_line += 1
+                                break
+                            i += 1
+                    continue
+                if ec == "(":
+                    paren_depth += 1
+                elif ec == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                elif ec == "[":
+                    bracket_depth += 1
+                elif ec == "]":
+                    bracket_depth = max(0, bracket_depth - 1)
+                elif ec == "{":
+                    depth += 1
+                elif ec == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif ec == ":" and depth == 1 and paren_depth == 0 and bracket_depth == 0:
+                    # Distinguish format spec `:` from walrus `:=` and `lambda ...:`
+                    if i + 1 < n and body[i + 1] == "=":
+                        i += 2
+                        continue
+                    prefix_expr = body[expr_start:i]
+                    if not re.search(r"\blambda\b", prefix_expr):
+                        expr_end = i
+                        in_fmt_spec = True
+                i += 1
+
+            raw_interp = body[expr_start:i]
+            expr_code = body[expr_start : (expr_end if expr_end != -1 else i)]
+            # Strip trailing conversion (!r/!s/!a) or debug `=` for inner string tokenization
+            expr_clean = re.sub(r"(?:![rsa])?\s*$", "", expr_code.rstrip())
+            if expr_clean.endswith("=") and not expr_clean.endswith(("==", "!=", "<=", ">=")):
+                expr_clean = expr_clean[:-1]
+            if expr_clean and any(q in expr_clean for q in ("'", '"')):
+                for sub_ln, sub_txt in extract_string_literals(expr_clean, is_py=True):
+                    out.append((interp_start_line + sub_ln - 1, sub_txt))
+
+            nl_count = raw_interp.count("\n")
+            buf.append("{expr}" + ("\n" * nl_count))
+            if i < n and body[i] == "}":
+                i += 1
+            continue
+
+        if ch == "}":
+            if i + 1 < n and body[i + 1] == "}":
+                buf.append("}")
+                i += 2
+                continue
+            buf.append("}")
+            i += 1
+            continue
+
+        if ch == "\n":
+            cur_line += 1
+        buf.append(ch)
+        i += 1
+
+    out.append((start_line, "".join(buf)))
+
+
+def extract_string_literals(
+    content: str,
+    is_py: bool,
+    *,
+    errors_out: list[str] | None = None,
+) -> list[tuple[int, str]]:
     """Extract `(1-based start_line, text)` for all non-comment, non-docstring string literals.
 
-    - Python: skips module/class/function docstrings via AST and handles both `tokenize.STRING`
-      and Python 3.12+ `FSTRING_START`/`FSTRING_MIDDLE`/`FSTRING_END` (reconstructing f-string
-      bodies with `{expr}` placeholders so fragmented SQL in f-strings is never missed).
-    - JS/TS: skips `//` and `/* ... */` comments, extracts `'...'`, `"..."`, and `` `...` ``
-      template literals, replacing `${...}` interpolations with `${expr}` while recursively
-      extracting inner string literals inside `${...}` (e.g. ternary SQL fragments).
+    - Python (N1 + S2): skips module/class/function docstrings via AST and produces identical
+      output on Python 3.11 (`STRING` f-strings) and Python 3.12+ (`FSTRING_*` tokens),
+      replacing every outer interpolation (leading, middle, trailing) with `{expr}` while
+      recursively extracting string literals inside `{...}`. Records `tokenize.TokenError` /
+      `IndentationError` into `errors_out` when provided (fail-closed S2).
+    - JS/TS (S1): skips `//` and `/* ... */` comments AND JS regex literals `/.../[flags]`
+      (so quotes/backticks inside regexes like `/'/g` or `` /`/g `` never corrupt line counts),
+      extracts `'...'`, `"..."`, and `` `...` `` template literals, replacing `${...}`
+      interpolations with `${expr}` (preserving newlines) while recursively extracting inner
+      string literals inside `${...}`.
     """
     out: list[tuple[int, str]] = []
     if is_py:
@@ -616,6 +814,7 @@ def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
                 tree = ast.parse(content)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -633,32 +832,54 @@ def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
         f_mid = getattr(tokenize, "FSTRING_MIDDLE", None)
         f_end = getattr(tokenize, "FSTRING_END", None)
         try:
+            # Each stack frame: [start_line, parts_list, brace_depth, interp_start_line]
             f_stack: list[list[Any]] = []
             for tok in tokenize.generate_tokens(io.StringIO(content).readline):
                 if tok.type == tokenize.STRING:
                     if (tok.start[0], tok.start[1]) in doc_spans:
                         continue
                     raw = tok.string
-                    m = re.match(r"^[rRuUbBfF]*(\"\"\"|'''|\"|')(.*)\1$", raw, re.DOTALL)
-                    out.append((tok.start[0], m.group(2) if m else raw))
+                    m = re.match(r"^([rRuUbBfF]*)(\"\"\"|'''|\"|')(.*)\2$", raw, re.DOTALL)
+                    if m:
+                        prefix, _quote, body = m.group(1), m.group(2), m.group(3)
+                        if "f" in prefix.lower():
+                            _extract_py311_fstring(body, prefix, tok.start[0], out)
+                        else:
+                            out.append((tok.start[0], body))
+                    else:
+                        out.append((tok.start[0], raw))
                 elif f_start is not None and tok.type == f_start:
-                    f_stack.append([tok.start[0], []])
+                    f_stack.append([tok.start[0], [], 0, 0])
                 elif f_mid is not None and tok.type == f_mid and f_stack:
-                    f_stack[-1][1].append(tok.string)
+                    if f_stack[-1][2] == 0:
+                        f_stack[-1][1].append(tok.string)
+                elif f_stack and tok.type == tokenize.OP and tok.string == "{":
+                    if f_stack[-1][2] == 0:
+                        f_stack[-1][3] = tok.start[0]
+                    f_stack[-1][2] += 1
+                elif f_stack and tok.type == tokenize.OP and tok.string == "}" and f_stack[-1][2] > 0:
+                    f_stack[-1][2] -= 1
+                    if f_stack[-1][2] == 0:
+                        nl_cnt = max(0, tok.end[0] - f_stack[-1][3])
+                        f_stack[-1][1].append("{expr}" + ("\n" * nl_cnt))
                 elif f_end is not None and tok.type == f_end and f_stack:
-                    start_ln, parts = f_stack.pop()
-                    out.append((start_ln, "{expr}".join(parts)))
-        except tokenize.TokenError:
-            pass
+                    start_ln, parts, _, _ = f_stack.pop()
+                    out.append((start_ln, "".join(parts)))
+        except (tokenize.TokenError, IndentationError) as exc:
+            if errors_out is not None:
+                errors_out.append(f"{type(exc).__name__}: {exc}")
         return out
 
     i = 0
     n = len(content)
     line = 1
+    last_tok = "op"  # "op" | "regex_kw" | "value"
     while i < n:
         ch = content[i]
         if ch == "\n":
             line += 1
+            i += 1
+        elif ch in (" ", "\t", "\r", "\f", "\v"):
             i += 1
         elif ch == "/" and i + 1 < n and content[i + 1] == "/":
             j = content.find("\n", i + 2)
@@ -671,6 +892,35 @@ def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
                 break
             line += content.count("\n", i, j + 2)
             i = j + 2
+        elif ch == "/" and last_tok in ("op", "regex_kw"):
+            # Attempt to scan JS/TS regex literal `/.../[flags]` on a single line (S1)
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n:
+                rc = content[j]
+                if rc == "\\" and j + 1 < n and content[j + 1] != "\n":
+                    j += 2
+                    continue
+                if rc == "\n":
+                    break
+                if rc == "[" and not in_class:
+                    in_class = True
+                elif rc == "]" and in_class:
+                    in_class = False
+                elif rc == "/" and not in_class:
+                    closed = True
+                    j += 1
+                    while j < n and content[j].isalpha():
+                        j += 1
+                    break
+                j += 1
+            if closed:
+                i = j
+                last_tok = "value"
+            else:
+                i += 1
+                last_tok = "op"
         elif ch in ('"', "'", "`"):
             q = ch
             start_line = line
@@ -703,6 +953,8 @@ def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
                                 expr_txt = content[expr_start:i]
                                 for sub_ln, sub_txt in extract_string_literals(expr_txt, is_py=False):
                                     out.append((expr_start_line + sub_ln - 1, sub_txt))
+                                nl_cnt = expr_txt.count("\n")
+                                buf.append("${expr}" + ("\n" * nl_cnt))
                                 i += 1
                                 break
                         elif ec in ('"', "'", "`"):
@@ -716,26 +968,45 @@ def extract_string_literals(content: str, is_py: bool) -> list[tuple[int, str]]:
                                     i += 2
                                     continue
                                 if sc == "\n":
-                                    line += 1
                                     if sq != "`":
+                                        # Do NOT increment line here; outer loop consumes `\n` once (S1)
                                         break
+                                    line += 1
                                 if sc == sq:
                                     break
                                 i += 1
                         i += 1
-                    buf.append("${expr}")
                     continue
                 if c == q:
                     i += 1
                     break
                 if c == "\n":
-                    line += 1
                     if q != "`":
+                        # Do NOT increment line here; outer loop consumes `\n` once (S1)
                         break
+                    line += 1
                 buf.append(c)
                 i += 1
             out.append((start_line, "".join(buf)))
+            last_tok = "value"
+        elif ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (content[j].isalnum() or content[j] in ("_", "$")):
+                j += 1
+            ident = content[i:j]
+            last_tok = "regex_kw" if ident in _JS_REGEX_PREV_KEYWORDS else "value"
+            i = j
+        elif ch.isdigit():
+            j = i + 1
+            while j < n and (content[j].isalnum() or content[j] in (".", "_")):
+                j += 1
+            last_tok = "value"
+            i = j
+        elif ch in (")", "]"):
+            last_tok = "value"
+            i += 1
         else:
+            last_tok = "op"
             i += 1
     return out
 
@@ -814,6 +1085,7 @@ def _compute_comment_flags(lines: list[str], is_py: bool) -> list[bool]:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
                 tree = ast.parse(src)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1601,12 +1873,14 @@ def scan_select_star_legacy(
         cd_units = classifier.cd_units_for(rel)
         for lineno, sql in extract_sql_literals(txt, is_py=rel.endswith(".py")):
             cleaned = re.sub(r"\bCOUNT\s*\(\s*\*\s*\)", "", sql, flags=re.IGNORECASE)
-            if not re.search(
+            sel_m = re.search(
                 r"\bSELECT\b[^;]{0,200}?(?:^|[\s,(])(?:(?:[a-zA-Z_][a-zA-Z0-9_]*|\$\{[^}]+\}|\{[^}]+\})\.)?\*(?:[\s,;)]|$)",
                 cleaned,
                 re.IGNORECASE | re.DOTALL,
-            ):
+            )
+            if not sel_m:
                 continue
+            hit_line = lineno + sql.count("\n", 0, sel_m.start())
             tables_in_sql = re.findall(
                 r"\b(?:FROM|JOIN)\s+[`\"']?([a-zA-Z_][a-zA-Z0-9_]*|\$\{[^}]+\}|\{[^}]+\})",
                 sql,
@@ -1620,7 +1894,7 @@ def scan_select_star_legacy(
                 explicit_hits.append(
                     {
                         "file": rel,
-                        "line": lineno,
+                        "line": hit_line,
                         "tables": hit_legacy,
                         "domains": domains,
                         "native_identity_hit": ni_hit,
@@ -1632,7 +1906,7 @@ def scan_select_star_legacy(
                 dynamic_hits.append(
                     {
                         "file": rel,
-                        "line": lineno,
+                        "line": hit_line,
                         "dynamic_targets": hit_dynamic,
                         "native_identity_hit": ni_hit,
                         "cd_units": cd_units,
@@ -1722,8 +1996,10 @@ def scan_a3_dialects(
     repo_root: Path,
     prod_files: list[str],
     catalog: dict[str, dict[str, Any]],
+    *,
+    unparsed_files_out: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Scan ALL A3 SQLite dialect categories across extracted string literals (F2 + F5)."""
+    """Scan ALL A3 SQLite dialect categories across extracted string literals (F2 + F5 + S2)."""
     dedup_counts: Counter[str] = Counter()
     dedup_files: dict[str, set[str]] = {k: set() for k in ALL_A3_KEYS}
     per_file_hits: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -1754,7 +2030,10 @@ def scan_a3_dialects(
         txt = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
         is_py = rel.endswith(".py")
         target_db = "local_sqlite" if rel in LOCAL_SQLITE_FILES else "d1_and_pg"
-        lits = extract_string_literals(txt, is_py=is_py)
+        tok_errors: list[str] = []
+        lits = extract_string_literals(txt, is_py=is_py, errors_out=tok_errors)
+        if tok_errors and unparsed_files_out is not None:
+            unparsed_files_out.append({"file": rel, "error": tok_errors[0]})
 
         # File-level fallback domains for fragmented SQL literals (e.g. `"AND json_extract(...) = ?"`)
         file_domains: list[str] = []
@@ -2266,10 +2545,11 @@ def run_audit(
     prod_files = discover_prod_files(repo_root, scan_roots=scan_roots)
     dynamic_sets = resolve_dynamic_table_sets(repo_root, catalog)
 
+    unparsed_files: list[dict[str, str]] = []
     rowid_hits = scan_rowid_hits(repo_root, prod_files, catalog, classifier, dynamic_sets)
     last_row_id_hits = scan_last_row_id_hits(repo_root, prod_files, catalog, classifier)
     select_star_report = scan_select_star_legacy(repo_root, prod_files, catalog, classifier)
-    a3_report_internal = scan_a3_dialects(repo_root, prod_files, catalog)
+    a3_report_internal = scan_a3_dialects(repo_root, prod_files, catalog, unparsed_files_out=unparsed_files)
     pr_batches = build_stage1_pr_batches(
         rowid_hits,
         last_row_id_hits,
@@ -2372,12 +2652,17 @@ def run_audit(
         },
     ]
 
+    py_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+
     rewrite_plan: dict[str, Any] = {
         "schema_version": PLAN_SCHEMA_VERSION,
         "generated_at_utc": generated_at,
+        "python_version": py_version,
         "git_rev": rev,
         "scan_roots": list(scan_roots),
         "prod_files_scanned": len(prod_files),
+        "unparsed_file_count": len(unparsed_files),
+        "unparsed_files": unparsed_files,
         "impact_classifier_source": classifier.source,
         "native_identity_total_inputs": len(classifier.native_identity_set),
         "schema_catalog_summary": {
@@ -2418,9 +2703,12 @@ def run_audit(
     dialect_counts: dict[str, Any] = {
         "schema_version": COUNTS_SCHEMA_VERSION,
         "generated_at_utc": generated_at,
+        "python_version": py_version,
         "git_rev": rev,
         "scan_roots": list(scan_roots),
         "prod_files_scanned": len(prod_files),
+        "unparsed_file_count": len(unparsed_files),
+        "unparsed_files": unparsed_files,
         "ratchet_metrics": ratchet_metrics,
         "rowid_by_category": rewrite_plan["rowid_summary"]["by_category"],
         "rowid_by_key_mode": rewrite_plan["rowid_summary"]["by_key_mode"],
@@ -2717,6 +3005,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  wrote {name}: {path.stat().st_size} bytes")
 
     if args.baseline is not None:
+        if plan["unparsed_file_count"] > 0:
+            bad = ", ".join(f"{u['file']} ({u['error']})" for u in plan["unparsed_files"][:5])
+            print(f"RATCHET_ERROR: unparsed_files={plan['unparsed_file_count']}: {bad}", file=sys.stderr)
+            return 2
         if not args.baseline.is_file():
             print(f"RATCHET_ERROR: baseline file not found: {args.baseline}", file=sys.stderr)
             return 2
@@ -2746,10 +3038,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if plan["rowid_summary"]["unclassified_lines"] > 0 or plan["rowid_summary"]["unresolved_dynamic_lines"] > 0:
+    if (
+        plan["rowid_summary"]["unclassified_lines"] > 0
+        or plan["rowid_summary"]["unresolved_dynamic_lines"] > 0
+        or plan["unparsed_file_count"] > 0
+    ):
         print(
             f"AUDIT_INCOMPLETE: unclassified={plan['rowid_summary']['unclassified_lines']} "
-            f"unresolved_dynamic={plan['rowid_summary']['unresolved_dynamic_lines']}",
+            f"unresolved_dynamic={plan['rowid_summary']['unresolved_dynamic_lines']} "
+            f"unparsed_files={plan['unparsed_file_count']}",
             file=sys.stderr,
         )
         return 1

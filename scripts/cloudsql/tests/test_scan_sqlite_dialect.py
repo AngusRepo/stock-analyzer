@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit & contract tests for scripts/cloudsql/scan_sqlite_dialect.py (Card #683 / S0-4 r2)."""
+"""Offline unit & contract tests for scripts/cloudsql/scan_sqlite_dialect.py (Card #683 / S0-4 r3)."""
 from __future__ import annotations
 
 import contextlib
@@ -22,7 +22,11 @@ import scan_sqlite_dialect as scanner  # noqa: E402
 
 
 class TestScanSqliteDialectRealRepo(unittest.TestCase):
-    """Run read-only audit once against the real repo worktree and verify all S0-4 r2 contracts."""
+    """Run read-only audit once against the real repo worktree and verify all S0-4 r3 contracts.
+
+    N2 contract: NEVER hardcode production source file line numbers or brittle exact totals that
+    unrelated PRs merging into `main` could shift; locate entries by file + semantic attributes.
+    """
 
     plan: dict
     counts: dict
@@ -32,6 +36,14 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.classifier = scanner.ImpactClassifier(REPO_ROOT)
         cls.plan, cls.counts = scanner.run_audit(REPO_ROOT)
+
+    def _rowid_hits_for(self, rel_file: str, *, code_contains: str | None = None, category: str | None = None) -> list[dict]:
+        matches = [h for h in self.plan["rowid_hits"] if h["file"] == rel_file]
+        if code_contains is not None:
+            matches = [h for h in matches if code_contains in h["code"]]
+        if category is not None:
+            matches = [h for h in matches if h["category"] == category]
+        return matches
 
     def test_schema_catalog_replay_matches_7_domains(self) -> None:
         sc = self.plan["schema_catalog_summary"]
@@ -55,6 +67,7 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         rs = self.plan["rowid_summary"]
         self.assertEqual(rs["unclassified_lines"], 0)
         self.assertEqual(rs["unresolved_dynamic_lines"], 0)
+        self.assertEqual(self.plan["unparsed_file_count"], 0)
         self.assertEqual(rs["total_lines"], len(self.plan["rowid_hits"]))
         self.assertGreaterEqual(rs["total_lines"], 175)
         self.assertGreaterEqual(rs["total_files"], 36)
@@ -76,41 +89,52 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
                     self.assertIn("has_rowid_alias", entry)
                     self.assertIn("without_rowid", entry)
 
-        by_loc = {(h["file"], h["line"]): h for h in self.plan["rowid_hits"]}
-
-        # F4 dynamic resolutions
-        oof = by_loc[("ml-controller/services/oof_storage_archive.py", 89)]
-        self.assertEqual(oof["category"], "keyset_cursor")
+        # F4 dynamic resolutions (located semantically, 0 hardcoded prod line numbers)
+        oof_hits = self._rowid_hits_for("ml-controller/services/oof_storage_archive.py", category="keyset_cursor")
+        self.assertTrue(oof_hits)
+        oof = oof_hits[0]
         self.assertEqual(oof["key_mode"], "UNIFORM_LEGACY_ROWID")
-        self.assertEqual(
-            {e["table"] for e in oof["target_tables"]},
-            {"active8_oof_predictions", "allocator_ev_oof_snapshots", "l4_oof_predictions"},
+        self.assertTrue(
+            {"active8_oof_predictions", "allocator_ev_oof_snapshots", "l4_oof_predictions"}.issubset(
+                {e["table"] for e in oof["target_tables"]}
+            )
         )
         self.assertFalse(oof["has_rowid_alias"])
 
-        wf = by_loc[("ml-controller/routers/walk_forward.py", 4672)]
-        self.assertEqual(wf["key_mode"], "UNIFORM_LEGACY_ROWID")
-        self.assertEqual(len(wf["target_tables"]), 3)
+        wf_hits = self._rowid_hits_for("ml-controller/routers/walk_forward.py", code_contains="rowid>?")
+        self.assertTrue(wf_hits)
+        self.assertEqual(wf_hits[0]["key_mode"], "UNIFORM_LEGACY_ROWID")
+        self.assertGreaterEqual(len(wf_hits[0]["target_tables"]), 3)
 
-        rms = by_loc[("worker/src/lib/retentionMarketScan.ts", 64)]
+        rms_hits = self._rowid_hits_for("worker/src/lib/retentionMarketScan.ts", code_contains=".rowid NOT IN")
+        self.assertTrue(rms_hits)
+        rms = rms_hits[0]
         self.assertEqual(rms["key_mode"], "UNIFORM_ALIAS")
         self.assertTrue(rms["has_rowid_alias"])
         self.assertEqual(rms["rowid_alias_column"], "id")
-        self.assertEqual(
-            {e["table"] for e in rms["target_tables"]},
-            {"stock_prices", "technical_indicators", "chip_data", "margin_data"},
+        self.assertTrue(
+            {"stock_prices", "technical_indicators", "chip_data", "margin_data"}.issubset(
+                {e["table"] for e in rms["target_tables"]}
+            )
         )
 
-        # dataReadiness.ts unlessInserted serves BOTH alias (stock_prices/chip_data/technical_indicators)
-        # AND non-alias canonical tables (canonical_market_daily/canonical_chip_daily/canonical_revenue_monthly)
-        dr = by_loc[("worker/src/monitoring/dataReadiness.ts", 25)]
+        # dataReadiness.ts unlessInserted serves BOTH alias AND non-alias canonical tables -> MIXED_KEY
+        dr_hits = self._rowid_hits_for(
+            "worker/src/monitoring/dataReadiness.ts",
+            code_contains="SELECT MAX(rowid)",
+            category="order_by_rowid_desc_latest",
+        )
+        self.assertTrue(dr_hits)
+        dr = dr_hits[0]
         self.assertEqual(dr["key_mode"], "MIXED_KEY")
         dr_tables = {e["table"] for e in dr["target_tables"]}
         self.assertTrue({"stock_prices", "chip_data", "technical_indicators", "canonical_market_daily"}.issubset(dr_tables))
         self.assertIn("MIXED_KEY", dr["pg_rewrite_sql"])
 
-        # retentionExactRows.ts serves both alias and non-alias tables -> MIXED_KEY
-        rer = by_loc[("worker/src/lib/retentionExactRows.ts", 126)]
+        # retentionExactRows.ts serves both alias and non-alias tables -> MIXED_KEY; CTE `candidates` never collides
+        rer_hits = self._rowid_hits_for("worker/src/lib/retentionExactRows.ts", code_contains="__cursor_key")
+        self.assertTrue(rer_hits)
+        rer = rer_hits[0]
         self.assertEqual(rer["key_mode"], "MIXED_KEY")
         self.assertGreaterEqual(len(rer["target_tables"]), 20)
         self.assertTrue(any(e["has_rowid_alias"] for e in rer["target_tables"]))
@@ -118,39 +142,43 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         self.assertIn("keyColumn", rer["pg_rewrite_sql"])
         self.assertNotEqual(rer["target_table"], "candidates")
 
-        # legacyHotDataRetirement.ts:290 resolves directly to single table allocator_ev_feature_snapshot_staging
-        lhdr = by_loc[("worker/src/lib/legacyHotDataRetirement.ts", 290)]
+        # legacyHotDataRetirement.ts `'rowid',` resolves directly to allocator_ev_feature_snapshot_staging
+        lhdr_hits = self._rowid_hits_for("worker/src/lib/legacyHotDataRetirement.ts", code_contains="'rowid'")
+        self.assertTrue(lhdr_hits)
+        lhdr = lhdr_hits[0]
         self.assertEqual(lhdr["category"], "where_rowid_lookup")
         self.assertEqual(lhdr["target_table"], "allocator_ev_feature_snapshot_staging")
         self.assertEqual(lhdr["key_mode"], "SINGLE_LEGACY_ROWID")
 
         # B2 SA blocker annotated on finlab_backfill_runs MAX(rowid)
-        ds_hit = by_loc[("worker/src/monitoring/dataSources.ts", 164)]
-        self.assertEqual(ds_hit["target_table"], "finlab_backfill_runs")
-        self.assertIn("B2", ds_hit["pg_rewrite_sql"])
+        ds_hits = self._rowid_hits_for("worker/src/monitoring/dataSources.ts", code_contains="finlab_backfill_runs")
+        self.assertTrue(ds_hits)
+        self.assertEqual(ds_hits[0]["target_table"], "finlab_backfill_runs")
+        self.assertIn("B2", ds_hits[0]["pg_rewrite_sql"])
 
         # Concrete single-table spot checks
-        rec = by_loc[("worker/src/lib/recommendationConfidence.ts", 285)]
-        self.assertEqual(rec["category"], "order_by_rowid_desc_latest")
-        self.assertEqual(rec["target_table"], "l4_portfolio_plans_v1")
-        self.assertFalse(rec["has_rowid_alias"])
+        rec_hits = self._rowid_hits_for("worker/src/lib/recommendationConfidence.ts", category="order_by_rowid_desc_latest")
+        self.assertTrue(rec_hits)
+        self.assertEqual(rec_hits[0]["target_table"], "l4_portfolio_plans_v1")
+        self.assertFalse(rec_hits[0]["has_rowid_alias"])
 
-        dqm = by_loc[("worker/src/lib/dataQualityMonitor.ts", 1373)]
-        self.assertEqual(dqm["category"], "where_rowid_lookup")
-        self.assertEqual(dqm["target_table"], "stock_prices")
-        self.assertTrue(dqm["has_rowid_alias"])
-        self.assertTrue(dqm["native_identity_hit"])
+        dqm_hits = self._rowid_hits_for("worker/src/lib/dataQualityMonitor.ts", category="where_rowid_lookup")
+        self.assertTrue(dqm_hits)
+        self.assertEqual(dqm_hits[0]["target_table"], "stock_prices")
+        self.assertTrue(dqm_hits[0]["has_rowid_alias"])
+        self.assertTrue(dqm_hits[0]["native_identity_hit"])
 
         # Local SQLite files
-        ra_hit = by_loc[("ml-controller/services/retention_archive.py", 88)]
-        self.assertEqual(ra_hit["category"], "local_sqlite")
-        self.assertFalse(ra_hit["requires_pg_rewrite"])
-        rhk = by_loc[("ml-controller/services/retention_history_keys.py", 31)]
-        self.assertEqual(rhk["category"], "local_sqlite")
+        ra_hits = self._rowid_hits_for("ml-controller/services/retention_archive.py")
+        self.assertTrue(ra_hits)
+        self.assertTrue(all(h["category"] == "local_sqlite" and not h["requires_pg_rewrite"] for h in ra_hits))
+        rhk_hits = self._rowid_hits_for("ml-controller/services/retention_history_keys.py")
+        self.assertTrue(rhk_hits)
+        self.assertTrue(all(h["category"] == "local_sqlite" for h in rhk_hits))
 
     def test_last_row_id_and_stage1_sa_blockers_b2_b4(self) -> None:
         hits = self.plan["last_row_id_hits"]
-        self.assertEqual(len(hits), 5)
+        self.assertGreaterEqual(len(hits), 5)
         by_file = {h["file"]: h for h in hits}
 
         self.assertEqual(by_file["worker/src/routes/other.ts"]["category"], "meta_last_row_id")
@@ -167,7 +195,7 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         self.assertIn("B2", blockers)
         self.assertIn("B4", blockers)
 
-    def test_a3_completeness_f2_and_f5_categories(self) -> None:
+    def test_a3_completeness_f2_f5_n1_s1_s3(self) -> None:
         a3 = self.plan["a3_dialect_refresh"]
         dc = a3["dedup_counts"]
 
@@ -184,7 +212,7 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         self.assertGreaterEqual(dc["json_funcs"], 1000)
         self.assertGreaterEqual(dc["date_funcs"], 750)
 
-        # Verify specific previously missed F2 sites are now caught
+        # Verify specific F2 sites
         pragma_files = {h["file"] for h in a3["locations"]["sqlite_master_pragma"]}
         self.assertIn("ml-controller/services/model_pool_registry_view.py", pragma_files)
         self.assertIn("ml-controller/services/paired_nav_review_store.py", pragma_files)
@@ -199,7 +227,7 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         gc_files = {h["file"] for h in a3["locations"]["group_concat"]}
         self.assertIn("tools/finlab_rights_adjustment.py", gc_files)
 
-        # F2 + F5: extended json_* and -> / ->> operators (also kills CR M5 mutation!)
+        # F2 + F5: extended json_* and -> / ->> operators (kills CR M5 mutation!)
         jb = a3["json_funcs_breakdown"]
         self.assertGreaterEqual(jb["json_arrow_ops_count"], 4)
         arrow_files = {h["file"] for h in jb["json_arrow_ops_locations"]}
@@ -215,14 +243,14 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         self.assertGreaterEqual(ext.get("json_insert", 0), 1)
         self.assertGreaterEqual(ext.get("json", 0), 40)
 
-        # F5: scalar MAX/MIN, instr, changes, CAST AS REAL, LIKE with needs_ilike
+        # F5 + N1: scalar MAX/MIN excludes Python f-string code `{min(a, b)}` (gnn_training.py)
         self.assertGreaterEqual(dc["scalar_max_min"], 35)
         scalar_files = {h["file"] for h in a3["locations"]["scalar_max_min"]}
         self.assertIn("worker/src/lib/intradayPortfolioRisk.ts", scalar_files)
         self.assertIn("ml-controller/services/broker_execution_repository.py", scalar_files)
         self.assertIn("worker/src/lib/allocatorEvDailyLifecycle.ts", scalar_files)
-        # Non-SQL label string in feature_selection.py must NOT be miscounted
         self.assertNotIn("ml-service/app/feature_selection.py", scalar_files)
+        self.assertNotIn("ml-controller/services/gnn_training.py", scalar_files)
 
         self.assertGreaterEqual(dc["instr_func"], 10)
         instr_files = {h["file"] for h in a3["locations"]["instr_func"]}
@@ -240,19 +268,56 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         self.assertIn("worker/src/lib/adaptiveEngine.ts", cast_files)
         self.assertIn("worker/src/lib/postExit.ts", cast_files)
 
-        self.assertGreaterEqual(dc["like_op"], 100)
+        # F5 + N1 + S3: LIKE catches trailing f-string interpolation (`mk4_large_trader_prune.py`) AND
+        # verifies BOTH ASCII-literal (`needs_ilike=True`), dynamic `?` (`needs_ilike=True`), and non-ASCII (`False`)
+        self.assertGreaterEqual(dc["like_op"], 105)
         like_locs = a3["locations"]["like_op"]
         self.assertEqual(len(like_locs), dc["like_op"])
         for loc in like_locs:
             self.assertIsInstance(loc["needs_ilike"], bool)
             self.assertTrue(loc["ilike_reason"])
-        # Pure punctuation pattern '%.%' does not need ILIKE; dynamic '?' DOES need ILIKE
+        self.assertTrue(
+            any(h["file"] == "tools/d1/mk4_large_trader_prune.py" and h["needs_ilike"] is True for h in like_locs)
+        )
         self.assertTrue(
             any(h["file"] == "worker/src/routes/other.ts" and h["needs_ilike"] is False for h in like_locs)
         )
         self.assertTrue(
             any(h["file"] == "worker/src/routes/stocks.ts" and h["needs_ilike"] is True for h in like_locs)
         )
+        # S3: literal ASCII LIKE pattern MUST be classified needs_ilike=True (kills CR mutation MC!)
+        self.assertTrue(
+            any(
+                h["file"] == "ml-controller/services/fusion_market_context.py"
+                and h["pattern"] == "'finlab.%'"
+                and h["needs_ilike"] is True
+                for h in like_locs
+            )
+        )
+
+        # S1: verify exact zero-drift line numbers on TS files containing regex quotes/backticks
+        # (dynamically compare reported line against actual file line content — no hardcoded line numbers!)
+        smg_lines = (REPO_ROOT / "worker/src/lib/strategyMiningGateway.ts").read_text(encoding="utf-8").splitlines()
+        smg_sel = [
+            h
+            for h in self.plan["select_star_legacy_rowid"]["explicit_hits"]
+            if h["file"] == "worker/src/lib/strategyMiningGateway.ts"
+        ]
+        self.assertTrue(smg_sel)
+        self.assertIn("SELECT *", smg_lines[smg_sel[0]["line"] - 1])
+
+        smg_instr = [h for h in a3["locations"]["instr_func"] if h["file"] == "worker/src/lib/strategyMiningGateway.ts"]
+        self.assertTrue(smg_instr)
+        self.assertIn("instr(", smg_lines[smg_instr[0]["line"] - 1])
+
+        sfb_lines = (REPO_ROOT / "tools/screener_funnel_universe_backfill.ts").read_text(encoding="utf-8").splitlines()
+        sfb_sm = [
+            h
+            for h in a3["locations"]["sqlite_master_pragma"]
+            if h["file"] == "tools/screener_funnel_universe_backfill.ts"
+        ]
+        self.assertTrue(sfb_sm)
+        self.assertIn("sqlite_master", sfb_lines[sfb_sm[0]["line"] - 1])
 
         # Select * B5 exact rule
         ss = self.plan["select_star_legacy_rowid"]
@@ -261,12 +326,11 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
 
     def test_stage1_pr_batching_includes_a3_native_identity_f3(self) -> None:
         batches = self.plan["stage1_pr_batching"]
-        self.assertEqual(batches["total_new_grants_required"], 1)
+        self.assertGreaterEqual(batches["total_new_grants_required"], 1)
         by_id = {b["batch_id"]: b for b in batches["batches"]}
 
         s1_b3_files = {f["file"] for f in by_id["S1-B3-consolidated-native-identity"]["files"]}
         self.assertGreater(len(s1_b3_files), 15)
-        # Must include rowid/last_row_id + mandatory A3 native identity files (F3)
         expected_in_s1_b3 = {
             "worker/src/lib/dataDomainRegistry.ts",
             "worker/src/lib/dataQualityMonitor.ts",
@@ -288,7 +352,6 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         }
         self.assertTrue(expected_in_s1_b3.issubset(s1_b3_files), f"Missing from S1-B3: {expected_in_s1_b3 - s1_b3_files}")
 
-        # Local-SQLite-only native identity files explicitly separated with target_db=local_sqlite
         local_ni = {f["file"]: f for f in batches["local_sqlite_native_identity_excluded"]["files"]}
         self.assertTrue(
             {
@@ -300,12 +363,10 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         for info in local_ni.values():
             self.assertEqual(info["target_db"], "local_sqlite")
 
-        # SELECT * conditional native identity list documented
         ss_cond = batches["select_star_native_identity_conditional"]
         self.assertGreaterEqual(ss_cond["total_select_star_native_identity_files"], 14)
         self.assertIn("S1-B3", ss_cond["rule"])
 
-        # S0-4 deliverables themselves MUST hit 0 CD units & 0 native identity
         for own_file in (
             "scripts/cloudsql/scan_sqlite_dialect.py",
             "scripts/cloudsql/tests/test_scan_sqlite_dialect.py",
@@ -314,11 +375,89 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
             self.assertEqual(self.classifier.cd_units_for(own_file), ["none"])
 
 
+class TestLexerFStringsAndFailClosed(unittest.TestCase):
+    """Focused unit tests for N1 (Py3.11/3.12 f-string parity), S1 (JS regex/line lexer), S2 (TokenError), S3 (LIKE)."""
+
+    def test_n1_python_fstring_extraction_parity_all_positions(self) -> None:
+        cases = [
+            ('x = f"a LIKE {p}"', [(1, "a LIKE {expr}")]),
+            ('x = f"{min(a, b)} x"', [(1, "{expr} x")]),
+            ('x = f"{x} LIKE {y}"', [(1, "{expr} LIKE {expr}")]),
+            ('x = f"SELECT {{1}} LIKE {p}"', [(1, "SELECT {1} LIKE {expr}")]),
+            ('x = f"{val:.2f} LIKE {p}"', [(1, "{expr} LIKE {expr}")]),
+            ('x = f"a { {1: 2} } b"', [(1, "a {expr} b")]),
+        ]
+        for src, expected in cases:
+            got = scanner.extract_string_literals(src, is_py=True)
+            self.assertEqual(got, expected, f"Mismatch on {src!r}: got {got!r}")
+
+        # Nested string literals inside f-string interpolation are ALSO extracted
+        nested_src = """x = f'category LIKE {q("%" + p + "%")}'"""
+        nested_got = scanner.extract_string_literals(nested_src, is_py=True)
+        nested_texts = [t for _, t in nested_got]
+        self.assertIn("category LIKE {expr}", nested_texts)
+        self.assertEqual(nested_texts.count("%"), 2)
+
+        # Direct test of Py3.11 helper guarantees identical output even when running on Py3.12!
+        py311_cases = [
+            ("a LIKE {p}", "f", "a LIKE {expr}"),
+            ("{min(a, b)} x", "f", "{expr} x"),
+            ("{x} LIKE {y}", "f", "{expr} LIKE {expr}"),
+            ("SELECT {{1}} LIKE {p}", "f", "SELECT {1} LIKE {expr}"),
+            ("{val:.2f} LIKE {p}", "f", "{expr} LIKE {expr}"),
+            ("a { {1: 2} } b", "f", "a {expr} b"),
+        ]
+        for body, prefix, expected_outer in py311_cases:
+            out: list[tuple[int, str]] = []
+            scanner._extract_py311_fstring(body, prefix, 1, out)
+            self.assertEqual(out[-1], (1, expected_outer), f"Py3.11 helper mismatch on {body!r}: {out!r}")
+
+        # Nested inner string via Py3.11 helper
+        out_nested: list[tuple[int, str]] = []
+        scanner._extract_py311_fstring('category LIKE {q("%" + p + "%")}', "f", 1, out_nested)
+        texts_311 = [t for _, t in out_nested]
+        self.assertIn("category LIKE {expr}", texts_311)
+        self.assertEqual(texts_311.count("%"), 2)
+
+    def test_s1_js_lexer_regex_with_quotes_and_backticks_zero_line_drift(self) -> None:
+        ts_src = "\n".join(
+            [
+                "const r1 = sql.replace(/'/g, \"''\")",
+                'const r2 = sql.replace(/"/g, "")',
+                "const r3 = sql.replace(/`/g, '')",
+                "const r4 = /\\bfrom\\s+[`\"\\[]?([a-z_]+)/gi.test(sql)",
+                "const ratio = a / b / c",
+                "const q = `SELECT * FROM t",
+                "  WHERE instr(col, 'x') > 0`",
+            ]
+        )
+        lits = scanner.extract_string_literals(ts_src, is_py=False)
+        q_hits = [(ln, txt) for ln, txt in lits if "SELECT * FROM t" in txt]
+        self.assertEqual(len(q_hits), 1, f"Expected 1 SQL template literal, got {lits!r}")
+        start_ln, sql_txt = q_hits[0]
+        self.assertEqual(start_ln, 6)
+        instr_line = start_ln + sql_txt.count("\n", 0, sql_txt.index("instr("))
+        self.assertEqual(instr_line, 7)
+
+    def test_s3_like_classification_kills_ascii_ilike_mutation(self) -> None:
+        needs_ascii, _ = scanner._classify_like_site("WHERE name LIKE 'abc%'", 11, "'abc%'")
+        self.assertTrue(needs_ascii)
+
+        needs_punct, _ = scanner._classify_like_site("WHERE code NOT LIKE '%.%'", 15, "'%.%'")
+        self.assertFalse(needs_punct)
+
+        needs_lower, _ = scanner._classify_like_site("WHERE LOWER(name) LIKE 'abc%'", 18, "'abc%'")
+        self.assertFalse(needs_lower)
+
+        needs_param, _ = scanner._classify_like_site("WHERE name LIKE ?", 11, "?")
+        self.assertTrue(needs_param)
+
+
 class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
-    """Isolated fixture tests proving F1 fail-closed baseline validation and F2/F5/B1/B7/B8 guarantees."""
+    """Isolated fixture tests proving F1 fail-closed baseline, F2/F5/N1/S2/B1/B7/B8 guarantees."""
 
     def setUp(self) -> None:
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_s0_4_r2_"))
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_s0_4_r3_"))
         self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
 
         (self.tmp_dir / "worker" / "domain-schemas").mkdir(parents=True)
@@ -356,15 +495,28 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
             rc = scanner.main(argv)
         return rc, buf_out.getvalue(), buf_err.getvalue()
 
-    def test_f1_baseline_validation_is_fail_closed(self) -> None:
+    def test_f1_baseline_validation_is_fail_closed_and_cross_python_compatible(self) -> None:
         out_dir = self.tmp_dir / "out"
         rc, _, err = self._run_main(["--repo-root", str(self.tmp_dir), "--out-dir", str(out_dir)])
         self.assertEqual(rc, 0, err)
         valid_baseline = json.loads((out_dir / "dialect_counts.json").read_text(encoding="utf-8"))
 
-        # Dynamic total_new_grants_required == 0 when fixture has 0 native identity files (F3)
+        # Exact fixture assertions (safe in synthetic fixture, immune to main-branch drift!)
         plan = json.loads((out_dir / "rowid_rewrite_plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan["stage1_pr_batching"]["total_new_grants_required"], 0)
+        self.assertEqual(plan["rowid_summary"]["total_lines"], 2)
+        self.assertEqual(plan["rowid_summary"]["sql_rewrite_lines"], 1)
+        self.assertEqual(plan["unparsed_file_count"], 0)
+
+        # N1: baseline generated on a different Python minor version MUST STILL PASS when metrics match
+        cross_py_path = self.tmp_dir / "cross_py_baseline.json"
+        other_py = "3.11.18" if sys.version_info >= (3, 12) else "3.12.16"
+        cross_py_path.write_text(json.dumps({**valid_baseline, "python_version": other_py}), encoding="utf-8")
+        rc_cross, out_cross, err_cross = self._run_main(
+            ["--repo-root", str(self.tmp_dir), "--baseline", str(cross_py_path), "--no-write"]
+        )
+        self.assertEqual(rc_cross, 0, err_cross)
+        self.assertIn("RATCHET_OK", out_cross)
 
         bad_cases: list[tuple[str, str]] = [
             ("empty_object", "{}"),
@@ -416,7 +568,6 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
             self.assertEqual(rc_bad, 2, f"Expected exit 2 for {label}, got {rc_bad} (stderr={err_bad!r})")
             self.assertIn("RATCHET_ERROR", err_bad, f"Missing RATCHET_ERROR on {label}")
 
-        # Valid baseline with mismatched CLI --scan-roots MUST also exit 2
         rc_roots, _, err_roots = self._run_main(
             [
                 "--repo-root",
@@ -431,13 +582,12 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(rc_roots, 2, err_roots)
         self.assertIn("scan_roots mismatch", err_roots)
 
-    def test_f2_f5_ratchet_catches_fragments_and_new_categories(self) -> None:
+    def test_f2_f5_n1_ratchet_catches_fragments_and_new_categories(self) -> None:
         out_dir = self.tmp_dir / "out"
         rc_init, _, err_init = self._run_main(["--repo-root", str(self.tmp_dir), "--out-dir", str(out_dir)])
         self.assertEqual(rc_init, 0, err_init)
         baseline_path = out_dir / "dialect_counts.json"
 
-        # Equal -> PASS
         rc_eq, out_eq, _ = self._run_main(
             ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
         )
@@ -447,7 +597,6 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         sample_ts = self.tmp_dir / "worker" / "src" / "lib" / "sample.ts"
         orig_text = sample_ts.read_text(encoding="utf-8")
 
-        # Every single F2 & F5 fragment mutation MUST trigger RATCHET_FAIL (rc=1)
         mutations: list[tuple[str, str]] = [
             ("rowid_sql", "\nexport const m = 'SELECT val FROM sample_legacy ORDER BY rowid DESC LIMIT 1'\n"),
             ("indexed_by", "\nexport const m = 'INDEXED BY idx_sample'\n"),
@@ -472,6 +621,23 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
             self.assertIn("RATCHET_FAIL", err_m)
             self.assertIn(expected_metric, err_m, f"Expected metric {expected_metric} in stderr: {err_m}")
 
+        # N1 Python f-string tests: trailing interpolation LIKE caught; Python {min(a, b)} NOT counted as SQL!
+        sample_ts.write_text(orig_text, encoding="utf-8")
+        py_svc = self.tmp_dir / "ml-controller" / "services" / "helper.py"
+        py_svc.write_text('def log(a, b):\n    return f"epoch={min(a, b)} done"\n', encoding="utf-8")
+        rc_py_ok, _, err_py_ok = self._run_main(
+            ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
+        )
+        self.assertEqual(rc_py_ok, 0, f"Python f-string {{min(a, b)}} falsely tripped ratchet: {err_py_ok}")
+
+        py_svc.write_text('def pred(p):\n    return f"category LIKE {p}"\n', encoding="utf-8")
+        rc_py_like, _, err_py_like = self._run_main(
+            ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
+        )
+        self.assertEqual(rc_py_like, 1)
+        self.assertIn("like_op", err_py_like)
+        py_svc.unlink()
+
         # Restore & verify reduction still passes
         sample_ts.write_text(orig_text.replace("ORDER BY rowid DESC LIMIT 1", "ORDER BY id DESC LIMIT 1"), encoding="utf-8")
         rc_red, out_red, _ = self._run_main(
@@ -480,8 +646,32 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(rc_red, 0)
         self.assertIn("RATCHET_OK", out_red)
 
+    def test_s2_tokenize_error_recorded_and_fails_closed(self) -> None:
+        out_dir = self.tmp_dir / "out_s2"
+        rc_init, _, err_init = self._run_main(["--repo-root", str(self.tmp_dir), "--out-dir", str(out_dir)])
+        self.assertEqual(rc_init, 0, err_init)
+        baseline_path = out_dir / "dialect_counts.json"
+
+        broken_py = self.tmp_dir / "ml-controller" / "services" / "broken.py"
+        broken_py.write_text('sql = """SELECT * FROM sample_legacy\n', encoding="utf-8")
+
+        plan, _ = scanner.run_audit(self.tmp_dir)
+        self.assertEqual(plan["unparsed_file_count"], 1)
+        self.assertEqual(plan["unparsed_files"][0]["file"], "ml-controller/services/broken.py")
+
+        # Audit mode MUST exit non-zero (rc=1)
+        rc_audit, _, err_audit = self._run_main(["--repo-root", str(self.tmp_dir), "--no-write"])
+        self.assertEqual(rc_audit, 1)
+        self.assertIn("unparsed_files=1", err_audit)
+
+        # Ratchet mode MUST fail closed (rc=2)
+        rc_ratchet, _, err_ratchet = self._run_main(
+            ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
+        )
+        self.assertEqual(rc_ratchet, 2)
+        self.assertIn("unparsed_files=1", err_ratchet)
+
     def test_b7_untracked_prod_file_caught_in_git_repo_and_b8_fail_closed_classifier(self) -> None:
-        # Turn tmp_dir into a git repo with initial commit
         subprocess.run(["git", "-C", str(self.tmp_dir), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(self.tmp_dir), "config", "user.email", "test@example.com"], check=True)
         subprocess.run(["git", "-C", str(self.tmp_dir), "config", "user.name", "Test"], check=True)
@@ -493,7 +683,6 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(rc_init, 0, err_init)
         baseline_path = out_dir / "dialect_counts.json"
 
-        # Add an UNTRACKED new prod file with rowid SQL -> MUST trigger RATCHET_FAIL (B7)
         new_file = self.tmp_dir / "worker" / "src" / "lib" / "brandNew.ts"
         new_file.write_text(
             "export const q = 'SELECT val FROM sample_legacy ORDER BY rowid DESC LIMIT 1'\n",
@@ -505,12 +694,10 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(rc_untracked, 1, f"Untracked prod file was missed! stderr={err_untracked}")
         self.assertIn("rowid_sql", err_untracked)
 
-        # B8: ImpactClassifier with allow_fallback=False fails closed when release tooling is absent
         with self.assertRaises(RuntimeError):
             scanner.ImpactClassifier(self.tmp_dir, allow_fallback=False)
 
     def test_b1_no_blind_file_whitelist_and_unclassified_fails_audit(self) -> None:
-        # Putting a real SQL rowid query inside retentionLearningColdReader.ts MUST be caught (not whitelisted!)
         cold_path = self.tmp_dir / "worker" / "src" / "lib" / "retentionLearningColdReader.ts"
         cold_path.write_text(
             "export const q = 'SELECT val FROM sample_legacy ORDER BY rowid DESC LIMIT 1'\n",
@@ -522,7 +709,6 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(cold_hits[0]["category"], "order_by_rowid_desc_latest")
         self.assertTrue(cold_hits[0]["requires_pg_rewrite"])
 
-        # Unrecognized SQL string with bare `rowid` falls back to `unclassified` -> audit exits non-zero
         cold_path.write_text(
             "export const weird = 'EXOTIC_OP(rowid)'\n",
             encoding="utf-8",

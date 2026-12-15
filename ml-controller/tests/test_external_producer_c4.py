@@ -2796,6 +2796,7 @@ def test_f1b_job_main_callback_metadata_top_level_producers_all_four_states(monk
     from services.pipeline_input_events import InputDeferred
 
     _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", TEST_SOURCE_SHA)
     cohort_id = "active8-oof-v5-r33-2026-01-19-2026-11-27-tr60-te21"
     auth_ts = "2026-12-20T10:00:00+00:00"
     dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"

@@ -406,6 +406,52 @@ def test_modal_timeout_unreadable_is_not_pinned_for_30m_while_healthy_app_stays_
     assert calls_by_app == {"stockvision-ml": 2, "stockvision-strategy-mining": 1}
 
 
+def test_modal_mismatched_sha_is_not_cached_30m_recovers_after_rollout() -> None:
+    """CR F1: pre-rollout strategy-mining SHA must NOT be pinned for 30 m; clears on next 5 m poll."""
+    names = _load_inventory_names()
+    jobs_map = {name: _fake_job(name) for name in names}
+    fake_jobs = _FakeJobsClient(jobs_map)
+    calls_by_app: dict[str, int] = {"stockvision-ml": 0, "stockvision-strategy-mining": 0}
+    mining_sha = OTHER_SHA
+
+    async def rollout_modal(app_name: str):
+        calls_by_app[app_name] += 1
+        if app_name == "stockvision-strategy-mining":
+            return _modal_prov(mining_sha)
+        return _modal_prov(CTRL_SHA)
+
+    # t0: 30 s after controller traffic switch; strategy-mining still on previous SHA.
+    t0 = dt.datetime(2026, 12, 15, 7, 43, 0, tzinfo=dt.timezone.utc)
+    s1 = dc.snapshot(now=t0, jobs_client=fake_jobs, modal_reader=rollout_modal)
+    assert s1["aligned"] is False
+    by_app1 = {m["app"]: m for m in s1["modal"]}
+    assert by_app1["stockvision-ml"]["source_sha"] == CTRL_SHA
+    assert by_app1["stockvision-ml"]["read_at"] == "2026-12-15T07:43:00Z"
+    assert by_app1["stockvision-strategy-mining"]["source_sha"] == OTHER_SHA
+    assert by_app1["stockvision-strategy-mining"]["read_at"] == "2026-12-15T07:43:00Z"
+    assert calls_by_app == {"stockvision-ml": 1, "stockvision-strategy-mining": 1}
+
+    # strategy-mining finishes deploying 4 min later; at t0+5m it MUST re-read & recover to aligned=True,
+    # while already-aligned stockvision-ml stays served from the 30 m cache (0 extra calls).
+    mining_sha = CTRL_SHA
+    s2 = dc.snapshot(now=t0 + dt.timedelta(seconds=300), jobs_client=fake_jobs, modal_reader=rollout_modal)
+    assert s2["aligned"] is True
+    by_app2 = {m["app"]: m for m in s2["modal"]}
+    assert by_app2["stockvision-ml"]["read_at"] == "2026-12-15T07:43:00Z"
+    assert by_app2["stockvision-strategy-mining"]["source_sha"] == CTRL_SHA
+    assert by_app2["stockvision-strategy-mining"]["read_at"] == "2026-12-15T07:48:00Z"
+    assert calls_by_app == {"stockvision-ml": 1, "stockvision-strategy-mining": 2}
+
+    # At t0+10m: both apps are now aligned and cached for 30 m -> 0 extra Modal calls.
+    s3 = dc.snapshot(now=t0 + dt.timedelta(seconds=600), jobs_client=fake_jobs, modal_reader=rollout_modal)
+    assert s3["aligned"] is True
+    assert s3["read_at"] == "2026-12-15T07:53:00Z"
+    by_app3 = {m["app"]: m for m in s3["modal"]}
+    assert by_app3["stockvision-ml"]["read_at"] == "2026-12-15T07:43:00Z"
+    assert by_app3["stockvision-strategy-mining"]["read_at"] == "2026-12-15T07:48:00Z"
+    assert calls_by_app == {"stockvision-ml": 1, "stockvision-strategy-mining": 2}
+
+
 def test_route_auth_fail_closed_503_401_and_200(monkeypatch) -> None:
     import main as controller_main
 

@@ -439,7 +439,11 @@ async def async_snapshot(
             if cached_modal is not None:
                 m_cached_at, m_entry = cached_modal
                 m_elapsed = (current_now - m_cached_at).total_seconds()
-                if 0.0 <= m_elapsed < modal_cache_ttl:
+                if (
+                    0.0 <= m_elapsed < modal_cache_ttl
+                    and ctrl_sha is not None
+                    and m_entry.get("source_sha") == ctrl_sha
+                ):
                     cached_modal_by_app[app_name] = copy.deepcopy(m_entry)
                     continue
             apps_to_fetch.append(app_name)
@@ -450,11 +454,20 @@ async def async_snapshot(
         ]
         gathered = await asyncio.gather(jobs_task, *modal_tasks)
         jobs_list: list[dict[str, Any]] = gathered[0]
+        read_at_iso = _format_utc_iso(current_now)
         fetched_modal_by_app: dict[str, dict[str, Any]] = {}
         for app_name, entry in zip(apps_to_fetch, gathered[1:]):
-            fetched_modal_by_app[app_name] = entry
-            if entry.get("read") == "ok":
-                _MODAL_APP_CACHE[app_name] = (current_now, copy.deepcopy(entry))
+            entry_with_ts = dict(entry)
+            entry_with_ts["read_at"] = read_at_iso
+            fetched_modal_by_app[app_name] = entry_with_ts
+            # Only cache Modal provenance for 30 m when aligned with controller SHA (PR #668 CR F1):
+            # prevents pinning a transient pre-rollout strategy-mining SHA for 30 m after cutover.
+            if (
+                entry_with_ts.get("read") == "ok"
+                and ctrl_sha is not None
+                and entry_with_ts.get("source_sha") == ctrl_sha
+            ):
+                _MODAL_APP_CACHE[app_name] = (current_now, copy.deepcopy(entry_with_ts))
 
         modal_list: list[dict[str, Any]] = [
             cached_modal_by_app[app_name] if app_name in cached_modal_by_app else fetched_modal_by_app[app_name]
@@ -462,7 +475,7 @@ async def async_snapshot(
         ]
 
         payload: dict[str, Any] = {
-            "read_at": _format_utc_iso(current_now),
+            "read_at": read_at_iso,
             "controller": {"source_sha": ctrl_sha},
             "jobs": jobs_list,
             "modal": modal_list,

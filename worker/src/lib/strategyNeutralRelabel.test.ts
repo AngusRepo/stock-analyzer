@@ -2229,3 +2229,237 @@ test('CR r4 E2E: real multiStrategyPleRouter crowding change on 0193 new hit pas
   assert.equal(dryBody.days[0].status, 'below_floor')
   assert.equal(dryBody.days[1].status, 'ok')
 })
+
+test('CR r5 S21: position_weight/challenger_position_weight [0,1]/finite boundaries, zero-weight preservation, and per-symbol sum preservation', () => {
+  const mkCell = (overrides: Partial<StrategyLabelMatrixRowV4> = {}): StrategyLabelMatrixRowV4 => ({
+    signal_date: '2026-11-16',
+    symbol: '2330',
+    producer_run_id: 'prod-run-1',
+    strategy_id: 'strat_trend_alpha',
+    strategy_version: 'v1',
+    strategy_status: 'active',
+    alpha_bucket: 'trend',
+    family_id: 'trend_family',
+    production_owner: 1,
+    strategy_hit: 1,
+    pre_regime_setup_hit: 1,
+    regime_eligible: 1,
+    formal_veto_reason: null,
+    counterfactual_affinity: 60,
+    counterfactual_production_effect: 0,
+    weak_label: 0.6,
+    affinity: 60,
+    affinity_version: 'strategy-raw-quality-affinity-v1',
+    match_strength: 0.8,
+    threshold_margin: 0.2,
+    affinity_evidence_count: 3,
+    position_weight: 0.55,
+    challenger_affinity: 75,
+    challenger_affinity_version: STRATEGY_AFFINITY_CHALLENGER_VERSION,
+    challenger_position_weight: 0.52,
+    overlap: 0.15,
+    evaluable: 1,
+    evaluability_status: 'EVALUABLE',
+    unavailable_reason: null,
+    labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    strategy_registry_checksum: 'chk',
+    ...overrides,
+  })
+
+  // 0193 gains a new hit on 2330; 2454 has 2 active strategies (0.55/0.45) + 1 zero-weight strategy (0).
+  const origBase: StrategyLabelMatrixRowV4[] = [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      affinity: 0,
+      challenger_affinity: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+    }),
+    mkCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', position_weight: 0.55, challenger_position_weight: 0.52 }),
+    mkCell({ symbol: '2454', strategy_id: 'strat_flow_prod', position_weight: 0.45, challenger_position_weight: 0.48 }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_inactive_zero',
+      production_owner: 0,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      affinity: 0,
+      challenger_affinity: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+    }),
+  ]
+  const nextValid = (overrides: Record<string, Partial<StrategyLabelMatrixRowV4>> = {}): StrategyLabelMatrixRowV4[] => [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 1,
+      pre_regime_setup_hit: 1,
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: null,
+      affinity: 58,
+      challenger_affinity: 70,
+      position_weight: 0.4,
+      challenger_position_weight: 0.4,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_trend_alpha',
+      position_weight: 0.51,
+      challenger_position_weight: 0.49,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+      ...overrides.strat_trend_alpha,
+    }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_flow_prod',
+      position_weight: 0.49,
+      challenger_position_weight: 0.51,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+      ...overrides.strat_flow_prod,
+    }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_inactive_zero',
+      production_owner: 0,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      affinity: 0,
+      challenger_affinity: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+      ...overrides.strat_inactive_zero,
+    }),
+  ]
+
+  // Valid crowding shift (0 stays 0, sum stays 1.000, within round3 drift 0.001) -> PASS
+  const validRound3 = evaluateNeutralRelabelInvariants(origBase, nextValid({
+    strat_trend_alpha: { position_weight: 0.501, challenger_position_weight: 0.491 },
+    strat_flow_prod: { position_weight: 0.500, challenger_position_weight: 0.510 },
+  }))
+  assert.equal(validRound3.ok, true, JSON.stringify(validRound3.violations))
+
+  // M6 (>1), M6b (<0), M6c (NaN / Infinity) for both position_weight and challenger_position_weight.
+  // Keep companion unchanged so each assertion directly verifies the cell-level [0,1]/finite guard on strat_trend_alpha.
+  for (const field of ['position_weight', 'challenger_position_weight'] as const) {
+    const companionOrig = field === 'position_weight' ? 0.45 : 0.48
+    for (const [label, badVal] of [
+      ['gt_1', 1.05],
+      ['lt_0', -0.05],
+      ['nan', Number.NaN],
+      ['inf', Number.POSITIVE_INFINITY],
+    ] as const) {
+      const res = evaluateNeutralRelabelInvariants(origBase, nextValid({
+        strat_trend_alpha: { [field]: badVal },
+        strat_flow_prod: { [field]: companionOrig },
+      }))
+      assert.equal(res.ok, false, `${field} ${label} must abort`)
+      assert.ok(
+        res.violations.some((v) => v.startsWith(`field_changed_without_s0193_hit_change:2454:strat_trend_alpha:${field}:`)),
+        `${field} ${label} must trigger cell-level boundary violation: ${JSON.stringify(res.violations)}`,
+      )
+    }
+  }
+
+  // S21(a): originally zero-weight strategy changes 0 -> 0.05 (even while per-symbol sum stays 1.00) -> MUST ABORT
+  for (const field of ['position_weight', 'challenger_position_weight'] as const) {
+    const zeroToNonZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
+      strat_trend_alpha: { [field]: 0.50 },
+      strat_flow_prod: { [field]: 0.45 },
+      strat_inactive_zero: { [field]: 0.05 },
+    }))
+    assert.equal(zeroToNonZero.ok, false, `${field} 0->0.05 must abort even when sum stays 1.00`)
+    assert.ok((zeroToNonZero.violationCountsByField[field] ?? 0) >= 1)
+
+    // Symmetric zero-support check: originally >0 collapses to 0 (even while sum stays 1.00) -> MUST ABORT
+    const nonZeroToZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
+      strat_trend_alpha: { [field]: 1.00 },
+      strat_flow_prod: { [field]: 0 },
+    }))
+    assert.equal(nonZeroToZero.ok, false, `${field} >0->0 must abort even when sum stays 1.00`)
+    assert.ok((nonZeroToZero.violationCountsByField[field] ?? 0) >= 1)
+  }
+
+  // S21(b): per-symbol weight sum changes beyond round3 tolerance (all cells still in (0,1] & 0 stays 0) -> MUST ABORT
+  for (const field of ['position_weight', 'challenger_position_weight'] as const) {
+    const sumDrift = evaluateNeutralRelabelInvariants(origBase, nextValid({
+      strat_trend_alpha: { [field]: 0.60 },
+      strat_flow_prod: { [field]: 0.48 }, // sum 1.08 vs orig 1.00
+    }))
+    assert.equal(sumDrift.ok, false, `${field} sum 1.00->1.08 must abort`)
+    assert.ok((sumDrift.violationCountsByField[field] ?? 0) >= 1)
+    assert.ok(sumDrift.violations.some((v) => v.includes(`symbol_weight_sum_changed:2454:${field}`)))
+  }
+})
+
+test('CR r5 S20/S22 (HTTP): real ABORT day fails dry-run summary (not below_floor), and all-below_floor fails summary (ok_days=0)', async () => {
+  const f = await seedNeutralRelabelFixture({ releasedFloor: '2026-10-31' })
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer test-service-token',
+    'X-Confirm-Strategy-Learning': 'true',
+  }
+
+  // S20 (mixed batch: 1 below_floor + 1 ok + 1 real ABORT -> ok_days=1, aborted_days=1, success=false; kills M8b & M11b)
+  const mixedRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: ['2026-10-30', f.signalDate, '2026-11-19'], dry_run: true }),
+  }, f.env)
+  assert.equal(mixedRes.status, 200)
+  const mixedBody = await mixedRes.json() as any
+  assert.equal(mixedBody.success, false, 'HTTP dry_run must fail when any real ABORT day is present')
+  assert.equal(mixedBody.totals.days, 3)
+  assert.equal(mixedBody.totals.ok_days, 1)
+  assert.equal(mixedBody.totals.below_floor_days, 1)
+  assert.equal(mixedBody.totals.aborted_days, 1)
+  assert.deepEqual(mixedBody.below_floor_dates, ['2026-10-30'])
+  assert.equal(mixedBody.days[0].status, 'below_floor')
+  assert.equal(mixedBody.days[1].status, 'ok')
+  assert.equal(mixedBody.days[2].status, 'aborted')
+  assert.match(String(mixedBody.days[2].abort_reason), /^neutral_relabel_/)
+
+  // S22 (all dates below_floor -> ok_days=0, aborted_days=0 -> success MUST be false)
+  const allBelowRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: ['2026-10-30'], dry_run: true }),
+  }, f.env)
+  assert.equal(allBelowRes.status, 200)
+  const allBelowBody = await allBelowRes.json() as any
+  assert.equal(allBelowBody.success, false, 'HTTP dry_run must not report success when all dates are below_floor')
+  assert.equal(allBelowBody.totals.ok_days, 0)
+  assert.equal(allBelowBody.totals.below_floor_days, 1)
+  assert.equal(allBelowBody.totals.aborted_days, 0)
+  assert.deepEqual(allBelowBody.below_floor_dates, ['2026-10-30'])
+
+  // Real invariant violation ABORT (tamper stored non-0193 affinity on 2454) -> aborted, NOT below_floor
+  f.learningSql.prepare(`
+    UPDATE strategy_label_matrix_v4
+       SET affinity = affinity + 25
+     WHERE signal_date = ? AND symbol = '2454' AND strategy_id != ?
+  `).run(f.signalDate, STRATEGY_0193_ID)
+  const invRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: ['2026-10-30', f.signalDate], dry_run: true }),
+  }, f.env)
+  assert.equal(invRes.status, 200)
+  const invBody = await invRes.json() as any
+  assert.equal(invBody.success, false)
+  assert.equal(invBody.totals.ok_days, 0)
+  assert.equal(invBody.totals.below_floor_days, 1)
+  assert.equal(invBody.totals.aborted_days, 1)
+  assert.deepEqual(invBody.below_floor_dates, ['2026-10-30'])
+  assert.equal(invBody.days[1].status, 'aborted')
+  assert.match(String(invBody.days[1].abort_reason), /^neutral_relabel_invariant_violation:/)
+})

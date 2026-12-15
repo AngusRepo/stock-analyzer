@@ -534,10 +534,21 @@ export function evaluateNeutralRelabelInvariants(
     if (violations.length < maxSamples) violations.push(msg)
   }
 
+  const rawWeight = (value: unknown): number => (value == null || value === '' ? 0 : Number(value))
   const origByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  for (const row of originalMatrix) origByKey.set(cellKey(row), normalizeMatrixRow(row))
+  const origRawByKey = new Map<string, StrategyLabelMatrixRowV4>()
+  for (const row of originalMatrix) {
+    const key = cellKey(row)
+    origRawByKey.set(key, row)
+    origByKey.set(key, normalizeMatrixRow(row))
+  }
   const nextByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  for (const row of recomputedMatrix) nextByKey.set(cellKey(row), normalizeMatrixRow(row))
+  const nextRawByKey = new Map<string, StrategyLabelMatrixRowV4>()
+  for (const row of recomputedMatrix) {
+    const key = cellKey(row)
+    nextRawByKey.set(key, row)
+    nextByKey.set(key, normalizeMatrixRow(row))
+  }
 
   if (origByKey.size !== nextByKey.size) {
     pushViolation(`grid_size_mismatch:orig=${origByKey.size}:next=${nextByKey.size}`)
@@ -642,12 +653,50 @@ export function evaluateNeutralRelabelInvariants(
   const noEvidenceStrategyIds = options.noEvidenceStrategyIds ?? new Set<string>()
   const dayLevelOverlapStrategies = new Set<string>()
   const dayLevelPositionWeightStrategies = new Set<string>()
+  const symbolWeightSums = new Map<string, {
+    origPos: number
+    nextPos: number
+    activePosCount: number
+    posChanged: boolean
+    origCh: number
+    nextCh: number
+    activeChCount: number
+    chChanged: boolean
+  }>()
 
   // Invariant 3: on symbols where 0193 hit did NOT change, other fields must not change.
   for (const [key, orig] of origByKey.entries()) {
     const next = nextByKey.get(key)
     if (!next) continue
     if (s0193HitChangedSymbols.has(orig.symbol)) continue
+
+    const rawOrig = origRawByKey.get(key) ?? orig
+    const rawNext = nextRawByKey.get(key) ?? next
+    const origPosRaw = rawWeight(rawOrig.position_weight)
+    const nextPosRaw = rawWeight(rawNext.position_weight)
+    const origChRaw = rawWeight(rawOrig.challenger_position_weight)
+    const nextChRaw = rawWeight(rawNext.challenger_position_weight)
+
+    let symSums = symbolWeightSums.get(orig.symbol)
+    if (!symSums) {
+      symSums = {
+        origPos: 0,
+        nextPos: 0,
+        activePosCount: 0,
+        posChanged: false,
+        origCh: 0,
+        nextCh: 0,
+        activeChCount: 0,
+        chChanged: false,
+      }
+      symbolWeightSums.set(orig.symbol, symSums)
+    }
+    symSums.origPos += origPosRaw
+    symSums.nextPos += nextPosRaw
+    if (origPosRaw > 0 || nextPosRaw > 0) symSums.activePosCount += 1
+    symSums.origCh += origChRaw
+    symSums.nextCh += nextChRaw
+    if (origChRaw > 0 || nextChRaw > 0) symSums.activeChCount += 1
 
     const isS0193NeutralNoHitFlip = orig.strategy_id === STRATEGY_0193_ID
       && orig.evaluable === 0
@@ -704,18 +753,25 @@ export function evaluateNeutralRelabelInvariants(
       }
     }
 
-    // CR r4 F1 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
-    // position_weight and challenger_position_weight ONLY when s0193HitChangedSymbols.size > 0.
+    // CR r4 F1 + r5 S21 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
+    // position_weight and challenger_position_weight ONLY when s0193HitChangedSymbols.size > 0,
+    // new value is finite in [0, 1], zero-weight support is preserved (0 stays 0; >0 stays >0),
+    // and per-symbol weight sum is preserved within round3 tolerance.
     // On days with 0 0193 hit changes, both remain 100% strict (any change aborts).
     for (const [pwField, pwOrig, pwNext] of [
-      ['position_weight', orig.position_weight, next.position_weight],
-      ['challenger_position_weight', orig.challenger_position_weight, next.challenger_position_weight],
+      ['position_weight', origPosRaw, nextPosRaw],
+      ['challenger_position_weight', origChRaw, nextChRaw],
     ] as const) {
-      if (!sameNumber(pwOrig, pwNext)) {
+      if (!Number.isFinite(pwOrig) || !Number.isFinite(pwNext) || !sameNumber(pwOrig, pwNext)) {
+        if (pwField === 'position_weight') symSums.posChanged = true
+        else symSums.chChanged = true
+        const zeroWeightPreserved = !sameNumber(pwOrig, 0) && !sameNumber(pwNext, 0)
         const allowedDayPositionWeight = s0193HitChangedSymbols.size > 0
+          && Number.isFinite(pwOrig)
           && Number.isFinite(pwNext)
           && pwNext >= 0
           && pwNext <= 1
+          && zeroWeightPreserved
         if (allowedDayPositionWeight) {
           dayLevelPositionWeightStrategies.add(next.strategy_id)
         } else {
@@ -739,6 +795,30 @@ export function evaluateNeutralRelabelInvariants(
           `field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:overlap:${orig.overlap}->${next.overlap}`,
           'overlap',
         )
+      }
+    }
+  }
+
+  // CR r5 S21: per-symbol weight sum preservation for non-0193-hit symbols whose weights shifted.
+  if (s0193HitChangedSymbols.size > 0) {
+    for (const [symbol, sums] of symbolWeightSums.entries()) {
+      if (sums.posChanged) {
+        const maxDelta = sums.origPos === 0 ? 1e-6 : Math.max(0.002, sums.activePosCount * 0.001 + 1e-6)
+        if (!Number.isFinite(sums.nextPos) || Math.abs(sums.nextPos - sums.origPos) > maxDelta) {
+          pushViolation(
+            `symbol_weight_sum_changed:${symbol}:position_weight:${sums.origPos.toFixed(4)}->${sums.nextPos.toFixed(4)}`,
+            'position_weight',
+          )
+        }
+      }
+      if (sums.chChanged) {
+        const maxDelta = sums.origCh === 0 ? 1e-6 : Math.max(0.002, sums.activeChCount * 0.001 + 1e-6)
+        if (!Number.isFinite(sums.nextCh) || Math.abs(sums.nextCh - sums.origCh) > maxDelta) {
+          pushViolation(
+            `symbol_weight_sum_changed:${symbol}:challenger_position_weight:${sums.origCh.toFixed(4)}->${sums.nextCh.toFixed(4)}`,
+            'challenger_position_weight',
+          )
+        }
       }
     }
   }

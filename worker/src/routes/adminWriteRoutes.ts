@@ -1463,9 +1463,9 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
       .map((day) => day.signal_date)
     const totals = {
       days: days.length,
-      ok_days: days.filter((day) => day.ok).length,
+      ok_days: days.filter((day) => day.ok && !day.aborted).length,
       below_floor_days: belowFloorDates.length,
-      aborted_days: days.filter((day) => day.aborted && !isNeutralRelabelBelowFloorReport(day)).length,
+      aborted_days: days.filter((day) => (day.aborted || !day.ok) && !isNeutralRelabelBelowFloorReport(day)).length,
       chunk_count: days.reduce((sum, day) => sum + day.chunk_count, 0),
       r2_read_bytes: days.reduce((sum, day) => sum + day.r2_read_bytes, 0),
       recomputed_cells: days.reduce((sum, day) => sum + day.recomputed_cells, 0),
@@ -1476,7 +1476,7 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
       estimated_write_rows: days.reduce((sum, day) => sum + day.estimated_write_rows.total, 0),
     }
     return c.json({
-      success: days.length > 0 && totals.aborted_days === 0,
+      success: days.length > 0 && totals.aborted_days === 0 && totals.ok_days > 0,
       mode: 'dry_run',
       operation: 'relabel',
       signal_dates: signalDates,

@@ -879,3 +879,60 @@ test('CR r4 below_floor & F1/F2 reporting: below-floor date classified as below_
   assert.match(decoratedMd, /position_weight=\[strat_flow_prod, strat_trend_alpha\]/)
   assert.match(decoratedMd, /total=`35` \(affinity=30, weak_label=5\)/)
 })
+
+test('CR r5 S20/S22 (CLI): real ABORT day fails summary (not classified below_floor), and all-below_floor fails summary (ok_days=0)', async () => {
+  const f = await seedCliDryRunFixture({ signalDate: '2026-11-18', includeAtomicSource: true })
+  f.learningSql.prepare(`
+    INSERT INTO learning_retention_releases_v1 (
+      artifact_id, checksum, dataset_id, row_count, released_at
+    ) VALUES (?, ?, 'strategy_decision_log:released_floor', 1, '2026-11-01T00:00:00Z')
+  `).run('released-floor:strategy_decision_log:2026-10-31', 'a'.repeat(64))
+
+  // S20: mixed batch [below_floor, ok, real ABORT] -> ok_days=1, aborted_days=1, ok=false (kills M8b & M10)
+  const mixedSummary = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-10-30', '2026-11-18', '2026-11-19'],
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'),
+  })
+  assert.equal(mixedSummary.ok, false, 'CLI summary must fail when any real ABORT day is present')
+  assert.equal(mixedSummary.totals.days, 3)
+  assert.equal(mixedSummary.totals.ok_days, 1)
+  assert.equal(mixedSummary.totals.below_floor_days, 1)
+  assert.equal(mixedSummary.totals.aborted_days, 1)
+  assert.deepEqual(mixedSummary.below_floor_dates, ['2026-10-30'])
+  assert.equal(mixedSummary.days[0].status, 'below_floor')
+  assert.equal(mixedSummary.days[1].status, 'ok')
+  assert.equal(mixedSummary.days[2].status, 'aborted')
+  assert.match(String(mixedSummary.days[2].abort_reason), /^neutral_relabel_/)
+  assert.match(formatDryRunMarkdown(mixedSummary), /\*\*Overall\*\*: `ABORTED`/)
+
+  // S22: all dates below_floor -> ok_days=0, aborted_days=0 -> ok MUST be false (never PASS)
+  const allBelowSummary = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-10-30'],
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'),
+  })
+  assert.equal(allBelowSummary.ok, false, 'CLI summary must not report PASS when all dates are below_floor')
+  assert.equal(allBelowSummary.totals.ok_days, 0)
+  assert.equal(allBelowSummary.totals.below_floor_days, 1)
+  assert.equal(allBelowSummary.totals.aborted_days, 0)
+  assert.deepEqual(allBelowSummary.below_floor_dates, ['2026-10-30'])
+  assert.match(formatDryRunMarkdown(allBelowSummary), /\*\*Overall\*\*: `ABORTED`/)
+
+  // Real invariant violation ABORT (tamper stored non-0193 affinity on 2454) -> aborted, NOT below_floor
+  f.learningSql.prepare(`
+    UPDATE strategy_label_matrix_v4
+       SET affinity = affinity + 25
+     WHERE signal_date = '2026-11-18' AND symbol = '2454' AND strategy_id != '0193'
+  `).run()
+  const invSummary = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-10-30', '2026-11-18'],
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'),
+  })
+  assert.equal(invSummary.ok, false)
+  assert.equal(invSummary.totals.ok_days, 0)
+  assert.equal(invSummary.totals.below_floor_days, 1)
+  assert.equal(invSummary.totals.aborted_days, 1)
+  assert.deepEqual(invSummary.below_floor_dates, ['2026-10-30'])
+  assert.equal(invSummary.days[1].status, 'aborted')
+  assert.match(String(invSummary.days[1].abort_reason), /^neutral_relabel_invariant_violation:/)
+  assert.match(formatDryRunMarkdown(invSummary), /\*\*Overall\*\*: `ABORTED`/)
+})

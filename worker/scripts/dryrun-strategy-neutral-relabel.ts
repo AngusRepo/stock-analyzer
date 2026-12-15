@@ -675,7 +675,7 @@ export async function runLocalNeutralRelabelDryRun(
     }
     return {
       mode: 'local_readonly_dry_run',
-      ok: !freezeWindowAborted && skippedDates.length === 0 && days.length > 0 && totals.aborted_days === 0,
+      ok: !freezeWindowAborted && skippedDates.length === 0 && days.length > 0 && totals.aborted_days === 0 && totals.ok_days > 0,
       freeze_window_aborted: freezeWindowAborted,
       abort_reason: freezeWindowAborted ? LEARNING_FREEZE_WINDOW_ABORT_REASON : null,
       r2_transport: options.r2Transport ?? 'injected',

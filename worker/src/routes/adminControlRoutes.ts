@@ -1371,6 +1371,14 @@ async function handleSchedulerCallback(c: any) {
       duration_ms: 0, run_id: callbackRunId, run_date: callbackRunDate,
     })
   }
+  if (
+    body.task === 'pipeline'
+    && body.sequence_adj_open_null
+    && (body.status === 'success' || body.status === 'triggered')
+  ) {
+    const { notifySequenceAdjOpenNullIfNeeded } = await import('../lib/sequenceAdjOpenNullAlert')
+    await notifySequenceAdjOpenNullIfNeeded(c.env, body.sequence_adj_open_null, callbackRunDate)
+  }
   if (body.task === 'finlab-v4-backfill' && ['success', 'error', 'skipped'].includes(String(body.status)) && callbackRunDate) {
     const dispatchAttempt = Number(
       body.dispatch_attempt

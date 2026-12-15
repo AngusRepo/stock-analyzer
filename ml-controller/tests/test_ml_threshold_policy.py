@@ -169,12 +169,15 @@ def test_candidate_gate_requires_delta_cap_artifact_parameter():
     assert "ml_threshold_policy missing delta_cap artifact parameter" in result["blockers"]
 
 
-def test_payload_builder_prefers_run_date_scoped_adaptive_params(monkeypatch):
+def test_payload_builder_reads_base_adaptive_params_key_ignoring_dated_keys(monkeypatch):
+    seen: list[str] = []
+
     def fake_get_json(key, default=None, timeout=30.0):
+        seen.append(key)
         if key == "ml:adaptive_params:2026-07-04":
             return _adaptive("2026-07-04", delta=0.04)
         if key == "ml:adaptive_params":
-            return _adaptive("2026-07-05", delta=0.01)
+            return _adaptive("2026-10-07", delta=0.01)
         return default
 
     monkeypatch.setattr(payload_builder.kv_client, "get_json", fake_get_json)
@@ -182,67 +185,94 @@ def test_payload_builder_prefers_run_date_scoped_adaptive_params(monkeypatch):
 
     params = payload_builder.load_effective_adaptive_params(run_date="2026-07-04")
 
-    assert params["confidence_delta"] == 0.04
-    assert params["runtime_source_key"] == "ml:adaptive_params:2026-07-04"
+    assert params["confidence_delta"] == 0.01
+    assert params["runtime_source_key"] == "ml:adaptive_params"
+    assert [k for k in seen if k.startswith("ml:adaptive_params")] == ["ml:adaptive_params"]
 
 
-def test_payload_builder_prefers_recent_scoped_adaptive_params_before_stale_global(monkeypatch):
-    seen: list[str] = []
+def test_payload_builder_adaptive_kv_get_count_is_two_and_payload_bit_identical(monkeypatch):
+    import json
+    from services.adaptive import resolve_adaptive_params_for_regime
+
+    base_raw = {
+        **_adaptive("2026-10-07", delta=0.01),
+        "regime_overrides": {
+            "bull": {"confidence_delta": 0.03},
+        },
+    }
+    seen_all: list[str] = []
 
     def fake_get_json(key, default=None, timeout=30.0):
-        if key.startswith("ml:adaptive_params"):
-            seen.append(key)
-        if key == "ml:adaptive_params:2026-07-06":
-            return _adaptive("2026-07-06", delta=0.06)
+        seen_all.append(key)
         if key == "ml:adaptive_params":
-            return _adaptive("2026-06-26", delta=0.01)
+            return json.loads(json.dumps(base_raw))
+        if key == "market_regime_state":
+            return {
+                "schema_version": "market-regime-state-v1",
+                "label": "bull_market",
+                "computed_at": "2026-12-10T01:00:00Z",
+            }
         return default
 
+    def fake_get(key, *args, **kwargs):
+        seen_all.append(key)
+        return None
+
     monkeypatch.setattr(payload_builder.kv_client, "get_json", fake_get_json)
-    monkeypatch.setattr(payload_builder.kv_client, "get", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(payload_builder.kv_client, "get", fake_get)
 
-    params = payload_builder.load_effective_adaptive_params(run_date="2026-07-07")
+    params_with_date = payload_builder.load_effective_adaptive_params(run_date="2026-12-10")
 
-    assert params["confidence_delta"] == 0.06
-    assert params["runtime_source_key"] == "ml:adaptive_params:2026-07-06"
-    # The first wave is probed together; nothing past the wave with the hit is read.
-    assert sorted(seen) == [f"ml:adaptive_params:2026-07-0{day}" for day in (4, 5, 6, 7)]
-    assert "ml:adaptive_params" not in seen
+    # Card #662: drops from 10 KV GETs (8 dated 404s + 1 base + 1 market_regime_state) to 2.
+    assert seen_all == ["ml:adaptive_params", "market_regime_state"]
+    assert len(seen_all) == 2
+    assert not any(k.startswith("ml:adaptive_params:") for k in seen_all)
+
+    expected = resolve_adaptive_params_for_regime(json.loads(json.dumps(base_raw)), "bull")
+    expected["runtime_source_key"] = "ml:adaptive_params"
+    assert json.dumps(params_with_date, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+    seen_all.clear()
+    params_no_date = payload_builder.load_effective_adaptive_params(run_date=None)
+    assert seen_all == ["ml:adaptive_params", "market_regime_state"]
+    assert json.dumps(params_with_date, sort_keys=True) == json.dumps(params_no_date, sort_keys=True)
 
 
-def test_payload_builder_adaptive_waves_keep_candidate_order_and_observation_reads(monkeypatch):
+def test_payload_builder_base_adaptive_read_preserves_observation_scope_and_fails_closed(monkeypatch):
     import threading
-    from services.verified_read_observation import verified_read_observation
+    from services.verified_read_observation import observation_active, verified_read_observation
 
-    older_ready = threading.Event()
-    seen: list[str] = []
+    caller_thread_id = threading.current_thread().ident
+    observed_states: list[tuple[str, int | None, bool]] = []
 
     def fake_get_json(key, default=None, timeout=30.0):
         if key.startswith("ml:adaptive_params"):
-            seen.append(key)
-        if key == "ml:adaptive_params:2026-07-02":
-            older_ready.wait(timeout=5)  # the newer key answers last
-            return _adaptive("2026-07-02", delta=0.02)
-        if key == "ml:adaptive_params:2026-07-01":
-            older_ready.set()
-            return _adaptive("2026-07-01", delta=0.01)
+            observed_states.append((key, threading.current_thread().ident, observation_active()))
         if key == "ml:adaptive_params":
-            return _adaptive("2026-06-26", delta=0.09)
+            return _adaptive("2026-10-07", delta=0.09)
+        if key == "ml:adaptive_params:2026-07-07":
+            return _adaptive("2026-07-07", delta=0.02)
         return default
 
     monkeypatch.setattr(payload_builder.kv_client, "get_json", fake_get_json)
     monkeypatch.setattr(payload_builder.kv_client, "get", lambda *_args, **_kwargs: None)
 
-    params = payload_builder.load_effective_adaptive_params(run_date="2026-07-07")
-    assert params["runtime_source_key"] == "ml:adaptive_params:2026-07-02"
-    assert len(seen) == 8 and "ml:adaptive_params" not in seen
-
-    # Inside a UI observation scope reads stay sequential and stop at the first hit.
-    seen.clear(); older_ready.set()
     with verified_read_observation():
         params = payload_builder.load_effective_adaptive_params(run_date="2026-07-07")
-    assert params["runtime_source_key"] == "ml:adaptive_params:2026-07-02"
-    assert seen == [f"ml:adaptive_params:2026-07-0{day}" for day in (7, 6, 5, 4, 3, 2)]
+
+    assert params["runtime_source_key"] == "ml:adaptive_params"
+    assert params["confidence_delta"] == 0.09
+    assert observed_states == [("ml:adaptive_params", caller_thread_id, True)]
+
+    # Fail closed if the base key is missing, even if a dated key exists.
+    def fake_missing_base(key, default=None, timeout=30.0):
+        if key == "ml:adaptive_params:2026-07-07":
+            return _adaptive("2026-07-07", delta=0.02)
+        return default
+
+    monkeypatch.setattr(payload_builder.kv_client, "get_json", fake_missing_base)
+    with pytest.raises(RuntimeError, match="adaptive params missing: ml:adaptive_params"):
+        payload_builder.load_effective_adaptive_params(run_date="2026-07-07")
 
 
 def test_policy_loader_prefers_run_date_scoped_snapshot():

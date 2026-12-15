@@ -39,7 +39,18 @@ VERSION = "12.3.0"
 RUNTIME_VERSION = "ml-controller-mvc-refactor-2026-04-25"
 CONTROL_PLANE_VERSION = "control-plane-cutover-2026-04-25"
 
-app = FastAPI(title="StockVision ML Controller", version=VERSION)
+_CONTROLLER_TOKEN = os.environ.get("ML_CONTROLLER_SECRET", "")
+_ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
+_IS_CLOUD_RUNTIME = bool(os.environ.get("K_SERVICE") or os.environ.get("CLOUD_RUN_JOB"))
+_DISABLE_PUBLIC_DOCS = _ENVIRONMENT == "production" or _IS_CLOUD_RUNTIME
+
+app = FastAPI(
+    title="StockVision ML Controller",
+    version=VERSION,
+    docs_url=None if _DISABLE_PUBLIC_DOCS else "/docs",
+    redoc_url=None if _DISABLE_PUBLIC_DOCS else "/redoc",
+    openapi_url=None if _DISABLE_PUBLIC_DOCS else "/openapi.json",
+)
 
 
 def _cors_origins() -> list[str]:
@@ -65,9 +76,6 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
-
-_CONTROLLER_TOKEN = os.environ.get("ML_CONTROLLER_SECRET", "")
-_ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
 
 
 async def verify_token(request: Request) -> None:

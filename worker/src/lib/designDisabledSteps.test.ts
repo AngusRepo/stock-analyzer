@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { DAILY_REPORT_RETIRED_DESIGN_DISABLED, LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
+import {
+  DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+  LINUCB_RETIRED_DESIGN_DISABLED,
+  META_LEARNING_RETIRED_DESIGN_DISABLED,
+  OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  R33_MONTHLY_PROMOTION_DESIGN_DISABLED,
+  isDesignDisabledSummary,
+} from './designDisabledSteps'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { schedulerSkipAttentionReason } from './schedulerStatus'
 import { finalizeStrategyLearningEvidenceV5 } from './strategyLearning'
@@ -42,6 +49,15 @@ test('Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): the skip receipt 
   assert.equal(isDesignDisabledSummary(retired), true)
   assert.equal(schedulerSkipAttentionReason({ task: 'daily-report', status: 'skipped', summary: retired } as any), null)
   assert.match(String(schedulerSummaryZh('daily-report', retired)), /每日報告已退役/)
+})
+
+test('Meta-learning shadow retired (Wei 12/13, board#656): the skip receipt is design-disabled, not an attention skip', () => {
+  const retired = `${META_LEARNING_RETIRED_DESIGN_DISABLED}; meta-learning-shadow does not run in the post-close chain`
+    + '; run_date=2026-12-13 run_scope=live_canonical'
+  assert.equal(isDesignDisabledSummary(retired), true)
+  assert.equal(isDesignDisabledSummary(`note=${META_LEARNING_RETIRED_DESIGN_DISABLED}`), false, 'a mention is not the receipt')
+  assert.equal(schedulerSkipAttentionReason({ task: 'meta-learning-shadow', status: 'skipped', summary: retired } as any), null)
+  assert.match(String(schedulerSummaryZh('meta-learning-shadow', retired)), /元學習影子已退役/)
 })
 
 const cachedBeforePolicy = {

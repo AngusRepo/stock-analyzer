@@ -230,6 +230,127 @@ void (async () => {
     serving_version_coverage: { ...coverage, label_lag_sample: null } } } }, '2026-12-01')
   assert(Object.keys(noSample).length === 0, 'a wait without a label lag sample stays unbounded')
   assert(Object.keys(await rollingIcMaturity(undefined, dec1, '2026-12-01')).length === 0, 'no KV, no bound')
+
+  // P1-4 (HC-05): Exact 2026-12-07..12-10 S9 9-model replay — ExtraTrees has own lag sample (11/27->12/04 = 5 sessions),
+  // 8 brand-new names borrow cohort_label_lag_sample with early upper bound peer_lag + 2 (= 7 sessions).
+  const noHolidayKv = { get: async () => null } as unknown as KVNamespace
+  const peerLagSample = { prediction_date: '2026-11-27', known_date: '2026-12-04', peer_model: 'ExtraTrees' }
+  const s9NewNames = ['ALSTM', 'LightGBM_MKT0', 'ExtraTrees_MKT0', 'PatchTST', 'iTransformer', 'TimeXer', 'TabM_MKT9', 'GraphSAGE']
+  const s9Payload: { per_model_ic: Record<string, any> } = {
+    per_model_ic: {
+      ExtraTrees: {
+        status: 'insufficient_samples',
+        root_cause: 'awaiting_labels_for_serving_version',
+        n_samples: 0,
+        n_dates: 0,
+        evaluation_contract: { min_dates: 10 },
+        serving_version_coverage: {
+          first_prediction_date: '2026-12-07',
+          labelled_dates: 0,
+          label_lag_sample: { prediction_date: '2026-11-27', known_date: '2026-12-04' },
+          cohort_label_lag_sample: null,
+          label_lag_sample_source: 'self',
+        },
+      },
+      ...Object.fromEntries(s9NewNames.map((name) => [name, {
+        status: 'insufficient_samples',
+        root_cause: 'awaiting_labels_for_serving_version',
+        n_samples: 0,
+        n_dates: 0,
+        evaluation_contract: { min_dates: 10 },
+        serving_version_coverage: {
+          first_prediction_date: '2026-12-07',
+          labelled_dates: 0,
+          label_lag_sample: null,
+          cohort_label_lag_sample: peerLagSample,
+          label_lag_sample_source: 'cohort_peer',
+        },
+      }])),
+    },
+  }
+  const s9BoundsDec10 = await rollingIcMaturity(noHolidayKv, s9Payload, '2026-12-10')
+  assert(JSON.stringify(s9BoundsDec10.ExtraTrees) === JSON.stringify({ elapsed: 3, limit: 15 }),
+    `ExtraTrees uses own lag (min_dates=10 + lag=5): ${JSON.stringify(s9BoundsDec10.ExtraTrees)}`)
+  for (const name of s9NewNames) {
+    assert(JSON.stringify(s9BoundsDec10[name]) === JSON.stringify({ elapsed: 3, limit: 7, source: 'cohort_peer' }),
+      `${name} borrows peer lag with early bound peer_lag+2: ${JSON.stringify(s9BoundsDec10[name])}`)
+  }
+  const s9SummaryDec10 = summarizeRollingIc(s9Payload, '2026-12-10', s9BoundsDec10)
+  assert(s9SummaryDec10.includes('computed=0/9 attention=no_model_ic_computed ic_state=maturing')
+    && !s9SummaryDec10.includes('_unbounded')
+    && !s9SummaryDec10.includes('_overdue')
+    && s9SummaryDec10.includes('ALSTM=awaiting_labels_for_serving_version(0/10d,3/7s)')
+    && s9SummaryDec10.includes('ExtraTrees=awaiting_labels_for_serving_version(0/10d,3/15s)'),
+    `12/10 S9 replay must be maturing with 0 unbounded: ${s9SummaryDec10}`)
+  assert(rollingIcAlert(s9Payload, '2026-12-10', s9BoundsDec10)?.signature.startsWith('maturing|'),
+    '12/10 S9 alert stays maturing')
+  // schedulerSummaryZh RESIDUE guard rejects underscored tokens like *_MKT0 (frontend falls back to humanJobSummary);
+  // verify Zh rendering on peer-bounded non-underscored S9 names (ExtraTrees + ALSTM + PatchTST).
+  const s9ZhPayload = {
+    per_model_ic: {
+      ExtraTrees: s9Payload.per_model_ic.ExtraTrees,
+      ALSTM: s9Payload.per_model_ic.ALSTM,
+      PatchTST: s9Payload.per_model_ic.PatchTST,
+    },
+  }
+  const s9ZhBoundsDec10 = await rollingIcMaturity(noHolidayKv, s9ZhPayload, '2026-12-10')
+  const s9ZhDec10 = schedulerSummaryZh('model-ic-rolling', summarizeRollingIc(s9ZhPayload, '2026-12-10', s9ZhBoundsDec10))
+  assert(s9ZhDec10 !== undefined && s9ZhDec10.includes('等新版本標籤成熟')
+    && s9ZhDec10.includes('ALSTM 新版本標籤未到 標籤 0/10 天 已過 3/7 個交易日'),
+    `zh summary renders S9 peer-bounded maturing cleanly: ${s9ZhDec10}`)
+
+  // P1-4 early upper bound: on 2026-12-17 (8 trading sessions since 12/07), 0-label peer-borrowed models exceed limit=7
+  // and flip to overdue/degraded instead of waiting until session 16. ExtraTrees (own sample, limit=15) stays maturing.
+  const s9BoundsDec17 = await rollingIcMaturity(noHolidayKv, s9Payload, '2026-12-17')
+  assert(s9BoundsDec17.ALSTM?.elapsed === 8 && s9BoundsDec17.ALSTM?.limit === 7,
+    `session 8 exceeds peer early bound 7: ${JSON.stringify(s9BoundsDec17.ALSTM)}`)
+  const s9SummaryDec17 = summarizeRollingIc(s9Payload, '2026-12-17', s9BoundsDec17)
+  assert(s9SummaryDec17.includes('ic_state=degraded')
+    && s9SummaryDec17.includes('ALSTM=awaiting_labels_for_serving_version_overdue(0/10d,8/7s)')
+    && s9SummaryDec17.includes('ExtraTrees=awaiting_labels_for_serving_version(0/10d,8/15s)'),
+    `broken verifier surfaces on session 8 via early bound: ${s9SummaryDec17}`)
+  assert(rollingIcAlert(s9Payload, '2026-12-17', s9BoundsDec17)?.signature.startsWith('degraded|'),
+    'early overdue opens degraded alert')
+
+  // P1-4 backward compatibility: old controller payload (no cohort_label_lag_sample key) stays unbounded -> degraded.
+  const oldControllerPayload = {
+    per_model_ic: {
+      ALSTM: {
+        status: 'insufficient_samples',
+        root_cause: 'awaiting_labels_for_serving_version',
+        n_samples: 0,
+        n_dates: 0,
+        evaluation_contract: { min_dates: 10 },
+        serving_version_coverage: { first_prediction_date: '2026-12-07', labelled_dates: 0, label_lag_sample: null },
+      },
+    },
+  }
+  const oldBounds = await rollingIcMaturity(noHolidayKv, oldControllerPayload, '2026-12-10')
+  assert(Object.keys(oldBounds).length === 0, 'missing cohort_label_lag_sample stays unbounded')
+  assert(summarizeRollingIc(oldControllerPayload, '2026-12-10', oldBounds).includes('ALSTM=awaiting_labels_for_serving_version_unbounded(0/10d)'),
+    'old controller payload without cohort peer lag still surfaces _unbounded')
+
+  // P1-4 precedence: own label_lag_sample always wins over cohort_label_lag_sample.
+  const bothSamples = await rollingIcMaturity(noHolidayKv, {
+    per_model_ic: {
+      ExtraTrees: {
+        status: 'insufficient_samples',
+        root_cause: 'awaiting_labels_for_serving_version',
+        n_samples: 0,
+        n_dates: 0,
+        evaluation_contract: { min_dates: 10 },
+        serving_version_coverage: {
+          first_prediction_date: '2026-12-07',
+          labelled_dates: 0,
+          label_lag_sample: { prediction_date: '2026-11-30', known_date: '2026-12-04' }, // lag=4 -> limit=14
+          cohort_label_lag_sample: { prediction_date: '2026-11-27', known_date: '2026-12-04', peer_model: 'LightGBM' },
+        },
+      },
+    },
+  }, '2026-12-10')
+  assert(JSON.stringify(bothSamples.ExtraTrees) === JSON.stringify({ elapsed: 3, limit: 14 }),
+    `own label_lag_sample must take precedence over peer: ${JSON.stringify(bothSamples.ExtraTrees)}`)
+
   console.log('modelIcRollingSummary serving-scope tests passed')
 })().catch((error) => {
   console.error(error)

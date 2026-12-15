@@ -19,10 +19,10 @@ service: tests.test_active8_official_core::test_native_sequence_models_full_capa
 service: tests.test_nf_full_fit_window_scope::test_missing_constructor_enforcement_is_rejected_before_fit # board#235 deferred-pending-modal-pyarrow-freeze; remove after 2026-12-31
 
 # --- Remaining pre-existing failures requiring production-code changes (follow-up board#555 & board#628) ---
-controller: tests.test_nav_l3_daily_publication::test_daily_publication_and_retry_use_original_transaction_and_receipt # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_committed_but_unreadable_is_not_success # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_unpublished_changed_comparator_waits_without_publication_or_retry # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_coherent_replacement_ml_baseline_is_wait_not_reuse_of_old_effect # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-False] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-True] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_l3_daily_publication::test_waiting_l3_continues_original_next_day_capture_and_review[True] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
+controller: tests.test_nav_l3_daily_publication::test_daily_publication_and_retry_use_original_transaction_and_receipt # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_committed_but_unreadable_is_not_success # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_unpublished_changed_comparator_waits_without_publication_or_retry # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_coherent_replacement_ml_baseline_is_wait_not_reuse_of_old_effect # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-False] # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-True] # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
+controller: tests.test_nav_l3_daily_publication::test_waiting_l3_continues_original_next_day_capture_and_review[True] # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31

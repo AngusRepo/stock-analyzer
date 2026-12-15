@@ -1607,6 +1607,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'meta-learning-shadow': (p) => {
+    if (/^disabled_by_design:meta_learning_retired;/.test(p.raw)) return '元學習影子已退役（12/13 拍板），盤後鏈不再執行影子訓練'
     if (!p.map.has('reward_hydrated') || !p.map.has('decision_contexts')) return undefined
     const policies = ['neural_ucb', 'neural_ts', 'neucb'].map((k) => p.map.get(k))
     const notRun = policies.filter((v) => v === 'not_run_no_current_decision_context').length

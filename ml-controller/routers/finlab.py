@@ -22,8 +22,96 @@ from services.finlab_sinopac_l5_market_data import run_finlab_l5_market_data
 router = APIRouter(prefix="/finlab", tags=["finlab"])
 
 DEFAULT_CONTROLLER_PUBLIC_URL = "https://ml-controller-530028717113.asia-east1.run.app"
-D1_PROXY_ALLOWED_READ = {"SELECT", "PRAGMA"}
-D1_PROXY_ALLOWED_DML = {"INSERT", "UPDATE", "DELETE", "REPLACE"}
+D1_PROXY_ALLOWED_READ = frozenset({"SELECT", "PRAGMA"})
+D1_PROXY_ALLOWED_DML = frozenset({"INSERT", "UPDATE", "DELETE", "REPLACE"})
+D1_PROXY_ALLOWED_TABLE_FUNCTIONS = frozenset({"json_each"})
+
+# Derived strictly from tools/finlab_v4_remote_backfill.py, tools/finlab_revenue_monthly_release.py,
+# tools/finlab_macro_context_snapshot.py, tools/finlab_canonical_apply_d1.py,
+# tools/canonical_adj_repair.py, and services/finlab_canonical_materializer.py.
+D1_PROXY_DOMAIN_TABLE_WHITELIST: dict[str, dict[str, frozenset[str]]] = {
+    "core": {
+        "read": frozenset({
+            "stocks",
+            "sqlite_master",  # read-only trigger check (stocks_listing_capture_conflict)
+        }),
+        "dml": frozenset({
+            "stocks",
+        }),
+    },
+    "market": {
+        "read": frozenset({
+            "stock_prices",
+            "chip_data",
+            "monthly_revenue",
+            "canonical_market_daily",
+            "canonical_chip_daily",
+            "canonical_institutional_amount_daily",
+            "canonical_market_index_daily",
+            "canonical_futures_daily",
+            "canonical_market_summary_daily",
+            "canonical_regime_context_daily",
+            "canonical_revenue_monthly",
+            "canonical_fundamental_features",
+            "canonical_broker_flow_daily",
+            "canonical_broker_rank_daily",
+            "canonical_lineage_runs",
+            "finlab_taxonomy_tags",
+            "source_quality_metrics",
+            "market_retention_releases_v1",  # read-only retention floor check
+            "external_evidence_items",
+        }),
+        "dml": frozenset({
+            "stock_prices",
+            "canonical_market_daily",
+            "canonical_chip_daily",
+            "canonical_institutional_amount_daily",
+            "canonical_market_index_daily",
+            "canonical_futures_daily",
+            "canonical_market_summary_daily",
+            "canonical_regime_context_daily",
+            "canonical_revenue_monthly",
+            "canonical_fundamental_features",
+            "canonical_broker_flow_daily",
+            "canonical_broker_rank_daily",
+            "canonical_lineage_runs",
+            "finlab_taxonomy_tags",
+            "source_quality_metrics",
+            "finlab_source_sessions_v1",
+            "canonical_revenue_observations_v2",
+            "canonical_trading_restrictions",
+            "external_evidence_items",
+        }),
+    },
+    "ops": {
+        "read": frozenset({
+            "source_key_report",
+        }),
+        "dml": frozenset({
+            "finlab_backfill_runs",
+            "source_diff_report",
+            "gap_fill_candidates",
+            "source_key_attempts",
+            "source_key_report",
+            "system_logs",
+            "data_source_inventory",
+            "finlab_materialization_manifest",
+            "finlab_materialization_receipts_v1",
+        }),
+    },
+}
+D1_PROXY_ALLOWED_DOMAINS = frozenset(D1_PROXY_DOMAIN_TABLE_WHITELIST)
+
+_SQL_CONFLICT_ACTIONS = frozenset({"ABORT", "FAIL", "IGNORE", "REPLACE", "ROLLBACK"})
+_SQL_JOIN_MODIFIERS = frozenset({"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER"})
+_SQL_FROM_TERMINATORS = frozenset({
+    "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT",
+    "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "RETURNING",
+})
+_SQL_FORBIDDEN_SUBQUERY_VERBS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "PRAGMA",
+    "CREATE", "DROP", "ALTER", "ATTACH", "DETACH", "VACUUM", "REINDEX", "ANALYZE",
+})
 _D1_PROXY_LOCK = asyncio.Lock()
 _FINLAB_EXECUTION_SMOKE_LOCK = asyncio.Lock()
 _FINLAB_LIVE_SUBMIT_LOCK = asyncio.Lock()
@@ -159,39 +247,506 @@ def _controller_token() -> str:
     )
 
 
-def _sql_verb(sql: str) -> str:
-    cleaned = (sql or "").strip()
-    if not cleaned:
+def _tokenize_d1_proxy_sql(sql: str) -> list[tuple[str, str]]:
+    """Lex SQLite SQL into typed tokens, stripping comments and rejecting multi-statement `;`."""
+    if not isinstance(sql, str) or not sql.strip():
         raise ValueError("sql is required")
-    if ";" in cleaned:
-        raise ValueError("multiple SQL statements are not allowed")
-    return cleaned.split(None, 1)[0].upper()
+    if "\x00" in sql:
+        raise ValueError("null bytes are not allowed in SQL")
+
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            newline = sql.find("\n", i + 2)
+            i = n if newline == -1 else newline + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("unterminated SQL block comment")
+            i = end + 2
+            continue
+        if ch == ";":
+            raise ValueError("multiple SQL statements are not allowed")
+        if ch == "'" or (ch in ("x", "X") and i + 1 < n and sql[i + 1] == "'"):
+            if ch in ("x", "X"):
+                i += 1
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(sql[i])
+                i += 1
+            if not closed:
+                raise ValueError("unterminated SQL string literal")
+            tokens.append(("STRING", "".join(buf)))
+            continue
+        if ch in ('"', "`"):
+            quote = ch
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(sql[i])
+                i += 1
+            if not closed:
+                raise ValueError("unterminated quoted SQL identifier")
+            ident = "".join(buf)
+            if not ident:
+                raise ValueError("empty quoted SQL identifier")
+            tokens.append(("IDENT", ident))
+            continue
+        if ch == "[":
+            end = sql.find("]", i + 1)
+            if end == -1:
+                raise ValueError("unterminated bracketed SQL identifier")
+            ident = sql[i + 1 : end]
+            if not ident:
+                raise ValueError("empty bracketed SQL identifier")
+            tokens.append(("IDENT", ident))
+            i = end + 1
+            continue
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in (".", "_")):
+                i += 1
+            tokens.append(("NUMBER", sql[start:i]))
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in ("_", "$")):
+                i += 1
+            tokens.append(("WORD", sql[start:i]))
+            continue
+        if ch in ("(", ")", ",", ".", "=", "?"):
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch in ("+", "-", "*", "/", "%", "<", ">", "!", "|", "&", "~", ":", "@", "$"):
+            tokens.append(("OP", ch))
+            i += 1
+            continue
+        raise ValueError(f"unsupported SQL character: {ch!r}")
+
+    if not tokens:
+        raise ValueError("sql is required")
+
+    depth = 0
+    for kind, value in tokens:
+        if kind == "PUNCT" and value == "(":
+            depth += 1
+        elif kind == "PUNCT" and value == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced parentheses in SQL")
+    if depth != 0:
+        raise ValueError("unbalanced parentheses in SQL")
+    return tokens
 
 
-def _validate_d1_proxy_sql(sql: str, *, allow_read: bool, allow_dml: bool) -> str:
-    verb = _sql_verb(sql)
-    allowed: set[str] = set()
-    if allow_read:
-        allowed.update(D1_PROXY_ALLOWED_READ)
-    if allow_dml:
-        allowed.update(D1_PROXY_ALLOWED_DML)
-    if verb not in allowed:
+def _tok_is_kw(tok: tuple[str, str], *keywords: str) -> bool:
+    return tok[0] == "WORD" and tok[1].upper() in keywords
+
+
+def _tok_is_ident_like(tok: tuple[str, str]) -> bool:
+    return tok[0] in ("WORD", "IDENT")
+
+
+def _tok_is_punct(tok: tuple[str, str], ch: str) -> bool:
+    return tok[0] == "PUNCT" and tok[1] == ch
+
+
+def _find_matching_paren(tokens: list[tuple[str, str]], open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        if _tok_is_punct(tokens[idx], "("):
+            depth += 1
+        elif _tok_is_punct(tokens[idx], ")"):
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise ValueError("unbalanced parentheses in SQL")
+
+
+def _parse_d1_proxy_from_clause(
+    tokens: list[tuple[str, str]],
+    start_idx: int,
+    visible_ctes: frozenset[str],
+) -> tuple[int, set[str]]:
+    """Parse a full SQLite FROM clause (including comma joins, JOINs, subqueries, and table functions)."""
+    found_reads: set[str] = set()
+    j = start_idx
+    expect_source = True
+    seen_alias = False
+
+    while j < len(tokens):
+        tok = tokens[j]
+        if expect_source:
+            if _tok_is_punct(tok, "("):
+                close = _find_matching_paren(tokens, j)
+                inner = tokens[j + 1 : close]
+                if not inner:
+                    raise ValueError("empty parenthesized expression in FROM clause")
+                if _tok_is_kw(inner[0], "SELECT", "WITH"):
+                    _, sub_reads, _ = _parse_d1_proxy_statement(
+                        inner, visible_ctes, allow_dml=False, allow_pragma=False,
+                    )
+                    found_reads.update(sub_reads)
+                else:
+                    _, sub_reads = _parse_d1_proxy_from_clause(inner, 0, visible_ctes)
+                    found_reads.update(sub_reads)
+                j = close + 1
+                expect_source = False
+                seen_alias = False
+                continue
+            if _tok_is_ident_like(tok):
+                name = tok[1].lower()
+                if j + 1 < len(tokens) and _tok_is_punct(tokens[j + 1], "."):
+                    raise ValueError(f"schema-qualified table names are not allowed: {name}")
+                if j + 1 < len(tokens) and _tok_is_punct(tokens[j + 1], "("):
+                    if name not in D1_PROXY_ALLOWED_TABLE_FUNCTIONS:
+                        raise ValueError(f"SQL table function not allowed for FinLab D1 proxy: {name}")
+                    close = _find_matching_paren(tokens, j + 1)
+                    found_reads.update(_scan_d1_proxy_read_clauses(tokens[j + 2 : close], visible_ctes))
+                    j = close + 1
+                    expect_source = False
+                    seen_alias = False
+                    continue
+                if name not in visible_ctes:
+                    found_reads.add(name)
+                j += 1
+                expect_source = False
+                seen_alias = False
+                continue
+            raise ValueError(f"unexpected token after FROM/JOIN: {tok[1]!r}")
+
+        if _tok_is_kw(tok, *_SQL_FROM_TERMINATORS):
+            break
+        if _tok_is_kw(tok, "ON") and j + 1 < len(tokens) and _tok_is_kw(tokens[j + 1], "CONFLICT"):
+            break
+        if _tok_is_punct(tok, ","):
+            j += 1
+            expect_source = True
+            seen_alias = False
+            continue
+        if _tok_is_kw(tok, "JOIN"):
+            j += 1
+            expect_source = True
+            seen_alias = False
+            continue
+        if _tok_is_kw(tok, *_SQL_JOIN_MODIFIERS):
+            while j < len(tokens) and _tok_is_kw(tokens[j], *_SQL_JOIN_MODIFIERS):
+                j += 1
+            if j >= len(tokens) or not _tok_is_kw(tokens[j], "JOIN"):
+                raise ValueError("malformed JOIN clause in SQL")
+            j += 1
+            expect_source = True
+            seen_alias = False
+            continue
+        if _tok_is_kw(tok, "AS"):
+            if seen_alias or j + 1 >= len(tokens) or not _tok_is_ident_like(tokens[j + 1]):
+                raise ValueError("malformed table alias in FROM clause")
+            j += 2
+            seen_alias = True
+            continue
+        if _tok_is_kw(tok, "INDEXED") and j + 2 < len(tokens) and _tok_is_kw(tokens[j + 1], "BY"):
+            if not _tok_is_ident_like(tokens[j + 2]):
+                raise ValueError("malformed index-hint clause in SQL")
+            j += 3
+            continue
+        if _tok_is_kw(tok, "NOT") and j + 1 < len(tokens) and _tok_is_kw(tokens[j + 1], "INDEXED"):
+            j += 2
+            continue
+        if _tok_is_kw(tok, "ON"):
+            j += 1
+            while j < len(tokens):
+                t = tokens[j]
+                if _tok_is_punct(t, "("):
+                    close = _find_matching_paren(tokens, j)
+                    inner = tokens[j + 1 : close]
+                    if inner and _tok_is_kw(inner[0], "SELECT", "WITH"):
+                        _, sub_reads, _ = _parse_d1_proxy_statement(
+                            inner, visible_ctes, allow_dml=False, allow_pragma=False,
+                        )
+                        found_reads.update(sub_reads)
+                    else:
+                        found_reads.update(_scan_d1_proxy_read_clauses(inner, visible_ctes))
+                    j = close + 1
+                    continue
+                if _tok_is_kw(t, "IN") and (j + 1 >= len(tokens) or not _tok_is_punct(tokens[j + 1], "(")):
+                    raise ValueError("IN <table> is not allowed; use IN (SELECT ... FROM <table>)")
+                if (
+                    _tok_is_punct(t, ",")
+                    or _tok_is_kw(t, "JOIN", *_SQL_JOIN_MODIFIERS)
+                    or _tok_is_kw(t, *_SQL_FROM_TERMINATORS)
+                    or (_tok_is_kw(t, "ON") and j + 1 < len(tokens) and _tok_is_kw(tokens[j + 1], "CONFLICT"))
+                ):
+                    break
+                j += 1
+            continue
+        if _tok_is_kw(tok, "USING"):
+            if j + 1 >= len(tokens) or not _tok_is_punct(tokens[j + 1], "("):
+                raise ValueError("malformed USING clause in SQL")
+            j = _find_matching_paren(tokens, j + 1) + 1
+            continue
+        if not seen_alias and _tok_is_ident_like(tok):
+            j += 1
+            seen_alias = True
+            continue
+        raise ValueError(f"unexpected token in FROM clause: {tok[1]!r}")
+
+    if expect_source:
+        raise ValueError("incomplete FROM/JOIN clause in SQL")
+    return j, found_reads
+
+
+def _scan_d1_proxy_read_clauses(
+    tokens: list[tuple[str, str]],
+    visible_ctes: frozenset[str],
+) -> set[str]:
+    """Scan tokens for all FROM/JOIN table references and nested subqueries."""
+    read_tables: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _tok_is_punct(tok, "("):
+            close = _find_matching_paren(tokens, i)
+            inner = tokens[i + 1 : close]
+            if inner:
+                if _tok_is_kw(inner[0], "SELECT", "WITH"):
+                    _, sub_reads, _ = _parse_d1_proxy_statement(
+                        inner, visible_ctes, allow_dml=False, allow_pragma=False,
+                    )
+                    read_tables.update(sub_reads)
+                elif _tok_is_kw(inner[0], *_SQL_FORBIDDEN_SUBQUERY_VERBS):
+                    raise ValueError(f"SQL verb not allowed inside subquery: {inner[0][1].upper()}")
+                else:
+                    read_tables.update(_scan_d1_proxy_read_clauses(inner, visible_ctes))
+            i = close + 1
+            continue
+        if _tok_is_kw(tok, "FROM"):
+            next_idx, found = _parse_d1_proxy_from_clause(tokens, i + 1, visible_ctes)
+            read_tables.update(found)
+            i = next_idx
+            continue
+        if _tok_is_kw(tok, "JOIN"):
+            raise ValueError("unexpected JOIN outside FROM clause")
+        if _tok_is_kw(tok, "IN") and (i + 1 >= len(tokens) or not _tok_is_punct(tokens[i + 1], "(")):
+            raise ValueError("IN <table> is not allowed; use IN (SELECT ... FROM <table>)")
+        i += 1
+    return read_tables
+
+
+def _extract_d1_proxy_dml_target(
+    tokens: list[tuple[str, str]],
+    verb_idx: int,
+    verb: str,
+) -> tuple[str, int]:
+    """Extract the target table of an INSERT/REPLACE/UPDATE/DELETE statement."""
+    idx = verb_idx + 1
+    if verb == "INSERT":
+        if idx < len(tokens) and _tok_is_kw(tokens[idx], "OR"):
+            if idx + 1 >= len(tokens) or not _tok_is_kw(tokens[idx + 1], *_SQL_CONFLICT_ACTIONS):
+                raise ValueError("malformed INSERT OR clause in SQL")
+            idx += 2
+        if idx >= len(tokens) or not _tok_is_kw(tokens[idx], "INTO"):
+            raise ValueError("INSERT statement must specify INTO <table>")
+        idx += 1
+    elif verb == "REPLACE":
+        if idx >= len(tokens) or not _tok_is_kw(tokens[idx], "INTO"):
+            raise ValueError("REPLACE statement must specify INTO <table>")
+        idx += 1
+    elif verb == "UPDATE":
+        if idx < len(tokens) and _tok_is_kw(tokens[idx], "OR"):
+            if idx + 1 >= len(tokens) or not _tok_is_kw(tokens[idx + 1], *_SQL_CONFLICT_ACTIONS):
+                raise ValueError("malformed UPDATE OR clause in SQL")
+            idx += 2
+    elif verb == "DELETE":
+        if idx >= len(tokens) or not _tok_is_kw(tokens[idx], "FROM"):
+            raise ValueError("DELETE statement must specify FROM <table>")
+        idx += 1
+    else:
         raise ValueError(f"SQL verb not allowed for FinLab D1 proxy: {verb}")
+
+    if idx >= len(tokens) or not _tok_is_ident_like(tokens[idx]):
+        raise ValueError(f"missing target table for {verb} statement")
+    target = tokens[idx][1].lower()
+    if idx + 1 < len(tokens) and _tok_is_punct(tokens[idx + 1], "."):
+        raise ValueError(f"schema-qualified table names are not allowed: {target}")
+    return target, idx + 1
+
+
+def _parse_d1_proxy_statement(
+    tokens: list[tuple[str, str]],
+    visible_ctes: frozenset[str],
+    *,
+    allow_dml: bool,
+    allow_pragma: bool,
+) -> tuple[str, set[str], set[str]]:
+    """Parse a single SQLite statement into (verb, read_tables, write_tables)."""
+    if not tokens:
+        raise ValueError("sql is required")
+
+    if _tok_is_kw(tokens[0], "PRAGMA"):
+        if not allow_pragma:
+            raise ValueError("PRAGMA is not allowed in this context")
+        if (
+            len(tokens) != 5
+            or not _tok_is_kw(tokens[1], "TABLE_INFO")
+            or not _tok_is_punct(tokens[2], "(")
+            or tokens[3][0] not in ("WORD", "IDENT", "STRING")
+            or not _tok_is_punct(tokens[4], ")")
+        ):
+            raise ValueError("only read-only PRAGMA table_info(<table>) is allowed")
+        table = tokens[3][1].strip().lower()
+        if not table or "." in table or any(ch.isspace() for ch in table):
+            raise ValueError(f"invalid PRAGMA table_info target: {tokens[3][1]!r}")
+        return "PRAGMA", {table}, set()
+
+    idx = 0
+    local_ctes = set(visible_ctes)
+    read_tables: set[str] = set()
+    write_tables: set[str] = set()
+
+    if _tok_is_kw(tokens[0], "WITH"):
+        idx = 1
+        if idx < len(tokens) and _tok_is_kw(tokens[idx], "RECURSIVE"):
+            idx += 1
+        while True:
+            if idx >= len(tokens) or not _tok_is_ident_like(tokens[idx]):
+                raise ValueError("malformed CTE: expected identifier")
+            cte_name = tokens[idx][1].lower()
+            idx += 1
+            if idx < len(tokens) and _tok_is_punct(tokens[idx], "("):
+                close = _find_matching_paren(tokens, idx)
+                for col_tok in tokens[idx + 1 : close]:
+                    if not (_tok_is_ident_like(col_tok) or _tok_is_punct(col_tok, ",")):
+                        raise ValueError("malformed CTE column list")
+                idx = close + 1
+            if idx >= len(tokens) or not _tok_is_kw(tokens[idx], "AS"):
+                raise ValueError("malformed CTE: expected AS")
+            idx += 1
+            if idx + 1 < len(tokens) and _tok_is_kw(tokens[idx], "NOT") and _tok_is_kw(tokens[idx + 1], "MATERIALIZED"):
+                idx += 2
+            elif idx < len(tokens) and _tok_is_kw(tokens[idx], "MATERIALIZED"):
+                idx += 1
+            if idx >= len(tokens) or not _tok_is_punct(tokens[idx], "("):
+                raise ValueError("malformed CTE: expected (")
+            close = _find_matching_paren(tokens, idx)
+            cte_body = tokens[idx + 1 : close]
+            if not cte_body:
+                raise ValueError("empty CTE body")
+            # Validate CTE body before adding cte_name to local_ctes to prevent table shadowing.
+            cte_verb, cte_reads, cte_writes = _parse_d1_proxy_statement(
+                cte_body, frozenset(local_ctes), allow_dml=False, allow_pragma=False,
+            )
+            if cte_verb != "SELECT" or cte_writes:
+                raise ValueError("CTE body must be read-only SELECT")
+            read_tables.update(cte_reads)
+            local_ctes.add(cte_name)
+            idx = close + 1
+            if idx < len(tokens) and _tok_is_punct(tokens[idx], ","):
+                idx += 1
+                continue
+            break
+
+    if idx >= len(tokens) or tokens[idx][0] != "WORD":
+        raise ValueError("missing SQL statement verb")
+
+    verb = tokens[idx][1].upper()
+    cte_scope = frozenset(local_ctes)
+    if verb == "SELECT":
+        read_tables.update(_scan_d1_proxy_read_clauses(tokens[idx + 1 :], cte_scope))
+        return verb, read_tables, write_tables
+
+    if verb in D1_PROXY_ALLOWED_DML:
+        if not allow_dml:
+            raise ValueError(f"SQL verb not allowed for FinLab D1 proxy: {verb}")
+        target, scan_start = _extract_d1_proxy_dml_target(tokens, idx, verb)
+        write_tables.add(target)
+        read_tables.update(_scan_d1_proxy_read_clauses(tokens[scan_start:], cte_scope))
+        return verb, read_tables, write_tables
+
+    raise ValueError(f"SQL verb not allowed for FinLab D1 proxy: {verb}")
+
+
+def _validate_d1_proxy_sql(
+    sql: str,
+    *,
+    domain: str,
+    allow_read: bool,
+    allow_dml: bool,
+) -> str:
+    normalized_domain = str(domain or "").strip().lower()
+    if normalized_domain not in D1_PROXY_DOMAIN_TABLE_WHITELIST:
+        raise ValueError(f"D1 proxy domain not allowed: {normalized_domain or 'empty'}")
+
+    tokens = _tokenize_d1_proxy_sql(sql)
+    verb, read_tables, write_tables = _parse_d1_proxy_statement(
+        tokens, frozenset(), allow_dml=allow_dml, allow_pragma=allow_read,
+    )
+
+    allowed_verbs: set[str] = set()
+    if allow_read:
+        allowed_verbs.update(D1_PROXY_ALLOWED_READ)
+    if allow_dml:
+        allowed_verbs.update(D1_PROXY_ALLOWED_DML)
+    if verb not in allowed_verbs:
+        raise ValueError(f"SQL verb not allowed for FinLab D1 proxy: {verb}")
+
+    domain_policy = D1_PROXY_DOMAIN_TABLE_WHITELIST[normalized_domain]
+    if verb == "SELECT" and not read_tables:
+        raise ValueError("SELECT statement must reference an allowed table")
+    if verb in D1_PROXY_ALLOWED_DML and not write_tables:
+        raise ValueError(f"{verb} statement must target an allowed table")
+
+    disallowed_reads = sorted(read_tables - domain_policy["read"])
+    if disallowed_reads:
+        raise ValueError(
+            f"D1 proxy read table not allowed for domain '{normalized_domain}': {', '.join(disallowed_reads)}"
+        )
+    disallowed_writes = sorted(write_tables - domain_policy["dml"])
+    if disallowed_writes:
+        raise ValueError(
+            f"D1 proxy write table not allowed for domain '{normalized_domain}': {', '.join(disallowed_writes)}"
+        )
     return verb
 
 
 def _d1_proxy_client(domain: str):
-    normalized = str(domain or 'legacy').strip().lower()
-    if normalized == 'legacy':
-        from services import d1_client
-
-        return d1_client
+    normalized = str(domain or "").strip().lower()
+    if normalized not in D1_PROXY_ALLOWED_DOMAINS:
+        raise HTTPException(status_code=400, detail=f"D1 proxy domain not allowed: {normalized or 'empty'}")
     from services.d1_domain_client import D1DataDomain, client_for_domain
 
     try:
         resolved = D1DataDomain(normalized)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f'invalid D1 proxy domain: {normalized}') from exc
+        raise HTTPException(status_code=400, detail=f"invalid D1 proxy domain: {normalized}") from exc
     return client_for_domain(resolved)
 
 
@@ -429,7 +984,7 @@ async def run_finlab_backfill(req: FinLabBackfillRunRequest) -> dict:
 async def finlab_backfill_d1_query(req: FinLabD1QueryRequest) -> dict:
     """Controller-owned D1 proxy for Modal FinLab backfill read/write steps."""
     try:
-        verb = _validate_d1_proxy_sql(req.sql, allow_read=True, allow_dml=True)
+        verb = _validate_d1_proxy_sql(req.sql, domain=req.domain, allow_read=True, allow_dml=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -461,7 +1016,7 @@ async def finlab_backfill_d1_batch(req: FinLabD1BatchRequest) -> dict:
     statements: list[tuple[str, list[Any]]] = []
     try:
         for statement in req.statements:
-            _validate_d1_proxy_sql(statement.sql, allow_read=False, allow_dml=True)
+            _validate_d1_proxy_sql(statement.sql, domain=req.domain, allow_read=False, allow_dml=True)
             statements.append((statement.sql, statement.params))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

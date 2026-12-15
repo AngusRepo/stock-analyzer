@@ -95,9 +95,11 @@ def test_sector_expert_is_late_pit_evidence_and_cannot_mutate_candidate_slate():
 
 def test_pipeline_loads_run_date_scoped_adaptive_params_for_threshold_policy():
     source = Path(__file__).resolve().parent.parent.joinpath("graphs", "daily_pipeline_v2.py").read_text(encoding="utf-8")
+    pb_source = Path(__file__).resolve().parent.parent.joinpath("services", "payload_builder.py").read_text(encoding="utf-8")
 
-    assert "load_effective_adaptive_params" in source
-    assert "adaptive = load_effective_adaptive_params(run_date=run_date)" in source
+    assert "market_env, adaptive, barrier, lifecycle, trading_cfg = await _load_market_env_with_backoff(run_date)" in source
+    assert "adaptive = load_effective_adaptive_params(run_date=run_date)" not in source
+    assert "adaptive_params = load_effective_adaptive_params(run_date=run_date)" in pb_source
     assert '"[Pipeline V2] adaptive params loaded: source=%s computed_at=%s provenance_computed_at=%s"' in source
 
 

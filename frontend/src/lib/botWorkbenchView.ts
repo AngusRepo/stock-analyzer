@@ -223,6 +223,7 @@ export interface RealizedHistogramBin {
 
 export interface RealizedPnlHistogramView {
   totalClosed: number
+  legacyCount: number
   winCount: number
   lossCount: number
   flatCount: number
@@ -257,6 +258,7 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
   }))
 
   let totalClosed = 0
+  let legacyCount = 0
   let winCount = 0
   let lossCount = 0
   let flatCount = 0
@@ -267,8 +269,10 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
     for (const order of orders) {
       if (String(order?.side ?? '').toLowerCase() !== 'sell') continue
       const note = parseNoteObject(order?.note)
-      let pnl = finiteOrNull(order?.realized_pnl ?? note.realized_pnl)
+      const storedPnl = finiteOrNull(order?.realized_pnl ?? note.realized_pnl)
+      let pnl = storedPnl
       let pct = finiteOrNull(order?.realized_pnl_pct ?? note.realized_pnl_pct)
+      let usedFrontendFallback = false
 
       if (pnl == null || pct == null) {
         const entryPrice = finiteOrNull(note.entry_price)
@@ -277,13 +281,22 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
         if (entryPrice != null && entryPrice > 0 && exitPrice != null && shares != null && shares > 0) {
           const commission = finiteOrNull(order?.commission) ?? 0
           const tax = finiteOrNull(order?.tax) ?? 0
-          if (pnl == null) pnl = Math.round((exitPrice - entryPrice) * shares - commission - tax)
+          if (pnl == null) {
+            pnl = Math.round((exitPrice - entryPrice) * shares - commission - tax)
+            usedFrontendFallback = true
+          }
           if (pct == null) pct = Math.round(((pnl / (entryPrice * shares)) * 100) * 100) / 100
         }
       }
 
       if (pct == null) continue
       totalClosed += 1
+      const isLegacy = usedFrontendFallback
+        ? true
+        : typeof order?.realized_pnl_legacy === 'boolean'
+          ? order.realized_pnl_legacy
+          : note.realized_pnl_basis !== 'position_vwap_net_v2'
+      if (isLegacy) legacyCount += 1
       const defIdx = HISTOGRAM_DEFS.findIndex((d) => d.match(pct!))
       if (defIdx >= 0) bins[defIdx].count += 1
 
@@ -306,6 +319,7 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
 
   return {
     totalClosed,
+    legacyCount,
     winCount,
     lossCount,
     flatCount,

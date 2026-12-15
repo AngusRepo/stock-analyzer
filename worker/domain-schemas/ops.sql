@@ -387,53 +387,6 @@ CREATE TABLE IF NOT EXISTS data_retention_run_items (
   FOREIGN KEY(run_id) REFERENCES data_retention_runs(run_id)
 );
 
-CREATE TABLE IF NOT EXISTS s12_structure_batch_runs (
-  run_id TEXT PRIMARY KEY,
-  trade_date TEXT NOT NULL,
-  source TEXT NOT NULL CHECK(source IN ('evening_chain','historical_shadow','manual_repair')),
-  status TEXT NOT NULL CHECK(status IN ('pending','running','success','error')),
-  candidate_count INTEGER NOT NULL DEFAULT 0,
-  attempted_count INTEGER NOT NULL DEFAULT 0,
-  persisted_count INTEGER NOT NULL DEFAULT 0,
-  ready_count INTEGER NOT NULL DEFAULT 0,
-  setup_waiting_count INTEGER NOT NULL DEFAULT 0,
-  risk_blocked_count INTEGER NOT NULL DEFAULT 0,
-  invalidated_count INTEGER NOT NULL DEFAULT 0,
-  unavailable_count INTEGER NOT NULL DEFAULT 0,
-  shard_count INTEGER NOT NULL DEFAULT 0,
-  completed_shards INTEGER NOT NULL DEFAULT 0,
-  artifact_id TEXT,
-  artifact_checksum TEXT,
-  last_error TEXT,
-  started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  completed_at TEXT,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  CHECK(artifact_checksum IS NULL OR artifact_checksum GLOB 'sha256:[0-9a-f]*')
-);
-
-CREATE TABLE IF NOT EXISTS s12_structure_batch_shards (
-  run_id TEXT NOT NULL,
-  shard_index INTEGER NOT NULL,
-  first_symbol TEXT,
-  last_symbol TEXT,
-  symbol_count INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL CHECK(status IN ('pending','running','success','error')),
-  attempt INTEGER NOT NULL DEFAULT 0,
-  attempted_count INTEGER NOT NULL DEFAULT 0,
-  persisted_count INTEGER NOT NULL DEFAULT 0,
-  ready_count INTEGER NOT NULL DEFAULT 0,
-  setup_waiting_count INTEGER NOT NULL DEFAULT 0,
-  risk_blocked_count INTEGER NOT NULL DEFAULT 0,
-  invalidated_count INTEGER NOT NULL DEFAULT 0,
-  unavailable_count INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT,
-  started_at TEXT,
-  completed_at TEXT,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY(run_id, shard_index),
-  FOREIGN KEY(run_id) REFERENCES s12_structure_batch_runs(run_id)
-);
-
 CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_run_symbol_stage
   ON screener_funnel_items(run_id, symbol, stage, created_at);
 
@@ -442,12 +395,6 @@ CREATE INDEX IF NOT EXISTS idx_data_retention_cursors_backlog
 
 CREATE INDEX IF NOT EXISTS idx_data_retention_run_items_dataset
   ON data_retention_run_items(dataset_id, completed_at DESC, status);
-
-CREATE INDEX IF NOT EXISTS idx_s12_structure_batch_runs_date_status
-  ON s12_structure_batch_runs(trade_date DESC, status, updated_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_s12_structure_batch_shards_status
-  ON s12_structure_batch_shards(status, updated_at, run_id, shard_index);
 
 CREATE TABLE IF NOT EXISTS weekly_audit_reports (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,

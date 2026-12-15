@@ -17,6 +17,7 @@ import {
   runWeeklyDriftRetrain,
 } from './controllerWorkflows'
 import type { SchedulerCallbackContext, TaskHandler, TriggerDeps } from './adminTriggerTaskMap'
+import { isPostMidnightTailReason } from './schedulerPolicy'
 
 function parseBoundedInt(raw: string | null | undefined, fallback: number, min: number, max: number): number {
   const parsed = Number.parseInt(raw ?? '', 10)
@@ -109,22 +110,28 @@ export function buildAdminGcpTriggerTaskMap(
       // The nightly first tick also closes evening-chain roots past their deadline and executions whose
       // premarket resume window has passed. Isolated: a sweep failure is logged and retried next tick,
       // never failing the lifecycle watchdog itself.
-      try {
-        const { runEveningChainRootDeadlineSweepOnce } = await import('./eveningChainRootClosure')
-        const { databaseForDataDomain } = await import('./dataDomainRegistry')
-        const { controllerJson } = await import('./controllerClient')
-        console.log(`[allocator-ev-lifecycle-watchdog] ${await runEveningChainRootDeadlineSweepOnce(
-          c.env.KV, databaseForDataDomain(c.env, 'ops'), twToday(), {
-            marketDb: databaseForDataDomain(c.env, 'market'),
-            alertEnv: c.env,
-            // A published L4 serving plan means the premarket resumed this run (only its callback is missing).
-            premarketPublished: async ({ businessDate, canonicalRunId }) => Boolean((await controllerJson<{ publication?: unknown }>(
-              c.env, '/pipeline/v2/premarket-state?' + new URLSearchParams({ date: businessDate, run_id: canonicalRunId }),
-              { timeoutMs: 15_000 },
-            )).publication),
-          })}`)
-      } catch (error) {
-        console.warn('[allocator-ev-lifecycle-watchdog] evening-chain root deadline sweep failed:', error)
+      // Option B-2: post-midnight tail ticks (TW 00:00-01:59 after a trading day) recover yesterday's
+      // lifecycle only and must not run today's root deadline sweep.
+      if (isPostMidnightTailReason(schedulerContext.policyReason)) {
+        console.log(`[allocator-ev-lifecycle-watchdog] sweep skipped: post_midnight_tail (${schedulerContext.policyReason})`)
+      } else {
+        try {
+          const { runEveningChainRootDeadlineSweepOnce } = await import('./eveningChainRootClosure')
+          const { databaseForDataDomain } = await import('./dataDomainRegistry')
+          const { controllerJson } = await import('./controllerClient')
+          console.log(`[allocator-ev-lifecycle-watchdog] ${await runEveningChainRootDeadlineSweepOnce(
+            c.env.KV, databaseForDataDomain(c.env, 'ops'), twToday(), {
+              marketDb: databaseForDataDomain(c.env, 'market'),
+              alertEnv: c.env,
+              // A published L4 serving plan means the premarket resumed this run (only its callback is missing).
+              premarketPublished: async ({ businessDate, canonicalRunId }) => Boolean((await controllerJson<{ publication?: unknown }>(
+                c.env, '/pipeline/v2/premarket-state?' + new URLSearchParams({ date: businessDate, run_id: canonicalRunId }),
+                { timeoutMs: 15_000 },
+              )).publication),
+            })}`)
+        } catch (error) {
+          console.warn('[allocator-ev-lifecycle-watchdog] evening-chain root deadline sweep failed:', error)
+        }
       }
       const { runAllocatorEvLifecycleWatchdog } = await import('./allocatorEvDailyLifecycle')
       return runAllocatorEvLifecycleWatchdog(c.env, requestedRunDate())

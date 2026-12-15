@@ -97,9 +97,42 @@ test('buildRealizedPnlHistogram bins real closed sell trades and returns empty w
     { side: 'sell', shares: 1000, price: 109, realized_pnl: 9000, realized_pnl_pct: 9.0 },
   ])
   assert.equal(hist.totalClosed, 5)
+  assert.equal(hist.legacyCount, 5)
   assert.equal(hist.winCount, 3)
   assert.equal(hist.lossCount, 2)
   assert.equal(hist.winRatePct, 60)
   assert.ok(Math.abs((hist.profitFactor ?? 0) - 16000 / 12000) < 1e-6)
   assert.deepEqual(hist.bins.map((b) => b.count), [1, 1, 0, 1, 1, 1])
+})
+
+test('buildRealizedPnlHistogram counts legacyCount from API flag, note basis, and frontend entry_price fallback', () => {
+  const mixed = buildRealizedPnlHistogram([
+    // Current v2 via API flag
+    { side: 'sell', shares: 1000, price: 105, realized_pnl: 4000, realized_pnl_pct: 4.0, realized_pnl_legacy: false },
+    // Current v2 via note basis only (older API response without realized_pnl_legacy)
+    {
+      side: 'sell',
+      shares: 1000,
+      price: 103,
+      realized_pnl: 2500,
+      realized_pnl_pct: 2.5,
+      note: JSON.stringify({ realized_pnl_basis: 'position_vwap_net_v2' }),
+    },
+    // Legacy via API flag
+    { side: 'sell', shares: 1000, price: 96, realized_pnl: -4000, realized_pnl_pct: -4.0, realized_pnl_legacy: true },
+    // Legacy via missing basis in note
+    { side: 'sell', shares: 1000, price: 98, realized_pnl: -2000, realized_pnl_pct: -2.0, note: JSON.stringify({ entry_price: 100 }) },
+    // Legacy via frontend entry_price fallback (no stored realized_pnl)
+    { side: 'sell', shares: 1000, price: 106, commission: 150, tax: 318, note: JSON.stringify({ entry_price: 100 }) },
+    // Buy order ignored
+    { side: 'buy', shares: 1000, price: 100 },
+  ])
+  assert.equal(mixed.totalClosed, 5)
+  assert.equal(mixed.legacyCount, 3)
+
+  const v2Only = buildRealizedPnlHistogram([
+    { side: 'sell', shares: 1000, price: 105, realized_pnl: 4000, realized_pnl_pct: 4.0, realized_pnl_legacy: false },
+  ])
+  assert.equal(v2Only.totalClosed, 1)
+  assert.equal(v2Only.legacyCount, 0)
 })

@@ -339,7 +339,7 @@ WARM_RECEIPT_SUFFIX = '/warm_start'
 # Kept in warm_start_json (bounded: a date list is at most 4 x max_observations long).
 WARM_RECEIPT_FIELDS = ('status', 'reason', 'cutover_signal_date', 'cutover_provisional', 'booked_days',
                        'max_observations', 'progress', 'rejected_total', 'deferred_dates', 'failed_dates',
-                       'rejected_dates', 'pending_dates')
+                       'rejected_dates', 'pending_dates', 'membership_match_dates')
 
 
 def warm_start_enabled(config):

@@ -163,6 +163,7 @@ function PortfolioSummary() {
   const totalRealizedPnl = realizedData?.totalRealizedPnl ?? 0
   const realizedUnavailable = Boolean(realizedError) && !realizedData
   const sellOrderCount = realizedData?.tradeCount ?? 0
+  const legacyRealizedCount = Number(realizedData?.basisBreakdown?.legacy?.count ?? 0)
 
   const acc = account?.account ?? account ?? {}
   const positionSummary = positions?.summary ?? null
@@ -236,8 +237,13 @@ function PortfolioSummary() {
     `現金 $${fmt(Math.round(cash))}`,
     netUnsettledSettlement !== 0 ? `含未交割 ${formatSignedTwd(Math.round(netUnsettledSettlement))}` : null,
   ].filter(Boolean).join(' · ')
+  const realizedSub = realizedUnavailable
+    ? '讀取失敗'
+    : legacyRealizedCount > 0
+      ? `${sellOrderCount} 筆・含舊口徑 ${legacyRealizedCount} 筆`
+      : `${sellOrderCount} 筆`
   const metrics: { label: string; val: string; sub: string; cls: string }[] = [
-    { label: '已實現', val: realizedUnavailable ? '—' : formatSignedTwd(Math.round(totalRealizedPnl)), sub: realizedUnavailable ? '讀取失敗' : `${sellOrderCount} 筆`, cls: realizedUnavailable ? 'text-muted-foreground' : pctClass(totalRealizedPnl) },
+    { label: '已實現', val: realizedUnavailable ? '—' : formatSignedTwd(Math.round(totalRealizedPnl)), sub: realizedSub, cls: realizedUnavailable ? 'text-muted-foreground' : pctClass(totalRealizedPnl) },
     { label: '年化', val: annualizedReturn == null || pnlUnavailable ? '—' : `${annualizedReturn >= 0 ? '+' : ''}${(annualizedReturn * 100).toFixed(1)}%`, sub: valuationPending ? '待估值' : pnlUnavailable ? pnlSub : `${Math.round(daysSinceStart)} 天`, cls: pnlUnavailable ? 'text-muted-foreground' : pctClass(annualizedReturn) },
     // 上色規則：報酬與回撤＝漲跌色（MDD 是虧損 → down）；Sharpe 是風險調整比值，不上漲跌色。
     { label: 'MDD', val: valuationPending || pnlUnavailable ? '—' : `-${(maxDrawdown * 100).toFixed(1)}%`, sub: valuationPending ? '待估值' : pnlUnavailable ? pnlSub : '成立以來', cls: !valuationPending && !pnlUnavailable && maxDrawdown > 0 ? pctClass(-maxDrawdown) : 'text-muted-foreground' },
@@ -550,7 +556,9 @@ function formatTwOrderTime(createdAt?: string | null): string {
   return formatTwDateTimeShort(createdAt)
 }
 
-function realizedPnlFromOrder(order: any): { pnl: number; pct: number | null } | null {
+const LEGACY_REALIZED_PNL_TITLE = '#126 之前的賣單：成本用首筆成交價、未含買進手續費；未回填'
+
+function realizedPnlFromOrder(order: any): { pnl: number; pct: number | null; legacy: boolean } | null {
   if (String(order?.side ?? '').toLowerCase() !== 'sell') return null
   const note = parseOrderNote(order?.note)
   const pnl = finiteNumber(order?.realized_pnl ?? note.realized_pnl)
@@ -565,11 +573,16 @@ function realizedPnlFromOrder(order: any): { pnl: number; pct: number | null } |
     return {
       pnl: computedPnl,
       pct: Math.round((computedPnl / (entryPrice * shares) * 100) * 100) / 100,
+      legacy: true,
     }
   }
+  const legacy = typeof order?.realized_pnl_legacy === 'boolean'
+    ? order.realized_pnl_legacy
+    : note.realized_pnl_basis !== 'position_vwap_net_v2'
   return {
     pnl,
     pct: finiteNumber(order?.realized_pnl_pct ?? note.realized_pnl_pct),
+    legacy,
   }
 }
 
@@ -1069,6 +1082,7 @@ function TradeHistory({ onQuickView }: { onQuickView?: (ctx: StockQuickDrawerCon
               ? {
                   pnl: childRealized.reduce((sum, r) => sum + (r?.pnl ?? 0), 0),
                   pct: group.isGrouped ? null : (childRealized[0]?.pct ?? null),
+                  legacy: childRealized.some((r) => Boolean(r?.legacy)),
                 }
               : null
 
@@ -1145,6 +1159,14 @@ function TradeHistory({ onQuickView }: { onQuickView?: (ctx: StockQuickDrawerCon
                       <span className={`sm:whitespace-nowrap ${pctClass(realized.pnl)}`}>
                         {formatSignedTwd(Math.round(realized.pnl))}
                         {realized.pct != null && <span className="block text-xs sm:ml-1 sm:inline">{realized.pct >= 0 ? '+' : ''}{realized.pct.toFixed(2)}%</span>}
+                        {realized.legacy && (
+                          <span
+                            className="ml-1 inline-block rounded border border-border/70 px-1 text-xs font-normal text-muted-foreground align-middle"
+                            title={LEGACY_REALIZED_PNL_TITLE}
+                          >
+                            舊口徑
+                          </span>
+                        )}
                       </span>
                     ) : (
                       <span className="text-xs text-warn" title="這筆賣出缺成本或成交資料，還算不出已實現損益">待補</span>
@@ -1174,6 +1196,14 @@ function TradeHistory({ onQuickView }: { onQuickView?: (ctx: StockQuickDrawerCon
                                   <span className={pctClass(childPnl.pnl)}>
                                     {formatSignedTwd(Math.round(childPnl.pnl))}
                                     {childPnl.pct != null ? ` (${childPnl.pct >= 0 ? '+' : ''}${childPnl.pct.toFixed(2)}%)` : ''}
+                                    {childPnl.legacy && (
+                                      <span
+                                        className="ml-1 inline-block rounded border border-border/70 px-1 text-xs font-normal text-muted-foreground align-middle"
+                                        title={LEGACY_REALIZED_PNL_TITLE}
+                                      >
+                                        舊口徑
+                                      </span>
+                                    )}
                                   </span>
                                 )}
                                 <span className="text-muted-foreground">{childReason.text}</span>

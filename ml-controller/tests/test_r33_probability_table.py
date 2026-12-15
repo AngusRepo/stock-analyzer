@@ -1,0 +1,132 @@
+"""T7 & Q-C tests for r33_probability_table pava_tie_rule propagation and backward compatibility."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import numpy as np
+import pytest
+
+from services import r33_crossfit_serving as serving
+from services import r33_probability_table as prob
+from services.r33_calibration_job import MIN_BLOCK_DAYS, fit_calibration, pool_score_table
+from services.r33_ensemble import KIND as R33_ENSEMBLE_KIND
+from services.r33_isotonic_calibration import checksum, pava
+
+
+def _load_fixture_gen():
+    path = Path(__file__).resolve().parent / "fixtures" / "generate_r33_pava_sequential_v0_fixture.py"
+    spec = importlib.util.spec_from_file_location("r33_pava_seq_v0_fixture_gen", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gen = _load_fixture_gen()
+
+NET_COST = 0.0037125
+
+
+def _serving_for_tie_oof(*, tie_rule: str | None) -> tuple[dict, dict]:
+    oof = gen.build_tie_bug_oof()
+    source = fit_calibration(
+        oof=oof, pool_by_date=gen.POOL, round_trip_cost=gen.ROUND_TRIP_COST,
+        min_block_weight=MIN_BLOCK_DAYS, models=gen.MODELS, inputs=dict(gen.INPUTS),
+        tie_rule=tie_rule,
+    )
+    table = pool_score_table(oof, gen.POOL, models=gen.MODELS)
+    srv = serving.build_serving_table(source=source, oof=oof, pool_by_date=gen.POOL)
+    return table, srv
+
+
+def _indicator_tie_bug_table(base_table: dict) -> dict:
+    """Copy of pool table whose binary indicator (excess > NET_COST) triggers sequential tie merging:
+      - tier 0 (low score): 2 hits / 4 rows -> mean 0.50
+      - tier 1 (mid score): [miss, miss, hit, hit, hit] equivalent (first 1 miss < 0.50, then 3 hits -> net 0.75)
+        -> sequential merges tier 0 with the early miss before seeing the hits; aggregate keeps 3 blocks.
+      - tier 2 (high score): 4 hits / 4 rows -> mean 1.00
+    """
+    excess = base_table["excess"].copy()
+    hi, lo = NET_COST + 0.01, NET_COST - 0.01
+    day_pattern = np.array([hi, hi, lo, lo, lo, hi, hi, hi, hi, hi, hi, hi], dtype=float)
+    for rows in base_table["day_rows"].values():
+        excess[rows] = day_pattern
+    return dict(base_table, excess=excess)
+
+
+def _ensemble(srv: dict) -> dict:
+    return {
+        "kind": R33_ENSEMBLE_KIND,
+        "model_order": list(srv["model_order"]),
+        "variant": srv["variant"],
+        "serving_calibration": srv,
+        "source_bundle": {"path": "r33/monthly_candidates/c-tie/bundle.json"},
+    }
+
+
+def test_t7_probability_table_records_and_uses_serving_table_tie_rule():
+    """T7: probability table inherits pava_tie_rule from serving table (aggregate_v1 vs sequential_v0)."""
+    table_v1, srv_v1 = _serving_for_tie_oof(tie_rule=None)
+    table_v1 = _indicator_tie_bug_table(table_v1)
+    assert srv_v1["inputs"]["pava_tie_rule"] == "aggregate_v1"
+    payload_v1 = prob.fit_probability_table(table=table_v1, serving_table=srv_v1, round_trip_cost=NET_COST)
+    assert payload_v1["pava_tie_rule"] == "aggregate_v1"
+
+    # Legacy serving table (no pava_tie_rule in inputs) -> probability table uses sequential_v0.
+    table_v0, srv_v0 = _serving_for_tie_oof(tie_rule="sequential_v0")
+    table_v0 = _indicator_tie_bug_table(table_v0)
+    assert "pava_tie_rule" not in srv_v0["inputs"]
+    payload_v0 = prob.fit_probability_table(table=table_v0, serving_table=srv_v0, round_trip_cost=NET_COST)
+    assert payload_v0["pava_tie_rule"] == "sequential_v0"
+
+    # Blocks match direct pava with the respective tie_rule, and differ between v0 and v1 on tie-bug data.
+    rows = np.concatenate([table_v1["day_rows"][d] for d in sorted(table_v1["day_rows"])])
+    ind = (table_v1["excess"][rows] > NET_COST).astype(float)
+    exp_v1 = pava(table_v1["score"][rows], ind, table_v1["weight"][rows], min_block_weight=1.0, tie_rule="aggregate_v1")
+    exp_v0 = pava(table_v0["score"][rows], ind, table_v0["weight"][rows], min_block_weight=1.0, tie_rule="sequential_v0")
+    assert [b["probability"] for b in payload_v1["blocks"]] == [b["mean_excess"] for b in exp_v1]
+    assert [b["probability"] for b in payload_v0["blocks"]] == [b["mean_excess"] for b in exp_v0]
+    assert len(payload_v1["blocks"]) == 3 and len(payload_v0["blocks"]) == 2
+
+
+def test_t7_invalid_pava_tie_rule_rejected_in_fit_validate_and_loader():
+    """T7: invalid pava_tie_rule fails validate_probability_table and yields NULL in load_for_ensemble."""
+    table, srv = _serving_for_tie_oof(tie_rule=None)
+    bad_srv = json.loads(json.dumps(srv))
+    bad_srv["inputs"]["pava_tie_rule"] = "bogus_rule"
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        prob.fit_probability_table(table=table, serving_table=bad_srv, round_trip_cost=NET_COST)
+
+    payload = prob.fit_probability_table(table=table, serving_table=srv, round_trip_cost=NET_COST)
+    body = {k: v for k, v in payload.items() if k != "payload_checksum"}
+    body["pava_tie_rule"] = "bogus_rule"
+    resigned_bad = dict(body, payload_checksum=checksum(body))
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        prob.validate_probability_table(resigned_bad)
+
+    # load_for_ensemble catches the validation error and returns None (direction_accuracy stays NULL).
+    loaded = prob.load_for_ensemble(
+        _ensemble(srv),
+        read_bytes=lambda _path: prob.table_bytes(resigned_bad),
+        current_cost=lambda: NET_COST,
+    )
+    assert loaded is None
+
+
+def test_qc_legacy_probability_table_without_pava_tie_rule_still_loads():
+    """Q-C: an already-sealed legacy probability table lacking pava_tie_rule stays readable by serving."""
+    table, srv = _serving_for_tie_oof(tie_rule="sequential_v0")
+    payload = prob.fit_probability_table(table=table, serving_table=srv, round_trip_cost=NET_COST)
+    # Strip pava_tie_rule and re-sign to simulate a pre-change sealed probability table.
+    legacy_body = {k: v for k, v in payload.items() if k not in ("payload_checksum", "pava_tie_rule")}
+    legacy_payload = dict(legacy_body, payload_checksum=checksum(legacy_body))
+    assert "pava_tie_rule" not in legacy_payload
+    assert prob.validate_probability_table(legacy_payload) is legacy_payload
+
+    loaded = prob.load_for_ensemble(
+        _ensemble(srv),
+        read_bytes=lambda _path: prob.table_bytes(legacy_payload),
+        current_cost=lambda: NET_COST,
+    )
+    assert loaded == legacy_payload

@@ -11,7 +11,8 @@ import numpy as np
 import polars as pl
 
 from services.alpha_model_roster import validate_r33_roster
-from services.r33_isotonic_calibration import build_payload, checksum, pava, pool_scores, predict
+from services.r33_isotonic_calibration import (PAVA_TIE_RULE, PAVA_TIE_RULES, build_payload, checksum, pava,
+                                               pool_scores, predict)
 
 POOL_SOURCE = "ops.screener_funnel_items:final_selection"
 # Every isotonic block must carry at least one full day of evidence (days weigh
@@ -102,8 +103,11 @@ def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None
                 entry_limit_up_rows=int((~buyable & np.isfinite(target)).sum()))
 
 
-def crossfit_expected_excess(table: dict, *, min_block_weight: float = MIN_BLOCK_DAYS) -> tuple[np.ndarray, dict[str, float]]:
+def crossfit_expected_excess(table: dict, *, min_block_weight: float = MIN_BLOCK_DAYS,
+                             tie_rule: str = PAVA_TIE_RULE) -> tuple[np.ndarray, dict[str, float]]:
     """Purged leave-one-day-out isotonic; also each held-out day's top-block lower edge."""
+    if tie_rule not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
     days = sorted(table["day_rows"])
     index = table["calendar_index"]
     out = np.full(len(table["score"]), np.nan)
@@ -113,7 +117,8 @@ def crossfit_expected_excess(table: dict, *, min_block_weight: float = MIN_BLOCK
         if not train:
             continue
         train = np.concatenate(train)
-        blocks = pava(table["score"][train], table["excess"][train], table["weight"][train], min_block_weight=min_block_weight)
+        blocks = pava(table["score"][train], table["excess"][train], table["weight"][train],
+                      min_block_weight=min_block_weight, tie_rule=tie_rule)
         rows = table["day_rows"][day]
         out[rows] = predict(blocks, table["score"][rows])
         top_edge[day] = blocks[-1]["score_lo"]
@@ -121,13 +126,18 @@ def crossfit_expected_excess(table: dict, *, min_block_weight: float = MIN_BLOCK
 
 
 def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, inputs: dict, models,
-                    variant: str = "mean_z", min_block_weight: float = MIN_BLOCK_DAYS) -> dict:
+                    variant: str = "mean_z", min_block_weight: float = MIN_BLOCK_DAYS,
+                    tie_rule: str | None = None) -> dict:
+    effective_tie_rule = PAVA_TIE_RULE if tie_rule is None else tie_rule
+    if effective_tie_rule not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
     table = pool_score_table(oof, pool_by_date, models=models, variant=variant)
     if not table["day_rows"]:
         raise ValueError("r33_calibration_no_pool_days")
     rows = np.concatenate(list(table["day_rows"].values()))
-    blocks = pava(table["score"][rows], table["excess"][rows], table["weight"][rows], min_block_weight=min_block_weight)
-    predicted, _ = crossfit_expected_excess(table, min_block_weight=min_block_weight)
+    blocks = pava(table["score"][rows], table["excess"][rows], table["weight"][rows],
+                  min_block_weight=min_block_weight, tie_rule=effective_tie_rule)
+    predicted, _ = crossfit_expected_excess(table, min_block_weight=min_block_weight, tie_rule=effective_tie_rule)
     above = [table["excess"][r][predicted[r] > round_trip_cost] for r in table["day_rows"].values()]
     realized = np.array([a.mean() for a in above if len(a)])
     diagnostics = dict(days=len(table["day_rows"]), rows=int(len(rows)), entry_limit_up_rows_excluded=table["entry_limit_up_rows"],
@@ -135,6 +145,8 @@ def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, 
                        crossfit_above_cost=dict(days_with_picks=int(len(realized)),
                                                 picks_per_day=float(np.mean([len(a) for a in above])),
                                                 realized_excess_mean=float(realized.mean()) if len(realized) else None))
+    payload_inputs = dict(inputs, round_trip_cost=round_trip_cost, min_block_weight=min_block_weight)
+    if effective_tie_rule != "sequential_v0":
+        payload_inputs["pava_tie_rule"] = effective_tie_rule
     return build_payload(blocks=blocks, variant=variant, horizon_sessions=table["horizon"], model_order=table["models"],
-                         inputs=dict(inputs, round_trip_cost=round_trip_cost, min_block_weight=min_block_weight),
-                         diagnostics=diagnostics)
+                         inputs=payload_inputs, diagnostics=diagnostics)

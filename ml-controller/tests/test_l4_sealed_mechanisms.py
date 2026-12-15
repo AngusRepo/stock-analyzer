@@ -100,11 +100,22 @@ def test_a_reduction_within_tolerance_is_held_in_rules_and_stress_scenarios_alik
     assert seal(result['weights']['3374'])['exit_rules']['3374']['mode']=='selected_ready_or_filled'
 
 def test_conditional_policy_does_not_delay_cash_preferred_or_risk_required_exit():
+    # Card #643: when 3374 (0.10) exceeds name_cap=0.05 and rotates to 2327 (0.05), only the
+    # 0.05 constraint excess is forced immediately; the remaining 0.05 waits via proportional_v1.
     args,result=allocation(exposure_cap=.05,name_cap=.05)
     saved=seal_execution_evidence({'rotation_mode':'selected_ready_or_filled','expiry':'retain_until_next_seal'},
       args['symbols'],args['current_weights'],args['expected_gross'],args['covariance'],
       {**result,'_buy_cost':args['buy_cost'],'_sell_cost':args['sell_cost']},1e6,np.zeros(2))
-    assert saved['exit_rules']['3374']['mode']=='unconditional'
+    rule=saved['exit_rules']['3374']
+    assert rule['mode']=='selected_ready_or_filled' and rule['release']=='proportional_v1'
+    assert rule['forced_weight']==pytest.approx(.05) and rule['forced_constraints']==['name_cap']
+    # Full risk exit (cap=0) or non-positive E-hat exits unconditionally in full.
+    args0,res0=allocation(exposure_cap=0.,name_cap=0.)
+    saved0=seal_execution_evidence({'rotation_mode':'selected_ready_or_filled','expiry':'retain_until_next_seal'},
+      args0['symbols'],args0['current_weights'],args0['expected_gross'],args0['covariance'],
+      {**res0,'_buy_cost':args0['buy_cost'],'_sell_cost':args0['sell_cost']},1e6,np.zeros(2))
+    assert saved0['exit_rules']['3374']['mode']=='unconditional'
+    assert saved0['exit_rules']['3374']['reason']=='constraint_excess'
 
 def test_measured_execution_cost_changes_utility_and_capital_without_changing_broker_fee_rates():
     _,result=allocation(expected_gross=[.02,.025],name_cap=.1,exposure_cap=.1,buy_cost_adjustments=[0.,.03])

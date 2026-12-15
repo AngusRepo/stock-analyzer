@@ -1,11 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:71967d986886878b663632426b42dd7f096e7dfef4b0e9b45f306c9d5ef20da6",
+  "execution_owner_version": "native-paper-v1:90b4f20a3b4d4f570d2f001106917818302c52e3dfe2fe35e9e5160970768056",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "go，train-20261212 re-pin＋push＋開 PR＋merge 部署 (Recommended)",
+  "authorization": "Wei 12/15 AQ: 今晚試上，20:00 前 CI＋admission 沒綠就停、改明天 (new-grant #609 #588 #589 #597 #629 #634 #662)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261212"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261215-ng",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:train-20261215-ng-p1"
+  ]
 }

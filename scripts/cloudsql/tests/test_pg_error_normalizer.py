@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for scripts/cloudsql/pg_error_normalizer.py (Card #682 / S0-3)."""
+"""Offline unit tests for scripts/cloudsql/pg_error_normalizer.py (Card #682 / S0-3 r2)."""
 from __future__ import annotations
 
 import json
@@ -18,11 +18,12 @@ import pg_error_normalizer as norm  # noqa: E402
 
 
 class TestPgErrorNormalizer(unittest.TestCase):
-    def test_every_contract_message_and_code_match_site_passes_actual_matcher(self) -> None:
+    def test_f2_every_contract_message_matches_reconciled_formats_and_runtime_matchers(self) -> None:
         contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
         self.assertEqual(len(contract["contracts"]), 55)
+        self.assertEqual(len(norm.CONTRACT_TRIGGER_MESSAGES), 48)
 
-        matched_code_sites = 0
+        runtime_matcher_hits = 0
         for entry in contract["contracts"]:
             msg = entry["message"]
             sqlstate = entry["pg_sqlstate"]
@@ -33,6 +34,7 @@ class TestPgErrorNormalizer(unittest.TestCase):
             c_out = norm.normalize(sqlstate, msg, surface="controller")
 
             self.assertEqual(w_out, entry["d1_worker_actual_format"])
+            self.assertIn("(extended: SQLITE_CONSTRAINT_TRIGGER)", w_out)
             self.assertEqual(c_out, entry["d1_rest_controller_format"])
             self.assertEqual(norm.extract_trigger_message(w_out), msg)
             self.assertEqual(norm.extract_trigger_message(c_out), msg)
@@ -46,9 +48,12 @@ class TestPgErrorNormalizer(unittest.TestCase):
                 else:
                     self.assertIn(gsite["pattern"], out)
 
-            # Verify every production code match expression against normalized output
+            # Verify runtime error matchers (excluding sqlite_master DDL audit sites per Suggestion #3)
             for site in entry["code_match_sites"]:
-                matched_code_sites += 1
+                if not site.get("is_runtime_error_matcher", True):
+                    self.assertEqual(site.get("stage1_rewrite"), "sqlite_master_audit")
+                    continue
+                runtime_matcher_hits += 1
                 out = w_out if site["surface"] == "worker" else c_out
                 flags = re.IGNORECASE if "i" in site.get("flags", "") else 0
                 if site["match_kind"] == "regex":
@@ -64,12 +69,18 @@ class TestPgErrorNormalizer(unittest.TestCase):
                         f"Substring matcher failed for {site['file']}:{site['line']} on {out!r}",
                     )
 
-        self.assertGreaterEqual(matched_code_sites, 11)
+        self.assertGreaterEqual(runtime_matcher_hits, 1)
 
-    def test_one_char_typo_fails_exact_contract_and_matcher(self) -> None:
-        # Proves strict verbatim string preservation (mutation guard)
-        out = norm.normalize("P0001", "artifact_delete_in_progress_or_donX", surface="worker")
-        self.assertNotRegex(out, re.compile(r"artifact_r2_binding_missing|artifact_delete_in_progress_or_done"))
+    def test_one_char_typo_and_non_contract_p0001_passthrough(self) -> None:
+        # Suggestion #4: Non-contract P0001 messages MUST pass through as PG_ERROR[P0001] (NOT SQLITE_CONSTRAINT!)
+        typo = norm.normalize("P0001", "artifact_delete_in_progress_or_donX", surface="worker")
+        self.assertEqual(typo, "PG_ERROR[P0001]: artifact_delete_in_progress_or_donX")
+        self.assertNotIn("SQLITE_CONSTRAINT", typo)
+        self.assertNotRegex(typo, re.compile(r"artifact_r2_binding_missing|artifact_delete_in_progress_or_done"))
+
+        unrelated = norm.normalize("P0001", "custom_plpgsql_non_trigger_error", surface="worker")
+        self.assertEqual(unrelated, "PG_ERROR[P0001]: custom_plpgsql_non_trigger_error")
+        self.assertIsNone(norm.extract_trigger_message(unrelated))
 
     def test_standard_pg_constraint_sqlstates_and_passthrough_and_invalid_surface(self) -> None:
         for code, expected_kind in (

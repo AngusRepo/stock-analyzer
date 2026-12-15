@@ -37,9 +37,20 @@ from typing import Any
 
 import psycopg
 
+try:
+    import pytest  # type: ignore
+
+    _live_pg = pytest.mark.live_pg
+except ImportError:  # pragma: no cover
+    def _live_pg(obj):  # type: ignore
+        return obj
+
 CLOUDSQL_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = CLOUDSQL_DIR.parents[1]
-LOGICAL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/logical_repo")
+SCRATCH_ROOT = Path(
+    os.environ.get("CLOUDSQL_SCRATCH_DIR", str(REPO_ROOT.parents[1] / ".claude-scratch" / "cloudsql-s1"))
+)
+LOGICAL_DIR = SCRATCH_ROOT / "logical_repo"
 
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
@@ -92,6 +103,7 @@ def _sample_value(col: dict[str, Any], seed: int = 1) -> Any:
     return f"v_{col['name']}_{seed}"
 
 
+@_live_pg
 class TestTriggersLivePG16(unittest.TestCase):
     dsn: str
     schemas: dict[str, dict[str, Any]]
@@ -104,6 +116,8 @@ class TestTriggersLivePG16(unittest.TestCase):
             raise AssertionError(
                 "CLOUDSQL_TEST_PG_DSN is not set! Per SPEC §3 #5, live PG16 tests MUST fail (never skip)."
             )
+        # F3: Fail-closed localhost + test-dbname guard BEFORE any psycopg.connect or DROP SCHEMA CASCADE!
+        tt.assert_safe_test_dsn(dsn)
         cls.dsn = dsn
         cls.schemas = {}
         cls.translated = {}
@@ -153,11 +167,25 @@ class TestTriggersLivePG16(unittest.TestCase):
                     (list(tt.DOMAINS),),
                 )
                 counts = dict(cur.fetchall())
+                cur.execute(
+                    """
+                    SELECT n.nspname || '.' || p.proname
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = ANY(%s)
+                    """,
+                    (list(tt.DOMAINS),),
+                )
+                pg_procs = {r[0] for r in cur.fetchall()}
         self.assertEqual(sum(counts.values()), 167)
         self.assertEqual(
             counts,
             {"learning": 108, "market": 24, "research": 12, "ops": 11, "paper": 5, "core": 4, "execution": 3},
         )
+        # Suggestion #1: Verify EVERY pg_function in translated records exists verbatim in pg_proc (0 silent truncation!)
+        for dom in tt.DOMAINS:
+            for rec in self.translated[dom]["records"]:
+                self.assertIn(rec["pg_function"], pg_procs, f"Function truncated/missing in pg_proc: {rec['pg_function']}")
 
     def test_02_every_unconditional_immutable_update_and_delete_blocks_with_p0001_verbatim(self) -> None:
         checked_update = 0
@@ -579,6 +607,165 @@ class TestTriggersLivePG16(unittest.TestCase):
             pg2_revs,
             {"active8_ensemble_artifacts_v1": 2, "active8_ensemble_pointer_v1": 3},
         )
+
+    def test_06_f1_lifo_trigger_order_parity_sqlite_vs_pg16_all_8_groups(self) -> None:
+        """F1: Live SQLite vs PG16 differential parity on all 8 multi-trigger groups, incl. paired_nav parts & orphan archives."""
+        # 1. Verify PG catalog trigger alphabetical firing order == SQLite LIFO (descending creation_order) across ALL 8 groups
+        with psycopg.connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                checked_groups = 0
+                for dom in tt.DOMAINS:
+                    by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+                    for r in self.translated[dom]["records"]:
+                        by_key.setdefault((r["table"], r["timing"], r["event"]), []).append(r)
+                    for (tname, timing, event), grp in sorted(by_key.items()):
+                        if len(grp) < 2:
+                            continue
+                        checked_groups += 1
+                        cur.execute(
+                            """
+                            SELECT tg.tgname
+                              FROM pg_trigger tg
+                              JOIN pg_class c ON c.oid = tg.tgrelid
+                              JOIN pg_namespace n ON n.oid = c.relnamespace
+                             WHERE NOT tg.tgisinternal
+                               AND n.nspname = %s
+                               AND c.relname = %s
+                               AND tg.tgname = ANY(%s)
+                             ORDER BY tg.tgname ASC
+                            """,
+                            (dom, tname, [r["pg_trigger_name"] for r in grp]),
+                        )
+                        pg_firing_order = [row[0] for row in cur.fetchall()]
+                        expected_lifo_order = [
+                            r["pg_trigger_name"] for r in sorted(grp, key=lambda x: -int(x["creation_order"]))
+                        ]
+                        self.assertEqual(
+                            pg_firing_order,
+                            expected_lifo_order,
+                            f"PG catalog firing order != SQLite LIFO on {dom}.{tname} {timing} {event}",
+                        )
+                self.assertEqual(checked_groups, 8)
+
+        # 2. Replay real worker/domain-schemas/learning.sql on in-memory SQLite (preserving real creation order!)
+        sq = sqlite3.connect(":memory:")
+        self.addCleanup(sq.close)
+        sq.executescript((REPO_ROOT / "worker" / "domain-schemas" / "learning.sql").read_text(encoding="utf-8"))
+
+        def _exec_sq(sql_stmt: str) -> tuple[str, str]:
+            try:
+                sq.execute(sql_stmt)
+                return ("ok", "")
+            except sqlite3.IntegrityError as exc:
+                return ("err", str(exc))
+
+        def _exec_pg(cur: Any, sql_stmt: str) -> tuple[str, str]:
+            cur.execute("SAVEPOINT sp_f1_op")
+            try:
+                cur.execute(sql_stmt)
+                cur.execute("RELEASE SAVEPOINT sp_f1_op")
+                return ("ok", "")
+            except psycopg.errors.RaiseException as exc:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_f1_op")
+                self.assertEqual(exc.sqlstate, "P0001")
+                return ("err", str(exc.diag.message_primary))
+
+        chk64_a = "a" * 64
+        chk64_b = "b" * 64
+        # Build matched SQLite vs PG16 differential operation sequence for BOTH F1 critical groups
+        with psycopg.connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                # ---- Group 1: learning.paired_nav_frozen_parts_v1 BEFORE INSERT ----
+                seed_manifest = (
+                    "INSERT INTO {t} (snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, part_count, prospective, snapshot_kind) "
+                    f"VALUES ('snap-f1-parts', '2026-12-01', 'run-1', '2026-12-01 00:00:00', '{chk64_a}', 1, 1, 'allocation_pair')"
+                )
+                seed_part_ok = (
+                    "INSERT INTO {t} (snapshot_id, part_no, payload_text) "
+                    "VALUES ('snap-f1-parts', 0, 'chunk0')"
+                )
+                reinsert_part_diff = (
+                    "INSERT INTO {t} (snapshot_id, part_no, payload_text) "
+                    "VALUES ('snap-f1-parts', 0, 'chunk0_MUTATED')"
+                )
+                seed_cold = (
+                    "INSERT INTO {t} (snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count, view_kind, view_checksum, view_part_count, verified_at, retain_until) "
+                    f"VALUES ('snap-f1-parts', '{chk64_a}', 'cold/k1', 100, 1, 'full', '{chk64_a}', 1, '2026-12-01', '2037-01-01')"
+                )
+                seed_hot_release = (
+                    "INSERT INTO {t} (snapshot_id, payload_checksum, approval_id, recorded_at) "
+                    f"VALUES ('snap-f1-parts', '{chk64_a}', 'appr-f1', '2026-12-01 00:00:00')"
+                )
+
+                self.assertEqual(_exec_sq(seed_manifest.format(t="paired_nav_frozen_manifests_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_manifest.format(t='"learning"."paired_nav_frozen_manifests_v1"')), ("ok", ""))
+                self.assertEqual(_exec_sq(seed_part_ok.format(t="paired_nav_frozen_parts_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_part_ok.format(t='"learning"."paired_nav_frozen_parts_v1"')), ("ok", ""))
+
+                # S1C: No hot release + identical part re-insert -> BOTH silently IGNORE ("ok")
+                sq_s1c = _exec_sq(seed_part_ok.format(t="paired_nav_frozen_parts_v1"))
+                pg_s1c = _exec_pg(cur, seed_part_ok.format(t='"learning"."paired_nav_frozen_parts_v1"'))
+                self.assertEqual((sq_s1c, pg_s1c), (("ok", ""), ("ok", "")))
+
+                # S1D: No hot release + mutated part re-insert -> BOTH raise paired_nav_immutable_part
+                sq_s1d = _exec_sq(reinsert_part_diff.format(t="paired_nav_frozen_parts_v1"))
+                pg_s1d = _exec_pg(cur, reinsert_part_diff.format(t='"learning"."paired_nav_frozen_parts_v1"'))
+                self.assertEqual(sq_s1d, ("err", "paired_nav_immutable_part"))
+                self.assertEqual(pg_s1d, sq_s1d)
+
+                # Seed cold object + hot release (parts NOT deleted yet!)
+                self.assertEqual(_exec_sq(seed_cold.format(t="paired_nav_cold_objects_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_cold.format(t='"learning"."paired_nav_cold_objects_v1"')), ("ok", ""))
+                self.assertEqual(_exec_sq(seed_hot_release.format(t="paired_nav_hot_releases_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_hot_release.format(t='"learning"."paired_nav_hot_releases_v1"')), ("ok", ""))
+
+                # S1A (CR F1 Scenario 1!): Hot release present + identical part re-insert -> BOTH MUST raise paired_nav_hot_copy_retired (NOT IGNORE!)
+                sq_s1a = _exec_sq(seed_part_ok.format(t="paired_nav_frozen_parts_v1"))
+                pg_s1a = _exec_pg(cur, seed_part_ok.format(t='"learning"."paired_nav_frozen_parts_v1"'))
+                self.assertEqual(sq_s1a, ("err", "paired_nav_hot_copy_retired"))
+                self.assertEqual(pg_s1a, sq_s1a)
+
+                # S1B (CR F1 Scenario 1b!): Hot release present + mutated part re-insert -> BOTH MUST raise paired_nav_hot_copy_retired (NOT paired_nav_immutable_part!)
+                sq_s1b = _exec_sq(reinsert_part_diff.format(t="paired_nav_frozen_parts_v1"))
+                pg_s1b = _exec_pg(cur, reinsert_part_diff.format(t='"learning"."paired_nav_frozen_parts_v1"'))
+                self.assertEqual(sq_s1b, ("err", "paired_nav_hot_copy_retired"))
+                self.assertEqual(pg_s1b, sq_s1b)
+
+                # ---- Group 2: learning.paired_nav_orphan_archives_v1 BEFORE INSERT ----
+                seed_orphan_part = (
+                    "INSERT INTO {t} (snapshot_id, part_no, payload_text) "
+                    "VALUES ('snap-f1-orphan', 0, 'orphan0')"
+                )
+                seed_orphan_arch = (
+                    "INSERT INTO {t} (snapshot_id, fragment_checksum, object_key, object_bytes, fragment_count, verified_at, retain_until, approval_id) "
+                    f"VALUES ('snap-f1-orphan', '{chk64_b}', 'orphan/k1', 10, 1, '2026-12-01', '2037-01-01', 'appr-f2')"
+                )
+                del_orphan_part = "DELETE FROM {t} WHERE snapshot_id = 'snap-f1-orphan'"
+                missing_orphan_arch = (
+                    "INSERT INTO {t} (snapshot_id, fragment_checksum, object_key, object_bytes, fragment_count, verified_at, retain_until, approval_id) "
+                    f"VALUES ('snap-f1-orphan-missing', '{chk64_b}', 'orphan/k2', 10, 1, '2026-12-01', '2037-01-01', 'appr-f2')"
+                )
+
+                self.assertEqual(_exec_sq(seed_orphan_part.format(t="paired_nav_frozen_parts_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_orphan_part.format(t='"learning"."paired_nav_frozen_parts_v1"')), ("ok", ""))
+                self.assertEqual(_exec_sq(seed_orphan_arch.format(t="paired_nav_orphan_archives_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, seed_orphan_arch.format(t='"learning"."paired_nav_orphan_archives_v1"')), ("ok", ""))
+                self.assertEqual(_exec_sq(del_orphan_part.format(t="paired_nav_frozen_parts_v1")), ("ok", ""))
+                self.assertEqual(_exec_pg(cur, del_orphan_part.format(t='"learning"."paired_nav_frozen_parts_v1"')), ("ok", ""))
+
+                # S2A (CR F1 Scenario 2!): Orphan archive exists, parts deleted, re-insert same archive -> BOTH MUST raise paired_nav_immutable_orphan_archive!
+                sq_s2a = _exec_sq(seed_orphan_arch.format(t="paired_nav_orphan_archives_v1"))
+                pg_s2a = _exec_pg(cur, seed_orphan_arch.format(t='"learning"."paired_nav_orphan_archives_v1"'))
+                self.assertEqual(sq_s2a, ("err", "paired_nav_immutable_orphan_archive"))
+                self.assertEqual(pg_s2a, sq_s2a)
+
+                # S2B: Brand-new orphan archive with missing parts -> BOTH raise paired_nav_orphan_source_changed
+                sq_s2b = _exec_sq(missing_orphan_arch.format(t="paired_nav_orphan_archives_v1"))
+                pg_s2b = _exec_pg(cur, missing_orphan_arch.format(t='"learning"."paired_nav_orphan_archives_v1"'))
+                self.assertEqual(sq_s2b, ("err", "paired_nav_orphan_source_changed"))
+                self.assertEqual(pg_s2b, sq_s2b)
+
+            conn.rollback()
 
 
 if __name__ == "__main__":

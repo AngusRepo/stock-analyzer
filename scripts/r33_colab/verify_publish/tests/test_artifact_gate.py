@@ -10,7 +10,9 @@ Tests run with ZERO `torch` import and ZERO pickle execution:
 """
 from __future__ import annotations
 
+import ast
 import collections
+import importlib.util
 import io
 import json
 import pickle
@@ -20,7 +22,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from scripts.r33_colab.verify_publish import artifact_gate as artifact_gate_mod
 from scripts.r33_colab.verify_publish.artifact_gate import (
+    _TORCH_EXACT_SAFE_GLOBALS,
+    is_allowed_torch_global,
     scan_pickle_globals,
     validate_artifact_extension,
     validate_artifact_file,
@@ -181,3 +186,107 @@ def test_m7_npz_with_object_dtype_rejected_by_scope_gate(tmp_path: Path):
             outbox_dir=outbox,
         )
     assert exc_info.value.code == "npz_object_dtype_forbidden"
+
+
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_m7_pt_rejects_torch_storage_load_from_bytes_r1(protocol: int):
+    """R1 security regression: torch.storage._load_from_bytes calls torch.load(weights_only=False)."""
+    assert ("torch.storage", "_load_from_bytes") not in _TORCH_EXACT_SAFE_GLOBALS
+    assert not is_allowed_torch_global("torch.storage", "_load_from_bytes")
+
+    poisoned_pt = make_valid_pt_bytes(
+        protocol=protocol,
+        extra_globals=(("torch.storage", "_load_from_bytes"),),
+    )
+    with pytest.raises(VerificationError) as exc_info:
+        validate_pt_archive(poisoned_pt, label=f"r1_load_from_bytes_p{protocol}.pt")
+    assert exc_info.value.code == "artifact_pt_forbidden_pickle_global"
+    assert "torch.storage._load_from_bytes" in exc_info.value.details["forbidden_globals"]
+
+
+def test_m7_nf_ckpt_and_fake_storage_names_rejected():
+    """R1 hardening: NF transitional .ckpt rejects _load_from_bytes; unknown *Storage names rejected."""
+    poisoned_nf = make_valid_nf_zip_transitional_bytes(
+        "PatchTST",
+        ckpt_extra_globals=(("torch.storage", "_load_from_bytes"),),
+    )
+    with pytest.raises(VerificationError) as exc_nf:
+        validate_nf_zip_archive(poisoned_nf, label="nf_load_from_bytes.zip")
+    assert exc_nf.value.code == "artifact_nf_ckpt_forbidden_pickle_global"
+    assert "torch.storage._load_from_bytes" in exc_nf.value.details["forbidden_globals"]
+
+    for fake_global in [("torch.storage", "EvilStorage"), ("torch", "FakeStorage")]:
+        assert not is_allowed_torch_global(*fake_global)
+        bad_pt = make_valid_pt_bytes(protocol=2, extra_globals=(fake_global,))
+        with pytest.raises(VerificationError) as exc_fake:
+            validate_pt_archive(bad_pt, label="fake_storage.pt")
+        assert exc_fake.value.code == "artifact_pt_forbidden_pickle_global"
+
+
+def test_m7_artifact_gate_never_imports_torch():
+    """Mac-side artifact_gate.py MUST NOT import torch (zero torch runtime dependency)."""
+    source = Path(artifact_gate_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "torch" and not alias.name.startswith("torch.")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod != "torch" and not mod.startswith("torch.")
+
+
+def test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals():
+    """R1 contract test: 37-entry _TORCH_EXACT_SAFE_GLOBALS must be a strict subset of PyTorch weights_only."""
+    assert len(_TORCH_EXACT_SAFE_GLOBALS) == 37
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("torch not installed in this venv; contract enforced in ml-service/.venv")
+
+    import torch
+    from torch import _weights_only_unpickler as wou
+
+    allowed_globals = set(wou._get_allowed_globals().keys())
+    assert "torch.storage._load_from_bytes" not in allowed_globals
+
+    gate_globals = {f"{mod}.{attr}" for mod, attr in _TORCH_EXACT_SAFE_GLOBALS}
+    extra = sorted(gate_globals - allowed_globals)
+    assert extra == [], f"_TORCH_EXACT_SAFE_GLOBALS contains non-weights_only globals: {extra}"
+
+    # Verify a real torch.save() checkpoint passes validate_pt_archive.
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    payload = {
+        "state_dict": model.state_dict(),
+        "param": torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.float32)),
+        "meta": {"epoch": 1, "raw": b"ok", "tags": {"a", "b"}, "shape": torch.Size([4, 4])},
+    }
+    buf = io.BytesIO()
+    torch.save(payload, buf)
+    validate_pt_archive(buf.getvalue(), label="real_torch_save.pt")
+
+
+def test_m7_validate_outbox_upload_scope_requires_outbox_dir_fail_closed():
+    """R2 lock: validate_outbox_upload_scope fails closed if outbox_dir is omitted."""
+    rel = "models/candidates/v1/LightGBM.txt"
+    with pytest.raises(VerificationError) as exc_info:
+        validate_outbox_upload_scope(
+            [rel],
+            allowed_prefixes=["models/candidates/v1"],
+            referenced_paths=[rel],
+        )
+    assert exc_info.value.code == "outbox_dir_required"
+
+    # Explicit unit-test opt-out still enforces extension policy.
+    validate_outbox_upload_scope(
+        [rel],
+        allowed_prefixes=["models/candidates/v1"],
+        referenced_paths=[rel],
+        allow_extension_only_dry_check=True,
+    )
+    with pytest.raises(VerificationError) as exc_ext:
+        validate_outbox_upload_scope(
+            ["models/candidates/v1/bad.joblib"],
+            allowed_prefixes=["models/candidates/v1"],
+            referenced_paths=["models/candidates/v1/bad.joblib"],
+            allow_extension_only_dry_check=True,
+        )
+    assert exc_ext.value.code == "artifact_forbidden_extension"

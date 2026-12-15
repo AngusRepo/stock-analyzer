@@ -279,6 +279,7 @@ def validate_outbox_upload_scope(
     referenced_paths: Iterable[str] | None = None,
     outbox_dir: Path | None = None,
     inline_paths: Iterable[str] = (),
+    allow_extension_only_dry_check: bool = False,
 ) -> None:
     """Fail-closed defense-in-depth whitelist, reference check, and M7 Artifact Format Gate."""
     from .artifact_gate import validate_artifact_extension, validate_outbox_artifact_formats
@@ -322,10 +323,16 @@ def validate_outbox_upload_scope(
             details={"unreferenced_paths": unreferenced},
         )
 
-    # M7 Artifact Format Gate: always enforce extension policy; inspect on-disk bytes when outbox_dir is provided.
+    # M7 Artifact Format Gate: always enforce extension policy; fail closed if outbox_dir is omitted
+    # unless a unit test explicitly opts into allow_extension_only_dry_check=True (forbidden in prod).
     for raw_path in norm_paths:
         validate_artifact_extension(raw_path)
-    if outbox_dir is not None:
+    if not allow_extension_only_dry_check:
+        if outbox_dir is None:
+            raise VerificationError(
+                "outbox_dir_required",
+                "outbox_dir is required to enforce M7 Artifact Format Gate (fail-closed)",
+            )
         validate_outbox_artifact_formats(
             outbox_dir,
             norm_paths,

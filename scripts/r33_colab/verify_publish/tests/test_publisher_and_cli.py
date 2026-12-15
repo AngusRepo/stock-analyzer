@@ -538,3 +538,27 @@ def test_m7_publisher_defense_in_depth_blocks_mutated_poisoned_pt(tmp_path: Path
         publish_verified_outbox(verified, bucket=bucket, upload=True)
     assert exc_info.value.code == "artifact_pt_forbidden_pickle_global"
     assert bucket.write_calls == []
+
+
+def test_m7_r1_r2_publisher_blocks_load_from_bytes_and_missing_outbox_dir(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    verified = _verify_ff(fx)
+
+    # R1: Mutate TabM .pt on disk to inject torch.storage._load_from_bytes -> publisher MUST fail closed!
+    tabm_rel = fx["terminal_payload"]["stages"]["artifact_lifecycle"]["results"]["TabM"]["artifact_path"]
+    (fx["outbox_dir"] / tabm_rel).write_bytes(
+        make_valid_pt_bytes(protocol=2, extra_globals=(("torch.storage", "_load_from_bytes"),))
+    )
+    bucket = FakeGcsBucket()
+    with pytest.raises(VerificationError) as exc_r1:
+        publish_verified_outbox(verified, bucket=bucket, upload=True)
+    assert exc_r1.value.code == "artifact_pt_forbidden_pickle_global"
+    assert "torch.storage._load_from_bytes" in exc_r1.value.details["forbidden_globals"]
+    assert bucket.write_calls == []
+
+    # R2: Forged verified object with outbox_dir=None MUST fail closed (cannot skip M7 bytes gate)!
+    forged = dataclasses.replace(verified, outbox_dir=None)  # type: ignore[arg-type]
+    with pytest.raises(VerificationError) as exc_r2:
+        publish_verified_outbox(forged, bucket=bucket, upload=True)
+    assert exc_r2.value.code == "outbox_dir_required"
+    assert bucket.write_calls == []

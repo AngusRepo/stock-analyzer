@@ -24,7 +24,6 @@ from __future__ import annotations
 import io
 import json
 import pickletools
-import re
 import struct
 import zipfile
 from pathlib import Path
@@ -51,19 +50,32 @@ ALLOWED_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset({
     ".parquet",
 })
 
+# Strictly a 37-entry subset of `torch._weights_only_unpickler._get_allowed_globals()` (SPEC r3 §4.3).
+# NEVER include `torch.storage._load_from_bytes` (internally calls `torch.load(weights_only=False)`).
 _TORCH_EXACT_SAFE_GLOBALS: frozenset[tuple[str, str]] = frozenset({
+    # Tensor & parameter rebuild functions (5)
     ("torch._utils", "_rebuild_tensor"),
     ("torch._utils", "_rebuild_tensor_v2"),
     ("torch._utils", "_rebuild_tensor_v3"),
     ("torch._utils", "_rebuild_parameter"),
     ("torch._utils", "_rebuild_parameter_with_state"),
-    ("torch.storage", "_load_from_bytes"),
+    # torch.storage classes (2)
+    ("torch.storage", "TypedStorage"),
+    ("torch.storage", "UntypedStorage"),
+    # torch metadata, explicit CPU storage classes & dtypes (25; no wildcard regex)
     ("torch", "Size"),
-    ("torch", "UntypedStorage"),
-    ("torch", "TypedStorage"),
-    ("torch", "contiguous_format"),
-    ("torch", "channels_last"),
-    ("torch", "preserve_format"),
+    ("torch", "FloatStorage"),
+    ("torch", "DoubleStorage"),
+    ("torch", "HalfStorage"),
+    ("torch", "BFloat16Storage"),
+    ("torch", "IntStorage"),
+    ("torch", "LongStorage"),
+    ("torch", "ShortStorage"),
+    ("torch", "CharStorage"),
+    ("torch", "ByteStorage"),
+    ("torch", "BoolStorage"),
+    ("torch", "ComplexFloatStorage"),
+    ("torch", "ComplexDoubleStorage"),
     ("torch", "float16"),
     ("torch", "float32"),
     ("torch", "float64"),
@@ -76,22 +88,14 @@ _TORCH_EXACT_SAFE_GLOBALS: frozenset[tuple[str, str]] = frozenset({
     ("torch", "bool"),
     ("torch", "complex64"),
     ("torch", "complex128"),
+    # Non-torch primitives allowed by PyTorch weights_only (5)
     ("collections", "OrderedDict"),
-    ("builtins", "slice"),
-    ("__builtin__", "slice"),
-    ("builtins", "set"),
-    ("__builtin__", "set"),
-    ("builtins", "frozenset"),
-    ("__builtin__", "frozenset"),
-    ("builtins", "complex"),
-    ("__builtin__", "complex"),
     ("builtins", "bytearray"),
-    ("__builtin__", "bytearray"),
-    ("builtins", "bytes"),
-    ("__builtin__", "bytes"),
+    ("builtins", "complex"),
+    ("builtins", "set"),
+    ("_codecs", "encode"),
 })
 
-_TORCH_STORAGE_NAME_RE = re.compile(r"^[A-Za-z0-9]+Storage$")
 _NF_LOSS_MODULE = "neuralforecast.losses.pytorch"
 _DISALLOWED_INNER_ARCHIVE_EXTENSIONS: frozenset[str] = frozenset({
     ".joblib",
@@ -120,14 +124,16 @@ _STRING_PUSH_OPCODES = frozenset({
 
 
 def is_allowed_torch_global(module: str, name: str) -> bool:
-    """Return True iff `(module, name)` is in the PyTorch tensor reconstruction whitelist."""
+    """Return True iff `(module, name)` is in the PyTorch weights_only tensor whitelist.
+
+    Normalizes Python 2's `__builtin__` module alias to `builtins` (matching
+    `torch._weights_only_unpickler._read_global_instruction` for protocol-2 pickles).
+    """
     mod = str(module)
+    if mod == "__builtin__":
+        mod = "builtins"
     attr = str(name)
-    if (mod, attr) in _TORCH_EXACT_SAFE_GLOBALS:
-        return True
-    if mod in {"torch", "torch.storage"} and bool(_TORCH_STORAGE_NAME_RE.fullmatch(attr)):
-        return True
-    return False
+    return (mod, attr) in _TORCH_EXACT_SAFE_GLOBALS
 
 
 def is_allowed_nf_ckpt_global(module: str, name: str) -> bool:

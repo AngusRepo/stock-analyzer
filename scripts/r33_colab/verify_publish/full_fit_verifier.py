@@ -514,6 +514,7 @@ def verify_full_fit_outbox(
         mac_sha_map.keys(),
         allowed_prefixes=allowed_prefixes,
         referenced_paths=frozen_referenced,
+        outbox_dir=outbox_dir,
     )
 
     # 6. Run REAL repo validator: active8_release_training_contract.validate_release_artifact_receipts.

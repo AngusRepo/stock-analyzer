@@ -780,6 +780,7 @@ def verify_oof_outbox(
         mac_sha_map.keys(),
         allowed_prefixes=allowed_prefixes,
         referenced_paths=frozen_referenced,
+        outbox_dir=outbox_dir,
     )
 
     # If ANY npz carries producer_runtime, require ALL npz files to carry the same uniform runtime.

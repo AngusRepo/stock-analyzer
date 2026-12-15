@@ -1058,7 +1058,7 @@ const TASK_ZH: Record<string, string> = {
   'pit-residual-funnel-enrichment': 'PIT 殘差漏斗補充', 'pit-residual-funnel-recovery': 'PIT 殘差漏斗補救', 'verify-v2': '預測驗證',
   'strategy-learning': '策略學習', 'linucb-reward-ledger': 'LinUCB 回饋帳本', adapt: '自適應參數更新', 'daily-report': '每日報告',
   'paper-active-postmarket': '模擬盤盤後評估', 'obsidian-sync': 'Obsidian 同步', 'meta-learning-shadow': '元學習影子',
-  'paper-intraday-cache-clear': '盤中價格快取清除', 'model-ic-rolling': '滾動 IC', 'price-horizon-projection': '價格期間標籤',
+  'paper-intraday-cache-clear': '盤中價格快取清除', 'model-ic-rolling': '滾動 IC', 'signal-strength-buckets': '訊號強度分段', 'price-horizon-projection': '價格期間標籤',
   'strategy-multi-horizon-outcomes': '策略多期間結果', 'strategy-evidence-current': '策略現行證據',
 }
 const taskZh = (id: string | undefined) => (id ? TASK_ZH[id] : undefined) ?? '其他工作'

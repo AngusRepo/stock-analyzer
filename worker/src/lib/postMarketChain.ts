@@ -54,6 +54,7 @@ import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from '.
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
 import { getTradingConfig } from './tradingConfig'
 import { precomputeP7Cache } from './riskChecks/p7Streak'
+import { runSignalStrengthBucketsRefresh } from './signalStrengthBuckets'
 
 export type ChainContext = {
   runDate?: string
@@ -1005,6 +1006,10 @@ export async function runPostVerifyCallbackChain(
   if (yieldToContinuation()) return 'continue'
 
   results.push(await runTask('model-ic-rolling', (env, budget) => runModelIcRollingRefresh(env, ctx.runDate, budget)))
+  results.push(await runTask('signal-strength-buckets', async env => {
+    const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!)
+    return bucketRes.summary
+  }, { critical: false, timeoutMs: 60_000 }))
   if (productionEligible) {
     results.push(await runTask('artifact-auto-promotion', env => runArtifactAutoPromotion(env), { critical: false }))
   } else {

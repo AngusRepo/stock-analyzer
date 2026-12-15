@@ -3,8 +3,9 @@ import { after, before, test } from 'node:test'
 import { createMonitoringHandler, OPB_TTL_S, SLOW_TTL_S, V6_ROUTES } from './index'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
-import { SERVING_STATE_KEY } from './modelOps'
+import { SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, weightedNeweyWestHac90 } from './modelOps'
 import { EXPECTED_RETURN_SERVING_STATE_KEY } from '../lib/expectedReturnServingState'
+import { SIGNAL_STRENGTH_BUCKET_SCHEME } from '../lib/signalStrengthBuckets'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
 
 // 2026-11-26 (Thu) 16:00 TW: after the 14:30 daily closure; today's plan was sealed at 07:29.
@@ -13,7 +14,8 @@ const X = '2026-11-26'
 const TABLES: Record<string, { binding: string; tables: string[] }> = {
   paper: { binding: 'PAPER_DB', tables: ['paper_daily_plan_reviews_v1', 'paper_daily_plan_heads_v1'] },
   learning: { binding: 'LEARNING_DB', tables: ['active8_ensemble_artifacts_v1', 'active8_ensemble_pointer_v1', 'predictions', 'model_champion_history',
-    'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'expected_return_forward_guard_state', 'expected_return_serving_forward_evaluations'] },
+    'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'expected_return_forward_guard_state', 'expected_return_serving_forward_evaluations',
+    'signal_strength_bucket_daily_v1'] },
   ops: { binding: 'OPS_DB', tables: ['scheduler_execution_tickets_v1'] },
 }
 const R33 = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
@@ -74,6 +76,40 @@ async function seedServing(db: D1Database) {
     history(model, 'v-nov', '2026-11-19T08:13:35.005863+00:00', null)]))
 }
 
+const BUY_POS_RETURNS = [0.012, 0.018, 0.005, 0.022, 0.015, 0.009, 0.019, 0.011, 0.025, 0.014, 0.008, 0.017]
+const BUY_POS_WEIGHTS = [12, 15, 10, 14, 11, 13, 16, 9, 14, 12, 8, 15]
+
+async function seedSignalBuckets(db: D1Database) {
+  // 12 trading days with known daily returns & weights for exact HAC90 cross-check against Python WLS NW lag-4.
+  const days = weekdays(day(X, -1), 12)
+  const rows: Record<string, unknown>[] = []
+  days.forEach((predictionDate, i) => {
+    const buyW = BUY_POS_WEIGHTS[i]
+    const buyNetMean = BUY_POS_RETURNS[i]
+    const specs: Array<[string, number, number, number | null, number | null, number | null]> = [
+      ['unscored', 2, 0, null, null, null],
+      ['k<=0', 550, 550, -0.195 * 550, -0.004 * 550, -0.001 * 550],
+      ['0-0.5', 24, 24, 0.25 * 24, 0.000 * 24, 0.003 * 24],
+      ['0.5-1', 14, 14, 0.75 * 14, 0.003 * 14, 0.006 * 14],
+      ['1-1.5', buyW, buyW, 1.25 * buyW, buyNetMean * buyW, (buyNetMean + 0.003) * buyW],
+      ['1.5-2', 8, 8, 1.75 * 8, 0.014 * 8, 0.017 * 8],
+      ['>2', 3, 3, 2.4 * 3, 0.020 * 3, 0.023 * 3],
+    ]
+    const dayRows = specs.reduce((s, x) => s + x[1], 0)
+    for (const [bucket, nRows, nMat, sumK, sumNet, sumEx] of specs) {
+      rows.push({
+        prediction_date: predictionDate, bucket_scheme: SIGNAL_BUCKETS_SCHEME, bucket,
+        n_rows: nRows, n_matured: nMat, sum_ehat_over_cost: sumK,
+        sum_net_return: sumNet, sum_net_return_sq: sumNet != null && nMat > 0 ? (sumNet / nMat) ** 2 * nMat : null,
+        sum_excess_return: sumEx, sum_excess_return_sq: sumEx != null && nMat > 0 ? (sumEx / nMat) ** 2 * nMat : null,
+        day_rows: dayRows, round_trip_cost: 0.00585, label_schema_version: 'horizon-5d-close-net-v4',
+        computed_at: `${predictionDate} 14:30:00`,
+      })
+    }
+  })
+  await insertRows(db, 'signal_strength_bucket_daily_v1', rows)
+}
+
 let ticketSeq = 0
 const ticket = (task: string, date: string, status: string, updatedAt: string, extra: Record<string, unknown> = {}) => {
   const id = `t-${++ticketSeq}`
@@ -111,6 +147,7 @@ before(async () => {
   await seedSeal(fx.raw.PAPER_DB)
   await seedLedger(fx.raw.PAPER_DB, fx.raw.LEARNING_DB)
   await seedServing(fx.raw.LEARNING_DB)
+  await seedSignalBuckets(fx.raw.LEARNING_DB)
   await seedTickets(fx.raw.OPS_DB)
   const keys = await accessKeys()
   const env = { ...fx.env, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN }
@@ -307,6 +344,42 @@ test('/v1/d1/overloaded: error and blocked tickets of the week by the status ind
   assert.equal(body.tickets_read, 7, 'only tickets updated in the 24 h are read')
   assert.equal(body.truncated, false)
   assert.equal(body.summary.last_at, `${X}T06:00:00.000Z`)
+})
+
+test('/v1/models/signal-buckets: indexed read (<=840 rows), exact Newey-West lag-4 HAC90 parity with Python WLS, and monotonicity/alert checks', async () => {
+  assert.equal(SIGNAL_BUCKETS_SCHEME, SIGNAL_STRENGTH_BUCKET_SCHEME)
+  const body = await endpoint('/v1/models/signal-buckets', 120, OPB_TTL_S)
+  assert.equal(body.bucket_scheme, SIGNAL_BUCKETS_SCHEME)
+  assert.equal(body.hac_lag, 4)
+  assert.equal(body.rows.length, 12)
+  assert.equal(body.summary.trading_days, 12)
+  assert.equal(body.summary.any_buy_hac90_upper_below_zero, false)
+  assert.equal(body.summary.monotonicity.group_monotone, true)
+  assert.equal(body.summary.monotonicity.all_buy_buckets_ge_hold_ge_sell, true)
+
+  // Exact numerical cross-check against Python statsmodels WLS(y, 1, weights=w).fit(cov_type='HAC', cov_kwds={'maxlags': 4})
+  const buyLow = body.buckets.find((b: any) => b.bucket === '1-1.5')
+  assert.ok(buyLow)
+  assert.equal(buyLow.total_matured, 149)
+  assert.equal(buyLow.matured_days, 12)
+  assert.ok(Math.abs(buyLow.net_return.mean - 0.015395973154362416) < 1e-12)
+  assert.ok(Math.abs(buyLow.net_return.se - 0.000666452140612379) < 1e-12)
+  assert.ok(Math.abs(buyLow.net_return.ci90_low - 0.014299756933686571) < 1e-12)
+  assert.ok(Math.abs(buyLow.net_return.ci90_high - 0.016492189375038258) < 1e-12)
+  assert.equal(buyLow.buy_alert, false)
+
+  // Negative BUY series where HAC90 upper < 0: cross-checked against Python WLS NW lag-4
+  const negSeries = [-0.018, -0.024, -0.015, -0.021, -0.019, -0.026, -0.014, -0.022, -0.017, -0.020].map((mean, idx) => ({
+    date: `2026-11-${String(idx + 10).padStart(2, '0')}`,
+    mean,
+    weight: [10, 12, 8, 11, 9, 14, 10, 13, 8, 11][idx],
+  }))
+  const negHac = weightedNeweyWestHac90(negSeries, 4)
+  assert.ok(Math.abs((negHac.mean as number) - (-0.02015094339622642)) < 1e-12)
+  assert.ok(Math.abs((negHac.se as number) - 0.0005745965163754445) < 1e-12)
+  assert.ok(Math.abs((negHac.ci90_low as number) - (-0.02109607056022025)) < 1e-12)
+  assert.ok(Math.abs((negHac.ci90_high as number) - (-0.01920581623223259)) < 1e-12)
+  assert.ok((negHac.ci90_high as number) < 0)
 })
 
 test('every v6 query is read-only and EXPLAINs without a table SCAN or temp B-tree', async () => {

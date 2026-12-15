@@ -1392,6 +1392,26 @@ export function buildAdminWorkerDomainTaskMap(
       )
       return `canonical_selection_labels_rebuild as_of_date=${asOfDate} persisted=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows} idempotent=${labels.persisted_rows === 0}`
     },
+    'signal-strength-buckets': async () => {
+      const { backfillSignalStrengthBuckets, runSignalStrengthBucketsRefresh } = await import('./signalStrengthBuckets')
+      const startDate = c.req.query('start_date')?.trim() || ''
+      const endDate = c.req.query('end_date')?.trim() || ''
+      const dryRunParam = c.req.query('dry_run')?.trim().toLowerCase()
+      const dryRun = dryRunParam === '1' || dryRunParam === 'true'
+      if (startDate || endDate) {
+        const effectiveStart = startDate || endDate
+        const effectiveEnd = endDate || startDate
+        const res = await backfillSignalStrengthBuckets(c.env, {
+          startDate: effectiveStart,
+          endDate: effectiveEnd,
+          dryRun,
+        })
+        return res.summary
+      }
+      const runDate = requestedRunDate() || twToday()
+      const res = await runSignalStrengthBucketsRefresh(c.env, runDate, { dryRun })
+      return res.summary
+    },
     'strategy-evidence-metrics': async () => {
       const { materializeStrategyEvidenceMetrics } = await import('./strategyEvidenceMetrics')
       const outcomeAsOfDate = c.req.query('outcome_as_of_date') || twToday()

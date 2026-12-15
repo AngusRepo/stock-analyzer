@@ -66,6 +66,7 @@ export const RETENTION_HOT_READER_FLOORS: Readonly<Record<string, { days: number
     'worker/src/lib/controllerResearchWorkflows.ts:runOpbArmPriorRefresh lookback_days',
     'worker/src/lib/priceHorizonProjection.ts:DEFAULT_LOOKBACK_DAYS',
     'ml-controller/services/s12_trade_ev_bootstrap.py:lookback_days',
+    'worker/src/lib/signalStrengthBuckets.ts:SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS',
   ] },
   price_horizon_labels_v2: { days: 120, bufferDays: 7, readers: [
     'worker/src/lib/priceHorizonProjection.ts:DEFAULT_LOOKBACK_DAYS',

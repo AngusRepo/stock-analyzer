@@ -133,6 +133,7 @@ const DOMAIN_TABLES: Record<DataDomain, ReadonlySet<string>> = {
     'strategy_adaptive_policy_history_v2',
     'ga_optimizer_shadow_candidates_v1', 'ga_optimizer_shadow_daily_evidence_v1',
     'ga_optimizer_shadow_runs_v1',
+    'signal_strength_bucket_daily_v1',
   ]),
   ops: new Set([
     'system_logs', 'observability_events', 'screener_funnel_runs', 'screener_funnel_items',
@@ -340,6 +341,7 @@ export const POST_CUTOVER_NATIVE_TABLES: Partial<Record<DataDomain, ReadonlySet<
     'ga_optimizer_shadow_daily_evidence_v1',
     'ga_optimizer_shadow_runs_v1',
     'strategy_evidence_gap_dispositions_v1',
+    'signal_strength_bucket_daily_v1',
   ]),
   core: new Set(['market_risk_quality_v1', 'market_risk_stress_v2']),
   market: new Set([

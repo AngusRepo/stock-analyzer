@@ -4961,6 +4961,606 @@
     "overrides": []
    },
    "id": 23
+  },
+  {
+   "type": "barchart",
+   "title": "每天各強度的檔數（Ê／成本）",
+   "description": "只統計 R33 上線後的 ensemble 預測（買進條件為預期超額大於來回成本），依 Ê／來回成本（0.585%）固定刻度分成 6 段加無分數（左開右閉：k=1 屬 HOLD）：≤0＝SELL（鋼藍）、0–0.5／0.5–1＝HOLD（冷藍紫）、1–1.5／1.5–2／>2＝BUY（同色相青色由暗到亮）、無分數＝灰。每日列數異常偏少時總高會直接縮短；各段檔數見 tooltip。",
+   "gridPos": {
+    "x": 0,
+    "y": 66,
+    "w": 12,
+    "h": 8
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([rows.{ 'd': $substring(prediction_date, 5), 's': sell, 'hl': hold_low, 'hh': hold_high, 'bl': buy_low, 'bm': buy_mid, 'bh': buy_high, 'u': unscored }])",
+     "columns": [
+      {
+       "selector": "d",
+       "text": "日期",
+       "type": "string"
+      },
+      {
+       "selector": "s",
+       "text": "≤0",
+       "type": "number"
+      },
+      {
+       "selector": "hl",
+       "text": "0–0.5",
+       "type": "number"
+      },
+      {
+       "selector": "hh",
+       "text": "0.5–1",
+       "type": "number"
+      },
+      {
+       "selector": "bl",
+       "text": "1–1.5",
+       "type": "number"
+      },
+      {
+       "selector": "bm",
+       "text": "1.5–2",
+       "type": "number"
+      },
+      {
+       "selector": "bh",
+       "text": ">2",
+       "type": "number"
+      },
+      {
+       "selector": "u",
+       "text": "無分數",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/signal-buckets",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "sortBy",
+     "options": {
+      "fields": {},
+      "sort": [
+       {
+        "field": "日期",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "indexByName": {},
+      "renameByName": {
+       "≤0 A": "≤0",
+       "0–0.5 A": "0–0.5",
+       "0.5–1 A": "0.5–1",
+       "1–1.5 A": "1–1.5",
+       "1.5–2 A": "1.5–2",
+       ">2 A": ">2",
+       "無分數 A": "無分數"
+      }
+     }
+    }
+   ],
+   "options": {
+    "xField": "日期",
+    "orientation": "vertical",
+    "stacking": "normal",
+    "showValue": "never",
+    "barWidth": 0.7,
+    "groupWidth": 0.7,
+    "barRadius": 0,
+    "xTickLabelRotation": -45,
+    "xTickLabelSpacing": 0,
+    "fullHighlight": false,
+    "tooltip": {
+     "mode": "multi"
+    },
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 0,
+     "min": 0,
+     "noValue": "還沒有 R33 訊號強度分段資料",
+     "custom": {
+      "fillOpacity": 90,
+      "lineWidth": 0,
+      "axisSoftMin": 0,
+      "axisPlacement": "auto"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "≤0"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#496c8c"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "0–0.5"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#626db0"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "0.5–1"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#9c9ef0"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "1–1.5"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#177494"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "1.5–2"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#22add0"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": ">2"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#90eafb"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "無分數"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#686d79"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "id": 24
+  },
+  {
+   "type": "barchart",
+   "title": "各段 T+5 實現（pooled，附 HAC90）",
+   "description": "依 Ê／成本分段的跨日 pooled T+5 實現報酬（只含 R33 已到期列，驗證標籤 close-net-v4）：藍＝扣來回成本後的淨報酬，青＝相對同日全部已到期列平均的超額報酬；虛線為 0 參考線。HAC90（Newey-West lag 4、依每日成熟樣本數加權）上下界與樣本數在 tooltip 顯示。只有當 BUY 段（>1×成本）的超額報酬 HAC90 上界 < 0 時才會轉紅提醒。",
+   "gridPos": {
+    "x": 12,
+    "y": 66,
+    "w": 12,
+    "h": 8
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([buckets[group != 'unscored'].{\n      'b': label,\n      'net': net_return.mean,\n      'ex': buy_alert = true ? null : excess_return.mean,\n      'ex_alert': buy_alert = true ? excess_return.mean : null,\n      'net_lo': net_return.ci90_low,\n      'net_hi': net_return.ci90_high,\n      'ex_lo': excess_return.ci90_low,\n      'ex_hi': excess_return.ci90_high,\n      'n': total_matured,\n      'days': matured_days\n    }])",
+     "columns": [
+      {
+       "selector": "b",
+       "text": "強度段",
+       "type": "string"
+      },
+      {
+       "selector": "net",
+       "text": "淨報酬",
+       "type": "number"
+      },
+      {
+       "selector": "ex",
+       "text": "超額報酬",
+       "type": "number"
+      },
+      {
+       "selector": "ex_alert",
+       "text": "BUY 超額告警（HAC90 上界 < 0）",
+       "type": "number"
+      },
+      {
+       "selector": "net_lo",
+       "text": "淨報酬 HAC90 下界",
+       "type": "number"
+      },
+      {
+       "selector": "net_hi",
+       "text": "淨報酬 HAC90 上界",
+       "type": "number"
+      },
+      {
+       "selector": "ex_lo",
+       "text": "超額 HAC90 下界",
+       "type": "number"
+      },
+      {
+       "selector": "ex_hi",
+       "text": "超額 HAC90 上界",
+       "type": "number"
+      },
+      {
+       "selector": "n",
+       "text": "成熟樣本",
+       "type": "number"
+      },
+      {
+       "selector": "days",
+       "text": "成熟日數",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/signal-buckets",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "強度段": 0,
+       "淨報酬": 1,
+       "超額報酬": 2,
+       "BUY 超額告警（HAC90 上界 < 0）": 3,
+       "淨報酬 HAC90 下界": 4,
+       "淨報酬 HAC90 上界": 5,
+       "超額 HAC90 下界": 6,
+       "超額 HAC90 上界": 7,
+       "成熟樣本": 8,
+       "成熟日數": 9
+      }
+     }
+    }
+   ],
+   "options": {
+    "xField": "強度段",
+    "orientation": "vertical",
+    "stacking": "none",
+    "showValue": "never",
+    "barWidth": 0.72,
+    "groupWidth": 0.72,
+    "barRadius": 0,
+    "xTickLabelRotation": 0,
+    "xTickLabelSpacing": 0,
+    "fullHighlight": false,
+    "tooltip": {
+     "mode": "multi"
+    },
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": 2,
+     "noValue": "還沒有已到期 R33 分段資料",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#7b808b",
+        "value": null
+       },
+       {
+        "color": "#7b808b",
+        "value": 0
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 90,
+      "lineWidth": 0,
+      "gradientMode": "none",
+      "axisPlacement": "auto",
+      "thresholdsStyle": {
+       "mode": "line"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "淨報酬"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#6b9eff"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "超額報酬"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#22add0"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "BUY 超額告警（HAC90 上界 < 0）"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#f2495c"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "淨報酬 HAC90 下界"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 2
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "淨報酬 HAC90 上界"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 2
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "超額 HAC90 下界"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 2
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "超額 HAC90 上界"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 2
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "成熟樣本"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "成熟日數"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.hideFrom",
+        "value": {
+         "viz": true,
+         "legend": true,
+         "tooltip": false
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "id": 25
   }
  ]
 }

@@ -1,41 +1,31 @@
 #!/usr/bin/env python3
-"""Card #684 (S0-5): Offline A8 JSONL Type Anomaly Scanner & G11 Catch-Up Classifier.
+"""Card #684 (S0-5 r2): Offline A8 JSONL Type Anomaly Scanner & G11 Catch-Up Classifier.
 
 Two responsibilities (100% offline, 0 prod calls):
   1. **A8 Type Anomaly Scanner (`--scan-jsonl`)**:
-     Scans exported JSONL files column-by-column against SPEC §3 #3 logical schema JSONs
-     to detect all 5 A8 anomaly classes:
+     Scans exported JSONL files column-by-column against S0-1 v2 logical schema JSONs
+     to detect all A8 anomaly classes + F7 wrangler serialization fidelity sentinels:
        - `numeric_empty_str`: empty string `""` in INTEGER / REAL / NUMERIC column
        - `numeric_text`: non-empty string in numeric column
        - `nan_or_inf_str`: `'NaN'`, `'Infinity'`, `'-Infinity'`, `'Inf'`, `'-Inf'` strings
-       - `non_finite_float`: `math.isnan()` or `math.isinf()` floats (`±Inf`, `NaN`)
+       - `non_finite_float`: `math.isnan()`, `math.isinf()` floats OR exporter F7 sentinels
+         `__SV_POS_INF__` / `__SV_NEG_INF__`
+       - `bigint_beyond_js_safe`: exporter F7 sentinel `__SV_BIGINT__:<digits>` for integers
+         outside JS `Number.MAX_SAFE_INTEGER` (`±9007199254740991`)
+       - `bigint_out_of_range`: integer outside signed 64-bit PostgreSQL BIGINT range
+       - `blob_invalid_encoding`: BLOB value not encoded as valid `__SV_HEX__:<even-hex>`
+         (catches wrangler stringifying BLOB as `"[0, 255, 16]"`)
        - `text_nul_byte`: `\\x00` inside TEXT/string value (PG rejects NUL bytes in TEXT)
        - `invalid_json_check_col`: non-null value in a `json_valid(<col>)` CHECK column that
-         fails `json.loads()` or contains `\\x00` (invalid for PG `jsonb`)
-       - `null_in_not_null`: `NULL` value in a column declared `NOT NULL` (or PK) in logical schema
-         (catches prod D1 vs repo `domain-schemas` NOT NULL drift before COPY).
+         fails `json.loads()` or contains `\\x00`
+       - `null_in_not_null`: `NULL` value in a column declared `NOT NULL` (or PK) in logical schema.
      STRICT HYGIENE: Outputs ONLY counts + up to 5 sample PKs (`sample_pks`) — NEVER prints
      or writes raw cell text/data content! Also generates a `type_overrides.json` proposal.
 
   2. **G11 Catch-Up Classifier (`--catchup-class`)**:
-     Classifies all non-excluded tables across all 7 domains (`learning`, `market`, `ops`,
-     `core`, `paper`, `research`, `execution` — 360 tables after excluding `core.stock_analysis_reports`)
-     into Stage 1 dual-write gap catch-up classes:
-       - `append_only`: proven by unconditional BEFORE UPDATE + BEFORE DELETE `RAISE(...)` triggers
-       - `updated_at`: has an `updated_at` (or `modified_at` / `last_updated_at`) timestamp column
-       - `full`: must use full table re-export for gap catch-up.
-
-Usage:
-  python3 scripts/cloudsql/scan_types.py --scan-jsonl \\
-    --domain-pair learning:<logical_dir>/learning.json:<export_dir>/learning \\
-    --domain-pair market:<logical_dir>/market.json:<export_dir>/market \\
-    --out-anomalies <scratch_dir>/type_anomalies.json \\
-    --out-overrides <scratch_dir>/type_overrides.json
-
-  python3 scripts/cloudsql/scan_types.py --catchup-class \\
-    --logical-dir <logical_dir> \\
-    --exclusions scripts/cloudsql/s1_exclusions.json \\
-    --out-catchup <scratch_dir>/catchup_class.json
+     Classifies all non-excluded tables across all 7 domains (360 tables after excluding
+     `core.stock_analysis_reports`) into `append_only`, `updated_at`, and `full` (noting F8
+     post-export `data_retention_runs` DELETE replay requirement for `updated_at` tables).
 """
 from __future__ import annotations
 
@@ -49,6 +39,16 @@ import sys
 from typing import Any
 
 MAX_SAMPLE_PKS = 5
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+JS_MAX_SAFE_INT = 9007199254740991
+
+POS_INF_SENTINEL = "__SV_POS_INF__"
+NEG_INF_SENTINEL = "__SV_NEG_INF__"
+BIGINT_PREFIX = "__SV_BIGINT__:"
+HEX_BLOB_PREFIX = "__SV_HEX__:"
+HEX_RE = re.compile(r"^[0-9A-Fa-f]*$")
+
 JSON_VALID_COL_RE = re.compile(r"json_valid\s*\(\s*\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*\)", re.IGNORECASE)
 NAN_INF_STRINGS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
 UPDATED_AT_COL_NAMES = frozenset({"updated_at", "modified_at", "last_updated_at"})
@@ -140,6 +140,19 @@ def scan_jsonl_table(
 
                 if ckind in ("int", "float"):
                     if isinstance(val, str):
+                        if val in (POS_INF_SENTINEL, NEG_INF_SENTINEL):
+                            _record(col_name, "non_finite_float", pk_val)
+                            continue
+                        if ckind == "int" and val.startswith(BIGINT_PREFIX):
+                            raw_digits = val[len(BIGINT_PREFIX) :]
+                            try:
+                                iv = int(raw_digits)
+                                _record(col_name, "bigint_beyond_js_safe", pk_val)
+                                if iv < INT64_MIN or iv > INT64_MAX:
+                                    _record(col_name, "bigint_out_of_range", pk_val)
+                            except ValueError:
+                                _record(col_name, "numeric_text", pk_val)
+                            continue
                         stripped = val.strip()
                         if stripped == "":
                             _record(col_name, "numeric_empty_str", pk_val)
@@ -151,6 +164,24 @@ def scan_jsonl_table(
                         _record(col_name, "non_finite_float", pk_val)
                     elif ckind == "int" and isinstance(val, float):
                         _record(col_name, "int_col_has_float", pk_val)
+                    elif ckind == "int" and isinstance(val, int) and not isinstance(val, bool):
+                        if val < INT64_MIN or val > INT64_MAX:
+                            _record(col_name, "bigint_out_of_range", pk_val)
+                        elif abs(val) > JS_MAX_SAFE_INT:
+                            _record(col_name, "bigint_beyond_js_safe", pk_val)
+                elif ckind == "blob":
+                    if isinstance(val, str):
+                        if val.startswith(HEX_BLOB_PREFIX):
+                            hbody = val[len(HEX_BLOB_PREFIX) :]
+                            if len(hbody) % 2 != 0 or not HEX_RE.fullmatch(hbody):
+                                _record(col_name, "blob_invalid_encoding", pk_val)
+                        else:
+                            # F7: wrangler stringifies raw BLOB as "[0, 255, 16]" if hex() wasn't used
+                            _record(col_name, "blob_invalid_encoding", pk_val)
+                    elif isinstance(val, list) and all(isinstance(b, int) and 0 <= b <= 255 for b in val):
+                        pass
+                    else:
+                        _record(col_name, "blob_invalid_encoding", pk_val)
                 elif ckind == "text":
                     if isinstance(val, str):
                         if "\x00" in val:
@@ -183,6 +214,9 @@ def build_type_overrides_proposal(anomalies_report: dict[str, Any]) -> dict[str,
         "numeric_empty_str": "coerce_empty_str_to_null_on_load",
         "nan_or_inf_str": "coerce_nan_inf_to_null_on_load",
         "non_finite_float": "coerce_nan_inf_to_null_on_load",
+        "bigint_beyond_js_safe": "sa_review_decode_bigint_text_sentinel",
+        "bigint_out_of_range": "sa_review_widen_to_numeric_or_reject",
+        "blob_invalid_encoding": "sa_review_reexport_with_hex_blob",
         "numeric_text": "sa_review_widen_to_text_or_parse",
         "int_col_has_float": "sa_review_widen_to_double_precision_or_truncate",
         "text_nul_byte": "sa_review_strip_or_reject_nul_byte",
@@ -215,32 +249,31 @@ def build_type_overrides_proposal(anomalies_report: dict[str, Any]) -> dict[str,
 
 
 def scan_domains_jsonl(
-    domain_specs: list[tuple[str, Path, Path]],
+    domain_pairs: list[tuple[str, Path, Path]],
     *,
     max_rows_per_table: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Scan all exported JSONL tables across `(domain, logical_schema_path, data_dir)` tuples."""
     domains_out: dict[str, Any] = {}
     total_tables = 0
     total_rows = 0
     total_anomalies = 0
 
-    for domain, schema_path, data_dir in domain_specs:
-        lschema = json.loads(schema_path.read_text(encoding="utf-8"))
+    for dom_name, logical_path, data_dir in domain_pairs:
+        lschema = json.loads(logical_path.read_text(encoding="utf-8"))
         tmap = {str(t["name"]): t for t in (lschema.get("tables") or [])}
-        tbl_results: dict[str, Any] = {}
-        for jsonl_path in sorted(data_dir.glob("*.jsonl")):
-            tname = jsonl_path.stem
+        dom_tables_out: dict[str, Any] = {}
+        for jsonl_fp in sorted(data_dir.glob("*.jsonl")):
+            tname = jsonl_fp.stem
             if tname not in tmap:
                 continue
-            res = scan_jsonl_table(jsonl_path, tmap[tname], max_rows=max_rows_per_table)
-            tbl_results[tname] = res
+            tres = scan_jsonl_table(jsonl_fp, tmap[tname], max_rows=max_rows_per_table)
+            dom_tables_out[tname] = tres
             total_tables += 1
-            total_rows += int(res["rows_scanned"])
-            total_anomalies += int(res["anomaly_count"])
-        domains_out[domain] = {
-            "tables_scanned": len(tbl_results),
-            "tables": tbl_results,
+            total_rows += tres["rows_scanned"]
+            total_anomalies += tres["anomaly_count"]
+        domains_out[dom_name] = {
+            "tables_scanned": len(dom_tables_out),
+            "tables": dom_tables_out,
         }
 
     anomalies_report = {
@@ -252,142 +285,149 @@ def scan_domains_jsonl(
         "total_anomalies": total_anomalies,
         "domains": domains_out,
     }
-    overrides = build_type_overrides_proposal(anomalies_report)
-    return anomalies_report, overrides
+    overrides_report = build_type_overrides_proposal(anomalies_report)
+    return anomalies_report, overrides_report
 
 
-def _load_exclusions(exclusions_path: Path | None) -> tuple[set[tuple[str, str]], set[str], list[str]]:
-    excl_pairs: set[tuple[str, str]] = {("core", "stock_analysis_reports")}
-    sys_tables = {"d1_migrations", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4"}
-    sys_prefixes = ["_cf_", "sqlite_"]
-    if exclusions_path is not None and exclusions_path.is_file():
-        data = json.loads(exclusions_path.read_text(encoding="utf-8"))
-        excl_pairs = {
-            (str(e["domain"]), str(e["table"]))
-            for e in (data.get("excluded_tables") or [])
-            if e.get("domain") and e.get("table")
-        }
-        sys_tables = set(data.get("allowed_system_tables") or sys_tables)
-        sys_prefixes = list(data.get("allowed_system_table_prefixes") or sys_prefixes)
-    return excl_pairs, sys_tables, sys_prefixes
+def _is_unconditional_raise_trigger(trig: dict[str, Any]) -> bool:
+    if (trig.get("when") or "").strip():
+        return False
+    body = str(trig.get("body") or "")
+    return bool(re.search(r"RAISE\s*\(\s*(?:ABORT|FAIL|ROLLBACK)\b", body, re.IGNORECASE))
+
+
+def classify_table_catchup(
+    table_meta: dict[str, Any],
+    table_triggers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify one table into G11 catch-up class: append_only | updated_at | full."""
+    upd_imm = [
+        str(tr["name"])
+        for tr in table_triggers
+        if str(tr.get("timing") or "").upper() == "BEFORE"
+        and str(tr.get("event") or "").upper() == "UPDATE"
+        and not (tr.get("update_of") or [])
+        and _is_unconditional_raise_trigger(tr)
+    ]
+    del_imm = [
+        str(tr["name"])
+        for tr in table_triggers
+        if str(tr.get("timing") or "").upper() == "BEFORE"
+        and str(tr.get("event") or "").upper() == "DELETE"
+        and _is_unconditional_raise_trigger(tr)
+    ]
+    col_names = [str(c["name"]) for c in (table_meta.get("columns") or [])]
+    upd_cols = [c for c in col_names if c.lower() in UPDATED_AT_COL_NAMES]
+
+    if upd_imm and del_imm:
+        cls = "append_only"
+        method = "keyset_watermark_insert_only"
+        requires_retention_replay = False
+        reason = f"Immutable proven by unconditional BEFORE UPDATE ({upd_imm}) + BEFORE DELETE ({del_imm}) RAISE triggers"
+    elif upd_cols:
+        cls = "updated_at"
+        method = "updated_at_incremental_upsert_plus_f8_retention_delete_replay"
+        requires_retention_replay = True
+        reason = (
+            f"Has timestamp column(s) {upd_cols}; requires F8 post-export ops.data_retention_runs DELETE replay "
+            "after gap catch-up"
+        )
+    else:
+        cls = "full"
+        method = "full_table_reexport_and_replace"
+        requires_retention_replay = False
+        reason = "No immutable BEFORE UPDATE+DELETE triggers and no updated_at column"
+
+    return {
+        "table": str(table_meta["name"]),
+        "catchup_class": cls,
+        "catchup_method": method,
+        "requires_retention_delete_replay": requires_retention_replay,
+        "without_rowid": bool(table_meta.get("without_rowid")),
+        "rowid_alias": table_meta.get("rowid_alias"),
+        "evidence": {
+            "immutable_update_triggers": upd_imm,
+            "immutable_delete_triggers": del_imm,
+            "updated_at_columns": upd_cols,
+        },
+        "reason": reason,
+    }
 
 
 def classify_catchup_domains(
     logical_dir: Path,
-    *,
     exclusions_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Classify all non-excluded tables across all 7 domains into G11 catch-up classes."""
-    excl_pairs, sys_tables, sys_prefixes = _load_exclusions(exclusions_path)
-    schema_files = sorted(logical_dir.glob("*.json"))
-    if not schema_files:
-        raise FileNotFoundError(f"No logical schema JSONs found in {logical_dir}")
+    excl_data = (
+        json.loads(exclusions_path.read_text(encoding="utf-8"))
+        if (exclusions_path is not None and exclusions_path.is_file())
+        else {
+            "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
+            "allowed_system_tables": ["_cf_KV", "d1_migrations", "sqlite_sequence"],
+            "allowed_system_table_prefixes": ["sqlite_autoindex_"],
+        }
+    )
+    excluded_pairs = {(e["domain"], e["table"]) for e in (excl_data.get("excluded_tables") or [])}
+    sys_tables = set(excl_data.get("allowed_system_tables") or [])
+    sys_prefixes = tuple(excl_data.get("allowed_system_table_prefixes") or [])
 
     domains_out: dict[str, Any] = {}
-    class_totals = {"append_only": 0, "updated_at": 0, "full": 0}
-    excluded_tables_out: list[dict[str, str]] = []
-    total_classified = 0
+    totals = {"append_only": 0, "updated_at": 0, "full": 0}
+    excluded_recorded: list[dict[str, str]] = []
 
-    for sf in schema_files:
-        lschema = json.loads(sf.read_text(encoding="utf-8"))
+    for jp in sorted(logical_dir.glob("*.json")):
+        lschema = json.loads(jp.read_text(encoding="utf-8"))
         dom = str(lschema["domain"])
         trigs_by_table: dict[str, list[dict[str, Any]]] = {}
         for tr in lschema.get("triggers") or []:
             trigs_by_table.setdefault(str(tr["table"]), []).append(tr)
 
-        dom_tables: dict[str, dict[str, Any]] = {}
+        dom_tables: dict[str, Any] = {}
         dom_counts = {"append_only": 0, "updated_at": 0, "full": 0}
-
-        for tmeta in lschema.get("tables") or []:
+        for tmeta in sorted(lschema.get("tables") or [], key=lambda t: str(t["name"])):
             tname = str(tmeta["name"])
-            if (dom, tname) in excl_pairs or tname in sys_tables or any(tname.startswith(p) for p in sys_prefixes):
-                excluded_tables_out.append({"domain": dom, "table": tname})
+            if tname in sys_tables or any(tname.startswith(p) for p in sys_prefixes):
                 continue
-
-            t_trigs = trigs_by_table.get(tname, [])
-            # Unconditional BEFORE UPDATE RAISE and unconditional BEFORE DELETE RAISE -> proven append-only
-            imm_upd = [
-                tr["name"]
-                for tr in t_trigs
-                if str(tr.get("timing")).upper() == "BEFORE"
-                and str(tr.get("event")).upper() == "UPDATE"
-                and not tr.get("when")
-                and not tr.get("update_of")
-                and "RAISE(" in str(tr.get("body") or "").upper()
-            ]
-            imm_del = [
-                tr["name"]
-                for tr in t_trigs
-                if str(tr.get("timing")).upper() == "BEFORE"
-                and str(tr.get("event")).upper() == "DELETE"
-                and not tr.get("when")
-                and "RAISE(" in str(tr.get("body") or "").upper()
-            ]
-            col_names = [str(c["name"]) for c in (tmeta.get("columns") or [])]
-            upd_col = next((c for c in col_names if c.lower() in UPDATED_AT_COL_NAMES), None)
-
-            if imm_upd and imm_del:
-                cls = "append_only"
-                watermark = str(tmeta["rowid_alias"]) if tmeta.get("rowid_alias") else (
-                    None if tmeta.get("without_rowid") else "legacy_rowid"
-                )
-                evidence = {"immutable_update_triggers": imm_upd, "immutable_delete_triggers": imm_del}
-            elif upd_col is not None:
-                cls = "updated_at"
-                watermark = upd_col
-                evidence = {"updated_at_column": upd_col}
-            else:
-                cls = "full"
-                watermark = None
-                evidence = {"reason": "no_unconditional_immutable_triggers_and_no_updated_at_column"}
-
-            dom_tables[tname] = {
-                "catchup_class": cls,
-                "watermark_column": watermark,
-                "without_rowid": bool(tmeta.get("without_rowid")),
-                "rowid_alias": tmeta.get("rowid_alias"),
-                "evidence": evidence,
-            }
-            dom_counts[cls] += 1
-            class_totals[cls] += 1
-            total_classified += 1
+            if (dom, tname) in excluded_pairs:
+                excluded_recorded.append({"domain": dom, "table": tname})
+                continue
+            entry = classify_table_catchup(tmeta, trigs_by_table.get(tname, []))
+            dom_tables[tname] = entry
+            dom_counts[entry["catchup_class"]] += 1
+            totals[entry["catchup_class"]] += 1
 
         domains_out[dom] = {
             "table_count": len(dom_tables),
-            "counts": dom_counts,
+            "class_counts": dom_counts,
             "tables": dom_tables,
         }
 
     return {
-        "schema": "stockvision-cloudsql-catchup-class-v1",
+        "schema": "stockvision-cloudsql-catchup-class-v2",
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "total_classified_tables": total_classified,
-        "excluded_tables": excluded_tables_out,
-        "class_totals": class_totals,
+        "total_classified_tables": sum(totals.values()),
+        "excluded_tables": excluded_recorded,
+        "class_totals": totals,
+        "f8_retention_delete_replay_tables": totals["updated_at"],
         "domains": domains_out,
     }
 
 
 def _parse_domain_pair(spec: str) -> tuple[str, Path, Path]:
-    parts = spec.split(":")
+    parts = spec.split(":", 2)
     if len(parts) != 3:
-        raise ValueError(f"Expected domain:logical_schema.json:data_dir, got {spec!r}")
+        raise ValueError(f"Expected --domain-pair '<domain>:<logical.json>:<data_dir>', got {spec!r}")
     return parts[0].strip(), Path(parts[1]), Path(parts[2])
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Card #684 (S0-5) A8 JSONL type scanner & G11 catch-up classifier.")
-    parser.add_argument("--scan-jsonl", action="store_true", help="Scan JSONL files for A8 type anomalies.")
-    parser.add_argument(
-        "--domain-pair",
-        action="append",
-        default=[],
-        help="Format: <domain>:<logical_schema.json>:<data_dir> (repeatable).",
-    )
+    parser = argparse.ArgumentParser(description="Card #684 (S0-5 r2) A8 JSONL type scanner & G11 catch-up classifier.")
+    parser.add_argument("--scan-jsonl", action="store_true")
+    parser.add_argument("--domain-pair", action="append", default=[])
     parser.add_argument("--max-rows-per-table", type=int, default=None)
     parser.add_argument("--out-anomalies", type=Path, default=None)
     parser.add_argument("--out-overrides", type=Path, default=None)
-    parser.add_argument("--catchup-class", action="store_true", help="Generate G11 catchup_class.json across 7 domains.")
+    parser.add_argument("--catchup-class", action="store_true")
     parser.add_argument("--logical-dir", type=Path, default=None)
     parser.add_argument("--exclusions", type=Path, default=None)
     parser.add_argument("--out-catchup", type=Path, default=None)
@@ -399,12 +439,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.scan_jsonl:
         if not args.domain_pair:
             parser.error("--scan-jsonl requires at least one --domain-pair")
-        specs = [_parse_domain_pair(s) for s in args.domain_pair]
-        anomalies, overrides = scan_domains_jsonl(specs, max_rows_per_table=args.max_rows_per_table)
-        if args.out_anomalies is not None:
+        pairs = [_parse_domain_pair(s) for s in args.domain_pair]
+        anomalies, overrides = scan_domains_jsonl(pairs, max_rows_per_table=args.max_rows_per_table)
+        if args.out_anomalies:
             args.out_anomalies.parent.mkdir(parents=True, exist_ok=True)
             args.out_anomalies.write_text(json.dumps(anomalies, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if args.out_overrides is not None:
+        if args.out_overrides:
             args.out_overrides.parent.mkdir(parents=True, exist_ok=True)
             args.out_overrides.write_text(json.dumps(overrides, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(
@@ -416,15 +456,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.catchup_class:
         if args.logical_dir is None:
             parser.error("--catchup-class requires --logical-dir")
-        cu = classify_catchup_domains(args.logical_dir, exclusions_path=args.exclusions)
-        if args.out_catchup is not None:
+        cu = classify_catchup_domains(args.logical_dir, args.exclusions)
+        if args.out_catchup:
             args.out_catchup.parent.mkdir(parents=True, exist_ok=True)
             args.out_catchup.write_text(json.dumps(cu, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(
             f"CATCHUP_CLASS_OK: total={cu['total_classified_tables']} "
             f"excluded={len(cu['excluded_tables'])} totals={cu['class_totals']}"
         )
-
     return 0
 
 

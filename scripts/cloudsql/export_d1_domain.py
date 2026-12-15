@@ -1,46 +1,29 @@
 #!/usr/bin/env python3
-"""Card #684 (S0-5): Generic 7-Domain Read-Only Keyset D1 Exporter.
+"""Card #684 (S0-5 r2): Generic 7-Domain D1 Keyset Exporter -> JSONL.
 
-Adapted from CR-approved `eval-581-phase2/export_learning_d1_keyset.py`
-(source SHA-256: f5dfb066a5b2296224acfb5a89e5f8ce261c6ea66ab326c492909927c841ad83;
-read-only original untouched).
+Adapted from `eval-581-phase2/export_learning_d1_keyset.py`
+(reference SHA-256: f5dfb066a5b2296224acfb5a89e5f8ce261c6ea66ab326c492909927c841ad83; untouched)
+and generalized across all 7 StockVision domains (`learning`, `market`, `ops`, `core`, `paper`,
+`research`, `execution`) reading S0-1 v2 logical schema JSONs.
 
-Generalized to ALL tables in any domain's SPEC §3 #3 logical schema JSON
-(`learning`, `market`, `ops`, `core`, `paper`, `research`, `execution`), excluding
-`s1_exclusions.json` tables and SQLite/Cloudflare system tables.
-
-Strict Safety & Guardrail Guarantees (E2, B6, E3, A10, E1, D6):
-  1. NEVER runs `wrangler d1 export` (blocks/locks D1 requests).
-  2. Dual keyset pagination:
-     - Rowid tables (`without_rowid == False`):
-         SELECT rowid AS __d1_rowid, * FROM "<table>" WHERE rowid > <last_rowid>
-         ORDER BY rowid ASC LIMIT <page_size>;
-     - `WITHOUT ROWID` tables (`without_rowid == True`):
-         Tuple PK keyset pagination (`(pk1, pk2, ...) > (v1, v2, ...) ORDER BY pk1 ASC, ... LIMIT N`),
-         verifying `EXPLAIN QUERY PLAN` explicitly confirms `SEARCH ... USING PRIMARY KEY`.
-  3. Persists raw `EXPLAIN QUERY PLAN` to `<out_dir>/explain/<db>_<table>.json` BEFORE
-     exporting each table; fails closed (`exit 4`) on `SCAN` / missing indexed `SEARCH`.
-  4. Page-size caps by average row width: wide JSON tables <= 1,000 rows/page;
-     all other tables <= 5,000 rows/page.
-  5. `--dry-run` estimates `rows_read` via `MIN(rowid)` / `MAX(rowid)` (NEVER `COUNT(*)`!).
-  6. Hard gates:
-     - Shared `.export_d1.lock` exclusive non-blocking lock (`exit 5` on contention).
-     - Weekend whitelist: TW Saturday 09:30–13:30; Sunday 09:30–13:30 ONLY with
-       `--allow-sunday` AND `--sunday-drain-proof <file>` proving `PAUSED` readback (`exit 3`).
-     - `subprocess.TimeoutExpired` or overload/5xx on stderr/error payload (`exit 2`, 0 retries;
-       NEVER scans successful `results` row contents so `"overloaded"` in cell data never false-aborts!).
-     - `rows_read > 2 * budget` circuit breaker (`exit 6`).
-     - Redacts account IDs, D1 UUIDs, 32-hex tokens, Bearer tokens, and DSNs on all logs/errors.
-     - Remote mode refuses `/tmp` / `/var/tmp` / system temp dirs (and enforces `CLOUDSQL_EXPORT_VOLUME_PREFIX` if configured).
-  7. Crash-safe atomic resume (`SIGINT` / `SIGKILL` = 0 duplicates, 0 omissions):
-     - Flushes & `fsync`s JSONL bytes BEFORE atomically replacing `export_state.json`.
-     - On resume, truncates `<table_name>.jsonl` to `state["jsonl_bytes"]` if a prior `SIGKILL`
-       interrupted between JSONL append and state commit.
-     - Persists per-table watermarks (`max_rowid` / `max_pk`, `rows`, `jsonl_bytes`, `done`).
-
-Usage:
-  python3 scripts/cloudsql/export_d1_domain.py --logical-schema <domain.json> --db <db_name> --dry-run
-  python3 scripts/cloudsql/export_d1_domain.py --logical-schema <domain.json> --db <db_name> --out-dir <export_dir>/<domain>
+r2 Hardening (PR #661 F1-F4, F6, F7 + Suggestions #1-#6):
+  - F1: Persists per-table `jsonl_sha256`, `rows`, `jsonl_bytes`, `done`, `domain`, `db_name`,
+        `logical_schema_sha256`, and live `sqlite_sequence` snapshot into `export_state.json`
+        and `watermarks.json` so `load_pg_domain.py` verifies 100% export completeness.
+  - F2: Exports `rowid <= 0` rows (`rowid = -5, 0, ...`) by starting first page without
+        `WHERE rowid > 0` (`ORDER BY rowid ASC LIMIT N`), then resuming with `WHERE rowid > last_rowid`.
+  - F3: Dry-run uses scalar subqueries `SELECT (SELECT MIN(rowid) FROM t), (SELECT MAX(rowid) FROM t)`
+        (`SEARCH` x2, ZERO `SCAN`!), runs & persists EXPLAIN before executing, persists BOTH
+        keyset & first-page EXPLAIN plans (verifying no TEMP B-TREE on bounded first-page scan),
+        and enforces `rows_read` circuit breaker by default in remote mode (including dry-run!).
+  - F4: Shares the exact SPEC §1.2 lock file `/Volumes/FireCuda/CloudCode/.claude-scratch/agy/eval-581-phase2/.export_d1.lock`
+        (cannot be overridden in remote mode) and writes default remote output to
+        `/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/export/<domain>` (refuses
+        `REPO_ROOT`, `/tmp`, and any path outside `/Volumes/FireCuda/` in remote mode).
+  - F6: Never prints raw `results` row contents in stderr or error messages.
+  - F7: Explicit column projection preserves REAL `±Infinity` (`__SV_POS_INF__`/`__SV_NEG_INF__`),
+        64-bit `INTEGER` beyond JS safe integer `±9007199254740991` (`__SV_BIGINT__:<digits>`),
+        and `BLOB` (`__SV_HEX__:<hex>`) through wrangler JSON serialization with 0 extra `rows_read`.
 """
 from __future__ import annotations
 
@@ -48,6 +31,7 @@ import argparse
 from contextlib import contextmanager
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -59,17 +43,29 @@ from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
 SOURCE_REFERENCE_SHA256 = "f5dfb066a5b2296224acfb5a89e5f8ce261c6ea66ab326c492909927c841ad83"
+REQUIRED_LOGICAL_SCHEMA_VERSION = "stockvision-cloudsql-logical-v2"
 TW_TZ = ZoneInfo("Asia/Taipei")
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ALLOWED_VOLUME_PREFIX = os.environ.get("CLOUDSQL_EXPORT_VOLUME_PREFIX", "")
-DEFAULT_OUT_ROOT = Path(os.environ.get("CLOUDSQL_EXPORT_OUT_ROOT", str(REPO_ROOT / ".cloudsql-export")))
-DEFAULT_SERIAL_LOCK_PATH = Path(os.environ.get("CLOUDSQL_D1_LOCK_PATH", str(REPO_ROOT / ".export_d1.lock")))
+
+# F4: Exact SPEC §1.2 shared serial lock & SPEC §3 #2 FireCuda output root (immutable in remote mode)
+FIRECUDA_VOLUME_PREFIX = "/Volumes/FireCuda/"
+SHARED_D1_LOCK_PATH = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/agy/eval-581-phase2/.export_d1.lock")
+DEFAULT_OUT_ROOT = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/export")
 DEFAULT_WRANGLER_CWD = REPO_ROOT / "worker"
 
 MAX_GENERAL_PAGE_SIZE = 5000
 MAX_WIDE_PAGE_SIZE = 1000
 MIN_SLEEP_SECONDS = 0.5
 DEFAULT_WRANGLER_TIMEOUT_SEC = 90
+SUNDAY_PROOF_MAX_AGE_SEC = 1800  # 30 minutes (SPEC §Q1: 09:25 readback before 09:30 run)
+OVERLOAD_COOLDOWN_SEC = 900      # 15 minutes backoff after exit 2
+JS_MAX_SAFE_INT = 9007199254740991
+
+# F7 explicit serialization sentinels
+POS_INF_SENTINEL = "__SV_POS_INF__"
+NEG_INF_SENTINEL = "__SV_NEG_INF__"
+BIGINT_PREFIX = "__SV_BIGINT__:"
+HEX_BLOB_PREFIX = "__SV_HEX__:"
 
 # Exit codes matching SPEC §3 #4
 EXIT_OK = 0
@@ -83,7 +79,7 @@ EXIT_ROWS_READ_BUDGET = 6
 # Explicit Asia/Taipei weekend whitelist (Mon=0..Sat=5, Sun=6), half-open [start, end)
 SAT_WHITELIST_START = 9 * 60 + 30   # 09:30 TW
 SAT_WHITELIST_END = 13 * 60 + 30    # 13:30 TW
-SUN_WHITELIST_START = 9 * 60 + 30   # 09:30 TW (requires --allow-sunday + PAUSED proof)
+SUN_WHITELIST_START = 9 * 60 + 30   # 09:30 TW (requires --allow-sunday + fresh JSON PAUSED proof)
 SUN_WHITELIST_END = 13 * 60 + 30    # 13:30 TW
 
 BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
@@ -93,107 +89,97 @@ BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
     (21 * 60 + 40, 23 * 60 + 30, "learning no-touch window (21:40-23:30 TW)"),
 )
 
-# Explicit dates blocked (scheduled backlog drain + SPEC §8 monthly retrain freeze)
+# Explicit dates blocked (remember to append future monthly-retrain first weekends before each month!)
 BLOCKED_DATES: dict[str, str] = {
     "2026-12-20": "Reserved Sunday window for backlog drain (#496)",
     "2027-01-02": "SPEC §8: monthly strategy mining / monthly retrain freeze",
     "2027-01-03": "SPEC §8: monthly retrain freeze",
 }
 
+# Suggestion #1: broadened wide-table column hints covering *_json, payload, content, metadata, snapshot, report
 WIDE_JSON_COL_HINTS = (
+    "_json",
     "forecast_data",
-    "payload_json",
-    "evidence_json",
-    "validation_json",
-    "feature_json",
-    "detail_json",
+    "payload",
+    "evidence",
+    "features",
+    "context",
+    "metadata",
+    "snapshot",
+    "report",
+    "content",
+    "config_json",
+    "summary_json",
+    "details_json",
     "raw_json",
-    "snapshot_json",
-    "metadata_json",
 )
 
 OVERLOAD_TOKENS = (
-    "d1 db is overloaded",
     "overloaded",
-    "too many resources",
     "code: 7500",
-    '"code": 7500',
-    '"code":7500',
-    "currently processing a long-running export",
-    "http 500",
-    "http 502",
-    "http 503",
-    "http 504",
-    "503 service unavailable",
+    "code 7500",
+    "\"code\": 7500",
+    "\"code\":7500",
+    "internal error",
+    "service unavailable",
+    "502 bad gateway",
+    "503 service",
+    "504 gateway",
+    "too many requests",
+    "rate limit",
+    "sqlite_busy",
+    "database is locked",
+    "d1_error: internal",
 )
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(bearer\s+)[^\s'\"\\]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)((?:postgresql|postgres|mysql|https?)://)[^/\s:@]+:[^@\s]+@"), r"\1[REDACTED]@"),
-    (
-        re.compile(r"(?i)(\b(?:token|password|passwd|secret|api[_-]?key|authorization)\b\s*[:=]\s*['\"]?)[^\s'\",}]+"),
-        r"\1[REDACTED]",
-    ),
-    (re.compile(r"(?i)(\bCLOUDFLARE_[A-Z0-9_]+\b\s*[:=]\s*['\"]?)[^\s'\",}]+"), r"\1[REDACTED]"),
-    (re.compile(r"(/accounts/)[A-Za-z0-9]+"), r"\1<acct>"),
-    (re.compile(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), "<uuid>"),
-    (re.compile(r"""(["']accountTag["']\s*:\s*["'])[^"']+(["'])"""), r"\1<redacted>\2"),
-    (re.compile(r"(?i)\b[0-9a-f]{32}\b"), "<hex32>"),
+REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"postgres(?:ql)?://[^\s'\"]+", re.IGNORECASE), "<redacted-dsn>"),
+    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE), "<redacted-uuid>"),
+    (re.compile(r"/accounts/[0-9a-f]{20,}", re.IGNORECASE), "/accounts/<redacted-account>"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{4,}"), "Bearer <redacted-token>"),
+    (re.compile(r"\b[0-9a-f]{32}\b", re.IGNORECASE), "<redacted-hex32>"),
+    (re.compile(r"\b\d{12}\b"), "<redacted-id12>"),
 )
 
-SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+class ExportError(RuntimeError):
+    exit_code: int = EXIT_GENERAL_ERROR
 
 
-class OverloadAbortError(RuntimeError):
-    """Exit 2: D1 overload/5xx error (0 retries)."""
+class TimeoutOrOverloadError(ExportError):
+    exit_code = EXIT_TIMEOUT_OR_OVERLOAD
 
 
-class WranglerTimeoutError(RuntimeError):
-    """Exit 2: wrangler subprocess timeout (0 retries)."""
+class WindowClosedError(ExportError):
+    exit_code = EXIT_WINDOW_CLOSED
 
 
-class WindowClosedError(RuntimeError):
-    """Exit 3: outside approved weekend whitelist or missing Sunday PAUSED proof."""
+class ExplainGateError(ExportError):
+    exit_code = EXIT_EXPLAIN_FAILED
 
 
-class ExplainVerificationError(RuntimeError):
-    """Exit 4: EXPLAIN QUERY PLAN failed (SCAN or missing indexed SEARCH / PRIMARY KEY)."""
+class LockContentionError(ExportError):
+    exit_code = EXIT_LOCK_CONTENTION
 
 
-class ConcurrentExportError(RuntimeError):
-    """Exit 5: shared .export_d1.lock held by another process."""
+class RowsReadBudgetError(ExportError):
+    exit_code = EXIT_ROWS_READ_BUDGET
 
 
-class RowsReadBudgetError(RuntimeError):
-    """Exit 6: rows_read exceeded 2x configured budget."""
-
-
-def _coerce_text(val: Any) -> str:
-    if val is None:
-        return ""
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="replace")
-    return str(val)
-
-
-def sanitize_log_text(text: str) -> str:
+def sanitize_log_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     out = text or ""
-    for pat, repl in _SECRET_PATTERNS:
+    for pat, repl in REDACT_PATTERNS:
         out = pat.sub(repl, out)
+    for sec in extra_secrets:
+        if sec:
+            out = out.replace(sec, "<redacted>")
     return out
 
 
-def _safe_ident(name: str) -> str:
-    if not SAFE_IDENT_RE.fullmatch(name):
-        raise ValueError(f"Unsafe SQL identifier: {name!r}")
-    return f'"{name}"'
-
-
-def _sanitize_filename_part(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
-    if not cleaned or cleaned in (".", ".."):
-        raise ValueError(f"Unsafe filename component: {name!r}")
-    return cleaned
+def _safe_ident(ident: str) -> str:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+        raise ValueError(f"Unsafe SQL identifier: {ident!r}")
+    return f'"{ident}"'
 
 
 def _sql_literal(val: Any) -> str:
@@ -209,24 +195,44 @@ def _sql_literal(val: Any) -> str:
     return f"'{s}'"
 
 
-def now_tw_clock() -> dt.datetime:
-    return dt.datetime.now(TW_TZ)
+def validate_logical_schema_v2(logical_schema: dict[str, Any]) -> None:
+    """Fail-closed validation requiring S0-1 v2 logical schema fields (no silent defaults)."""
+    if not isinstance(logical_schema, dict):
+        raise ValueError("Logical schema must be a JSON object")
+    ver = logical_schema.get("schema_version")
+    if ver != REQUIRED_LOGICAL_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported logical schema_version={ver!r}; expected {REQUIRED_LOGICAL_SCHEMA_VERSION!r}"
+        )
+    if not logical_schema.get("domain"):
+        raise ValueError("Logical schema missing required 'domain' field")
+    if "tables" not in logical_schema or not isinstance(logical_schema["tables"], list):
+        raise ValueError("Logical schema missing required 'tables' list")
+    if "sqlite_sequence" not in logical_schema:
+        raise ValueError("Logical schema missing required 'sqlite_sequence' field")
+    for tbl in logical_schema["tables"]:
+        for req_k in ("name", "without_rowid", "rowid_alias", "autoincrement", "columns"):
+            if req_k not in tbl:
+                raise ValueError(f"Table {tbl.get('name')!r} missing required v2 field {req_k!r}")
+        if not isinstance(tbl["without_rowid"], bool):
+            raise ValueError(f"Table {tbl['name']!r}: 'without_rowid' must be bool")
+        if not isinstance(tbl["autoincrement"], bool):
+            raise ValueError(f"Table {tbl['name']!r}: 'autoincrement' must be bool")
 
 
-def load_exclusions(exclusions_path: Path | None) -> dict[str, Any]:
-    default_excl: dict[str, Any] = {
-        "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
-        "allowed_system_tables": ["d1_migrations", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4"],
-        "allowed_system_table_prefixes": ["_cf_", "sqlite_"],
-    }
-    if exclusions_path is None or not exclusions_path.exists():
-        return default_excl
-    data = json.loads(exclusions_path.read_text(encoding="utf-8"))
-    return {
-        "excluded_tables": data.get("excluded_tables") or default_excl["excluded_tables"],
-        "allowed_system_tables": data.get("allowed_system_tables") or default_excl["allowed_system_tables"],
-        "allowed_system_table_prefixes": data.get("allowed_system_table_prefixes") or default_excl["allowed_system_table_prefixes"],
-    }
+def logical_schema_digest(logical_schema: dict[str, Any]) -> str:
+    raw = json.dumps(logical_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_exclusions(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {
+            "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
+            "allowed_system_tables": ["_cf_KV", "d1_migrations", "sqlite_sequence"],
+            "allowed_system_table_prefixes": ["sqlite_autoindex_"],
+        }
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def is_table_excluded(domain: str, table_name: str, exclusions: dict[str, Any]) -> bool:
@@ -280,29 +286,77 @@ def _default_pk_sentinel(decl_type: str) -> Any:
     return ""
 
 
+def _column_kind(decl_type: str) -> str:
+    up = (decl_type or "").strip().upper()
+    if "INT" in up:
+        return "int"
+    if any(k in up for k in ("REAL", "FLOA", "DOUB", "NUM", "DEC")):
+        return "float"
+    if "BLOB" in up:
+        return "blob"
+    return "text"
+
+
+def build_explicit_select_columns(table_meta: dict[str, Any]) -> str:
+    """Build F7-safe explicit column projection preserving ±Inf, >2^53 int64, and BLOB hex through wrangler JSON."""
+    exprs: list[str] = []
+    for col in table_meta.get("columns") or []:
+        cname = str(col["name"])
+        qc = _safe_ident(cname)
+        kind = _column_kind(str(col.get("decl_type") or ""))
+        if kind == "float":
+            exprs.append(
+                f"CASE WHEN typeof({qc})='real' AND {qc}>1.7976931348623157e308 THEN '{POS_INF_SENTINEL}' "
+                f"WHEN typeof({qc})='real' AND {qc}<-1.7976931348623157e308 THEN '{NEG_INF_SENTINEL}' "
+                f"ELSE {qc} END AS {qc}"
+            )
+        elif kind == "int":
+            exprs.append(
+                f"CASE WHEN typeof({qc})='integer' AND ({qc}>{JS_MAX_SAFE_INT} OR {qc}<-{JS_MAX_SAFE_INT}) "
+                f"THEN '{BIGINT_PREFIX}' || CAST({qc} AS TEXT) ELSE {qc} END AS {qc}"
+            )
+        elif kind == "blob":
+            exprs.append(
+                f"CASE WHEN typeof({qc})='blob' THEN '{HEX_BLOB_PREFIX}' || hex({qc}) ELSE {qc} END AS {qc}"
+            )
+        else:
+            exprs.append(qc)
+    if not exprs:
+        raise ValueError(f"Table {table_meta.get('name')!r} has 0 columns")
+    return ", ".join(exprs)
+
+
+def build_dry_run_minmax_sql(table_meta: dict[str, Any]) -> str:
+    """F3: Two scalar subqueries execute as SEARCH x2 (ZERO full-table SCAN!)."""
+    qtbl = _safe_ident(str(table_meta["name"]))
+    return f"SELECT (SELECT MIN(rowid) FROM {qtbl}) AS min_rowid, (SELECT MAX(rowid) FROM {qtbl}) AS max_rowid;"
+
+
 def build_keyset_sql(
     table_meta: dict[str, Any],
     *,
-    last_rowid: int = 0,
+    last_rowid: int | None = None,
     last_pk: list[Any] | None = None,
     limit: int,
     for_explain: bool = False,
 ) -> str:
-    """Build indexed keyset SQL for either rowid tables or WITHOUT ROWID tables."""
+    """Build indexed keyset SQL for either rowid tables (incl. rowid <= 0!) or WITHOUT ROWID tables."""
     validate_page_size(table_meta, limit)
     tname = str(table_meta["name"])
     qtbl = _safe_ident(tname)
+    cols_proj = build_explicit_select_columns(table_meta)
+
     if table_meta.get("without_rowid"):
         pks = pk_columns_of(table_meta)
         if not pks:
             raise ValueError(f"WITHOUT ROWID table {tname!r} has no PRIMARY KEY columns in logical schema")
-        pk_idents = [_safe_ident(str(c["name"])) for c in pks]
+        pk_idents = [f"{qtbl}.{_safe_ident(str(c['name']))}" for c in pks]
         order_by = ", ".join(f"{col} ASC" for col in pk_idents)
         cursor_vals = last_pk
         if cursor_vals is None and for_explain:
             cursor_vals = [_default_pk_sentinel(str(c.get("decl_type") or "")) for c in pks]
         if cursor_vals is None:
-            return f"SELECT * FROM {qtbl} ORDER BY {order_by} LIMIT {int(limit)};"
+            return f"SELECT {cols_proj} FROM {qtbl} ORDER BY {order_by} LIMIT {int(limit)};"
         if len(cursor_vals) != len(pks):
             raise ValueError(f"PK cursor arity mismatch for {tname!r}: expected {len(pks)}, got {len(cursor_vals)}")
         lits = [_sql_literal(v) for v in cursor_vals]
@@ -312,77 +366,102 @@ def build_keyset_sql(
             lhs = "(" + ", ".join(pk_idents) + ")"
             rhs = "(" + ", ".join(lits) + ")"
             where = f"{lhs} > {rhs}"
-        return f"SELECT * FROM {qtbl} WHERE {where} ORDER BY {order_by} LIMIT {int(limit)};"
+        return f"SELECT {cols_proj} FROM {qtbl} WHERE {where} ORDER BY {order_by} LIMIT {int(limit)};"
 
+    # F2: Rowid table — first page omits WHERE so rowid <= 0 (0 and negative rowids) are exported!
+    if last_rowid is None and not for_explain:
+        return f"SELECT rowid AS __d1_rowid, {cols_proj} FROM {qtbl} ORDER BY rowid ASC LIMIT {int(limit)};"
+    cursor_rid = -9_223_372_036_854_775_808 if last_rowid is None else int(last_rowid)
     return (
-        f"SELECT rowid AS __d1_rowid, * FROM {qtbl} "
-        f"WHERE rowid > {int(last_rowid)} ORDER BY rowid ASC LIMIT {int(limit)};"
+        f"SELECT rowid AS __d1_rowid, {cols_proj} FROM {qtbl} "
+        f"WHERE rowid > {cursor_rid} ORDER BY rowid ASC LIMIT {int(limit)};"
     )
 
 
 def build_explain_sql(table_meta: dict[str, Any], limit: int) -> str:
-    return "EXPLAIN QUERY PLAN " + build_keyset_sql(table_meta, last_rowid=0, last_pk=None, limit=limit, for_explain=True)
+    return "EXPLAIN QUERY PLAN " + build_keyset_sql(
+        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=True
+    )
 
 
-def verify_explain_plan(table_meta: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
-    """Fail-closed verification of EXPLAIN QUERY PLAN.
+def build_first_page_explain_sql(table_meta: dict[str, Any], limit: int) -> str:
+    return "EXPLAIN QUERY PLAN " + build_keyset_sql(
+        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=False
+    )
 
-    - Rowid tables: must have indexed SEARCH and NO full SCAN / SCAN TABLE.
-    - WITHOUT ROWID tables: must have `SEARCH ... USING PRIMARY KEY` and NO SCAN.
-    """
-    tname = str(table_meta["name"])
-    without_rowid = bool(table_meta.get("without_rowid"))
-    if not rows:
-        raise ExplainVerificationError(f"Empty EXPLAIN QUERY PLAN for table {tname!r}")
 
-    details: list[str] = []
-    for row in rows:
-        if isinstance(row, dict) and row.get("detail") is not None:
-            details.append(str(row["detail"]))
-        else:
-            details.append(json.dumps(row, ensure_ascii=False))
+def verify_explain_plan(
+    table_meta: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    allow_bounded_first_page_scan: bool = False,
+) -> list[str]:
+    """Fail-closed verification of EXPLAIN QUERY PLAN."""
+    details = [str(r.get("detail") or r.get("DETAIL") or "") for r in rows if isinstance(r, dict)]
+    if not details:
+        raise ExplainGateError(f"Empty EXPLAIN QUERY PLAN output for {table_meta.get('name')!r}")
+    joined = " | ".join(details)
+    up = joined.upper()
 
-    has_search = False
-    has_primary_key_search = False
-    for line in details:
-        upper = line.strip().upper()
-        if upper.startswith("SCAN ") or "SCAN TABLE" in upper:
-            raise ExplainVerificationError(f"Full table SCAN detected for {tname!r}: {details}")
-        if upper.startswith("SEARCH ") or "SEARCH " in upper:
-            has_search = True
-            if "USING PRIMARY KEY" in upper:
-                has_primary_key_search = True
+    if "USE TEMP B-TREE" in up:
+        raise ExplainGateError(f"EXPLAIN uses TEMP B-TREE on {table_meta.get('name')!r}: {joined}")
 
-    if not has_search:
-        raise ExplainVerificationError(f"EXPLAIN for {tname!r} did not confirm indexed SEARCH: {details}")
-    if without_rowid and not has_primary_key_search:
-        raise ExplainVerificationError(
-            f"WITHOUT ROWID table {tname!r} MUST use `SEARCH ... USING PRIMARY KEY`: {details}"
+    if allow_bounded_first_page_scan:
+        # F3: First-page ORDER BY pk/rowid LIMIT N may report bounded PK/rowid SCAN without TEMP B-TREE
+        if "SCAN" in up or "SEARCH" in up:
+            return details
+        raise ExplainGateError(f"Unexpected first-page EXPLAIN plan on {table_meta.get('name')!r}: {joined}")
+
+    non_const_scans = [
+        d for d in details
+        if re.search(r"\bSCAN\b", d.upper()) and d.strip().upper() != "SCAN CONSTANT ROW"
+    ]
+    if non_const_scans:
+        raise ExplainGateError(f"Full table SCAN detected in EXPLAIN on {table_meta.get('name')!r}: {joined}")
+    if "SEARCH" not in up:
+        raise ExplainGateError(f"EXPLAIN does not show indexed SEARCH on {table_meta.get('name')!r}: {joined}")
+    if table_meta.get("without_rowid") and "USING PRIMARY KEY" not in up:
+        raise ExplainGateError(
+            f"WITHOUT ROWID table {table_meta.get('name')!r} EXPLAIN missing 'USING PRIMARY KEY': {joined}"
         )
     return details
 
 
-def verify_sunday_drain_paused_proof(proof_path: Path | None) -> tuple[bool, str]:
-    """Verify Sunday export has explicit drain PAUSED proof (E2 / SPEC §8)."""
+def now_tw_clock() -> dt.datetime:
+    return dt.datetime.now(TW_TZ)
+
+
+def verify_sunday_drain_paused_proof(
+    proof_path: Path | None,
+    *,
+    max_age_sec: int = SUNDAY_PROOF_MAX_AGE_SEC,
+    now_epoch: float | None = None,
+) -> tuple[bool, str]:
+    """Suggestion #3: Require strict JSON state=='PAUSED' AND mtime within 30 minutes."""
     if proof_path is None:
-        return False, "Missing --sunday-drain-proof file proving retention/drain job is PAUSED"
-    if not proof_path.exists():
-        return False, f"Sunday drain proof file not found: {proof_path}"
-    raw = proof_path.read_text(encoding="utf-8").strip()
+        return False, "Missing --sunday-drain-proof file (required for Sunday export)"
+    if not proof_path.is_file():
+        return False, f"Sunday drain proof file does not exist: {proof_path}"
+    now_ts = time.time() if now_epoch is None else now_epoch
+    age = now_ts - proof_path.stat().st_mtime
+    if age > max_age_sec:
+        return False, f"Sunday drain proof is stale (age={int(age)}s > max {max_age_sec}s; re-verify at 09:25 TW)"
+    raw = proof_path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw:
         return False, "Sunday drain proof file is empty"
     try:
         obj = json.loads(raw)
-        if isinstance(obj, dict):
-            state = str(obj.get("state") or obj.get("desiredState") or obj.get("drain_state") or "").upper()
-            if state == "PAUSED":
-                return True, f"drain PAUSED proof verified ({proof_path.name})"
-            return False, f"Sunday drain proof JSON state={state!r} != 'PAUSED'"
-    except json.JSONDecodeError:
-        pass
-    if re.search(r"\bPAUSED\b", raw):
-        return True, f"drain PAUSED proof verified ({proof_path.name})"
-    return False, "Sunday drain proof file does not contain 'PAUSED'"
+    except Exception:
+        return False, "Sunday drain proof must be valid JSON containing state=='PAUSED'"
+    if not isinstance(obj, dict):
+        return False, "Sunday drain proof JSON must be an object"
+    state = str(obj.get("state") or obj.get("status") or "").strip().upper()
+    if state == "PAUSED":
+        return True, f"drain proof JSON state=PAUSED (age={int(max(0, age))}s)"
+    jobs = obj.get("jobs")
+    if isinstance(jobs, list) and jobs and all(str(j.get("state") or "").strip().upper() == "PAUSED" for j in jobs):
+        return True, f"drain proof JSON all {len(jobs)} jobs PAUSED (age={int(max(0, age))}s)"
+    return False, f"Sunday drain proof JSON state={state!r} != 'PAUSED'"
 
 
 def check_export_window(
@@ -390,8 +469,9 @@ def check_export_window(
     now_tw: dt.datetime | None = None,
     allow_sunday: bool = False,
     sunday_drain_proof: Path | None = None,
+    proof_max_age_sec: int = SUNDAY_PROOF_MAX_AGE_SEC,
 ) -> tuple[bool, str]:
-    """Enforce E2 weekend whitelist (Sat 09:30–13:30 TW; Sun 09:30–13:30 ONLY with --allow-sunday + PAUSED proof)."""
+    """Enforce E2 weekend whitelist (Sat 09:30–13:30 TW; Sun 09:30–13:30 ONLY with --allow-sunday + fresh PAUSED JSON)."""
     if now_tw is not None:
         if now_tw.tzinfo is None:
             raise ValueError("now_tw must be timezone-aware")
@@ -419,7 +499,7 @@ def check_export_window(
     if wd == 6 and SUN_WHITELIST_START <= hhmm < SUN_WHITELIST_END:
         if not allow_sunday:
             return False, f"BLOCKED Sunday ({stamp}): pass --allow-sunday with --sunday-drain-proof (drain PAUSED)"
-        ok, detail = verify_sunday_drain_paused_proof(sunday_drain_proof)
+        ok, detail = verify_sunday_drain_paused_proof(sunday_drain_proof, max_age_sec=proof_max_age_sec)
         if not ok:
             return False, f"BLOCKED Sunday ({stamp}): {detail}"
         return True, f"Sun 09:30-13:30 TW whitelist + {detail} ({stamp})"
@@ -428,14 +508,31 @@ def check_export_window(
 
 
 def validate_output_dir(out_dir: Path, *, local_mode: bool = False) -> Path:
-    resolved = str(out_dir.resolve())
+    """F4: Remote mode refuses REPO_ROOT, /tmp, and any path outside /Volumes/FireCuda/."""
+    resolved = out_dir.resolve()
+    res_str = str(resolved)
     if not local_mode:
-        if resolved.startswith(("/tmp", "/private/tmp", "/var/tmp")):
+        repo_res = REPO_ROOT.resolve()
+        if resolved == repo_res or repo_res in resolved.parents:
+            raise ValueError(f"Refusing to write remote export data inside public repo ({repo_res}): {resolved}")
+        if res_str.startswith(("/tmp", "/private/tmp", "/var/tmp")):
             raise ValueError(f"Refusing to write remote export data under temp dir: {resolved}")
-        vol_prefix = os.environ.get("CLOUDSQL_EXPORT_VOLUME_PREFIX", DEFAULT_ALLOWED_VOLUME_PREFIX)
-        if vol_prefix and not resolved.startswith(vol_prefix):
-            raise ValueError(f"Refusing to write remote export data outside {vol_prefix}: {resolved}")
+        if not res_str.startswith(FIRECUDA_VOLUME_PREFIX):
+            raise ValueError(
+                f"Refusing to write remote export data outside {FIRECUDA_VOLUME_PREFIX}: {resolved}"
+            )
     return out_dir
+
+
+def resolve_lock_path(requested: Path | None, *, local_mode: bool = False) -> Path:
+    """F4: Remote mode MUST use the exact SPEC §1.2 SHARED_D1_LOCK_PATH (no env/CLI override)."""
+    if not local_mode:
+        if requested is not None and requested.resolve() != SHARED_D1_LOCK_PATH.resolve():
+            raise ValueError(
+                f"Remote mode MUST use shared SPEC lock {SHARED_D1_LOCK_PATH} (refused override {requested})"
+            )
+        return SHARED_D1_LOCK_PATH
+    return requested if requested is not None else SHARED_D1_LOCK_PATH
 
 
 def is_overload_error(text: str) -> bool:
@@ -444,121 +541,52 @@ def is_overload_error(text: str) -> bool:
 
 
 def _extract_json_error_text(payload: Any) -> str:
-    """Extract error fields from wrangler JSON payload; NEVER inspects query `results` rows."""
+    """Extract error fields from wrangler JSON payload; NEVER inspects query `results` rows (F6)."""
     parts: list[str] = []
-
-    def _collect(obj: Any) -> None:
-        if isinstance(obj, list):
-            for item in obj:
-                _collect(item)
-        elif isinstance(obj, dict):
-            for key in ("error", "errors", "messages", "cause", "name", "text", "message", "notes"):
-                if key in obj and obj[key]:
-                    val = obj[key]
-                    parts.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
-
-    _collect(payload)
-    return "\n".join(parts)
-
-
-def run_wrangler_json(
-    db_name: str,
-    cwd: Path,
-    sql: str,
-    *,
-    local_mode: bool = False,
-    persist_to: Path | None = None,
-    config_path: Path | None = None,
-    wrangler_bin: str | None = None,
-    timeout_sec: int = DEFAULT_WRANGLER_TIMEOUT_SEC,
-) -> tuple[str, list[dict[str, Any]], int]:
-    """Execute one D1 query via wrangler --json (remote or --local for E2E tests)."""
-    cmd = [wrangler_bin] if wrangler_bin else ["npx", "wrangler"]
-    cmd.extend(["d1", "execute", db_name, "--local" if local_mode else "--remote", "--json", "--command", sql])
-    if local_mode and persist_to is not None:
-        cmd.extend(["--persist-to", str(persist_to)])
-    if config_path is not None:
-        cmd.extend(["--config", str(config_path)])
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired as exc:
-        err = {
-            "event": "wrangler_timeout",
-            "db_name": db_name,
-            "timeout_sec": exc.timeout,
-            "stderr_excerpt": sanitize_log_text(_coerce_text(exc.stderr))[:300],
-        }
-        raise WranglerTimeoutError(json.dumps(err, ensure_ascii=False)) from exc
-
-    stderr_text = _coerce_text(proc.stderr)
-    stdout_text = _coerce_text(proc.stdout)
-
-    if is_overload_error(stderr_text):
-        raise OverloadAbortError(
-            f"D1 overload/5xx on stderr — aborting (0 retries): {sanitize_log_text(stderr_text)[:400]}"
-        )
-
-    parsed_payload: Any = None
-    json_ok = False
-    if stdout_text.strip():
-        try:
-            parsed_payload = json.loads(stdout_text)
-            json_ok = True
-        except json.JSONDecodeError:
-            json_ok = False
-
-    if proc.returncode != 0:
-        err_text = _extract_json_error_text(parsed_payload) if json_ok else stdout_text
-        bundle = f"{stderr_text}\n{err_text}".strip()
-        if is_overload_error(bundle):
-            raise OverloadAbortError(
-                f"D1 overload/5xx (rc={proc.returncode}) — aborting (0 retries): {sanitize_log_text(bundle)[:400]}"
-            )
-        raise RuntimeError(f"wrangler d1 execute failed (rc={proc.returncode}): {sanitize_log_text(bundle)[:400]}")
-
-    if not json_ok:
-        if is_overload_error(stdout_text):
-            raise OverloadAbortError(
-                f"D1 overload/5xx non-JSON — aborting (0 retries): {sanitize_log_text(stdout_text)[:400]}"
-            )
-        raise RuntimeError(f"wrangler d1 execute returned invalid JSON: {sanitize_log_text(stdout_text)[:400]}")
-
-    entry = parsed_payload[0] if isinstance(parsed_payload, list) and parsed_payload else parsed_payload
-    if not isinstance(entry, dict):
-        raise RuntimeError(f"Unexpected D1 JSON payload type: {type(entry).__name__}")
-
-    err_fields = _extract_json_error_text(parsed_payload)
-    if not entry.get("success", False) or err_fields:
-        if is_overload_error(err_fields):
-            raise OverloadAbortError(
-                f"D1 overload/5xx payload — aborting (0 retries): {sanitize_log_text(err_fields)[:400]}"
-            )
-        if not entry.get("success", False):
-            raise RuntimeError(f"D1 query unsuccessful: {sanitize_log_text(err_fields or str(entry))[:300]}")
-
-    rows = entry.get("results") or []
-    rows_read = int((entry.get("meta") or {}).get("rows_read") or len(rows))
-    return stdout_text, rows, rows_read
+    if isinstance(payload, dict):
+        if payload.get("success") is False:
+            parts.append("success=false")
+        for key in ("error", "errors", "message", "notes"):
+            val = payload.get(key)
+            if val:
+                parts.append(json.dumps(val, ensure_ascii=False))
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                if item.get("success") is False:
+                    parts.append("success=false")
+                for key in ("error", "errors", "message"):
+                    val = item.get(key)
+                    if val:
+                        parts.append(json.dumps(val, ensure_ascii=False))
+    return " ".join(parts)
 
 
 @contextmanager
-def acquire_serial_lock(lock_path: Path, *, local_mode: bool = False) -> Iterator[None]:
-    """Non-blocking exclusive advisory lock preventing concurrent D1 exports (exit 5)."""
-    validate_output_dir(lock_path.parent, local_mode=local_mode)
+def acquire_serial_d1_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire shared non-blocking exclusive flock across all D1 tools (SPEC §1.2)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("a+", encoding="utf-8")
     try:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ConcurrentExportError(f"Serial D1 export lock held: {lock_path}") from exc
+            raise LockContentionError(
+                f"Another D1 export/capture/benchmark holds {lock_path}; serial-only policy (exit 5)."
+            ) from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "script": "export_d1_domain.py",
+                    "acquired_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                }
+            )
+            + "\n"
+        )
+        fh.flush()
         yield
     finally:
         try:
@@ -567,39 +595,175 @@ def acquire_serial_lock(lock_path: Path, *, local_mode: bool = False) -> Iterato
             fh.close()
 
 
-def save_raw_explain(out_dir: Path, db_name: str, table_name: str, raw_payload: str, *, local_mode: bool = False) -> Path:
-    validate_output_dir(out_dir, local_mode=local_mode)
-    explain_dir = out_dir / "explain"
-    explain_dir.mkdir(parents=True, exist_ok=True)
-    target = explain_dir / f"{_sanitize_filename_part(db_name)}_{_sanitize_filename_part(table_name)}.json"
-    tmp = target.with_suffix(".json.tmp")
-    tmp.write_text(raw_payload, encoding="utf-8")
-    tmp.replace(target)
-    return target
+def execute_wrangler_d1_sql(
+    db_name: str,
+    sql: str,
+    *,
+    cwd: Path,
+    wrangler_bin: str = "npx",
+    config_path: Path | None = None,
+    persist_to: Path | None = None,
+    local_mode: bool = False,
+    timeout_sec: int = DEFAULT_WRANGLER_TIMEOUT_SEC,
+) -> tuple[str, list[dict[str, Any]], int]:
+    """Execute one D1 SQL command via wrangler --json with ZERO retries on timeout/overload."""
+    if wrangler_bin == "npx":
+        cmd = ["npx", "wrangler", "d1", "execute", db_name]
+    else:
+        cmd = [wrangler_bin, "d1", "execute", db_name]
+    if local_mode:
+        cmd.append("--local")
+        if persist_to is not None:
+            cmd.extend(["--persist-to", str(persist_to)])
+    else:
+        cmd.append("--remote")
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
+    cmd.extend(["--json", "--command", sql])
+
+    env = dict(os.environ)
+    env.setdefault("CI", "true")
+    env.setdefault("WRANGLER_SEND_METRICS", "false")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutOrOverloadError(f"Wrangler D1 query timed out after {timeout_sec}s (0 retries)") from exc
+
+    stderr_clean = sanitize_log_text(proc.stderr or "")
+    if proc.returncode != 0:
+        combined_err = sanitize_log_text((proc.stderr or "") + "\n" + (proc.stdout or ""))
+        if is_overload_error(combined_err):
+            raise TimeoutOrOverloadError(f"D1 overload/5xx error (0 retries): {combined_err[:240]}")
+        raise ExportError(f"Wrangler exited rc={proc.returncode}: {stderr_clean[:240]}")
+
+    if stderr_clean and is_overload_error(stderr_clean):
+        raise TimeoutOrOverloadError(f"D1 overload detected on stderr (0 retries): {stderr_clean[:240]}")
+
+    raw_out = proc.stdout or ""
+    idx_arr = raw_out.find("[")
+    idx_obj = raw_out.find("{")
+    starts = [i for i in (idx_arr, idx_obj) if i >= 0]
+    if not starts:
+        raise ExportError(f"Wrangler returned non-JSON stdout (len={len(raw_out)})")
+    json_slice = raw_out[min(starts) :]
+    try:
+        payload = json.loads(json_slice)
+    except json.JSONDecodeError as exc:
+        raise ExportError(f"Failed to parse wrangler JSON output: {exc}") from exc
+
+    err_text = _extract_json_error_text(payload)
+    if err_text:
+        err_clean = sanitize_log_text(err_text)
+        if is_overload_error(err_clean):
+            raise TimeoutOrOverloadError(f"D1 overload in JSON error field (0 retries): {err_clean[:240]}")
+        raise ExportError(f"D1 query returned error: {err_clean[:240]}")
+
+    entries = payload if isinstance(payload, list) else [payload]
+    if not entries or not isinstance(entries[0], dict):
+        raise ExportError("Unexpected empty wrangler JSON envelope")
+    entry = entries[0]
+    if entry.get("success") is False:
+        # F6: log ONLY non-row metadata keys, never str(entry) which could include results!
+        safe_keys = sorted(k for k in entry.keys() if k != "results")
+        raise ExportError(f"D1 query success=false (meta_keys={safe_keys})")
+    rows = entry.get("results")
+    if not isinstance(rows, list):
+        raise ExportError("Wrangler JSON missing 'results' list")
+    meta = entry.get("meta") or {}
+    rows_read = int(meta.get("rows_read") or len(rows))
+    return raw_out, rows, rows_read
 
 
-def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    data = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
-    with tmp.open("w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with tmp.open("rb") as fh:
         os.fsync(fh.fileno())
-    tmp.replace(path)
+    os.replace(tmp, path)
 
 
-def load_export_state(state_path: Path, domain: str, db_name: str) -> dict[str, Any]:
-    if state_path.exists():
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("tables"), dict):
-            return data
-    return {
-        "schema": "stockvision-cloudsql-d1-export-state-v1",
-        "domain": domain,
-        "db_name": db_name,
-        "started_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "tables": {},
-    }
+def _sha256_file_prefix(path: Path, nbytes: int) -> str:
+    h = hashlib.sha256()
+    rem = nbytes
+    with path.open("rb") as fh:
+        while rem > 0:
+            chunk = fh.read(min(65536, rem))
+            if not chunk:
+                break
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest()
+
+
+def load_export_state(
+    state_path: Path,
+    *,
+    domain: str,
+    db_name: str,
+    schema_sha: str,
+    force_resume_cooldown: bool = False,
+) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {
+            "schema": "stockvision-cloudsql-export-state-v2",
+            "domain": domain,
+            "db_name": db_name,
+            "logical_schema_sha256": schema_sha,
+            "tables": {},
+            "total_rows_read": 0,
+            "live_sqlite_sequence": {},
+            "last_overload_abort_utc": None,
+        }
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    # Suggestion #5: Validate resume provenance (domain, db_name, logical_schema_sha256)
+    if state.get("domain") != domain or state.get("db_name") != db_name:
+        raise ExportError(
+            f"Resume state mismatch: state=({state.get('domain')}, {state.get('db_name')}) vs requested=({domain}, {db_name}). Use a fresh out_dir."
+        )
+    prev_sha = state.get("logical_schema_sha256")
+    if prev_sha and prev_sha != schema_sha:
+        raise ExportError(
+            "Resume state logical_schema_sha256 mismatch (schema changed since prior export). Use a fresh out_dir."
+        )
+    # Suggestion #4: Overload cooldown backoff (15 min)
+    last_abort = state.get("last_overload_abort_utc")
+    if last_abort and not force_resume_cooldown:
+        try:
+            abort_dt = dt.datetime.fromisoformat(str(last_abort))
+            elapsed = (dt.datetime.now(dt.timezone.utc) - abort_dt).total_seconds()
+            if 0 <= elapsed < OVERLOAD_COOLDOWN_SEC:
+                raise TimeoutOrOverloadError(
+                    f"Refusing resume within {OVERLOAD_COOLDOWN_SEC}s cooldown after prior exit 2 overload (elapsed={int(elapsed)}s)"
+                )
+        except TimeoutOrOverloadError:
+            raise
+        except Exception:
+            pass
+    return state
+
+
+def _truncate_jsonl_to_committed_bytes(jsonl_path: Path, committed_bytes: int) -> None:
+    if not jsonl_path.exists():
+        if committed_bytes > 0:
+            raise ExportError(f"State claims {committed_bytes} bytes for {jsonl_path.name} but file is missing")
+        return
+    actual = jsonl_path.stat().st_size
+    if actual > committed_bytes:
+        with jsonl_path.open("r+b") as fh:
+            fh.truncate(committed_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    elif actual < committed_bytes:
+        raise ExportError(f"Corrupt resume: {jsonl_path.name} size {actual} < committed {committed_bytes}")
 
 
 def export_domain(
@@ -608,225 +772,323 @@ def export_domain(
     db_name: str,
     out_dir: Path,
     exclusions: dict[str, Any],
-    lock_path: Path = DEFAULT_SERIAL_LOCK_PATH,
+    lock_path: Path | None = None,
     wrangler_cwd: Path = DEFAULT_WRANGLER_CWD,
-    local_mode: bool = False,
-    persist_to: Path | None = None,
+    wrangler_bin: str = "npx",
     config_path: Path | None = None,
-    wrangler_bin: str | None = None,
+    persist_to: Path | None = None,
+    local_mode: bool = False,
     dry_run: bool = False,
+    page_size_override: int | None = None,
+    sleep_sec: float = MIN_SLEEP_SECONDS,
     allow_sunday: bool = False,
     sunday_drain_proof: Path | None = None,
+    now_fn: Callable[[], dt.datetime] = now_tw_clock,
     skip_window_for_local: bool = False,
-    sleep_sec: float = 0.8,
-    page_size_override: int | None = None,
     max_rows_read_budget: int | None = None,
     selected_tables: list[str] | None = None,
-    timeout_sec: int = DEFAULT_WRANGLER_TIMEOUT_SEC,
-    now_fn: Callable[[], dt.datetime] = now_tw_clock,
     query_fn: Callable[[str], tuple[str, list[dict[str, Any]], int]] | None = None,
     on_page_committed: Callable[[str, int], None] | None = None,
+    force_resume_cooldown: bool = False,
 ) -> dict[str, Any]:
-    """Export all non-excluded tables in `logical_schema` with full E2/B6/E3/A10 safety gates."""
-    validate_output_dir(out_dir, local_mode=local_mode)
-    if not local_mode and sleep_sec < MIN_SLEEP_SECONDS:
-        raise ValueError(f"sleep_sec={sleep_sec} < MIN_SLEEP_SECONDS ({MIN_SLEEP_SECONDS})")
-
+    """Export all non-excluded tables for one domain with full E2/F1-F4/F6/F7 guardrails."""
+    validate_logical_schema_v2(logical_schema)
     domain = str(logical_schema["domain"])
-    all_tables = [t for t in (logical_schema.get("tables") or []) if not is_table_excluded(domain, str(t["name"]), exclusions)]
-    if selected_tables:
-        wanted = set(selected_tables)
-        all_tables = [t for t in all_tables if str(t["name"]) in wanted]
-        missing = wanted - {str(t["name"]) for t in all_tables}
-        if missing:
-            raise ValueError(f"Unknown or excluded tables requested: {sorted(missing)}")
+    schema_sha = logical_schema_digest(logical_schema)
 
-    def _check_window() -> None:
-        if local_mode and skip_window_for_local:
-            return
-        ok, msg = check_export_window(
+    validate_output_dir(out_dir, local_mode=local_mode)
+    effective_lock = resolve_lock_path(lock_path, local_mode=local_mode)
+
+    if not local_mode and sleep_sec < MIN_SLEEP_SECONDS:
+        raise ValueError(f"sleep_sec={sleep_sec} violates E2 minimum {MIN_SLEEP_SECONDS}s between pages")
+
+    if not (local_mode and skip_window_for_local):
+        ok, reason = check_export_window(
             now_tw=now_fn(),
             allow_sunday=allow_sunday,
             sunday_drain_proof=sunday_drain_proof,
         )
         if not ok:
-            raise WindowClosedError(msg)
+            raise WindowClosedError(reason)
 
-    def _exec(sql: str) -> tuple[str, list[dict[str, Any]], int]:
+    all_tables = list(logical_schema["tables"])
+    tables = [t for t in all_tables if not is_table_excluded(domain, str(t["name"]), exclusions)]
+    if selected_tables:
+        sel = set(selected_tables)
+        tables = [t for t in tables if str(t["name"]) in sel]
+        missing = sel - {str(t["name"]) for t in tables}
+        if missing:
+            raise ValueError(f"Requested tables not found (or excluded) in {domain}: {sorted(missing)}")
+
+    # F3: In remote mode, rows_read circuit breaker MUST be enabled (never default-off!)
+    if max_rows_read_budget is None:
+        if dry_run:
+            effective_budget = max(500, len(tables) * 100)
+        elif not local_mode:
+            raise ExportError(
+                "Remote export requires --max-rows-read-budget (F3: rows_read circuit breaker cannot be disabled in remote mode)"
+            )
+        else:
+            effective_budget = None
+    else:
+        if max_rows_read_budget <= 0:
+            raise ValueError(f"max_rows_read_budget must be > 0, got {max_rows_read_budget}")
+        effective_budget = max_rows_read_budget
+
+    def _run_q(sql: str) -> tuple[str, list[dict[str, Any]], int]:
         if query_fn is not None:
             return query_fn(sql)
-        return run_wrangler_json(
+        return execute_wrangler_d1_sql(
             db_name,
-            wrangler_cwd,
             sql,
-            local_mode=local_mode,
-            persist_to=persist_to,
-            config_path=config_path,
+            cwd=wrangler_cwd,
             wrangler_bin=wrangler_bin,
-            timeout_sec=timeout_sec,
+            config_path=config_path,
+            persist_to=persist_to,
+            local_mode=local_mode,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    explain_dir = out_dir / "explain"
+    explain_dir.mkdir(parents=True, exist_ok=True)
     state_path = out_dir / "export_state.json"
     watermarks_path = out_dir / "watermarks.json"
 
-    with acquire_serial_lock(lock_path, local_mode=local_mode):
-        _check_window()
-        state = load_export_state(state_path, domain, db_name)
-        total_rows_read_run = 0
-        budget_ceiling = (2 * int(max_rows_read_budget)) if max_rows_read_budget is not None else None
-
+    with acquire_serial_d1_lock(effective_lock):
         if dry_run:
             estimates: list[dict[str, Any]] = []
-            for tmeta in all_tables:
-                _check_window()
+            dry_rows_read = 0
+            for tmeta in tables:
                 tname = str(tmeta["name"])
-                limit = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
-                limit = min(limit, MAX_WIDE_PAGE_SIZE if is_wide_json_table(tmeta) else MAX_GENERAL_PAGE_SIZE)
-                validate_page_size(tmeta, limit)
-                # Verify EXPLAIN first
-                ex_sql = build_explain_sql(tmeta, limit)
-                raw_ex, ex_rows, ex_rr = _exec(ex_sql)
-                save_raw_explain(out_dir, db_name, tname, raw_ex, local_mode=local_mode)
-                ex_details = verify_explain_plan(tmeta, ex_rows)
-                total_rows_read_run += ex_rr
+                psize = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
+                validate_page_size(tmeta, psize)
 
-                if tmeta.get("without_rowid"):
-                    estimates.append(
-                        {
-                            "table": tname,
-                            "without_rowid": True,
-                            "page_size": limit,
-                            "estimated_rows_span": None,
-                            "estimate_method": "without_rowid_pk_keyset_explain_verified",
-                            "explain": ex_details,
-                        }
+                # 1. EXPLAIN & verify keyset resume SQL
+                ex_sql = build_explain_sql(tmeta, psize)
+                _, ex_rows, ex_rr = _run_q(ex_sql)
+                dry_rows_read += ex_rr
+                ex_details = verify_explain_plan(tmeta, ex_rows)
+                _atomic_write_json(
+                    explain_dir / f"{tname}.explain.json",
+                    {"table": tname, "sql": ex_sql, "details": ex_details},
+                )
+
+                # 2. EXPLAIN & verify actual first-page SQL (F3: bounded LIMIT scan, no TEMP B-TREE)
+                fp_ex_sql = build_first_page_explain_sql(tmeta, psize)
+                _, fp_rows, fp_rr = _run_q(fp_ex_sql)
+                dry_rows_read += fp_rr
+                fp_details = verify_explain_plan(tmeta, fp_rows, allow_bounded_first_page_scan=True)
+                _atomic_write_json(
+                    explain_dir / f"{tname}.first_page.explain.json",
+                    {
+                        "table": tname,
+                        "sql": fp_ex_sql,
+                        "details": fp_details,
+                        "first_page_bounded_limit_scan": any("SCAN" in d.upper() for d in fp_details),
+                    },
+                )
+
+                est: dict[str, Any] = {
+                    "table": tname,
+                    "without_rowid": bool(tmeta["without_rowid"]),
+                    "page_size": psize,
+                    "explain": ex_details,
+                    "first_page_explain": fp_details,
+                }
+                if not tmeta["without_rowid"]:
+                    # F3: Scalar subqueries for MIN/MAX -> SEARCH x2, EXPLAIN verified BEFORE running!
+                    mm_sql = build_dry_run_minmax_sql(tmeta)
+                    mm_ex_sql = "EXPLAIN QUERY PLAN " + mm_sql
+                    _, mm_ex_rows, mm_ex_rr = _run_q(mm_ex_sql)
+                    dry_rows_read += mm_ex_rr
+                    mm_ex_details = verify_explain_plan(tmeta, mm_ex_rows)
+                    _atomic_write_json(
+                        explain_dir / f"{tname}.dryrun.explain.json",
+                        {"table": tname, "sql": mm_ex_sql, "details": mm_ex_details},
+                    )
+                    _, mm_rows, mm_rr = _run_q(mm_sql)
+                    dry_rows_read += mm_rr
+                    r0 = mm_rows[0] if mm_rows else {}
+                    min_id = r0.get("min_rowid")
+                    max_id = r0.get("max_rowid")
+                    est["min_rowid"] = min_id
+                    est["max_rowid"] = max_id
+                    est["dryrun_explain"] = mm_ex_details
+                    est["estimated_rowid_span"] = (
+                        (int(max_id) - int(min_id) + 1)
+                        if (min_id is not None and max_id is not None)
+                        else 0
                     )
                 else:
-                    # Estimate span via MIN(rowid)/MAX(rowid) — NEVER COUNT(*)!
-                    mm_sql = f"SELECT MIN(rowid) AS min_rowid, MAX(rowid) AS max_rowid FROM {_safe_ident(tname)};"
-                    _raw_mm, mm_rows, mm_rr = _exec(mm_sql)
-                    total_rows_read_run += mm_rr
-                    row0 = mm_rows[0] if mm_rows else {}
-                    min_r = row0.get("min_rowid")
-                    max_r = row0.get("max_rowid")
-                    span = (int(max_r) - int(min_r) + 1) if (min_r is not None and max_r is not None) else 0
-                    estimates.append(
-                        {
-                            "table": tname,
-                            "without_rowid": False,
-                            "page_size": limit,
-                            "min_rowid": min_r,
-                            "max_rowid": max_r,
-                            "estimated_rows_span": span,
-                            "estimate_method": "min_max_rowid",
-                            "explain": ex_details,
-                        }
+                    est["min_rowid"] = None
+                    est["max_rowid"] = None
+                    est["estimated_rowid_span"] = None
+
+                if effective_budget is not None and dry_rows_read > (2 * effective_budget):
+                    raise RowsReadBudgetError(
+                        f"Dry-run rows_read={dry_rows_read} exceeded 2x budget ({2 * effective_budget}) on {tname}"
                     )
-            return {
-                "mode": "dry_run",
+                estimates.append(est)
+
+            summary = {
+                "schema": "stockvision-cloudsql-export-dryrun-v2",
                 "domain": domain,
                 "db_name": db_name,
                 "tables_count": len(estimates),
-                "rows_read_used": total_rows_read_run,
+                "dry_run_rows_read": dry_rows_read,
                 "estimates": estimates,
             }
+            _atomic_write_json(out_dir / "dry_run_estimate.json", summary)
+            return summary
 
-        for tmeta in all_tables:
+        state = load_export_state(
+            state_path,
+            domain=domain,
+            db_name=db_name,
+            schema_sha=schema_sha,
+            force_resume_cooldown=force_resume_cooldown,
+        )
+        total_rows_read = int(state.get("total_rows_read") or 0)
+
+        # Suggestion #6: capture live sqlite_sequence at export time when present
+        try:
+            _, seq_rows, seq_rr = _run_q("SELECT name, seq FROM sqlite_sequence;")
+            total_rows_read += seq_rr
+            live_seq = {
+                str(r["name"]): int(r["seq"])
+                for r in seq_rows
+                if isinstance(r, dict) and r.get("name") is not None and r.get("seq") is not None
+            }
+            state["live_sqlite_sequence"] = live_seq
+        except TimeoutOrOverloadError:
+            state["last_overload_abort_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            _atomic_write_json(state_path, state)
+            raise
+        except Exception:
+            # sqlite_sequence table does not exist in SQLite databases without any AUTOINCREMENT table
+            state.setdefault("live_sqlite_sequence", {})
+
+        for tmeta in tables:
             tname = str(tmeta["name"])
-            without_rowid = bool(tmeta.get("without_rowid"))
-            pks = pk_columns_of(tmeta) if without_rowid else []
-            limit = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
-            limit = min(limit, MAX_WIDE_PAGE_SIZE if is_wide_json_table(tmeta) else MAX_GENERAL_PAGE_SIZE)
-            validate_page_size(tmeta, limit)
-
+            psize = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
+            validate_page_size(tmeta, psize)
             tstate = state["tables"].setdefault(
                 tname,
                 {
-                    "without_rowid": without_rowid,
-                    "pk_cols": [c["name"] for c in pks] if without_rowid else [],
-                    "page_size": limit,
-                    "last_rowid": 0,
+                    "without_rowid": bool(tmeta["without_rowid"]),
+                    "last_rowid": None,
                     "last_pk": None,
                     "rows": 0,
                     "pages": 0,
-                    "rows_read": 0,
                     "jsonl_bytes": 0,
+                    "jsonl_sha256": hashlib.sha256(b"").hexdigest(),
                     "done": False,
                 },
             )
-            if tstate.get("done") is True:
+            if tstate.get("done"):
                 continue
 
-            _check_window()
-            ex_sql = build_explain_sql(tmeta, limit)
-            raw_ex, ex_rows, ex_rr = _exec(ex_sql)
-            save_raw_explain(out_dir, db_name, tname, raw_ex, local_mode=local_mode)
-            verify_explain_plan(tmeta, ex_rows)
-            total_rows_read_run += ex_rr
-            tstate["rows_read"] += ex_rr
-
             jsonl_path = out_dir / f"{tname}.jsonl"
-            committed_bytes = int(tstate.get("jsonl_bytes") or 0)
-            # Crash-safe SIGKILL recovery: truncate any uncommitted trailing bytes beyond state["jsonl_bytes"]
-            if jsonl_path.exists():
-                actual_size = jsonl_path.stat().st_size
-                if actual_size > committed_bytes:
-                    with jsonl_path.open("r+b") as tfh:
-                        tfh.truncate(committed_bytes)
-                        tfh.flush()
-                        os.fsync(tfh.fileno())
-                elif actual_size < committed_bytes:
-                    raise RuntimeError(
-                        f"Corrupt resume state for {tname}: file size {actual_size} < committed_bytes {committed_bytes}"
-                    )
-            else:
-                if committed_bytes != 0:
-                    raise RuntimeError(f"Missing {jsonl_path.name} with committed_bytes={committed_bytes}")
+            _truncate_jsonl_to_committed_bytes(jsonl_path, int(tstate["jsonl_bytes"]))
+            if not jsonl_path.exists():
                 jsonl_path.touch()
 
-            while True:
-                _check_window()
-                if without_rowid:
-                    sql = build_keyset_sql(tmeta, last_pk=tstate.get("last_pk"), limit=limit)
-                else:
-                    sql = build_keyset_sql(tmeta, last_rowid=int(tstate.get("last_rowid") or 0), limit=limit)
+            # Mandatory EXPLAIN verification (keyset + first page) before paging
+            ex_sql = build_explain_sql(tmeta, psize)
+            try:
+                _, ex_rows, ex_rr = _run_q(ex_sql)
+            except TimeoutOrOverloadError:
+                state["last_overload_abort_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+                _atomic_write_json(state_path, state)
+                raise
+            total_rows_read += ex_rr
+            ex_details = verify_explain_plan(tmeta, ex_rows)
+            _atomic_write_json(explain_dir / f"{tname}.explain.json", {"table": tname, "sql": ex_sql, "details": ex_details})
 
-                _raw, rows, rows_read = _exec(sql)
-                total_rows_read_run += rows_read
-                tstate["rows_read"] += rows_read
-                if budget_ceiling is not None and total_rows_read_run > budget_ceiling:
+            fp_ex_sql = build_first_page_explain_sql(tmeta, psize)
+            _, fp_rows, fp_rr = _run_q(fp_ex_sql)
+            total_rows_read += fp_rr
+            fp_details = verify_explain_plan(tmeta, fp_rows, allow_bounded_first_page_scan=True)
+            _atomic_write_json(
+                explain_dir / f"{tname}.first_page.explain.json",
+                {
+                    "table": tname,
+                    "sql": fp_ex_sql,
+                    "details": fp_details,
+                    "first_page_bounded_limit_scan": any("SCAN" in d.upper() for d in fp_details),
+                },
+            )
+
+            pk_cols = [str(c["name"]) for c in pk_columns_of(tmeta)]
+
+            while True:
+                if not (local_mode and skip_window_for_local):
+                    ok, reason = check_export_window(
+                        now_tw=now_fn(),
+                        allow_sunday=allow_sunday,
+                        sunday_drain_proof=sunday_drain_proof,
+                    )
+                    if not ok:
+                        state["total_rows_read"] = total_rows_read
+                        _atomic_write_json(state_path, state)
+                        raise WindowClosedError(f"Mid-export window closed: {reason}")
+
+                if tmeta["without_rowid"]:
+                    page_sql = build_keyset_sql(tmeta, last_pk=tstate["last_pk"], limit=psize)
+                else:
+                    page_sql = build_keyset_sql(tmeta, last_rowid=tstate["last_rowid"], limit=psize)
+
+                try:
+                    _, rows, rows_read = _run_q(page_sql)
+                except TimeoutOrOverloadError:
+                    state["total_rows_read"] = total_rows_read
+                    state["last_overload_abort_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+                    _atomic_write_json(state_path, state)
+                    raise
+                total_rows_read += rows_read
+
+                if effective_budget is not None and total_rows_read > (2 * effective_budget):
+                    state["total_rows_read"] = total_rows_read
+                    _atomic_write_json(state_path, state)
                     raise RowsReadBudgetError(
-                        f"rows_read circuit breaker tripped: {total_rows_read_run} > 2x budget ({budget_ceiling})"
+                        f"rows_read={total_rows_read} exceeded 2x budget ({2 * effective_budget}); circuit breaker tripped (exit 6)."
                     )
 
                 if not rows:
                     tstate["done"] = True
-                    tstate["completed_at_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-                    _write_json_atomic(state_path, state)
+                    tstate["jsonl_sha256"] = _sha256_file_prefix(jsonl_path, int(tstate["jsonl_bytes"]))
+                    state["total_rows_read"] = total_rows_read
+                    state["last_overload_abort_utc"] = None
+                    _atomic_write_json(state_path, state)
                     break
 
-                # Append page atomically relative to export_state.json: flush + fsync BEFORE updating state
+                # Write page bytes + fsync BEFORE atomically updating state (SIGKILL crash-safe!)
+                encoded = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
                 with jsonl_path.open("ab") as fh:
-                    for row in rows:
-                        fh.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                    fh.write(encoded)
                     fh.flush()
                     os.fsync(fh.fileno())
-                    new_size = fh.tell()
+                    new_bytes = fh.tell()
 
-                if without_rowid:
-                    last_row = rows[-1]
-                    tstate["last_pk"] = [last_row[c["name"]] for c in pks]
+                last_row = rows[-1]
+                if tmeta["without_rowid"]:
+                    tstate["last_pk"] = [
+                        int(last_row[c][len(BIGINT_PREFIX):])
+                        if isinstance(last_row[c], str) and last_row[c].startswith(BIGINT_PREFIX)
+                        else last_row[c]
+                        for c in pk_cols
+                    ]
                 else:
-                    tstate["last_rowid"] = int(rows[-1]["__d1_rowid"])
-
+                    tstate["last_rowid"] = int(last_row["__d1_rowid"])
                 tstate["rows"] = int(tstate["rows"]) + len(rows)
                 tstate["pages"] = int(tstate["pages"]) + 1
-                tstate["jsonl_bytes"] = new_size
-                if len(rows) < limit:
+                tstate["jsonl_bytes"] = new_bytes
+                tstate["jsonl_sha256"] = _sha256_file_prefix(jsonl_path, new_bytes)
+                if len(rows) < psize:
                     tstate["done"] = True
-                    tstate["completed_at_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-                _write_json_atomic(state_path, state)
+                state["total_rows_read"] = total_rows_read
+                state["last_overload_abort_utc"] = None
+                _atomic_write_json(state_path, state)
 
                 if on_page_committed is not None:
                     on_page_committed(tname, int(tstate["pages"]))
@@ -837,60 +1099,45 @@ def export_domain(
                     time.sleep(sleep_sec)
 
         watermarks = {
-            "schema": "stockvision-cloudsql-d1-watermarks-v1",
+            "schema": "stockvision-cloudsql-export-watermarks-v2",
             "domain": domain,
             "db_name": db_name,
-            "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-            "tables": {
-                tn: {
-                    "without_rowid": ts["without_rowid"],
-                    "max_rowid": None if ts["without_rowid"] else ts["last_rowid"],
-                    "max_pk": ts["last_pk"] if ts["without_rowid"] else None,
-                    "rows": ts["rows"],
-                    "jsonl_bytes": ts["jsonl_bytes"],
-                    "done": ts["done"],
-                }
-                for tn, ts in sorted(state["tables"].items())
-            },
+            "logical_schema_sha256": schema_sha,
+            "completed_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "total_rows_read": total_rows_read,
+            "live_sqlite_sequence": state.get("live_sqlite_sequence") or {},
+            "tables": state["tables"],
         }
-        _write_json_atomic(watermarks_path, watermarks)
-        return {
-            "mode": "export",
-            "domain": domain,
-            "db_name": db_name,
-            "tables_count": len(all_tables),
-            "total_rows_read": total_rows_read_run,
-            "state_path": str(state_path),
-            "watermarks_path": str(watermarks_path),
-        }
+        _atomic_write_json(watermarks_path, watermarks)
+        return watermarks
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Card #684 (S0-5) generic 7-domain D1 keyset exporter.")
-    parser.add_argument("--logical-schema", type=Path, required=True, help="SPEC §3 #3 logical schema JSON.")
+    parser = argparse.ArgumentParser(description="Card #684 (S0-5 r2) generic 7-domain D1 keyset exporter.")
+    parser.add_argument("--logical-schema", type=Path, required=True, help="S0-1 v2 logical schema JSON.")
     parser.add_argument("--db", required=True, help="D1 database name.")
-    parser.add_argument("--exclusions", type=Path, default=None, help="Path to s1_exclusions.json.")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (external data disk for remote).")
-    parser.add_argument("--lock-path", type=Path, default=DEFAULT_SERIAL_LOCK_PATH)
+    parser.add_argument("--out-dir", type=Path, default=None, help="Output dir (FireCuda scratch for remote).")
+    parser.add_argument("--exclusions", type=Path, default=None)
+    parser.add_argument("--lock-path", type=Path, default=None, help="Lock file (remote mode enforces SPEC shared lock).")
     parser.add_argument("--wrangler-cwd", type=Path, default=DEFAULT_WRANGLER_CWD)
-    parser.add_argument("--wrangler-bin", default=None)
+    parser.add_argument("--wrangler-bin", default="npx")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--persist-to", type=Path, default=None)
-    parser.add_argument("--local", action="store_true", help="Use wrangler --local (dev/E2E testing only).")
-    parser.add_argument("--skip-window-for-local", action="store_true", help="Skip TW weekend guard ONLY with --local.")
-    parser.add_argument("--dry-run", action="store_true", help="Run EXPLAIN + MIN/MAX(rowid) span estimate only.")
+    parser.add_argument("--local", action="store_true", help="Run against local wrangler D1 (testing only).")
+    parser.add_argument("--skip-window-for-local", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="EXPLAIN + scalar MIN/MAX(rowid) estimate (0 JSONL writes).")
+    parser.add_argument("--page-size", type=int, default=None)
+    parser.add_argument("--sleep-sec", type=float, default=MIN_SLEEP_SECONDS)
     parser.add_argument("--allow-sunday", action="store_true")
     parser.add_argument("--sunday-drain-proof", type=Path, default=None)
-    parser.add_argument("--sleep-sec", type=float, default=0.8)
-    parser.add_argument("--page-size", type=int, default=None)
-    parser.add_argument("--max-rows-read-budget", type=int, default=None)
+    parser.add_argument("--max-rows-read-budget", type=int, default=None, help="Required for remote mode (exit 6 at >2x).")
     parser.add_argument("--tables", default=None, help="Optional comma-separated table subset.")
-    parser.add_argument("--timeout-sec", type=int, default=DEFAULT_WRANGLER_TIMEOUT_SEC)
+    parser.add_argument("--force-resume-cooldown", action="store_true")
     args = parser.parse_args(argv)
 
     logical_schema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
-    domain = str(logical_schema["domain"])
-    out_dir = args.out_dir or (DEFAULT_OUT_ROOT / domain)
+    domain = str(logical_schema.get("domain") or "")
+    out_dir = args.out_dir if args.out_dir is not None else (DEFAULT_OUT_ROOT / domain)
     exclusions = load_exclusions(args.exclusions)
     selected = [s.strip() for s in args.tables.split(",") if s.strip()] if args.tables else None
 
@@ -902,40 +1149,32 @@ def main(argv: list[str] | None = None) -> int:
             exclusions=exclusions,
             lock_path=args.lock_path,
             wrangler_cwd=args.wrangler_cwd,
-            local_mode=args.local,
-            persist_to=args.persist_to,
-            config_path=args.config,
             wrangler_bin=args.wrangler_bin,
+            config_path=args.config,
+            persist_to=args.persist_to,
+            local_mode=args.local,
             dry_run=args.dry_run,
+            page_size_override=args.page_size,
+            sleep_sec=args.sleep_sec,
             allow_sunday=args.allow_sunday,
             sunday_drain_proof=args.sunday_drain_proof,
             skip_window_for_local=args.skip_window_for_local,
-            sleep_sec=args.sleep_sec,
-            page_size_override=args.page_size,
             max_rows_read_budget=args.max_rows_read_budget,
             selected_tables=selected,
-            timeout_sec=args.timeout_sec,
+            force_resume_cooldown=args.force_resume_cooldown,
         )
-    except (OverloadAbortError, WranglerTimeoutError) as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_TIMEOUT_OR_OVERLOAD}]: {sanitize_log_text(str(exc))}\n")
-        return EXIT_TIMEOUT_OR_OVERLOAD
-    except WindowClosedError as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_WINDOW_CLOSED}]: {sanitize_log_text(str(exc))}\n")
-        return EXIT_WINDOW_CLOSED
-    except ExplainVerificationError as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_EXPLAIN_FAILED}]: {sanitize_log_text(str(exc))}\n")
-        return EXIT_EXPLAIN_FAILED
-    except ConcurrentExportError as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_LOCK_CONTENTION}]: {sanitize_log_text(str(exc))}\n")
-        return EXIT_LOCK_CONTENTION
-    except RowsReadBudgetError as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_ROWS_READ_BUDGET}]: {sanitize_log_text(str(exc))}\n")
-        return EXIT_ROWS_READ_BUDGET
+    except ExportError as exc:
+        sys.stderr.write(f"EXPORT_STOP[rc={exc.exit_code}]: {sanitize_log_text(str(exc))}\n")
+        return exc.exit_code
     except Exception as exc:
-        sys.stderr.write(f"ABORT [exit={EXIT_GENERAL_ERROR}]: {sanitize_log_text(str(exc))}\n")
+        sys.stderr.write(f"EXPORT_ERROR: {sanitize_log_text(str(exc))}\n")
         return EXIT_GENERAL_ERROR
 
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.dry_run:
+        print(f"DRY_RUN_OK: domain={domain} tables={res['tables_count']} rows_read={res['dry_run_rows_read']}")
+    else:
+        total_rows = sum(int(t["rows"]) for t in res["tables"].values())
+        print(f"EXPORT_OK: domain={domain} tables={len(res['tables'])} rows={total_rows} rows_read={res['total_rows_read']}")
     return EXIT_OK
 
 

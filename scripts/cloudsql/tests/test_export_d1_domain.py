@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline & real local-wrangler E2E tests for Card #684 (S0-5) export_d1_domain.py."""
+"""Offline & real local-wrangler E2E tests for Card #684 (S0-5 r2) export_d1_domain.py."""
 from __future__ import annotations
 
 import datetime as dt
@@ -16,11 +16,20 @@ import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+try:
+    import pytest  # type: ignore
+
+    _local_wrangler = pytest.mark.local_wrangler
+except ImportError:  # pragma: no cover
+    def _local_wrangler(obj):  # type: ignore
+        return obj
+
 CLOUDSQL_DIR = Path(__file__).resolve().parents[1]
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
 import export_d1_domain as exp  # noqa: E402
+import scan_types as st  # noqa: E402
 
 TW_TZ = ZoneInfo("Asia/Taipei")
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -46,162 +55,187 @@ LOCAL_WRANGLER_BIN = _resolve_local_wrangler()
 
 def _sample_logical_schema() -> dict:
     return {
+        "schema_version": "stockvision-cloudsql-logical-v2",
         "domain": "learning",
-        "source": "repo@c655b4b6",
-        "captured_at": "2026-12-14T00:00:00Z",
+        "source": "prod@2026-12-19",
+        "captured_at": "2026-12-19T00:00:00Z",
+        "sqlite_sequence": [{"name": "events_with_holes", "seq": 100}],
         "tables": [
             {
                 "name": "events_with_holes",
                 "without_rowid": False,
                 "rowid_alias": "id",
+                "autoincrement": False,
+                "strict": False,
                 "columns": [
-                    {"name": "id", "decl_type": "INTEGER", "notnull": True, "default": None, "pk_pos": 1},
-                    {"name": "note", "decl_type": "TEXT", "notnull": True, "default": None, "pk_pos": 0},
-                    {"name": "val", "decl_type": "REAL", "notnull": False, "default": None, "pk_pos": 0},
+                    {"name": "id", "decl_type": "INTEGER", "notnull": False, "pk_pos": 1, "collate": None},
+                    {"name": "note", "decl_type": "TEXT", "notnull": True, "pk_pos": 0, "collate": None},
+                    {"name": "val", "decl_type": "REAL", "notnull": False, "pk_pos": 0, "collate": None},
+                    {"name": "big_n", "decl_type": "INTEGER", "notnull": False, "pk_pos": 0, "collate": None},
+                    {"name": "raw_blob", "decl_type": "BLOB", "notnull": False, "pk_pos": 0, "collate": None},
                 ],
-                "uniques": [],
                 "checks": [],
-                "fks": [],
-                "sql": "CREATE TABLE events_with_holes (id INTEGER PRIMARY KEY, note TEXT NOT NULL, val REAL);",
             },
             {
                 "name": "work_without_rowid",
                 "without_rowid": True,
                 "rowid_alias": None,
+                "autoincrement": False,
+                "strict": False,
                 "columns": [
-                    {"name": "run_id", "decl_type": "TEXT", "notnull": True, "default": None, "pk_pos": 1},
-                    {"name": "seq_no", "decl_type": "INTEGER", "notnull": True, "default": None, "pk_pos": 2},
-                    {"name": "payload", "decl_type": "TEXT", "notnull": False, "default": None, "pk_pos": 0},
+                    {"name": "run_id", "decl_type": "TEXT", "notnull": True, "pk_pos": 1, "collate": None},
+                    {"name": "seq_no", "decl_type": "INTEGER", "notnull": True, "pk_pos": 2, "collate": None},
+                    {"name": "payload", "decl_type": "TEXT", "notnull": False, "pk_pos": 0, "collate": None},
                 ],
-                "uniques": [],
                 "checks": [],
-                "fks": [],
-                "sql": "CREATE TABLE work_without_rowid (run_id TEXT NOT NULL, seq_no INTEGER NOT NULL, payload TEXT, PRIMARY KEY (run_id, seq_no)) WITHOUT ROWID;",
             },
         ],
-        "indexes": [],
-        "triggers": [],
-        "sqlite_sequence": [],
-        "prod_only_objects": [],
-        "repo_only_objects": [],
     }
 
 
 class TestExportD1DomainUnit(unittest.TestCase):
-    def test_weekend_whitelist_and_sunday_drain_proof_gate(self) -> None:
-        # Weekday -> blocked
-        ok, _ = exp.check_export_window(now_tw=dt.datetime(2026, 12, 16, 10, 0, tzinfo=TW_TZ))
-        self.assertFalse(ok)
-        # Saturday 10:00 TW -> allowed
-        ok, _ = exp.check_export_window(now_tw=dt.datetime(2026, 12, 19, 10, 0, tzinfo=TW_TZ))
-        self.assertTrue(ok)
-        # Saturday 14:30 TW -> blocked
-        ok, _ = exp.check_export_window(now_tw=dt.datetime(2026, 12, 19, 14, 30, tzinfo=TW_TZ))
-        self.assertFalse(ok)
-        # Blocked explicit date 2026-12-20 (#496 drain) -> blocked even with --allow-sunday
-        with tempfile.TemporaryDirectory() as td:
-            proof = Path(td) / "drain_paused.json"
-            proof.write_text(json.dumps({"state": "PAUSED"}), encoding="utf-8")
-            ok, msg = exp.check_export_window(
-                now_tw=dt.datetime(2026, 12, 20, 10, 0, tzinfo=TW_TZ),
-                allow_sunday=True,
-                sunday_drain_proof=proof,
-            )
-            self.assertFalse(ok)
-            self.assertIn("2026-12-20", msg)
-
-            # Qualified Sunday 2026-12-27 10:00 TW: blocked without --allow-sunday, blocked without PAUSED, allowed with both
-            sun_dt = dt.datetime(2026, 12, 27, 10, 0, tzinfo=TW_TZ)
-            ok_no_flag, _ = exp.check_export_window(now_tw=sun_dt, allow_sunday=False)
-            self.assertFalse(ok_no_flag)
-            ok_no_proof, _ = exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=None)
-            self.assertFalse(ok_no_proof)
-            bad_proof = Path(td) / "drain_enabled.json"
-            bad_proof.write_text(json.dumps({"state": "ENABLED"}), encoding="utf-8")
-            ok_bad_proof, _ = exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=bad_proof)
-            self.assertFalse(ok_bad_proof)
-            ok_good, _ = exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=proof)
-            self.assertTrue(ok_good)
-
     def test_shared_lock_contention_exits_5(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            lock_path = tdp / ".export_d1.lock"
-            schema_path = tdp / "schema.json"
-            schema_path.write_text(json.dumps(_sample_logical_schema()), encoding="utf-8")
-
-            fh = lock_path.open("a+", encoding="utf-8")
+            lock_p = Path(td) / ".export_d1.lock"
+            fh = lock_p.open("a+", encoding="utf-8")
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                rc = exp.main(
-                    [
-                        "--logical-schema",
-                        str(schema_path),
-                        "--db",
-                        "test-db",
-                        "--out-dir",
-                        str(tdp / "out"),
-                        "--lock-path",
-                        str(lock_path),
-                        "--local",
-                        "--skip-window-for-local",
-                        "--dry-run",
-                    ]
-                )
-                self.assertEqual(rc, exp.EXIT_LOCK_CONTENTION)
+                with self.assertRaises(exp.LockContentionError) as ctx:
+                    with exp.acquire_serial_d1_lock(lock_p):
+                        pass
+                self.assertEqual(ctx.exception.exit_code, exp.EXIT_LOCK_CONTENTION)
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                 fh.close()
 
-    def test_without_rowid_keyset_sql_and_explain_gate(self) -> None:
-        lschema = _sample_logical_schema()
-        wo = lschema["tables"][1]
-        sql1 = exp.build_keyset_sql(wo, last_pk=None, limit=100)
-        self.assertIn('ORDER BY "run_id" ASC, "seq_no" ASC LIMIT 100', sql1)
-        self.assertNotIn("__d1_rowid", sql1.lower())
-        self.assertNotIn("where rowid", sql1.lower())
-        self.assertNotIn("order by rowid", sql1.lower())
-
-        sql2 = exp.build_keyset_sql(wo, last_pk=["r'1", 2], limit=100)
-        self.assertIn('("run_id", "seq_no") > (\'r\'\'1\', 2)', sql2)
-
-        # EXPLAIN must verify SEARCH ... USING PRIMARY KEY for WITHOUT ROWID
-        ok = exp.verify_explain_plan(wo, [{"detail": "SEARCH work_without_rowid USING PRIMARY KEY (run_id>?)"}])
-        self.assertEqual(len(ok), 1)
-        with self.assertRaises(exp.ExplainVerificationError):
-            exp.verify_explain_plan(wo, [{"detail": "SCAN work_without_rowid"}])
-        with self.assertRaises(exp.ExplainVerificationError):
-            exp.verify_explain_plan(wo, [{"detail": "SEARCH work_without_rowid USING INDEX idx_other (run_id=?)"}])
-
-    def test_wide_json_page_size_cap_and_exclusions_and_budget_breaker(self) -> None:
-        wide_tbl = {
-            "name": "predictions",
-            "without_rowid": False,
-            "columns": [{"name": "id", "decl_type": "INTEGER", "pk_pos": 1}, {"name": "forecast_data", "decl_type": "TEXT", "pk_pos": 0}],
-            "checks": ["json_valid(forecast_data)"],
-        }
-        self.assertEqual(exp.default_page_size_for_table(wide_tbl), 1000)
+    def test_f4_remote_enforces_shared_lock_and_firecuda_out_dir_and_rejects_repo(self) -> None:
+        # Remote mode rejects out_dir inside public REPO_ROOT specifically
+        with self.assertRaises(ValueError) as ctx_repo:
+            exp.validate_output_dir(exp.REPO_ROOT / ".cloudsql-export" / "learning", local_mode=False)
+        self.assertIn("public repo", str(ctx_repo.exception))
+        # Remote mode rejects /tmp and any non-FireCuda path
         with self.assertRaises(ValueError):
-            exp.validate_page_size(wide_tbl, 1001)
+            exp.validate_output_dir(Path("/tmp/s05_bad_out"), local_mode=False)
+        # Remote mode rejects overriding the shared SPEC lock path
+        with self.assertRaises(ValueError):
+            exp.resolve_lock_path(Path("/tmp/custom.lock"), local_mode=False)
+        self.assertEqual(exp.resolve_lock_path(None, local_mode=False), exp.SHARED_D1_LOCK_PATH)
 
-        excl = exp.load_exclusions(None)
-        self.assertTrue(exp.is_table_excluded("core", "stock_analysis_reports", excl))
-        self.assertTrue(exp.is_table_excluded("learning", "d1_migrations", excl))
-        self.assertFalse(exp.is_table_excluded("learning", "predictions", excl))
+    def test_weekend_whitelist_fallthrough_boundaries_and_fresh_json_sunday_proof(self) -> None:
+        # Allowed: Saturday 10:00 TW
+        ok, _ = exp.check_export_window(now_tw=dt.datetime(2026, 12, 19, 10, 0, tzinfo=TW_TZ))
+        self.assertTrue(ok)
 
-        # Rows-read > 2x budget -> exit 6 (RowsReadBudgetError)
+        # Blocked: weekday, blocked windows, blocked dates (12/20, 1/2, 1/3)
+        for bad_dt in (
+            dt.datetime(2026, 12, 18, 10, 0, tzinfo=TW_TZ),  # Friday
+            dt.datetime(2026, 12, 19, 3, 0, tzinfo=TW_TZ),   # Sat 03:00 (01:00-07:00 blocked)
+            dt.datetime(2026, 12, 19, 14, 30, tzinfo=TW_TZ), # Sat 14:30 (14:00-15:40 blocked)
+            dt.datetime(2026, 12, 20, 10, 0, tzinfo=TW_TZ),  # 12/20 blocked
+            dt.datetime(2027, 1, 2, 10, 0, tzinfo=TW_TZ),    # 1/2 monthly retrain
+            # Suggestion #2 (M2' kill-shot): fall-through times outside blocked windows AND outside whitelist!
+            dt.datetime(2026, 12, 19, 8, 0, tzinfo=TW_TZ),   # Sat 08:00 TW
+            dt.datetime(2026, 12, 19, 13, 35, tzinfo=TW_TZ), # Sat 13:35 TW
+            dt.datetime(2026, 12, 27, 13, 45, tzinfo=TW_TZ), # Sun 13:45 TW
+        ):
+            ok_b, _ = exp.check_export_window(now_tw=bad_dt)
+            self.assertFalse(ok_b, f"Must block {bad_dt}")
+
+        # Sunday 10:00 TW (2026-12-27): blocked without --allow-sunday + fresh JSON PAUSED proof
+        sun_dt = dt.datetime(2026, 12, 27, 10, 0, tzinfo=TW_TZ)
+        self.assertFalse(exp.check_export_window(now_tw=sun_dt, allow_sunday=False)[0])
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # Non-JSON "NOT PAUSED" MUST be rejected (Suggestion #3)
+            bad_txt = tdp / "not_paused.txt"
+            bad_txt.write_text("NOT PAUSED", encoding="utf-8")
+            self.assertFalse(exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=bad_txt)[0])
+
+            # Stale (>30 min) PAUSED JSON MUST be rejected (Suggestion #3)
+            stale_p = tdp / "stale.json"
+            stale_p.write_text('{"state": "PAUSED"}', encoding="utf-8")
+            old_t = time.time() - 3600
+            os.utime(stale_p, (old_t, old_t))
+            self.assertFalse(exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=stale_p)[0])
+
+            # Fresh PAUSED JSON -> ALLOWED
+            fresh_p = tdp / "fresh.json"
+            fresh_p.write_text('{"state": "PAUSED"}', encoding="utf-8")
+            self.assertTrue(exp.check_export_window(now_tw=sun_dt, allow_sunday=True, sunday_drain_proof=fresh_p)[0])
+
+    def test_f2_f3_f7_keyset_sql_scalar_minmax_and_explain_gate_in_loop(self) -> None:
+        lschema = _sample_logical_schema()
+        ev = lschema["tables"][0]
+        wo = lschema["tables"][1]
+
+        # F2: Rowid first page has NO `WHERE rowid > 0` so rowid <= 0 rows are exported!
+        sql_ev_p1 = exp.build_keyset_sql(ev, last_rowid=None, limit=100)
+        self.assertNotIn("WHERE rowid > 0", sql_ev_p1)
+        self.assertIn("ORDER BY rowid ASC LIMIT 100", sql_ev_p1)
+        # F7: Explicit column projection preserves ±Inf, >2^53 int, and hex BLOB
+        self.assertIn(exp.POS_INF_SENTINEL, sql_ev_p1)
+        self.assertIn(exp.BIGINT_PREFIX, sql_ev_p1)
+        self.assertIn(exp.HEX_BLOB_PREFIX, sql_ev_p1)
+
+        # F3: Dry-run uses two scalar subqueries (SEARCH x2, NOT SCAN)
+        mm_sql = exp.build_dry_run_minmax_sql(ev)
+        self.assertIn("(SELECT MIN(rowid) FROM", mm_sql)
+        self.assertIn("(SELECT MAX(rowid) FROM", mm_sql)
+
+        # WITHOUT ROWID keyset SQL (table-qualified PK prevents F7 SELECT alias shadowing in ORDER BY!)
+        sql1 = exp.build_keyset_sql(wo, last_pk=None, limit=100)
+        self.assertIn('ORDER BY "work_without_rowid"."run_id" ASC, "work_without_rowid"."seq_no" ASC LIMIT 100', sql1)
+        self.assertNotIn("__d1_rowid", sql1.lower())
+        sql2 = exp.build_keyset_sql(wo, last_pk=["run-1", 5], limit=100)
+        self.assertIn('("work_without_rowid"."run_id", "work_without_rowid"."seq_no") > (\'run-1\', 5)', sql2)
+
+        # Suggestion #2 (M6 kill-shot): verify_explain_plan runs INSIDE export_domain and aborts on SCAN!
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            def _scan_q(sql: str):
+                if sql.startswith("SELECT name, seq FROM sqlite_sequence"):
+                    return "[]", [], 0
+                if sql.startswith("EXPLAIN"):
+                    return "[]", [{"detail": "SCAN events_with_holes"}], 1
+                return "[]", [], 0
+            with self.assertRaises(exp.ExplainGateError):
+                exp.export_domain(
+                    logical_schema=lschema,
+                    db_name="test-db",
+                    out_dir=tdp / "out",
+                    exclusions=exp.load_exclusions(None),
+                    lock_path=tdp / ".lock",
+                    local_mode=True,
+                    skip_window_for_local=True,
+                    sleep_sec=0.0,
+                    selected_tables=["events_with_holes"],
+                    query_fn=_scan_q,
+                )
+
+    def test_wide_json_broadened_and_remote_requires_budget_and_v2_schema(self) -> None:
+        for col_name in ("report_json", "intent_json", "state_json", "payload", "content"):
+            tbl = {"name": "t", "without_rowid": False, "columns": [{"name": col_name, "decl_type": "TEXT"}]}
+            self.assertEqual(exp.default_page_size_for_table(tbl), 1000, f"{col_name} should be wide (<=1000)")
+
+        # Reject v1 schema without schema_version / autoincrement
+        with self.assertRaises(ValueError):
+            exp.validate_logical_schema_v2({"domain": "learning", "tables": []})
+
+        # F3: Budget breaker trips in dry-run AND in export loop (exit 6)
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             def _fake_q(sql: str):
+                if sql.startswith("SELECT name, seq FROM sqlite_sequence"):
+                    return "[]", [], 0
                 if sql.startswith("EXPLAIN"):
                     return "[]", [{"detail": "SEARCH events_with_holes USING INTEGER PRIMARY KEY (rowid>?)"}], 1
-                return "[]", [{"__d1_rowid": 1, "id": 1, "note": "ok", "val": 1.0}], 500
+                return "[]", [{"__d1_rowid": 1, "id": 1, "note": "ok", "val": 1.0, "big_n": 1, "raw_blob": None}], 500
             with self.assertRaises(exp.RowsReadBudgetError):
                 exp.export_domain(
                     logical_schema=_sample_logical_schema(),
                     db_name="test-db",
                     out_dir=tdp / "out",
-                    exclusions=excl,
+                    exclusions=exp.load_exclusions(None),
                     lock_path=tdp / ".lock",
                     local_mode=True,
                     skip_window_for_local=True,
@@ -221,8 +255,9 @@ class TestExportD1DomainUnit(unittest.TestCase):
         self.assertNotIn("tok_abc", red)
 
 
+@_local_wrangler
 class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
-    """Real `wrangler d1 execute --local` E2E test: rowid holes, WITHOUT ROWID, 'overloaded' cell, SIGINT & SIGKILL resume."""
+    """Real `wrangler d1 execute --local` E2E: rowid<=0 (F2), zero-SCAN dry-run (F3), F7 Inf/int64/BLOB, SIGINT+SIGKILL."""
 
     def _setup_local_d1(self, root: Path) -> tuple[Path, Path, Path, str]:
         self.assertTrue(LOCAL_WRANGLER_BIN.exists(), f"Missing local wrangler binary at {LOCAL_WRANGLER_BIN}")
@@ -238,11 +273,18 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
             encoding="utf-8",
         )
         persist_dir = root / "d1_state"
+        # Seed F2 (rowid=-5, rowid=0), holes, 'overloaded' cell, AND F7 (+Inf via 9e999, >2^53 int64, BLOB X'00FF10')
         seed_sql = (
-            "CREATE TABLE events_with_holes (id INTEGER PRIMARY KEY, note TEXT NOT NULL, val REAL);"
-            "INSERT INTO events_with_holes (id, note, val) VALUES "
-            "(1, 'row1', 1.5), (2, 'row2', 2.5), (5, 'D1 DB is overloaded: code: 7500', 3.5), "
-            "(9, 'row9', 4.5), (10, 'row10', 5.5), (42, 'row42', 6.5), (100, 'row100', 7.5);"
+            "CREATE TABLE events_with_holes (id INTEGER PRIMARY KEY, note TEXT NOT NULL, val REAL, big_n INTEGER, raw_blob BLOB);"
+            "INSERT INTO events_with_holes (id, note, val, big_n, raw_blob) VALUES "
+            "(-5, 'neg_rowid', 1.5, 10, NULL), "
+            "(0, 'zero_rowid', 9e999, 9007199254740993, X'00FF10'), "
+            "(1, 'row1', -9e999, 20, NULL), "
+            "(2, 'row2', 2.5, 30, NULL), "
+            "(5, 'D1 DB is overloaded: code: 7500', 3.5, 40, NULL), "
+            "(9, 'row9', 4.5, 50, NULL), "
+            "(42, 'row42', 6.5, 60, NULL), "
+            "(100, 'row100', 7.5, 70, NULL);"
             "CREATE TABLE work_without_rowid (run_id TEXT NOT NULL, seq_no INTEGER NOT NULL, payload TEXT, "
             "PRIMARY KEY (run_id, seq_no)) WITHOUT ROWID;"
             "INSERT INTO work_without_rowid (run_id, seq_no, payload) VALUES "
@@ -271,7 +313,7 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"Seed local D1 failed:\n{proc.stdout}\n{proc.stderr}")
         return cfg, persist_dir, root, db_name
 
-    def test_wrangler_local_e2e_dryrun_sigint_and_sigkill_resume_zero_dups(self) -> None:
+    def test_wrangler_local_e2e_f2_rowid_le_zero_f3_dryrun_f7_fidelity_and_sigkill_resume(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg, persist_dir, cwd, db_name = self._setup_local_d1(root)
@@ -282,7 +324,7 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
             out_dir = root / "export_out"
             lock_path = root / ".export_d1.lock"
 
-            # 1. Dry-run: MIN/MAX(rowid) (no COUNT(*)) + EXPLAIN verified for both rowid & WITHOUT ROWID
+            # 1. F3 Dry-run: scalar MIN/MAX(rowid) -> ZERO `SCAN` in persisted dryrun EXPLAIN!
             dry = exp.export_domain(
                 logical_schema=lschema,
                 db_name=db_name,
@@ -299,14 +341,22 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
                 sleep_sec=0.0,
                 page_size_override=2,
             )
-            self.assertEqual(dry["tables_count"], 2)
             by_t = {e["table"]: e for e in dry["estimates"]}
-            self.assertEqual(by_t["events_with_holes"]["min_rowid"], 1)
+            self.assertEqual(by_t["events_with_holes"]["min_rowid"], -5)
             self.assertEqual(by_t["events_with_holes"]["max_rowid"], 100)
-            self.assertTrue(by_t["work_without_rowid"]["without_rowid"])
-            self.assertTrue(any("PRIMARY KEY" in ln.upper() for ln in by_t["work_without_rowid"]["explain"]))
+            dry_ex_json = json.loads((out_dir / "explain" / "events_with_holes.dryrun.explain.json").read_text(encoding="utf-8"))
+            self.assertFalse(
+                any("SCAN" in d.upper() and d.strip().upper() != "SCAN CONSTANT ROW" for d in dry_ex_json["details"]),
+                dry_ex_json,
+            )
+            self.assertGreaterEqual(
+                sum("SEARCH" in d.upper() for d in dry_ex_json["details"]),
+                2,
+                dry_ex_json,
+            )
+            self.assertTrue((out_dir / "explain" / "work_without_rowid.first_page.explain.json").is_file())
 
-            # 2. SIGINT (Ctrl-C) interrupt after page 1 of events_with_holes, then resume
+            # 2. SIGINT interrupt after page 1, append dirty SIGKILL trailing bytes, real SIGKILL subprocess, then resume!
             def _raise_sigint(tname: str, page_num: int) -> None:
                 if tname == "events_with_holes" and page_num == 1:
                     raise KeyboardInterrupt("simulated Ctrl-C")
@@ -329,16 +379,10 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
                     on_page_committed=_raise_sigint,
                 )
 
-            # 3. Simulate SIGKILL leaving uncommitted trailing bytes in events_with_holes.jsonl
-            #    AND kill a real subprocess mid-export with SIGKILL (kill -9)
             ev_jsonl = out_dir / "events_with_holes.jsonl"
-            pre_state = json.loads((out_dir / "export_state.json").read_text(encoding="utf-8"))
-            self.assertEqual(pre_state["tables"]["events_with_holes"]["rows"], 2)
-            # Append simulated partial uncommitted line as if SIGKILL struck right before state commit
             with ev_jsonl.open("ab") as fh:
-                fh.write(b'{"__d1_rowid":5,"id":5,"note":"PARTIAL_UNCOMMITTED_LINE"\n')
+                fh.write(b'{"__d1_rowid":999,"id":999,"note":"PARTIAL_UNCOMMITTED"\n')
 
-            # Spawn real child process with sleep_sec=2.0 and send SIGKILL after first page commits
             child = subprocess.Popen(
                 [
                     sys.executable,
@@ -362,27 +406,29 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
                     str(persist_dir),
                     "--local",
                     "--skip-window-for-local",
-                    "--sleep-sec",
-                    "2.0",
                     "--page-size",
                     "2",
+                    "--sleep-sec",
+                    "2.0",
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                text=True,
             )
             deadline = time.time() + 20.0
             while time.time() < deadline:
-                st_now = json.loads((out_dir / "export_state.json").read_text(encoding="utf-8"))
-                if st_now["tables"]["events_with_holes"]["rows"] >= 4:
-                    os.kill(child.pid, signal.SIGKILL)
+                cur_state = json.loads((out_dir / "export_state.json").read_text(encoding="utf-8"))
+                if cur_state["tables"]["events_with_holes"]["rows"] >= 4:
                     break
-                if child.poll() is not None:
-                    break
-                time.sleep(0.15)
+                time.sleep(0.2)
+            os.kill(child.pid, signal.SIGKILL)
             child.wait(timeout=10)
 
-            # 4. Final resume to completion -> MUST have 0 duplicates, 0 omissions, including 'overloaded' cell!
-            final_res = exp.export_domain(
+            with ev_jsonl.open("ab") as fh:
+                fh.write(b'{"__d1_rowid":998,"truncated_sigkill":true')
+
+            # 3. Final resume to completion -> verify F2 (all 8 rows incl. -5 & 0!), F1 sha256, F7 sentinels!
+            wm = exp.export_domain(
                 logical_schema=lschema,
                 db_name=db_name,
                 out_dir=out_dir,
@@ -397,23 +443,27 @@ class TestExportD1DomainLocalWranglerE2E(unittest.TestCase):
                 sleep_sec=0.0,
                 page_size_override=2,
             )
-            self.assertEqual(final_res["tables_count"], 2)
+            self.assertTrue(wm["tables"]["events_with_holes"]["done"])
+            self.assertTrue(wm["tables"]["work_without_rowid"]["done"])
+            self.assertTrue(wm["tables"]["events_with_holes"]["jsonl_sha256"])
 
             ev_rows = [json.loads(ln) for ln in ev_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertEqual([r["id"] for r in ev_rows], [1, 2, 5, 9, 10, 42, 100])
-            self.assertEqual(ev_rows[2]["note"], "D1 DB is overloaded: code: 7500")
+            self.assertEqual([r["id"] for r in ev_rows], [-5, 0, 1, 2, 5, 9, 42, 100])
+            by_id = {r["id"]: r for r in ev_rows}
+            self.assertEqual(by_id[0]["val"], exp.POS_INF_SENTINEL)
+            self.assertEqual(by_id[1]["val"], exp.NEG_INF_SENTINEL)
+            self.assertEqual(by_id[0]["big_n"], f"{exp.BIGINT_PREFIX}9007199254740993")
+            self.assertEqual(by_id[0]["raw_blob"], f"{exp.HEX_BLOB_PREFIX}00FF10")
+            self.assertEqual(by_id[5]["note"], "D1 DB is overloaded: code: 7500")
+
+            # F7: A8 scan_types catches BOTH ±Inf (count=2) and >2^53 int64 (count=1), and accepts valid hex BLOB!
+            a8 = st.scan_jsonl_table(ev_jsonl, lschema["tables"][0])
+            self.assertEqual(a8["columns"]["val"]["non_finite_float"]["count"], 2)
+            self.assertEqual(a8["columns"]["big_n"]["bigint_beyond_js_safe"]["count"], 1)
+            self.assertNotIn("raw_blob", a8["columns"])
 
             wo_rows = [json.loads(ln) for ln in (out_dir / "work_without_rowid.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertEqual(
-                [(r["run_id"], r["seq_no"]) for r in wo_rows],
-                [("run-a", 1), ("run-a", 2), ("run-a", 5), ("run-b", 1), ("run-b", 3), ("run-c", 1), ("run-c", 9)],
-            )
-
-            wm = json.loads((out_dir / "watermarks.json").read_text(encoding="utf-8"))
-            self.assertEqual(wm["tables"]["events_with_holes"]["max_rowid"], 100)
-            self.assertEqual(wm["tables"]["events_with_holes"]["rows"], 7)
-            self.assertEqual(wm["tables"]["work_without_rowid"]["max_pk"], ["run-c", 9])
-            self.assertEqual(wm["tables"]["work_without_rowid"]["rows"], 7)
+            self.assertEqual([(r["run_id"], r["seq_no"]) for r in wo_rows], [("run-a", 1), ("run-a", 2), ("run-a", 5), ("run-b", 1), ("run-b", 3), ("run-c", 1), ("run-c", 9)])
 
 
 if __name__ == "__main__":

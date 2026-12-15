@@ -38,7 +38,7 @@
    "tooltip": ""
   },
   {
-   "title": "③ 資源與成本",
+   "title": "▸ ③ 資源與成本",
    "type": "link",
    "url": "/d/sv-resources",
    "icon": "dashboard",
@@ -62,6 +62,30 @@
    "tooltip": ""
   },
   {
+   "title": "⑤ 月訓選模",
+   "type": "link",
+   "url": "/d/sv-selection",
+   "icon": "dashboard",
+   "asDropdown": false,
+   "includeVars": false,
+   "keepTime": false,
+   "targetBlank": false,
+   "tags": [],
+   "tooltip": ""
+  },
+  {
+   "title": "⑥ 發佈與資料源",
+   "type": "link",
+   "url": "/d/sv-release",
+   "icon": "dashboard",
+   "asDropdown": false,
+   "includeVars": false,
+   "keepTime": false,
+   "targetBlank": false,
+   "tags": [],
+   "tooltip": ""
+  },
+  {
    "title": "手機版",
    "type": "link",
    "url": "/d/sv-mobile",
@@ -70,6 +94,18 @@
    "includeVars": false,
    "keepTime": false,
    "targetBlank": false,
+   "tags": [],
+   "tooltip": ""
+  },
+  {
+   "title": "App",
+   "type": "link",
+   "url": "https://stockvision-frontend.pages.dev",
+   "icon": "external link",
+   "asDropdown": false,
+   "includeVars": false,
+   "keepTime": false,
+   "targetBlank": true,
    "tags": [],
    "tooltip": ""
   }
@@ -309,13 +345,13 @@
  "panels": [
   {
    "type": "stat",
-   "title": "GCP 本月累計",
+   "title": "GCP 本月累計 (TWD)",
    "description": "本月 1 日至今的 GCP 淨額；折線＝每天。BigQuery 帳單明細匯出（新台幣，已扣抵免）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。",
    "gridPos": {
     "x": 0,
     "y": 0,
     "w": 6,
-    "h": 2
+    "h": 3
    },
    "datasource": {
     "type": "grafana-bigquery-datasource",
@@ -380,78 +416,14 @@
    "id": 1
   },
   {
-   "type": "timeseries",
-   "title": "",
-   "description": "本月 1 日至今的 GCP 淨額；折線＝每天。BigQuery 帳單明細匯出（新台幣，已扣抵免）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。",
-   "transparent": true,
-   "gridPos": {
-    "x": 0,
-    "y": 2,
-    "w": 6,
-    "h": 2
-   },
-   "datasource": {
-    "type": "grafana-bigquery-datasource",
-    "uid": "sv-bigquery"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "datasource": {
-      "type": "grafana-bigquery-datasource",
-      "uid": "sv-bigquery"
-     },
-     "editorMode": "code",
-     "rawQuery": true,
-     "format": 1,
-     "project": "gen-lang-client-0602998820",
-     "rawSql": "SELECT TIMESTAMP(DATE(usage_start_time, 'Asia/Taipei'), 'Asia/Taipei') AS time, SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)) AS net FROM `gen-lang-client-0602998820.billing_export.gcp_billing_export_resource_v1_018BA5_A4B827_5694C8` WHERE _PARTITIONTIME >= TIMESTAMP_SUB($__timeFrom(), INTERVAL 1 DAY) AND $__timeFilter(usage_start_time) GROUP BY time ORDER BY time"
-    }
-   ],
-   "timeFrom": "now/M",
-   "hideTimeOverride": true,
-   "options": {
-    "legend": {
-     "showLegend": false,
-     "displayMode": "list",
-     "placement": "bottom",
-     "calcs": []
-    },
-    "tooltip": {
-     "mode": "single"
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "prefix:NT$",
-     "decimals": 0,
-     "color": {
-      "mode": "fixed",
-      "fixedColor": "#7b808b"
-     },
-     "custom": {
-      "drawStyle": "line",
-      "lineInterpolation": "smooth",
-      "lineWidth": 1,
-      "fillOpacity": 20,
-      "showPoints": "never",
-      "spanNulls": true,
-      "axisPlacement": "hidden"
-     }
-    },
-    "overrides": []
-   },
-   "id": 2
-  },
-  {
    "type": "stat",
-   "title": "GCP 月底預估",
+   "title": "GCP 月底預估 (TWD)",
    "description": "本月累計 ÷ 今天是本月第幾天 × 本月天數（最近一天帳單不齊，會略偏低）。BigQuery 帳單明細匯出（新台幣，已扣抵免）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。",
    "gridPos": {
     "x": 6,
     "y": 0,
     "w": 6,
-    "h": 4
+    "h": 3
    },
    "datasource": {
     "type": "grafana-bigquery-datasource",
@@ -513,17 +485,17 @@
     },
     "overrides": []
    },
-   "id": 3
+   "id": 2
   },
   {
    "type": "stat",
-   "title": "Cloudflare 本期累計",
+   "title": "Cloudflare 本期累計 (USD)",
    "description": "本期到昨天的 Cloudflare 帳單金額，含方案月費。內含額度先扣，用完才開始計費，所以每期前幾天通常只有月費。來源：Cloudflare 帳單用量 API（美元，Cloudflare 以美元計費；GCP 面板是新台幣），資料到昨天。帳單週期從續約日起算（不是每月 1 日）。",
    "gridPos": {
     "x": 12,
     "y": 0,
     "w": 6,
-    "h": 4
+    "h": 3
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -597,17 +569,17 @@
     },
     "overrides": []
    },
-   "id": 4
+   "id": 3
   },
   {
    "type": "stat",
-   "title": "Cloudflare 上期帳單",
+   "title": "Cloudflare 上期帳單 (USD)",
    "description": "上一個帳單週期的 Cloudflare 總額，含方案月費。來源：Cloudflare 帳單用量 API（美元，Cloudflare 以美元計費；GCP 面板是新台幣），資料到昨天。帳單週期從續約日起算（不是每月 1 日）。",
    "gridPos": {
     "x": 18,
     "y": 0,
     "w": 6,
-    "h": 4
+    "h": 3
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -681,7 +653,7 @@
     },
     "overrides": []
    },
-   "id": 5
+   "id": 4
   },
   {
    "type": "gauge",
@@ -689,9 +661,9 @@
    "description": "每個 D1 庫用了 10 GB 上限的幾成，最滿的在左；80% 起琥珀、90% 起紅（硬門檻）。",
    "gridPos": {
     "x": 0,
-    "y": 4,
+    "y": 3,
     "w": 24,
-    "h": 8
+    "h": 5
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -787,17 +759,17 @@
      }
     ]
    },
-   "id": 6
+   "id": 5
   },
   {
-   "type": "barchart",
+   "type": "bargauge",
    "title": "Cloudflare 內含額度",
-   "description": "Workers Paid 方案每個帳單週期（依續約日，不是每月 1 日）內含的用量。請求、讀寫列＝照本期到目前的速度，到期末會用掉內含量的幾成；儲存＝最新一天的大小 ÷ 內含量。超過 100% 的部分照量計費（琥珀）。內含量：Workers 1,000 萬請求；D1 讀 250 億列、寫 5,000 萬列、存 5 GB；KV 讀 1,000 萬、寫 100 萬、存 1 GB。",
+   "description": "Workers Paid 方案每個帳單週期（依續約日，不是每月 1 日）內含的用量。請求、讀寫列＝照本期到目前的速度，到期末會用掉內含量的幾成；儲存＝最新一天的大小 ÷ 內含量。超過 100% 的部分照量計費（琥珀）。內含量：Workers 1,000 萬請求；D1 讀 250 億列、寫 5,000 萬列、存 5 GB；KV 讀 1,000 萬、寫 100 萬、存 1 GB。進度條以 100% 免費額度為滿格，超過 100% 仍顯示實際百分比並轉琥珀，避免單一爆表項壓扁其餘項目。",
    "gridPos": {
     "x": 0,
-    "y": 12,
+    "y": 8,
     "w": 8,
-    "h": 8
+    "h": 6
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -837,48 +809,33 @@
      "filters": []
     }
    ],
-   "transformations": [
-    {
-     "id": "organize",
-     "options": {
-      "excludeByName": {},
-      "renameByName": {},
-      "indexByName": {
-       "product": 0,
-       "用量": 1
-      }
-     }
-    }
-   ],
    "options": {
-    "xField": "product",
+    "reduceOptions": {
+     "values": true,
+     "calcs": [],
+     "fields": "/^(?!(?:product)$).+$/",
+     "limit": 40
+    },
     "orientation": "horizontal",
-    "stacking": "none",
-    "showValue": "always",
-    "barWidth": 0.75,
-    "groupWidth": 0.7,
-    "barRadius": 0,
-    "xTickLabelRotation": 0,
-    "xTickLabelSpacing": 0,
-    "xTickLabelMaxLength": 24,
-    "fullHighlight": false,
-    "tooltip": {
-     "mode": "single"
-    },
+    "displayMode": "lcd",
+    "valueMode": "color",
+    "showUnfilled": true,
+    "namePlacement": "left",
+    "minVizHeight": 10,
+    "minVizWidth": 8,
+    "maxVizHeight": 22,
+    "sizing": "auto",
     "text": {
-     "valueSize": 12
-    },
-    "legend": {
-     "showLegend": false,
-     "displayMode": "list",
-     "placement": "bottom",
-     "calcs": []
+     "titleSize": 12,
+     "valueSize": 14
     }
    },
    "fieldConfig": {
     "defaults": {
      "unit": "percent",
      "decimals": 1,
+     "min": 0,
+     "max": 100,
      "noValue": "尚未接資料",
      "color": {
       "mode": "thresholds"
@@ -895,19 +852,24 @@
         "value": 100
        }
       ]
-     },
-     "custom": {
-      "fillOpacity": 90,
-      "lineWidth": 0,
-      "gradientMode": "none",
-      "axisPlacement": "auto",
-      "axisSoftMin": 0,
-      "axisSoftMax": 100
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "用量"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "${__data.fields.product}"
+       }
+      ]
+     }
+    ]
    },
-   "id": 7
+   "id": 6
   },
   {
    "type": "barchart",
@@ -915,9 +877,9 @@
    "description": "本月 1 日至今各服務的 GCP 淨額占比：前四大服務，其餘併成「其他」。BigQuery 帳單明細匯出（新台幣，已扣抵免）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。",
    "gridPos": {
     "x": 8,
-    "y": 12,
+    "y": 8,
     "w": 8,
-    "h": 8
+    "h": 6
    },
    "datasource": {
     "type": "grafana-bigquery-datasource",
@@ -1044,16 +1006,16 @@
    },
    "timeFrom": "now/M",
    "hideTimeOverride": true,
-   "id": 8
+   "id": 7
   },
   {
    "type": "trend",
    "title": "GCP 本月累計成本",
    "gridPos": {
     "x": 16,
-    "y": 12,
+    "y": 8,
     "w": 8,
-    "h": 8
+    "h": 6
    },
    "timeFrom": "now/M",
    "hideTimeOverride": true,
@@ -1161,22 +1123,23 @@
      }
     ]
    },
-   "id": 9,
+   "id": 8,
    "datasource": {
     "type": "grafana-bigquery-datasource",
     "uid": "sv-bigquery"
    }
   },
   {
-   "type": "heatmap",
-   "title": "D1 讀取列（日 × 時）",
-   "description": "一格＝一天的一個小時（台灣時間），所有 D1 庫讀取的列數合計，越亮越多（沒有讀取＝與背景同色）；看晚鏈 21:45–23:30 的尖峰是否變寬或變亮。來源：Cloudflare GraphQL Analytics。",
+   "type": "timeseries",
+   "title": "D1 讀取＆寫入列（雙軸趨勢）",
    "gridPos": {
     "x": 0,
-    "y": 20,
-    "w": 8,
-    "h": 8
+    "y": 14,
+    "w": 12,
+    "h": 6
    },
+   "timeFrom": "14d",
+   "hideTimeOverride": true,
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
     "uid": "sv-cloudflare-api"
@@ -1199,7 +1162,7 @@
       "body_content_type": "application/json",
       "data": "{\"query\":\"query($a: string!, $since: Time!, $until: Time!) { viewer { accounts(filter: { accountTag: $a }) { d: d1AnalyticsAdaptiveGroups(limit: 10000, filter: { datetimeHour_geq: $since, datetimeHour_lt: $until }, orderBy: [datetimeHour_ASC]) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }\",\"variables\":{\"a\":\"${cf_account}\",\"since\":\"${__from:date:iso}\",\"until\":\"${__to:date:iso}\"}}"
      },
-     "root_selector": "([($h := data.viewer.accounts[0].d.{ 'ms': $toMillis(dimensions.datetimeHour) + 28800000, 'v': sum.rowsRead };\n  $distinct($h.$floor(ms / 86400000)).($d := $; $merge($append([{ 'time': $fromMillis($d * 86400000 - 28800000) }],\n    $h[$floor(ms / 86400000) = $d].($hh := $floor((ms % 86400000) / 3600000); { 'r' & ($hh < 10 ? '0' : '') & $string($hh): v })))))])",
+     "root_selector": "([($h := data.viewer.accounts[0].d.{ 'ms': $toMillis(dimensions.datetimeHour) + 28800000, 'r': sum.rowsRead, 'w': sum.rowsWritten };\n  $count($h) > 0 ? $sort($distinct($h.$floor(ms / 86400000))).($d := $; $rows := $h[$floor(ms / 86400000) = $d];\n    { 'time': $fromMillis($d * 86400000 - 28800000), 'reads': $sum($rows.r), 'writes': $sum($rows.w) }) : [])])",
      "columns": [
       {
        "selector": "time",
@@ -1207,488 +1170,109 @@
        "type": "timestamp"
       },
       {
-       "selector": "r00",
-       "text": "00",
+       "selector": "reads",
+       "text": "讀取列",
        "type": "number"
       },
       {
-       "selector": "r01",
-       "text": "01",
-       "type": "number"
-      },
-      {
-       "selector": "r02",
-       "text": "02",
-       "type": "number"
-      },
-      {
-       "selector": "r03",
-       "text": "03",
-       "type": "number"
-      },
-      {
-       "selector": "r04",
-       "text": "04",
-       "type": "number"
-      },
-      {
-       "selector": "r05",
-       "text": "05",
-       "type": "number"
-      },
-      {
-       "selector": "r06",
-       "text": "06",
-       "type": "number"
-      },
-      {
-       "selector": "r07",
-       "text": "07",
-       "type": "number"
-      },
-      {
-       "selector": "r08",
-       "text": "08",
-       "type": "number"
-      },
-      {
-       "selector": "r09",
-       "text": "09",
-       "type": "number"
-      },
-      {
-       "selector": "r10",
-       "text": "10",
-       "type": "number"
-      },
-      {
-       "selector": "r11",
-       "text": "11",
-       "type": "number"
-      },
-      {
-       "selector": "r12",
-       "text": "12",
-       "type": "number"
-      },
-      {
-       "selector": "r13",
-       "text": "13",
-       "type": "number"
-      },
-      {
-       "selector": "r14",
-       "text": "14",
-       "type": "number"
-      },
-      {
-       "selector": "r15",
-       "text": "15",
-       "type": "number"
-      },
-      {
-       "selector": "r16",
-       "text": "16",
-       "type": "number"
-      },
-      {
-       "selector": "r17",
-       "text": "17",
-       "type": "number"
-      },
-      {
-       "selector": "r18",
-       "text": "18",
-       "type": "number"
-      },
-      {
-       "selector": "r19",
-       "text": "19",
-       "type": "number"
-      },
-      {
-       "selector": "r20",
-       "text": "20",
-       "type": "number"
-      },
-      {
-       "selector": "r21",
-       "text": "21",
-       "type": "number"
-      },
-      {
-       "selector": "r22",
-       "text": "22",
-       "type": "number"
-      },
-      {
-       "selector": "r23",
-       "text": "23",
+       "selector": "writes",
+       "text": "寫入列",
        "type": "number"
       }
      ],
      "filters": []
     }
    ],
-   "hideTimeOverride": true,
-   "transformations": [
-    {
-     "id": "organize",
-     "options": {
-      "excludeByName": {},
-      "renameByName": {},
-      "indexByName": {
-       "10": 11,
-       "11": 12,
-       "12": 13,
-       "13": 14,
-       "14": 15,
-       "15": 16,
-       "16": 17,
-       "17": 18,
-       "18": 19,
-       "19": 20,
-       "20": 21,
-       "21": 22,
-       "22": 23,
-       "23": 24,
-       "time": 0,
-       "00": 1,
-       "01": 2,
-       "02": 3,
-       "03": 4,
-       "04": 5,
-       "05": 6,
-       "06": 7,
-       "07": 8,
-       "08": 9,
-       "09": 10
-      }
-     }
-    }
-   ],
+   "description": "近 14 天所有 D1 資料庫每日總讀取列（左軸・藍）與總寫入列（右軸・紫），台灣時間按日加總。同時掌握讀寫波動與成長趨勢。來源：Cloudflare GraphQL Analytics。",
    "options": {
-    "calculate": false,
-    "cellGap": 1,
-    "cellValues": {
-     "unit": "short",
-     "decimals": 0
-    },
-    "showValue": "never",
-    "color": {
-     "mode": "opacity",
-     "fill": "#b7d3f6",
-     "scheme": "Blues",
-     "scale": "linear",
-     "exponent": 0.5,
-     "steps": 5,
-     "reverse": false
-    },
-    "filterValues": {
-     "le": -1000000000000000
-    },
-    "rowsFrame": {
-     "layout": "auto"
-    },
-    "yAxis": {
-     "axisPlacement": "left",
-     "reverse": true
-    },
     "legend": {
-     "show": true
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
     },
     "tooltip": {
-     "mode": "single",
-     "yHistogram": false,
-     "showColorScale": true
-    },
-    "exemplars": {
-     "color": "#a9abb3"
+     "mode": "multi"
     }
    },
    "fieldConfig": {
     "defaults": {
-     "noValue": "尚未接資料",
-     "custom": {
-      "scaleDistribution": {
-       "type": "linear"
-      },
-      "hideFrom": {
-       "legend": false,
-       "tooltip": false,
-       "viz": false
-      }
-     }
-    },
-    "overrides": []
-   },
-   "id": 10
-  },
-  {
-   "type": "heatmap",
-   "title": "D1 寫入列（日 × 時）",
-   "description": "一格＝一天的一個小時（台灣時間），所有 D1 庫寫入的列數合計，越亮越多。來源：Cloudflare GraphQL Analytics。",
-   "gridPos": {
-    "x": 8,
-    "y": 20,
-    "w": 8,
-    "h": 8
-   },
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-cloudflare-api"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-cloudflare-api"
-     },
-     "type": "json",
-     "source": "url",
-     "parser": "backend",
-     "format": "table",
-     "url": "https://api.cloudflare.com/client/v4/graphql",
-     "url_options": {
-      "method": "POST",
-      "body_type": "raw",
-      "body_content_type": "application/json",
-      "data": "{\"query\":\"query($a: string!, $since: Time!, $until: Time!) { viewer { accounts(filter: { accountTag: $a }) { d: d1AnalyticsAdaptiveGroups(limit: 10000, filter: { datetimeHour_geq: $since, datetimeHour_lt: $until }, orderBy: [datetimeHour_ASC]) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }\",\"variables\":{\"a\":\"${cf_account}\",\"since\":\"${__from:date:iso}\",\"until\":\"${__to:date:iso}\"}}"
-     },
-     "root_selector": "([($h := data.viewer.accounts[0].d.{ 'ms': $toMillis(dimensions.datetimeHour) + 28800000, 'v': sum.rowsWritten };\n  $distinct($h.$floor(ms / 86400000)).($d := $; $merge($append([{ 'time': $fromMillis($d * 86400000 - 28800000) }],\n    $h[$floor(ms / 86400000) = $d].($hh := $floor((ms % 86400000) / 3600000); { 'w' & ($hh < 10 ? '0' : '') & $string($hh): v })))))])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "w00",
-       "text": "00",
-       "type": "number"
-      },
-      {
-       "selector": "w01",
-       "text": "01",
-       "type": "number"
-      },
-      {
-       "selector": "w02",
-       "text": "02",
-       "type": "number"
-      },
-      {
-       "selector": "w03",
-       "text": "03",
-       "type": "number"
-      },
-      {
-       "selector": "w04",
-       "text": "04",
-       "type": "number"
-      },
-      {
-       "selector": "w05",
-       "text": "05",
-       "type": "number"
-      },
-      {
-       "selector": "w06",
-       "text": "06",
-       "type": "number"
-      },
-      {
-       "selector": "w07",
-       "text": "07",
-       "type": "number"
-      },
-      {
-       "selector": "w08",
-       "text": "08",
-       "type": "number"
-      },
-      {
-       "selector": "w09",
-       "text": "09",
-       "type": "number"
-      },
-      {
-       "selector": "w10",
-       "text": "10",
-       "type": "number"
-      },
-      {
-       "selector": "w11",
-       "text": "11",
-       "type": "number"
-      },
-      {
-       "selector": "w12",
-       "text": "12",
-       "type": "number"
-      },
-      {
-       "selector": "w13",
-       "text": "13",
-       "type": "number"
-      },
-      {
-       "selector": "w14",
-       "text": "14",
-       "type": "number"
-      },
-      {
-       "selector": "w15",
-       "text": "15",
-       "type": "number"
-      },
-      {
-       "selector": "w16",
-       "text": "16",
-       "type": "number"
-      },
-      {
-       "selector": "w17",
-       "text": "17",
-       "type": "number"
-      },
-      {
-       "selector": "w18",
-       "text": "18",
-       "type": "number"
-      },
-      {
-       "selector": "w19",
-       "text": "19",
-       "type": "number"
-      },
-      {
-       "selector": "w20",
-       "text": "20",
-       "type": "number"
-      },
-      {
-       "selector": "w21",
-       "text": "21",
-       "type": "number"
-      },
-      {
-       "selector": "w22",
-       "text": "22",
-       "type": "number"
-      },
-      {
-       "selector": "w23",
-       "text": "23",
-       "type": "number"
-      }
-     ],
-     "filters": []
-    }
-   ],
-   "hideTimeOverride": true,
-   "transformations": [
-    {
-     "id": "organize",
-     "options": {
-      "excludeByName": {},
-      "renameByName": {},
-      "indexByName": {
-       "10": 11,
-       "11": 12,
-       "12": 13,
-       "13": 14,
-       "14": 15,
-       "15": 16,
-       "16": 17,
-       "17": 18,
-       "18": 19,
-       "19": 20,
-       "20": 21,
-       "21": 22,
-       "22": 23,
-       "23": 24,
-       "time": 0,
-       "00": 1,
-       "01": 2,
-       "02": 3,
-       "03": 4,
-       "04": 5,
-       "05": 6,
-       "06": 7,
-       "07": 8,
-       "08": 9,
-       "09": 10
-      }
-     }
-    }
-   ],
-   "options": {
-    "calculate": false,
-    "cellGap": 1,
-    "cellValues": {
      "unit": "short",
-     "decimals": 0
-    },
-    "showValue": "never",
-    "color": {
-     "mode": "opacity",
-     "fill": "#d2c4ff",
-     "scheme": "Blues",
-     "scale": "linear",
-     "exponent": 0.5,
-     "steps": 5,
-     "reverse": false
-    },
-    "filterValues": {
-     "le": -1000000000000000
-    },
-    "rowsFrame": {
-     "layout": "auto"
-    },
-    "yAxis": {
-     "axisPlacement": "left",
-     "reverse": true
-    },
-    "legend": {
-     "show": true
-    },
-    "tooltip": {
-     "mode": "single",
-     "yHistogram": false,
-     "showColorScale": true
-    },
-    "exemplars": {
-     "color": "#a9abb3"
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
+     "decimals": 1,
+     "min": 0,
      "noValue": "尚未接資料",
      "custom": {
-      "scaleDistribution": {
-       "type": "linear"
-      },
-      "hideFrom": {
-       "legend": false,
-       "tooltip": false,
-       "viz": false
-      }
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 10,
+      "gradientMode": "opacity",
+      "showPoints": "auto",
+      "pointSize": 4,
+      "spanNulls": true
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "讀取列"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#5da5da"
+        }
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "left"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "讀取"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "寫入列"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#a573fe"
+        }
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       },
+       {
+        "id": "custom.axisLabel",
+        "value": "寫入"
+       }
+      ]
+     }
+    ]
    },
-   "id": 11
+   "id": 9
   },
   {
    "type": "timeseries",
    "title": "Cloud Run 延遲 p50／p95",
    "gridPos": {
-    "x": 16,
-    "y": 20,
-    "w": 8,
-    "h": 8
+    "x": 12,
+    "y": 14,
+    "w": 12,
+    "h": 6
    },
    "datasource": {
     "type": "stackdriver",
@@ -1786,8 +1370,12 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#199cb8"
+         "fixedColor": "#3f7687"
         }
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 1
        }
       ]
      },
@@ -1803,12 +1391,16 @@
          "mode": "fixed",
          "fixedColor": "#a573fe"
         }
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 2
        }
       ]
      }
     ]
    },
-   "id": 12
+   "id": 10
   }
  ]
 }

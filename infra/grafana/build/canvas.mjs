@@ -143,10 +143,9 @@ export const readinessPivot = (items) => `(
 /** A readiness card's tooltip field: its slot as words (第 1 項), the row label the tooltip prints. */
 const readinessTip = (i) => `第 ${i + 1} 項`
 
-export function readinessElements(slots, cols = slots, [dotW, dotH] = markSize(24, 4).map((size) => size * 8 / 18)) {
+export function readinessElements(slots, cols = slots, [dotW, dotH] = markSize(24, 4).map((size) => size * 8 / 18), gapY = 4) {
   const rows = Math.ceil(slots / cols)
   const gapX = 0.8
-  const gapY = 4
   const w = (100 - gapX * (cols - 1)) / cols
   const h = (100 - gapY * (rows - 1)) / rows
   const elements = []
@@ -175,7 +174,7 @@ export function readinessElements(slots, cols = slots, [dotW, dotH] = markSize(2
 
 export function readinessCanvas(title, target, slots, x, y, w, h, o = {}) {
   const panel = chainCanvas(title, [target], null, x, y, w, h, o)
-  panel.options.root.elements = readinessElements(slots, o.cols, markSize(w, h).map((size) => size * 8 / 18))
+  panel.options.root.elements = readinessElements(slots, o.cols, markSize(w, h).map((size) => size * 8 / 18), o.gapY ?? 4)
   return panel
 }
 
@@ -269,6 +268,73 @@ export function wideChainElements(dag, gridH) {
   let at = 100 - widths.reduce((sum, width) => sum + width, 0)
   legend.forEach(([status, name, text], i) => {
     elements.push(label(name, text, place(at, y(2), widths[i], y(26)), { size: WIDE.legend, color: status ? TONE[STATUS[status][1]].edge : C.sub, align: 'left' }))
+    at += widths[i]
+  })
+  return elements
+}
+
+/** Short box labels for the w=16 h=18 single-screen cockpit chain (hover tooltips keep the full dag.json label). */
+const COCKPIT_LABELS = {
+  ...SHORT_LABELS,
+  'market-close-refresh': 'Close refresh', 'finlab-acquire': 'FinLab 取得', 'finlab-validate': 'FinLab 整理', 'finlab-publish': 'FinLab 發布',
+  'finlab-backfill-watchdog': 'FinLab 監看', update: 'Market update', 'indicator-queue': 'Indicator', 'regime-compute': 'HMM regime',
+  'strategy-learning-mature-evidence': '成熟策略證據', 'allocator-ev-readiness': 'Allocator EV',
+  'pipeline-snapshot': '快照匯出', 'pipeline-features': '推論組裝', 'pipeline-l3': 'L3 封存',
+  'dataset-snapshot-export': '研究快照', 'pre-market-warmup': 'Pre-market', 'premarket-evidence-watchdog': '盤前監看',
+  'post-pipeline-chain': 'Callback', 'post-verify-chain': 'Verify cb', 'strategy-learning': 'Learning', 'evening-closure': '完成收據',
+  'active8-oof-daily': 'Active-8', 'allocator-ev-lifecycle-watchdog': 'EV life', 'model-ic-rolling': 'IC rolling',
+  'linucb-reward-ledger': 'Reward', adapt: 'Adapt', 'paper-active-postmarket': 'Paper', 'obsidian-sync': 'Obsidian', 'meta-learning-shadow': 'Meta shadow',
+}
+
+/** Single-screen cockpit chain (v7 ①, w=16 h=18 beside Todo & Readiness): 4 phase bands, 9 slots wide, compact
+ * pixel-scaled boxes so the entire daily chain sits above the fold with zero page scroll. */
+export function cockpitChainElements(dag, gridH, gridW = 16) {
+  const W = Math.round(WIDE.px * (gridW / 24))
+  const H = gridH * 38 - 50
+  const y = (px) => px / H * 100
+  const x = (px) => px / W * 100
+  const slotW = 100 / WIDE.slots
+  const w = slotW - x(12)
+  const nodeH = y(48)
+  const bandH = 100 / dag.phases.length
+  const mark = [x(15), y(15)]
+  const sz = { name: 11, value: 10, slow: 9, glyph: 10 }
+  const textW = (text, size) => x([...text].reduce((sum, ch) => sum + (/[①-⓿　-鿿＀-￯]/.test(ch) ? size : size * 0.58), 0))
+  const elements = []
+  const boxes = new Map()
+  const add = (id, left, top, next) => {
+    boxes.set(id, { left, top })
+    const stage = dag.stages[id]
+    const compact = { ...stage, label: COCKPIT_LABELS[id] ?? stage.label }
+    const built = node(id, compact, left, top, next, w, nodeH, mark, true, sz)
+    // Keep the full stage name on the hover overlay (the last element in node()).
+    built[built.length - 1].name = stage.label
+    elements.push(...built)
+  }
+  BANDS.forEach(([phaseId], index) => {
+    const phase = dag.phases.find((p) => p.id === phaseId)
+    const top = index * bandH
+    const left = (slot) => slot * slotW + x(6)
+    const title = `${'①②③④'[index]} ${phase.title}`
+    elements.push(label(title, title, place(left(0), top + y(2), slotW * 3.5, y(20)), { size: 12, color: C.txt, align: 'left' }))
+    const count = left(0) + textW(title, 12) + x(6)
+    elements.push({ ...label(`${phase.title} 進度`, '', place(count, top + y(2), slotW * 1.2, y(20)), { size: 12, align: 'left' }),
+      config: { align: 'left', valign: 'middle', size: 12, color: { field: `pc_${phaseId}`, fixed: C.sub }, text: { mode: 'field', field: `p_${phaseId}`, fixed: NBSP } } })
+    phase.main.forEach((id, slot) => add(id, left(slot), top + y(26), phase.main[slot + 1]))
+    phase.side.forEach((id, slot) => add(id, left(slot), top + y(26 + 48 + 12), null))
+  })
+  for (const [stage, check, name] of DOTS) {
+    const box = boxes.get(stage)
+    if (!box) throw new Error(`readiness dot: ${stage} is not on the chain`)
+    elements.push(hover('ellipse', `${name}就緒`, place(box.left + w - x(13), box.top + y(5), x(8), y(8)), DOT_FIELDS[check], `r_${check}`, 2))
+  }
+  const legend = [['completed', '完成'], ['running', '執行中'], ['not_started', '未開始'], ['at_risk', '逾時'], ['failed', '失敗'],
+    [null, '+m 偏慢'], [null, '● 資料'], [null, '下排＝旁支']]
+    .map(([status, name]) => [status, name, status ? `■ ${name}` : name])
+  const widths = legend.map(([, , text]) => textW(text, 10) + x(12))
+  let at = 100 - widths.reduce((sum, width) => sum + width, 0)
+  legend.forEach(([status, name, text], i) => {
+    elements.push(label(name, text, place(at, y(2), widths[i], y(20)), { size: 10, color: status ? TONE[STATUS[status][1]].edge : C.sub, align: 'left' }))
     at += widths[i]
   })
   return elements

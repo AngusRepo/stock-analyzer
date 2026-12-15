@@ -162,6 +162,11 @@ const overridesFor = (o) => {
   for (const [name, g] of Object.entries(o.solid ?? {})) out.push({ matcher: { id: 'byName', options: name }, properties: [
     { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'unit', value: g.unit ?? 'none' },
     ...(g.dec != null ? [{ id: 'decimals', value: g.dec }] : []), { id: 'thresholds', value: g.th }, { id: 'color', value: { mode: 'thresholds' } }] })
+  // Compact in-cell horizontal gauge bars (e.g. model IC or source missing rate).
+  for (const [name, g] of Object.entries(o.gauge ?? {})) out.push({ matcher: { id: 'byName', options: name }, properties: [
+    { id: 'custom.cellOptions', value: { type: 'gauge', mode: 'basic', valueDisplayMode: 'text' } }, { id: 'unit', value: g.unit ?? 'none' },
+    ...(g.dec != null ? [{ id: 'decimals', value: g.dec }] : []), ...(g.min != null ? [{ id: 'min', value: g.min }] : []),
+    ...(g.max != null ? [{ id: 'max', value: g.max }] : []), { id: 'thresholds', value: g.th }, { id: 'color', value: { mode: 'thresholds' } }] })
   // An empty cell would take the lowest step's colour; it stays a plain dash.
   for (const [name, steps] of Object.entries(o.num ?? {})) out.push({ matcher: { id: 'byName', options: name }, properties: [
     { id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'thresholds', value: th(...steps) }, { id: 'color', value: { mode: 'thresholds' } },
@@ -379,13 +384,19 @@ export function stackedBars(title, targets, xField, x, y, w, h, series, o = {}) 
       overrides: series.map(([name, color]) => ({ matcher: { id: 'byName', options: name }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) } }
 }
 
-/** `links`: [title, dashboard uid], shown as one button each in the page header (no dropdown). */
+/** `links`: [title, dashboard uid or https:// URL], shown as one button each in the page header (no dropdown).
+ * The active page gets a subtle `▸ ` prefix so the header shows where the reader is. */
 export function dashboard({ uid, title, panels, time, refresh = '', tag = 'stockvision', links = [] }) {
   // A panel reads its first query's datasource unless it names one.
   panels.forEach((panel, i) => { panel.id = i + 1; panel.datasource ??= panel.targets?.[0]?.datasource })
   return { uid, title, tags: [tag], timezone: 'Asia/Taipei', editable: true, schemaVersion: 39, refresh, time,
-    links: links.map(([linkTitle, target]) => ({ title: linkTitle, type: 'link', url: `/d/${target}`, icon: 'dashboard', asDropdown: false, includeVars: false,
-      keepTime: false, targetBlank: false, tags: [], tooltip: '' })),
+    links: links.map(([linkTitle, target]) => {
+      const external = target.startsWith('https://')
+      const active = !external && target === uid
+      return { title: active ? `▸ ${linkTitle}` : linkTitle, type: 'link', url: external ? target : `/d/${target}`,
+        icon: external ? 'external link' : 'dashboard', asDropdown: false, includeVars: false,
+        keepTime: false, targetBlank: external, tags: [], tooltip: '' }
+    }),
     // A page with a Cloudflare query carries the hidden variables it reads.
     templating: { list: panels.some((panel) => panel.targets?.some((target) => target.datasource?.uid === CF_DS.uid)) ? structuredClone(CF_VARIABLES) : [] }, panels }
 }

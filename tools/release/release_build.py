@@ -106,6 +106,9 @@ WORKER_TSCONFIG_SCOPE = dict(include=['src/**/*.ts', 'src/**/*.d.ts'],
 DEPENDENCY_MANIFEST_PATH = 'tools/release/controller_dependency_release.json'
 DEPENDENCY_MANIFEST_SCHEMA = 'controller-dependency-release-v1'
 DEPENDENCY_AUTH_RE = re.compile(r'^wei-go-(\d{8})-[a-z0-9][a-z0-9-]{2,40}$')
+DELETION_MANIFEST_PATH = 'tools/release/controller_source_deletion_release.json'
+DELETION_MANIFEST_SCHEMA = 'controller-source-deletion-release-v1'
+DELETION_REFERENCE_SCOPES = ('ml-controller/', 'ml-service/', 'tools/', 'ci/', 'Dockerfile')
 TW = timezone(timedelta(hours=8))
 
 
@@ -215,6 +218,139 @@ def dependency_release_check(
         'authorization': auth,
         'manifest_sha256': sha(manifest_raw),
         'changes': expected_changes,
+    }
+
+
+def deletion_reference_patterns(path: str) -> list[str]:
+    """POSIX-ERE git-grep patterns for residual references to a deleted controller file."""
+    filename = Path(path).name
+    patterns = [re.escape(filename)]
+    if not path.endswith('.py'):
+        return patterns
+    relative = path.removeprefix('ml-controller/')[:-3]
+    parts = [p for p in relative.split('/') if p]
+    if parts and parts[-1] == '__init__':
+        parts = parts[:-1]
+    if not parts:
+        return patterns
+    mod_path = '.'.join(parts)
+    if len(parts) >= 2:
+        pkg = '.'.join(parts[:-1])
+        leaf = parts[-1]
+        patterns.append(rf'{re.escape(mod_path)}([^a-zA-Z0-9_]|$)')
+        patterns.append(
+            rf'from[[:space:]]+{re.escape(pkg)}[[:space:]]+import([[:space:]]+|.*[^a-zA-Z0-9_]){re.escape(leaf)}([^a-zA-Z0-9_]|$)'
+        )
+        patterns.append(
+            rf'from[[:space:]]+\.[[:space:]]+import([[:space:]]+|.*[^a-zA-Z0-9_]){re.escape(leaf)}([^a-zA-Z0-9_]|$)'
+        )
+        patterns.append(rf'from[[:space:]]+\.{re.escape(leaf)}[[:space:]]+import([^a-zA-Z0-9_]|$)')
+    else:
+        leaf = parts[0]
+        patterns.append(rf'(from|import)[[:space:]]+{re.escape(leaf)}([^a-zA-Z0-9_]|$)')
+    return patterns
+
+
+def find_deleted_source_references(source: Path, commit: str, deleted_production: list[str]) -> dict[str, list[str]]:
+    """Scan the commit tree for residual references to each deleted controller production file."""
+    referenced: dict[str, list[str]] = {}
+    prefix = f'{commit}:'
+    for path in sorted(set(deleted_production)):
+        patterns = deletion_reference_patterns(path)
+        cmd = ['git', '-C', str(source), 'grep', '-E', '-l']
+        for pat in patterns:
+            cmd.extend(['-e', pat])
+        cmd.extend([commit, '--', *DELETION_REFERENCE_SCOPES, f':(exclude){DELETION_MANIFEST_PATH}'])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0:
+            hits = sorted({
+                line.removeprefix(prefix)
+                for line in proc.stdout.splitlines()
+                if line.strip()
+            })
+            if hits:
+                referenced[path] = hits
+        elif proc.returncode != 1:
+            raise RuntimeError('source_deletion_reference_scan_failed:' + proc.stderr.strip()[:200])
+    return referenced
+
+
+def source_deletion_check(
+    deleted_production: list[str],
+    live_blobs: dict[str, str],
+    manifest_raw: bytes | None,
+    referenced: dict[str, list[str]],
+    today_tw: str,
+) -> dict | None:
+    """None when no controller production file was deleted (R1).
+    Otherwise verify manifest authorization, exact deletion set, live blob IDs,
+    and zero residual references (R2-R6); any mismatch fails closed."""
+    deleted_set = sorted(set(deleted_production))
+    # R1: no deleted production files -> inert regardless of manifest content.
+    if not deleted_set:
+        return None
+    # R2: missing manifest or null authorization -> legacy error code.
+    if manifest_raw is None:
+        raise RuntimeError('controller_source_deletion_requires_separate_review')
+    try:
+        manifest = json.loads(manifest_raw)
+    except (ValueError, UnicodeDecodeError):
+        raise RuntimeError('controller_source_deletion_authorization_invalid') from None
+    if not isinstance(manifest, dict):
+        raise RuntimeError('controller_source_deletion_authorization_invalid')
+    auth = manifest.get('authorization')
+    if auth is None:
+        raise RuntimeError('controller_source_deletion_requires_separate_review')
+    # R3: schema_version, authorization format (shared DEPENDENCY_AUTH_RE), date <= today_tw.
+    if manifest.get('schema_version') != DELETION_MANIFEST_SCHEMA or not isinstance(auth, str):
+        raise RuntimeError('controller_source_deletion_authorization_invalid')
+    match = DEPENDENCY_AUTH_RE.fullmatch(auth)
+    if not match:
+        raise RuntimeError('controller_source_deletion_authorization_invalid')
+    try:
+        auth_day = datetime.strptime(match.group(1), '%Y%m%d').date()
+        today_day = date.fromisoformat(today_tw)
+    except ValueError:
+        raise RuntimeError('controller_source_deletion_authorization_invalid') from None
+    if auth_day > today_day:
+        raise RuntimeError('controller_source_deletion_authorization_invalid')
+    # R4: manifest path set must exactly equal actual deleted production paths.
+    raw_deletions = manifest.get('deletions')
+    if not isinstance(raw_deletions, list):
+        raise RuntimeError('controller_source_deletion_manifest_mismatch')
+    declared_by_path: dict[str, dict] = {}
+    for entry in raw_deletions:
+        if not isinstance(entry, dict):
+            raise RuntimeError('controller_source_deletion_manifest_mismatch')
+        path = entry.get('path')
+        if not isinstance(path, str) or not path or path in declared_by_path:
+            raise RuntimeError('controller_source_deletion_manifest_mismatch')
+        declared_by_path[path] = entry
+    if sorted(declared_by_path) != deleted_set:
+        raise RuntimeError('controller_source_deletion_manifest_mismatch')
+    # R5: each declared live_blob must equal `git rev-parse <live>:<path>`.
+    for path in deleted_set:
+        declared_blob = declared_by_path[path].get('live_blob')
+        actual_blob = live_blobs.get(path)
+        if not isinstance(declared_blob, str) or not actual_blob or declared_blob != actual_blob:
+            raise RuntimeError('controller_source_deletion_blob_mismatch')
+    # R6: no residual references to any deleted production file in the commit tree.
+    for path in deleted_set:
+        hits = referenced.get(path) if isinstance(referenced, dict) else (path in referenced)
+        if hits:
+            raise RuntimeError(f'controller_source_deletion_still_referenced:{path}')
+    normalized_deletions = [
+        {
+            'path': path,
+            'live_blob': declared_by_path[path]['live_blob'],
+            **({'card': declared_by_path[path]['card']} if 'card' in declared_by_path[path] else {}),
+        }
+        for path in deleted_set
+    ]
+    return {
+        'authorization': auth,
+        'manifest_sha256': sha(manifest_raw),
+        'deletions': normalized_deletions,
     }
 
 
@@ -355,9 +491,19 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
         if kv_get(approved['prior_key'])['body']['approval_checksum'] != approved['prior_approval_checksum']:
             raise RuntimeError('prior_grant_drift')
     live = baseline['source_sha']
+    today_tw = datetime.now(TW).date().isoformat()
+    commit_release_files = git(source, 'ls-tree', '-r', '--name-only', commit, 'tools/release/').splitlines()
     deleted = git(source, 'diff', '--no-renames', '--name-only', '--diff-filter=D', live, commit, '--', 'ml-controller/').splitlines()
-    if any(production(name) for name in deleted):
-        raise RuntimeError('controller_source_deletion_requires_separate_review')
+    deleted_production = sorted(name for name in deleted if production(name))
+    del_manifest_raw = (
+        git(source, 'show', f'{commit}:{DELETION_MANIFEST_PATH}', raw=True)
+        if DELETION_MANIFEST_PATH in commit_release_files else None
+    )
+    live_blobs = {path: git(source, 'rev-parse', f'{live}:{path}') for path in deleted_production}
+    referenced = find_deleted_source_references(source, commit, deleted_production) if deleted_production else {}
+    src_deletion = source_deletion_check(
+        deleted_production, live_blobs, del_manifest_raw, referenced, today_tw,
+    )
     # A requirements/constraints change requires a digest-bound, Wei-authorized manifest;
     # unchanged dependencies pass with None (same behaviour as before).
     live_req = git(source, 'show', f'{live}:ml-controller/requirements.txt', raw=True)
@@ -365,10 +511,8 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
     commit_con = git(source, 'show', f'{commit}:ml-controller/constraints.txt', raw=True)
     live_has_constraints = 'ml-controller/constraints.txt' in git(source, 'ls-tree', '-r', '--name-only', live, 'ml-controller/').splitlines()
     live_con = git(source, 'show', f'{live}:ml-controller/constraints.txt', raw=True) if live_has_constraints else None
-    commit_has_manifest = DEPENDENCY_MANIFEST_PATH in git(source, 'ls-tree', '-r', '--name-only', commit, 'tools/release/').splitlines()
-    manifest_raw = git(source, 'show', f'{commit}:{DEPENDENCY_MANIFEST_PATH}', raw=True) if commit_has_manifest else None
+    manifest_raw = git(source, 'show', f'{commit}:{DEPENDENCY_MANIFEST_PATH}', raw=True) if DEPENDENCY_MANIFEST_PATH in commit_release_files else None
     live_image_digest = baseline['image'].split('@', 1)[1] if '@' in baseline['image'] else ''
-    today_tw = datetime.now(TW).date().isoformat()
     dep_release = dependency_release_check(
         live_req, live_con, commit_req, commit_con, manifest_raw, live_image_digest, today_tw,
     )
@@ -475,6 +619,7 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
         scheduler_sha256=sha(git(source, 'show', f'{commit}:infra/gcp-scheduler-jobs.json', raw=True)),
         native_owner=approved['native_owner'], native_bundle_sha256=approved['native_bundle_sha256'],
         grant_key=approved['new_key'], grant_approval_checksum=approved.get('approval_checksum'),
+        source_deletion=src_deletion,
         dependency_release=dep_release,
         import_modules=len(imports), created_at=datetime.now(timezone.utc).isoformat(), preparation_only=True, cloud_writes=0)
     save(out / 'deployment-build-packet.json', packet)
@@ -488,7 +633,8 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
             'context_files': len(files), 'context_bytes': sum(len(raw) for raw in blobs.values()),
             'runtime_files_checked_by_linux_probe': len(all_runtime), 'worker_dist_src_js': len(worker_js),
             'import_modules': len(imports), 'changed_controller_files_not_probed': changed_not_probed,
-            'native_owner': approved['native_owner'], 'dependency_release': dep_release, 'cloud_writes': 0}
+            'native_owner': approved['native_owner'], 'source_deletion': src_deletion,
+            'dependency_release': dep_release, 'cloud_writes': 0}
 
 
 def upload_coverage(out: Path, required: set[str]) -> dict:

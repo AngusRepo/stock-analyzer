@@ -510,6 +510,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 "gcloud beta sql operations wait --project unenv-proj-777 op-999 "
                 "conn=unenv-proj-777:asia-east1:stockvision-pg-formal "
                 "consumer 'project:unenv-proj-777' "
+                "quota failed on project unenv-proj-777 bare literal "
                 "resource=projects/other-foreign-proj/instances/x "
                 f"(123456789012) sa={fake_sa} bucket=gs://fake-bkt-999 ip=198.51.100.42 dsn={fake_dsn}"
             )

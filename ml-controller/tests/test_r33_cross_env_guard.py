@@ -207,6 +207,10 @@ def test_cross_env_producer_combinations(monkeypatch, tmp_path, oof_prod, ff_pro
     if expect_allowed:
         assert result["status"] == "materialized"
         assert len(calls["dispatch"]) == 1
+        if ff_prod == "modal":
+            assert "full_fit_producer" not in calls["dispatch"][0]
+        else:
+            assert calls["dispatch"][0]["full_fit_producer"] == ff_prod
         assert BUNDLE_PATH in bucket.store
         assert result["cross_env_guard"]["triggered"] is True
         assert result["cross_env_guard"]["allowed"] is True
@@ -216,14 +220,52 @@ def test_cross_env_producer_combinations(monkeypatch, tmp_path, oof_prod, ff_pro
         assert BUNDLE_PATH not in bucket.store
 
 
-def test_full_fit_producer_is_forwarded_when_dispatch_accepts_it(monkeypatch, tmp_path):
+def test_full_fit_producer_forwarded_unconditionally_and_fails_closed_without_signature_probe(monkeypatch, tmp_path):
     import routers.walk_forward as wf
+    assert "inspect.signature" not in inspect.getsource(life.run_r33_monthly_lifecycle)
+
     roster = ("LightGBM",)
-    table_path = _write_table(tmp_path, {LOCK_A: {"evidence": EVIDENCE, "LightGBM": "E"}})
-    bucket = Bucket()
-    bucket.store[RECEIPT_PATH] = json.dumps({"producer": "colab", "lock_sha256": LOCK_A}).encode()
-    registry = _subset_registry(bucket, roster)
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    grade_d_dir = tmp_path / "grade_d"
+    grade_d_dir.mkdir()
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    empty_table_path = _write_table(empty_dir, {})
+    grade_d_table_path = _write_table(grade_d_dir, {LOCK_A: {"evidence": EVIDENCE, "LightGBM": "D"}})
+    allowed_table_path = _write_table(allowed_dir, {LOCK_A: {"evidence": EVIDENCE, "LightGBM": "E"}})
+
+    def _modal_bucket(*, with_lock: bool = True):
+        b = Bucket()
+        payload = {"producer_runtime": "modal"}
+        if with_lock:
+            payload["lock_sha256"] = LOCK_A
+        b.store[RECEIPT_PATH] = json.dumps(payload).encode()
+        return b
+
+    # 1) OOF=modal + full_fit_producer="colab" blocked on empty table, grade D, and missing lock
     _patch_lifecycle(monkeypatch, selected=list(roster))
+    blocked_empty = _run_guard(_modal_bucket(), oof_producer="modal", full_fit_producer="colab",
+                               equivalence_table_path=empty_table_path)
+    assert blocked_empty["status"] == "failed"
+    assert blocked_empty["reason"] == "r33_cross_env_full_fit_blocked"
+    assert blocked_empty["cross_env_guard"]["detail"] == "lock_sha256_not_in_table"
+
+    blocked_d = _run_guard(_modal_bucket(), oof_producer="modal", full_fit_producer="colab",
+                           equivalence_table_path=grade_d_table_path)
+    assert blocked_d["status"] == "failed"
+    assert blocked_d["reason"] == "r33_cross_env_full_fit_blocked"
+    assert blocked_d["cross_env_guard"]["blocked_models"] == {"LightGBM": "grade_D"}
+
+    blocked_no_lock = _run_guard(_modal_bucket(with_lock=False), oof_producer="modal", full_fit_producer="colab",
+                                 equivalence_table_path=allowed_table_path)
+    assert blocked_no_lock["status"] == "failed"
+    assert blocked_no_lock["reason"] == "r33_cross_env_full_fit_blocked"
+    assert blocked_no_lock["cross_env_guard"]["detail"] == "lock_sha256_missing"
+
+    # 2) OOF=modal + full_fit_producer="colab" allowed with E/N and unconditionally passes full_fit_producer="colab"
+    bucket = _modal_bucket()
+    registry = _subset_registry(bucket, roster)
     seen = {}
 
     async def dispatch_with_producer(*, full_fit_producer="modal", **kwargs):
@@ -232,9 +274,65 @@ def test_full_fit_producer_is_forwarded_when_dispatch_accepts_it(monkeypatch, tm
         return {"status": "completed", "retry_required": False, "release_registry": registry}
 
     monkeypatch.setattr(wf, "dispatch_oof_full_fit_training", dispatch_with_producer)
-    result = _run_guard(bucket, oof_producer="colab", full_fit_producer="Colab", equivalence_table_path=table_path)
+    result = _run_guard(bucket, oof_producer="modal", full_fit_producer="Colab", equivalence_table_path=allowed_table_path)
     assert result["status"] == "materialized"
     assert seen["full_fit_producer"] == "colab"
+    assert result["cross_env_guard"]["full_fit_producer"] == "colab"
+
+    # 3) If downstream dispatch stub does NOT accept full_fit_producer, fail closed with TypeError (no inspect.signature bypass)
+    strict_bucket = _modal_bucket()
+    strict_registry = _subset_registry(strict_bucket, roster)
+
+    async def strict_pre_c4_dispatch(
+        *, manifest, knowledge_cutoff_date, bucket, lifecycle_cadence, allow_new_dispatch,
+        signal_date_max, candidate_only, pit_certification, release_models, selection_stamp,
+    ):
+        return {"status": "completed", "retry_required": False, "release_registry": strict_registry}
+
+    monkeypatch.setattr(wf, "dispatch_oof_full_fit_training", strict_pre_c4_dispatch)
+    with pytest.raises(TypeError, match="full_fit_producer"):
+        _run_guard(strict_bucket, oof_producer="modal", full_fit_producer="colab", equivalence_table_path=allowed_table_path)
+
+    # 4) Legacy modal cohort keeps pre-C4 kwargs untouched so strict_pre_c4_dispatch succeeds
+    modal_bucket = Bucket()
+    modal_registry = _registry_with_metadata(modal_bucket)
+    _patch_lifecycle(monkeypatch)
+
+    async def strict_modal_dispatch(
+        *, manifest, knowledge_cutoff_date, bucket, lifecycle_cadence, allow_new_dispatch,
+        signal_date_max, candidate_only, pit_certification, release_models, selection_stamp,
+    ):
+        return {"status": "completed", "retry_required": False, "release_registry": modal_registry}
+
+    monkeypatch.setattr(wf, "dispatch_oof_full_fit_training", strict_modal_dispatch)
+    modal_result = _run_guard(modal_bucket, full_fit_producer="Modal")
+    assert modal_result["status"] == "materialized"
+
+
+def test_execution_receipt_shared_contract_constants_and_paths(tmp_path):
+    assert life.OOF_EXECUTION_RECEIPT_FILENAME == "execution_receipt.json"
+    assert life.EXECUTION_RECEIPT_REQUIRED_FIELDS == ("producer_runtime", "lock_sha256")
+    assert life.oof_execution_receipt_path("c-r33") == "walk_forward/oof_cohorts/c-r33/execution_receipt.json"
+    assert life.oof_execution_receipt_path("c-r33") == RECEIPT_PATH
+    assert (
+        life.full_fit_execution_receipt_path("c-r33", "2026-10-30", "run-42")
+        == "walk_forward/oof_cohorts/c-r33/full_fit/2026-10-30.run-42.execution_receipt.json"
+    )
+    with pytest.raises(ValueError):
+        life.oof_execution_receipt_path("")
+    with pytest.raises(ValueError):
+        life.full_fit_execution_receipt_path("c-r33", "", "run-42")
+
+    # A receipt carrying exactly EXECUTION_RECEIPT_REQUIRED_FIELDS satisfies the guard.
+    table_path = _write_table(tmp_path, {LOCK_A: {"evidence": EVIDENCE, "LightGBM": "E", "ExtraTrees_MKT9": "N"}})
+    minimal_receipt = dict(zip(life.EXECUTION_RECEIPT_REQUIRED_FIELDS, ("colab", LOCK_A)))
+    guard = life.evaluate_cross_env_full_fit_guard(
+        roster=("LightGBM", "ExtraTrees_MKT9"),
+        execution_receipt=minimal_receipt,
+        equivalence_table_path=table_path,
+    )
+    assert guard["triggered"] is True and guard["allowed"] is True
+    assert guard["grades"] == {"LightGBM": "E", "ExtraTrees_MKT9": "N"}
 
 
 @pytest.mark.parametrize("dispatch_payload", [

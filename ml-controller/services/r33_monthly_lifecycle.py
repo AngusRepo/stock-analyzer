@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import io
 import json
 import math
@@ -40,6 +39,10 @@ CALIBRATION_COST_OWNER = ("trading:config.fees(2*commission*discount_factor+tax)
 OOF_COLUMNS = ("prediction_date", "symbol", "market_segment", "model_name", "raw_score",
                "target_return", "label_known_date", "fold_id")
 CROSS_ENV_BLOCKED_REASON = "r33_cross_env_full_fit_blocked"
+OOF_EXECUTION_RECEIPT_FILENAME = "execution_receipt.json"
+EXECUTION_RECEIPT_REQUIRED_FIELDS = ("producer_runtime", "lock_sha256")
+# Table model keys MUST be alpha_model_roster canonical names (e.g. "LightGBM",
+# "ExtraTrees_MKT9", "LightGBM_NOETF"), never lowercase slot aliases (e.g. "et_mkt9", "lgbm_noetf").
 COLAB_EQUIVALENCE_TABLE_PATH = Path(__file__).with_name("r33_colab_equivalence_v1.json")
 EQUIVALENCE_METADATA_KEYS = frozenset({"evidence"})
 EQUIVALENCE_VALID_GRADES = frozenset({"E", "N", "D"})
@@ -532,6 +535,24 @@ def _coverage(index: dict, manifest: dict) -> dict:
             "declared_end_matches_physical": index["max_date"] == manifest.get("end_date")}
 
 
+def oof_execution_receipt_path(cohort_id: str) -> str:
+    """Canonical GCS path for a cohort's OOF execution receipt (shared contract with C5/C4)."""
+    cid = str(cohort_id or "").strip()
+    if not cid:
+        raise ValueError("cohort_id is required")
+    return f"walk_forward/oof_cohorts/{cid}/{OOF_EXECUTION_RECEIPT_FILENAME}"
+
+
+def full_fit_execution_receipt_path(cohort_id: str, knowledge_cutoff_date: str, run_id: str) -> str:
+    """Canonical GCS path for a full-fit execution receipt (shared contract with C4)."""
+    cid = str(cohort_id or "").strip()
+    cutoff = str(knowledge_cutoff_date or "").strip()
+    rid = str(run_id or "").strip()
+    if not cid or not cutoff or not rid:
+        raise ValueError("cohort_id, knowledge_cutoff_date, and run_id are required")
+    return f"walk_forward/oof_cohorts/{cid}/full_fit/{cutoff}.{rid}.{OOF_EXECUTION_RECEIPT_FILENAME}"
+
+
 def _cohort_sidecar_path(manifest_path: str, filename: str) -> str:
     text = str(manifest_path or "").strip()
     prefix = text.rsplit("/", 1)[0] if "/" in text else ""
@@ -591,7 +612,9 @@ def _extract_receipt_lock_sha256(receipt: dict | None) -> tuple[str | None, str 
 def load_colab_equivalence_table(path: Path | str | None = None) -> tuple[dict[str, dict[str, str]] | None, str | None]:
     """Load and strictly validate r33_colab_equivalence_v1.json.
 
-    Schema: { "<lock_sha256>": { "<family_or_challenger>": "E"|"N"|"D", "evidence": "<audit path>" } }
+    Schema: { "<lock_sha256>": { "<canonical_model_name>": "E"|"N"|"D", "evidence": "<audit path>" } }
+    Model keys MUST be alpha_model_roster canonical names (e.g., "LightGBM", "ExtraTrees_MKT9",
+    "LightGBM_NOETF"), never lowercase slot aliases.
     Fail-closed on unreadable, non-JSON, non-object, invalid metadata, or invalid grade values.
     """
     target = Path(path) if path is not None else COLAB_EQUIVALENCE_TABLE_PATH
@@ -624,7 +647,7 @@ def load_colab_equivalence_table(path: Path | str | None = None) -> tuple[dict[s
 
 def _read_cohort_producer_artifacts(bucket, manifest_path: str) -> dict[str, Any]:
     """Read optional cohort execution_receipt.json and dispatch.json producer metadata."""
-    receipt_path = _cohort_sidecar_path(manifest_path, "execution_receipt.json")
+    receipt_path = _cohort_sidecar_path(manifest_path, OOF_EXECUTION_RECEIPT_FILENAME)
     dispatch_path = _cohort_sidecar_path(manifest_path, "dispatch.json")
     out: dict[str, Any] = {
         "execution_receipt_path": receipt_path,
@@ -722,7 +745,7 @@ def evaluate_cross_env_full_fit_guard(
         if not isinstance(execution_receipt, dict):
             return _blocked("execution_receipt_not_an_object", ff_prod=ff_prod, triggers=["execution_receipt_error"])
         receipt_prod, receipt_err = _extract_named_producer(
-            execution_receipt, keys=("producer", "producer_runtime", "runtime"),
+            execution_receipt, keys=("producer_runtime", "producer", "runtime"),
             error_prefix="execution_receipt", required=True)
         if receipt_err:
             return _blocked(receipt_err, ff_prod=ff_prod, triggers=["execution_receipt_error"])
@@ -1130,7 +1153,10 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         "release_models": state["roster"],
         "selection_stamp": state["selection_stamp"],
     }
-    if full_fit_producer is not None and "full_fit_producer" in inspect.signature(dispatch_oof_full_fit_training).parameters:
+    # Single source of truth: guard["full_fit_producer"] (stored in state["full_fit_producer"]).
+    # Legacy modal cohorts keep the pre-C4 dispatch kwargs untouched; non-modal full-fit producers
+    # are forwarded unconditionally so an incompatible downstream fails closed with TypeError.
+    if state["full_fit_producer"] != "modal":
         dispatch_kwargs["full_fit_producer"] = state["full_fit_producer"]
     full_fit = await dispatch_oof_full_fit_training(**dispatch_kwargs)
 

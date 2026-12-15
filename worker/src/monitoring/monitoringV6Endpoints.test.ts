@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test'
 import { createMonitoringHandler, OPB_TTL_S, SLOW_TTL_S, V6_ROUTES } from './index'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
-import { SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, weightedNeweyWestHac90 } from './modelOps'
+import { SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, signalBucketsReport, weightedNeweyWestHac90 } from './modelOps'
 import { EXPECTED_RETURN_SERVING_STATE_KEY } from '../lib/expectedReturnServingState'
 import { SIGNAL_STRENGTH_BUCKET_SCHEME } from '../lib/signalStrengthBuckets'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
@@ -380,6 +380,71 @@ test('/v1/models/signal-buckets: indexed read (<=840 rows), exact Newey-West lag
   assert.ok(Math.abs((negHac.ci90_low as number) - (-0.02109607056022025)) < 1e-12)
   assert.ok(Math.abs((negHac.ci90_high as number) - (-0.01920581623223259)) < 1e-12)
   assert.ok((negHac.ci90_high as number) < 0)
+})
+
+test('CR r2 H4/H6/H7: BUY alert checks CI90 upper (not lower), truncates to 120 trading days, and monotonicity checks HOLD>=SELL', async () => {
+  const allDays = weekdays(X, 125).reverse()
+  const syntheticRows = allDays.flatMap((d, idx) => {
+    const buyLowEx = idx % 2 === 0 ? 0.026 : -0.024
+    const specs: Array<[string, number, number]> = [
+      ['k<=0', 100, 0.004],       // SELL excess = +0.4%
+      ['0-0.5', 20, -0.005],      // HOLD excess = -0.5% (< SELL -> violates HOLD >= SELL)
+      ['0.5-1', 20, -0.005],
+      ['1-1.5', 15, buyLowEx],    // BUY straddling 0 (ci90_low < 0 < ci90_high -> buy_alert=false!)
+      ['1.5-2', 15, 0.022],       // BUY positive so overall BUY group mean > HOLD mean
+      ['>2', 5, -0.020],          // BUY clearly negative (ci90_high < 0 -> buy_alert=true!)
+      ['unscored', 5, 0.0],
+    ]
+    return specs.map(([bucket, n, ex]) => ({
+      prediction_date: d,
+      bucket_scheme: SIGNAL_BUCKETS_SCHEME,
+      bucket,
+      n_rows: n,
+      n_matured: n,
+      sum_ehat_over_cost: bucket === 'unscored' ? null : n * 0.5,
+      sum_net_return: n * (ex + 0.003),
+      sum_net_return_sq: n * (ex + 0.003) * (ex + 0.003),
+      sum_excess_return: n * ex,
+      sum_excess_return_sq: n * ex * ex,
+      day_rows: 180,
+      round_trip_cost: 0.00585,
+      label_schema_version: 'horizon-5d-close-net-v4',
+      computed_at: `${d}T10:00:00Z`,
+    }))
+  })
+  const mockEnv: any = {
+    LEARNING_DB: {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async all() { return { results: syntheticRows, success: true } },
+            }
+          },
+        }
+      },
+    },
+  }
+  const rep = await signalBucketsReport(mockEnv, NOW)
+  assert.equal(rep.rows.length, 120, 'H6: must truncate to max 120 trading days')
+  assert.equal(rep.summary.trading_days, 120)
+  assert.equal(rep.since, allDays[5])
+
+  const buyLow = rep.buckets.find((b) => b.bucket === '1-1.5')!
+  assert.ok((buyLow.excess_return.ci90_low as number) < 0, `expected ci90_low < 0, got ${buyLow.excess_return.ci90_low}`)
+  assert.ok((buyLow.excess_return.ci90_high as number) > 0, `expected ci90_high > 0, got ${buyLow.excess_return.ci90_high}`)
+  assert.equal(buyLow.buy_alert, false, 'H4: BUY bucket straddling 0 must NOT trigger buy_alert')
+
+  const buyHigh = rep.buckets.find((b) => b.bucket === '>2')!
+  assert.ok((buyHigh.excess_return.ci90_high as number) < 0)
+  assert.equal(buyHigh.buy_alert, true)
+  assert.equal(rep.summary.any_buy_hac90_upper_below_zero, true)
+
+  const mono = rep.summary.monotonicity
+  assert.ok((mono.buy_excess_mean as number) >= (mono.hold_excess_mean as number))
+  assert.ok((mono.hold_excess_mean as number) < (mono.sell_excess_mean as number))
+  assert.equal(mono.group_monotone, false, 'H7: HOLD < SELL must make group_monotone false')
+  assert.equal(mono.all_buy_buckets_ge_hold_ge_sell, false)
 })
 
 test('every v6 query is read-only and EXPLAINs without a table SCAN or temp B-tree', async () => {

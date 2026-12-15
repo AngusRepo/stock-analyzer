@@ -8,16 +8,21 @@ import {
   PREDICTIONS_RUN_CONTRACT_DOMAIN,
   PREDICTIONS_RUN_CONTRACT_SCHEMA,
 } from './predictionsRunContract'
+import { buildAdminWorkerDomainTaskMap } from './adminTriggerWorkerDomainTasks'
+import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from './postVerifyOwnerEvidence'
 import { runPostVerifyCallbackChain } from './postMarketChain'
 import {
   aggregateSignalStrengthBucketsForDate,
   backfillSignalStrengthBuckets,
+  buildBackfillDateDiscoverySql,
+  buildPredSummaryForDatesSql,
   classifySignalStrengthBucket,
   materializeSignalStrengthBucketsForDate,
   READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL,
   runSignalStrengthBucketsRefresh,
   SIGNAL_STRENGTH_BUCKET_SCHEME,
   SIGNAL_STRENGTH_BUCKETS,
+  SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY,
   type PredictionBucketInputRow,
 } from './signalStrengthBuckets'
 
@@ -337,25 +342,40 @@ test('compact predictions row ($rc_artifact splice) hydrates to identical bucket
   assert.equal(written26.n, 0)
 })
 
-test('runSignalStrengthBucketsRefresh caps at 2 dates/run, uses indexed SQL (0 SCAN), and backfill enforces dry_run and <= 10 dates cap', async () => {
+test('runSignalStrengthBucketsRefresh caps at 1 today + 3 catch-up, uses indexed IN SQL (0 SCAN, 0 TEMP B-TREE), and backfill enforces dry_run and <= 10 dates cap', async () => {
   const f = createFixture()
   const cost = 0.00585
 
-  // EXPLAIN check on READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL -> uses idx_pred_date_model_stock, 0 SCAN
-  const plan = f.learningSql
-    .prepare(`EXPLAIN QUERY PLAN ${READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL}`)
-    .all('2026-11-24') as Array<{ detail?: string }>
-  const planText = plan.map((r) => String(r.detail ?? '')).join('\n')
-  assert.match(planText, /idx_pred_date_model_stock/, planText)
-  assert.doesNotMatch(planText, /\bSCAN predictions\b/, planText)
+  // EXPLAIN check on READ_ENSEMBLE, predSummary IN (...), and backfill date discovery IN (...):
+  // ALL must use idx_pred_date_model_stock with ZERO SCAN predictions and ZERO TEMP B-TREE!
+  const assertIndexedNoTemp = (label: string, sql: string, args: string[]) => {
+    const plan = f.learningSql.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail?: string }>
+    const planText = plan.map((r) => String(r.detail ?? '')).join('\n')
+    assert.match(planText, /idx_pred_date_model_stock/, `${label}:\n${planText}`)
+    assert.doesNotMatch(planText, /\bSCAN predictions\b/, `${label}:\n${planText}`)
+    assert.doesNotMatch(planText, /TEMP B-TREE/i, `${label}:\n${planText}`)
+  }
+  const sampleDates15 = [
+    '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20',
+    '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27',
+    '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04',
+  ]
+  assertIndexedNoTemp('READ_ENSEMBLE', READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL, ['2026-11-24'])
+  assertIndexedNoTemp('predSummary(15)', buildPredSummaryForDatesSql(15), ['2026-12-04', ...sampleDates15])
+  assertIndexedNoTemp('backfillDiscovery(10)', buildBackfillDateDiscoverySql(10), sampleDates15.slice(0, 10))
 
-  // Seed 11 R33 trading days (2026-11-20..2026-12-04)
+  // Seed 11 R33 trading days (2026-11-20..2026-12-04) + market_trading_sessions (non-fallback F1 path!)
   const dates = [
     '2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27',
     '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04',
   ]
   for (let i = 0; i < dates.length; i += 1) {
     const d = dates[i]
+    if (d < '2026-12-04') {
+      f.marketSql.prepare(
+        `INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'canonical_market_daily', 1000)`,
+      ).run(d)
+    }
     const matured = i < 6
     insertPrediction(f.learningSql, {
       stockId: 2330, predictionDate: d, forecastData: r33ForecastJson(1.3 * cost, cost),
@@ -377,12 +397,173 @@ test('runSignalStrengthBucketsRefresh caps at 2 dates/run, uses indexed SQL (0 S
   assert.equal(dry.totalWrittenRows, 0)
   assert.equal((f.learningSql.prepare('SELECT COUNT(*) AS n FROM signal_strength_bucket_daily_v1').get() as any).n, 0)
 
-  // Nightly refresh caps at max 2 dates per run (1 oldest matured + newest unwritten runDate)
+  // Nightly refresh (Wei 12/15 AQ): 1 today (`2026-12-04`) + up to 3 oldest catch-up dates = 4 dates (28 rows)
   const night1 = await runSignalStrengthBucketsRefresh(f.env, '2026-12-04')
-  assert.equal(night1.writtenDates.length, 2)
-  assert.equal(night1.totalWrittenRows, 14)
-  assert.ok(night1.writtenDates.includes('2026-11-20'))
-  assert.ok(night1.writtenDates.includes('2026-12-04'))
+  assert.equal(night1.sessionSource, 'market_trading_sessions', 'must use real market_trading_sessions (not fallback)')
+  assert.equal(night1.sessionLookupError, null)
+  assert.equal(night1.writtenDates.length, 4)
+  assert.equal(night1.totalWrittenRows, 28)
+  assert.deepEqual(night1.writtenDates, ['2026-12-04', '2026-11-20', '2026-11-23', '2026-11-24'])
+})
+
+test('CR r2 F1/F2 + S7/S13/C2/C3: holiday sessions, no silent error swallow, S13 matured recompute, failed-date deprioritization, multi-label S7, owner evidence C2, and admin dry_run=1 C3', async () => {
+  const f = createFixture()
+  const cost = 0.00585
+  const kvMap = new Map<string, string>()
+  const envWithKv: any = {
+    ...f.env,
+    KV: {
+      async get(k: string, type?: string) {
+        const v = kvMap.get(k) ?? null
+        return v === null ? null : type === 'json' ? JSON.parse(v) : v
+      },
+      async put(k: string, v: string) { kvMap.set(k, v) },
+      async delete(k: string) { kvMap.delete(k) },
+    },
+  }
+
+  // S7: mixing two close-net-v4 label versions on the same day must fail closed
+  const multiLabelRes = aggregateSignalStrengthBucketsForDate('2026-11-24', [
+    { stock_id: 1, forecast_data: r33ForecastJson(1.2 * cost, cost), actual_return_pct: 0.01, verification_label_schema_version: 'horizon-5d-close-net-v4' },
+    { stock_id: 2, forecast_data: r33ForecastJson(1.3 * cost, cost), actual_return_pct: 0.02, verification_label_schema_version: 'alt-5d-close-net-v4' },
+  ])
+  assert.equal(multiLabelRes.ok, false)
+  assert.match(String(multiLabelRes.reason), /^multiple_label_schema_versions:/)
+
+  // F1: market_trading_sessions skips holiday (2026-11-26) and includes runDate (2026-12-04)
+  const sessions = [
+    '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25',
+    // 2026-11-26 holiday omitted
+    '2026-11-27', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03',
+  ]
+  for (const d of sessions) {
+    f.marketSql.prepare(
+      `INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'canonical_market_daily', 900)`,
+    ).run(d)
+  }
+
+  // Seed 2026-11-20 as a permanently fail-closed date (v3 label) + 5 healthy matured dates + today (unmatured)
+  insertPrediction(f.learningSql, {
+    stockId: 2330, predictionDate: '2026-11-20', forecastData: r33ForecastJson(1.4 * cost, cost),
+    actualReturnPct: 0.015, labelSchemaVersion: 'horizon-5d-close-net-v3', labelKnownDate: '2026-11-27',
+  })
+  const healthyMatured = ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-27', '2026-11-30']
+  for (const d of healthyMatured) {
+    insertPrediction(f.learningSql, {
+      stockId: 2330, predictionDate: d, forecastData: r33ForecastJson(1.4 * cost, cost),
+      actualReturnPct: 0.015, labelSchemaVersion: 'horizon-5d-close-net-v4', labelKnownDate: '2026-12-03',
+    })
+  }
+  // Seed 2026-12-04 unmatured initially (for S13 test!)
+  insertPrediction(f.learningSql, {
+    stockId: 2330, predictionDate: '2026-12-04', forecastData: r33ForecastJson(1.6 * cost, cost),
+    actualReturnPct: null, labelSchemaVersion: null, labelKnownDate: null,
+  })
+
+  // Night 1 (2026-12-04):
+  // - 2026-12-04 (today slot) writes with n_matured=0
+  // - 2026-11-20 fails (v3), does NOT consume healthy catch-up slots -> 3 healthy matured dates STILL write!
+  const n1 = await runSignalStrengthBucketsRefresh(envWithKv, '2026-12-04')
+  assert.equal(n1.sessionSource, 'market_trading_sessions')
+  assert.equal(n1.windowDates.includes('2026-11-26'), false, 'holiday must not appear in market_trading_sessions window')
+  assert.deepEqual(n1.writtenDates, ['2026-12-04', '2026-11-23', '2026-11-24', '2026-11-25'])
+  assert.equal(n1.failedDates.length, 1)
+  assert.equal(n1.failedDates[0].date, '2026-11-20')
+  assert.ok(kvMap.has(SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY), 'failed date must be recorded in KV')
+
+  // Verify 2026-12-04 stored with n_matured = 0
+  const maturedBefore = (f.learningSql.prepare(
+    `SELECT COALESCE(SUM(n_matured), 0) AS m FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-04'`,
+  ).get() as any).m
+  assert.equal(maturedBefore, 0)
+
+  // Now 2026-12-04 matures on 2026-12-11 (S13 test!) and 2026-12-07 is next runDate (missed 1 night -> catch-up clears backlog!)
+  f.marketSql.prepare(`INSERT INTO market_trading_sessions (session_date, source, sample_size) VALUES ('2026-12-04', 'canonical_market_daily', 900)`).run()
+  f.learningSql.prepare(`
+    UPDATE predictions
+       SET actual_return_pct = 0.022,
+           verification_label_schema_version = 'horizon-5d-close-net-v4',
+           verification_label_known_date = '2026-12-07'
+     WHERE prediction_date = '2026-12-04'
+  `).run()
+  insertPrediction(f.learningSql, {
+    stockId: 2330, predictionDate: '2026-12-07', forecastData: r33ForecastJson(1.5 * cost, cost),
+    actualReturnPct: null, labelSchemaVersion: null, labelKnownDate: null,
+  })
+
+  // Night 2 (2026-12-07):
+  // - 2026-11-20 is deprioritized to the BACK (never starves healthy matured dates!)
+  // - All 3 remaining healthy matured dates (2026-11-27, 2026-11-30, AND 2026-12-04 S13!) + today (2026-12-07) write!
+  const n2 = await runSignalStrengthBucketsRefresh(envWithKv, '2026-12-07')
+  assert.deepEqual(n2.deprioritizedFailedDates, ['2026-11-20'])
+  assert.deepEqual(n2.writtenDates, ['2026-12-07', '2026-11-27', '2026-11-30', '2026-12-04'])
+  assert.equal(n2.failedDates.length, 0, '3 healthy catch-up slots filled before deprioritized bad date')
+  const maturedAfter = (f.learningSql.prepare(
+    `SELECT COALESCE(SUM(n_matured), 0) AS m FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-04'`,
+  ).get() as any).m
+  assert.equal(maturedAfter, 1, 'S13: stored n_matured=0 date must be recomputed once labels mature')
+
+  // F1 error visibility: if market_trading_sessions query throws, sessionLookupError is surfaced (never swallowed)
+  const brokenMarketEnv: any = {
+    ...envWithKv,
+    MARKET_DB: {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async all() { throw new Error('simulated_market_sessions_unavailable') },
+            }
+          },
+        }
+      },
+    },
+  }
+  const errRes = await runSignalStrengthBucketsRefresh(brokenMarketEnv, '2026-12-07')
+  assert.equal(errRes.sessionSource, 'weekday_fallback')
+  assert.match(String(errRes.sessionLookupError), /simulated_market_sessions_unavailable/)
+  assert.match(errRes.summary, /session_lookup_error=simulated_market_sessions_unavailable/)
+
+  // C2: postVerifyOwnerEvidence verifies row count >= writtenDates.length * 7 and returns false when missing
+  const taskResult = { task: 'signal-strength-buckets', status: 'success' as const, summary: n2.summary, critical: false }
+  const evidence = await capturePostVerifyOwnerEvidence(envWithKv, 'signal-strength-buckets', '2026-12-07', taskResult)
+  assert.equal(
+    await verifyPostVerifyOwnerEvidence(envWithKv, 'signal-strength-buckets', '2026-12-07', { ...taskResult, evidence }),
+    true,
+  )
+  f.learningSql.prepare(`DELETE FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-07'`).run()
+  assert.equal(
+    await verifyPostVerifyOwnerEvidence(envWithKv, 'signal-strength-buckets', '2026-12-07', { ...taskResult, evidence }),
+    false,
+    'C2: verifyPostVerifyOwnerEvidence must fail when written rows are missing',
+  )
+
+  // C3: adminTriggerWorkerDomainTasks honors ?dry_run=1 (0 writes) vs ?dry_run=0 (writes rows)
+  const makeCtx = (query: Record<string, string>) => ({
+    env: envWithKv,
+    req: { query: (k: string) => query[k] },
+  })
+  const dryHandler = buildAdminWorkerDomainTaskMap(
+    makeCtx({ start_date: '2026-12-07', end_date: '2026-12-07', dry_run: '1' }),
+    {} as any,
+  )['signal-strength-buckets']
+  const drySummary = await dryHandler()
+  assert.match(drySummary, /dry_run=1/)
+  assert.equal(
+    (f.learningSql.prepare(`SELECT COUNT(*) AS n FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-07'`).get() as any).n,
+    0,
+    'C3: admin trigger with ?dry_run=1 must write 0 rows',
+  )
+  const writeHandler = buildAdminWorkerDomainTaskMap(
+    makeCtx({ start_date: '2026-12-07', end_date: '2026-12-07', dry_run: '0' }),
+    {} as any,
+  )['signal-strength-buckets']
+  const writeSummary = await writeHandler()
+  assert.match(writeSummary, /dry_run=0/)
+  assert.equal(
+    (f.learningSql.prepare(`SELECT COUNT(*) AS n FROM signal_strength_bucket_daily_v1 WHERE prediction_date = '2026-12-07'`).get() as any).n,
+    7,
+    'C3: admin trigger with ?dry_run=0 must write 7 bucket rows',
+  )
 })
 
 test('post-verify chain stays success when non-critical signal-strength-buckets task fails (SPEC §1.3 & §1.7)', async () => {

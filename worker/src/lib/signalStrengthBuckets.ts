@@ -16,9 +16,12 @@ export const SIGNAL_STRENGTH_BUCKETS = [
 
 export type SignalStrengthBucket = (typeof SIGNAL_STRENGTH_BUCKETS)[number]
 
-export const SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN = 2
+export const SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN = 3
+export const SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN = 1 + SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN
+export const SIGNAL_STRENGTH_BUCKETS_MAX_FAILED_ATTEMPTS_PER_RUN = 3
 export const SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS = 15
 export const SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES = 10
+export const SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY = 'signal_strength_buckets:failed_dates_v1'
 
 export const EXPECTED_R33_BUY_RULE = 'ehat_gt_round_trip_cost'
 export const EXPECTED_LABEL_SCHEMA_SUFFIX = 'close-net-v4'
@@ -93,13 +96,46 @@ export interface SignalStrengthBucketDayResult {
   rows: SignalStrengthBucketDailyRow[]
 }
 
+export function buildPredSummaryForDatesSql(dateCount: number): string {
+  const placeholders = Array.from({ length: Math.max(1, dateCount) }, () => '?').join(', ')
+  return `
+    SELECT prediction_date,
+           COUNT(*) AS total_rows,
+           SUM(CASE
+             WHEN actual_return_pct IS NOT NULL
+              AND verification_label_known_date IS NOT NULL
+              AND verification_label_known_date <= ?
+             THEN 1 ELSE 0
+           END) AS known_matured_rows
+      FROM predictions
+     WHERE prediction_date IN (${placeholders})
+       AND model_name = 'ensemble'
+     GROUP BY prediction_date
+  `
+}
+
+export function buildBackfillDateDiscoverySql(dateCount: number): string {
+  const placeholders = Array.from({ length: Math.max(1, dateCount) }, () => '?').join(', ')
+  return `
+    SELECT prediction_date
+      FROM predictions
+     WHERE prediction_date IN (${placeholders})
+       AND model_name = 'ensemble'
+     GROUP BY prediction_date
+  `
+}
+
 export interface SignalStrengthBucketsRefreshResult {
   runDate: string
+  sessionSource: 'market_trading_sessions' | 'weekday_fallback'
+  sessionLookupError: string | null
+  windowDates: string[]
   candidateDates: string[]
   processedDates: string[]
   writtenDates: string[]
   skippedDates: string[]
   failedDates: Array<{ date: string; reason: string }>
+  deprioritizedFailedDates: string[]
   totalWrittenRows: number
   dryRun: boolean
   summary: string
@@ -478,78 +514,151 @@ export async function materializeSignalStrengthBucketsForDate(
   }
 }
 
-async function resolveLookbackWindowStart(
+function isWeekdayIsoDate(isoDate: string): boolean {
+  const day = new Date(`${isoDate}T00:00:00Z`).getUTCDay()
+  return day !== 0 && day !== 6
+}
+
+function buildWeekdayFallbackDates(runDate: string, count: number): string[] {
+  const out: string[] = [runDate]
+  let offset = -1
+  while (out.length < count && offset > -count * 3 - 7) {
+    const d = addCalendarDays(runDate, offset)
+    if (isWeekdayIsoDate(d)) out.push(d)
+    offset -= 1
+  }
+  return out
+}
+
+async function resolveLookbackSessionDates(
   env: SignalBucketEnv,
   runDate: string,
   lookbackSessions: number,
-): Promise<string> {
+): Promise<{
+  dates: string[]
+  source: 'market_trading_sessions' | 'weekday_fallback'
+  error: string | null
+}> {
+  const priorLimit = Math.max(0, lookbackSessions - 1)
+  if (priorLimit === 0) {
+    return { dates: [runDate], source: 'market_trading_sessions', error: null }
+  }
   try {
     const marketDb = databaseForDataDomain(env, 'market')
     const { results } = await marketDb.prepare(`
       SELECT session_date
         FROM market_trading_sessions
-       WHERE session_date <= ?
-         AND is_trading_day = 1
+       WHERE session_date < ?
        ORDER BY session_date DESC
        LIMIT ?
-    `).bind(runDate, lookbackSessions).all<{ session_date: string }>()
-    const dates = (results ?? [])
+    `).bind(runDate, priorLimit).all<{ session_date: string }>()
+    const priorDates = (results ?? [])
       .map((r) => String(r.session_date ?? '').trim())
       .filter((d) => ISO_DATE_RE.test(d))
-    if (dates.length > 0) {
-      return dates[dates.length - 1]
+    if (priorDates.length > 0) {
+      const merged = Array.from(new Set([runDate, ...priorDates]))
+        .sort((a, b) => b.localeCompare(a))
+        .slice(0, lookbackSessions)
+      return { dates: merged, source: 'market_trading_sessions', error: null }
     }
-  } catch {
-    // Fallback below when market_trading_sessions is unavailable in minimal fixtures.
+    return {
+      dates: buildWeekdayFallbackDates(runDate, lookbackSessions),
+      source: 'weekday_fallback',
+      error: null,
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      dates: buildWeekdayFallbackDates(runDate, lookbackSessions),
+      source: 'weekday_fallback',
+      error: msg.slice(0, 120),
+    }
   }
-  // 15 trading sessions fits comfortably inside ~23 calendar days (allowing holidays).
-  return addCalendarDays(runDate, -Math.max(lookbackSessions * 2, 23))
+}
+
+async function loadFailedDatesMap(env: SignalBucketEnv, runDate: string): Promise<Record<string, string>> {
+  if (!env.KV) return {}
+  try {
+    const raw = await env.KV.get(SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY, 'json') as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const cutoff = addCalendarDays(runDate, -30)
+    const out: Record<string, string> = {}
+    for (const [date, lastFailed] of Object.entries(raw)) {
+      if (ISO_DATE_RE.test(date) && typeof lastFailed === 'string' && ISO_DATE_RE.test(lastFailed) && date >= cutoff) {
+        out[date] = lastFailed
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+async function saveFailedDatesMap(
+  env: SignalBucketEnv,
+  runDate: string,
+  prev: Record<string, string>,
+  writtenDates: readonly string[],
+  skippedDates: readonly string[],
+  failedDates: readonly { date: string; reason: string }[],
+): Promise<void> {
+  if (!env.KV) return
+  const next: Record<string, string> = { ...prev }
+  for (const d of writtenDates) delete next[d]
+  for (const d of skippedDates) delete next[d]
+  for (const f of failedDates) next[f.date] = runDate
+  const cutoff = addCalendarDays(runDate, -30)
+  for (const d of Object.keys(next)) {
+    if (d < cutoff) delete next[d]
+  }
+  const prevJson = JSON.stringify(prev)
+  const nextJson = JSON.stringify(next)
+  if (prevJson === nextJson) return
+  try {
+    await env.KV.put(SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY, nextJson, { expirationTtl: 30 * 86_400 })
+  } catch {
+    // Best-effort deprioritization state; never fails the non-critical post-verify task.
+  }
 }
 
 /**
- * Post-verify daily refresh (SPEC §1.2 & §1.3):
- * - Scans at most `lookbackSessions` (<= 15) trading sessions up to `runDate` via indexed seek on
- *   `idx_pred_date_model_stock` and PK seek on `signal_strength_bucket_daily_v1`.
- * - Picks dates where either (a) `verification_label_known_date <= runDate` has matured rows whose
- *   count does not yet match stored `SUM(n_matured)`, or (b) the date has < 7 stored bucket rows
- *   (so today's unmatured counts are recorded for Panel A).
- * - Processes at most `maxDates` (<= 2) dates per run.
+ * Post-verify daily refresh (SPEC §1.2, §1.3 & Wei 2026-12-15 AQ):
+ * - Resolves up to `lookbackSessions` (<= 15) trading sessions via `market_trading_sessions`
+ *   (session_date < runDate + runDate) and queries `predictions` with `prediction_date IN (...)`
+ *   on `idx_pred_date_model_stock` (0 SCAN, 0 TEMP B-TREE).
+ * - Nightly budget (Wei 12/15 AQ): 1 slot for `runDate` + up to 3 catch-up dates (`maxCatchup <= 3`).
+ * - Persistently failing dates are tracked in KV and sorted to the back so they never starve
+ *   healthy matured catch-up dates.
  */
 export async function runSignalStrengthBucketsRefresh(
   env: SignalBucketEnv,
   runDate: string,
-  options: { maxDates?: number; lookbackSessions?: number; dryRun?: boolean; nowIso?: string } = {},
+  options: { maxCatchup?: number; lookbackSessions?: number; dryRun?: boolean; nowIso?: string } = {},
 ): Promise<SignalStrengthBucketsRefreshResult> {
   if (!ISO_DATE_RE.test(runDate)) {
     throw new Error(`signal_strength_buckets_invalid_run_date:${runDate}`)
   }
-  const maxDates = Math.max(1, Math.min(options.maxDates ?? SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN, SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN))
-  const lookbackSessions = Math.max(1, Math.min(options.lookbackSessions ?? SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS, SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS))
+  const maxCatchup = Math.max(
+    0,
+    Math.min(options.maxCatchup ?? SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN, SIGNAL_STRENGTH_BUCKETS_MAX_CATCHUP_PER_RUN),
+  )
+  const lookbackSessions = Math.max(
+    1,
+    Math.min(options.lookbackSessions ?? SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS, SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS),
+  )
   const dryRun = Boolean(options.dryRun)
   const learningDb = databaseForDataDomain(env, 'learning')
-  const windowStart = await resolveLookbackWindowStart(env, runDate, lookbackSessions)
+  const { dates: windowDates, source: sessionSource, error: sessionLookupError } =
+    await resolveLookbackSessionDates(env, runDate, lookbackSessions)
 
-  const predSummary = await learningDb.prepare(`
-    SELECT prediction_date,
-           COUNT(*) AS total_rows,
-           SUM(CASE
-             WHEN actual_return_pct IS NOT NULL
-              AND verification_label_known_date IS NOT NULL
-              AND verification_label_known_date <= ?
-             THEN 1 ELSE 0
-           END) AS known_matured_rows
-      FROM predictions
-     WHERE prediction_date >= ?
-       AND prediction_date <= ?
-       AND model_name = 'ensemble'
-     GROUP BY prediction_date
-     ORDER BY prediction_date DESC
-     LIMIT ?
-  `).bind(runDate, windowStart, runDate, lookbackSessions).all<{
-    prediction_date: string
-    total_rows: number
-    known_matured_rows: number
-  }>()
+  const placeholders = windowDates.map(() => '?').join(', ')
+  const predSummary = await learningDb.prepare(buildPredSummaryForDatesSql(windowDates.length))
+    .bind(runDate, ...windowDates)
+    .all<{
+      prediction_date: string
+      total_rows: number
+      known_matured_rows: number
+    }>()
 
   const storedSummary = await learningDb.prepare(`
     SELECT prediction_date,
@@ -557,10 +666,9 @@ export async function runSignalStrengthBucketsRefresh(
            COALESCE(SUM(n_matured), 0) AS stored_matured_rows
       FROM signal_strength_bucket_daily_v1
      WHERE bucket_scheme = ?
-       AND prediction_date >= ?
-       AND prediction_date <= ?
+       AND prediction_date IN (${placeholders})
      GROUP BY prediction_date
-  `).bind(SIGNAL_STRENGTH_BUCKET_SCHEME, windowStart, runDate).all<{
+  `).bind(SIGNAL_STRENGTH_BUCKET_SCHEME, ...windowDates).all<{
     prediction_date: string
     bucket_rows: number
     stored_matured_rows: number
@@ -572,33 +680,43 @@ export async function runSignalStrengthBucketsRefresh(
       { bucketRows: Number(row.bucket_rows ?? 0), storedMatured: Number(row.stored_matured_rows ?? 0) },
     ]),
   )
+  const previouslyFailedMap = await loadFailedDatesMap(env, runDate)
+  const previouslyFailedSet = new Set(Object.keys(previouslyFailedMap))
 
-  const maturedCatchup: string[] = []
-  const missingTodayOrRecent: string[] = []
+  let todayCandidate: string | null = null
+  const healthyMaturedCatchup: string[] = []
+  const healthyInitialCatchup: string[] = []
+  const deprioritizedFailedCatchup: string[] = []
+
   for (const row of predSummary.results ?? []) {
     const date = String(row.prediction_date ?? '').trim()
     if (!ISO_DATE_RE.test(date)) continue
     const knownMatured = Number(row.known_matured_rows ?? 0)
     const stored = storedByDate.get(date)
-    const needsMaturedRefresh = knownMatured > 0 && (!stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length || stored.storedMatured !== knownMatured)
+    const needsMaturedRefresh = knownMatured > 0
+      && (!stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length || stored.storedMatured !== knownMatured)
     const needsInitialCounts = !stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length
-    if (needsMaturedRefresh) {
-      maturedCatchup.push(date)
-    } else if (needsInitialCounts) {
-      missingTodayOrRecent.push(date)
+    if (!needsMaturedRefresh && !needsInitialCounts) continue
+
+    if (date === runDate) {
+      todayCandidate = date
+      continue
+    }
+    if (previouslyFailedSet.has(date)) {
+      deprioritizedFailedCatchup.push(date)
+    } else if (needsMaturedRefresh) {
+      healthyMaturedCatchup.push(date)
+    } else {
+      healthyInitialCatchup.push(date)
     }
   }
 
-  // Prioritize newly matured dates (oldest first) + newest unwritten date (e.g. runDate) within maxDates=2.
-  maturedCatchup.sort()
-  missingTodayOrRecent.sort((a, b) => b.localeCompare(a))
-  const orderedCandidates: string[] = []
-  if (missingTodayOrRecent.length > 0 && maturedCatchup.length > 0 && maxDates >= 2) {
-    orderedCandidates.push(maturedCatchup[0], missingTodayOrRecent[0])
-    orderedCandidates.push(...maturedCatchup.slice(1), ...missingTodayOrRecent.slice(1))
-  } else {
-    orderedCandidates.push(...maturedCatchup, ...missingTodayOrRecent)
-  }
+  healthyMaturedCatchup.sort()
+  healthyInitialCatchup.sort()
+  deprioritizedFailedCatchup.sort()
+
+  const catchupOrdered = [...healthyMaturedCatchup, ...healthyInitialCatchup, ...deprioritizedFailedCatchup]
+  const orderedCandidates = todayCandidate ? [todayCandidate, ...catchupOrdered] : catchupOrdered
 
   const processedDates: string[] = []
   const writtenDates: string[] = []
@@ -606,43 +724,118 @@ export async function runSignalStrengthBucketsRefresh(
   const failedDates: Array<{ date: string; reason: string }> = []
   let totalWrittenRows = 0
 
-  for (const date of orderedCandidates) {
-    if (writtenDates.length + failedDates.length >= maxDates) break
+  // Slot 1: today (`runDate`), 1 dedicated slot.
+  if (todayCandidate) {
+    processedDates.push(todayCandidate)
+    const res = await materializeSignalStrengthBucketsForDate(env, todayCandidate, { dryRun, nowIso: options.nowIso })
+    if (res.status === 'ok') {
+      writtenDates.push(todayCandidate)
+      totalWrittenRows += res.writtenRows
+    } else if (res.status === 'skipped') {
+      skippedDates.push(todayCandidate)
+    } else {
+      failedDates.push({ date: todayCandidate, reason: res.reason ?? 'unknown_error' })
+    }
+  }
+
+  // Slots 2..4: up to `maxCatchup` (3) catch-up dates; previously-failed dates sit at the back
+  // and failed dates do not consume healthy catch-up slots (bounded by maxFailedAttempts).
+  let catchupWritten = 0
+  let failedAttemptsThisRun = failedDates.length
+  let previouslyFailedRetried = 0
+
+  for (const date of catchupOrdered) {
+    if (catchupWritten >= maxCatchup) break
+    const isPrevFailed = previouslyFailedSet.has(date)
+    if (isPrevFailed && previouslyFailedRetried >= 1) continue
+    if (failedAttemptsThisRun >= SIGNAL_STRENGTH_BUCKETS_MAX_FAILED_ATTEMPTS_PER_RUN) break
+
+    if (isPrevFailed) previouslyFailedRetried += 1
     processedDates.push(date)
     const res = await materializeSignalStrengthBucketsForDate(env, date, { dryRun, nowIso: options.nowIso })
     if (res.status === 'ok') {
       writtenDates.push(date)
+      catchupWritten += 1
       totalWrittenRows += res.writtenRows
     } else if (res.status === 'skipped') {
       skippedDates.push(date)
     } else {
       failedDates.push({ date, reason: res.reason ?? 'unknown_error' })
+      failedAttemptsThisRun += 1
     }
   }
 
+  if (!dryRun) {
+    await saveFailedDatesMap(env, runDate, previouslyFailedMap, writtenDates, skippedDates, failedDates)
+  }
+
   const summary = `signal_strength_buckets run_date=${runDate} scheme=${SIGNAL_STRENGTH_BUCKET_SCHEME} `
-    + `dry_run=${dryRun ? 1 : 0} candidates=${orderedCandidates.length} `
+    + `dry_run=${dryRun ? 1 : 0} session_source=${sessionSource} candidates=${orderedCandidates.length} `
     + `written=${writtenDates.length}(${writtenDates.join(',') || 'none'}) `
     + `rows=${totalWrittenRows} skipped=${skippedDates.length} `
     + `failed=${failedDates.length}`
+    + (sessionLookupError ? ` session_lookup_error=${sessionLookupError}` : '')
     + (failedDates.length > 0 ? ` reasons=${failedDates.map((f) => `${f.date}:${f.reason}`).join(';')}` : '')
 
   return {
     runDate,
+    sessionSource,
+    sessionLookupError,
+    windowDates,
     candidateDates: orderedCandidates,
     processedDates,
     writtenDates,
     skippedDates,
     failedDates,
+    deprioritizedFailedDates: deprioritizedFailedCatchup,
     totalWrittenRows,
     dryRun,
     summary,
   }
 }
 
+async function resolveBackfillCandidateDates(
+  env: SignalBucketEnv,
+  startDate: string,
+  endDate: string,
+): Promise<string[]> {
+  const spanDays = Math.round((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000)
+  if (spanDays > 45) {
+    throw new Error(`signal_strength_buckets_range_too_wide:${startDate}..${endDate}:max_45_calendar_days`)
+  }
+  const calendarDates: string[] = []
+  for (let d = 0; d <= spanDays; d += 1) {
+    const iso = addCalendarDays(startDate, d)
+    if (isWeekdayIsoDate(iso)) calendarDates.push(iso)
+  }
+  try {
+    const marketDb = databaseForDataDomain(env, 'market')
+    const { results } = await marketDb.prepare(`
+      SELECT session_date
+        FROM market_trading_sessions
+       WHERE session_date >= ?
+         AND session_date <= ?
+       ORDER BY session_date ASC
+       LIMIT 46
+    `).bind(startDate, endDate).all<{ session_date: string }>()
+    const sessions = (results ?? [])
+      .map((r) => String(r.session_date ?? '').trim())
+      .filter((d) => ISO_DATE_RE.test(d))
+    if (sessions.length > 0) {
+      const merged = new Set(sessions)
+      if (isWeekdayIsoDate(endDate)) merged.add(endDate)
+      return [...merged].sort()
+    }
+  } catch {
+    // Fallback to weekday list in [startDate, endDate] (still bounded <= 35 dates for IN seek).
+  }
+  return calendarDates.length > 0 ? calendarDates : [startDate]
+}
+
 /**
  * Bounded admin trigger backfill (SPEC §1.4 & §4):
  * - Explicit `[startDate, endDate]` range, max 10 ensemble prediction dates per request.
+ * - Uses indexed `prediction_date IN (...)` seek on `idx_pred_date_model_stock` (0 SCAN, 0 TEMP B-TREE).
  * - Supports `dryRun: true` (0 writes, returns per-date counts for operator inspection).
  */
 export async function backfillSignalStrengthBuckets(
@@ -663,19 +856,15 @@ export async function backfillSignalStrengthBuckets(
   }
   const dryRun = Boolean(options.dryRun)
   const learningDb = databaseForDataDomain(env, 'learning')
-  const { results: dateRows } = await learningDb.prepare(`
-    SELECT DISTINCT prediction_date
-      FROM predictions
-     WHERE prediction_date >= ?
-       AND prediction_date <= ?
-       AND model_name = 'ensemble'
-     ORDER BY prediction_date ASC
-     LIMIT ?
-  `).bind(startDate, endDate, SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES + 1).all<{ prediction_date: string }>()
+  const probeDates = await resolveBackfillCandidateDates(env, startDate, endDate)
+  const { results: dateRows } = await learningDb.prepare(buildBackfillDateDiscoverySql(probeDates.length))
+    .bind(...probeDates)
+    .all<{ prediction_date: string }>()
 
   const dates = (dateRows ?? [])
     .map((r) => String(r.prediction_date ?? '').trim())
     .filter((d) => ISO_DATE_RE.test(d))
+    .sort()
 
   if (dates.length > SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES) {
     throw new Error(

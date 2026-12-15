@@ -281,3 +281,56 @@ def test_floor_marker_trigger_rebuild_is_pending_on_prod_until_applied(monkeypat
     # Unrecorded again (e.g. after an import whose record step failed): the probe now confirms the new SQL.
     conn.execute('DELETE FROM d1_migrations WHERE name = ?', (name,))
     assert {r['name']: r for r in tool.status(db)}[name] == {'name': name, 'checked': 'probe', 'status': 'applied_unrecorded'}
+
+
+def test_s12_p6a_drop_migrations_pending_then_applied_without_invalidating_0058(monkeypatch, capsys):
+    # Card #238 (S12 P6a): 0058_s12_calibration_work.sql (CREATE) is recorded, followed by
+    # 0083_s12_p6a_drop_runtime_tables.sql (DROP). While tables exist 0083 is pending; after
+    # DROP it is applied_unrecorded (when unrecorded) / recorded (after apply), and 0058 stays
+    # recorded — never re-flagged as pending. Same lifecycle for ops 0032.
+    learning_drop = '0083_s12_p6a_drop_runtime_tables.sql'
+    conn = _pre_fix_d1(monkeypatch, 'learning', learning_drop)
+    try:
+        before = {r['name']: r for r in tool.status('learning')}
+        assert before['0058_s12_calibration_work.sql']['status'] == 'recorded'
+        assert before[learning_drop]['status'] == 'pending'
+
+        tool.apply('learning', execute=True)
+        assert f'apply learning {learning_drop}' in capsys.readouterr().out
+        after = {r['name']: r for r in tool.status('learning')}
+        assert after[learning_drop]['status'] == 'recorded'
+        assert after['0058_s12_calibration_work.sql']['status'] == 'recorded'
+
+        # Verify dropped tables and triggers are gone from sqlite_master.
+        remaining = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE name LIKE 's12_calibration_work%' OR name = 's12_formal_ev_decisions'"
+        ).fetchall()
+        assert remaining == []
+
+        # When 0083 is not yet in d1_migrations after DROP, it classifies applied_unrecorded while 0058 stays recorded.
+        conn.execute('DELETE FROM d1_migrations WHERE name = ?', (learning_drop,))
+        unrecorded = {r['name']: r for r in tool.status('learning')}
+        assert unrecorded[learning_drop]['status'] == 'applied_unrecorded'
+        assert unrecorded['0058_s12_calibration_work.sql']['status'] == 'recorded'
+    finally:
+        conn.close()
+
+    ops_drop = '0032_s12_p6a_drop_structure_batch.sql'
+    ops_conn = _pre_fix_d1(monkeypatch, 'ops', ops_drop)
+    try:
+        before_ops = {r['name']: r for r in tool.status('ops')}
+        assert before_ops[ops_drop]['status'] == 'pending'
+
+        tool.apply('ops', execute=True)
+        assert f'apply ops {ops_drop}' in capsys.readouterr().out
+        after_ops = {r['name']: r for r in tool.status('ops')}
+        assert after_ops[ops_drop]['status'] == 'recorded'
+        assert ops_conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('s12_structure_batch_shards','s12_structure_batch_runs')"
+        ).fetchall() == []
+
+        ops_conn.execute('DELETE FROM d1_migrations WHERE name = ?', (ops_drop,))
+        unrecorded_ops = {r['name']: r for r in tool.status('ops')}
+        assert unrecorded_ops[ops_drop]['status'] == 'applied_unrecorded'
+    finally:
+        ops_conn.close()

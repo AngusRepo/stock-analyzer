@@ -8,13 +8,18 @@ import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
 import {
   ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
   ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS,
+  ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
+  ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS,
   active8OofColabContinuationDelay,
   active8OofContinuationDelay,
 } from './active8OofContinuationPolicy'
 import {
   evaluateColabContinuationBudget,
   extractAuthorizedAtFromPayload,
+  latestAuthorizedAt,
+  parseAcceptedAtUtc,
   parseActive8TriggerProducers,
+  reconcileActive8OofProducers,
 } from './active8OofProducerPolicy'
 import { runActive8OofLifecycle, R33_MONTHLY_MODEL_PROFILE } from './controllerResearchWorkflows'
 import {
@@ -99,18 +104,22 @@ async function withFixture(run: (f: any) => Promise<void>) {
       { waitUntil() {}, passThroughOnException() {} } as any,
     )
 
+    let ticketSeq = 0
     const admitMonthlyTicket = async (
       metadata: Record<string, unknown> = {},
       task: 'active8-oof-monthly' | 'active8-oof-weekly' = 'active8-oof-monthly',
     ) => {
+      ticketSeq += 1
+      const sec = String(ticketSeq % 60).padStart(2, '0')
+      const min = String(Math.floor(ticketSeq / 60) % 60).padStart(2, '0')
       const admitted = await admitSchedulerExecutionTicket(ops as any, {
         identity: schedulerDeliveryIdentity(new Headers({
           'X-CloudScheduler-JobName': `projects/local/locations/asia-east1/jobs/${task}`,
-          'X-CloudScheduler-ScheduleTime': `${DAY}T02:00:00Z`,
+          'X-CloudScheduler-ScheduleTime': `${DAY}T02:${min}:${sec}Z`,
         })),
         task,
         requestedRunDate: DAY,
-        proposedRunId: `${task}:${DAY}:fixture`,
+        proposedRunId: `${task}:${DAY}:fixture-${ticketSeq}`,
         metadata: { requested_task: task, ...metadata },
       })
       await updateSchedulerExecutionTicket(ops as any, {
@@ -358,7 +367,7 @@ test('fail-closed on missing or mismatched producer: settles error, never falls 
     assert.equal(f.queued.length, 0)
     const row = await f.row(ticket.ticket_id)
     assert.equal(row.status, 'error')
-    assert.match(row.last_error, /active8_oof_producer_missing/)
+    assert.match(row.last_error, /^active8_oof_producer_missing:dispatch_truth_required$/)
   }
 
   // Case C: Queue message for a Colab ticket drops oofProducer -> processUpdateBatch fails closed with 0 controller calls
@@ -618,14 +627,26 @@ test('pure policy helpers: authorized_at extraction, 36h boundary, and Colab col
   assert.equal(past36h.allowed, false)
   assert.match(past36h.reason ?? '', /^active8_oof_colab_post_auth_timeout_36h:/)
 
-  // Colab collision retry works past attempt 64 when pre-auth, and stops past 36h post-auth
+  // Colab collision retry works past attempt 64 when pre-auth within 7d accepted_at, and stops past 36h post-auth or missing accepted_at
   const colabCollision = planActive8OofColabContinuationCollisionRetry(
     'active8_oof_lifecycle status=pending cadence=monthly cohort=c1 promoted=false reason=materialization_job_active',
     80,
     null,
+    baseMs + 2 * 3600_000,
+    '2026-12-17 00:00:00',
   )
   assert.deepEqual(colabCollision, { attempt: 81, delaySeconds: 1800 })
   assert.equal(active8OofColabContinuationDelay(81), 1800)
+  assert.throws(
+    () => planActive8OofColabContinuationCollisionRetry(
+      'active8_oof_lifecycle status=pending cadence=monthly cohort=c1 promoted=false reason=materialization_job_active',
+      2,
+      null,
+      baseMs + 2 * 3600_000,
+      null,
+    ),
+    /active8_oof_colab_pre_auth_accepted_at_missing/,
+  )
   assert.throws(
     () => planActive8OofColabContinuationCollisionRetry(
       'active8_oof_lifecycle status=pending cadence=monthly cohort=c1 promoted=false reason=materialization_job_active',
@@ -634,6 +655,25 @@ test('pure policy helpers: authorized_at extraction, 36h boundary, and Colab col
       baseMs + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 1000,
     ),
     /active8_oof_colab_post_auth_timeout_36h/,
+  )
+
+  // parseAcceptedAtUtc supports both SQLite CURRENT_TIMESTAMP and ISO-8601 UTC, fails closed on malformed
+  assert.equal(parseAcceptedAtUtc('2026-12-17 00:00:00')?.iso, '2026-12-17T00:00:00.000Z')
+  assert.equal(parseAcceptedAtUtc('2026-12-17T00:00:00Z')?.iso, '2026-12-17T00:00:00.000Z')
+  assert.equal(parseAcceptedAtUtc(null), null)
+  assert.throws(() => parseAcceptedAtUtc('not-a-date'), /active8_oof_colab_pre_auth_accepted_at_invalid/)
+
+  // latestAuthorizedAt & extractAuthorizedAtFromPayload follow latest-wins semantics
+  assert.equal(
+    latestAuthorizedAt('2026-12-17T00:00:00Z', '2026-12-18T06:00:00Z', '2026-12-17T12:00:00Z'),
+    '2026-12-18T06:00:00.000Z',
+  )
+  assert.equal(
+    extractAuthorizedAtFromPayload({
+      dispatch: { authorized_at: '2026-12-17T00:00:00Z' },
+      full_fit_dispatch: { authorized_at: '2026-12-18T06:00:00Z' },
+    }),
+    '2026-12-18T06:00:00.000Z',
   )
 
   // parseActive8TriggerProducers unit checks
@@ -688,4 +728,476 @@ test('Modal mode remains 100% unchanged: 64x30m cap, omitted producer fields, un
   assert.equal(bodies.length, 1)
   assert.equal('oof_producer' in bodies[0], false)
   assert.equal('full_fit_producer' in bodies[0], false)
+}))
+
+test('Wei AQ #1: re-authorization resets the 36h window (latest-wins) and older/omitted callbacks never regress it', async () => withFixture(async (f) => {
+  const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+  const t0Ms = Date.parse('2026-12-17T00:00:00.000Z')
+  const t0Iso = new Date(t0Ms).toISOString()
+  const reauthIso = new Date(t0Ms + 30 * 3600_000).toISOString()
+  const staleIso = new Date(t0Ms + 10 * 3600_000).toISOString()
+
+  const realNow = Date.now
+  let fakeNowMs = t0Ms + 1 * 3600_000
+  Date.now = () => fakeNowMs
+  try {
+    // 1. Initial authorization at T0
+    f.queued.length = 0
+    const cb1 = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'reauth-run',
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-reauth',
+        continuation_attempt: 1,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: t0Iso,
+      },
+    })
+    assert.equal(cb1.status, 200)
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, t0Iso)
+    assert.equal(JSON.parse((await f.row(ticket.ticket_id)).metadata_json).authorized_at, t0Iso)
+
+    // 2. Re-authorization at T0 + 30h (e.g. resume with new TOTP or full-fit authorization)
+    fakeNowMs = t0Ms + 30 * 3600_000 + 60_000
+    f.queued.length = 0
+    const cb2 = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'reauth-run',
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-reauth',
+        continuation_attempt: 15,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: reauthIso,
+      },
+    })
+    assert.equal(cb2.status, 200)
+    assert.equal((await cb2.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, reauthIso)
+    const metaAfterReauth = JSON.parse((await f.row(ticket.ticket_id)).metadata_json)
+    assert.equal(metaAfterReauth.authorized_at, reauthIso)
+    assert.equal(metaAfterReauth.reauthorized_count, 1)
+
+    // 3. At T0 + 50h (>36h since T0, but only 20h since T0 + 30h): MUST be allowed even if callback sends stale or omitted authorized_at
+    fakeNowMs = t0Ms + 50 * 3600_000
+    f.queued.length = 0
+    const cb3 = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'reauth-run',
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-reauth',
+        continuation_attempt: 40,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: staleIso,
+      },
+    })
+    assert.equal(cb3.status, 200)
+    assert.equal((await cb3.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1, '50h after T0 but only 20h after re-auth must keep running')
+    assert.equal(f.queued[0].message.oofAuthorizedAt, reauthIso, 'older authorized_at must not overwrite newer one')
+    assert.equal(JSON.parse((await f.row(ticket.ticket_id)).metadata_json).authorized_at, reauthIso)
+
+    // 4. At T0 + 30h + 36h01m (36h01m after re-authorization): MUST time out cleanly
+    fakeNowMs = t0Ms + 30 * 3600_000 + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 60_000
+    f.queued.length = 0
+    const cb4 = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'reauth-run',
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-reauth',
+        continuation_attempt: 63,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cb4.status, 200)
+    assert.equal((await cb4.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0)
+    const finalRow = await f.row(ticket.ticket_id)
+    assert.equal(finalRow.status, 'error')
+    assert.match(finalRow.last_error, new RegExp(`^active8_oof_colab_post_auth_timeout_36h:authorized_at=${reauthIso.replace(/[.+?^${}()|[\]\\]/g, '\\$&')}:`))
+  } finally {
+    Date.now = realNow
+  }
+}))
+
+test('F2 + Wei AQ #2: real callback->queue->controller round-trips with clamped attempt<=63 enforce 7d accepted_at cap, daily reminders from Day 1, and timeout alert', async () => withFixture(async (f) => {
+  const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+  // Simulate SQLite CURRENT_TIMESTAMP format ("YYYY-MM-DD HH:MM:SS") persisted by Ops D1
+  await f.ops.prepare('UPDATE scheduler_execution_tickets_v1 SET accepted_at=? WHERE ticket_id=?')
+    .bind('2026-12-15 02:00:00', ticket.ticket_id).run()
+  const acceptedMs = Date.parse('2026-12-15T02:00:00.000Z')
+
+  f.env.DISCORD_WEBHOOK_URL = 'https://discord.invalid/colab-auth-hook'
+  const discordAlerts: string[] = []
+  let maxSentAttempt = 0
+  let lastEchoedAttempt = 0
+
+  const realNow = Date.now
+  const prevFetch = globalThis.fetch
+  let fakeNowMs = acceptedMs
+  Date.now = () => fakeNowMs
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === f.env.DISCORD_WEBHOOK_URL) {
+      const payload = JSON.parse(String(init?.body ?? '{}'))
+      discordAlerts.push(String(payload.content ?? ''))
+      return new Response(null, { status: 204 })
+    }
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    const sentAttempt = Number(body.continuation_attempt ?? 0)
+    maxSentAttempt = Math.max(maxSentAttempt, sentAttempt)
+    lastEchoedAttempt = sentAttempt
+    return Response.json({
+      status: 'spawned',
+      reason: 'durable_prep_first_oof_job_dispatched',
+      cohort_id: 'r33-cohort-f2',
+    })
+  }
+
+  const runRoundTrip = async (atMs: number, incomingAttempt: number) => {
+    fakeNowMs = atMs
+    f.queued.length = 0
+    const cb = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'f2-roundtrip',
+      attempt_id: `exec-${atMs}`,
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        oof_freshness: { status: 'not_evaluated' },
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-f2',
+        mode: 'oof_lifecycle',
+        continuation_attempt: incomingAttempt,
+        continuation_max_attempts: 64,
+        continuation_only: true,
+        prep_lifecycle: {},
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cb.status, 200)
+    const cbJson = await cb.json() as any
+    if (f.queued.length === 1) {
+      await processUpdateBatch(f.queued[0].message, f.env, {} as any)
+    }
+    return cbJson
+  }
+
+  try {
+    // Pump 70 real round-trips during Day 0 (0h..23h30m) so controller-facing continuation_attempt hits and sticks at clamp=63
+    let echoed = 0
+    for (let i = 0; i < 70; i++) {
+      const atMs = acceptedMs + Math.floor((i * 20 * 60_000)) // spans 0m .. 23h00m
+      const res = await runRoundTrip(atMs, echoed)
+      assert.equal(res.status, 'triggered')
+      assert.equal(f.queued.length, 1)
+      echoed = lastEchoedAttempt
+    }
+    assert.equal(maxSentAttempt, 63, 'Colab controller-facing continuation_attempt must clamp at 63')
+    assert.equal(echoed, 63, 'controller echoes back clamped attempt=63')
+    assert.equal(discordAlerts.length, 0, 'Day 0 (<24h) must not send authorization reminder')
+
+    // Day 1 exactly (T0 + 24h): sends 1st reminder and persists last_auth_reminder_at
+    const day1Res = await runRoundTrip(acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS, echoed)
+    assert.equal(day1Res.status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(discordAlerts.length, 1, 'Day 1 (>=24h) must send first daily reminder')
+    assert.match(discordAlerts[0], /active8-colab-auth-reminder/)
+    assert.match(discordAlerts[0], /r33-cohort-f2/)
+    assert.equal(
+      JSON.parse((await f.row(ticket.ticket_id)).metadata_json).last_auth_reminder_at,
+      new Date(acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS).toISOString(),
+    )
+
+    // Still Day 1 (T0 + 24h30m and T0 + 47h30m): must NOT send duplicate reminder within 24h
+    await runRoundTrip(acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS + 30 * 60_000, echoed)
+    await runRoundTrip(acceptedMs + 2 * ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS - 30 * 60_000, echoed)
+    assert.equal(discordAlerts.length, 1, 'same 24h window must not duplicate reminder')
+
+    // Day 2 (T0 + 48h): sends 2nd reminder
+    await runRoundTrip(acceptedMs + 2 * ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS, echoed)
+    assert.equal(discordAlerts.length, 2, 'Day 2 (>=48h) must send second daily reminder')
+
+    // Past Day 7 (T0 + 7d + 1m), while controller STILL echoes continuation_attempt=63:
+    // MUST stop cleanly with error settlement, 0 enqueue, and 7-day timeout alert!
+    const timeoutRes = await runRoundTrip(acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS + 60_000, echoed)
+    assert.equal(timeoutRes.status, 'error')
+    assert.equal(f.queued.length, 0, 'expired 7d pre-auth run must not enqueue another continuation')
+    const settled = await f.row(ticket.ticket_id)
+    assert.equal(settled.status, 'error')
+    assert.match(settled.last_error, /^active8_oof_colab_pre_auth_timeout_7d:accepted_at=2026-12-15T02:00:00\.000Z:/)
+    assert.equal(discordAlerts.length, 3, '7d timeout must send timeout alert')
+    assert.match(discordAlerts[2], /active8-colab-auth-timeout/)
+    assert.match(discordAlerts[2], /重新 trigger/)
+    for (const alert of discordAlerts) {
+      assert.doesNotMatch(alert, /route-token|totp=/i, 'alerts must never leak tokens or TOTP')
+    }
+
+    // Queue consumer also enforces 7d pre-auth timeout with 0 controller calls and safe no-op when webhook is unset
+    const queueTimeoutTicket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    await f.ops.prepare('UPDATE scheduler_execution_tickets_v1 SET accepted_at=? WHERE ticket_id=?')
+      .bind('2026-12-15 02:00:00', queueTimeoutTicket.ticket_id).run()
+    delete f.env.DISCORD_WEBHOOK_URL
+    let controllerCalls = 0
+    globalThis.fetch = async () => { controllerCalls++; return Response.json({ status: 'spawned' }) }
+    fakeNowMs = acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS + 120_000
+    await processUpdateBatch({
+      type: 'active8_oof_continuation',
+      cursor: 0,
+      triggerTime: DAY,
+      runId: queueTimeoutTicket.run_id,
+      schedulerTicketId: queueTimeoutTicket.ticket_id,
+      schedulerRunId: queueTimeoutTicket.run_id,
+      oofCadence: 'monthly',
+      oofExpectedCohortId: 'r33-cohort-f2-q',
+      oofContinuationAttempt: 64,
+      oofProducer: 'colab',
+      fullFitProducer: 'colab',
+    }, f.env, {} as any)
+    assert.equal(controllerCalls, 0, 'expired 7d pre-auth queue continuation must not call controller')
+    const qSettled = await f.row(queueTimeoutTicket.ticket_id)
+    assert.equal(qSettled.status, 'error')
+    assert.match(qSettled.last_error, /^active8_oof_colab_pre_auth_timeout_7d:/)
+  } finally {
+    Date.now = realNow
+    globalThis.fetch = prevFetch
+  }
+}))
+
+test('F1 + M3 contract: #671 r3 exact callback payloads (prep pending, OOF external pending, full-fit pending) pass without synthetic fields, and missing dispatch truth kills M3', async () => withFixture(async (f) => {
+  const recentAuth = new Date(Date.now() - 3600_000).toISOString()
+
+  // Helper building the exact metadata emitted by #671 r3 oof_materialize_job_main.py (no synthetic external_compute_pending)
+  const buildJobCallback = (
+    ticket: { ticket_id: string; run_id: string },
+    metadata: Record<string, unknown>,
+  ) => ({
+    task: 'active8-oof-monthly',
+    status: 'triggered',
+    summary: 'active8_oof_lifecycle status=pending',
+    duration_ms: 1200,
+    run_id: `job:${ticket.run_id}`,
+    attempt_id: 'exec-contract',
+    run_date: DAY,
+    scheduler_ticket_id: ticket.ticket_id,
+    scheduler_run_id: ticket.run_id,
+    metadata: {
+      oof_freshness: { status: 'not_evaluated', reason: 'pending_lifecycle' },
+      cadence: 'monthly',
+      lifecycle_status: 'pending',
+      mode: 'oof_lifecycle',
+      prep_lifecycle: {},
+      ...metadata,
+    },
+  })
+
+  // 1a. Prep pending (with cohort_id on continuation): accepted and enqueued
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: 'r33-cohort-prep',
+      continuation_attempt: 1,
+      continuation_max_attempts: 12,
+      continuation_only: false,
+      prep_lifecycle: { stage_path: 'prep/2026-12-15', cloud_compute_stopped: true },
+      dependency_retry_reason: 'awaiting_oof_snapshot',
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofProducer, 'colab')
+    assert.equal(f.queued[0].message.fullFitProducer, 'colab')
+    assert.equal((await f.row(ticket.ticket_id)).status, 'triggered')
+  }
+
+  // 1b. Prep pending (pre-cohort, cohort_id: null): accepted without settling error
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: null,
+      continuation_attempt: 0,
+      continuation_max_attempts: 12,
+      continuation_only: false,
+      prep_lifecycle: { stage_path: 'prep/2026-12-15', cloud_compute_stopped: true },
+      dependency_retry_reason: 'awaiting_oof_snapshot',
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'triggered')
+    assert.equal((await f.row(ticket.ticket_id)).status, 'triggered')
+  }
+
+  // 2. OOF external pending (no synthetic external_compute_pending key; continuation_max_attempts=64)
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: 'r33-cohort-oof',
+      continuation_attempt: 63,
+      continuation_max_attempts: 64,
+      continuation_only: true,
+      dependency_retry_reason: 'external_oof_pending',
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofProducer, 'colab')
+    assert.equal(f.queued[0].message.fullFitProducer, 'colab')
+  }
+
+  // 3a. Full-fit pending (Colab full-fit: external_full_fit_pending + authorized_at)
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: 'r33-cohort-ff-colab',
+      continuation_attempt: 5,
+      continuation_max_attempts: 64,
+      continuation_only: true,
+      dependency_retry_reason: 'external_full_fit_pending',
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+      authorized_at: recentAuth,
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofProducer, 'colab')
+    assert.equal(f.queued[0].message.fullFitProducer, 'colab')
+    assert.equal(f.queued[0].message.oofAuthorizedAt, recentAuth)
+  }
+
+  // 3b. Full-fit pending (D1 Part-1 downgrade: oof=colab, full_fit=modal, modal_full_fit_still_running)
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'modal' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: 'r33-cohort-ff-modal',
+      continuation_attempt: 5,
+      continuation_max_attempts: 64,
+      continuation_only: true,
+      dependency_retry_reason: 'modal_full_fit_still_running',
+      oof_producer: 'colab',
+      full_fit_producer: 'modal',
+      authorized_at: recentAuth,
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofProducer, 'colab')
+    assert.equal(f.queued[0].message.fullFitProducer, 'modal')
+    assert.equal(f.queued[0].message.oofAuthorizedAt, recentAuth)
+  }
+
+  // M3 negative test 1: Colab monthly ticket receives triggered callback missing both oof_producer and full_fit_producer
+  {
+    const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    f.queued.length = 0
+    const resp = await f.postCallback(buildJobCallback(ticket, {
+      cohort_id: 'r33-cohort-m3',
+      continuation_attempt: 5,
+      continuation_max_attempts: 64,
+      continuation_only: true,
+      dependency_retry_reason: 'external_full_fit_pending',
+      authorized_at: recentAuth,
+      // oof_producer and full_fit_producer intentionally missing!
+    }))
+    assert.equal(resp.status, 200)
+    assert.equal((await resp.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0)
+    const row = await f.row(ticket.ticket_id)
+    assert.equal(row.status, 'error')
+    assert.equal(row.last_error, 'active8_oof_producer_missing:dispatch_truth_required')
+  }
+
+  // M3 negative test 2: Exclusive Colab signal with no expected producers and neither actual producer (ONLY dispatch_truth_required catches this)
+  assert.throws(
+    () => reconcileActive8OofProducers({
+      cadence: 'monthly',
+      payload: { dependency_retry_reason: 'external_oof_pending' },
+      requireProducerWhenColab: true,
+      expectModalWhenUnset: false,
+    }),
+    /^Error: active8_oof_producer_missing:dispatch_truth_required$/,
+  )
+}))
+
+test('S1: daily active8 callback skips Ops D1 ticket metadata lookup (0 extra D1 SELECTs)', async () => withFixture(async (f) => {
+  const executedSqls: string[] = []
+  const origPrepare = f.ops.prepare.bind(f.ops)
+  f.ops.prepare = ((sql: string) => {
+    executedSqls.push(sql)
+    return origPrepare(sql)
+  }) as any
+
+  f.queued.length = 0
+  const resp = await f.postCallback({
+    task: 'active8-oof-daily',
+    status: 'triggered',
+    run_date: DAY,
+    run_id: 'daily-run-s1',
+    attempt_id: 'exec-1',
+    scheduler_ticket_id: 'daily-ticket-s1',
+    scheduler_run_id: 'daily-run-s1',
+    metadata: {
+      cadence: 'daily',
+      lifecycle_status: 'pending',
+      cohort_id: 'daily-cohort-s1',
+      continuation_attempt: 1,
+      continuation_max_attempts: 12,
+    },
+  })
+  assert.equal(resp.status, 200, await resp.text())
+  assert.equal(f.queued.length, 1)
+  const ticketSelects = executedSqls.filter((sql) => /SELECT[\s\S]*FROM\s+scheduler_execution_tickets_v1/i.test(sql))
+  assert.equal(ticketSelects.length, 0, `daily active8 callback must not query Ops D1 tickets: ${JSON.stringify(ticketSelects)}`)
 }))

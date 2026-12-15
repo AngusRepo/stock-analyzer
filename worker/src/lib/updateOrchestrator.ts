@@ -30,10 +30,13 @@ import {
   active8OofContinuationDelay,
 } from './active8OofContinuationPolicy'
 import {
-  earliestAuthorizedAt,
+  ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
   evaluateColabContinuationBudget,
+  formatColabPreAuthReminderMessage,
+  formatColabPreAuthTimeoutMessage,
   isActive8OofColabFailClosedError,
   isColabProducerSelection,
+  latestAuthorizedAt,
   parseAuthorizedAtIsoUtc,
   parseOptionalActive8OofProducer,
   parseTicketProducerMetadata,
@@ -79,6 +82,7 @@ import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCo
 import { writeSystemLog } from './notify'
 import {
   claimOperatorAlertKeys,
+  operatorAlertDelivered,
   recordOperatorAlertNotSent,
   recordOperatorAlertResult,
   sendOperatorAlertBestEffort,
@@ -168,6 +172,7 @@ export function planActive8OofColabContinuationCollisionRetry(
   currentAttempt: number,
   authorizedAt: string | null | undefined,
   nowMs?: number,
+  acceptedAt?: string | null | undefined,
 ): { attempt: number; delaySeconds: number } | null {
   const normalized = String(summary ?? '').trim()
   if (
@@ -180,7 +185,7 @@ export function planActive8OofColabContinuationCollisionRetry(
     throw new Error(`active8_oof_colab_attempt_invalid:${currentAttempt}`)
   }
   const nextAttempt = currentAttempt + 1
-  const budget = evaluateColabContinuationBudget({ authorizedAt, nowMs, attempt: nextAttempt })
+  const budget = evaluateColabContinuationBudget({ authorizedAt, acceptedAt, nowMs, attempt: nextAttempt })
   if (!budget.allowed) {
     throw new Error(budget.reason)
   }
@@ -4125,16 +4130,16 @@ export async function processUpdateBatch(
         run_id: schedulerRunId, run_date: runDate,
       })
     }
-    let owner: { ticket_id: string; status: string; metadata_json?: string | null } | null = null
+    let owner: { ticket_id: string; status: string; metadata_json?: string | null; accepted_at?: string | null } | null = null
     if (schedulerTicketId) {
       // Validate ownership before creating external work. Settlement after
       // dispatch is too late, and pending/spawned results do not settle here.
       owner = await databaseForDataDomain(env, 'ops').prepare(`
-        SELECT ticket_id, status, metadata_json FROM scheduler_execution_tickets_v1
+        SELECT ticket_id, status, metadata_json, accepted_at FROM scheduler_execution_tickets_v1
          WHERE ticket_id=? AND run_id=? AND business_date=? AND task=?
          LIMIT 1
       `).bind(schedulerTicketId, schedulerRunId, runDate, `active8-oof-${cadence}`)
-        .first<{ ticket_id: string; status: string; metadata_json?: string | null }>()
+        .first<{ ticket_id: string; status: string; metadata_json?: string | null; accepted_at?: string | null }>()
       if (!owner) throw new Error('active8_oof_continuation_scheduler_identity_mismatch')
       // Delayed collision retries may arrive after this exact job callback finished.
       // A completed ticket must never dispatch the same durable work again.
@@ -4143,9 +4148,11 @@ export async function processUpdateBatch(
     let effectiveOofProducer: Active8OofProducer | undefined
     let effectiveFullFitProducer: Active8OofProducer | undefined
     let effectiveAuthorizedAt: string | null = null
+    let ticketLastAuthReminderAt: string | null = null
     let isColabCohort = false
     try {
       const ticketMeta = parseTicketProducerMetadata(owner?.metadata_json)
+      ticketLastAuthReminderAt = ticketMeta.lastAuthReminderAt
       const msgOofProducer = parseOptionalActive8OofProducer(msg.oofProducer, 'oofProducer')
       const msgFullFitProducer = parseOptionalActive8OofProducer(msg.fullFitProducer, 'fullFitProducer')
       const msgAuthorizedAt = parseAuthorizedAtIsoUtc(msg.oofAuthorizedAt, 'oofAuthorizedAt')
@@ -4181,7 +4188,7 @@ export async function processUpdateBatch(
       }
       effectiveOofProducer = msgOofProducer ?? ticketMeta.oofProducer
       effectiveFullFitProducer = msgFullFitProducer ?? ticketMeta.fullFitProducer
-      effectiveAuthorizedAt = earliestAuthorizedAt(ticketMeta.authorizedAt, msgAuthorizedAt)
+      effectiveAuthorizedAt = latestAuthorizedAt(ticketMeta.authorizedAt, msgAuthorizedAt)
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       if (!isActive8OofColabFailClosedError(reason)) throw error
@@ -4189,13 +4196,60 @@ export async function processUpdateBatch(
       return
     }
     if (isColabCohort) {
+      const nowMs = Date.now()
       const colabBudget = evaluateColabContinuationBudget({
         authorizedAt: effectiveAuthorizedAt,
+        acceptedAt: owner?.accepted_at,
+        lastAuthReminderAt: ticketLastAuthReminderAt,
+        nowMs,
         attempt,
       })
       if (!colabBudget.allowed) {
         await settleColabTerminalError(colabBudget.reason)
+        if (colabBudget.preAuthTimedOut && colabBudget.acceptedAt && colabBudget.elapsedMs !== null) {
+          await sendOperatorAlertBestEffort(
+            env,
+            'active8-colab-auth-timeout',
+            formatColabPreAuthTimeoutMessage({
+              cohortId: expectedCohortId,
+              ticketId: schedulerTicketId,
+              runDate,
+              acceptedAt: colabBudget.acceptedAt,
+              elapsedMs: colabBudget.elapsedMs,
+            }),
+          )
+        }
         return
+      }
+      if (
+        colabBudget.preAuthReminderDue
+        && colabBudget.acceptedAt
+        && colabBudget.elapsedMs !== null
+        && colabBudget.remainingMs !== null
+      ) {
+        const reminderResult = await sendOperatorAlertBestEffort(
+          env,
+          'active8-colab-auth-reminder',
+          formatColabPreAuthReminderMessage({
+            cohortId: expectedCohortId,
+            ticketId: schedulerTicketId,
+            runDate,
+            acceptedAt: colabBudget.acceptedAt,
+            elapsedMs: colabBudget.elapsedMs,
+            remainingMs: colabBudget.remainingMs,
+          }),
+        )
+        if (
+          (operatorAlertDelivered(reminderResult) || reminderResult === 'not_sent:no_channel_configured')
+          && schedulerTicketId
+          && schedulerRunId
+        ) {
+          await databaseForDataDomain(env, 'ops').prepare(`
+            UPDATE scheduler_execution_tickets_v1
+               SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
+             WHERE ticket_id=? AND run_id=?
+          `).bind(new Date(nowMs).toISOString(), schedulerTicketId, schedulerRunId).run()
+        }
       }
     } else if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {
       throw new Error(`active8_oof_continuation_exhausted:${cadence}:${runDate}:${attempt}`)
@@ -4251,11 +4305,30 @@ export async function processUpdateBatch(
     let collisionRetry: { attempt: number; delaySeconds: number } | null
     if (isColabCohort) {
       try {
-        collisionRetry = planActive8OofColabContinuationCollisionRetry(summary, attempt, effectiveAuthorizedAt)
+        collisionRetry = planActive8OofColabContinuationCollisionRetry(
+          summary,
+          attempt,
+          effectiveAuthorizedAt,
+          Date.now(),
+          owner?.accepted_at,
+        )
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         if (!isActive8OofColabFailClosedError(reason)) throw error
         await settleColabTerminalError(reason)
+        if (reason.startsWith('active8_oof_colab_pre_auth_timeout_7d:') && owner?.accepted_at) {
+          await sendOperatorAlertBestEffort(
+            env,
+            'active8-colab-auth-timeout',
+            formatColabPreAuthTimeoutMessage({
+              cohortId: expectedCohortId,
+              ticketId: schedulerTicketId,
+              runDate,
+              acceptedAt: owner.accepted_at,
+              elapsedMs: ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
+            }),
+          )
+        }
         return
       }
     } else {

@@ -4,10 +4,10 @@ import { publishedAlphaModelOrder } from './alphaModelRoster'
 import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS } from './active8OofContinuationPolicy'
 import {
   assertActive8OofProducerCadenceAllowed,
-  earliestAuthorizedAt,
   evaluateColabContinuationBudget,
   extractAuthorizedAtFromPayload,
   isColabProducerSelection,
+  latestAuthorizedAt,
   parseAuthorizedAtIsoUtc,
   parseOptionalActive8OofProducer,
   reconcileActive8OofProducers,
@@ -631,7 +631,7 @@ export async function runActive8OofLifecycle(
     requireProducerWhenColab: !isPreDispatchAck,
     expectModalWhenUnset: true,
   })
-  const resolvedAuthorizedAt = earliestAuthorizedAt(
+  const resolvedAuthorizedAt = latestAuthorizedAt(
     requestedAuthorizedAt,
     extractAuthorizedAtFromPayload(data),
   )

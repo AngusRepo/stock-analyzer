@@ -13,11 +13,17 @@
 //   - Nested fallback locations: `external_heartbeat.{authorized_at,external_authorized_at}`,
 //     `dispatch.{authorized_at,external_authorized_at}`,
 //     `full_fit_dispatch.{authorized_at,external_authorized_at}`
-// - Colab continuation cap:
-//   - Waiting before Wei authorization (`authorized_at` absent/null) does NOT burn the 36h compute budget
-//     (bounded only by a 14-day pre-auth safety ceiling so forgotten runs cannot loop forever).
-//   - Once `authorized_at` is present, wall-clock elapsed time strictly > 36 hours terminates
-//     continuation with explicit `active8_oof_colab_post_auth_timeout_36h:...` error.
+// - Colab continuation cap (Wei 2026-12-15 AQ decisions):
+//   - Waiting before Wei authorization (`authorized_at` absent/null) does NOT burn the 36h compute budget,
+//     and is bounded by a 7-day wall-clock timer from ticket `accepted_at` (never by attempt count,
+//     since controller-facing attempts are clamped to <= 63).
+//   - Starting on Day 1 (>= 24h from `accepted_at`) while still awaiting authorization, the Worker sends
+//     at most one operator reminder every 24h (tracked via `metadata_json.last_auth_reminder_at`).
+//   - If still unauthorized after 7 days, continuation stops cleanly (ticket settled to `error`, 0 enqueues)
+//     and alerts Wei to re-trigger.
+//   - Once `authorized_at` is present, latest-wins semantics apply: re-authorizing on resume or full-fit
+//     resets the 36h window from the newest valid `authorized_at`; wall-clock elapsed time strictly > 36h
+//     terminates continuation with explicit `active8_oof_colab_post_auth_timeout_36h:...` error.
 // - Modal continuation cap remains unchanged at 64 x 30 min (`ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS`).
 
 export type Active8OofProducer = 'modal' | 'colab'
@@ -27,13 +33,17 @@ export const ACTIVE8_OOF_VALID_PRODUCERS = ['modal', 'colab'] as const
 export const ACTIVE8_OOF_COLAB_POST_AUTH_CAP_HOURS = 36
 export const ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS = ACTIVE8_OOF_COLAB_POST_AUTH_CAP_HOURS * 60 * 60 * 1000
 
-// 14 days at 30-minute polling intervals: keeps pre-auth waiting non-burning across weekends/holidays
-// while preventing an abandoned un-authorized run from polling forever.
-export const ACTIVE8_OOF_COLAB_PRE_AUTH_SAFETY_MAX_ATTEMPTS = 672
+export const ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_DAYS = 7
+export const ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS = ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_DAYS * 24 * 60 * 60 * 1000
+
+export const ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_HOURS = 24
+export const ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS =
+  ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_HOURS * 60 * 60 * 1000
 
 export const ACTIVE8_OOF_AUTHORIZED_AT_FIELDS = ['authorized_at', 'external_authorized_at'] as const
 
 const ISO_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i
+const SQLITE_UTC_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -120,19 +130,44 @@ export function parseAuthorizedAtIsoUtc(raw: unknown, fieldName = 'authorized_at
   return new Date(parsedMs).toISOString()
 }
 
-export function earliestAuthorizedAt(...values: Array<unknown>): string | null {
-  let earliestMs: number | null = null
-  let earliestIso: string | null = null
+export function parseAcceptedAtUtc(
+  raw: unknown,
+  fieldName = 'accepted_at',
+): { iso: string; ms: number } | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'string') {
+    throw new Error(`active8_oof_colab_pre_auth_accepted_at_invalid:${fieldName}`)
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  let normalizedInput: string
+  if (ISO_UTC_TIMESTAMP_RE.test(trimmed)) {
+    normalizedInput = trimmed
+  } else if (SQLITE_UTC_TIMESTAMP_RE.test(trimmed)) {
+    normalizedInput = `${trimmed.replace(' ', 'T')}Z`
+  } else {
+    throw new Error(`active8_oof_colab_pre_auth_accepted_at_invalid:${fieldName}:${trimmed}`)
+  }
+  const parsedMs = Date.parse(normalizedInput)
+  if (!Number.isFinite(parsedMs)) {
+    throw new Error(`active8_oof_colab_pre_auth_accepted_at_invalid:${fieldName}:${trimmed}`)
+  }
+  return { iso: new Date(parsedMs).toISOString(), ms: parsedMs }
+}
+
+export function latestAuthorizedAt(...values: Array<unknown>): string | null {
+  let latestMs: number | null = null
+  let latestIso: string | null = null
   for (const value of values) {
     const parsed = parseAuthorizedAtIsoUtc(value)
     if (!parsed) continue
     const ms = Date.parse(parsed)
-    if (earliestMs === null || ms < earliestMs) {
-      earliestMs = ms
-      earliestIso = parsed
+    if (latestMs === null || ms > latestMs) {
+      latestMs = ms
+      latestIso = parsed
     }
   }
-  return earliestIso
+  return latestIso
 }
 
 export function extractAuthorizedAtFromPayload(
@@ -155,18 +190,18 @@ export function extractAuthorizedAtFromPayload(
     ['full_fit_dispatch.external_authorized_at', fullFit?.external_authorized_at],
   ]
 
-  let earliestMs: number | null = null
-  let earliestIso: string | null = null
+  let latestMs: number | null = null
+  let latestIso: string | null = null
   for (const [field, raw] of candidates) {
     const parsed = parseAuthorizedAtIsoUtc(raw, field)
     if (!parsed) continue
     const ms = Date.parse(parsed)
-    if (earliestMs === null || ms < earliestMs) {
-      earliestMs = ms
-      earliestIso = parsed
+    if (latestMs === null || ms > latestMs) {
+      latestMs = ms
+      latestIso = parsed
     }
   }
-  return earliestIso
+  return latestIso
 }
 
 export function hasExclusiveColabSignal(
@@ -363,12 +398,17 @@ export interface ColabContinuationBudgetDecision {
   phase: 'awaiting_authorization' | 'post_authorization' | 'rejected'
   reason?: string
   authorizedAt: string | null
+  acceptedAt: string | null
   elapsedMs: number | null
   remainingMs: number | null
+  preAuthReminderDue: boolean
+  preAuthTimedOut: boolean
 }
 
 export function evaluateColabContinuationBudget(input: {
   authorizedAt: string | null | undefined
+  acceptedAt?: string | null | undefined
+  lastAuthReminderAt?: string | null | undefined
   nowMs?: number
   attempt: number
 }): ColabContinuationBudgetDecision {
@@ -378,32 +418,91 @@ export function evaluateColabContinuationBudget(input: {
       phase: 'rejected',
       reason: `active8_oof_colab_attempt_invalid:${input.attempt}`,
       authorizedAt: null,
+      acceptedAt: null,
       elapsedMs: null,
       remainingMs: null,
+      preAuthReminderDue: false,
+      preAuthTimedOut: false,
     }
   }
+  const nowMs = input.nowMs ?? Date.now()
   const normalizedAuth = parseAuthorizedAtIsoUtc(input.authorizedAt)
   if (!normalizedAuth) {
-    if (input.attempt > ACTIVE8_OOF_COLAB_PRE_AUTH_SAFETY_MAX_ATTEMPTS) {
+    let parsedAccepted: { iso: string; ms: number } | null
+    try {
+      parsedAccepted = parseAcceptedAtUtc(input.acceptedAt, 'accepted_at')
+    } catch (error) {
       return {
         allowed: false,
         phase: 'rejected',
-        reason: `active8_oof_colab_pre_auth_safety_exhausted:attempt=${input.attempt}`,
+        reason: error instanceof Error ? error.message : 'active8_oof_colab_pre_auth_accepted_at_invalid',
         authorizedAt: null,
+        acceptedAt: null,
         elapsedMs: null,
-        remainingMs: null,
+        remainingMs: 0,
+        preAuthReminderDue: false,
+        preAuthTimedOut: false,
       }
     }
+    if (!parsedAccepted) {
+      return {
+        allowed: false,
+        phase: 'rejected',
+        reason: 'active8_oof_colab_pre_auth_accepted_at_missing',
+        authorizedAt: null,
+        acceptedAt: null,
+        elapsedMs: null,
+        remainingMs: 0,
+        preAuthReminderDue: false,
+        preAuthTimedOut: false,
+      }
+    }
+    const elapsedPreAuthMs = nowMs - parsedAccepted.ms
+    if (elapsedPreAuthMs > ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS) {
+      return {
+        allowed: false,
+        phase: 'rejected',
+        reason: `active8_oof_colab_pre_auth_timeout_7d:accepted_at=${parsedAccepted.iso}:elapsed_ms=${Math.round(elapsedPreAuthMs)}`,
+        authorizedAt: null,
+        acceptedAt: parsedAccepted.iso,
+        elapsedMs: elapsedPreAuthMs,
+        remainingMs: 0,
+        preAuthReminderDue: false,
+        preAuthTimedOut: true,
+      }
+    }
+    const normalizedLastReminder = parseAuthorizedAtIsoUtc(
+      input.lastAuthReminderAt,
+      'last_auth_reminder_at',
+    )
+    const elapsedSinceReminderMs = normalizedLastReminder
+      ? nowMs - Date.parse(normalizedLastReminder)
+      : null
+    const preAuthReminderDue = (
+      elapsedPreAuthMs >= ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS
+      && (
+        elapsedSinceReminderMs === null
+        || elapsedSinceReminderMs >= ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS
+      )
+    )
     return {
       allowed: true,
       phase: 'awaiting_authorization',
       authorizedAt: null,
-      elapsedMs: null,
-      remainingMs: ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS,
+      acceptedAt: parsedAccepted.iso,
+      elapsedMs: elapsedPreAuthMs,
+      remainingMs: ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS - Math.max(0, elapsedPreAuthMs),
+      preAuthReminderDue,
+      preAuthTimedOut: false,
     }
   }
 
-  const nowMs = input.nowMs ?? Date.now()
+  let parsedAcceptedIso: string | null = null
+  try {
+    parsedAcceptedIso = parseAcceptedAtUtc(input.acceptedAt, 'accepted_at')?.iso ?? null
+  } catch {
+    parsedAcceptedIso = null
+  }
   const elapsedMs = nowMs - Date.parse(normalizedAuth)
   if (elapsedMs > ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS) {
     return {
@@ -411,26 +510,65 @@ export function evaluateColabContinuationBudget(input: {
       phase: 'rejected',
       reason: `active8_oof_colab_post_auth_timeout_36h:authorized_at=${normalizedAuth}:elapsed_ms=${Math.round(elapsedMs)}`,
       authorizedAt: normalizedAuth,
+      acceptedAt: parsedAcceptedIso,
       elapsedMs,
       remainingMs: 0,
+      preAuthReminderDue: false,
+      preAuthTimedOut: false,
     }
   }
   return {
     allowed: true,
     phase: 'post_authorization',
     authorizedAt: normalizedAuth,
+    acceptedAt: parsedAcceptedIso,
     elapsedMs,
     remainingMs: ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS - Math.max(0, elapsedMs),
+    preAuthReminderDue: false,
+    preAuthTimedOut: false,
   }
+}
+
+export function formatColabPreAuthReminderMessage(input: {
+  cohortId?: string | null
+  ticketId?: string | null
+  runDate?: string | null
+  acceptedAt: string
+  elapsedMs: number
+  remainingMs: number
+}): string {
+  const waitedDays = (Math.max(0, input.elapsedMs) / (24 * 60 * 60 * 1000)).toFixed(1)
+  const remainingHours = Math.max(0, Math.ceil(input.remainingMs / (60 * 60 * 1000)))
+  const remainingDays = (Math.max(0, input.remainingMs) / (24 * 60 * 60 * 1000)).toFixed(1)
+  return [
+    `Active-8 月訓（Colab）尚未完成授權提醒：已等待 ${waitedDays} 天，剩餘約 ${remainingDays} 天（${remainingHours}h，上限 ${ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_DAYS} 天）。請完成 Colab 授權以開始運算。`,
+    `cohort=${input.cohortId || '-'} ticket=${input.ticketId || '-'} run_date=${input.runDate || '-'} accepted_at=${input.acceptedAt}`,
+  ].join('\n')
+}
+
+export function formatColabPreAuthTimeoutMessage(input: {
+  cohortId?: string | null
+  ticketId?: string | null
+  runDate?: string | null
+  acceptedAt: string
+  elapsedMs: number
+}): string {
+  const waitedDays = (Math.max(0, input.elapsedMs) / (24 * 60 * 60 * 1000)).toFixed(1)
+  return [
+    `Active-8 月訓（Colab）等待授權已超過 ${ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_DAYS} 天（已等待 ${waitedDays} 天），已停止輪詢並將 ticket 結案為 error。如需執行請重新 trigger。`,
+    `cohort=${input.cohortId || '-'} ticket=${input.ticketId || '-'} run_date=${input.runDate || '-'} accepted_at=${input.acceptedAt}`,
+  ].join('\n')
 }
 
 export function parseTicketProducerMetadata(metadataJson: string | null | undefined): {
   oofProducer?: Active8OofProducer
   fullFitProducer?: Active8OofProducer
   authorizedAt: string | null
+  lastAuthReminderAt: string | null
+  reauthorizedCount: number
 } {
   if (!metadataJson || !metadataJson.trim()) {
-    return { authorizedAt: null }
+    return { authorizedAt: null, lastAuthReminderAt: null, reauthorizedCount: 0 }
   }
   let parsed: unknown
   try {
@@ -439,11 +577,23 @@ export function parseTicketProducerMetadata(metadataJson: string | null | undefi
     throw new Error('active8_oof_ticket_metadata_corrupt')
   }
   const rec = asRecord(parsed)
-  if (!rec) return { authorizedAt: null }
+  if (!rec) return { authorizedAt: null, lastAuthReminderAt: null, reauthorizedCount: 0 }
   const oofProducer = parseOptionalActive8OofProducer(rec.oof_producer, 'ticket.oof_producer')
   const fullFitProducer = parseOptionalActive8OofProducer(rec.full_fit_producer, 'ticket.full_fit_producer')
-  const authorizedAt = earliestAuthorizedAt(rec.authorized_at, rec.external_authorized_at)
-  return { oofProducer, fullFitProducer, authorizedAt }
+  const authorizedAt = latestAuthorizedAt(rec.authorized_at, rec.external_authorized_at)
+  const lastAuthReminderAt = parseAuthorizedAtIsoUtc(
+    rec.last_auth_reminder_at,
+    'ticket.last_auth_reminder_at',
+  )
+  const rawReauthCount = rec.reauthorized_count
+  const reauthorizedCount = (
+    typeof rawReauthCount === 'number'
+    && Number.isInteger(rawReauthCount)
+    && rawReauthCount >= 0
+  )
+    ? rawReauthCount
+    : 0
+  return { oofProducer, fullFitProducer, authorizedAt, lastAuthReminderAt, reauthorizedCount }
 }
 
 export function isActive8OofColabFailClosedError(reason: string): boolean {

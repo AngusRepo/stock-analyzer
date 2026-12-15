@@ -5,16 +5,19 @@ import {
   active8OofContinuationDelay,
 } from '../lib/active8OofContinuationPolicy'
 import {
-  earliestAuthorizedAt,
   evaluateColabContinuationBudget,
   extractAuthorizedAtFromPayload,
+  formatColabPreAuthReminderMessage,
+  formatColabPreAuthTimeoutMessage,
   hasExclusiveColabSignal,
   isActive8OofColabFailClosedError,
   isColabProducerSelection,
+  latestAuthorizedAt,
   parseTicketProducerMetadata,
   reconcileActive8OofProducers,
   type Active8OofProducer,
 } from '../lib/active8OofProducerPolicy'
+import { operatorAlertDelivered, sendOperatorAlertBestEffort } from '../lib/operatorAlert'
 import type { Bindings, Variables } from '../types'
 import { hasServiceToken, requireAdminOrServiceToken } from '../lib/auth'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
@@ -997,7 +1000,14 @@ async function handleSchedulerCallback(c: any) {
     const lifecycleStatus = String(callbackMetadata?.lifecycle_status ?? '').toLowerCase()
     const expectedCohortId = String(callbackMetadata?.cohort_id ?? '').trim()
     let storedTicketFound = false
-    let storedTicketMeta: { oofProducer?: Active8OofProducer; fullFitProducer?: Active8OofProducer; authorizedAt: string | null } = { authorizedAt: null }
+    let storedTicketAcceptedAt: string | null = null
+    let storedTicketMeta: {
+      oofProducer?: Active8OofProducer
+      fullFitProducer?: Active8OofProducer
+      authorizedAt: string | null
+      lastAuthReminderAt: string | null
+      reauthorizedCount: number
+    } = { authorizedAt: null, lastAuthReminderAt: null, reauthorizedCount: 0 }
     let colabProducerRejected = false
     let resolvedOofProducer: Active8OofProducer | undefined
     let resolvedFullFitProducer: Active8OofProducer | undefined
@@ -1011,14 +1021,17 @@ async function handleSchedulerCallback(c: any) {
         : 'daily'
 
     try {
-      if (callbackSchedulerTicketId && callbackSchedulerRunId) {
+      // S1: Colab is monthly-only; skip Ops D1 ticket lookup on daily/weekly callbacks so daily path stays 100% identical to main.
+      if (callbackCadence === 'monthly' && callbackSchedulerTicketId && callbackSchedulerRunId) {
         const ticketRow = await databaseForDataDomain(c.env, 'ops').prepare(`
-          SELECT metadata_json FROM scheduler_execution_tickets_v1
+          SELECT metadata_json, accepted_at FROM scheduler_execution_tickets_v1
            WHERE ticket_id=? AND run_id=?
            LIMIT 1
-        `).bind(callbackSchedulerTicketId, callbackSchedulerRunId).first<{ metadata_json: string | null }>()
+        `).bind(callbackSchedulerTicketId, callbackSchedulerRunId)
+          .first<{ metadata_json: string | null; accepted_at: string | null }>()
         if (ticketRow) {
           storedTicketFound = true
+          storedTicketAcceptedAt = ticketRow.accepted_at ?? null
           storedTicketMeta = parseTicketProducerMetadata(ticketRow.metadata_json)
         }
       }
@@ -1047,9 +1060,14 @@ async function handleSchedulerCallback(c: any) {
         resolvedOofProducer = reconciled.oofProducer
         resolvedFullFitProducer = reconciled.fullFitProducer
         isColabCohort = reconciled.isColab
-        resolvedAuthorizedAt = earliestAuthorizedAt(
+        resolvedAuthorizedAt = latestAuthorizedAt(
           storedTicketMeta.authorizedAt,
           extractAuthorizedAtFromPayload(metaObj),
+        )
+        const isReauthorization = Boolean(
+          resolvedAuthorizedAt
+          && storedTicketMeta.authorizedAt
+          && Date.parse(resolvedAuthorizedAt) > Date.parse(storedTicketMeta.authorizedAt),
         )
         if (
           isColabCohort
@@ -1076,6 +1094,10 @@ async function handleSchedulerCallback(c: any) {
           if (resolvedAuthorizedAt) {
             setSql = `json_set(${setSql},'$.authorized_at',?)`
             binds.push(resolvedAuthorizedAt)
+          }
+          if (isReauthorization) {
+            setSql = `json_set(${setSql},'$.reauthorized_count',?)`
+            binds.push(storedTicketMeta.reauthorizedCount + 1)
           }
           await opsDb.prepare(`
             UPDATE scheduler_execution_tickets_v1
@@ -1116,15 +1138,63 @@ async function handleSchedulerCallback(c: any) {
         || hasExclusiveColabSignal(metaObj)
       )
       const nextAttempt = continuationAttempt + 1
+      const nowMs = Date.now()
       const colabBudget = evaluateColabContinuationBudget({
         authorizedAt: resolvedAuthorizedAt,
+        acceptedAt: storedTicketAcceptedAt,
+        lastAuthReminderAt: storedTicketMeta.lastAuthReminderAt,
+        nowMs,
         attempt: nextAttempt,
       })
       if (!colabBudget.allowed) {
         body.status = 'error'
         body.error = colabBudget.reason
         body.summary = `${String(body.summary ?? '')} ${colabBudget.reason}`.trim()
+        if (colabBudget.preAuthTimedOut && colabBudget.acceptedAt && colabBudget.elapsedMs !== null) {
+          await sendOperatorAlertBestEffort(
+            c.env,
+            'active8-colab-auth-timeout',
+            formatColabPreAuthTimeoutMessage({
+              cohortId: expectedCohortId,
+              ticketId: callbackSchedulerTicketId,
+              runDate: callbackRunDate,
+              acceptedAt: colabBudget.acceptedAt,
+              elapsedMs: colabBudget.elapsedMs,
+            }),
+          )
+        }
       } else if (isColabComputeWait || continuationAttempt < continuationMaxAttempts) {
+        if (
+          colabBudget.preAuthReminderDue
+          && colabBudget.acceptedAt
+          && colabBudget.elapsedMs !== null
+          && colabBudget.remainingMs !== null
+        ) {
+          const reminderResult = await sendOperatorAlertBestEffort(
+            c.env,
+            'active8-colab-auth-reminder',
+            formatColabPreAuthReminderMessage({
+              cohortId: expectedCohortId,
+              ticketId: callbackSchedulerTicketId,
+              runDate: callbackRunDate,
+              acceptedAt: colabBudget.acceptedAt,
+              elapsedMs: colabBudget.elapsedMs,
+              remainingMs: colabBudget.remainingMs,
+            }),
+          )
+          if (
+            (operatorAlertDelivered(reminderResult) || reminderResult === 'not_sent:no_channel_configured')
+            && storedTicketFound
+            && callbackSchedulerTicketId
+            && callbackSchedulerRunId
+          ) {
+            await databaseForDataDomain(c.env, 'ops').prepare(`
+              UPDATE scheduler_execution_tickets_v1
+                 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
+               WHERE ticket_id=? AND run_id=?
+            `).bind(new Date(nowMs).toISOString(), callbackSchedulerTicketId, callbackSchedulerRunId).run()
+          }
+        }
         await c.env.UPDATE_QUEUE.send({
           type: 'active8_oof_continuation',
           cursor: 0,

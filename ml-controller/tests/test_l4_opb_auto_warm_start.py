@@ -867,3 +867,41 @@ def test_tool_and_nightly_write_the_same_rows_without_stubs(monkeypatch, tmp_pat
                          bucket=Bucket())
     changed = ledger(other)
     assert len(changed) == len(rows) and changed != rows
+
+
+def test_t10_auto_warm_start_and_run_receipt_persist_membership_match_dates():
+    """T10 (board#540 SA 12/13 Q-B, kills Mutation 8): membership_match_dates recorded in auto_warm_start & warm_start_json."""
+    from datetime import datetime, timezone
+
+    # 1) Early-exit receipt carries membership_match_dates == [].
+    early = warm.auto_warm_start(
+        {'l4Distribution': live()}, '2026-11-20',
+        clients={'paper': paper([('2026-11-20', NEW)]),
+                 'learning': SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql'),
+                 'market': Calendar()},
+    )
+    assert early['status'] == 'skipped' and early['membership_match_dates'] == []
+
+    # 2) Mixed materialized days: only pool_proof == 'membership_match' enters sorted membership_match_dates.
+    learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql').apply(
+        'learning/0077_l4_opb_arm_replay_runs_warm_start.sql')
+    plans_client = paper([('2026-11-10', OLD), ('2026-11-12', OLD), ('2026-11-18', OLD), ('2026-11-20', NEW)])
+
+    def fake_book(*, day, **kw):
+        proof = 'membership_match' if day in ('2026-11-10', '2026-11-12') else 'recorded_run'
+        return {'status': 'materialized', 'rows': 10, 'pool_proof': proof}
+
+    out = run(live(), plans_client, learning, fake_book, through='2026-11-20')
+    assert out['status'] == 'ok' and out['booked_days'] == 3
+    assert out['membership_match_dates'] == ['2026-11-10', '2026-11-12']
+
+    # 3) write_run_receipt persists membership_match_dates into l4_opb_arm_replay_runs_v1.warm_start_json.
+    at = datetime(2026, 11, 20, 15, tzinfo=timezone.utc)
+    dispatch.write_run_receipt(
+        learning, business_date='2026-11-20', execution_id='e-t10/warm_start',
+        result={'status': 'ok', 'progress': 4, 'failed_dates': [], 'deferred_dates': []},
+        warm=out, now=at,
+    )
+    rows = _receipts(learning, '2026-11-20')
+    body = json.loads(rows[-1]['warm_start_json'])
+    assert body['membership_match_dates'] == ['2026-11-10', '2026-11-12']

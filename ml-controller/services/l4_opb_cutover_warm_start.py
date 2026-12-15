@@ -30,7 +30,7 @@ import logging
 import numpy as np
 
 from services.r33_crossfit_serving import fit_hinge, hinge_value
-from services.r33_ensemble import EVIDENCE_KEY, validate_ensemble
+from services.r33_ensemble import EVIDENCE_KEY, r33_artifact_id, validate_ensemble
 from services.r33_isotonic_calibration import checksum, pool_scores
 from services.r33_rank_pool import (IDENTITY_FIELDS, POOL_SOURCE, SNAPSHOT_SCHEMA, _evidence, _matrix, _outside_z,
                                     validate_rank_pool)
@@ -262,8 +262,34 @@ def redecide_liquidity(recommendations, *, day, pool_symbols, payloads, alpha_po
     return pool
 
 
+def _is_r33_identity(l3_identity) -> bool:
+    """True when `l3_identity` is an R33 roster identity (same derivation as ensemble_v2/paired_nav)."""
+    return (isinstance(l3_identity, dict)
+            and bool(l3_identity.get('cohort_id'))
+            and bool(l3_identity.get('payload_checksum'))
+            and l3_identity.get('artifact_id') == r33_artifact_id(l3_identity))
+
+
+def load_latest_pool(ops_query, day: str) -> tuple[list[str], dict]:
+    """Latest final_selection L2 pool for `day` (same latest-(created_at, run_id) rule as load_l2_pool)."""
+    from services.r33_calibration_job import load_l2_pool
+    seen: list[dict] = []
+
+    def recording(sql, params):
+        rows = ops_query(sql, params)
+        seen.extend(rows)
+        return rows
+
+    pool, receipt = load_l2_pool(recording, start=day, end=day)
+    members = pool.get(day)
+    if not members:
+        raise ValueError('r33_rank_pool_empty')
+    latest = max((str(r['created_at']), str(r['run_id'])) for r in seen if r['date'] == day)[1]
+    return sorted(members), dict(receipt, signal_date=day, screener_run_id=latest)
+
+
 def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
-                    round_trip_cost=None, market_query=None, load_pool=None):
+                    round_trip_cost=None, market_query=None, load_pool=None, load_latest=None):
     """runtime/recommendations of the frozen day -> the same day under the new L3.
 
     The rank pool is built against the frozen day's own holdings, and the frozen
@@ -272,25 +298,53 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
     alphaFramework after the switch; round_trip_cost from its fees), and low-liquidity
     skips under the relative ban over that L2 pool (market_query reads its volumes).
     `load_pool(screener_run_id)` instead of `pool` loads that run from the frozen runtime
-    itself, so the day's snapshot is read once (by the replay), not once more for the run id."""
+    itself, so the day's snapshot is read once (by the replay), not once more for the run id.
+    For pre-R33 days (frozen runtime lacks `r33_rank_pool` and `l3_identity` is not R33),
+    `load_latest()` loads the day's latest final_selection L2 pool and proves strict set
+    equality (`universe == members`) without relaxing R33 or leakage guards."""
     if market_query is None:
         raise ValueError('l4_opb_warm_start_liquidity_volumes_unavailable')
-    if (pool is None) == (load_pool is None):
+    if (pool is None) == (load_pool is None and load_latest is None):
         raise ValueError('l4_opb_warm_start_pool_source_invalid')
+
     def apply(runtime, recommendations):
-        nonlocal pool
-        if pool is None:
-            run_id = (runtime.get('r33_rank_pool') or {}).get('screener_run_id')
-            if not run_id:
+        apply.pool_proof = None
+        frozen_pool = runtime.get('r33_rank_pool')
+        if frozen_pool is None and not _is_r33_identity(runtime.get('l3_identity')):
+            if runtime.get('signal_date') != day:
                 raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
-            pool = load_pool(run_id)
-        holdings = [h['symbol'] for h in runtime['account']['holdings']]
-        snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=pool, holdings=holdings, ensemble=ensemble,
-                                            l3_identity=l3_identity, curve=curve, ehat_receipt=ehat_receipt)
-        frozen_pool = runtime.get('r33_rank_pool') or {}
-        if (runtime['signal_date'] != day or frozen_pool.get('screener_run_id') != snapshot['screener_run_id']
-                or frozen_pool.get('pool_membership_sha256') != snapshot['pool_membership_sha256']):
-            raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+            active_pool = pool
+            if active_pool is None:
+                if load_latest is None:
+                    raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+                active_pool = load_latest()
+            if any(not isinstance(r, dict) or not r.get('symbol') for r in recommendations):
+                raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+            members = set(active_pool[0])
+            universe = {r['symbol'] for r in recommendations}
+            if universe != members:
+                raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+            holdings = [h['symbol'] for h in runtime['account']['holdings']]
+            snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=active_pool, holdings=holdings,
+                                                ensemble=ensemble, l3_identity=l3_identity, curve=curve,
+                                                ehat_receipt=ehat_receipt)
+            pool_proof = 'membership_match'
+        else:
+            active_pool = pool
+            if active_pool is None:
+                run_id = (frozen_pool or {}).get('screener_run_id')
+                if not run_id or load_pool is None:
+                    raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+                active_pool = load_pool(run_id)
+            holdings = [h['symbol'] for h in runtime['account']['holdings']]
+            snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=active_pool, holdings=holdings,
+                                                ensemble=ensemble, l3_identity=l3_identity, curve=curve,
+                                                ehat_receipt=ehat_receipt)
+            fp = frozen_pool or {}
+            if (runtime['signal_date'] != day or fp.get('screener_run_id') != snapshot['screener_run_id']
+                    or fp.get('pool_membership_sha256') != snapshot['pool_membership_sha256']):
+                raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+            pool_proof = 'recorded_run'
         predictions = {}
         for symbol, prediction in (runtime.get('predictions') or {}).items():
             body = {k: v for k, v in (prediction or {}).items() if k != EVIDENCE_KEY}
@@ -301,7 +355,7 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
             predictions[symbol] = {EVIDENCE_KEY: deepcopy(evidence[symbol])}
         # The scored pool, as live forms it (alpha_framework.liquidity_pool_member).
         from services.alpha_framework import liquidity_pool_member
-        pool_symbols = [s for s in pool[0] if liquidity_pool_member(evidence.get(s))]
+        pool_symbols = [s for s in active_pool[0] if liquidity_pool_member(evidence.get(s))]
         symbols = sorted(set(pool_symbols) | {r.get('symbol') for r in recommendations if isinstance(r, dict)} - {None})
         redecide_liquidity(recommendations, day=day, pool_symbols=pool_symbols,
                            payloads=load_pool_volumes(market_query, symbols, day=day), alpha_policy=alpha_policy)
@@ -311,8 +365,11 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
         for body in predictions.values():
             body['extreme_vol_admission'] = deepcopy(view)
         validate_rank_pool(snapshot, predictions)
+        apply.pool_proof = pool_proof
         return {**runtime, 'l3_identity': dict(l3_identity), 'r33_rank_pool': snapshot,
                 'predictions': predictions}, recommendations
+
+    apply.pool_proof = None
     return apply
 
 
@@ -341,7 +398,7 @@ def hold_status(market_query, live, day, business_date):
 
 
 def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, ensemble, clients, pool=None,
-                    load_pool=None, run=None, alpha_policy=None, round_trip_cost=None):
+                    load_pool=None, load_latest=None, run=None, alpha_policy=None, round_trip_cost=None):
     """One pre-cutover day under the new context (row_kind cutover_warm_start); see hold_status."""
     from services.l4_opb_arm_replay import replay_day_v3
     from services.l4_opb_selection import ROW_CUTOVER_WARM_START
@@ -355,13 +412,16 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
                                          and r['model_name'] in models}), day, table)
     curve, receipt = past_only_curve(table, day)
     override = frozen_override(day=day, scores=fold_scores(oof_rows, day, windows, models),
-                               pool=pool, load_pool=load_pool, ensemble=ensemble, l3_identity=identity, curve=curve,
-                               ehat_receipt=receipt, alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
-                               market_query=clients['market'].query)
-    return replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
-                         learning=clients['learning'], market=clients['market'], run=run,
-                         row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
-                         artifact=warm_artifact(live['artifact'], day=day, label_known_max=receipt['label_known_date']))
+                               pool=pool, load_pool=load_pool, load_latest=load_latest, ensemble=ensemble,
+                               l3_identity=identity, curve=curve, ehat_receipt=receipt, alpha_policy=alpha_policy,
+                               round_trip_cost=round_trip_cost, market_query=clients['market'].query)
+    out = replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
+                        learning=clients['learning'], market=clients['market'], run=run,
+                        row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
+                        artifact=warm_artifact(live['artifact'], day=day, label_known_max=receipt['label_known_date']))
+    if isinstance(out, dict) and override.pool_proof is not None:
+        return {**out, 'pool_proof': override.pool_proof}
+    return out
 
 
 # --- Inputs shared by the manual tool (tools/opb_cutover_warm_start.py) and the nightly owner ---
@@ -401,6 +461,7 @@ def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, 
                            windows=inputs['windows'], table=inputs['table'], ensemble=ensemble, clients=clients,
                            load_pool=lambda run_id: load_serving_pool(clients['ops'].query, signal_date=day,
                                                                       screener_run_id=run_id),
+                           load_latest=lambda: load_latest_pool(clients['ops'].query, day),
                            **admission)
 
 
@@ -584,7 +645,8 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
                                                   cover_days=cover_days)
     receipt = {'context_identity': context, 'cutover_signal_date': cutover, 'cutover_provisional': provisional,
                'max_observations': wanted, 'booked_days': 0, 'progress': 0,
-               'deferred_dates': [], 'failed_dates': [], 'rejected_dates': [], 'pending_dates': []}
+               'deferred_dates': [], 'failed_dates': [], 'rejected_dates': [], 'pending_dates': [],
+               'membership_match_dates': []}
     if cutover is None:
         return {**receipt, 'status': 'skipped', 'reason': 'live_evidence_covers_window'}
     candidates = old_days[:WARM_CANDIDATE_FACTOR * wanted]
@@ -630,7 +692,7 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
 
     inputs, setup_error = None, None
     slots = booked = progress = spent = 0
-    results, deferred, failed, rejected, pending = {}, [], [], [], []
+    results, deferred, failed, rejected, pending, membership_match = {}, [], [], [], [], []
     # The newest `wanted` candidates that can still book hold the slots (selection reads the
     # newest max_observations warm days). A booked day or one that may still book (retry)
     # keeps its slot; a terminal or pending outcome hands it to the next older candidate.
@@ -699,6 +761,8 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
         results[day] = result
         if result.get('status') == 'materialized':
             progress += int(result.get('rows') or 0)
+            if result.get('pool_proof') == 'membership_match':
+                membership_match.append(day)
         if outcome == 'pending':
             # Not bookable yet: not a budget day, not an attempt (the recorded one is undone).
             pending.append(day)
@@ -733,7 +797,8 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     return {**receipt, 'status': 'failed' if setup_error else 'ok',
             **({'reason': setup_error} if setup_error else {}), 'booked_days': booked, 'progress': progress,
             'days': results, 'deferred_dates': sorted(deferred), 'failed_dates': sorted(failed),
-            'rejected_dates': sorted(rejected), 'pending_dates': sorted(pending)}
+            'rejected_dates': sorted(rejected), 'pending_dates': sorted(pending),
+            'membership_match_dates': sorted(membership_match)}
 
 
 def _load_live_inputs(live, *, clients, raw_config=None, bucket=None):

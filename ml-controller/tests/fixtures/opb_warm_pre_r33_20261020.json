@@ -1,0 +1,38 @@
+{
+  "description": "Trimmed 20-symbol pre-R33 legacy day fixture derived from 2026-10-20 plan targets and pool_s9.json (board#540 T8)",
+  "signal_date": "2026-10-20",
+  "screener_run_id": "scr-20261020-latest",
+  "created_at": "2026-10-20T08:05:00Z",
+  "l3_identity": {
+    "schema_version": "paired-nav-formal-ml-baseline-v1",
+    "artifact_id": "active8-ensemble:active8-oof-r128-core16-source-e6aaa892-2026-03-25-2026-10-01-tr60-te10-transport-r130-wif-r131-memory-r132-split-r135:3c17e21baaec53d9",
+    "cohort_id": "active8-oof-r128-core16-source-e6aaa892-2026-03-25-2026-10-01-tr60-te10-transport-r130-wif-r131-memory-r132-split-r135",
+    "payload_checksum": "3c17e21baaec53d932f56130afa24d2cd24aee72d31cc8f62c64fd541501e901",
+    "base_artifact_set_checksum": "2e69aa0ff6ee93c5255588dee52f9fbe0502e628322df69b1e37ea99be1c5e32"
+  },
+  "symbols": [
+    "1101",
+    "1102",
+    "1210",
+    "1215",
+    "1216",
+    "1227",
+    "1229",
+    "1231",
+    "1301",
+    "1303",
+    "1307",
+    "1319",
+    "1326",
+    "1402",
+    "1409",
+    "1434",
+    "1476",
+    "1477",
+    "1503",
+    "6187"
+  ],
+  "holdings": [
+    "6187"
+  ]
+}

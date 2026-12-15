@@ -1,0 +1,461 @@
+"""Full-fit outbox & terminal payload verifier calling the real StockVision controller validators.
+
+Implements SPEC §2.4 (full-fit verification):
+- Mac-vs-VM sha256 manifest integrity check across every outbox file.
+- Single uniform `producer_runtime` across all outbox files, metadata, and terminal payload.
+- Terminal payload (`terminal.json`) exact canonical serialization check:
+  raw bytes MUST equal `json.dumps(payload, sort_keys=True).encode("utf-8")`
+  (matching `ml-controller/routers/walk_forward.py:1705`).
+- Terminal payload identity binding: `run_id`, `cohort_id`, `manifest_checksum` match request.
+- Exact artifact model list equality with `release_models`.
+- Real repo validator: `active8_release_training_contract.validate_release_artifact_receipts`.
+- Real repo validator: `r33_monthly_lifecycle.artifacts_missing_pit_binding` -> MUST be empty!
+- Emits `execution_receipt.json`.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from .common import (
+    ExecutionMetadata,
+    LocalOutboxBucket,
+    VerificationError,
+    build_execution_receipt,
+    ensure_controller_on_sys_path,
+    is_hex64,
+    normalize_commit_sha,
+    normalize_rel_path,
+    normalize_sha256,
+    sha256_bytes,
+    verify_outbox_sha256_manifest,
+    verify_uniform_producer_runtime,
+    write_execution_receipt,
+)
+
+
+@dataclass(frozen=True)
+class VerifiedFullFitOutbox:
+    """Verified full-fit outbox ready for dry-run inspection or write-once publishing."""
+
+    outbox_dir: Path
+    terminal_rel_path: str
+    run_id: str
+    cohort_id: str
+    manifest_checksum: str
+    terminal_payload_checksum: str
+    producer_source_sha: str
+    producer_runtime: str
+    release_models: tuple[str, ...]
+    file_sha256_map: dict[str, str]
+    execution_receipt: dict[str, Any]
+    receipt_output_path: Path | None = None
+
+
+def _extract_request_identities(full_fit_request: Mapping[str, Any]) -> tuple[str, str, str, str | None]:
+    run_id = str(full_fit_request.get("run_id") or "").strip()
+    if not run_id:
+        raise VerificationError("full_fit_request_run_id_missing", "full_fit_request missing run_id")
+
+    resume = full_fit_request.get("oof_lifecycle_resume")
+    resume = resume if isinstance(resume, Mapping) else {}
+    cohort_id = str(full_fit_request.get("cohort_id") or resume.get("cohort_id") or "").strip()
+    if not cohort_id:
+        raise VerificationError("full_fit_request_cohort_id_missing", "full_fit_request missing cohort_id")
+
+    contract = full_fit_request.get("release_training_contract")
+    contract = contract if isinstance(contract, Mapping) else {}
+    input_lineage = contract.get("input_lineage")
+    input_lineage = input_lineage if isinstance(input_lineage, Mapping) else {}
+    manifest_checksum = str(
+        full_fit_request.get("manifest_checksum")
+        or resume.get("source_manifest_checksum")
+        or input_lineage.get("source_manifest_checksum")
+        or ""
+    ).strip().lower()
+    if not is_hex64(manifest_checksum):
+        raise VerificationError(
+            "full_fit_request_manifest_checksum_invalid",
+            "full_fit_request missing valid 64-hex manifest_checksum",
+        )
+
+    cutoff = str(resume.get("knowledge_cutoff_date") or "").strip() or None
+    return run_id, cohort_id, manifest_checksum, cutoff
+
+
+def _extract_pit_binding_expectation(
+    full_fit_request: Mapping[str, Any],
+    *,
+    pit_receipt_sha256: str | None = None,
+    pit_contract_version: Any | None = None,
+) -> tuple[str, Any]:
+    pit_cert = full_fit_request.get("pit_certification")
+    pit_cert = pit_cert if isinstance(pit_cert, Mapping) else {}
+    pit_receipt = pit_cert.get("receipt")
+    pit_receipt = pit_receipt if isinstance(pit_receipt, Mapping) else {}
+
+    sha = str(pit_receipt_sha256 or pit_cert.get("receipt_sha256") or "").strip().lower()
+    if not is_hex64(sha):
+        raise VerificationError(
+            "full_fit_pit_request_binding_missing",
+            "PIT certification receipt_sha256 is missing or not 64-hex",
+        )
+
+    version = (
+        pit_contract_version
+        if pit_contract_version is not None
+        else (
+            pit_receipt.get("contract_version")
+            if pit_receipt.get("contract_version") is not None
+            else full_fit_request.get("pit_contract_version")
+        )
+    )
+    if version is None or (isinstance(version, str) and not version.strip()):
+        raise VerificationError(
+            "full_fit_pit_request_binding_missing",
+            "PIT certification contract_version is missing",
+        )
+    return sha, version
+
+
+def _collect_terminal_registrations(terminal_payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Collect per-model raw receipts from terminal payload (matching retrain_orchestrator & registry)."""
+    stages = terminal_payload.get("stages")
+    stages = stages if isinstance(stages, Mapping) else {}
+    train_stage = stages.get("train")
+    train_stage = train_stage if isinstance(train_stage, Mapping) else {}
+    lifecycle_stage = stages.get("artifact_lifecycle")
+    lifecycle_stage = lifecycle_stage if isinstance(lifecycle_stage, Mapping) else {}
+
+    train_regs = train_stage.get("artifact_registrations")
+    train_regs = train_regs if isinstance(train_regs, Mapping) else {}
+    lifecycle_regs = lifecycle_stage.get("results")
+    lifecycle_regs = lifecycle_regs if isinstance(lifecycle_regs, Mapping) else {}
+    challenger_regs = terminal_payload.get("challenger_registrations")
+    challenger_regs = challenger_regs if isinstance(challenger_regs, Mapping) else {}
+
+    combined: dict[str, dict[str, Any]] = {}
+    for source in (challenger_regs, lifecycle_regs, train_regs):
+        for model_name, entry in source.items():
+            if not isinstance(entry, Mapping):
+                continue
+            combined[str(model_name)] = dict(entry)
+    return combined
+
+
+def verify_full_fit_outbox(
+    *,
+    outbox_dir: Path,
+    terminal_rel_path: str,
+    full_fit_request: Mapping[str, Any],
+    vm_sha256_manifest: Mapping[str, Any],
+    execution_meta: ExecutionMetadata,
+    code_tar_commit_sha: str | None = None,
+    expected_producer_runtime: str | None = None,
+    release_models: Iterable[str] | None = None,
+    pit_receipt_sha256: str | None = None,
+    pit_contract_version: Any | None = None,
+    staged_inputs_dir: Path | None = None,
+    bucket: Any | None = None,
+    ignore_outbox_paths: Iterable[str] = (),
+    receipt_output_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> VerifiedFullFitOutbox:
+    """Run all C5 full-fit checks on a local outbox directory. Fail-closed on any violation."""
+    ensure_controller_on_sys_path(repo_root)
+    from services.active8_release_training_contract import (
+        normalize_release_raw_artifact_receipt,
+        validate_release_artifact_receipts,
+        validate_release_training_contract,
+    )
+    from services.alpha_model_roster import validate_order
+    from services.r33_monthly_lifecycle import artifacts_missing_pit_binding
+
+    norm_terminal_path = normalize_rel_path(terminal_rel_path)
+
+    # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
+    mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
+        outbox_dir,
+        vm_sha256_manifest,
+        ignore_paths=ignore_outbox_paths,
+    )
+    if norm_terminal_path not in mac_sha_map:
+        raise VerificationError(
+            "full_fit_terminal_not_in_outbox",
+            f"Terminal payload {norm_terminal_path!r} is missing from verified outbox files",
+        )
+
+    read_bucket = bucket if bucket is not None else LocalOutboxBucket(
+        outbox_dir,
+        staged_inputs_dir=staged_inputs_dir,
+    )
+
+    # 2. Validate terminal payload canonical serialization (`json.dumps(payload, sort_keys=True)`).
+    try:
+        terminal_raw_bytes = read_bucket.blob(norm_terminal_path).download_as_bytes()
+        terminal_raw_text = terminal_raw_bytes.decode("utf-8")
+        terminal_payload = json.loads(terminal_raw_text)
+    except Exception as exc:
+        raise VerificationError(
+            "full_fit_terminal_unreadable",
+            f"Failed to read/parse terminal payload: {exc}",
+        ) from exc
+
+    if not isinstance(terminal_payload, dict):
+        raise VerificationError("full_fit_terminal_not_object", "Terminal payload JSON must be an object")
+
+    canonical_text = json.dumps(terminal_payload, sort_keys=True)
+    if terminal_raw_text != canonical_text:
+        raise VerificationError(
+            "full_fit_terminal_serialization_noncanonical",
+            "Terminal payload bytes do not match exact json.dumps(payload, sort_keys=True)",
+        )
+    terminal_checksum = sha256_bytes(terminal_raw_bytes)
+
+    # 3. Verify terminal payload run_id, cohort_id, manifest_checksum match request.
+    expected_run_id, expected_cohort_id, expected_manifest_checksum, expected_cutoff = (
+        _extract_request_identities(full_fit_request)
+    )
+    if str(terminal_payload.get("status") or "").strip().lower() != "completed":
+        raise VerificationError(
+            "full_fit_terminal_not_completed",
+            f"Terminal payload status is {terminal_payload.get('status')!r}, expected 'completed'",
+        )
+
+    actual_run_id = str(terminal_payload.get("run_id") or "").strip()
+    if actual_run_id != expected_run_id:
+        raise VerificationError(
+            "full_fit_terminal_run_id_mismatch",
+            f"Terminal run_id ({actual_run_id!r}) != request ({expected_run_id!r})",
+        )
+
+    resume = terminal_payload.get("oof_lifecycle_resume")
+    resume = resume if isinstance(resume, Mapping) else {}
+    actual_cohort_id = str(resume.get("cohort_id") or "").strip()
+    if actual_cohort_id != expected_cohort_id:
+        raise VerificationError(
+            "full_fit_terminal_cohort_id_mismatch",
+            f"Terminal cohort_id ({actual_cohort_id!r}) != request ({expected_cohort_id!r})",
+        )
+    if terminal_payload.get("cohort_id") is not None and str(terminal_payload.get("cohort_id")).strip() != expected_cohort_id:
+        raise VerificationError(
+            "full_fit_terminal_cohort_id_mismatch",
+            f"Terminal top-level cohort_id ({terminal_payload.get('cohort_id')!r}) != request ({expected_cohort_id!r})",
+        )
+
+    actual_manifest_checksum = str(resume.get("source_manifest_checksum") or "").strip().lower()
+    if actual_manifest_checksum != expected_manifest_checksum:
+        raise VerificationError(
+            "full_fit_terminal_manifest_checksum_mismatch",
+            f"Terminal manifest_checksum ({actual_manifest_checksum!r}) != request ({expected_manifest_checksum!r})",
+        )
+    if expected_cutoff is not None:
+        actual_cutoff = str(resume.get("knowledge_cutoff_date") or "").strip()
+        if actual_cutoff != expected_cutoff:
+            raise VerificationError(
+                "full_fit_terminal_cutoff_mismatch",
+                f"Terminal knowledge_cutoff_date ({actual_cutoff!r}) != request ({expected_cutoff!r})",
+            )
+
+    # 4. Validate release_training_contract and exact release_models equality.
+    raw_contract = full_fit_request.get("release_training_contract")
+    if not isinstance(raw_contract, Mapping):
+        raise VerificationError(
+            "full_fit_release_contract_missing",
+            "full_fit_request missing release_training_contract",
+        )
+    try:
+        verified_contract = validate_release_training_contract(dict(raw_contract))
+        expected_order = validate_order(verified_contract["models"])
+    except Exception as exc:
+        raise VerificationError(
+            "full_fit_release_contract_invalid",
+            f"validate_release_training_contract failed: {exc}",
+        ) from exc
+
+    if release_models is not None:
+        explicit_models = tuple(str(m) for m in release_models)
+        if set(explicit_models) != set(expected_order) or len(explicit_models) != len(expected_order):
+            raise VerificationError(
+                "full_fit_release_models_mismatch",
+                f"Explicit release_models {list(explicit_models)} != contract models {list(expected_order)}",
+            )
+
+    contract_producer_sha = normalize_commit_sha(
+        verified_contract.get("producer_source_sha"),
+        field_name="contract_producer_source_sha",
+    )
+    if code_tar_commit_sha is not None:
+        norm_code_sha = normalize_commit_sha(code_tar_commit_sha, field_name="code_tar_commit_sha")
+        if norm_code_sha != contract_producer_sha:
+            raise VerificationError(
+                "full_fit_producer_sha_mismatch",
+                f"code_tar_commit_sha ({norm_code_sha}) != contract producer_source_sha ({contract_producer_sha})",
+            )
+
+    # 5. Artifact list matches release_models exactly + hydrate from local outbox files.
+    raw_registrations = _collect_terminal_registrations(terminal_payload)
+    if set(raw_registrations) != set(expected_order):
+        missing_models = sorted(set(expected_order) - set(raw_registrations))
+        extra_models = sorted(set(raw_registrations) - set(expected_order))
+        raise VerificationError(
+            "full_fit_artifact_model_set_mismatch",
+            f"Artifact registrations do not match release_models (missing={missing_models}, extra={extra_models})",
+            details={"missing_models": missing_models, "extra_models": extra_models},
+        )
+
+    ordered_receipts: dict[str, dict[str, Any]] = {}
+    metadata_runtimes: dict[str, str | None] = {}
+    for model_name in expected_order:
+        normalized = normalize_release_raw_artifact_receipt(raw_registrations[model_name])
+        raw_art_path = str(normalized.get("artifact_path") or "").strip()
+        raw_meta_path = str(normalized.get("metadata_path") or "").strip()
+        if not raw_art_path or not raw_meta_path:
+            raise VerificationError(
+                "full_fit_artifact_path_missing",
+                f"Model {model_name} missing artifact_path or metadata_path",
+            )
+        art_path = normalize_rel_path(raw_art_path)
+        meta_path = normalize_rel_path(raw_meta_path)
+        if art_path not in mac_sha_map:
+            raise VerificationError(
+                "full_fit_artifact_missing_from_outbox",
+                f"Artifact {art_path!r} for {model_name} missing from outbox",
+            )
+        if meta_path not in mac_sha_map:
+            raise VerificationError(
+                "full_fit_metadata_missing_from_outbox",
+                f"Metadata {meta_path!r} for {model_name} missing from outbox",
+            )
+
+        declared_checksum = normalize_sha256(normalized.get("checksum"), field_name="artifact_checksum")
+        if mac_sha_map[art_path] != declared_checksum:
+            raise VerificationError(
+                "full_fit_artifact_checksum_mismatch",
+                f"On-disk artifact sha256 for {model_name} does not match receipt checksum",
+                details={"model": model_name, "disk_sha256": mac_sha_map[art_path], "receipt_sha256": declared_checksum},
+            )
+
+        try:
+            disk_meta = json.loads(read_bucket.blob(meta_path).download_as_text())
+        except Exception as exc:
+            raise VerificationError(
+                "full_fit_metadata_unreadable",
+                f"Failed to read metadata for {model_name}: {exc}",
+            ) from exc
+        if not isinstance(disk_meta, dict):
+            raise VerificationError("full_fit_metadata_invalid", f"Metadata for {model_name} is not a JSON object")
+
+        inline_meta = normalized.get("metadata")
+        if isinstance(inline_meta, dict) and inline_meta and inline_meta != disk_meta:
+            raise VerificationError(
+                "full_fit_metadata_split_brain",
+                f"Inline terminal metadata for {model_name} differs from outbox metadata file {meta_path!r}",
+            )
+
+        normalized["artifact_path"] = art_path
+        normalized["metadata_path"] = meta_path
+        normalized["metadata"] = disk_meta
+        ordered_receipts[model_name] = normalized
+
+        rt = disk_meta.get("producer_runtime")
+        metadata_runtimes[f"artifact_meta:{model_name}"] = (
+            str(rt).strip() if rt is not None and str(rt).strip() else None
+        )
+
+    # 6. Run REAL repo validator: active8_release_training_contract.validate_release_artifact_receipts.
+    try:
+        validated_receipts = validate_release_artifact_receipts(
+            contract=verified_contract,
+            receipts=ordered_receipts,
+        )
+    except Exception as exc:
+        raise VerificationError(
+            "full_fit_release_receipts_invalid",
+            f"validate_release_artifact_receipts rejected receipts: {exc}",
+        ) from exc
+
+    # 7. Run REAL repo validator: r33_monthly_lifecycle.artifacts_missing_pit_binding -> MUST be empty.
+    expected_pit_sha, expected_pit_version = _extract_pit_binding_expectation(
+        full_fit_request,
+        pit_receipt_sha256=pit_receipt_sha256,
+        pit_contract_version=pit_contract_version,
+    )
+    registry_for_pit = {
+        "artifacts": {
+            model_name: {"metadata_path": validated_receipts["receipts"][model_name]["metadata_path"]}
+            for model_name in expected_order
+        }
+    }
+    unbound_models = artifacts_missing_pit_binding(
+        read_bucket,
+        registry_for_pit,
+        receipt_sha256=expected_pit_sha,
+        contract_version=expected_pit_version,
+    )
+    if unbound_models:
+        raise VerificationError(
+            "full_fit_pit_binding_missing",
+            f"artifacts_missing_pit_binding failed for models: {unbound_models}",
+            details={"missing_models": unbound_models},
+        )
+
+    # 8. Enforce single uniform producer_runtime across ALL outbox files & metadata.
+    optional_runtimes: dict[str, str | None] = {}
+    if execution_meta.producer_runtime is not None:
+        optional_runtimes["execution_meta"] = execution_meta.producer_runtime
+    if terminal_payload.get("producer_runtime") is not None:
+        optional_runtimes["terminal_payload"] = str(terminal_payload.get("producer_runtime"))
+
+    required_runtimes: dict[str, str | None] = dict(parsed_vm.runtime_by_path)
+    if any(v is not None for v in metadata_runtimes.values()):
+        required_runtimes.update(metadata_runtimes)
+    else:
+        optional_runtimes.update(metadata_runtimes)
+
+    uniform_runtime = verify_uniform_producer_runtime(
+        required_observations=required_runtimes,
+        optional_observations=optional_runtimes,
+        expected_runtime=expected_producer_runtime,
+    )
+
+    # 9. Emit execution_receipt.json.
+    receipt = build_execution_receipt(
+        run_mode="full_fit",
+        producer_runtime=uniform_runtime,
+        execution_meta=execution_meta,
+        file_sha256_map=mac_sha_map,
+        cohort_id=expected_cohort_id,
+        run_id=expected_run_id,
+        manifest_checksum=expected_manifest_checksum,
+        terminal_payload_checksum=terminal_checksum,
+        producer_source_sha=contract_producer_sha,
+        verification_summary={
+            "terminal_path": norm_terminal_path,
+            "release_models": list(expected_order),
+            "contract_checksum": validated_receipts["contract_checksum"],
+            "pit_receipt_sha256": expected_pit_sha,
+            "pit_contract_version": expected_pit_version,
+            "artifacts_missing_pit_binding": [],
+            "canonical_terminal_serialization": True,
+        },
+    )
+    if receipt_output_path is not None:
+        write_execution_receipt(receipt, receipt_output_path)
+
+    return VerifiedFullFitOutbox(
+        outbox_dir=Path(outbox_dir).resolve(),
+        terminal_rel_path=norm_terminal_path,
+        run_id=expected_run_id,
+        cohort_id=expected_cohort_id,
+        manifest_checksum=expected_manifest_checksum,
+        terminal_payload_checksum=terminal_checksum,
+        producer_source_sha=contract_producer_sha,
+        producer_runtime=uniform_runtime,
+        release_models=expected_order,
+        file_sha256_map=mac_sha_map,
+        execution_receipt=receipt,
+        receipt_output_path=Path(receipt_output_path).resolve() if receipt_output_path is not None else None,
+    )

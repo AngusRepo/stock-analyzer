@@ -1,0 +1,511 @@
+"""Shared verification primitives, local outbox GCS adapter, and execution receipt builder.
+
+Strictly local/read-only helpers for C5 (`scripts/r33_colab/verify_publish/`).
+Never logs, stores, or prints any GCS bucket name.
+"""
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping
+
+EXECUTION_RECEIPT_SCHEMA = "r33-colab-execution-receipt-v1"
+REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_GS_URI_RE = re.compile(r"gs://[^/\s\"'<>]+")
+_GCS_API_BUCKET_RE = re.compile(r"(/b/)([^/\s\"'<>]+)")
+
+
+class VerificationError(ValueError):
+    """Fail-closed verification rejection with a stable machine-readable code."""
+
+    def __init__(self, code: str, message: str, *, details: Mapping[str, Any] | None = None) -> None:
+        self.code = str(code)
+        self.details = dict(details or {})
+        super().__init__(f"{self.code}: {message}")
+
+
+@dataclass(frozen=True)
+class ExecutionMetadata:
+    """Provenance and resource metadata recorded in execution_receipt.json."""
+
+    lock_sha256: str
+    code_tar_sha256: str
+    shim_sha256: str
+    elapsed_s: float
+    cu_delta: float | None = None
+    cu_before: float | None = None
+    cu_after: float | None = None
+    producer_runtime: str | None = None
+
+    def resolved_cu_delta(self) -> float:
+        if self.cu_delta is not None:
+            return round(float(self.cu_delta), 6)
+        if self.cu_before is not None and self.cu_after is not None:
+            return round(float(self.cu_after) - float(self.cu_before), 6)
+        raise VerificationError(
+            "execution_metadata_cu_delta_missing",
+            "cu_delta or both cu_before and cu_after must be provided",
+        )
+
+
+def ensure_controller_on_sys_path(repo_root: Path | None = None) -> Path:
+    """Ensure `<repo>/ml-controller` is on `sys.path` so real repo validators can be imported."""
+    root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[3]
+    controller_dir = root / "ml-controller"
+    if not controller_dir.is_dir():
+        raise VerificationError(
+            "controller_dir_missing",
+            f"ml-controller directory not found under {root}",
+        )
+    controller_str = str(controller_dir)
+    if controller_str not in sys.path:
+        sys.path.insert(0, controller_str)
+    return controller_dir
+
+
+def is_hex40(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX40_RE.match(value.strip().lower()))
+
+
+def is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.match(value.strip().lower()))
+
+
+def normalize_sha256(value: Any, *, field_name: str = "sha256") -> str:
+    raw = str(value or "").strip().lower().removeprefix("sha256:")
+    if not is_hex64(raw):
+        raise VerificationError(
+            f"invalid_{field_name}",
+            f"{field_name} must be a 64-char lowercase hex sha256",
+        )
+    return raw
+
+
+def normalize_commit_sha(value: Any, *, field_name: str = "producer_source_sha") -> str:
+    raw = str(value or "").strip().lower()
+    if not is_hex40(raw):
+        raise VerificationError(
+            f"invalid_{field_name}",
+            f"{field_name} must be a 40-char lowercase hex git commit SHA",
+        )
+    return raw
+
+
+def normalize_rel_path(path: str) -> str:
+    """Normalize a GCS-style relative object path and block path traversal."""
+    cleaned = str(path or "").strip()
+    if not cleaned or cleaned.startswith("/") or "\\" in cleaned:
+        raise VerificationError("invalid_relative_path", f"Disallowed relative path: {path!r}")
+    parts = [part for part in cleaned.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise VerificationError("invalid_relative_path", f"Path traversal disallowed: {path!r}")
+    return "/".join(parts)
+
+
+def redact_bucket_references(text: str, *, bucket_name: str | None = None) -> str:
+    """Strip any bucket name or `gs://<bucket>` authority from logs, errors, and receipts."""
+    out = str(text)
+    out = _GS_URI_RE.sub(f"gs://{REDACTED_BUCKET_TOKEN}", out)
+    out = _GCS_API_BUCKET_RE.sub(rf"\1{REDACTED_BUCKET_TOKEN}", out)
+    if bucket_name:
+        cleaned = str(bucket_name).strip()
+        if cleaned:
+            out = out.replace(cleaned, REDACTED_BUCKET_TOKEN)
+    return out
+
+
+def sanitize_structure(value: Any, *, bucket_name: str | None = None) -> Any:
+    """Recursively redact bucket names from nested JSON-compatible structures."""
+    if isinstance(value, str):
+        return redact_bucket_references(value, bucket_name=bucket_name)
+    if isinstance(value, dict):
+        return {
+            redact_bucket_references(str(k), bucket_name=bucket_name): sanitize_structure(
+                v, bucket_name=bucket_name
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_structure(item, bucket_name=bucket_name) for item in value]
+    return value
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def scoped_source_sha(source_sha: str) -> Iterator[str]:
+    """Temporarily set STOCKVISION_SOURCE_SHA for repo validators that call _runtime_source_sha()."""
+    normalized = normalize_commit_sha(source_sha, field_name="code_tar_commit_sha")
+    previous = os.environ.get("STOCKVISION_SOURCE_SHA")
+    os.environ["STOCKVISION_SOURCE_SHA"] = normalized
+    try:
+        yield normalized
+    finally:
+        if previous is None:
+            os.environ.pop("STOCKVISION_SOURCE_SHA", None)
+        else:
+            os.environ["STOCKVISION_SOURCE_SHA"] = previous
+
+
+@dataclass(frozen=True)
+class ParsedVmManifest:
+    """Normalized VM-computed outbox sha256 manifest."""
+
+    sha256_by_path: dict[str, str]
+    runtime_by_path: dict[str, str | None]
+    top_level_runtime: str | None = None
+
+
+def parse_vm_sha256_manifest(vm_manifest: Mapping[str, Any]) -> ParsedVmManifest:
+    """Parse a VM-computed sha256 manifest into normalized maps.
+
+    Accepted shapes:
+    1. `{"producer_runtime": "colab-l4", "files": {"path": {"sha256": "...", "producer_runtime": "..."}}}`
+    2. `{"producer_runtime": "colab-l4", "files": {"path": "<64-hex>"}}`
+    3. `{"producer_runtime": "colab-l4", "files": [{"path": "...", "sha256": "...", "producer_runtime": "..."}]}`
+    4. Flat `{"path": "<64-hex>"}` (only when `"files"` is not present).
+    """
+    if not isinstance(vm_manifest, Mapping):
+        raise VerificationError("vm_manifest_invalid", "VM sha256 manifest must be a mapping")
+
+    top_runtime_raw = vm_manifest.get("producer_runtime")
+    top_runtime = str(top_runtime_raw).strip() if top_runtime_raw is not None and str(top_runtime_raw).strip() else None
+
+    sha_map: dict[str, str] = {}
+    runtime_map: dict[str, str | None] = {}
+
+    if "files" in vm_manifest:
+        files_obj = vm_manifest["files"]
+        if isinstance(files_obj, Mapping):
+            for raw_path, entry in files_obj.items():
+                rel = normalize_rel_path(str(raw_path))
+                if isinstance(entry, Mapping):
+                    sha_map[rel] = normalize_sha256(entry.get("sha256"), field_name="vm_file_sha256")
+                    rt = entry.get("producer_runtime")
+                    runtime_map[rel] = str(rt).strip() if rt is not None and str(rt).strip() else top_runtime
+                else:
+                    sha_map[rel] = normalize_sha256(entry, field_name="vm_file_sha256")
+                    runtime_map[rel] = top_runtime
+        elif isinstance(files_obj, list):
+            for entry in files_obj:
+                if not isinstance(entry, Mapping):
+                    raise VerificationError("vm_manifest_entry_invalid", "List entry must be a mapping")
+                rel = normalize_rel_path(str(entry.get("path") or ""))
+                if rel in sha_map:
+                    raise VerificationError("vm_manifest_duplicate_path", f"Duplicate path in VM manifest: {rel}")
+                sha_map[rel] = normalize_sha256(entry.get("sha256"), field_name="vm_file_sha256")
+                rt = entry.get("producer_runtime")
+                runtime_map[rel] = str(rt).strip() if rt is not None and str(rt).strip() else top_runtime
+        else:
+            raise VerificationError("vm_manifest_invalid", "`files` must be a mapping or list")
+    else:
+        for raw_path, raw_sha in vm_manifest.items():
+            if raw_path == "producer_runtime":
+                continue
+            rel = normalize_rel_path(str(raw_path))
+            if isinstance(raw_sha, Mapping):
+                sha_map[rel] = normalize_sha256(raw_sha.get("sha256"), field_name="vm_file_sha256")
+                rt = raw_sha.get("producer_runtime")
+                runtime_map[rel] = str(rt).strip() if rt is not None and str(rt).strip() else top_runtime
+            else:
+                sha_map[rel] = normalize_sha256(raw_sha, field_name="vm_file_sha256")
+                runtime_map[rel] = top_runtime
+
+    if not sha_map:
+        raise VerificationError("vm_manifest_empty", "VM sha256 manifest contains no files")
+
+    return ParsedVmManifest(
+        sha256_by_path=dict(sorted(sha_map.items())),
+        runtime_by_path=dict(sorted(runtime_map.items())),
+        top_level_runtime=top_runtime,
+    )
+
+
+def verify_outbox_sha256_manifest(
+    outbox_dir: Path,
+    vm_manifest: Mapping[str, Any],
+    *,
+    ignore_paths: Iterable[str] = (),
+) -> tuple[dict[str, str], ParsedVmManifest]:
+    """Recompute Mac sha256 for every file in outbox and verify exact match with VM manifest."""
+    root = Path(outbox_dir).resolve()
+    if not root.is_dir():
+        raise VerificationError("outbox_dir_missing", f"Outbox directory does not exist: {root}")
+
+    parsed = parse_vm_sha256_manifest(vm_manifest)
+    ignored = {normalize_rel_path(p) for p in ignore_paths if str(p).strip()}
+
+    actual_files: dict[str, Path] = {}
+    for file_path in sorted(root.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = normalize_rel_path(file_path.relative_to(root).as_posix())
+        if rel in ignored:
+            continue
+        actual_files[rel] = file_path
+
+    expected_set = set(parsed.sha256_by_path)
+    actual_set = set(actual_files)
+    missing_files = sorted(expected_set - actual_set)
+    extra_files = sorted(actual_set - expected_set)
+    if missing_files:
+        raise VerificationError(
+            "outbox_files_missing",
+            f"Files declared in VM manifest missing from local outbox: {missing_files}",
+            details={"missing_files": missing_files},
+        )
+    if extra_files:
+        raise VerificationError(
+            "outbox_unexpected_files",
+            f"Unattested files found in local outbox: {extra_files}",
+            details={"extra_files": extra_files},
+        )
+
+    mac_sha_map: dict[str, str] = {}
+    mismatches: list[dict[str, str]] = []
+    for rel in sorted(expected_set):
+        mac_sha = sha256_file(actual_files[rel])
+        vm_sha = parsed.sha256_by_path[rel]
+        if mac_sha != vm_sha:
+            mismatches.append({"path": rel, "vm_sha256": vm_sha, "mac_sha256": mac_sha})
+        mac_sha_map[rel] = mac_sha
+
+    if mismatches:
+        raise VerificationError(
+            "outbox_sha256_mismatch",
+            f"Mac sha256 differs from VM sha256 for {len(mismatches)} file(s)",
+            details={"mismatches": mismatches},
+        )
+    return mac_sha_map, parsed
+
+
+def verify_uniform_producer_runtime(
+    *,
+    required_observations: Mapping[str, str | None],
+    optional_observations: Mapping[str, str | None] | None = None,
+    expected_runtime: str | None = None,
+) -> str:
+    """Enforce a single uniform, non-empty `producer_runtime` across ALL outbox files & metadata."""
+    missing_sources: list[str] = []
+    runtimes_by_value: dict[str, list[str]] = {}
+
+    for source, raw_rt in sorted(required_observations.items()):
+        rt = str(raw_rt).strip() if raw_rt is not None and str(raw_rt).strip() else ""
+        if not rt:
+            missing_sources.append(source)
+        else:
+            runtimes_by_value.setdefault(rt, []).append(source)
+
+    if missing_sources:
+        raise VerificationError(
+            "missing_producer_runtime",
+            f"Missing producer_runtime for {len(missing_sources)} source(s)",
+            details={"missing_sources": missing_sources},
+        )
+
+    for source, raw_rt in sorted((optional_observations or {}).items()):
+        rt = str(raw_rt).strip() if raw_rt is not None and str(raw_rt).strip() else ""
+        if rt:
+            runtimes_by_value.setdefault(rt, []).append(source)
+
+    if not runtimes_by_value:
+        raise VerificationError(
+            "missing_producer_runtime",
+            "No producer_runtime attested across outbox files",
+        )
+
+    if len(runtimes_by_value) > 1:
+        raise VerificationError(
+            "mixed_producer_runtime",
+            f"Mixed producer_runtime values detected: {sorted(runtimes_by_value)}",
+            details={"runtimes": {k: sorted(v) for k, v in sorted(runtimes_by_value.items())}},
+        )
+
+    uniform_runtime = next(iter(runtimes_by_value))
+    if expected_runtime is not None:
+        exp = str(expected_runtime).strip()
+        if not exp or uniform_runtime != exp:
+            raise VerificationError(
+                "unexpected_producer_runtime",
+                f"Expected producer_runtime={exp!r}, got {uniform_runtime!r}",
+                details={"expected": exp, "actual": uniform_runtime},
+            )
+    return uniform_runtime
+
+
+class LocalOutboxBlob:
+    """Read-only GCS-compatible blob backed by local outbox (+ optional staged input mirror)."""
+
+    def __init__(self, bucket: LocalOutboxBucket, name: str) -> None:
+        self._bucket = bucket
+        self.name = normalize_rel_path(name)
+
+    def _resolve_read_path(self) -> Path | None:
+        return self._bucket.resolve_read_path(self.name)
+
+    def exists(self) -> bool:
+        return self._resolve_read_path() is not None
+
+    def download_as_bytes(self) -> bytes:
+        path = self._resolve_read_path()
+        if path is None:
+            raise FileNotFoundError(f"local_outbox_object_missing:{self.name}")
+        return path.read_bytes()
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
+
+    def upload_from_string(self, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("local_outbox_bucket_is_read_only")
+
+    def upload_from_filename(self, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("local_outbox_bucket_is_read_only")
+
+    def upload_from_file(self, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("local_outbox_bucket_is_read_only")
+
+
+class LocalOutboxBucket:
+    """Read-only GCS Bucket adapter pointing at a local outbox directory.
+
+    Outbox paths ALWAYS take precedence over `staged_inputs_dir` (which is used solely
+    for read-only pre-staged inputs such as `prep/manifest.json` referenced by
+    `oof_fold_lineage.verified_fold_producer_sha`).
+    """
+
+    name = "<redacted-local-outbox>"
+
+    def __init__(self, outbox_dir: Path, *, staged_inputs_dir: Path | None = None) -> None:
+        self.outbox_dir = Path(outbox_dir).resolve()
+        self.staged_inputs_dir = Path(staged_inputs_dir).resolve() if staged_inputs_dir is not None else None
+
+    def _safe_child(self, base: Path, rel_path: str) -> Path:
+        candidate = (base / rel_path).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError as exc:
+            raise VerificationError("invalid_relative_path", f"Path escapes base directory: {rel_path}") from exc
+        return candidate
+
+    def resolve_read_path(self, rel_path: str) -> Path | None:
+        norm = normalize_rel_path(rel_path)
+        outbox_candidate = self._safe_child(self.outbox_dir, norm)
+        if outbox_candidate.is_file():
+            return outbox_candidate
+        if self.staged_inputs_dir is not None:
+            staged_candidate = self._safe_child(self.staged_inputs_dir, norm)
+            if staged_candidate.is_file():
+                return staged_candidate
+        return None
+
+    def blob(self, name: str) -> LocalOutboxBlob:
+        return LocalOutboxBlob(self, name)
+
+    def list_blobs(self, prefix: str = "", match_glob: str | None = None) -> list[LocalOutboxBlob]:
+        seen: set[str] = set()
+        for base in (self.outbox_dir, self.staged_inputs_dir):
+            if base is None or not base.is_dir():
+                continue
+            for file_path in base.rglob("*"):
+                if not file_path.is_file():
+                    continue
+                rel = file_path.relative_to(base).as_posix()
+                if prefix and not rel.startswith(prefix):
+                    continue
+                if match_glob is not None and not fnmatch.fnmatchcase(rel, match_glob):
+                    continue
+                seen.add(rel)
+        return [self.blob(name) for name in sorted(seen)]
+
+
+def build_execution_receipt(
+    *,
+    run_mode: str,
+    producer_runtime: str,
+    execution_meta: ExecutionMetadata,
+    file_sha256_map: Mapping[str, str],
+    cohort_id: str | None = None,
+    run_id: str | None = None,
+    manifest_checksum: str | None = None,
+    terminal_payload_checksum: str | None = None,
+    producer_source_sha: str | None = None,
+    verification_summary: Mapping[str, Any] | None = None,
+    verified_at: str | None = None,
+    bucket_name_to_redact: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical `execution_receipt.json` payload (never contains any bucket name)."""
+    if run_mode not in {"oof", "full_fit"}:
+        raise VerificationError("invalid_run_mode", f"Unsupported run_mode: {run_mode!r}")
+
+    receipt: dict[str, Any] = {
+        "schema_version": EXECUTION_RECEIPT_SCHEMA,
+        "run_mode": run_mode,
+        "producer_runtime": str(producer_runtime).strip(),
+        "lock_sha256": normalize_sha256(execution_meta.lock_sha256, field_name="lock_sha256"),
+        "code_tar_sha256": normalize_sha256(execution_meta.code_tar_sha256, field_name="code_tar_sha256"),
+        "shim_sha256": normalize_sha256(execution_meta.shim_sha256, field_name="shim_sha256"),
+        "cu_delta": execution_meta.resolved_cu_delta(),
+        "elapsed_s": round(float(execution_meta.elapsed_s), 3),
+        "file_count": len(file_sha256_map),
+        "file_sha256_map": {
+            normalize_rel_path(k): normalize_sha256(v, field_name="file_sha256")
+            for k, v in sorted(file_sha256_map.items())
+        },
+        "verified_at": verified_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if execution_meta.cu_before is not None:
+        receipt["cu_before"] = round(float(execution_meta.cu_before), 6)
+    if execution_meta.cu_after is not None:
+        receipt["cu_after"] = round(float(execution_meta.cu_after), 6)
+    if cohort_id:
+        receipt["cohort_id"] = str(cohort_id)
+    if run_id:
+        receipt["run_id"] = str(run_id)
+    if manifest_checksum:
+        receipt["manifest_checksum"] = normalize_sha256(manifest_checksum, field_name="manifest_checksum")
+    if terminal_payload_checksum:
+        receipt["terminal_payload_checksum"] = normalize_sha256(
+            terminal_payload_checksum, field_name="terminal_payload_checksum"
+        )
+    if producer_source_sha:
+        receipt["producer_source_sha"] = normalize_commit_sha(
+            producer_source_sha, field_name="producer_source_sha"
+        )
+    if verification_summary:
+        receipt["verification_summary"] = dict(verification_summary)
+
+    return sanitize_structure(receipt, bucket_name=bucket_name_to_redact)
+
+
+def write_execution_receipt(receipt: Mapping[str, Any], output_path: Path, *, bucket_name_to_redact: str | None = None) -> str:
+    """Serialize and write `execution_receipt.json` deterministically, returning its sha256."""
+    sanitized = sanitize_structure(dict(receipt), bucket_name=bucket_name_to_redact)
+    text = json.dumps(sanitized, sort_keys=True, indent=2) + "\n"
+    raw = text.encode("utf-8")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(raw)
+    return sha256_bytes(raw)

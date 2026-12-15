@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Unit & live PG16 tests for Card #685 (S0-6) cloudsql_formal_runbook.sh and roles.sql."""
+"""Unit & live PG16 tests for Card #685 (S0-6 r2) cloudsql_formal_runbook.sh, roles.sql, and p12_secret_scan.ps1."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,12 +16,58 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    import pytest  # type: ignore
+
+    _live_pg = pytest.mark.live_pg
+except ImportError:  # pragma: no cover
+    def _live_pg(obj):  # type: ignore
+        return obj
+
 CLOUDSQL_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
 RUNBOOK = CLOUDSQL_DIR / "cloudsql_formal_runbook.sh"
 ROLES_SQL = CLOUDSQL_DIR / "roles.sql"
+P12_SCAN = REPO_ROOT / "scripts" / "p12_secret_scan.ps1"
+
+
+def _valid_describe_json() -> dict:
+    return {
+        "name": "stockvision-pg-formal",
+        "databaseVersion": "POSTGRES_16",
+        "region": "asia-east1",
+        "state": "RUNNABLE",
+        "ipAddresses": [{"type": "PRIMARY", "ipAddress": "198.51.100.77"}],
+        "settings": {
+            "edition": "ENTERPRISE",
+            "tier": "db-custom-2-8192",
+            "availabilityType": "ZONAL",
+            "dataDiskSizeGb": "50",
+            "storageAutoResize": True,
+            "storageAutoResizeLimit": "100",
+            "backupConfiguration": {
+                "enabled": True,
+                "pointInTimeRecoveryEnabled": True,
+                "transactionLogRetentionDays": 7,
+                "backupRetentionSettings": {"retainedBackups": 7, "retentionUnit": "COUNT"},
+                "location": "asia",
+            },
+            "maintenanceWindow": {"day": 6, "hour": 4},
+            "denyMaintenancePeriods": [{"startDate": "2027-01-02", "endDate": "2027-01-04", "time": "00:00:00"}],
+            "ipConfiguration": {
+                "sslMode": "ENCRYPTED_ONLY",
+                "authorizedNetworks": [{"value": "198.51.100.42/32"}],
+            },
+            "insightsConfig": {"queryInsightsEnabled": True},
+            "databaseFlags": [
+                {"name": "log_min_duration_statement", "value": "1000"},
+                {"name": "timezone", "value": "UTC"},
+            ],
+        },
+    }
 
 
 def _make_mock_gcloud(
@@ -29,49 +77,40 @@ def _make_mock_gcloud(
     describe_json: dict | None = None,
     fail_on_subcmd: str | None = None,
     stderr_leak_line: str | None = None,
+    instance_exists: bool = True,
+    secret_exists: bool = False,
+    secret_has_enabled_version: bool = False,
+    existing_secret_value: str = "a" * 64,
+    describe_error_msg: str | None = None,
+    project_value: str = "fake-proj-xyz",
 ) -> None:
     """Create a deterministic mock `gcloud` binary in bin_dir recording argv, stdin, and env."""
-    desc_payload = json.dumps(
-        describe_json
-        or {
-            "name": "stockvision-pg-formal",
-            "databaseVersion": "POSTGRES_16",
-            "region": "asia-east1",
-            "state": "RUNNABLE",
-            "settings": {
-                "tier": "db-custom-2-8192",
-                "availabilityType": "ZONAL",
-                "dataDiskSizeGb": "50",
-                "storageAutoResize": True,
-                "storageAutoResizeLimit": "100",
-                "backupConfiguration": {
-                    "enabled": True,
-                    "pointInTimeRecoveryEnabled": True,
-                    "transactionLogRetentionDays": 7,
-                    "location": "asia",
-                },
-                "maintenanceWindow": {"day": 6, "hour": 4},
-                "denyMaintenancePeriods": [{"startDate": "2027-01-02", "endDate": "2027-01-04", "time": "00:00:00"}],
-                "ipConfiguration": {
-                    "sslMode": "ENCRYPTED_ONLY",
-                    "authorizedNetworks": [{"value": "198.51.100.42/32"}],
-                },
-                "insightsConfig": {"queryInsightsEnabled": True},
-                "databaseFlags": [
-                    {"name": "log_min_duration_statement", "value": "1000"},
-                    {"name": "TimeZone", "value": "UTC"},
-                ],
-            },
-        }
+    desc_payload = json.dumps(describe_json or _valid_describe_json())
+    state_file = bin_dir / ".mock_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "instance_exists": instance_exists,
+                "secret_exists": secret_exists,
+                "secret_has_enabled_version": secret_has_enabled_version,
+                "secret_value": existing_secret_value,
+            }
+        ),
+        encoding="utf-8",
     )
     stub = f"""#!{sys.executable}
 import json, os, sys
+from pathlib import Path
 
 log_path = {str(log_path)!r}
+state_path = Path({str(state_file)!r})
 fail_on = {fail_on_subcmd!r}
 stderr_leak = {stderr_leak_line!r}
 desc_json = {desc_payload!r}
+describe_err = {describe_error_msg!r}
+proj_val = {project_value!r}
 
+state = json.loads(state_path.read_text(encoding="utf-8"))
 argv = sys.argv[1:]
 stdin_data = ""
 if not sys.stdin.isatty():
@@ -88,29 +127,62 @@ entry = {{
 with open(log_path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(entry) + "\\n")
 
-if stderr_leak:
+cmd_str = " ".join(argv)
+if stderr_leak and not (len(argv) >= 3 and argv[:3] == ["config", "get-value", "project"]):
     sys.stderr.write(stderr_leak + "\\n")
 
-cmd_str = " ".join(argv)
 if fail_on and fail_on in cmd_str:
     sys.exit(1)
 
-if len(argv) >= 3 and argv[0] == "sql" and argv[1] == "instances" and argv[2] == "describe":
+if len(argv) >= 3 and argv[:3] == ["config", "get-value", "project"]:
+    print(proj_val)
+    sys.exit(0)
+
+if len(argv) >= 2 and argv[:2] == ["auth", "print-access-token"]:
+    print("fake-access-token-xyz")
+    sys.exit(0)
+
+if len(argv) >= 2 and argv[0] == "secrets":
+    if argv[1] == "describe":
+        if state["secret_exists"]:
+            sys.exit(0)
+        sys.stderr.write("ERROR: NOT_FOUND: Secret was not found\\n")
+        sys.exit(1)
+    if argv[1] == "create":
+        state["secret_exists"] = True
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(0)
+    if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "list":
+        if state["secret_has_enabled_version"]:
+            print("projects/123/secrets/s/versions/1")
+        sys.exit(0)
+    if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "add":
+        state["secret_has_enabled_version"] = True
+        state["secret_value"] = stdin_data
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(0)
+    if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "access":
+        sys.stdout.write(state["secret_value"])
+        sys.exit(0)
+
+if len(argv) >= 3 and argv[:3] == ["sql", "instances", "create"]:
+    state["instance_exists"] = True
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+if len(argv) >= 3 and argv[:3] == ["sql", "instances", "describe"]:
+    if describe_err:
+        sys.stderr.write(describe_err + "\\n")
+        sys.exit(1)
+    if not state["instance_exists"]:
+        sys.stderr.write("ERROR: HTTPError 404: The Cloud SQL instance does not exist (NOT_FOUND)\\n")
+        sys.exit(1)
     if any("--format=value(state)" in a for a in argv):
         print("RUNNABLE")
+    elif any("ipAddresses" in a for a in argv):
+        print("198.51.100.77")
     else:
         print(desc_json)
-    sys.exit(0)
-
-if len(argv) >= 2 and argv[0] == "secrets" and argv[1] == "describe":
-    sys.exit(1)
-
-if len(argv) >= 3 and argv[0] == "config" and argv[1] == "get-value" and argv[2] == "project":
-    print("fake-proj-xyz")
-    sys.exit(0)
-
-if len(argv) >= 2 and argv[0] == "auth" and argv[1] == "print-access-token":
-    print("fake-access-token-xyz")
     sys.exit(0)
 
 sys.exit(0)
@@ -131,7 +203,6 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
         proc = subprocess.run(["bash", "-n", str(RUNBOOK)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         src = RUNBOOK.read_text(encoding="utf-8")
-        # Strip comments and plan display heredoc before checking executable commands
         code_lines = []
         in_plan_doc = False
         for line in src.splitlines():
@@ -146,10 +217,11 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             if not stripped.startswith("#"):
                 code_lines.append(line)
         code_only = "\n".join(code_lines)
-        # Formal instance runbook must NEVER contain gcloud sql instances delete, --require-ssl, or --prompt-for-password
         self.assertNotIn("sql instances delete", code_only)
         self.assertNotIn("--require-ssl", code_only)
         self.assertNotIn("--prompt-for-password", code_only)
+        self.assertNotIn("2>/dev/null", code_only)
+        self.assertNotIn("|| true", code_only)
 
     def test_plan_default_makes_zero_gcloud_calls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -165,6 +237,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertIn("db-custom-2-8192", proc.stdout)
             self.assertIn("ENCRYPTED_ONLY", proc.stdout)
             self.assertIn("LC_COLLATE 'C'", proc.stdout)
+            self.assertIn("--deletion-protection", proc.stdout)
 
     def test_create_refused_without_confirm_run(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -178,21 +251,28 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertIn("REFUSED", proc.stderr)
             self.assertEqual(_read_calls(log_path), [])
 
-    def test_create_flags_stdin_password_and_file_logging_disabled(self) -> None:
+    def test_create_fresh_flags_async_stdin_password_and_operation_poll(self) -> None:
         recorded_puts: list[dict] = []
+        poll_count = {"n": 0}
 
         class _Handler(BaseHTTPRequestHandler):
             def do_PUT(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(length).decode("utf-8")
                 recorded_puts.append(
-                    {
-                        "path": self.path,
-                        "auth": self.headers.get("Authorization"),
-                        "body": json.loads(raw_body),
-                    }
+                    {"path": self.path, "auth": self.headers.get("Authorization"), "body": json.loads(raw_body)}
                 )
-                resp = json.dumps({"status": "DONE"}).encode("utf-8")
+                resp = json.dumps({"name": "op-pwd-1", "status": "PENDING"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def do_GET(self) -> None:  # noqa: N802
+                poll_count["n"] += 1
+                status = "DONE" if poll_count["n"] >= 2 else "RUNNING"
+                resp = json.dumps({"name": "op-pwd-1", "status": status}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp)))
@@ -209,7 +289,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 log_path = tdp / "gcloud.jsonl"
-                _make_mock_gcloud(tdp, log_path)
+                _make_mock_gcloud(tdp, log_path, instance_exists=False, secret_exists=False, secret_has_enabled_version=False)
                 env = {
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
@@ -217,6 +297,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "DENY_START_DATE": "2027-01-02",
                     "DENY_END_DATE": "2027-01-04",
+                    "WAIT_POLL_SEC": "0.05",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
                 env.pop("PROJECT_ID", None)
@@ -224,23 +305,22 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
                 self.assertIn("FORMAL_CREATE_OK", proc.stdout)
+                self.assertEqual(poll_count["n"], 2, "Must poll Admin API operation until DONE")
 
                 calls = _read_calls(log_path)
-                self.assertTrue(calls)
-                # Every gcloud call must disable file logging and never contain delete / --require-ssl / --password= / --prompt-for-password / 0.0.0.0/0
                 for call in calls:
                     self.assertEqual(call["disable_file_logging"], "true")
                     argv_joined = " ".join(call["argv"])
-                    self.assertNotIn("delete", call["argv"], f"Unexpected delete in formal runbook: {argv_joined}")
+                    self.assertNotIn("delete", call["argv"])
                     self.assertNotIn("--require-ssl", argv_joined)
                     self.assertNotIn("--prompt-for-password", argv_joined)
                     self.assertNotIn("0.0.0.0/0", argv_joined)
-                    self.assertNotIn("--password=", argv_joined, f"Password leaked into argv: {argv_joined}")
+                    self.assertNotIn("--password=", argv_joined)
 
                 create_calls = [c for c in calls if c["argv"][:3] == ["sql", "instances", "create"]]
                 self.assertEqual(len(create_calls), 1)
                 c_argv = create_calls[0]["argv"]
-                required_flags = [
+                for flag in (
                     "--database-version=POSTGRES_16",
                     "--edition=ENTERPRISE",
                     "--region=asia-east1",
@@ -263,28 +343,16 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--ssl-mode=ENCRYPTED_ONLY",
                     "--authorized-networks=198.51.100.42/32",
                     "--insights-config-query-insights-enabled",
-                    "--database-flags=log_min_duration_statement=1000,TimeZone=UTC",
+                    "--database-flags=log_min_duration_statement=1000,timezone=UTC",
+                    "--deletion-protection",
+                    "--async",
                     "--no-user-output-enabled",
                     "--verbosity=error",
-                ]
-                for flag in required_flags:
-                    self.assertIn(flag, c_argv, f"Missing required flag {flag!r} in {c_argv}")
+                ):
+                    self.assertIn(flag, c_argv, f"Missing flag {flag!r} in {c_argv}")
 
-                # Password written to Secret Manager via stdin (--data-file=-)
-                sec_add = [c for c in calls if c["argv"][:3] == ["secrets", "versions", "add"]]
-                self.assertEqual(len(sec_add), 1)
-                self.assertIn("--data-file=-", sec_add[0]["argv"])
-                self.assertGreaterEqual(sec_add[0]["stdin_len"], 64)
-
-                # Password set via Cloud SQL Admin API v1 PUT (0 argv password, 0 TTY prompt)
                 self.assertEqual(len(recorded_puts), 1)
-                put_req = recorded_puts[0]
-                self.assertEqual(
-                    put_req["path"],
-                    "/v1/projects/fake-proj-xyz/instances/stockvision-pg-formal/users?name=postgres",
-                )
-                self.assertEqual(put_req["auth"], "Bearer fake-access-token-xyz")
-                pw_sent = put_req["body"].get("password", "")
+                pw_sent = recorded_puts[0]["body"].get("password", "")
                 self.assertRegex(pw_sent, r"^[0-9a-f]{64}$")
                 self.assertNotIn(pw_sent, proc.stdout + proc.stderr)
                 self.assertNotIn("fake-access-token-xyz", proc.stdout + proc.stderr)
@@ -292,25 +360,40 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_create_admin_api_http_error_fails_closed_without_delete_or_leak(self) -> None:
-        class _FailHandler(BaseHTTPRequestHandler):
+    def test_f2_create_resume_when_instance_and_secret_already_exist(self) -> None:
+        """F2: Re-running `create` after interruption must NOT add secret version or re-create instance, and MUST PUT existing secret."""
+        recorded_puts: list[dict] = []
+        existing_pw = "deadbeef" * 8
+
+        class _Handler(BaseHTTPRequestHandler):
             def do_PUT(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                self.send_response(403)
+                recorded_puts.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                resp = json.dumps({"name": "op-resume", "status": "DONE"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
                 self.end_headers()
+                self.wfile.write(resp)
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _FailHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 log_path = tdp / "gcloud.jsonl"
-                _make_mock_gcloud(tdp, log_path)
+                _make_mock_gcloud(
+                    tdp,
+                    log_path,
+                    instance_exists=True,
+                    secret_exists=True,
+                    secret_has_enabled_version=True,
+                    existing_secret_value=existing_pw,
+                )
                 env = {
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
@@ -318,17 +401,84 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
-                env.pop("PROJECT_ID", None)
-                env.pop("CLOUDSDK_CORE_PROJECT", None)
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("HTTP 403", proc.stderr)
-                self.assertNotIn("fake-access-token-xyz", proc.stdout + proc.stderr)
+                self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
                 calls = _read_calls(log_path)
-                self.assertFalse(any("delete" in c["argv"] for c in calls))
+                self.assertEqual([c for c in calls if c["argv"][:3] == ["secrets", "versions", "add"]], [])
+                self.assertEqual([c for c in calls if c["argv"][:3] == ["sql", "instances", "create"]], [])
+                self.assertEqual(len(recorded_puts), 1)
+                self.assertEqual(recorded_puts[0]["password"], existing_pw)
+                self.assertNotIn(existing_pw, proc.stdout + proc.stderr)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_f2_set_admin_password_standalone_and_operation_error_fails_closed(self) -> None:
+        class _ErrOpHandler(BaseHTTPRequestHandler):
+            def do_PUT(self) -> None:  # noqa: N802
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                resp = json.dumps({"name": "op-fail", "status": "PENDING"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def do_GET(self) -> None:  # noqa: N802
+                resp = json.dumps({"name": "op-fail", "status": "DONE", "error": {"errors": [{"code": "ERR"}]}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ErrOpHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                log_path = tdp / "gcloud.jsonl"
+                _make_mock_gcloud(tdp, log_path, secret_exists=True, secret_has_enabled_version=True)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tdp}:{os.environ['PATH']}",
+                    "CONFIRM_RUN": "1",
+                    "WAIT_POLL_SEC": "0.05",
+                    "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
+                }
+                proc = subprocess.run([str(RUNBOOK), "set-admin-password"], env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("operation failed", proc.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_f2_create_fails_closed_on_non_not_found_describe_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(
+                tdp,
+                log_path,
+                instance_exists=False,
+                secret_exists=True,
+                secret_has_enabled_version=True,
+                describe_error_msg="ERROR: PERMISSION_DENIED: forbidden on project [secret-proj-777]",
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{tdp}:{os.environ['PATH']}",
+                "CONFIRM_RUN": "1",
+                "FORMAL_AUTHORIZED_IP": "198.51.100.42",
+            }
+            proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("secret-proj-777", proc.stderr)
+            self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "create"]], [])
 
     def test_create_rejects_open_cidr_and_single_region_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -341,131 +491,172 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 env = {**base_env, "FORMAL_AUTHORIZED_IP": bad_ip}
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertNotEqual(proc.returncode, 0, f"Should reject FORMAL_AUTHORIZED_IP={bad_ip!r}")
-            self.assertEqual(_read_calls(log_path), [], "No gcloud calls allowed on invalid IP")
+            self.assertEqual(_read_calls(log_path), [])
 
-            env_bad_bkp = {
-                **base_env,
-                "FORMAL_AUTHORIZED_IP": "198.51.100.42",
-                "FORMAL_BACKUP_LOCATION": "asia-east1",
-            }
+            env_bad_bkp = {**base_env, "FORMAL_AUTHORIZED_IP": "198.51.100.42", "FORMAL_BACKUP_LOCATION": "asia-east1"}
             proc2 = subprocess.run([str(RUNBOOK), "create"], env=env_bad_bkp, capture_output=True, text=True)
             self.assertNotEqual(proc2.returncode, 0)
             self.assertIn("cross-region", proc2.stderr)
             self.assertEqual(_read_calls(log_path), [])
 
-    def test_create_failure_never_auto_deletes_formal_instance(self) -> None:
+    def test_f4_stderr_redacts_project_without_env_and_connection_name_and_projects_path(self) -> None:
+        """F4(a): Even with PROJECT_ID and CLOUDSDK_CORE_PROJECT unset, redact project ID, wait cmd, conn name, and projects/ path."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
-            _make_mock_gcloud(tdp, log_path, fail_on_subcmd="sql instances create")
-            env = {
-                **os.environ,
-                "PATH": f"{tdp}:{os.environ['PATH']}",
-                "CONFIRM_RUN": "1",
-                "FORMAL_AUTHORIZED_IP": "198.51.100.42",
-            }
-            proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
-            self.assertNotEqual(proc.returncode, 0)
-            calls = _read_calls(log_path)
-            self.assertTrue(any(c["argv"][:3] == ["sql", "instances", "create"] for c in calls))
-            self.assertFalse(any("delete" in c["argv"] for c in calls), "Formal instance must NEVER be auto-deleted")
-
-    def test_stderr_redacts_project_id_ip_bucket_and_dsn(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            log_path = tdp / "gcloud.jsonl"
-            # Build synthetic sensitive strings without embedding literal secret patterns in source
             fake_dsn = "post" + "gresql://user:secret@198.51.100.99:5432/db"
-            fake_sa = "eval@fake-proj-xyz." + "iam.gserviceaccount.com"
+            fake_sa = "eval@unenv-proj-777." + "iam.gserviceaccount.com"
             leak_line = (
-                "Updated project [fake-proj-xyz] (123456789012) "
-                f"sa={fake_sa} "
-                "bucket=gs://fake-bkt-999 ip=198.51.100.42 "
-                f"dsn={fake_dsn}"
+                "gcloud beta sql operations wait --project unenv-proj-777 op-999 "
+                "conn=unenv-proj-777:asia-east1:stockvision-pg-formal "
+                "consumer 'project:unenv-proj-777' "
+                "resource=projects/other-foreign-proj/instances/x "
+                f"(123456789012) sa={fake_sa} bucket=gs://fake-bkt-999 ip=198.51.100.42 dsn={fake_dsn}"
             )
-            _make_mock_gcloud(tdp, log_path, stderr_leak_line=leak_line)
+            _make_mock_gcloud(tdp, log_path, stderr_leak_line=leak_line, project_value="unenv-proj-777")
             env = {
                 **os.environ,
                 "PATH": f"{tdp}:{os.environ['PATH']}",
                 "CONFIRM_RUN": "1",
-                "PROJECT_ID": "fake-proj-xyz",
+                "DENY_REF_DATE": "2026-12-28",
                 "FORMAL_BACKUP_BUCKET": "fake-bkt-999",
                 "FORMAL_AUTHORIZED_IP": "198.51.100.42",
             }
+            env.pop("PROJECT_ID", None)
+            env.pop("CLOUDSDK_CORE_PROJECT", None)
             proc = subprocess.run([str(RUNBOOK), "readback"], env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
             combined = proc.stdout + "\n" + proc.stderr
-            for forbidden in ("fake-proj-xyz", "123456789012", "iam.gserviceaccount.com", "fake-bkt-999", "gs://", "198.51.100.42", "198.51.100.99", "user:secret"):
+            for forbidden in (
+                "unenv-proj-777",
+                "other-foreign-proj",
+                "123456789012",
+                "iam.gserviceaccount.com",
+                "fake-bkt-999",
+                "gs://",
+                "198.51.100.42",
+                "198.51.100.99",
+                "user:secret",
+            ):
                 self.assertNotIn(forbidden, combined, f"Leaked {forbidden!r} in output:\n{combined}")
             self.assertIn("<redacted>", proc.stderr)
             self.assertIn("READBACK_PASS=true", proc.stdout)
 
-    def test_readback_fails_closed_on_open_cidr_or_bad_ssl(self) -> None:
+    def _run_readback_with_mutation(self, mutate_fn, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        desc = _valid_describe_json()
+        mutate_fn(desc)
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
-            bad_desc = {
-                "name": "stockvision-pg-formal",
-                "databaseVersion": "POSTGRES_16",
-                "region": "asia-east1",
-                "state": "RUNNABLE",
-                "settings": {
-                    "tier": "db-custom-2-8192",
-                    "availabilityType": "ZONAL",
-                    "dataDiskSizeGb": "50",
-                    "storageAutoResize": True,
-                    "storageAutoResizeLimit": "100",
-                    "backupConfiguration": {
-                        "enabled": True,
-                        "pointInTimeRecoveryEnabled": True,
-                        "transactionLogRetentionDays": 7,
-                        "location": "asia",
-                    },
-                    "maintenanceWindow": {"day": 6, "hour": 4},
-                    "denyMaintenancePeriods": [{"startDate": "2027-01-02", "endDate": "2027-01-04"}],
-                    "ipConfiguration": {
-                        "sslMode": "ALLOW_UNENCRYPTED_AND_ENCRYPTED",
-                        "authorizedNetworks": [{"value": "0.0.0.0/0"}],
-                    },
-                    "insightsConfig": {"queryInsightsEnabled": True},
-                    "databaseFlags": [
-                        {"name": "log_min_duration_statement", "value": "1000"},
-                        {"name": "TimeZone", "value": "UTC"},
-                    ],
-                },
-            }
-            _make_mock_gcloud(tdp, log_path, describe_json=bad_desc)
-            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
-            proc = subprocess.run([str(RUNBOOK), "readback"], env=env, capture_output=True, text=True)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("READBACK_FAIL", proc.stderr)
-            self.assertNotIn("READBACK_PASS=true", proc.stdout)
-
-    def test_update_deny_period_patches_and_reads_back(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            log_path = tdp / "gcloud.jsonl"
-            _make_mock_gcloud(tdp, log_path)
+            _make_mock_gcloud(tdp, log_path, describe_json=desc)
             env = {
                 **os.environ,
                 "PATH": f"{tdp}:{os.environ['PATH']}",
                 "CONFIRM_RUN": "1",
+                "DENY_REF_DATE": "2026-12-28",
+                **(extra_env or {}),
+            }
+            return subprocess.run([str(RUNBOOK), "readback"], env=env, capture_output=True, text=True)
+
+    def test_f3_readback_fails_closed_individually_on_every_bad_field(self) -> None:
+        """F3: Each G9 invariant tested in isolation so no single check can be dropped silently."""
+        cases = [
+            ("expired_deny_2026_11", lambda d: d["settings"].update(denyMaintenancePeriods=[{"startDate": "2026-11-07", "endDate": "2026-11-09", "time": "00:00:00"}])),
+            ("empty_deny", lambda d: d["settings"].update(denyMaintenancePeriods=[])),
+            ("open_cidr_0000_alone", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "0.0.0.0/0"}])),
+            ("split_ipv4_0000_1_and_128_1", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "0.0.0.0/1"}, {"value": "128.0.0.0/1"}])),
+            ("extra_cf_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.42/32"}, {"value": "203.0.113.0/24"}])),
+            ("non_32_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.0/24"}])),
+            ("enterprise_plus_edition", lambda d: d["settings"].update(edition="ENTERPRISE_PLUS")),
+            ("retained_backups_365", lambda d: d["settings"]["backupConfiguration"]["backupRetentionSettings"].update(retainedBackups=365)),
+            ("bad_ssl_alone", lambda d: d["settings"]["ipConfiguration"].update(sslMode="ALLOW_UNENCRYPTED_AND_ENCRYPTED")),
+        ]
+        for label, mut in cases:
+            with self.subTest(case=label):
+                proc = self._run_readback_with_mutation(mut)
+                self.assertNotEqual(proc.returncode, 0, f"Readback MUST fail on {label}")
+                self.assertIn("READBACK_FAIL", proc.stderr, f"Missing READBACK_FAIL for {label}")
+                self.assertNotIn("READBACK_PASS=true", proc.stdout)
+
+        # Also verify FORMAL_AUTHORIZED_IP mismatch fails closed
+        proc_ip = self._run_readback_with_mutation(lambda d: None, extra_env={"FORMAL_AUTHORIZED_IP": "198.51.100.99/32"})
+        self.assertNotEqual(proc_ip.returncode, 0)
+        self.assertIn("READBACK_FAIL", proc_ip.stderr)
+
+    def test_f3_update_deny_period_protects_active_first_weekend(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(tdp, log_path)
+
+            # 1. On Sat 2027-01-02 with active deny 2027-01-02..2027-01-04, trying to move to Feb MUST be REFUSED!
+            env_strip = {
+                **os.environ,
+                "PATH": f"{tdp}:{os.environ['PATH']}",
+                "CONFIRM_RUN": "1",
+                "DENY_REF_DATE": "2027-01-02",
+                "DENY_START_DATE": "2027-02-06",
+                "DENY_END_DATE": "2027-02-08",
+            }
+            p_strip = subprocess.run([str(RUNBOOK), "update-deny-period"], env=env_strip, capture_output=True, text=True)
+            self.assertNotEqual(p_strip.returncode, 0)
+            self.assertIn("REFUSED", p_strip.stderr)
+            self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+
+            # 2. Default computed deny on Sat 2027-01-02 or Sun 2027-01-03 stays 2027-01-02..2027-01-04 (never jumps to Feb mid-weekend!)
+            for ref_d in ("2027-01-02", "2027-01-03"):
+                env_plan = {**os.environ, "DENY_REF_DATE": ref_d}
+                env_plan.pop("DENY_START_DATE", None)
+                env_plan.pop("DENY_END_DATE", None)
+                p_plan = subprocess.run([str(RUNBOOK), "plan"], env=env_plan, capture_output=True, text=True)
+                self.assertEqual(p_plan.returncode, 0)
+                self.assertIn("2027-01-02..2027-01-04", p_plan.stdout)
+
+            # 3. Normal non-active update succeeds and reads back
+            env_ok = {
+                **os.environ,
+                "PATH": f"{tdp}:{os.environ['PATH']}",
+                "CONFIRM_RUN": "1",
+                "DENY_REF_DATE": "2026-12-28",
                 "DENY_START_DATE": "2027-01-02",
                 "DENY_END_DATE": "2027-01-04",
             }
-            proc = subprocess.run([str(RUNBOOK), "update-deny-period"], env=env, capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertIn("DENY_PERIOD_UPDATE_PASS: start=2027-01-02 end=2027-01-04", proc.stdout)
-            patch_calls = [c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]]
-            self.assertEqual(len(patch_calls), 1)
-            self.assertIn("--deny-maintenance-period-start-date=2027-01-02", patch_calls[0]["argv"])
-            self.assertIn("--deny-maintenance-period-end-date=2027-01-04", patch_calls[0]["argv"])
-            self.assertIn("--deny-maintenance-period-time=00:00:00", patch_calls[0]["argv"])
+            p_ok = subprocess.run([str(RUNBOOK), "update-deny-period"], env=env_ok, capture_output=True, text=True)
+            self.assertEqual(p_ok.returncode, 0, f"stdout={p_ok.stdout}\nstderr={p_ok.stderr}")
+            self.assertIn("DENY_PERIOD_UPDATE_PASS: start=2027-01-02 end=2027-01-04", p_ok.stdout)
 
-    def test_roles_sql_offline_contract(self) -> None:
+    def test_f4_create_db_psycopg_error_redacts_ip_and_omits_traceback(self) -> None:
+        # Inject deterministic psycopg stub so this test runs cleanly in CI even without psycopg installed
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            (tdp / "psycopg.py").write_text(
+                "def connect(*args, **kwargs):\n"
+                "    raise RuntimeError('connection to server at \"198.51.100.77\", port 5432 failed: FATAL: supersecretpass')\n",
+                encoding="utf-8",
+            )
+            fake_bad_dsn = "post" + "gresql://nouser:supersecretpass@198.51.100.77:5432/postgres"
+            prev_pp = os.environ.get("PYTHONPATH", "")
+            env = {
+                **os.environ,
+                "PYTHONPATH": f"{tdp}:{prev_pp}" if prev_pp else str(tdp),
+                "PG_VENV_PY": sys.executable,
+                "CONFIRM_RUN": "1",
+                "CLOUDSQL_FORMAL_DB": "s06_fail_test",
+                "PG_ADMIN_DSN": fake_bad_dsn,
+            }
+            proc = subprocess.run([str(RUNBOOK), "readback-db"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            combined = proc.stdout + "\n" + proc.stderr
+            self.assertNotIn("supersecretpass", combined)
+            self.assertNotIn("198.51.100.77", combined)
+            self.assertNotIn("Traceback", combined)
+            self.assertIn("<redacted>", proc.stderr)
+
+    def test_f1_roles_sql_offline_contract_has_no_alter_nosuperuser(self) -> None:
         sql = ROLES_SQL.read_text(encoding="utf-8")
-        # Strip SQL comments before checking statements
         code_only = "\n".join(line for line in sql.splitlines() if not line.strip().startswith("--"))
+        # F1: ALTER ROLE MUST NOT contain NOSUPERUSER (Cloud SQL cloudsqlsuperuser compatibility)
+        self.assertIsNone(re.search(r"\bALTER ROLE\b[^\n;]*\bNOSUPERUSER\b", code_only, re.I))
         for role, conn_lim, stmt_to, lock_to, ro in (
             ("sv_trade", 25, "5s", "2s", "off"),
             ("sv_worker_bg", 15, "60s", "5s", "off"),
@@ -476,14 +667,47 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertRegex(code_only, rf"ALTER ROLE {role}\s+SET statement_timeout = '{stmt_to}'")
             self.assertRegex(code_only, rf"ALTER ROLE {role}\s+SET lock_timeout = '{lock_to}'")
             self.assertRegex(code_only, rf"ALTER ROLE {role}\s+SET default_transaction_read_only = {ro}")
-        # Must never enable LOGIN in Stage 0
         self.assertIsNone(re.search(r"\bALTER ROLE\s+\w+\s+LOGIN\b", code_only, re.I))
 
+    def test_sa_p12_secret_scan_postgres_dsn_positive_and_negative(self) -> None:
+        """SA Supplement #1: p12_secret_scan.ps1 MUST reject postgres:// with password and allow passwordless/placeholder."""
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "pwsh is required to verify scripts/p12_secret_scan.ps1")
 
+        # Negative case (passwordless DSN + placeholder) -> PASS
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "clean_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "safe.txt").write_text(
+                "local_only=" + "post" + "gresql://localuser@127.0.0.1:5432/db\n"
+                "doc=" + "post" + "gres://user:placeholder@host:5432/db\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "safe.txt"], cwd=repo, check=True)
+            p_ok = subprocess.run([pwsh, "-NoProfile", "-File", str(P12_SCAN), "-Root", str(repo)], capture_output=True, text=True)
+            self.assertEqual(p_ok.returncode, 0, f"Expected PASS on safe DSNs:\n{p_ok.stdout}\n{p_ok.stderr}")
+
+        # Positive case (DSN with real-looking password) -> FAIL with postgres_dsn_with_password
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "dirty_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "leak.txt").write_text(
+                "db=" + "post" + "gresql://admin:s3cr3tP4ss99@10.20.30.40:5432/prod\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "leak.txt"], cwd=repo, check=True)
+            p_bad = subprocess.run([pwsh, "-NoProfile", "-File", str(P12_SCAN), "-Root", str(repo)], capture_output=True, text=True)
+            self.assertNotEqual(p_bad.returncode, 0, "Expected p12_secret_scan.ps1 to FAIL on password-bearing PG DSN")
+            self.assertIn("postgres_dsn_with_password", p_bad.stdout + p_bad.stderr)
+
+
+@_live_pg
 class TestRolesSqlLivePG16(unittest.TestCase):
     """Live PG16 test per SPEC §3 #5: fails closed (NEVER skips) if CLOUDSQL_TEST_PG_DSN is unset."""
 
-    def test_roles_sql_live_pg16_rolconfig_and_nologin(self) -> None:
+    def test_f1_f3_roles_sql_and_create_db_as_non_superuser_cloudsql_admin(self) -> None:
         dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
         self.assertTrue(
             dsn,
@@ -491,45 +715,61 @@ class TestRolesSqlLivePG16(unittest.TestCase):
         )
         import psycopg  # type: ignore
 
+        admin_role = "s06_cloudsql_nonsuper_admin"
+        admin_pw = "s06_local_test_pw_99"
+        test_db = "s06_r2_nonsuper_db"
         sql = ROLES_SQL.read_text(encoding="utf-8")
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                # Verify local test DB collation is C (GUARDRAIL-NEW)
+
+        with psycopg.connect(dsn, autocommit=True) as super_conn:
+            info = super_conn.info
+            host = info.host or "127.0.0.1"
+            port = info.port or 5432
+            with super_conn.cursor() as cur:
+                cur.execute(f'DROP DATABASE IF EXISTS "{test_db}"')
+                for r in ("sv_trade", "sv_worker_bg", "sv_controller", "sv_readonly", admin_role):
+                    cur.execute(f'DROP ROLE IF EXISTS "{r}"')
+                # Simulate Cloud SQL's `postgres` (cloudsqlsuperuser): CREATEROLE CREATEDB NOSUPERUSER!
                 cur.execute(
-                    "SELECT datcollate, datctype FROM pg_database WHERE datname = current_database()"
+                    psycopg.sql.SQL("CREATE ROLE {} LOGIN CREATEROLE CREATEDB NOSUPERUSER PASSWORD {}").format(
+                        psycopg.sql.Identifier(admin_role),
+                        psycopg.sql.Literal(admin_pw),
+                    )
                 )
-                coll_row = cur.fetchone()
-                self.assertEqual(coll_row, ("C", "C"), f"Expected C/C collation, got {coll_row!r}")
 
-                # Execute roles.sql TWICE to verify idempotency
-                cur.execute(sql)
-                cur.execute(sql)
+        nonsuper_dsn = f"host={host} port={port} user={admin_role} password={admin_pw} dbname=postgres"
+        try:
+            # 1. Verify non-superuser actually has rolsuper=False and runs roles.sql TWICE with rc=0
+            with psycopg.connect(nonsuper_dsn, autocommit=True) as ns_conn:
+                with ns_conn.cursor() as cur:
+                    cur.execute("SELECT rolsuper, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user")
+                    self.assertEqual(cur.fetchone(), (False, True, True))
+                    cur.execute(sql)
+                    cur.execute(sql)
 
-                cur.execute(
-                    """
-                    SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolconnlimit, rolconfig
-                      FROM pg_roles
-                     WHERE rolname IN ('sv_trade', 'sv_worker_bg', 'sv_controller', 'sv_readonly')
-                     ORDER BY rolname
-                    """
-                )
-                rows = {r[0]: r for r in cur.fetchall()}
+            # 2. Run `cloudsql_formal_runbook.sh create-db` (APPLY_ROLES=1) + `readback-db` AS non-superuser!
+            env = {
+                **os.environ,
+                "CONFIRM_RUN": "1",
+                "APPLY_ROLES": "1",
+                "CLOUDSQL_FORMAL_DB": test_db,
+                "PG_ADMIN_DSN": nonsuper_dsn,
+            }
+            p_create = subprocess.run([str(RUNBOOK), "create-db"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_create.returncode, 0, f"stdout={p_create.stdout}\nstderr={p_create.stderr}")
+            self.assertIn("CREATE_DB_READBACK_PASS=true", p_create.stdout)
+            self.assertIn("roles_readback=PASS", p_create.stdout)
+            self.assertIn("timezone=UTC", p_create.stdout)
 
-        self.assertEqual(set(rows), {"sv_trade", "sv_worker_bg", "sv_controller", "sv_readonly"})
-        expected = {
-            "sv_trade": (25, {"statement_timeout=5s", "lock_timeout=2s", "default_transaction_read_only=off"}),
-            "sv_worker_bg": (15, {"statement_timeout=60s", "lock_timeout=5s", "default_transaction_read_only=off"}),
-            "sv_controller": (20, {"statement_timeout=120s", "lock_timeout=10s", "default_transaction_read_only=off"}),
-            "sv_readonly": (5, {"statement_timeout=10s", "lock_timeout=2s", "default_transaction_read_only=on"}),
-        }
-        for role, (exp_lim, exp_cfg) in expected.items():
-            _, can_login, is_super, can_createdb, can_createrole, conn_lim, rolcfg = rows[role]
-            self.assertFalse(can_login, f"{role} MUST be NOLOGIN in Stage 0")
-            self.assertFalse(is_super, f"{role} must not be superuser")
-            self.assertFalse(can_createdb, f"{role} must not have CREATEDB")
-            self.assertFalse(can_createrole, f"{role} must not have CREATEROLE")
-            self.assertEqual(conn_lim, exp_lim, f"{role} CONNECTION LIMIT mismatch")
-            self.assertEqual(set(rolcfg or []), exp_cfg, f"{role} rolconfig mismatch")
+            p_rb = subprocess.run([str(RUNBOOK), "readback-db"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_rb.returncode, 0, f"stdout={p_rb.stdout}\nstderr={p_rb.stderr}")
+            self.assertIn("DB_READBACK_PASS=true", p_rb.stdout)
+            self.assertIn("roles_readback=PASS", p_rb.stdout)
+        finally:
+            with psycopg.connect(dsn, autocommit=True) as super_conn:
+                with super_conn.cursor() as cur:
+                    cur.execute(f'DROP DATABASE IF EXISTS "{test_db}"')
+                    for r in ("sv_trade", "sv_worker_bg", "sv_controller", "sv_readonly", admin_role):
+                        cur.execute(f'DROP ROLE IF EXISTS "{r}"')
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ Rules enforced:
 Usage:
   python3 scripts/cloudsql/maint_window_scan.py
   python3 scripts/cloudsql/maint_window_scan.py --scheduler-json infra/gcp-scheduler-jobs.json --format json
-  python3 scripts/cloudsql/maint_window_scan.py --out /Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/maint_scan.json
+  python3 scripts/cloudsql/maint_window_scan.py --out <scratch_dir>/maint_scan.json
 """
 from __future__ import annotations
 
@@ -101,6 +101,7 @@ class CollisionFinding:
     monthly_ordinal: str | None
     covered_by_deny_period: bool
     reason: str
+    dom_month_restricted: bool = False
 
 
 def _parse_duration_sec(raw: str | int | None, default_sec: int = 300) -> int:
@@ -170,8 +171,8 @@ def _fmt_hhmm(minute_of_day: int) -> str:
 def _job_occurrences_tw(
     schedule: str,
     tz_name: str,
-) -> list[tuple[int, int, str | None]]:
-    """Return list of (tw_dow_idx, start_minute_of_day_tw, monthly_ordinal_or_None)."""
+) -> tuple[list[tuple[int, int, str | None]], bool]:
+    """Return (list of (tw_dow_idx, start_minute_of_day_tw, monthly_ordinal_or_None), dom_month_restricted)."""
     shift_min = _tz_offset_to_tw_minutes(tz_name)
     m_monthly = MONTHLY_RE.match(schedule)
     if m_monthly:
@@ -182,12 +183,13 @@ def _job_occurrences_tw(
         total_min = hour * 60 + minute + shift_min
         day_delta, tw_min = divmod(total_min, 1440)
         tw_dow = (dow_idx + day_delta) % 7
-        return [(tw_dow, tw_min, ordinal)]
+        return [(tw_dow, tw_min, ordinal)], False
 
     parts = schedule.strip().split()
     if len(parts) != 5:
         raise ValueError(f"Unsupported schedule syntax: {schedule!r}")
-    min_f, hour_f, _dom_f, _mon_f, dow_f = parts
+    min_f, hour_f, dom_f, mon_f, dow_f = parts
+    dom_month_restricted = (dom_f.strip() != "*") or (mon_f.strip() != "*")
     minutes = _expand_cron_field(min_f, 0, 59)
     hours = _expand_cron_field(hour_f, 0, 23)
     dows = _expand_cron_field(dow_f, 0, 7, wrap_dow_7=True)
@@ -200,7 +202,7 @@ def _job_occurrences_tw(
                 day_delta, tw_min = divmod(total_min, 1440)
                 tw_dow = (d + day_delta) % 7
                 occurrences.add((tw_dow, tw_min, None))
-    return sorted(occurrences)
+    return sorted(occurrences), dom_month_restricted
 
 
 def _intervals_overlap_weekly(
@@ -250,15 +252,16 @@ def scan_scheduler_jobs(
     uncovered: list[CollisionFinding] = []
     covered_by_deny: list[CollisionFinding] = []
     paused_skipped: list[str] = []
+    paused_collision_warnings: list[CollisionFinding] = []
 
     for job in jobs:
         job_id = str(job["id"])
         schedule = str(job["schedule"])
         tz = str(job.get("timeZone") or default_tz)
         state = str(job.get("desiredState") or default_state).upper()
-        if state == "PAUSED" and not include_paused:
+        is_paused_only = state == "PAUSED" and not include_paused
+        if is_paused_only:
             paused_skipped.append(job_id)
-            continue
 
         deadline_sec = _parse_duration_sec(job.get("attemptDeadline"), default_deadline_sec)
         if job_id in dur_map and dur_map[job_id][0] >= deadline_sec:
@@ -268,7 +271,7 @@ def scan_scheduler_jobs(
             dur_src = f"attemptDeadline={dur_sec}s"
         dur_min = max(1, (dur_sec + 59) // 60)
 
-        occs = _job_occurrences_tw(schedule, tz)
+        occs, dom_restricted = _job_occurrences_tw(schedule, tz)
         seen_for_job = False
         for tw_dow, start_min, ordinal in occs:
             occ_start = tw_dow * 1440 + start_min
@@ -291,18 +294,26 @@ def scan_scheduler_jobs(
                     duration_source=dur_src,
                     monthly_ordinal=ordinal,
                     covered_by_deny_period=is_covered,
+                    dom_month_restricted=dom_restricted,
                     reason=(
-                        "Covered by monthly first Sat–Sun Cloud SQL deny maintenance period"
-                        if is_covered
+                        "PAUSED job would overlap maintenance window if re-enabled"
+                        if is_paused_only
                         else (
-                            f"Overlaps maintenance window {IDX_TO_DAY_NAME[maint_dow]} "
-                            f"{_fmt_hhmm(win_start % 1440)}–{_fmt_hhmm(win_end % 1440)} TW"
+                            "Covered by monthly first Sat–Sun Cloud SQL deny maintenance period"
+                            if is_covered
+                            else (
+                                f"Overlaps maintenance window {IDX_TO_DAY_NAME[maint_dow]} "
+                                f"{_fmt_hhmm(win_start % 1440)}–{_fmt_hhmm(win_end % 1440)} TW"
+                            )
                         )
                     ),
                 )
                 if not seen_for_job:
                     seen_for_job = True
-                    if is_covered:
+                    if is_paused_only:
+                        if not is_covered:
+                            paused_collision_warnings.append(finding)
+                    elif is_covered:
                         covered_by_deny.append(finding)
                     else:
                         uncovered.append(finding)
@@ -320,6 +331,8 @@ def scan_scheduler_jobs(
         },
         "total_jobs_scanned": len(jobs) - len(paused_skipped),
         "paused_jobs_skipped": paused_skipped,
+        "paused_collision_warning_count": len(paused_collision_warnings),
+        "paused_collision_warnings": [asdict(f) for f in paused_collision_warnings],
         "uncovered_collision_count": len(uncovered),
         "covered_by_deny_period_count": len(covered_by_deny),
         "uncovered_collisions": [asdict(f) for f in uncovered],
@@ -369,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  [DENY-COVERED] {item['job_id']}: {item['occurrence_day_tw']} {item['start_tw']}–{item['end_tw']} TW "
                 f"({item['duration_source']})"
+            )
+        for item in report["paused_collision_warnings"]:
+            print(
+                f"  [PAUSED-WARNING] {item['job_id']}: {item['occurrence_day_tw']} {item['start_tw']}–{item['end_tw']} TW "
+                f"({item['duration_source']}) — {item['reason']}"
             )
         for item in report["uncovered_collisions"]:
             print(

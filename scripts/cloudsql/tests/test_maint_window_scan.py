@@ -36,6 +36,10 @@ class TestMaintWindowScan(unittest.TestCase):
         uncovered_ids = {item["job_id"] for item in report_no_deny["uncovered_collisions"]}
         self.assertIn("monthly-strategy-mining", uncovered_ids)
 
+        # Suggestion #5: PAUSED jobs that would overlap maintenance window are surfaced as warnings (non-blocking)
+        paused_warn_ids = {item["job_id"] for item in report["paused_collision_warnings"]}
+        self.assertIn("retention-hot-window-drain-decision-log-backlog", paused_warn_ids)
+
     def test_synthetic_saturday_1130_tw_job_triggers_collision_failure(self) -> None:
         base = json.loads(mws.DEFAULT_SCHEDULER_JSON.read_text(encoding="utf-8"))
 
@@ -107,6 +111,17 @@ class TestMaintWindowScan(unittest.TestCase):
         self.assertFalse(rep["passed"])
         hit_ids = [c["job_id"] for c in rep["uncovered_collisions"]]
         self.assertEqual(hit_ids, ["sat-0400-utc-hit"])
+
+    def test_dom_month_restricted_cron_flagged(self) -> None:
+        sched = {
+            "timeZone": "Asia/Taipei",
+            "jobs": [
+                {"id": "dom-specific-sat", "schedule": "0 12 15 6 6", "attemptDeadline": "300s"},
+            ],
+        }
+        rep = mws.scan_scheduler_jobs(sched)
+        self.assertFalse(rep["passed"])
+        self.assertTrue(rep["uncovered_collisions"][0]["dom_month_restricted"])
 
 
 if __name__ == "__main__":

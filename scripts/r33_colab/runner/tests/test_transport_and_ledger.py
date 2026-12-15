@@ -1,0 +1,342 @@
+"""Unit tests for `transport.py` and `ledger.py` (redaction, D3, watchdog, CU meter, run.json freeze)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from scripts.r33_colab.runner.ledger import (
+    DualCuMeter,
+    FrozenVersionDriftError,
+    ImmutableRunRecord,
+    L4_CU_PER_HOUR,
+    MAX_VM_WALL_S,
+    compute_wall_cu,
+    resolve_stage_cu_cap,
+    write_or_verify_run_json,
+)
+from scripts.r33_colab.runner.transport import (
+    ColabTransport,
+    ColabUsageSnapshot,
+    L4UnavailableError,
+    SessionCleanupError,
+    ZeroCredentialViolationError,
+    _redact_secrets,
+    assert_zero_vm_credentials,
+    parse_colab_sessions_output,
+    parse_colab_usage_output,
+    redact_structure,
+)
+
+
+class TestSecretRedaction:
+    def test_redacts_tokens_bearer_keychain_bucket_totp_and_gcp_keys(self) -> None:
+        raw = (
+            "colab-runtime-proxy-token=tok_abc123 "
+            "X-Colab-Runtime-Proxy-Token: proxy_xyz987 "
+            "Authorization: Bearer eyJhbGciOi.payload.sig "
+            "gs://prod-models-secret-bucket/walk_forward/file.npz "
+            "https://storage.googleapis.com/storage/v1/b/prod-models-secret-bucket/o/x "
+            "ghp_1234567890abcdef1234567890abcdef1234 "
+            "ya29.a0AfH6SMBxVeryLongOAuthTokenHere "
+            "totp_secret=JBSWY3DPEHPK3PXP "
+            "go run-202612 482910 "
+            "resume run-202612 918273 "
+            "security find-generic-password -s r33 -w: MyKeychainPass99 "
+            "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQ\n-----END PRIVATE KEY-----"
+        )
+        redacted = _redact_secrets(raw, extra_secrets=("explicit-secret-val",))
+        for leak in (
+            "tok_abc123",
+            "proxy_xyz987",
+            "eyJhbGciOi.payload.sig",
+            "prod-models-secret-bucket",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+            "ya29.a0AfH6SMBxVeryLongOAuthTokenHere",
+            "JBSWY3DPEHPK3PXP",
+            "482910",
+            "918273",
+            "MyKeychainPass99",
+            "MIIEvAIBADANBgkqhkiG9w0BAQ",
+        ):
+            assert leak not in redacted, f"Secret leaked into redacted output: {leak}"
+
+    def test_redact_structure_handles_nested_dicts_and_lists(self) -> None:
+        nested = {
+            "msg": "Bearer secret_jwt_token",
+            "paths": ["gs://my-bucket-123/a/b.npz", "custom_secret_xyz"],
+            "nested": {"cf_api_token": "cf_api_token=supersecretcf"},
+        }
+        cleaned = redact_structure(nested, extra_secrets=("custom_secret_xyz",))
+        dump = json.dumps(cleaned)
+        assert "secret_jwt_token" not in dump
+        assert "my-bucket-123" not in dump
+        assert "custom_secret_xyz" not in dump
+        assert "supersecretcf" not in dump
+
+
+class TestZeroVmCredentials:
+    @pytest.mark.parametrize(
+        "bad_env",
+        [
+            {"GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json"},
+            {"CF_API_TOKEN": "tok"},
+            {"ML_CONTROLLER_TOKEN": "tok"},
+            {"TOTP_SECRET": "base32"},
+            {"GCS_BUCKET_NAME": "some-bucket"},
+            {"COLAB_SECRET_FOO": "bar"},
+            {"FINLAB_API_KEY": "key"},
+        ],
+    )
+    def test_rejects_forbidden_env_vars(self, bad_env: dict[str, str]) -> None:
+        with pytest.raises(ZeroCredentialViolationError, match="vm_credential_env_forbidden"):
+            assert_zero_vm_credentials(vm_env=bad_env, staged_paths=[])
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            ".env",
+            "config/.env.production",
+            "creds/service_account.json",
+            "gcp_key.json",
+            "keys/private.pem",
+            "auth/secret.key",
+            ".netrc",
+        ],
+    )
+    def test_rejects_forbidden_credential_files(self, bad_path: str) -> None:
+        with pytest.raises(ZeroCredentialViolationError, match="vm_credential_file_forbidden"):
+            assert_zero_vm_credentials(vm_env={}, staged_paths=[bad_path])
+
+    def test_allows_clean_deterministic_env_and_data_files(self) -> None:
+        assert_zero_vm_credentials(
+            vm_env={
+                "PYTHONHASHSEED": "42",
+                "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+                "TORCH_FLOAT32_MATMUL_PRECISION": "high",
+                "STOCKVISION_SOURCE_SHA": "a" * 40,
+            },
+            staged_paths=[
+                "universal/prep/batch_0.npz",
+                "universal/prep/manifest.json",
+                "walk_forward/oof_cohorts/c1/oof_request.json",
+            ],
+        )
+
+
+class TestTransportParsingAndGuards:
+    def test_create_session_forbids_a100_or_non_l4(self) -> None:
+        transport = ColabTransport(colab_bin="colab")
+        with pytest.raises(ValueError, match="disallowed_gpu_type"):
+            transport.create_session("sv-r33-test", gpu_type="A100")
+        with pytest.raises(ValueError, match="disallowed_gpu_type"):
+            transport.create_session("sv-r33-test", gpu_type="T4")
+
+    def test_create_session_detects_l4_unavailability(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        transport = ColabTransport(colab_bin="colab")
+
+        def fake_cli(args, *, timeout=None):
+            return subprocess.CompletedProcess(
+                args=["colab", *args],
+                returncode=1,
+                stdout="",
+                stderr="Error: No L4 GPU capacity available (Bearer tok_leak_123)",
+            )
+
+        monkeypatch.setattr(transport, "_cli", fake_cli)
+        with pytest.raises(L4UnavailableError) as exc_info:
+            transport.create_session("sv-r33-1", gpu_type="L4")
+        assert "tok_leak_123" not in str(exc_info.value)
+
+    def test_usage_and_sessions_parsers(self) -> None:
+        snap1 = parse_colab_usage_output('{"remaining_cu": 2464.57}')
+        snap2 = parse_colab_usage_output("Available: 2450.00 CU")
+        assert snap2.delta_from(snap1) == pytest.approx(14.57, abs=1e-4)
+
+        snap_u1 = parse_colab_usage_output("used: 10.5 CU")
+        snap_u2 = parse_colab_usage_output("used: 23.0 CU")
+        assert snap_u2.delta_from(snap_u1) == pytest.approx(12.5, abs=1e-4)
+
+        assert parse_colab_sessions_output("No active sessions\n") == []
+        assert parse_colab_sessions_output('[{"name": "sv-r33-1"}]') == ["sv-r33-1"]
+        assert parse_colab_sessions_output("NAME STATUS\nsv-r33-1 running\n") == ["sv-r33-1"]
+
+    def test_verify_sessions_empty_raises_when_session_remains(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        transport = ColabTransport(colab_bin="colab")
+        monkeypatch.setattr(transport, "list_sessions", lambda: ["sv-r33-1"])
+        with pytest.raises(SessionCleanupError, match="colab_session_still_active"):
+            transport.verify_sessions_empty(session_name="sv-r33-1")
+
+    def test_upload_chunked_splits_large_files_and_cleans_chunks(self, tmp_path: Path) -> None:
+        big_file = tmp_path / "data.tar"
+        big_file.write_bytes(b"x" * 250)
+        uploaded: list[tuple[str, str, int]] = []
+        transport = ColabTransport(upload_chunk_bytes=100)
+
+        def fake_upload(session_name: str, local_path: Path, remote_path: str) -> None:
+            uploaded.append((session_name, remote_path, local_path.stat().st_size))
+
+        transport.upload_file = fake_upload  # type: ignore[method-assign]
+        chunks_dir = tmp_path / "chunks"
+        parts = transport.upload_chunked("sv-1", big_file, "/content", chunks_dir)
+        assert parts == [
+            "/content/data.tar.part000",
+            "/content/data.tar.part001",
+            "/content/data.tar.part002",
+        ]
+        assert [sz for _, _, sz in uploaded] == [100, 100, 50]
+        assert not chunks_dir.exists()
+
+
+class TestHeartbeatWatchdog:
+    """Verify ported r23 30s stdout heartbeat watchdog (180s start / 180s idle semantics)."""
+
+    def test_watchdog_succeeds_with_start_and_running_heartbeats(self, tmp_path: Path) -> None:
+        helper = tmp_path / "emit_ok.py"
+        helper.write_text(
+            "import json, sys, time\n"
+            "print(json.dumps({'heartbeat': True, 'run_id': 'run-hb', 'phase': 'start'}), flush=True)\n"
+            "time.sleep(0.05)\n"
+            "print(json.dumps({'heartbeat': True, 'run_id': 'run-hb', 'phase': 'running'}), flush=True)\n"
+            "print(json.dumps({'ok': True}), flush=True)\n",
+            encoding="utf-8",
+        )
+        transport = ColabTransport(fold_start_deadline_s=2.0, fold_idle_timeout_s=2.0)
+
+        def popen_factory(cmd, **kwargs):
+            return subprocess.Popen([sys.executable, str(helper)], **kwargs)
+
+        res = transport.exec_with_heartbeat_watchdog(
+            "sv-1",
+            helper,
+            expected_run_id="run-hb",
+            overall_timeout_s=5.0,
+            popen_factory=popen_factory,
+        )
+        assert res.returncode == 0
+        assert res.timed_out is False
+        assert res.watchdog_reason is None
+        assert res.saw_start_heartbeat is True
+
+    def test_watchdog_triggers_start_deadline_if_no_start_heartbeat(self, tmp_path: Path) -> None:
+        helper = tmp_path / "hang_start.py"
+        helper.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+        transport = ColabTransport(fold_start_deadline_s=0.2, fold_idle_timeout_s=2.0)
+
+        def popen_factory(cmd, **kwargs):
+            return subprocess.Popen([sys.executable, str(helper)], **kwargs)
+
+        res = transport.exec_with_heartbeat_watchdog(
+            "sv-1",
+            helper,
+            expected_run_id="run-hb",
+            overall_timeout_s=5.0,
+            popen_factory=popen_factory,
+        )
+        assert res.returncode is None
+        assert res.watchdog_reason == "start_deadline_exceeded"
+        assert res.saw_start_heartbeat is False
+        assert "mac_heartbeat_watchdog:start" in res.stderr
+
+    def test_watchdog_triggers_idle_timeout_after_start_heartbeat(self, tmp_path: Path) -> None:
+        helper = tmp_path / "hang_mid.py"
+        helper.write_text(
+            "import json, time\n"
+            "print(json.dumps({'heartbeat': True, 'run_id': 'run-hb', 'phase': 'start'}), flush=True)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        transport = ColabTransport(fold_start_deadline_s=2.0, fold_idle_timeout_s=0.25)
+
+        def popen_factory(cmd, **kwargs):
+            return subprocess.Popen([sys.executable, str(helper)], **kwargs)
+
+        res = transport.exec_with_heartbeat_watchdog(
+            "sv-1",
+            helper,
+            expected_run_id="run-hb",
+            overall_timeout_s=5.0,
+            popen_factory=popen_factory,
+        )
+        assert res.returncode is None
+        assert res.watchdog_reason == "idle_timeout_exceeded"
+        assert res.saw_start_heartbeat is True
+        assert "mac_heartbeat_watchdog:idle" in res.stderr
+
+
+class TestDualCuMeterAndRunJsonFreeze:
+    def test_dual_cu_meter_takes_max_of_wall_and_usage_delta(self) -> None:
+        assert compute_wall_cu(3600.0) == pytest.approx(L4_CU_PER_HOUR, abs=1e-6)
+        assert resolve_stage_cu_cap("monthly_oof") == 150.0
+        assert resolve_stage_cu_cap("smoke") == 15.0
+
+        meter = DualCuMeter(
+            stage_cu_cap=10.0,
+            usage_start=ColabUsageSnapshot(remaining_cu=100.0),
+        )
+        # Wall clock is small (~2.73 CU), but usage delta reports 10.5 CU -> triggers cap!
+        chk_usage = meter.evaluate(wall_s=3600.0, current_usage=ColabUsageSnapshot(remaining_cu=89.5))
+        assert chk_usage.wall_cu == pytest.approx(2.73, abs=1e-4)
+        assert chk_usage.usage_delta_cu == pytest.approx(10.5, abs=1e-4)
+        assert chk_usage.total_effective_cu == pytest.approx(10.5, abs=1e-4)
+        assert chk_usage.limiting_source == "colab_usage"
+        assert chk_usage.exceeded is True
+
+        # Wall clock is large (4h * 2.73 = 10.92 CU), while usage delta lags at 3.0 CU -> wall clock triggers cap!
+        chk_wall = meter.evaluate(wall_s=4 * 3600.0, current_usage=ColabUsageSnapshot(remaining_cu=97.0))
+        assert chk_wall.wall_cu == pytest.approx(10.92, abs=1e-4)
+        assert chk_wall.usage_delta_cu == pytest.approx(3.0, abs=1e-4)
+        assert chk_wall.limiting_source == "wall_clock"
+        assert chk_wall.exceeded is True
+
+    def test_run_json_is_immutable_and_rejects_version_drift_on_resume(self, tmp_path: Path) -> None:
+        base = ImmutableRunRecord(
+            run_key="r33-202612-oof-1",
+            cohort_id="r33-cohort-202612",
+            run_mode="oof",
+            stage="shadow_b",
+            producer_source_sha="1" * 40,
+            request_sha256="2" * 64,
+            lock_sha256="3" * 64,
+            code_tar_sha256="4" * 64,
+            shim_sha256="5" * 64,
+            image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+            stage_cu_cap=100.0,
+            max_vm_wall_s=MAX_VM_WALL_S,
+        )
+        rec1, created1 = write_or_verify_run_json(tmp_path, base)
+        assert created1 is True
+        assert (tmp_path / "run.json").is_file()
+
+        # Identical resume succeeds without overwriting.
+        rec2, created2 = write_or_verify_run_json(tmp_path, base)
+        assert created2 is False
+        assert rec2.lock_sha256 == rec1.lock_sha256
+
+        # Drifting any of the 3 frozen version hashes (lock, code_tar, shim) fails closed.
+        for drift_field, drift_val in (
+            ("lock_sha256", "a" * 64),
+            ("code_tar_sha256", "b" * 64),
+            ("shim_sha256", "c" * 64),
+            ("image_id", "im-DIFFERENT999"),
+        ):
+            kwargs = {
+                "run_key": base.run_key,
+                "cohort_id": base.cohort_id,
+                "run_mode": base.run_mode,
+                "stage": base.stage,
+                "producer_source_sha": base.producer_source_sha,
+                "request_sha256": base.request_sha256,
+                "lock_sha256": base.lock_sha256,
+                "code_tar_sha256": base.code_tar_sha256,
+                "shim_sha256": base.shim_sha256,
+                "image_id": base.image_id,
+                "stage_cu_cap": base.stage_cu_cap,
+            }
+            kwargs[drift_field] = drift_val
+            drifted = ImmutableRunRecord(**kwargs)  # type: ignore[arg-type]
+            with pytest.raises(FrozenVersionDriftError, match=drift_field):
+                write_or_verify_run_json(tmp_path, drifted)

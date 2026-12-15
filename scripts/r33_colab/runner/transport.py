@@ -1,0 +1,805 @@
+"""Colab CLI transport primitives, secret redaction, chunked I/O, and heartbeat watchdog.
+
+Provenance (ported and hardened for StockVision R33 #663-C3):
+- `ColabTransport`, `_redact_secrets`, chunked upload/download (`UPLOAD_CHUNK_BYTES = 32 MiB`),
+  and `_parse_last_json_obj` are ported from:
+    `/Volumes/FireCuda/CloudCode/colab-mining/repo/orchestrator/session.py` (`ColabRunner`).
+- 30s stdout heartbeat watchdog (`FOLD_HEARTBEAT_INTERVAL_S = 30.0`,
+  `FOLD_START_DEADLINE_S = 180.0`, `FOLD_EXEC_IDLE_TIMEOUT_S = 180`) and process-group
+  kill/drain (`_killpg_and_drain`) are ported from:
+    `/Volumes/FireCuda/CloudCode/colab-mining/repo/research/seq_ablation/driver.py`.
+
+Security invariants:
+- D3 (Zero VM credentials): `assert_zero_vm_credentials` blocks any GCS/CF/controller/TOTP/
+  Colab-secret env vars or key files from ever being passed to or staged onto a Colab VM.
+- D9 (L4 only): `create_session` enforces `gpu_type == "L4"` and forbids A100 fallback.
+- Every log line, exception detail, and CLI stderr snippet passes through `_redact_secrets`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping
+
+UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
+FOLD_HEARTBEAT_INTERVAL_S = 30.0
+FOLD_START_DEADLINE_S = 180.0
+FOLD_EXEC_IDLE_TIMEOUT_S = 180
+ALLOWED_GPU_TYPE = "L4"
+
+REDACTED_TOKEN = "REDACTED"
+REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
+
+# Secret & sensitive-data patterns scrubbed before any log, event, or exception leaves the runner.
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)"
+    r"("
+    r"colab-runtime-proxy-token="
+    r"|X-Colab-Runtime-Proxy-Token[\s:'\"]+"
+    r"|Bearer\s+"
+    r"|Authorization[\s:'\"]+(?:Bearer\s+|Basic\s+|Token\s+)?"
+    r"|(?:totp_secret|totp_code|totp|keychain_secret|keychain_password|api_key|api_token"
+    r"|auth_token|access_token|refresh_token|internal_token|service_token|callback_token"
+    r"|client_secret|private_key_id|password|passwd|secret_key|cf_api_token|finlab_api_key)"
+    r"[\s:= '\"]+"
+    r")"
+    r"[^\s&\"',;}\]]+",
+)
+_AUTH_COMMAND_TOTP_RE = re.compile(
+    r"(?i)\b(go|resume)(\s+[A-Za-z0-9._:-]+\s+)(\d{6,8})\b"
+)
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")
+_GCP_OAUTH_RE = re.compile(r"\bya29\.[A-Za-z0-9._-]{16,}\b")
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.MULTILINE,
+)
+_GS_URI_RE = re.compile(r"gs://[^/\s\"'<>]+")
+_GCS_API_BUCKET_RE = re.compile(r"(/b/)([^/\s\"'<>]+)")
+_KEYCHAIN_ACCOUNT_RE = re.compile(
+    r"(?i)(security\s+find-generic-password[^\n]*?-w[^\n]*?(?:=>|:|=)\s*)[^\s\"']+"
+)
+
+# Forbidden environment variables & filenames under D3 (zero credentials on Colab VM).
+FORBIDDEN_VM_ENV_EXACT: frozenset[str] = frozenset({
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "GCP_SA_KEY",
+    "GCP_SERVICE_ACCOUNT_KEY",
+    "GCS_BUCKET_NAME",
+    "CF_API_TOKEN",
+    "CF_ACCOUNT_ID",
+    "CF_D1_DB_ID",
+    "CF_D1_LEARNING_DB_ID",
+    "ML_CONTROLLER_TOKEN",
+    "ML_CONTROLLER_SECRET",
+    "INTERNAL_TOKEN",
+    "STOCKVISION_AUTH_TOKEN",
+    "RETRAIN_CALLBACK_TOKEN",
+    "FINLAB_API_KEY",
+    "FINLAB_REFRESH_TOKEN",
+    "FINLAB_SESSION_ID",
+    "TOTP_SECRET",
+    "R33_TOTP_SECRET",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "DISCORD_WEBHOOK_URL",
+})
+FORBIDDEN_VM_ENV_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|KEYCHAIN|TOTP|API_KEY)"),
+    re.compile(r"(?i)^COLAB_SECRET"),
+    re.compile(r"(?i)^GOOGLE_APPLICATION_"),
+    re.compile(r"(?i)^GCP_"),
+    re.compile(r"(?i)^CF_"),
+)
+FORBIDDEN_VM_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)(?:^|/)\.env(?:\.|$)"),
+    re.compile(r"(?i)\.(?:pem|key|p12|pfx|kdbx|keychain)$"),
+    re.compile(r"(?i)(?:^|/)(?:application_default_credentials|service[_-]?account|gcp[_-]?key|credentials|secrets?)\.json$"),
+    re.compile(r"(?i)(?:^|/)\.netrc$"),
+)
+
+_L4_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\b(?:no\s+l4|l4\s+(?:is\s+)?unavailable|no\s+gpu|gpu\s+unavailable)\b"),
+    re.compile(r"(?i)\b(?:capacity|no\s+available\s+(?:backend|runtime|accelerator)|cannot\s+connect\s+to\s+gpu)\b"),
+    re.compile(r"(?i)\b(?:resource\s+exhausted|unavailable_accelerator|l4_unavailable)\b"),
+)
+
+
+class TransportError(RuntimeError):
+    """Base redacted transport failure."""
+
+
+class L4UnavailableError(TransportError):
+    """Raised when Colab reports L4 GPU capacity is currently unavailable."""
+
+
+class SessionCleanupError(TransportError):
+    """Raised when `colab stop` or post-stop `colab sessions` verification fails."""
+
+
+class ZeroCredentialViolationError(ValueError):
+    """Raised when any credential env var or secret file would cross into the Colab VM."""
+
+
+def _redact_secrets(text: Any, *, extra_secrets: Iterable[str] = ()) -> str:
+    """Scrub tokens, bearer headers, keychain secrets, TOTP codes, GCP keys, and GCS bucket names."""
+    out = str(text)
+    out = _PEM_PRIVATE_KEY_RE.sub(f"-----BEGIN PRIVATE KEY-----{REDACTED_TOKEN}-----END PRIVATE KEY-----", out)
+    out = _KEY_VALUE_SECRET_RE.sub(rf"\1{REDACTED_TOKEN}", out)
+    out = _AUTH_COMMAND_TOTP_RE.sub(rf"\1\2{REDACTED_TOKEN}", out)
+    out = _GITHUB_TOKEN_RE.sub(REDACTED_TOKEN, out)
+    out = _GCP_OAUTH_RE.sub(REDACTED_TOKEN, out)
+    out = _KEYCHAIN_ACCOUNT_RE.sub(rf"\1{REDACTED_TOKEN}", out)
+    out = _GS_URI_RE.sub(f"gs://{REDACTED_BUCKET_TOKEN}", out)
+    out = _GCS_API_BUCKET_RE.sub(rf"\1{REDACTED_BUCKET_TOKEN}", out)
+    for secret in extra_secrets:
+        cleaned = str(secret or "").strip()
+        if cleaned:
+            out = out.replace(cleaned, REDACTED_TOKEN)
+    return out
+
+
+def redact_structure(value: Any, *, extra_secrets: Iterable[str] = ()) -> Any:
+    """Recursively redact secrets from nested dicts/lists/tuples/strings."""
+    secrets_tuple = tuple(str(s).strip() for s in extra_secrets if str(s or "").strip())
+    if isinstance(value, str):
+        return _redact_secrets(value, extra_secrets=secrets_tuple)
+    if isinstance(value, dict):
+        return {
+            _redact_secrets(str(k), extra_secrets=secrets_tuple): redact_structure(
+                v, extra_secrets=secrets_tuple
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_structure(item, extra_secrets=secrets_tuple) for item in value]
+    return value
+
+
+def sha256_file(path: Path) -> str:
+    """Stream SHA-256 hex digest of a local file."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _parse_last_json_obj(stdout: str) -> dict[str, Any] | None:
+    """Ported from colab-mining/repo/orchestrator/session.py."""
+    for line in reversed(stdout.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _split_file_chunks(src: Path, chunks_dir: Path, chunk_bytes: int) -> list[Path]:
+    """Split src into fixed-size part files under chunks_dir; returns [] if src fits in one chunk.
+
+    Ported from colab-mining/repo/orchestrator/session.py.
+    """
+    if chunk_bytes <= 0:
+        raise ValueError(f"invalid_upload_chunk_bytes:{chunk_bytes}")
+    if src.stat().st_size <= chunk_bytes:
+        return []
+    if chunks_dir.exists():
+        shutil.rmtree(chunks_dir)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    parts: list[Path] = []
+    with open(src, "rb") as fh:
+        idx = 0
+        while True:
+            buf = fh.read(chunk_bytes)
+            if not buf:
+                break
+            part = chunks_dir / f"{src.name}.part{idx:03d}"
+            part.write_bytes(buf)
+            parts.append(part)
+            idx += 1
+    return parts
+
+
+def _parse_ls_files(stdout: str) -> list[str]:
+    """Parse `colab ls` output safely (rejecting traversal or nested segments)."""
+    files: list[str] = []
+    for raw in stdout.splitlines():
+        name = raw.strip()
+        if not name or name.endswith("/") or name.endswith(".tmp"):
+            continue
+        if "/" in name or name in (".", ".."):
+            raise TransportError(f"invalid_remote_filename:{name!r}")
+        files.append(name)
+    return files
+
+
+def assert_zero_vm_credentials(
+    vm_env: Mapping[str, Any] | None = None,
+    staged_paths: Iterable[str] = (),
+    *,
+    extra_forbidden_keys: Iterable[str] = (),
+) -> None:
+    """Enforce Wei D3: strictly zero GCS/CF/controller/TOTP/Colab credentials cross to the VM."""
+    forbidden_exact = set(FORBIDDEN_VM_ENV_EXACT) | {str(k).strip().upper() for k in extra_forbidden_keys}
+    bad_env: list[str] = []
+    for raw_key in sorted((vm_env or {}).keys()):
+        key = str(raw_key).strip()
+        if key.upper() in forbidden_exact or any(p.search(key) for p in FORBIDDEN_VM_ENV_PATTERNS):
+            bad_env.append(key)
+    if bad_env:
+        raise ZeroCredentialViolationError(
+            f"vm_credential_env_forbidden:{','.join(bad_env)}"
+        )
+
+    bad_files: list[str] = []
+    for raw_path in staged_paths:
+        norm = str(raw_path or "").strip().replace("\\", "/")
+        if any(p.search(norm) for p in FORBIDDEN_VM_FILE_PATTERNS):
+            bad_files.append(norm)
+    if bad_files:
+        raise ZeroCredentialViolationError(
+            f"vm_credential_file_forbidden:{','.join(sorted(bad_files))}"
+        )
+
+
+@dataclass(frozen=True)
+class ColabUsageSnapshot:
+    """Parsed `colab usage` snapshot supporting both balance-remaining and cumulative-used outputs."""
+
+    remaining_cu: float | None = None
+    used_cu: float | None = None
+    raw_redacted: str = ""
+
+    def delta_from(self, baseline: ColabUsageSnapshot) -> float | None:
+        """Compute non-negative CU delta consumed since `baseline`."""
+        if self.used_cu is not None and baseline.used_cu is not None:
+            return round(max(0.0, float(self.used_cu) - float(baseline.used_cu)), 6)
+        if self.remaining_cu is not None and baseline.remaining_cu is not None:
+            return round(max(0.0, float(baseline.remaining_cu) - float(self.remaining_cu)), 6)
+        return None
+
+
+def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
+    """Parse `colab usage` output from JSON or text formats into a ColabUsageSnapshot."""
+    redacted = _redact_secrets(stdout).strip()
+    obj = _parse_last_json_obj(stdout)
+    if obj is not None:
+        rem = None
+        used = None
+        for key in ("remaining_cu", "balance_cu", "balance", "available_cu", "remaining"):
+            if obj.get(key) is not None:
+                rem = float(obj[key])
+                break
+        for key in ("used_cu", "cu_used", "consumed_cu", "used"):
+            if obj.get(key) is not None:
+                used = float(obj[key])
+                break
+        if rem is not None or used is not None:
+            return ColabUsageSnapshot(remaining_cu=rem, used_cu=used, raw_redacted=redacted)
+
+    used_match = re.search(
+        r"(?i)(?:used|consumed)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cu\b)?", stdout
+    )
+    rem_match = re.search(
+        r"(?i)(?:remaining|available|balance|compute\s+units?)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cu\b)?",
+        stdout,
+    )
+    if used_match or rem_match:
+        return ColabUsageSnapshot(
+            remaining_cu=float(rem_match.group(1)) if rem_match else None,
+            used_cu=float(used_match.group(1)) if used_match else None,
+            raw_redacted=redacted,
+        )
+
+    cu_plain = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*CU\b", stdout, re.IGNORECASE)
+    if cu_plain:
+        return ColabUsageSnapshot(
+            remaining_cu=float(cu_plain.group(1)),
+            used_cu=None,
+            raw_redacted=redacted,
+        )
+    raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
+
+
+def parse_colab_sessions_output(stdout: str) -> list[str]:
+    """Parse `colab sessions` output (JSON list/dict or plain lines) into active session names."""
+    text = stdout.strip()
+    if not text:
+        return []
+    lower = text.lower()
+    if lower in ("no active sessions", "no sessions", "none", "[]", "{}"):
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, list):
+        names: list[str] = []
+        for item in parsed:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict):
+                name = str(item.get("name") or item.get("session_name") or item.get("id") or "").strip()
+                if name:
+                    names.append(name)
+        return names
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("sessions"), list):
+            return parse_colab_sessions_output(json.dumps(parsed["sessions"]))
+        return []
+
+    sessions: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"(?i)^(?:no\s+(?:active\s+)?sessions|name\s+status|session\s+status|[-=]+)$", line):
+            continue
+        token = line.split()[0].strip()
+        if token and not token.startswith("-"):
+            sessions.append(token)
+    return sessions
+
+
+def _is_l4_unavailable_detail(detail: str) -> bool:
+    return any(pattern.search(detail) for pattern in _L4_UNAVAILABLE_PATTERNS)
+
+
+@dataclass(frozen=True)
+class WatchdogExecResult:
+    """Result of `exec_with_heartbeat_watchdog` (ported from seq_ablation/driver.py)."""
+
+    returncode: int | None
+    timed_out: bool
+    watchdog_reason: str | None
+    stdout: str
+    stderr: str
+    saw_start_heartbeat: bool
+
+
+def _is_start_heartbeat(line: str, expected_run_id: str) -> bool:
+    """Ported from colab-mining/repo/research/seq_ablation/driver.py:778."""
+    s = line.strip()
+    if not s:
+        return False
+    idx = s.find("{")
+    if idx < 0:
+        return False
+    try:
+        obj = json.loads(s[idx:])
+    except Exception:
+        return False
+    return (
+        isinstance(obj, dict)
+        and obj.get("heartbeat") is True
+        and obj.get("phase") == "start"
+        and obj.get("run_id") == expected_run_id
+    )
+
+
+def _killpg_and_drain(
+    proc: subprocess.Popen[str],
+    t_out: threading.Thread,
+    t_err: threading.Thread,
+) -> None:
+    """Ported from colab-mining/repo/research/seq_ablation/driver.py:797."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+
+
+@dataclass
+class ColabTransport:
+    """Official Colab CLI transport with chunked transfers, session lifecycle, and watchdog exec.
+
+    Ported from `colab-mining/repo/orchestrator/session.py` (`ColabRunner`) and
+    `colab-mining/repo/research/seq_ablation/driver.py` (30s heartbeat watchdog).
+    """
+
+    colab_bin: str = "colab"
+    cli_timeout_s: float = 600.0
+    upload_chunk_bytes: int = UPLOAD_CHUNK_BYTES
+    fold_start_deadline_s: float = FOLD_START_DEADLINE_S
+    fold_idle_timeout_s: float = float(FOLD_EXEC_IDLE_TIMEOUT_S)
+    extra_secrets_to_redact: tuple[str, ...] = ()
+    monotonic_fn: Callable[[], float] = time.monotonic
+
+    def __post_init__(self) -> None:
+        if self.upload_chunk_bytes <= 0:
+            raise ValueError(f"invalid_upload_chunk_bytes:{self.upload_chunk_bytes}")
+        if self.cli_timeout_s <= 0.0 or not math.isfinite(float(self.cli_timeout_s)):
+            raise ValueError(f"invalid_cli_timeout_s:{self.cli_timeout_s!r}")
+        if self.fold_start_deadline_s <= 0.0 or not math.isfinite(float(self.fold_start_deadline_s)):
+            raise ValueError(f"invalid_fold_start_deadline_s:{self.fold_start_deadline_s!r}")
+        if self.fold_idle_timeout_s <= 0.0 or not math.isfinite(float(self.fold_idle_timeout_s)):
+            raise ValueError(f"invalid_fold_idle_timeout_s:{self.fold_idle_timeout_s!r}")
+
+    def redact(self, text: Any) -> str:
+        return _redact_secrets(text, extra_secrets=self.extra_secrets_to_redact)
+
+    def _cli(
+        self,
+        cli_args: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [self.colab_bin, *cli_args]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+    def _cli_ok(
+        self,
+        op: str,
+        cli_args: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        eff_timeout = self.cli_timeout_s if timeout is None else timeout
+        proc = self._cli(cli_args, timeout=eff_timeout)
+        if proc.returncode != 0:
+            detail = self.redact(proc.stderr or proc.stdout or "")[-1000:]
+            raise TransportError(f"colab_{op}_failed:{proc.returncode}:{detail}")
+        return proc.stdout
+
+    def check_l4_availability(self) -> bool:
+        """Read-only probe for L4 GPU capacity (D9: never checks or requests A100)."""
+        proc = self._cli(["availability", "--gpu", ALLOWED_GPU_TYPE], timeout=min(60.0, self.cli_timeout_s))
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        if proc.returncode != 0:
+            if _is_l4_unavailable_detail(combined):
+                return False
+            detail = self.redact(combined)[-500:]
+            raise TransportError(f"colab_availability_failed:{proc.returncode}:{detail}")
+        obj = _parse_last_json_obj(proc.stdout or "")
+        if obj is not None:
+            if "available" in obj:
+                return bool(obj["available"])
+            if "l4_available" in obj:
+                return bool(obj["l4_available"])
+        if _is_l4_unavailable_detail(combined):
+            return False
+        return True
+
+    def create_session(self, session_name: str, *, gpu_type: str = ALLOWED_GPU_TYPE) -> dict[str, Any]:
+        """Run `colab new` strictly for L4 GPU (D9 forbids A100 fallback)."""
+        clean_gpu = str(gpu_type or "").strip().upper()
+        if clean_gpu != ALLOWED_GPU_TYPE:
+            raise ValueError(
+                f"disallowed_gpu_type:{clean_gpu!r}:only_{ALLOWED_GPU_TYPE}_permitted"
+            )
+        clean_name = str(session_name or "").strip()
+        if not clean_name or any(ch in clean_name for ch in ("/", "\\", "..", " ")):
+            raise ValueError(f"invalid_session_name:{session_name!r}")
+        proc = self._cli(
+            ["new", "--name", clean_name, "--gpu", ALLOWED_GPU_TYPE],
+            timeout=self.cli_timeout_s,
+        )
+        if proc.returncode != 0:
+            raw_err = proc.stderr or proc.stdout or ""
+            detail = self.redact(raw_err)[-1000:]
+            if _is_l4_unavailable_detail(raw_err):
+                raise L4UnavailableError(f"colab_new_l4_unavailable:{detail}")
+            raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
+        parsed = _parse_last_json_obj(proc.stdout or "") or {}
+        return {
+            "session_name": clean_name,
+            "gpu_type": ALLOWED_GPU_TYPE,
+            "raw": self.redact(proc.stdout or "").strip(),
+            **{k: self.redact(v) if isinstance(v, str) else v for k, v in parsed.items()},
+        }
+
+    def stop_session(self, session_name: str) -> None:
+        """Stop a Colab session via `colab stop -s <session_name>`."""
+        try:
+            self._cli_ok("stop", ["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
+        except Exception as exc:
+            raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
+
+    def list_sessions(self) -> list[str]:
+        """List active Colab sessions via `colab sessions`."""
+        stdout = self._cli_ok("sessions", ["sessions"], timeout=min(60.0, self.cli_timeout_s))
+        return parse_colab_sessions_output(stdout)
+
+    def verify_sessions_empty(
+        self,
+        *,
+        session_name: str | None = None,
+        require_all_empty: bool = True,
+    ) -> None:
+        """Verify `colab sessions` is empty (or does not contain `session_name`) after `colab stop`."""
+        active = self.list_sessions()
+        if session_name and session_name in active:
+            raise SessionCleanupError(
+                self.redact(f"colab_session_still_active:{session_name}:active={active}")
+            )
+        if require_all_empty and active:
+            raise SessionCleanupError(
+                self.redact(f"colab_sessions_not_empty:active={active}")
+            )
+
+    def query_usage(self) -> ColabUsageSnapshot:
+        """Query `colab usage` for CU delta accounting."""
+        stdout = self._cli_ok("usage", ["usage"], timeout=min(60.0, self.cli_timeout_s))
+        return parse_colab_usage_output(stdout)
+
+    def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
+        self._cli_ok("upload", ["upload", "-s", session_name, str(local_path), remote_path])
+
+    def upload_chunked(
+        self,
+        session_name: str,
+        tar_path: Path,
+        remote_dir: str,
+        chunks_dir: Path,
+        *,
+        chunk_bytes: int | None = None,
+    ) -> list[str]:
+        """Upload tar_path directly if <= chunk_bytes, else split into chunks and return remote part paths.
+
+        Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._upload_tar`.
+        """
+        limit = self.upload_chunk_bytes if chunk_bytes is None else int(chunk_bytes)
+        parts = _split_file_chunks(tar_path, chunks_dir, limit)
+        remote_base = remote_dir.rstrip("/")
+        if not parts:
+            self.upload_file(session_name, tar_path, f"{remote_base}/{tar_path.name}")
+            return []
+        remote_parts: list[str] = []
+        try:
+            for part in parts:
+                rpath = f"{remote_base}/{part.name}"
+                self.upload_file(session_name, part, rpath)
+                remote_parts.append(rpath)
+        finally:
+            shutil.rmtree(chunks_dir, ignore_errors=True)
+        return remote_parts
+
+    def list_remote(self, session_name: str, remote_dir: str) -> list[str]:
+        stdout = self._cli_ok("ls", ["ls", "-s", session_name, remote_dir])
+        return _parse_ls_files(stdout)
+
+    def download_file(self, session_name: str, remote_path: str, local_path: Path) -> Path:
+        """Atomically download a single remote file via temp path + replace."""
+        local_path = Path(local_path)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = local_path.parent / f".{local_path.name}.downloading.{os.getpid()}.{time.time_ns()}"
+        try:
+            self._cli_ok("download", ["download", "-s", session_name, remote_path, str(tmp_path)])
+            if not tmp_path.is_file():
+                raise TransportError(f"colab_download_missing_local:{local_path.name}")
+            tmp_path.replace(local_path)
+            return local_path
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def exec_script(
+        self,
+        session_name: str,
+        script_path: Path,
+        *,
+        timeout: float,
+    ) -> tuple[int | None, bool, str, str]:
+        """Execute a script on the VM with process-group SIGKILL on timeout.
+
+        Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._exec_script`.
+        """
+        cmd = [self.colab_bin, "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return proc.returncode, False, self.redact(stdout or ""), self.redact(stderr or "")
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = "", ""
+            return None, True, self.redact(stdout or ""), self.redact(stderr or "")
+
+    def exec_with_heartbeat_watchdog(
+        self,
+        session_name: str,
+        script_path: Path,
+        *,
+        expected_run_id: str,
+        overall_timeout_s: float,
+        start_deadline_s: float | None = None,
+        idle_timeout_s: float | None = None,
+        popen_factory: Callable[..., subprocess.Popen[str]] | None = None,
+    ) -> WatchdogExecResult:
+        """Run `colab exec --timeout 180` guarded by a Mac-side 30s stdout heartbeat watchdog.
+
+        Ported from `colab-mining/repo/research/seq_ablation/driver.py:836-940` (r23 F1):
+        - Enforces `start_deadline_s` (default 180s) for `{"heartbeat": true, "phase": "start", "run_id": ...}`.
+        - Enforces `idle_timeout_s` (default 180s) max gap between subsequent stdout lines.
+        - Passes `--timeout <idle_timeout_s>` to `colab exec` as second line of defense.
+        """
+        eff_start = self.fold_start_deadline_s if start_deadline_s is None else float(start_deadline_s)
+        eff_idle = self.fold_idle_timeout_s if idle_timeout_s is None else float(idle_timeout_s)
+        cmd = [
+            self.colab_bin,
+            "exec",
+            "-s",
+            session_name,
+            "--timeout",
+            str(max(1, int(math.ceil(eff_idle)))),
+            "-f",
+            str(script_path),
+        ]
+        factory = popen_factory or subprocess.Popen
+        proc = factory(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        out_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        out_lines: list[str] = []
+        err_chunks: list[str] = []
+
+        def _read_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    out_q.put(("line", line))
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                out_q.put(("eof", None))
+
+        def _read_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                for line in iter(proc.stderr.readline, ""):
+                    err_chunks.append(line)
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_read_stdout, daemon=True)
+        t_err = threading.Thread(target=_read_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        t_start = self.monotonic_fn()
+        overall_deadline = t_start + float(overall_timeout_s)
+        start_deadline = t_start + eff_start
+        saw_start = False
+        last_activity = t_start
+
+        while True:
+            now = self.monotonic_fn()
+            rem_overall = overall_deadline - now
+            if rem_overall <= 0.0:
+                _killpg_and_drain(proc, t_out, t_err)
+                return WatchdogExecResult(
+                    returncode=None,
+                    timed_out=True,
+                    watchdog_reason="overall_timeout",
+                    stdout=self.redact("".join(out_lines)),
+                    stderr=self.redact("".join(err_chunks)),
+                    saw_start_heartbeat=saw_start,
+                )
+
+            if not saw_start:
+                rem_guard = start_deadline - now
+                if rem_guard <= 0.0:
+                    _killpg_and_drain(proc, t_out, t_err)
+                    err_text = "".join(err_chunks)
+                    marker = f"mac_heartbeat_watchdog:start:never_saw_start_heartbeat:run_id={expected_run_id}"
+                    err_text = f"{err_text}\n{marker}" if err_text else marker
+                    return WatchdogExecResult(
+                        returncode=None,
+                        timed_out=False,
+                        watchdog_reason="start_deadline_exceeded",
+                        stdout=self.redact("".join(out_lines)),
+                        stderr=self.redact(err_text),
+                        saw_start_heartbeat=False,
+                    )
+            else:
+                rem_guard = (last_activity + eff_idle) - now
+                if rem_guard <= 0.0:
+                    _killpg_and_drain(proc, t_out, t_err)
+                    err_text = "".join(err_chunks)
+                    marker = f"mac_heartbeat_watchdog:idle:run_id={expected_run_id}"
+                    err_text = f"{err_text}\n{marker}" if err_text else marker
+                    return WatchdogExecResult(
+                        returncode=None,
+                        timed_out=False,
+                        watchdog_reason="idle_timeout_exceeded",
+                        stdout=self.redact("".join(out_lines)),
+                        stderr=self.redact(err_text),
+                        saw_start_heartbeat=True,
+                    )
+
+            wait_s = max(0.001, min(rem_overall, rem_guard, 0.25))
+            try:
+                kind, payload = out_q.get(timeout=wait_s)
+            except queue.Empty:
+                continue
+            if kind == "eof":
+                break
+            assert payload is not None
+            out_lines.append(payload)
+            last_activity = self.monotonic_fn()
+            if not saw_start and _is_start_heartbeat(payload, expected_run_id):
+                saw_start = True
+
+        rem_wait = max(0.1, overall_deadline - self.monotonic_fn())
+        try:
+            proc.wait(timeout=rem_wait)
+        except subprocess.TimeoutExpired:
+            _killpg_and_drain(proc, t_out, t_err)
+            return WatchdogExecResult(
+                returncode=None,
+                timed_out=True,
+                watchdog_reason="overall_timeout",
+                stdout=self.redact("".join(out_lines)),
+                stderr=self.redact("".join(err_chunks)),
+                saw_start_heartbeat=saw_start,
+            )
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return WatchdogExecResult(
+            returncode=proc.returncode,
+            timed_out=False,
+            watchdog_reason=None,
+            stdout=self.redact("".join(out_lines)),
+            stderr=self.redact("".join(err_chunks)),
+            saw_start_heartbeat=saw_start,
+        )

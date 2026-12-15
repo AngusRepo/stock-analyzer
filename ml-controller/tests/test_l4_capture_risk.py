@@ -56,7 +56,7 @@ def captured_allocator_fixture():
         row['prices']=deepcopy(base['prices'])
         row['as_of_date']='2026-09-11'
     context=capture_allocator_return_history(payloads=original,signal_date='2026-09-11',
-        held_payloads=[],canonical_risk_payloads=rows)
+        held_payloads=[],canonical_risk_payloads=rows,lookback=252)
     return original,context
 
 

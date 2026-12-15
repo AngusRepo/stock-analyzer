@@ -571,9 +571,11 @@ def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_c
 
 
 def _adaptive_params_identity(adaptive_params):
-    """Normalize ml:adaptive_params identically to runtime_configuration_identity() for grant checksums."""
+    """Project and normalize ml:adaptive_params identically to frozen_policy_identity + runtime_configuration_identity."""
     from services.active8_paper_admission import runtime_configuration_identity
-    wrapped = {'native_execution_policy': {'frozen_kv': {'ml:adaptive_params': deepcopy(adaptive_params)}}}
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    projected = project_adaptive_params_policy_identity(adaptive_params)
+    wrapped = {'native_execution_policy': {'frozen_kv': {'ml:adaptive_params': projected}}}
     return runtime_configuration_identity(wrapped)['native_execution_policy']['frozen_kv']['ml:adaptive_params']
 
 
@@ -936,16 +938,19 @@ def with_policy_activations(manifest, behavior, *, chain, keys):
 
 def policy_grants(source_grant, packets):
     """P1..Pn: grant k = the S grant with packet k's configuration, naming the chain prefix 1..k."""
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
     grants = []
-    current_adaptive = None
+    current_adaptive_identity = None
     for count, packet in enumerate(packets, 1):
         grant = deepcopy(source_grant)
         grant['configuration']['trading_config'] = deepcopy(packet['next_merged_config'])
         grant['configuration']['risk_config'] = deepcopy(packet['next_risk_config'])
-        if 'next_adaptive_params' in packet:
-            current_adaptive = deepcopy(packet['next_adaptive_params'])
-        if current_adaptive is not None:
-            grant['configuration'].setdefault('native_execution_policy', {}).setdefault('frozen_kv', {})['ml:adaptive_params'] = deepcopy(current_adaptive)
+        if 'next_adaptive_identity' in packet:
+            current_adaptive_identity = deepcopy(packet['next_adaptive_identity'])
+        elif 'next_adaptive_params' in packet:
+            current_adaptive_identity = project_adaptive_params_policy_identity(packet['next_adaptive_params'])
+        if current_adaptive_identity is not None:
+            grant['configuration'].setdefault('native_execution_policy', {}).setdefault('frozen_kv', {})['ml:adaptive_params'] = deepcopy(current_adaptive_identity)
         grant['approved_l4_execution_policy_change'] = {
             'activation_checksums': [digest(p['activation']) for p in packets[:count]]}
         grant['approval_checksum'] = digest({k: v for k, v in grant.items() if k != 'approval_checksum'})

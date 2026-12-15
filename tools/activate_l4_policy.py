@@ -657,14 +657,17 @@ def main():
     keys = policy_keys(behavior)
     if len(grants) != len(chain) or len(keys) != len(grants):
         raise RuntimeError('grants_not_bound_to_release_chain')
-    expected_adaptive = None
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    expected_adaptive_identity = None
     for count, (grant, packet) in enumerate(zip(grants, chain), 1):
-        if 'next_adaptive_params' in packet:
-            expected_adaptive = packet['next_adaptive_params']
+        if 'next_adaptive_identity' in packet:
+            expected_adaptive_identity = packet['next_adaptive_identity']
+        elif 'next_adaptive_params' in packet:
+            expected_adaptive_identity = project_adaptive_params_policy_identity(packet['next_adaptive_params'])
         grant_adaptive = ((grant['configuration'].get('native_execution_policy') or {}).get('frozen_kv') or {}).get('ml:adaptive_params')
         if (grant['configuration']['trading_config'] != packet['next_merged_config']
                 or grant['configuration']['risk_config'] != packet['next_risk_config']
-                or (expected_adaptive is not None and grant_adaptive != expected_adaptive)
+                or (expected_adaptive_identity is not None and grant_adaptive != expected_adaptive_identity)
                 or grant.get('approved_l4_execution_policy_change')
                 != {'activation_checksums': [digest(p['activation']) for p in chain[:count]]}):
             raise RuntimeError('grant_not_bound_to_packet:' + str(count))

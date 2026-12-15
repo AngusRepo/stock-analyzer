@@ -1608,9 +1608,25 @@ def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
     )
     live_adaptive = {
         'version': 9,
+        'computed_at': '2026-10-07T07:10:00Z',
+        'confidence_delta': 0.0615,
+        'threshold_components': {'effective_delta': 0.0615},
+        'screener': {'min_score': 60},
+        'model_allocator': {'policy': 'fixed'},
+        'provenance': {
+            'owner': 'ml-controller',
+            'schema_version': 'adaptive-params-v2',
+            'update_frequency': 'daily_after_verify',
+            'source': 'ml-controller',
+            'fallback': False,
+            'computed_at': '2026-10-07T07:10:00Z',
+            'updated_at': '2026-10-07T07:10:05Z',
+            'regime': 'bull_market',
+        },
         'meta_layer': {
             'alpha_vote_models': ['lgbm'],
             'formal_layer3_slots': ['s1'],
+            'state_space_overlays': ['KalmanFilter', 'MarkovSwitching'],
             'immutable_risk_boundaries': [
                 'circuit',
                 'riskOverlay.hardGates',
@@ -1618,7 +1634,6 @@ def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
                 'paperExecution.impossibleFillGuard',
             ],
         },
-        'confidence_delta': 0.01,
     }
     pkt_meta = prepare_policy_adaptive_meta_packet(
         raw_config=pkt_dead['next_config'],
@@ -1630,7 +1645,10 @@ def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
     )
     assert pkt_meta['activation']['schema_version'] == ADAPTIVE_META_SCHEMA
     assert pkt_meta['next_adaptive_params']['meta_layer']['immutable_risk_boundaries'] == list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)
-    assert pkt_meta['next_adaptive_params']['confidence_delta'] == 0.01
+    assert pkt_meta['next_adaptive_params']['confidence_delta'] == 0.0615
+    assert 'confidence_delta' not in pkt_meta['next_adaptive_identity']
+    assert 'computed_at' not in pkt_meta['next_adaptive_identity']
+    assert pkt_meta['next_adaptive_identity']['meta_layer']['immutable_risk_boundaries'] == list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)
     assert pkt_meta['write_order'] == ['ml:adaptive_params']
 
     # ① Guards: non-whitelisted path, from mismatch, non-canonical to, noop
@@ -1681,29 +1699,42 @@ def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
     assert 'highVolReducedPosPct' in pkt_rv['next_config']['circuit']
     assert 'lossStreak' in pkt_rv['next_config']['circuit']['positionScales']
 
-    # validate_activation_chain with runtime_configuration_identity (strips roster echo!)
+    # validate_activation_chain with real frozen_policy_identity projection + runtime_configuration_identity!
+    import json as _json
     from services.active8_paper_admission import runtime_configuration_identity
     from services.l4_policy_activation import LIVE_FLAGS
+    from services.paired_nav_execution_environment import frozen_policy_identity
+
+    observed_at = '2026-12-15T08:00:00+00:00'
+    def _observe(raw_val):
+        return frozen_policy_identity({
+            'observed_at': observed_at,
+            'frozen_kv': {'ml:adaptive_params': _json.dumps(raw_val)},
+        })['ml:adaptive_params']
+
     source_grant = {
         'configuration': {
             'trading_config': deepcopy(merged),
             'risk_config': deepcopy(risk),
             'native_execution_policy': {
                 'variables': {flag: 'false' for flag in LIVE_FLAGS},
-                'frozen_kv': {'ml:adaptive_params': deepcopy(live_adaptive)},
+                'frozen_kv': {'ml:adaptive_params': _observe(live_adaptive)},
             },
         },
         'approval_checksum': '',
     }
     grants = policy_grants(source_grant, chain)
     assert len(grants) == 3
+    grant_adaptive = grants[2]['configuration']['native_execution_policy']['frozen_kv']['ml:adaptive_params']
+    observed_after = _observe(pkt_meta['next_adaptive_params'])
+    assert digest(grant_adaptive) == digest(observed_after)
     before = runtime_configuration_identity(source_grant['configuration'])
     after = runtime_configuration_identity(grants[2]['configuration'])
     validate_activation_chain(before, after, [p['activation'] for p in chain])
     assert digest(after) == digest(before)
 
-    # Tampering a numeric field in adaptive_params MUST fail validate_activation_chain
+    # Tampering a policy-retained field in adaptive_params MUST fail validate_activation_chain
     tampered_after = runtime_configuration_identity(grants[2]['configuration'])
-    tampered_after['native_execution_policy']['frozen_kv']['ml:adaptive_params']['confidence_delta'] = 0.99
+    tampered_after['native_execution_policy']['frozen_kv']['ml:adaptive_params']['model_allocator']['policy'] = 'tampered'
     with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
         validate_activation_chain(before, tampered_after, [p['activation'] for p in chain])

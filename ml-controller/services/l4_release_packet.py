@@ -394,6 +394,7 @@ def prepare_policy_adaptive_meta_packet(*,raw_config,merged_config,risk_config,a
     """A link that updates ml:adaptive_params.meta_layer.immutable_risk_boundaries to canonical code (board#134 ①/#676)."""
     from services.adaptive import CANONICAL_IMMUTABLE_RISK_BOUNDARIES
     from services.l4_policy_activation import ADAPTIVE_META_ALLOWED_PATH,adaptive_meta_change_document
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
     from services.paired_nav_journal import digest as approval_digest
     if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
         raise ValueError('l4_policy_adaptive_meta_raw_policy_not_merged_policy')
@@ -407,15 +408,17 @@ def prepare_policy_adaptive_meta_packet(*,raw_config,merged_config,risk_config,a
     activation,next_adaptive=adaptive_meta_change_document(merged_config,adaptive_params,
         adaptive_meta_changes=adaptive_meta_changes,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_adaptive_identity=project_adaptive_params_policy_identity(next_adaptive)
     return {'schema_version':'l4-policy-adaptive-meta-packet-v1','activation':activation,
         'next_config':deepcopy(raw_config),'next_merged_config':deepcopy(merged_config),
         'next_risk_config':deepcopy(risk_config),
         'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
         'next_adaptive_params':next_adaptive,'rollback_adaptive_params':deepcopy(adaptive_params),
+        'next_adaptive_identity':next_adaptive_identity,
         'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(raw_config),
         'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
-        'previous_adaptive_params_checksum':approval_digest(adaptive_params),
-        'next_adaptive_params_checksum':approval_digest(next_adaptive),
+        'previous_adaptive_params_checksum':activation['previous_adaptive_params_checksum'],
+        'next_adaptive_params_checksum':activation['next_adaptive_params_checksum'],
         'approved_policy_identity':activation['next_policy_identity'],
         'write_order':['ml:adaptive_params'],'rollback_order':['ml:adaptive_params'],
         'engineering_receipt':deepcopy(engineering_receipt),

@@ -15,7 +15,7 @@ def test_held_risk_is_frozen_separately_and_replays_without_l3_pool_expansion():
     before=deepcopy(original)
     held=[{**payload('H'),'source':'market.stock_prices.adj_close','as_of_date':'2026-09-11',
            'role':'held_only_risk_not_l3_candidate'}]
-    context=capture_allocator_return_history(payloads=original,signal_date='2026-09-11',held_payloads=held)
+    context=capture_allocator_return_history(payloads=original,signal_date='2026-09-11',held_payloads=held,lookback=252)
     assert original==before
     assert context['schema_version']=='allocator-return-history-context-v3'
     assert set(context['return_history']['returns'])=={'A','B','H'}

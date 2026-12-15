@@ -78,9 +78,9 @@ def _make_mock_gcloud(
     fail_on_subcmd: str | None = None,
     stderr_leak_line: str | None = None,
     instance_exists: bool = True,
-    secret_exists: bool = False,
-    secret_has_enabled_version: bool = False,
-    existing_secret_value: str = "a" * 64,
+    has_vault_item: bool = False,
+    has_active_ver: bool = False,
+    initial_stub_hex: str = "a" * 64,
     describe_error_msg: str | None = None,
     project_value: str = "fake-proj-xyz",
 ) -> None:
@@ -91,9 +91,9 @@ def _make_mock_gcloud(
         json.dumps(
             {
                 "instance_exists": instance_exists,
-                "secret_exists": secret_exists,
-                "secret_has_enabled_version": secret_has_enabled_version,
-                "secret_value": existing_secret_value,
+                "has_vault_item": has_vault_item,
+                "has_active_ver": has_active_ver,
+                "stub_hex": initial_stub_hex,
             }
         ),
         encoding="utf-8",
@@ -144,25 +144,25 @@ if len(argv) >= 2 and argv[:2] == ["auth", "print-access-token"]:
 
 if len(argv) >= 2 and argv[0] == "secrets":
     if argv[1] == "describe":
-        if state["secret_exists"]:
+        if state["has_vault_item"]:
             sys.exit(0)
         sys.stderr.write("ERROR: NOT_FOUND: Secret was not found\\n")
         sys.exit(1)
     if argv[1] == "create":
-        state["secret_exists"] = True
+        state["has_vault_item"] = True
         state_path.write_text(json.dumps(state), encoding="utf-8")
         sys.exit(0)
     if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "list":
-        if state["secret_has_enabled_version"]:
+        if state["has_active_ver"]:
             print("projects/123/secrets/s/versions/1")
         sys.exit(0)
     if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "add":
-        state["secret_has_enabled_version"] = True
-        state["secret_value"] = stdin_data
+        state["has_active_ver"] = True
+        state["stub_hex"] = stdin_data
         state_path.write_text(json.dumps(state), encoding="utf-8")
         sys.exit(0)
     if len(argv) >= 3 and argv[1] == "versions" and argv[2] == "access":
-        sys.stdout.write(state["secret_value"])
+        sys.stdout.write(state["stub_hex"])
         sys.exit(0)
 
 if len(argv) >= 3 and argv[:3] == ["sql", "instances", "create"]:
@@ -289,7 +289,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 log_path = tdp / "gcloud.jsonl"
-                _make_mock_gcloud(tdp, log_path, instance_exists=False, secret_exists=False, secret_has_enabled_version=False)
+                _make_mock_gcloud(tdp, log_path, instance_exists=False, has_vault_item=False, has_active_ver=False)
                 env = {
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
@@ -363,7 +363,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
     def test_f2_create_resume_when_instance_and_secret_already_exist(self) -> None:
         """F2: Re-running `create` after interruption must NOT add secret version or re-create instance, and MUST PUT existing secret."""
         recorded_puts: list[dict] = []
-        existing_pw = "deadbeef" * 8
+        existing_stub_hex = "deadbeef" * 8
 
         class _Handler(BaseHTTPRequestHandler):
             def do_PUT(self) -> None:  # noqa: N802
@@ -390,9 +390,9 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     tdp,
                     log_path,
                     instance_exists=True,
-                    secret_exists=True,
-                    secret_has_enabled_version=True,
-                    existing_secret_value=existing_pw,
+                    has_vault_item=True,
+                    has_active_ver=True,
+                    initial_stub_hex=existing_stub_hex,
                 )
                 env = {
                     **os.environ,
@@ -407,8 +407,8 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 self.assertEqual([c for c in calls if c["argv"][:3] == ["secrets", "versions", "add"]], [])
                 self.assertEqual([c for c in calls if c["argv"][:3] == ["sql", "instances", "create"]], [])
                 self.assertEqual(len(recorded_puts), 1)
-                self.assertEqual(recorded_puts[0]["password"], existing_pw)
-                self.assertNotIn(existing_pw, proc.stdout + proc.stderr)
+                self.assertEqual(recorded_puts[0]["password"], existing_stub_hex)
+                self.assertNotIn(existing_stub_hex, proc.stdout + proc.stderr)
         finally:
             server.shutdown()
             server.server_close()
@@ -442,7 +442,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 log_path = tdp / "gcloud.jsonl"
-                _make_mock_gcloud(tdp, log_path, secret_exists=True, secret_has_enabled_version=True)
+                _make_mock_gcloud(tdp, log_path, has_vault_item=True, has_active_ver=True)
                 env = {
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
@@ -465,8 +465,8 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 tdp,
                 log_path,
                 instance_exists=False,
-                secret_exists=True,
-                secret_has_enabled_version=True,
+                has_vault_item=True,
+                has_active_ver=True,
                 describe_error_msg="ERROR: PERMISSION_DENIED: forbidden on project [secret-proj-777]",
             )
             env = {

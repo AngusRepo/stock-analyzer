@@ -24,7 +24,21 @@ import { indicatorQueueDurationMs } from './indicatorQueueTiming'
 import { prepareIndicatorRegime } from './indicatorRegimePrerequisite'
 import { materializeIndicatorSessions } from './indicatorSessionPrerequisite'
 import { brokerDailyReadiness } from './finLabBrokerReadiness'
-import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, active8OofContinuationDelay } from './active8OofContinuationPolicy'
+import {
+  ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
+  active8OofColabContinuationDelay,
+  active8OofContinuationDelay,
+} from './active8OofContinuationPolicy'
+import {
+  earliestAuthorizedAt,
+  evaluateColabContinuationBudget,
+  isActive8OofColabFailClosedError,
+  isColabProducerSelection,
+  parseAuthorizedAtIsoUtc,
+  parseOptionalActive8OofProducer,
+  parseTicketProducerMetadata,
+  type Active8OofProducer,
+} from './active8OofProducerPolicy'
 import type { Bindings, UpdateQueueMsg } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadActiveCoreStockIdentities, loadCoreStockIdentitiesBySymbols } from './stockIdentityMarketBridge'
@@ -146,6 +160,33 @@ export function planActive8OofContinuationCollisionRetry(
   return {
     attempt: currentAttempt + 1,
     delaySeconds: active8OofContinuationDelay(currentAttempt + 1),
+  }
+}
+
+export function planActive8OofColabContinuationCollisionRetry(
+  summary: string,
+  currentAttempt: number,
+  authorizedAt: string | null | undefined,
+  nowMs?: number,
+): { attempt: number; delaySeconds: number } | null {
+  const normalized = String(summary ?? '').trim()
+  if (
+    !normalized.includes('active8_oof_lifecycle status=pending')
+    || !normalized.includes('reason=materialization_job_active')
+  ) {
+    return null
+  }
+  if (!Number.isInteger(currentAttempt) || currentAttempt < 1) {
+    throw new Error(`active8_oof_colab_attempt_invalid:${currentAttempt}`)
+  }
+  const nextAttempt = currentAttempt + 1
+  const budget = evaluateColabContinuationBudget({ authorizedAt, nowMs, attempt: nextAttempt })
+  if (!budget.allowed) {
+    throw new Error(budget.reason)
+  }
+  return {
+    attempt: nextAttempt,
+    delaySeconds: active8OofColabContinuationDelay(nextAttempt),
   }
 }
 
@@ -4063,26 +4104,101 @@ export async function processUpdateBatch(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
       throw new Error(`active8_oof_continuation_date_invalid:${runDate}`)
     }
-    if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {
-      throw new Error(`active8_oof_continuation_exhausted:${cadence}:${runDate}:${attempt}`)
-    }
     const schedulerTicketId = String(msg.schedulerTicketId ?? '').trim()
     const schedulerRunId = String(msg.schedulerRunId ?? '').trim()
     if (Boolean(schedulerTicketId) !== Boolean(schedulerRunId)) {
       throw new Error('active8_oof_continuation_scheduler_identity_incomplete')
     }
+    const settleColabTerminalError = async (reason: string): Promise<void> => {
+      if (!schedulerTicketId) throw new Error(reason)
+      const { updateSchedulerExecutionTicket } = await import('./schedulerExecutionTickets')
+      await updateSchedulerExecutionTicket(databaseForDataDomain(env, 'ops'), {
+        ticketId: schedulerTicketId,
+        runId: schedulerRunId,
+        status: 'error',
+        authority: 'durable_queue',
+        summary: reason,
+        error: reason,
+      })
+      await logSchedulerResult(env.KV, `active8-oof-${cadence}`, {
+        status: 'error', summary: reason, error: reason, duration_ms: 0,
+        run_id: schedulerRunId, run_date: runDate,
+      })
+    }
+    let owner: { ticket_id: string; status: string; metadata_json?: string | null } | null = null
     if (schedulerTicketId) {
       // Validate ownership before creating external work. Settlement after
       // dispatch is too late, and pending/spawned results do not settle here.
-      const owner = await databaseForDataDomain(env, 'ops').prepare(`
-        SELECT ticket_id, status FROM scheduler_execution_tickets_v1
+      owner = await databaseForDataDomain(env, 'ops').prepare(`
+        SELECT ticket_id, status, metadata_json FROM scheduler_execution_tickets_v1
          WHERE ticket_id=? AND run_id=? AND business_date=? AND task=?
          LIMIT 1
-      `).bind(schedulerTicketId, schedulerRunId, runDate, `active8-oof-${cadence}`).first<{ ticket_id: string; status: string }>()
+      `).bind(schedulerTicketId, schedulerRunId, runDate, `active8-oof-${cadence}`)
+        .first<{ ticket_id: string; status: string; metadata_json?: string | null }>()
       if (!owner) throw new Error('active8_oof_continuation_scheduler_identity_mismatch')
       // Delayed collision retries may arrive after this exact job callback finished.
       // A completed ticket must never dispatch the same durable work again.
       if (['success', 'error', 'blocked', 'skipped'].includes(owner.status)) return
+    }
+    let effectiveOofProducer: Active8OofProducer | undefined
+    let effectiveFullFitProducer: Active8OofProducer | undefined
+    let effectiveAuthorizedAt: string | null = null
+    let isColabCohort = false
+    try {
+      const ticketMeta = parseTicketProducerMetadata(owner?.metadata_json)
+      const msgOofProducer = parseOptionalActive8OofProducer(msg.oofProducer, 'oofProducer')
+      const msgFullFitProducer = parseOptionalActive8OofProducer(msg.fullFitProducer, 'fullFitProducer')
+      const msgAuthorizedAt = parseAuthorizedAtIsoUtc(msg.oofAuthorizedAt, 'oofAuthorizedAt')
+      const ticketIsColab = isColabProducerSelection(ticketMeta)
+      const msgIsColab = isColabProducerSelection({
+        oofProducer: msgOofProducer,
+        fullFitProducer: msgFullFitProducer,
+      })
+      const hasAuthSignal = Boolean(ticketMeta.authorizedAt || msgAuthorizedAt)
+      isColabCohort = ticketIsColab || msgIsColab || hasAuthSignal
+      if (isColabCohort && cadence !== 'monthly') {
+        throw new Error(`active8_oof_producer_colab_requires_monthly:${cadence}`)
+      }
+      if (ticketMeta.oofProducer && msgOofProducer && ticketMeta.oofProducer !== msgOofProducer) {
+        throw new Error(`active8_oof_producer_mismatch:oof_producer:expected=${ticketMeta.oofProducer}:actual=${msgOofProducer}`)
+      }
+      if (ticketMeta.fullFitProducer && msgFullFitProducer && ticketMeta.fullFitProducer !== msgFullFitProducer) {
+        throw new Error(`active8_oof_producer_mismatch:full_fit_producer:expected=${ticketMeta.fullFitProducer}:actual=${msgFullFitProducer}`)
+      }
+      if (ticketIsColab) {
+        if (ticketMeta.oofProducer === 'colab' && msgOofProducer === undefined) {
+          throw new Error('active8_oof_producer_missing:queue_oof_producer')
+        }
+        if (ticketMeta.fullFitProducer === 'colab' && msgFullFitProducer === undefined) {
+          throw new Error('active8_oof_producer_missing:queue_full_fit_producer')
+        }
+      }
+      if (owner && !ticketIsColab && msgIsColab && !ticketMeta.oofProducer && !ticketMeta.fullFitProducer) {
+        throw new Error('active8_oof_producer_mismatch:ticket_expected=modal:actual=colab')
+      }
+      if (hasAuthSignal && !ticketIsColab && !msgIsColab) {
+        throw new Error('active8_oof_producer_missing:colab_continuation')
+      }
+      effectiveOofProducer = msgOofProducer ?? ticketMeta.oofProducer
+      effectiveFullFitProducer = msgFullFitProducer ?? ticketMeta.fullFitProducer
+      effectiveAuthorizedAt = earliestAuthorizedAt(ticketMeta.authorizedAt, msgAuthorizedAt)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (!isActive8OofColabFailClosedError(reason)) throw error
+      await settleColabTerminalError(reason)
+      return
+    }
+    if (isColabCohort) {
+      const colabBudget = evaluateColabContinuationBudget({
+        authorizedAt: effectiveAuthorizedAt,
+        attempt,
+      })
+      if (!colabBudget.allowed) {
+        await settleColabTerminalError(colabBudget.reason)
+        return
+      }
+    } else if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {
+      throw new Error(`active8_oof_continuation_exhausted:${cadence}:${runDate}:${attempt}`)
     }
     const { runActive8OofLifecycle } = await import('./controllerWorkflows')
     let summary: string
@@ -4093,9 +4209,16 @@ export async function processUpdateBatch(
         continuationOnly: Boolean(expectedCohortId),
         schedulerTicketId: msg.schedulerTicketId,
         schedulerRunId: msg.schedulerRunId,
+        ...(effectiveOofProducer ? { oofProducer: effectiveOofProducer } : {}),
+        ...(effectiveFullFitProducer ? { fullFitProducer: effectiveFullFitProducer } : {}),
+        ...(effectiveAuthorizedAt ? { externalAuthorizedAt: effectiveAuthorizedAt } : {}),
       })
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
+      if (isActive8OofColabFailClosedError(reason)) {
+        await settleColabTerminalError(reason)
+        return
+      }
       if (!schedulerTicketId || !reason.startsWith('active8_daily_blocked:')) throw error
       // Missing premarket evidence is terminal for this delivery. Settle the
       // exact owner before acknowledging; infrastructure failures still retry.
@@ -4125,7 +4248,19 @@ export async function processUpdateBatch(
         summary,
       })
     }
-    const collisionRetry = planActive8OofContinuationCollisionRetry(summary, attempt)
+    let collisionRetry: { attempt: number; delaySeconds: number } | null
+    if (isColabCohort) {
+      try {
+        collisionRetry = planActive8OofColabContinuationCollisionRetry(summary, attempt, effectiveAuthorizedAt)
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        if (!isActive8OofColabFailClosedError(reason)) throw error
+        await settleColabTerminalError(reason)
+        return
+      }
+    } else {
+      collisionRetry = planActive8OofContinuationCollisionRetry(summary, attempt)
+    }
     if (collisionRetry) {
       await env.UPDATE_QUEUE.send({
         ...msg,
@@ -4133,14 +4268,21 @@ export async function processUpdateBatch(
         oofCadence: cadence,
         oofExpectedCohortId: expectedCohortId,
         oofContinuationAttempt: collisionRetry.attempt,
+        ...(effectiveOofProducer ? { oofProducer: effectiveOofProducer } : {}),
+        ...(effectiveFullFitProducer ? { fullFitProducer: effectiveFullFitProducer } : {}),
+        ...(effectiveAuthorizedAt ? { oofAuthorizedAt: effectiveAuthorizedAt } : {}),
       }, { delaySeconds: collisionRetry.delaySeconds })
       await logSchedulerResult(env.KV, `active8-oof-${cadence}`, {
         status: 'running',
         summary: [
           'active8_oof_continuation_dispatch_collision',
           `cohort=${expectedCohortId}`,
-          `attempt=${collisionRetry.attempt}/${ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS}`,
+          isColabCohort
+            ? `attempt=${collisionRetry.attempt}/colab-36h-post-auth`
+            : `attempt=${collisionRetry.attempt}/${ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS}`,
           `delay_seconds=${collisionRetry.delaySeconds}`,
+          ...(effectiveOofProducer ? [`oof_producer=${effectiveOofProducer}`] : []),
+          ...(effectiveFullFitProducer ? [`full_fit_producer=${effectiveFullFitProducer}`] : []),
         ].join(' '),
         duration_ms: 0,
         run_id: msg.runId,

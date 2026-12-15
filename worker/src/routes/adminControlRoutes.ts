@@ -1,5 +1,20 @@
 import { Hono } from 'hono'
-import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, active8OofContinuationDelay } from '../lib/active8OofContinuationPolicy'
+import {
+  ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
+  active8OofColabContinuationDelay,
+  active8OofContinuationDelay,
+} from '../lib/active8OofContinuationPolicy'
+import {
+  earliestAuthorizedAt,
+  evaluateColabContinuationBudget,
+  extractAuthorizedAtFromPayload,
+  hasExclusiveColabSignal,
+  isActive8OofColabFailClosedError,
+  isColabProducerSelection,
+  parseTicketProducerMetadata,
+  reconcileActive8OofProducers,
+  type Active8OofProducer,
+} from '../lib/active8OofProducerPolicy'
 import type { Bindings, Variables } from '../types'
 import { hasServiceToken, requireAdminOrServiceToken } from '../lib/auth'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
@@ -981,18 +996,151 @@ async function handleSchedulerCallback(c: any) {
     }
     const lifecycleStatus = String(callbackMetadata?.lifecycle_status ?? '').toLowerCase()
     const expectedCohortId = String(callbackMetadata?.cohort_id ?? '').trim()
-    if (
-      body.status === 'triggered'
+    let storedTicketFound = false
+    let storedTicketMeta: { oofProducer?: Active8OofProducer; fullFitProducer?: Active8OofProducer; authorizedAt: string | null } = { authorizedAt: null }
+    let colabProducerRejected = false
+    let resolvedOofProducer: Active8OofProducer | undefined
+    let resolvedFullFitProducer: Active8OofProducer | undefined
+    let resolvedAuthorizedAt: string | null = null
+    let isColabCohort = false
+
+    const callbackCadence: 'daily' | 'weekly' | 'monthly' = cadence === 'monthly'
+      ? 'monthly'
+      : cadence === 'weekly'
+        ? 'weekly'
+        : 'daily'
+
+    try {
+      if (callbackSchedulerTicketId && callbackSchedulerRunId) {
+        const ticketRow = await databaseForDataDomain(c.env, 'ops').prepare(`
+          SELECT metadata_json FROM scheduler_execution_tickets_v1
+           WHERE ticket_id=? AND run_id=?
+           LIMIT 1
+        `).bind(callbackSchedulerTicketId, callbackSchedulerRunId).first<{ metadata_json: string | null }>()
+        if (ticketRow) {
+          storedTicketFound = true
+          storedTicketMeta = parseTicketProducerMetadata(ticketRow.metadata_json)
+        }
+      }
+      const metaObj = callbackMetadata && typeof callbackMetadata === 'object'
+        ? (callbackMetadata as Record<string, unknown>)
+        : null
+      const storedIsColab = isColabProducerSelection(storedTicketMeta) || Boolean(storedTicketMeta.authorizedAt)
+      const shouldCheckProducer = (
+        storedIsColab
+        || hasExclusiveColabSignal(metaObj)
+        || metaObj?.oof_producer !== undefined
+        || metaObj?.full_fit_producer !== undefined
+        || metaObj?.producer !== undefined
+        || metaObj?.dispatch !== undefined
+        || metaObj?.full_fit_dispatch !== undefined
+      )
+      if (shouldCheckProducer) {
+        const reconciled = reconcileActive8OofProducers({
+          cadence: callbackCadence,
+          expectedOofProducer: storedTicketMeta.oofProducer,
+          expectedFullFitProducer: storedTicketMeta.fullFitProducer,
+          payload: metaObj,
+          requireProducerWhenColab: body.status === 'triggered',
+          expectModalWhenUnset: storedTicketFound,
+        })
+        resolvedOofProducer = reconciled.oofProducer
+        resolvedFullFitProducer = reconciled.fullFitProducer
+        isColabCohort = reconciled.isColab
+        resolvedAuthorizedAt = earliestAuthorizedAt(
+          storedTicketMeta.authorizedAt,
+          extractAuthorizedAtFromPayload(metaObj),
+        )
+        if (
+          isColabCohort
+          && storedTicketFound
+          && callbackSchedulerTicketId
+          && callbackSchedulerRunId
+          && (
+            (resolvedOofProducer && resolvedOofProducer !== storedTicketMeta.oofProducer)
+            || (resolvedFullFitProducer && resolvedFullFitProducer !== storedTicketMeta.fullFitProducer)
+            || (resolvedAuthorizedAt && resolvedAuthorizedAt !== storedTicketMeta.authorizedAt)
+          )
+        ) {
+          const opsDb = databaseForDataDomain(c.env, 'ops')
+          let setSql = "COALESCE(metadata_json,'{}')"
+          const binds: unknown[] = []
+          if (resolvedOofProducer) {
+            setSql = `json_set(${setSql},'$.oof_producer',?)`
+            binds.push(resolvedOofProducer)
+          }
+          if (resolvedFullFitProducer) {
+            setSql = `json_set(${setSql},'$.full_fit_producer',?)`
+            binds.push(resolvedFullFitProducer)
+          }
+          if (resolvedAuthorizedAt) {
+            setSql = `json_set(${setSql},'$.authorized_at',?)`
+            binds.push(resolvedAuthorizedAt)
+          }
+          await opsDb.prepare(`
+            UPDATE scheduler_execution_tickets_v1
+               SET metadata_json=${setSql}
+             WHERE ticket_id=? AND run_id=?
+          `).bind(...binds, callbackSchedulerTicketId, callbackSchedulerRunId).run()
+        }
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (!isActive8OofColabFailClosedError(reason)) throw error
+      colabProducerRejected = true
+      body.status = 'error'
+      body.error = reason
+      body.summary = `${String(body.summary ?? '')} ${reason}`.trim()
+    }
+
+    const continuationEligible = (
+      !colabProducerRejected
+      && body.status === 'triggered'
       && ['daily', 'weekly', 'monthly'].includes(cadence)
       // callback_status=triggered is emitted only while a durable dependency
       // still needs a continuation. Daily may need to finish immutable prep,
       // forward materialization, exact-candidate promotion, or OPB closure;
       // weekly/monthly may also be waiting on their bound full-fit lifecycle.
       && ['pending', 'spawned', 'materialized', 'shadow_evaluated'].includes(lifecycleStatus)
-      && callbackRunDate
-      && (cadence === 'daily' || expectedCohortId)
-      && continuationAttempt < continuationMaxAttempts
-    ) {
+      && Boolean(callbackRunDate)
+      && Boolean(cadence === 'daily' || expectedCohortId)
+    )
+
+    if (continuationEligible && isColabCohort) {
+      const metaObj = callbackMetadata && typeof callbackMetadata === 'object'
+        ? (callbackMetadata as Record<string, unknown>)
+        : null
+      const isColabComputeWait = (
+        metaObj?.external_compute_pending === true
+        || continuationMaxAttempts >= ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS
+        || hasExclusiveColabSignal(metaObj)
+      )
+      const nextAttempt = continuationAttempt + 1
+      const colabBudget = evaluateColabContinuationBudget({
+        authorizedAt: resolvedAuthorizedAt,
+        attempt: nextAttempt,
+      })
+      if (!colabBudget.allowed) {
+        body.status = 'error'
+        body.error = colabBudget.reason
+        body.summary = `${String(body.summary ?? '')} ${colabBudget.reason}`.trim()
+      } else if (isColabComputeWait || continuationAttempt < continuationMaxAttempts) {
+        await c.env.UPDATE_QUEUE.send({
+          type: 'active8_oof_continuation',
+          cursor: 0,
+          triggerTime: callbackRunDate,
+          runId: callbackRunId,
+          schedulerTicketId: callbackSchedulerTicketId || undefined,
+          schedulerRunId: callbackSchedulerRunId || undefined,
+          oofCadence: cadence as 'daily' | 'weekly' | 'monthly',
+          oofExpectedCohortId: expectedCohortId || undefined,
+          oofContinuationAttempt: nextAttempt,
+          ...(resolvedOofProducer ? { oofProducer: resolvedOofProducer } : {}),
+          ...(resolvedFullFitProducer ? { fullFitProducer: resolvedFullFitProducer } : {}),
+          ...(resolvedAuthorizedAt ? { oofAuthorizedAt: resolvedAuthorizedAt } : {}),
+        }, { delaySeconds: active8OofColabContinuationDelay(nextAttempt) })
+      }
+    } else if (continuationEligible && continuationAttempt < continuationMaxAttempts) {
       await c.env.UPDATE_QUEUE.send({
         type: 'active8_oof_continuation',
         cursor: 0,

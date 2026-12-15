@@ -823,3 +823,59 @@ test('CR r2 S15: discoverNeutralSignalDatesSince excludes dates where only a non
   const discovered = await discoverNeutralSignalDatesSince(roLearning, '2026-10-30', roOps)
   assert.deepEqual(discovered, ['2026-11-18'])
 })
+
+test('CR r4 below_floor & F1/F2 reporting: below-floor date classified as below_floor with aborted_days=0 and Markdown renders day-level & violation breakdowns', async () => {
+  const f = await seedCliDryRunFixture({ signalDate: '2026-11-18', includeAtomicSource: true })
+  // Seed released floor at 2026-10-31 so 2026-10-30 < 2026-10-31 is classified below_floor
+  f.learningSql.prepare(`
+    INSERT INTO learning_retention_releases_v1 (
+      artifact_id, checksum, dataset_id, row_count, released_at
+    ) VALUES (?, ?, 'strategy_decision_log:released_floor', 1, '2026-11-01T00:00:00Z')
+  `).run('released-floor:strategy_decision_log:2026-10-31', 'a'.repeat(64))
+
+  const summary = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-10-30', '2026-11-18'],
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'), // TW 12:00
+  })
+
+  assert.equal(summary.ok, true)
+  assert.equal(summary.totals.days, 2)
+  assert.equal(summary.totals.ok_days, 1)
+  assert.equal(summary.totals.below_floor_days, 1)
+  assert.equal(summary.totals.aborted_days, 0)
+  assert.deepEqual(summary.below_floor_dates, ['2026-10-30'])
+  assert.equal(summary.days[0].status, 'below_floor')
+  assert.equal(summary.days[1].status, 'ok')
+
+  const md = formatDryRunMarkdown(summary)
+  assert.match(md, /\*\*Overall\*\*: `PASS` \(1\/2 days ok, 1 below_floor, 0 aborted\)/)
+  assert.match(md, /\| 2026-10-30 \| BELOW_FLOOR \|/)
+  assert.match(md, /\| 2026-11-18 \| OK \|/)
+
+  // Verify formatDryRunMarkdown renders day_level_position_weight_recomputed_strategies & invariant_violation_counts_by_field
+  const decoratedSummary = {
+    ...summary,
+    ok: false,
+    totals: { ...summary.totals, aborted_days: 1 },
+    days: [
+      {
+        ...summary.days[1],
+        day_level_position_weight_recomputed_strategies: ['strat_flow_prod', 'strat_trend_alpha'],
+      },
+      {
+        ...summary.days[1],
+        signal_date: '2026-11-19',
+        status: 'aborted' as const,
+        ok: false,
+        aborted: true,
+        abort_reason: 'neutral_relabel_invariant_violation:2026-11-19:field_changed',
+        invariant_violation_count: 35,
+        invariant_violation_counts_by_field: { affinity: 30, weak_label: 5 },
+        invariant_violations: ['sample1'],
+      },
+    ],
+  }
+  const decoratedMd = formatDryRunMarkdown(decoratedSummary)
+  assert.match(decoratedMd, /position_weight=\[strat_flow_prod, strat_trend_alpha\]/)
+  assert.match(decoratedMd, /total=`35` \(affinity=30, weak_label=5\)/)
+})

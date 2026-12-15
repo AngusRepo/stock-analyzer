@@ -1920,3 +1920,312 @@ test('CR r2 S11: loadStrategySpecsReadOnly enforces the same fail-closed registr
     /strategy_spec_registry_empty_seed_required/,
   )
 })
+
+test('CR r4 F1/F2/F3: 0193 new hit crowding shifts position_weight/challenger_position_weight -> PASS; non-position field change -> ABORT; zero-hit day position_weight change -> ABORT; >25 violations preserve exact totals', () => {
+  const mkCell = (overrides: Partial<StrategyLabelMatrixRowV4> = {}): StrategyLabelMatrixRowV4 => ({
+    signal_date: '2026-11-16',
+    symbol: '2330',
+    producer_run_id: 'prod-run-1',
+    strategy_id: 'strat_trend_alpha',
+    strategy_version: 'v1',
+    strategy_status: 'active',
+    alpha_bucket: 'trend',
+    family_id: 'trend_family',
+    production_owner: 1,
+    strategy_hit: 1,
+    pre_regime_setup_hit: 1,
+    regime_eligible: 1,
+    formal_veto_reason: null,
+    counterfactual_affinity: 60,
+    counterfactual_production_effect: 0,
+    weak_label: 0.6,
+    affinity: 60,
+    affinity_version: 'strategy-raw-quality-affinity-v1',
+    match_strength: 0.8,
+    threshold_margin: 0.2,
+    affinity_evidence_count: 3,
+    position_weight: 0.55,
+    challenger_affinity: 75,
+    challenger_affinity_version: STRATEGY_AFFINITY_CHALLENGER_VERSION,
+    challenger_position_weight: 0.52,
+    overlap: 0.15,
+    evaluable: 1,
+    evaluability_status: 'EVALUABLE',
+    unavailable_reason: null,
+    labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    strategy_registry_checksum: 'chk',
+    ...overrides,
+  })
+
+  // (1) F1 PASS: 0193 gains a new hit on 2330 -> crowding/diversification shifts position_weight &
+  // challenger_position_weight on non-hit symbol 2454 for strat_trend_alpha & strat_flow_prod.
+  const origWithHit: StrategyLabelMatrixRowV4[] = [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      affinity: 0,
+      challenger_affinity: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+    }),
+    mkCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', position_weight: 0.55, challenger_position_weight: 0.52 }),
+    mkCell({ symbol: '2454', strategy_id: 'strat_flow_prod', position_weight: 0.45, challenger_position_weight: 0.48 }),
+  ]
+  const nextWithHit: StrategyLabelMatrixRowV4[] = [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 1,
+      pre_regime_setup_hit: 1,
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: null,
+      affinity: 58,
+      challenger_affinity: 70,
+      position_weight: 0.4,
+      challenger_position_weight: 0.4,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+    // Crowding shifted normalized weights on 2454 (where 0193 did NOT hit)
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_trend_alpha',
+      position_weight: 0.51,
+      challenger_position_weight: 0.49,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_flow_prod',
+      position_weight: 0.49,
+      challenger_position_weight: 0.51,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+  ]
+  const crowdingPass = evaluateNeutralRelabelInvariants(origWithHit, nextWithHit)
+  assert.equal(crowdingPass.ok, true, JSON.stringify(crowdingPass.violations))
+  assert.equal(crowdingPass.violationCount, 0)
+  assert.deepEqual(crowdingPass.violationCountsByField, {})
+  assert.deepEqual(crowdingPass.dayLevelPositionWeightRecomputedStrategies, ['strat_flow_prod', 'strat_trend_alpha'])
+
+  // (2) Same 0193-hit-changed fixture, but non-position field (`affinity`) changes on 2454 -> MUST ABORT!
+  const nextWithAffinityTamper = nextWithHit.map((row) =>
+    row.symbol === '2454' && row.strategy_id === 'strat_trend_alpha'
+      ? { ...row, affinity: 61.5 }
+      : row,
+  )
+  const affinityAbort = evaluateNeutralRelabelInvariants(origWithHit, nextWithAffinityTamper)
+  assert.equal(affinityAbort.ok, false)
+  assert.equal(affinityAbort.violationCount, 1)
+  assert.deepEqual(affinityAbort.violationCountsByField, { affinity: 1 })
+  assert.deepEqual(affinityAbort.dayLevelPositionWeightRecomputedStrategies, ['strat_flow_prod', 'strat_trend_alpha'])
+
+  // (3) Regression guard: s0193HitChangedSymbols.size === 0 -> position_weight & challenger_position_weight MUST ABORT!
+  const origZeroHit: StrategyLabelMatrixRowV4[] = [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      affinity: 0,
+      challenger_affinity: 0,
+      counterfactual_affinity: 0,
+      match_strength: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+    }),
+    mkCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', position_weight: 0.55, challenger_position_weight: 0.52 }),
+  ]
+  const nextZeroHitPwChange: StrategyLabelMatrixRowV4[] = [
+    mkCell({
+      symbol: '2330',
+      strategy_id: STRATEGY_0193_ID,
+      strategy_hit: 0,
+      pre_regime_setup_hit: 0,
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: null,
+      affinity: 0,
+      challenger_affinity: 0,
+      counterfactual_affinity: 0,
+      match_strength: 0,
+      position_weight: 0,
+      challenger_position_weight: 0,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+    mkCell({
+      symbol: '2454',
+      strategy_id: 'strat_trend_alpha',
+      position_weight: 0.51,
+      challenger_position_weight: 0.49,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }),
+  ]
+  const zeroHitAbort = evaluateNeutralRelabelInvariants(origZeroHit, nextZeroHitPwChange)
+  assert.equal(zeroHitAbort.ok, false)
+  assert.equal(zeroHitAbort.s0193HitChangedSymbols.size, 0)
+  assert.equal(zeroHitAbort.violationCount, 2)
+  assert.deepEqual(zeroHitAbort.violationCountsByField, {
+    challenger_position_weight: 1,
+    position_weight: 1,
+  })
+  assert.deepEqual(zeroHitAbort.dayLevelPositionWeightRecomputedStrategies, [])
+
+  // (4) F2 >25 violation truncation: 30 affinity diffs + 5 weak_label diffs = 35 total violations;
+  // sample list stays capped at 25 while violationCount & violationCountsByField stay 100% exact.
+  const origMany: StrategyLabelMatrixRowV4[] = []
+  const nextMany: StrategyLabelMatrixRowV4[] = []
+  for (let i = 0; i < 30; i += 1) {
+    const sym = String(3000 + i)
+    origMany.push(mkCell({ symbol: sym, strategy_id: 'strat_trend_alpha', affinity: 50, weak_label: 0.5 }))
+    nextMany.push(mkCell({
+      symbol: sym,
+      strategy_id: 'strat_trend_alpha',
+      affinity: 55,
+      weak_label: i < 5 ? 0.8 : 0.5,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    }))
+  }
+  const manyAudit = evaluateNeutralRelabelInvariants(origMany, nextMany)
+  assert.equal(manyAudit.ok, false)
+  assert.equal(manyAudit.violations.length, 25)
+  assert.equal(manyAudit.violationCount, 35)
+  assert.deepEqual(manyAudit.violationCountsByField, {
+    affinity: 30,
+    weak_label: 5,
+  })
+})
+
+test('CR r4 E2E: real multiStrategyPleRouter crowding change on 0193 new hit passes relabel and records day_level_position_weight_recomputed_strategies', async () => {
+  // Real E2E with 2 production strategies co-hitting 2454 while 0193 newly co-hits 2330 with strat_trend_alpha.
+  const f = await seedNeutralRelabelFixture({
+    releasedFloor: '2026-10-31',
+  })
+  const promotedSpecs = testSpecs().map((spec) =>
+    spec.id === 'strat_flow_beta'
+      ? { ...spec, status: 'active' as const, promotionStatus: 'production' as const }
+      : spec,
+  )
+  // Break symmetry on 2330: strat_trend_alpha hits 2330 & 2454, while strat_flow_beta hits ONLY 2454.
+  // When 0193 newly hits 2330, strat_trend_alpha's crowding increases while strat_flow_beta's stays constant,
+  // shifting normalized position_weight & challenger_position_weight on non-0193-hit symbol 2454!
+  const universe = testUniverse().map((item) =>
+    item.symbol === '2330'
+      ? { ...item, raw_signals: { ...item.raw_signals, brokerCount: 1 } }
+      : item,
+  )
+  const v3Universe = universe.map((item) => ({
+    ...item,
+    raw_signals: {
+      ...item.raw_signals,
+      factorSignals: Object.fromEntries(
+        Object.entries(item.raw_signals.factorSignals).filter(([k]) => k !== 'us_sentiment_score'),
+      ),
+    },
+  }))
+  const weights = Object.fromEntries(promotedSpecs.map((s) => [s.id, 1]))
+  const commonRoutingOpts = {
+    targetSize: 20,
+    coarseMlQueueSize: 20,
+    regime: 'bull' as const,
+    evidenceMode: 'historical_replay' as const,
+    strategyWeights: weights,
+    productionStrategyWeights: weights,
+    performanceWeightOwner: 'formal_evidence_owner' as const,
+  }
+  const v3Cap = await buildLayer1WithAtomicSource({
+    universe: v3Universe as any,
+    specs: promotedSpecs,
+    signalDate: f.signalDate,
+    producerRunId: PRODUCER_RUN_ID,
+    observedAt: `${f.signalDate}T08:00:00Z`,
+    options: commonRoutingOpts,
+  })
+  const v4Cap = await buildLayer1WithAtomicSource({
+    universe: universe as any,
+    specs: promotedSpecs,
+    signalDate: f.signalDate,
+    producerRunId: PRODUCER_RUN_ID,
+    observedAt: `${f.signalDate}T08:00:00Z`,
+    options: commonRoutingOpts,
+  })
+  const v3Built = buildSelectionEvidenceV4({
+    signalDate: f.signalDate,
+    producerRunId: PRODUCER_RUN_ID,
+    candidates: v3Cap.plan.l0Annotated as any[],
+    specs: promotedSpecs,
+    strategyRegistryChecksum: 'chk-crowding',
+  })
+  const v4Built = buildSelectionEvidenceV4({
+    signalDate: f.signalDate,
+    producerRunId: PRODUCER_RUN_ID,
+    candidates: v4Cap.plan.l0Annotated as any[],
+    specs: promotedSpecs,
+    strategyRegistryChecksum: 'chk-crowding',
+  })
+  // Stamp pre-PR-A neutral unavailable reason on 0193 cells
+  const v3Matrix: StrategyLabelMatrixRowV4[] = v3Built.matrix.map((row) => {
+    const is0193 = row.strategy_id === STRATEGY_0193_ID
+    const isMissingMargin = row.symbol === '2881'
+    return {
+      ...row,
+      labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+      unavailable_reason: is0193
+        ? (isMissingMargin
+          ? `missing_feature_ref:margin_balance|${NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON}`
+          : NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
+        : row.unavailable_reason,
+    }
+  })
+
+  // Confirm real multiStrategyPleRouter changed position_weight on 2454 (where 0193 did NOT hit!)
+  const v3Row2454 = v3Matrix.find((r) => r.symbol === '2454' && r.strategy_id === 'strat_trend_alpha')!
+  const v4Row2454 = v4Built.matrix.find((r) => r.symbol === '2454' && r.strategy_id === 'strat_trend_alpha')!
+  assert.notEqual(
+    v3Row2454.position_weight,
+    v4Row2454.position_weight,
+    'fixture must exercise real crowding-induced position_weight change on non-0193-hit symbol 2454',
+  )
+
+  const audit = evaluateNeutralRelabelInvariants(v3Matrix, v4Built.matrix, {
+    noEvidenceStrategyIds: new Set(promotedSpecs.map((s) => s.id)),
+  })
+  assert.equal(audit.ok, true, JSON.stringify(audit.violations))
+  assert.equal(audit.violationCount, 0)
+  assert.ok(audit.s0193HitChangedSymbols.has('2330'))
+  assert.equal(audit.s0193HitChangedSymbols.has('2454'), false)
+  assert.ok(
+    audit.dayLevelPositionWeightRecomputedStrategies.includes('strat_trend_alpha'),
+    `expected strat_trend_alpha in ${JSON.stringify(audit.dayLevelPositionWeightRecomputedStrategies)}`,
+  )
+
+  // Also verify HTTP dry_run endpoint classifies below_floor cleanly alongside an ok day
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer test-service-token',
+    'X-Confirm-Strategy-Learning': 'true',
+  }
+  const dryRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: ['2026-10-30', f.signalDate], dry_run: true }),
+  }, f.env)
+  assert.equal(dryRes.status, 200)
+  const dryBody = await dryRes.json() as any
+  assert.equal(dryBody.success, true)
+  assert.equal(dryBody.totals.days, 2)
+  assert.equal(dryBody.totals.ok_days, 1)
+  assert.equal(dryBody.totals.below_floor_days, 1)
+  assert.equal(dryBody.totals.aborted_days, 0)
+  assert.deepEqual(dryBody.below_floor_dates, ['2026-10-30'])
+  assert.equal(dryBody.days[0].status, 'below_floor')
+  assert.equal(dryBody.days[1].status, 'ok')
+})

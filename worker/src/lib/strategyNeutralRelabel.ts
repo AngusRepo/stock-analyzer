@@ -149,11 +149,14 @@ export interface NeutralRelabelEstimatedWrites {
   total: number
 }
 
+export type NeutralRelabelDayStatus = 'ok' | 'below_floor' | 'aborted'
+
 export interface NeutralRelabelDayReport {
   signal_date: string
   producer_run_id: string | null
   mode: 'relabel'
   dry_run: boolean
+  status: NeutralRelabelDayStatus
   ok: boolean
   aborted: boolean
   abort_reason: string | null
@@ -169,8 +172,11 @@ export interface NeutralRelabelDayReport {
   s0193_hit_changed_symbols: number
   other_strategy_diffs: number
   day_level_overlap_recomputed_strategies: string[]
+  day_level_position_weight_recomputed_strategies: string[]
   estimated_write_rows: NeutralRelabelEstimatedWrites
   selection_delta: NeutralRelabelSelectionDelta
+  invariant_violation_count: number
+  invariant_violation_counts_by_field: Record<string, number>
   invariant_violations: string[]
   persisted?: {
     run_id: string
@@ -260,7 +266,17 @@ export interface NeutralRelabelInvariantAudit {
   s0193HitChangedSymbols: Set<string>
   otherStrategyDiffs: number
   dayLevelOverlapRecomputedStrategies: string[]
+  dayLevelPositionWeightRecomputedStrategies: string[]
+  violationCount: number
+  violationCountsByField: Record<string, number>
   violations: string[]
+}
+
+export function isNeutralRelabelBelowFloorReport(
+  day: Pick<NeutralRelabelDayReport, 'abort_reason'> & { status?: NeutralRelabelDayStatus },
+): boolean {
+  return day.status === 'below_floor'
+    || clean(day.abort_reason).startsWith('neutral_relabel_date_below_released_floor:')
 }
 
 type MatrixRunHeaderRow = {
@@ -382,11 +398,15 @@ function abortedRelabelReport(
   reason: string,
   partial: Partial<NeutralRelabelDayReport> = {},
 ): NeutralRelabelDayReport {
+  const status: NeutralRelabelDayStatus = reason.startsWith('neutral_relabel_date_below_released_floor:')
+    ? 'below_floor'
+    : 'aborted'
   return {
     signal_date: signalDate,
     producer_run_id: null,
     mode: 'relabel',
     dry_run: dryRun,
+    status,
     ok: false,
     aborted: true,
     abort_reason: reason,
@@ -402,8 +422,11 @@ function abortedRelabelReport(
     s0193_hit_changed_symbols: 0,
     other_strategy_diffs: 0,
     day_level_overlap_recomputed_strategies: [],
+    day_level_position_weight_recomputed_strategies: [],
     estimated_write_rows: emptyEstimatedWrites(),
     selection_delta: emptySelectionDelta(),
+    invariant_violation_count: 0,
+    invariant_violation_counts_by_field: {},
     invariant_violations: [],
     ...partial,
   }
@@ -478,16 +501,19 @@ function cellKey(row: Pick<StrategyLabelMatrixRowV4, 'symbol' | 'strategy_id' | 
 }
 
 /**
- * Pure invariant checker (SPEC §2 PR-B #2.4):
+ * Pure invariant checker (SPEC §2 PR-B #2.4, CR r4 F1/F2):
  * 1. Non-0193 strategies: evaluable, evaluability_status, unavailable_reason, and
  *    strategy_hit MUST match original matrix cell-by-cell (0 changes).
  * 2. Strategy 0193: ONLY cells whose previous unavailable_reason contains
  *    non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal may
  *    flip evaluable 0 -> 1. Never 1 -> 0, and already-evaluable hits cannot flip.
- * 3. Other fields (affinity, position_weight, challenger_*, overlap, etc.) may ONLY
- *    change on symbols where 0193 hit changed — with one narrow accounting for
- *    uniform strategy-level overlap recomputation on strategies that lacked
- *    historical strategyPortfolioMetrics overrides ('no_evidence').
+ * 3. Other fields (affinity, challenger_affinity, etc.) may ONLY change on symbols
+ *    where 0193 hit changed — with two narrow day-level recomputation accountings
+ *    strictly gated on `s0193HitChangedSymbols.size > 0`:
+ *    (a) uniform strategy-level `overlap` recomputation on 'no_evidence' strategies;
+ *    (b) day-level crowding/diversification recomputation of `position_weight` and
+ *        `challenger_position_weight` (Wei 2026-12-15 AQ; multiStrategyPleRouter.ts:800-958,1192-1214).
+ *    When `s0193HitChangedSymbols.size === 0`, both remain 100% strict (0 changes allowed).
  */
 export function evaluateNeutralRelabelInvariants(
   originalMatrix: StrategyLabelMatrixRowV4[],
@@ -499,7 +525,12 @@ export function evaluateNeutralRelabelInvariants(
 ): NeutralRelabelInvariantAudit {
   const maxSamples = Math.max(1, options.maxViolationSamples ?? 25)
   const violations: string[] = []
-  const pushViolation = (msg: string) => {
+  let violationCount = 0
+  const violationCountsByField: Record<string, number> = {}
+  const pushViolation = (msg: string, fieldKey?: string) => {
+    violationCount += 1
+    const key = fieldKey ?? (msg.split(':')[0] || 'unknown')
+    violationCountsByField[key] = (violationCountsByField[key] ?? 0) + 1
     if (violations.length < maxSamples) violations.push(msg)
   }
 
@@ -610,6 +641,7 @@ export function evaluateNeutralRelabelInvariants(
 
   const noEvidenceStrategyIds = options.noEvidenceStrategyIds ?? new Set<string>()
   const dayLevelOverlapStrategies = new Set<string>()
+  const dayLevelPositionWeightStrategies = new Set<string>()
 
   // Invariant 3: on symbols where 0193 hit did NOT change, other fields must not change.
   for (const [key, orig] of origByKey.entries()) {
@@ -645,9 +677,7 @@ export function evaluateNeutralRelabelInvariants(
       ['regime_eligible', orig.regime_eligible === next.regime_eligible],
       ['weak_label', sameNumber(orig.weak_label, next.weak_label)],
       ['affinity', sameNumber(orig.affinity, next.affinity)],
-      ['position_weight', sameNumber(orig.position_weight, next.position_weight)],
       ['challenger_affinity', sameNumber(orig.challenger_affinity, next.challenger_affinity)],
-      ['challenger_position_weight', sameNumber(orig.challenger_position_weight, next.challenger_position_weight)],
     ]
     if (!isS0193NeutralNoHitFlip) {
       // Non-0193 strategies and non-neutral-flipped 0193 cells remain 100% strict on all fields.
@@ -670,7 +700,30 @@ export function evaluateNeutralRelabelInvariants(
 
     for (const [field, equal] of strictFields) {
       if (!equal) {
-        pushViolation(`field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:${field}`)
+        pushViolation(`field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:${field}`, field)
+      }
+    }
+
+    // CR r4 F1 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
+    // position_weight and challenger_position_weight ONLY when s0193HitChangedSymbols.size > 0.
+    // On days with 0 0193 hit changes, both remain 100% strict (any change aborts).
+    for (const [pwField, pwOrig, pwNext] of [
+      ['position_weight', orig.position_weight, next.position_weight],
+      ['challenger_position_weight', orig.challenger_position_weight, next.challenger_position_weight],
+    ] as const) {
+      if (!sameNumber(pwOrig, pwNext)) {
+        const allowedDayPositionWeight = s0193HitChangedSymbols.size > 0
+          && Number.isFinite(pwNext)
+          && pwNext >= 0
+          && pwNext <= 1
+        if (allowedDayPositionWeight) {
+          dayLevelPositionWeightStrategies.add(next.strategy_id)
+        } else {
+          pushViolation(
+            `field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:${pwField}:${pwOrig}->${pwNext}`,
+            pwField,
+          )
+        }
       }
     }
 
@@ -684,18 +737,26 @@ export function evaluateNeutralRelabelInvariants(
       } else {
         pushViolation(
           `field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:overlap:${orig.overlap}->${next.overlap}`,
+          'overlap',
         )
       }
     }
   }
 
+  const sortedViolationCountsByField = Object.fromEntries(
+    Object.entries(violationCountsByField).sort(([a], [b]) => a.localeCompare(b)),
+  )
+
   return {
-    ok: violations.length === 0 && otherStrategyDiffs === 0,
+    ok: violationCount === 0 && otherStrategyDiffs === 0,
     s0193NewlyEvaluable,
     s0193NewHits,
     s0193HitChangedSymbols,
     otherStrategyDiffs,
     dayLevelOverlapRecomputedStrategies: [...dayLevelOverlapStrategies].sort(),
+    dayLevelPositionWeightRecomputedStrategies: [...dayLevelPositionWeightStrategies].sort(),
+    violationCount,
+    violationCountsByField: sortedViolationCountsByField,
     violations,
   }
 }
@@ -1460,8 +1521,11 @@ export async function runStrategyNeutralRelabelForDate(
         s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
         other_strategy_diffs: invariantAudit.otherStrategyDiffs,
         day_level_overlap_recomputed_strategies: invariantAudit.dayLevelOverlapRecomputedStrategies,
+        day_level_position_weight_recomputed_strategies: invariantAudit.dayLevelPositionWeightRecomputedStrategies,
         estimated_write_rows: estimatedWrites,
         selection_delta: selectionDelta,
+        invariant_violation_count: invariantAudit.violationCount,
+        invariant_violation_counts_by_field: invariantAudit.violationCountsByField,
         invariant_violations: invariantAudit.violations,
       },
     )
@@ -1472,6 +1536,7 @@ export async function runStrategyNeutralRelabelForDate(
     producer_run_id: producerRunId,
     mode: 'relabel',
     dry_run: dryRun,
+    status: 'ok',
     ok: true,
     aborted: false,
     abort_reason: null,
@@ -1487,8 +1552,11 @@ export async function runStrategyNeutralRelabelForDate(
     s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
     other_strategy_diffs: invariantAudit.otherStrategyDiffs,
     day_level_overlap_recomputed_strategies: invariantAudit.dayLevelOverlapRecomputedStrategies,
+    day_level_position_weight_recomputed_strategies: invariantAudit.dayLevelPositionWeightRecomputedStrategies,
     estimated_write_rows: estimatedWrites,
     selection_delta: selectionDelta,
+    invariant_violation_count: 0,
+    invariant_violation_counts_by_field: {},
     invariant_violations: [],
   }
 

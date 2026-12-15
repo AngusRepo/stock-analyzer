@@ -1378,6 +1378,7 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
 
   const {
     isLearningWriteFreezeWindowTw,
+    isNeutralRelabelBelowFloorReport,
     runStrategyNeutralRelabelForDate,
     runStrategyNeutralRestoreForDate,
   } = await import('../lib/strategyNeutralRelabel')
@@ -1457,10 +1458,14 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
     for (const signalDate of signalDates) {
       days.push(await runStrategyNeutralRelabelForDate(c.env, { signalDate, dryRun: true }))
     }
+    const belowFloorDates = days
+      .filter((day) => isNeutralRelabelBelowFloorReport(day))
+      .map((day) => day.signal_date)
     const totals = {
       days: days.length,
       ok_days: days.filter((day) => day.ok).length,
-      aborted_days: days.filter((day) => day.aborted).length,
+      below_floor_days: belowFloorDates.length,
+      aborted_days: days.filter((day) => day.aborted && !isNeutralRelabelBelowFloorReport(day)).length,
       chunk_count: days.reduce((sum, day) => sum + day.chunk_count, 0),
       r2_read_bytes: days.reduce((sum, day) => sum + day.r2_read_bytes, 0),
       recomputed_cells: days.reduce((sum, day) => sum + day.recomputed_cells, 0),
@@ -1471,10 +1476,11 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
       estimated_write_rows: days.reduce((sum, day) => sum + day.estimated_write_rows.total, 0),
     }
     return c.json({
-      success: days.every((day) => day.ok),
+      success: days.length > 0 && totals.aborted_days === 0,
       mode: 'dry_run',
       operation: 'relabel',
       signal_dates: signalDates,
+      below_floor_dates: belowFloorDates,
       totals,
       days,
       note: 'Preview only; no strategy evidence or evening-chain status was mutated.',

@@ -31,6 +31,7 @@ import {
   NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
   STRATEGY_0193_ID,
   isLearningWriteFreezeWindowTw,
+  isNeutralRelabelBelowFloorReport,
   runStrategyNeutralRelabelForDate,
   type NeutralRelabelDayReport,
 } from '../src/lib/strategyNeutralRelabel'
@@ -564,6 +565,7 @@ export async function discoverNeutralSignalDatesSince(
 export interface LocalNeutralRelabelDryRunTotals {
   days: number
   ok_days: number
+  below_floor_days: number
   aborted_days: number
   skipped_days: number
   chunk_count: number
@@ -585,6 +587,7 @@ export interface LocalNeutralRelabelDryRunSummary {
   r2_transport: 'cf-api' | 'worker' | 'injected'
   discovery_since: string | null
   signal_dates: string[]
+  below_floor_dates: string[]
   skipped_dates: string[]
   totals: LocalNeutralRelabelDryRunTotals
   read_only_audit: {
@@ -651,10 +654,14 @@ export async function runLocalNeutralRelabelDryRun(
     skippedDates: string[],
     freezeWindowAborted: boolean,
   ): LocalNeutralRelabelDryRunSummary => {
+    const belowFloorDates = days
+      .filter((d) => isNeutralRelabelBelowFloorReport(d))
+      .map((d) => d.signal_date)
     const totals: LocalNeutralRelabelDryRunTotals = {
       days: days.length,
       ok_days: days.filter((d) => d.ok && !d.aborted).length,
-      aborted_days: days.filter((d) => d.aborted || !d.ok).length,
+      below_floor_days: belowFloorDates.length,
+      aborted_days: days.filter((d) => (d.aborted || !d.ok) && !isNeutralRelabelBelowFloorReport(d)).length,
       skipped_days: skippedDates.length,
       chunk_count: days.reduce((sum, d) => sum + d.chunk_count, 0),
       r2_read_bytes: days.reduce((sum, d) => sum + d.r2_read_bytes, 0),
@@ -674,6 +681,7 @@ export async function runLocalNeutralRelabelDryRun(
       r2_transport: options.r2Transport ?? 'injected',
       discovery_since: discoverySince,
       signal_dates: signalDates,
+      below_floor_dates: belowFloorDates,
       skipped_dates: skippedDates,
       totals,
       read_only_audit: {
@@ -723,13 +731,16 @@ export async function runLocalNeutralRelabelDryRun(
 }
 
 export function formatDryRunMarkdown(summary: LocalNeutralRelabelDryRunSummary): string {
+  const belowFloorSuffix = summary.totals.below_floor_days > 0
+    ? `, ${summary.totals.below_floor_days} below_floor`
+    : ''
   const skippedSuffix = summary.totals.skipped_days > 0
     ? `, ${summary.totals.skipped_days} skipped (freeze window)`
     : ''
   const lines: string[] = [
     '# Strategy 0193 Neutral-Sentiment Relabel — Local Read-Only Dry-Run',
     '',
-    `- **Overall**: \`${summary.ok ? 'PASS' : 'ABORTED'}\` (${summary.totals.ok_days}/${summary.totals.days} days ok, ${summary.totals.aborted_days} aborted${skippedSuffix})`,
+    `- **Overall**: \`${summary.ok ? 'PASS' : 'ABORTED'}\` (${summary.totals.ok_days}/${summary.totals.days} days ok${belowFloorSuffix}, ${summary.totals.aborted_days} aborted${skippedSuffix})`,
     ...(summary.freeze_window_aborted
       ? [`- **Freeze Window Guard**: stopped at TW 01:00–07:00 (\`${summary.abort_reason ?? LEARNING_FREEZE_WINDOW_ABORT_REASON}\`); remaining dates not executed`]
       : []),
@@ -741,7 +752,11 @@ export function formatDryRunMarkdown(summary: LocalNeutralRelabelDryRunSummary):
     '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
   ]
   for (const day of summary.days) {
-    const status = day.ok && !day.aborted ? 'OK' : 'ABORT'
+    const status = isNeutralRelabelBelowFloorReport(day)
+      ? 'BELOW_FLOOR'
+      : day.ok && !day.aborted
+        ? 'OK'
+        : 'ABORT'
     const source = day.raw_signal_source ?? '-'
     const r2Kb = (day.r2_read_bytes / 1024).toFixed(1)
     const abortReason = day.abort_reason ? `\`${day.abort_reason.replace(/\|/g, '/')}\`` : '-'
@@ -754,6 +769,38 @@ export function formatDryRunMarkdown(summary: LocalNeutralRelabelDryRunSummary):
       `| ${skippedDate} | SKIPPED_FREEZE_WINDOW | - | 0 | 0 | 0 | 0 | 0 | 0.0 | 0 | \`${LEARNING_FREEZE_WINDOW_ABORT_REASON}\` |`,
     )
   }
+
+  const dayLevelNotes = summary.days.filter(
+    (d) =>
+      (d.day_level_position_weight_recomputed_strategies?.length ?? 0) > 0
+      || (d.day_level_overlap_recomputed_strategies?.length ?? 0) > 0,
+  )
+  if (dayLevelNotes.length > 0) {
+    lines.push('', '## Day-Level Recomputed Strategies (When 0193 Hits Changed)')
+    for (const day of dayLevelNotes) {
+      const parts: string[] = []
+      if ((day.day_level_position_weight_recomputed_strategies?.length ?? 0) > 0) {
+        parts.push(`position_weight=[${day.day_level_position_weight_recomputed_strategies.join(', ')}]`)
+      }
+      if ((day.day_level_overlap_recomputed_strategies?.length ?? 0) > 0) {
+        parts.push(`overlap=[${day.day_level_overlap_recomputed_strategies.join(', ')}]`)
+      }
+      lines.push(`- \`${day.signal_date}\`: ${parts.join('; ')}`)
+    }
+  }
+
+  const violatedDays = summary.days.filter((d) => (d.invariant_violation_count ?? d.invariant_violations.length) > 0)
+  if (violatedDays.length > 0) {
+    lines.push('', '## Invariant Violation Summary')
+    for (const day of violatedDays) {
+      const total = day.invariant_violation_count ?? day.invariant_violations.length
+      const byField = Object.entries(day.invariant_violation_counts_by_field ?? {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join(', ')
+      lines.push(`- \`${day.signal_date}\`: total=\`${total}\`${byField ? ` (${byField})` : ''}`)
+    }
+  }
+
   return `${lines.join('\n')}\n`
 }
 
@@ -928,7 +975,11 @@ async function main(): Promise<void> {
       allNeutralSince: parsed.allNeutralSince,
       r2Transport: parsed.r2Transport,
       onDayComplete(day, index, total) {
-        const status = day.ok && !day.aborted ? 'OK' : `ABORT(${day.abort_reason ?? 'unknown'})`
+        const status = isNeutralRelabelBelowFloorReport(day)
+          ? `BELOW_FLOOR(${day.abort_reason ?? 'below_floor'})`
+          : day.ok && !day.aborted
+            ? 'OK'
+            : `ABORT(${day.abort_reason ?? 'unknown'})`
         process.stderr.write(
           `[${index + 1}/${total}] ${day.signal_date} ${status} tier=${day.raw_signal_source ?? '-'} `
           + `0193_eval=${day.s0193_newly_evaluable} 0193_hits=${day.s0193_new_hits} `

@@ -605,10 +605,11 @@ def abandon_external_full_fit_receipt(
     reason: str,
     expected_run_id: str | None = None,
     apply: bool = False,
+    allow_invalid_terminal: bool = False,
     now: datetime | None = None,
     lock_release_fn: Callable[..., bool] | None = None,
 ) -> dict[str, Any]:
-    """Mark an external full-fit receipt as external_abandoned (D11 rollback, GCS CAS + lock release)."""
+    """Mark an external full-fit receipt as external_abandoned (D11 rollback, GCS CAS + lock release + dispatch rollback)."""
     from google.api_core.exceptions import PreconditionFailed
 
     cid = validate_cohort_id(cohort_id)
@@ -653,11 +654,67 @@ def abandon_external_full_fit_receipt(
 
     if receipt.get("terminal_payload_path"):
         raise ValueError("external_abandon_terminal_payload_already_present")
-    if run_id and bucket.blob(full_fit_terminal_path(cid, cutoff_date, run_id)).exists():
-        raise ValueError("external_abandon_terminal_payload_already_present")
+
+    abandoned_invalid_terminal_path: str | None = None
+    abandoned_invalid_terminal_sha256: str | None = None
+    if run_id:
+        expected_terminal_path = full_fit_terminal_path(cid, cutoff_date, run_id)
+        terminal_blob = bucket.blob(expected_terminal_path)
+        if terminal_blob.exists():
+            if not allow_invalid_terminal:
+                raise ValueError("external_abandon_terminal_payload_already_present")
+            if hasattr(terminal_blob, "download_as_bytes"):
+                raw_terminal_bytes = terminal_blob.download_as_bytes()
+            else:
+                raw_terminal_bytes = terminal_blob.download_as_text().encode("utf-8")
+            abandoned_invalid_terminal_path = expected_terminal_path
+            abandoned_invalid_terminal_sha256 = hashlib.sha256(raw_terminal_bytes).hexdigest()
 
     lock_key = str(dispatch.get("lock_key") or f"retrain:{cutoff_date}").strip()
     now_iso = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+
+    dispatch_path = oof_dispatch_path(cid)
+    dispatch_blob = bucket.blob(dispatch_path)
+    dispatch_doc: dict[str, Any] | None = None
+    dispatch_generation: int | None = None
+    try:
+        dispatch_doc, dispatch_generation = _read_json_with_generation(
+            dispatch_blob,
+            missing_error="external_abandon_dispatch_missing",
+            corrupt_error="external_abandon_dispatch_corrupt",
+        )
+    except ValueError as exc:
+        if str(exc) != "external_abandon_dispatch_missing":
+            raise
+
+    planned_dispatch_update: dict[str, Any] | None = None
+    updated_dispatch: dict[str, Any] | None = None
+    if dispatch_doc is not None and dispatch_generation is not None:
+        raw_prior_ff = dispatch_doc.get("full_fit_producer")
+        prior_ff_producer: ProducerMode = (
+            validate_producer_mode(raw_prior_ff, field_name="dispatch.full_fit_producer")
+            if raw_prior_ff is not None
+            else "colab"
+        )
+        rollback_record = {
+            "from": prior_ff_producer,
+            "abandoned_run_id": run_id or None,
+            "abandoned_at": now_iso,
+            "reason": cleaned_reason,
+        }
+        planned_dispatch_update = {
+            "path": dispatch_path,
+            "cas_generation": dispatch_generation,
+            "previous_full_fit_producer": prior_ff_producer,
+            "next_full_fit_producer": "modal",
+            "full_fit_producer_rollback": rollback_record,
+        }
+        updated_dispatch = {
+            **dispatch_doc,
+            "full_fit_producer": "modal",
+            "full_fit_producer_rollback": rollback_record,
+        }
+
     updated = {
         **receipt,
         "status": "external_abandoned",
@@ -665,8 +722,17 @@ def abandon_external_full_fit_receipt(
         "retry_required": False,
         "abandoned_at": now_iso,
         "abandoned_reason": cleaned_reason,
+        **(
+            {
+                "abandoned_invalid_terminal_path": abandoned_invalid_terminal_path,
+                "abandoned_invalid_terminal_sha256": abandoned_invalid_terminal_sha256,
+            }
+            if abandoned_invalid_terminal_sha256
+            else {}
+        ),
     }
     lock_release_info: dict[str, Any]
+    dispatch_update: dict[str, Any]
     if apply:
         try:
             receipt_blob.upload_from_string(
@@ -716,6 +782,25 @@ def abandon_external_full_fit_receipt(
                 "expected_metadata": {"run_id": run_id} if run_id else None,
                 "reason": "lock_key_or_run_id_missing",
             }
+        if updated_dispatch is not None and dispatch_generation is not None and planned_dispatch_update is not None:
+            try:
+                dispatch_blob.upload_from_string(
+                    json.dumps(updated_dispatch, sort_keys=True),
+                    content_type="application/json",
+                    if_generation_match=dispatch_generation,
+                )
+            except PreconditionFailed as exc:
+                raise ValueError("external_abandon_dispatch_cas_conflict") from exc
+            dispatch_update = {
+                "updated": True,
+                **planned_dispatch_update,
+            }
+        else:
+            dispatch_update = {
+                "updated": False,
+                "reason": "dispatch_missing",
+                "path": dispatch_path,
+            }
     else:
         lock_release_info = {
             "attempted": False,
@@ -724,6 +809,18 @@ def abandon_external_full_fit_receipt(
             "expected_metadata": {"run_id": run_id} if run_id else None,
             "reason": "dry_run",
         }
+        if planned_dispatch_update is not None:
+            dispatch_update = {
+                "updated": False,
+                "reason": "dry_run",
+                **planned_dispatch_update,
+            }
+        else:
+            dispatch_update = {
+                "updated": False,
+                "reason": "dispatch_missing",
+                "path": dispatch_path,
+            }
 
     return {
         "status": "abandoned" if apply else "dry_run",
@@ -736,10 +833,21 @@ def abandon_external_full_fit_receipt(
         "lock_release": lock_release_info,
         "path": receipt_path,
         "cas_generation": generation,
+        "dispatch_cas_generation": dispatch_generation,
+        "planned_dispatch_update": planned_dispatch_update,
+        "dispatch_update": dispatch_update,
         "previous_status": current_status,
         "next_status": "external_abandoned",
         "producer": "colab",
         "request_sha256": orchestrator_result.get("request_sha256"),
         "abandoned_at": now_iso,
         "abandoned_reason": cleaned_reason,
+        **(
+            {
+                "abandoned_invalid_terminal_path": abandoned_invalid_terminal_path,
+                "abandoned_invalid_terminal_sha256": abandoned_invalid_terminal_sha256,
+            }
+            if abandoned_invalid_terminal_sha256
+            else {}
+        ),
     }

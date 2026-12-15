@@ -32,6 +32,8 @@ def run_abandon(
     if bucket is None:
         raise RuntimeError("external_abandon_bucket_unavailable")
     if args.target == "oof":
+        if getattr(args, "terminal_invalid", False):
+            raise ValueError("external_abandon_terminal_invalid_full_fit_only")
         return abandon_external_oof_dispatch(
             bucket,
             cohort_id=args.cohort_id,
@@ -48,6 +50,7 @@ def run_abandon(
             reason=args.reason,
             expected_run_id=args.expected_run_id,
             apply=bool(args.apply),
+            allow_invalid_terminal=bool(getattr(args, "terminal_invalid", False)),
             lock_release_fn=lock_release_fn,
         )
     raise ValueError(f"external_abandon_target_invalid:{args.target}")
@@ -80,6 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--reason",
         required=True,
         help="Audit reason for D11 rollback (e.g. wei_d11_rollback_l4_unavailable_6h).",
+    )
+    parser.add_argument(
+        "--terminal-invalid",
+        action="store_true",
+        help=(
+            "For --target full-fit: allow abandoning when an unaccepted/invalid terminal payload "
+            "blob already exists in GCS, recording its SHA-256 in the receipt."
+        ),
     )
     parser.add_argument(
         "--apply",

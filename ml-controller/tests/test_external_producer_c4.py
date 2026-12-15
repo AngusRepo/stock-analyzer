@@ -2488,3 +2488,687 @@ def test_load_cohort_dispatch_handles_dict_backed_bucket_key_error_and_fails_clo
     bad_path = oof_dispatch_path("fixture")
     with pytest.raises(ValueError, match="dispatch_receipt_corrupt"):
         load_cohort_dispatch(DictLookupBucket({bad_path: "{not-json"}), "fixture")
+
+
+# ---------------------------------------------------------------------------
+# 16. CR r3: F1 (D11 full-fit rollback to Modal via formal lifecycle entry),
+#     F1b (callback metadata top-level producers across all 4 states),
+#     S1 (--terminal-invalid flag), S2 (_oof_dispatch_doc helper)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_d11_full_fit_modal_rollback_via_formal_lifecycle_entry(monkeypatch):
+    """F1: OOF=colab complete -> CLI abandon full-fit -> explicit full_fit_producer=modal re-trigger reaches C6 cleanly."""
+    from fastapi import HTTPException
+    from routers import walk_forward as wf
+    from services import r33_monthly_lifecycle as r33_life
+    from services import trading_config_loader, training_source_preflight, walk_forward_retrain
+    from services.external_producer import abandon_external_full_fit_receipt
+
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", TEST_SOURCE_SHA)
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+
+    days = _dec_trading_days()
+    cohort_days = days[-207:]
+    start_date, end_date = cohort_days[0], cohort_days[-1]
+    cohort_id = (
+        f"active8-oof-{wf.OOF_COHORT_ID_VERSION}-"
+        f"{R33_PROFILE.removeprefix('active8-release-model-profiles-')}-"
+        f"{wf.R33_ROSTER_COHORT_TAG}-{start_date}-{end_date}-tr60-te21"
+    )
+    cutoff = end_date
+    run_id = "universal-colab-ff-run-1"
+    bucket = FakeBucket()
+    manifest_path, manifest, _expected_rows = _build_verified_r33_manifest_in_bucket(
+        bucket, cohort_id=cohort_id, dates=cohort_days
+    )
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    bucket.store[dispatch_path] = json.dumps({
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": "terminal_completed",
+        "producer": "colab",
+        "oof_producer": "colab",
+        "full_fit_producer": "colab",
+        "cohort_id": cohort_id,
+        "cadence": "monthly",
+        "request_sha256": "a" * 64,
+    }, sort_keys=True).encode("utf-8")
+    receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
+    bucket.store[receipt_path] = json.dumps({
+        "schema_version": "active8-oof-full-fit-receipt-v1",
+        "status": "dispatched",
+        "cohort_id": cohort_id,
+        "knowledge_cutoff_date": cutoff,
+        "run_id": run_id,
+        "dispatch": {
+            "lock_key": f"retrain:{cutoff}",
+            "orchestrator_result": {
+                "producer": "colab",
+                "request_path": f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.request.json",
+                "request_sha256": "b" * 64,
+            },
+        },
+    }, sort_keys=True).encode("utf-8")
+
+    class _Cfg:
+        config = {"fees": {"commission": 0.001425, "tax": 0.003}}
+        contract = types.SimpleNamespace(degraded=False, source="kv")
+
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: _Cfg())
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(training_source_preflight, "require_oof_training_sources", lambda *a, **k: {})
+    monkeypatch.setattr(wf, "_latest_ready_oof_manifest", lambda b, **kw: (manifest_path, manifest))
+    monkeypatch.setattr(wf, "_latest_canonical_prep_prefix", lambda *a, **k: manifest["prep_gcs_prefix"])
+    monkeypatch.setattr(
+        wf,
+        "_oof_lifecycle_calendar",
+        lambda c, **kw: (days, {"cutoff": cutoff, "mature_max_date": cutoff}),
+    )
+
+    c6_calls: list[dict[str, Any]] = []
+
+    async def spy_r33_lifecycle(**kwargs):
+        c6_calls.append(dict(kwargs))
+        return {
+            "status": "pending",
+            "dependency_retry_required": True,
+            "cohort_id": cohort_id,
+            "reason": "modal_full_fit_still_running",
+            "full_fit_dispatch": {"status": "dispatched", "retry_required": True},
+        }
+
+    monkeypatch.setattr(r33_life, "run_r33_monthly_lifecycle", spy_r33_lifecycle)
+
+    # 1) Before abandon: explicit full_fit_producer="modal" MUST fail closed with HTTP 409
+    with pytest.raises(HTTPException) as exc_before:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            end_date=cutoff,
+            dry_run=False,
+            promote=False,
+            dispatch_full_fit=True,
+            full_fit_producer="modal",
+        )))
+    assert exc_before.value.status_code == 409
+    assert "full_fit_producer_dispatch_conflict:dispatch=colab:request=modal" in str(exc_before.value.detail)
+    assert c6_calls == []
+
+    # 2) Dry-run abandon lists planned dispatch.json CAS rollback without mutating GCS
+    fixed_now = datetime(2026, 12, 16, 1, 2, 3, tzinfo=timezone.utc)
+    dry = abandon_external_full_fit_receipt(
+        bucket,
+        cohort_id=cohort_id,
+        cutoff=cutoff,
+        reason="wei_d11_full_fit_back_to_modal",
+        expected_run_id=run_id,
+        apply=False,
+        now=fixed_now,
+    )
+    assert dry["status"] == "dry_run"
+    assert dry["applied"] is False
+    assert dry["dispatch_cas_generation"] == 1
+    assert dry["planned_dispatch_update"] == {
+        "path": dispatch_path,
+        "cas_generation": 1,
+        "previous_full_fit_producer": "colab",
+        "next_full_fit_producer": "modal",
+        "full_fit_producer_rollback": {
+            "from": "colab",
+            "abandoned_run_id": run_id,
+            "abandoned_at": fixed_now.isoformat(),
+            "reason": "wei_d11_full_fit_back_to_modal",
+        },
+    }
+    assert dry["dispatch_update"]["updated"] is False
+    assert dry["dispatch_update"]["reason"] == "dry_run"
+    assert json.loads(bucket.store[dispatch_path])["full_fit_producer"] == "colab"
+
+    # 3) Apply abandon updates receipt + lock + dispatch.json via CAS
+    released: list[tuple[str, dict[str, Any] | None]] = []
+    applied = abandon_external_full_fit_receipt(
+        bucket,
+        cohort_id=cohort_id,
+        cutoff=cutoff,
+        reason="wei_d11_full_fit_back_to_modal",
+        expected_run_id=run_id,
+        apply=True,
+        now=fixed_now,
+        lock_release_fn=lambda key, expected_metadata=None: released.append((key, expected_metadata)) or True,
+    )
+    assert applied["status"] == "abandoned"
+    assert applied["applied"] is True
+    assert applied["dispatch_update"]["updated"] is True
+    assert applied["dispatch_update"]["next_full_fit_producer"] == "modal"
+    assert released == [(f"retrain:{cutoff}", {"run_id": run_id})]
+
+    updated_dispatch = json.loads(bucket.store[dispatch_path])
+    assert updated_dispatch["status"] == "terminal_completed"
+    assert updated_dispatch["oof_producer"] == "colab"
+    assert updated_dispatch["full_fit_producer"] == "modal"
+    assert updated_dispatch["full_fit_producer_rollback"] == {
+        "from": "colab",
+        "abandoned_run_id": run_id,
+        "abandoned_at": fixed_now.isoformat(),
+        "reason": "wei_d11_full_fit_back_to_modal",
+    }
+
+    # 4) Formal lifecycle entry re-trigger with explicit full_fit_producer="modal" succeeds -> C6 receives (colab, modal)
+    res = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+        cadence="monthly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date=cutoff,
+        dry_run=False,
+        promote=False,
+        dispatch_full_fit=True,
+        full_fit_producer="modal",
+    )))
+    assert res["status"] == "pending"
+    assert len(c6_calls) == 1
+    assert c6_calls[0]["oof_producer"] == "colab"
+    assert c6_calls[0]["full_fit_producer"] == "modal"
+
+    # 5) Stale continuation carrying explicit full_fit_producer="colab" still fails closed with HTTP 409
+    with pytest.raises(HTTPException) as exc_stale:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            end_date=cutoff,
+            dry_run=False,
+            promote=False,
+            dispatch_full_fit=True,
+            full_fit_producer="colab",
+        )))
+    assert exc_stale.value.status_code == 409
+    assert "full_fit_producer_dispatch_conflict:dispatch=modal:request=colab" in str(exc_stale.value.detail)
+
+
+def test_f1_abandon_full_fit_dispatch_cas_conflict_missing_and_corrupt():
+    """Verify dispatch.json CAS conflict raises clear error, missing dispatch is reported, corrupt fails before receipt write."""
+    from services.external_producer import abandon_external_full_fit_receipt
+
+    cohort_id = "c-r33-f1-edge"
+    cutoff = "2026-12-04"
+    run_id = "universal-f1-edge-1"
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
+    receipt_bytes = json.dumps({
+        "status": "dispatched",
+        "cohort_id": cohort_id,
+        "knowledge_cutoff_date": cutoff,
+        "run_id": run_id,
+        "dispatch": {
+            "lock_key": f"retrain:{cutoff}",
+            "orchestrator_result": {"producer": "colab", "request_path": "p", "request_sha256": "a" * 64},
+        },
+    }, sort_keys=True).encode("utf-8")
+
+    # 1) Missing dispatch.json: clearly marked dispatch_update={"updated": False, "reason": "dispatch_missing", ...}
+    missing_bucket = FakeBucket({receipt_path: receipt_bytes})
+    dry_missing = abandon_external_full_fit_receipt(
+        missing_bucket, cohort_id=cohort_id, cutoff=cutoff, reason="d11", apply=False
+    )
+    assert dry_missing["dispatch_cas_generation"] is None
+    assert dry_missing["planned_dispatch_update"] is None
+    assert dry_missing["dispatch_update"]["updated"] is False
+    assert dry_missing["dispatch_update"]["reason"] == "dispatch_missing"
+
+    applied_missing = abandon_external_full_fit_receipt(
+        missing_bucket,
+        cohort_id=cohort_id,
+        cutoff=cutoff,
+        reason="d11",
+        apply=True,
+        lock_release_fn=lambda *a, **k: True,
+    )
+    assert applied_missing["status"] == "abandoned"
+    assert applied_missing["dispatch_update"]["updated"] is False
+    assert applied_missing["dispatch_update"]["reason"] == "dispatch_missing"
+
+    # 2) Corrupt dispatch.json: fails closed BEFORE mutating receipt
+    corrupt_bucket = FakeBucket({receipt_path: receipt_bytes, dispatch_path: b"{not-json"})
+    with pytest.raises(ValueError, match="external_abandon_dispatch_corrupt"):
+        abandon_external_full_fit_receipt(
+            corrupt_bucket,
+            cohort_id=cohort_id,
+            cutoff=cutoff,
+            reason="d11",
+            apply=True,
+            lock_release_fn=lambda *a, **k: True,
+        )
+    assert json.loads(corrupt_bucket.store[receipt_path])["status"] == "dispatched"
+
+    # 3) Concurrent dispatch.json CAS conflict raises external_abandon_dispatch_cas_conflict
+    class DispatchRacingBucket(FakeBucket):
+        def __init__(self, store: dict[str, bytes]):
+            super().__init__(store)
+            self.raced = False
+
+        def blob(self, name: str) -> FakeBlob:
+            base = super().blob(name)
+            if name != dispatch_path:
+                return base
+            parent = self
+            orig_download = base.download_as_text
+
+            def _racing_download() -> str:
+                text = orig_download()
+                if not parent.raced:
+                    parent.raced = True
+                    parent.store[name] = json.dumps({
+                        "status": "terminal_completed",
+                        "oof_producer": "colab",
+                        "full_fit_producer": "colab",
+                        "concurrent_writer": True,
+                    }, sort_keys=True).encode("utf-8")
+                    parent.generations[name] = parent.generations.get(name, 1) + 1
+                return text
+
+            base.download_as_text = _racing_download  # type: ignore[method-assign]
+            return base
+
+    race_bucket = DispatchRacingBucket({
+        receipt_path: receipt_bytes,
+        dispatch_path: json.dumps({
+            "status": "terminal_completed",
+            "oof_producer": "colab",
+            "full_fit_producer": "colab",
+        }, sort_keys=True).encode("utf-8"),
+    })
+    with pytest.raises(ValueError, match="external_abandon_dispatch_cas_conflict"):
+        abandon_external_full_fit_receipt(
+            race_bucket,
+            cohort_id=cohort_id,
+            cutoff=cutoff,
+            reason="d11",
+            apply=True,
+            lock_release_fn=lambda *a, **k: True,
+        )
+    assert json.loads(race_bucket.store[dispatch_path]).get("concurrent_writer") is True
+
+
+def test_f1b_job_main_callback_metadata_top_level_producers_all_four_states(monkeypatch):
+    """F1b: oof_materialize_job_main attaches top-level oof_producer/full_fit_producer across prep/OOF/full-fit/terminal."""
+    import oof_materialize_job_main as job
+    from services import active8_prep_lifecycle, oof_prep_events, walk_forward_retrain
+    from services.external_producer import external_heartbeat_path
+    from services.pipeline_input_events import InputDeferred
+
+    _install_modal_poison_pill(monkeypatch)
+    cohort_id = "active8-oof-v5-r33-2026-01-19-2026-11-27-tr60-te21"
+    auth_ts = "2026-12-20T10:00:00+00:00"
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+
+    def _reset_env():
+        for key in (
+            "OOF_MATERIALIZE_MODE",
+            "OOF_MATERIALIZE_CADENCE",
+            "OOF_MATERIALIZE_END_DATE",
+            "OOF_MATERIALIZE_EXPECTED_COHORT_ID",
+            "OOF_MATERIALIZE_OOF_PRODUCER",
+            "OOF_MATERIALIZE_FULL_FIT_PRODUCER",
+            "OOF_MATERIALIZE_CONTINUATION_ATTEMPT",
+            "OOF_MATERIALIZE_CONTINUATION_ONLY",
+            "OOF_MATERIALIZE_DISPATCH_FULL_FIT",
+            "OOF_MATERIALIZE_PROMOTE",
+            "OOF_MATERIALIZE_RUN_ID",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+    # 1a) Prep pending (InputDeferred) BEFORE dispatch.json exists -> falls back to env producers
+    _reset_env()
+    callbacks: list[dict[str, Any]] = []
+    empty_bucket = FakeBucket()
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: empty_bucket)
+    monkeypatch.setattr(job, "_callback_worker", lambda payload: asyncio.sleep(0, result=callbacks.append(payload)))
+    monkeypatch.setattr(oof_prep_events, "reconcile_current", lambda: (_ for _ in ()).throw(InputDeferred("prep", "gs://p/stage")))
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    monkeypatch.setenv("OOF_MATERIALIZE_OOF_PRODUCER", "colab")
+    monkeypatch.setenv("OOF_MATERIALIZE_FULL_FIT_PRODUCER", "colab")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "colab"
+
+    # 1b) Prep pending (Active8PrepDependencyPending) WITH existing dispatch.json -> dispatch.json wins over unset env
+    _reset_env()
+    bucket_p1 = FakeBucket({
+        dispatch_path: json.dumps({
+            "schema_version": "active8-oof-dispatch-v1",
+            "status": "external_requested",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "modal",
+            "cohort_id": cohort_id,
+        }, sort_keys=True).encode("utf-8"),
+    })
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_p1)
+    monkeypatch.setattr(oof_prep_events, "reconcile_current", lambda: None)
+
+    async def _prep_pending(**_kw):
+        raise active8_prep_lifecycle.Active8PrepDependencyPending("prep_still_running", {"business_date": "2026-12-04"})
+
+    monkeypatch.setattr(active8_prep_lifecycle, "ensure_active8_daily_prep", _prep_pending)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    monkeypatch.setenv("OOF_MATERIALIZE_EXPECTED_COHORT_ID", cohort_id)
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "modal"
+
+    # 2) OOF external pending (external_heartbeat.authorized_at extracted)
+    _reset_env()
+    bucket_colab = FakeBucket({
+        dispatch_path: json.dumps({
+            "schema_version": "active8-oof-dispatch-v1",
+            "status": "external_requested",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "colab",
+            "cohort_id": cohort_id,
+        }, sort_keys=True).encode("utf-8"),
+    })
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_colab)
+
+    async def _fake_oof_pending(**_kw):
+        return {
+            "status": "pending",
+            "reason": "external_oof_pending",
+            "cohort_id": cohort_id,
+            "external_compute_pending": True,
+            "external_heartbeat": {"present": True, "stale": False, "authorized_at": auth_ts},
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_oof_pending)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["authorized_at"] == auth_ts
+
+    # 3a) R33 full-fit pending (exact r33_monthly_lifecycle.py:1176 shape: NO top-level producer, unset env)
+    _reset_env()
+    bucket_ff_colab = FakeBucket({
+        dispatch_path: json.dumps({
+            "schema_version": "active8-oof-dispatch-v1",
+            "status": "terminal_completed",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "colab",
+            "cohort_id": cohort_id,
+        }, sort_keys=True).encode("utf-8"),
+    })
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_ff_colab)
+
+    async def _fake_ff_pending_colab(**_kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "pending",
+            "dependency_retry_required": True,
+            "cohort_id": cohort_id,
+            "reason": "external_full_fit_still_running",
+            "full_fit_dispatch": {
+                "status": "pending",
+                "reason": "external_full_fit_still_running",
+                "external_compute_pending": True,
+                "external_heartbeat": {"present": True, "stale": False, "authorized_at": auth_ts},
+                "retry_required": True,
+            },
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_ff_pending_colab)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    monkeypatch.setenv("OOF_MATERIALIZE_EXPECTED_COHORT_ID", cohort_id)
+    monkeypatch.setenv("OOF_MATERIALIZE_CONTINUATION_ONLY", "1")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["authorized_at"] == auth_ts
+
+    # 3b) R33 full-fit pending in Part 1 / D11 rollback {oof=colab, full_fit=modal} with Modal full-fit running
+    _reset_env()
+    bucket_ff_modal = FakeBucket({
+        dispatch_path: json.dumps({
+            "schema_version": "active8-oof-dispatch-v1",
+            "status": "terminal_completed",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "modal",
+            "cohort_id": cohort_id,
+        }, sort_keys=True).encode("utf-8"),
+        external_heartbeat_path(cohort_id): json.dumps({
+            "schema_version": "r33-external-heartbeat-v1",
+            "cohort_id": cohort_id,
+            "producer": "colab",
+            "updated_at": "2026-12-20T11:55:00+00:00",
+            "stage": "oof_complete",
+            "authorized_at": auth_ts,
+        }, sort_keys=True).encode("utf-8"),
+    })
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_ff_modal)
+
+    async def _fake_ff_pending_modal(**_kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "pending",
+            "dependency_retry_required": True,
+            "cohort_id": cohort_id,
+            "reason": "modal_full_fit_still_running",
+            "full_fit_dispatch": {
+                "status": "pending",
+                "reason": "modal_full_fit_still_running",
+                "modal_poll": {"status": "pending"},
+                "retry_required": True,
+            },
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_ff_pending_modal)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "triggered"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "modal"
+    assert callbacks[-1]["metadata"]["authorized_at"] == auth_ts
+
+    # 4) Terminal materialized (and terminal failed) also carry top-level producers from dispatch.json
+    _reset_env()
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_ff_colab)
+
+    async def _fake_terminal_success(**_kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "materialized",
+            "cohort_id": cohort_id,
+            "r33_candidate_bundle": {"status": "sealed", "checksum": "9" * 64},
+            "calendar": {"mature_max_date": "2026-11-27", "calendar_source": "immutable_canonical_adjusted_prep"},
+            "physical_prediction_coverage": {"max_date": "2026-11-27"},
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_terminal_success)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "monthly")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "success"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "colab"
+
+    async def _fake_terminal_failed(**_kw):
+        return {
+            "materialization_owner": "r33_monthly_candidate",
+            "status": "failed",
+            "reason": "r33_full_fit_incomplete",
+            "cohort_id": cohort_id,
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_terminal_failed)
+    assert asyncio.run(job._run()) == 1
+    assert callbacks[-1]["status"] == "error"
+    assert callbacks[-1]["metadata"]["oof_producer"] == "colab"
+    assert callbacks[-1]["metadata"]["full_fit_producer"] == "colab"
+
+    # 5) Daily Modal default without env does not inject producer keys into metadata
+    _reset_env()
+
+    async def _fake_daily_modal(**_kw):
+        return {
+            "status": "materialized",
+            "cohort_id": "daily-cohort-1",
+            "calendar": {"mature_max_date": "2026-12-04", "calendar_source": "immutable_canonical_adjusted_prep"},
+            "physical_prediction_coverage": {"max_date": "2026-12-04"},
+        }
+
+    monkeypatch.setattr(job, "_execute_lifecycle", _fake_daily_modal)
+    monkeypatch.setenv("OOF_MATERIALIZE_CADENCE", "daily")
+    monkeypatch.setenv("OOF_MATERIALIZE_END_DATE", "2026-12-04")
+    assert asyncio.run(job._run()) == 0
+    assert callbacks[-1]["status"] == "success"
+    assert "oof_producer" not in callbacks[-1]["metadata"]
+    assert "full_fit_producer" not in callbacks[-1]["metadata"]
+
+
+def test_s1_abandon_full_fit_terminal_invalid_flag_records_sha256_and_default_rejects(capsys):
+    """S1: --terminal-invalid allows abandoning an unaccepted/invalid terminal blob and records its SHA-256."""
+    from scripts import abandon_external_producer as cli
+
+    cohort_id = "active8-oof-s1-invalid-term"
+    cutoff = "2026-12-04"
+    run_id = "universal-s1-run"
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
+    terminal_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.terminal.json"
+    bad_terminal_bytes = b'{"status":"completed","missing_run_id":true}'
+    expected_sha = hashlib.sha256(bad_terminal_bytes).hexdigest()
+
+    bucket = FakeBucket({
+        dispatch_path: json.dumps({
+            "schema_version": "active8-oof-dispatch-v1",
+            "status": "terminal_completed",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "colab",
+            "cohort_id": cohort_id,
+        }, sort_keys=True).encode("utf-8"),
+        receipt_path: json.dumps({
+            "schema_version": "active8-oof-full-fit-receipt-v1",
+            "status": "dispatched",
+            "cohort_id": cohort_id,
+            "knowledge_cutoff_date": cutoff,
+            "run_id": run_id,
+            "dispatch": {
+                "lock_key": f"retrain:{cutoff}",
+                "orchestrator_result": {"producer": "colab", "request_path": "p", "request_sha256": "c" * 64},
+            },
+        }, sort_keys=True).encode("utf-8"),
+        terminal_path: bad_terminal_bytes,
+    })
+
+    # 1) Without --terminal-invalid -> rejected fail-closed
+    rc = cli.main(
+        ["--target", "full-fit", "--cohort-id", cohort_id, "--cutoff", cutoff, "--reason", "bad_term", "--apply"],
+        bucket=bucket,
+        lock_release_fn=lambda *a, **k: True,
+    )
+    assert rc == 1
+    assert "external_abandon_terminal_payload_already_present" in json.loads(capsys.readouterr().err)["error"]
+    assert json.loads(bucket.store[receipt_path])["status"] == "dispatched"
+
+    # 2) --target oof --terminal-invalid -> rejected fail-closed
+    rc = cli.main(
+        ["--target", "oof", "--cohort-id", cohort_id, "--reason", "bad_term", "--terminal-invalid"],
+        bucket=bucket,
+    )
+    assert rc == 1
+    assert "external_abandon_terminal_invalid_full_fit_only" in json.loads(capsys.readouterr().err)["error"]
+
+    # 3) Dry-run with --terminal-invalid surfaces sha256 without mutating receipt/dispatch
+    rc = cli.main(
+        ["--target", "full-fit", "--cohort-id", cohort_id, "--cutoff", cutoff, "--reason", "bad_term", "--terminal-invalid"],
+        bucket=bucket,
+    )
+    assert rc == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["applied"] is False
+    assert dry_out["abandoned_invalid_terminal_path"] == terminal_path
+    assert dry_out["abandoned_invalid_terminal_sha256"] == expected_sha
+    assert json.loads(bucket.store[receipt_path])["status"] == "dispatched"
+
+    # 4) --apply with --terminal-invalid abandons receipt, records sha256, and rolls dispatch.json full_fit_producer to modal
+    rc = cli.main(
+        [
+            "--target", "full-fit", "--cohort-id", cohort_id, "--cutoff", cutoff,
+            "--reason", "bad_term", "--terminal-invalid", "--apply",
+        ],
+        bucket=bucket,
+        lock_release_fn=lambda *a, **k: True,
+    )
+    assert rc == 0
+    apply_out = json.loads(capsys.readouterr().out)
+    assert apply_out["status"] == "abandoned"
+    assert apply_out["abandoned_invalid_terminal_sha256"] == expected_sha
+    saved_receipt = json.loads(bucket.store[receipt_path])
+    assert saved_receipt["status"] == "external_abandoned"
+    assert saved_receipt["abandoned_invalid_terminal_path"] == terminal_path
+    assert saved_receipt["abandoned_invalid_terminal_sha256"] == expected_sha
+    assert json.loads(bucket.store[dispatch_path])["full_fit_producer"] == "modal"
+
+    # 5) Receipt that ALREADY accepted terminal_payload_path still fails closed even with --terminal-invalid
+    cid_accepted = "active8-oof-s1-accepted"
+    bucket.store[f"walk_forward/oof_cohorts/{cid_accepted}/full_fit/{cutoff}.json"] = json.dumps({
+        "status": "dispatched",
+        "cohort_id": cid_accepted,
+        "knowledge_cutoff_date": cutoff,
+        "run_id": "run-ok",
+        "terminal_payload_path": f"walk_forward/oof_cohorts/{cid_accepted}/full_fit/{cutoff}.run-ok.terminal.json",
+        "dispatch": {"orchestrator_result": {"producer": "colab", "request_path": "p", "request_sha256": "d" * 64}},
+    }).encode("utf-8")
+    rc = cli.main(
+        [
+            "--target", "full-fit", "--cohort-id", cid_accepted, "--cutoff", cutoff,
+            "--reason", "nope", "--terminal-invalid", "--apply",
+        ],
+        bucket=bucket,
+        lock_release_fn=lambda *a, **k: True,
+    )
+    assert rc == 1
+    assert "external_abandon_terminal_payload_already_present" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_s2_oof_dispatch_doc_helper_canonical_fields_across_all_writers():
+    """S2: _oof_dispatch_doc unifies all 4 dispatch.json writers with canonical schema/producer fields."""
+    import inspect
+    from routers import walk_forward as wf
+
+    doc = wf._oof_dispatch_doc(
+        "external_requested",
+        cohort_id="c-s2",
+        cadence="monthly",
+        oof_producer="colab",
+        full_fit_producer="modal",
+        spawned_at="2026-12-16T00:00:00+00:00",
+        producer="colab",
+        request_sha256="e" * 64,
+    )
+    assert doc == {
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": "external_requested",
+        "cohort_id": "c-s2",
+        "cadence": "monthly",
+        "oof_producer": "colab",
+        "full_fit_producer": "modal",
+        "spawned_at": "2026-12-16T00:00:00+00:00",
+        "producer": "colab",
+        "request_sha256": "e" * 64,
+    }
+
+    lifecycle_src = inspect.getsource(wf.run_walk_forward_oof_lifecycle)
+    assert '"active8-oof-dispatch-v1"' not in lifecycle_src
+    for state in ('"external_requested"', '"dispatching"', '"failed"', '"spawned"'):
+        assert f"_build_dispatch(\n                            {state}" in lifecycle_src or f"_build_dispatch({state}" in lifecycle_src

@@ -708,6 +708,149 @@ def _oof_freshness_evidence(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_authorized_at(
+    result: dict[str, Any],
+    dispatch: dict[str, Any] | None = None,
+) -> str | None:
+    """Extract ISO-8601 authorized_at from lifecycle result, heartbeat, full_fit_dispatch, or dispatch.json."""
+    full_fit = result.get("full_fit_dispatch")
+    full_fit = full_fit if isinstance(full_fit, dict) else {}
+    heartbeat = result.get("external_heartbeat")
+    heartbeat = heartbeat if isinstance(heartbeat, dict) else {}
+    ff_heartbeat = full_fit.get("external_heartbeat")
+    ff_heartbeat = ff_heartbeat if isinstance(ff_heartbeat, dict) else {}
+    dispatch_doc = dispatch if isinstance(dispatch, dict) else {}
+    for candidate in (
+        result.get("authorized_at"),
+        heartbeat.get("authorized_at"),
+        full_fit.get("authorized_at"),
+        ff_heartbeat.get("authorized_at"),
+        dispatch_doc.get("authorized_at"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return None
+
+
+def _resolve_callback_producer_metadata_sync(
+    *,
+    cadence: str,
+    result: dict[str, Any],
+    expected_cohort_id: str | None,
+    env_oof_producer: str | None,
+    env_full_fit_producer: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve top-level (oof_producer, full_fit_producer, authorized_at) for callback metadata.
+
+    Truth priority:
+    1. Persisted GCS ``dispatch.json`` for the resolved cohort (single source of truth).
+    2. Lifecycle ``result`` top-level / ``cross_env_guard`` / ``full_fit_dispatch`` fields.
+    3. Validated job env (``OOF_MATERIALIZE_OOF_PRODUCER`` / ``OOF_MATERIALIZE_FULL_FIT_PRODUCER``),
+       preserving producers on prep-pending callbacks before ``dispatch.json`` exists.
+
+    For ``cadence == "monthly"`` or whenever any producer signal is present, both
+    ``oof_producer`` and ``full_fit_producer`` are emitted (defaulting any unset side to ``"modal"``).
+    Non-monthly Modal defaults remain untouched.
+    """
+    from services.external_producer import (
+        inspect_external_heartbeat,
+        load_cohort_dispatch,
+        read_dispatch_producers,
+        validate_producer_mode,
+    )
+
+    def _safe_producer(raw: Any) -> str | None:
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return validate_producer_mode(raw)
+        except ValueError:
+            return None
+
+    full_fit = result.get("full_fit_dispatch")
+    full_fit = full_fit if isinstance(full_fit, dict) else {}
+    cross_env_guard = result.get("cross_env_guard")
+    cross_env_guard = cross_env_guard if isinstance(cross_env_guard, dict) else {}
+    receipt = result.get("receipt")
+    receipt = receipt if isinstance(receipt, dict) else {}
+    ff_dispatch_inner = full_fit.get("dispatch")
+    ff_dispatch_inner = ff_dispatch_inner if isinstance(ff_dispatch_inner, dict) else {}
+    ff_orch = ff_dispatch_inner.get("orchestrator_result")
+    ff_orch = ff_orch if isinstance(ff_orch, dict) else {}
+
+    result_oof = (
+        _safe_producer(result.get("oof_producer"))
+        or _safe_producer(cross_env_guard.get("oof_producer"))
+    )
+    result_ff = (
+        _safe_producer(result.get("full_fit_producer"))
+        or _safe_producer(cross_env_guard.get("full_fit_producer"))
+        or _safe_producer(full_fit.get("producer"))
+        or _safe_producer(ff_orch.get("producer"))
+    )
+    env_oof = _safe_producer(env_oof_producer)
+    env_ff = _safe_producer(env_full_fit_producer)
+
+    has_producer_signal = (
+        cadence == "monthly"
+        or result_oof is not None
+        or result_ff is not None
+        or env_oof is not None
+        or env_ff is not None
+    )
+    cohort_id = (
+        str(result.get("cohort_id") or receipt.get("cohort_id") or expected_cohort_id or "").strip()
+        or None
+    )
+
+    dispatch_doc: dict[str, Any] | None = None
+    dispatch_oof: str | None = None
+    dispatch_ff: str | None = None
+    bucket: Any = None
+    if has_producer_signal and cohort_id:
+        try:
+            from services.walk_forward_retrain import _get_bucket
+
+            bucket = _get_bucket()
+            if bucket is not None:
+                dispatch_doc = load_cohort_dispatch(bucket, cohort_id)
+                dispatch_oof, dispatch_ff = read_dispatch_producers(dispatch_doc)
+        except Exception as exc:  # noqa: BLE001 - callback must close ticket even if GCS dispatch lookup fails.
+            logger.warning(
+                "[OofMaterializeJob] Unable to read dispatch.json producers for cohort=%s: %s",
+                cohort_id,
+                exc,
+            )
+
+    resolved_oof = dispatch_oof or result_oof or env_oof
+    resolved_ff = dispatch_ff or result_ff or env_ff
+    if has_producer_signal:
+        resolved_oof = resolved_oof or "modal"
+        resolved_ff = resolved_ff or "modal"
+
+    authorized_at = _extract_authorized_at(result, dispatch_doc)
+    if (
+        authorized_at is None
+        and bucket is not None
+        and cohort_id
+        and (resolved_oof == "colab" or resolved_ff == "colab")
+    ):
+        try:
+            heartbeat = inspect_external_heartbeat(bucket, cohort_id)
+            hb_auth = str(heartbeat.get("authorized_at") or "").strip()
+            if hb_auth:
+                authorized_at = hb_auth
+        except Exception as exc:  # noqa: BLE001 - heartbeat lookup is best-effort for callback metadata.
+            logger.warning(
+                "[OofMaterializeJob] Unable to read external_heartbeat.json for cohort=%s: %s",
+                cohort_id,
+                exc,
+            )
+
+    return resolved_oof, resolved_ff, authorized_at
+
+
 async def _run() -> int:
     mode = os.environ.get("OOF_MATERIALIZE_MODE", "oof_lifecycle").strip().lower()
     cadence = os.environ.get("OOF_MATERIALIZE_CADENCE", "daily").strip().lower()
@@ -751,6 +894,8 @@ async def _run() -> int:
     error: str | None = None
     result: dict[str, Any] = {}
     freshness: dict[str, Any] | None = None
+    oof_producer: str | None = None
+    full_fit_producer: str | None = None
 
     try:
         if bool(scheduler_ticket_id) != bool(scheduler_run_id):
@@ -985,13 +1130,20 @@ async def _run() -> int:
             or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
         ):
             payload["metadata"]["external_runner_stale"] = True
-        authorized_at = result.get("authorized_at") or (result.get("full_fit_dispatch") or {}).get("authorized_at")
+        resolved_oof_producer, resolved_full_fit_producer, authorized_at = await asyncio.to_thread(
+            _resolve_callback_producer_metadata_sync,
+            cadence=cadence,
+            result=result,
+            expected_cohort_id=expected_cohort_id,
+            env_oof_producer=oof_producer if oof_producer is not None else oof_producer_raw,
+            env_full_fit_producer=full_fit_producer if full_fit_producer is not None else full_fit_producer_raw,
+        )
         if authorized_at:
             payload["metadata"]["authorized_at"] = authorized_at
-        if result.get("oof_producer"):
-            payload["metadata"]["oof_producer"] = result["oof_producer"]
-        if result.get("full_fit_producer"):
-            payload["metadata"]["full_fit_producer"] = result["full_fit_producer"]
+        if resolved_oof_producer:
+            payload["metadata"]["oof_producer"] = resolved_oof_producer
+        if resolved_full_fit_producer:
+            payload["metadata"]["full_fit_producer"] = resolved_full_fit_producer
         calendar = result.get("calendar")
         calendar = calendar if isinstance(calendar, dict) else {}
         payload["run_date"] = end_date or str(calendar.get("cutoff") or "")[:10]

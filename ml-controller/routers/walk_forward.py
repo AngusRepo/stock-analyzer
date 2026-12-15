@@ -4120,6 +4120,31 @@ async def r33_readiness(req: R33ReadinessRequest):
     return await asyncio.to_thread(_run_readiness_sync)
 
 
+def _oof_dispatch_doc(
+    status: str,
+    *,
+    cohort_id: str,
+    cadence: str,
+    oof_producer: str,
+    full_fit_producer: str,
+    spawned_at: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a canonical active8-oof-dispatch-v1 document shared by all OOF dispatch writers."""
+    from datetime import datetime, timezone
+
+    return {
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": status,
+        "cohort_id": cohort_id,
+        "cadence": cadence,
+        "oof_producer": oof_producer,
+        "full_fit_producer": full_fit_producer,
+        "spawned_at": spawned_at or datetime.now(timezone.utc).isoformat(),
+        **extra,
+    }
+
+
 _OOF_LIFECYCLE_LOCK = asyncio.Lock()
 
 
@@ -4608,24 +4633,32 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             if req.dry_run:
                 preview = await walk_forward_dry_run(plan)
                 return {"status": "dry_run", "cadence": cadence, "plan": preview}
+            def _build_dispatch(status: str, **extra: Any) -> dict[str, Any]:
+                return _oof_dispatch_doc(
+                    status,
+                    cohort_id=cohort_id,
+                    cadence=cadence,
+                    oof_producer=oof_producer,
+                    full_fit_producer=full_fit_producer,
+                    **extra,
+                )
+
             if oof_producer == "colab":
                 requested = await walk_forward_run(plan)
                 requested_at = datetime.now(timezone.utc).isoformat()
                 await asyncio.to_thread(
                     dispatch_blob.upload_from_string,
-                    json.dumps({
-                        "schema_version": "active8-oof-dispatch-v1",
-                        "status": "external_requested",
-                        "producer": "colab",
-                        "oof_producer": oof_producer,
-                        "full_fit_producer": full_fit_producer,
-                        "cohort_id": cohort_id,
-                        "cadence": cadence,
-                        "request_path": requested.get("request_path"),
-                        "request_sha256": requested.get("request_sha256"),
-                        "requested_at": requested_at,
-                        "spawned_at": requested_at,
-                    }, sort_keys=True),
+                    json.dumps(
+                        _build_dispatch(
+                            "external_requested",
+                            producer="colab",
+                            request_path=requested.get("request_path"),
+                            request_sha256=requested.get("request_sha256"),
+                            requested_at=requested_at,
+                            spawned_at=requested_at,
+                        ),
+                        sort_keys=True,
+                    ),
                     content_type="application/json",
                 )
                 return {
@@ -4641,15 +4674,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 }
             await asyncio.to_thread(
                 dispatch_blob.upload_from_string,
-                json.dumps({
-                    "schema_version": "active8-oof-dispatch-v1",
-                    "status": "dispatching",
-                    "oof_producer": oof_producer,
-                    "full_fit_producer": full_fit_producer,
-                    "cohort_id": cohort_id,
-                    "cadence": cadence,
-                    "spawned_at": datetime.now(timezone.utc).isoformat(),
-                }, sort_keys=True),
+                json.dumps(_build_dispatch("dispatching"), sort_keys=True),
                 content_type="application/json",
             )
             try:
@@ -4657,31 +4682,16 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             except Exception as exc:
                 await asyncio.to_thread(
                     dispatch_blob.upload_from_string,
-                    json.dumps({
-                        "schema_version": "active8-oof-dispatch-v1",
-                        "status": "failed",
-                        "oof_producer": oof_producer,
-                        "full_fit_producer": full_fit_producer,
-                        "cohort_id": cohort_id,
-                        "cadence": cadence,
-                        "error": str(exc),
-                        "spawned_at": datetime.now(timezone.utc).isoformat(),
-                    }, sort_keys=True),
+                    json.dumps(_build_dispatch("failed", error=str(exc)), sort_keys=True),
                     content_type="application/json",
                 )
                 raise
             await asyncio.to_thread(
                 dispatch_blob.upload_from_string,
-                json.dumps({
-                    "schema_version": "active8-oof-dispatch-v1",
-                    "status": "spawned",
-                    "oof_producer": oof_producer,
-                    "full_fit_producer": full_fit_producer,
-                    "cohort_id": cohort_id,
-                    "cadence": cadence,
-                    "function_call_id": spawned.get("fn_call_id"),
-                    "spawned_at": datetime.now(timezone.utc).isoformat(),
-                }, sort_keys=True),
+                json.dumps(
+                    _build_dispatch("spawned", function_call_id=spawned.get("fn_call_id")),
+                    sort_keys=True,
+                ),
                 content_type="application/json",
             )
             return {"status": "spawned", "cadence": cadence, **spawned}

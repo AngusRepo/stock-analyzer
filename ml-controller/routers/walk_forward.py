@@ -11,7 +11,6 @@ All endpoints require X-Controller-Token via main.py verify_token dependency.
 from __future__ import annotations
 from services.formal_feature_contract import PROFILES131, EXO131_PROFILE, R33_PROFILE, FEATURE131_SEMANTIC, FEATURES131, LEGACY_SEMANTIC, cohort_semantic, semantic_for_profile, feature_count
 import asyncio
-from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -31,7 +30,6 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 router = APIRouter()
-_CURRENT_FULL_FIT_PRODUCER: ContextVar[str | None] = ContextVar("_CURRENT_FULL_FIT_PRODUCER", default=None)
 
 
 class WalkForwardRequest(BaseModel):
@@ -357,6 +355,7 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
     from services.backtest_engine import walk_forward_windows
     from services.external_producer import (
         oof_request_path,
+        validate_external_producer_scope,
         validate_producer_mode,
         write_once_external_request,
     )
@@ -366,6 +365,11 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
 
     try:
         oof_producer = validate_producer_mode(req.oof_producer, field_name="oof_producer")
+        validate_external_producer_scope(
+            oof_producer=oof_producer,
+            model_profile_schema_version=req.model_profile_schema_version,
+            require_monthly=False,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1334,15 +1338,37 @@ async def dispatch_oof_full_fit_training(
     from services.external_producer import (
         full_fit_terminal_path,
         inspect_external_heartbeat,
+        validate_external_producer_scope,
         validate_producer_mode,
     )
 
-    effective_producer = validate_producer_mode(
-        full_fit_producer if full_fit_producer is not None else (_CURRENT_FULL_FIT_PRODUCER.get() or "modal"),
-        field_name="full_fit_producer",
-    )
+    try:
+        effective_producer = validate_producer_mode(
+            full_fit_producer if full_fit_producer is not None else "modal",
+            field_name="full_fit_producer",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     plan = (build_oof_full_fit_dispatch_plan(manifest) if release_models is None
             else build_oof_full_fit_dispatch_plan(manifest, release_models=release_models))
+    if effective_producer != "modal":
+        try:
+            plan_profile = plan.get("model_profile_schema_version") or manifest.get("model_profile_schema_version")
+            validate_external_producer_scope(
+                full_fit_producer=effective_producer,
+                model_profile_schema_version=plan_profile,
+                cadence=lifecycle_cadence,
+                require_monthly=True,
+            )
+            if manifest.get("model_profile_schema_version"):
+                validate_external_producer_scope(
+                    full_fit_producer=effective_producer,
+                    model_profile_schema_version=manifest.get("model_profile_schema_version"),
+                    cadence=lifecycle_cadence,
+                    require_monthly=True,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if plan["status"] != "ready":
         return plan
 
@@ -1770,6 +1796,7 @@ async def dispatch_oof_full_fit_training(
 
                 raw_terminal, heartbeat = await asyncio.to_thread(_poll_external_terminal_sync)
                 if raw_terminal is None:
+                    authorized_at = (heartbeat or {}).get("authorized_at")
                     return {
                         **plan,
                         **receipt,
@@ -1779,6 +1806,7 @@ async def dispatch_oof_full_fit_training(
                         "external_compute_pending": True,
                         "external_runner_stale": bool((heartbeat or {}).get("stale")),
                         "external_heartbeat": heartbeat,
+                        **({"authorized_at": authorized_at} if authorized_at else {}),
                         "terminal_payload_path_expected": expected_terminal_path,
                         "missing_models": missing,
                         "retry_required": True,
@@ -1788,11 +1816,29 @@ async def dispatch_oof_full_fit_training(
                     terminal_payload = json.loads(raw_terminal)
                     if not isinstance(terminal_payload, dict):
                         raise ValueError("external_terminal_payload_not_object")
-                    if (
-                        terminal_payload.get("run_id")
-                        and str(terminal_payload.get("run_id")) != prior_run_id
-                    ):
+                    payload_run_id = str(terminal_payload.get("run_id") or "").strip()
+                    if not payload_run_id:
+                        raise ValueError("external_terminal_run_id_missing")
+                    if payload_run_id != prior_run_id:
                         raise ValueError("external_terminal_run_id_mismatch")
+                    top_cohort_id = str(terminal_payload.get("cohort_id") or "").strip()
+                    if top_cohort_id and top_cohort_id != cohort_id:
+                        raise ValueError("external_terminal_cohort_id_mismatch")
+                    resume_meta = terminal_payload.get("oof_lifecycle_resume")
+                    if not isinstance(resume_meta, dict):
+                        raise ValueError("external_terminal_oof_lifecycle_resume_missing")
+                    resume_cohort_id = str(resume_meta.get("cohort_id") or "").strip()
+                    if resume_cohort_id != cohort_id:
+                        raise ValueError("external_terminal_cohort_id_mismatch")
+                    expected_manifest_checksum = str(manifest.get("manifest_checksum") or "").strip()
+                    resume_manifest_checksum = str(
+                        resume_meta.get("source_manifest_checksum") or ""
+                    ).strip()
+                    if (
+                        not expected_manifest_checksum
+                        or resume_manifest_checksum != expected_manifest_checksum
+                    ):
+                        raise ValueError("external_terminal_source_manifest_checksum_mismatch")
                     terminal_payload_summary = raw_terminal
                     terminal_payload_checksum = hashlib.sha256(
                         terminal_payload_summary.encode("utf-8")
@@ -1810,11 +1856,17 @@ async def dispatch_oof_full_fit_training(
                     )
                     webhook_status = str(terminal_payload.get("status") or "").lower()
                     webhook_row["payload_summary"] = terminal_payload_summary
-                except Exception as exc:  # noqa: BLE001 - corrupt terminal evidence fails closed.
-                    webhook_status = "error"
-                    modal_poll = {
-                        "status": "error",
+                except Exception as exc:  # noqa: BLE001 - corrupt/mismatched terminal evidence fails closed without retry.
+                    return {
+                        **plan,
+                        **receipt,
+                        "status": "blocked",
+                        "reason": "external_terminal_payload_invalid",
                         "error": f"external_terminal_payload_invalid:{type(exc).__name__}:{exc}",
+                        "terminal_payload_path_expected": expected_terminal_path,
+                        "retry_required": False,
+                        "training_dispatched": False,
+                        "receipt_path": receipt_path,
                     }
             elif function_call_id:
                 from services import modal_client
@@ -2376,6 +2428,22 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             status_code=409,
             detail="forward shadow coverage may only be recorded by the daily durable OOF lifecycle",
         )
+    from services.external_producer import (
+        load_cohort_dispatch,
+        resolve_persisted_producers,
+        validate_external_producer_scope,
+        validate_producer_mode,
+    )
+
+    try:
+        req_ff_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if req_ff_producer != "modal" and str(req.lifecycle_cadence or "").strip().lower() != "monthly":
+        raise HTTPException(
+            status_code=422,
+            detail=f"external_producer_requires_monthly_cadence:cadence={req.lifecycle_cadence!r}",
+        )
     from services.trading_config_loader import load_merged_trading_config_with_contract
     native_config = (await asyncio.to_thread(load_merged_trading_config_with_contract)).config
     if native_config.get('l4Distribution') is not None:
@@ -2427,6 +2495,22 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
     bucket = await asyncio.to_thread(_get_bucket)
     if bucket is None:
         raise HTTPException(status_code=500, detail="GCS unavailable")
+    try:
+        mat_dispatch = await asyncio.to_thread(load_cohort_dispatch, bucket, req.cohort_id)
+        _mat_oof, effective_full_fit_producer, _mat_p_oof, _mat_p_ff = resolve_persisted_producers(
+            mat_dispatch,
+            req_oof_producer="modal",
+            req_full_fit_producer=req_ff_producer,
+            oof_producer_explicit=False,
+            full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if effective_full_fit_producer != "modal" and str(req.lifecycle_cadence or "").strip().lower() != "monthly":
+        raise HTTPException(
+            status_code=422,
+            detail=f"external_producer_requires_monthly_cadence:cadence={req.lifecycle_cadence!r}",
+        )
     path = req.manifest_path or f"walk_forward/oof_cohorts/{req.cohort_id}/manifest.json"
     try:
         def _load_manifest_and_index_state_sync():
@@ -2461,6 +2545,15 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         manifest, _raw, persisted, materialized_indexes = await asyncio.to_thread(
             _load_manifest_and_index_state_sync
         )
+        try:
+            validate_external_producer_scope(
+                full_fit_producer=effective_full_fit_producer,
+                model_profile_schema_version=manifest.get("model_profile_schema_version"),
+                cadence=req.lifecycle_cadence,
+                require_monthly=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         reuse_indexed = _can_reuse_indexed_oof_base(
             persisted,
             materialized_indexes,
@@ -3001,7 +3094,7 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
                 bucket=bucket,
                 lifecycle_cadence=req.lifecycle_cadence,
                 allow_new_dispatch=not req.full_fit_poll_only,
-                full_fit_producer=req.full_fit_producer,
+                full_fit_producer=effective_full_fit_producer,
             )
         if (
             not req.dry_run
@@ -4040,12 +4133,54 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     cadence = str(req.cadence or "daily").strip().lower()
     if cadence not in {"daily", "weekly", "monthly"}:
         raise HTTPException(status_code=400, detail="OOF lifecycle cadence must be daily, weekly, or monthly")
-    from services.external_producer import inspect_external_heartbeat, validate_producer_mode
+    from services.external_producer import (
+        inspect_external_heartbeat,
+        load_cohort_dispatch,
+        resolve_persisted_producers,
+        validate_external_producer_scope,
+        validate_producer_mode,
+    )
+    oof_producer_explicit = "oof_producer" in req.model_fields_set
+    full_fit_producer_explicit = "full_fit_producer" in req.model_fields_set
+    deferred_continuation_profile = (
+        bool(req.continuation_only and req.expected_cohort_id)
+        and "model_profile_schema_version" not in req.model_fields_set
+    )
     try:
         oof_producer = validate_producer_mode(req.oof_producer, field_name="oof_producer")
         full_fit_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+        if deferred_continuation_profile:
+            if (oof_producer != "modal" or full_fit_producer != "modal") and cadence != "monthly":
+                raise ValueError(f"external_producer_requires_monthly_cadence:cadence={cadence!r}")
+        else:
+            validate_external_producer_scope(
+                oof_producer=oof_producer,
+                full_fit_producer=full_fit_producer,
+                model_profile_schema_version=req.model_profile_schema_version,
+                cadence=cadence,
+                require_monthly=True,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    persisted_oof_producer: str | None = None
+    persisted_full_fit_producer: str | None = None
+
+    def _reconcile_dispatch_producers(dispatch_doc: dict[str, Any] | None) -> None:
+        nonlocal oof_producer, full_fit_producer, persisted_oof_producer, persisted_full_fit_producer
+        try:
+            oof_producer, full_fit_producer, p_oof, p_ff = resolve_persisted_producers(
+                dispatch_doc,
+                req_oof_producer=req.oof_producer,
+                req_full_fit_producer=req.full_fit_producer,
+                oof_producer_explicit=oof_producer_explicit,
+                full_fit_producer_explicit=full_fit_producer_explicit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if p_oof is not None:
+            persisted_oof_producer = p_oof
+        if p_ff is not None:
+            persisted_full_fit_producer = p_ff
     scheduler_ticket_id = str(req.scheduler_ticket_id or "").strip()
     scheduler_run_id = str(req.scheduler_run_id or "").strip()
     if bool(scheduler_ticket_id) != bool(scheduler_run_id):
@@ -4086,6 +4221,13 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     exact_producer_source_sha: str | None = None
     if req.continuation_only and req.expected_cohort_id:
         try:
+            expected_dispatch = await asyncio.to_thread(
+                load_cohort_dispatch, bucket, req.expected_cohort_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _reconcile_dispatch_producers(expected_dispatch)
+        try:
             exact_path, exact_manifest, exact_producer_source_sha = await asyncio.to_thread(
                 _exact_ready_oof_manifest,
                 bucket,
@@ -4108,6 +4250,16 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         parent = (exact_path, exact_manifest)
         # An exact continuation keeps its immutable cohort's recipe.
         req.model_profile_schema_version = exact_manifest.get("model_profile_schema_version", MODEL_PROFILE_SCHEMA_VERSION)
+        try:
+            validate_external_producer_scope(
+                oof_producer=oof_producer,
+                full_fit_producer=full_fit_producer,
+                model_profile_schema_version=req.model_profile_schema_version,
+                cadence=cadence,
+                require_monthly=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if single_b and req.model_profile_schema_version not in (TIMEXER_EXO_PROFILE_SCHEMA, EXO131_PROFILE, R33_PROFILE):
             raise HTTPException(409, 'single_b_oof_continuation_profile_mismatch')
     else:
@@ -4327,6 +4479,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             if manifest.get("status") == "ready":
                 if await asyncio.to_thread(dispatch_blob.exists):
                     dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
+                    _reconcile_dispatch_producers(dispatch)
                     if dispatch.get("status") != "terminal_completed":
                         await asyncio.to_thread(
                             dispatch_blob.upload_from_string,
@@ -4351,12 +4504,14 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         else:
             if await asyncio.to_thread(dispatch_blob.exists):
                 dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
+                _reconcile_dispatch_producers(dispatch)
                 # Provider liveness, not age, owns duplicate-training protection.
                 # The OOF function may run eight hours, plus time in its queue.
                 if dispatch.get("status") == "external_requested":
                     heartbeat = await asyncio.to_thread(
                         inspect_external_heartbeat, bucket, cohort_id
                     )
+                    authorized_at = heartbeat.get("authorized_at") or dispatch.get("authorized_at")
                     return {
                         "status": "pending",
                         "reason": "external_oof_pending",
@@ -4364,6 +4519,9 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         "external_runner_stale": bool(heartbeat["stale"]),
                         "external_heartbeat": heartbeat,
                         "producer": dispatch.get("producer") or "colab",
+                        "oof_producer": oof_producer,
+                        "full_fit_producer": full_fit_producer,
+                        **({"authorized_at": authorized_at} if authorized_at else {}),
                         "cadence": cadence,
                         "cohort_id": cohort_id,
                         "request_path": dispatch.get("request_path"),
@@ -4459,6 +4617,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         "schema_version": "active8-oof-dispatch-v1",
                         "status": "external_requested",
                         "producer": "colab",
+                        "oof_producer": oof_producer,
+                        "full_fit_producer": full_fit_producer,
                         "cohort_id": cohort_id,
                         "cadence": cadence,
                         "request_path": requested.get("request_path"),
@@ -4475,6 +4635,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     "reason": "external_oof_requested",
                     "external_compute_pending": True,
                     "producer": "colab",
+                    "oof_producer": oof_producer,
+                    "full_fit_producer": full_fit_producer,
                     "cadence": cadence,
                 }
             await asyncio.to_thread(
@@ -4482,6 +4644,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 json.dumps({
                     "schema_version": "active8-oof-dispatch-v1",
                     "status": "dispatching",
+                    "oof_producer": oof_producer,
+                    "full_fit_producer": full_fit_producer,
                     "cohort_id": cohort_id,
                     "cadence": cadence,
                     "spawned_at": datetime.now(timezone.utc).isoformat(),
@@ -4496,6 +4660,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     json.dumps({
                         "schema_version": "active8-oof-dispatch-v1",
                         "status": "failed",
+                        "oof_producer": oof_producer,
+                        "full_fit_producer": full_fit_producer,
                         "cohort_id": cohort_id,
                         "cadence": cadence,
                         "error": str(exc),
@@ -4509,6 +4675,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 json.dumps({
                     "schema_version": "active8-oof-dispatch-v1",
                     "status": "spawned",
+                    "oof_producer": oof_producer,
+                    "full_fit_producer": full_fit_producer,
                     "cohort_id": cohort_id,
                     "cadence": cadence,
                     "function_call_id": spawned.get("fn_call_id"),
@@ -4543,17 +4711,34 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 f"expected={req.expected_cohort_id} selected={cohort_id}"
             ),
         )
+    if cohort_id and (persisted_oof_producer is None and persisted_full_fit_producer is None):
+        try:
+            selected_dispatch = await asyncio.to_thread(load_cohort_dispatch, bucket, cohort_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _reconcile_dispatch_producers(selected_dispatch)
+    try:
+        validate_external_producer_scope(
+            oof_producer=oof_producer,
+            full_fit_producer=full_fit_producer,
+            model_profile_schema_version=manifest.get("model_profile_schema_version"),
+            cadence=cadence,
+            require_monthly=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if manifest.get("model_profile_schema_version") == R33_PROFILE:
         # Candidate-only: no P3 ensemble, TabPack refresh or monthly L4 closure.
         from services.r33_monthly_lifecycle import run_r33_monthly_lifecycle
-        producer_token = _CURRENT_FULL_FIT_PRODUCER.set(full_fit_producer)
-        try:
-            return await run_r33_monthly_lifecycle(
-                manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
-                cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
-                poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT)
-        finally:
-            _CURRENT_FULL_FIT_PRODUCER.reset(producer_token)
+        r33_oof_producer = oof_producer if (oof_producer_explicit or persisted_oof_producer is not None) else None
+        r33_full_fit_producer = (
+            full_fit_producer if (full_fit_producer_explicit or persisted_full_fit_producer is not None) else None
+        )
+        return await run_r33_monthly_lifecycle(
+            manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
+            cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
+            poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT,
+            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer)
     from services.l4_oof_lifecycle import uses_native_l4
     if new_distribution or uses_native_l4(manifest):
         from services.l4_oof_lifecycle import materialize_native_base
@@ -4598,7 +4783,6 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             full_fit_poll_only=req.continuation_only,
             expected_producer_source_sha=exact_producer_source_sha,
             lifecycle_cadence=cadence,
-            full_fit_producer=full_fit_producer,
         ))
     if daily_forward_extension_plan and not req.dry_run:
         try:
@@ -4672,7 +4856,6 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         persist_forward_shadow_coverage=bool(
             materialization_controls["frozen_forward_shadow"] and not req.dry_run
         ),
-        full_fit_producer=full_fit_producer,
     ))
     result["daily_forward_extension"] = daily_forward_extension
     if canonical_release is not None:
@@ -4829,10 +5012,28 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
         }
         if req.expected_cohort_id:
             env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
-        if req.oof_producer != "modal":
-            env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = req.oof_producer
-        if req.full_fit_producer != "modal":
-            env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = req.full_fit_producer
+        from services.external_producer import load_cohort_dispatch, resolve_persisted_producers
+
+        pre_oof = req.oof_producer
+        pre_ff = req.full_fit_producer
+        pre_p_oof: str | None = None
+        pre_p_ff: str | None = None
+        if req.expected_cohort_id and bucket is not None:
+            try:
+                pre_dispatch = load_cohort_dispatch(bucket, req.expected_cohort_id)
+                pre_oof, pre_ff, pre_p_oof, pre_p_ff = resolve_persisted_producers(
+                    pre_dispatch,
+                    req_oof_producer=req.oof_producer,
+                    req_full_fit_producer=req.full_fit_producer,
+                    oof_producer_explicit="oof_producer" in req.model_fields_set,
+                    full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if "oof_producer" in req.model_fields_set or pre_p_oof is not None or pre_oof != "modal":
+            env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
+        if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":
+            env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = pre_ff
         if scheduler_ticket_id:
             env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
             env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id

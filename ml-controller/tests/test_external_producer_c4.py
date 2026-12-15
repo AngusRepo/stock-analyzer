@@ -43,19 +43,44 @@ TEST_PIT_CONTRACT = "pit-contract-v2"
 
 
 class FakeBlob:
-    def __init__(self, store: dict[str, bytes], name: str):
+    def __init__(self, store: dict[str, bytes], name: str, generations: dict[str, int] | None = None):
         self.store = store
         self.name = name
+        self._generations = generations if generations is not None else {}
+        self.generation: int | None = self._generations.get(name)
 
     def exists(self) -> bool:
         return self.name in self.store
 
-    def upload_from_string(self, data: str | bytes, content_type: str | None = None, if_generation_match: int | None = None):
-        if if_generation_match == 0 and self.name in self.store:
-            from google.api_core.exceptions import PreconditionFailed
+    def reload(self) -> None:
+        if self.name not in self.store:
+            from google.api_core.exceptions import NotFound
 
-            raise PreconditionFailed(f"already exists: {self.name}")
+            raise NotFound(f"not found: {self.name}")
+        if self.name not in self._generations:
+            self._generations[self.name] = 1
+        self.generation = self._generations[self.name]
+
+    def upload_from_string(
+        self,
+        data: str | bytes,
+        content_type: str | None = None,
+        if_generation_match: int | None = None,
+    ):
+        from google.api_core.exceptions import PreconditionFailed
+
+        current_gen = self._generations.get(self.name, 1 if self.name in self.store else 0)
+        if if_generation_match is not None:
+            if if_generation_match == 0 and self.name in self.store:
+                raise PreconditionFailed(f"already exists: {self.name}")
+            if if_generation_match != 0 and (self.name not in self.store or current_gen != if_generation_match):
+                raise PreconditionFailed(
+                    f"generation mismatch for {self.name}: expected={if_generation_match} actual={current_gen}"
+                )
         self.store[self.name] = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        next_gen = current_gen + 1
+        self._generations[self.name] = next_gen
+        self.generation = next_gen
 
     def download_as_bytes(self) -> bytes:
         return self.store[self.name]
@@ -69,15 +94,18 @@ class FakeBucket:
 
     def __init__(self, store: dict[str, bytes] | None = None):
         self.store: dict[str, bytes] = {} if store is None else dict(store)
+        self.generations: dict[str, int] = {key: 1 for key in self.store}
 
     def blob(self, name: str) -> FakeBlob:
-        return FakeBlob(self.store, name)
+        if name in self.store and name not in self.generations:
+            self.generations[name] = 1
+        return FakeBlob(self.store, name, self.generations)
 
     def list_blobs(self, prefix: str = "", match_glob: str | None = None):
         import fnmatch
 
         return [
-            FakeBlob(self.store, key)
+            self.blob(key)
             for key in sorted(self.store)
             if key.startswith(prefix) and (match_glob is None or fnmatch.fnmatchcase(key, match_glob))
         ]
@@ -91,6 +119,7 @@ class FakeD1Client:
         self.queried: list[tuple[str, list[Any]]] = []
         self.artifact_rows: dict[str, dict[str, Any]] = {}
         self.webhook_rows: dict[str, dict[str, Any]] = {}
+        self.fold_artifact_rows: list[dict[str, Any]] = []
 
     def execute(self, sql: str, params: list[Any] | None = None, *args, **kwargs):
         params_list = list(params or [])
@@ -138,7 +167,28 @@ class FakeD1Client:
                 "promotion_decision": params_list[16],
                 "approval_state": params_list[17],
             }
+        elif "insert into active8_oof_fold_artifacts" in normalized:
+            self.fold_artifact_rows.append({
+                "cohort_id": params_list[0],
+                "fold_id": params_list[1],
+                "source_cohort_id": params_list[2],
+                "source_manifest_checksum": params_list[3],
+                "model_name": params_list[4],
+                "artifact_path": params_list[5],
+                "artifact_checksum": params_list[6],
+                "artifact_rows": params_list[7],
+            })
         return {"success": True, "meta": {"changes": 1}}
+
+    def batch_execute(self, statements: list[tuple[str, list[Any]]] | list[dict[str, Any]], *args, **kwargs):
+        results = []
+        for stmt in statements:
+            if isinstance(stmt, tuple):
+                sql, params = stmt[0], list(stmt[1]) if len(stmt) > 1 else []
+            else:
+                sql, params = str(stmt.get("sql") or ""), list(stmt.get("params") or [])
+            results.append(self.execute(sql, params))
+        return {"success": True, "results": results}
 
     def query(self, sql: str, params: list[Any] | None = None, *args, **kwargs):
         params_list = list(params or [])
@@ -154,6 +204,9 @@ class FakeD1Client:
                 for row in self.artifact_rows.values()
                 if str(row.get("training_run_id") or "") == run_id
             ]
+        if "from active8_oof_fold_artifacts" in normalized and params_list:
+            cid = str(params_list[0])
+            return [dict(row) for row in self.fold_artifact_rows if str(row.get("cohort_id") or "") == cid]
         return []
 
 
@@ -421,6 +474,8 @@ def test_oof_lifecycle_colab_dispatch_heartbeat_and_continuation_cap(monkeypatch
     dispatch = json.loads(bucket.store[f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"].decode("utf-8"))
     assert dispatch["status"] == "external_requested"
     assert dispatch["producer"] == "colab"
+    assert dispatch["oof_producer"] == "colab"
+    assert dispatch["full_fit_producer"] == "colab"
     assert dispatch["request_path"] == f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
     assert dispatch["request_sha256"] == first["request_sha256"]
     assert "function_call_id" not in dispatch
@@ -809,7 +864,8 @@ def test_full_fit_colab_request_omits_webhook_and_preserves_lock_and_webhook_log
         lock_key="retrain:2026-12-04",
     ))
 
-    req_path = full_fit_request_path("c-r33")
+    req_path = full_fit_request_path("c-r33", "2026-12-04", "universal-shared-run-1")
+    assert req_path == "walk_forward/oof_cohorts/c-r33/full_fit/2026-12-04.universal-shared-run-1.request.json"
     assert colab_res["status"] == "dispatched"
     assert colab_res["producer"] == "colab"
     assert colab_res["external_compute_pending"] is True
@@ -913,7 +969,12 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
     cutoff = "2026-12-04"
     run_id = "universal-20261204-gc3"
     manifest_checksum = "1" * 64
-    manifest = {"cohort_id": cohort_id, "manifest_checksum": manifest_checksum, "end_date": "2026-11-27"}
+    manifest = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": manifest_checksum,
+        "end_date": "2026-11-27",
+        "model_profile_schema_version": R33_PROFILE,
+    }
     selection_stamp = {"cohort_id": cohort_id, "manifest_checksum": manifest_checksum, "receipt_checksum": "9" * 64}
     pit_cert = {"receipt": {"contract_version": TEST_PIT_CONTRACT}, "receipt_sha256": TEST_PIT_SHA}
     plan = {
@@ -979,7 +1040,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
             _install_modal_poison_pill(monkeypatch)
             orch_result = {
                 "producer": "colab",
-                "request_path": f"walk_forward/oof_cohorts/{cohort_id}/full_fit_request.json",
+                "request_path": f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.request.json",
                 "request_sha256": "7" * 64,
             }
 
@@ -1161,13 +1222,28 @@ def test_d11_rollback_cli_oof_and_full_fit_and_invalid_transitions(capsys):
     assert json.loads(capsys.readouterr().out)["applied"] is False
     assert json.loads(bucket.store[receipt_path])["status"] == "dispatched"
 
-    # --apply writes external_abandoned
+    # --apply writes external_abandoned and releases retrain_lock
+    released_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    def fake_lock_release(key: str, *, expected_metadata: dict[str, Any] | None = None) -> bool:
+        released_calls.append((key, expected_metadata))
+        return True
+
     rc = cli.main(
         ["--target", "full-fit", "--cohort-id", cohort_id, "--cutoff", cutoff, "--expected-run-id", run_id, "--reason", "d11", "--apply"],
         bucket=bucket,
+        lock_release_fn=fake_lock_release,
     )
     assert rc == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "abandoned"
+    apply_out = json.loads(capsys.readouterr().out)
+    assert apply_out["status"] == "abandoned"
+    assert apply_out["lock_release"] == {
+        "attempted": True,
+        "released": True,
+        "lock_key": f"retrain:{cutoff}",
+        "expected_metadata": {"run_id": run_id},
+    }
+    assert released_calls == [(f"retrain:{cutoff}", {"run_id": run_id})]
     abandoned_receipt = json.loads(bucket.store[receipt_path])
     assert abandoned_receipt["status"] == "external_abandoned"
     assert abandoned_receipt["retry_required"] is False
@@ -1223,7 +1299,12 @@ def test_external_abandoned_blocks_continuation_and_colab_but_allows_modal_rollb
         "artifact_lifecycle_targets": [],
         "promotion_evidence": {m: {"decision": "PASS"} for m in R33_MODELS},
     }
-    manifest = {"cohort_id": cohort_id, "manifest_checksum": "1" * 64, "end_date": "2026-11-27"}
+    manifest = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": "1" * 64,
+        "end_date": "2026-11-27",
+        "model_profile_schema_version": R33_PROFILE,
+    }
     identity = active8_full_fit_reuse.full_fit_input_identity(manifest, plan)
     receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
     bucket.store[receipt_path] = json.dumps({
@@ -1300,12 +1381,13 @@ def test_external_abandoned_blocks_continuation_and_colab_but_allows_modal_rollb
     assert seen_req[0].full_fit_producer == "modal"
 
 
-def test_lifecycle_propagates_producer_env_overrides_and_r33_contextvar(monkeypatch):
-    """Verify full_fit_producer flows through Cloud Run job env_overrides and R33 lifecycle without touching r33_monthly_lifecycle.py."""
+def test_lifecycle_propagates_producer_env_overrides_and_direct_r33_kwargs(monkeypatch):
+    """Verify producers flow via Cloud Run env_overrides and direct kwargs to run_r33_monthly_lifecycle (no ContextVar)."""
     from routers import walk_forward as wf
     from services import cloud_run_jobs_client, r33_monthly_lifecycle, trading_config_loader, walk_forward_retrain
 
     _install_modal_poison_pill(monkeypatch)
+    assert not hasattr(wf, "_CURRENT_FULL_FIT_PRODUCER")
     monkeypatch.delenv("OOF_MATERIALIZE_JOB_EXECUTION", raising=False)
 
     captured_env: list[dict[str, str]] = []
@@ -1353,7 +1435,7 @@ def test_lifecycle_propagates_producer_env_overrides_and_r33_contextvar(monkeypa
     assert captured_env[-1]["OOF_MATERIALIZE_OOF_PRODUCER"] == "colab"
     assert captured_env[-1]["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] == "colab"
 
-    # 3) Inside job execution, _CURRENT_FULL_FIT_PRODUCER is bound around run_r33_monthly_lifecycle and reset afterwards
+    # 3) Inside job execution, oof_producer and full_fit_producer are passed directly to run_r33_monthly_lifecycle
     monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
     days = _dec_trading_days()
     cohort_days = days[-207:]
@@ -1377,14 +1459,13 @@ def test_lifecycle_propagates_producer_env_overrides_and_r33_contextvar(monkeypa
     monkeypatch.setattr(wf, "_latest_canonical_prep_prefix", lambda *a, **k: manifest["prep_gcs_prefix"])
     monkeypatch.setattr(wf, "_oof_lifecycle_calendar", lambda *a, **k: (days, {"cutoff": cohort_days[-1]}))
 
-    observed_context_producer: list[str | None] = []
+    observed_kwargs: list[dict[str, Any]] = []
 
     async def fake_r33(**kwargs):
-        observed_context_producer.append(wf._CURRENT_FULL_FIT_PRODUCER.get())
+        observed_kwargs.append(dict(kwargs))
         return {"status": "pending", "materialization_owner": "r33_monthly_candidate"}
 
     monkeypatch.setattr(r33_monthly_lifecycle, "run_r33_monthly_lifecycle", fake_r33)
-    assert wf._CURRENT_FULL_FIT_PRODUCER.get() is None
     asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
         cadence="monthly",
         model_profile_schema_version=R33_PROFILE,
@@ -1395,5 +1476,988 @@ def test_lifecycle_propagates_producer_env_overrides_and_r33_contextvar(monkeypa
         oof_producer="colab",
         full_fit_producer="colab",
     )))
-    assert observed_context_producer == ["colab"]
-    assert wf._CURRENT_FULL_FIT_PRODUCER.get() is None
+    assert len(observed_kwargs) == 1
+    assert observed_kwargs[0]["oof_producer"] == "colab"
+    assert observed_kwargs[0]["full_fit_producer"] == "colab"
+
+
+# ---------------------------------------------------------------------------
+# 9. B1: dispatch.json producer persistence, continuation recovery & 409 conflict
+# ---------------------------------------------------------------------------
+
+
+def test_b1_continuation_recovers_persisted_producers_from_dispatch_and_rejects_conflict(monkeypatch):
+    """Continuation omitting producers adopts dispatch.json; explicit conflicting producer -> HTTP 409."""
+    from fastapi import HTTPException
+    from routers import walk_forward as wf
+    from services import r33_monthly_lifecycle, trading_config_loader, walk_forward_retrain
+    import oof_materialize_job_main as job
+
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+    monkeypatch.delenv("OOF_MATERIALIZE_OOF_PRODUCER", raising=False)
+    monkeypatch.delenv("OOF_MATERIALIZE_FULL_FIT_PRODUCER", raising=False)
+
+    days = _dec_trading_days()
+    cohort_days = days[-207:]
+    cohort_id = (
+        f"active8-oof-{wf.OOF_COHORT_ID_VERSION}-"
+        f"{R33_PROFILE.removeprefix('active8-release-model-profiles-')}-"
+        f"{wf.R33_ROSTER_COHORT_TAG}-{cohort_days[0]}-{cohort_days[-1]}-tr60-te21"
+    )
+    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    manifest = {
+        "status": "ready",
+        "cohort_id": cohort_id,
+        "model_profile_schema_version": R33_PROFILE,
+        "prep_gcs_prefix": "universal/oof_forward_prep_v2/dec-r33",
+        "start_date": cohort_days[0],
+        "end_date": cohort_days[-1],
+        "manifest_checksum": "1" * 64,
+    }
+    dispatch = {
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": "external_requested",
+        "producer": "colab",
+        "oof_producer": "colab",
+        "full_fit_producer": "colab",
+        "cohort_id": cohort_id,
+        "cadence": "monthly",
+        "request_path": f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json",
+        "request_sha256": "f" * 64,
+    }
+    bucket = FakeBucket({
+        manifest_path: json.dumps(manifest, sort_keys=True).encode("utf-8"),
+        dispatch_path: json.dumps(dispatch, sort_keys=True).encode("utf-8"),
+    })
+
+    class _Cfg:
+        config = {}
+
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: _Cfg())
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(wf, "_exact_ready_oof_manifest", lambda b, cid: (manifest_path, manifest, TEST_SOURCE_SHA))
+    monkeypatch.setattr(wf, "_latest_canonical_prep_prefix", lambda *a, **k: manifest["prep_gcs_prefix"])
+    monkeypatch.setattr(wf, "_oof_lifecycle_calendar", lambda *a, **k: (days, {"cutoff": cohort_days[-1]}))
+
+    seen: list[dict[str, Any]] = []
+
+    async def fake_r33(**kwargs):
+        seen.append(dict(kwargs))
+        return {"status": "pending", "materialization_owner": "r33_monthly_candidate"}
+
+    monkeypatch.setattr(r33_monthly_lifecycle, "run_r33_monthly_lifecycle", fake_r33)
+
+    # 1) Continuation omitting oof_producer/full_fit_producer (and even model_profile_schema_version)
+    #    recovers ("colab", "colab") from dispatch.json and passes them directly to run_r33_monthly_lifecycle.
+    res = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+        cadence="monthly",
+        end_date=cohort_days[-1],
+        dry_run=False,
+        promote=False,
+        dispatch_full_fit=True,
+        expected_cohort_id=cohort_id,
+        continuation_attempt=1,
+        continuation_only=True,
+    )))
+    assert res["status"] == "pending"
+    assert seen[-1]["oof_producer"] == "colab"
+    assert seen[-1]["full_fit_producer"] == "colab"
+
+    # 2) Same continuation executed via oof_materialize_job_main._execute_oof_lifecycle with unset env vars
+    #    does NOT mark modal as explicit in model_fields_set and still recovers ("colab", "colab").
+    monkeypatch.setenv("OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA", R33_PROFILE)
+    res_job = asyncio.run(job._execute_oof_lifecycle(
+        cadence="monthly",
+        end_date=cohort_days[-1],
+        promote=False,
+        dispatch_full_fit=True,
+        expected_cohort_id=cohort_id,
+        continuation_attempt=2,
+        continuation_only=True,
+    ))
+    assert res_job["status"] == "pending"
+    assert seen[-1]["oof_producer"] == "colab"
+    assert seen[-1]["full_fit_producer"] == "colab"
+
+    # 3) Explicit conflicting full_fit_producer="modal" fails closed with HTTP 409.
+    with pytest.raises(HTTPException) as exc_ff:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            end_date=cohort_days[-1],
+            dry_run=False,
+            promote=False,
+            dispatch_full_fit=True,
+            expected_cohort_id=cohort_id,
+            continuation_attempt=2,
+            continuation_only=True,
+            full_fit_producer="modal",
+        )))
+    assert exc_ff.value.status_code == 409
+    assert "full_fit_producer_dispatch_conflict" in str(exc_ff.value.detail)
+
+    # 4) Explicit conflicting oof_producer="modal" fails closed with HTTP 409.
+    with pytest.raises(HTTPException) as exc_oof:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            end_date=cohort_days[-1],
+            dry_run=False,
+            promote=False,
+            dispatch_full_fit=True,
+            expected_cohort_id=cohort_id,
+            continuation_attempt=2,
+            continuation_only=True,
+            oof_producer="modal",
+        )))
+    assert exc_oof.value.status_code == 409
+    assert "oof_producer_dispatch_conflict" in str(exc_oof.value.detail)
+
+    # 5) materialize_walk_forward_oof explicit conflict against dispatch.json -> HTTP 409.
+    with pytest.raises(HTTPException) as exc_mat:
+        asyncio.run(wf.materialize_walk_forward_oof(wf.OofMaterializeRequest(
+            cohort_id=cohort_id,
+            knowledge_cutoff_date=cohort_days[-1],
+            lifecycle_cadence="monthly",
+            full_fit_producer="modal",
+        )))
+    assert exc_mat.value.status_code == 409
+    assert "full_fit_producer_dispatch_conflict" in str(exc_mat.value.detail)
+
+
+# ---------------------------------------------------------------------------
+# 10. B2: per-run full-fit request path allows clean attempt-2 colab retry
+# ---------------------------------------------------------------------------
+
+
+def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(monkeypatch):
+    """Attempt 1 colab full-fit terminal error -> attempt 2 with new run_id writes new per-run request.json cleanly."""
+    from google.cloud import storage
+    from routers import retrain_trigger as rt
+    from routers import walk_forward as wf
+    from services import active8_full_fit_reuse, retrain_lock, training_source_preflight
+    from services.external_producer import full_fit_request_path, full_fit_terminal_path
+    from services.r33_monthly_lifecycle import full_fit_execution_receipt_path
+
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", TEST_SOURCE_SHA)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "fake-r33-bucket")
+
+    cohort_id = "c-r33-b2-retry"
+    cutoff = "2026-12-04"
+    manifest_checksum = "1" * 64
+    roster = list(R33_MODELS)
+    bucket = FakeBucket()
+    learning_d1 = FakeD1Client()
+    ops_d1 = FakeD1Client()
+
+    monkeypatch.setattr(wf, "LEARNING_D1_CLIENT", learning_d1)
+    monkeypatch.setattr(wf, "OPS_D1_CLIENT", ops_d1)
+    monkeypatch.setattr(rt, "OPS_D1_CLIENT", ops_d1)
+    monkeypatch.setattr(storage, "Client", lambda: types.SimpleNamespace(bucket=lambda _name: bucket))
+    monkeypatch.setattr(training_source_preflight, "require_single_adjustment_capture", lambda *a, **k: {})
+    monkeypatch.setattr(active8_full_fit_reuse, "find_prior_full_fit_receipt", lambda **kw: None)
+    monkeypatch.setattr(active8_full_fit_reuse, "full_fit_input_identity", lambda m, p: "id-b2")
+    monkeypatch.setattr(retrain_lock, "release", lambda *a, **k: True)
+    monkeypatch.setattr(rt, "retrain_lock", retrain_lock)
+
+    verified_prep = {
+        "gcs_prefix": "universal/oof_forward_prep_v2/dec-r33",
+        "batch_count": 5,
+        "manifest_checksum": "a" * 64,
+        "sequence_gcs_prefix": "universal/sequence_long/dec",
+        "sequence_manifest_checksum": "b" * 64,
+        "target_semantic_version": TEST_TARGET_SEMANTIC,
+        "producer_source_sha": TEST_SOURCE_SHA,
+        "schema_version": rt.ACTIVE8_ADJUSTED_PREP_SCHEMA_VERSION,
+        "pit_contract_version": TEST_PIT_CONTRACT,
+    }
+    verified_seq = {
+        "gcs_prefix": "universal/sequence_long/dec",
+        "batch_count": 5,
+        "manifest_checksum": "b" * 64,
+        "artifact_checksum": "b" * 64,
+        "lineage_manifest_checksum": "b" * 64,
+    }
+    verified_pool = {
+        "path": f"walk_forward/oof_cohorts/{cohort_id}/full_fit/feature_pool.json",
+        "artifact_checksum": "d" * 64,
+    }
+    monkeypatch.setattr(rt, "_verify_prebuilt_canonical_prep", lambda **kw: verified_prep)
+    monkeypatch.setattr(rt, "_verify_prebuilt_sequence_prep", lambda **kw: verified_seq)
+    monkeypatch.setattr(rt, "_verify_prebuilt_feature_pool", lambda **kw: verified_pool)
+    monkeypatch.setattr(
+        "services.pit_certification.verify_bound_receipt",
+        lambda *a, **k: {
+            "certified": True,
+            "reasons": [],
+            "receipt_sha256": TEST_PIT_SHA,
+            "attached": {"receipt": {"contract_version": TEST_PIT_CONTRACT}, "receipt_sha256": TEST_PIT_SHA},
+        },
+    )
+
+    from services.active8_release_training_contract import release_execution_scope
+    canonical_groups, canonical_targets = release_execution_scope(roster)
+    plan = {
+        "status": "ready",
+        "release_models": roster,
+        "model_profile_schema_version": R33_PROFILE,
+        "promotion_eligible_models": roster,
+        "tree_models": [],
+        "feature_consensus": {},
+        "feature_lineage_ready": False,
+        "train_model_groups": list(canonical_groups),
+        "artifact_lifecycle_targets": list(canonical_targets),
+        "promotion_evidence": {m: {"decision": "PASS"} for m in roster},
+    }
+    manifest = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": manifest_checksum,
+        "end_date": "2026-11-27",
+        "model_profile_schema_version": R33_PROFILE,
+        "target_semantic_version": TEST_TARGET_SEMANTIC,
+        "prep_gcs_prefix": verified_prep["gcs_prefix"],
+        "sequence_gcs_prefix": verified_seq["gcs_prefix"],
+        "sequence_batch_count": 5,
+        "prep_manifest": {"manifest_checksum": "a" * 64, "producer_source_sha": TEST_SOURCE_SHA},
+        "sequence_manifest": {"artifact_checksum": "b" * 64, "batch_checksums": {"batch_0": "c" * 64}},
+    }
+    pit_cert = {"receipt": {"contract_version": TEST_PIT_CONTRACT}, "receipt_sha256": TEST_PIT_SHA}
+    monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan)
+
+    run_ids = iter(["universal-b2-attempt1", "universal-b2-attempt2"])
+
+    async def fake_trigger_universal_retrain(req, request=None):
+        rid = next(run_ids)
+        return await rt._dispatch_prebuilt_oof_full_fit(
+            req=req,
+            request=request,
+            run_id=rid,
+            run_date=cutoff,
+            lock_key=f"retrain:{cutoff}",
+        )
+
+    monkeypatch.setattr(rt, "trigger_universal_retrain", fake_trigger_universal_retrain)
+
+    # Attempt 1 dispatches with run_id_1
+    attempt1 = asyncio.run(wf.dispatch_oof_full_fit_training(
+        manifest=manifest,
+        knowledge_cutoff_date=cutoff,
+        bucket=bucket,
+        lifecycle_cadence="monthly",
+        allow_new_dispatch=True,
+        candidate_only=True,
+        pit_certification=pit_cert,
+        release_models=roster,
+        full_fit_producer="colab",
+    ))
+    assert attempt1["status"] == "dispatched"
+    assert attempt1["attempt"] == 1
+    assert attempt1["run_id"] == "universal-b2-attempt1"
+    req_path_1 = full_fit_request_path(cohort_id, cutoff, "universal-b2-attempt1")
+    assert attempt1["dispatch"]["orchestrator_result"]["request_path"] == req_path_1
+    assert req_path_1 in bucket.store
+    # Verify path alignment with C6 full_fit_execution_receipt_path
+    exec_receipt_1 = full_fit_execution_receipt_path(cohort_id, cutoff, "universal-b2-attempt1")
+    assert req_path_1.replace(".request.json", ".execution_receipt.json") == exec_receipt_1
+
+    # Attempt 1 finishes with a valid identity-bound terminal error blob
+    err_terminal_path = full_fit_terminal_path(cohort_id, cutoff, "universal-b2-attempt1")
+    bucket.store[err_terminal_path] = json.dumps({
+        "status": "error",
+        "run_id": "universal-b2-attempt1",
+        "cohort_id": cohort_id,
+        "oof_lifecycle_resume": {
+            "cohort_id": cohort_id,
+            "source_manifest_checksum": manifest_checksum,
+            "knowledge_cutoff_date": cutoff,
+            "cadence": "monthly",
+        },
+        "error": "colab_session_preempted",
+    }, sort_keys=True).encode("utf-8")
+
+    # Attempt 2 retries cleanly with run_id_2 -> NO external_request_conflict!
+    attempt2 = asyncio.run(wf.dispatch_oof_full_fit_training(
+        manifest=manifest,
+        knowledge_cutoff_date=cutoff,
+        bucket=bucket,
+        lifecycle_cadence="monthly",
+        allow_new_dispatch=True,
+        candidate_only=True,
+        pit_certification=pit_cert,
+        release_models=roster,
+        full_fit_producer="colab",
+    ))
+    assert attempt2["status"] == "dispatched"
+    assert attempt2["attempt"] == 2
+    assert attempt2["run_id"] == "universal-b2-attempt2"
+    req_path_2 = full_fit_request_path(cohort_id, cutoff, "universal-b2-attempt2")
+    assert attempt2["dispatch"]["orchestrator_result"]["request_path"] == req_path_2
+    assert req_path_2 != req_path_1
+    assert req_path_1 in bucket.store and req_path_2 in bucket.store
+
+
+# ---------------------------------------------------------------------------
+# 11. B3: non-R33 or non-monthly external producer -> HTTP 422 fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_b3_non_r33_and_non_monthly_external_producer_rejected_422(monkeypatch):
+    """Non-R33 profile or non-monthly cadence with colab producer must fail closed with HTTP 422."""
+    from fastapi import HTTPException
+    from routers import retrain_trigger as rt
+    from routers import walk_forward as wf
+    from services import walk_forward_retrain
+    from services.formal_feature_contract import EXO131_PROFILE
+
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: FakeBucket())
+
+    # 1) OofLifecycleRequest: non-R33 profile (monthly) with oof_producer=colab -> 422
+    with pytest.raises(HTTPException) as exc1:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=EXO131_PROFILE,
+            oof_producer="colab",
+        )))
+    assert exc1.value.status_code == 422
+    assert "external_producer_requires_r33_profile" in str(exc1.value.detail)
+
+    # 2) OofLifecycleRequest: non-R33 profile (monthly) with full_fit_producer=colab -> 422
+    with pytest.raises(HTTPException) as exc2:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version="active8-release-model-profiles-v3",
+            full_fit_producer="colab",
+        )))
+    assert exc2.value.status_code == 422
+    assert "external_producer_requires_r33_profile" in str(exc2.value.detail)
+
+    # 3) OofLifecycleRequest: non-monthly cadence (daily / weekly) even with R33_PROFILE -> 422
+    for bad_cadence in ("daily", "weekly"):
+        with pytest.raises(HTTPException) as exc3:
+            asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+                cadence=bad_cadence,
+                model_profile_schema_version=R33_PROFILE,
+                oof_producer="colab",
+            )))
+        assert exc3.value.status_code == 422
+        assert "external_producer_requires_monthly_cadence" in str(exc3.value.detail)
+
+        with pytest.raises(HTTPException) as exc4:
+            asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+                cadence=bad_cadence,
+                model_profile_schema_version=R33_PROFILE,
+                full_fit_producer="colab",
+            )))
+        assert exc4.value.status_code == 422
+        assert "external_producer_requires_monthly_cadence" in str(exc4.value.detail)
+
+    # 4) WalkForwardRequest: non-R33 profile with oof_producer=colab -> 422
+    with pytest.raises(HTTPException) as exc5:
+        asyncio.run(wf.walk_forward_run(wf.WalkForwardRequest(
+            start_date="2026-01-19",
+            end_date="2026-11-27",
+            model_profile_schema_version=EXO131_PROFILE,
+            confirm=True,
+            oof_producer="colab",
+        )))
+    assert exc5.value.status_code == 422
+    assert "external_producer_requires_r33_profile" in str(exc5.value.detail)
+
+    # 5) OofMaterializeRequest: non-monthly cadence with full_fit_producer=colab -> 422
+    with pytest.raises(HTTPException) as exc6:
+        asyncio.run(wf.materialize_walk_forward_oof(wf.OofMaterializeRequest(
+            cohort_id="c-daily-1",
+            knowledge_cutoff_date="2026-12-04",
+            lifecycle_cadence="daily",
+            full_fit_producer="colab",
+        )))
+    assert exc6.value.status_code == 422
+    assert "external_producer_requires_monthly_cadence" in str(exc6.value.detail)
+
+    # 6) dispatch_oof_full_fit_training: non-R33 or non-monthly -> 422
+    monkeypatch.setattr(
+        wf,
+        "build_oof_full_fit_dispatch_plan",
+        lambda _m, **_kw: {"status": "ready", "model_profile_schema_version": EXO131_PROFILE, "release_models": []},
+    )
+    with pytest.raises(HTTPException) as exc7:
+        asyncio.run(wf.dispatch_oof_full_fit_training(
+            manifest={"cohort_id": "c-exo", "model_profile_schema_version": EXO131_PROFILE},
+            knowledge_cutoff_date="2026-12-04",
+            bucket=FakeBucket(),
+            lifecycle_cadence="monthly",
+            full_fit_producer="colab",
+        ))
+    assert exc7.value.status_code == 422
+
+    # 7) trigger_universal_retrain: non-R33 or non-monthly full_fit_producer=colab -> 422
+    with pytest.raises(HTTPException) as exc8:
+        asyncio.run(rt.trigger_universal_retrain(rt.UniversalRetrainTriggerRequest(
+            model_profile_schema_version=EXO131_PROFILE,
+            prebuilt_prep_gcs_prefix="universal/oof_forward_prep_v2/x",
+            oof_lifecycle_resume={"cadence": "monthly"},
+            full_fit_producer="colab",
+        )))
+    assert exc8.value.status_code == 422
+
+    with pytest.raises(HTTPException) as exc9:
+        asyncio.run(rt.trigger_universal_retrain(rt.UniversalRetrainTriggerRequest(
+            model_profile_schema_version=R33_PROFILE,
+            prebuilt_prep_gcs_prefix="universal/oof_forward_prep_v2/x",
+            oof_lifecycle_resume={"cadence": "daily"},
+            full_fit_producer="colab",
+        )))
+    assert exc9.value.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 12. M1: external terminal branch identity checks fail-closed without retry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,mutator,expected_err",
+    [
+        ("missing_run_id", lambda p: p.pop("run_id", None), "external_terminal_run_id_missing"),
+        ("empty_run_id", lambda p: p.__setitem__("run_id", "   "), "external_terminal_run_id_missing"),
+        ("mismatched_run_id", lambda p: p.__setitem__("run_id", "wrong-run"), "external_terminal_run_id_mismatch"),
+        ("missing_resume", lambda p: p.pop("oof_lifecycle_resume", None), "external_terminal_oof_lifecycle_resume_missing"),
+        (
+            "mismatched_resume_cohort",
+            lambda p: p["oof_lifecycle_resume"].__setitem__("cohort_id", "other-cohort"),
+            "external_terminal_cohort_id_mismatch",
+        ),
+        (
+            "mismatched_manifest_checksum",
+            lambda p: p["oof_lifecycle_resume"].__setitem__("source_manifest_checksum", "9" * 64),
+            "external_terminal_source_manifest_checksum_mismatch",
+        ),
+    ],
+)
+def test_m1_external_terminal_invalid_identity_fails_closed_without_retry(
+    monkeypatch, case_name, mutator, expected_err
+):
+    """Missing/mismatched run_id, cohort_id, or source_manifest_checksum fails closed (blocked, 0 retries)."""
+    from routers import retrain_trigger as rt
+    from routers import walk_forward as wf
+    from services import active8_full_fit_reuse
+
+    _install_modal_poison_pill(monkeypatch)
+    cohort_id = "c-r33-m1"
+    cutoff = "2026-12-04"
+    run_id = "universal-m1-run1"
+    manifest_checksum = "1" * 64
+    roster = list(R33_MODELS)
+    bucket = FakeBucket()
+    learning_d1 = FakeD1Client()
+    ops_d1 = FakeD1Client()
+
+    monkeypatch.setattr(wf, "LEARNING_D1_CLIENT", learning_d1)
+    monkeypatch.setattr(wf, "OPS_D1_CLIENT", ops_d1)
+    monkeypatch.setattr(active8_full_fit_reuse, "find_prior_full_fit_receipt", lambda **kw: None)
+    monkeypatch.setattr(active8_full_fit_reuse, "full_fit_input_identity", lambda m, p: "id-m1")
+
+    plan = {
+        "status": "ready",
+        "release_models": roster,
+        "model_profile_schema_version": R33_PROFILE,
+        "promotion_eligible_models": roster,
+        "tree_models": [],
+        "feature_consensus": {},
+        "train_model_groups": ["tree"],
+        "artifact_lifecycle_targets": [],
+        "promotion_evidence": {m: {"decision": "PASS"} for m in roster},
+    }
+    manifest = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": manifest_checksum,
+        "end_date": "2026-11-27",
+        "model_profile_schema_version": R33_PROFILE,
+    }
+    monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan)
+
+    receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
+    bucket.store[receipt_path] = json.dumps({
+        "schema_version": "active8-oof-full-fit-receipt-v1",
+        "input_identity": "id-m1",
+        "status": "dispatched",
+        "cohort_id": cohort_id,
+        "knowledge_cutoff_date": cutoff,
+        "run_id": run_id,
+        "attempt": 1,
+        "release_models": roster,
+        "promotion_eligible_models": roster,
+        "dispatch": {
+            "status": "dispatched",
+            "run_id": run_id,
+            "lock_key": f"retrain:{cutoff}",
+            "orchestrator_result": {
+                "producer": "colab",
+                "request_path": f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.request.json",
+                "request_sha256": "7" * 64,
+            },
+        },
+    }, sort_keys=True).encode("utf-8")
+
+    payload = {
+        "status": "completed",
+        "run_id": run_id,
+        "cohort_id": cohort_id,
+        "oof_lifecycle_resume": {
+            "cohort_id": cohort_id,
+            "source_manifest_checksum": manifest_checksum,
+            "knowledge_cutoff_date": cutoff,
+            "cadence": "monthly",
+        },
+    }
+    mutator(payload)
+    terminal_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.terminal.json"
+    bucket.store[terminal_path] = json.dumps(payload, sort_keys=True).encode("utf-8")
+
+    trigger_calls: list[Any] = []
+
+    async def forbidden_trigger(req, request=None):
+        trigger_calls.append(req)
+        raise AssertionError("must never re-dispatch on invalid external terminal payload")
+
+    monkeypatch.setattr(rt, "trigger_universal_retrain", forbidden_trigger)
+
+    res = asyncio.run(wf.dispatch_oof_full_fit_training(
+        manifest=manifest,
+        knowledge_cutoff_date=cutoff,
+        bucket=bucket,
+        lifecycle_cadence="monthly",
+        allow_new_dispatch=True,
+        candidate_only=True,
+        release_models=roster,
+        full_fit_producer="colab",
+    ))
+    assert res["status"] == "blocked", case_name
+    assert res["reason"] == "external_terminal_payload_invalid", case_name
+    assert expected_err in res["error"], case_name
+    assert res["retry_required"] is False, case_name
+    assert res["training_dispatched"] is False, case_name
+    assert trigger_calls == [], case_name
+    # Receipt must not be polluted with terminal_payload_path
+    stored_receipt = json.loads(bucket.store[receipt_path].decode("utf-8"))
+    assert "terminal_payload_path" not in stored_receipt
+
+
+# ---------------------------------------------------------------------------
+# 13. M2: D11 abandon CAS if_generation_match conflict + lock release
+# ---------------------------------------------------------------------------
+
+
+def test_m2_abandon_cas_prevents_overwriting_concurrent_terminal_update_and_releases_lock_only_on_apply(monkeypatch):
+    """CAS rejects stale generation on both OOF dispatch & full-fit receipt; lock is never released on conflict/dry-run."""
+    from services import retrain_lock
+    from services.external_producer import (
+        abandon_external_full_fit_receipt,
+        abandon_external_oof_dispatch,
+    )
+
+    cohort_id = "c-r33-m2-cas"
+    cutoff = "2026-12-04"
+    run_id = "universal-m2-run1"
+
+    class RacingBucket(FakeBucket):
+        """Simulates a concurrent writer updating the object right after download_as_text."""
+
+        def __init__(self, store: dict[str, bytes], race_path: str, concurrent_doc: dict[str, Any]):
+            super().__init__(store)
+            self.race_path = race_path
+            self.concurrent_doc = concurrent_doc
+            self.raced = False
+
+        def blob(self, name: str) -> FakeBlob:
+            base = super().blob(name)
+            if name != self.race_path:
+                return base
+            parent = self
+            orig_download = base.download_as_text
+
+            def _racing_download() -> str:
+                text = orig_download()
+                if not parent.raced:
+                    parent.raced = True
+                    # Concurrent writer transitions to terminal state and bumps generation
+                    parent.store[name] = json.dumps(parent.concurrent_doc, sort_keys=True).encode("utf-8")
+                    parent.generations[name] = parent.generations.get(name, 1) + 1
+                return text
+
+            base.download_as_text = _racing_download  # type: ignore[method-assign]
+            return base
+
+    # 1) OOF dispatch CAS conflict preserves concurrent terminal_completed
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    oof_bucket = RacingBucket(
+        {
+            dispatch_path: json.dumps({
+                "status": "external_requested",
+                "producer": "colab",
+                "cohort_id": cohort_id,
+                "request_sha256": "a" * 64,
+            }, sort_keys=True).encode("utf-8")
+        },
+        race_path=dispatch_path,
+        concurrent_doc={"status": "terminal_completed", "producer": "colab", "cohort_id": cohort_id},
+    )
+    with pytest.raises(ValueError, match="external_abandon_cas_conflict"):
+        abandon_external_oof_dispatch(oof_bucket, cohort_id=cohort_id, reason="d11", apply=True)
+    assert json.loads(oof_bucket.store[dispatch_path])["status"] == "terminal_completed"
+
+    # 2) Full-fit receipt CAS conflict preserves concurrent completed AND does NOT release lock
+    receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
+    released: list[Any] = []
+    monkeypatch.setattr(retrain_lock, "release", lambda key, expected_metadata=None: released.append((key, expected_metadata)) or True)
+    ff_bucket = RacingBucket(
+        {
+            receipt_path: json.dumps({
+                "status": "dispatched",
+                "cohort_id": cohort_id,
+                "knowledge_cutoff_date": cutoff,
+                "run_id": run_id,
+                "dispatch": {
+                    "lock_key": f"retrain:{cutoff}",
+                    "orchestrator_result": {"producer": "colab", "request_path": "p", "request_sha256": "b" * 64},
+                },
+            }, sort_keys=True).encode("utf-8")
+        },
+        race_path=receipt_path,
+        concurrent_doc={"status": "completed", "cohort_id": cohort_id, "knowledge_cutoff_date": cutoff, "run_id": run_id},
+    )
+    with pytest.raises(ValueError, match="external_abandon_cas_conflict"):
+        abandon_external_full_fit_receipt(ff_bucket, cohort_id=cohort_id, cutoff=cutoff, reason="d11", apply=True)
+    assert json.loads(ff_bucket.store[receipt_path])["status"] == "completed"
+    assert released == []
+
+    # 3) Clean --apply calls services.retrain_lock.release by default and records lock_release in output
+    clean_bucket = FakeBucket({
+        receipt_path: json.dumps({
+            "status": "dispatched",
+            "cohort_id": cohort_id,
+            "knowledge_cutoff_date": cutoff,
+            "run_id": run_id,
+            "dispatch": {
+                "lock_key": f"retrain:{cutoff}",
+                "orchestrator_result": {"producer": "colab", "request_path": "p", "request_sha256": "b" * 64},
+            },
+        }, sort_keys=True).encode("utf-8")
+    })
+    dry_res = abandon_external_full_fit_receipt(clean_bucket, cohort_id=cohort_id, cutoff=cutoff, reason="d11", apply=False)
+    assert dry_res["lock_release"]["attempted"] is False
+    assert dry_res["lock_release"]["reason"] == "dry_run"
+    assert released == []
+
+    apply_res = abandon_external_full_fit_receipt(clean_bucket, cohort_id=cohort_id, cutoff=cutoff, reason="d11", apply=True)
+    assert apply_res["status"] == "abandoned"
+    assert apply_res["lock_release"] == {
+        "attempted": True,
+        "released": True,
+        "lock_key": f"retrain:{cutoff}",
+        "expected_metadata": {"run_id": run_id},
+    }
+    assert released == [(f"retrain:{cutoff}", {"run_id": run_id})]
+
+
+# ---------------------------------------------------------------------------
+# 14. M3 & N2: Honest manifest comparison + Heartbeat schema constants/authorized_at
+# ---------------------------------------------------------------------------
+
+
+def test_m3_compare_oof_request_to_manifest_honestly_checks_persisted_fields_and_lists_unpersisted():
+    """compare_oof_request_to_manifest checks manifest-persisted fields and explicitly lists unpersisted spawn fields."""
+    from services.external_producer import (
+        MANIFEST_COMPARABLE_REQUEST_FIELDS,
+        UNPERSISTED_MODAL_SPAWN_ONLY_FIELDS,
+        compare_oof_request_to_manifest,
+    )
+
+    windows_req = [
+        {"window_id": i, "train_start": f"2026-01-{10 + i:02d}", "train_end": f"2026-04-{10 + i:02d}",
+         "test_start": f"2026-04-{11 + i:02d}", "test_end": f"2026-05-{10 + i:02d}"}
+        for i in range(7)
+    ]
+    windows_man = [
+        {"window_id": i, "train_range": [w["train_start"], w["train_end"]],
+         "test_range": [w["test_start"], w["test_end"]]}
+        for i, w in enumerate(windows_req)
+    ]
+    oof_request = {
+        "cohort_id": "active8-oof-v5-r33-2026-01-19-2026-11-27-tr60-te21",
+        "start_date": "2026-01-19",
+        "end_date": "2026-11-27",
+        "train_window_days": 60,
+        "test_window_days": 21,
+        "model_profile_schema_version": R33_PROFILE,
+        "models": list(R33_MODELS),
+        "prep_gcs_prefix": "universal/oof_forward_prep_v2/2026-12-04-r33",
+        "sequence_gcs_prefix": "universal/sequence_long/2026-12-04",
+        "sequence_batch_count": 5,
+        "windows": windows_req,
+        "concurrent_windows": 7,
+        "hmm_windows": {},
+    }
+    dec_manifest = {
+        "schema_version": "active8-oof-cohort-manifest-v5",
+        "cohort_id": oof_request["cohort_id"],
+        "start_date": "2026-01-19",
+        "end_date": "2026-11-27",
+        "train_window_days": 60,
+        "test_window_days": 21,
+        "model_profile_schema_version": R33_PROFILE,
+        "model_set": list(R33_MODELS),
+        "prep_gcs_prefix": oof_request["prep_gcs_prefix"],
+        "sequence_gcs_prefix": oof_request["sequence_gcs_prefix"],
+        "sequence_batch_count": 5,
+        "windows": windows_man,
+    }
+    ok = compare_oof_request_to_manifest(oof_request, dec_manifest)
+    assert ok["matched"] is True
+    assert ok["mismatches"] == {}
+    assert tuple(ok["compared_fields"]) == MANIFEST_COMPARABLE_REQUEST_FIELDS
+    assert tuple(ok["unpersisted_modal_spawn_only_fields"]) == UNPERSISTED_MODAL_SPAWN_ONLY_FIELDS
+    assert "concurrent_windows" in ok["unpersisted_modal_spawn_only_fields"]
+
+    # Detect mismatch on models, prefix, and windows
+    bad_manifest = {
+        **dec_manifest,
+        "prep_gcs_prefix": "universal/oof_forward_prep_v2/other",
+        "model_set": list(R33_MODELS)[:-1],
+    }
+    diff = compare_oof_request_to_manifest(oof_request, bad_manifest)
+    assert diff["matched"] is False
+    assert set(diff["mismatches"]) == {"prep_gcs_prefix", "models"}
+
+
+def test_n2_heartbeat_schema_constants_and_authorized_at_surface():
+    """Verify N2 heartbeat schema constants and authorized_at propagation for C4b 36h cap."""
+    from services.external_producer import (
+        EXTERNAL_HEARTBEAT_CANONICAL_TIMESTAMP_KEY,
+        EXTERNAL_HEARTBEAT_COMPAT_TIMESTAMP_KEYS,
+        EXTERNAL_HEARTBEAT_OPTIONAL_FIELDS,
+        EXTERNAL_HEARTBEAT_REQUIRED_FIELDS,
+        EXTERNAL_HEARTBEAT_SCHEMA_VERSION,
+        external_heartbeat_path,
+        inspect_external_heartbeat,
+    )
+    from services.oof_continuation import probe_exact_cohort_wait
+
+    assert EXTERNAL_HEARTBEAT_SCHEMA_VERSION == "r33-external-heartbeat-v1"
+    assert EXTERNAL_HEARTBEAT_CANONICAL_TIMESTAMP_KEY == "updated_at"
+    assert EXTERNAL_HEARTBEAT_COMPAT_TIMESTAMP_KEYS[0] == "updated_at"
+    assert {"schema_version", "cohort_id", "producer", "updated_at", "stage"} == set(EXTERNAL_HEARTBEAT_REQUIRED_FIELDS)
+    assert "authorized_at" in EXTERNAL_HEARTBEAT_OPTIONAL_FIELDS
+
+    cohort_id = "c-r33-n2"
+    now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+    auth_ts = "2026-12-20T10:00:00+00:00"
+    hb_ts = "2026-12-20T11:55:00+00:00"
+    bucket = FakeBucket({
+        external_heartbeat_path(cohort_id): json.dumps({
+            "schema_version": EXTERNAL_HEARTBEAT_SCHEMA_VERSION,
+            "cohort_id": cohort_id,
+            "producer": "colab",
+            "updated_at": hb_ts,
+            "stage": "oof_fold_w4",
+            "authorized_at": auth_ts,
+        }, sort_keys=True).encode("utf-8"),
+        f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json": json.dumps({
+            "status": "external_requested",
+            "producer": "colab",
+            "oof_producer": "colab",
+            "full_fit_producer": "colab",
+            "request_path": f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json",
+            "request_sha256": "e" * 64,
+        }, sort_keys=True).encode("utf-8"),
+    })
+    hb = inspect_external_heartbeat(bucket, cohort_id, now=now)
+    assert hb["stale"] is False
+    assert hb["schema_version"] == EXTERNAL_HEARTBEAT_SCHEMA_VERSION
+    assert hb["authorized_at"] == auth_ts
+
+    probe = asyncio.run(probe_exact_cohort_wait(bucket, cohort_id))
+    assert probe["external_compute_pending"] is True
+    assert probe["oof_producer"] == "colab"
+    assert probe["full_fit_producer"] == "colab"
+    assert probe["authorized_at"] == auth_ts
+
+
+# ---------------------------------------------------------------------------
+# 15. Cross-PR merged integration: C4 controller -> C6 r33_monthly_lifecycle guard
+# ---------------------------------------------------------------------------
+
+
+def test_merged_c4_c6_modal_oof_colab_full_fit_blocked_by_cross_env_guard(monkeypatch, tmp_path):
+    """Real merged integration: oof_producer=modal + full_fit_producer=colab is blocked fail-closed by C6 guard."""
+    from routers import walk_forward as wf
+    from services import (
+        r33_monthly_lifecycle as r33_life,
+        r33_oof_checks,
+        r33_roster_selection,
+        trading_config_loader,
+        training_source_preflight,
+        walk_forward_retrain,
+    )
+
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", TEST_SOURCE_SHA)
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+
+    days = _dec_trading_days()
+    cohort_days = days[-207:]
+    start_date, end_date = cohort_days[0], cohort_days[-1]
+    cohort_id = (
+        f"active8-oof-{wf.OOF_COHORT_ID_VERSION}-"
+        f"{R33_PROFILE.removeprefix('active8-release-model-profiles-')}-"
+        f"{wf.R33_ROSTER_COHORT_TAG}-{start_date}-{end_date}-tr60-te21"
+    )
+    bucket = FakeBucket()
+    manifest_path, manifest, _expected_rows = _build_verified_r33_manifest_in_bucket(
+        bucket, cohort_id=cohort_id, dates=cohort_days
+    )
+    # Seed dispatch.json from initial run with oof_producer=modal, full_fit_producer=colab
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    bucket.store[dispatch_path] = json.dumps({
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": "spawned",
+        "oof_producer": "modal",
+        "full_fit_producer": "colab",
+        "cohort_id": cohort_id,
+        "cadence": "monthly",
+        "function_call_id": "fc-modal-oof-1",
+    }, sort_keys=True).encode("utf-8")
+
+    # Seed write-once roster_selection.json and oof_checks.json so real run_r33_monthly_lifecycle
+    # proceeds cleanly all the way to C6 evaluate_cross_env_full_fit_guard!
+    roster = list(R33_MODELS)
+    sel_doc = {
+        "schema_version": r33_roster_selection.SCHEMA,
+        "status": "selected",
+        "reasons": [],
+        "cohort_id": cohort_id,
+        "manifest_checksum": manifest["manifest_checksum"],
+        "selected": roster,
+    }
+    bucket.store[f"r33/monthly_candidates/{cohort_id}/roster_selection.json"] = json.dumps(
+        sel_doc, sort_keys=True
+    ).encode("utf-8")
+    class _Cfg:
+        config = {"fees": {"commission": 0.001425, "tax": 0.003}}
+        contract = types.SimpleNamespace(degraded=False, source="kv")
+
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: _Cfg())
+    gate_cost = r33_life.gate_round_trip_cost()
+    gate = {name: {"passed": True} for name in ("leakage", "inversion", "tail_guard", "pit_vintage")}
+    checks_doc = {
+        "manifest_checksum": manifest["manifest_checksum"],
+        "gate_cost": gate_cost,
+        "roster": roster,
+        "result": {"schema_version": r33_oof_checks.SCHEMA, "status": "pass", "checks": gate},
+    }
+    bucket.store[f"r33/monthly_candidates/{cohort_id}/oof_checks.json"] = json.dumps(
+        checks_doc, sort_keys=True
+    ).encode("utf-8")
+
+    fake_learning_d1 = FakeD1Client()
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(wf, "LEARNING_D1_CLIENT", fake_learning_d1)
+    monkeypatch.setattr(training_source_preflight, "require_oof_training_sources", lambda *a, **k: {})
+    monkeypatch.setattr(wf, "_exact_ready_oof_manifest", lambda b, cid: (manifest_path, manifest, TEST_SOURCE_SHA))
+    monkeypatch.setattr(wf, "_latest_canonical_prep_prefix", lambda *a, **k: manifest["prep_gcs_prefix"])
+    monkeypatch.setattr(
+        wf,
+        "_oof_lifecycle_calendar",
+        lambda cutoff, **kw: (days, {"cutoff": end_date, "mature_max_date": end_date}),
+    )
+    from services import l4_oof_index_receipt, pit_certification
+
+    monkeypatch.setattr(l4_oof_index_receipt, "seal_index", lambda *a, **k: {"status": "sealed"})
+    monkeypatch.setattr(r33_life, "publish_selection_evidence", lambda *a, **k: {"status": "published"})
+    monkeypatch.setattr(
+        pit_certification,
+        "verify_bound_receipt",
+        lambda *a, **k: {
+            "certified": True,
+            "reasons": [],
+            "binding_reasons": [],
+            "receipt_sha256": TEST_PIT_SHA,
+            "attached": {"receipt": {"contract_version": TEST_PIT_CONTRACT}, "receipt_sha256": TEST_PIT_SHA},
+        },
+    )
+
+    full_fit_calls: list[dict[str, Any]] = []
+
+    async def spy_dispatch_full_fit(**kwargs):
+        full_fit_calls.append(dict(kwargs))
+        return {"status": "dispatched", "retry_required": True}
+
+    monkeypatch.setattr(wf, "dispatch_oof_full_fit_training", spy_dispatch_full_fit)
+
+    # 1) Continuation omitting producers recovers oof_producer=modal, full_fit_producer=colab
+    #    from dispatch.json -> C6 guard blocks cross-env mismatch fail-closed!
+    blocked = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+        cadence="monthly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date=end_date,
+        dry_run=False,
+        promote=False,
+        dispatch_full_fit=True,
+        expected_cohort_id=cohort_id,
+        continuation_attempt=1,
+        continuation_only=True,
+    )))
+    assert blocked["status"] == "failed"
+    assert blocked["reason"] == r33_life.CROSS_ENV_BLOCKED_REASON
+    assert blocked["cross_env_guard"]["triggered"] is True
+    assert blocked["cross_env_guard"]["allowed"] is False
+    assert "cross_env_producer_mismatch:modal->colab" in blocked["cross_env_guard"]["triggers"]
+    assert blocked["training_dispatched"] is False
+    assert full_fit_calls == []
+
+    # 2) Same-env Colab OOF + Colab full-fit persisted in dispatch.json + valid execution_receipt
+    #    + equivalence table -> continuation omitting producers recovers full_fit_producer=colab
+    #    and C6 guard forwards full_fit_producer="colab" to dispatch_oof_full_fit_training!
+    lock_sha = "1" * 64
+    equiv_path = tmp_path / "equiv.json"
+    equiv_path.write_text(
+        json.dumps({lock_sha: {m: "E" for m in roster} | {"evidence": "audits/test"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(r33_life, "COLAB_EQUIVALENCE_TABLE_PATH", equiv_path)
+    bucket.store[dispatch_path] = json.dumps({
+        "schema_version": "active8-oof-dispatch-v1",
+        "status": "terminal_completed",
+        "producer": "colab",
+        "oof_producer": "colab",
+        "full_fit_producer": "colab",
+        "cohort_id": cohort_id,
+        "cadence": "monthly",
+        "request_sha256": "f" * 64,
+    }, sort_keys=True).encode("utf-8")
+    bucket.store[r33_life.oof_execution_receipt_path(cohort_id)] = json.dumps({
+        "producer_runtime": "colab",
+        "lock_sha256": lock_sha,
+    }, sort_keys=True).encode("utf-8")
+
+    allowed = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
+        cadence="monthly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date=end_date,
+        dry_run=False,
+        promote=False,
+        dispatch_full_fit=True,
+        expected_cohort_id=cohort_id,
+        continuation_attempt=2,
+        continuation_only=True,
+    )))
+    assert allowed["status"] == "pending"
+    assert allowed["cross_env_guard"]["triggered"] is True
+    assert allowed["cross_env_guard"]["allowed"] is True
+    assert len(full_fit_calls) == 1
+    assert full_fit_calls[0]["full_fit_producer"] == "colab"

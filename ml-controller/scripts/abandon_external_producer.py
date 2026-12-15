@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,7 +19,12 @@ from services.external_producer import (
 )
 
 
-def run_abandon(args: argparse.Namespace, *, bucket: Any | None = None) -> dict[str, Any]:
+def run_abandon(
+    args: argparse.Namespace,
+    *,
+    bucket: Any | None = None,
+    lock_release_fn: Callable[..., bool] | None = None,
+) -> dict[str, Any]:
     if bucket is None:
         from services.walk_forward_retrain import _get_bucket
 
@@ -43,6 +48,7 @@ def run_abandon(args: argparse.Namespace, *, bucket: Any | None = None) -> dict[
             reason=args.reason,
             expected_run_id=args.expected_run_id,
             apply=bool(args.apply),
+            lock_release_fn=lock_release_fn,
         )
     raise ValueError(f"external_abandon_target_invalid:{args.target}")
 
@@ -83,11 +89,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None, *, bucket: Any | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    bucket: Any | None = None,
+    lock_release_fn: Callable[..., bool] | None = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        result = run_abandon(args, bucket=bucket)
+        result = run_abandon(args, bucket=bucket, lock_release_fn=lock_release_fn)
     except Exception as exc:
         print(
             json.dumps(

@@ -63,9 +63,13 @@ async def probe_exact_cohort_wait(bucket, cohort_id):
             return {'manifest_published': True}
         from services.external_producer import inspect_external_heartbeat
         heartbeat = await asyncio.to_thread(inspect_external_heartbeat, bucket, cohort_id)
+        authorized_at = heartbeat.get('authorized_at') or dispatch.get('authorized_at')
         return {
             'external_compute_pending': True,
             'producer': producer or 'colab',
+            **({'oof_producer': dispatch['oof_producer']} if dispatch.get('oof_producer') else {}),
+            **({'full_fit_producer': dispatch['full_fit_producer']} if dispatch.get('full_fit_producer') else {}),
+            **({'authorized_at': authorized_at} if authorized_at else {}),
             'request_path': dispatch.get('request_path'),
             'request_sha256': dispatch.get('request_sha256'),
             'external_runner_stale': bool(heartbeat['stale']),

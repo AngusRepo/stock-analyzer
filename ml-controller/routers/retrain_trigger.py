@@ -1297,11 +1297,21 @@ async def _dispatch_prebuilt_oof_full_fit(
     from google.cloud import storage
     from services.external_producer import (
         full_fit_request_path,
+        validate_external_producer_scope,
         validate_producer_mode,
         write_once_external_request,
     )
 
-    full_fit_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+    try:
+        full_fit_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+        validate_external_producer_scope(
+            full_fit_producer=full_fit_producer,
+            model_profile_schema_version=req.model_profile_schema_version,
+            cadence=(req.oof_lifecycle_resume or {}).get("cadence") if isinstance(req.oof_lifecycle_resume, dict) else None,
+            require_monthly=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def _prepare_prebuilt_payload_sync():
         bucket_name = os.environ.get("GCS_BUCKET_NAME") or os.environ.get("RETRAIN_LOCK_BUCKET")
@@ -1454,7 +1464,12 @@ async def _dispatch_prebuilt_oof_full_fit(
     )
     if full_fit_producer == "colab":
         cohort_id = str(req.prebuilt_prep_source_cohort_id or "").strip()
-        request_path = full_fit_request_path(cohort_id)
+        cutoff = str(
+            (req.oof_lifecycle_resume or {}).get("knowledge_cutoff_date")
+            if isinstance(req.oof_lifecycle_resume, dict)
+            else ""
+        ).strip() or run_date
+        request_path = full_fit_request_path(cohort_id, cutoff, run_id)
         external_payload = {k: v for k, v in payload.items() if k != "followup_webhook_url"}
         _doc, request_sha256, _created = await asyncio.to_thread(
             write_once_external_request,
@@ -1559,6 +1574,20 @@ async def _trigger_universal_retrain_impl(
     t0 = time.time()
     tw_now = datetime.now(timezone.utc) + timedelta(hours=8)
     run_id = f"universal-{tw_now.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+
+    from services.external_producer import validate_external_producer_scope, validate_producer_mode
+    try:
+        _ff_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+        validate_external_producer_scope(
+            full_fit_producer=_ff_producer,
+            model_profile_schema_version=req.model_profile_schema_version,
+            cadence=(req.oof_lifecycle_resume or {}).get("cadence") if isinstance(req.oof_lifecycle_resume, dict) else None,
+            require_monthly=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if _ff_producer != "modal" and (req.prep_only or not req.prebuilt_prep_gcs_prefix):
+        raise HTTPException(status_code=422, detail="external_full_fit_requires_prebuilt_oof_full_fit")
 
     # ?? Idempotency check (P0-4, persistent via GCS) ?????????????????????????
     scheduler_date = tw_now.date().isoformat()

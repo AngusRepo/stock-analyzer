@@ -1,31 +1,42 @@
-"""Write-once GCS publisher with strict dry-run default and commit-last ordering.
+"""Write-once GCS publisher with strict dry-run default, path scope guard, and commit-last ordering.
 
-Implements SPEC §2.4 (publisher):
+Implements SPEC §2.4 (publisher) + CR r1 hardening (B1-B3, M2):
 - Default mode is DRY (`upload=False`): performs 0 GCS write calls and returns the exact plan.
+- Defense-in-depth upload whitelist & reference check inside `build_publish_plan`:
+  rejects any out-of-scope or unreferenced file before ANY GCS write occurs.
+- Fixed canonical `execution_receipt.json` path ALWAYS included before the commit object:
+  * OOF: `walk_forward/oof_cohorts/<cohort_id>/execution_receipt.json`
+  * Full-fit: `walk_forward/oof_cohorts/<cohort_id>/full_fit/<cutoff>.<run_id>.execution_receipt.json`
 - Write-once via `if_generation_match=0`.
   * If remote object already exists (HTTP 412 / PreconditionFailed):
-    - Remote sha256 == local sha256 -> skip (idempotent resume).
+    - Remote sha256 == local sha256 -> skip (idempotent resume, including deterministic receipt).
     - Remote sha256 != local sha256 -> STOP fail-closed immediately.
 - Strict ordering guarantee:
   * OOF: `manifest.json` MUST be uploaded strictly LAST.
-  * Full-fit: `terminal.json` MUST be uploaded strictly LAST.
-  * Optional `execution_receipt.json` (if uploaded alongside) is uploaded BEFORE manifest/terminal.
-- Supports `--shadow-prefix` override.
+  * Full-fit: `<cutoff>.<run_id>.terminal.json` MUST be uploaded strictly LAST.
+  * `execution_receipt.json` is ALWAYS uploaded BEFORE manifest/terminal.
+- Supports `--shadow-prefix` strictly as an outer prefix on top of canonical paths.
 - NEVER prints, logs, or returns any GCS bucket name (always redacts any bucket references).
 """
 from __future__ import annotations
 
-import json
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Union
 
 from .common import (
+    EXECUTION_RECEIPT_REQUIRED_FIELDS,
     VerificationError,
+    canonical_full_fit_execution_receipt_path,
+    canonical_full_fit_terminal_path,
+    canonical_oof_execution_receipt_path,
+    canonical_oof_manifest_path,
     normalize_rel_path,
     redact_bucket_references,
+    serialize_execution_receipt,
     sha256_bytes,
+    validate_outbox_upload_scope,
 )
 from .full_fit_verifier import VerifiedFullFitOutbox
 from .oof_verifier import VerifiedOofOutbox
@@ -64,6 +75,7 @@ class PublishResult:
     planned_targets: tuple[str, ...]
     uploaded_targets: tuple[str, ...]
     skipped_identical_targets: tuple[str, ...]
+    execution_receipt_target: str
     final_commit_target: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -77,12 +89,13 @@ class PublishResult:
             "planned_targets": list(self.planned_targets),
             "uploaded_targets": list(self.uploaded_targets),
             "skipped_identical_targets": list(self.skipped_identical_targets),
+            "execution_receipt_target": self.execution_receipt_target,
             "final_commit_target": self.final_commit_target,
         }
 
 
 def apply_shadow_prefix(rel_path: str, shadow_prefix: str | None) -> str:
-    """Apply an optional shadow prefix cleanly, forbidding traversal or URI schemes."""
+    """Apply an optional outer shadow prefix cleanly, forbidding traversal or URI schemes."""
     norm_rel = normalize_rel_path(rel_path)
     if shadow_prefix is None or not str(shadow_prefix).strip():
         return norm_rel
@@ -120,24 +133,81 @@ def _is_precondition_failed(exc: BaseException) -> bool:
     return type(exc).__name__ == "PreconditionFailed" or getattr(exc, "code", None) == 412
 
 
+def _validate_receipt_contract(receipt: dict[str, Any]) -> None:
+    if not isinstance(receipt, dict):
+        raise VerificationError(
+            "execution_receipt_invalid",
+            "execution_receipt must be a dict",
+        )
+    missing = [
+        field
+        for field in EXECUTION_RECEIPT_REQUIRED_FIELDS
+        if not isinstance(receipt.get(field), str) or not str(receipt.get(field)).strip()
+    ]
+    if missing:
+        raise VerificationError(
+            "execution_receipt_missing_required_fields",
+            f"execution_receipt missing required fields: {missing}",
+            details={"missing_fields": missing},
+        )
+
+
 def build_publish_plan(
     verified: VerifiedOutbox,
     *,
     shadow_prefix: str | None = None,
     execution_receipt_rel_path: str | None = None,
 ) -> tuple[str, list[UploadItem]]:
-    """Construct the strict commit-last ordered upload plan for a verified outbox."""
+    """Construct the strict commit-last ordered upload plan for a verified outbox.
+
+    Enforces:
+    - Canonical commit object path (M2).
+    - Canonical `execution_receipt.json` path ALWAYS included before commit object (B3).
+    - Strict upload path whitelist + manifest/terminal reference check (B2).
+    - Deterministic `execution_receipt.json` bytes (B1).
+    """
     if isinstance(verified, VerifiedOofOutbox):
         run_mode = "oof"
+        expected_commit_rel = canonical_oof_manifest_path(verified.cohort_id)
         commit_rel_path = normalize_rel_path(verified.manifest_rel_path)
+        expected_receipt_rel = canonical_oof_execution_receipt_path(verified.cohort_id)
     elif isinstance(verified, VerifiedFullFitOutbox):
         run_mode = "full_fit"
+        expected_commit_rel = canonical_full_fit_terminal_path(
+            verified.cohort_id,
+            verified.knowledge_cutoff_date,
+            verified.run_id,
+        )
         commit_rel_path = normalize_rel_path(verified.terminal_rel_path)
+        expected_receipt_rel = canonical_full_fit_execution_receipt_path(
+            verified.cohort_id,
+            verified.knowledge_cutoff_date,
+            verified.run_id,
+        )
     else:
         raise VerificationError(
             "unverified_outbox_rejected",
             "Publisher requires a VerifiedOofOutbox or VerifiedFullFitOutbox",
         )
+
+    if commit_rel_path != expected_commit_rel:
+        raise VerificationError(
+            "commit_object_path_noncanonical",
+            f"Commit object path {commit_rel_path!r} != canonical {expected_commit_rel!r}",
+        )
+    if normalize_rel_path(verified.execution_receipt_rel_path) != expected_receipt_rel:
+        raise VerificationError(
+            "execution_receipt_path_noncanonical",
+            f"execution_receipt path {verified.execution_receipt_rel_path!r} != canonical {expected_receipt_rel!r}",
+        )
+    if execution_receipt_rel_path is not None and str(execution_receipt_rel_path).strip():
+        override_rel = normalize_rel_path(execution_receipt_rel_path)
+        if override_rel != expected_receipt_rel:
+            raise VerificationError(
+                "execution_receipt_path_noncanonical",
+                f"Requested execution_receipt_rel_path {override_rel!r} != canonical {expected_receipt_rel!r}",
+                details={"actual": override_rel, "expected": expected_receipt_rel},
+            )
 
     if commit_rel_path not in verified.file_sha256_map:
         raise VerificationError(
@@ -145,10 +215,30 @@ def build_publish_plan(
             f"Commit object {commit_rel_path!r} not in verified file map",
         )
 
+    _validate_receipt_contract(verified.execution_receipt)
+
+    # Defense-in-depth upload scope & reference check (B2).
+    explicit_allowlist = {commit_rel_path, expected_receipt_rel}
+    all_planned_rel_paths = set(verified.file_sha256_map.keys()) | {expected_receipt_rel}
+    validate_outbox_upload_scope(
+        all_planned_rel_paths,
+        allowed_prefixes=verified.allowed_gcs_prefixes,
+        referenced_paths=set(verified.referenced_rel_paths) | explicit_allowlist,
+    )
+
+    receipt_bytes = serialize_execution_receipt(verified.execution_receipt)
+    receipt_sha = sha256_bytes(receipt_bytes)
+    if expected_receipt_rel in verified.file_sha256_map:
+        if verified.file_sha256_map[expected_receipt_rel] != receipt_sha:
+            raise VerificationError(
+                "execution_receipt_outbox_tampered",
+                "Outbox execution_receipt.json does not match Mac-verified deterministic receipt",
+            )
+
     items: list[UploadItem] = []
-    # 1. All non-commit outbox files first (deterministic sorted order).
+    # 1. All non-commit, non-receipt outbox files first (deterministic sorted order).
     for rel_path in sorted(verified.file_sha256_map):
-        if rel_path == commit_rel_path:
+        if rel_path in {commit_rel_path, expected_receipt_rel}:
             continue
         items.append(
             UploadItem(
@@ -161,28 +251,19 @@ def build_publish_plan(
             )
         )
 
-    # 2. Optional execution_receipt.json (ALWAYS before commit object so C6/controller never races).
-    if execution_receipt_rel_path is not None and str(execution_receipt_rel_path).strip():
-        norm_receipt_rel = normalize_rel_path(execution_receipt_rel_path)
-        if norm_receipt_rel == commit_rel_path:
-            raise VerificationError(
-                "execution_receipt_collides_with_commit_object",
-                "execution_receipt_rel_path cannot overwrite manifest/terminal commit object",
-            )
-        if norm_receipt_rel not in verified.file_sha256_map:
-            receipt_bytes = (json.dumps(verified.execution_receipt, sort_keys=True, indent=2) + "\n").encode("utf-8")
-            items.append(
-                UploadItem(
-                    rel_path=norm_receipt_rel,
-                    target_path=apply_shadow_prefix(norm_receipt_rel, shadow_prefix),
-                    sha256=sha256_bytes(receipt_bytes),
-                    content_type="application/json",
-                    inline_bytes=receipt_bytes,
-                    is_commit_object=False,
-                )
-            )
+    # 2. Canonical execution_receipt.json ALWAYS uploaded BEFORE commit object (B3).
+    items.append(
+        UploadItem(
+            rel_path=expected_receipt_rel,
+            target_path=apply_shadow_prefix(expected_receipt_rel, shadow_prefix),
+            sha256=receipt_sha,
+            content_type="application/json",
+            inline_bytes=receipt_bytes,
+            is_commit_object=False,
+        )
+    )
 
-    # 3. Commit object (manifest.json for OOF, terminal.json for full-fit) STRICTLY LAST.
+    # 3. Commit object (manifest.json for OOF, <cutoff>.<run_id>.terminal.json for full-fit) STRICTLY LAST.
     items.append(
         UploadItem(
             rel_path=commit_rel_path,
@@ -194,12 +275,17 @@ def build_publish_plan(
         )
     )
 
-    # Enforce invariant: commit object appears once and strictly last.
+    # Enforce invariant: commit object appears once and strictly last, preceded by execution_receipt.
     commit_indices = [idx for idx, item in enumerate(items) if item.is_commit_object]
     if commit_indices != [len(items) - 1]:
         raise VerificationError(
             "publish_order_invariant_violated",
             "Commit object must be strictly last in the upload plan",
+        )
+    if len(items) < 2 or items[-2].rel_path != expected_receipt_rel:
+        raise VerificationError(
+            "publish_order_invariant_violated",
+            "Canonical execution_receipt.json must be scheduled immediately before the commit object",
         )
     return run_mode, items
 
@@ -230,6 +316,7 @@ def publish_verified_outbox(
         execution_receipt_rel_path=execution_receipt_rel_path,
     )
     planned_targets = tuple(item.target_path for item in plan)
+    execution_receipt_target = plan[-2].target_path
     final_commit_target = plan[-1].target_path
     clean_shadow = (
         normalize_rel_path(str(shadow_prefix).strip().rstrip("/"))
@@ -245,6 +332,7 @@ def publish_verified_outbox(
             planned_targets=planned_targets,
             uploaded_targets=(),
             skipped_identical_targets=(),
+            execution_receipt_target=execution_receipt_target,
             final_commit_target=final_commit_target,
         )
 
@@ -324,5 +412,6 @@ def publish_verified_outbox(
         planned_targets=planned_targets,
         uploaded_targets=tuple(uploaded),
         skipped_identical_targets=tuple(skipped_identical),
+        execution_receipt_target=execution_receipt_target,
         final_commit_target=final_commit_target,
     )

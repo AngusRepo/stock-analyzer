@@ -23,7 +23,14 @@ for _p in (str(REPO_ROOT), str(CONTROLLER_DIR)):
 
 from google.api_core.exceptions import PreconditionFailed
 
-from scripts.r33_colab.verify_publish.common import ExecutionMetadata, sha256_bytes, sha256_file
+from scripts.r33_colab.verify_publish.common import (
+    ExecutionMetadata,
+    canonical_full_fit_execution_receipt_path,
+    canonical_oof_execution_receipt_path,
+    compute_request_sha256,
+    sha256_bytes,
+    sha256_file,
+)
 
 PRODUCER_SHA = "a" * 40
 ALT_PRODUCER_SHA = "b" * 40
@@ -298,11 +305,39 @@ def build_oof_outbox_fixture(
     vm_files[manifest_rel] = {"sha256": sha256_bytes(manifest_bytes), "producer_runtime": runtime}
 
     vm_manifest = {"producer_runtime": runtime, "files": vm_files}
+    oof_request: dict[str, Any] = {
+        "cohort_id": cohort_id,
+        "start_date": "2026-01-19",
+        "end_date": "2026-11-27",
+        "train_window_days": 60,
+        "test_window_days": 21,
+        "models": list(R33_MODELS),
+        "challenger_models": sorted(active_challengers.values()),
+        "model_profile_schema_version": profile_schema,
+        "prep_gcs_prefix": prep_prefix,
+        "sequence_gcs_prefix": seq_prefix,
+        "windows": [
+            {
+                "window_id": w["window_id"],
+                "train_start": w["train_range"][0],
+                "train_end": w["train_range"][1],
+                "test_start": w["test_range"][0],
+                "test_end": w["test_range"][1],
+            }
+            for w in windows
+        ],
+    }
+    oof_request_sha256 = compute_request_sha256(oof_request)
+    oof_request["request_sha256"] = oof_request_sha256
+
     return {
         "outbox_dir": outbox_dir,
         "staged_dir": staged_dir,
         "manifest_rel_path": manifest_rel,
+        "execution_receipt_rel_path": canonical_oof_execution_receipt_path(cohort_id),
         "manifest": manifest,
+        "oof_request": oof_request,
+        "oof_request_sha256": oof_request_sha256,
         "prep_manifest": prep_manifest,
         "vm_manifest": vm_manifest,
         "producer_sha": producer_sha,
@@ -480,15 +515,22 @@ def build_full_fit_outbox_fixture(
             "receipt": {"contract_version": pit_contract_version},
         },
     }
+    full_fit_request_sha256 = compute_request_sha256(full_fit_request)
+    full_fit_request["request_sha256"] = full_fit_request_sha256
     vm_manifest = {"producer_runtime": runtime, "files": vm_files}
     return {
         "outbox_dir": outbox_dir,
         "terminal_rel_path": terminal_rel,
+        "execution_receipt_rel_path": canonical_full_fit_execution_receipt_path(cohort_id, cutoff_date, run_id),
         "terminal_payload": terminal_payload,
         "full_fit_request": full_fit_request,
+        "full_fit_request_sha256": full_fit_request_sha256,
         "vm_manifest": vm_manifest,
         "producer_sha": producer_sha,
         "runtime": runtime,
+        "cohort_id": cohort_id,
+        "cutoff_date": cutoff_date,
+        "run_id": run_id,
         "release_models": tuple(contract["models"]),
     }
 

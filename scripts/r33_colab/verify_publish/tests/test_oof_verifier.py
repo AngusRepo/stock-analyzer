@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from scripts.r33_colab.verify_publish.common import (
+    EXECUTION_RECEIPT_REQUIRED_FIELDS,
     EXECUTION_RECEIPT_SCHEMA,
     LocalOutboxBucket,
     VerificationError,
+    compute_request_sha256,
+    serialize_execution_receipt,
     sha256_bytes,
 )
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
@@ -30,6 +34,8 @@ from .conftest import (
 def _run_verify(fx: dict, **overrides):
     kwargs = dict(
         outbox_dir=fx["outbox_dir"],
+        oof_request=fx["oof_request"],
+        expected_request_sha256=fx["oof_request_sha256"],
         manifest_rel_path=fx["manifest_rel_path"],
         vm_sha256_manifest=fx["vm_manifest"],
         code_tar_commit_sha=fx["producer_sha"],
@@ -44,34 +50,48 @@ def _run_verify(fx: dict, **overrides):
     return verify_oof_outbox(**kwargs)
 
 
-def test_oof_verifier_happy_path_and_execution_receipt(tmp_path: Path):
+def test_oof_verifier_happy_path_and_deterministic_execution_receipt(tmp_path: Path):
     fx = build_oof_outbox_fixture(tmp_path)
-    receipt_path = tmp_path / "out" / "execution_receipt.json"
+    receipt_path_1 = tmp_path / "out1" / "execution_receipt.json"
+    receipt_path_2 = tmp_path / "out2" / "execution_receipt.json"
 
-    verified = _run_verify(fx, receipt_output_path=receipt_path)
+    verified_1 = _run_verify(fx, receipt_output_path=receipt_path_1)
+    verified_2 = _run_verify(fx, receipt_output_path=receipt_path_2)
 
-    assert verified.cohort_id == fx["cohort_id"]
-    assert verified.producer_source_sha == PRODUCER_SHA
-    assert verified.producer_runtime == RUNTIME_COLAB
-    assert verified.window_ids == (0, 1, 2)
-    assert len(verified.family_models) == 8
-    assert set(verified.challenger_models) == {"ExtraTrees_MKT9", "LightGBM_NOETF"}
-    assert all(count == fx["rows_per_fold"] * 3 for count in verified.rows_per_family.values())
+    assert verified_1.cohort_id == fx["cohort_id"]
+    assert verified_1.request_sha256 == fx["oof_request_sha256"]
+    assert verified_1.execution_receipt_rel_path == f"walk_forward/oof_cohorts/{fx['cohort_id']}/execution_receipt.json"
+    assert verified_1.producer_source_sha == PRODUCER_SHA
+    assert verified_1.producer_runtime == RUNTIME_COLAB
+    assert verified_1.window_ids == (0, 1, 2)
+    assert len(verified_1.family_models) == 8
+    assert set(verified_1.challenger_models) == {"ExtraTrees_MKT9", "LightGBM_NOETF"}
+    assert all(count == fx["rows_per_fold"] * 3 for count in verified_1.rows_per_family.values())
     # LightGBM_NOETF excludes ETF symbol 0050 (3 of 4 symbols per date * 2 dates * 3 folds = 18 rows).
-    assert verified.rows_per_challenger["ExtraTrees_MKT9"] == fx["rows_per_fold"] * 3
-    assert verified.rows_per_challenger["LightGBM_NOETF"] == 18
+    assert verified_1.rows_per_challenger["ExtraTrees_MKT9"] == fx["rows_per_fold"] * 3
+    assert verified_1.rows_per_challenger["LightGBM_NOETF"] == 18
 
-    assert receipt_path.is_file()
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    # B1: Two fresh verifications MUST produce byte-identical deterministic execution_receipt.json (no wall-clock fields).
+    assert receipt_path_1.is_file() and receipt_path_2.is_file()
+    raw_1 = receipt_path_1.read_bytes()
+    raw_2 = receipt_path_2.read_bytes()
+    assert raw_1 == raw_2
+    assert raw_1 == serialize_execution_receipt(verified_1.execution_receipt)
+
+    receipt = json.loads(raw_1.decode("utf-8"))
+    assert "verified_at" not in receipt
     assert receipt["schema_version"] == EXECUTION_RECEIPT_SCHEMA
     assert receipt["run_mode"] == "oof"
+    assert receipt["request_sha256"] == fx["oof_request_sha256"]
+    for req_field in EXECUTION_RECEIPT_REQUIRED_FIELDS:
+        assert isinstance(receipt.get(req_field), str) and receipt[req_field].strip()
     assert receipt["producer_runtime"] == RUNTIME_COLAB
     assert receipt["lock_sha256"] == "1" * 64
     assert receipt["code_tar_sha256"] == "2" * 64
     assert receipt["shim_sha256"] == "3" * 64
     assert receipt["cu_delta"] == 12.25
     assert receipt["elapsed_s"] == 1234.5
-    assert receipt["file_sha256_map"] == verified.file_sha256_map
+    assert receipt["file_sha256_map"] == verified_1.file_sha256_map
     assert receipt["verification_summary"]["challengers_cancelled"] == 0
     assert receipt["verification_summary"]["four_way_sha_verified"] is True
 
@@ -97,9 +117,148 @@ def test_oof_rejects_extra_unattested_outbox_file(tmp_path: Path):
     assert exc_info.value.code == "outbox_unexpected_files"
 
 
+# B2: Strict upload path whitelist + unreferenced stray file rejection
+def test_oof_rejects_stray_file_outside_allowed_prefix_even_with_valid_vm_sha(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    stray_rel = "universal/serving/stray_pointer.json"
+    stray_bytes = b'{"serving":"hijacked"}'
+    stray_path = fx["outbox_dir"] / stray_rel
+    stray_path.parent.mkdir(parents=True, exist_ok=True)
+    stray_path.write_bytes(stray_bytes)
+    fx["vm_manifest"]["files"][stray_rel] = {
+        "sha256": sha256_bytes(stray_bytes),
+        "producer_runtime": fx["runtime"],
+    }
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "outbox_path_outside_allowed_prefix"
+
+
+def test_oof_rejects_unreferenced_stray_file_inside_cohort_prefix(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    stray_rel = f"walk_forward/oof_cohorts/{fx['cohort_id']}/stray_unreferenced.json"
+    stray_bytes = b'{"extra": true}'
+    stray_path = fx["outbox_dir"] / stray_rel
+    stray_path.parent.mkdir(parents=True, exist_ok=True)
+    stray_path.write_bytes(stray_bytes)
+    fx["vm_manifest"]["files"][stray_rel] = {
+        "sha256": sha256_bytes(stray_bytes),
+        "producer_runtime": fx["runtime"],
+    }
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "outbox_unreferenced_file"
+
+
+# B4: Authorized request & request_sha256 binding
+def test_oof_request_sha256_matches_c4_canonical_rule(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    req = fx["oof_request"]
+    unsigned = {k: v for k, v in req.items() if k != "request_sha256"}
+    c4_sha = hashlib.sha256(json.dumps(unsigned, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
+    assert compute_request_sha256(req) == c4_sha
+    assert req["request_sha256"] == c4_sha
+
+
+def test_oof_rejects_missing_or_mismatched_expected_request_sha256(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    with pytest.raises(VerificationError) as exc_missing:
+        _run_verify(fx, expected_request_sha256="")
+    assert exc_missing.value.code == "expected_request_sha256_missing"
+
+    with pytest.raises(VerificationError) as exc_wrong:
+        _run_verify(fx, expected_request_sha256="0" * 64)
+    assert exc_wrong.value.code == "request_sha256_mismatch"
+
+    tampered_req = copy.deepcopy(fx["oof_request"])
+    tampered_req["request_sha256"] = "0" * 64
+    with pytest.raises(VerificationError) as exc_embedded:
+        _run_verify(fx, oof_request=tampered_req)
+    assert exc_embedded.value.code == "request_embedded_sha256_mismatch"
+
+
+@pytest.mark.parametrize("field", ["cohort_id", "models", "challenger_models", "window_bounds", "prep_gcs_prefix"])
+def test_oof_rejects_manifest_mismatch_against_authorized_request(tmp_path: Path, field: str):
+    fx = build_oof_outbox_fixture(tmp_path)
+    req = copy.deepcopy(fx["oof_request"])
+    if field == "cohort_id":
+        req["cohort_id"] = "active8-oof-r33-other-cohort"
+        # Pass manifest_rel_path=None so cohort mismatch or missing manifest fails closed.
+    elif field == "models":
+        req["models"] = list(req["models"][:-1])
+    elif field == "challenger_models":
+        req["challenger_models"] = ["ExtraTrees_MKT9"]
+    elif field == "window_bounds":
+        req["windows"][0]["test_end"] = "2026-07-09"
+    elif field == "prep_gcs_prefix":
+        req["prep_gcs_prefix"] = "universal/prep/2099-01-01"
+
+    req.pop("request_sha256", None)
+    new_sha = compute_request_sha256(req)
+    req["request_sha256"] = new_sha
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx, oof_request=req, expected_request_sha256=new_sha)
+    if field == "cohort_id":
+        assert exc_info.value.code == "oof_manifest_path_noncanonical"
+    elif field == "models":
+        assert exc_info.value.code == "oof_request_model_set_mismatch"
+    elif field == "challenger_models":
+        assert exc_info.value.code == "oof_request_challengers_mismatch"
+    elif field == "window_bounds":
+        assert exc_info.value.code == "oof_request_window_bounds_mismatch"
+    elif field == "prep_gcs_prefix":
+        assert exc_info.value.code == "oof_request_prep_prefix_mismatch"
+
+
+# M1: Mandatory anchors — NO fail-open defaults!
+def test_oof_rejects_missing_expected_producer_sha_anchor(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    # No CLI arg, no request producer_source_sha, no staged_inputs_dir -> MUST fail-closed!
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx, expected_producer_source_sha=None, staged_inputs_dir=None)
+    assert exc_info.value.code == "oof_expected_producer_sha_missing"
+
+
+def test_oof_derives_producer_sha_strictly_from_staged_prep_manifest(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    # When staged_inputs_dir provides trusted prep/manifest.json, omitting explicit arg succeeds.
+    verified = _run_verify(fx, expected_producer_source_sha=None)
+    assert verified.producer_source_sha == fx["producer_sha"]
+
+    # If explicit arg conflicts with staged prep/manifest.json -> fail-closed!
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx, expected_producer_source_sha=ALT_PRODUCER_SHA)
+    assert exc_info.value.code == "oof_expected_producer_sha_conflict"
+
+
+def test_oof_rejects_missing_expected_rows_per_family_anchor(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx, expected_rows_per_family=None)
+    assert exc_info.value.code == "oof_expected_rows_per_family_missing"
+
+
+# M2: Canonical manifest path check
+def test_oof_rejects_noncanonical_manifest_path(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx, manifest_rel_path=f"walk_forward/oof_cohorts/{fx['cohort_id']}/alt_manifest.json")
+    assert exc_info.value.code == "oof_manifest_path_noncanonical"
+
+
 # Negative case #2 (all 4 producer_source_sha sources!)
 def test_oof_rejects_wrong_producer_sha_source1_prep(tmp_path: Path):
     fx = build_oof_outbox_fixture(tmp_path, producer_sha=PRODUCER_SHA)
+    # Mutate staged prep manifest to match ALT_PRODUCER_SHA so conflict is between expected anchor and Colab's manifest prep_manifest.
+    prep_rel = f"{fx['manifest']['prep_gcs_prefix']}/prep/manifest.json"
+    staged_prep_path = fx["staged_dir"] / prep_rel
+    staged_prep = json.loads(staged_prep_path.read_text(encoding="utf-8"))
+    staged_prep["producer_source_sha"] = ALT_PRODUCER_SHA
+    staged_prep_path.write_text(json.dumps(staged_prep, sort_keys=True), encoding="utf-8")
+
     with pytest.raises(VerificationError) as exc_info:
         _run_verify(fx, expected_producer_source_sha=ALT_PRODUCER_SHA)
     assert exc_info.value.code == "oof_prep_producer_sha_mismatch"
@@ -157,7 +316,6 @@ def test_oof_rejects_wrong_producer_sha_source3_family_npz(tmp_path: Path):
     manifest["windows"][0]["model_metrics"]["LightGBM"]["artifact_checksum"] = bad_sha
     resign_oof_manifest(fx, manifest)
 
-    # Caught by REAL load_oof_prediction_rows (or npz 4-way check).
     with pytest.raises(VerificationError) as exc_info:
         _run_verify(fx)
     assert exc_info.value.code in {"oof_prediction_rows_failed", "oof_npz_producer_sha_mismatch"}
@@ -209,14 +367,14 @@ def test_oof_rejects_wrong_producer_sha_source4_code_tar(tmp_path: Path):
 def test_oof_rejects_missing_fold(tmp_path: Path):
     fx = build_oof_outbox_fixture(tmp_path, window_ids=(0, 2))
     with pytest.raises(VerificationError) as exc_info:
-        _run_verify(fx, expected_fold_count=3, expected_rows_per_family=None)
+        _run_verify(fx, expected_fold_count=3, expected_rows_per_family=fx["rows_per_fold"] * 2)
     assert exc_info.value.code == "oof_missing_fold"
 
 
 def test_oof_rejects_non_contiguous_folds_even_without_expected_count(tmp_path: Path):
     fx = build_oof_outbox_fixture(tmp_path, window_ids=(0, 2))
     with pytest.raises(VerificationError) as exc_info:
-        _run_verify(fx, expected_fold_count=None, expected_rows_per_family=None)
+        _run_verify(fx, expected_fold_count=None, expected_rows_per_family=fx["rows_per_fold"] * 2)
     assert exc_info.value.code == "oof_missing_fold"
 
 
@@ -277,7 +435,6 @@ def test_oof_rejects_insufficient_row_coverage_missing_row(tmp_path: Path):
     fx = build_oof_outbox_fixture(tmp_path)
     manifest = copy.deepcopy(fx["manifest"])
     art_rel = manifest["windows"][0]["model_metrics"]["TimeXer"]["oof_artifact"]
-    # Drop 1 row (7 rows instead of 8).
     dates = ["2026-07-01"] * 4 + ["2026-07-02"] * 3
     syms = ["0050", "2330", "2317", "2454", "0050", "2330", "2317"]
     short_bytes = make_npz_bytes(
@@ -357,7 +514,6 @@ def test_oof_rejects_train_label_known_max_leakage(tmp_path: Path):
     art_rel = manifest["windows"][0]["model_metrics"]["ALSTM"]["oof_artifact"]
     dates = ["2026-07-01"] * 4 + ["2026-07-02"] * 4
     syms = ["0050", "2330", "2317", "2454"] * 2
-    # train_label_known_max == test_start ("2026-07-01") -> leakage!
     leak_bytes = make_npz_bytes(
         cohort_id=fx["cohort_id"],
         fold_id="w0",

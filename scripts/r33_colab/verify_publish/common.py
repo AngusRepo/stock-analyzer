@@ -12,17 +12,34 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 EXECUTION_RECEIPT_SCHEMA = "r33-colab-execution-receipt-v1"
+# Contract shared with C6 (`ml-controller/services/r33_monthly_lifecycle.py`):
+# C6 cross-env guard strictly requires both `producer_runtime` and `lock_sha256`.
+EXECUTION_RECEIPT_REQUIRED_FIELDS: tuple[str, ...] = ("producer_runtime", "lock_sha256")
 REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
+
+# Global production / serving prefixes that Colab outbox uploads MUST NEVER touch,
+# even if referenced by a tampered manifest/terminal or request field.
+FORBIDDEN_UPLOAD_PREFIXES: tuple[str, ...] = (
+    "universal/serving/",
+    "universal/registry/",
+)
+FORBIDDEN_UPLOAD_EXACT_PATHS: frozenset[str] = frozenset({
+    "universal/feature_pool.json",
+    "universal/shap_audit.json",
+})
+
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _GS_URI_RE = re.compile(r"gs://[^/\s\"'<>]+")
 _GCS_API_BUCKET_RE = re.compile(r"(/b/)([^/\s\"'<>]+)")
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MODEL_SLUG_RE = re.compile(r"^[a-z0-9_]+$")
 
 
 class VerificationError(ValueError):
@@ -36,7 +53,11 @@ class VerificationError(ValueError):
 
 @dataclass(frozen=True)
 class ExecutionMetadata:
-    """Provenance and resource metadata recorded in execution_receipt.json."""
+    """Deterministic provenance and resource metadata recorded in execution_receipt.json.
+
+    All fields (including `elapsed_s` and CU values) MUST come from fixed run inputs
+    (e.g. VM `run.json` or explicit CLI arguments), never from a live wall clock or live API.
+    """
 
     lock_sha256: str
     code_tar_sha256: str
@@ -104,12 +125,196 @@ def normalize_commit_sha(value: Any, *, field_name: str = "producer_source_sha")
 def normalize_rel_path(path: str) -> str:
     """Normalize a GCS-style relative object path and block path traversal."""
     cleaned = str(path or "").strip()
-    if not cleaned or cleaned.startswith("/") or "\\" in cleaned:
+    if not cleaned or cleaned.startswith("/") or "\\" in cleaned or "://" in cleaned:
         raise VerificationError("invalid_relative_path", f"Disallowed relative path: {path!r}")
     parts = [part for part in cleaned.split("/") if part]
     if not parts or any(part in {".", ".."} for part in parts):
         raise VerificationError("invalid_relative_path", f"Path traversal disallowed: {path!r}")
     return "/".join(parts)
+
+
+def validate_cohort_id(cohort_id: Any) -> str:
+    normalized = str(cohort_id or "").strip()
+    if not normalized or any(tok in normalized for tok in ("/", "\\", "..")) or normalized in {".", ".."}:
+        raise VerificationError("invalid_cohort_id", f"Disallowed cohort_id: {cohort_id!r}")
+    return normalized
+
+
+def validate_run_id(run_id: Any) -> str:
+    normalized = str(run_id or "").strip()
+    if not normalized or any(tok in normalized for tok in ("/", "\\", "..")) or normalized in {".", ".."}:
+        raise VerificationError("invalid_run_id", f"Disallowed run_id: {run_id!r}")
+    return normalized
+
+
+def validate_iso_date(value: Any, *, field_name: str = "knowledge_cutoff_date") -> str:
+    normalized = str(value or "").strip()[:10]
+    try:
+        parsed = date.fromisoformat(normalized)
+    except ValueError as exc:
+        raise VerificationError(f"invalid_{field_name}", f"{field_name} must be YYYY-MM-DD, got {value!r}") from exc
+    if parsed.isoformat() != normalized:
+        raise VerificationError(f"invalid_{field_name}", f"{field_name} must be YYYY-MM-DD, got {value!r}")
+    return normalized
+
+
+def validate_safe_segment(value: Any, *, field_name: str = "segment") -> str:
+    normalized = str(value or "").strip()
+    if not normalized or normalized in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(normalized):
+        raise VerificationError(f"invalid_{field_name}", f"{field_name} is not a safe path segment: {value!r}")
+    return normalized
+
+
+def model_artifact_slug(model_name: str) -> str:
+    """Match `ml-service/app/serving_resolver._folder` slug normalization."""
+    slug = str(model_name or "").strip().lower().replace("-", "_")
+    if not slug or not _MODEL_SLUG_RE.fullmatch(slug) or slug in {"serving", "registry"}:
+        raise VerificationError("invalid_model_slug", f"Disallowed model artifact slug for {model_name!r}")
+    return slug
+
+
+# Canonical GCS path helpers matching C4 (`ml-controller/services/external_producer.py`)
+# and C6 (`ml-controller/services/r33_monthly_lifecycle.py`).
+def canonical_oof_cohort_prefix(cohort_id: str) -> str:
+    return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/"
+
+
+def canonical_oof_manifest_path(cohort_id: str) -> str:
+    return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/manifest.json"
+
+
+def canonical_oof_execution_receipt_path(cohort_id: str) -> str:
+    return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/execution_receipt.json"
+
+
+def canonical_full_fit_prefix(cohort_id: str) -> str:
+    return f"walk_forward/oof_cohorts/{validate_cohort_id(cohort_id)}/full_fit/"
+
+
+def canonical_full_fit_terminal_path(cohort_id: str, knowledge_cutoff_date: str, run_id: str) -> str:
+    cid = validate_cohort_id(cohort_id)
+    cutoff = validate_iso_date(knowledge_cutoff_date)
+    rid = validate_run_id(run_id)
+    return f"walk_forward/oof_cohorts/{cid}/full_fit/{cutoff}.{rid}.terminal.json"
+
+
+def canonical_full_fit_execution_receipt_path(cohort_id: str, knowledge_cutoff_date: str, run_id: str) -> str:
+    cid = validate_cohort_id(cohort_id)
+    cutoff = validate_iso_date(knowledge_cutoff_date)
+    rid = validate_run_id(run_id)
+    return f"walk_forward/oof_cohorts/{cid}/full_fit/{cutoff}.{rid}.execution_receipt.json"
+
+
+def canonical_request_json(payload: Mapping[str, Any]) -> str:
+    """Canonical JSON encoding matching C4 `external_producer.canonical_request_json`."""
+    unsigned = {key: value for key, value in payload.items() if key != "request_sha256"}
+    return json.dumps(unsigned, sort_keys=True, allow_nan=False)
+
+
+def compute_request_sha256(payload: Mapping[str, Any]) -> str:
+    """Deterministic SHA-256 matching C4 `external_producer.compute_request_sha256`."""
+    try:
+        encoded = canonical_request_json(payload).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise VerificationError("request_canonicalization_failed", f"Request cannot be canonically encoded: {exc}") from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_authorized_request(
+    request_payload: Mapping[str, Any] | None,
+    expected_request_sha256: str | None,
+) -> str:
+    """Verify request document matches Wei's authorized `expected_request_sha256` (fail-closed)."""
+    if not isinstance(request_payload, Mapping) or not request_payload:
+        raise VerificationError(
+            "authorized_request_missing",
+            "Authorized request JSON object is required",
+        )
+    if expected_request_sha256 is None or not str(expected_request_sha256).strip():
+        raise VerificationError(
+            "expected_request_sha256_missing",
+            "expected_request_sha256 is required (fail-closed)",
+        )
+    expected_sha = normalize_sha256(expected_request_sha256, field_name="expected_request_sha256")
+    computed_sha = compute_request_sha256(request_payload)
+
+    embedded_raw = request_payload.get("request_sha256")
+    if embedded_raw is not None:
+        embedded_sha = normalize_sha256(embedded_raw, field_name="request_sha256")
+        if embedded_sha != computed_sha:
+            raise VerificationError(
+                "request_embedded_sha256_mismatch",
+                f"Request embedded request_sha256 ({embedded_sha}) != recomputed ({computed_sha})",
+                details={"embedded_sha256": embedded_sha, "computed_sha256": computed_sha},
+            )
+
+    if computed_sha != expected_sha:
+        raise VerificationError(
+            "request_sha256_mismatch",
+            f"Recomputed request_sha256 ({computed_sha}) != expected ({expected_sha})",
+            details={"computed_sha256": computed_sha, "expected_sha256": expected_sha},
+        )
+    return computed_sha
+
+
+def normalize_allowed_prefix(prefix: str) -> str:
+    """Normalize an allowed upload prefix to `<clean>/` and reject forbidden global prefixes."""
+    raw = str(prefix or "").strip()
+    if not raw or "://" in raw:
+        raise VerificationError("invalid_allowed_prefix", f"Disallowed upload prefix: {prefix!r}")
+    norm = normalize_rel_path(raw.rstrip("/")) + "/"
+    for forbidden in FORBIDDEN_UPLOAD_PREFIXES:
+        if norm.startswith(forbidden) or forbidden.startswith(norm):
+            raise VerificationError(
+                "forbidden_upload_prefix",
+                f"Upload prefix {norm!r} overlaps forbidden prefix {forbidden!r}",
+            )
+    return norm
+
+
+def validate_outbox_upload_scope(
+    paths: Iterable[str],
+    *,
+    allowed_prefixes: Iterable[str],
+    referenced_paths: Iterable[str] | None = None,
+) -> None:
+    """Fail-closed defense-in-depth whitelist + reference check for all outbox/upload paths."""
+    norm_prefixes = tuple(sorted({normalize_allowed_prefix(p) for p in allowed_prefixes}))
+    if not norm_prefixes:
+        raise VerificationError("allowed_upload_prefixes_empty", "At least one allowed upload prefix is required")
+
+    norm_referenced = (
+        frozenset(normalize_rel_path(p) for p in referenced_paths)
+        if referenced_paths is not None
+        else None
+    )
+
+    outside_prefix: list[str] = []
+    unreferenced: list[str] = []
+    for raw_path in sorted({normalize_rel_path(p) for p in paths}):
+        if raw_path in FORBIDDEN_UPLOAD_EXACT_PATHS or any(
+            raw_path.startswith(fp) for fp in FORBIDDEN_UPLOAD_PREFIXES
+        ):
+            outside_prefix.append(raw_path)
+            continue
+        if not any(raw_path.startswith(prefix) for prefix in norm_prefixes):
+            outside_prefix.append(raw_path)
+            continue
+        if norm_referenced is not None and raw_path not in norm_referenced:
+            unreferenced.append(raw_path)
+
+    if outside_prefix:
+        raise VerificationError(
+            "outbox_path_outside_allowed_prefix",
+            f"Outbox contains file(s) outside allowed GCS prefixes: {outside_prefix}",
+            details={"disallowed_paths": outside_prefix, "allowed_prefixes": list(norm_prefixes)},
+        )
+    if unreferenced:
+        raise VerificationError(
+            "outbox_unreferenced_file",
+            f"Outbox contains unreferenced stray file(s): {unreferenced}",
+            details={"unreferenced_paths": unreferenced},
+        )
 
 
 def redact_bucket_references(text: str, *, bucket_name: str | None = None) -> str:
@@ -421,6 +626,16 @@ class LocalOutboxBucket:
                 return staged_candidate
         return None
 
+    def resolve_staged_only_path(self, rel_path: str) -> Path | None:
+        """Resolve a trusted staged input strictly from `staged_inputs_dir` (never `outbox_dir`)."""
+        if self.staged_inputs_dir is None:
+            return None
+        norm = normalize_rel_path(rel_path)
+        staged_candidate = self._safe_child(self.staged_inputs_dir, norm)
+        if staged_candidate.is_file():
+            return staged_candidate
+        return None
+
     def blob(self, name: str) -> LocalOutboxBlob:
         return LocalOutboxBlob(self, name)
 
@@ -447,23 +662,32 @@ def build_execution_receipt(
     producer_runtime: str,
     execution_meta: ExecutionMetadata,
     file_sha256_map: Mapping[str, str],
+    request_sha256: str | None = None,
     cohort_id: str | None = None,
     run_id: str | None = None,
+    knowledge_cutoff_date: str | None = None,
     manifest_checksum: str | None = None,
     terminal_payload_checksum: str | None = None,
     producer_source_sha: str | None = None,
     verification_summary: Mapping[str, Any] | None = None,
-    verified_at: str | None = None,
     bucket_name_to_redact: str | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical `execution_receipt.json` payload (never contains any bucket name)."""
+    """Build a 100% deterministic `execution_receipt.json` payload (0 wall-clock fields, 0 bucket names).
+
+    Two independent verify+publish invocations over the same run inputs MUST produce
+    byte-identical receipt bytes so write-once GCS resume is strictly idempotent.
+    """
     if run_mode not in {"oof", "full_fit"}:
         raise VerificationError("invalid_run_mode", f"Unsupported run_mode: {run_mode!r}")
+
+    clean_runtime = str(producer_runtime or "").strip()
+    if not clean_runtime:
+        raise VerificationError("missing_producer_runtime", "execution_receipt requires non-empty producer_runtime")
 
     receipt: dict[str, Any] = {
         "schema_version": EXECUTION_RECEIPT_SCHEMA,
         "run_mode": run_mode,
-        "producer_runtime": str(producer_runtime).strip(),
+        "producer_runtime": clean_runtime,
         "lock_sha256": normalize_sha256(execution_meta.lock_sha256, field_name="lock_sha256"),
         "code_tar_sha256": normalize_sha256(execution_meta.code_tar_sha256, field_name="code_tar_sha256"),
         "shim_sha256": normalize_sha256(execution_meta.shim_sha256, field_name="shim_sha256"),
@@ -474,16 +698,19 @@ def build_execution_receipt(
             normalize_rel_path(k): normalize_sha256(v, field_name="file_sha256")
             for k, v in sorted(file_sha256_map.items())
         },
-        "verified_at": verified_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if request_sha256:
+        receipt["request_sha256"] = normalize_sha256(request_sha256, field_name="request_sha256")
     if execution_meta.cu_before is not None:
         receipt["cu_before"] = round(float(execution_meta.cu_before), 6)
     if execution_meta.cu_after is not None:
         receipt["cu_after"] = round(float(execution_meta.cu_after), 6)
     if cohort_id:
-        receipt["cohort_id"] = str(cohort_id)
+        receipt["cohort_id"] = validate_cohort_id(cohort_id)
     if run_id:
-        receipt["run_id"] = str(run_id)
+        receipt["run_id"] = validate_run_id(run_id)
+    if knowledge_cutoff_date:
+        receipt["knowledge_cutoff_date"] = validate_iso_date(knowledge_cutoff_date)
     if manifest_checksum:
         receipt["manifest_checksum"] = normalize_sha256(manifest_checksum, field_name="manifest_checksum")
     if terminal_payload_checksum:
@@ -497,14 +724,35 @@ def build_execution_receipt(
     if verification_summary:
         receipt["verification_summary"] = dict(verification_summary)
 
-    return sanitize_structure(receipt, bucket_name=bucket_name_to_redact)
+    sanitized = sanitize_structure(receipt, bucket_name=bucket_name_to_redact)
+    for required_field in EXECUTION_RECEIPT_REQUIRED_FIELDS:
+        val = sanitized.get(required_field)
+        if not isinstance(val, str) or not val.strip():
+            raise VerificationError(
+                "execution_receipt_missing_required_fields",
+                f"execution_receipt missing required field: {required_field}",
+            )
+    return sanitized
 
 
-def write_execution_receipt(receipt: Mapping[str, Any], output_path: Path, *, bucket_name_to_redact: str | None = None) -> str:
-    """Serialize and write `execution_receipt.json` deterministically, returning its sha256."""
+def serialize_execution_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    bucket_name_to_redact: str | None = None,
+) -> bytes:
+    """Serialize `execution_receipt.json` deterministically to UTF-8 bytes."""
     sanitized = sanitize_structure(dict(receipt), bucket_name=bucket_name_to_redact)
-    text = json.dumps(sanitized, sort_keys=True, indent=2) + "\n"
-    raw = text.encode("utf-8")
+    return (json.dumps(sanitized, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def write_execution_receipt(
+    receipt: Mapping[str, Any],
+    output_path: Path,
+    *,
+    bucket_name_to_redact: str | None = None,
+) -> str:
+    """Serialize and write `execution_receipt.json` deterministically, returning its sha256."""
+    raw = serialize_execution_receipt(receipt, bucket_name_to_redact=bucket_name_to_redact)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(raw)

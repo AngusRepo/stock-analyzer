@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from scripts.r33_colab.verify_publish.common import EXECUTION_RECEIPT_SCHEMA, VerificationError
+from scripts.r33_colab.verify_publish.common import (
+    EXECUTION_RECEIPT_REQUIRED_FIELDS,
+    EXECUTION_RECEIPT_SCHEMA,
+    VerificationError,
+    serialize_execution_receipt,
+    sha256_bytes,
+)
 from scripts.r33_colab.verify_publish.full_fit_verifier import verify_full_fit_outbox
 
 from .conftest import (
@@ -26,6 +32,7 @@ def _run_verify(fx: dict, **overrides):
         outbox_dir=fx["outbox_dir"],
         terminal_rel_path=fx["terminal_rel_path"],
         full_fit_request=fx["full_fit_request"],
+        expected_request_sha256=fx["full_fit_request_sha256"],
         vm_sha256_manifest=fx["vm_manifest"],
         execution_meta=make_exec_meta(fx["runtime"]),
         code_tar_commit_sha=fx["producer_sha"],
@@ -36,24 +43,106 @@ def _run_verify(fx: dict, **overrides):
     return verify_full_fit_outbox(**kwargs)
 
 
-def test_full_fit_verifier_happy_path_and_execution_receipt(tmp_path: Path):
+def test_full_fit_verifier_happy_path_and_deterministic_execution_receipt(tmp_path: Path):
     fx = build_full_fit_outbox_fixture(tmp_path)
-    receipt_path = tmp_path / "out" / "execution_receipt.json"
+    receipt_path_1 = tmp_path / "out1" / "execution_receipt.json"
+    receipt_path_2 = tmp_path / "out2" / "execution_receipt.json"
 
-    verified = _run_verify(fx, receipt_output_path=receipt_path)
+    verified_1 = _run_verify(fx, receipt_output_path=receipt_path_1)
+    verified_2 = _run_verify(fx, receipt_output_path=receipt_path_2)
 
-    assert verified.run_id == fx["full_fit_request"]["run_id"]
-    assert verified.cohort_id == fx["full_fit_request"]["cohort_id"]
-    assert verified.manifest_checksum == fx["full_fit_request"]["manifest_checksum"]
-    assert verified.producer_runtime == RUNTIME_COLAB
-    assert verified.producer_source_sha == PRODUCER_SHA
-    assert verified.release_models == fx["release_models"]
+    assert verified_1.run_id == fx["full_fit_request"]["run_id"]
+    assert verified_1.cohort_id == fx["full_fit_request"]["cohort_id"]
+    assert verified_1.knowledge_cutoff_date == fx["cutoff_date"]
+    assert verified_1.request_sha256 == fx["full_fit_request_sha256"]
+    assert verified_1.execution_receipt_rel_path == (
+        f"walk_forward/oof_cohorts/{fx['cohort_id']}/full_fit/"
+        f"{fx['cutoff_date']}.{fx['run_id']}.execution_receipt.json"
+    )
+    assert verified_1.manifest_checksum == fx["full_fit_request"]["manifest_checksum"]
+    assert verified_1.producer_runtime == RUNTIME_COLAB
+    assert verified_1.producer_source_sha == PRODUCER_SHA
+    assert verified_1.release_models == fx["release_models"]
 
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    # B1: deterministic receipt bytes across independent verify runs.
+    raw_1 = receipt_path_1.read_bytes()
+    raw_2 = receipt_path_2.read_bytes()
+    assert raw_1 == raw_2
+    assert raw_1 == serialize_execution_receipt(verified_1.execution_receipt)
+
+    receipt = json.loads(raw_1.decode("utf-8"))
+    assert "verified_at" not in receipt
     assert receipt["schema_version"] == EXECUTION_RECEIPT_SCHEMA
     assert receipt["run_mode"] == "full_fit"
+    assert receipt["request_sha256"] == fx["full_fit_request_sha256"]
+    for req_field in EXECUTION_RECEIPT_REQUIRED_FIELDS:
+        assert isinstance(receipt.get(req_field), str) and receipt[req_field].strip()
     assert receipt["verification_summary"]["artifacts_missing_pit_binding"] == []
     assert receipt["verification_summary"]["canonical_terminal_serialization"] is True
+
+
+# B2: Strict upload path whitelist + unreferenced stray file rejection
+def test_full_fit_rejects_stray_file_outside_allowed_prefix_even_with_valid_vm_sha(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    stray_rel = "universal/serving/stray_pointer.json"
+    stray_bytes = b'{"serving":"hijacked"}'
+    stray_path = fx["outbox_dir"] / stray_rel
+    stray_path.parent.mkdir(parents=True, exist_ok=True)
+    stray_path.write_bytes(stray_bytes)
+    fx["vm_manifest"]["files"][stray_rel] = {
+        "sha256": sha256_bytes(stray_bytes),
+        "producer_runtime": fx["runtime"],
+    }
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "outbox_path_outside_allowed_prefix"
+
+
+def test_full_fit_rejects_unreferenced_stray_file_inside_allowed_prefix(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    stray_rel = f"walk_forward/oof_cohorts/{fx['cohort_id']}/full_fit/stray.json"
+    stray_bytes = b'{"rogue": 1}'
+    stray_path = fx["outbox_dir"] / stray_rel
+    stray_path.parent.mkdir(parents=True, exist_ok=True)
+    stray_path.write_bytes(stray_bytes)
+    fx["vm_manifest"]["files"][stray_rel] = {
+        "sha256": sha256_bytes(stray_bytes),
+        "producer_runtime": fx["runtime"],
+    }
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "outbox_unreferenced_file"
+
+
+# B4: Authorized request & request_sha256 binding
+def test_full_fit_rejects_missing_or_mismatched_request_sha256(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    with pytest.raises(VerificationError) as exc_missing:
+        _run_verify(fx, expected_request_sha256="")
+    assert exc_missing.value.code == "expected_request_sha256_missing"
+
+    with pytest.raises(VerificationError) as exc_wrong:
+        _run_verify(fx, expected_request_sha256="0" * 64)
+    assert exc_wrong.value.code == "request_sha256_mismatch"
+
+    tampered_req = copy.deepcopy(fx["full_fit_request"])
+    tampered_req["request_sha256"] = "0" * 64
+    with pytest.raises(VerificationError) as exc_embedded:
+        _run_verify(fx, full_fit_request=tampered_req)
+    assert exc_embedded.value.code == "request_embedded_sha256_mismatch"
+
+
+# M2: Canonical terminal path check
+def test_full_fit_rejects_noncanonical_terminal_path(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(
+            fx,
+            terminal_rel_path=f"walk_forward/oof_cohorts/{fx['cohort_id']}/full_fit/wrong.terminal.json",
+        )
+    assert exc_info.value.code == "full_fit_terminal_path_noncanonical"
 
 
 # Negative case #1 (full-fit): tampered artifact sha
@@ -128,7 +217,6 @@ def test_full_fit_rejects_noncanonical_terminal_serialization(tmp_path: Path, mo
     elif mode == "trailing_newline":
         raw = json.dumps(payload, sort_keys=True) + "\n"
     elif mode == "unsorted_keys":
-        # Deliberately put 'status' before 'candidate_type' to violate sort_keys=True.
         unsorted = {"status": payload["status"], **{k: v for k, v in payload.items() if k != "status"}}
         raw = json.dumps(unsorted, sort_keys=False)
     else:
@@ -155,7 +243,7 @@ def test_full_fit_rejects_artifact_model_set_mismatch(tmp_path: Path):
     assert exc_info.value.code == "full_fit_artifact_model_set_mismatch"
 
 
-@pytest.mark.parametrize("field", ["run_id", "cohort_id", "manifest_checksum"])
+@pytest.mark.parametrize("field", ["run_id", "cohort_id", "manifest_checksum", "cutoff"])
 def test_full_fit_rejects_terminal_identity_mismatch(tmp_path: Path, field: str):
     fx = build_full_fit_outbox_fixture(tmp_path)
     payload = copy.deepcopy(fx["terminal_payload"])
@@ -165,6 +253,8 @@ def test_full_fit_rejects_terminal_identity_mismatch(tmp_path: Path, field: str)
         payload["oof_lifecycle_resume"]["cohort_id"] = "wrong-cohort"
     elif field == "manifest_checksum":
         payload["oof_lifecycle_resume"]["source_manifest_checksum"] = "0" * 64
+    elif field == "cutoff":
+        payload["oof_lifecycle_resume"]["knowledge_cutoff_date"] = "2026-12-01"
 
     term_rel = fx["terminal_rel_path"]
     (fx["outbox_dir"] / term_rel).write_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))

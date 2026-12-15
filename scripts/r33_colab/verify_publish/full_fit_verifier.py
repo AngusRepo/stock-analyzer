@@ -1,16 +1,24 @@
 """Full-fit outbox & terminal payload verifier calling the real StockVision controller validators.
 
-Implements SPEC §2.4 (full-fit verification):
+Implements SPEC §2.4 (full-fit verification) + CR r1 hardening (B1-B4, M1-M2):
+- Authorized request binding: recomputes C4 canonical `request_sha256` and verifies exact match
+  with `expected_request_sha256`.
+- Canonical terminal path check: `walk_forward/oof_cohorts/<cohort_id>/full_fit/<cutoff>.<run_id>.terminal.json`.
+- Mandatory producer SHA anchor: `code_tar_commit_sha` is required and must match
+  `release_training_contract.producer_source_sha`.
+- Strict upload path whitelist + terminal artifact reference check (rejects out-of-scope and stray files).
 - Mac-vs-VM sha256 manifest integrity check across every outbox file.
 - Single uniform `producer_runtime` across all outbox files, metadata, and terminal payload.
 - Terminal payload (`terminal.json`) exact canonical serialization check:
   raw bytes MUST equal `json.dumps(payload, sort_keys=True).encode("utf-8")`
   (matching `ml-controller/routers/walk_forward.py:1705`).
-- Terminal payload identity binding: `run_id`, `cohort_id`, `manifest_checksum` match request.
-- Exact artifact model list equality with `release_models`.
-- Real repo validator: `active8_release_training_contract.validate_release_artifact_receipts`.
-- Real repo validator: `r33_monthly_lifecycle.artifacts_missing_pit_binding` -> MUST be empty!
-- Emits `execution_receipt.json`.
+- Terminal payload identity binding: `run_id`, `cohort_id`, `knowledge_cutoff_date`,
+  `manifest_checksum`, and exact `release_models` match verified request.
+- Real repo validators:
+    * `active8_release_training_contract.validate_release_artifact_receipts`
+    * `r33_monthly_lifecycle.artifacts_missing_pit_binding` -> MUST be empty!
+- Emits deterministic `execution_receipt.json` targeting canonical
+  `walk_forward/oof_cohorts/<cohort_id>/full_fit/<cutoff>.<run_id>.execution_receipt.json`.
 """
 from __future__ import annotations
 
@@ -24,12 +32,23 @@ from .common import (
     LocalOutboxBucket,
     VerificationError,
     build_execution_receipt,
+    canonical_full_fit_execution_receipt_path,
+    canonical_full_fit_prefix,
+    canonical_full_fit_terminal_path,
     ensure_controller_on_sys_path,
     is_hex64,
+    model_artifact_slug,
+    normalize_allowed_prefix,
     normalize_commit_sha,
     normalize_rel_path,
     normalize_sha256,
     sha256_bytes,
+    validate_cohort_id,
+    validate_iso_date,
+    validate_outbox_upload_scope,
+    validate_run_id,
+    validate_safe_segment,
+    verify_authorized_request,
     verify_outbox_sha256_manifest,
     verify_uniform_producer_runtime,
     write_execution_receipt,
@@ -42,46 +61,87 @@ class VerifiedFullFitOutbox:
 
     outbox_dir: Path
     terminal_rel_path: str
+    execution_receipt_rel_path: str
     run_id: str
     cohort_id: str
+    knowledge_cutoff_date: str
+    request_sha256: str
     manifest_checksum: str
     terminal_payload_checksum: str
     producer_source_sha: str
     producer_runtime: str
     release_models: tuple[str, ...]
     file_sha256_map: dict[str, str]
+    allowed_gcs_prefixes: tuple[str, ...]
+    referenced_rel_paths: frozenset[str]
     execution_receipt: dict[str, Any]
     receipt_output_path: Path | None = None
 
 
-def _extract_request_identities(full_fit_request: Mapping[str, Any]) -> tuple[str, str, str, str | None]:
-    run_id = str(full_fit_request.get("run_id") or "").strip()
-    if not run_id:
+def _extract_request_identities(full_fit_request: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    raw_run_id = str(full_fit_request.get("run_id") or "").strip()
+    if not raw_run_id:
         raise VerificationError("full_fit_request_run_id_missing", "full_fit_request missing run_id")
+    run_id = validate_run_id(raw_run_id)
 
     resume = full_fit_request.get("oof_lifecycle_resume")
     resume = resume if isinstance(resume, Mapping) else {}
-    cohort_id = str(full_fit_request.get("cohort_id") or resume.get("cohort_id") or "").strip()
-    if not cohort_id:
+    top_cohort = str(full_fit_request.get("cohort_id") or "").strip()
+    resume_cohort = str(resume.get("cohort_id") or "").strip()
+    if top_cohort and resume_cohort and top_cohort != resume_cohort:
+        raise VerificationError(
+            "full_fit_request_cohort_id_conflict",
+            f"full_fit_request cohort_id ({top_cohort!r}) != oof_lifecycle_resume.cohort_id ({resume_cohort!r})",
+        )
+    raw_cohort_id = top_cohort or resume_cohort
+    if not raw_cohort_id:
         raise VerificationError("full_fit_request_cohort_id_missing", "full_fit_request missing cohort_id")
+    cohort_id = validate_cohort_id(raw_cohort_id)
 
     contract = full_fit_request.get("release_training_contract")
     contract = contract if isinstance(contract, Mapping) else {}
     input_lineage = contract.get("input_lineage")
     input_lineage = input_lineage if isinstance(input_lineage, Mapping) else {}
-    manifest_checksum = str(
-        full_fit_request.get("manifest_checksum")
-        or resume.get("source_manifest_checksum")
-        or input_lineage.get("source_manifest_checksum")
-        or ""
-    ).strip().lower()
+    checksum_candidates = [
+        str(val).strip().lower()
+        for val in (
+            full_fit_request.get("manifest_checksum"),
+            resume.get("source_manifest_checksum"),
+            input_lineage.get("source_manifest_checksum"),
+        )
+        if val is not None and str(val).strip()
+    ]
+    if not checksum_candidates:
+        raise VerificationError(
+            "full_fit_request_manifest_checksum_invalid",
+            "full_fit_request missing valid 64-hex manifest_checksum",
+        )
+    if len(set(checksum_candidates)) > 1:
+        raise VerificationError(
+            "full_fit_request_manifest_checksum_conflict",
+            f"Conflicting manifest_checksum values in full_fit_request: {sorted(set(checksum_candidates))}",
+        )
+    manifest_checksum = checksum_candidates[0]
     if not is_hex64(manifest_checksum):
         raise VerificationError(
             "full_fit_request_manifest_checksum_invalid",
             "full_fit_request missing valid 64-hex manifest_checksum",
         )
 
-    cutoff = str(resume.get("knowledge_cutoff_date") or "").strip() or None
+    resume_cutoff = str(resume.get("knowledge_cutoff_date") or "").strip()
+    req_run_date = str(full_fit_request.get("run_date") or "").strip()
+    if resume_cutoff and req_run_date and resume_cutoff[:10] != req_run_date[:10]:
+        raise VerificationError(
+            "full_fit_request_cutoff_conflict",
+            f"oof_lifecycle_resume.knowledge_cutoff_date ({resume_cutoff!r}) != run_date ({req_run_date!r})",
+        )
+    raw_cutoff = resume_cutoff or req_run_date
+    if not raw_cutoff:
+        raise VerificationError(
+            "full_fit_request_cutoff_missing",
+            "full_fit_request missing knowledge_cutoff_date / run_date",
+        )
+    cutoff = validate_iso_date(raw_cutoff, field_name="knowledge_cutoff_date")
     return run_id, cohort_id, manifest_checksum, cutoff
 
 
@@ -145,14 +205,40 @@ def _collect_terminal_registrations(terminal_payload: Mapping[str, Any]) -> dict
     return combined
 
 
+def _derive_full_fit_allowed_prefixes(
+    full_fit_request: Mapping[str, Any],
+    *,
+    cohort_id: str,
+    release_models: Iterable[str],
+    candidate_version: str | None = None,
+) -> tuple[str, ...]:
+    """Derive strict allowed GCS upload prefixes from verified request & authorized models."""
+    prefixes: list[str] = [canonical_full_fit_prefix(cohort_id)]
+    for key in ("artifact_gcs_prefix", "output_gcs_prefix"):
+        raw = full_fit_request.get(key)
+        if raw is not None and str(raw).strip():
+            prefixes.append(normalize_allowed_prefix(str(raw)))
+    raw_gcs_prefix = full_fit_request.get("gcs_prefix")
+    if raw_gcs_prefix is not None and str(raw_gcs_prefix).strip():
+        clean_gcs_prefix = normalize_rel_path(str(raw_gcs_prefix).strip().rstrip("/"))
+        prefixes.append(normalize_allowed_prefix(f"{clean_gcs_prefix}/frozen_models"))
+    for model_name in release_models:
+        prefixes.append(normalize_allowed_prefix(f"universal/{model_artifact_slug(model_name)}"))
+    if candidate_version is not None and str(candidate_version).strip():
+        safe_ver = validate_safe_segment(candidate_version, field_name="candidate_version")
+        prefixes.append(normalize_allowed_prefix(f"models/candidates/{safe_ver}"))
+    return tuple(sorted(set(prefixes)))
+
+
 def verify_full_fit_outbox(
     *,
     outbox_dir: Path,
-    terminal_rel_path: str,
     full_fit_request: Mapping[str, Any],
+    expected_request_sha256: str,
     vm_sha256_manifest: Mapping[str, Any],
     execution_meta: ExecutionMetadata,
-    code_tar_commit_sha: str | None = None,
+    code_tar_commit_sha: str,
+    terminal_rel_path: str | None = None,
     expected_producer_runtime: str | None = None,
     release_models: Iterable[str] | None = None,
     pit_receipt_sha256: str | None = None,
@@ -173,7 +259,35 @@ def verify_full_fit_outbox(
     from services.alpha_model_roster import validate_order
     from services.r33_monthly_lifecycle import artifacts_missing_pit_binding
 
-    norm_terminal_path = normalize_rel_path(terminal_rel_path)
+    # 0. Verify authorized full_fit_request.json against expected_request_sha256 (B4, fail-closed).
+    verified_request_sha256 = verify_authorized_request(full_fit_request, expected_request_sha256)
+    expected_run_id, expected_cohort_id, expected_manifest_checksum, expected_cutoff = (
+        _extract_request_identities(full_fit_request)
+    )
+
+    # Canonical terminal & execution_receipt paths (M2 & B3).
+    canonical_terminal_path = canonical_full_fit_terminal_path(
+        expected_cohort_id,
+        expected_cutoff,
+        expected_run_id,
+    )
+    if terminal_rel_path is not None:
+        norm_terminal_path = normalize_rel_path(terminal_rel_path)
+        if norm_terminal_path != canonical_terminal_path:
+            raise VerificationError(
+                "full_fit_terminal_path_noncanonical",
+                f"Full-fit terminal path {norm_terminal_path!r} != canonical {canonical_terminal_path!r}",
+                details={"actual": norm_terminal_path, "expected": canonical_terminal_path},
+            )
+    else:
+        norm_terminal_path = canonical_terminal_path
+    execution_receipt_rel_path = canonical_full_fit_execution_receipt_path(
+        expected_cohort_id,
+        expected_cutoff,
+        expected_run_id,
+    )
+
+    norm_code_sha = normalize_commit_sha(code_tar_commit_sha, field_name="code_tar_commit_sha")
 
     # 1. Recompute Mac sha256 for every file in outbox and match VM sha256 manifest.
     mac_sha_map, parsed_vm = verify_outbox_sha256_manifest(
@@ -214,10 +328,7 @@ def verify_full_fit_outbox(
         )
     terminal_checksum = sha256_bytes(terminal_raw_bytes)
 
-    # 3. Verify terminal payload run_id, cohort_id, manifest_checksum match request.
-    expected_run_id, expected_cohort_id, expected_manifest_checksum, expected_cutoff = (
-        _extract_request_identities(full_fit_request)
-    )
+    # 3. Verify terminal payload run_id, cohort_id, cutoff, manifest_checksum match verified request.
     if str(terminal_payload.get("status") or "").strip().lower() != "completed":
         raise VerificationError(
             "full_fit_terminal_not_completed",
@@ -251,13 +362,12 @@ def verify_full_fit_outbox(
             "full_fit_terminal_manifest_checksum_mismatch",
             f"Terminal manifest_checksum ({actual_manifest_checksum!r}) != request ({expected_manifest_checksum!r})",
         )
-    if expected_cutoff is not None:
-        actual_cutoff = str(resume.get("knowledge_cutoff_date") or "").strip()
-        if actual_cutoff != expected_cutoff:
-            raise VerificationError(
-                "full_fit_terminal_cutoff_mismatch",
-                f"Terminal knowledge_cutoff_date ({actual_cutoff!r}) != request ({expected_cutoff!r})",
-            )
+    actual_cutoff = str(resume.get("knowledge_cutoff_date") or "").strip()[:10]
+    if actual_cutoff != expected_cutoff:
+        raise VerificationError(
+            "full_fit_terminal_cutoff_mismatch",
+            f"Terminal knowledge_cutoff_date ({actual_cutoff!r}) != request ({expected_cutoff!r})",
+        )
 
     # 4. Validate release_training_contract and exact release_models equality.
     raw_contract = full_fit_request.get("release_training_contract")
@@ -283,17 +393,37 @@ def verify_full_fit_outbox(
                 f"Explicit release_models {list(explicit_models)} != contract models {list(expected_order)}",
             )
 
+    req_promo_models = full_fit_request.get("promotion_eligible_models")
+    if isinstance(req_promo_models, list) and req_promo_models:
+        if set(str(m) for m in req_promo_models) != set(expected_order):
+            raise VerificationError(
+                "full_fit_release_models_mismatch",
+                f"request promotion_eligible_models {req_promo_models} != contract models {list(expected_order)}",
+            )
+
     contract_producer_sha = normalize_commit_sha(
         verified_contract.get("producer_source_sha"),
         field_name="contract_producer_source_sha",
     )
-    if code_tar_commit_sha is not None:
-        norm_code_sha = normalize_commit_sha(code_tar_commit_sha, field_name="code_tar_commit_sha")
-        if norm_code_sha != contract_producer_sha:
-            raise VerificationError(
-                "full_fit_producer_sha_mismatch",
-                f"code_tar_commit_sha ({norm_code_sha}) != contract producer_source_sha ({contract_producer_sha})",
-            )
+    if norm_code_sha != contract_producer_sha:
+        raise VerificationError(
+            "full_fit_producer_sha_mismatch",
+            f"code_tar_commit_sha ({norm_code_sha}) != contract producer_source_sha ({contract_producer_sha})",
+        )
+
+    # 4b. Derive allowed GCS prefixes strictly from verified request + authorized release models (B2).
+    candidate_version_raw = terminal_payload.get("candidate_version")
+    candidate_version = str(candidate_version_raw).strip() if candidate_version_raw is not None and str(candidate_version_raw).strip() else None
+    allowed_prefixes = _derive_full_fit_allowed_prefixes(
+        full_fit_request,
+        cohort_id=expected_cohort_id,
+        release_models=expected_order,
+        candidate_version=candidate_version,
+    )
+    validate_outbox_upload_scope(
+        mac_sha_map.keys(),
+        allowed_prefixes=allowed_prefixes,
+    )
 
     # 5. Artifact list matches release_models exactly + hydrate from local outbox files.
     raw_registrations = _collect_terminal_registrations(terminal_payload)
@@ -308,6 +438,8 @@ def verify_full_fit_outbox(
 
     ordered_receipts: dict[str, dict[str, Any]] = {}
     metadata_runtimes: dict[str, str | None] = {}
+    referenced_paths: set[str] = {norm_terminal_path, execution_receipt_rel_path}
+
     for model_name in expected_order:
         normalized = normalize_release_raw_artifact_receipt(raw_registrations[model_name])
         raw_art_path = str(normalized.get("artifact_path") or "").strip()
@@ -319,6 +451,8 @@ def verify_full_fit_outbox(
             )
         art_path = normalize_rel_path(raw_art_path)
         meta_path = normalize_rel_path(raw_meta_path)
+        referenced_paths.add(art_path)
+        referenced_paths.add(meta_path)
         if art_path not in mac_sha_map:
             raise VerificationError(
                 "full_fit_artifact_missing_from_outbox",
@@ -364,6 +498,14 @@ def verify_full_fit_outbox(
         metadata_runtimes[f"artifact_meta:{model_name}"] = (
             str(rt).strip() if rt is not None and str(rt).strip() else None
         )
+
+    # 5b. Strict reference check (B2): reject ANY unreferenced stray file in outbox!
+    frozen_referenced = frozenset(referenced_paths)
+    validate_outbox_upload_scope(
+        mac_sha_map.keys(),
+        allowed_prefixes=allowed_prefixes,
+        referenced_paths=frozen_referenced,
+    )
 
     # 6. Run REAL repo validator: active8_release_training_contract.validate_release_artifact_receipts.
     try:
@@ -421,19 +563,23 @@ def verify_full_fit_outbox(
         expected_runtime=expected_producer_runtime,
     )
 
-    # 9. Emit execution_receipt.json.
+    # 9. Emit deterministic execution_receipt.json (B1 & B3).
     receipt = build_execution_receipt(
         run_mode="full_fit",
         producer_runtime=uniform_runtime,
         execution_meta=execution_meta,
         file_sha256_map=mac_sha_map,
+        request_sha256=verified_request_sha256,
         cohort_id=expected_cohort_id,
         run_id=expected_run_id,
+        knowledge_cutoff_date=expected_cutoff,
         manifest_checksum=expected_manifest_checksum,
         terminal_payload_checksum=terminal_checksum,
         producer_source_sha=contract_producer_sha,
         verification_summary={
             "terminal_path": norm_terminal_path,
+            "execution_receipt_path": execution_receipt_rel_path,
+            "request_sha256": verified_request_sha256,
             "release_models": list(expected_order),
             "contract_checksum": validated_receipts["contract_checksum"],
             "pit_receipt_sha256": expected_pit_sha,
@@ -448,14 +594,19 @@ def verify_full_fit_outbox(
     return VerifiedFullFitOutbox(
         outbox_dir=Path(outbox_dir).resolve(),
         terminal_rel_path=norm_terminal_path,
+        execution_receipt_rel_path=execution_receipt_rel_path,
         run_id=expected_run_id,
         cohort_id=expected_cohort_id,
+        knowledge_cutoff_date=expected_cutoff,
+        request_sha256=verified_request_sha256,
         manifest_checksum=expected_manifest_checksum,
         terminal_payload_checksum=terminal_checksum,
         producer_source_sha=contract_producer_sha,
         producer_runtime=uniform_runtime,
         release_models=expected_order,
         file_sha256_map=mac_sha_map,
+        allowed_gcs_prefixes=allowed_prefixes,
+        referenced_rel_paths=frozen_referenced,
         execution_receipt=receipt,
         receipt_output_path=Path(receipt_output_path).resolve() if receipt_output_path is not None else None,
     )

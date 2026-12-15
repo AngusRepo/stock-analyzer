@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Offline unit & contract tests for scripts/cloudsql/scan_sqlite_dialect.py (Card #683 / S0-4 r3)."""
+"""Offline unit & contract tests for scripts/cloudsql/scan_sqlite_dialect.py (Card #683 / S0-4 r4).
+
+N2' CI-stability contract:
+  - `TestScanSqliteDialectRealRepo` asserts ONLY structural, schema, type, and fail-closed
+    invariants on the real repo checkout — ZERO hardcoded prod table/dialect count floors and
+    ZERO assertions requiring specific prod files to retain SQLite dialects (so Stage 1
+    deletions and unrelated `main` schema changes can never false-fail GitHub CI).
+  - Exact count, dialect-category, dynamic `key_mode`, `last_row_id`, `SELECT *`, `S1-B3`
+    native-identity batching, and ratchet mutation contracts are exhaustively asserted in
+    isolated synthetic fixture repos (`TestSyntheticFullDialectAndBatchingContracts`,
+    `TestLexerFStringsAndFailClosed`, `TestBaselineRatchetFailClosedAndMutations`).
+"""
 from __future__ import annotations
 
 import contextlib
@@ -20,13 +31,20 @@ if str(CLOUDSQL_DIR) not in sys.path:
 
 import scan_sqlite_dialect as scanner  # noqa: E402
 
+VALID_KEY_MODES: frozenset[str] = frozenset(
+    {
+        "SINGLE_ALIAS",
+        "SINGLE_LEGACY_ROWID",
+        "SINGLE_WITHOUT_ROWID",
+        "UNIFORM_ALIAS",
+        "UNIFORM_LEGACY_ROWID",
+        "MIXED_KEY",
+    }
+)
+
 
 class TestScanSqliteDialectRealRepo(unittest.TestCase):
-    """Run read-only audit once against the real repo worktree and verify all S0-4 r3 contracts.
-
-    N2 contract: NEVER hardcode production source file line numbers or brittle exact totals that
-    unrelated PRs merging into `main` could shift; locate entries by file + semantic attributes.
-    """
+    """Pure structural & fail-closed invariants against the live repo checkout (zero prod-count floors)."""
 
     plan: dict
     counts: dict
@@ -37,336 +55,149 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
         cls.classifier = scanner.ImpactClassifier(REPO_ROOT)
         cls.plan, cls.counts = scanner.run_audit(REPO_ROOT)
 
-    def _rowid_hits_for(self, rel_file: str, *, code_contains: str | None = None, category: str | None = None) -> list[dict]:
-        matches = [h for h in self.plan["rowid_hits"] if h["file"] == rel_file]
-        if code_contains is not None:
-            matches = [h for h in matches if code_contains in h["code"]]
-        if category is not None:
-            matches = [h for h in matches if h["category"] == category]
-        return matches
-
-    def test_schema_catalog_replay_matches_7_domains(self) -> None:
+    def test_schema_catalog_structural_invariants_across_7_domains(self) -> None:
         sc = self.plan["schema_catalog_summary"]
-        self.assertGreaterEqual(sc["unique_tables"], 350)
-        self.assertGreaterEqual(sc["rowid_alias_tables"], 90)
-        self.assertGreaterEqual(sc["without_rowid_tables"], 6)
-        self.assertGreaterEqual(sc["legacy_rowid_tables"], 250)
+        self.assertGreater(sc["unique_tables"], 0)
+        self.assertEqual(
+            sc["rowid_alias_tables"] + sc["legacy_rowid_tables"] + sc["without_rowid_tables"],
+            sc["unique_tables"],
+        )
 
         catalog = scanner.load_table_catalog(REPO_ROOT)
-        self.assertTrue(catalog["stock_prices"]["has_rowid_alias"])
-        self.assertEqual(catalog["stock_prices"]["rowid_alias"], "id")
-        self.assertTrue(catalog["predictions"]["has_rowid_alias"])
-        self.assertTrue(catalog["paper_orders"]["has_rowid_alias"])
-        self.assertFalse(catalog["l4_portfolio_plans_v1"]["has_rowid_alias"])
-        self.assertTrue(catalog["l4_portfolio_plans_v1"]["needs_legacy_rowid"])
-        self.assertFalse(catalog["strategy_label_matrix_v4"]["has_rowid_alias"])
-        self.assertTrue(catalog["s12_replay_cold_rewards_v1"]["without_rowid"])
-        self.assertFalse(catalog["s12_replay_cold_rewards_v1"]["needs_legacy_rowid"])
+        self.assertEqual(len(catalog), sc["unique_tables"])
+        seen_domains: set[str] = set()
+        for tname, info in catalog.items():
+            self.assertEqual(info["table"], tname)
+            self.assertIsInstance(info["domains"], list)
+            self.assertTrue(info["domains"])
+            seen_domains.update(info["domains"])
+            self.assertIsInstance(info["has_rowid_alias"], bool)
+            self.assertIsInstance(info["without_rowid"], bool)
+            self.assertIsInstance(info["needs_legacy_rowid"], bool)
+            self.assertEqual(info["needs_legacy_rowid"], (not info["without_rowid"]) and (not info["has_rowid_alias"]))
+        self.assertTrue(set(scanner.DOMAINS).issubset(seen_domains))
 
-    def test_rowid_100_percent_classified_and_zero_unresolved_dynamic_f4(self) -> None:
+    def test_fail_closed_zero_unclassified_unresolved_unparsed_and_rowid_schema(self) -> None:
         rs = self.plan["rowid_summary"]
         self.assertEqual(rs["unclassified_lines"], 0)
         self.assertEqual(rs["unresolved_dynamic_lines"], 0)
         self.assertEqual(self.plan["unparsed_file_count"], 0)
+        self.assertEqual(self.counts["unparsed_file_count"], 0)
         self.assertEqual(rs["total_lines"], len(self.plan["rowid_hits"]))
-        self.assertGreaterEqual(rs["total_lines"], 175)
-        self.assertGreaterEqual(rs["total_files"], 36)
+        self.assertEqual(sum(rs["by_category"].values()), rs["total_lines"])
+
+        sql_hits = [h for h in self.plan["rowid_hits"] if h["requires_pg_rewrite"]]
+        self.assertEqual(rs["sql_rewrite_lines"], len(sql_hits))
+        self.assertEqual(sum(rs["by_key_mode"].values()), rs["sql_rewrite_lines"])
 
         for hit in self.plan["rowid_hits"]:
             self.assertIn(hit["category"], scanner.VALID_ROWID_CATEGORIES)
             self.assertNotEqual(hit["category"], "unclassified")
+            self.assertIsInstance(hit["line"], int)
+            self.assertGreater(hit["line"], 0)
             self.assertTrue(hit["pg_rewrite_sql"], f"Empty pg_rewrite_sql on {hit['file']}:{hit['line']}")
             self.assertFalse(hit["file"].startswith("scripts/cloudsql/"))
             self.assertFalse(scanner.is_test_path(hit["file"]), f"Test path leaked: {hit['file']}")
             self.assertIsInstance(hit["native_identity_hit"], bool)
             self.assertTrue(hit["cd_units"])
             if hit["requires_pg_rewrite"]:
-                self.assertNotEqual(hit["key_mode"], "UNRESOLVED", f"Unresolved dynamic hit: {hit['file']}:{hit['line']}")
+                self.assertIn(hit["key_mode"], VALID_KEY_MODES, f"Invalid key_mode on {hit['file']}:{hit['line']}")
                 self.assertTrue(hit["target_tables"], f"Empty target_tables on {hit['file']}:{hit['line']}")
                 for entry in hit["target_tables"]:
-                    self.assertIn("table", entry)
+                    self.assertTrue(entry["table"])
+                    self.assertIn("domain", entry)
                     self.assertIn("rowid_alias", entry)
-                    self.assertIn("has_rowid_alias", entry)
-                    self.assertIn("without_rowid", entry)
+                    self.assertIsInstance(entry["has_rowid_alias"], bool)
+                    self.assertIsInstance(entry["without_rowid"], bool)
 
-        # F4 dynamic resolutions (located semantically, 0 hardcoded prod line numbers)
-        oof_hits = self._rowid_hits_for("ml-controller/services/oof_storage_archive.py", category="keyset_cursor")
-        self.assertTrue(oof_hits)
-        oof = oof_hits[0]
-        self.assertEqual(oof["key_mode"], "UNIFORM_LEGACY_ROWID")
-        self.assertTrue(
-            {"active8_oof_predictions", "allocator_ev_oof_snapshots", "l4_oof_predictions"}.issubset(
-                {e["table"] for e in oof["target_tables"]}
-            )
-        )
-        self.assertFalse(oof["has_rowid_alias"])
+    def test_last_row_id_select_star_and_a3_ratchet_schema_consistency(self) -> None:
+        # last_row_id structural consistency
+        lri_hits = self.plan["last_row_id_hits"]
+        ls = self.plan["last_row_id_summary"]
+        self.assertEqual(ls["total_lines"], len(lri_hits))
+        self.assertEqual(ls["sql_rewrite_lines"], sum(1 for h in lri_hits if h["requires_pg_rewrite"]))
+        for h in lri_hits:
+            self.assertTrue(h["file"])
+            self.assertGreater(h["line"], 0)
+            self.assertTrue(h["pg_rewrite_plan"])
+            self.assertIsInstance(h["native_identity_hit"], bool)
+            self.assertTrue(h["cd_units"])
 
-        wf_hits = self._rowid_hits_for("ml-controller/routers/walk_forward.py", code_contains="rowid>?")
-        self.assertTrue(wf_hits)
-        self.assertEqual(wf_hits[0]["key_mode"], "UNIFORM_LEGACY_ROWID")
-        self.assertGreaterEqual(len(wf_hits[0]["target_tables"]), 3)
+        # Ratchet metrics schema & non-negative int invariant across all 19 RATCHET_KEYS
+        rm = self.counts["ratchet_metrics"]
+        self.assertEqual(set(rm.keys()), set(scanner.RATCHET_KEYS))
+        for key in scanner.RATCHET_KEYS:
+            self.assertIs(type(rm[key]), int, f"Non-int ratchet metric {key}={rm[key]!r}")
+            self.assertGreaterEqual(rm[key], 0)
 
-        rms_hits = self._rowid_hits_for("worker/src/lib/retentionMarketScan.ts", code_contains=".rowid NOT IN")
-        self.assertTrue(rms_hits)
-        rms = rms_hits[0]
-        self.assertEqual(rms["key_mode"], "UNIFORM_ALIAS")
-        self.assertTrue(rms["has_rowid_alias"])
-        self.assertEqual(rms["rowid_alias_column"], "id")
-        self.assertTrue(
-            {"stock_prices", "technical_indicators", "chip_data", "margin_data"}.issubset(
-                {e["table"] for e in rms["target_tables"]}
-            )
-        )
-
-        # dataReadiness.ts unlessInserted serves BOTH alias AND non-alias canonical tables -> MIXED_KEY
-        dr_hits = self._rowid_hits_for(
-            "worker/src/monitoring/dataReadiness.ts",
-            code_contains="SELECT MAX(rowid)",
-            category="order_by_rowid_desc_latest",
-        )
-        self.assertTrue(dr_hits)
-        dr = dr_hits[0]
-        self.assertEqual(dr["key_mode"], "MIXED_KEY")
-        dr_tables = {e["table"] for e in dr["target_tables"]}
-        self.assertTrue({"stock_prices", "chip_data", "technical_indicators", "canonical_market_daily"}.issubset(dr_tables))
-        self.assertIn("MIXED_KEY", dr["pg_rewrite_sql"])
-
-        # retentionExactRows.ts serves both alias and non-alias tables -> MIXED_KEY; CTE `candidates` never collides
-        rer_hits = self._rowid_hits_for("worker/src/lib/retentionExactRows.ts", code_contains="__cursor_key")
-        self.assertTrue(rer_hits)
-        rer = rer_hits[0]
-        self.assertEqual(rer["key_mode"], "MIXED_KEY")
-        self.assertGreaterEqual(len(rer["target_tables"]), 20)
-        self.assertTrue(any(e["has_rowid_alias"] for e in rer["target_tables"]))
-        self.assertTrue(any(not e["has_rowid_alias"] for e in rer["target_tables"]))
-        self.assertIn("keyColumn", rer["pg_rewrite_sql"])
-        self.assertNotEqual(rer["target_table"], "candidates")
-
-        # legacyHotDataRetirement.ts `'rowid',` resolves directly to allocator_ev_feature_snapshot_staging
-        lhdr_hits = self._rowid_hits_for("worker/src/lib/legacyHotDataRetirement.ts", code_contains="'rowid'")
-        self.assertTrue(lhdr_hits)
-        lhdr = lhdr_hits[0]
-        self.assertEqual(lhdr["category"], "where_rowid_lookup")
-        self.assertEqual(lhdr["target_table"], "allocator_ev_feature_snapshot_staging")
-        self.assertEqual(lhdr["key_mode"], "SINGLE_LEGACY_ROWID")
-
-        # B2 SA blocker annotated on finlab_backfill_runs MAX(rowid)
-        ds_hits = self._rowid_hits_for("worker/src/monitoring/dataSources.ts", code_contains="finlab_backfill_runs")
-        self.assertTrue(ds_hits)
-        self.assertEqual(ds_hits[0]["target_table"], "finlab_backfill_runs")
-        self.assertIn("B2", ds_hits[0]["pg_rewrite_sql"])
-
-        # Concrete single-table spot checks
-        rec_hits = self._rowid_hits_for("worker/src/lib/recommendationConfidence.ts", category="order_by_rowid_desc_latest")
-        self.assertTrue(rec_hits)
-        self.assertEqual(rec_hits[0]["target_table"], "l4_portfolio_plans_v1")
-        self.assertFalse(rec_hits[0]["has_rowid_alias"])
-
-        dqm_hits = self._rowid_hits_for("worker/src/lib/dataQualityMonitor.ts", category="where_rowid_lookup")
-        self.assertTrue(dqm_hits)
-        self.assertEqual(dqm_hits[0]["target_table"], "stock_prices")
-        self.assertTrue(dqm_hits[0]["has_rowid_alias"])
-        self.assertTrue(dqm_hits[0]["native_identity_hit"])
-
-        # Local SQLite files
-        ra_hits = self._rowid_hits_for("ml-controller/services/retention_archive.py")
-        self.assertTrue(ra_hits)
-        self.assertTrue(all(h["category"] == "local_sqlite" and not h["requires_pg_rewrite"] for h in ra_hits))
-        rhk_hits = self._rowid_hits_for("ml-controller/services/retention_history_keys.py")
-        self.assertTrue(rhk_hits)
-        self.assertTrue(all(h["category"] == "local_sqlite" for h in rhk_hits))
-
-    def test_last_row_id_and_stage1_sa_blockers_b2_b4(self) -> None:
-        hits = self.plan["last_row_id_hits"]
-        self.assertGreaterEqual(len(hits), 5)
-        by_file = {h["file"]: h for h in hits}
-
-        self.assertEqual(by_file["worker/src/routes/other.ts"]["category"], "meta_last_row_id")
-        self.assertEqual(by_file["worker/src/routes/other.ts"]["target_table"], "chat_sessions")
-
-        pst = by_file["worker/src/lib/paperSellTransaction.ts"]
-        self.assertEqual(pst["category"], "sql_last_insert_rowid")
-        self.assertEqual(pst["target_table"], "paper_orders")
-        self.assertTrue(pst["native_identity_hit"])
-        self.assertIn("B4", pst["pg_rewrite_plan"])
-        self.assertIn("batch", pst["pg_rewrite_plan"].lower())
-
-        blockers = {b["id"]: b for b in self.plan["stage1_sa_blockers"]}
-        self.assertIn("B2", blockers)
-        self.assertIn("B4", blockers)
-
-    def test_a3_completeness_f2_f5_n1_s1_s3(self) -> None:
         a3 = self.plan["a3_dialect_refresh"]
-        dc = a3["dedup_counts"]
+        for key in scanner.ALL_A3_KEYS:
+            self.assertEqual(a3["dedup_counts"][key], rm[key])
+            self.assertGreaterEqual(a3["dedup_file_counts"][key], 0)
+            self.assertIn(key, a3["pg_rewrite_guidance"])
+            self.assertTrue(a3["pg_rewrite_guidance"][key])
 
-        # F2: fragmented SQL & expanded patterns
-        self.assertGreaterEqual(dc["indexed_by"], 36)
-        self.assertGreaterEqual(dc["insert_or_replace"], 25)
-        self.assertGreaterEqual(dc["insert_or_ignore"], 60)
-        self.assertGreaterEqual(dc["group_concat"], 6)
-        self.assertGreaterEqual(dc["ifnull"], 1)
-        self.assertGreaterEqual(dc["typeof"], 1)
-        self.assertGreaterEqual(dc["sum_bool_heuristic"], 3)
-        self.assertGreaterEqual(dc["sqlite_master_pragma"], 75)
-        self.assertGreaterEqual(dc["glob"], 7)
-        self.assertGreaterEqual(dc["json_funcs"], 1000)
-        self.assertGreaterEqual(dc["date_funcs"], 750)
-
-        # Verify specific F2 sites
-        pragma_files = {h["file"] for h in a3["locations"]["sqlite_master_pragma"]}
-        self.assertIn("ml-controller/services/model_pool_registry_view.py", pragma_files)
-        self.assertIn("ml-controller/services/paired_nav_review_store.py", pragma_files)
-
-        glob_files = {h["file"] for h in a3["locations"]["glob"]}
-        self.assertIn("tools/compare_l1_l15_semantic_versions.ts", glob_files)
-        self.assertIn("tools/replay_l1_l15_v5_evidence.ts", glob_files)
-
-        ifnull_files = {h["file"] for h in a3["locations"]["ifnull"]}
-        self.assertIn("worker/src/monitoring/schedulerTickets.ts", ifnull_files)
-
-        gc_files = {h["file"] for h in a3["locations"]["group_concat"]}
-        self.assertIn("tools/finlab_rights_adjustment.py", gc_files)
-
-        # F2 + F5: extended json_* and -> / ->> operators (kills CR M5 mutation!)
-        jb = a3["json_funcs_breakdown"]
-        self.assertGreaterEqual(jb["json_arrow_ops_count"], 4)
-        arrow_files = {h["file"] for h in jb["json_arrow_ops_locations"]}
-        self.assertTrue(
-            {"worker/src/lib/alphaModelRoster.ts", "worker/src/monitoring/modelRoster.ts", "worker/src/monitoring/opb.ts"}.issubset(
-                arrow_files
-            )
-        )
-        ext = jb["extended_json_fn_counts"]
-        self.assertGreaterEqual(ext.get("json_set", 0), 20)
-        self.assertGreaterEqual(ext.get("json_remove", 0), 4)
-        self.assertGreaterEqual(ext.get("json_array", 0), 4)
-        self.assertGreaterEqual(ext.get("json_insert", 0), 1)
-        self.assertGreaterEqual(ext.get("json", 0), 40)
-
-        # F5 + N1: scalar MAX/MIN excludes Python f-string code `{min(a, b)}` (gnn_training.py)
-        self.assertGreaterEqual(dc["scalar_max_min"], 35)
-        scalar_files = {h["file"] for h in a3["locations"]["scalar_max_min"]}
-        self.assertIn("worker/src/lib/intradayPortfolioRisk.ts", scalar_files)
-        self.assertIn("ml-controller/services/broker_execution_repository.py", scalar_files)
-        self.assertIn("worker/src/lib/allocatorEvDailyLifecycle.ts", scalar_files)
-        self.assertNotIn("ml-service/app/feature_selection.py", scalar_files)
-        self.assertNotIn("ml-controller/services/gnn_training.py", scalar_files)
-
-        self.assertGreaterEqual(dc["instr_func"], 10)
-        instr_files = {h["file"] for h in a3["locations"]["instr_func"]}
-        self.assertIn("worker/src/lib/pendingBuyOrchestrator.ts", instr_files)
-        self.assertIn("worker/src/lib/premarketReadinessTickets.ts", instr_files)
-
-        self.assertGreaterEqual(dc["changes_func"], 2)
-        changes_by_file = {h["file"]: h for h in a3["locations"]["changes_func"]}
-        self.assertEqual(changes_by_file["worker/src/lib/retentionSourceRelease.ts"]["target_db"], "d1_and_pg")
-        self.assertEqual(changes_by_file["ml-controller/services/native_paper_sandbox.py"]["target_db"], "local_sqlite")
-
-        self.assertGreaterEqual(dc["cast_as_real"], 18)
-        cast_files = {h["file"] for h in a3["locations"]["cast_as_real"]}
-        self.assertIn("worker/src/lib/riskChecks/p7Streak.ts", cast_files)
-        self.assertIn("worker/src/lib/adaptiveEngine.ts", cast_files)
-        self.assertIn("worker/src/lib/postExit.ts", cast_files)
-
-        # F5 + N1 + S3: LIKE catches trailing f-string interpolation (`mk4_large_trader_prune.py`) AND
-        # verifies BOTH ASCII-literal (`needs_ilike=True`), dynamic `?` (`needs_ilike=True`), and non-ASCII (`False`)
-        self.assertGreaterEqual(dc["like_op"], 105)
+        # LIKE summary consistency & per-site needs_ilike contract
+        lsum = a3["like_summary"]
+        self.assertEqual(lsum["total"], a3["dedup_counts"]["like_op"])
+        self.assertEqual(lsum["needs_ilike_count"] + lsum["keep_like_count"], lsum["total"])
         like_locs = a3["locations"]["like_op"]
-        self.assertEqual(len(like_locs), dc["like_op"])
+        self.assertEqual(len(like_locs), lsum["total"])
         for loc in like_locs:
             self.assertIsInstance(loc["needs_ilike"], bool)
             self.assertTrue(loc["ilike_reason"])
-        self.assertTrue(
-            any(h["file"] == "tools/d1/mk4_large_trader_prune.py" and h["needs_ilike"] is True for h in like_locs)
-        )
-        self.assertTrue(
-            any(h["file"] == "worker/src/routes/other.ts" and h["needs_ilike"] is False for h in like_locs)
-        )
-        self.assertTrue(
-            any(h["file"] == "worker/src/routes/stocks.ts" and h["needs_ilike"] is True for h in like_locs)
-        )
-        # S3: literal ASCII LIKE pattern MUST be classified needs_ilike=True (kills CR mutation MC!)
-        self.assertTrue(
-            any(
-                h["file"] == "ml-controller/services/fusion_market_context.py"
-                and h["pattern"] == "'finlab.%'"
-                and h["needs_ilike"] is True
-                for h in like_locs
-            )
-        )
+            self.assertIn(loc["target_db"], {"d1_and_pg", "local_sqlite"})
 
-        # S1: verify exact zero-drift line numbers on TS files containing regex quotes/backticks
-        # (dynamically compare reported line against actual file line content — no hardcoded line numbers!)
-        smg_lines = (REPO_ROOT / "worker/src/lib/strategyMiningGateway.ts").read_text(encoding="utf-8").splitlines()
-        smg_sel = [
-            h
-            for h in self.plan["select_star_legacy_rowid"]["explicit_hits"]
-            if h["file"] == "worker/src/lib/strategyMiningGateway.ts"
-        ]
-        self.assertTrue(smg_sel)
-        self.assertIn("SELECT *", smg_lines[smg_sel[0]["line"] - 1])
+        # Phase 1 comparison rows all carry non-empty explanations
+        self.assertEqual(len(a3["phase1_comparison"]), len(scanner.PHASE1_899E4B5E_BASELINE))
+        for row in a3["phase1_comparison"]:
+            self.assertTrue(row["delta_explanation"])
 
-        smg_instr = [h for h in a3["locations"]["instr_func"] if h["file"] == "worker/src/lib/strategyMiningGateway.ts"]
-        self.assertTrue(smg_instr)
-        self.assertIn("instr(", smg_lines[smg_instr[0]["line"] - 1])
-
-        sfb_lines = (REPO_ROOT / "tools/screener_funnel_universe_backfill.ts").read_text(encoding="utf-8").splitlines()
-        sfb_sm = [
-            h
-            for h in a3["locations"]["sqlite_master_pragma"]
-            if h["file"] == "tools/screener_funnel_universe_backfill.ts"
-        ]
-        self.assertTrue(sfb_sm)
-        self.assertIn("sqlite_master", sfb_lines[sfb_sm[0]["line"] - 1])
-
-        # Select * B5 exact rule
+        # SELECT * adapter recommendation contract
         ss = self.plan["select_star_legacy_rowid"]
         self.assertEqual(ss["recommendation"]["decision"], "STRIP_UNPROJECTED_LEGACY_ROWID_IN_STAGE1_ADAPTER")
         self.assertIn("original unaliased column name", ss["recommendation"]["exact_rule"])
+        self.assertEqual(ss["explicit_select_star_count"], len(ss["explicit_hits"]))
+        self.assertEqual(ss["dynamic_select_star_count"], len(ss["dynamic_hits"]))
 
-    def test_stage1_pr_batching_includes_a3_native_identity_f3(self) -> None:
+        # Dynamic line-bounds self-consistency on any reported TS locations (never requires a specific file!)
+        for loc in a3["locations"]["instr_func"][:10]:
+            p = REPO_ROOT / loc["file"]
+            self.assertTrue(p.is_file())
+            file_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            self.assertTrue(1 <= loc["line"] <= len(file_lines))
+            self.assertRegex(file_lines[loc["line"] - 1], re.compile(r"\binstr\s*\(", re.IGNORECASE))
+
+    def test_stage1_pr_batching_internal_consistency_and_zero_own_impact(self) -> None:
         batches = self.plan["stage1_pr_batching"]
-        self.assertGreaterEqual(batches["total_new_grants_required"], 1)
-        by_id = {b["batch_id"]: b for b in batches["batches"]}
+        batch_list = batches["batches"]
+        by_id = {b["batch_id"]: b for b in batch_list}
 
-        s1_b3_files = {f["file"] for f in by_id["S1-B3-consolidated-native-identity"]["files"]}
-        self.assertGreater(len(s1_b3_files), 15)
-        expected_in_s1_b3 = {
-            "worker/src/lib/dataDomainRegistry.ts",
-            "worker/src/lib/dataQualityMonitor.ts",
-            "worker/src/lib/l4AccountReward.ts",
-            "worker/src/lib/paperSellTransaction.ts",
-            "worker/src/lib/stockIdentityMarketBridge.ts",
-            "worker/src/lib/riskChecks/p7Streak.ts",
-            "worker/src/lib/l4EntryContinuation.ts",
-            "worker/src/lib/datasetSnapshots.ts",
-            "worker/src/lib/intradayPortfolioRisk.ts",
-            "worker/src/lib/alphaModelRoster.ts",
-            "worker/src/lib/pendingBuyOrchestrator.ts",
-            "worker/src/lib/postExit.ts",
-            "ml-controller/services/paired_native_prestart.py",
-            "ml-controller/services/paired_nav_cold.py",
-            "ml-controller/services/paired_nav_lifecycle.py",
-            "ml-controller/services/paired_nav_schema.py",
-            "ml-controller/services/paired_nav_unobserved.py",
-        }
-        self.assertTrue(expected_in_s1_b3.issubset(s1_b3_files), f"Missing from S1-B3: {expected_in_s1_b3 - s1_b3_files}")
-
-        local_ni = {f["file"]: f for f in batches["local_sqlite_native_identity_excluded"]["files"]}
-        self.assertTrue(
-            {
-                "ml-controller/services/native_paper_bootstrap.py",
-                "ml-controller/services/native_paper_sandbox.py",
-                "ml-controller/services/native_paper_state.py",
-            }.issubset(local_ni)
+        self.assertEqual(
+            batches["total_new_grants_required"],
+            sum(1 for b in batch_list if b["new_grant"]),
         )
-        for info in local_ni.values():
-            self.assertEqual(info["target_db"], "local_sqlite")
+        s1_b3 = by_id["S1-B3-consolidated-native-identity"]
+        self.assertEqual(batches["native_identity_mandatory_file_count"], len(s1_b3["files"]))
+        self.assertEqual(s1_b3["new_grant"], len(s1_b3["files"]) > 0)
 
-        ss_cond = batches["select_star_native_identity_conditional"]
-        self.assertGreaterEqual(ss_cond["total_select_star_native_identity_files"], 14)
-        self.assertIn("S1-B3", ss_cond["rule"])
+        # No local_sqlite file may appear in any active Stage 1 batch; S1-B3 holds ONLY native_identity files
+        for b in batch_list:
+            self.assertEqual(b["file_count"], len(b["files"]))
+            for item in b["files"]:
+                self.assertNotEqual(item["target_db"], "local_sqlite", f"local_sqlite leaked into {b['batch_id']}: {item['file']}")
+                if b["batch_id"] == "S1-B3-consolidated-native-identity":
+                    self.assertTrue(item["native_identity_hit"], f"Non-NI file in S1-B3: {item['file']}")
+                else:
+                    self.assertFalse(item["native_identity_hit"], f"NI file leaked into {b['batch_id']}: {item['file']}")
 
+        for item in batches["local_sqlite_native_identity_excluded"]["files"]:
+            self.assertEqual(item["target_db"], "local_sqlite")
+            self.assertTrue(item["native_identity_hit"])
+
+        self.assertIn("S1-B3", batches["select_star_native_identity_conditional"]["rule"])
+
+        # S0-4 deliverables themselves MUST hit 0 CD units & 0 native identity
         for own_file in (
             "scripts/cloudsql/scan_sqlite_dialect.py",
             "scripts/cloudsql/tests/test_scan_sqlite_dialect.py",
@@ -375,8 +206,345 @@ class TestScanSqliteDialectRealRepo(unittest.TestCase):
             self.assertEqual(self.classifier.cd_units_for(own_file), ["none"])
 
 
+class TestSyntheticFullDialectAndBatchingContracts(unittest.TestCase):
+    """Exhaustive exact-count & classification contracts on an isolated synthetic fixture repo (immune to `main` drift)."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_s0_4_full_fixture_"))
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+        # 7 domain schema files covering rowid-alias, legacy_rowid, and WITHOUT ROWID
+        schemas_dir = self.tmp_dir / "worker" / "domain-schemas"
+        schemas_dir.mkdir(parents=True)
+        (schemas_dir / "learning.sql").write_text(
+            """
+            CREATE TABLE predictions (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT);
+            CREATE TABLE active8_oof_predictions (cohort_id TEXT, prediction_date TEXT, val REAL, PRIMARY KEY (cohort_id, prediction_date));
+            CREATE TABLE allocator_ev_oof_snapshots (cohort_id TEXT, snapshot_date TEXT, val REAL, PRIMARY KEY (cohort_id, snapshot_date));
+            CREATE TABLE l4_oof_predictions (cohort_id TEXT, prediction_date TEXT, val REAL, PRIMARY KEY (cohort_id, prediction_date));
+            CREATE TABLE allocator_ev_feature_snapshot_staging (run_id TEXT, stock_id TEXT, PRIMARY KEY (run_id, stock_id));
+            CREATE TABLE s12_replay_cold_rewards_v1 (k TEXT PRIMARY KEY, val REAL) WITHOUT ROWID;
+            """,
+            encoding="utf-8",
+        )
+        (schemas_dir / "market.sql").write_text(
+            """
+            CREATE TABLE stock_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT, date TEXT, close REAL);
+            CREATE TABLE chip_data (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, date TEXT);
+            CREATE TABLE technical_indicators (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT, date TEXT);
+            CREATE TABLE margin_data (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT, date TEXT);
+            CREATE TABLE canonical_market_daily (symbol TEXT, date TEXT, close REAL, PRIMARY KEY (symbol, date));
+            """,
+            encoding="utf-8",
+        )
+        (schemas_dir / "paper.sql").write_text(
+            """
+            CREATE TABLE paper_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, price REAL);
+            CREATE TABLE l4_portfolio_plans_v1 (plan_id TEXT PRIMARY KEY, payload_json TEXT);
+            """,
+            encoding="utf-8",
+        )
+        (schemas_dir / "ops.sql").write_text(
+            """
+            CREATE TABLE finlab_backfill_runs (run_id TEXT PRIMARY KEY, status TEXT);
+            CREATE TABLE scheduler_execution_tickets_v1 (ticket_id TEXT PRIMARY KEY, last_summary TEXT);
+            """,
+            encoding="utf-8",
+        )
+        (schemas_dir / "core.sql").write_text(
+            "CREATE TABLE chat_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);\n",
+            encoding="utf-8",
+        )
+        (schemas_dir / "execution.sql").write_text(
+            "CREATE TABLE broker_execution_events (event_id TEXT PRIMARY KEY, filled_shares INTEGER);\n",
+            encoding="utf-8",
+        )
+        (schemas_dir / "research.sql").write_text(
+            "CREATE TABLE backtest_results (id INTEGER PRIMARY KEY AUTOINCREMENT, run_date TEXT);\n",
+            encoding="utf-8",
+        )
+
+        # Create synthetic production source files exercising EVERY dialect category & dynamic key_mode
+        (self.tmp_dir / "worker" / "src" / "lib" / "riskChecks").mkdir(parents=True)
+        (self.tmp_dir / "worker" / "src" / "monitoring").mkdir(parents=True)
+        (self.tmp_dir / "worker" / "src" / "routes").mkdir(parents=True)
+        (self.tmp_dir / "ml-controller" / "services").mkdir(parents=True)
+        (self.tmp_dir / "ml-service" / "app").mkdir(parents=True)
+
+        # 1. Dynamic UNIFORM_LEGACY_ROWID (`oof_storage_archive.py`)
+        (self.tmp_dir / "ml-controller" / "services" / "oof_storage_archive.py").write_text(
+            """
+TABLES = {
+    'active8_oof_predictions': 'prediction_date',
+    'allocator_ev_oof_snapshots': 'snapshot_date',
+    'l4_oof_predictions': 'prediction_date',
+}
+def step(query, table, day):
+    return query(f'SELECT rowid AS _archive_rowid, * FROM {table} WHERE cohort_id=? AND {day}<? AND rowid>? ORDER BY rowid LIMIT ?')
+""",
+            encoding="utf-8",
+        )
+
+        # 2. Dynamic UNIFORM_ALIAS (`retentionArchiveOnly.ts` + `retentionMarketScan.ts`) & MIXED_KEY (`retentionExactRows.ts`)
+        (self.tmp_dir / "worker" / "src" / "lib" / "retentionArchiveOnly.ts").write_text(
+            """
+function tableSource(d: string, table: string, col: string) {
+  return { fromSql: table, keyExpression: `${table}.rowid`, deleteTable: table, deleteKeyColumn: 'rowid' }
+}
+function marketSource(table: string, key: string) { return tableSource('market', table, 'date') }
+export const POLICY_CONFIGS = {
+  m: [marketSource('stock_prices', 'stock_id'), marketSource('chip_data', 'symbol'), marketSource('technical_indicators', 'stock_id'), marketSource('margin_data', 'stock_id')],
+  l: [tableSource('learning', 'predictions', 'prediction_date'), tableSource('learning', 'active8_oof_predictions', 'prediction_date')],
+}
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "lib" / "retentionMarketScan.ts").write_text(
+            """
+export function recentMarketRowsArchiveScan(table: string, key: string): string {
+  return `${table}.${key} IS NOT NULL AND ${table}.rowid NOT IN (SELECT protected.rowid FROM ${table} protected)`
+}
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "lib" / "retentionExactRows.ts").write_text(
+            """
+export async function deleteRows(db: any, source: any, table: string) {
+  if (!source.deleteTable || source.deleteKeyColumn !== 'rowid') return 0
+  return db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT row_key FROM matched) RETURNING rowid AS deleted_key`).all()
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 3. Dynamic MIXED_KEY in monitoring (`dataReadiness.ts` + `dataSources.ts` with B2 finlab_backfill_runs)
+        (self.tmp_dir / "worker" / "src" / "monitoring" / "dataReadiness.ts").write_text(
+            """
+export async function unlessInserted(db: any, memo: any, table: string) {
+  return db.prepare(`SELECT MAX(rowid) AS mark FROM ${table}`).first()
+}
+async function latestDateStats(db: any, memo: any, table: 'stock_prices' | 'chip_data' | 'technical_indicators') {
+  return unlessInserted(db, memo, table)
+}
+export async function canonicalCheck(db: any, memo: any) {
+  return unlessInserted(db, memo, 'canonical_market_daily')
+}
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "monitoring" / "dataSources.ts").write_text(
+            """
+export async function gapFill(db: any) {
+  return db.prepare(`SELECT run_id FROM finlab_backfill_runs WHERE rowid = (SELECT MAX(rowid) FROM finlab_backfill_runs)`).first()
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 4. Single-table rowid + B4 last_insert_rowid + meta.last_row_id + legacyHotDataRetirement single table
+        (self.tmp_dir / "worker" / "src" / "lib" / "legacyHotDataRetirement.ts").write_text(
+            """
+export async function drain(db: any) {
+  return deleteLegacyCutoverRows(
+    db,
+    'allocator_ev_feature_snapshot_staging',
+    'rowid',
+    [1, 2],
+  )
+}
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "lib" / "paperSellTransaction.ts").write_text(
+            """
+export const SQL = `INSERT INTO paper_settlements (order_id) VALUES (last_insert_rowid())`
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "routes" / "other.ts").write_text(
+            """
+export async function createChat(db: any) {
+  const res = await db.prepare('INSERT INTO chat_sessions (title) VALUES (?)').bind('hi').run()
+  return res.meta?.last_row_id
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 5. All 16 A3 categories across D1 & local_sqlite files
+        (self.tmp_dir / "worker" / "src" / "lib" / "riskChecks" / "p7Streak.ts").write_text(
+            """
+export const Q1 = `
+  SELECT GROUP_CONCAT(DISTINCT symbol),
+         SUM(close > 0),
+         CAST(json_extract(payload_json, '$.x') AS REAL),
+         CAST(close AS REAL)
+    FROM stock_prices INDEXED BY idx_sp
+   WHERE instr(symbol, 'TW') > 0
+     AND date(date) >= time('now', '+8 hours')
+     AND unixepoch('now') > 0
+`
+export const Q2 = `SELECT payload_json -> '$.model_order', payload_json ->> '$.v' FROM l4_portfolio_plans_v1`
+export const Q3 = `UPDATE l4_portfolio_plans_v1 SET payload_json = json_set(payload_json, '$.k', json_array(1, 2)), x = json_insert(payload_json, '$.b', json_remove(payload_json, '$.c')), y = json('{"a":1}')`
+""",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "worker" / "src" / "lib" / "dialectsMisc.ts").write_text(
+            """
+export const A = `INSERT OR REPLACE INTO finlab_backfill_runs (run_id, status) VALUES (?, ?)`
+export const B = `INSERT OR IGNORE INTO stock_prices (stock_id, date, close) VALUES (?, ?, ?)`
+export const C = `SELECT IFNULL(status, ''), typeof(status) FROM finlab_backfill_runs WHERE run_id GLOB 'r-*'`
+export const D = `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'abc%' AND name NOT LIKE '%.%' AND LOWER(name) LIKE 'foo%' AND name LIKE ?`
+export const E = `UPDATE broker_execution_events SET filled_shares = MAX(filled_shares, ?), extra = MIN(10, MAX(0, filled_shares))`
+export const F = `INSERT INTO finlab_backfill_runs (run_id, status) VALUES ('r', CASE WHEN changes()=1 THEN 'ok' ELSE 'err' END)`
+export const G = `SELECT * FROM l4_portfolio_plans_v1`
+export const H = `SELECT COUNT(*) FROM l4_portfolio_plans_v1`
+export const I = `SELECT id FROM stock_prices WHERE rowid = ?`
+""",
+            encoding="utf-8",
+        )
+        # Non-SQL formula label in ml-service MUST NOT be counted as scalar_max_min; Python f-strings tested too
+        (self.tmp_dir / "ml-service" / "app" / "feature_selection.py").write_text(
+            """
+def label(a, b):
+    source = "max(dynamic_embargo,label_horizon_days)"
+    msg = f"epoch={min(a, b)} done"
+    pred = f'category LIKE {q("%" + a + "%")}'
+    return source, msg, pred
+""",
+            encoding="utf-8",
+        )
+        # Local-SQLite native-identity file (`native_paper_sandbox.py` is in LOCAL_SQLITE_FILES)
+        (self.tmp_dir / "ml-controller" / "services" / "native_paper_sandbox.py").write_text(
+            """
+import sqlite3
+class PrivatePaperStore:
+    def run(self):
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("SELECT changes()")
+        return self.db.execute("SELECT 1").lastrowid
+""",
+            encoding="utf-8",
+        )
+        # D1-path Python file using PRAGMA (`paired_nav_schema.py`)
+        (self.tmp_dir / "ml-controller" / "services" / "paired_nav_schema.py").write_text(
+            """
+def verify(query):
+    return query("SELECT name, sql FROM sqlite_master WHERE type='table'")
+""",
+            encoding="utf-8",
+        )
+
+    def test_exact_a3_f5_rowid_keymodes_last_row_id_select_star_and_s1_b3_batching(self) -> None:
+        plan, counts = scanner.run_audit(self.tmp_dir)
+        rm = counts["ratchet_metrics"]
+        a3 = plan["a3_dialect_refresh"]
+
+        # Zero fail-closed anomalies
+        self.assertEqual(plan["rowid_summary"]["unclassified_lines"], 0)
+        self.assertEqual(plan["rowid_summary"]["unresolved_dynamic_lines"], 0)
+        self.assertEqual(plan["unparsed_file_count"], 0)
+
+        # Exact counts across ALL 16 A3/F5 categories in synthetic fixture
+        self.assertEqual(rm["indexed_by"], 1)
+        self.assertEqual(rm["insert_or_replace"], 1)
+        self.assertEqual(rm["insert_or_ignore"], 1)
+        self.assertEqual(rm["group_concat"], 1)
+        self.assertEqual(rm["ifnull"], 1)
+        self.assertEqual(rm["typeof"], 1)
+        self.assertEqual(rm["sum_bool_heuristic"], 1)
+        self.assertEqual(rm["sqlite_master_pragma"], 3)  # dialectsMisc + native_paper_sandbox + paired_nav_schema
+        self.assertEqual(rm["glob"], 1)
+        # json_extract(1) + ->(1) + ->>(1) + json_set(1) + json_array(1) + json_insert(1) + json_remove(1) + json(1) = 8
+        self.assertEqual(rm["json_funcs"], 8)
+        self.assertEqual(a3["json_funcs_breakdown"]["json_arrow_ops_count"], 2)
+        ext = a3["json_funcs_breakdown"]["extended_json_fn_counts"]
+        self.assertEqual(ext["json_set"], 1)
+        self.assertEqual(ext["json_insert"], 1)
+        self.assertEqual(ext["json_remove"], 1)
+        self.assertEqual(ext["json_array"], 1)
+        self.assertEqual(ext["json"], 1)
+        # date(1) + time(1) + unixepoch(1) = 3
+        self.assertEqual(rm["date_funcs"], 3)
+        # MAX(filled_shares, ?) + MIN(10, MAX(0, filled_shares)) + MAX(0, filled_shares) = 3 (excludes feature_selection non-SQL + f-string {min(a,b)})
+        self.assertEqual(rm["scalar_max_min"], 3)
+        self.assertEqual(rm["instr_func"], 1)
+        self.assertEqual(rm["changes_func"], 2)  # dialectsMisc (d1_and_pg) + native_paper_sandbox (local_sqlite)
+        changes_by_file = {h["file"]: h for h in a3["locations"]["changes_func"]}
+        self.assertEqual(changes_by_file["worker/src/lib/dialectsMisc.ts"]["target_db"], "d1_and_pg")
+        self.assertEqual(changes_by_file["ml-controller/services/native_paper_sandbox.py"]["target_db"], "local_sqlite")
+        # CAST(json_extract(...) AS REAL) + CAST(close AS REAL) = 2
+        self.assertEqual(rm["cast_as_real"], 2)
+        # dialectsMisc (4: 'abc%' True, '%.%' False, LOWER 'foo%' False, '?' True) + feature_selection trailing f-string (1: True) = 5
+        self.assertEqual(rm["like_op"], 5)
+        self.assertEqual(a3["like_summary"], {"total": 5, "needs_ilike_count": 3, "keep_like_count": 2})
+
+        # Verify ALL dynamic key_modes (F4) cleanly resolved
+        by_file_rowid = {}
+        for h in plan["rowid_hits"]:
+            by_file_rowid.setdefault(h["file"], []).append(h)
+
+        self.assertEqual(by_file_rowid["ml-controller/services/oof_storage_archive.py"][0]["key_mode"], "UNIFORM_LEGACY_ROWID")
+        self.assertEqual(len(by_file_rowid["ml-controller/services/oof_storage_archive.py"][0]["target_tables"]), 3)
+        self.assertEqual(by_file_rowid["worker/src/lib/retentionMarketScan.ts"][0]["key_mode"], "UNIFORM_ALIAS")
+        self.assertEqual(len(by_file_rowid["worker/src/lib/retentionMarketScan.ts"][0]["target_tables"]), 4)
+        self.assertEqual(by_file_rowid["worker/src/lib/retentionExactRows.ts"][0]["key_mode"], "MIXED_KEY")
+        self.assertIn("keyColumn", by_file_rowid["worker/src/lib/retentionExactRows.ts"][0]["pg_rewrite_sql"])
+        self.assertEqual(by_file_rowid["worker/src/monitoring/dataReadiness.ts"][0]["key_mode"], "MIXED_KEY")
+        self.assertEqual(by_file_rowid["worker/src/lib/legacyHotDataRetirement.ts"][0]["key_mode"], "SINGLE_LEGACY_ROWID")
+        self.assertEqual(by_file_rowid["worker/src/lib/legacyHotDataRetirement.ts"][0]["target_table"], "allocator_ev_feature_snapshot_staging")
+        self.assertEqual(by_file_rowid["worker/src/lib/dialectsMisc.ts"][0]["key_mode"], "SINGLE_ALIAS")
+        self.assertIn("B2", by_file_rowid["worker/src/monitoring/dataSources.ts"][0]["pg_rewrite_sql"])
+
+        # last_row_id sites (exact 3 in fixture: paperSellTransaction, other.ts, native_paper_sandbox.py)
+        self.assertEqual(plan["last_row_id_summary"]["total_lines"], 3)
+        self.assertEqual(plan["last_row_id_summary"]["sql_rewrite_lines"], 2)
+        lri_by_file = {h["file"]: h for h in plan["last_row_id_hits"]}
+        self.assertIn("B4", lri_by_file["worker/src/lib/paperSellTransaction.ts"]["pg_rewrite_plan"])
+        self.assertEqual(lri_by_file["worker/src/routes/other.ts"]["category"], "meta_last_row_id")
+        self.assertEqual(lri_by_file["ml-controller/services/native_paper_sandbox.py"]["category"], "local_sqlite")
+
+        # SELECT * excludes COUNT(*) and catches explicit + dynamic legacy_rowid queries
+        ss = plan["select_star_legacy_rowid"]
+        self.assertEqual(ss["explicit_select_star_count"], 1)
+        self.assertEqual(ss["dynamic_select_star_count"], 1)
+
+        # F3: Test build_stage1_pr_batches with stubbed native_identity_set (kills M3_drop_a3_from_s1_b3!)
+        clf = scanner.ImpactClassifier(self.tmp_dir)
+        clf.native_identity_set = {
+            "worker/src/lib/riskChecks/p7Streak.ts",
+            "ml-controller/services/paired_nav_schema.py",
+            "ml-controller/services/native_paper_sandbox.py",
+            "worker/src/lib/paperSellTransaction.ts",
+        }
+        catalog = scanner.load_table_catalog(self.tmp_dir)
+        prod_files = scanner.discover_prod_files(self.tmp_dir)
+        dyn_sets = scanner.resolve_dynamic_table_sets(self.tmp_dir, catalog)
+        a3_internal = scanner.scan_a3_dialects(self.tmp_dir, prod_files, catalog)
+        rowid_hits = scanner.scan_rowid_hits(self.tmp_dir, prod_files, catalog, clf, dyn_sets)
+        lri_hits = scanner.scan_last_row_id_hits(self.tmp_dir, prod_files, catalog, clf)
+        ss_rep = scanner.scan_select_star_legacy(self.tmp_dir, prod_files, catalog, clf)
+        batches = scanner.build_stage1_pr_batches(rowid_hits, lri_hits, a3_internal, ss_rep, clf)
+
+        self.assertEqual(batches["total_new_grants_required"], 1)
+        s1_b3 = next(b for b in batches["batches"] if b["batch_id"] == "S1-B3-consolidated-native-identity")
+        s1_b3_files = {f["file"] for f in s1_b3["files"]}
+        # p7Streak.ts (A3-only!) and paired_nav_schema.py (D1 sqlite_master A3-only!) MUST land in S1-B3
+        self.assertEqual(
+            s1_b3_files,
+            {
+                "worker/src/lib/riskChecks/p7Streak.ts",
+                "ml-controller/services/paired_nav_schema.py",
+                "worker/src/lib/paperSellTransaction.ts",
+            },
+        )
+        # native_paper_sandbox.py is local_sqlite -> excluded from S1-B3
+        local_ni_files = {f["file"] for f in batches["local_sqlite_native_identity_excluded"]["files"]}
+        self.assertEqual(local_ni_files, {"ml-controller/services/native_paper_sandbox.py"})
+
+
 class TestLexerFStringsAndFailClosed(unittest.TestCase):
-    """Focused unit tests for N1 (Py3.11/3.12 f-string parity), S1 (JS regex/line lexer), S2 (TokenError), S3 (LIKE)."""
+    """Focused unit tests for N1 (Py3.11/3.12 f-string parity), S1 (JS regex/line lexer), S3 (LIKE)."""
 
     def test_n1_python_fstring_extraction_parity_all_positions(self) -> None:
         cases = [
@@ -391,7 +559,6 @@ class TestLexerFStringsAndFailClosed(unittest.TestCase):
             got = scanner.extract_string_literals(src, is_py=True)
             self.assertEqual(got, expected, f"Mismatch on {src!r}: got {got!r}")
 
-        # Nested string literals inside f-string interpolation are ALSO extracted
         nested_src = """x = f'category LIKE {q("%" + p + "%")}'"""
         nested_got = scanner.extract_string_literals(nested_src, is_py=True)
         nested_texts = [t for _, t in nested_got]
@@ -412,7 +579,6 @@ class TestLexerFStringsAndFailClosed(unittest.TestCase):
             scanner._extract_py311_fstring(body, prefix, 1, out)
             self.assertEqual(out[-1], (1, expected_outer), f"Py3.11 helper mismatch on {body!r}: {out!r}")
 
-        # Nested inner string via Py3.11 helper
         out_nested: list[tuple[int, str]] = []
         scanner._extract_py311_fstring('category LIKE {q("%" + p + "%")}', "f", 1, out_nested)
         texts_311 = [t for _, t in out_nested]
@@ -457,7 +623,7 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
     """Isolated fixture tests proving F1 fail-closed baseline, F2/F5/N1/S2/B1/B7/B8 guarantees."""
 
     def setUp(self) -> None:
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_s0_4_r3_"))
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_s0_4_r4_"))
         self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
 
         (self.tmp_dir / "worker" / "domain-schemas").mkdir(parents=True)
@@ -501,7 +667,6 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         valid_baseline = json.loads((out_dir / "dialect_counts.json").read_text(encoding="utf-8"))
 
-        # Exact fixture assertions (safe in synthetic fixture, immune to main-branch drift!)
         plan = json.loads((out_dir / "rowid_rewrite_plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan["stage1_pr_batching"]["total_new_grants_required"], 0)
         self.assertEqual(plan["rowid_summary"]["total_lines"], 2)
@@ -659,12 +824,10 @@ class TestBaselineRatchetFailClosedAndMutations(unittest.TestCase):
         self.assertEqual(plan["unparsed_file_count"], 1)
         self.assertEqual(plan["unparsed_files"][0]["file"], "ml-controller/services/broken.py")
 
-        # Audit mode MUST exit non-zero (rc=1)
         rc_audit, _, err_audit = self._run_main(["--repo-root", str(self.tmp_dir), "--no-write"])
         self.assertEqual(rc_audit, 1)
         self.assertIn("unparsed_files=1", err_audit)
 
-        # Ratchet mode MUST fail closed (rc=2)
         rc_ratchet, _, err_ratchet = self._run_main(
             ["--repo-root", str(self.tmp_dir), "--baseline", str(baseline_path), "--no-write"]
         )

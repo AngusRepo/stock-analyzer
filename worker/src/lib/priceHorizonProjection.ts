@@ -16,7 +16,9 @@ export const STRATEGY_MULTI_HORIZON_PROJECTION_VERSION = 'strategy_multi_horizon
 export const STRATEGY_EVIDENCE_HORIZON_DAYS = [3, 5, 10] as const
 export const PRICE_HORIZON_SOURCE = 'canonical_market_daily:finlab_adjusted_price_lineage'
 const MIN_SESSION_SAMPLE_SIZE = 100
-const DEFAULT_LOOKBACK_DAYS = 120
+export const DEFAULT_LOOKBACK_DAYS = 120
+export const REBASE_STALE_V1_MAX_DATES = 10
+export const REBASE_STALE_V2_MAX_DATES_PER_HORIZON = 8
 const DEFAULT_MAX_SIGNAL_DATES = 60
 const DEFAULT_MAX_PROCESS_DATES = 8
 const RECENT_PRIORITY_SIGNAL_DATES = 2
@@ -56,6 +58,20 @@ export type PriceHorizonRejection = {
   reason: string
 }
 
+export type RebaseRepairLedgerEntry = {
+  runId: string
+  kbreakDates: string[]
+  markedAt: string
+  markedAtMs: number
+}
+
+export type RebaseStaleLedgerProgress = Record<string, { stale: number; processed: number }>
+
+export type RebaseStaleOptions = {
+  ledgers: RebaseRepairLedgerEntry[]
+  maxStaleDates?: number
+}
+
 export type PriceHorizonProjectionResult = {
   runId: string
   eligibleSignalDates: number
@@ -69,6 +85,8 @@ export type PriceHorizonProjectionResult = {
   status: 'success' | 'complete_with_rejections'
   summary: string
   processedHorizonKeys?: Array<{ signalDate: string; horizonDays: number }>
+  rebaseStaleProcessed?: number
+  rebaseStaleByLedger?: RebaseStaleLedgerProgress
 }
 
 export type StrategyMultiHorizonProjectionResult = {
@@ -83,6 +101,8 @@ export type StrategyMultiHorizonProjectionResult = {
   status: 'success' | 'complete_with_rejections'
   summary: string
   processedHorizonKeys?: Array<{ signalDate: string; horizonDays: number }>
+  rebaseStaleProcessed?: number
+  rebaseStaleByLedger?: RebaseStaleLedgerProgress
 }
 
 type ObservedSession = { session_date: string; sample_size: number }
@@ -99,22 +119,126 @@ export type PriceHorizonProjectionStatusRow = PriceHorizonRow & {
   updated_at: string
 }
 
+function parseSqliteTimestampMs(value: string): number {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed) return Number.NaN
+  const normalized = trimmed.includes('T')
+    ? trimmed
+    : `${trimmed.replace(' ', 'T')}Z`
+  return Date.parse(normalized)
+}
+
+export function isStatusStaleForRebaseLedger(
+  status: Pick<PriceHorizonProjectionStatusRow, 'status' | 'entry_date' | 'exit_date' | 'updated_at'>,
+  ledger: RebaseRepairLedgerEntry,
+): boolean {
+  if (status.status !== 'success') return false
+  const updatedMs = parseSqliteTimestampMs(status.updated_at)
+  if (!Number.isFinite(updatedMs) || !Number.isFinite(ledger.markedAtMs)) return false
+  if (!(updatedMs < ledger.markedAtMs)) return false
+  return ledger.kbreakDates.some((b) => status.entry_date < b && b <= status.exit_date)
+}
+
+export async function loadPendingRebaseRepairLedgers(
+  opsDb: D1Database,
+  businessDate: string,
+): Promise<RebaseRepairLedgerEntry[]> {
+  try {
+    const { results } = await opsDb.prepare(`
+      SELECT run_id, kbreak_dates_json, COALESCE(applied_at, created_at) AS marked_at
+        FROM canonical_adjusted_rebase_repairs_v1
+       WHERE labels_done_at IS NULL AND business_date <= ?
+       ORDER BY business_date ASC, run_id ASC
+    `).bind(businessDate).all<{
+      run_id: string
+      kbreak_dates_json: string
+      marked_at: string
+    }>()
+    return (results ?? []).map((row) => {
+      let kbreakDates: string[] = []
+      try {
+        const parsed = JSON.parse(String(row.kbreak_dates_json ?? '[]'))
+        if (Array.isArray(parsed)) {
+          kbreakDates = [...new Set(parsed.map((item) => String(item ?? '').trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))].sort()
+        }
+      } catch {
+        kbreakDates = []
+      }
+      const markedAt = String(row.marked_at ?? '')
+      return {
+        runId: String(row.run_id),
+        kbreakDates,
+        markedAt,
+        markedAtMs: parseSqliteTimestampMs(markedAt),
+      }
+    })
+  } catch (error) {
+    if (/no such table.*canonical_adjusted_rebase_repairs_v1/i.test(String(error))) {
+      return []
+    }
+    throw error
+  }
+}
+
+export async function markCompletedRebaseRepairLedgers(
+  opsDb: D1Database,
+  ledgers: RebaseRepairLedgerEntry[],
+  progressList: Array<RebaseStaleLedgerProgress | undefined>,
+): Promise<number> {
+  if (!ledgers.length) return 0
+  let completed = 0
+  for (const ledger of ledgers) {
+    let staleTotal = 0
+    let processedTotal = 0
+    for (const progress of progressList) {
+      const entry = progress?.[ledger.runId]
+      if (!entry) continue
+      staleTotal += entry.stale
+      processedTotal += entry.processed
+    }
+    if (staleTotal === processedTotal) {
+      await opsDb.prepare(`
+        UPDATE canonical_adjusted_rebase_repairs_v1
+           SET labels_done_at = CURRENT_TIMESTAMP
+         WHERE run_id = ? AND labels_done_at IS NULL
+      `).bind(ledger.runId).run()
+      completed += 1
+    }
+  }
+  return completed
+}
+
 export function planPriceHorizonWork(
   horizons: PriceHorizonRow[],
   statuses: PriceHorizonProjectionStatusRow[],
-  options: { force?: boolean; maxProcessDates?: number; nowMs?: number; projectionVersion?: string } = {},
+  options: {
+    force?: boolean
+    maxProcessDates?: number
+    nowMs?: number
+    projectionVersion?: string
+    rebaseStale?: RebaseStaleOptions
+  } = {},
 ): {
   work: PriceHorizonRow[]
   skippedCompleteDates: number
   deferredSignalDates: number
+  staleSignalDates: string[]
+  staleLedgerRunsBySignalDate: Record<string, string[]>
+  staleCountsByLedger: Record<string, number>
 } {
   const force = options.force === true
   const maxProcessDates = Math.max(1, Math.floor(options.maxProcessDates ?? DEFAULT_MAX_PROCESS_DATES))
   const retryAfterMs = INCOMPLETE_RETRY_DAYS * 86400_000
   const nowMs = options.nowMs ?? paperExecutionNow()
   const projectionVersion = options.projectionVersion ?? PRICE_HORIZON_PROJECTION_VERSION
+  const ledgers = options.rebaseStale?.ledgers ?? []
+  const maxStaleDates = Math.max(0, Math.floor(options.rebaseStale?.maxStaleDates ?? REBASE_STALE_V1_MAX_DATES))
   const statusByDate = new Map(statuses.map((row) => [row.signal_date, row]))
   const pending: PriceHorizonRow[] = []
+  const stalePending: PriceHorizonRow[] = []
+  const staleLedgerRunsBySignalDate: Record<string, string[]> = {}
+  const staleCountsByLedger: Record<string, number> = {}
+  for (const ledger of ledgers) staleCountsByLedger[ledger.runId] = 0
   let skippedCompleteDates = 0
   let retryDeferredDates = 0
 
@@ -125,14 +249,22 @@ export function planPriceHorizonWork(
       && status.exit_date === horizon.exit_date
       && status.projection_version === projectionVersion
     if (!force && sameContract && status.status === 'success') {
+      const matchedRuns = ledgers
+        .filter((ledger) => isStatusStaleForRebaseLedger(status, ledger))
+        .map((ledger) => ledger.runId)
+      if (matchedRuns.length > 0) {
+        stalePending.push(horizon)
+        staleLedgerRunsBySignalDate[horizon.signal_date] = matchedRuns
+        for (const runId of matchedRuns) {
+          staleCountsByLedger[runId] = (staleCountsByLedger[runId] ?? 0) + 1
+        }
+        continue
+      }
       skippedCompleteDates += 1
       continue
     }
     if (!force && sameContract && status.status === 'incomplete') {
-      const normalized = status.updated_at.includes('T')
-        ? status.updated_at
-        : `${status.updated_at.replace(' ', 'T')}Z`
-      const updatedAt = Date.parse(normalized)
+      const updatedAt = parseSqliteTimestampMs(status.updated_at)
       if (Number.isFinite(updatedAt) && nowMs - updatedAt < retryAfterMs) {
         retryDeferredDates += 1
         continue
@@ -148,11 +280,16 @@ export function planPriceHorizonWork(
   const backlog = ascending
     .filter((row) => !recentDates.has(row.signal_date))
     .slice(0, Math.max(0, maxProcessDates - recent.length))
-  const work = [...recent, ...backlog]
+  const staleAscending = [...stalePending].sort((left, right) => left.signal_date.localeCompare(right.signal_date))
+  const staleWork = staleAscending.slice(0, maxStaleDates)
+  const work = [...recent, ...staleWork, ...backlog]
   return {
     work,
     skippedCompleteDates,
-    deferredSignalDates: retryDeferredDates + pending.length - work.length,
+    deferredSignalDates: retryDeferredDates + (pending.length - recent.length - backlog.length) + (stalePending.length - staleWork.length),
+    staleSignalDates: staleWork.map((row) => row.signal_date),
+    staleLedgerRunsBySignalDate,
+    staleCountsByLedger,
   }
 }
 
@@ -580,6 +717,7 @@ export async function materializePriceHorizonLabels(
     force?: boolean
     /** Candidate dates/ids older than the predictions hot window (see ArchivedEnsembleStockDates). */
     archivedEnsemble?: ArchivedEnsembleStockDates
+    rebaseStale?: RebaseStaleOptions
   } = {},
 ): Promise<PriceHorizonProjectionResult> {
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
@@ -640,6 +778,9 @@ export async function materializePriceHorizonLabels(
     const plan = planPriceHorizonWork(horizons, existingStatuses, {
       force: options.force,
       maxProcessDates,
+      rebaseStale: options.rebaseStale
+        ? { ledgers: options.rebaseStale.ledgers, maxStaleDates: options.rebaseStale.maxStaleDates ?? REBASE_STALE_V1_MAX_DATES }
+        : undefined,
     })
     let processedSignalDates = 0
     const skippedCompleteDates = plan.skippedCompleteDates
@@ -647,6 +788,11 @@ export async function materializePriceHorizonLabels(
     let candidateCount = 0
     let materializedCount = 0
     let rejectedCount = 0
+    let rebaseStaleProcessed = 0
+    const rebaseStaleByLedger: RebaseStaleLedgerProgress = {}
+    for (const [runId, stale] of Object.entries(plan.staleCountsByLedger)) {
+      rebaseStaleByLedger[runId] = { stale, processed: 0 }
+    }
     const processedHorizonKeys: Array<{ signalDate: string; horizonDays: number }> = []
 
     for (const horizon of plan.work) {
@@ -713,6 +859,13 @@ export async function materializePriceHorizonLabels(
       ).run()
       processedSignalDates += 1
       processedHorizonKeys.push({ signalDate: horizon.signal_date, horizonDays: 5 })
+      const matchedStaleRuns = plan.staleLedgerRunsBySignalDate[horizon.signal_date]
+      if (matchedStaleRuns?.length) {
+        rebaseStaleProcessed += 1
+        for (const ledgerRunId of matchedStaleRuns) {
+          if (rebaseStaleByLedger[ledgerRunId]) rebaseStaleByLedger[ledgerRunId].processed += 1
+        }
+      }
       candidateCount += candidates.length
       materializedCount += observations.labels.length
       rejectedCount += observations.rejections.length
@@ -754,6 +907,8 @@ export async function materializePriceHorizonLabels(
       status,
       summary,
       processedHorizonKeys,
+      rebaseStaleProcessed,
+      rebaseStaleByLedger,
     }
   } catch (error) {
     await opsDb.prepare(`
@@ -857,6 +1012,7 @@ export async function materializeStrategyMultiHorizonPriceLabels(
     force?: boolean
     /** Candidate dates/ids older than the predictions hot window (see ArchivedEnsembleStockDates). */
     archivedEnsemble?: ArchivedEnsembleStockDates
+    rebaseStale?: RebaseStaleOptions
   } = {},
 ): Promise<StrategyMultiHorizonProjectionResult> {
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
@@ -880,6 +1036,11 @@ export async function materializeStrategyMultiHorizonPriceLabels(
   let candidateCount = 0
   let materializedCount = 0
   let rejectedCount = 0
+  let rebaseStaleProcessed = 0
+  const rebaseStaleByLedger: RebaseStaleLedgerProgress = {}
+  for (const ledger of options.rebaseStale?.ledgers ?? []) {
+    rebaseStaleByLedger[ledger.runId] = { stale: 0, processed: 0 }
+  }
   const processedHorizonKeys: Array<{ signalDate: string; horizonDays: number }> = []
 
   for (const horizonDays of STRATEGY_EVIDENCE_HORIZON_DAYS) {
@@ -898,7 +1059,18 @@ export async function materializeStrategyMultiHorizonPriceLabels(
       force: options.force,
       maxProcessDates,
       projectionVersion: STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
+      rebaseStale: options.rebaseStale
+        ? {
+            ledgers: options.rebaseStale.ledgers,
+            maxStaleDates: options.rebaseStale.maxStaleDates ?? REBASE_STALE_V2_MAX_DATES_PER_HORIZON,
+          }
+        : undefined,
     })
+    for (const [ledgerRunId, stale] of Object.entries(plan.staleCountsByLedger)) {
+      const current = rebaseStaleByLedger[ledgerRunId] ?? { stale: 0, processed: 0 }
+      current.stale += stale
+      rebaseStaleByLedger[ledgerRunId] = current
+    }
     skippedCompleteDates += plan.skippedCompleteDates
     deferredSignalDates += plan.deferredSignalDates
     for (const horizon of plan.work) {
@@ -941,6 +1113,13 @@ export async function materializeStrategyMultiHorizonPriceLabels(
       ).run()
       processedSignalDates += 1
       processedHorizonKeys.push({ signalDate: horizon.signal_date, horizonDays })
+      const matchedStaleRuns = plan.staleLedgerRunsBySignalDate[horizon.signal_date]
+      if (matchedStaleRuns?.length) {
+        rebaseStaleProcessed += 1
+        for (const ledgerRunId of matchedStaleRuns) {
+          if (rebaseStaleByLedger[ledgerRunId]) rebaseStaleByLedger[ledgerRunId].processed += 1
+        }
+      }
       candidateCount += coverage.stockIds.length
       materializedCount += observations.labels.length
       rejectedCount += observations.rejections.length
@@ -950,5 +1129,5 @@ export async function materializeStrategyMultiHorizonPriceLabels(
   const summary = `strategy_multi_horizon horizons=3,5,10 eligible=${eligibleSignalDates} processed=${processedSignalDates} skipped=${skippedCompleteDates} deferred=${deferredSignalDates} candidates=${candidateCount} materialized=${materializedCount} rejected=${rejectedCount} status=${status}`
   return { horizons: [...STRATEGY_EVIDENCE_HORIZON_DAYS], eligibleSignalDates, processedSignalDates,
     skippedCompleteDates, deferredSignalDates, candidateCount, materializedCount, rejectedCount, status, summary,
-    processedHorizonKeys }
+    processedHorizonKeys, rebaseStaleProcessed, rebaseStaleByLedger }
 }

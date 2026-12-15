@@ -65,6 +65,9 @@ const domainMigrationTransientTables = new Set([
   'paper_retention_releases_v1',
   'core_retention_releases_v1',
   'meta_shadow_cold_stats_v1',
+  // Card #672 (ops/0033): read/written via databaseForDataDomain(env,'ops') so dataDomainRegistry.ts
+  // stays reuse; register at the next re-pin.
+  'canonical_adjusted_rebase_repairs_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

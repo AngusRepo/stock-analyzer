@@ -749,38 +749,3 @@ def load_current_universal_ic() -> dict:
     except Exception as e:
         logger.warning(f"[WalkForward] load_current_universal_ic failed: {e}")
         return {}
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Per-window model loader (for Mode B backtest)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def load_model_for_window(window_id: int, model_name: str):
-    """Load a per-window model from GCS walk_forward/w{id}/.
-
-    Returns (model, metadata) or (None, None).
-    Thin wrapper around ml-service model_store API (duplicated here for
-    backtest use from ml-controller without ml-service dep).
-    """
-    bucket = _get_bucket()
-    if bucket is None:
-        return None, None
-    try:
-        import io
-        import json
-        import joblib
-        prefix = f"walk_forward/w{window_id}"
-        model_key = model_name.lower().replace(" ", "_")
-        blob = bucket.blob(f"{prefix}/{model_key}.joblib")
-        meta_blob = bucket.blob(f"{prefix}/metadata_{model_key}.json")
-        if not blob.exists() or not meta_blob.exists():
-            return None, None
-        buf = io.BytesIO()
-        blob.download_to_file(buf)
-        buf.seek(0)
-        model = joblib.load(buf)
-        metadata = json.loads(meta_blob.download_as_text())
-        return model, metadata
-    except Exception as e:
-        logger.warning(f"[WalkForward] load_model_for_window w{window_id}/{model_name}: {e}")
-        return None, None

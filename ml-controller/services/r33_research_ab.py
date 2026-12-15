@@ -66,8 +66,10 @@ def arm_rows(bucket, cohort_id: str, alias: str, folds) -> tuple[list[dict], dic
             status[fold] = {"status": "refused", "error": "artifact_checksum_mismatch"}
             continue
         try:
-            data = np.load(io.BytesIO(raw), allow_pickle=True)
-            meta = json.loads(str(data["metadata"].item())) if "metadata" in data.files else {}
+            from services.oof_npz_safe import load_oof_npz
+
+            data = load_oof_npz(raw, legacy=True)
+            meta = json.loads(str(data["metadata"].item())) if "metadata" in data else {}
             dates = [str(d)[:10] for d in np.asarray(data["dates"]).reshape(-1)]
             symbols = [str(s) for s in np.asarray(data["symbols"]).reshape(-1)]
             scores = np.asarray(data["raw_scores"], dtype=float).reshape(-1)

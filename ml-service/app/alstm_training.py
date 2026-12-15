@@ -134,18 +134,38 @@ def _device(payload: dict, research_device=None):
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _json_native_clone(obj: Any) -> Any:
+    def _default(value: Any) -> Any:
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.floating):
+            return float(value)
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        raise TypeError(f"Unsupported non-JSON type in checkpoint metadata: {type(value).__name__}")
+
+    return json.loads(json.dumps(obj, ensure_ascii=False, default=_default))
+
+
 def _save_artifact(*, bucket, model, norm_stats: dict, version: str, metadata: dict) -> dict:
     import torch
 
     artifact_path = f"universal/{ARTIFACT_FOLDER}/{version}.pt"
     metadata_path = f"universal/{ARTIFACT_FOLDER}/metadata_{version}.json"
+    clean_metadata = _json_native_clone(metadata)
     buf = io.BytesIO()
-    torch.save({"state_dict": model.state_dict(), "architecture": metadata["architecture"],
-                "input_normalization": norm_stats, "metadata": metadata}, buf)
+    torch.save({
+        "state_dict": model.state_dict(),
+        "architecture": _json_native_clone(metadata["architecture"]),
+        "input_normalization": _json_native_clone(norm_stats),
+        "metadata": clean_metadata,
+    }, buf)
     raw = buf.getvalue()
     checksum = "sha256:" + _sha(raw)
     bucket.blob(artifact_path).upload_from_string(raw, content_type="application/octet-stream")
-    metadata = {**metadata, "checksum": checksum, "artifact_path": artifact_path, "metadata_path": metadata_path}
+    metadata = {**clean_metadata, "checksum": checksum, "artifact_path": artifact_path, "metadata_path": metadata_path}
     bucket.blob(metadata_path).upload_from_string(json.dumps(metadata, ensure_ascii=False, indent=2, sort_keys=True),
                                                   content_type="application/json")
     return {"artifact_path": artifact_path, "metadata_path": metadata_path, "checksum": checksum, "metadata": metadata}
@@ -352,7 +372,7 @@ def load_serving_model(bucket, entry: dict):
     raw = bucket.blob(path).download_as_bytes()
     if "sha256:" + _sha(raw) != checksum:
         raise ValueError("alstm_serving_artifact_checksum_mismatch")
-    blob = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+    blob = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     arch = blob.get("architecture") or {}
     if (blob.get("metadata") or {}).get("artifact_schema") != fam.ARTIFACT_SCHEMA or arch.get("type") != "alstm_gru":
         raise ValueError("alstm_serving_artifact_schema_invalid")

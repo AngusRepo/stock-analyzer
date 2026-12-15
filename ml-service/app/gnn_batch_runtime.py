@@ -199,7 +199,7 @@ def load_graphsage_artifact(pool: dict | None = None) -> GraphSAGEArtifact:
         "checksum": expected_checksum or metadata_checksum,
     }
     buf.seek(0)
-    payload = torch.load(buf, map_location="cpu", weights_only=False)
+    payload = torch.load(buf, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
         raise RuntimeError("GNN GraphSAGE artifact payload must be a dict")
 

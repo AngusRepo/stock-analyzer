@@ -375,6 +375,131 @@ class TestMeasureWorkingSet(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_n2_collect_live_working_set_cpu_wiring_kills_max_and_lookback_mutations(self) -> None:
+        """N2': End-to-end collect_live_working_set CPU wiring test (runs offline in CI; kills M_N2a & M_N2c)."""
+        t_meas = dt.datetime(2026, 12, 18, 6, 9, 55, tzinfo=dt.timezone.utc)
+        t_start = dt.datetime(2026, 12, 18, 6, 10, 0, tzinfo=dt.timezone.utc)
+        t_end = dt.datetime(2026, 12, 18, 6, 15, 0, tzinfo=dt.timezone.utc)
+        t_done = dt.datetime(2026, 12, 18, 6, 15, 5, tzinfo=dt.timezone.utc)
+        clock_seq = iter([t_meas, t_start, t_end, t_done])
+
+        class _FixedDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[override]
+                val = next(clock_seq, t_done)
+                return val if tz is None else val.astimezone(tz)
+
+        all_series_pts = [
+            # Pre-replay import period (t0 - 20m .. t0 - 5m): 4 consecutive 98% spikes
+            (dt.datetime(2026, 12, 18, 5, 50, 0, tzinfo=dt.timezone.utc), 0.98),
+            (dt.datetime(2026, 12, 18, 5, 55, 0, tzinfo=dt.timezone.utc), 0.98),
+            (dt.datetime(2026, 12, 18, 6, 0, 0, tzinfo=dt.timezone.utc), 0.98),
+            (dt.datetime(2026, 12, 18, 6, 5, 0, tzinfo=dt.timezone.utc), 0.98),
+            # Replay window [06:10Z, 06:15Z]: 1 single-minute 90% spike + 4 points at 40% (avg=50.0%, consec=1, max=90.0%)
+            (dt.datetime(2026, 12, 18, 6, 10, 30, tzinfo=dt.timezone.utc), 0.40),
+            (dt.datetime(2026, 12, 18, 6, 11, 30, tzinfo=dt.timezone.utc), 0.90),
+            (dt.datetime(2026, 12, 18, 6, 12, 30, tzinfo=dt.timezone.utc), 0.40),
+            (dt.datetime(2026, 12, 18, 6, 13, 30, tzinfo=dt.timezone.utc), 0.40),
+            (dt.datetime(2026, 12, 18, 6, 14, 30, tzinfo=dt.timezone.utc), 0.40),
+        ]
+        recorded_qs: list[dict[str, list[str]]] = []
+
+        class _WindowedMonHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                recorded_qs.append(qs)
+                req_start = mws._parse_utc_iso(qs["interval.startTime"][0])
+                req_end = mws._parse_utc_iso(qs["interval.endTime"][0])
+                matched = [
+                    {
+                        "interval": {"endTime": mws._format_utc_iso(ts)},
+                        "value": {"doubleValue": val},
+                    }
+                    for ts, val in reversed(all_series_pts)
+                    if req_start <= ts <= req_end
+                ]
+                raw = json.dumps({"timeSeries": [{"points": matched}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        statio_calls = {"n": 0}
+
+        class _FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                self._sql = sql
+
+            def fetchall(self):
+                if "pg_total_relation_size" in self._sql:
+                    return [("learning", "predictions", 1024 * 1024, 512 * 1024, 512 * 1024)]
+                return []
+
+            def fetchone(self):
+                if "pg_statio_user_tables" in self._sql:
+                    statio_calls["n"] += 1
+                    return (1000, 10) if statio_calls["n"] == 1 else (5000, 15)
+                return None
+
+        class _FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return _FakeCursor()
+
+            def commit(self):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _WindowedMonHandler)
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            mock_auth_val = "mock-hdr-n2-wiring"
+            with mock.patch.object(mws, "_open_pg_connection", return_value=_FakeConn()):
+                with mock.patch.object(mws.dt, "datetime", _FixedDateTime):
+                    rep = mws.collect_live_working_set(
+                        {"host": "127.0.0.1", "dbname": "stockvision"},
+                        schemas=("learning", "market"),
+                        short_probe_p95_ms=18.5,
+                        replay_fn=lambda c: c.commit(),
+                        gcp_project="fake-proj-n2",
+                        instance_name="stockvision-pg-formal",
+                        monitoring_api_base=f"http://127.0.0.1:{server.server_port}",
+                        monitoring_token=mock_auth_val,
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(len(recorded_qs), 1)
+        req_start_seen = mws._parse_utc_iso(recorded_qs[0]["interval.startTime"][0])
+        req_end_seen = mws._parse_utc_iso(recorded_qs[0]["interval.endTime"][0])
+        self.assertGreaterEqual(req_start_seen, t_start)
+        self.assertEqual(req_start_seen, t_start)
+        self.assertEqual(req_end_seen, t_end)
+
+        obs = rep["decision"]["observed"]
+        self.assertEqual(obs["cpu_avg_pct"], 50.0)
+        self.assertEqual(obs["cpu_utilization_pct"], 50.0)
+        self.assertEqual(obs["cpu_max_pct_ref"], 90.0)
+        self.assertEqual(obs["cpu_sustained_consecutive_max"], 1)
+        self.assertEqual(rep["decision"]["recommendation"], "KEEP_2C8G")
+        self.assertEqual(rep["cpu_source"], "cloud_monitoring_api_v3_replay_window")
+
     def test_n1_search_path_and_dual_domain_aggregation(self) -> None:
         # URI DSN search_path injection (RFC 3986 %20 space encoding required by libpq, never '+')
         uri_sp = mws._with_domain_search_path("post" + "gresql://u:v@127.0.0.1:5432/db?sslmode=require", "market")

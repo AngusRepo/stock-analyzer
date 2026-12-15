@@ -558,22 +558,18 @@ def test_itransformer_uses_exact_registry_paths_and_identity(monkeypatch) -> Non
         artifact_path: _Blob(raw=raw),
         metadata_path: _Blob(text=json.dumps(metadata)),
     })
+    from app import nf_artifact_safe
+
     load_calls = {"count": 0}
 
-    class FakeNeuralForecast:
-        @staticmethod
-        def load(*, path: str):
-            load_calls["count"] += 1
-            return {"path": path}
+    def fake_safe_load(payload: bytes):
+        assert payload == raw
+        load_calls["count"] += 1
+        return {"loaded": True}
 
-    monkeypatch.setitem(
-        sys.modules,
-        "neuralforecast",
-        SimpleNamespace(NeuralForecast=FakeNeuralForecast),
-    )
+    monkeypatch.setattr(nf_artifact_safe, "load_nf_artifact_safe", fake_safe_load)
     monkeypatch.setattr(neuralforecast_sequence_runtime, "_get_bucket", lambda: bucket)
     monkeypatch.setattr(neuralforecast_sequence_runtime, "_configure_neuralforecast_runtime", lambda: None)
-    monkeypatch.setattr(neuralforecast_sequence_runtime, "_unzip_bytes", lambda *_args: None)
     neuralforecast_sequence_runtime.clear_neuralforecast_cache()
     identity = {
         "model": "iTransformer",

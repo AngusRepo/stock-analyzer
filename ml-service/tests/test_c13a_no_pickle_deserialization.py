@@ -292,8 +292,43 @@ def _fit_tiny_nf(model_name: str):
     return nf, df
 
 
+@pytest.fixture
+def _nf_without_unused_ray_auto(monkeypatch: pytest.MonkeyPatch):
+    """Allow real NeuralForecast + PatchTST/iTransformer tests to run even when CI's pyarrow/numpy1.26
+    mismatch blocks ray.air inside the unused neuralforecast.common._base_auto module."""
+    try:
+        import neuralforecast  # noqa: F401
+        yield
+        return
+    except ImportError as exc:
+        if "pyarrow" not in str(exc):
+            raise
+
+    import types
+
+    stub = types.ModuleType("neuralforecast.common._base_auto")
+    stub.BaseAuto = type("BaseAuto", (), {})
+    stub.MockTrial = type("MockTrial", (), {})
+    monkeypatch.setitem(sys.modules, "neuralforecast.common._base_auto", stub)
+    # Remove any half-initialized parent entries before retrying import, and restore after test.
+    had_nf = "neuralforecast" in sys.modules
+    had_core = "neuralforecast.core" in sys.modules
+    sys.modules.pop("neuralforecast", None)
+    sys.modules.pop("neuralforecast.core", None)
+    try:
+        yield
+    finally:
+        if not had_nf:
+            sys.modules.pop("neuralforecast", None)
+        if not had_core:
+            sys.modules.pop("neuralforecast.core", None)
+
+
 @pytest.mark.parametrize("model_name", ("PatchTST", "iTransformer"))
-def test_nf_safetensors_v1_and_legacy_loader_bit_exact(model_name: str) -> None:
+def test_nf_safetensors_v1_and_legacy_loader_bit_exact(
+    model_name: str,
+    _nf_without_unused_ray_auto: None,
+) -> None:
     from app.nf_artifact_safe import load_nf_artifact_safe, serialize_nf_safetensors_zip
 
     nf, df = _fit_tiny_nf(model_name)
@@ -327,7 +362,9 @@ def test_nf_safetensors_v1_and_legacy_loader_bit_exact(model_name: str) -> None:
     assert np.array_equal(orig_pred, legacy_pred)
 
 
-def test_nf_artifact_safe_rejects_all_poison_and_malformed_cases() -> None:
+def test_nf_artifact_safe_rejects_all_poison_and_malformed_cases(
+    _nf_without_unused_ray_auto: None,
+) -> None:
     import torch
     from app.nf_artifact_safe import load_nf_artifact_safe, serialize_nf_safetensors_zip
 

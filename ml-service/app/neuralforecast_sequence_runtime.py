@@ -1347,7 +1347,6 @@ def load_neuralforecast_artifact(
     artifact_identity: dict[str, Any] | None = None,
 ) -> tuple[Any | None, dict[str, Any] | None]:
     _configure_neuralforecast_runtime()
-    from neuralforecast import NeuralForecast
 
     cfg = _require_model(model_name)
     governed = _governed_sequence_identity(model_name, version, artifact_identity)

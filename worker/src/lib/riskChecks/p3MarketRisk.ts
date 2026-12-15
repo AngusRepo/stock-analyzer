@@ -5,6 +5,7 @@ import type { TradingConfig } from '../tradingConfig'
 import type { LegacyLayerDeps, LegacyLayerResult } from '../riskTypes'
 import type { CanonicalMarketRiskContext } from '../marketRiskRuntime'
 import { circuitPositionScales } from '../circuitPositionScales'
+import { failClosedRiskCheck } from './failClosed'
 
 export async function checkP3MarketRisk(
   marketRisk: CanonicalMarketRiskContext,
@@ -58,22 +59,20 @@ export async function checkP3MarketRisk(
     }
   }
   if (marketRisk.level === 'red' || marketRisk.level === 'black') {
+    if (!scales) return failClosedRiskCheck('P3', new Error('circuit_position_scales_missing'), deps)
     return {
       ...defaults,
       ...shared,
-      maxPositionPct: Math.min(defaults.maxPositionPct, scales
-        ? defaults.maxPositionPct * scales.highVol * scales.severeHighVol
-        : cc.highVolReducedPosPct * 0.5),
+      maxPositionPct: Math.min(defaults.maxPositionPct, defaults.maxPositionPct * scales.highVol * scales.severeHighVol),
       reason: `canonical market risk ${marketRisk.level}: ${marketRisk.reasons.join(' | ')}`,
     }
   }
   if (marketRisk.level === 'orange') {
+    if (!scales) return failClosedRiskCheck('P3', new Error('circuit_position_scales_missing'), deps)
     return {
       ...defaults,
       ...shared,
-      maxPositionPct: Math.min(defaults.maxPositionPct, scales
-        ? defaults.maxPositionPct * scales.highVol
-        : cc.highVolReducedPosPct),
+      maxPositionPct: Math.min(defaults.maxPositionPct, defaults.maxPositionPct * scales.highVol),
       reason: `canonical market risk orange: ${marketRisk.reasons.join(' | ')}`,
     }
   }

@@ -322,8 +322,7 @@ def test_live_step_match_ignores_only_the_source_only_fields():
 
 def old_chain():
     """The live release's chain: P1 = v1 -> v2 owner move, P2 = a constraints change."""
-    from services.active_model_policy import gnn_return_history_lookback
-    from services.l4_release_packet import prepare_policy_change_packet, prepare_policy_v2_packet
+    from services.l4_release_packet import S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, prepare_policy_change_packet, prepare_policy_v2_packet
     from test_strategy_nav_runtime_approval import RISK_DEFAULTS, V1_POLICY
     raw = {'l4Distribution': deepcopy(V1_POLICY), 'position': {'maxPctOfPortfolio': .25, 'maxPositions': 5},
            'circuit': {'maxPositionPct': .08, 'highVolReducedPosPct': .04}, 'fees': {'commission': .001425}}
@@ -331,7 +330,7 @@ def old_chain():
             'position': {'maxSingleNamePct': .25, 'maxPerSector': 2, 'correlationThreshold': .65,
                          'correlationWindow': 60}, 'order': {}}
     first = prepare_policy_v2_packet(raw_config=raw, merged_config=deepcopy(raw), risk_config=risk,
-        risk_defaults=RISK_DEFAULTS, lookback=gnn_return_history_lookback(), cost_objective='single_side_v1',
+        risk_defaults=RISK_DEFAULTS, lookback=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, cost_objective='single_side_v1',
         engineering_receipt={'receipt': 'p1'}, source_reference='test-only r31 P1')
     second = prepare_policy_change_packet(first, changes={'cost_objective': 'entry_round_trip_v1'},
         engineering_receipt={'receipt': 'p2'}, source_reference='test-only r31 P2')
@@ -406,7 +405,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-value / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales / prepare-drawdown-halt only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-value / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 

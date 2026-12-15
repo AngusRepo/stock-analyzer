@@ -111,13 +111,29 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     // ROTGATE-ODDLOT-QUOTE-1129: the signal quote is the broker odd-lot book. Without requireBrokerQuote this read was
     // the lot-less /snapshots quote, labelled a board lot, so a sub-1,000-share leg never met an odd-lot book
     // (execution_book_unavailable) and could earn credit only through a real fill.
-    const books=await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})
-    let book=books.get(replacement)
+    // ODDLOT-FOLLOWUP-RISKS #240(b): when the odd-lot book is unavailable (e.g. 503 / stale_depth), fall back to the
+    // board-lot book so whole-lot (>= 1,000 shares) legs are not skipped. Sub-1,000-share legs remain fail-closed and
+    // never execute against a board-lot book.
+    const canBeBoardLot=!continuation || continuation.remainingShares>=1000
+    let book=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
+    let oddLotUnavailable=!book || book.ask==null || book.last<=0
+    if(oddLotUnavailable && canBeBoardLot) {
+      book=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'board_lot',requireBrokerQuote:true})).get(replacement)
+    }
     if(!book || book.ask==null || book.last<=0)continue
     const assessment=(await assessor(candidate,book.last,book)).assessment,auth=swingExecutionAuthorization(assessment)
     if(!auth || paperExecutionNow()>=(continuation?.continuationUntilMs??auth.submitUntilMs) || book.ask>auth.maxBuyPrice)continue
     // Execution reads use the entry path's execution-only book: the lot's own stream book, no monitoring fallback.
-    book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
+    let bookLotType:'odd_lot'|'board_lot'='odd_lot'
+    if(!oddLotUnavailable) {
+      book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
+      if(!book || book.ask==null) oddLotUnavailable=true
+    }
+    if(oddLotUnavailable) {
+      if(!canBeBoardLot)continue
+      book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'board_lot'})).get(replacement)
+      bookLotType='board_lot'
+    }
     if(!book || book.ask==null || book.ask>auth.maxBuyPrice)continue
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
@@ -135,8 +151,12 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(continuation)quantity=Math.min(quantity,continuation.remainingShares)
     if(quantity<1)continue
     if(quantity>=1000) {
-      book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'board_lot'})).get(replacement)
+      if(bookLotType!=='board_lot') {
+        book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'board_lot'})).get(replacement)
+      }
       quantity=Math.floor(quantity/1000)*1000
+    } else if(bookLotType!=='odd_lot') {
+      continue
     }
     const lotType=quantity>=1000?'board_lot' as const:'odd_lot' as const
     if(!book || book.ask==null)continue

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.stockvision.r33-colab-poller</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON_BIN__</string>
+    <string>-m</string>
+    <string>scripts.r33_colab.poller</string>
+    <string>--once</string>
+    <string>--state-path</string>
+    <string>__STATE_PATH__</string>
+    <string>--keychain-service</string>
+    <string>com.stockvision.r33-colab-poller</string>
+    <string>--totp-account</string>
+    <string>totp-secret</string>
+    <string>--discord-account</string>
+    <string>discord-webhook-url</string>
+    <string>--bucket-keychain-account</string>
+    <string>gcs-models-bucket</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO_ROOT__</string>
+
+  <key>StartInterval</key>
+  <integer>300</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/r33-colab-poller.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/r33-colab-poller.err.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+</dict>
+</plist>

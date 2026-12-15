@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""S0-2 (Card #681): SQLite expression -> PostgreSQL 16 expression translator.
+"""S0-2 (Card #681): SQLite expression -> PostgreSQL 16 expression translator (CR r2).
 
 Exports:
   - Untranslatable(Exception): raised fail-closed on any unsupported SQLite construct/function.
-  - glob_to_posix_regex(pattern: str) -> str: converts SQLite GLOB pattern to anchored POSIX regex.
+  - glob_to_posix_regex(pattern: str) -> str: converts SQLite GLOB pattern to anchored POSIX regex
+    (SQLite GLOB uses [^...] for negation; [!...] treats '!' as a literal character — F5).
   - translate_expr(sql: str, ctx: dict | None = None) -> str: translates CHECK / partial-index WHERE /
     expression-index / trigger WHEN expressions to PG 16 SQL.
 
-SPEC §3 #7 & Card #681 rules:
+SPEC §3 #7 & Card #681 (CR r2 F2, F5):
   - json_valid(x)       -> pg_input_is_valid(x, 'jsonb') (or sv_compat.json_valid(x) when ctx['in_index']=True)
   - GLOB 'pat'          -> ~ '^...$' (anchored POSIX regex; NOT GLOB -> !~)
   - LIKE                -> ILIKE (unless column is listed in ctx['lowercase_only_cols'])
   - ifnull(a, b)        -> coalesce(a, b)
   - instr(a, b)         -> strpos(a, b)
-  - json_extract/type/array_length & SQLite date/julianday/strftime -> sv_compat.* (IMMUTABLE)
+  - json_extract/type/array_length & SQLite date/datetime/julianday -> sv_compat.* (IMMUTABLE)
   - length(CAST(x AS BLOB)) -> octet_length(x)
   - SQLite index-suppression unary '+' before identifier (+col = 'x') -> col = 'x'
-  - Any unknown function or untranslatable construct raises Untranslatable (NEVER silently dropped).
+  - F2 fail-closed:
+      * Volatile 'now' argument to date()/datetime()/julianday() -> Untranslatable
+      * Bare CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME -> Untranslatable
+      * strftime() / typeof() (unimplemented in sv_compat) -> Untranslatable
+      * Every sv_compat.* symbol emitted here MUST exist in build_pg_ddl.SCHEMA_COMPAT_SQL_BODY.
 """
 from __future__ import annotations
 
@@ -76,7 +81,9 @@ _PG_NATIVE_FUNCS: frozenset[str] = frozenset(
     }
 )
 
-# SQLite functions mapped to PG native or sv_compat.* equivalents
+# SQLite functions mapped to PG native or sv_compat.* equivalents.
+# F2: Every sv_compat.* target here MUST be defined in build_pg_ddl.SCHEMA_COMPAT_SQL_BODY!
+# (strftime & typeof intentionally omitted -> fail-closed Untranslatable).
 _FUNC_RENAME: dict[str, str] = {
     "ifnull": "coalesce",
     "instr": "strpos",
@@ -86,10 +93,12 @@ _FUNC_RENAME: dict[str, str] = {
     "julianday": "sv_compat.julianday",
     "date": "sv_compat.sqlite_date",
     "datetime": "sv_compat.sqlite_datetime",
-    "strftime": "sv_compat.sqlite_strftime",
-    "typeof": "sv_compat.typeof",
 }
 
+_DATE_TIME_FUNCS: frozenset[str] = frozenset({"date", "datetime", "julianday"})
+_FORBIDDEN_BARE_TIME_KEYWORDS: frozenset[str] = frozenset(
+    {"CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"}
+)
 _FORBIDDEN_KEYWORDS: frozenset[str] = frozenset({"MATCH", "REGEXP"})
 
 _CAST_TYPE_MAP: dict[str, str] = {
@@ -108,7 +117,10 @@ _CAST_TYPE_MAP: dict[str, str] = {
 
 
 def glob_to_posix_regex(pattern: str) -> str:
-    """Convert a SQLite GLOB pattern (*, ?, [...], [!...) into an anchored POSIX ERE (^...$)."""
+    """Convert a SQLite GLOB pattern (*, ?, [...], [^...]) into an anchored POSIX ERE (^...$).
+
+    F5: In SQLite GLOB, '^' at the start of '[...]' is negation, whereas '!' is a literal character.
+    """
     out: list[str] = ["^"]
     i = 0
     n = len(pattern)
@@ -123,14 +135,12 @@ def glob_to_posix_regex(pattern: str) -> str:
         elif ch == "[":
             # Scan character class until closing ']'
             j = i + 1
-            if j < n and pattern[j] == "^":
-                # In GLOB '^' is literal, not negation; escape inside class
-                pass
             neg = False
-            if j < n and pattern[j] == "!":
+            if j < n and pattern[j] == "^":
                 neg = True
                 j += 1
             if j < n and pattern[j] == "]":
+                # Literal ']' as first char inside [...] or [^...]
                 j += 1
             while j < n and pattern[j] != "]":
                 j += 1
@@ -141,8 +151,6 @@ def glob_to_posix_regex(pattern: str) -> str:
             else:
                 inner_start = i + 1 + (1 if neg else 0)
                 inner = pattern[inner_start:j]
-                if not neg and inner.startswith("^"):
-                    inner = "\\" + inner
                 out.append("[" + ("^" if neg else "") + inner + "]")
                 i = j + 1
         elif ch in r"\.^$+(){}|":
@@ -160,7 +168,6 @@ def _tokenize(sql: str) -> list[_Tok]:
     pos = 0
     n = len(sql)
     while pos < n:
-        # Skip SQL comments safely
         if sql.startswith("--", pos):
             nl = sql.find("\n", pos)
             pos = n if nl < 0 else nl + 1
@@ -251,6 +258,16 @@ def _quote_sql_string(val: str) -> str:
     return "'" + val.replace("'", "''") + "'"
 
 
+def _has_now_literal_arg(arg_lists: list[list[_Tok]]) -> bool:
+    """Return True if any argument is a SQLite 'now' time-value string literal."""
+    for raw_arg in arg_lists:
+        stripped = _strip_outer_space(raw_arg)
+        if len(stripped) == 1 and stripped[0].kind == "STRING":
+            if _unquote_sql_string(stripped[0].text).strip().lower() == "now":
+                return True
+    return False
+
+
 def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
     in_index = bool(ctx.get("in_index", False))
     lc_cols: set[str] = {c.lower() for c in (ctx.get("lowercase_only_cols") or ())}
@@ -286,7 +303,6 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
                     )
                 )
                 if prev_is_boundary and next_i < n and toks[next_i].kind in ("WORD", "QIDENT"):
-                    # Drop the unary '+'
                     i = next_i
                     continue
             out.append(t.text)
@@ -299,6 +315,11 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
 
             if up in _FORBIDDEN_KEYWORDS:
                 raise Untranslatable(f"Unsupported SQLite operator {up!r}")
+
+            if up in _FORBIDDEN_BARE_TIME_KEYWORDS:
+                raise Untranslatable(
+                    f"Bare SQLite {up} returns timestamptz in PG (not D1 TEXT format); fail-closed"
+                )
 
             if up == "COLLATE":
                 nxt = _next_non_space(toks, i + 1)
@@ -323,9 +344,7 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
                         out.append(f"!~ {_quote_sql_string(regex_pat)}")
                         i = rhs_i + 1
                         continue
-                    out.append("!~ sv_compat.glob_to_regex(")
-                    # Consume single identifier/expression token
-                    out.append(toks[rhs_i].text + ")")
+                    out.append(f"!~ sv_compat.glob_to_regex({toks[rhs_i].text})")
                     i = rhs_i + 1
                     continue
                 if nxt < n and toks[nxt].kind == "WORD" and toks[nxt].text.upper() == "LIKE":
@@ -380,7 +399,7 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
                             as_idx = k
                             break
                     if as_idx < 0:
-                        raise Untranslatable(f"Malformed CAST expression")
+                        raise Untranslatable("Malformed CAST expression")
                     lhs_sql = _translate_tokens(_strip_outer_space(inner_toks[:as_idx]), ctx)
                     type_raw = " ".join(
                         kt.text.upper() for kt in inner_toks[as_idx + 1 :] if kt.kind != "SPACE"
@@ -396,6 +415,13 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
                     continue
 
                 arg_lists = _split_arg_toks(inner_toks)
+
+                # F2: Fail-closed on volatile 'now' passed to date/datetime/julianday
+                if low in _DATE_TIME_FUNCS and _has_now_literal_arg(arg_lists):
+                    raise Untranslatable(
+                        f"Volatile 'now' argument in {low}() cannot be translated to IMMUTABLE sv_compat.* (F2 fail-closed)"
+                    )
+
                 # Special case: length(CAST(x AS BLOB)) -> octet_length(x)
                 if low == "length" and len(arg_lists) == 1:
                     a0 = _strip_outer_space(arg_lists[0])
@@ -472,7 +498,6 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
         out.append(t.text)
         i += 1
 
-    # Collapse redundant spaces cleanly without touching string literals
     return "".join(out).strip()
 
 

@@ -38,7 +38,7 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
 | Sub-card | Script / File | Purpose & Typical Invocation |
 |---|---|---|
 | **S0-1** | `capture_prod_schema.py` | Read-only prod D1 `sqlite_master` + `sqlite_sequence` capture (`--plan` default, 0 remote calls; `--apply` weekend-gated with `.export_d1.lock`, EXPLAIN + `MAX(rowid) <= 1000`, `rows_read` 2x circuit breaker). |
-| **S0-1** | `schema_logical.py` | Extract SPEC §3 #3 logical schema JSON (`--source repo --rev c655b4b6` or `--source prod --prod-file ...`) and run item-by-item prod-vs-repo `--diff`. |
+| **S0-1** | `schema_logical.py` | Extract SPEC §3 #3 v2 logical schema JSON (incl. `autoincrement`, `strict`, `collate`, FK `deferrable`/`initially_deferred`, trigger `creation_order`) and run item-by-item prod-vs-repo `--diff` (`--fail-on-diff` gate). |
 | **S0-1** | `s1_exclusions.json` | Committed S1 exclusion & system-object whitelist (`core.stock_analysis_reports`, `idx_strategy_decision_log_ref_v2_pending`, `d1_migrations`, `_cf_*`, `sqlite_*`, `legacy_rowid`, NaN CHECK). |
 | **S0-2** | `build_pg_ddl.py`, `sqlite_expr_to_pg.py`, `pg_catalog_diff.py` | Generate PG 16 DDL bundles per domain + translate SQLite CHECK/WHERE/expression syntax + verify PG catalog parity (including `datcollate = 'C'`). |
 | **S0-3** | `translate_triggers.py`, `trigger_error_contract.json`, `pg_error_normalizer.py` | Translate SQLite triggers to `40_triggers.sql` + committed `RAISE(ABORT)` error string contract + `P0001` reference normalizer. |
@@ -72,7 +72,7 @@ brew install postgresql@16
 
 /opt/homebrew/opt/postgresql@16/bin/pg_ctl \
   -D /Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/pgdata \
-  -o "-h 127.0.0.1 -p 54329" \
+  -o "-h localhost -p 54329" \
   -l /Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/pg.log start
 ```
 
@@ -81,7 +81,9 @@ brew install postgresql@16
 
 ```bash
 /Volumes/FireCuda/CloudCode/venv-eval-581-pg/bin/python -B -m pytest \
-  -o cache_dir=/tmp/pytest-cloudsql \
+  -p no:cacheprovider \
   scripts/cloudsql/tests/test_capture_prod_schema.py \
   scripts/cloudsql/tests/test_schema_logical.py -v
 ```
+
+Offline unit tests under `scripts/cloudsql/tests/test_*.py` (excluding `*_live.py` and `-m "not live_pg and not local_wrangler"`) also run automatically in GitHub CI (`ci/run_suite.sh`, `controller-1` shard).

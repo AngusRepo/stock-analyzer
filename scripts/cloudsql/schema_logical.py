@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""S0-1 (Card #680): Logical SQLite schema extractor & prod-vs-repo diff engine (SPEC §3 #3, A1).
+"""S0-1 (Card #680): Logical SQLite schema extractor (v2) & prod-vs-repo diff engine (SPEC §3 #3, A1, CR r2).
+
+Logical Schema JSON v2 extensions (SA Supplements F2 & F3):
+  - Every table carries: `autoincrement: bool`, `strict: bool` (in addition to `without_rowid`, `rowid_alias`).
+  - Every column carries: `collate: str | None` (e.g. "NOCASE", "BINARY", or None).
+  - Every FK carries: `deferrable: bool`, `initially_deferred: bool`.
+  - Every trigger carries: `creation_order: int` (1-based sequence number in SQLite creation / `sqlite_master.rowid`
+    order; note SQLite fires same-table same-event triggers in reverse `creation_order`, whereas PG fires in
+    alphabetical trigger name order).
 
 Modes:
   1. --source repo [--rev c655b4b6] [--domains learning,...] --out-dir <dir>
-     Replays `git show <rev>:worker/domain-schemas/<domain>.sql` in an in-memory SQLite DB
-     and emits SPEC §3 #3 logical schema JSON per domain.
   2. --source prod --prod-file <path> --domain <domain> --out <path>
-     Parses either new `capture_prod_schema.py` JSON OR legacy 12/10 wrangler JSON
-     (`prod_learning_sqlite_master.json`, `prod_market_sqlite_master.json`) into logical schema JSON.
   3. --diff --prod-file <path> --domain <domain> [--rev c655b4b6 | --repo-logical <path>]
-     [--exclusions s1_exclusions.json] [--out <diff.json>] [--md-out <diff.md>]
-     Performs item-by-item SQLite-side parity diff (tables, columns, decl_type, notnull, default,
-     pk_pos, uniques, checks, fks, indexes cols/where, triggers timing/event/update_of/when/body)
-     and classifies prod-only objects into allowed_system / excluded_by_policy / needs_sa_decision.
+     [--exclusions s1_exclusions.json] [--fail-on-diff] [--out <diff.json>] [--md-out <diff.md>]
 """
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+LOGICAL_SCHEMA_VERSION = "stockvision-cloudsql-logical-v2"
 
 EXPECTED_DOMAINS: tuple[str, ...] = (
     "learning",
@@ -60,7 +63,6 @@ def _strip_sql_comments(sql: str) -> str:
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
-        # String literal or quoted identifier
         if ch in ("'", '"', "`"):
             quote = ch
             out.append(ch)
@@ -87,13 +89,11 @@ def _strip_sql_comments(sql: str) -> str:
                 if c == "]":
                     break
             continue
-        # Line comment
         if ch == "-" and nxt == "-":
             i += 2
             while i < n and sql[i] != "\n":
                 i += 1
             continue
-        # Block comment
         if ch == "/" and nxt == "*":
             i += 2
             while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
@@ -107,7 +107,6 @@ def _strip_sql_comments(sql: str) -> str:
 
 
 def _find_matching_paren(sql: str, open_idx: int) -> int:
-    """Return index of matching ')' for '(' at open_idx, respecting SQL quotes."""
     depth = 0
     i = open_idx
     n = len(sql)
@@ -142,7 +141,6 @@ def _find_matching_paren(sql: str, open_idx: int) -> int:
 
 
 def _split_top_level_csv(text: str) -> list[str]:
-    """Split comma-separated SQL expressions only at paren depth 0, respecting quotes."""
     parts: list[str] = []
     cur: list[str] = []
     depth = 0
@@ -205,24 +203,159 @@ def _unquote_ident(ident: str) -> str:
     return s
 
 
-def detect_without_rowid(table_sql: str) -> bool:
+def _split_table_body_and_tail(table_sql: str) -> tuple[str, str]:
     clean = _strip_sql_comments(table_sql or "")
     open_idx = clean.find("(")
     if open_idx < 0:
-        return False
+        return "", ""
     close_idx = _find_matching_paren(clean, open_idx)
-    tail = clean[close_idx + 1 :]
+    return clean[open_idx + 1 : close_idx], clean[close_idx + 1 :]
+
+
+def _mask_string_literals(sql: str) -> str:
+    """Replace single-quoted string literals with '' so keyword scans never match inside strings."""
+    return re.sub(r"'(?:''|[^'])*'", "''", sql)
+
+
+def detect_without_rowid(table_sql: str) -> bool:
+    _, tail = _split_table_body_and_tail(table_sql)
     return bool(re.search(r"\bWITHOUT\s+ROWID\b", tail, re.IGNORECASE))
+
+
+def detect_strict_table(table_sql: str) -> bool:
+    _, tail = _split_table_body_and_tail(table_sql)
+    return bool(re.search(r"\bSTRICT\b", tail, re.IGNORECASE))
+
+
+def detect_autoincrement_table(table_sql: str) -> bool:
+    body, _ = _split_table_body_and_tail(table_sql)
+    return bool(re.search(r"\bAUTOINCREMENT\b", _mask_string_literals(body), re.IGNORECASE))
+
+
+def _strip_top_level_parens(text: str) -> str:
+    """Replace (...) subexpressions with spaces so column-level COLLATE/REFERENCES scans ignore CHECK(...)."""
+    out: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            if depth == 0:
+                out.append(ch)
+            i += 1
+            while i < n:
+                if depth == 0:
+                    out.append(text[i])
+                if text[i] == q:
+                    if i + 1 < n and text[i + 1] == q:
+                        if depth == 0:
+                            out.append(text[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_column_collates(table_sql: str) -> dict[str, str]:
+    """Extract explicit COLLATE <name> per column from CREATE TABLE SQL (F2)."""
+    body, _ = _split_table_body_and_tail(table_sql)
+    if not body:
+        return {}
+    table_constraint_starts = {"CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"}
+    collates: dict[str, str] = {}
+    for item in _split_top_level_csv(body):
+        m_head = re.match(r'^("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\b', item)
+        if not m_head:
+            continue
+        raw_first = m_head.group(1)
+        if raw_first.upper() in table_constraint_starts and not raw_first[0] in ('"', "`", "["):
+            continue
+        col_name = _unquote_ident(raw_first)
+        # Mask string literals and parens so COLLATE inside CHECK(...) is not attributed to the column
+        col_clause = _mask_string_literals(_strip_top_level_parens(item[m_head.end() :]))
+        mc = re.search(r'\bCOLLATE\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)', col_clause, re.IGNORECASE)
+        if mc:
+            collates[col_name] = _unquote_ident(mc.group(1)).upper()
+    return collates
+
+
+def _parse_deferrable_flags(clause: str) -> tuple[bool, bool]:
+    masked = _mask_string_literals(clause)
+    if re.search(r"\bNOT\s+DEFERRABLE\b", masked, re.IGNORECASE):
+        return False, False
+    m = re.search(
+        r"\bDEFERRABLE\b(?:\s+INITIALLY\s+(DEFERRED|IMMEDIATE))?",
+        masked,
+        re.IGNORECASE,
+    )
+    if not m:
+        return False, False
+    init_mode = (m.group(1) or "IMMEDIATE").upper()
+    return True, (init_mode == "DEFERRED")
+
+
+def extract_fk_deferrability(table_sql: str) -> dict[tuple[tuple[str, ...], str], tuple[bool, bool]]:
+    """Extract (deferrable, initially_deferred) for both column-level and table-level FKs (F2)."""
+    body, _ = _split_table_body_and_tail(table_sql)
+    if not body:
+        return {}
+    table_constraint_starts = {"CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"}
+    fk_flags: dict[tuple[tuple[str, ...], str], tuple[bool, bool]] = {}
+
+    for item in _split_top_level_csv(body):
+        # 1. Table-level: [CONSTRAINT name] FOREIGN KEY (c1, c2) REFERENCES ref_tbl ...
+        m_tbl_fk = re.match(
+            r'^(?:CONSTRAINT\s+(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s+)?'
+            r'FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)(.*)$',
+            item,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_tbl_fk:
+            cols = tuple(_unquote_ident(c).lower() for c in _split_top_level_csv(m_tbl_fk.group(1)))
+            ref_tbl = _unquote_ident(m_tbl_fk.group(2)).lower()
+            fk_flags[(cols, ref_tbl)] = _parse_deferrable_flags(m_tbl_fk.group(3))
+            continue
+
+        # 2. Column-level: col_name ... REFERENCES ref_tbl ...
+        m_head = re.match(r'^("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\b', item)
+        if not m_head:
+            continue
+        raw_first = m_head.group(1)
+        if raw_first.upper() in table_constraint_starts and raw_first[0] not in ('"', "`", "["):
+            continue
+        col_name = _unquote_ident(raw_first).lower()
+        rest = item[m_head.end() :]
+        m_ref = re.search(
+            r'\bREFERENCES\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)(.*)$',
+            rest,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_ref:
+            ref_tbl = _unquote_ident(m_ref.group(1)).lower()
+            fk_flags[((col_name,), ref_tbl)] = _parse_deferrable_flags(m_ref.group(2))
+
+    return fk_flags
 
 
 def extract_checks(table_sql: str) -> list[str]:
     """Extract raw expression strings inside every CHECK (...) in a CREATE TABLE statement."""
-    clean = _strip_sql_comments(table_sql or "")
-    open_idx = clean.find("(")
-    if open_idx < 0:
+    body, _ = _split_table_body_and_tail(table_sql)
+    if not body:
         return []
-    close_idx = _find_matching_paren(clean, open_idx)
-    body = clean[open_idx + 1 : close_idx]
 
     checks: list[str] = []
     i = 0
@@ -327,7 +460,6 @@ def parse_create_trigger(trigger_sql: str, fallback_table: str = "") -> dict[str
     table = _unquote_ident(m.group(5)) or fallback_table
     rest = clean[m.end() :].strip()
 
-    # Locate first top-level BEGIN keyword (respecting quotes/parens)
     begin_idx = -1
     depth = 0
     i = 0
@@ -401,13 +533,13 @@ def _extract_logical_from_conn(
     captured_at: str,
     sqlite_sequence: list[dict[str, Any]] | None = None,
     raw_sqlite_master_meta: dict[str, Any] | None = None,
+    trigger_order_override: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Build SPEC §3 #3 logical schema JSON from a live/in-memory SQLite connection."""
+    """Build SPEC §3 #3 v2 logical schema JSON from a live/in-memory SQLite connection."""
     master_tables = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name"
     ).fetchall()
 
-    # Pre-pass: gather PK columns per table to resolve FK ref_cols when omitted
     pk_map: dict[str, list[str]] = {}
     for tbl_name, _ in master_tables:
         q = tbl_name.replace('"', '""')
@@ -420,6 +552,7 @@ def _extract_logical_from_conn(
         tbl_sql = tbl_sql or ""
         q = tbl_name.replace('"', '""')
         ti_rows = conn.execute(f'PRAGMA table_info("{q}")').fetchall()
+        col_collates = extract_column_collates(tbl_sql)
         columns = [
             {
                 "name": str(r[1]),
@@ -427,10 +560,13 @@ def _extract_logical_from_conn(
                 "notnull": bool(r[3]),
                 "default": r[4],
                 "pk_pos": int(r[5]),
+                "collate": col_collates.get(str(r[1])),
             }
             for r in ti_rows
         ]
         without_rowid = detect_without_rowid(tbl_sql)
+        autoincrement = detect_autoincrement_table(tbl_sql)
+        strict_tbl = detect_strict_table(tbl_sql)
         pk_cols = [c for c in sorted(columns, key=lambda c: c["pk_pos"]) if c["pk_pos"] > 0]
         rowid_alias: str | None = None
         if (
@@ -441,7 +577,6 @@ def _extract_logical_from_conn(
         ):
             rowid_alias = pk_cols[0]["name"]
 
-        # Uniques from PRAGMA index_list + index_xinfo
         uniques: list[dict[str, Any]] = []
         idx_list = conn.execute(f'PRAGMA index_list("{q}")').fetchall()
         has_pk_unique = False
@@ -450,14 +585,11 @@ def _extract_logical_from_conn(
             is_unique = bool(idx_row[2])
             origin = str(idx_row[3] or "c")
             is_partial = bool(idx_row[4]) if len(idx_row) > 4 else False
-            if not is_unique:
-                continue
-            if is_partial:
-                # Partial unique indexes live in top-level indexes[] with their WHERE clause
+            if not is_unique or is_partial:
                 continue
             qi = idx_name.replace('"', '""')
             xinfo = conn.execute(f'PRAGMA index_xinfo("{qi}")').fetchall()
-            key_cols = [r for r in xinfo if int(r[5]) == 1]  # key == 1 (exclude auxiliary PK cols)
+            key_cols = [r for r in xinfo if int(r[5]) == 1]
             key_cols.sort(key=lambda r: int(r[0]))
             col_names = [str(r[2]) if r[2] is not None else "<expr>" for r in key_cols]
             if origin == "pk":
@@ -476,6 +608,7 @@ def _extract_logical_from_conn(
 
         checks = extract_checks(tbl_sql)
 
+        fk_defer_map = extract_fk_deferrability(tbl_sql)
         fk_rows = conn.execute(f'PRAGMA foreign_key_list("{q}")').fetchall()
         fk_groups: dict[int, list[Any]] = {}
         for fr in fk_rows:
@@ -490,6 +623,8 @@ def _extract_logical_from_conn(
                 ref_cols = list(pk_map.get(ref_table, []))
             else:
                 ref_cols = [str(rc) if rc is not None else "" for rc in raw_ref_cols]
+            fk_key = (tuple(c.lower() for c in cols), ref_table.lower())
+            deferrable, initially_deferred = fk_defer_map.get(fk_key, (False, False))
             fks.append(
                 {
                     "cols": cols,
@@ -497,6 +632,8 @@ def _extract_logical_from_conn(
                     "ref_cols": ref_cols,
                     "on_update": str(grp[0][5] or "NO ACTION"),
                     "on_delete": str(grp[0][6] or "NO ACTION"),
+                    "deferrable": deferrable,
+                    "initially_deferred": initially_deferred,
                 }
             )
 
@@ -504,6 +641,8 @@ def _extract_logical_from_conn(
             {
                 "name": tbl_name,
                 "without_rowid": without_rowid,
+                "autoincrement": autoincrement,
+                "strict": strict_tbl,
                 "rowid_alias": rowid_alias,
                 "columns": columns,
                 "uniques": uniques,
@@ -523,15 +662,23 @@ def _extract_logical_from_conn(
             parsed["table"] = tbl_name
         indexes_out.append(parsed)
 
+    # F3: Order triggers by sqlite_master.rowid (exact SQLite creation order) and assign 1-based creation_order
+    triggers_raw = conn.execute(
+        "SELECT rowid, name, tbl_name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY rowid"
+    ).fetchall()
     triggers_out: list[dict[str, Any]] = []
-    for trg_name, tbl_name, trg_sql in conn.execute(
-        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY name"
-    ).fetchall():
+    for seq_idx, (_rowid, trg_name, tbl_name, trg_sql) in enumerate(triggers_raw, start=1):
         parsed_t = parse_create_trigger(trg_sql, fallback_table=tbl_name or "")
         parsed_t["name"] = trg_name
         if tbl_name:
             parsed_t["table"] = tbl_name
+        parsed_t["creation_order"] = (
+            trigger_order_override[trg_name]
+            if (trigger_order_override and trg_name in trigger_order_override)
+            else seq_idx
+        )
         triggers_out.append(parsed_t)
+    triggers_out.sort(key=lambda t: (t["creation_order"], t["name"]))
 
     views_out: list[dict[str, Any]] = [
         {"name": str(vname), "sql": str(vsql or "")}
@@ -557,6 +704,7 @@ def _extract_logical_from_conn(
             ]
 
     out: dict[str, Any] = {
+        "schema_version": LOGICAL_SCHEMA_VERSION,
         "domain": domain,
         "source": source,
         "captured_at": captured_at,
@@ -603,16 +751,25 @@ def extract_logical_from_repo(
         conn.close()
 
 
-def _load_prod_capture_rows(prod_file: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, dict[str, Any]]:
-    """Load both new capture_prod_schema.py format and legacy 12/10 wrangler JSON array format."""
+def _load_prod_capture_rows(
+    prod_file: Path,
+    *,
+    expected_domain: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, dict[str, Any]]:
+    """Load capture_prod_schema.py v1/v2 JSON OR legacy 12/10 & 12/11 wrangler JSON array."""
     raw = json.loads(prod_file.read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "sqlite_master" in raw:
+        file_dom = str(raw.get("domain") or "").strip()
+        if expected_domain and file_dom and file_dom != expected_domain:
+            raise ValueError(
+                f"Domain mismatch: --domain {expected_domain!r} does not match capture file domain {file_dom!r} ({prod_file.name})"
+            )
         rows = list(raw.get("sqlite_master") or [])
         seqs = list(raw.get("sqlite_sequence") or [])
         captured_at = str(raw.get("captured_at") or "")
         present_types = sorted({str(r.get("type") or "") for r in rows if r.get("type")})
         meta = {
-            "format": "capture_prod_schema_v1",
+            "format": str(raw.get("schema_version") or "capture_prod_schema_v1"),
             "types_captured": ["table", "index", "trigger", "view"],
             "present_types": present_types,
             "raw_autoindexes": sorted(
@@ -625,12 +782,11 @@ def _load_prod_capture_rows(prod_file: Path) -> tuple[list[dict[str, Any]], list
         }
         return rows, seqs, captured_at, meta
 
-    # Legacy 12/10 wrangler JSON format: [{"results": [...], "success": true, "meta": {...}}]
     if isinstance(raw, list) and raw and isinstance(raw[0], dict) and "results" in raw[0]:
         rows = list(raw[0].get("results") or [])
         present_types = sorted({str(r.get("type") or "") for r in rows if r.get("type")})
         meta = {
-            "format": "legacy_wrangler_json_20261210",
+            "format": "legacy_wrangler_json",
             "types_captured": present_types,
             "present_types": present_types,
             "raw_autoindexes": sorted(
@@ -648,13 +804,27 @@ def _load_prod_capture_rows(prod_file: Path) -> tuple[list[dict[str, Any]], list
 
 
 def extract_logical_from_prod(prod_file: Path, *, domain: str) -> dict[str, Any]:
-    rows, seqs, captured_at, meta = _load_prod_capture_rows(prod_file)
+    rows, seqs, captured_at, meta = _load_prod_capture_rows(prod_file, expected_domain=domain)
+    # Sort rows by explicit rowid if present, otherwise preserve capture order
+    has_rowid = bool(rows and all(isinstance(r.get("rowid"), int) for r in rows))
+    meta["has_trigger_creation_order"] = has_rowid
+    if has_rowid:
+        ordered_rows = sorted(rows, key=lambda r: int(r["rowid"]))
+    else:
+        ordered_rows = list(rows)
+
+    trigger_order_override: dict[str, int] = {}
+    t_seq = 0
+    for r in ordered_rows:
+        if str(r.get("type") or "") == "trigger" and r.get("sql"):
+            t_seq += 1
+            trigger_order_override[str(r.get("name") or "")] = t_seq
+
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute("PRAGMA foreign_keys = OFF")
-        # Replay in safe dependency order: tables -> indexes -> views -> triggers
         for obj_type in ("table", "index", "view", "trigger"):
-            for r in rows:
+            for r in ordered_rows:
                 if str(r.get("type") or "") != obj_type:
                     continue
                 name = str(r.get("name") or "")
@@ -669,6 +839,7 @@ def extract_logical_from_prod(prod_file: Path, *, domain: str) -> dict[str, Any]
             captured_at=captured_at,
             sqlite_sequence=seqs,
             raw_sqlite_master_meta=meta,
+            trigger_order_override=trigger_order_override,
         )
     finally:
         conn.close()
@@ -717,7 +888,7 @@ def diff_logical_schemas(
     *,
     exclusions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compare prod logical schema vs repo logical schema item-by-item (SPEC §3 #3, A1)."""
+    """Compare prod logical schema vs repo logical schema item-by-item (SPEC §3 #3 v2, F2, F3)."""
     excl = exclusions if exclusions is not None else load_exclusions()
     domain = prod_logical["domain"]
     capture_meta = prod_logical.get("capture_meta") or {}
@@ -767,17 +938,16 @@ def diff_logical_schemas(
             {"type": "table", "name": tname, "classification": _classify_repo_only("table", tname)}
         )
 
-    # 2. Common tables item-by-item diff
+    # 2. Common tables item-by-item diff (incl. F2: autoincrement, strict, collate, FK deferrable/initially_deferred)
     table_diffs: list[dict[str, Any]] = []
     for tname in sorted(set(prod_tables) & set(repo_tables)):
         pt = prod_tables[tname]
         rt = repo_tables[tname]
         tdiff: dict[str, Any] = {"table": tname}
 
-        if pt["without_rowid"] != rt["without_rowid"]:
-            tdiff["without_rowid"] = {"prod": pt["without_rowid"], "repo": rt["without_rowid"]}
-        if pt["rowid_alias"] != rt["rowid_alias"]:
-            tdiff["rowid_alias"] = {"prod": pt["rowid_alias"], "repo": rt["rowid_alias"]}
+        for tbl_attr in ("without_rowid", "autoincrement", "strict", "rowid_alias"):
+            if pt.get(tbl_attr) != rt.get(tbl_attr):
+                tdiff[tbl_attr] = {"prod": pt.get(tbl_attr), "repo": rt.get(tbl_attr)}
 
         p_cols = pt["columns"]
         r_cols = rt["columns"]
@@ -799,15 +969,14 @@ def diff_logical_schemas(
         for cname in [c for c in p_col_names if c in r_col_map]:
             pc, rc = p_col_map[cname], r_col_map[cname]
             diffs: dict[str, Any] = {}
-            for field in ("decl_type", "notnull", "default", "pk_pos"):
-                if pc[field] != rc[field]:
-                    diffs[field] = {"prod": pc[field], "repo": rc[field]}
+            for field in ("decl_type", "notnull", "default", "pk_pos", "collate"):
+                if pc.get(field) != rc.get(field):
+                    diffs[field] = {"prod": pc.get(field), "repo": rc.get(field)}
             if diffs:
                 col_attr_diffs.append({"column": cname, "diffs": diffs})
         if col_attr_diffs:
             tdiff["column_diffs"] = col_attr_diffs
 
-        # Uniques (compare by (origin, tuple(cols)))
         p_uniq = sorted({(u["origin"], tuple(u["cols"])) for u in pt.get("uniques") or []})
         r_uniq = sorted({(u["origin"], tuple(u["cols"])) for u in rt.get("uniques") or []})
         if p_uniq != r_uniq:
@@ -816,7 +985,6 @@ def diff_logical_schemas(
                 "repo_only": [{"origin": o, "cols": list(c)} for o, c in r_uniq if (o, c) not in p_uniq],
             }
 
-        # Checks (whitespace-normalized)
         p_chk = sorted({_norm_ws(c) for c in pt.get("checks") or []})
         r_chk = sorted({_norm_ws(c) for c in rt.get("checks") or []})
         if p_chk != r_chk:
@@ -825,7 +993,6 @@ def diff_logical_schemas(
                 "repo_only": [c for c in r_chk if c not in p_chk],
             }
 
-        # FKs
         def _fk_key(fk: dict[str, Any]) -> tuple[Any, ...]:
             return (
                 tuple(fk["cols"]),
@@ -833,6 +1000,8 @@ def diff_logical_schemas(
                 tuple(fk["ref_cols"]),
                 fk["on_delete"],
                 fk["on_update"],
+                bool(fk.get("deferrable", False)),
+                bool(fk.get("initially_deferred", False)),
             )
 
         p_fks = sorted({_fk_key(f) for f in pt.get("fks") or []})
@@ -857,7 +1026,6 @@ def diff_logical_schemas(
         repo_only_objects.append(
             {"type": "index", "name": iname, "table": repo_idxs[iname]["table"], "classification": _classify_repo_only("index", iname)}
         )
-    # Also surface raw prod sqlite_autoindex_* on prod-only system tables (e.g. _cf_KV) as allowed_system
     for ai in capture_meta.get("raw_autoindexes") or []:
         if ai.startswith("sqlite_autoindex__cf_") or ai.startswith("sqlite_autoindex_d1_migrations"):
             prod_only_objects.append(
@@ -879,7 +1047,7 @@ def diff_logical_schemas(
         if len(idiff) > 1:
             index_diffs.append(idiff)
 
-    # 4. Triggers
+    # 4. Triggers (incl. same-table same-event relative creation order drift check)
     prod_trgs = {t["name"]: t for t in prod_logical.get("triggers") or []}
     repo_trgs = {t["name"]: t for t in repo_logical.get("triggers") or []}
     for tr_name in sorted(set(prod_trgs) - set(repo_trgs)):
@@ -903,6 +1071,32 @@ def diff_logical_schemas(
         if len(trdiff) > 1:
             trigger_diffs.append(trdiff)
 
+    # F3: Check relative creation_order among common triggers sharing (table, timing, event)
+    # Only compare when prod capture preserved creation order (explicit rowid or repo source)
+    trigger_order_diffs: list[dict[str, Any]] = []
+    if capture_meta.get("has_trigger_creation_order", True):
+        common_trg_groups: dict[tuple[str, str, str], list[str]] = {}
+        for tr_name in set(prod_trgs) & set(repo_trgs):
+            pt, rt = prod_trgs[tr_name], repo_trgs[tr_name]
+            if (pt["table"], pt["timing"], pt["event"]) == (rt["table"], rt["timing"], rt["event"]):
+                key = (pt["table"], pt["timing"], pt["event"])
+                common_trg_groups.setdefault(key, []).append(tr_name)
+        for (tbl_name, timing, event), names in sorted(common_trg_groups.items()):
+            if len(names) < 2:
+                continue
+            p_ord = sorted(names, key=lambda n: int(prod_trgs[n].get("creation_order", 0)))
+            r_ord = sorted(names, key=lambda n: int(repo_trgs[n].get("creation_order", 0)))
+            if p_ord != r_ord:
+                trigger_order_diffs.append(
+                    {
+                        "table": tbl_name,
+                        "timing": timing,
+                        "event": event,
+                        "prod_order": p_ord,
+                        "repo_order": r_ord,
+                    }
+                )
+
     # 5. Views
     prod_views = {v["name"]: v for v in prod_logical.get("views") or []}
     repo_views = {v["name"]: v for v in repo_logical.get("views") or []}
@@ -916,7 +1110,7 @@ def diff_logical_schemas(
     excluded_objs = [o for o in prod_only_objects if o["classification"] == "excluded_by_policy"]
 
     return {
-        "schema_version": "stockvision-cloudsql-s0-1-diff-v1",
+        "schema_version": "stockvision-cloudsql-s0-1-diff-v2",
         "domain": domain,
         "prod_source": prod_logical["source"],
         "repo_source": repo_logical["source"],
@@ -932,6 +1126,7 @@ def diff_logical_schemas(
             "table_diffs": len(table_diffs),
             "index_diffs": len(index_diffs),
             "trigger_diffs": len(trigger_diffs),
+            "trigger_order_diffs": len(trigger_order_diffs),
             "prod_only_allowed_system": len(allowed_sys),
             "prod_only_excluded_by_policy": len(excluded_objs),
             "prod_only_needs_sa_decision": len(needs_sa),
@@ -942,7 +1137,19 @@ def diff_logical_schemas(
         "table_diffs": table_diffs,
         "index_diffs": index_diffs,
         "trigger_diffs": trigger_diffs,
+        "trigger_order_diffs": trigger_order_diffs,
     }
+
+
+def has_blocking_diff(diff: dict[str, Any]) -> bool:
+    c = diff["counts"]
+    return bool(
+        c["prod_only_needs_sa_decision"] > 0
+        or c["table_diffs"] > 0
+        or c["index_diffs"] > 0
+        or c["trigger_diffs"] > 0
+        or c.get("trigger_order_diffs", 0) > 0
+    )
 
 
 def render_diff_markdown(diff: dict[str, Any]) -> str:
@@ -974,9 +1181,10 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="S0-1 logical SQLite schema extractor & prod-vs-repo diff.")
+    p = argparse.ArgumentParser(description="S0-1 logical SQLite schema extractor (v2) & prod-vs-repo diff.")
     p.add_argument("--source", choices=("repo", "prod"), help="Extract logical schema from repo or prod capture.")
     p.add_argument("--diff", action="store_true", help="Run prod-vs-repo item-by-item diff.")
+    p.add_argument("--fail-on-diff", action="store_true", help="Exit 1 in --diff mode if any needs_sa or table/index/trigger diff exists.")
     p.add_argument("--domain", help="Single domain name (for --source prod or --diff).")
     p.add_argument("--domains", default=",".join(EXPECTED_DOMAINS), help="Comma-separated domains for --source repo.")
     p.add_argument("--rev", default="HEAD", help="Git revision for repo replay (e.g. c655b4b6).")
@@ -1012,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.md_out:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
             args.md_out.write_text(render_diff_markdown(diff), encoding="utf-8")
+        if args.fail_on_diff and has_blocking_diff(diff):
+            return 1
         return 0
 
     if args.source == "repo":
@@ -1028,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
                     "domain": dom,
                     "tables": len(logical["tables"]),
                     "without_rowid": sum(1 for t in logical["tables"] if t["without_rowid"]),
+                    "autoincrement": sum(1 for t in logical["tables"] if t["autoincrement"]),
                     "rowid_alias": sum(1 for t in logical["tables"] if t["rowid_alias"] is not None),
                     "indexes": len(logical["indexes"]),
                     "triggers": len(logical["triggers"]),
@@ -1035,7 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
                     "out": str(out_path),
                 }
             )
-        print(json.dumps({"source": f"repo@{args.rev}", "domains": summary}, indent=2, ensure_ascii=False))
+        print(json.dumps({"schema_version": LOGICAL_SCHEMA_VERSION, "source": f"repo@{args.rev}", "domains": summary}, indent=2, ensure_ascii=False))
         return 0
 
     if args.source == "prod":

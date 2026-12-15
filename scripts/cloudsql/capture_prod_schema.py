@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
-"""S0-1 (Card #680): Read-only prod D1 sqlite_master & sqlite_sequence schema capture.
+"""S0-1 (Card #680): Read-only prod D1 sqlite_master & sqlite_sequence schema capture (CR r2).
 
 Adapted from CR-approved Phase 2 exporter:
   source: eval-581-phase2/export_learning_d1_keyset.py
   source_sha256: f5dfb066a5b2296224acfb5a89e5f8ce261c6ea66ab326c492909927c841ad83
 
-Hard safety gates (SPEC §3 #4, Guardrails A1, B6, D6, E1, E2, E3):
+Hard safety gates (SPEC §3 #4, CR r2 F1/F3 + Guardrails A1, B6, D6, E1, E2, E3):
   1. Default mode is --plan (0 wrangler remote calls); --apply required for prod metadata reads.
-  2. Parses D1 binding & database_name dynamically from worker/wrangler.toml (never prints D1 UUIDs or account IDs).
-  3. Shared advisory file lock (.export_d1.lock) -> exit 5 on contention.
-  4. Asia/Taipei weekend whitelist:
+  2. Atomic staging (F1): --apply writes ALL per-domain JSON, EXPLAIN files, and capture_summary.json
+     into `<out_dir>/.staging-<run_id>/` first, and atomically promotes to `<out_dir>` ONLY after
+     every requested domain succeeds. On ANY mid-run failure, previous final outputs in `<out_dir>`
+     remain untouched (0 mixed artifacts, 0 stale/partial summary), and `.run-<run_id>.partial/`
+     is kept for diagnostics.
+  3. Captures `rowid` alongside `type, name, tbl_name, sql` ordered by `rowid` (F3) so trigger
+     creation order is preserved verbatim from prod `sqlite_master`.
+  4. Parses D1 binding & database_name dynamically from worker/wrangler.toml (never prints D1 UUIDs or account IDs).
+  5. Shared advisory file lock (.export_d1.lock) -> exit 5 on contention.
+  6. Asia/Taipei weekend whitelist:
        - Saturday 09:30 <= HH:MM < 13:30 TW: allowed
-       - Sunday 09:30 <= HH:MM < 13:30 TW: allowed ONLY with --allow-sunday AND --sunday-drain-paused-proof containing 'PAUSED'
-       - All weekdays and all unwhitelisted/blocked weekend hours -> exit 3
-  5. Named metadata allowlist ONLY (sqlite_master, sqlite_sequence):
+       - Sunday 09:30 <= HH:MM < 13:30 TW: allowed ONLY with --allow-sunday AND strict drain PAUSED proof
+         (line matching `state: PAUSED` or `drain_state=PAUSED`; rejects `NOT PAUSED` / `unpaused`)
+       - All weekdays and all unwhitelisted/blocked weekend hours -> exit 3 (re-checked before EVERY query!)
+  7. Named metadata allowlist ONLY (sqlite_master, sqlite_sequence):
        - Runs & persists EXPLAIN QUERY PLAN before reading -> exit 4 on unexpected plan
        - Estimates rows via SELECT COALESCE(MAX(rowid), 0) <= 1,000 before reading -> exit 4 if exceeded
-  6. subprocess.TimeoutExpired or D1 overload/5xx (checked strictly on stderr / structured error JSON, NEVER on data rows) -> exit 2, ZERO retries.
-  7. Cumulative rows_read > 2x budget circuit breaker -> exit 6.
-  8. Strict redaction of Cloudflare account IDs, D1 UUIDs, 32-hex IDs, tokens, and DSNs on all logs and output JSON.
+       - Rejects empty sqlite_master (0 rows) and missing sqlite_sequence when AUTOINCREMENT tables exist -> exit 1
+  8. subprocess.TimeoutExpired or D1 overload/5xx (checked strictly on stderr / structured error JSON,
+     NEVER on successful query result rows) -> exit 2, ZERO retries.
+  9. Cumulative rows_read (using `meta.rows_read or len(rows)`) > 2x budget circuit breaker -> exit 6.
+ 10. Strict redaction on logs, meta, and explain files; refuses (exit 1) if any DDL `sql` would be altered
+     by redaction so CHECK/RAISE strings are never silently corrupted.
 """
 from __future__ import annotations
 
@@ -29,6 +40,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -37,7 +49,7 @@ from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
 SOURCE_EXPORTER_SHA256 = "f5dfb066a5b2296224acfb5a89e5f8ce261c6ea66ab326c492909927c841ad83"
-SCHEMA_VERSION = "stockvision-cloudsql-s0-1-prod-capture-v1"
+SCHEMA_VERSION = "stockvision-cloudsql-s0-1-prod-capture-v2"
 
 TW_TZ = ZoneInfo("Asia/Taipei")
 FIRECUDA_PREFIX = "/Volumes/FireCuda/"
@@ -55,12 +67,13 @@ EXPECTED_DOMAINS: tuple[str, ...] = (
 )
 ALLOWED_METADATA_TABLES: frozenset[str] = frozenset({"sqlite_master", "sqlite_sequence"})
 MAX_METADATA_ROW_ESTIMATE = 1000
-DEFAULT_ROWS_READ_BUDGET = 5000
+DEFAULT_ROWS_READ_BUDGET = 1500
 DEFAULT_WRANGLER_TIMEOUT_SEC = 60
 
+# F3: Capture rowid ORDER BY rowid to preserve exact SQLite trigger creation order
 SQL_MASTER = (
-    "SELECT type, name, tbl_name, sql FROM sqlite_master "
-    "WHERE type IN ('table','index','trigger','view') ORDER BY type, name"
+    "SELECT rowid, type, name, tbl_name, sql FROM sqlite_master "
+    "WHERE type IN ('table','index','trigger','view') ORDER BY rowid"
 )
 SQL_MASTER_ESTIMATE = "SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM sqlite_master"
 SQL_SEQUENCE = "SELECT name, seq FROM sqlite_sequence ORDER BY name"
@@ -84,6 +97,9 @@ BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
 )
 SAT_WINDOW = (9 * 60 + 30, 13 * 60 + 30)
 SUN_WINDOW = (9 * 60 + 30, 13 * 60 + 30)
+
+# Strict Sunday PAUSED proof regex (rejects "NOT PAUSED", "unpaused", etc.)
+_SUNDAY_PAUSED_PROOF_RE = re.compile(r"(?im)^\s*(?:state\s*:\s*|drain(?:_state)?\s*[:=]\s*)paused\s*$")
 
 OVERLOAD_TOKENS: tuple[str, ...] = (
     "d1 db is overloaded",
@@ -198,7 +214,6 @@ def parse_wrangler_d1_domains(wrangler_toml_path: Path) -> dict[str, dict[str, s
             if cand in EXPECTED_DOMAINS:
                 domain = cand
         if domain is not None:
-            # Deliberately omit database_id (UUID) from returned mapping (E1)
             domains[domain] = {
                 "domain": domain,
                 "binding": binding,
@@ -221,7 +236,7 @@ def check_export_window(
     allow_sunday: bool = False,
     sunday_drain_paused_proof: str = "",
 ) -> tuple[bool, str]:
-    """Enforce TW Saturday 09:30-13:30 whitelist; Sunday ONLY with --allow-sunday + drain PAUSED proof."""
+    """Enforce TW Saturday 09:30-13:30 whitelist; Sunday ONLY with --allow-sunday + strict PAUSED proof."""
     if now_tw is not None:
         if now_tw.tzinfo is None:
             raise ValueError("now_tw must be timezone-aware")
@@ -244,13 +259,16 @@ def check_export_window(
 
     if wd == 6 and SUN_WINDOW[0] <= hhmm < SUN_WINDOW[1]:
         if not allow_sunday:
-            return False, f"BLOCKED Sunday ({stamp}); requires --allow-sunday AND --sunday-drain-paused-proof containing PAUSED"
+            return False, f"BLOCKED Sunday ({stamp}); requires --allow-sunday AND --sunday-drain-paused-proof"
         proof_text = sunday_drain_paused_proof.strip()
         if proof_text and Path(proof_text).is_file():
             proof_text = Path(proof_text).read_text(encoding="utf-8", errors="replace")
-        if "paused" not in proof_text.lower():
-            return False, f"BLOCKED Sunday ({stamp}); --sunday-drain-paused-proof missing 'PAUSED' confirmation"
-        return True, f"ALLOWED Sunday 09:30-13:30 TW with drain PAUSED proof ({stamp})"
+        if not _SUNDAY_PAUSED_PROOF_RE.search(proof_text):
+            return False, (
+                f"BLOCKED Sunday ({stamp}); --sunday-drain-paused-proof must contain an explicit "
+                "'state: PAUSED' or 'drain_state=PAUSED' line"
+            )
+        return True, f"ALLOWED Sunday 09:30-13:30 TW with verified drain PAUSED proof ({stamp})"
 
     return False, f"OUTSIDE weekend whitelist (09:30-13:30 TW); now={stamp}"
 
@@ -377,10 +395,12 @@ def run_wrangler_d1_sql(
         first = payload[0]
         if first.get("success") is False:
             raise RuntimeError(f"wrangler d1 execute returned success=false on {db_name}: {err_payload_text}")
-        rows = first.get("results") or []
+        rows = list(first.get("results") or [])
         meta = first.get("meta") or {}
-        rows_read = int(meta.get("rows_read") or 0)
-        return list(rows), rows_read, sanitize_obj(payload)
+        raw_rr = meta.get("rows_read")
+        # Suggestion 2: fallback to len(rows) if meta.rows_read is missing/None
+        rows_read = int(raw_rr) if raw_rr is not None else len(rows)
+        return rows, rows_read, sanitize_obj(payload)
 
     raise RuntimeError(f"Unexpected wrangler JSON shape on {db_name}")
 
@@ -399,7 +419,6 @@ def validate_metadata_explain_plan(target_table: str, explain_rows: list[dict[st
         if not detail:
             continue
         details.append(detail)
-        # Reject any unexpected table reference in SCAN/SEARCH clauses
         m = re.match(r"^(?:SCAN|SEARCH)\s+(?:TABLE\s+)?([A-Za-z0-9_]+)\b", detail, re.IGNORECASE)
         if m:
             tbl = m.group(1)
@@ -426,10 +445,20 @@ def _check_budget(total_rows_read: int, budget: int) -> None:
         )
 
 
+def _assert_ddl_rows_clean(domain: str, master_rows: list[dict[str, Any]]) -> None:
+    """Fail-closed (exit 1) if any DDL row would be altered by redaction (never silently corrupt DDL/RAISE strings)."""
+    for row in master_rows:
+        sql = row.get("sql")
+        if isinstance(sql, str) and sanitize_text(sql) != sql:
+            raise RuntimeError(
+                f"Refusing to alter DDL text by redaction on {domain}.{row.get('type')}.{row.get('name')}"
+            )
+
+
 def capture_domain(
     domain_cfg: dict[str, str],
     *,
-    out_dir: Path,
+    stage_dir: Path,
     wrangler_cwd: Path,
     now_fn: Callable[[], dt.datetime],
     allow_sunday: bool,
@@ -441,7 +470,7 @@ def capture_domain(
 ) -> tuple[dict[str, Any], int]:
     domain = domain_cfg["domain"]
     db_name = domain_cfg["database_name"]
-    explain_dir = out_dir / "explain"
+    explain_dir = stage_dir / "explain"
     explain_dir.mkdir(parents=True, exist_ok=True)
     domain_rows_read = 0
     explain_files: list[str] = []
@@ -465,7 +494,7 @@ def capture_domain(
     _check_budget(cumulative_rows_read + domain_rows_read, rows_read_budget)
     exp_master_path = explain_dir / f"{domain}_sqlite_master.json"
     exp_master_path.write_text(json.dumps(exp_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    explain_files.append(str(exp_master_path.relative_to(out_dir)))
+    explain_files.append(str(exp_master_path.relative_to(stage_dir)))
     validate_metadata_explain_plan("sqlite_master", exp_rows)
 
     _guard_window()
@@ -489,11 +518,27 @@ def capture_domain(
     domain_rows_read += rr
     _check_budget(cumulative_rows_read + domain_rows_read, rows_read_budget)
 
-    # 2. Check if sqlite_sequence exists; if so, EXPLAIN + estimate + fetch
+    # Suggestion 7: fail-closed on empty sqlite_master
+    if not master_rows:
+        raise RuntimeError(f"Empty sqlite_master returned for domain={domain} (fail-closed)")
+
+    # Suggestion 3: abort if any DDL text triggers redaction instead of silently rewriting DDL/RAISE text
+    _assert_ddl_rows_clean(domain, master_rows)
+
+    # 2. Check sqlite_sequence presence; fail-closed if AUTOINCREMENT tables exist without sqlite_sequence
     has_seq = any(
         str(r.get("type") or "") == "table" and str(r.get("name") or "") == "sqlite_sequence"
         for r in master_rows
     )
+    has_autoinc_table = any(
+        str(r.get("type") or "") == "table" and re.search(r"\bAUTOINCREMENT\b", str(r.get("sql") or ""), re.IGNORECASE)
+        for r in master_rows
+    )
+    if has_autoinc_table and not has_seq:
+        raise RuntimeError(
+            f"Domain {domain} has AUTOINCREMENT table(s) but sqlite_sequence is missing from sqlite_master (fail-closed)"
+        )
+
     seq_rows: list[dict[str, Any]] = []
     est_seq = 0
     if has_seq:
@@ -506,7 +551,7 @@ def capture_domain(
         _check_budget(cumulative_rows_read + domain_rows_read, rows_read_budget)
         exp_seq_path = explain_dir / f"{domain}_sqlite_sequence.json"
         exp_seq_path.write_text(json.dumps(exp_seq_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        explain_files.append(str(exp_seq_path.relative_to(out_dir)))
+        explain_files.append(str(exp_seq_path.relative_to(stage_dir)))
         validate_metadata_explain_plan("sqlite_sequence", exp_seq_rows)
 
         _guard_window()
@@ -531,24 +576,39 @@ def capture_domain(
         _check_budget(cumulative_rows_read + domain_rows_read, rows_read_budget)
 
     captured_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    payload = sanitize_obj(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "source_exporter_sha256": SOURCE_EXPORTER_SHA256,
-            "domain": domain,
-            "binding": domain_cfg["binding"],
-            "database_name": db_name,
-            "captured_at": captured_at,
-            "row_estimates": {"sqlite_master": est_master, "sqlite_sequence": est_seq},
-            "rows_read": domain_rows_read,
-            "explain_files": explain_files,
-            "sqlite_master": master_rows,
-            "sqlite_sequence": seq_rows,
-        }
-    )
-    out_file = out_dir / f"{domain}_sqlite_master.json"
+    # Preserve verbatim sqlite_master rows (already verified clean by _assert_ddl_rows_clean)
+    # while sanitizing all envelope metadata
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "source_exporter_sha256": SOURCE_EXPORTER_SHA256,
+        "domain": sanitize_text(domain),
+        "binding": sanitize_text(domain_cfg["binding"]),
+        "database_name": sanitize_text(db_name),
+        "captured_at": captured_at,
+        "row_estimates": {"sqlite_master": est_master, "sqlite_sequence": est_seq},
+        "rows_read": domain_rows_read,
+        "explain_files": explain_files,
+        "sqlite_master": master_rows,
+        "sqlite_sequence": sanitize_obj(seq_rows),
+    }
+    out_file = stage_dir / f"{domain}_sqlite_master.json"
     out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return payload, cumulative_rows_read + domain_rows_read
+
+
+def _promote_staging_to_out_dir(stage_dir: Path, out_dir: Path, selected: list[str]) -> None:
+    """Atomically promote completed staging artifacts to out_dir ONLY after all domains succeed (F1)."""
+    final_explain = out_dir / "explain"
+    final_explain.mkdir(parents=True, exist_ok=True)
+    stage_explain = stage_dir / "explain"
+    if stage_explain.is_dir():
+        for src in sorted(stage_explain.glob("*.json")):
+            os.replace(src, final_explain / src.name)
+    for dom in selected:
+        src = stage_dir / f"{dom}_sqlite_master.json"
+        os.replace(src, out_dir / src.name)
+    os.replace(stage_dir / "capture_summary.json", out_dir / "capture_summary.json")
+    shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def build_plan_summary(
@@ -575,8 +635,9 @@ def build_plan_summary(
                 "sqlite_sequence_fetch": SQL_SEQUENCE,
             },
             "gates": {
+                "atomic_staging": True,
                 "lock_file": str(lock_path),
-                "weekend_window_tw": "Saturday 09:30-13:30 TW (Sunday requires --allow-sunday + drain PAUSED proof)",
+                "weekend_window_tw": "Saturday 09:30-13:30 TW (Sunday requires --allow-sunday + strict 'state: PAUSED' proof)",
                 "max_metadata_row_estimate": MAX_METADATA_ROW_ESTIMATE,
                 "rows_read_budget": rows_read_budget,
                 "rows_read_circuit_breaker": 2 * rows_read_budget,
@@ -605,7 +666,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rows-read-budget", type=int, default=DEFAULT_ROWS_READ_BUDGET)
     p.add_argument("--timeout-sec", type=int, default=DEFAULT_WRANGLER_TIMEOUT_SEC)
     p.add_argument("--allow-sunday", action="store_true", help="Allow Sunday 09:30-13:30 TW with drain PAUSED proof.")
-    p.add_argument("--sunday-drain-paused-proof", default="", help="String or file path proving drain=PAUSED on Sunday.")
+    p.add_argument("--sunday-drain-paused-proof", default="", help="String or file path containing 'state: PAUSED'.")
     p.add_argument(
         "--allow-non-firecuda-for-test",
         action="store_true",
@@ -655,44 +716,62 @@ def main(
         wrangler_cwd = toml_path.resolve().parent
         args.out_dir.mkdir(parents=True, exist_ok=True)
         with acquire_shared_d1_lock(args.lock_file):
-            cumulative_rr = 0
-            results_meta: list[dict[str, Any]] = []
-            for dom in selected:
-                payload, cumulative_rr = capture_domain(
-                    domains_map[dom],
-                    out_dir=args.out_dir,
-                    wrangler_cwd=wrangler_cwd,
-                    now_fn=now_fn,
-                    allow_sunday=args.allow_sunday,
-                    sunday_drain_paused_proof=args.sunday_drain_paused_proof,
-                    timeout_sec=args.timeout_sec,
-                    rows_read_budget=args.rows_read_budget,
-                    cumulative_rows_read=cumulative_rr,
-                    runner=runner,
-                )
-                results_meta.append(
+            run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ") + f"-{os.getpid()}"
+            stage_dir = args.out_dir / f".staging-{run_id}"
+            stage_dir.mkdir(parents=True, exist_ok=False)
+            try:
+                cumulative_rr = 0
+                results_meta: list[dict[str, Any]] = []
+                for dom in selected:
+                    payload, cumulative_rr = capture_domain(
+                        domains_map[dom],
+                        stage_dir=stage_dir,
+                        wrangler_cwd=wrangler_cwd,
+                        now_fn=now_fn,
+                        allow_sunday=args.allow_sunday,
+                        sunday_drain_paused_proof=args.sunday_drain_paused_proof,
+                        timeout_sec=args.timeout_sec,
+                        rows_read_budget=args.rows_read_budget,
+                        cumulative_rows_read=cumulative_rr,
+                        runner=runner,
+                    )
+                    results_meta.append(
+                        {
+                            "domain": dom,
+                            "binding": payload["binding"],
+                            "database_name": payload["database_name"],
+                            "objects": len(payload["sqlite_master"]),
+                            "sequences": len(payload["sqlite_sequence"]),
+                            "rows_read": payload["rows_read"],
+                        }
+                    )
+
+                summary = sanitize_obj(
                     {
-                        "domain": dom,
-                        "binding": payload["binding"],
-                        "database_name": payload["database_name"],
-                        "objects": len(payload["sqlite_master"]),
-                        "sequences": len(payload["sqlite_sequence"]),
-                        "rows_read": payload["rows_read"],
+                        "schema_version": SCHEMA_VERSION,
+                        "run_id": run_id,
+                        "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                        "total_rows_read": cumulative_rr,
+                        "rows_read_budget": args.rows_read_budget,
+                        "domains": results_meta,
                     }
                 )
+                (stage_dir / "capture_summary.json").write_text(
+                    json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+                # F1: Promote atomically ONLY after 100% of selected domains succeed!
+                _promote_staging_to_out_dir(stage_dir, args.out_dir, selected)
+            except Exception:
+                # F1: Preserve staging dir as `.run-<run_id>.partial` for forensics;
+                # leave previous final files & summary in out_dir completely untouched (0 mixed artifacts!).
+                partial_dir = args.out_dir / f".run-{run_id}.partial"
+                if stage_dir.exists() and not partial_dir.exists():
+                    try:
+                        stage_dir.rename(partial_dir)
+                    except OSError:
+                        pass
+                raise
 
-            summary = sanitize_obj(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                    "total_rows_read": cumulative_rr,
-                    "rows_read_budget": args.rows_read_budget,
-                    "domains": results_meta,
-                }
-            )
-            (args.out_dir / "capture_summary.json").write_text(
-                json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-            )
             print(sanitize_text(json.dumps(summary, indent=2, ensure_ascii=False)))
             return EXIT_OK
 

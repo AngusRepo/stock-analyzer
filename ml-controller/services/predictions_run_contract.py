@@ -14,14 +14,22 @@ the in-memory predictions are untouched and the pipeline's own readback hydrates
 Writer activation is the Worker's KV gate (default off), asked before any compaction: when
 the gate is off nothing is compacted or uploaded. When the gate is off, the endpoint is
 missing or anything fails, the run is written with full rows.
+
+Minimum rollback version (`MIN_READER_COMMIT = "a2432ae3"`, PR #451 merge commit):
+once the KV gate has ever been enabled, rolling back Worker, controller, or execution gateway
+to any commit earlier than `a2432ae3` requires first running
+`ml-controller/scripts/decompact_predictions_run_contract.py --apply` for every compacted
+prediction_date and verifying zero rows remain with `instr(forecast_data, '"$rc_artifact"')>0`.
 """
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import re
 import threading
+import time
 from collections import Counter, OrderedDict
 from typing import Any, Callable, Iterable
 
@@ -30,6 +38,7 @@ logger = logging.getLogger(__name__)
 CONTRACT_SCHEMA = "predictions-run-contract-v1"
 CONTRACT_DOMAIN = "predictions_run_contract"
 CODEC = "predictions-forecast-splice-v1"
+MIN_READER_COMMIT = "a2432ae3"
 WRITE_PATH = "/api/internal/evidence-artifacts/predictions-run-contract/write"
 READ_PATH = "/api/internal/evidence-artifacts/predictions-run-contract/read"
 GATE_PATH = "/api/internal/evidence-artifacts/predictions-run-contract/gate"
@@ -37,10 +46,22 @@ REF_KEY = "$rc_artifact"
 SENTINEL_KEY = "$rc"
 REF_MARKER = ', "' + REF_KEY + '": '
 SENTINEL_RE = re.compile(r'"\$rc[0-9]+": "([0-9a-f]{24})"')
-# Storage-only thresholds (not trading-relevant). A splice pair is ~36 bytes.
+# Storage-only thresholds & transport retry bounds (not trading-relevant). A splice pair is ~36 bytes.
 MIN_SHARED_BYTES = 64
 MAX_CONTRACT_BYTES = 4 * 1024 * 1024
 CACHE_ENTRIES = 64
+READ_ATTEMPTS = 3
+READ_BACKOFF_S = (1.0, 3.0)
+READ_TIMEOUT_S = 10.0
+_READ_RETRY_STATUS = frozenset({429, 502, 503, 504})
+_READ_PERMANENT_ERROR_TOKENS = (
+    "manifest_missing",
+    "object_missing",
+    "checksum_mismatch",
+    "byte_limit",
+    "artifact_identity_invalid",
+    "identity_mismatch",
+)
 
 # Paths (row-relative) that SQL json_extract/json_type readers, LIKE readers or
 # non-hydrating Worker/ml-service code read. A pinned path and its descendants never
@@ -221,7 +242,7 @@ def _verify_contract_body(body: str, ref: dict) -> dict[str, str]:
 
 # ── Worker transport ──────────────────────────────────────────────────────────
 
-def _worker_post(path: str, payload: dict) -> tuple[int, dict]:
+def _worker_post(path: str, payload: dict, *, timeout=20.0) -> tuple[int, dict]:
     # Same env as services.worker_config_client, read here: d1_domain_client imports this module, and
     # worker_config_client's own imports would pull opb_nav_control into the execution gateway image.
     import os
@@ -231,7 +252,7 @@ def _worker_post(path: str, payload: dict) -> tuple[int, dict]:
         raise RuntimeError("STOCKVISION_WORKER_URL not set")
     headers = {"Authorization": f"Bearer {os.environ.get('STOCKVISION_AUTH_TOKEN', '')}",
                "Content-Type": "application/json"}
-    response = httpx.post(url + path, headers=headers, json=payload, timeout=20.0)
+    response = httpx.post(url + path, headers=headers, json=payload, timeout=timeout)
     try:
         body = response.json()
     except ValueError:
@@ -239,20 +260,95 @@ def _worker_post(path: str, payload: dict) -> tuple[int, dict]:
     return response.status_code, body if isinstance(body, dict) else {}
 
 
+def _is_permanent_read_error(body: dict) -> bool:
+    error = str(body.get("error") or "")
+    return any(token in error for token in _READ_PERMANENT_ERROR_TOKENS)
+
+
+def _is_retryable_read_response(status: int, body: dict) -> bool:
+    if status in _READ_RETRY_STATUS:
+        return True
+    if status == 500:
+        return not _is_permanent_read_error(body)
+    return False
+
+
+def _call_read_post(sender: Callable, payload: dict) -> tuple[int, dict]:
+    try:
+        params = inspect.signature(sender).parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        return sender(READ_PATH, payload, timeout=READ_TIMEOUT_S)
+    return sender(READ_PATH, payload)
+
+
 _CACHE: "OrderedDict[str, dict[str, str]]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
-def fetch_contract_values(ref: dict, *, post: Callable[[str, dict], tuple[int, dict]] | None = None) -> dict[str, str]:
-    """Checksum-verified values of one immutable contract, cached per process."""
+def fetch_contract_values(
+    ref: dict,
+    *,
+    post: Callable[..., tuple[int, dict]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, str]:
+    """Checksum-verified values of one immutable contract, cached per process.
+
+    Applies bounded retries (READ_ATTEMPTS / READ_BACKOFF_S / READ_TIMEOUT_S) to
+    READ_PATH transient failures only; 4xx, permanent 500 errors, and checksum
+    mismatches fail immediately without retry.
+    """
+    import httpx
+
     key = ref["artifact_id"] + "|" + ref["checksum"]
     with _CACHE_LOCK:
         if key in _CACHE:
             _CACHE.move_to_end(key)
             return _CACHE[key]
-    status, body = (post or _worker_post)(READ_PATH, {"artifact_id": ref["artifact_id"]})
-    if status != 200 or body.get("ok") is not True or not isinstance(body.get("body"), str):
+
+    sender = post or _worker_post
+    req_payload = {"artifact_id": ref["artifact_id"]}
+    artifact_prefix = str(ref["artifact_id"])[:40]
+    status: int | None = None
+    body: dict = {}
+
+    for attempt in range(READ_ATTEMPTS):
+        last = attempt == READ_ATTEMPTS - 1
+        try:
+            status, body = _call_read_post(sender, req_payload)
+        except httpx.TransportError as exc:
+            if last:
+                raise RuntimeError(
+                    f"predictions_run_contract_read_failed:transport:{type(exc).__name__}"
+                ) from exc
+            logger.warning(
+                "[predictions_run_contract] read retry attempt=%d/%d status=%s artifact_id=%s",
+                attempt + 1,
+                READ_ATTEMPTS,
+                type(exc).__name__,
+                artifact_prefix,
+            )
+            sleep(READ_BACKOFF_S[attempt])
+            continue
+
+        if status == 200 and body.get("ok") is True and isinstance(body.get("body"), str):
+            break
+        if _is_retryable_read_response(status, body) and not last:
+            logger.warning(
+                "[predictions_run_contract] read retry attempt=%d/%d status=http_%d artifact_id=%s",
+                attempt + 1,
+                READ_ATTEMPTS,
+                status,
+                artifact_prefix,
+            )
+            sleep(READ_BACKOFF_S[attempt])
+            continue
         raise RuntimeError(f"predictions_run_contract_read_failed:http_{status}")
+
     values = _verify_contract_body(body["body"], ref)
     with _CACHE_LOCK:
         _CACHE[key] = values

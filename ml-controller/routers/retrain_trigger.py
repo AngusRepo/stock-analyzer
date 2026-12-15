@@ -21,7 +21,7 @@ import math
 from urllib.parse import urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Iterator, Optional
+from typing import Any, Awaitable, Callable, Iterable, Iterator, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -168,6 +168,10 @@ class UniversalRetrainTriggerRequest(BaseModel):
     prep_output_gcs_prefix: str | None = Field(
         default=None,
         description="New immutable GCS prefix required by prep_only.",
+    )
+    full_fit_producer: Literal["modal", "colab"] = Field(
+        default="modal",
+        description="Full-fit compute producer: 'modal' (default) or 'colab' (external request).",
     )
 
     @model_validator(mode="after")
@@ -1291,7 +1295,13 @@ async def _dispatch_prebuilt_oof_full_fit(
     lock_key: str,
 ) -> dict[str, object]:
     from google.cloud import storage
-    from services.modal_client import retrain_orchestrator
+    from services.external_producer import (
+        full_fit_request_path,
+        validate_producer_mode,
+        write_once_external_request,
+    )
+
+    full_fit_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
 
     def _prepare_prebuilt_payload_sync():
         bucket_name = os.environ.get("GCS_BUCKET_NAME") or os.environ.get("RETRAIN_LOCK_BUCKET")
@@ -1437,11 +1447,58 @@ async def _dispatch_prebuilt_oof_full_fit(
             "run_date": run_date,
             **sequence_contract,
         }
-        return verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload
+        return bucket, verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload
 
-    verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload = await asyncio.to_thread(
+    bucket, verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload = await asyncio.to_thread(
         _prepare_prebuilt_payload_sync
     )
+    if full_fit_producer == "colab":
+        cohort_id = str(req.prebuilt_prep_source_cohort_id or "").strip()
+        request_path = full_fit_request_path(cohort_id)
+        external_payload = {k: v for k, v in payload.items() if k != "followup_webhook_url"}
+        _doc, request_sha256, _created = await asyncio.to_thread(
+            write_once_external_request,
+            bucket,
+            request_path,
+            external_payload,
+        )
+        orchestrator_result: dict[str, object] = {
+            "producer": "colab",
+            "request_path": request_path,
+            "request_sha256": request_sha256,
+        }
+        await asyncio.to_thread(
+            _upsert_retrain_status,
+            run_id,
+            status="orchestrator_dispatched",
+            summary={
+                "lock_key": lock_key,
+                "run_date": run_date,
+                "prebuilt_oof_full_fit": True,
+                "producer": "colab",
+                "verified_prep": verified,
+                "verified_feature_pool": feature_pool_verified,
+                "source_cohort_id": req.prebuilt_prep_source_cohort_id,
+                "source_manifest_checksum": req.prebuilt_prep_source_manifest_checksum,
+                "sequence_contract": sequence_contract,
+                "orchestrator_result": orchestrator_result,
+            },
+            downstream_notes="await_external_full_fit_terminal",
+        )
+        return {
+            "status": "dispatched",
+            "prebuilt_oof_full_fit": True,
+            "producer": "colab",
+            "external_compute_pending": True,
+            "run_id": run_id,
+            "lock_key": lock_key,
+            "verified_prep": verified,
+            "sequence_contract": sequence_contract,
+            "orchestrator_result": orchestrator_result,
+        }
+
+    from services.modal_client import retrain_orchestrator
+
     orchestrator_result = await retrain_orchestrator(payload=payload, fire_and_forget=True)
     function_call_id = str(orchestrator_result.get("function_call_id") or "")
     if not function_call_id.startswith("fc-"):

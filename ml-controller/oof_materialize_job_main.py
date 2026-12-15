@@ -97,6 +97,8 @@ async def _execute_account_lifecycle(
     expected_cohort_id: str | None,
     continuation_attempt: int,
     continuation_only: bool,
+    oof_producer: str = "modal",
+    full_fit_producer: str = "modal",
     _daily_config: dict | None = None,
 ) -> dict[str, Any]:
     """Run independent NAV reconciliation before prep can block the OOF branch.
@@ -107,7 +109,8 @@ async def _execute_account_lifecycle(
     """
     kwargs = dict(cadence=cadence, end_date=end_date, promote=promote,
         dispatch_full_fit=dispatch_full_fit, expected_cohort_id=expected_cohort_id,
-        continuation_attempt=continuation_attempt, continuation_only=continuation_only)
+        continuation_attempt=continuation_attempt, continuation_only=continuation_only,
+        oof_producer=oof_producer, full_fit_producer=full_fit_producer)
     if cadence != "daily":
         return await _execute_oof_lifecycle(**kwargs)
     from services.trading_config_loader import load_merged_trading_config_with_contract
@@ -329,12 +332,17 @@ def _nav_callback_summary(nav: dict[str, Any]) -> dict[str, Any]:
 async def _execute_oof_lifecycle(
     *, cadence: str, end_date: str | None, promote: bool, dispatch_full_fit: bool,
     expected_cohort_id: str | None, continuation_attempt: int, continuation_only: bool,
+    oof_producer: str = "modal", full_fit_producer: str = "modal",
 ) -> dict[str, Any]:
     from routers.walk_forward import OofLifecycleRequest, run_walk_forward_oof_lifecycle
     from services.active8_prep_lifecycle import (
         Active8PrepDependencyPending,
         ensure_active8_daily_prep,
     )
+    from services.external_producer import validate_producer_mode
+
+    oof_producer = validate_producer_mode(oof_producer, field_name="oof_producer")
+    full_fit_producer = validate_producer_mode(full_fit_producer, field_name="full_fit_producer")
 
     if continuation_only and expected_cohort_id and cadence != "daily":
         # Exact continuation reuses the checksum-bound cohort. Rebuilding a
@@ -355,7 +363,8 @@ async def _execute_oof_lifecycle(
                 from services.pipeline_input_events import InputDeferred
                 with prep_context(cadence=cadence, end_date=end_date, profile=profile, controls={
                         'promote':promote, 'dispatch_full_fit':dispatch_full_fit,
-                        'continuation_attempt':continuation_attempt, 'continuation_only':continuation_only}):
+                        'continuation_attempt':continuation_attempt, 'continuation_only':continuation_only,
+                        'oof_producer':oof_producer, 'full_fit_producer':full_fit_producer}):
                     try:
                         reconcile_current()
                         prep = await ensure_active8_daily_prep(end_date=end_date, dry_run=False, **prep_options)
@@ -382,6 +391,8 @@ async def _execute_oof_lifecycle(
         expected_cohort_id=expected_cohort_id,
         continuation_attempt=continuation_attempt,
         continuation_only=continuation_only,
+        oof_producer=oof_producer,
+        full_fit_producer=full_fit_producer,
     ))
     result["prep_lifecycle"] = prep
     return result
@@ -578,6 +589,11 @@ def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
         f"reason={summary_reason}",
         f"full_fit={str((result.get('full_fit_dispatch') or (result.get('receipt') or {}).get('full_fit_dispatch') or {}).get('status') or 'none')}",
     ]
+    if (
+        result.get("external_runner_stale") is True
+        or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
+    ):
+        parts.append("external_runner_stale=true")
     if result.get('comparison_review_status'):
         parts.extend(['comparison_review=' + result['comparison_review_status'],
             'completion_scope=' + result['completion_scope']])
@@ -697,6 +713,9 @@ async def _run() -> int:
     continuation_only = _truthy(
         os.environ.get("OOF_MATERIALIZE_CONTINUATION_ONLY", "0")
     )
+    from services.external_producer import validate_producer_mode
+    oof_producer_raw = os.environ.get("OOF_MATERIALIZE_OOF_PRODUCER", "modal")
+    full_fit_producer_raw = os.environ.get("OOF_MATERIALIZE_FULL_FIT_PRODUCER", "modal")
     forward_extension_manifest_path = (
         os.environ.get("OOF_MATERIALIZE_FORWARD_EXTENSION_MANIFEST_PATH", "").strip()
         or None
@@ -810,6 +829,8 @@ async def _run() -> int:
                 raise RuntimeError(f"invalid OOF materialize mode: {mode}")
             if cadence not in {"daily", "weekly", "monthly"}:
                 raise RuntimeError(f"invalid OOF materialize cadence: {cadence}")
+            oof_producer = validate_producer_mode(oof_producer_raw, field_name="OOF_MATERIALIZE_OOF_PRODUCER")
+            full_fit_producer = validate_producer_mode(full_fit_producer_raw, field_name="OOF_MATERIALIZE_FULL_FIT_PRODUCER")
             result = await _execute_lifecycle(
                 cadence=cadence,
                 end_date=end_date,
@@ -818,6 +839,8 @@ async def _run() -> int:
                 expected_cohort_id=expected_cohort_id,
                 continuation_attempt=continuation_attempt,
                 continuation_only=continuation_only,
+                oof_producer=oof_producer,
+                full_fit_producer=full_fit_producer,
             )
             status = str(result.get("status") or "").lower()
             continuation_max_attempts = continuation_limit(result)
@@ -935,6 +958,11 @@ async def _run() -> int:
             payload['metadata']['strategy_nav_read_model'] = result['strategy_nav_read_model']
         if result.get("dependency_retry_required"):
             payload["metadata"]["dependency_retry_reason"] = _dependency_retry_reason(result)
+        if (
+            result.get("external_runner_stale") is True
+            or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
+        ):
+            payload["metadata"]["external_runner_stale"] = True
         calendar = result.get("calendar")
         calendar = calendar if isinstance(calendar, dict) else {}
         payload["run_date"] = end_date or str(calendar.get("cutoff") or "")[:10]

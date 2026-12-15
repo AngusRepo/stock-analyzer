@@ -13,9 +13,11 @@ def prep_context(*, cadence, end_date, profile, controls=None):
         raise ValueError('oof_prep_cadence_invalid')
     keys = ('CADENCE', 'END_DATE', 'PROMOTE', 'DISPATCH_FULL_FIT', 'RUN_ID', 'CALLBACK_TASK',
             'CONTINUATION_ATTEMPT', 'CONTINUATION_ONLY', 'EXPECTED_COHORT_ID',
-            'SCHEDULER_TICKET_ID', 'SCHEDULER_RUN_ID', 'MODEL_PROFILE_SCHEMA')
+            'SCHEDULER_TICKET_ID', 'SCHEDULER_RUN_ID', 'MODEL_PROFILE_SCHEMA',
+            'OOF_PRODUCER', 'FULL_FIT_PRODUCER')
     defaults = {'PROMOTE':'1', 'DISPATCH_FULL_FIT':'0', 'CONTINUATION_ONLY':'0',
                 'CONTINUATION_ATTEMPT':'0', 'CALLBACK_TASK':f'active8-oof-{cadence}',
+                'OOF_PRODUCER':'modal', 'FULL_FIT_PRODUCER':'modal',
                 'RUN_ID':os.environ.get('CLOUD_RUN_EXECUTION') or f'active8-oof-{cadence}:{day}:resolve-after-prep'}
     resume = {'OOF_MATERIALIZE_' + k: os.environ.get('OOF_MATERIALIZE_' + k, defaults.get(k, '')) for k in keys}
     for key,value in (controls or {}).items():

@@ -11,6 +11,7 @@ All endpoints require X-Controller-Token via main.py verify_token dependency.
 from __future__ import annotations
 from services.formal_feature_contract import PROFILES131, EXO131_PROFILE, R33_PROFILE, FEATURE131_SEMANTIC, FEATURES131, LEGACY_SEMANTIC, cohort_semantic, semantic_for_profile, feature_count
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -30,6 +31,7 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 router = APIRouter()
+_CURRENT_FULL_FIT_PRODUCER: ContextVar[str | None] = ContextVar("_CURRENT_FULL_FIT_PRODUCER", default=None)
 
 
 class WalkForwardRequest(BaseModel):
@@ -63,6 +65,7 @@ class WalkForwardRequest(BaseModel):
     research_arms: list[str] | None = None
     research_arms_disabled: bool = False
     research_arms_deadline_utc: str | None = None
+    oof_producer: Literal["modal", "colab"] = "modal"
 
 
 def _window_split_key(window) -> tuple[str, str, str, str]:
@@ -352,10 +355,19 @@ async def walk_forward_run(req: WalkForwardRequest):
 async def _walk_forward_run_impl(req: WalkForwardRequest):
     from services.walk_forward_retrain import MODELS_ALL, walk_forward_model_coverage
     from services.backtest_engine import walk_forward_windows
-    from services import modal_client
+    from services.external_producer import (
+        oof_request_path,
+        validate_producer_mode,
+        write_once_external_request,
+    )
 
     from services.training_source_preflight import require_single_adjustment_capture, sealed_batch_counts
     from services.walk_forward_retrain import _get_bucket
+
+    try:
+        oof_producer = validate_producer_mode(req.oof_producer, field_name="oof_producer")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def _prepare_walk_forward_run_sync():
         try:
@@ -414,9 +426,9 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
             sequence_gcs_prefix=req.sequence_gcs_prefix,
         )
         coverage = walk_forward_model_coverage(models)
-        return batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, coverage
+        return source_bucket, batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, coverage
 
-    batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, model_coverage = await asyncio.to_thread(
+    source_bucket, batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, model_coverage = await asyncio.to_thread(
         _prepare_walk_forward_run_sync
     )
 
@@ -436,41 +448,82 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         "status": "not_trained", "reason": f"hmm_env_deadline_exceeded:{HMM_WINDOW_ENV_DEADLINE_S}s",
         "history_days": 0} for w in windows}
 
-    # Spawn Modal orchestrator (fire-and-forget)
-    try:
-        fn_call = await modal_client.spawn_walk_forward_orchestrator({
-            "windows": windows_payload,
-            # KD-14: dispatch does not load the pipeline market_env (ml:adaptive_params / trading:config).
-            # Kept empty for an orchestrator deployed before KD-03, which still reads the key.
-            "market_env": {},
-            "hmm_windows": hmm_windows,
-            "batch_count": batch_count,
+    orchestrator_payload = {
+        "windows": windows_payload,
+        # KD-14: dispatch does not load the pipeline market_env (ml:adaptive_params / trading:config).
+        # Kept empty for an orchestrator deployed before KD-03, which still reads the key.
+        "market_env": {},
+        "hmm_windows": hmm_windows,
+        "batch_count": batch_count,
+        "models": models,
+        "model_profile_schema_version": req.model_profile_schema_version,
+        "knowledge_cutoff_date": req.knowledge_cutoff_date,
+        "concurrent_windows": req.concurrent_windows,
+        "start_date": req.start_date,
+        "end_date": req.end_date,
+        "train_window_days": req.train_window_days,
+        "test_window_days": req.test_window_days,
+        "cohort_id": cohort_id,
+        "prep_gcs_prefix": req.prep_gcs_prefix,
+        "sequence_gcs_prefix": req.sequence_gcs_prefix,
+        "sequence_batch_count": sequence_batch_count,
+        "resume_manifest_path": req.resume_manifest_path,
+        # 2026-04-19 N2: per-window FS to eliminate look-ahead bias
+        "fs_max_rounds": req.fs_max_rounds,
+        "fs_force_refresh": req.fs_force_refresh,
+        **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
+        **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
+        # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request
+        # fields win over it.
+        **_r33_research_arm_options(),
+        **({"research_arms": list(req.research_arms)} if req.research_arms is not None else {}),
+        **({"research_arms_disabled": True} if req.research_arms_disabled else {}),
+        **({"research_arms_deadline_utc": req.research_arms_deadline_utc}
+           if req.research_arms_deadline_utc else {}),
+    }
+
+    if oof_producer == "colab":
+        if source_bucket is None:
+            raise HTTPException(status_code=503, detail="GCS unavailable for external OOF request")
+        request_path = oof_request_path(cohort_id)
+        try:
+            _doc, request_sha256, request_created = await asyncio.to_thread(
+                write_once_external_request,
+                source_bucket,
+                request_path,
+                orchestrator_payload,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        logger.info(
+            "[WalkForward] wrote external OOF request: %d windows, cohort_id=%s, sha256=%s, created=%s",
+            len(windows),
+            cohort_id,
+            request_sha256[:12],
+            request_created,
+        )
+        return {
+            "status": "external_requested",
+            "producer": "colab",
+            "external_compute_pending": True,
+            "request_path": request_path,
+            "request_sha256": request_sha256,
+            "request_created": request_created,
+            "windows_planned": len(windows),
             "models": models,
-            "model_profile_schema_version":req.model_profile_schema_version,
-            "knowledge_cutoff_date":req.knowledge_cutoff_date,
-            "concurrent_windows": req.concurrent_windows,
-            "start_date": req.start_date,
-            "end_date": req.end_date,
-            "train_window_days": req.train_window_days,
-            "test_window_days": req.test_window_days,
+            "model_coverage": model_coverage,
+            "data_access": data_access,
+            "resume_plan": resume_plan,
+            "hmm_windows": {wid: {k: v for k, v in item.items() if k != "env"} for wid, item in hmm_windows.items()},
             "cohort_id": cohort_id,
-            "prep_gcs_prefix": req.prep_gcs_prefix,
-            "sequence_gcs_prefix": req.sequence_gcs_prefix,
-            "sequence_batch_count": sequence_batch_count,
-            "resume_manifest_path": req.resume_manifest_path,
-            # 2026-04-19 N2: per-window FS to eliminate look-ahead bias
-            "fs_max_rounds": req.fs_max_rounds,
-            "fs_force_refresh": req.fs_force_refresh,
-            **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
-            **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
-            # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request
-            # fields win over it.
-            **_r33_research_arm_options(),
-            **({"research_arms": list(req.research_arms)} if req.research_arms is not None else {}),
-            **({"research_arms_disabled": True} if req.research_arms_disabled else {}),
-            **({"research_arms_deadline_utc": req.research_arms_deadline_utc}
-               if req.research_arms_deadline_utc else {}),
-        })
+            "gcs_result_path": f"walk_forward/oof_cohorts/{cohort_id}/manifest.json",
+            "poll_endpoint": f"/walk_forward/report/{req.start_date}/{req.end_date}",
+        }
+
+    # Spawn Modal orchestrator (fire-and-forget)
+    from services import modal_client
+    try:
+        fn_call = await modal_client.spawn_walk_forward_orchestrator(orchestrator_payload)
         fn_call_id = getattr(fn_call, "object_id", None) or str(fn_call)
     except Exception as e:
         logger.error(f"[WalkForward] spawn failed: {e}")
@@ -548,6 +601,7 @@ class OofMaterializeRequest(BaseModel):
     forward_extension_manifest_path: str | None = None
     persist_forward_shadow_coverage: bool = False
     promote_exact_candidates: bool = False
+    full_fit_producer: Literal["modal", "colab"] = "modal"
 
 
 class OofRetentionArchiveRequest(BaseModel):
@@ -1275,7 +1329,18 @@ async def dispatch_oof_full_fit_training(
     pit_certification: dict[str, Any] | None = None,
     release_models=None,
     selection_stamp: dict[str, Any] | None = None,
+    full_fit_producer: Literal["modal", "colab"] | None = None,
 ) -> dict[str, Any]:
+    from services.external_producer import (
+        full_fit_terminal_path,
+        inspect_external_heartbeat,
+        validate_producer_mode,
+    )
+
+    effective_producer = validate_producer_mode(
+        full_fit_producer if full_fit_producer is not None else (_CURRENT_FULL_FIT_PRODUCER.get() or "modal"),
+        field_name="full_fit_producer",
+    )
     plan = (build_oof_full_fit_dispatch_plan(manifest) if release_models is None
             else build_oof_full_fit_dispatch_plan(manifest, release_models=release_models))
     if plan["status"] != "ready":
@@ -1356,6 +1421,22 @@ async def dispatch_oof_full_fit_training(
     # A full fit reports the PIT flag of the receipt it was dispatched with (C28-02 §4.4).
     pit_sha = (pit_certification or {}).get("receipt_sha256") or None
     receipt_blob, receipt = await asyncio.to_thread(_load_receipt_blob_sync)
+    abandoned_prior_run_id: str | None = None
+    if receipt and receipt.get("status") == "external_abandoned":
+        if not allow_new_dispatch or effective_producer != "modal":
+            return {
+                **plan,
+                **receipt,
+                "status": "blocked",
+                "reason": "full_fit_external_abandoned",
+                "retry_required": False,
+                "receipt_path": receipt_path,
+                "training_dispatched": False,
+            }
+        # D11 rollback: an explicitly abandoned external receipt may be replaced
+        # by a fresh Modal dispatch when allow_new_dispatch=True.
+        abandoned_prior_run_id = str(receipt.get("run_id") or "") or None
+        receipt = {}
     if receipt:
         if (receipt.get("pit_certification_sha256") or None) != pit_sha:
             return {**plan, "status": "blocked", "reason": "full_fit_pit_certification_mismatch",
@@ -1647,6 +1728,13 @@ async def dispatch_oof_full_fit_training(
         terminal_payload_path = str(receipt.get("terminal_payload_path") or "")
         terminal_payload_checksum = str(receipt.get("terminal_payload_checksum") or "")
         modal_poll: dict[str, Any] | None = None
+        dispatch = receipt.get("dispatch") if isinstance(receipt.get("dispatch"), dict) else {}
+        orchestrator_result = (
+            dispatch.get("orchestrator_result")
+            if isinstance(dispatch.get("orchestrator_result"), dict)
+            else {}
+        )
+        receipt_producer = str(orchestrator_result.get("producer") or "").strip().lower()
 
         if terminal_payload_path:
             try:
@@ -1668,14 +1756,67 @@ async def dispatch_oof_full_fit_training(
                     "error": f"terminal_payload_load_failed:{type(exc).__name__}:{exc}",
                 }
         elif webhook_status not in {"completed", "error"}:
-            dispatch = receipt.get("dispatch") if isinstance(receipt.get("dispatch"), dict) else {}
-            orchestrator_result = (
-                dispatch.get("orchestrator_result")
-                if isinstance(dispatch.get("orchestrator_result"), dict)
-                else {}
-            )
             function_call_id = str(orchestrator_result.get("function_call_id") or "")
-            if function_call_id:
+            if receipt_producer == "colab" and not function_call_id:
+                expected_terminal_path = full_fit_terminal_path(
+                    cohort_id, knowledge_cutoff_date, prior_run_id
+                )
+
+                def _poll_external_terminal_sync():
+                    terminal_blob = bucket.blob(expected_terminal_path)
+                    if not terminal_blob.exists():
+                        return None, inspect_external_heartbeat(bucket, cohort_id)
+                    return terminal_blob.download_as_text(), None
+
+                raw_terminal, heartbeat = await asyncio.to_thread(_poll_external_terminal_sync)
+                if raw_terminal is None:
+                    return {
+                        **plan,
+                        **receipt,
+                        "status": "pending",
+                        "reason": "external_full_fit_still_running",
+                        "producer": "colab",
+                        "external_compute_pending": True,
+                        "external_runner_stale": bool((heartbeat or {}).get("stale")),
+                        "external_heartbeat": heartbeat,
+                        "terminal_payload_path_expected": expected_terminal_path,
+                        "missing_models": missing,
+                        "retry_required": True,
+                        "receipt_path": receipt_path,
+                    }
+                try:
+                    terminal_payload = json.loads(raw_terminal)
+                    if not isinstance(terminal_payload, dict):
+                        raise ValueError("external_terminal_payload_not_object")
+                    if (
+                        terminal_payload.get("run_id")
+                        and str(terminal_payload.get("run_id")) != prior_run_id
+                    ):
+                        raise ValueError("external_terminal_run_id_mismatch")
+                    terminal_payload_summary = raw_terminal
+                    terminal_payload_checksum = hashlib.sha256(
+                        terminal_payload_summary.encode("utf-8")
+                    ).hexdigest()
+                    terminal_payload_path = expected_terminal_path
+                    receipt = {
+                        **receipt,
+                        "terminal_payload_path": terminal_payload_path,
+                        "terminal_payload_checksum": terminal_payload_checksum,
+                    }
+                    await asyncio.to_thread(
+                        receipt_blob.upload_from_string,
+                        json.dumps(receipt, sort_keys=True),
+                        content_type="application/json",
+                    )
+                    webhook_status = str(terminal_payload.get("status") or "").lower()
+                    webhook_row["payload_summary"] = terminal_payload_summary
+                except Exception as exc:  # noqa: BLE001 - corrupt terminal evidence fails closed.
+                    webhook_status = "error"
+                    modal_poll = {
+                        "status": "error",
+                        "error": f"external_terminal_payload_invalid:{type(exc).__name__}:{exc}",
+                    }
+            elif function_call_id:
                 from services import modal_client
 
                 modal_poll = await modal_client.poll_retrain_orchestrator(function_call_id)
@@ -1767,7 +1908,7 @@ async def dispatch_oof_full_fit_training(
                 WHERE idempotency_key = ?
                 """,
                     [
-                        "ml-controller-durable-modal-poll",
+                        "ml-controller-external-terminal-poll" if receipt_producer == "colab" else "ml-controller-durable-modal-poll",
                         json.dumps({
                             "run_id": prior_run_id,
                             "cohort_id": cohort_id,
@@ -1776,7 +1917,7 @@ async def dispatch_oof_full_fit_training(
                             "modal_poll": modal_poll,
                         }, sort_keys=True),
                         webhook_status,
-                        "durable_modal_poll_terminal",
+                        "external_terminal_poll" if receipt_producer == "colab" else "durable_modal_poll_terminal",
                         prior_run_id,
                     ],
                 )
@@ -1974,6 +2115,7 @@ async def dispatch_oof_full_fit_training(
         register_challengers=bool(plan["tree_models"]),
         promotion_eligible_models=plan["promotion_eligible_models"],
         oof_promotion_evidence=plan["promotion_evidence"],
+        full_fit_producer=effective_producer,
     )
     result = await trigger_universal_retrain(request, request=None)
     if not isinstance(result, dict):
@@ -2006,6 +2148,7 @@ async def dispatch_oof_full_fit_training(
         "feature_pool": feature_pool_contract,
         "dispatch": result,
         **({"pit_certification_sha256": pit_sha} if pit_sha else {}),
+        **({"replaced_abandoned_run_id": abandoned_prior_run_id} if abandoned_prior_run_id else {}),
     }
     await asyncio.to_thread(
         receipt_blob.upload_from_string,
@@ -2015,6 +2158,7 @@ async def dispatch_oof_full_fit_training(
     return {
         **plan,
         **dispatched,
+        **({"external_compute_pending": True, "producer": "colab"} if effective_producer == "colab" else {}),
         "retry_required": True,
         "receipt_path": receipt_path,
     }
@@ -2857,6 +3001,7 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
                 bucket=bucket,
                 lifecycle_cadence=req.lifecycle_cadence,
                 allow_new_dispatch=not req.full_fit_poll_only,
+                full_fit_producer=req.full_fit_producer,
             )
         if (
             not req.dry_run
@@ -2983,6 +3128,8 @@ class OofLifecycleRequest(BaseModel):
     continuation_only: bool = False
     scheduler_ticket_id: str | None = None
     scheduler_run_id: str | None = None
+    oof_producer: Literal["modal", "colab"] = "modal"
+    full_fit_producer: Literal["modal", "colab"] = "modal"
 
 
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
@@ -3893,6 +4040,12 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     cadence = str(req.cadence or "daily").strip().lower()
     if cadence not in {"daily", "weekly", "monthly"}:
         raise HTTPException(status_code=400, detail="OOF lifecycle cadence must be daily, weekly, or monthly")
+    from services.external_producer import inspect_external_heartbeat, validate_producer_mode
+    try:
+        oof_producer = validate_producer_mode(req.oof_producer, field_name="oof_producer")
+        full_fit_producer = validate_producer_mode(req.full_fit_producer, field_name="full_fit_producer")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     scheduler_ticket_id = str(req.scheduler_ticket_id or "").strip()
     scheduler_run_id = str(req.scheduler_run_id or "").strip()
     if bool(scheduler_ticket_id) != bool(scheduler_run_id):
@@ -4200,6 +4353,37 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
                 # Provider liveness, not age, owns duplicate-training protection.
                 # The OOF function may run eight hours, plus time in its queue.
+                if dispatch.get("status") == "external_requested":
+                    heartbeat = await asyncio.to_thread(
+                        inspect_external_heartbeat, bucket, cohort_id
+                    )
+                    return {
+                        "status": "pending",
+                        "reason": "external_oof_pending",
+                        "external_compute_pending": True,
+                        "external_runner_stale": bool(heartbeat["stale"]),
+                        "external_heartbeat": heartbeat,
+                        "producer": dispatch.get("producer") or "colab",
+                        "cadence": cadence,
+                        "cohort_id": cohort_id,
+                        "request_path": dispatch.get("request_path"),
+                        "request_sha256": dispatch.get("request_sha256"),
+                        "training_dispatched": False,
+                        "promotion_attempted": False,
+                    }
+                if dispatch.get("status") == "external_abandoned":
+                    if req.continuation_only or oof_producer != "modal":
+                        return {
+                            "status": "blocked",
+                            "reason": "oof_external_dispatch_abandoned",
+                            "cadence": cadence,
+                            "cohort_id": cohort_id,
+                            "producer": dispatch.get("producer") or "colab",
+                            "abandoned_at": dispatch.get("abandoned_at"),
+                            "abandoned_reason": dispatch.get("abandoned_reason"),
+                            "training_dispatched": False,
+                            "promotion_attempted": False,
+                        }
                 if dispatch.get("status") == "spawned":
                     from services import modal_client
 
@@ -4261,10 +4445,38 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                                    if req.model_profile_schema_version == R33_PROFILE else []),
                 challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
                                             and _r33_challengers_disabled()),
+                oof_producer=oof_producer,
             )
             if req.dry_run:
                 preview = await walk_forward_dry_run(plan)
                 return {"status": "dry_run", "cadence": cadence, "plan": preview}
+            if oof_producer == "colab":
+                requested = await walk_forward_run(plan)
+                requested_at = datetime.now(timezone.utc).isoformat()
+                await asyncio.to_thread(
+                    dispatch_blob.upload_from_string,
+                    json.dumps({
+                        "schema_version": "active8-oof-dispatch-v1",
+                        "status": "external_requested",
+                        "producer": "colab",
+                        "cohort_id": cohort_id,
+                        "cadence": cadence,
+                        "request_path": requested.get("request_path"),
+                        "request_sha256": requested.get("request_sha256"),
+                        "requested_at": requested_at,
+                        "spawned_at": requested_at,
+                    }, sort_keys=True),
+                    content_type="application/json",
+                )
+                return {
+                    **requested,
+                    "status": "pending",
+                    "dispatch_status": "external_requested",
+                    "reason": "external_oof_requested",
+                    "external_compute_pending": True,
+                    "producer": "colab",
+                    "cadence": cadence,
+                }
             await asyncio.to_thread(
                 dispatch_blob.upload_from_string,
                 json.dumps({
@@ -4334,10 +4546,14 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     if manifest.get("model_profile_schema_version") == R33_PROFILE:
         # Candidate-only: no P3 ensemble, TabPack refresh or monthly L4 closure.
         from services.r33_monthly_lifecycle import run_r33_monthly_lifecycle
-        return await run_r33_monthly_lifecycle(
-            manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
-            cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
-            poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT)
+        producer_token = _CURRENT_FULL_FIT_PRODUCER.set(full_fit_producer)
+        try:
+            return await run_r33_monthly_lifecycle(
+                manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
+                cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
+                poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT)
+        finally:
+            _CURRENT_FULL_FIT_PRODUCER.reset(producer_token)
     from services.l4_oof_lifecycle import uses_native_l4
     if new_distribution or uses_native_l4(manifest):
         from services.l4_oof_lifecycle import materialize_native_base
@@ -4382,6 +4598,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             full_fit_poll_only=req.continuation_only,
             expected_producer_source_sha=exact_producer_source_sha,
             lifecycle_cadence=cadence,
+            full_fit_producer=full_fit_producer,
         ))
     if daily_forward_extension_plan and not req.dry_run:
         try:
@@ -4455,6 +4672,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         persist_forward_shadow_coverage=bool(
             materialization_controls["frozen_forward_shadow"] and not req.dry_run
         ),
+        full_fit_producer=full_fit_producer,
     ))
     result["daily_forward_extension"] = daily_forward_extension
     if canonical_release is not None:
@@ -4611,6 +4829,10 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
         }
         if req.expected_cohort_id:
             env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
+        if req.oof_producer != "modal":
+            env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = req.oof_producer
+        if req.full_fit_producer != "modal":
+            env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = req.full_fit_producer
         if scheduler_ticket_id:
             env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
             env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id

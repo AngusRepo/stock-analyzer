@@ -64,7 +64,7 @@ import {
 } from './intradayTechnicalSnapshot'
 import { buildCanonicalTradeLifecycle, serializeCanonicalTradeLifecycle } from './canonicalTradeLifecycle'
 import {
-  acquireIntradayExecutionLease,
+  acquireIntradayExecutionLeaseYieldingToEod,
   refreshIntradayExecutionLease,
   releaseIntradayExecutionLease,
 } from './intradayExecutionLease'
@@ -2992,11 +2992,16 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
-  const acquired = await acquireIntradayExecutionLease(opsDb, runId, today)
-  if (!acquired) {
-    console.log('[Intraday] atomic D1 lease busy; overlapping trigger suppressed')
+  const lease = await acquireIntradayExecutionLeaseYieldingToEod(opsDb, runId, today)
+  if (!lease.acquired) {
+    console.log(lease.blockedBy === 'eod'
+      ? '[Intraday] EOD exit still held the lease after the bounded wait; tick skipped'
+      : lease.blockedBy === 'unknown'
+        ? '[Intraday] lease could not be acquired within the bounded wait; tick skipped'
+        : '[Intraday] atomic D1 lease busy; overlapping trigger suppressed')
     return { status: 'partial', positions: 0, quoted: 0, missing_symbols: [] }
   }
+  if (lease.waitedForEod) console.log('[Intraday] waited for the EOD exit lease; running the same-minute tick')
   try {
     return await runIntradayCheckUnlocked(env, runId)
   } finally {

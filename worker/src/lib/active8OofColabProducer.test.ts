@@ -7,6 +7,7 @@ import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
 import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
 import {
   ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
+  ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS,
   ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS,
   ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
   ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS,
@@ -16,9 +17,10 @@ import {
 import {
   evaluateColabContinuationBudget,
   extractAuthorizedAtFromPayload,
-  latestAuthorizedAt,
+  latestAuthorizedAtWithNow,
   parseAcceptedAtUtc,
   parseActive8TriggerProducers,
+  parseAuthorizedAtIsoUtc,
   reconcileActive8OofProducers,
 } from './active8OofProducerPolicy'
 import { runActive8OofLifecycle, R33_MONTHLY_MODEL_PROFILE } from './controllerResearchWorkflows'
@@ -604,13 +606,26 @@ test('Colab 36h cap counts strictly from authorized_at: waiting before auth does
   assert.match(qRow.last_error, /^active8_oof_colab_post_auth_timeout_36h:/)
 }))
 
-test('pure policy helpers: authorized_at extraction, 36h boundary, and Colab collision retry', () => {
+test('pure policy helpers: authorized_at extraction, 36h & 7d boundaries, future skew guard, and Colab collision retry', () => {
   const baseMs = Date.parse('2026-12-17T00:00:00.000Z')
-  assert.equal(extractAuthorizedAtFromPayload({ authorized_at: '2026-12-17T00:00:00+00:00' }), '2026-12-17T00:00:00.000Z')
-  assert.equal(extractAuthorizedAtFromPayload({ external_authorized_at: '2026-12-17T01:00:00Z' }), '2026-12-17T01:00:00.000Z')
-  assert.equal(extractAuthorizedAtFromPayload({ external_heartbeat: { authorized_at: '2026-12-17T02:00:00Z' } }), '2026-12-17T02:00:00.000Z')
-  assert.equal(extractAuthorizedAtFromPayload({ authorized_at: null }), null)
-  assert.throws(() => extractAuthorizedAtFromPayload({ authorized_at: 'not-a-timestamp' }), /active8_oof_colab_authorized_at_invalid/)
+  const fixedNowMs = Date.parse('2026-12-18T12:00:00.000Z')
+  assert.equal(
+    extractAuthorizedAtFromPayload({ authorized_at: '2026-12-17T00:00:00+00:00' }, { nowMs: fixedNowMs }),
+    '2026-12-17T00:00:00.000Z',
+  )
+  assert.equal(
+    extractAuthorizedAtFromPayload({ external_authorized_at: '2026-12-17T01:00:00Z' }, { nowMs: fixedNowMs }),
+    '2026-12-17T01:00:00.000Z',
+  )
+  assert.equal(
+    extractAuthorizedAtFromPayload({ external_heartbeat: { authorized_at: '2026-12-17T02:00:00Z' } }, { nowMs: fixedNowMs }),
+    '2026-12-17T02:00:00.000Z',
+  )
+  assert.equal(extractAuthorizedAtFromPayload({ authorized_at: null }, { nowMs: fixedNowMs }), null)
+  assert.throws(
+    () => extractAuthorizedAtFromPayload({ authorized_at: 'not-a-timestamp' }, { nowMs: fixedNowMs }),
+    /active8_oof_colab_authorized_at_invalid/,
+  )
 
   // Exactly 36h -> allowed; 36h + 1ms -> rejected
   const at36h = evaluateColabContinuationBudget({
@@ -626,6 +641,107 @@ test('pure policy helpers: authorized_at extraction, 36h boundary, and Colab col
   })
   assert.equal(past36h.allowed, false)
   assert.match(past36h.reason ?? '', /^active8_oof_colab_post_auth_timeout_36h:/)
+
+  // S1: Exactly 7d pre-auth wait from accepted_at -> allowed; 7d + 1ms -> rejected
+  const at7d = evaluateColabContinuationBudget({
+    authorizedAt: null,
+    acceptedAt: '2026-12-17T00:00:00Z',
+    nowMs: baseMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
+    attempt: 200,
+  })
+  assert.equal(at7d.allowed, true)
+  assert.equal(at7d.phase, 'awaiting_authorization')
+  assert.equal(at7d.elapsedMs, ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS)
+  assert.equal(at7d.remainingMs, 0)
+  assert.equal(at7d.preAuthTimedOut, false)
+
+  const past7d = evaluateColabContinuationBudget({
+    authorizedAt: null,
+    acceptedAt: '2026-12-17T00:00:00Z',
+    nowMs: baseMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS + 1,
+    attempt: 200,
+  })
+  assert.equal(past7d.allowed, false)
+  assert.equal(past7d.phase, 'rejected')
+  assert.equal(past7d.preAuthTimedOut, true)
+  assert.match(past7d.reason ?? '', /^active8_oof_colab_pre_auth_timeout_7d:/)
+
+  // S3: Future authorized_at tolerance (+5m allowed; >+5m rejected and never shifts 36h window)
+  assert.equal(ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS, 5 * 60 * 1000)
+  const plus4m59sIso = new Date(baseMs + (4 * 60 + 59) * 1000).toISOString()
+  const plus5m00sIso = new Date(baseMs + ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS).toISOString()
+  const plus5m01sIso = new Date(baseMs + ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS + 1000).toISOString()
+  const plus10dIso = new Date(baseMs + 10 * 24 * 3600_000).toISOString()
+
+  assert.equal(parseAuthorizedAtIsoUtc(plus4m59sIso, 'authorized_at', { nowMs: baseMs }), plus4m59sIso)
+  assert.equal(parseAuthorizedAtIsoUtc(plus5m00sIso, 'authorized_at', { nowMs: baseMs }), plus5m00sIso)
+  assert.equal(parseAuthorizedAtIsoUtc(plus5m01sIso, 'authorized_at', { nowMs: baseMs }), null)
+  assert.equal(parseAuthorizedAtIsoUtc(plus10dIso, 'authorized_at', { nowMs: baseMs }), null)
+
+  const budget4m59s = evaluateColabContinuationBudget({
+    authorizedAt: plus4m59sIso,
+    acceptedAt: '2026-12-16T00:00:00Z',
+    nowMs: baseMs,
+    attempt: 2,
+  })
+  assert.equal(budget4m59s.allowed, true)
+  assert.equal(budget4m59s.phase, 'post_authorization')
+  assert.equal(budget4m59s.authorizedAt, plus4m59sIso)
+
+  const budget5m00s = evaluateColabContinuationBudget({
+    authorizedAt: plus5m00sIso,
+    acceptedAt: '2026-12-16T00:00:00Z',
+    nowMs: baseMs,
+    attempt: 2,
+  })
+  assert.equal(budget5m00s.allowed, true)
+  assert.equal(budget5m00s.phase, 'post_authorization')
+  assert.equal(budget5m00s.authorizedAt, plus5m00sIso)
+
+  const budget5m01sWithAccepted = evaluateColabContinuationBudget({
+    authorizedAt: plus5m01sIso,
+    acceptedAt: '2026-12-16T00:00:00Z',
+    nowMs: baseMs,
+    attempt: 2,
+  })
+  assert.equal(budget5m01sWithAccepted.phase, 'awaiting_authorization')
+  assert.equal(budget5m01sWithAccepted.authorizedAt, null)
+  assert.match(budget5m01sWithAccepted.reason ?? '', /^future_authorized_at_rejected:/)
+
+  // CR r2 probe: authorized_at = accepted + 10d, now = accepted + 3d -> must NOT enter post_authorization
+  const acceptedBaseMs = Date.parse('2026-12-15T00:00:00.000Z')
+  const probeNow3d = acceptedBaseMs + 3 * 24 * 3600_000
+  const probeAuth10d = new Date(acceptedBaseMs + 10 * 24 * 3600_000).toISOString()
+  const probe3d = evaluateColabContinuationBudget({
+    authorizedAt: probeAuth10d,
+    acceptedAt: '2026-12-15T00:00:00Z',
+    nowMs: probeNow3d,
+    attempt: 2,
+  })
+  assert.equal(probe3d.phase, 'awaiting_authorization')
+  assert.equal(probe3d.authorizedAt, null)
+  assert.match(probe3d.reason ?? '', /^future_authorized_at_rejected:/)
+  // Past 7d, future authorized_at cannot bypass pre-auth timeout
+  const probePast7d = evaluateColabContinuationBudget({
+    authorizedAt: probeAuth10d,
+    acceptedAt: '2026-12-15T00:00:00Z',
+    nowMs: acceptedBaseMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS + 1,
+    attempt: 2,
+  })
+  assert.equal(probePast7d.allowed, false)
+  assert.equal(probePast7d.phase, 'rejected')
+  assert.equal(probePast7d.preAuthTimedOut, true)
+  assert.match(probePast7d.reason ?? '', /^active8_oof_colab_pre_auth_timeout_7d:/)
+  // Without acceptedAt, future authorized_at is explicitly rejected
+  const budgetFutureNoAccepted = evaluateColabContinuationBudget({
+    authorizedAt: plus5m01sIso,
+    nowMs: baseMs,
+    attempt: 2,
+  })
+  assert.equal(budgetFutureNoAccepted.allowed, false)
+  assert.equal(budgetFutureNoAccepted.phase, 'rejected')
+  assert.equal(budgetFutureNoAccepted.authorizedAt, null)
+  assert.match(budgetFutureNoAccepted.reason ?? '', /^active8_oof_colab_future_authorized_at_rejected:/)
 
   // Colab collision retry works past attempt 64 when pre-auth within 7d accepted_at, and stops past 36h post-auth or missing accepted_at
   const colabCollision = planActive8OofColabContinuationCollisionRetry(
@@ -663,16 +779,23 @@ test('pure policy helpers: authorized_at extraction, 36h boundary, and Colab col
   assert.equal(parseAcceptedAtUtc(null), null)
   assert.throws(() => parseAcceptedAtUtc('not-a-date'), /active8_oof_colab_pre_auth_accepted_at_invalid/)
 
-  // latestAuthorizedAt & extractAuthorizedAtFromPayload follow latest-wins semantics
+  // latestAuthorizedAtWithNow & extractAuthorizedAtFromPayload follow latest-wins semantics (and drop future timestamps)
   assert.equal(
-    latestAuthorizedAt('2026-12-17T00:00:00Z', '2026-12-18T06:00:00Z', '2026-12-17T12:00:00Z'),
+    latestAuthorizedAtWithNow(
+      ['2026-12-17T00:00:00Z', '2026-12-18T06:00:00Z', '2026-12-17T12:00:00Z', '2026-12-28T00:00:00Z'],
+      fixedNowMs,
+    ),
     '2026-12-18T06:00:00.000Z',
   )
   assert.equal(
-    extractAuthorizedAtFromPayload({
-      dispatch: { authorized_at: '2026-12-17T00:00:00Z' },
-      full_fit_dispatch: { authorized_at: '2026-12-18T06:00:00Z' },
-    }),
+    extractAuthorizedAtFromPayload(
+      {
+        dispatch: { authorized_at: '2026-12-17T00:00:00Z' },
+        full_fit_dispatch: { authorized_at: '2026-12-18T06:00:00Z' },
+        external_heartbeat: { authorized_at: '2026-12-28T00:00:00Z' },
+      },
+      { nowMs: fixedNowMs },
+    ),
     '2026-12-18T06:00:00.000Z',
   )
 
@@ -1173,11 +1296,20 @@ test('F1 + M3 contract: #671 r3 exact callback payloads (prep pending, OOF exter
 
 test('S1: daily active8 callback skips Ops D1 ticket metadata lookup (0 extra D1 SELECTs)', async () => withFixture(async (f) => {
   const executedSqls: string[] = []
-  const origPrepare = f.ops.prepare.bind(f.ops)
-  f.ops.prepare = ((sql: string) => {
-    executedSqls.push(sql)
-    return origPrepare(sql)
-  }) as any
+  const wrappedOps = new Proxy(f.ops, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          executedSqls.push(sql)
+          return target.prepare(sql)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  f.env.OPS_DB = wrappedOps
+  f.env.DB = wrappedOps
 
   f.queued.length = 0
   const resp = await f.postCallback({
@@ -1200,4 +1332,471 @@ test('S1: daily active8 callback skips Ops D1 ticket metadata lookup (0 extra D1
   assert.equal(f.queued.length, 1)
   const ticketSelects = executedSqls.filter((sql) => /SELECT[\s\S]*FROM\s+scheduler_execution_tickets_v1/i.test(sql))
   assert.equal(ticketSelects.length, 0, `daily active8 callback must not query Ops D1 tickets: ${JSON.stringify(ticketSelects)}`)
+}))
+
+test('S2: best-effort last_auth_reminder_at D1 write failure logs warning, returns 200, and still advances continuation (callback + queue)', async () => withFixture(async (f) => {
+  const ticket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+  await f.ops.prepare('UPDATE scheduler_execution_tickets_v1 SET accepted_at=? WHERE ticket_id=?')
+    .bind('2026-12-15 02:00:00', ticket.ticket_id).run()
+  const acceptedMs = Date.parse('2026-12-15T02:00:00.000Z')
+
+  const realNow = Date.now
+  const prevWarn = console.warn
+  const prevFetch = globalThis.fetch
+  const warnings: unknown[][] = []
+  let reminderWriteFailures = 0
+
+  const wrappedOps = new Proxy(f.ops, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (/last_auth_reminder_at/i.test(sql)) {
+            return {
+              bind: () => ({
+                run: async () => {
+                  reminderWriteFailures += 1
+                  throw new Error('D1_SIMULATED_REMINDER_WRITE_FAILURE')
+                },
+              }),
+            }
+          }
+          return target.prepare(sql)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  f.env.OPS_DB = wrappedOps
+  f.env.DB = wrappedOps
+
+  Date.now = () => acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS
+  console.warn = (...args: unknown[]) => { warnings.push(args) }
+  let controllerDispatches = 0
+  globalThis.fetch = async () => {
+    controllerDispatches += 1
+    return Response.json({
+      status: 'spawned',
+      reason: 'durable_prep_first_oof_job_dispatched',
+      cohort_id: 'r33-cohort-s2',
+    })
+  }
+
+  try {
+    // 1. Callback path: D1 failure on last_auth_reminder_at must NOT return 500 and MUST still enqueue continuation
+    f.queued.length = 0
+    const cb = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's2-reminder-d1-fail',
+      attempt_id: 'exec-s2-cb',
+      scheduler_ticket_id: ticket.ticket_id,
+      scheduler_run_id: ticket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s2',
+        continuation_attempt: 10,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cb.status, 200, 'best-effort last_auth_reminder_at failure must still return HTTP 200')
+    assert.equal((await cb.json() as any).status, 'triggered')
+    assert.equal(reminderWriteFailures, 1, 'injected D1 failure must have been exercised')
+    assert.equal(f.queued.length, 1, 'callback must still enqueue continuation even when D1 reminder write fails')
+    assert.equal(f.queued[0].message.oofContinuationAttempt, 11)
+    assert.equal((await f.row(ticket.ticket_id)).status, 'triggered')
+    assert.ok(
+      warnings.some((entry) => String(entry[0]).includes('last_auth_reminder_at')),
+      'must emit warning log on reminder D1 write failure',
+    )
+
+    // 2. Queue consumer path: D1 failure on last_auth_reminder_at must NOT throw and MUST still dispatch controller
+    await processUpdateBatch(f.queued[0].message, f.env, {} as any)
+    assert.equal(reminderWriteFailures, 2, 'queue consumer must also exercise best-effort D1 write')
+    assert.equal(controllerDispatches, 1, 'queue consumer must still dispatch controller despite D1 reminder write failure')
+  } finally {
+    Date.now = realNow
+    console.warn = prevWarn
+    globalThis.fetch = prevFetch
+  }
+}))
+
+test('S3: future authorized_at (>now+5m) is rejected on callback & queue, never shifts 36h window, and preserves prior valid authorized_at or pre-auth state', async () => withFixture(async (f) => {
+  const realNow = Date.now
+  const prevWarn = console.warn
+  const prevFetch = globalThis.fetch
+  const warnings: unknown[][] = []
+  let fakeNowMs = Date.parse('2026-12-17T00:00:00.000Z')
+  Date.now = () => fakeNowMs
+  console.warn = (...args: unknown[]) => { warnings.push(args) }
+
+  try {
+    // Case A: Pre-auth ticket receives future authorized_at (now+5m01s and now+10d) -> rejected, stays pre-auth, still hits 7d timeout
+    const preAuthTicket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+    await f.ops.prepare('UPDATE scheduler_execution_tickets_v1 SET accepted_at=? WHERE ticket_id=?')
+      .bind('2026-12-15 00:00:00', preAuthTicket.ticket_id).run()
+    const acceptedMs = Date.parse('2026-12-15T00:00:00.000Z')
+
+    fakeNowMs = acceptedMs + 3 * 24 * 3600_000
+    f.queued.length = 0
+    const cbFuturePre = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's3-pre-future',
+      scheduler_ticket_id: preAuthTicket.ticket_id,
+      scheduler_run_id: preAuthTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s3-pre',
+        continuation_attempt: 5,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        external_heartbeat: {
+          authorized_at: new Date(fakeNowMs + 10 * 24 * 3600_000).toISOString(),
+        },
+      },
+    })
+    assert.equal(cbFuturePre.status, 200)
+    assert.equal((await cbFuturePre.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, undefined, 'future authorized_at must not be forwarded to queue')
+    assert.equal(
+      JSON.parse((await f.row(preAuthTicket.ticket_id)).metadata_json).authorized_at,
+      undefined,
+      'future authorized_at must not be persisted to ticket metadata',
+    )
+    assert.ok(
+      warnings.some((entry) => String(entry[0]).includes('future_authorized_at_rejected')),
+      'future authorized_at rejection must be logged',
+    )
+
+    // At accepted_at + 7d + 1m, even if callback injects authorized_at = now + 10d, 7d pre-auth timeout MUST still fire
+    fakeNowMs = acceptedMs + ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS + 60_000
+    f.queued.length = 0
+    const cbFuturePast7d = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's3-pre-future-7d',
+      scheduler_ticket_id: preAuthTicket.ticket_id,
+      scheduler_run_id: preAuthTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s3-pre',
+        continuation_attempt: 63,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: new Date(fakeNowMs + 10 * 24 * 3600_000).toISOString(),
+      },
+    })
+    assert.equal(cbFuturePast7d.status, 200)
+    assert.equal((await cbFuturePast7d.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0)
+    assert.match((await f.row(preAuthTicket.ticket_id)).last_error, /^active8_oof_colab_pre_auth_timeout_7d:/)
+
+    // Case B: Post-auth ticket (authorized at T0) receives now+4m59s (accepted), then now+5m01s and now+10d (rejected -> preserves prior valid authorized_at)
+    const t0Ms = Date.parse('2026-12-17T00:00:00.000Z')
+    const t0Iso = new Date(t0Ms).toISOString()
+    const postTicket = await f.admitMonthlyTicket({
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+      authorized_at: t0Iso,
+    })
+
+    // Within +5m tolerance (+4m59s) is accepted as a valid re-authorization
+    fakeNowMs = t0Ms + 2 * 3600_000
+    const skewAllowedIso = new Date(fakeNowMs + (4 * 60 + 59) * 1000).toISOString()
+    f.queued.length = 0
+    const cbAllowedSkew = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's3-skew-ok',
+      scheduler_ticket_id: postTicket.ticket_id,
+      scheduler_run_id: postTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s3-post',
+        continuation_attempt: 4,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: skewAllowedIso,
+      },
+    })
+    assert.equal(cbAllowedSkew.status, 200)
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, skewAllowedIso)
+    assert.equal(JSON.parse((await f.row(postTicket.ticket_id)).metadata_json).authorized_at, skewAllowedIso)
+    assert.equal(JSON.parse((await f.row(postTicket.ticket_id)).metadata_json).reauthorized_count, 1)
+
+    // Now inject +5m01s and +10d -> both MUST be rejected, preserving skewAllowedIso without bumping reauthorized_count
+    fakeNowMs = Date.parse(skewAllowedIso) + 20 * 3600_000
+    f.queued.length = 0
+    const cbRejected5m01s = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's3-skew-bad-5m01s',
+      scheduler_ticket_id: postTicket.ticket_id,
+      scheduler_run_id: postTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s3-post',
+        continuation_attempt: 20,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: new Date(fakeNowMs + ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS + 1000).toISOString(),
+      },
+    })
+    assert.equal(cbRejected5m01s.status, 200)
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, skewAllowedIso, '+5m01s must not overwrite prior valid authorized_at')
+    assert.equal(JSON.parse((await f.row(postTicket.ticket_id)).metadata_json).authorized_at, skewAllowedIso)
+    assert.equal(JSON.parse((await f.row(postTicket.ticket_id)).metadata_json).reauthorized_count, 1)
+
+    // Past 36h from skewAllowedIso, injecting now+10d MUST NOT extend the 36h window!
+    fakeNowMs = Date.parse(skewAllowedIso) + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 60_000
+    f.queued.length = 0
+    const cbExpiredWithFuture = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's3-skew-expired',
+      scheduler_ticket_id: postTicket.ticket_id,
+      scheduler_run_id: postTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s3-post',
+        continuation_attempt: 40,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: new Date(fakeNowMs + 10 * 24 * 3600_000).toISOString(),
+      },
+    })
+    assert.equal(cbExpiredWithFuture.status, 200)
+    assert.equal((await cbExpiredWithFuture.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0, 'future authorized_at must never extend an expired 36h window')
+    assert.match(
+      (await f.row(postTicket.ticket_id)).last_error,
+      new RegExp(`^active8_oof_colab_post_auth_timeout_36h:authorized_at=${skewAllowedIso.replace(/[.+?^${}()|[\]\\]/g, '\\$&')}:`),
+    )
+
+    // Case C: Queue consumer rejects future oofAuthorizedAt and still enforces prior valid 36h cap with 0 controller calls
+    const queueTicket = await f.admitMonthlyTicket({
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+      authorized_at: t0Iso,
+    })
+    fakeNowMs = t0Ms + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 60_000
+    let queueControllerCalls = 0
+    globalThis.fetch = async () => { queueControllerCalls++; return Response.json({ status: 'spawned' }) }
+    await processUpdateBatch({
+      type: 'active8_oof_continuation',
+      cursor: 0,
+      triggerTime: DAY,
+      runId: queueTicket.run_id,
+      schedulerTicketId: queueTicket.ticket_id,
+      schedulerRunId: queueTicket.run_id,
+      oofCadence: 'monthly',
+      oofExpectedCohortId: 'r33-cohort-s3-q',
+      oofContinuationAttempt: 12,
+      oofProducer: 'colab',
+      fullFitProducer: 'colab',
+      oofAuthorizedAt: new Date(fakeNowMs + 10 * 24 * 3600_000).toISOString(),
+    }, f.env, {} as any)
+    assert.equal(queueControllerCalls, 0, 'queue consumer must reject future oofAuthorizedAt and enforce prior 36h expiry')
+    const qRow = await f.row(queueTicket.ticket_id)
+    assert.equal(qRow.status, 'error')
+    assert.match(qRow.last_error, /^active8_oof_colab_post_auth_timeout_36h:/)
+  } finally {
+    Date.now = realNow
+    console.warn = prevWarn
+    globalThis.fetch = prevFetch
+  }
+}))
+
+test('S4: full-fit TOTP restarts 36h under latest-wins, while waiting for full-fit TOTP after OOF auth does NOT pause the OOF 36h clock', async () => withFixture(async (f) => {
+  const realNow = Date.now
+  const t0Ms = Date.parse('2026-12-17T00:00:00.000Z')
+  const t0Iso = new Date(t0Ms).toISOString()
+  let fakeNowMs = t0Ms + 3600_000
+  Date.now = () => fakeNowMs
+
+  try {
+    // Part 1: Waiting for full-fit TOTP after OOF authorization does NOT pause the OOF 36h clock
+    const waitTicket = await f.admitMonthlyTicket({
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+      authorized_at: t0Iso,
+    })
+
+    // At T0 + 30h: OOF finished, now waiting for full-fit TOTP (no new authorized_at yet) -> still allowed under OOF's 36h
+    fakeNowMs = t0Ms + 30 * 3600_000
+    f.queued.length = 0
+    const cbWaiting = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's4-wait-ff',
+      scheduler_ticket_id: waitTicket.ticket_id,
+      scheduler_run_id: waitTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s4-wait',
+        continuation_attempt: 20,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cbWaiting.status, 200)
+    assert.equal((await cbWaiting.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, t0Iso)
+
+    // At T0 + 36h + 1m: still waiting for full-fit TOTP (no new authorized_at) -> MUST time out on OOF's 36h clock
+    fakeNowMs = t0Ms + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 60_000
+    f.queued.length = 0
+    const cbWaitExpired = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's4-wait-ff-expired',
+      scheduler_ticket_id: waitTicket.ticket_id,
+      scheduler_run_id: waitTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s4-wait',
+        continuation_attempt: 30,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cbWaitExpired.status, 200)
+    assert.equal((await cbWaitExpired.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0)
+    assert.match(
+      (await f.row(waitTicket.ticket_id)).last_error,
+      new RegExp(`^active8_oof_colab_post_auth_timeout_36h:authorized_at=${t0Iso.replace(/[.+?^${}()|[\]\\]/g, '\\$&')}:`),
+    )
+
+    // Part 2: Giving a new full-fit TOTP within 36h (at T0 + 35h) restarts the 36h window from that full-fit authorized_at
+    const fullFitTicket = await f.admitMonthlyTicket({
+      oof_producer: 'colab',
+      full_fit_producer: 'colab',
+      authorized_at: t0Iso,
+    })
+    const ffAuthMs = t0Ms + 35 * 3600_000
+    const ffAuthIso = new Date(ffAuthMs).toISOString()
+    fakeNowMs = ffAuthMs + 1000
+    f.queued.length = 0
+    const cbFfAuth = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's4-ff-reauth',
+      scheduler_ticket_id: fullFitTicket.ticket_id,
+      scheduler_run_id: fullFitTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s4-ff',
+        continuation_attempt: 25,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        full_fit_dispatch: { authorized_at: ffAuthIso },
+      },
+    })
+    assert.equal(cbFfAuth.status, 200)
+    assert.equal((await cbFfAuth.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+    assert.equal(f.queued[0].message.oofAuthorizedAt, ffAuthIso)
+    const ffMeta = JSON.parse((await f.row(fullFitTicket.ticket_id)).metadata_json)
+    assert.equal(ffMeta.authorized_at, ffAuthIso)
+    assert.equal(ffMeta.reauthorized_count, 1)
+
+    // At ffAuthMs + 36h exact (71h after OOF T0): still allowed
+    fakeNowMs = ffAuthMs + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS
+    f.queued.length = 0
+    const cbFfExact36h = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's4-ff-36h-exact',
+      scheduler_ticket_id: fullFitTicket.ticket_id,
+      scheduler_run_id: fullFitTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s4-ff',
+        continuation_attempt: 63,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cbFfExact36h.status, 200)
+    assert.equal((await cbFfExact36h.json() as any).status, 'triggered')
+    assert.equal(f.queued.length, 1)
+
+    // At ffAuthMs + 36h + 1ms: times out cleanly anchored at ffAuthIso
+    fakeNowMs = ffAuthMs + ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS + 1
+    f.queued.length = 0
+    const cbFfExpired = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 's4-ff-36h-expired',
+      scheduler_ticket_id: fullFitTicket.ticket_id,
+      scheduler_run_id: fullFitTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-s4-ff',
+        continuation_attempt: 63,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+      },
+    })
+    assert.equal(cbFfExpired.status, 200)
+    assert.equal((await cbFfExpired.json() as any).status, 'error')
+    assert.equal(f.queued.length, 0)
+    assert.match(
+      (await f.row(fullFitTicket.ticket_id)).last_error,
+      new RegExp(`^active8_oof_colab_post_auth_timeout_36h:authorized_at=${ffAuthIso.replace(/[.+?^${}()|[\]\\]/g, '\\$&')}:`),
+    )
+  } finally {
+    Date.now = realNow
+  }
 }))

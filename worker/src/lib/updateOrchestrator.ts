@@ -36,7 +36,7 @@ import {
   formatColabPreAuthTimeoutMessage,
   isActive8OofColabFailClosedError,
   isColabProducerSelection,
-  latestAuthorizedAt,
+  latestAuthorizedAtWithNow,
   parseAuthorizedAtIsoUtc,
   parseOptionalActive8OofProducer,
   parseTicketProducerMetadata,
@@ -4150,12 +4150,13 @@ export async function processUpdateBatch(
     let effectiveAuthorizedAt: string | null = null
     let ticketLastAuthReminderAt: string | null = null
     let isColabCohort = false
+    const nowMs = Date.now()
     try {
-      const ticketMeta = parseTicketProducerMetadata(owner?.metadata_json)
+      const ticketMeta = parseTicketProducerMetadata(owner?.metadata_json, { nowMs })
       ticketLastAuthReminderAt = ticketMeta.lastAuthReminderAt
       const msgOofProducer = parseOptionalActive8OofProducer(msg.oofProducer, 'oofProducer')
       const msgFullFitProducer = parseOptionalActive8OofProducer(msg.fullFitProducer, 'fullFitProducer')
-      const msgAuthorizedAt = parseAuthorizedAtIsoUtc(msg.oofAuthorizedAt, 'oofAuthorizedAt')
+      const msgAuthorizedAt = parseAuthorizedAtIsoUtc(msg.oofAuthorizedAt, 'oofAuthorizedAt', { nowMs })
       const ticketIsColab = isColabProducerSelection(ticketMeta)
       const msgIsColab = isColabProducerSelection({
         oofProducer: msgOofProducer,
@@ -4188,7 +4189,10 @@ export async function processUpdateBatch(
       }
       effectiveOofProducer = msgOofProducer ?? ticketMeta.oofProducer
       effectiveFullFitProducer = msgFullFitProducer ?? ticketMeta.fullFitProducer
-      effectiveAuthorizedAt = latestAuthorizedAt(ticketMeta.authorizedAt, msgAuthorizedAt)
+      effectiveAuthorizedAt = latestAuthorizedAtWithNow(
+        [ticketMeta.authorizedAt, msgAuthorizedAt],
+        nowMs,
+      )
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       if (!isActive8OofColabFailClosedError(reason)) throw error
@@ -4196,7 +4200,6 @@ export async function processUpdateBatch(
       return
     }
     if (isColabCohort) {
-      const nowMs = Date.now()
       const colabBudget = evaluateColabContinuationBudget({
         authorizedAt: effectiveAuthorizedAt,
         acceptedAt: owner?.accepted_at,
@@ -4244,11 +4247,19 @@ export async function processUpdateBatch(
           && schedulerTicketId
           && schedulerRunId
         ) {
-          await databaseForDataDomain(env, 'ops').prepare(`
-            UPDATE scheduler_execution_tickets_v1
-               SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
-             WHERE ticket_id=? AND run_id=?
-          `).bind(new Date(nowMs).toISOString(), schedulerTicketId, schedulerRunId).run()
+          try {
+            await databaseForDataDomain(env, 'ops').prepare(`
+              UPDATE scheduler_execution_tickets_v1
+                 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
+               WHERE ticket_id=? AND run_id=?
+            `).bind(new Date(nowMs).toISOString(), schedulerTicketId, schedulerRunId).run()
+          } catch (reminderPersistError) {
+            console.warn('[active8-colab] failed to persist last_auth_reminder_at in queue consumer (best-effort, continuing)', {
+              ticketId: schedulerTicketId,
+              runId: schedulerRunId,
+              error: reminderPersistError instanceof Error ? reminderPersistError.message : String(reminderPersistError),
+            })
+          }
         }
       }
     } else if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {

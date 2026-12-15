@@ -24,6 +24,15 @@
 //   - Once `authorized_at` is present, latest-wins semantics apply: re-authorizing on resume or full-fit
 //     resets the 36h window from the newest valid `authorized_at`; wall-clock elapsed time strictly > 36h
 //     terminates continuation with explicit `active8_oof_colab_post_auth_timeout_36h:...` error.
+//   - S4 (SA ruling per Wei 2026-12-15 decision): full-fit TOTP is a new authorization under latest-wins,
+//     so 36h restarts from that new valid full-fit `authorized_at`. Waiting for full-fit TOTP after OOF
+//     authorization does NOT pause or separately reset the OOF 36h clock: if >36h elapses after OOF
+//     `authorized_at` without a new full-fit `authorized_at`, the ticket times out as error; if a new
+//     valid full-fit `authorized_at` arrives within 36h, the 36h window restarts from that new timestamp.
+//   - S3 (future-timestamp guard): any `authorized_at` strictly later than `now + 5 minutes`
+//     (`ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS`) is rejected with a warning
+//     (`future_authorized_at_rejected`), never persisted, and never shifts the 36h window forward
+//     (preserving any prior valid `authorized_at` or remaining in `awaiting_authorization`).
 // - Modal continuation cap remains unchanged at 64 x 30 min (`ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS`).
 
 export type Active8OofProducer = 'modal' | 'colab'
@@ -39,6 +48,15 @@ export const ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS = ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_
 export const ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_HOURS = 24
 export const ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_MS =
   ACTIVE8_OOF_COLAB_PRE_AUTH_REMINDER_INTERVAL_HOURS * 60 * 60 * 1000
+
+export const ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+
+export interface FutureAuthorizedAtRejection {
+  fieldName: string
+  authorizedAt: string
+  skewMs: number
+  reason: string
+}
 
 export const ACTIVE8_OOF_AUTHORIZED_AT_FIELDS = ['authorized_at', 'external_authorized_at'] as const
 
@@ -113,7 +131,15 @@ export function parseActive8TriggerProducers(input: {
   return { oofProducer, fullFitProducer }
 }
 
-export function parseAuthorizedAtIsoUtc(raw: unknown, fieldName = 'authorized_at'): string | null {
+export function parseAuthorizedAtIsoUtc(
+  raw: unknown,
+  fieldName = 'authorized_at',
+  options?: {
+    nowMs?: number
+    allowFuture?: boolean
+    onFutureRejected?: (info: FutureAuthorizedAtRejection) => void
+  },
+): string | null {
   if (raw === undefined || raw === null) return null
   if (typeof raw !== 'string') {
     throw new Error(`active8_oof_colab_authorized_at_invalid:${fieldName}`)
@@ -127,7 +153,30 @@ export function parseAuthorizedAtIsoUtc(raw: unknown, fieldName = 'authorized_at
   if (!Number.isFinite(parsedMs)) {
     throw new Error(`active8_oof_colab_authorized_at_invalid:${fieldName}:${trimmed}`)
   }
-  return new Date(parsedMs).toISOString()
+  const normalizedIso = new Date(parsedMs).toISOString()
+  if (options?.allowFuture !== true) {
+    const nowMs = options?.nowMs ?? Date.now()
+    const futureSkewMs = parsedMs - nowMs
+    if (futureSkewMs > ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS) {
+      const skewMs = Math.round(futureSkewMs)
+      const reason = `future_authorized_at_rejected:${fieldName}=${normalizedIso}:skew_ms=${skewMs}`
+      console.warn('[active8-colab] future_authorized_at_rejected', {
+        fieldName,
+        authorizedAt: normalizedIso,
+        now: new Date(nowMs).toISOString(),
+        skewMs,
+        maxFutureSkewMs: ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS,
+      })
+      options?.onFutureRejected?.({
+        fieldName,
+        authorizedAt: normalizedIso,
+        skewMs,
+        reason,
+      })
+      return null
+    }
+  }
+  return normalizedIso
 }
 
 export function parseAcceptedAtUtc(
@@ -155,11 +204,14 @@ export function parseAcceptedAtUtc(
   return { iso: new Date(parsedMs).toISOString(), ms: parsedMs }
 }
 
-export function latestAuthorizedAt(...values: Array<unknown>): string | null {
+export function latestAuthorizedAtWithNow(
+  values: Array<unknown>,
+  nowMs?: number,
+): string | null {
   let latestMs: number | null = null
   let latestIso: string | null = null
   for (const value of values) {
-    const parsed = parseAuthorizedAtIsoUtc(value)
+    const parsed = parseAuthorizedAtIsoUtc(value, 'authorized_at', { nowMs })
     if (!parsed) continue
     const ms = Date.parse(parsed)
     if (latestMs === null || ms > latestMs) {
@@ -170,8 +222,16 @@ export function latestAuthorizedAt(...values: Array<unknown>): string | null {
   return latestIso
 }
 
+export function latestAuthorizedAt(...values: Array<unknown>): string | null {
+  return latestAuthorizedAtWithNow(values)
+}
+
 export function extractAuthorizedAtFromPayload(
   payload: Record<string, unknown> | null | undefined,
+  options?: {
+    nowMs?: number
+    onFutureRejected?: (info: FutureAuthorizedAtRejection) => void
+  },
 ): string | null {
   const root = asRecord(payload)
   if (!root) return null
@@ -193,7 +253,10 @@ export function extractAuthorizedAtFromPayload(
   let latestMs: number | null = null
   let latestIso: string | null = null
   for (const [field, raw] of candidates) {
-    const parsed = parseAuthorizedAtIsoUtc(raw, field)
+    const parsed = parseAuthorizedAtIsoUtc(raw, field, {
+      nowMs: options?.nowMs,
+      onFutureRejected: options?.onFutureRejected,
+    })
     if (!parsed) continue
     const ms = Date.parse(parsed)
     if (latestMs === null || ms > latestMs) {
@@ -405,6 +468,22 @@ export interface ColabContinuationBudgetDecision {
   preAuthTimedOut: boolean
 }
 
+/**
+ * Evaluate Colab continuation budget for Active-8 monthly runs.
+ *
+ * Policy contract (Wei 2026-12-15 AQ + SA S3/S4 rulings):
+ * - Pre-authorization (`authorizedAt` absent/rejected as future): bounded by 7 days wall-clock
+ *   from ticket `accepted_at` (inclusive at exact 7d, rejected at 7d + 1ms), with daily reminders
+ *   starting at >= 24h.
+ * - Post-authorization (`authorizedAt` valid and `<= now + 5m`): bounded by 36 hours wall-clock
+ *   from the latest valid `authorized_at` (inclusive at exact 36h, rejected at 36h + 1ms).
+ * - S4 (full-fit TOTP): full-fit TOTP is a new authorization under latest-wins, restarting the
+ *   36h window from that new valid `authorized_at`. Waiting for full-fit TOTP after OOF
+ *   authorization does NOT pause the OOF 36h timer; if >36h elapses after OOF `authorized_at`
+ *   before full-fit TOTP is provided, the run times out normally.
+ * - S3 (future-timestamp guard): any `authorized_at` strictly later than `now + 5m` is rejected
+ *   (`future_authorized_at_rejected`), logged, and never starts or shifts the 36h window.
+ */
 export function evaluateColabContinuationBudget(input: {
   authorizedAt: string | null | undefined
   acceptedAt?: string | null | undefined
@@ -426,8 +505,27 @@ export function evaluateColabContinuationBudget(input: {
     }
   }
   const nowMs = input.nowMs ?? Date.now()
-  const normalizedAuth = parseAuthorizedAtIsoUtc(input.authorizedAt)
+  let futureRejectedReason: string | undefined
+  const normalizedAuth = parseAuthorizedAtIsoUtc(input.authorizedAt, 'authorized_at', {
+    nowMs,
+    onFutureRejected: (info) => {
+      futureRejectedReason = info.reason
+    },
+  })
   if (!normalizedAuth) {
+    if (futureRejectedReason && (input.acceptedAt === undefined || input.acceptedAt === null)) {
+      return {
+        allowed: false,
+        phase: 'rejected',
+        reason: `active8_oof_colab_${futureRejectedReason}`,
+        authorizedAt: null,
+        acceptedAt: null,
+        elapsedMs: null,
+        remainingMs: 0,
+        preAuthReminderDue: false,
+        preAuthTimedOut: false,
+      }
+    }
     let parsedAccepted: { iso: string; ms: number } | null
     try {
       parsedAccepted = parseAcceptedAtUtc(input.acceptedAt, 'accepted_at')
@@ -474,6 +572,7 @@ export function evaluateColabContinuationBudget(input: {
     const normalizedLastReminder = parseAuthorizedAtIsoUtc(
       input.lastAuthReminderAt,
       'last_auth_reminder_at',
+      { allowFuture: true },
     )
     const elapsedSinceReminderMs = normalizedLastReminder
       ? nowMs - Date.parse(normalizedLastReminder)
@@ -488,6 +587,7 @@ export function evaluateColabContinuationBudget(input: {
     return {
       allowed: true,
       phase: 'awaiting_authorization',
+      ...(futureRejectedReason ? { reason: futureRejectedReason } : {}),
       authorizedAt: null,
       acceptedAt: parsedAccepted.iso,
       elapsedMs: elapsedPreAuthMs,
@@ -560,7 +660,10 @@ export function formatColabPreAuthTimeoutMessage(input: {
   ].join('\n')
 }
 
-export function parseTicketProducerMetadata(metadataJson: string | null | undefined): {
+export function parseTicketProducerMetadata(
+  metadataJson: string | null | undefined,
+  options?: { nowMs?: number },
+): {
   oofProducer?: Active8OofProducer
   fullFitProducer?: Active8OofProducer
   authorizedAt: string | null
@@ -580,10 +683,14 @@ export function parseTicketProducerMetadata(metadataJson: string | null | undefi
   if (!rec) return { authorizedAt: null, lastAuthReminderAt: null, reauthorizedCount: 0 }
   const oofProducer = parseOptionalActive8OofProducer(rec.oof_producer, 'ticket.oof_producer')
   const fullFitProducer = parseOptionalActive8OofProducer(rec.full_fit_producer, 'ticket.full_fit_producer')
-  const authorizedAt = latestAuthorizedAt(rec.authorized_at, rec.external_authorized_at)
+  const authorizedAt = latestAuthorizedAtWithNow(
+    [rec.authorized_at, rec.external_authorized_at],
+    options?.nowMs,
+  )
   const lastAuthReminderAt = parseAuthorizedAtIsoUtc(
     rec.last_auth_reminder_at,
     'ticket.last_auth_reminder_at',
+    { allowFuture: true },
   )
   const rawReauthCount = rec.reauthorized_count
   const reauthorizedCount = (

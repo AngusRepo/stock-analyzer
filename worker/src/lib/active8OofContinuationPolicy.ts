@@ -5,6 +5,7 @@ export const ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS = 64
 // Colab mode enforces a 36-hour wall-clock cap strictly AFTER Wei's latest authorization (`authorized_at`),
 // and a 7-day pre-authorization wall-clock cap from ticket `accepted_at` (board#714 / #663-C4b).
 export {
+  ACTIVE8_OOF_COLAB_AUTHORIZED_AT_MAX_FUTURE_SKEW_MS,
   ACTIVE8_OOF_COLAB_POST_AUTH_CAP_HOURS,
   ACTIVE8_OOF_COLAB_POST_AUTH_CAP_MS,
   ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_DAYS,

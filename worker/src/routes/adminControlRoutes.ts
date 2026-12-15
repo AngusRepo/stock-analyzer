@@ -12,7 +12,7 @@ import {
   hasExclusiveColabSignal,
   isActive8OofColabFailClosedError,
   isColabProducerSelection,
-  latestAuthorizedAt,
+  latestAuthorizedAtWithNow,
   parseTicketProducerMetadata,
   reconcileActive8OofProducers,
   type Active8OofProducer,
@@ -1019,6 +1019,7 @@ async function handleSchedulerCallback(c: any) {
       : cadence === 'weekly'
         ? 'weekly'
         : 'daily'
+    const nowMs = Date.now()
 
     try {
       // S1: Colab is monthly-only; skip Ops D1 ticket lookup on daily/weekly callbacks so daily path stays 100% identical to main.
@@ -1032,7 +1033,7 @@ async function handleSchedulerCallback(c: any) {
         if (ticketRow) {
           storedTicketFound = true
           storedTicketAcceptedAt = ticketRow.accepted_at ?? null
-          storedTicketMeta = parseTicketProducerMetadata(ticketRow.metadata_json)
+          storedTicketMeta = parseTicketProducerMetadata(ticketRow.metadata_json, { nowMs })
         }
       }
       const metaObj = callbackMetadata && typeof callbackMetadata === 'object'
@@ -1060,9 +1061,12 @@ async function handleSchedulerCallback(c: any) {
         resolvedOofProducer = reconciled.oofProducer
         resolvedFullFitProducer = reconciled.fullFitProducer
         isColabCohort = reconciled.isColab
-        resolvedAuthorizedAt = latestAuthorizedAt(
-          storedTicketMeta.authorizedAt,
-          extractAuthorizedAtFromPayload(metaObj),
+        resolvedAuthorizedAt = latestAuthorizedAtWithNow(
+          [
+            storedTicketMeta.authorizedAt,
+            extractAuthorizedAtFromPayload(metaObj, { nowMs }),
+          ],
+          nowMs,
         )
         const isReauthorization = Boolean(
           resolvedAuthorizedAt
@@ -1138,7 +1142,6 @@ async function handleSchedulerCallback(c: any) {
         || hasExclusiveColabSignal(metaObj)
       )
       const nextAttempt = continuationAttempt + 1
-      const nowMs = Date.now()
       const colabBudget = evaluateColabContinuationBudget({
         authorizedAt: resolvedAuthorizedAt,
         acceptedAt: storedTicketAcceptedAt,
@@ -1188,11 +1191,19 @@ async function handleSchedulerCallback(c: any) {
             && callbackSchedulerTicketId
             && callbackSchedulerRunId
           ) {
-            await databaseForDataDomain(c.env, 'ops').prepare(`
-              UPDATE scheduler_execution_tickets_v1
-                 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
-               WHERE ticket_id=? AND run_id=?
-            `).bind(new Date(nowMs).toISOString(), callbackSchedulerTicketId, callbackSchedulerRunId).run()
+            try {
+              await databaseForDataDomain(c.env, 'ops').prepare(`
+                UPDATE scheduler_execution_tickets_v1
+                   SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
+                 WHERE ticket_id=? AND run_id=?
+              `).bind(new Date(nowMs).toISOString(), callbackSchedulerTicketId, callbackSchedulerRunId).run()
+            } catch (reminderPersistError) {
+              console.warn('[active8-colab] failed to persist last_auth_reminder_at (best-effort, continuing enqueue)', {
+                ticketId: callbackSchedulerTicketId,
+                runId: callbackSchedulerRunId,
+                error: reminderPersistError instanceof Error ? reminderPersistError.message : String(reminderPersistError),
+              })
+            }
           }
         }
         await c.env.UPDATE_QUEUE.send({

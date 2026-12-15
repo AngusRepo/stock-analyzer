@@ -7,7 +7,7 @@ import {
   evaluateColabContinuationBudget,
   extractAuthorizedAtFromPayload,
   isColabProducerSelection,
-  latestAuthorizedAt,
+  latestAuthorizedAtWithNow,
   parseAuthorizedAtIsoUtc,
   parseOptionalActive8OofProducer,
   reconcileActive8OofProducers,
@@ -466,7 +466,8 @@ export async function runActive8OofLifecycle(
     oofProducer: requestedOofProducer,
     fullFitProducer: requestedFullFitProducer,
   })
-  const requestedAuthorizedAt = parseAuthorizedAtIsoUtc(options.externalAuthorizedAt, 'external_authorized_at')
+  const nowMs = Date.now()
+  const requestedAuthorizedAt = parseAuthorizedAtIsoUtc(options.externalAuthorizedAt, 'external_authorized_at', { nowMs })
   const isColabRequest = isColabProducerSelection({
     oofProducer: requestedOofProducer,
     fullFitProducer: requestedFullFitProducer,
@@ -631,13 +632,18 @@ export async function runActive8OofLifecycle(
     requireProducerWhenColab: !isPreDispatchAck,
     expectModalWhenUnset: true,
   })
-  const resolvedAuthorizedAt = latestAuthorizedAt(
-    requestedAuthorizedAt,
-    extractAuthorizedAtFromPayload(data),
+  const responseNowMs = Date.now()
+  const resolvedAuthorizedAt = latestAuthorizedAtWithNow(
+    [
+      requestedAuthorizedAt,
+      extractAuthorizedAtFromPayload(data, { nowMs: responseNowMs }),
+    ],
+    responseNowMs,
   )
   if (reconciledProducers.isColab && ['pending', 'spawned'].includes(status) && resolvedAuthorizedAt) {
     const colabBudget = evaluateColabContinuationBudget({
       authorizedAt: resolvedAuthorizedAt,
+      nowMs: responseNowMs,
       attempt: Math.max(1, Number(options.continuationAttempt ?? 1)),
     })
     if (!colabBudget.allowed) {

@@ -2370,23 +2370,48 @@ test('CR r5 S21: position_weight/challenger_position_weight [0,1]/finite boundar
     }
   }
 
-  // S21(a): originally zero-weight strategy changes 0 -> 0.05 (even while per-symbol sum stays 1.00) -> MUST ABORT
-  for (const field of ['position_weight', 'challenger_position_weight'] as const) {
-    const zeroToNonZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
-      strat_trend_alpha: { [field]: 0.50 },
-      strat_flow_prod: { [field]: 0.45 },
-      strat_inactive_zero: { [field]: 0.05 },
-    }))
-    assert.equal(zeroToNonZero.ok, false, `${field} 0->0.05 must abort even when sum stays 1.00`)
-    assert.ok((zeroToNonZero.violationCountsByField[field] ?? 0) >= 1)
+  // S21(a) (Wei 2026-12-15 AQ r6): zero-weight invariance applies ONLY to position_weight.
+  const posZeroToNonZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
+    strat_trend_alpha: { position_weight: 0.50 },
+    strat_flow_prod: { position_weight: 0.45 },
+    strat_inactive_zero: { position_weight: 0.05 },
+  }))
+  assert.equal(posZeroToNonZero.ok, false, 'position_weight 0->0.05 must abort even when sum stays 1.00')
+  assert.ok((posZeroToNonZero.violationCountsByField.position_weight ?? 0) >= 1)
 
-    // Symmetric zero-support check: originally >0 collapses to 0 (even while sum stays 1.00) -> MUST ABORT
-    const nonZeroToZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
-      strat_trend_alpha: { [field]: 1.00 },
-      strat_flow_prod: { [field]: 0 },
-    }))
-    assert.equal(nonZeroToZero.ok, false, `${field} >0->0 must abort even when sum stays 1.00`)
-    assert.ok((nonZeroToZero.violationCountsByField[field] ?? 0) >= 1)
+  const posNonZeroToZero = evaluateNeutralRelabelInvariants(origBase, nextValid({
+    strat_trend_alpha: { position_weight: 1.00 },
+    strat_flow_prod: { position_weight: 0 },
+  }))
+  assert.equal(posNonZeroToZero.ok, false, 'position_weight >0->0 must abort even when sum stays 1.00')
+  assert.ok((posNonZeroToZero.violationCountsByField.position_weight ?? 0) >= 1)
+
+  // CR r6 (prod 2026-11-03 stock 2539 cluster representative swap): challenger_position_weight
+  // may swap 0 <-> >0 across strategies in the same cluster when per-symbol sum stays preserved -> PASS!
+  const challengerClusterSwap = evaluateNeutralRelabelInvariants(origBase, nextValid({
+    strat_trend_alpha: { challenger_position_weight: 0.531 },
+    strat_flow_prod: { challenger_position_weight: 0 },
+    strat_inactive_zero: { challenger_position_weight: 0.469 },
+  }))
+  assert.equal(
+    challengerClusterSwap.ok,
+    true,
+    `challenger_position_weight cluster representative swap must pass when sum preserved: ${JSON.stringify(challengerClusterSwap.violations)}`,
+  )
+
+  // S23: non-finite original weight (NaN / Infinity) on a hit day must abort on both fields
+  for (const field of ['position_weight', 'challenger_position_weight'] as const) {
+    const origNan = origBase.map((row) =>
+      row.symbol === '2454' && row.strategy_id === 'strat_trend_alpha'
+        ? { ...row, [field]: Number.NaN }
+        : row,
+    )
+    const nanOrigRes = evaluateNeutralRelabelInvariants(origNan, nextValid())
+    assert.equal(nanOrigRes.ok, false, `${field} orig=NaN must abort`)
+    assert.ok(
+      nanOrigRes.violations.some((v) => v.startsWith(`field_changed_without_s0193_hit_change:2454:strat_trend_alpha:${field}:`)),
+      `${field} orig=NaN must produce cell-level violation: ${JSON.stringify(nanOrigRes.violations)}`,
+    )
   }
 
   // S21(b): per-symbol weight sum changes beyond round3 tolerance (all cells still in (0,1] & 0 stays 0) -> MUST ABORT

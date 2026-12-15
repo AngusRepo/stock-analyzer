@@ -753,10 +753,11 @@ export function evaluateNeutralRelabelInvariants(
       }
     }
 
-    // CR r4 F1 + r5 S21 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
+    // CR r4 F1 + r5/r6 S21 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
     // position_weight and challenger_position_weight ONLY when s0193HitChangedSymbols.size > 0,
-    // new value is finite in [0, 1], zero-weight support is preserved (0 stays 0; >0 stays >0),
-    // and per-symbol weight sum is preserved within round3 tolerance.
+    // values are finite in [0, 1], and per-symbol weight sum is preserved within round3 tolerance.
+    // Zero-weight support invariance (0 stays 0; >0 stays >0) applies ONLY to position_weight —
+    // challenger_position_weight may legitimately swap cluster representatives (0 <-> >0) when crowding changes.
     // On days with 0 0193 hit changes, both remain 100% strict (any change aborts).
     for (const [pwField, pwOrig, pwNext] of [
       ['position_weight', origPosRaw, nextPosRaw],
@@ -765,7 +766,9 @@ export function evaluateNeutralRelabelInvariants(
       if (!Number.isFinite(pwOrig) || !Number.isFinite(pwNext) || !sameNumber(pwOrig, pwNext)) {
         if (pwField === 'position_weight') symSums.posChanged = true
         else symSums.chChanged = true
-        const zeroWeightPreserved = !sameNumber(pwOrig, 0) && !sameNumber(pwNext, 0)
+        const zeroWeightPreserved = pwField === 'position_weight'
+          ? (!sameNumber(pwOrig, 0) && !sameNumber(pwNext, 0))
+          : true
         const allowedDayPositionWeight = s0193HitChangedSymbols.size > 0
           && Number.isFinite(pwOrig)
           && Number.isFinite(pwNext)
@@ -799,12 +802,12 @@ export function evaluateNeutralRelabelInvariants(
     }
   }
 
-  // CR r5 S21: per-symbol weight sum preservation for non-0193-hit symbols whose weights shifted.
+  // CR r5/r6 S21 + S23: per-symbol weight sum preservation for non-0193-hit symbols whose weights shifted.
   if (s0193HitChangedSymbols.size > 0) {
     for (const [symbol, sums] of symbolWeightSums.entries()) {
       if (sums.posChanged) {
         const maxDelta = sums.origPos === 0 ? 1e-6 : Math.max(0.002, sums.activePosCount * 0.001 + 1e-6)
-        if (!Number.isFinite(sums.nextPos) || Math.abs(sums.nextPos - sums.origPos) > maxDelta) {
+        if (!Number.isFinite(sums.origPos) || !Number.isFinite(sums.nextPos) || Math.abs(sums.nextPos - sums.origPos) > maxDelta) {
           pushViolation(
             `symbol_weight_sum_changed:${symbol}:position_weight:${sums.origPos.toFixed(4)}->${sums.nextPos.toFixed(4)}`,
             'position_weight',
@@ -813,7 +816,7 @@ export function evaluateNeutralRelabelInvariants(
       }
       if (sums.chChanged) {
         const maxDelta = sums.origCh === 0 ? 1e-6 : Math.max(0.002, sums.activeChCount * 0.001 + 1e-6)
-        if (!Number.isFinite(sums.nextCh) || Math.abs(sums.nextCh - sums.origCh) > maxDelta) {
+        if (!Number.isFinite(sums.origCh) || !Number.isFinite(sums.nextCh) || Math.abs(sums.nextCh - sums.origCh) > maxDelta) {
           pushViolation(
             `symbol_weight_sum_changed:${symbol}:challenger_position_weight:${sums.origCh.toFixed(4)}->${sums.nextCh.toFixed(4)}`,
             'challenger_position_weight',

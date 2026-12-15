@@ -27,6 +27,8 @@ from typing import Any, Union
 
 from .common import (
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
+    FORBIDDEN_UPLOAD_EXACT_PATHS,
+    FORBIDDEN_UPLOAD_PREFIXES,
     VerificationError,
     canonical_full_fit_execution_receipt_path,
     canonical_full_fit_terminal_path,
@@ -95,18 +97,28 @@ class PublishResult:
 
 
 def apply_shadow_prefix(rel_path: str, shadow_prefix: str | None) -> str:
-    """Apply an optional outer shadow prefix cleanly, forbidding traversal or URI schemes."""
+    """Apply an optional outer shadow prefix cleanly, forbidding traversal, URI schemes, or forbidden prefixes."""
     norm_rel = normalize_rel_path(rel_path)
     if shadow_prefix is None or not str(shadow_prefix).strip():
-        return norm_rel
-    raw_prefix = str(shadow_prefix).strip()
-    if "://" in raw_prefix:
+        target = norm_rel
+    else:
+        raw_prefix = str(shadow_prefix).strip()
+        if "://" in raw_prefix:
+            raise VerificationError(
+                "invalid_shadow_prefix",
+                "shadow_prefix must be an object path prefix without URI scheme or bucket name",
+            )
+        norm_prefix = normalize_rel_path(raw_prefix.rstrip("/"))
+        target = f"{norm_prefix}/{norm_rel}"
+    if target in FORBIDDEN_UPLOAD_EXACT_PATHS or any(
+        target.startswith(fp) for fp in FORBIDDEN_UPLOAD_PREFIXES
+    ):
         raise VerificationError(
-            "invalid_shadow_prefix",
-            "shadow_prefix must be an object path prefix without URI scheme or bucket name",
+            "forbidden_upload_prefix",
+            f"Final upload target {target!r} hits a forbidden production prefix",
+            details={"target_path": target},
         )
-    norm_prefix = normalize_rel_path(raw_prefix.rstrip("/"))
-    return f"{norm_prefix}/{norm_rel}"
+    return target
 
 
 def _guess_content_type(rel_path: str) -> str:
@@ -217,13 +229,15 @@ def build_publish_plan(
 
     _validate_receipt_contract(verified.execution_receipt)
 
-    # Defense-in-depth upload scope & reference check (B2).
+    # Defense-in-depth upload scope, reference check (B2), and M7 Artifact Format Gate.
     explicit_allowlist = {commit_rel_path, expected_receipt_rel}
     all_planned_rel_paths = set(verified.file_sha256_map.keys()) | {expected_receipt_rel}
     validate_outbox_upload_scope(
         all_planned_rel_paths,
         allowed_prefixes=verified.allowed_gcs_prefixes,
         referenced_paths=set(verified.referenced_rel_paths) | explicit_allowlist,
+        outbox_dir=verified.outbox_dir,
+        inline_paths={expected_receipt_rel},
     )
 
     receipt_bytes = serialize_execution_receipt(verified.execution_receipt)

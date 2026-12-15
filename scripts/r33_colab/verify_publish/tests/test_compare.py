@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from scripts.r33_colab.verify_publish.cli import run_cli
+from scripts.r33_colab.verify_publish.common import VerificationError
 from scripts.r33_colab.verify_publish.compare import (
     GRADE_DRIFT,
     GRADE_EXACT,
@@ -204,3 +205,47 @@ def test_compare_fs_feature_lists_and_cli(tmp_path: Path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert rc == 0
     assert out["status"] == "exact_match"
+
+
+def test_compare_files_b3_legacy_modal_reference_vs_strict_colab_candidate(tmp_path: Path, capsys):
+    ref_legacy_npz = tmp_path / "modal_legacy_ref.npz"
+    cand_strict_npz = tmp_path / "colab_strict_cand.npz"
+    cand_object_npz = tmp_path / "colab_bad_object_cand.npz"
+
+    dates_obj = np.array(["2026-12-04"] * 20, dtype=object)
+    syms_obj = np.array([f"{2300 + i}" for i in range(20)], dtype=object)
+    dates_u = np.array(["2026-12-04"] * 20, dtype=str)
+    syms_u = np.array([f"{2300 + i}" for i in range(20)], dtype=str)
+    raw = np.linspace(-1.0, 1.0, 20, dtype=np.float64)
+    rank = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+    targets = np.linspace(-0.02, 0.02, 20, dtype=np.float64)
+
+    np.savez_compressed(ref_legacy_npz, dates=dates_obj, symbols=syms_obj, raw_scores=raw, rank_scores=rank, targets=targets)
+    np.savez_compressed(cand_strict_npz, dates=dates_u, symbols=syms_u, raw_scores=raw, rank_scores=rank, targets=targets)
+    np.savez_compressed(cand_object_npz, dates=dates_obj, symbols=syms_obj, raw_scores=raw, rank_scores=rank, targets=targets)
+
+    # Without legacy_reference=True, legacy Modal reference is rejected strictly.
+    with pytest.raises(VerificationError) as exc_strict:
+        compare_files(ref_legacy_npz, cand_strict_npz)
+    assert exc_strict.value.code == "npz_object_dtype_forbidden"
+
+    # With legacy_reference=True, historical Modal ref + strict Colab candidate succeeds!
+    rep = compare_files(ref_legacy_npz, cand_strict_npz, legacy_reference=True)
+    assert rep.grade == GRADE_EXACT
+
+    # Candidate `.npz` is ALWAYS strict (legacy=False), even when legacy_reference=True!
+    with pytest.raises(VerificationError) as exc_cand:
+        compare_files(ref_legacy_npz, cand_object_npz, legacy_reference=True)
+    assert exc_cand.value.code == "npz_object_dtype_forbidden"
+
+    # CLI `--legacy-reference` works end-to-end.
+    rc = run_cli([
+        "compare",
+        "--mode", "arrays",
+        "--reference", str(ref_legacy_npz),
+        "--candidate", str(cand_strict_npz),
+        "--legacy-reference",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["grade"] == GRADE_EXACT

@@ -17,6 +17,8 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from scipy.stats import rankdata, spearmanr
 
+from .oof_npz_safe import load_oof_npz
+
 GRADE_EXACT = "E"
 GRADE_NUMERIC = "N"
 GRADE_DRIFT = "D"
@@ -349,13 +351,16 @@ def compare_arrays(reference: ArrayPayload, candidate: ArrayPayload) -> Equivale
     )
 
 
-def load_array_payload(path: Path) -> ArrayPayload:
-    """Load an OOF `.npz` artifact or forward-output `.json` file into an ArrayPayload."""
+def load_array_payload(path: Path, *, legacy: bool = False) -> ArrayPayload:
+    """Load an OOF `.npz` artifact or forward-output `.json` file into an ArrayPayload.
+
+    Uses B3 `load_oof_npz` (never calls numpy unpickling). Strict mode (`legacy=False`) is the default.
+    """
     file_path = Path(path)
     suffix = file_path.suffix.lower()
     if suffix == ".npz":
-        data = np.load(file_path, allow_pickle=True)
-        files = set(data.files)
+        data = load_oof_npz(file_path, legacy=legacy)
+        files = set(data.keys())
         if "dates" in files and "symbols" in files:
             dates = [str(d)[:10] for d in np.asarray(data["dates"]).reshape(-1)]
             symbols = [str(s) for s in np.asarray(data["symbols"]).reshape(-1)]
@@ -398,9 +403,21 @@ def load_array_payload(path: Path) -> ArrayPayload:
     raise ValueError(f"unsupported_array_payload_format:{file_path.suffix}")
 
 
-def compare_files(reference_path: Path, candidate_path: Path) -> EquivalenceReport:
-    """Load and compare two `.npz` or `.json` output files."""
-    return compare_arrays(load_array_payload(reference_path), load_array_payload(candidate_path))
+def compare_files(
+    reference_path: Path,
+    candidate_path: Path,
+    *,
+    legacy_reference: bool = False,
+) -> EquivalenceReport:
+    """Load and compare two `.npz` or `.json` output files.
+
+    Candidate `.npz` is ALWAYS loaded strictly (`legacy=False`); historical Modal
+    reference `.npz` may opt into `legacy_reference=True` (restricted string-only unpickler).
+    """
+    return compare_arrays(
+        load_array_payload(reference_path, legacy=legacy_reference),
+        load_array_payload(candidate_path, legacy=False),
+    )
 
 
 def load_feature_list(path: Path) -> list[str]:

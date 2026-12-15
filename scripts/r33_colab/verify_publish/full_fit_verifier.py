@@ -394,11 +394,19 @@ def verify_full_fit_outbox(
             )
 
     req_promo_models = full_fit_request.get("promotion_eligible_models")
-    if isinstance(req_promo_models, list) and req_promo_models:
-        if set(str(m) for m in req_promo_models) != set(expected_order):
+    if req_promo_models is not None:
+        if not isinstance(req_promo_models, list):
             raise VerificationError(
                 "full_fit_release_models_mismatch",
-                f"request promotion_eligible_models {req_promo_models} != contract models {list(expected_order)}",
+                "request promotion_eligible_models must be a list when provided",
+            )
+        promo_set = {str(m).strip() for m in req_promo_models}
+        if "" in promo_set or not promo_set <= set(expected_order):
+            extra_promo = sorted(promo_set - set(expected_order))
+            raise VerificationError(
+                "full_fit_release_models_mismatch",
+                f"request promotion_eligible_models {req_promo_models} contains model(s) outside contract models {list(expected_order)}: {extra_promo}",
+                details={"extra_models": extra_promo, "contract_models": list(expected_order)},
             )
 
     contract_producer_sha = normalize_commit_sha(
@@ -423,6 +431,7 @@ def verify_full_fit_outbox(
     validate_outbox_upload_scope(
         mac_sha_map.keys(),
         allowed_prefixes=allowed_prefixes,
+        outbox_dir=outbox_dir,
     )
 
     # 5. Artifact list matches release_models exactly + hydrate from local outbox files.

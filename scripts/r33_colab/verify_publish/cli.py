@@ -119,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--reference", required=True, type=Path, help="Reference artifact or feature list path")
     p_cmp.add_argument("--candidate", required=True, type=Path, help="Candidate artifact or feature list path")
     p_cmp.add_argument(
+        "--legacy-reference",
+        action="store_true",
+        default=False,
+        help="Allow restricted string-only legacy .npz decoding for historical Modal reference (candidate is always strict)",
+    )
+    p_cmp.add_argument(
         "--fail-on-drift",
         action="store_true",
         default=False,
@@ -159,7 +165,7 @@ def _pick_meta(cli_val: Any, run_meta: Mapping[str, Any], key: str) -> Any:
     return run_meta.get(key)
 
 
-def _exec_meta_from_args(args: argparse.Namespace) -> ExecutionMetadata:
+def _exec_meta_from_args(args: argparse.Namespace) -> tuple[ExecutionMetadata, str | None]:
     run_meta = _load_run_meta_json(args.run_meta_json)
 
     lock_sha256 = _pick_meta(args.lock_sha256, run_meta, "lock_sha256")
@@ -169,7 +175,18 @@ def _exec_meta_from_args(args: argparse.Namespace) -> ExecutionMetadata:
     cu_delta = _pick_meta(args.cu_delta, run_meta, "cu_delta")
     cu_before = _pick_meta(args.cu_before, run_meta, "cu_before")
     cu_after = _pick_meta(args.cu_after, run_meta, "cu_after")
-    producer_runtime = _pick_meta(args.expected_runtime, run_meta, "producer_runtime")
+
+    cli_runtime = str(args.expected_runtime).strip() if args.expected_runtime is not None and str(args.expected_runtime).strip() else None
+    raw_run_runtime = run_meta.get("producer_runtime")
+    run_meta_runtime = str(raw_run_runtime).strip() if raw_run_runtime is not None and str(raw_run_runtime).strip() else None
+    if cli_runtime and run_meta_runtime and cli_runtime != run_meta_runtime:
+        raise VerificationError(
+            "run_meta_producer_runtime_mismatch",
+            f"run.json producer_runtime ({run_meta_runtime!r}) != --expected-runtime ({cli_runtime!r})",
+            details={"run_meta_runtime": run_meta_runtime, "expected_runtime": cli_runtime},
+        )
+    effective_expected_runtime = cli_runtime or run_meta_runtime
+    producer_runtime = effective_expected_runtime
 
     missing = [
         name
@@ -188,7 +205,7 @@ def _exec_meta_from_args(args: argparse.Namespace) -> ExecutionMetadata:
             details={"missing_fields": missing},
         )
 
-    return ExecutionMetadata(
+    exec_meta = ExecutionMetadata(
         lock_sha256=str(lock_sha256),
         code_tar_sha256=str(code_tar_sha256),
         shim_sha256=str(shim_sha256),
@@ -196,8 +213,9 @@ def _exec_meta_from_args(args: argparse.Namespace) -> ExecutionMetadata:
         cu_delta=float(cu_delta) if cu_delta is not None else None,
         cu_before=float(cu_before) if cu_before is not None else None,
         cu_after=float(cu_after) if cu_after is not None else None,
-        producer_runtime=str(producer_runtime).strip() if producer_runtime is not None and str(producer_runtime).strip() else None,
+        producer_runtime=producer_runtime,
     )
+    return exec_meta, effective_expected_runtime
 
 
 def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = None) -> int:
@@ -210,7 +228,11 @@ def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = 
     try:
         if args.command == "compare":
             if args.mode == "arrays":
-                report = compare_files(args.reference, args.candidate)
+                report = compare_files(
+                    args.reference,
+                    args.candidate,
+                    legacy_reference=bool(args.legacy_reference),
+                )
                 payload = report.to_dict()
                 print(json.dumps(payload, sort_keys=True, indent=2))
                 if args.fail_on_drift and report.grade == GRADE_DRIFT:
@@ -226,7 +248,7 @@ def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = 
 
         vm_manifest = json.loads(Path(args.vm_sha_manifest).read_text(encoding="utf-8"))
         request_obj = json.loads(Path(args.request_json).read_text(encoding="utf-8"))
-        exec_meta = _exec_meta_from_args(args)
+        exec_meta, effective_expected_runtime = _exec_meta_from_args(args)
 
         if args.command == "verify-oof":
             verified = verify_oof_outbox(
@@ -238,7 +260,7 @@ def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = 
                 code_tar_commit_sha=args.code_tar_commit_sha,
                 execution_meta=exec_meta,
                 expected_producer_source_sha=args.expected_producer_sha,
-                expected_producer_runtime=args.expected_runtime,
+                expected_producer_runtime=effective_expected_runtime,
                 expected_fold_count=args.expected_fold_count,
                 expected_rows_per_family=args.expected_rows_per_family,
                 staged_inputs_dir=args.staged_inputs,
@@ -253,7 +275,7 @@ def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = 
                 vm_sha256_manifest=vm_manifest,
                 execution_meta=exec_meta,
                 code_tar_commit_sha=args.code_tar_commit_sha,
-                expected_producer_runtime=args.expected_runtime,
+                expected_producer_runtime=effective_expected_runtime,
                 staged_inputs_dir=args.staged_inputs,
                 receipt_output_path=args.receipt_out,
             )

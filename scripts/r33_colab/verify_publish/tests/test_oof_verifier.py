@@ -536,3 +536,103 @@ def test_oof_rejects_train_label_known_max_leakage(tmp_path: Path):
     with pytest.raises(VerificationError) as exc_info:
         _run_verify(fx)
     assert exc_info.value.code == "oof_family_attestation_leakage"
+
+
+# F1 (CR r2): request omitting `challenger_models` under R33_PROFILE expects all 7 active challengers!
+def test_oof_f1_omitted_challenger_models_defaults_to_all_7_r33_challengers(tmp_path: Path):
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
+
+    all_active_slots = {
+        slot: name
+        for slot, name in R33_CHALLENGER_SLOTS.items()
+        if slot not in R33_RETIRED_CHALLENGER_SLOTS
+    }
+    assert len(all_active_slots) == 7
+
+    # 1. Manifest with all 7 active challengers + request omitting `challenger_models` -> PASSES!
+    fx_full = build_oof_outbox_fixture(tmp_path / "full7", challenger_slots=all_active_slots)
+    req_full = copy.deepcopy(fx_full["oof_request"])
+    req_full.pop("challenger_models")
+    req_full.pop("request_sha256", None)
+    sha_full = compute_request_sha256(req_full)
+    req_full["request_sha256"] = sha_full
+
+    verified = _run_verify(fx_full, oof_request=req_full, expected_request_sha256=sha_full)
+    assert len(verified.challenger_models) == 7
+    assert set(verified.challenger_models) == set(all_active_slots.values())
+
+    # 2. Request with explicit empty `challenger_models: []` (not disabled) also expects all 7 (modal_app.py:3959).
+    req_empty_list = copy.deepcopy(req_full)
+    req_empty_list["challenger_models"] = []
+    req_empty_list.pop("request_sha256", None)
+    sha_empty_list = compute_request_sha256(req_empty_list)
+    req_empty_list["request_sha256"] = sha_empty_list
+    verified_empty_list = _run_verify(fx_full, oof_request=req_empty_list, expected_request_sha256=sha_empty_list)
+    assert len(verified_empty_list.challenger_models) == 7
+
+    # 3. Manifest missing 1 challenger (only 6 of 7) when request omits `challenger_models` -> REJECTED!
+    six_slots = dict(list(sorted(all_active_slots.items()))[:-1])
+    assert len(six_slots) == 6
+    fx_six = build_oof_outbox_fixture(tmp_path / "only6", challenger_slots=six_slots)
+    req_six = copy.deepcopy(fx_six["oof_request"])
+    req_six.pop("challenger_models")
+    req_six.pop("request_sha256", None)
+    sha_six = compute_request_sha256(req_six)
+    req_six["request_sha256"] = sha_six
+
+    with pytest.raises(VerificationError) as exc_six:
+        _run_verify(fx_six, oof_request=req_six, expected_request_sha256=sha_six)
+    assert exc_six.value.code == "oof_request_challengers_mismatch"
+    assert len(exc_six.value.details["actual"]) == 6
+    assert len(exc_six.value.details["expected"]) == 7
+
+    # 4. `challenger_models_disabled=True` + 0 challengers -> PASSES!
+    fx_disabled = build_oof_outbox_fixture(tmp_path / "disabled", challenger_slots={})
+    req_dis = copy.deepcopy(fx_disabled["oof_request"])
+    req_dis.pop("challenger_models", None)
+    req_dis["challenger_models_disabled"] = True
+    req_dis.pop("request_sha256", None)
+    sha_dis = compute_request_sha256(req_dis)
+    req_dis["request_sha256"] = sha_dis
+
+    verified_dis = _run_verify(fx_disabled, oof_request=req_dis, expected_request_sha256=sha_dis)
+    assert verified_dis.challenger_models == ()
+
+
+# S3 (CR r2): non-colab uniform producer_runtime is rejected (C6 _normalize_producer alignment).
+def test_oof_s3_rejects_non_colab_producer_runtime(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path, runtime=RUNTIME_MODAL)
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "non_colab_producer_runtime"
+
+
+# B3 + M6 + M7 end-to-end: poisoned `.npz` with dtype=object is rejected BEFORE ml-controller touches it (0 sentinel hits)!
+def test_oof_b3_m6_rejects_poisoned_object_npz_before_controller_validators(tmp_path: Path):
+    from .test_oof_npz_safe import _POISON_SENTINEL_HITS, _PoisonReducePayload, _build_npz_from_members, _write_numeric_npy_bytes, _write_object_npy_bytes
+    import numpy as np
+
+    _POISON_SENTINEL_HITS.clear()
+    fx = build_oof_outbox_fixture(tmp_path)
+    manifest = copy.deepcopy(fx["manifest"])
+    art_rel = manifest["windows"][0]["model_metrics"]["LightGBM"]["oof_artifact"]
+
+    poison_dates = np.empty(2, dtype=object)
+    poison_dates[0] = "2026-07-01"
+    poison_dates[1] = _PoisonReducePayload("oof_verifier_e2e")
+    poison_raw = _build_npz_from_members([
+        ("metadata.npy", _write_numeric_npy_bytes(np.array(json.dumps({"producer_source_sha": PRODUCER_SHA}), dtype=str))),
+        ("dates.npy", _write_object_npy_bytes(poison_dates)),
+        ("raw_scores.npy", _write_numeric_npy_bytes(np.array([0.1, 0.2], dtype=np.float64))),
+    ])
+
+    (fx["outbox_dir"] / art_rel).write_bytes(poison_raw)
+    poison_sha = sha256_bytes(poison_raw)
+    fx["vm_manifest"]["files"][art_rel]["sha256"] = poison_sha
+    manifest["windows"][0]["model_metrics"]["LightGBM"]["artifact_checksum"] = poison_sha
+    resign_oof_manifest(fx, manifest)
+
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "npz_object_dtype_forbidden"
+    assert _POISON_SENTINEL_HITS == []

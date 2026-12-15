@@ -1,4 +1,17 @@
 """R33 Colab C5 verifier, write-once publisher, and equivalence comparator."""
+from .artifact_gate import (
+    ALLOWED_ARTIFACT_EXTENSIONS,
+    FORBIDDEN_ARTIFACT_EXTENSIONS,
+    is_allowed_nf_ckpt_global,
+    is_allowed_torch_global,
+    scan_pickle_globals,
+    validate_artifact_extension,
+    validate_artifact_file,
+    validate_nf_zip_archive,
+    validate_outbox_artifact_formats,
+    validate_pt_archive,
+    validate_safetensors_bytes,
+)
 from .common import (
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     EXECUTION_RECEIPT_SCHEMA,
@@ -13,6 +26,7 @@ from .common import (
     canonical_oof_execution_receipt_path,
     canonical_oof_manifest_path,
     compute_request_sha256,
+    normalize_producer_runtime,
     redact_bucket_references,
     serialize_execution_receipt,
     validate_outbox_upload_scope,
@@ -37,6 +51,7 @@ from .compare import (
     load_feature_list,
 )
 from .full_fit_verifier import VerifiedFullFitOutbox, verify_full_fit_outbox
+from .oof_npz_safe import LEGACY_ALLOWED_PICKLE_GLOBALS, inspect_npz_headers, load_oof_npz
 from .oof_verifier import VerifiedOofOutbox, verify_oof_outbox
 from .publisher import (
     PublishConflictError,
@@ -49,14 +64,17 @@ from .publisher import (
 )
 
 __all__ = [
+    "ALLOWED_ARTIFACT_EXTENSIONS",
     "ArrayPayload",
     "EXECUTION_RECEIPT_REQUIRED_FIELDS",
     "EXECUTION_RECEIPT_SCHEMA",
     "EquivalenceReport",
     "ExecutionMetadata",
+    "FORBIDDEN_ARTIFACT_EXTENSIONS",
     "GRADE_DRIFT",
     "GRADE_EXACT",
     "GRADE_NUMERIC",
+    "LEGACY_ALLOWED_PICKLE_GLOBALS",
     "LocalOutboxBlob",
     "LocalOutboxBucket",
     "NUMERIC_MAX_RANK_DIFF_SHARE",
@@ -81,12 +99,24 @@ __all__ = [
     "compare_feature_lists",
     "compare_files",
     "compute_request_sha256",
+    "inspect_npz_headers",
+    "is_allowed_nf_ckpt_global",
+    "is_allowed_torch_global",
     "load_array_payload",
     "load_feature_list",
+    "load_oof_npz",
+    "normalize_producer_runtime",
     "publish_verified_outbox",
     "redact_bucket_references",
+    "scan_pickle_globals",
     "serialize_execution_receipt",
+    "validate_artifact_extension",
+    "validate_artifact_file",
+    "validate_nf_zip_archive",
+    "validate_outbox_artifact_formats",
     "validate_outbox_upload_scope",
+    "validate_pt_archive",
+    "validate_safetensors_bytes",
     "verify_authorized_request",
     "verify_full_fit_outbox",
     "verify_oof_outbox",

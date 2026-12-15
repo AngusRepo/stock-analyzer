@@ -22,13 +22,11 @@ Implements SPEC §2.4 (OOF verification) + CR r1 hardening (B1-B4, M1-M2):
 """
 from __future__ import annotations
 
-import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-import numpy as np
 import polars as pl
 
 from .common import (
@@ -52,6 +50,7 @@ from .common import (
     verify_uniform_producer_runtime,
     write_execution_receipt,
 )
+from .oof_npz_safe import load_oof_npz
 
 _CANCEL_REASON_TOKENS = ("tail_cap", "cancel", "budget_exceeded", "timeout")
 
@@ -82,7 +81,12 @@ class VerifiedOofOutbox:
 
 def _load_npz_metadata(bucket: Any, path: str) -> dict[str, Any]:
     raw = bucket.blob(path).download_as_bytes()
-    data = np.load(io.BytesIO(raw), allow_pickle=True)
+    data = load_oof_npz(raw, legacy=False)
+    if "metadata" not in data:
+        raise VerificationError(
+            "oof_npz_metadata_missing",
+            f"OOF npz {path!r} missing required 'metadata' array",
+        )
     return json.loads(str(data["metadata"].item()))
 
 
@@ -181,6 +185,7 @@ def verify_oof_outbox(
         R33_RETIRED_CHALLENGER_SLOTS,
         R33_VARIANT_CHALLENGER_BASE,
     )
+    from services.formal_feature_contract import R33_PROFILE
     from services.r33_monthly_lifecycle import oof_frame
 
     # 0. Verify authorized oof_request.json against expected_request_sha256 (B4, fail-closed).
@@ -237,23 +242,47 @@ def verify_oof_outbox(
         }
     req_window_ids = sorted(req_windows_by_id)
 
-    req_challengers: tuple[str, ...] | None
+    active_r33_challengers = tuple(
+        sorted(
+            name
+            for slot, name in R33_CHALLENGER_SLOTS.items()
+            if slot not in R33_RETIRED_CHALLENGER_SLOTS
+        )
+    )
+    req_profile_schema = str(oof_request.get("model_profile_schema_version") or "").strip()
+
+    req_challengers: tuple[str, ...]
     if oof_request.get("challenger_models_disabled") is True:
         req_challengers = ()
     elif "challenger_models" in oof_request and oof_request.get("challenger_models") is not None:
-        if not isinstance(oof_request.get("challenger_models"), list):
+        raw_req_challengers = oof_request.get("challenger_models")
+        if not isinstance(raw_req_challengers, list):
             raise VerificationError("oof_request_challengers_invalid", "challenger_models must be a list")
-        req_challengers = _normalize_challenger_names(
-            oof_request["challenger_models"],
-            slots_map=R33_CHALLENGER_SLOTS,
-        )
+        if raw_req_challengers:
+            req_challengers = _normalize_challenger_names(
+                raw_req_challengers,
+                slots_map=R33_CHALLENGER_SLOTS,
+            )
+        elif expected_challenger_slots is not None:
+            req_challengers = _normalize_challenger_names(
+                expected_challenger_slots,
+                slots_map=R33_CHALLENGER_SLOTS,
+            )
+        elif req_profile_schema == R33_PROFILE:
+            # Matches modal_app.py:3958-3959: `payload.get("challenger_models") or list(challenger_slots)`.
+            req_challengers = active_r33_challengers
+        else:
+            req_challengers = ()
     elif expected_challenger_slots is not None:
         req_challengers = _normalize_challenger_names(
             expected_challenger_slots,
             slots_map=R33_CHALLENGER_SLOTS,
         )
+    elif req_profile_schema == R33_PROFILE:
+        # F1: When prod omits `challenger_models` and `challenger_models_disabled` is not True under
+        # R33_PROFILE, orchestrator runs all active R33 lifecycle challenger slots (all 7).
+        req_challengers = active_r33_challengers
     else:
-        # In C4 walk_forward.py, omitting `challenger_models` means no challengers were authorized.
         req_challengers = ()
 
     # Canonical manifest & receipt paths (M2 & B3).
@@ -351,11 +380,13 @@ def verify_oof_outbox(
             f"OOF manifest {norm_manifest_path!r} is missing from verified outbox files",
         )
 
-    # 1b. Early prefix whitelist check (B2): reject ANY outbox file outside allowed cohort prefix!
+    # 1b. Early prefix whitelist + M7 Artifact Format Gate (B2 & M7):
+    # Runs BEFORE any ml-controller validator touches outbox files (blocks dtype=object .npz & forbidden extensions).
     allowed_prefixes = _derive_oof_allowed_prefixes(oof_request, req_cohort_id)
     validate_outbox_upload_scope(
         mac_sha_map.keys(),
         allowed_prefixes=allowed_prefixes,
+        outbox_dir=outbox_dir,
     )
 
     # 2. Point GCS shim/adapter at local outbox (+ optional read-only staged inputs for prep/manifest.json).

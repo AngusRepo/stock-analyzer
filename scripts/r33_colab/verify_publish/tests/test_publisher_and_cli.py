@@ -11,6 +11,7 @@ from scripts.r33_colab.verify_publish.cli import run_cli
 from scripts.r33_colab.verify_publish.common import (
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     VerificationError,
+    normalize_producer_runtime,
     sha256_bytes,
 )
 from scripts.r33_colab.verify_publish.full_fit_verifier import verify_full_fit_outbox
@@ -18,16 +19,19 @@ from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 from scripts.r33_colab.verify_publish.publisher import (
     PublishConflictError,
     PublishTransportError,
+    apply_shadow_prefix,
     build_publish_plan,
     publish_verified_outbox,
 )
 
 from .conftest import (
+    RUNTIME_MODAL,
     SENTINEL_BUCKET,
     FakeGcsBucket,
     build_full_fit_outbox_fixture,
     build_oof_outbox_fixture,
     make_exec_meta,
+    make_valid_pt_bytes,
 )
 
 
@@ -424,3 +428,113 @@ def test_cli_requires_request_json_and_expected_request_sha256_for_both_subcomma
     with pytest.raises(SystemExit) as exc_ff:
         run_cli(["verify-full-fit", "--outbox", "/tmp/x", "--vm-sha-manifest", "/tmp/m.json", "--code-tar-commit-sha", "a" * 40])
     assert exc_ff.value.code == 2
+
+
+# S2 (CR r2): apply_shadow_prefix rejects final targets hitting FORBIDDEN_UPLOAD_PREFIXES!
+@pytest.mark.parametrize(
+    "rel_path,shadow_prefix",
+    [
+        ("walk_forward/oof_cohorts/c1/manifest.json", "universal/serving"),
+        ("walk_forward/oof_cohorts/c1/manifest.json", "universal/serving/shadow"),
+        ("walk_forward/oof_cohorts/c1/manifest.json", "universal/registry"),
+        ("serving/pointer.json", "universal"),
+    ],
+)
+def test_s2_apply_shadow_prefix_rejects_forbidden_upload_prefixes(rel_path: str, shadow_prefix: str):
+    with pytest.raises(VerificationError) as exc_info:
+        apply_shadow_prefix(rel_path, shadow_prefix)
+    assert exc_info.value.code == "forbidden_upload_prefix"
+
+
+def test_s2_publish_rejects_forbidden_shadow_prefix_with_zero_gcs_writes(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    verified = _verify_ff(fx)
+    bucket = FakeGcsBucket()
+
+    with pytest.raises(VerificationError) as exc_info:
+        publish_verified_outbox(verified, bucket=bucket, upload=True, shadow_prefix="universal/serving")
+    assert exc_info.value.code == "forbidden_upload_prefix"
+    assert bucket.write_calls == []
+
+
+# S3 (CR r2): run.json producer_runtime validation + C6 _normalize_producer alignment!
+def test_s3_normalize_producer_runtime_matches_c6_contract():
+    assert normalize_producer_runtime("colab") == "colab"
+    assert normalize_producer_runtime("colab-l4-py311") == "colab"
+    assert normalize_producer_runtime("colab_a100") == "colab"
+    assert normalize_producer_runtime("colab:t4") == "colab"
+    assert normalize_producer_runtime("COLAB-L4") == "colab"
+    assert normalize_producer_runtime("modal-l4-py311") == "modal"
+    assert normalize_producer_runtime("local") == "local"
+    assert normalize_producer_runtime(None) is None
+    assert normalize_producer_runtime("   ") == ""
+
+
+def test_s3_cli_validates_run_json_producer_runtime(tmp_path: Path, capsys):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    vm_manifest_path = tmp_path / "vm_sha256.json"
+    vm_manifest_path.write_text(json.dumps(fx["vm_manifest"]), encoding="utf-8")
+    req_path = tmp_path / "full_fit_request.json"
+    req_path.write_text(json.dumps(fx["full_fit_request"]), encoding="utf-8")
+
+    def _write_run_meta(name: str, rt: str) -> Path:
+        p = tmp_path / name
+        p.write_text(
+            json.dumps({
+                "lock_sha256": "1" * 64,
+                "code_tar_sha256": "2" * 64,
+                "shim_sha256": "3" * 64,
+                "elapsed_s": 55.0,
+                "cu_delta": 2.0,
+                "producer_runtime": rt,
+            }),
+            encoding="utf-8",
+        )
+        return p
+
+    base_argv = [
+        "verify-full-fit",
+        "--outbox", str(fx["outbox_dir"]),
+        "--terminal-path", fx["terminal_rel_path"],
+        "--request-json", str(req_path),
+        "--expected-request-sha256", fx["full_fit_request_sha256"],
+        "--vm-sha-manifest", str(vm_manifest_path),
+        "--code-tar-commit-sha", fx["producer_sha"],
+    ]
+
+    # 1. Matching colab runtime in run.json (without --expected-runtime) -> PASSES!
+    meta_ok = _write_run_meta("run_ok.json", fx["runtime"])
+    assert run_cli([*base_argv, "--run-meta-json", str(meta_ok)]) == 0
+    capsys.readouterr()
+
+    # 2. run.json producer_runtime disagrees with outbox (without --expected-runtime) -> REJECTED!
+    meta_other = _write_run_meta("run_other.json", "colab-a100-py311")
+    assert run_cli([*base_argv, "--run-meta-json", str(meta_other)]) == 1
+    err_other = json.loads(capsys.readouterr().err)
+    assert err_other["code"] in {"mixed_producer_runtime", "unexpected_producer_runtime"}
+
+    # 3. run.json producer_runtime conflicts with --expected-runtime -> REJECTED!
+    assert run_cli([*base_argv, "--run-meta-json", str(meta_other), "--expected-runtime", fx["runtime"]]) == 1
+    err_conflict = json.loads(capsys.readouterr().err)
+    assert err_conflict["code"] == "run_meta_producer_runtime_mismatch"
+
+    # 4. Non-colab runtime in run.json -> REJECTED!
+    meta_modal = _write_run_meta("run_modal.json", RUNTIME_MODAL)
+    assert run_cli([*base_argv, "--run-meta-json", str(meta_modal)]) == 1
+    capsys.readouterr()
+
+
+# M7 defense-in-depth inside publisher.build_publish_plan
+def test_m7_publisher_defense_in_depth_blocks_mutated_poisoned_pt(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+    verified = _verify_ff(fx)
+
+    # Mutate TabM .pt on disk AFTER verification to inject os.system -> publisher MUST fail closed before upload!
+    tabm_rel = fx["terminal_payload"]["stages"]["artifact_lifecycle"]["results"]["TabM"]["artifact_path"]
+    (fx["outbox_dir"] / tabm_rel).write_bytes(make_valid_pt_bytes(protocol=2, extra_globals=(("os", "system"),)))
+
+    bucket = FakeGcsBucket()
+    with pytest.raises(VerificationError) as exc_info:
+        publish_verified_outbox(verified, bucket=bucket, upload=True)
+    assert exc_info.value.code == "artifact_pt_forbidden_pickle_global"
+    assert bucket.write_calls == []

@@ -277,8 +277,12 @@ def validate_outbox_upload_scope(
     *,
     allowed_prefixes: Iterable[str],
     referenced_paths: Iterable[str] | None = None,
+    outbox_dir: Path | None = None,
+    inline_paths: Iterable[str] = (),
 ) -> None:
-    """Fail-closed defense-in-depth whitelist + reference check for all outbox/upload paths."""
+    """Fail-closed defense-in-depth whitelist, reference check, and M7 Artifact Format Gate."""
+    from .artifact_gate import validate_artifact_extension, validate_outbox_artifact_formats
+
     norm_prefixes = tuple(sorted({normalize_allowed_prefix(p) for p in allowed_prefixes}))
     if not norm_prefixes:
         raise VerificationError("allowed_upload_prefixes_empty", "At least one allowed upload prefix is required")
@@ -288,10 +292,12 @@ def validate_outbox_upload_scope(
         if referenced_paths is not None
         else None
     )
+    norm_inline = frozenset(normalize_rel_path(p) for p in inline_paths)
 
+    norm_paths = sorted({normalize_rel_path(p) for p in paths})
     outside_prefix: list[str] = []
     unreferenced: list[str] = []
-    for raw_path in sorted({normalize_rel_path(p) for p in paths}):
+    for raw_path in norm_paths:
         if raw_path in FORBIDDEN_UPLOAD_EXACT_PATHS or any(
             raw_path.startswith(fp) for fp in FORBIDDEN_UPLOAD_PREFIXES
         ):
@@ -314,6 +320,16 @@ def validate_outbox_upload_scope(
             "outbox_unreferenced_file",
             f"Outbox contains unreferenced stray file(s): {unreferenced}",
             details={"unreferenced_paths": unreferenced},
+        )
+
+    # M7 Artifact Format Gate: always enforce extension policy; inspect on-disk bytes when outbox_dir is provided.
+    for raw_path in norm_paths:
+        validate_artifact_extension(raw_path)
+    if outbox_dir is not None:
+        validate_outbox_artifact_formats(
+            outbox_dir,
+            norm_paths,
+            inline_paths=norm_inline,
         )
 
 
@@ -507,13 +523,34 @@ def verify_outbox_sha256_manifest(
     return mac_sha_map, parsed
 
 
+def normalize_producer_runtime(value: Any) -> str | None:
+    """Normalize producer_runtime family matching C6 `r33_monthly_lifecycle._normalize_producer`."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return ""
+    token = value.strip().lower()
+    if not token:
+        return ""
+    if token == "colab" or token.startswith(("colab_", "colab-", "colab:")):
+        return "colab"
+    if token == "modal" or token.startswith(("modal_", "modal-", "modal:")):
+        return "modal"
+    return token
+
+
 def verify_uniform_producer_runtime(
     *,
     required_observations: Mapping[str, str | None],
     optional_observations: Mapping[str, str | None] | None = None,
     expected_runtime: str | None = None,
+    require_colab_family: bool = True,
 ) -> str:
-    """Enforce a single uniform, non-empty `producer_runtime` across ALL outbox files & metadata."""
+    """Enforce a single uniform, non-empty `producer_runtime` across ALL outbox files & metadata.
+
+    When `require_colab_family=True` (default), enforces that the normalized runtime family
+    equals `'colab'` (aligned with C6 `r33_monthly_lifecycle._normalize_producer`).
+    """
     missing_sources: list[str] = []
     runtimes_by_value: dict[str, list[str]] = {}
 
@@ -557,6 +594,14 @@ def verify_uniform_producer_runtime(
                 "unexpected_producer_runtime",
                 f"Expected producer_runtime={exp!r}, got {uniform_runtime!r}",
                 details={"expected": exp, "actual": uniform_runtime},
+            )
+    if require_colab_family:
+        normalized_family = normalize_producer_runtime(uniform_runtime)
+        if normalized_family != "colab":
+            raise VerificationError(
+                "non_colab_producer_runtime",
+                f"Normalized producer_runtime must be 'colab' (C6 guard alignment), got {uniform_runtime!r} (normalized={normalized_family!r})",
+                details={"producer_runtime": uniform_runtime, "normalized": normalized_family},
             )
     return uniform_runtime
 

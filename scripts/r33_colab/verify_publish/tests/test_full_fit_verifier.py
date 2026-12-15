@@ -11,6 +11,7 @@ from scripts.r33_colab.verify_publish.common import (
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     EXECUTION_RECEIPT_SCHEMA,
     VerificationError,
+    compute_request_sha256,
     serialize_execution_receipt,
     sha256_bytes,
 )
@@ -23,6 +24,8 @@ from .conftest import (
     RUNTIME_MODAL,
     build_full_fit_outbox_fixture,
     make_exec_meta,
+    make_valid_nf_zip_transitional_bytes,
+    make_valid_pt_bytes,
     refresh_vm_sha_for_path,
 )
 
@@ -290,3 +293,141 @@ def test_full_fit_rejects_tampered_release_attestation_via_real_validator(tmp_pa
     with pytest.raises(VerificationError) as exc_info:
         _run_verify(fx)
     assert exc_info.value.code == "full_fit_release_receipts_invalid"
+
+
+# F2 (CR r2): `promotion_eligible_models` allows proper subset of S; rejects any model outside S!
+def test_full_fit_f2_promotion_eligible_models_proper_subset_passes_and_superset_rejected(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path)
+
+    # 1. Proper subset of S (e.g. only 2 of 5 models had decision == "PASS") -> PASSES!
+    req_subset = copy.deepcopy(fx["full_fit_request"])
+    req_subset["promotion_eligible_models"] = ["LightGBM", "TabM"]
+    req_subset.pop("request_sha256", None)
+    sha_subset = compute_request_sha256(req_subset)
+    req_subset["request_sha256"] = sha_subset
+
+    verified = _run_verify(fx, full_fit_request=req_subset, expected_request_sha256=sha_subset)
+    assert verified.release_models == fx["release_models"]
+
+    # 2. Empty `promotion_eligible_models: []` -> PASSES!
+    req_empty = copy.deepcopy(fx["full_fit_request"])
+    req_empty["promotion_eligible_models"] = []
+    req_empty.pop("request_sha256", None)
+    sha_empty = compute_request_sha256(req_empty)
+    req_empty["request_sha256"] = sha_empty
+    verified_empty = _run_verify(fx, full_fit_request=req_empty, expected_request_sha256=sha_empty)
+    assert verified_empty.release_models == fx["release_models"]
+
+    # 3. Contains a model outside S ("GNN" is not in default 5-model S) -> REJECTED!
+    req_extra = copy.deepcopy(fx["full_fit_request"])
+    req_extra["promotion_eligible_models"] = ["LightGBM", "GNN"]
+    req_extra.pop("request_sha256", None)
+    sha_extra = compute_request_sha256(req_extra)
+    req_extra["request_sha256"] = sha_extra
+
+    with pytest.raises(VerificationError) as exc_extra:
+        _run_verify(fx, full_fit_request=req_extra, expected_request_sha256=sha_extra)
+    assert exc_extra.value.code == "full_fit_release_models_mismatch"
+    assert exc_extra.value.details["extra_models"] == ["GNN"]
+
+
+# M7 end-to-end: full-fit verifier allows LightGBM .txt + ExtraTrees .npz + TabM .pt + PatchTST/iTransformer .zip
+def test_full_fit_m7_accepts_all_c13_tier3_and_nf_formats(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(
+        tmp_path,
+        release_models=("LightGBM", "ExtraTrees", "TabM", "PatchTST", "iTransformer", "ExtraTrees_MKT9"),
+    )
+    verified = _run_verify(fx)
+    assert set(verified.release_models) == {
+        "LightGBM", "ExtraTrees", "TabM", "PatchTST", "iTransformer", "ExtraTrees_MKT9",
+    }
+    exts = {Path(p).suffix for p in verified.file_sha256_map}
+    assert {".txt", ".npz", ".pt", ".zip", ".json"}.issubset(exts)
+
+
+# M7 end-to-end negative: .joblib / poisoned .pt / poisoned .zip rejected fail-closed!
+def test_full_fit_m7_rejects_joblib_and_poisoned_pt_and_poisoned_nf_zip(tmp_path: Path):
+    # 1. LightGBM .joblib -> rejected with artifact_forbidden_extension!
+    fx_jb = build_full_fit_outbox_fixture(tmp_path / "joblib_case")
+    payload = copy.deepcopy(fx_jb["terminal_payload"])
+    lgbm_rec = payload["stages"]["train"]["artifact_registrations"]["LightGBM"]
+    old_art_rel = lgbm_rec["artifact_path"]
+    new_art_rel = old_art_rel.rsplit(".", 1)[0] + ".joblib"
+    (fx_jb["outbox_dir"] / old_art_rel).unlink()
+    fx_jb["vm_manifest"]["files"].pop(old_art_rel)
+    jb_bytes = b"fake-joblib-pickle"
+    (fx_jb["outbox_dir"] / new_art_rel).write_bytes(jb_bytes)
+    jb_sha = sha256_bytes(jb_bytes)
+    fx_jb["vm_manifest"]["files"][new_art_rel] = {"sha256": jb_sha, "producer_runtime": fx_jb["runtime"]}
+
+    meta = copy.deepcopy(lgbm_rec["metadata"])
+    meta["artifact_path"] = new_art_rel
+    meta["checksum"] = jb_sha
+    lgbm_rec["gcs_path"] = new_art_rel
+    lgbm_rec["artifact_path"] = new_art_rel
+    lgbm_rec["checksum"] = jb_sha
+    lgbm_rec["metadata"] = meta
+    (fx_jb["outbox_dir"] / lgbm_rec["metadata_path"]).write_bytes(json.dumps(meta, sort_keys=True, indent=2).encode("utf-8"))
+    refresh_vm_sha_for_path(fx_jb["outbox_dir"], fx_jb["vm_manifest"], lgbm_rec["metadata_path"])
+    (fx_jb["outbox_dir"] / fx_jb["terminal_rel_path"]).write_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    refresh_vm_sha_for_path(fx_jb["outbox_dir"], fx_jb["vm_manifest"], fx_jb["terminal_rel_path"])
+
+    with pytest.raises(VerificationError) as exc_jb:
+        _run_verify(fx_jb)
+    assert exc_jb.value.code == "artifact_forbidden_extension"
+
+    # 2. Poisoned TabM .pt containing os.system -> rejected!
+    fx_pt = build_full_fit_outbox_fixture(tmp_path / "pt_poison_case")
+    payload_pt = copy.deepcopy(fx_pt["terminal_payload"])
+    tabm_rec = payload_pt["stages"]["artifact_lifecycle"]["results"]["TabM"]
+    poison_pt_bytes = make_valid_pt_bytes(protocol=4, extra_globals=(("os", "system"),))
+    (fx_pt["outbox_dir"] / tabm_rec["artifact_path"]).write_bytes(poison_pt_bytes)
+    pt_sha = sha256_bytes(poison_pt_bytes)
+    fx_pt["vm_manifest"]["files"][tabm_rec["artifact_path"]]["sha256"] = pt_sha
+    tabm_rec["checksum"] = pt_sha
+    tabm_rec["metadata"]["checksum"] = pt_sha
+    (fx_pt["outbox_dir"] / tabm_rec["metadata_path"]).write_bytes(
+        json.dumps(tabm_rec["metadata"], sort_keys=True, indent=2).encode("utf-8")
+    )
+    refresh_vm_sha_for_path(fx_pt["outbox_dir"], fx_pt["vm_manifest"], tabm_rec["metadata_path"])
+    (fx_pt["outbox_dir"] / fx_pt["terminal_rel_path"]).write_bytes(json.dumps(payload_pt, sort_keys=True).encode("utf-8"))
+    refresh_vm_sha_for_path(fx_pt["outbox_dir"], fx_pt["vm_manifest"], fx_pt["terminal_rel_path"])
+
+    with pytest.raises(VerificationError) as exc_pt:
+        _run_verify(fx_pt)
+    assert exc_pt.value.code == "artifact_pt_forbidden_pickle_global"
+
+    # 3. Poisoned PatchTST .zip (.ckpt with builtins.eval) -> rejected!
+    fx_nf = build_full_fit_outbox_fixture(
+        tmp_path / "nf_poison_case",
+        release_models=("LightGBM", "PatchTST"),
+    )
+    payload_nf = copy.deepcopy(fx_nf["terminal_payload"])
+    nf_rec = payload_nf["stages"]["train"]["artifact_registrations"]["PatchTST"]
+    poison_nf_bytes = make_valid_nf_zip_transitional_bytes(
+        "PatchTST",
+        ckpt_extra_globals=(("builtins", "eval"),),
+    )
+    (fx_nf["outbox_dir"] / nf_rec["artifact_path"]).write_bytes(poison_nf_bytes)
+    nf_sha = sha256_bytes(poison_nf_bytes)
+    fx_nf["vm_manifest"]["files"][nf_rec["artifact_path"]]["sha256"] = nf_sha
+    nf_rec["checksum"] = nf_sha
+    nf_rec["metadata"]["checksum"] = nf_sha
+    (fx_nf["outbox_dir"] / nf_rec["metadata_path"]).write_bytes(
+        json.dumps(nf_rec["metadata"], sort_keys=True, indent=2).encode("utf-8")
+    )
+    refresh_vm_sha_for_path(fx_nf["outbox_dir"], fx_nf["vm_manifest"], nf_rec["metadata_path"])
+    (fx_nf["outbox_dir"] / fx_nf["terminal_rel_path"]).write_bytes(json.dumps(payload_nf, sort_keys=True).encode("utf-8"))
+    refresh_vm_sha_for_path(fx_nf["outbox_dir"], fx_nf["vm_manifest"], fx_nf["terminal_rel_path"])
+
+    with pytest.raises(VerificationError) as exc_nf:
+        _run_verify(fx_nf)
+    assert exc_nf.value.code == "artifact_nf_ckpt_forbidden_pickle_global"
+
+
+# S3 (CR r2): non-colab uniform producer_runtime is rejected in full-fit verifier too!
+def test_full_fit_s3_rejects_non_colab_producer_runtime(tmp_path: Path):
+    fx = build_full_fit_outbox_fixture(tmp_path, runtime=RUNTIME_MODAL)
+    with pytest.raises(VerificationError) as exc_info:
+        _run_verify(fx)
+    assert exc_info.value.code == "non_colab_producer_runtime"

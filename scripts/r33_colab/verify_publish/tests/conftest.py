@@ -8,7 +8,10 @@ import copy
 import hashlib
 import io
 import json
+import pickle
+import struct
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +40,124 @@ ALT_PRODUCER_SHA = "b" * 40
 RUNTIME_COLAB = "colab-l4-py311"
 RUNTIME_MODAL = "modal-l4-py311"
 SENTINEL_BUCKET = "sentinel-secret-bucket-never-leak-9999"
+
+
+def make_valid_lgbm_txt_bytes(model_name: str, version: str) -> bytes:
+    return (
+        f"tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\n"
+        f"# model={model_name} version={version}\n"
+    ).encode("utf-8")
+
+
+def make_valid_extratrees_npz_bytes(model_name: str, version: str) -> bytes:
+    buf = io.BytesIO()
+    nodes = np.zeros((3, 5), dtype=np.int64)
+    values = np.array([0.1, 0.2, 0.3], dtype=np.float64)
+    meta = np.array(json.dumps({"model_name": model_name, "version": version, "sklearn": "1.6.1"}), dtype=str)
+    np.savez_compressed(buf, nodes=nodes, values=values, meta=meta)
+    return buf.getvalue()
+
+
+def make_torch_like_data_pkl_bytes(
+    *,
+    protocol: int = 2,
+    extra_globals: tuple[tuple[str, str], ...] = (),
+) -> bytes:
+    """Build a valid PyTorch-style `data.pkl` bytecode stream WITHOUT importing torch."""
+    chunks: list[bytes] = []
+    if protocol == 2:
+        chunks.append(b"\x80\x02")
+        # collections.OrderedDict()
+        chunks.append(b"ccollections\nOrderedDict\n)R")
+        # torch._utils._rebuild_tensor_v2(('storage', torch.FloatStorage, '0', 'cpu', 4), ...)
+        chunks.append(b"(X\x06\x00\x00\x00weightctorch._utils\n_rebuild_tensor_v2\n")
+        chunks.append(b"((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x04tQ")
+        chunks.append(b"K\x00(K\x02K\x02t(K\x02K\x01t\x89ccollections\nOrderedDict\n)RtR")
+        for idx, (mod, attr) in enumerate(extra_globals):
+            key = f"extra_{idx}".encode("utf-8")
+            chunks.append(b"X" + struct.pack("<I", len(key)) + key)
+            chunks.append(f"c{mod}\n{attr}\n)R".encode("utf-8"))
+        chunks.append(b"u.")
+        return b"".join(chunks)
+
+    # Protocol 4 with STACK_GLOBAL + MEMOIZE + BINGET
+    def _su(text: str) -> bytes:
+        raw = text.encode("utf-8")
+        return b"\x8c" + bytes([len(raw)]) + raw
+
+    chunks.append(b"\x80\x04")
+    # Push ("collections", "OrderedDict") via STACK_GLOBAL, memoize at slots 0, 1, 2
+    chunks.append(_su("collections") + b"\x94" + _su("OrderedDict") + b"\x94\x93\x94)R")
+    chunks.append(b"(" + _su("weight") + _su("torch._utils") + _su("_rebuild_tensor_v2") + b"\x93")
+    chunks.append(b"((" + _su("storage") + _su("torch") + _su("FloatStorage") + b"\x93" + _su("0") + _su("cpu") + b"K\x04tQ")
+    chunks.append(b"K\x00(K\x02K\x02t(K\x02K\x01t\x89h\x00h\x01\x93)RtR")
+    for idx, (mod, attr) in enumerate(extra_globals):
+        chunks.append(_su(f"extra_{idx}") + _su(mod) + _su(attr) + b"\x93)R")
+    chunks.append(b"u.")
+    return b"".join(chunks)
+
+
+def make_valid_pt_bytes(
+    *,
+    protocol: int = 2,
+    extra_globals: tuple[tuple[str, str], ...] = (),
+) -> bytes:
+    """Build a valid PyTorch zip `.pt` archive without importing torch."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("archive/data.pkl", make_torch_like_data_pkl_bytes(protocol=protocol, extra_globals=extra_globals))
+        zf.writestr("archive/version", b"3\n")
+        zf.writestr("archive/byteorder", b"little")
+        zf.writestr("archive/data/0", b"\x00" * 16)
+    return buf.getvalue()
+
+
+def make_valid_safetensors_bytes(tensor_name: str = "weight") -> bytes:
+    payload = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    header = json.dumps({
+        tensor_name: {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(payload)]},
+    }).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + payload
+
+
+def make_valid_nf_zip_safetensors_bytes(model_name: str, version: str) -> bytes:
+    """Build a valid pickle-free NF `.zip` (format a: weights.safetensors + .json, 0 .pkl/.ckpt)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("weights.safetensors", make_valid_safetensors_bytes())
+        zf.writestr("configuration.json", json.dumps({"model": model_name, "version": version, "h": 5}))
+        zf.writestr("alias_to_model.json", json.dumps({model_name: model_name}))
+    return buf.getvalue()
+
+
+def make_valid_nf_zip_transitional_bytes(
+    model_name: str,
+    *,
+    pkl_payload: Any = None,
+    ckpt_extra_globals: tuple[tuple[str, str], ...] = (("neuralforecast.losses.pytorch", "MAE"),),
+) -> bytes:
+    """Build a transitional NF `.zip` (format b: 0-global .pkl + verified .ckpt)."""
+    if pkl_payload is None:
+        pkl_payload = {"alias": model_name, "h": 5, "freq": "D"}
+    pkl_bytes = pickle.dumps(pkl_payload, protocol=4)
+    ckpt_bytes = make_valid_pt_bytes(protocol=2, extra_globals=ckpt_extra_globals)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("alias_to_model.pkl", pkl_bytes)
+        zf.writestr("configuration.pkl", pickle.dumps({"h": 5, "input_size": 20}, protocol=4))
+        zf.writestr(f"{model_name.lower()}_0.ckpt", ckpt_bytes)
+    return buf.getvalue()
+
+
+def make_model_artifact_rel_and_bytes(model_name: str, version: str) -> tuple[str, bytes]:
+    """Return canonical M7-compliant artifact filename & bytes for each model family."""
+    if model_name.startswith("LightGBM"):
+        return f"models/candidates/{version}/{model_name}.txt", make_valid_lgbm_txt_bytes(model_name, version)
+    if model_name.startswith("ExtraTrees"):
+        return f"models/candidates/{version}/{model_name}.npz", make_valid_extratrees_npz_bytes(model_name, version)
+    if model_name in {"PatchTST", "iTransformer"}:
+        return f"models/candidates/{version}/{model_name}.zip", make_valid_nf_zip_safetensors_bytes(model_name, version)
+    return f"models/candidates/{version}/{model_name}.pt", make_valid_pt_bytes(protocol=2)
 
 
 def make_exec_meta(runtime: str | None = RUNTIME_COLAB) -> ExecutionMetadata:
@@ -426,9 +547,8 @@ def build_full_fit_outbox_fixture(
             effective_config=eff_cfg,
         )
 
-        art_rel = f"models/candidates/{version}/{model_name}.bin"
+        art_rel, art_bytes = make_model_artifact_rel_and_bytes(model_name, version)
         meta_rel = f"models/candidates/{version}/{model_name}.metadata.json"
-        art_bytes = f"model-weights:{model_name}:{version}".encode("utf-8")
         art_sha = sha256_bytes(art_bytes)
         art_file = outbox_dir / art_rel
         art_file.parent.mkdir(parents=True, exist_ok=True)

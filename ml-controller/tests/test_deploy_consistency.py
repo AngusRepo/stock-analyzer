@@ -301,7 +301,10 @@ def test_snapshot_jobs_and_modal_run_concurrently() -> None:
     assert elapsed < 0.28, f"Expected concurrent execution, took {elapsed:.3f}s"
 
 
-def test_snapshot_300s_cache_reads_once_within_ttl_and_refreshes_after() -> None:
+def test_snapshot_300s_cache_reads_once_within_ttl_and_refreshes_jobs_while_caching_modal_30m() -> None:
+    assert dc.MODAL_PROVENANCE_TIMEOUT_SECONDS == 25.0
+    assert dc.MODAL_CACHE_TTL_SECONDS == 1800.0
+
     names = _load_inventory_names()
     jobs_map = {name: _fake_job(name) for name in names}
     fake_jobs = _FakeJobsClient(jobs_map)
@@ -316,18 +319,91 @@ def test_snapshot_300s_cache_reads_once_within_ttl_and_refreshes_after() -> None
     s1 = dc.snapshot(now=t0, jobs_client=fake_jobs, modal_reader=counting_modal)
     assert len(fake_jobs.calls) == 10
     assert modal_count == 2
+    assert s1["aligned"] is True
 
-    # Within 300 s -> cached, zero additional upstream reads.
+    # Within 300 s -> overall snapshot cached, zero additional upstream reads.
     s2 = dc.snapshot(now=t0 + dt.timedelta(seconds=299), jobs_client=fake_jobs, modal_reader=counting_modal)
     assert len(fake_jobs.calls) == 10
     assert modal_count == 2
     assert s2["read_at"] == s1["read_at"]
 
-    # At >= 300 s -> cache expired, reads once more.
+    # At 5 m, 15 m, and 29m59s -> jobs refresh every 5 m, but Modal stays cached for 30 m (0 extra calls).
     s3 = dc.snapshot(now=t0 + dt.timedelta(seconds=300), jobs_client=fake_jobs, modal_reader=counting_modal)
     assert len(fake_jobs.calls) == 20
-    assert modal_count == 4
+    assert modal_count == 2
     assert s3["read_at"] == "2026-12-15T07:05:00Z"
+    assert s3["aligned"] is True
+
+    s4 = dc.snapshot(now=t0 + dt.timedelta(seconds=1500), jobs_client=fake_jobs, modal_reader=counting_modal)
+    assert len(fake_jobs.calls) == 30
+    assert modal_count == 2
+    assert s4["read_at"] == "2026-12-15T07:25:00Z"
+    assert s4["aligned"] is True
+
+    # At 29m59s -> still inside both the 5m snapshot TTL (since 25m) and 30m Modal TTL.
+    s4b = dc.snapshot(now=t0 + dt.timedelta(seconds=1799), jobs_client=fake_jobs, modal_reader=counting_modal)
+    assert len(fake_jobs.calls) == 30
+    assert modal_count == 2
+    assert s4b["read_at"] == "2026-12-15T07:25:00Z"
+
+    # At >= 1800 s (30 m, 5 m after s4) -> Modal cache expires and reads once more.
+    s5 = dc.snapshot(now=t0 + dt.timedelta(seconds=1800), jobs_client=fake_jobs, modal_reader=counting_modal)
+    assert len(fake_jobs.calls) == 40
+    assert modal_count == 4
+    assert s5["read_at"] == "2026-12-15T07:30:00Z"
+    assert s5["aligned"] is True
+
+
+def test_modal_timeout_unreadable_is_not_pinned_for_30m_while_healthy_app_stays_cached() -> None:
+    names = _load_inventory_names()
+    jobs_map = {name: _fake_job(name) for name in names}
+    fake_jobs = _FakeJobsClient(jobs_map)
+    calls_by_app: dict[str, int] = {"stockvision-ml": 0, "stockvision-strategy-mining": 0}
+    fail_ml = True
+
+    async def flaky_modal(app_name: str):
+        calls_by_app[app_name] += 1
+        if app_name == "stockvision-ml" and fail_ml:
+            await asyncio.sleep(0.5)
+        return _modal_prov(CTRL_SHA)
+
+    t0 = dt.datetime(2026, 12, 15, 8, 0, 0, tzinfo=dt.timezone.utc)
+    s1 = dc.snapshot(
+        now=t0,
+        jobs_client=fake_jobs,
+        modal_reader=flaky_modal,
+        modal_timeout=0.05,
+    )
+    assert s1["aligned"] is None
+    by_app1 = {m["app"]: m for m in s1["modal"]}
+    assert by_app1["stockvision-ml"]["read"] == "unreadable"
+    assert by_app1["stockvision-ml"]["error"] == "TimeoutError"
+    assert by_app1["stockvision-strategy-mining"]["read"] == "ok"
+    assert calls_by_app == {"stockvision-ml": 1, "stockvision-strategy-mining": 1}
+
+    # After 5 m snapshot TTL, the healthy app stays cached (still 1 call) while the timed-out app retries & recovers.
+    fail_ml = False
+    s2 = dc.snapshot(
+        now=t0 + dt.timedelta(seconds=300),
+        jobs_client=fake_jobs,
+        modal_reader=flaky_modal,
+        modal_timeout=0.05,
+    )
+    assert s2["aligned"] is True
+    by_app2 = {m["app"]: m for m in s2["modal"]}
+    assert by_app2["stockvision-ml"]["read"] == "ok"
+    assert by_app2["stockvision-strategy-mining"]["read"] == "ok"
+    assert calls_by_app == {"stockvision-ml": 2, "stockvision-strategy-mining": 1}
+
+    # Next 5 m refresh (t+10m): both apps are now cached for 30 m -> 0 additional Modal calls.
+    s3 = dc.snapshot(
+        now=t0 + dt.timedelta(seconds=600),
+        jobs_client=fake_jobs,
+        modal_reader=flaky_modal,
+        modal_timeout=0.05,
+    )
+    assert s3["aligned"] is True
+    assert calls_by_app == {"stockvision-ml": 2, "stockvision-strategy-mining": 1}
 
 
 def test_route_auth_fail_closed_503_401_and_200(monkeypatch) -> None:

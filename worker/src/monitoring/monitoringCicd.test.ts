@@ -515,6 +515,26 @@ test('cicdReport: jobs/Modal via /deploy/consistency — single fetch, aligned/n
     ['unreadable', 'unreadable', 'unreadable'],
   )
   assert.equal(ctrlDown.summary.units_split, 0)
+
+  // 10. Modal provenance TimeoutError -> Modal units report unreadable (amber), NEVER current or split, while jobs stay current (board#706)
+  const modalTimeout = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        aligned: null,
+        modal: [
+          { app: 'stockvision-ml', source_sha: null, tree_sha: null, read: 'unreadable', error: 'TimeoutError' },
+          { app: 'stockvision-strategy-mining', source_sha: null, tree_sha: null, read: 'unreadable', error: 'TimeoutError' },
+        ],
+      }),
+    }),
+  }) as any
+  assert.equal(byName(modalTimeout, 'Cloud Run jobs（10）').state, 'current')
+  assert.equal(byName(modalTimeout, 'Modal ML').state, 'unreadable')
+  assert.equal(byName(modalTimeout, 'Modal 策略挖掘').state, 'unreadable')
+  assert.equal(modalTimeout.summary.units_split, 0)
 })
 
 test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in the response', async () => {

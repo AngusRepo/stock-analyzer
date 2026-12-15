@@ -81,7 +81,7 @@ assert(summary.physicalRoots === 71, 'summary physical root count mismatch')
 assert(summary.uniqueLogicalTasks === 54 && summary.accountedLogicalTasks === 54, 'logical task accounting must be 54/54')
 assert(summary.reviewedDependencies === 37, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 17 && summary.unmappedTasks.length === 17, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02)')
-assert(summary.pausedPhysicalRoots === 19, '9 prior paused roots + 10 Card #631 PR-1 paused retention roots stay paused until Wei go')
+assert(summary.pausedPhysicalRoots === 20, '19 prior paused roots + adaptive-meta-policy-replay (board#656, 2026-12-13) stay paused')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
@@ -89,6 +89,7 @@ assert(
   JSON.stringify(paused.map((job) => job.id).sort()) === JSON.stringify([
     'active8-oof-monthly',
     'active8-oof-weekly',
+    'adaptive-meta-policy-replay',
     'audit-json-retention-core',
     'audit-json-retention-paper-pending',
     'finlab-taxonomy-refresh',

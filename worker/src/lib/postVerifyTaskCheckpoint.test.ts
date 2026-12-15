@@ -19,7 +19,7 @@ const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
   'strategy-evidence-metric-backfill','model-ic-rolling','artifact-auto-promotion','s12-replay-backfill',
   'paper-intraday-cache-clear','adapt','paper-active-postmarket',
-  'meta-learning-shadow','ga-shadow-daily','strategy-learning']
+  'ga-shadow-daily','strategy-learning']
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:')
@@ -110,6 +110,13 @@ test('model-ic-rolling with no computed IC stays success with the attention summ
   assert.equal(dailyReport.status,'skipped')
   assert.match(dailyReport.summary,/^disabled_by_design:daily_report_retired; daily-report does not run/)
   assert.match(chainLog.summary,/daily-report:disabled_by_design/)
+  // Meta-learning shadow retired (Wei 12/13, board#656): design-disabled skip in live_canonical scope too, 0 queue enqueues.
+  const metaShadow=await f.env.KV.get(`scheduler:run:meta-learning-shadow:${date}`,'json')
+  assert.equal(metaShadow.status,'skipped')
+  assert.match(metaShadow.summary,/^disabled_by_design:meta_learning_retired; meta-learning-shadow does not run/)
+  assert.doesNotMatch(metaShadow.summary,/live-canonical only/,'must not read as a should-have-run skip')
+  assert.match(chainLog.summary,/meta-learning-shadow:disabled_by_design/)
+  assert.equal(f.enqueued.some((m:any)=>m?.type==='meta_learning_shadow_closure'),false)
   await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner})
   assert.deepEqual(calls,tasks,'the settled receipt is terminal: the rerun does not call the producer again')
   f.sqlite.close()
@@ -128,12 +135,12 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
   f.sqlite.close()
 })
 
-test('LIVE-AUTH-B: the post-close window runs only the three live-effect tasks; promotion, adapt and GA stay historical',async()=>{
-  assert.deepEqual([...POST_CLOSE_LIVE_EFFECT_TASKS],['paper-intraday-cache-clear','paper-active-postmarket','meta-learning-shadow'])
+test('LIVE-AUTH-B: the post-close window runs only the two live-effect tasks; promotion, adapt and GA stay historical',async()=>{
+  assert.deepEqual([...POST_CLOSE_LIVE_EFFECT_TASKS],['paper-intraday-cache-clear','paper-active-postmarket'])
   const scopes=[
     {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','ga-shadow-daily']},
     {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','adapt',
-      'paper-active-postmarket','meta-learning-shadow','ga-shadow-daily']},
+      'paper-active-postmarket','ga-shadow-daily']},
   ]
   for(const scope of scopes){
     const f=fixture(), calls:string[]=[]
@@ -174,6 +181,13 @@ test('LIVE-AUTH-B: the post-close window runs only the three live-effect tasks; 
     assert.match(dailyReport.summary,/^disabled_by_design:daily_report_retired; daily-report does not run/)
     assert.doesNotMatch(dailyReport.summary,/live-canonical only/,'must not read as a should-have-run skip')
     assert.match(chainLog.summary,/daily-report:disabled_by_design/)
+    // Meta-learning shadow retired (Wei 12/13, board#656): never handed to a producer, settled by a design-disabled skip in every scope.
+    const metaShadow=await f.env.KV.get(`scheduler:run:meta-learning-shadow:${date}`,'json')
+    assert.equal(metaShadow.status,'skipped')
+    assert.match(metaShadow.summary,/^disabled_by_design:meta_learning_retired; meta-learning-shadow does not run/)
+    assert.doesNotMatch(metaShadow.summary,/live-canonical only/,'must not read as a should-have-run skip')
+    assert.match(chainLog.summary,/meta-learning-shadow:disabled_by_design/)
+    assert.equal(f.enqueued.some((m:any)=>m?.type==='meta_learning_shadow_closure'),false)
     f.sqlite.close()
   }
 })
@@ -379,7 +393,7 @@ test('LIVE-AUTH-B: an independent effect with an unknown outcome settles as a ne
   const g=fixture(), seen:string[]=[]
   const authority=async()=>({...await g.authority(),allowed:false,runScope:'historical_replay' as const,
     reason:'next_executable_session_opened_use_snapshot_only_repair',liveEffectsAllowed:true,liveEffectsReason:'post_close_next_session_window'})
-  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket','meta-learning-shadow'].includes(task)
+  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket'].includes(task)
     ?{...success(task),status:'error' as const,summary:'Controller HTTP 504: timeout'}:success(task)}
   assert.equal(await runPostVerifyCallbackChain(g.env,g.ctx,{productionAuthority:authority,taskRunner}),'success')
   assert.equal(seen.at(-1),'strategy-learning')

@@ -318,7 +318,7 @@
       }
     },
     "trading:risk_config": {
-      "digest": "b1f9c64776dd812431ed935af7aae4a3070a8238fbfade134da2a8dd8d937dd0",
+      "digest": "c3c390022137054fe0dfc4a4fc82ea123693a3a908ad00bf7538e3763cf56d20",
       "runtime_owned": [],
       "fields": {
         "portfolio.drawdownHalt": {

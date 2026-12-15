@@ -1186,10 +1186,10 @@ CREATE TABLE IF NOT EXISTS canonical_adjusted_rebase_repairs_v1 (
   labels_done_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_canonical_adjusted_rebase_repairs_labels_pending
-  ON canonical_adjusted_rebase_repairs_v1(business_date)
+CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_labels_pending
+  ON canonical_adjusted_rebase_repairs_v1 (business_date)
   WHERE labels_done_at IS NULL;
 
-CREATE INDEX IF NOT EXISTS idx_canonical_adjusted_rebase_repairs_open_events
-  ON canonical_adjusted_rebase_repairs_v1(event_id)
+CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_event_open
+  ON canonical_adjusted_rebase_repairs_v1 (event_id)
   WHERE event_closed_at IS NULL;

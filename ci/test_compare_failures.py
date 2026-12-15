@@ -9,7 +9,7 @@ Division of coverage:
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -201,19 +201,80 @@ def test_cli_supports_stacked_main_positional_args(tmp_path: Path) -> None:
     assert "## vs main 4dc09f56 (informational, not blocking)" in proc.stdout
 
 
-def test_repo_known_failures_file_valid_and_unexpired_through_1212() -> None:
-    repo_known = CI_DIR / "known_failures.txt"
-    entries, errors = cf.read_known_failures(repo_known)
+REPO_KNOWN = CI_DIR / "known_failures.txt"
+P9_SCRIPT = REPO_ROOT / "scripts" / "p9_gate.ps1"
+
+
+def _repo_allowlist() -> dict[str, date]:
+    entries, errors = cf.read_known_failures(REPO_KNOWN)
     assert errors == [], f"ci/known_failures.txt parse errors: {errors}"
-    assert len(entries) == 19
-    # All 12 transition entries expiring 2026-12-12 were removed after passing on main (4dc09f56).
-    assert cf.find_expired_entries(entries, date(2026, 12, 11)) == []
-    assert cf.find_expired_entries(entries, date(2026, 12, 12)) == []
-    assert cf.find_expired_entries(entries, date(2026, 12, 13)) == []
-    # #555 entries (7) expire strictly after 2026-12-15.
-    expired_1216 = cf.find_expired_entries(entries, date(2026, 12, 16))
-    assert len(expired_1216) == 7
-    assert all("test_nav_l3_daily_publication" in fid for fid, _ in expired_1216)
+    return entries
+
+
+def test_repo_known_failures_file_parses_every_listed_line() -> None:
+    # Counts come from the file itself, so fixing or adding an allowlisted failure on main needs no
+    # edit here (board#677: a hard-coded 19 went stale when #566/#568 removed two entries).
+    entries = _repo_allowlist()
+    listed = [
+        line.strip()
+        for line in REPO_KNOWN.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(entries) == len(listed)
+    for fid, expiry in entries.items():
+        assert [f for f, _ in cf.find_expired_entries(entries, expiry) if f == fid] == []
+        assert [f for f, _ in cf.find_expired_entries(entries, expiry + timedelta(days=1)) if f == fid] == [fid]
+
+
+def _suite_of(failure_id: str) -> str:
+    # Ids start with their suite, optionally followed by a shard or sub-suite ("controller-1: ...", "worker tsc: ...").
+    suites = [s for s in cf.SUITES if failure_id.startswith(s)]
+    assert suites, f"allowlist entry no suite can report: {failure_id}"
+    return suites[0]
+
+
+def _write_lists(root: Path, head: dict[str, set[str]], base: dict[str, set[str]]) -> None:
+    for suite in cf.SUITES:
+        for side, lists in (("head", head), ("base", base)):
+            suite_dir = root / f"failures-{suite}-{side}"
+            suite_dir.mkdir(parents=True)
+            (suite_dir / "failures.txt").write_text("".join(f"{i}\n" for i in sorted(lists.get(suite, ()))), encoding="utf-8")
+
+
+def test_repo_allowlist_admits_only_its_own_entries_and_new_failures_still_block(tmp_path: Path) -> None:
+    """Runs the gate with the live allowlist and the real P9 list: the listed failures on both sides
+    pass, and a failure the base does not have blocks whether or not it is allowlisted."""
+    entries = _repo_allowlist()
+    by_suite: dict[str, set[str]] = {}
+    for fid in entries:
+        by_suite.setdefault(_suite_of(fid), set()).add(fid)
+    # Earliest expiry: nothing is expired yet, so only the head-vs-base comparison decides.
+    today = min(entries.values()).isoformat() if entries else "2026-12-11"
+
+    clean = tmp_path / "clean"
+    _write_lists(clean, by_suite, by_suite)
+    proc = _run_cli(clean, P9_SCRIPT, REPO_KNOWN, "--today", today)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "no new failures, P9 scope clean" in proc.stdout
+    for suite, ids in by_suite.items():
+        assert f"| {suite} | {len(ids)} | {len(ids)} | **0** | **0** | **0** |" in proc.stdout
+
+    unlisted_new = "controller: tests.test_board677_probe::test_not_in_allowlist"
+    new_cases: list[tuple[str, str, dict[str, set[str]], dict[str, set[str]]]] = [
+        ("unlisted", unlisted_new,
+         {**by_suite, "controller": by_suite.get("controller", set()) | {unlisted_new}}, by_suite),
+    ]
+    if entries:
+        # An allowlisted id the base does not have is a new failure, not a pre-existing one.
+        listed_new = sorted(entries)[0]
+        suite = _suite_of(listed_new)
+        new_cases.append(("allowlisted", listed_new, by_suite, {**by_suite, suite: by_suite[suite] - {listed_new}}))
+    for name, fid, head, base in new_cases:
+        root = tmp_path / name
+        _write_lists(root, head, base)
+        proc = _run_cli(root, P9_SCRIPT, REPO_KNOWN, "--today", today)
+        assert proc.returncode == 1, (name, proc.stdout)
+        assert f"### {_suite_of(fid)}: new failures\n- `{fid}`" in proc.stdout, (name, proc.stdout)
 
 
 def test_default_clock_uses_asia_taipei_not_utc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

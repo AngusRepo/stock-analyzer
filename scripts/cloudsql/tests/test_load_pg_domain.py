@@ -150,14 +150,44 @@ class TestLoadPgDomainUnit(unittest.TestCase):
             with self.assertRaises(lpd.LoadValidationError):
                 lpd.validate_export_completeness(logical_schema=lschema, data_dir=d, table_names=["t1"], export_manifest=wm2, is_partial=False)
 
-        # F5: Unsafe non-local / prod DB DSN refused
-        lpd.assert_safe_test_dsn("post" + "gresql://user@127.0.0.1:5432/stockvision_s05_test", allow_drop_env="0")
-        for unsafe in (
-            "post" + "gresql://user@10.0.0.5:5432/stockvision_s05_test",
-            "post" + "gresql://user@127.0.0.1:5432/stockvision",
-        ):
-            with self.assertRaises(RuntimeError):
-                lpd.assert_safe_test_dsn(unsafe, allow_drop_env="0")
+            # S3 (r3): Missing jsonl_bytes OR missing jsonl_sha256 in manifest v2 MUST fail closed!
+            wm3 = _write_jsonl_and_manifest(d, "learning", {"t1": [{"id": 1}]})
+            wm_no_bytes = json.loads(json.dumps(wm3))
+            del wm_no_bytes["tables"]["t1"]["jsonl_bytes"]
+            with self.assertRaises(lpd.LoadValidationError) as ctx_nb:
+                lpd.validate_export_completeness(logical_schema=lschema, data_dir=d, table_names=["t1"], export_manifest=wm_no_bytes, is_partial=False)
+            self.assertIn("jsonl_bytes", str(ctx_nb.exception))
+
+            wm_no_sha = json.loads(json.dumps(wm3))
+            del wm_no_sha["tables"]["t1"]["jsonl_sha256"]
+            with self.assertRaises(lpd.LoadValidationError) as ctx_ns:
+                lpd.validate_export_completeness(logical_schema=lschema, data_dir=d, table_names=["t1"], export_manifest=wm_no_sha, is_partial=False)
+            self.assertIn("jsonl_sha256", str(ctx_ns.exception))
+
+        # F5 / S5 (r3): Strict localhost-only guard aligned with #659 S0-2 (NO override escape hatch!)
+        scheme = "post" + "gresql://"
+        lpd.assert_safe_test_dsn(f"{scheme}user@127.0.0.1:5432/stockvision_s05_test")
+        lpd.assert_safe_test_dsn(f"{scheme}user@[::1]:5432/stockvision_s05_test")
+        lpd.assert_safe_test_dsn("host=localhost dbname=stockvision_s05_test")
+        old_env = os.environ.get("CLOUDSQL_TEST_PG_ALLOW_DROP")
+        try:
+            os.environ["CLOUDSQL_TEST_PG_ALLOW_DROP"] = "1"
+            for unsafe in (
+                f"{scheme}user@10.0.0.5:5432/stockvision_s05_test",
+                f"{scheme}user@127.0.0.1:5432,10.0.0.5:5432/stockvision_s05_test",
+                f"{scheme}user@127.0.0.1:5432/stockvision_s05_test?hostaddr=10.0.0.5",
+                f"{scheme}user@127.0.0.1:5432/stockvision_s05_test?service=prod_pg",
+                "host=127.0.0.1 hostaddr=10.0.0.5 dbname=stockvision_s05_test",
+                "service=prod_pg dbname=stockvision_s05_test",
+                f"{scheme}user@127.0.0.1:5432/stockvision",
+            ):
+                with self.assertRaises(RuntimeError, msg=f"Must refuse unsafe DSN even if env set: {unsafe}"):
+                    lpd.assert_safe_test_dsn(unsafe)
+        finally:
+            if old_env is None:
+                os.environ.pop("CLOUDSQL_TEST_PG_ALLOW_DROP", None)
+            else:
+                os.environ["CLOUDSQL_TEST_PG_ALLOW_DROP"] = old_env
 
         # F6: Raw row text in DETAIL / CONTEXT stripped completely
         class _FakeDiag:
@@ -174,6 +204,176 @@ class TestLoadPgDomainUnit(unittest.TestCase):
         self.assertIn("sqlstate=23514", safe)
         self.assertIn("constraint=ck_val_pos", safe)
         self.assertNotIn("RAW_PROD_TITLE_999", safe)
+
+    def test_r3_f1_retention_audit_sa_option1_worker_format_timestamps_and_cli_fail_closed(self) -> None:
+        """F1 (r3 SA Decision Option 1): Real Worker dataset_id & D1 timestamps -> REQUIRES_FULL_REEXPORT (rc!=0)."""
+        catchup_data = {
+            "domains": {
+                "learning": {
+                    "tables": {
+                        "strategy_decision_log": {"catchup_class": "updated_at"},
+                        "predictions": {"catchup_class": "append_only"},
+                        "screener_funnel_items": {"catchup_class": "full"},
+                    }
+                },
+                "market": {
+                    "tables": {
+                        "stock_prices": {"catchup_class": "updated_at"},
+                    }
+                },
+            }
+        }
+
+        # 1. Real Worker hot-drain format with D1 CURRENT_TIMESTAMP (space-separated UTC) vs ISO-8601 +00:00 watermark!
+        #    Note: string compare '2026-12-19 05:00:00' < '2026-12-19T03:00:00+00:00' would be WRONG (' ' < 'T');
+        #    UTC datetime compare MUST detect 05:00Z > 03:00Z!
+        runs_worker = [
+            {
+                "run_id": "run-hot-1",
+                "status": "success",
+                "created_at": "2026-12-19 05:00:00",
+                "completed_at": "2026-12-19 05:02:30",
+            }
+        ]
+        items_worker = [
+            {
+                "run_id": "run-hot-1",
+                "dataset_id": "hot-drain:strategy_decision_log",
+                "status": "success",
+                "deleted_rows": 1234,
+                "evidence_json": json.dumps({"cutoff_date": "2026-11-04"}),
+            }
+        ]
+        with self.assertRaises(lpd.RetentionReexportRequiredError) as ctx_reexp:
+            lpd.replay_retention_deletes(
+                domain="learning",
+                schema_name="learning",
+                catchup_class_data=catchup_data,
+                retention_runs=runs_worker,
+                retention_run_items=items_worker,
+                export_completed_at_utc="2026-12-19T03:00:00+00:00",
+            )
+        self.assertIn("REQUIRES_FULL_REEXPORT", str(ctx_reexp.exception))
+        self.assertIn("strategy_decision_log", str(ctx_reexp.exception))
+        self.assertIn("1234", str(ctx_reexp.exception))
+        self.assertEqual(ctx_reexp.exception.report["status"], "REQUIRES_FULL_REEXPORT")
+        self.assertEqual(
+            ctx_reexp.exception.report["requires_full_reexport_tables"][0]["table"],
+            "strategy_decision_log",
+        )
+        self.assertEqual(
+            ctx_reexp.exception.report["requires_full_reexport_tables"][0]["deleted_rows_total"],
+            1234,
+        )
+
+        # 2. CLI end-to-end verification with real Worker fixture -> rc != 0, writes REQUIRES_FULL_REEXPORT report!
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            lschema_p = tdp / "learning.json"
+            lschema_p.write_text(json.dumps({"domain": "learning"}), encoding="utf-8")
+            cu_p = tdp / "catchup_class.json"
+            cu_p.write_text(json.dumps(catchup_data), encoding="utf-8")
+            runs_p = tdp / "runs.jsonl"
+            runs_p.write_text(json.dumps(runs_worker[0]) + "\n", encoding="utf-8")
+            items_p = tdp / "items.jsonl"
+            items_p.write_text(json.dumps(items_worker[0]) + "\n", encoding="utf-8")
+            out_p = tdp / "audit_out.json"
+            rc = lpd.main([
+                "--logical-schema", str(lschema_p),
+                "--replay-retention-deletes",
+                "--catchup-class", str(cu_p),
+                "--retention-runs-jsonl", str(runs_p),
+                "--retention-run-items-jsonl", str(items_p),
+                "--export-completed-at-utc", "2026-12-19T03:00:00+00:00",
+                "--out", str(out_p),
+            ])
+            self.assertNotEqual(rc, 0)
+            rep_disk = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertEqual(rep_disk["status"], "REQUIRES_FULL_REEXPORT")
+            self.assertEqual(rep_disk["requires_full_reexport_tables"][0]["table"], "strategy_decision_log")
+
+        # 3. Verify all dataset_id formats (archive-only:, <domain>:, aliased, bare) resolve & trigger re-export!
+        for ds_id, exp_tbl in (
+            ("archive-only:predictions", "predictions"),
+            ("learning:strategy_decision_log", "strategy_decision_log"),
+            ("obsolete_screener_items", "screener_funnel_items"),
+            ("strategy_decision_log", "strategy_decision_log"),
+        ):
+            with self.assertRaises(lpd.RetentionReexportRequiredError) as ctx_fmt:
+                lpd.replay_retention_deletes(
+                    domain="learning",
+                    schema_name="learning",
+                    catchup_class_data=catchup_data,
+                    retention_runs=runs_worker,
+                    retention_run_items=[
+                        {"run_id": "run-hot-1", "dataset_id": ds_id, "status": "success", "deleted_rows": 5}
+                    ],
+                    export_completed_at_utc="2026-12-19T03:00:00Z",
+                )
+            self.assertEqual(ctx_fmt.exception.report["requires_full_reexport_tables"][0]["table"], exp_tbl)
+
+        # 4. Bad timestamp formats -> fail closed (NEVER string compare!)
+        for bad_ts in ("2026/12/19 05:00:00", "2026-12-19", "not-a-timestamp", ""):
+            with self.assertRaises(lpd.RetentionReplayError):
+                lpd.replay_retention_deletes(
+                    domain="learning",
+                    schema_name="learning",
+                    catchup_class_data=catchup_data,
+                    retention_runs=[{"run_id": "r-bad-ts", "status": "success", "created_at": bad_ts, "completed_at": "2026-12-19 05:02:00"}],
+                    retention_run_items=[],
+                    export_completed_at_utc="2026-12-19T03:00:00Z",
+                )
+            with self.assertRaises(lpd.RetentionReplayError):
+                lpd.replay_retention_deletes(
+                    domain="learning",
+                    schema_name="learning",
+                    catchup_class_data=catchup_data,
+                    retention_runs=[],
+                    retention_run_items=[],
+                    export_completed_at_utc=bad_ts,
+                )
+
+        # 5. Unknown / unresolvable dataset_id with deleted_rows > 0 -> fail closed (NEVER silent continue!)
+        for bad_ds in ("hot-drain:unknown_table_xyz", "weird-prefix:strategy_decision_log", ""):
+            with self.assertRaises(lpd.RetentionReplayError) as ctx_unk:
+                lpd.replay_retention_deletes(
+                    domain="learning",
+                    schema_name="learning",
+                    catchup_class_data=catchup_data,
+                    retention_runs=runs_worker,
+                    retention_run_items=[
+                        {"run_id": "run-hot-1", "dataset_id": bad_ds, "status": "success", "deleted_rows": 10}
+                    ],
+                    export_completed_at_utc="2026-12-19T03:00:00Z",
+                )
+            self.assertNotIsInstance(ctx_unk.exception, lpd.RetentionReexportRequiredError)
+
+        # 6. Incomplete post-export run -> fail closed!
+        with self.assertRaises(lpd.RetentionReplayError):
+            lpd.replay_retention_deletes(
+                domain="learning",
+                schema_name="learning",
+                catchup_class_data=catchup_data,
+                retention_runs=[{"run_id": "r-inc", "status": "running", "created_at": "2026-12-19 05:00:00", "completed_at": None}],
+                retention_run_items=[],
+                export_completed_at_utc="2026-12-19T03:00:00Z",
+            )
+
+        # 7. Zero deletes in target domain (only deleted_rows=0 or resolved delete in another domain) -> RETENTION_REPLAY_OK!
+        rep_ok = lpd.replay_retention_deletes(
+            domain="learning",
+            schema_name="learning",
+            catchup_class_data=catchup_data,
+            retention_runs=runs_worker,
+            retention_run_items=[
+                {"run_id": "run-hot-1", "dataset_id": "hot-drain:strategy_decision_log", "status": "success", "deleted_rows": 0},
+                {"run_id": "run-hot-1", "dataset_id": "hot-drain:stock_prices", "status": "success", "deleted_rows": 42},
+            ],
+            export_completed_at_utc="2026-12-19T03:00:00Z",
+        )
+        self.assertEqual(rep_ok["status"], "RETENTION_REPLAY_OK")
+        self.assertEqual(rep_ok["total_deleted_rows_in_domain"], 0)
+        self.assertEqual(len(rep_ok["other_domain_deletes"]), 1)
 
 
 @_live_pg
@@ -411,11 +611,32 @@ class TestLoadPgDomainLivePG16(unittest.TestCase):
                 finally:
                     with psycopg.connect(dsn, autocommit=True) as conn:
                         conn.execute(f'DROP SCHEMA IF EXISTS "{m9_schema}" CASCADE')
+
+                # 9. S4 (r3 / M661b kill-shot): JSONL row with 1 extra column OR 1 missing column MUST fail closed!
+                for drift_tag, drifted_row in (
+                    ("extra_col", {"__d1_rowid": 1, "id": 1, "name": "ok", "amount": 1.0, "raw_blob": None, "unexpected_col": 99}),
+                    ("missing_col", {"__d1_rowid": 1, "id": 1, "name": "ok", "amount": 1.0}),
+                ):
+                    drift_dir = root / f"drift_{drift_tag}"
+                    drift_rows = dict(rows_by_tbl)
+                    drift_rows["items_identity"] = [drifted_row]
+                    _write_jsonl_and_manifest(drift_dir, "learning", drift_rows)
+                    with self.assertRaises(lpd.LoadValidationError, msg=f"Must reject {drift_tag}") as ctx_dr:
+                        lpd.load_domain_to_pg(
+                            dsn=dsn,
+                            logical_schema=lschema,
+                            ddl_dir=ddl_dir,
+                            data_dir=drift_dir,
+                            schema_name=schema,
+                            recreate_schema=True,
+                        )
+                    self.assertIn("JSONL schema drift", str(ctx_dr.exception))
             finally:
                 with psycopg.connect(dsn, autocommit=True) as conn:
                     conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
-    def test_f8_retention_delete_replay_and_fail_closed_incomplete_runs(self) -> None:
+    def test_f8_retention_audit_leaves_pg_table_untouched_and_requires_full_reexport(self) -> None:
+        """SA Decision Option 1 live verification: retention audit NEVER deletes PG rows; fails closed with REQUIRES_FULL_REEXPORT."""
         dsn = self._require_dsn()
         import psycopg  # type: ignore
 
@@ -443,66 +664,36 @@ class TestLoadPgDomainLivePG16(unittest.TestCase):
                     f"(3, '2026-01-03', '2026-01-03'), (4, '2026-01-04', '2026-01-04'), (5, '2026-01-05', '2026-01-05')"
                 )
 
-            # 1. Incomplete post-export run -> FAIL CLOSED (rows unchanged!)
-            with self.assertRaises(lpd.RetentionReplayError):
-                lpd.replay_retention_deletes(
-                    dsn=dsn,
-                    domain="learning",
-                    schema_name=schema,
-                    catchup_class_data=catchup_data,
-                    retention_runs=[{"run_id": "r-bad", "status": "running", "created_at": "2026-12-20T01:00:00Z", "completed_at": None}],
-                    retention_run_items=[],
-                    export_completed_at_utc="2026-12-19T12:00:00Z",
-                )
-
-            # 2. Mismatched deleted_rows / key min-max -> FAIL CLOSED & ROLLBACK!
-            runs_ok = [{"run_id": "r-1", "status": "success", "created_at": "2026-12-20T01:00:00Z", "completed_at": "2026-12-20T01:05:00Z"}]
-            bad_items = [
+            # 1. Real Worker post-export hot-drain delete -> raises RetentionReexportRequiredError AND leaves PG rows intact!
+            runs_ok = [{"run_id": "r-1", "status": "success", "created_at": "2026-12-19 05:00:00", "completed_at": "2026-12-19 05:05:00"}]
+            worker_items = [
                 {
                     "run_id": "r-1",
-                    "dataset_id": "strategy_decision_log",
+                    "dataset_id": "hot-drain:strategy_decision_log",
                     "status": "success",
-                    "deleted_rows": 99,
-                    "cursor_date": "2026-01-02",
-                    "evidence_json": json.dumps({
-                        "domain": "learning", "table": "strategy_decision_log",
-                        "cutoff_col": "signal_date", "cutoff_op": "<=", "cutoff_value": "2026-01-02",
-                        "key_col": "id", "deleted_key_min": 1, "deleted_key_max": 2,
-                    }),
+                    "deleted_rows": 1234,
+                    "evidence_json": json.dumps({"cutoff_date": "2026-11-04"}),
                 }
             ]
-            with self.assertRaises(lpd.RetentionReplayError):
+            with self.assertRaises(lpd.RetentionReexportRequiredError) as ctx:
                 lpd.replay_retention_deletes(
                     dsn=dsn, domain="learning", schema_name=schema, catchup_class_data=catchup_data,
-                    retention_runs=runs_ok, retention_run_items=bad_items, export_completed_at_utc="2026-12-19T12:00:00Z",
+                    retention_runs=runs_ok, retention_run_items=worker_items,
+                    export_completed_at_utc="2026-12-19T03:00:00+00:00",
                 )
+            self.assertEqual(ctx.exception.report["status"], "REQUIRES_FULL_REEXPORT")
             with psycopg.connect(dsn) as conn:
                 self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM "{schema}"."strategy_decision_log"').fetchone()[0], 5)
 
-            # 3. Exact valid retention replay -> deletes 2 rows (keys 1..2), post_count=3, RETENTION_REPLAY_OK!
-            good_items = [
-                {
-                    "run_id": "r-1",
-                    "dataset_id": "strategy_decision_log",
-                    "status": "success",
-                    "deleted_rows": 2,
-                    "cursor_date": "2026-01-02",
-                    "evidence_json": json.dumps({
-                        "domain": "learning", "table": "strategy_decision_log",
-                        "cutoff_col": "signal_date", "cutoff_op": "<=", "cutoff_value": "2026-01-02",
-                        "key_col": "id", "deleted_key_min": 1, "deleted_key_max": 2, "expected_post_delete_count": 3,
-                    }),
-                }
-            ]
+            # 2. Zero post-export deletes -> RETENTION_REPLAY_OK (PG rows still 5)
             rep = lpd.replay_retention_deletes(
                 dsn=dsn, domain="learning", schema_name=schema, catchup_class_data=catchup_data,
-                retention_runs=runs_ok, retention_run_items=good_items, export_completed_at_utc="2026-12-19T12:00:00Z",
+                retention_runs=runs_ok, retention_run_items=[],
+                export_completed_at_utc="2026-12-19T03:00:00+00:00",
             )
             self.assertEqual(rep["status"], "RETENTION_REPLAY_OK")
-            self.assertEqual(rep["replayed_items"][0]["deleted_rows"], 2)
-            self.assertEqual(rep["replayed_items"][0]["post_count"], 3)
             with psycopg.connect(dsn) as conn:
-                self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM "{schema}"."strategy_decision_log"').fetchone()[0], 3)
+                self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM "{schema}"."strategy_decision_log"').fetchone()[0], 5)
         finally:
             with psycopg.connect(dsn, autocommit=True) as conn:
                 conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

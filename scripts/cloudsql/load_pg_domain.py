@@ -6,24 +6,32 @@ Adapted from `eval-581-phase2/load_pg_from_jsonl.py`
 and generalized across all 7 StockVision domains (`learning`, `market`, `ops`, `core`, `paper`,
 `research`, `execution`).
 
-r2 Hardening (PR #661 F1, F5, F6, F7, F8):
+r2/r3 Hardening (PR #661 F1, F5, F6, F7, F8 + r3 SA Option 1):
   - F1: Strict export-completeness validation against `export_state.json` / `watermarks.json`
-        (every non-excluded v2 table present, `done==True`, `jsonl_bytes`, `jsonl_sha256`, exact
-        `rows` parity, strict per-row JSONL keyset equality against logical columns, `source`
+        (every non-excluded v2 table present, `done==True`, required `jsonl_bytes` & `jsonl_sha256`,
+        exact `rows` parity, strict per-row JSONL keyset equality against logical columns, `source`
         must be `prod*` unless `--allow-repo-schema`, every `autoincrement==True` table must have
         `sqlite_sequence` entry, partial loads return `PARTIAL_LOAD_OK` — NEVER `LOAD_READBACK_OK`!,
         stale `--out` removed before start, and missing `legacy_rowid` / missing PG sequence fail closed).
+        Note on `--tables` partial-load mode: full-domain `30_foreign_keys.sql` validates all domain FKs
+        and fails closed if parent tables are omitted from `--tables`; for subset loading either include
+        parent tables, supply a subset DDL dir without cross-subset FKs, or use `--no-ddl`.
   - F5: Single-transaction DDL + COPY + indexes + FKs + triggers (`00->10->COPY->20->30->40`);
         ZERO `TRUNCATE ... CASCADE`; refuses existing schema unless `--recreate-schema`; refuses
-        `--no-ddl` COPY when target tables have user triggers or incoming FKs; plus `assert_safe_test_dsn`.
+        `--no-ddl` COPY when target tables have user triggers or incoming FKs; strict localhost-only
+        `assert_safe_test_dsn` (no override escape hatch, refuses `hostaddr`/`service`/multi-host remote).
   - F6: `psycopg.Error` sanitizer outputs ONLY `sqlstate`, `constraint_name`, `table_name`,
         `column_name`, `jsonl_line`, and `pk` — NEVER prints `DETAIL` / `CONTEXT` / raw row cell text!
   - F7: Exporter sentinels `__SV_POS_INF__`/`__SV_NEG_INF__` and `__SV_BIGINT__:*` fail closed
         unless an explicit `sa_approved=True` override permits them; `BYTEA` accepts ONLY `bytes`,
         `list[int]`, or `__SV_HEX__:<even-hex>` (never silently UTF-8 encoding arbitrary strings).
-  - F8: `replay_retention_deletes(...)` replays post-export `ops.data_retention_runs` /
-        `data_retention_run_items` DELETEs on `updated_at` catch-up tables, verifies deleted count,
-        deleted key `MIN`/`MAX`, and post-DELETE `COUNT(*)`, failing closed on missing/incomplete runs.
+  - F8 (r3 SA Decision Option 1): `replay_retention_deletes(...)` audits post-export
+        `ops.data_retention_runs` / `data_retention_run_items` with strict UTC datetime parsing and
+        Worker `dataset_id` parsing (`hot-drain:<table>`, `archive-only:<table>`, `<domain>:<table>`,
+        known aliases, bare `<table>`). Any post-export `deleted_rows > 0` in the target domain does
+        NOT attempt PG DELETE replay; it writes a structured `REQUIRES_FULL_REEXPORT` report and fails
+        closed (exit non-zero). Any unparseable timestamp, incomplete run, or unresolvable `dataset_id`
+        with `deleted_rows > 0` also fails closed.
 """
 from __future__ import annotations
 
@@ -36,6 +44,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 from typing import Any
 import urllib.parse
@@ -64,7 +73,29 @@ class LoadValidationError(RuntimeError):
 
 
 class RetentionReplayError(RuntimeError):
-    """Fail-closed error during F8 post-export retention DELETE replay."""
+    """Fail-closed error during F8 post-export retention delete audit."""
+
+
+class RetentionReexportRequiredError(RetentionReplayError):
+    """SA Decision Option 1: Post-export retention deleted rows in target domain; full table re-export required."""
+
+    def __init__(self, message: str, *, report: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.report = report
+
+
+_ALLOWED_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
+KNOWN_STOCKVISION_DOMAINS = frozenset({"learning", "market", "ops", "core", "paper", "research", "execution"})
+# Worker aliased datasetIds from worker/src/lib/retentionArchiveOnly.ts (legacy_hot_r2_v1)
+WORKER_RETENTION_DATASET_ALIASES: dict[str, str] = {
+    "obsolete_screener_items": "screener_funnel_items",
+    "superseded_pending_items": "pending_buy_items",
+    "superseded_pending_events": "paper_execution_events",
+    "null_date_predictions": "predictions",
+}
+_STRICT_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$"
+)
 
 
 def _q(ident: str) -> str:
@@ -73,43 +104,75 @@ def _q(ident: str) -> str:
     return f'"{ident}"'
 
 
-def assert_safe_test_dsn(dsn: str, *, allow_drop_env: str | None = None) -> tuple[str, str]:
-    """F5 / Suggestion #7: Refuse DROP SCHEMA / destructive test ops on non-local or non-test DSNs."""
+def assert_safe_test_dsn(dsn: str) -> tuple[str, str]:
+    """F5 / S5 (aligned with #659 S0-2): Strict localhost-only guard (NO override escape hatch).
+
+    Refuses remote hosts, multi-host remote targets, `hostaddr`, `service=` (can resolve remotely
+    via pg_service.conf), and any database whose name does not contain 'test'.
+    """
     raw = (dsn or "").strip()
     if not raw:
         raise RuntimeError("REFUSED: Empty PG DSN")
-    host = ""
+
+    hosts: list[str] = []
     dbname = ""
-    if "://" in raw:
+    _uri_prefixes = ("post" + "gres://", "post" + "gresql://")
+    if raw.startswith(_uri_prefixes) or "://" in raw:
         u = urllib.parse.urlparse(raw)
-        host = (u.hostname or "").strip()
-        dbname = (u.path or "").lstrip("/").strip()
+        hostport_part = u.netloc.rsplit("@", 1)[-1]
+        if hostport_part:
+            for entry in hostport_part.split(","):
+                e = entry.strip()
+                if e.startswith("["):
+                    end_b = e.find("]")
+                    hosts.append(e[1:end_b] if end_b > 0 else e)
+                else:
+                    hosts.append(e.split(":", 1)[0])
         qs = urllib.parse.parse_qs(u.query or "")
-        if not host and "host" in qs and qs["host"]:
-            host = qs["host"][0].strip()
+        if "service" in qs:
+            raise RuntimeError("REFUSED: Destructive test op blocked for PG DSN using 'service=' parameter")
+        for qk in ("host", "hostaddr"):
+            for val in qs.get(qk, ()):
+                for part in val.split(","):
+                    hosts.append(part.strip())
+        dbname = (u.path or "").lstrip("/").strip()
         if not dbname and "dbname" in qs and qs["dbname"]:
             dbname = qs["dbname"][0].strip()
     else:
-        for m in re.finditer(r"(\w+)\s*=\s*(?:'((?:\\'|[^'])*)'|(\S+))", raw):
-            k = m.group(1).lower()
-            v = (m.group(2) if m.group(2) is not None else m.group(3)).strip()
-            if k == "host":
-                host = v
-            elif k == "dbname":
-                dbname = v
+        kv: dict[str, str] = {}
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"REFUSED: Unparseable PG conninfo: {exc}") from None
+        for tok in tokens:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k.strip().lower()] = v.strip()
+        if "service" in kv:
+            raise RuntimeError("REFUSED: Destructive test op blocked for PG conninfo using 'service=' parameter")
+        for hk in ("host", "hostaddr"):
+            if hk in kv:
+                for part in kv[hk].split(","):
+                    hosts.append(part.strip())
+        dbname = kv.get("dbname", "")
 
-    allow_override = allow_drop_env if allow_drop_env is not None else os.environ.get("CLOUDSQL_TEST_PG_ALLOW_DROP", "")
-    if str(allow_override).strip() == "1":
-        return host, dbname
+    if not hosts:
+        hosts = [""]
 
-    is_local_host = (host in {"", "127.0.0.1", "localhost", "::1"}) or host.startswith("/")
-    is_test_db = "test" in dbname.lower()
-    if not (is_local_host and is_test_db):
+    unsafe_hosts = [
+        h for h in hosts if h.strip().lower() not in _ALLOWED_LOCAL_HOSTS and not h.strip().startswith("/")
+    ]
+    if unsafe_hosts:
         raise RuntimeError(
-            f"REFUSED: Destructive test op blocked on non-local/non-test DSN (host={host!r}, dbname={dbname!r}). "
-            f"Requires localhost/127.0.0.1/::1/unix-socket + '*test*' dbname (or CLOUDSQL_TEST_PG_ALLOW_DROP=1)."
+            f"REFUSED: Destructive test op blocked on non-local PG host(s) {unsafe_hosts!r} "
+            "(only localhost/127.0.0.1/::1/unix-socket permitted; no override)"
         )
-    return host, dbname
+    if "test" not in dbname.lower():
+        raise RuntimeError(
+            f"REFUSED: Destructive test op blocked for database {dbname!r} "
+            "(database name MUST contain 'test'; no override)"
+        )
+    return hosts[0], dbname
 
 
 def sanitize_error_text(text: str, dsn: str = "") -> str:
@@ -409,6 +472,13 @@ def validate_export_completeness(
     if m_dom and str(m_dom) != domain:
         raise LoadValidationError(f"Export manifest domain={m_dom!r} != logical schema domain={domain!r}")
 
+    m_schema = str(export_manifest.get("schema") or "")
+    is_v2_manifest = m_schema in (
+        "stockvision-cloudsql-export-watermarks-v2",
+        "stockvision-cloudsql-export-state-v2",
+    )
+    require_sha256 = (not is_partial) or is_v2_manifest
+
     problems: list[str] = []
     verified: dict[str, dict[str, Any]] = {}
     for tname in table_names:
@@ -424,14 +494,22 @@ def validate_export_completeness(
             problems.append(f"{tname}: missing JSONL file")
             continue
         actual_bytes = jp.stat().st_size
+        # S3 (r3): jsonl_bytes is always required; jsonl_sha256 is required for all v2 manifests & all full loads!
         exp_bytes = entry.get("jsonl_bytes")
-        if exp_bytes is not None and int(exp_bytes) != actual_bytes:
+        if exp_bytes is None:
+            problems.append(f"{tname}: missing required jsonl_bytes in export manifest")
+            continue
+        if int(exp_bytes) != actual_bytes:
             problems.append(f"{tname}: jsonl_bytes mismatch (manifest={exp_bytes}, disk={actual_bytes})")
             continue
         exp_sha = entry.get("jsonl_sha256")
+        if require_sha256:
+            if not isinstance(exp_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", exp_sha):
+                problems.append(f"{tname}: missing or invalid required jsonl_sha256 in export manifest")
+                continue
         if exp_sha:
             actual_sha = _sha256_file(jp)
-            if actual_sha != str(exp_sha):
+            if actual_sha.lower() != str(exp_sha).lower():
                 problems.append(f"{tname}: jsonl_sha256 mismatch (corrupted or modified JSONL)")
                 continue
         verified[tname] = entry
@@ -957,9 +1035,105 @@ def _load_jsonl_records(path: Path, label: str) -> list[dict[str, Any]]:
     return out
 
 
+def parse_utc_timestamp(raw: Any, *, field_name: str = "timestamp") -> dt.datetime:
+    """Parse D1 CURRENT_TIMESTAMP ('YYYY-MM-DD HH:MM:SS') or ISO-8601 timestamp into aware UTC datetime."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise RetentionReplayError(f"Missing or non-string UTC timestamp in {field_name!r}")
+    s = raw.strip()
+    if not _STRICT_TS_RE.match(s):
+        raise RetentionReplayError(f"Unparseable UTC timestamp in {field_name!r}: {s!r}")
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        parsed = dt.datetime.fromisoformat(iso)
+    except ValueError as exc:
+        raise RetentionReplayError(f"Invalid UTC timestamp in {field_name!r}: {s!r} ({exc})") from None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def resolve_retention_dataset(
+    dataset_id: Any,
+    evidence: dict[str, Any],
+    catchup_class_data: dict[str, Any],
+) -> tuple[str, str]:
+    """Resolve Worker retention run_item dataset_id + evidence into (domain, table_name); fail closed if unknown."""
+    domains_map = catchup_class_data.get("domains")
+    if not isinstance(domains_map, dict) or not domains_map:
+        raise RetentionReplayError("catchup_class.json missing 'domains' map")
+
+    table_to_domains: dict[str, list[str]] = {}
+    for dom_name, dom_obj in domains_map.items():
+        if not isinstance(dom_obj, dict):
+            continue
+        for tbl_name in (dom_obj.get("tables") or {}).keys():
+            table_to_domains.setdefault(str(tbl_name), []).append(str(dom_name))
+
+    raw_ds = str(dataset_id or "").strip()
+    explicit_dom: str | None = None
+    candidate_table: str = ""
+
+    # Strip known Worker operation prefixes ('hot-drain:<table>', 'archive-only:<table>')
+    rem = raw_ds
+    for op_prefix in ("hot-drain:", "archive-only:"):
+        if rem.lower().startswith(op_prefix):
+            rem = rem[len(op_prefix):].strip()
+            break
+
+    if ":" in rem:
+        pfx, rest = rem.split(":", 1)
+        pfx_l = pfx.strip().lower()
+        rest_s = rest.strip()
+        if pfx_l in KNOWN_STOCKVISION_DOMAINS:
+            explicit_dom = pfx_l
+            candidate_table = rest_s
+        else:
+            # Unknown namespace prefix in dataset_id -> fail closed unless evidence explicitly names a valid table
+            candidate_table = ""
+    else:
+        candidate_table = rem
+
+    if not candidate_table and isinstance(evidence, dict):
+        ev_tbl = str(evidence.get("table") or "").strip()
+        if ev_tbl:
+            candidate_table = ev_tbl
+
+    if candidate_table in WORKER_RETENTION_DATASET_ALIASES:
+        candidate_table = WORKER_RETENTION_DATASET_ALIASES[candidate_table]
+
+    if explicit_dom is None and isinstance(evidence, dict):
+        ev_dom = str(evidence.get("domain") or evidence.get("source_domain") or "").strip().lower()
+        if ev_dom in KNOWN_STOCKVISION_DOMAINS:
+            explicit_dom = ev_dom
+
+    if not candidate_table:
+        raise RetentionReplayError(
+            f"Unresolvable retention dataset_id={raw_ds!r}: cannot parse target table name"
+        )
+
+    if explicit_dom is not None:
+        dom_tables = (domains_map.get(explicit_dom) or {}).get("tables") or {}
+        if candidate_table not in dom_tables:
+            raise RetentionReplayError(
+                f"Unresolvable retention dataset_id={raw_ds!r}: table {candidate_table!r} not in domain {explicit_dom!r}"
+            )
+        return explicit_dom, candidate_table
+
+    owners = table_to_domains.get(candidate_table) or []
+    if len(owners) == 1:
+        return owners[0], candidate_table
+    if len(owners) > 1:
+        raise RetentionReplayError(
+            f"Ambiguous retention dataset_id={raw_ds!r}: table {candidate_table!r} exists in multiple domains {sorted(owners)}"
+        )
+    raise RetentionReplayError(
+        f"Unresolvable retention dataset_id={raw_ds!r}: table {candidate_table!r} not found in catchup_class.json"
+    )
+
+
 def replay_retention_deletes(
     *,
-    dsn: str,
+    dsn: str | None = None,
     domain: str,
     schema_name: str,
     catchup_class_data: dict[str, Any],
@@ -967,178 +1141,172 @@ def replay_retention_deletes(
     retention_run_items: list[dict[str, Any]],
     export_completed_at_utc: str,
 ) -> dict[str, Any]:
-    """F8 (SA Supplement G11): Replay post-export ops.data_retention_runs DELETEs on updated_at tables in PG.
+    """F8 / r3 (SA Decision Option 1): Audit post-export ops.data_retention_runs and require full table re-export.
+
+    Worker retention (`retentionHotWindowDrain.ts` / `retentionArchiveOnly.ts`) writes `hot-drain:<datasetId>`
+    with `cutoff_date` only (not key-range evidence), so PG-side DELETE replay from evidence is NOT attempted.
 
     Fail-closed invariants:
-      - Any retention run after `export_completed_at_utc` whose status != 'success' (or missing completed_at) -> FAIL.
-      - Any run item with deleted_rows > 0 belonging to an `updated_at` table in `domain` MUST carry complete
-        evidence (`cutoff_col`, `cutoff_value`, `key_col`, `deleted_key_min`, `deleted_key_max`); any missing -> FAIL.
-      - Executes DELETE inside a single transaction; verifies exact deleted row count, exact MIN/MAX of deleted
-        keys, and exact post-DELETE table row count (and `expected_post_delete_count` if provided). Any mismatch
-        rolls back and raises `RetentionReplayError` (NEVER prints OK!).
+      - `export_completed_at_utc`, run `created_at`, and non-empty `completed_at` are strictly parsed into
+        timezone-aware UTC `datetime` objects (NO string comparisons!); any unparseable timestamp -> FAIL.
+      - Any post-export retention run (`created_ts > watermark` or `completed_ts > watermark`) whose
+        `status` is not in `('success', 'skipped')` or missing `completed_at` -> FAIL.
+      - Any post-export `run_item` with `deleted_rows > 0` whose `dataset_id` cannot be unambiguously
+        resolved to `(domain, table)` in `catchup_class.json` -> FAIL (NEVER silently skip!).
+      - Any post-export `deleted_rows > 0` belonging to target `domain` -> raises
+        `RetentionReexportRequiredError` (with `.report` containing `status="REQUIRES_FULL_REEXPORT"` and
+        `requires_full_reexport_tables`), NEVER returns `RETENTION_REPLAY_OK`!
+      - ONLY when 0 unresolved deletes AND 0 deleted rows in target `domain` are verified does this return
+        `status="RETENTION_REPLAY_OK"`.
     """
-    import psycopg  # type: ignore
+    _ = dsn  # Retained in signature for CLI/API compatibility; SA Option 1 performs pure fail-closed audit (no PG DELETE).
+    watermark_ts = parse_utc_timestamp(export_completed_at_utc, field_name="export_completed_at_utc")
 
-    if not export_completed_at_utc or not str(export_completed_at_utc).strip():
-        raise RetentionReplayError("Missing export_completed_at_utc watermark")
     dom_entry = (catchup_class_data.get("domains") or {}).get(domain)
     if not isinstance(dom_entry, dict):
         raise RetentionReplayError(f"Domain {domain!r} not found in catchup_class.json")
-    updated_at_tables = {
-        tname
-        for tname, info in (dom_entry.get("tables") or {}).items()
-        if str(info.get("catchup_class")) == "updated_at"
-    }
+    dom_tables_meta = dom_entry.get("tables") or {}
 
     if not isinstance(retention_runs, list) or not isinstance(retention_run_items, list):
         raise RetentionReplayError("retention_runs and retention_run_items must be lists")
 
-    # Identify all post-export retention runs; fail closed on any incomplete/failed run!
+    # Identify all post-export retention runs using strict UTC datetime comparison!
     post_export_run_ids: set[str] = set()
-    for run in retention_runs:
+    for idx, run in enumerate(retention_runs):
+        if not isinstance(run, dict):
+            raise RetentionReplayError(f"data_retention_runs[{idx}] must be an object")
         rid = str(run.get("run_id") or "").strip()
-        created = str(run.get("created_at") or "").strip()
-        completed = run.get("completed_at")
+        if not rid:
+            raise RetentionReplayError(f"Incomplete data_retention_runs[{idx}] record (missing run_id)")
+        created_ts = parse_utc_timestamp(run.get("created_at"), field_name=f"run[{rid}].created_at")
+        completed_raw = run.get("completed_at")
+        completed_ts = (
+            parse_utc_timestamp(completed_raw, field_name=f"run[{rid}].completed_at")
+            if completed_raw is not None and str(completed_raw).strip() != ""
+            else None
+        )
         status = str(run.get("status") or "").strip().lower()
-        if not rid or not created:
-            raise RetentionReplayError("Incomplete data_retention_runs record (missing run_id or created_at)")
-        # Runs that finished or started after export_completed_at_utc
-        is_post = (created > export_completed_at_utc) or (completed is not None and str(completed) > export_completed_at_utc)
+        is_post = (created_ts > watermark_ts) or (completed_ts is not None and completed_ts > watermark_ts)
         if not is_post:
             continue
-        if status not in ("success", "skipped") or not completed:
+        if status not in ("success", "skipped") or completed_ts is None:
             raise RetentionReplayError(
-                f"Post-export retention run {rid!r} is incomplete or failed (status={status!r}, completed_at={completed!r})"
+                f"Post-export retention run {rid!r} is incomplete or failed (status={status!r}, completed_at={completed_raw!r})"
             )
         post_export_run_ids.add(rid)
 
-    # Filter run items for post-export runs that deleted rows on updated_at tables in this domain
-    replay_items: list[dict[str, Any]] = []
-    for item in retention_run_items:
+    reexport_by_table: dict[str, dict[str, Any]] = {}
+    other_domain_deletes: list[dict[str, Any]] = []
+    for idx, item in enumerate(retention_run_items):
+        if not isinstance(item, dict):
+            raise RetentionReplayError(f"data_retention_run_items[{idx}] must be an object")
         rid = str(item.get("run_id") or "").strip()
         if rid not in post_export_run_ids:
             continue
         item_status = str(item.get("status") or "").strip().lower()
         if item_status not in ("success", "skipped"):
-            raise RetentionReplayError(f"Post-export retention run_item {rid}/{item.get('dataset_id')} status={item_status!r}")
+            raise RetentionReplayError(
+                f"Post-export retention run_item {rid}/{item.get('dataset_id')} status={item_status!r}"
+            )
         del_rows = int(item.get("deleted_rows") or 0)
         if del_rows <= 0:
             continue
 
         ev_raw = item.get("evidence_json")
-        try:
-            ev = json.loads(ev_raw) if isinstance(ev_raw, str) else (ev_raw if isinstance(ev_raw, dict) else {})
-        except Exception:
-            raise RetentionReplayError(f"Unparseable evidence_json on retention item {rid}/{item.get('dataset_id')}") from None
+        if ev_raw is None or ev_raw == "":
+            ev: dict[str, Any] = {}
+        elif isinstance(ev_raw, dict):
+            ev = ev_raw
+        elif isinstance(ev_raw, str):
+            try:
+                parsed_ev = json.loads(ev_raw)
+            except Exception:
+                raise RetentionReplayError(
+                    f"Unparseable evidence_json on retention item {rid}/{item.get('dataset_id')}"
+                ) from None
+            if not isinstance(parsed_ev, dict):
+                raise RetentionReplayError(
+                    f"Non-object evidence_json on retention item {rid}/{item.get('dataset_id')}"
+                )
+            ev = parsed_ev
+        else:
+            raise RetentionReplayError(
+                f"Invalid evidence_json type on retention item {rid}/{item.get('dataset_id')}"
+            )
 
-        tname = str(ev.get("table") or str(item.get("dataset_id") or "").split(":")[0]).strip()
-        item_dom = str(ev.get("domain") or domain).strip()
-        if item_dom != domain or tname not in updated_at_tables:
+        raw_ds = str(item.get("dataset_id") or "").strip()
+        item_dom, tname = resolve_retention_dataset(raw_ds, ev, catchup_class_data)
+
+        cutoff_date = ev.get("cutoff_date") or ev.get("cutoff_value") or item.get("cursor_date")
+        if item_dom != domain:
+            other_domain_deletes.append(
+                {
+                    "run_id": rid,
+                    "domain": item_dom,
+                    "table": tname,
+                    "dataset_id": raw_ds,
+                    "deleted_rows": del_rows,
+                }
+            )
             continue
 
-        cutoff_col = str(ev.get("cutoff_col") or "").strip()
-        cutoff_val = ev.get("cutoff_value") or item.get("cursor_date")
-        cutoff_op = str(ev.get("cutoff_op") or "<=").strip()
-        key_col = str(ev.get("key_col") or "").strip()
-        exp_min = ev.get("deleted_key_min")
-        exp_max = ev.get("deleted_key_max")
-
-        if cutoff_op not in ("<", "<="):
-            raise RetentionReplayError(f"Unsafe cutoff_op={cutoff_op!r} on {rid}/{tname}")
-        if not cutoff_col or cutoff_val is None or not key_col or exp_min is None or exp_max is None:
-            raise RetentionReplayError(
-                f"Incomplete retention DELETE evidence for {rid}/{tname}: requires cutoff_col, cutoff_value/cursor_date, "
-                f"key_col, deleted_key_min, deleted_key_max"
-            )
-        replay_items.append(
+        tinfo = dom_tables_meta.get(tname) or {}
+        entry = reexport_by_table.setdefault(
+            tname,
             {
-                "run_id": rid,
                 "table": tname,
-                "cutoff_col": cutoff_col,
-                "cutoff_op": cutoff_op,
-                "cutoff_value": cutoff_val,
-                "key_col": key_col,
-                "expected_deleted_rows": del_rows,
-                "expected_deleted_key_min": exp_min,
-                "expected_deleted_key_max": exp_max,
-                "expected_post_delete_count": ev.get("expected_post_delete_count"),
-            }
+                "catchup_class": str(tinfo.get("catchup_class") or "unknown"),
+                "deleted_rows_total": 0,
+                "run_ids": [],
+                "dataset_ids": [],
+                "cutoff_dates": [],
+            },
+        )
+        entry["deleted_rows_total"] += del_rows
+        if rid not in entry["run_ids"]:
+            entry["run_ids"].append(rid)
+        if raw_ds and raw_ds not in entry["dataset_ids"]:
+            entry["dataset_ids"].append(raw_ds)
+        if cutoff_date is not None and str(cutoff_date) not in entry["cutoff_dates"]:
+            entry["cutoff_dates"].append(str(cutoff_date))
+
+    if reexport_by_table:
+        reexport_list = [reexport_by_table[k] for k in sorted(reexport_by_table)]
+        total_deleted = sum(e["deleted_rows_total"] for e in reexport_list)
+        report = {
+            "schema": "stockvision-cloudsql-retention-audit-v2",
+            "policy": "sa_option_1_full_reexport_no_pg_delete_replay",
+            "domain": domain,
+            "target_schema": schema_name,
+            "export_completed_at_utc": watermark_ts.isoformat(),
+            "post_export_runs_checked": len(post_export_run_ids),
+            "requires_full_reexport_tables": reexport_list,
+            "total_deleted_rows_in_domain": total_deleted,
+            "other_domain_deletes": other_domain_deletes,
+            "replayed_items": [],
+            "status": "REQUIRES_FULL_REEXPORT",
+        }
+        summary = ", ".join(
+            f"{e['table']}(deleted_rows={e['deleted_rows_total']}, class={e['catchup_class']})"
+            for e in reexport_list
+        )
+        raise RetentionReexportRequiredError(
+            f"REQUIRES_FULL_REEXPORT: domain={domain} had {total_deleted} post-export retention delete(s) "
+            f"across {len(reexport_list)} table(s): {summary}",
+            report=report,
         )
 
-    replayed: list[dict[str, Any]] = []
-    try:
-        with psycopg.connect(dsn) as conn:
-            with conn.cursor() as cur:
-                for spec in replay_items:
-                    tname = spec["table"]
-                    q_sch = _q(schema_name)
-                    q_tbl = _q(tname)
-                    q_ccol = _q(spec["cutoff_col"])
-                    q_kcol = _q(spec["key_col"])
-                    op = spec["cutoff_op"]
-
-                    cur.execute(f"SELECT COUNT(*) FROM {q_sch}.{q_tbl}")
-                    pre_count = int(cur.fetchone()[0])
-
-                    cur.execute(
-                        f"DELETE FROM {q_sch}.{q_tbl} WHERE {q_ccol} {op} %s RETURNING {q_kcol}",
-                        (spec["cutoff_value"],),
-                    )
-                    deleted_keys = [r[0] for r in cur.fetchall()]
-                    actual_deleted = len(deleted_keys)
-                    if actual_deleted != spec["expected_deleted_rows"]:
-                        conn.rollback()
-                        raise RetentionReplayError(
-                            f"Retention DELETE row count mismatch on {schema_name}.{tname}: "
-                            f"expected={spec['expected_deleted_rows']} actual={actual_deleted}"
-                        )
-                    actual_min = min(deleted_keys) if deleted_keys else None
-                    actual_max = max(deleted_keys) if deleted_keys else None
-                    if actual_min != spec["expected_deleted_key_min"] or actual_max != spec["expected_deleted_key_max"]:
-                        conn.rollback()
-                        raise RetentionReplayError(
-                            f"Retention DELETE key range mismatch on {schema_name}.{tname}: "
-                            f"expected=({spec['expected_deleted_key_min']}..{spec['expected_deleted_key_max']}) "
-                            f"actual=({actual_min}..{actual_max})"
-                        )
-
-                    cur.execute(f"SELECT COUNT(*) FROM {q_sch}.{q_tbl}")
-                    post_count = int(cur.fetchone()[0])
-                    if post_count != (pre_count - actual_deleted):
-                        conn.rollback()
-                        raise RetentionReplayError(
-                            f"Post-DELETE COUNT mismatch on {schema_name}.{tname}: pre={pre_count} del={actual_deleted} post={post_count}"
-                        )
-                    if spec["expected_post_delete_count"] is not None and post_count != int(spec["expected_post_delete_count"]):
-                        conn.rollback()
-                        raise RetentionReplayError(
-                            f"Expected post-DELETE COUNT mismatch on {schema_name}.{tname}: "
-                            f"expected={spec['expected_post_delete_count']} actual={post_count}"
-                        )
-                    replayed.append(
-                        {
-                            "run_id": spec["run_id"],
-                            "table": tname,
-                            "deleted_rows": actual_deleted,
-                            "deleted_key_min": actual_min,
-                            "deleted_key_max": actual_max,
-                            "pre_count": pre_count,
-                            "post_count": post_count,
-                        }
-                    )
-            conn.commit()
-    except RetentionReplayError:
-        raise
-    except Exception as exc:
-        raise RetentionReplayError(format_safe_pg_error(exc, dsn=dsn)) from None
-
     return {
-        "schema": "stockvision-cloudsql-retention-replay-v1",
+        "schema": "stockvision-cloudsql-retention-audit-v2",
+        "policy": "sa_option_1_full_reexport_no_pg_delete_replay",
         "domain": domain,
         "target_schema": schema_name,
-        "export_completed_at_utc": export_completed_at_utc,
+        "export_completed_at_utc": watermark_ts.isoformat(),
         "post_export_runs_checked": len(post_export_run_ids),
-        "replayed_items": replayed,
+        "requires_full_reexport_tables": [],
+        "total_deleted_rows_in_domain": 0,
+        "other_domain_deletes": other_domain_deletes,
+        "replayed_items": [],
         "status": "RETENTION_REPLAY_OK",
     }
 
@@ -1151,19 +1319,27 @@ def _atomic_write_report(out_path: Path, report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Card #684 (S0-5 r2) generic 7-domain PG loader & F8 retention DELETE replay.")
+    parser = argparse.ArgumentParser(description="Card #684 (S0-5 r3) generic 7-domain PG loader & F8 retention delete audit.")
     parser.add_argument("--logical-schema", type=Path, required=True)
     parser.add_argument("--ddl-dir", type=Path, default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--schema-name", default=None)
-    parser.add_argument("--tables", default=None, help="Optional comma-separated table subset (marks report PARTIAL_LOAD_OK).")
+    parser.add_argument(
+        "--tables",
+        default=None,
+        help=(
+            "Optional comma-separated table subset (marks report PARTIAL_LOAD_OK). "
+            "Note: full-domain 30_foreign_keys.sql validates all domain FKs; skip 30_foreign_keys.sql "
+            "(via subset DDL dir or --no-ddl) if parent tables are omitted from --tables."
+        ),
+    )
     parser.add_argument("--max-rows-per-table", type=int, default=None)
     parser.add_argument("--no-ddl", action="store_true", help="Skip DDL files (refused if target tables have triggers/incoming FKs).")
     parser.add_argument("--recreate-schema", action="store_true", help="Drop & recreate existing target schema inside transaction.")
     parser.add_argument("--allow-repo-schema", action="store_true", help="Allow repo-mode logical JSON (testing only).")
     parser.add_argument("--type-overrides", type=Path, default=None, help="Optional SA-approved type_overrides.json.")
     parser.add_argument("--exclusions", type=Path, default=None)
-    # F8 retention DELETE replay options
+    # F8 / r3 SA Option 1 post-export retention delete audit options
     parser.add_argument("--replay-retention-deletes", action="store_true")
     parser.add_argument("--catchup-class", type=Path, default=None)
     parser.add_argument("--retention-runs-jsonl", type=Path, default=None)
@@ -1176,17 +1352,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None and args.out.exists():
         args.out.unlink()
 
-    dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
-    if not dsn:
-        sys.stderr.write("ERROR: PG_DSN or CLOUDSQL_TEST_PG_DSN env var required (never pass DSN in argv).\n")
-        return 2
-    print(f"[cred-hygiene] PG DSN loaded (dsn_len={len(dsn)})")
-
     logical_schema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
     domain = str(logical_schema.get("domain") or "")
     target_schema = args.schema_name or domain
 
     if args.replay_retention_deletes:
+        dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
         try:
             if not (args.catchup_class and args.retention_runs_jsonl and args.retention_run_items_jsonl and args.export_completed_at_utc):
                 raise RetentionReplayError(
@@ -1197,7 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
             runs = _load_jsonl_records(args.retention_runs_jsonl, "retention_runs")
             items = _load_jsonl_records(args.retention_run_items_jsonl, "retention_run_items")
             rep = replay_retention_deletes(
-                dsn=dsn,
+                dsn=dsn or None,
                 domain=domain,
                 schema_name=target_schema,
                 catchup_class_data=cu,
@@ -1205,13 +1376,24 @@ def main(argv: list[str] | None = None) -> int:
                 retention_run_items=items,
                 export_completed_at_utc=args.export_completed_at_utc,
             )
+        except RetentionReexportRequiredError as exc:
+            if args.out is not None:
+                _atomic_write_report(args.out, exc.report)
+            sys.stderr.write(f"{exc}\n")
+            return 2
         except Exception as exc:
             sys.stderr.write(f"RETENTION_REPLAY_STOP: {format_safe_pg_error(exc, dsn=dsn)}\n")
             return 2
         if args.out is not None:
             _atomic_write_report(args.out, rep)
-        print(f"RETENTION_REPLAY_OK: domain={domain} items={len(rep['replayed_items'])}")
+        print(f"RETENTION_REPLAY_OK: domain={domain} checked_runs={rep['post_export_runs_checked']} deleted_rows=0")
         return 0
+
+    dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+    if not dsn:
+        sys.stderr.write("ERROR: PG_DSN or CLOUDSQL_TEST_PG_DSN env var required (never pass DSN in argv).\n")
+        return 2
+    print(f"[cred-hygiene] PG DSN loaded (dsn_len={len(dsn)})")
 
     if args.ddl_dir is None or args.data_dir is None:
         sys.stderr.write("ERROR: --ddl-dir and --data-dir are required for load mode.\n")

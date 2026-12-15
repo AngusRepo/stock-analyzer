@@ -642,7 +642,8 @@ def execute_wrangler_d1_sql(
         combined_err = sanitize_log_text((proc.stderr or "") + "\n" + (proc.stdout or ""))
         if is_overload_error(combined_err):
             raise TimeoutOrOverloadError(f"D1 overload/5xx error (0 retries): {combined_err[:240]}")
-        raise ExportError(f"Wrangler exited rc={proc.returncode}: {stderr_clean[:240]}")
+        err_detail = (stderr_clean.strip() or sanitize_log_text(proc.stdout or "").strip())[:240]
+        raise ExportError(f"Wrangler exited rc={proc.returncode}: {err_detail}")
 
     if stderr_clean and is_overload_error(stderr_clean):
         raise TimeoutOrOverloadError(f"D1 overload detected on stderr (0 retries): {stderr_clean[:240]}")
@@ -691,7 +692,8 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _sha256_file_prefix(path: Path, nbytes: int) -> str:
+def _init_hasher_from_file_prefix(path: Path, nbytes: int) -> Any:
+    """F2 (r3): Seed an incremental SHA-256 hasher ONCE from an existing committed prefix on resume."""
     h = hashlib.sha256()
     rem = nbytes
     with path.open("rb") as fh:
@@ -701,7 +703,11 @@ def _sha256_file_prefix(path: Path, nbytes: int) -> str:
                 break
             h.update(chunk)
             rem -= len(chunk)
-    return h.hexdigest()
+    return h
+
+
+def _sha256_file_prefix(path: Path, nbytes: int) -> str:
+    return _init_hasher_from_file_prefix(path, nbytes).hexdigest()
 
 
 def load_export_state(
@@ -964,9 +970,13 @@ def export_domain(
             state["last_overload_abort_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             _atomic_write_json(state_path, state)
             raise
-        except Exception:
-            # sqlite_sequence table does not exist in SQLite databases without any AUTOINCREMENT table
-            state.setdefault("live_sqlite_sequence", {})
+        except Exception as exc:
+            # S2 (r3): Ignore ONLY missing sqlite_sequence table (DB without AUTOINCREMENT);
+            # auth / HTTP 5xx / network / CLI errors MUST fail closed!
+            if "no such table" in str(exc).lower():
+                state.setdefault("live_sqlite_sequence", {})
+            else:
+                raise
 
         for tmeta in tables:
             tname = str(tmeta["name"])
@@ -989,9 +999,16 @@ def export_domain(
                 continue
 
             jsonl_path = out_dir / f"{tname}.jsonl"
-            _truncate_jsonl_to_committed_bytes(jsonl_path, int(tstate["jsonl_bytes"]))
+            committed_bytes = int(tstate["jsonl_bytes"])
+            _truncate_jsonl_to_committed_bytes(jsonl_path, committed_bytes)
             if not jsonl_path.exists():
                 jsonl_path.touch()
+            # F2 (r3): Maintain O(n) incremental SHA-256 hasher per table; seed from disk ONCE only on resume!
+            table_hasher = (
+                _init_hasher_from_file_prefix(jsonl_path, committed_bytes)
+                if committed_bytes > 0
+                else hashlib.sha256()
+            )
 
             # Mandatory EXPLAIN verification (keyset + first page) before paging
             ex_sql = build_explain_sql(tmeta, psize)
@@ -1056,7 +1073,7 @@ def export_domain(
 
                 if not rows:
                     tstate["done"] = True
-                    tstate["jsonl_sha256"] = _sha256_file_prefix(jsonl_path, int(tstate["jsonl_bytes"]))
+                    tstate["jsonl_sha256"] = table_hasher.hexdigest()
                     state["total_rows_read"] = total_rows_read
                     state["last_overload_abort_utc"] = None
                     _atomic_write_json(state_path, state)
@@ -1069,6 +1086,7 @@ def export_domain(
                     fh.flush()
                     os.fsync(fh.fileno())
                     new_bytes = fh.tell()
+                table_hasher.update(encoded)
 
                 last_row = rows[-1]
                 if tmeta["without_rowid"]:
@@ -1083,7 +1101,7 @@ def export_domain(
                 tstate["rows"] = int(tstate["rows"]) + len(rows)
                 tstate["pages"] = int(tstate["pages"]) + 1
                 tstate["jsonl_bytes"] = new_bytes
-                tstate["jsonl_sha256"] = _sha256_file_prefix(jsonl_path, new_bytes)
+                tstate["jsonl_sha256"] = table_hasher.hexdigest()
                 if len(rows) < psize:
                     tstate["done"] = True
                 state["total_rows_read"] = total_rows_read

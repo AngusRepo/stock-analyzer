@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -253,6 +255,150 @@ class TestExportD1DomainUnit(unittest.TestCase):
         self.assertNotIn(fake_uuid, red)
         self.assertNotIn("deadbeef", red)
         self.assertNotIn("tok_abc", red)
+
+    def test_r3_f2_incremental_sha256_avoids_per_page_rehash_and_matches_after_resume(self) -> None:
+        """F2 (r3): Non-resume multi-page export hashes incrementally (0 full-file rehashes); resume hashes prefix ONCE."""
+        lschema = _sample_logical_schema()
+        all_rows = [
+            {"__d1_rowid": i, "id": i, "note": f"row-{i}", "val": float(i), "big_n": i, "raw_blob": None}
+            for i in range(1, 12)
+        ]
+
+        def _make_query_fn():
+            def _q(sql: str):
+                if sql.startswith("SELECT name, seq FROM sqlite_sequence"):
+                    return "[]", [], 0
+                if sql.startswith("EXPLAIN"):
+                    return "[]", [{"detail": "SEARCH events_with_holes USING INTEGER PRIMARY KEY (rowid>?)"}], 1
+                if "WHERE rowid >" in sql:
+                    cursor = int(sql.split("WHERE rowid >")[1].split("ORDER BY")[0].strip())
+                    page = [r for r in all_rows if r["__d1_rowid"] > cursor][:2]
+                else:
+                    page = all_rows[:2]
+                return "[]", page, len(page)
+            return _q
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. Fresh 6-page export: _sha256_file_prefix and _init_hasher_from_file_prefix MUST NOT be called!
+            fresh_dir = tdp / "fresh"
+            with mock.patch.object(exp, "_sha256_file_prefix", wraps=exp._sha256_file_prefix) as spy_prefix, \
+                 mock.patch.object(exp, "_init_hasher_from_file_prefix", wraps=exp._init_hasher_from_file_prefix) as spy_init:
+                wm = exp.export_domain(
+                    logical_schema=lschema,
+                    db_name="test-db",
+                    out_dir=fresh_dir,
+                    exclusions=exp.load_exclusions(None),
+                    lock_path=tdp / ".lock1",
+                    local_mode=True,
+                    skip_window_for_local=True,
+                    sleep_sec=0.0,
+                    page_size_override=2,
+                    selected_tables=["events_with_holes"],
+                    query_fn=_make_query_fn(),
+                )
+                self.assertEqual(spy_prefix.call_count, 0, "Fresh multi-page export must not re-hash file per page!")
+                self.assertEqual(spy_init.call_count, 0, "Fresh export starts from empty hasher without disk prefix read!")
+            actual_sha = hashlib.sha256((fresh_dir / "events_with_holes.jsonl").read_bytes()).hexdigest()
+            self.assertEqual(wm["tables"]["events_with_holes"]["jsonl_sha256"], actual_sha)
+            self.assertEqual(wm["tables"]["events_with_holes"]["rows"], len(all_rows))
+
+            # 2. Interrupt after page 2, append dirty uncommitted bytes, then resume: prefix seeded ONCE, final SHA matches!
+            res_dir = tdp / "resume"
+            def _stop_page_2(tname: str, page_num: int) -> None:
+                if tname == "events_with_holes" and page_num == 2:
+                    raise KeyboardInterrupt("stop after page 2")
+
+            with self.assertRaises(KeyboardInterrupt):
+                exp.export_domain(
+                    logical_schema=lschema,
+                    db_name="test-db",
+                    out_dir=res_dir,
+                    exclusions=exp.load_exclusions(None),
+                    lock_path=tdp / ".lock2",
+                    local_mode=True,
+                    skip_window_for_local=True,
+                    sleep_sec=0.0,
+                    page_size_override=2,
+                    selected_tables=["events_with_holes"],
+                    query_fn=_make_query_fn(),
+                    on_page_committed=_stop_page_2,
+                )
+            with (res_dir / "events_with_holes.jsonl").open("ab") as fh:
+                fh.write(b'{"__d1_rowid":999,"partial":true')
+
+            with mock.patch.object(exp, "_sha256_file_prefix", wraps=exp._sha256_file_prefix) as spy_prefix2, \
+                 mock.patch.object(exp, "_init_hasher_from_file_prefix", wraps=exp._init_hasher_from_file_prefix) as spy_init2:
+                wm2 = exp.export_domain(
+                    logical_schema=lschema,
+                    db_name="test-db",
+                    out_dir=res_dir,
+                    exclusions=exp.load_exclusions(None),
+                    lock_path=tdp / ".lock2",
+                    local_mode=True,
+                    skip_window_for_local=True,
+                    sleep_sec=0.0,
+                    page_size_override=2,
+                    selected_tables=["events_with_holes"],
+                    query_fn=_make_query_fn(),
+                )
+                self.assertEqual(spy_prefix2.call_count, 0)
+                self.assertEqual(spy_init2.call_count, 1, "Resume must read committed prefix ONCE, not per page!")
+            res_sha = hashlib.sha256((res_dir / "events_with_holes.jsonl").read_bytes()).hexdigest()
+            self.assertEqual(wm2["tables"]["events_with_holes"]["jsonl_sha256"], res_sha)
+            self.assertEqual(res_sha, actual_sha)
+
+    def test_r3_s2_sqlite_sequence_ignores_only_no_such_table_and_raises_auth_or_5xx(self) -> None:
+        """S2 (r3): Missing sqlite_sequence is ignored; auth/5xx/connection failures MUST raise fail-closed!"""
+        lschema = _sample_logical_schema()
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+
+            # 1. 'no such table: sqlite_sequence' -> tolerated, export proceeds
+            def _q_no_seq(sql: str):
+                if sql.startswith("SELECT name, seq FROM sqlite_sequence"):
+                    raise exp.ExportError("SQLITE_ERROR: no such table: sqlite_sequence")
+                if sql.startswith("EXPLAIN"):
+                    return "[]", [{"detail": "SEARCH events_with_holes USING INTEGER PRIMARY KEY (rowid>?)"}], 1
+                return "[]", [], 0
+
+            wm = exp.export_domain(
+                logical_schema=lschema,
+                db_name="test-db",
+                out_dir=tdp / "ok_out",
+                exclusions=exp.load_exclusions(None),
+                lock_path=tdp / ".lock_ok",
+                local_mode=True,
+                skip_window_for_local=True,
+                sleep_sec=0.0,
+                selected_tables=["events_with_holes"],
+                query_fn=_q_no_seq,
+            )
+            self.assertEqual(wm["live_sqlite_sequence"], {})
+
+            # 2. Auth / 5xx / connection error on sqlite_sequence -> MUST raise with the exact upstream error!
+            for err_msg in ("HTTP 401 Authentication error", "HTTP 500 Internal Server Error", "Connection reset by peer"):
+                def _q_fail(sql: str, _msg: str = err_msg):
+                    if sql.startswith("SELECT name, seq FROM sqlite_sequence"):
+                        raise exp.ExportError(_msg)
+                    if sql.startswith("EXPLAIN"):
+                        return "[]", [{"detail": "SEARCH events_with_holes USING INTEGER PRIMARY KEY (rowid>?)"}], 1
+                    return "[]", [], 0
+
+                with self.assertRaises(exp.ExportError) as ctx_fail:
+                    exp.export_domain(
+                        logical_schema=lschema,
+                        db_name="test-db",
+                        out_dir=tdp / f"fail_{abs(hash(err_msg))}",
+                        exclusions=exp.load_exclusions(None),
+                        lock_path=tdp / f".lock_{abs(hash(err_msg))}",
+                        local_mode=True,
+                        skip_window_for_local=True,
+                        sleep_sec=0.0,
+                        selected_tables=["events_with_holes"],
+                        query_fn=_q_fail,
+                    )
+                self.assertIn(err_msg, str(ctx_fail.exception))
 
 
 @_local_wrangler

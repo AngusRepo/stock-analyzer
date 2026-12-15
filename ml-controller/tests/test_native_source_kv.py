@@ -33,6 +33,60 @@ def test_private_delete_and_expiry_never_resurrect_live_kv():
         store.db.close()
 
 
+def test_capture_kv_reads_allows_private_only_kv_list_and_blocks_source_or_broad_prefixes():
+    f = {
+        **frame(),
+        'capture_kv_reads': True,
+        'kv_read_policy': {
+            'source': ['market:', 'intraday:price:', 'paper:shared:'],
+            'private': ['paper:', 'intraday:warn:'],
+        },
+    }
+    reads = []
+
+    class Capture:
+        def read(self, op, request, frame):
+            reads.append((op, request))
+            return {'request': request, 'response': 'live-source'}
+
+    raw = 'CREATE TABLE t(id INTEGER);'
+    store = PrivatePaperStore(raw, checksum(raw), {f['input_id']: f}, capture_source=Capture())
+    try:
+        store.dispatch('frame_input', {**f, 'now_ms': 1788739200000})
+        store.dispatch('frame_begin', {})
+        store.dispatch('kv_put', {'key': 'paper:cooldown:2330', 'value': '1', 'options': {'expirationTtl': 60}})
+        store.dispatch('kv_put', {'key': 'paper:cooldown:2317', 'value': '1', 'options': {'expirationTtl': 1}})
+        store.dispatch('kv_put', {'key': 'paper:pending:2454', 'value': '1'})
+        store.dispatch('kv_put', {'key': 'market:regime', 'value': 'bull'})
+        store.now_ms += 2000  # expire paper:cooldown:2317
+
+        listed = store.dispatch('kv_list', {'prefix': 'paper:cooldown:'})
+        assert listed == {'keys': [{'name': 'paper:cooldown:2330'}], 'list_complete': True, 'cursor': ''}
+        assert reads == []
+
+        for blocked_prefix in (
+            '',
+            None,
+            'market:',
+            'market:regime',
+            'unknown:',
+            'intraday:',
+            'intraday:price:',
+            'paper:',           # spans source sub-prefix paper:shared:
+            'paper:shared:',    # overlaps source sub-prefix
+            'paper:shared:sub', # inside source sub-prefix
+        ):
+            payload = {} if blocked_prefix is None else {'prefix': blocked_prefix}
+            with pytest.raises(ValueError, match='native_paper_source_kv_list_not_sealed'):
+                store.dispatch('kv_list', payload)
+        # Explicit None prefix must also be rejected
+        with pytest.raises(ValueError, match='native_paper_source_kv_list_not_sealed'):
+            store.dispatch('kv_list', {'prefix': None})
+        assert reads == []
+    finally:
+        store.db.close()
+
+
 @pytest.mark.parametrize('status', [401, 429, 500])
 def test_strict_kv_error_cannot_be_misreported_as_missing(monkeypatch, status):
     monkeypatch.setattr(kv_client, '_check_env', lambda: None)

@@ -275,12 +275,19 @@ class PrivatePaperStore:
             self.db.execute('DELETE FROM _native_private_kv WHERE key=?', (packet['key'],))
             return None
         if op == 'kv_list':
+            prefix = packet.get('prefix', '')
             if self.current.get('capture_kv_reads'):
-                raise ValueError('native_paper_source_kv_list_not_sealed')
+                policy = self.current.get('kv_read_policy') or {}
+                private_prefixes = [p for p in policy.get('private', []) if isinstance(p, str) and p]
+                source_prefixes = [p for p in policy.get('source', []) if isinstance(p, str) and p]
+                if (not isinstance(prefix, str) or not prefix
+                        or not any(prefix.startswith(p) for p in private_prefixes)
+                        or any(prefix.startswith(s) or s.startswith(prefix) for s in source_prefixes)):
+                    raise ValueError('native_paper_source_kv_list_not_sealed')
             offset = int(packet.get('cursor') or 0)
             limit = max(1, min(1000, int(packet.get('limit') or 1000)))
             rows = self.db.execute('SELECT key FROM _native_private_kv WHERE substr(key,1,?)=? AND (expires_ms IS NULL OR expires_ms>?) ORDER BY key LIMIT ? OFFSET ?',
-                (len(packet.get('prefix', '')), packet.get('prefix', ''), self.now_ms, limit + 1, offset)).fetchall()
+                (len(prefix), prefix, self.now_ms, limit + 1, offset)).fetchall()
             return {'keys': [{'name': row[0]} for row in rows[:limit]], 'list_complete': len(rows) <= limit,
                     'cursor': str(offset + limit) if len(rows) > limit else ''}
         if op in {'artifact_get', 'artifact_put'}:

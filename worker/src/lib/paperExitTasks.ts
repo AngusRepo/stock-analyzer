@@ -622,7 +622,7 @@ async function runPostExitDiscipline(
         exitAction: stage,
         accountId: paperAccountId(),
       },
-      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions },
+      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions, cooldownDays: cfg.position.cooldownDays },
     )
     console.log(
       `[${logPrefix}] post-exit ${symbol}: category=${outcome.category} cooldown=${outcome.cooldown_days}d freeze=${outcome.freeze_applied} rerank=${outcome.rerank_queued} (${outcome.reason ?? ''})`,

@@ -15,6 +15,7 @@ import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompleteP
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { getAvailableCash } from './dateUtils'
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
+import { listActiveCooldownSymbols } from './postExit'
 
 /** Use the same legal share, settlement and corporate-action owners as Paper. */
 export async function captureL4AccountContext(env: Bindings, signalDate: string) {
@@ -129,11 +130,12 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   }
   if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
     throw new Error('l4_account_risk_limits_incomplete')
+  const cooldownSymbols = await listActiveCooldownSymbols(env.KV)
   return { execution_policy:env.PAPER_INTRADAY_ENTRY_OWNER ?? 'legacy',schema_version: 'l4-account-context-v1', account_id: 1, signal_date: signalDate,
     active_plan_id: finalHead?.plan_id ?? null, observed_at: paperExecutionDate().toISOString(), nav, available_cash: cash,
     complete: unchanged && currentPrices && corporate.complete && Number(pending?.n ?? 0) === 0 && Number(exitPending?.n ?? 0) === 0,
     holdings,
-    locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
+    locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',

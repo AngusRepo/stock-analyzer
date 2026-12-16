@@ -43,7 +43,7 @@ def test_indexed_coverage_matches_original_join_with_missing_and_duplicate_linea
     """)
     rng=random.Random(24)
     for date,producer in [('2026-09-01','a'),('2026-09-02','b'),('2026-09-03','outside'),('2026-09-01','noncanonical')]:
-        for labeler,reference in [('label1','current'),('label2','current'),('legacy-label','legacy'),('wrong','current')]:
+        for labeler,reference in [('label1','current'),('label-prior','current'),('label2','current'),('legacy-label','legacy'),('wrong','current')]:
             db.execute('INSERT INTO strategy_label_matrix_runs_v4(producer_run_id,signal_date,expected_cell_count,persisted_cell_count,labeler_version,reference_contract_version,status) VALUES (?,?,?,?,?,?,?)',(producer,date,100,90,labeler,reference,'ready'))
             for stock in range(12):
                 symbol=str(stock)
@@ -70,7 +70,7 @@ def test_indexed_coverage_matches_original_join_with_missing_and_duplicate_linea
         for _ in range(own_rows):db.execute('INSERT INTO strategy_label_matrix_v4 VALUES (?,?,?,?)',(date,producer,'label1','current'))
         for _ in range(3):db.execute('INSERT INTO strategy_label_matrix_v4 VALUES (?,?,?,?)',(date,producer,'label1','legacy'))
     params=['2026-09-01','a','2026-09-02','b','2026-09-04','c','2026-09-05','d',
-            'current','label1','label2','legacy','legacy-label','label2','projection','projection','schema','adjusted']
+            'current','label1','label-prior','label2','legacy','legacy-label','label2','projection','projection','schema','adjusted']
     before=db.execute(original,params).fetchall()
     after=db.execute(sql,params).fetchall()
     assert len(before)==4 and before==after

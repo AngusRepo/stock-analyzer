@@ -120,6 +120,52 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
 
+def _held_risk_load_error_code(exc: BaseException) -> str:
+    """Error class only; provider messages can carry URLs or SQL."""
+    match = re.match(r'D1 (?:raw )?request failed: HTTP (\d{3})', str(exc))
+    if match:
+        return f'http_{match.group(1)}'
+    if 'network error' in str(exc):
+        return 'network_error'
+    return 'overloaded'
+
+
+def _load_held_risk_payloads_or_placeholders(*, holdings, payloads, signal_date, lookback):
+    """board#673: a transient CORE/MARKET D1 failure here must not stop the whole plan.
+
+    Live held-risk prices come from the sealed FinLab capture by symbol
+    (_load_capture_risk_payloads); the D1 rows only fill the sealed context.
+    The placeholders keep every held symbol, so a capture without that column
+    still fails runtime (l4_risk_held_observations_insufficient). Non-transient
+    errors (bad SQL, auth, identity missing, code bugs) still raise.
+    """
+    from services.l4_risk_history import load_held_risk_payloads
+    try:
+        return load_held_risk_payloads(holdings=holdings, payloads=payloads,
+                                       signal_date=signal_date, lookback=lookback)
+    except Exception as exc:
+        from services.d1_client import is_transient_d1_error
+        if not is_transient_d1_error(exc):
+            raise
+        code = _held_risk_load_error_code(exc)
+    present = {str(row.get('symbol') or row.get('stock_id')) for row in payloads}
+    needed = sorted({row['symbol'] for row in holdings} - present)
+    logger.warning('[Pipeline V2] l4_held_risk_d1_load_failed held_symbols=%s error=%s', len(needed), code)
+    return [{'symbol': s, 'stock_id': None, 'prices': [], 'source': 'market.stock_prices.adj_close',
+             'as_of_date': signal_date, 'role': 'held_only_risk_not_l3_candidate', 'load_error': code}
+            for s in needed]
+
+
+def _l4_held_risk_load_status(allocator_history: dict | None) -> dict | None:
+    """Read from the sealed context so a saved-context resume reports the same day."""
+    held = (allocator_history or {}).get('held_payloads') or []
+    failed = [p for p in held if p.get('load_error')]
+    if not failed:
+        return None
+    return {'status': 'd1_load_failed', 'load_error': str(failed[0]['load_error']),
+            'held_symbols': len(held), 'risk_price_source': 'sealed_capture'}
+
+
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
     model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS, R33_CHALLENGER_BASE,
@@ -705,6 +751,7 @@ class PipelineStateV2(TypedDict, total=False):
     expected_return_owner_coverage: dict     # valid owner or explicit abstention for every screener seed
     pit_sector_alpha_coverage: dict          # prior completed PIT sector expert coverage
     l4_pending_plan: dict
+    l4_held_risk_load: dict                 # board#673: held-risk D1 read degraded to sealed capture
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
 
@@ -2826,8 +2873,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     from services.l4_opb_selection import allocator_return_history_lookback
     risk_lookback = allocator_return_history_lookback(distribution_policy)
     if distribution_policy is not None and not state.get('pipeline_allocator_history_context'):
-        from services.l4_risk_history import load_held_risk_payloads, load_canonical_risk_payloads
-        held_risk_payloads = await asyncio.to_thread(load_held_risk_payloads,
+        from services.l4_risk_history import load_canonical_risk_payloads
+        held_risk_payloads = await asyncio.to_thread(_load_held_risk_payloads_or_placeholders,
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
             payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
         canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads,
@@ -2840,6 +2887,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
             or 'canonical_risk_payloads' not in allocator_history):
         raise ValueError('l4_risk_dated_history_required')
     return_history = allocator_history['return_history']
+    l4_held_risk_load = _l4_held_risk_load_status(allocator_history)
     logger.info('[Pipeline V2] recommend_l4_context seconds=%.3f', time.perf_counter() - l4_phase_started)
 
     if distribution_policy is not None:
@@ -2999,6 +3047,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "paired_nav_atomic_recommendation": atomic_recommendation,
         "pipeline_allocator_history_context": allocator_history,
         "l4_pending_plan": l4_pending_plan,
+        **({"l4_held_risk_load": l4_held_risk_load} if l4_held_risk_load is not None else {}),
     }
 
 
@@ -5474,6 +5523,8 @@ def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed:
         "terminal_invariant_errors": invariant_errors,
         "paired_nav_collection": state.get('paired_nav_collection'),
     }
+    if state.get("l4_held_risk_load") is not None:
+        result["l4_held_risk_load"] = state["l4_held_risk_load"]
     if critical_errors:
         result["error"] = "; ".join(critical_errors[:3])
     return result
@@ -6008,6 +6059,8 @@ async def run_pipeline_v2_from_premarket(input_uri: str) -> dict:
         'errors':list(state.get('errors') or []),'critical_errors':critical,
         'advisory_errors':classified['advisory'],'terminal_invariant_errors':invariants,
         'serving_publication_checksum':publication['checksum'],'postclose_research':research}
+    if state.get('l4_held_risk_load') is not None:
+        result['l4_held_risk_load']=state['l4_held_risk_load']
     if critical:result['error']='; '.join(critical[:3])
     return result
 

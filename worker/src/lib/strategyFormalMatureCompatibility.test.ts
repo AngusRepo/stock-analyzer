@@ -7,6 +7,7 @@ import {
 } from './selectionReferenceEvidence'
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
 } from './strategySpec'
@@ -14,6 +15,10 @@ import {
 assert.equal(isStrategyFormalMatureEvidencePair(
   SELECTION_REFERENCE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
+), true)
+assert.equal(isStrategyFormalMatureEvidencePair(
+  SELECTION_REFERENCE_CONTRACT_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
 ), true)
 assert.equal(isStrategyFormalMatureEvidencePair(
   SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
@@ -35,13 +40,18 @@ assert.equal(isStrategyFormalMatureEvidencePair(
   SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
 ), false, 'current labeler must not be paired with the legacy reference contract')
+assert.equal(isStrategyFormalMatureEvidencePair(
+  SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+), false, 'prior labeler must not be paired with the legacy reference contract')
 
 const sql = buildStrategyFormalMatureCompatibilitySql('matrix_run')
 assert.match(sql.sql, /matrix_run\.reference_contract_version=\?/)
-assert.match(sql.sql, /matrix_run\.labeler_version IN \(\?, \?\)/)
+assert.match(sql.sql, /matrix_run\.labeler_version IN \(\?, \?, \?\)/)
 assert.deepEqual(sql.binds, [
   SELECTION_REFERENCE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
   SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,

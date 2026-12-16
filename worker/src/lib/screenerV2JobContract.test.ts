@@ -104,7 +104,7 @@ assert(
 )
 
 assert(
-  strategySpec.includes("STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v3-regime-veto-counterfactual-v1'") &&
+  strategySpec.includes("STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v4-neutral-sentiment-v1'") &&
     multiStrategyPleRouter.includes('STRATEGY_LABELER_VERSION = STRATEGY_FORMAL_LABELER_VERSION') &&
     !multiStrategyPleRouter.includes("STRATEGY_LABELER_VERSION = 'strategy-labeler-v1'"),
   'screener router must publish only the formal PIT-safe strategy labeler identity',

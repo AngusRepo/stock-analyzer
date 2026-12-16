@@ -8,7 +8,6 @@ export const INDICATOR_FINALIZE_STAGES = [
   'pre',
   'recover_mature_selection',
   'canonical_selection_labels',
-  'marginal_edge',
   'reward_ledger',
   'sector_screener',
 ] as const
@@ -18,10 +17,14 @@ export type IndicatorFinalizeStage = typeof INDICATOR_FINALIZE_STAGES[number]
 export const MATURE_EVIDENCE_PHASES = [
   'recover_mature_selection',
   'canonical_selection_labels',
-  'marginal_edge',
   'reward_ledger',
 ] as const
 export type MatureEvidencePhase = typeof MATURE_EVIDENCE_PHASES[number]
+
+/** Retired finalize stages mapped to the next active stage so in-flight queue hops survive a deploy. */
+const LEGACY_FINALIZE_STAGE_FORWARD: Readonly<Record<string, IndicatorFinalizeStage>> = {
+  marginal_edge: 'reward_ledger',
+}
 
 /** Platform cap on one queue consumer invocation; a stage started longer ago than this cannot still be running. */
 export const QUEUE_CONSUMER_WALL_LIMIT_MS = 15 * 60_000
@@ -43,6 +46,14 @@ export type IndicatorFinalizeProgress = {
 
 export function isIndicatorFinalizeStage(value: unknown): value is IndicatorFinalizeStage {
   return typeof value === 'string' && (INDICATOR_FINALIZE_STAGES as readonly string[]).includes(value)
+}
+
+export function normalizeIndicatorFinalizeStage(value: unknown): IndicatorFinalizeStage | null {
+  if (isIndicatorFinalizeStage(value)) return value
+  if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_FINALIZE_STAGE_FORWARD, value)) {
+    return LEGACY_FINALIZE_STAGE_FORWARD[value]
+  }
+  return null
 }
 
 export function isMatureEvidencePhase(value: unknown): value is MatureEvidencePhase {
@@ -170,10 +181,9 @@ export async function writeIndicatorFinalizeProgress(
 
 const STAGE_LABEL: Record<IndicatorFinalizeStage, string> = {
   pre: 'HMM 市場狀態',
-  recover_mature_selection: '成熟證據 1/4',
-  canonical_selection_labels: '成熟證據 2/4',
-  marginal_edge: '成熟證據 3/4',
-  reward_ledger: '成熟證據 4/4',
+  recover_mature_selection: '成熟證據 1/3',
+  canonical_selection_labels: '成熟證據 2/3',
+  reward_ledger: '成熟證據 3/3',
   sector_screener: '產業流＋觸發 Screener',
 }
 

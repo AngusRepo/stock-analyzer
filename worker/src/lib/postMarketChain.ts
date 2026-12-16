@@ -35,6 +35,10 @@ import {
   setPipelineStageCursorFenced,
 } from './pipelineStageLease'
 import {
+  REBASE_STALE_V1_MAX_DATES,
+  REBASE_STALE_V2_MAX_DATES_PER_HORIZON,
+  loadPendingRebaseRepairLedgers,
+  markCompletedRebaseRepairLedgers,
   materializePriceHorizonLabels,
   materializeStrategyMultiHorizonPriceLabels,
 } from './priceHorizonProjection'
@@ -54,6 +58,7 @@ import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from '.
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
 import { getTradingConfig } from './tradingConfig'
 import { precomputeP7Cache } from './riskChecks/p7Streak'
+import { runSignalStrengthBucketsRefresh } from './signalStrengthBuckets'
 
 export type ChainContext = {
   runDate?: string
@@ -924,6 +929,8 @@ export async function runPostVerifyCallbackChain(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(outcomeAsOfDate)) throw new Error('post_verify_business_date_missing')
   const projectionTask = await runTask('price-horizon-projection', async env => {
     const stageMs: Record<string, number> = {}
+    const opsDb = databaseForDataDomain(env, 'ops')
+    const pendingRebaseLedgers = await loadPendingRebaseRepairLedgers(opsDb, outcomeAsOfDate)
     let stageStartedAt = Date.now()
     const canonical = await materializePriceHorizonLabels(env, {
       archivedEnsemble: (start, end) => readArchivedEnsembleStockDates(env, start, end),
@@ -931,6 +938,10 @@ export async function runPostVerifyCallbackChain(
       outcomeAsOfDate,
       maxSignalDates: 60,
       maxProcessDates: 8,
+      rebaseStale: {
+        ledgers: pendingRebaseLedgers,
+        maxStaleDates: REBASE_STALE_V1_MAX_DATES,
+      },
     })
     stageMs.canonical_labels = Date.now() - stageStartedAt
     stageStartedAt = Date.now()
@@ -940,11 +951,20 @@ export async function runPostVerifyCallbackChain(
       outcomeAsOfDate,
       maxSignalDates: 60,
       maxProcessDates: 3,
+      rebaseStale: {
+        ledgers: pendingRebaseLedgers,
+        maxStaleDates: REBASE_STALE_V2_MAX_DATES_PER_HORIZON,
+      },
     })
     stageMs.multi_horizon_labels = Date.now() - stageStartedAt
+    const ledgerDoneCount = await markCompletedRebaseRepairLedgers(opsDb, pendingRebaseLedgers, [
+      canonical.rebaseStaleByLedger,
+      multiHorizon.rebaseStaleByLedger,
+    ])
+    const rebaseStaleSummary = `rebase_stale=v1:${canonical.rebaseStaleProcessed ?? 0}/v2:${multiHorizon.rebaseStaleProcessed ?? 0} ledger_done=${ledgerDoneCount}`
     const evidence=await capturePostVerifyLabelEvidence(env,{task:'price-horizon-projection',businessDate:ctx.runDate!,
       canonicalRunId:ctx.upstreamRunId!,projectionRunId:canonical.runId,producerResult:{canonical,multiHorizon}})
-    return {summary:`${canonical.summary} | ${multiHorizon.summary} | stage_ms=${JSON.stringify(stageMs)}`,evidence}
+    return {summary:`${canonical.summary} | ${multiHorizon.summary} | ${rebaseStaleSummary} | stage_ms=${JSON.stringify(stageMs)}`,evidence}
   }, { timeoutMs: 240_000 })
   results.push(projectionTask)
   if (projectionTask.status === 'error') {
@@ -1005,6 +1025,10 @@ export async function runPostVerifyCallbackChain(
   if (yieldToContinuation()) return 'continue'
 
   results.push(await runTask('model-ic-rolling', (env, budget) => runModelIcRollingRefresh(env, ctx.runDate, budget)))
+  results.push(await runTask('signal-strength-buckets', async env => {
+    const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!)
+    return bucketRes.summary
+  }, { critical: false, timeoutMs: 60_000 }))
   if (productionEligible) {
     results.push(await runTask('artifact-auto-promotion', env => runArtifactAutoPromotion(env), { critical: false }))
   } else {

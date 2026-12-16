@@ -333,8 +333,11 @@ export async function loadDateReturns(
     // The base tables of strategy_evidence_observations_v1, driven from the
     // profile's matrix cells. Through the VIEW the planner drove from
     // idx_canonical_selection_outcomes_v1_known and nested-looped the matrix.
+    // Canonical run filtering is applied in TypeScript rather than json_each(?)
+    // so SQLite never scans the date->run virtual table once per matrix hit.
     const result = await db.prepare(`
-      SELECT m.signal_date, AVG(o.residual_return_net) residual_return_net, COUNT(*) sample_count
+      SELECT m.signal_date, m.producer_run_id,
+             AVG(o.residual_return_net) residual_return_net, COUNT(*) sample_count
         FROM strategy_label_matrix_v4 m INDEXED BY idx_strategy_label_matrix_v4_profile_evidence
         JOIN canonical_selection_outcomes_v1 o INDEXED BY idx_canonical_selection_outcomes_v1_strategy_join
           ON o.signal_date=m.signal_date AND o.symbol=m.symbol AND o.producer_run_id=m.producer_run_id
@@ -355,23 +358,26 @@ export async function loadDateReturns(
                    AND mr.reference_contract_version=r.feature_contract_version
               )
          )
-         AND EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)
-       GROUP BY m.signal_date ORDER BY m.signal_date
+       GROUP BY m.signal_date, m.producer_run_id ORDER BY m.signal_date, m.producer_run_id
     `).bind(
       profile.strategy_id,
       profile.strategy_version,
       profile.primary_horizon_days,
       cutoffDate,
       ...FORMAL_MATRIX_COMPATIBILITY.binds,
-      JSON.stringify(canonicalRunIds),
-    ).all<{ signal_date: string; residual_return_net: number | string; sample_count: number | string }>()
-    output.push(...(result.results ?? []).map((row) => ({
-      signal_date: row.signal_date,
-      strategy_id: profile.strategy_id,
-      strategy_version: profile.strategy_version,
-      residual_return_net: Number(row.residual_return_net),
-      sample_count: Number(row.sample_count),
-    })))
+    ).all<{ signal_date: string; producer_run_id: string; residual_return_net: number | string; sample_count: number | string }>()
+    for (const row of result.results ?? []) {
+      if (Object.prototype.hasOwnProperty.call(canonicalRunIds, row.signal_date)
+        && canonicalRunIds[row.signal_date] === row.producer_run_id) {
+        output.push({
+          signal_date: row.signal_date,
+          strategy_id: profile.strategy_id,
+          strategy_version: profile.strategy_version,
+          residual_return_net: Number(row.residual_return_net),
+          sample_count: Number(row.sample_count),
+        })
+      }
+    }
   }
   return output
 }

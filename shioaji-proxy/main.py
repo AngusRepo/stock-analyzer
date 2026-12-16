@@ -67,6 +67,12 @@ last_trade_ticks: dict[str, dict] = {}
 simtrade_ticks_excluded: dict[str, int] = {}
 last_bidasks: dict[str, dict] = {}
 last_odd_bidasks: dict[str, dict] = {}
+# BIDASK-SIMTRADE-1215 (board#648): liveness stores keep every BidAsk callback (including
+# simtrade) for heartbeat, watchdog, subscription confirmation and /health; last_bidasks and
+# last_odd_bidasks keep non-simtrade BidAsk only for price and orderbook readers.
+bidask_events: dict[str, dict] = {}
+odd_bidask_events: dict[str, dict] = {}
+simtrade_bidasks_excluded: dict[str, int] = {}
 minute_bars: dict[str, deque] = defaultdict(lambda: deque(maxlen=360))
 bidask_stats: dict[str, dict] = {}
 odd_bidask_stats: dict[str, dict] = {}
@@ -243,7 +249,13 @@ def quote_stream_heartbeat_age_ms() -> int | None:
     """Age of the newest actual market callback, excluding subscription ACKs."""
     now = get_tw_now()
     with _state_lock:
-        events = [*last_ticks.values(), *last_bidasks.values(), *last_odd_bidasks.values()]
+        events = [
+            *last_ticks.values(),
+            *bidask_events.values(),
+            *odd_bidask_events.values(),
+            *last_bidasks.values(),
+            *last_odd_bidasks.values(),
+        ]
         times = [(parse_quote_time(item.get("updated_at")), parse_quote_time(item.get("timestamp")))
                  for item in events if item.get("session_epoch") == _session_epoch]
     ages = [(now - received).total_seconds() * 1000 for received, source in times
@@ -454,10 +466,26 @@ def _aware_iso(value) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
+def record_stock_bidask(symbol: str, depth: dict, lot_type: str = "board_lot") -> None:
+    """Caller holds _state_lock.
+    bidask_events / odd_bidask_events keep every BidAsk callback (including simtrade) for stream
+    liveness only (quote_stream_heartbeat_age_ms, _last_symbol_callback, _watchdog_once,
+    _market_subscription_block_reason, orderbook_health_summary).
+    last_bidasks / last_odd_bidasks keep non-simtrade BidAsk only and feed every price and
+    orderbook reader (_orderbook_payload, /orderbooks, _wait_for_fresh_orderbook)."""
+    normalized_lot_type = normalize_lot_type(lot_type)
+    _bidask_liveness_store(normalized_lot_type)[symbol] = depth
+    if depth.get("simtrade"):
+        key = f"{normalized_lot_type}:{symbol}"
+        simtrade_bidasks_excluded[key] = simtrade_bidasks_excluded.get(key, 0) + 1
+        return
+    _depth_store(normalized_lot_type)[symbol] = depth
+
+
 def _last_symbol_callback(symbol: str) -> tuple[datetime | None, int | None]:
     """Latest Tick or board-lot BidAsk receive time for the symbol and its epoch (caller holds _state_lock)."""
     best: tuple[datetime | None, int | None] = (None, None)
-    for entry in (last_ticks.get(symbol), last_bidasks.get(symbol)):
+    for entry in (last_ticks.get(symbol), bidask_events.get(symbol), last_bidasks.get(symbol)):
         if not entry:
             continue
         received = parse_quote_time(entry.get("updated_at"))
@@ -1130,6 +1158,60 @@ def _depth_store(lot_type: str) -> dict[str, dict]:
     return last_odd_bidasks if normalize_lot_type(lot_type) == "odd_lot" else last_bidasks
 
 
+def _bidask_liveness_store(lot_type: str) -> dict[str, dict]:
+    return odd_bidask_events if normalize_lot_type(lot_type) == "odd_lot" else bidask_events
+
+
+def _liveness_bidask_entry(symbol: str, lot_type: str = "board_lot") -> dict | None:
+    normalized_lot_type = normalize_lot_type(lot_type)
+    return _bidask_liveness_store(normalized_lot_type).get(symbol) or _depth_store(normalized_lot_type).get(symbol)
+
+
+def simtrade_bidask_excluded_count(symbol: str, lot_type: str = "board_lot") -> int:
+    key = f"{normalize_lot_type(lot_type)}:{symbol.upper().strip()}"
+    return int(simtrade_bidasks_excluded.get(key, 0))
+
+
+def simtrade_active(symbol: str, lot_type: str = "board_lot") -> bool:
+    """True when the latest BidAsk event for this symbol/lot in the current epoch is simtrade."""
+    normalized_symbol = symbol.upper().strip()
+    entry = _bidask_liveness_store(lot_type).get(normalized_symbol)
+    return bool(entry and entry.get("simtrade") and entry.get("session_epoch") == _session_epoch)
+
+
+def simtrade_only(symbol: str, lot_type: str = "board_lot") -> bool:
+    """True when this symbol/lot has liveness BidAsk event(s) in this epoch but no non-simtrade depth."""
+    normalized_symbol = symbol.upper().strip()
+    liveness = _bidask_liveness_store(lot_type).get(normalized_symbol)
+    price_depth = _depth_store(lot_type).get(normalized_symbol)
+    return bool(
+        liveness
+        and liveness.get("session_epoch") == _session_epoch
+        and (not price_depth or price_depth.get("session_epoch") != _session_epoch)
+    )
+
+
+def simtrade_bidask_health_fields() -> dict:
+    with _state_lock:
+        board_total = sum(v for k, v in simtrade_bidasks_excluded.items() if k.startswith("board_lot:"))
+        odd_total = sum(v for k, v in simtrade_bidasks_excluded.items() if k.startswith("odd_lot:"))
+        excluded_symbols = {
+            k.split(":", 1)[1]
+            for k, v in simtrade_bidasks_excluded.items()
+            if v > 0 and ":" in k
+        }
+        active_symbols: set[str] = set()
+        for store in (bidask_events, odd_bidask_events):
+            for sym, entry in store.items():
+                if entry.get("simtrade") and entry.get("session_epoch") == _session_epoch:
+                    active_symbols.add(sym)
+    return {
+        "simtrade_bidasks_excluded_total": {"board_lot": board_total, "odd_lot": odd_total},
+        "simtrade_bidask_symbols": len(excluded_symbols),
+        "simtrade_active_symbols": len(active_symbols),
+    }
+
+
 def _stats_store(lot_type: str) -> dict[str, dict]:
     return odd_bidask_stats if normalize_lot_type(lot_type) == "odd_lot" else bidask_stats
 
@@ -1282,7 +1364,6 @@ def latest_bidask_event_age_seconds(symbols: list[str]) -> float | None:
 def orderbook_health_summary(symbols: list[str] | None = None, lot_type: str = "board_lot") -> dict:
     lot_type = normalize_lot_type(lot_type)
     target_symbols = symbols if symbols is not None else active_orderbook_watch_symbols(lot_type)
-    depth_store = _depth_store(lot_type)
     stats_store = _stats_store(lot_type)
     fresh = 0
     stale = 0
@@ -1291,7 +1372,7 @@ def orderbook_health_summary(symbols: list[str] | None = None, lot_type: str = "
     market_hours = is_market_hours()
     with _state_lock:
         for symbol in target_symbols:
-            depth = depth_store.get(symbol)
+            depth = _liveness_bidask_entry(symbol, lot_type)
             stat = stats_store.get(symbol) or {}
             if depth and orderbook_is_fresh(depth, symbol, lot_type):
                 fresh += 1
@@ -1560,9 +1641,8 @@ def _market_subscription_block_reason() -> str | None:
             if bool(state.get("inflight")) or now < float(state.get("next_attempt_at") or 0.0):
                 return f"orderbook_recovery_pending:{recovery_key}"
         for lot_type in ("board_lot", "odd_lot"):
-            depth_store = _depth_store(lot_type)
             for symbol in active_orderbook_watch_symbols(lot_type):
-                depth = depth_store.get(symbol) or {}
+                depth = _liveness_bidask_entry(symbol, lot_type) or {}
                 if not (depth.get("bid_prices") and depth.get("ask_prices")
                         and depth.get("session_epoch") == _session_epoch):
                     return f"orderbook_unconfirmed:{lot_type}:{symbol}"
@@ -1923,10 +2003,12 @@ def init_shioaji():
 
         @api.on_bidask_stk_v1()
         def on_bidask(exchange, bidask):
+            """Record BidAsk into liveness store (all callbacks) and price store (non-simtrade only).
+            bidask_events / odd_bidask_events feed liveness readers (heartbeat, watchdog, health);
+            last_bidasks / last_odd_bidasks feed price and orderbook readers."""
             symbol = bidask.code
             intraday_odd = bool(getattr(bidask, "intraday_odd", False))
             lot_type = "odd_lot" if intraday_odd else "board_lot"
-            depth_store = _depth_store(lot_type)
             stats_store = _stats_store(lot_type)
 
             def to_float_list(values):
@@ -1947,7 +2029,7 @@ def init_shioaji():
             with _state_lock:
                 if callback_epoch != _session_epoch or _process_poisoned:
                     return
-                depth_store[symbol] = {
+                entry = {
                     "symbol": symbol,
                     "bid_prices": bid_prices,
                     "bid_volumes": bid_volumes,
@@ -1962,13 +2044,14 @@ def init_shioaji():
                     "lot_type": lot_type,
                     "session_epoch": callback_epoch,
                 }
+                record_stock_bidask(symbol, entry, lot_type)
                 stat = stats_store.setdefault(symbol, {"event_count": 0})
                 stat["event_count"] = int(stat.get("event_count") or 0) + 1
                 stat["last_event_at"] = received_at
-                stat["last_source_time"] = depth_store[symbol]["timestamp"]
+                stat["last_source_time"] = entry["timestamp"]
                 stat["bid_levels"] = len(bid_prices)
                 stat["ask_levels"] = len(ask_prices)
-                _confirm_orderbook_recovery(symbol, depth_store[symbol], lot_type)
+                _confirm_orderbook_recovery(symbol, entry, lot_type)
 
         register_market_callbacks(api, callback_epoch)
 
@@ -2159,6 +2242,8 @@ def reset_shioaji_connection(reason: str) -> bool:
         last_trade_ticks.clear()
         last_bidasks.clear()
         last_odd_bidasks.clear()
+        bidask_events.clear()
+        odd_bidask_events.clear()
         bidask_stats.clear()
         odd_bidask_stats.clear()
         subscription_recovery.clear()
@@ -2258,9 +2343,8 @@ def _watchdog_once() -> None:
         return
 
     for lot_type, target_symbols in (("board_lot", board_symbols), ("odd_lot", odd_symbols)):
-        depth_store = _depth_store(lot_type)
         for symbol in target_symbols:
-            depth = depth_store.get(symbol)
+            depth = _liveness_bidask_entry(symbol, lot_type)
             bid_prices = list((depth or {}).get("bid_prices") or [])
             ask_prices = list((depth or {}).get("ask_prices") or [])
             if (
@@ -2465,6 +2549,7 @@ def health():
         "cached_ticks": len(last_ticks),
         "cached_bidasks": len(last_bidasks),
         "bidask_event_symbols": len(bidask_stats),
+        **simtrade_bidask_health_fields(),
         "auth_configured": bool(SERVICE_TOKEN),
         "market_hours": market_hours,
         "watchdog_enabled": watchdog_enabled(),
@@ -2819,8 +2904,10 @@ def _orderbook_diagnostic(
     lot_type = normalize_lot_type(lot_type)
     stat = _stats_store(lot_type).get(symbol, {})
     subscription_store = odd_bidask_subscribed if lot_type == "odd_lot" else bidask_subscribed
+    liveness = _bidask_liveness_store(lot_type).get(symbol)
     source_time = orderbook_source_time(depth)
     confirmation_time, confirmation_mode = orderbook_effective_confirmation(depth, symbol, lot_type)
+    liveness_updated_at = liveness.get("updated_at") if liveness else None
     return {
         "status": status,
         "symbol": symbol,
@@ -2828,7 +2915,8 @@ def _orderbook_diagnostic(
         "depth_available": False,
         "message": message,
         "source_time": source_time.isoformat() if source_time else None,
-        "received_at": depth.get("updated_at") if depth else None,
+        "received_at": depth.get("updated_at") if depth else liveness_updated_at,
+        "liveness_updated_at": liveness_updated_at,
         "confirmed_at": confirmation_time.isoformat() if confirmation_time else None,
         "symbol_confirmed_at": (depth or {}).get("confirmed_at") or (depth or {}).get("updated_at"),
         "confirmation_mode": confirmation_mode,
@@ -2846,6 +2934,9 @@ def _orderbook_diagnostic(
         "bidask_event_count": int(stat.get("event_count") or 0),
         "last_bidask_event_at": stat.get("last_event_at"),
         "last_bidask_source_time": stat.get("last_source_time"),
+        "simtrade_active": simtrade_active(symbol, lot_type),
+        "simtrade_only": simtrade_only(symbol, lot_type),
+        "simtrade_bidasks_excluded": simtrade_bidask_excluded_count(symbol, lot_type),
         "session_epoch": _session_epoch,
         "process_poisoned": _process_poisoned,
     }
@@ -2856,6 +2947,8 @@ def _wait_for_fresh_orderbook(symbol: str, lot_type: str) -> dict | None:
     depth_store = _depth_store(lot_type)
     while time.monotonic() < deadline:
         with _state_lock:
+            if simtrade_active(symbol, lot_type) or simtrade_only(symbol, lot_type):
+                return None
             depth = dict(depth_store.get(symbol) or {})
         if depth and orderbook_is_fresh(depth, symbol, lot_type):
             return depth
@@ -2887,6 +2980,23 @@ def _orderbook_payload(
                 message=f"Orderbook watch capacity is {orderbook_watch_capacity(lot_type)}",
                 lot_type=lot_type,
             )
+        is_simtrade_only = simtrade_only(symbol, lot_type)
+        if is_simtrade_only:
+            return 503, _orderbook_diagnostic(
+                symbol,
+                "simtrade_only",
+                depth=None,
+                message="Only simtrade BidAsk callbacks have arrived in this session",
+                lot_type=lot_type,
+            )
+        if simtrade_active(symbol, lot_type):
+            return 503, _orderbook_diagnostic(
+                symbol,
+                "simtrade_active",
+                depth=None,
+                message="Latest BidAsk callback is simtrade (auction/stabilization)",
+                lot_type=lot_type,
+            )
         depth = depth_store.get(symbol)
         complete_session_book = bool(depth and depth.get("bid_prices") and depth.get("ask_prices")
                                      and depth.get("session_epoch") == _session_epoch)
@@ -2897,6 +3007,22 @@ def _orderbook_payload(
                 lot_type,
             )
             depth = _wait_for_fresh_orderbook(symbol, lot_type)
+            if simtrade_only(symbol, lot_type):
+                return 503, _orderbook_diagnostic(
+                    symbol,
+                    "simtrade_only",
+                    depth=None,
+                    message="Only simtrade BidAsk callbacks have arrived in this session",
+                    lot_type=lot_type,
+                )
+            if simtrade_active(symbol, lot_type):
+                return 503, _orderbook_diagnostic(
+                    symbol,
+                    "simtrade_active",
+                    depth=None,
+                    message="Latest BidAsk callback is simtrade (auction/stabilization)",
+                    lot_type=lot_type,
+                )
 
         if not depth:
             return 503, _orderbook_diagnostic(
@@ -2986,6 +3112,7 @@ def _orderbook_payload(
             "updated_at": depth.get("updated_at"),
             "bidask_event_count": int(stat.get("event_count") or 0),
             "last_bidask_event_at": stat.get("last_event_at"),
+            "simtrade_bidasks_excluded": simtrade_bidask_excluded_count(symbol, lot_type),
         }
 
     except Exception as e:
@@ -3029,6 +3156,8 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
     refresh_symbols: list[str] = []
     with _state_lock:
         for symbol in accepted_symbols:
+            if simtrade_active(symbol, lot_type) or simtrade_only(symbol, lot_type):
+                continue
             depth = dict(depth_store.get(symbol) or {})
             if not depth or not orderbook_is_fresh(depth, symbol, lot_type):
                 if not (depth.get("bid_prices") and depth.get("ask_prices")

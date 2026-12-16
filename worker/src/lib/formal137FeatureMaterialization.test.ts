@@ -198,8 +198,12 @@ const strategy0193 = {
   assert.equal(candidates[0].raw_signals.factorSignals.formal137UsSentimentScoreRank, undefined)
   const assessment = assessCandidateAgainstStrategySpecs(candidates[0], [strategy0193])
   assert(
-    assessment.watchPoints.some((point) => point.includes('non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal')),
-    'known neutral sentiment must be reported as non-discriminative rather than missing PIT evidence',
+    !assessment.watchPoints.some((point) => point.includes('non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal')),
+    'board#232: neutral sentiment evaluates as 0.5 midpoint rather than non-discriminative missing source',
+  )
+  assert(
+    !assessment.watchPoints.some((point) => point.includes('missing_feature_ref:us_sentiment_score')),
+    'board#232: neutral sentiment must not report us_sentiment_score as missing',
   )
 }
 

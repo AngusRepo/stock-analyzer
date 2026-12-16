@@ -36,7 +36,7 @@ const FORMER_MATRIX_SQL = `
       FROM strategy_label_matrix_runs_v4 r
      WHERE r.signal_date=? AND r.status='ready' AND r.producer_run_id=?
        AND r.reference_contract_version=?
-       AND r.labeler_version IN (?, ?)
+       AND r.labeler_version IN (?, ?, ?)
      LIMIT 1
 `
 
@@ -55,7 +55,7 @@ const FORMER_MATURE_SQL = `
         FROM strategy_label_matrix_runs_v4 mr
        WHERE signal_date=? AND producer_run_id=? AND status='ready'
          AND (
-           (reference_contract_version=? AND labeler_version IN (?, ?))
+           (reference_contract_version=? AND labeler_version IN (?, ?, ?))
            OR
            (reference_contract_version=? AND labeler_version IN (?, ?))
          )

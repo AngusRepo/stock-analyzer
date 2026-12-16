@@ -13,6 +13,8 @@ from services.validation_governance import (  # noqa: E402
     build_strategy_replay_contract,
     build_validation_packet,
     data_snooping_reality_check,
+    deflated_sharpe_evidence,
+    deflated_sharpe_exact,
     deflated_sharpe_proxy,
     explain_backtest_metrics,
     hansen_spa_reality_check,
@@ -441,3 +443,289 @@ def test_regime_split_reads_backtest_engine_n_trades_and_avg_return():
         "yellow": {"trades": 8, "return": -0.0288},
         "orange": {"trades": 1, "return": -0.0464},
     }
+
+
+def _declared_dsr_fields(
+    declared_total_trials: int = 20,
+    *,
+    distribution: list[float] | None = None,
+    trial_sharpe_count: int | None = None,
+    lineage_declared_total_trials: int | None = None,
+) -> dict:
+    base = _exact_dsr_fields()
+    dist = list(base["trial_sharpe_distribution"]) if distribution is None else list(distribution)
+    finite_dist = [v for v in dist if isinstance(v, (int, float)) and v == v]
+    payload = json.dumps([round(float(value), 12) for value in finite_dist], separators=(",", ":"))
+    lineage = {
+        **base["trial_distribution_lineage"],
+        "payload_checksum": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        "declared_total_trials": (
+            declared_total_trials
+            if lineage_declared_total_trials is None
+            else lineage_declared_total_trials
+        ),
+        "trial_sharpe_count": len(finite_dist) if trial_sharpe_count is None else trial_sharpe_count,
+    }
+    return {
+        "trial_sharpe_distribution": dist,
+        "declared_total_trials": declared_total_trials,
+        "trial_distribution_lineage": lineage,
+    }
+
+
+def test_dsr_exact_t1_legacy_path_unchanged():
+    bt = _mode_b_backtest_with_returns()
+    out = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=bt["trial_sharpe_distribution"],
+        effective_trials=bt["effective_trials"],
+        trial_distribution_lineage=bt["trial_distribution_lineage"],
+    )
+
+    expected = {
+        "method": "deflated_sharpe_bailey_lopez_de_prado_v2",
+        "exact_formula": True,
+        "trial_distribution_lineage_valid": True,
+        "trial_distribution_artifact_id": "trial-sharpe-distribution-2026-08-24",
+        "trial_distribution_checksum": "cf63485f41aeef8b26535fd45462aa5a81cb42f8bcea8091db43e439510a2286",
+        "trial_distribution_count": 8,
+        "effective_trials": 8,
+        "sample_count": 120,
+        "status": "PASS",
+        "passed": True,
+        "reason": "ok",
+        "raw_sharpe": 0.89122,
+        "benchmark_sharpe": 0.121974,
+        "probability": 1.0,
+        "min_probability": 0.7,
+        "skew": -0.636666,
+        "kurtosis": 1.712391,
+    }
+    assert out == expected
+    assert set(out.keys()) == set(expected.keys())
+    for new_key in ("trial_count_source", "declared_total_trials", "trials_without_sr"):
+        assert new_key not in out
+
+
+def test_dsr_exact_t2_declared_total_trials_passes():
+    bt = _mode_b_backtest_with_returns()
+    fields = _declared_dsr_fields(20)
+    out = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+        declared_total_trials=fields["declared_total_trials"],
+        trial_distribution_lineage=fields["trial_distribution_lineage"],
+    )
+
+    assert out["status"] == "PASS"
+    assert out["passed"] is True
+    assert out["reason"] == "ok"
+    assert out["method"] == "deflated_sharpe_bailey_lopez_de_prado_v2"
+    assert out["benchmark_sharpe"] == 0.150575
+    assert out["effective_trials"] == 20
+    assert out["declared_total_trials"] == 20
+    assert out["trials_without_sr"] == 12
+    assert out["trial_count_source"] == "declared_total_trials"
+    assert out["trial_distribution_lineage_valid"] is True
+
+
+def test_dsr_exact_t3_larger_declared_n_is_more_conservative():
+    bt = _mode_b_backtest_with_returns()
+    legacy = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=bt["trial_sharpe_distribution"],
+        effective_trials=8,
+        trial_distribution_lineage=bt["trial_distribution_lineage"],
+    )
+    fields_20 = _declared_dsr_fields(20)
+    out_20 = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=fields_20["trial_sharpe_distribution"],
+        declared_total_trials=20,
+        trial_distribution_lineage=fields_20["trial_distribution_lineage"],
+    )
+    fields_15344 = _declared_dsr_fields(15344)
+    out_15344 = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=fields_15344["trial_sharpe_distribution"],
+        declared_total_trials=15344,
+        trial_distribution_lineage=fields_15344["trial_distribution_lineage"],
+    )
+
+    assert out_20["benchmark_sharpe"] > legacy["benchmark_sharpe"]
+    assert out_15344["benchmark_sharpe"] == 0.284185
+    assert out_15344["benchmark_sharpe"] > out_20["benchmark_sharpe"]
+    assert out_15344["trials_without_sr"] == 15344 - 8
+
+
+def test_dsr_exact_t4_declared_total_trials_failure_reasons():
+    bt = _mode_b_backtest_with_returns()
+    returns = bt["return_series"]
+    fields = _declared_dsr_fields(20)
+
+    # (a) return_series_lt_5
+    out_a = deflated_sharpe_exact(
+        returns[:4],
+        trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+        declared_total_trials=20,
+        trial_distribution_lineage=fields["trial_distribution_lineage"],
+    )
+    assert out_a["status"] == "FAIL"
+    assert out_a["passed"] is False
+    assert out_a["probability"] == 0.0
+    assert out_a["reason"] == "return_series_lt_5"
+
+    # (b) effective_trials and declared_total_trials both set
+    out_b = deflated_sharpe_exact(
+        returns,
+        trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+        effective_trials=8,
+        declared_total_trials=20,
+        trial_distribution_lineage=fields["trial_distribution_lineage"],
+    )
+    assert out_b["status"] == "FAIL"
+    assert out_b["passed"] is False
+    assert out_b["probability"] == 0.0
+    assert out_b["reason"] == "effective_trials_and_declared_total_trials_both_set"
+
+    # (c) invalid declared_total_trials values
+    for invalid_n in (True, False, 2.5, "abc", 0, -3, float("nan"), float("inf")):
+        out_c = deflated_sharpe_exact(
+            returns,
+            trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+            declared_total_trials=invalid_n,
+            trial_distribution_lineage=fields["trial_distribution_lineage"],
+        )
+        assert out_c["status"] == "FAIL"
+        assert out_c["passed"] is False
+        assert out_c["probability"] == 0.0
+        assert out_c["reason"] == "declared_total_trials_invalid"
+
+    # (d) N < 2 or len(trial_sharpes) < 2
+    fields_n1 = _declared_dsr_fields(1)
+    out_d1 = deflated_sharpe_exact(
+        returns,
+        trial_sharpe_distribution=fields_n1["trial_sharpe_distribution"],
+        declared_total_trials=1,
+        trial_distribution_lineage=fields_n1["trial_distribution_lineage"],
+    )
+    assert out_d1["status"] == "FAIL"
+    assert out_d1["reason"] == "immutable_trial_sharpe_distribution_missing_or_invalid"
+
+    fields_short = _declared_dsr_fields(20, distribution=[0.05])
+    out_d2 = deflated_sharpe_exact(
+        returns,
+        trial_sharpe_distribution=fields_short["trial_sharpe_distribution"],
+        declared_total_trials=20,
+        trial_distribution_lineage=fields_short["trial_distribution_lineage"],
+    )
+    assert out_d2["status"] == "FAIL"
+    assert out_d2["reason"] == "immutable_trial_sharpe_distribution_missing_or_invalid"
+
+    # (e) declared_total_trials < len(trial_sharpes)
+    fields_e = _declared_dsr_fields(7)
+    out_e = deflated_sharpe_exact(
+        returns,
+        trial_sharpe_distribution=fields_e["trial_sharpe_distribution"],
+        declared_total_trials=7,
+        trial_distribution_lineage=fields_e["trial_distribution_lineage"],
+    )
+    assert out_e["status"] == "FAIL"
+    assert out_e["passed"] is False
+    assert out_e["probability"] == 0.0
+    assert out_e["reason"] == "declared_total_trials_lt_trial_sharpe_count"
+
+    # (f) base lineage invalid (bad checksum / pit_fenced=False)
+    bad_lineage = {**fields["trial_distribution_lineage"], "pit_fenced": False}
+    out_f = deflated_sharpe_exact(
+        returns,
+        trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+        declared_total_trials=20,
+        trial_distribution_lineage=bad_lineage,
+    )
+    assert out_f["status"] == "FAIL"
+    assert out_f["reason"] == "trial_distribution_lineage_missing_or_checksum_mismatch"
+    assert out_f["trial_distribution_lineage_valid"] is False
+
+    # (g) declared_total_trials lineage mismatch: missing key, N mismatch, trial_sharpe_count mismatch
+    lineage_missing_n = dict(fields["trial_distribution_lineage"])
+    del lineage_missing_n["declared_total_trials"]
+    lineage_missing_count = dict(fields["trial_distribution_lineage"])
+    del lineage_missing_count["trial_sharpe_count"]
+    lineage_wrong_n = {**fields["trial_distribution_lineage"], "declared_total_trials": 19}
+    lineage_wrong_count = {**fields["trial_distribution_lineage"], "trial_sharpe_count": 7}
+
+    for lineage_case in (lineage_missing_n, lineage_missing_count, lineage_wrong_n, lineage_wrong_count):
+        out_g = deflated_sharpe_exact(
+            returns,
+            trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+            declared_total_trials=20,
+            trial_distribution_lineage=lineage_case,
+        )
+        assert out_g["status"] == "FAIL"
+        assert out_g["passed"] is False
+        assert out_g["probability"] == 0.0
+        assert out_g["reason"] == "declared_total_trials_lineage_mismatch"
+        assert out_g["trial_distribution_lineage_valid"] is False
+
+
+def test_dsr_exact_t5_silent_nan_drop_caught_by_trial_sharpe_count():
+    bt = _mode_b_backtest_with_returns()
+    raw_dist = [*bt["trial_sharpe_distribution"], float("nan")]
+    fields = _declared_dsr_fields(20, distribution=raw_dist, trial_sharpe_count=len(raw_dist))
+
+    out = deflated_sharpe_exact(
+        bt["return_series"],
+        trial_sharpe_distribution=fields["trial_sharpe_distribution"],
+        declared_total_trials=20,
+        trial_distribution_lineage=fields["trial_distribution_lineage"],
+    )
+    assert out["status"] == "FAIL"
+    assert out["passed"] is False
+    assert out["reason"] == "declared_total_trials_lineage_mismatch"
+    assert out["trial_distribution_lineage_valid"] is False
+
+
+def test_dsr_evidence_t6_forwards_declared_total_trials_and_ignores_total_trials():
+    bt = _mode_b_backtest_with_returns()
+    legacy_out = deflated_sharpe_evidence(bt)
+    optuna_like_out = deflated_sharpe_evidence({**bt, "total_trials": 20})
+    assert optuna_like_out == legacy_out
+    assert "trial_count_source" not in optuna_like_out
+
+    declared_bt = {
+        **bt,
+        **_declared_dsr_fields(20),
+    }
+    del declared_bt["effective_trials"]
+    declared_out = deflated_sharpe_evidence(declared_bt)
+    assert declared_out["status"] == "PASS"
+    assert declared_out["benchmark_sharpe"] == 0.150575
+    assert declared_out["effective_trials"] == 20
+    assert declared_out["trials_without_sr"] == 12
+    assert declared_out["trial_count_source"] == "declared_total_trials"
+
+
+def test_validation_packet_t7_passes_dsr_gate_with_declared_total_trials():
+    backtest = {
+        **_promotion_grade_backtest(),
+        **_declared_dsr_fields(20),
+    }
+    del backtest["effective_trials"]
+
+    packet = build_validation_packet(
+        source="promotion_gate",
+        backtest=backtest,
+        monte_carlo=_monte_carlo(),
+        pbo=_pbo(),
+        data_snooping=_data_snooping_pass(),
+        walk_forward={"passed": True, "windows": 6},
+    )
+    dsr_gate = next(g for g in packet["gates"] if g["name"] == "deflated_sharpe")
+
+    assert dsr_gate["status"] == "PASS"
+    assert dsr_gate["passed"] is True
+    assert dsr_gate["evidence"]["trial_count_source"] == "declared_total_trials"
+    assert dsr_gate["evidence"]["benchmark_sharpe"] == 0.150575
+    assert dsr_gate["evidence"]["trial_distribution_lineage_valid"] is True
+    assert packet["decision"] == "PASS"

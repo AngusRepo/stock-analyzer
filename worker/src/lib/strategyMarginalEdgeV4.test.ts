@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { test } from 'node:test'
 import {
   STRATEGY_REPLACEMENT_POLICY_V7,
   applyHolmCorrectionV7,
@@ -12,6 +13,7 @@ import {
   evaluatePairedStrategyReplacementsV7,
   evaluateStrategyMarginalEdgesV4,
   evaluateStrategyPortfolioEdgeV4,
+  refreshStrategyMarginalEdgeV4,
   type OutcomeCell,
 } from './strategyMarginalEdgeV4'
 
@@ -218,14 +220,22 @@ assert.equal(fullFamily.holmFamilySize, 3, 'failed or missing candidates must no
 assert.equal(fullFamily.proposals[0].holmCriticalAlpha, 0.05 / 3)
 const source = fs.readFileSync('src/lib/strategyMarginalEdgeV4.ts', 'utf8')
 const orchestratorSource = fs.readFileSync('src/lib/updateOrchestrator.ts', 'utf8')
+const strategyLearningSource = fs.readFileSync('src/lib/strategyLearning.ts', 'utf8')
 assert.match(source, /canonicalRunIds\?: Record<string, string>/)
 assert.match(source, /loadStrategyMarginalEdgeSource\(db, asOfDate, startDate, options\.canonicalRunIds,/)
 assert.match(source, /Object\.entries\(canonicalRunIds \?\? \{\}\)/)
 assert.match(source, /m\.signal_date=\?[\s\S]*m\.producer_run_id=\?/)
 assert.doesNotMatch(source, /canonicalOwnerClause/)
-assert.match(
+// Card #656 PR-B: marginal_edge runs in post-close Window C (strategyLearning.ts), not in evening mature-evidence.
+assert.doesNotMatch(
   orchestratorSource,
-  /refreshStrategyMarginalEdgeV4\(learningDb, asOfDate, \{ canonicalRunIds \}\)/,
+  /refreshStrategyMarginalEdgeV4/,
+  'evening mature-evidence orchestrator must not duplicate refreshStrategyMarginalEdgeV4',
+)
+assert.match(
+  strategyLearningSource,
+  /refreshStrategyMarginalEdgeV4\(db, date, \{[\s\S]*canonicalRunIds/,
+  'Window C strategyLearning finalizer must remain the owner of refreshStrategyMarginalEdgeV4',
 )
 assert.match(
   source,
@@ -315,5 +325,240 @@ assert(evaluateAbsoluteMeanEwcV7(slowCycle).lcb95Hac! <= 0, 'EWC must not pass a
   assert.equal(proposal.hacLag, 4)
   assert.equal(matureV7.globalPaired.hacLag, 4)
 }
+
+// Card #656 PR-B (b): Idempotent shadow short-circuit with full child-table completeness verification.
+test('refreshStrategyMarginalEdgeV4 shadow short-circuit requires complete child tables and self-heals partial writes', async () => {
+  const shadowRunCells = cells.slice()
+  const canonicalRunIds = Object.fromEntries(
+    [...new Set(shadowRunCells.map((row) => row.signal_date))].map((d) => [d, `run-${d}`]),
+  )
+  const asOfDate = '2026-07-20'
+
+  type RunRow = {
+    run_id: string
+    status: string
+    error_code: string | null
+    strategy_count: number
+    eligible_strategy_count: number
+    sample_dates: number
+    evidence_json: string
+  }
+
+  class ShadowFakeD1 {
+    runs = new Map<string, RunRow>()
+    edgeRows = new Map<string, Map<string, unknown>>()
+    dateRows = new Map<string, Map<string, unknown>>()
+    decisionRows = new Map<string, Map<string, unknown>>()
+    headRunId: string | null = null
+    writes = 0
+
+    prepare(sql: string) {
+      const normalized = sql.replace(/\s+/g, ' ').trim()
+      let args: unknown[] = []
+      const execWrite = () => {
+        this.writes += 1
+        if (normalized.startsWith('INSERT INTO strategy_marginal_edge_runs_v4')) {
+          const [runId, , status, strategyCount, eligibleStrategyCount, sampleDates, evidenceJson] = args as [
+            string, string, string, number, number, number, string,
+          ]
+          this.runs.set(runId, {
+            run_id: runId,
+            status,
+            error_code: null,
+            strategy_count: strategyCount,
+            eligible_strategy_count: eligibleStrategyCount,
+            sample_dates: sampleDates,
+            evidence_json: evidenceJson,
+          })
+          return { meta: { changes: 1 } }
+        }
+        if (normalized.startsWith('INSERT INTO strategy_marginal_edge_v4')) {
+          const [runId, , strategyId, strategyVersion] = args as [string, string, string, string]
+          if (!this.edgeRows.has(runId)) this.edgeRows.set(runId, new Map())
+          this.edgeRows.get(runId)!.set(`${strategyId}|${strategyVersion}`, true)
+          return { meta: { changes: 1 } }
+        }
+        if (normalized.startsWith('INSERT INTO strategy_marginal_edge_dates_v4')) {
+          const [runId, signalDate] = args as [string, string]
+          if (!this.dateRows.has(runId)) this.dateRows.set(runId, new Map())
+          this.dateRows.get(runId)!.set(signalDate, true)
+          return { meta: { changes: 1 } }
+        }
+        if (normalized.startsWith('INSERT INTO strategy_replacement_decisions_v5')) {
+          const [, runId, , , candId, candVer, incId, incVer] = args as [
+            string, string, string, string, string, string, string, string,
+          ]
+          if (!this.decisionRows.has(runId)) this.decisionRows.set(runId, new Map())
+          this.decisionRows.get(runId)!.set(`${candId}|${candVer}->${incId}|${incVer}`, true)
+          return { meta: { changes: 1 } }
+        }
+        if (normalized.startsWith('UPDATE strategy_marginal_edge_runs_v4 SET status=\'failed\'')) {
+          const [errCode, runId] = args as [string, string]
+          const row = this.runs.get(runId)
+          if (row) {
+            row.status = 'failed'
+            row.error_code = errCode
+          }
+          return { meta: { changes: 1 } }
+        }
+        throw new Error(`unexpected write SQL: ${normalized}`)
+      }
+      const stmt = {
+        bind: (...values: unknown[]) => {
+          args = values
+          return stmt
+        },
+        run: async () => execWrite(),
+        first: async () => {
+          if (normalized.includes('FROM strategy_marginal_edge_head_v4')) {
+            return this.headRunId ? { run_id: this.headRunId } : null
+          }
+          if (normalized.includes('FROM strategy_replacement_authority_v1')) {
+            return { owner: 'original_paired_daily_nav' }
+          }
+          if (normalized.includes('FROM strategy_atomic_nav_adoptions_v1')) return null
+          if (normalized.includes('FROM sqlite_master')) return { cnt: 0 }
+          if (normalized.includes('FROM strategy_marginal_edge_runs_v4')) {
+            return this.runs.get(String(args[0])) ?? null
+          }
+          if (normalized.includes('SELECT COUNT(*) AS cnt FROM strategy_marginal_edge_v4')) {
+            return { cnt: this.edgeRows.get(String(args[0]))?.size ?? 0 }
+          }
+          if (normalized.includes('SELECT COUNT(*) AS cnt FROM strategy_marginal_edge_dates_v4')) {
+            return { cnt: this.dateRows.get(String(args[0]))?.size ?? 0 }
+          }
+          if (normalized.includes('SELECT COUNT(*) AS cnt FROM strategy_replacement_decisions_v5')) {
+            return { cnt: this.decisionRows.get(String(args[0]))?.size ?? 0 }
+          }
+          throw new Error(`unexpected first SQL: ${normalized}`)
+        },
+        all: async () => {
+          if (normalized.includes('FROM strategy_label_matrix_v4')) {
+            const signalDate = String(args[args.length - 7])
+            const cursorSym = String(args[args.length - 4])
+            const cursorId = String(args[args.length - 3])
+            const cursorVer = String(args[args.length - 2])
+            const limit = Number(args[args.length - 1])
+            const matching = shadowRunCells
+              .filter((row) => row.signal_date === signalDate)
+              .sort((a, b) => (
+                a.symbol.localeCompare(b.symbol)
+                || a.strategy_id.localeCompare(b.strategy_id)
+                || a.strategy_version.localeCompare(b.strategy_version)
+              ))
+              .filter((row) => (
+                `${row.symbol}\0${row.strategy_id}\0${row.strategy_version}`
+                > `${cursorSym}\0${cursorId}\0${cursorVer}`
+              ))
+              .slice(0, limit)
+            return { results: matching }
+          }
+          if (normalized.includes("status='active' AND promotion_status='production'")) {
+            return { results: [{ strategy_id: 'B', version: 'v1' }] }
+          }
+          if (normalized.includes("status IN ('active','candidate')")) {
+            return { results: [{ strategy_id: 'A', version: 'v1' }, { strategy_id: 'B', version: 'v1' }] }
+          }
+          if (normalized.includes('FROM strategy_marginal_edge_v4')) {
+            return { results: [] }
+          }
+          throw new Error(`unexpected all SQL: ${normalized}`)
+        },
+        _execWrite: execWrite,
+      }
+      return stmt
+    }
+
+    async batch(statements: Array<{ _execWrite: () => unknown }>) {
+      return statements.map((stmt) => stmt._execWrite())
+    }
+  }
+
+  const db = new ShadowFakeD1()
+  // 1) First shadow run persists header + strategy rows + date rows + replacement decision rows.
+  const first = await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.equal(first.status, 'shadow')
+  assert.equal(first.sampleDates, 12)
+  assert.ok(db.writes > 0, 'initial shadow run must persist to D1')
+  assert.equal(db.edgeRows.get(first.runId)?.size, 2)
+  assert.equal(db.dateRows.get(first.runId)?.size, 12)
+  assert.equal(db.decisionRows.get(first.runId)?.size, 1)
+
+  // 2) Second identical shadow run short-circuits with ZERO D1 writes.
+  db.writes = 0
+  const second = await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.deepEqual(second, first)
+  assert.equal(db.writes, 0, 'complete identical shadow run must short-circuit with zero writes')
+
+  // 3) Partial write: missing 1 row in strategy_marginal_edge_dates_v4 must NOT short-circuit and must self-heal.
+  const firstDateKey = [...db.dateRows.get(first.runId)!.keys()][0]
+  db.dateRows.get(first.runId)!.delete(firstDateKey)
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.ok(db.writes > 0, 'partial _dates_v4 run must fall through and repair')
+  assert.equal(db.dateRows.get(first.runId)?.size, 12)
+
+  // 4) Partial write: missing 1 row in strategy_marginal_edge_v4 must NOT short-circuit and must self-heal.
+  db.edgeRows.get(first.runId)!.delete('A|v1')
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.ok(db.writes > 0, 'partial _v4 strategy run must fall through and repair')
+  assert.equal(db.edgeRows.get(first.runId)?.size, 2)
+
+  // 5) Partial write: missing 1 row in strategy_replacement_decisions_v5 must NOT short-circuit and must self-heal.
+  db.decisionRows.get(first.runId)!.clear()
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.ok(db.writes > 0, 'partial _decisions_v5 run must fall through and repair')
+  assert.equal(db.decisionRows.get(first.runId)?.size, 1)
+
+  // 6) Non-null error_code on existing shadow row must NOT short-circuit and must clear error_code.
+  db.runs.get(first.runId)!.error_code = 'previous_partial_failure'
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.ok(db.writes > 0, 'run with error_code must fall through and repair')
+  assert.equal(db.runs.get(first.runId)!.error_code, null)
+
+  // 7) Changing production champion head updates champion_run_id metadata instead of returning stale shadow evidence.
+  db.headRunId = 'champion-run-new'
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.ok(db.writes > 0, 'champion head change must bypass shadow short-circuit')
+  db.writes = 0
+  await refreshStrategyMarginalEdgeV4(db as any, asOfDate, {
+    canonicalRunIds,
+    allowPromotion: false,
+    pagePauseMs: 0,
+  })
+  assert.equal(db.writes, 0, 'repeat shadow run with updated champion head short-circuits cleanly')
+})
 
 console.log('strategyMarginalEdgeV4 tests passed')

@@ -1317,6 +1317,61 @@ export async function refreshStrategyMarginalEdgeV4(
     ? 'promoted'
     : 'shadow'
   const sampleDates = candidateDates.length
+  const replacementOwner = navOwnsRegistry ? 'original_paired_daily_nav' : 'legacy_atomic_v7'
+  if (status === 'shadow') {
+    const existingShadow = await db.prepare(`
+      SELECT status, error_code, strategy_count, eligible_strategy_count, sample_dates, evidence_json
+        FROM strategy_marginal_edge_runs_v4
+       WHERE run_id=?
+    `).bind(runId).first<{
+      status?: string | null
+      error_code?: string | null
+      strategy_count?: number | string | null
+      eligible_strategy_count?: number | string | null
+      sample_dates?: number | string | null
+      evidence_json?: string | null
+    }>()
+    let metadataMatches = false
+    if (
+      existingShadow?.status === 'shadow'
+      && (existingShadow.error_code == null || String(existingShadow.error_code) === '')
+      && Number(existingShadow.strategy_count) === edges.length
+      && Number(existingShadow.eligible_strategy_count) === replacement.accepted.length
+      && Number(existingShadow.sample_dates) === sampleDates
+    ) {
+      try {
+        const parsed = existingShadow.evidence_json ? JSON.parse(existingShadow.evidence_json) : null
+        metadataMatches = Boolean(
+          parsed
+          && parsed.replacement_owner === replacementOwner
+          && parsed.promotion_gates?.promotion_allowed_for_business_date === promotionAllowed
+          && (parsed.champion_comparison?.champion_run_id ?? null) === (previousHead?.run_id ?? null),
+        )
+      } catch {
+        metadataMatches = false
+      }
+    }
+    if (metadataMatches) {
+      const expectedReplacementCount = new Set(
+        replacement.proposals.map((proposal) => `${proposal.candidateKey}|${proposal.incumbentKey}`),
+      ).size
+      const [edgeCountRow, dateCountRow, decisionCountRow] = await Promise.all([
+        db.prepare('SELECT COUNT(*) AS cnt FROM strategy_marginal_edge_v4 WHERE run_id=?')
+          .bind(runId).first<{ cnt?: number | string | null }>(),
+        db.prepare('SELECT COUNT(*) AS cnt FROM strategy_marginal_edge_dates_v4 WHERE run_id=?')
+          .bind(runId).first<{ cnt?: number | string | null }>(),
+        db.prepare('SELECT COUNT(*) AS cnt FROM strategy_replacement_decisions_v5 WHERE run_id=?')
+          .bind(runId).first<{ cnt?: number | string | null }>(),
+      ])
+      if (
+        Number(edgeCountRow?.cnt) === edges.length
+        && Number(dateCountRow?.cnt) === sampleDates
+        && Number(decisionCountRow?.cnt) === expectedReplacementCount
+      ) {
+        return { runId, status: 'shadow', sampleDates, eligibleStrategies: eligible.length }
+      }
+    }
+  }
   const candidateQuality = eligible.reduce((sum, row) => sum + row.productionWeightRaw, 0)
 
   await db.prepare(`

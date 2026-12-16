@@ -955,6 +955,12 @@ def policy_grants(source_grant, packets):
             'activation_checksums': [digest(p['activation']) for p in packets[:count]]}
         grant['approval_checksum'] = digest({k: v for k, v in grant.items() if k != 'approval_checksum'})
         grants.append(grant)
+    # verify_active_approval finds the live step by runtime identity, so S and P1..Pn must each
+    # have their own; a packet that leaves the identity unchanged is a no-op step and is refused.
+    from services.active8_paper_admission import runtime_configuration_identity
+    identities = [digest(runtime_configuration_identity(g['configuration'])) for g in (source_grant, *grants)]
+    if len(set(identities)) != len(identities):
+        raise _fail('policy_grant_identity_not_distinct')
     return grants
 
 

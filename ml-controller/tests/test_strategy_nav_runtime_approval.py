@@ -19,6 +19,18 @@ def seal(value):
     return value
 
 
+def _serve_kv(monkeypatch, values):
+    """Mock KV and the live execution configuration it yields (trading/risk from KV, rest from S)."""
+    from services import active8_nav_adoption, kv_client
+    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    def live():
+        config = deepcopy(values['source-test']['configuration'])
+        config['trading_config'] = deepcopy(values['trading:config'])
+        config['risk_config'] = deepcopy(values['trading:risk_config'])
+        return config
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration', live)
+
+
 @pytest.fixture
 def source_grant(native_runner, monkeypatch):
     monkeypatch.setenv('NATIVE_PAPER_RUNNER', str(native_runner))
@@ -148,8 +160,9 @@ def test_staged_policy_grant_does_not_activate_until_config_changes(source_grant
         if path.name=='native_execution_behavior_release.json' else read(path,*a,**kw))
     values={paper.KEY:None if active_policy=='revoked' else admission,
         'source-test':source,'policy-test':candidate,
-        'trading:config':(candidate if active_policy=='new' else source)['configuration']['trading_config']}
-    monkeypatch.setattr(kv_client,'get_json',lambda key,**kwargs:deepcopy(values.get(key)))
+        'trading:config':(candidate if active_policy=='new' else source)['configuration']['trading_config'],
+        'trading:risk_config':source['configuration']['risk_config']}
+    _serve_kv(monkeypatch, values)
     if active_policy=='revoked':
         with pytest.raises(RuntimeError,match='revoked'):
             paper.verify_active_approval(admission)
@@ -328,7 +341,7 @@ def test_staged_policy_v2_grant_switches_only_after_both_kv_writes(source_grant,
     risk = (source if written == 'none' else candidate)['configuration']['risk_config']
     values = {paper.KEY: admission, 'source-test': source, 'policy-test': candidate,
               'trading:config': trading, 'trading:risk_config': risk}
-    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    _serve_kv(monkeypatch, values)
     assert paper.verify_active_approval(admission) == (candidate if written == 'both' else source)
 
 
@@ -345,7 +358,7 @@ def test_staged_policy_chain_selects_the_grant_matching_kv(source_grant, monkeyp
     risk = expected['configuration']['risk_config']
     values = {paper.KEY: admission, 'source-test': source, 'policy-1': grants[0], 'policy-2': grants[1],
               'trading:config': trading, 'trading:risk_config': risk}
-    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    _serve_kv(monkeypatch, values)
     assert paper.verify_active_approval(admission) == expected
 
 
@@ -464,7 +477,7 @@ def test_risk_only_grant_is_not_active_until_the_risk_write_lands(source_grant, 
     values = {paper.KEY: admission, 'source-test': source, 'policy-test': candidate,
               'trading:config': source['configuration']['trading_config'],
               'trading:risk_config': granted['configuration']['risk_config']}
-    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    _serve_kv(monkeypatch, values)
     assert paper.verify_active_approval(admission) == granted
 
 
@@ -597,7 +610,7 @@ def test_staged_opb_v3_grant_is_active_only_after_the_trading_config_write(sourc
     values = {paper.KEY: admission, 'source-test': source, 'policy-test': p1,
               'trading:config': granted['configuration']['trading_config'],
               'trading:risk_config': source['configuration']['risk_config']}
-    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    _serve_kv(monkeypatch, values)
     assert paper.verify_active_approval(admission) == granted
 
 
@@ -605,13 +618,22 @@ def test_staged_opb_v3_grant_is_active_only_after_the_trading_config_write(sourc
 OPB_CHAIN_INVALID = 'l4_execution_policy_activation_invalid'
 
 
-def _opb_restage(source, manifest, packets):
-    """Release with this chain: manifest + S re-sealed, P1..Pn derived exactly as policy_grants does."""
+def _opb_restage(source, manifest, packets, *, forged=False):
+    """Release with this chain: manifest + S re-sealed, P1..Pn derived exactly as policy_grants does.
+
+    forged: the grants a forger builds without policy_grants' distinct-identity refusal, so the
+    runtime validator is still exercised on its own."""
+    from services import active8_paper_admission
     from services.l4_policy_activation import policy_grants
     manifest['policy_activations'] = [p['activation'] for p in packets]
     source['approved_strategy_nav_source_change']['release_manifest_checksum'] = digest(manifest)
     seal(source)
-    return policy_grants(source, packets)
+    if not forged:
+        return policy_grants(source, packets)
+    with pytest.MonkeyPatch.context() as mp:
+        counter = iter(range(10 ** 6))
+        mp.setattr(active8_paper_admission, 'runtime_configuration_identity', lambda c: next(counter))
+        return policy_grants(source, packets)
 
 
 def _opb_attack_world(source_grant):
@@ -640,7 +662,9 @@ def test_second_opb_link_after_v3_is_refused(source_grant):
 
 def test_same_opb_link_twice_is_refused(source_grant):
     admission, source, manifest, s, pk = _opb_attack_world(source_grant)
-    p1, p2 = _opb_restage(source, manifest, [pk, deepcopy(pk)])
+    with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+        _opb_restage(deepcopy(source), deepcopy(manifest), [pk, deepcopy(pk)])
+    p1, p2 = _opb_restage(source, manifest, [pk, deepcopy(pk)], forged=True)
     with pytest.raises(RuntimeError, match=OPB_CHAIN_INVALID):
         validate_runtime_approval(p2, admission, now=CLOCK)
 
@@ -719,8 +743,11 @@ def test_mixing_the_v1_execution_activation_into_an_opb_chain_is_refused(source_
     admission, source, manifest, s, pk = _opb_attack_world(source_grant)
     v1 = {'schema_version': 'l4-execution-policy-activation-v1', 'scope': 'paper', 'maturity_transfer': False,
           'account_reset': False}
-    p1, p2 = _opb_restage(source, manifest, [pk, {'activation': v1, 'next_merged_config': pk['next_merged_config'],
-                                             'next_risk_config': pk['next_risk_config']}])
+    mixed = [pk, {'activation': v1, 'next_merged_config': pk['next_merged_config'],
+                  'next_risk_config': pk['next_risk_config']}]
+    with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+        _opb_restage(deepcopy(source), deepcopy(manifest), deepcopy(mixed))
+    p1, p2 = _opb_restage(source, manifest, mixed, forged=True)
     with pytest.raises(RuntimeError, match=OPB_CHAIN_INVALID):
         validate_runtime_approval(p2, admission, now=CLOCK)
 
@@ -781,3 +808,60 @@ def test_circuit_scales_link_policy_chain_passes_runtime_approval(source_grant):
     assert validate_runtime_approval(p1, admission, now=CLOCK) == p1
     assert 'lossStreak' not in p1['configuration']['trading_config']['circuit']['positionScales']
     assert p1['configuration']['trading_config']['circuit']['lossGuard'] == loss_guard
+
+
+def _same_policy_chain(source_grant):
+    """P1 moves the policy; P2 drops a circuit field and P3 edits adaptive meta, both keeping it (12/16)."""
+    admission, source, _ = source_grant
+    policy = {'version': 'l4-policy-v2', 'opb': {'arms': 5}}
+    def step(prior, edit):
+        config = deepcopy(prior['configuration'])
+        edit(config)
+        return seal({**deepcopy(prior), 'configuration': config, 'prior_runtime_approval': deepcopy(prior),
+                     'approved_l4_execution_policy_change': {'policy': 'synthetic'}})
+    p1 = step(source, lambda c: c['trading_config'].update(l4Distribution=deepcopy(policy),
+                                                           circuit={'deadField': .04}))
+    p2 = step(p1, lambda c: c['trading_config'].update(circuit={}))
+    p3 = step(p2, lambda c: c['native_execution_policy']['frozen_kv'].update(meta='edited'))
+    return admission, source, [p1, p2, p3]
+
+
+@pytest.mark.parametrize('state', ['source', 'P1', 'P2', 'P3'])
+def test_same_policy_chain_selects_the_step_by_runtime_identity(source_grant, monkeypatch, state):
+    """Steps that keep the policy and risk are told apart by the full runtime identity, not the first match."""
+    from services import active8_paper_admission as paper, active8_nav_adoption, kv_client
+    admission, source, grants = _same_policy_chain(source_grant)
+    read = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: json.dumps({
+        'runtime_admission': 'source-test', 'policy_runtime_admissions': ['policy-1', 'policy-2', 'policy-3']})
+        if path.name == 'native_execution_behavior_release.json' else read(path, *a, **kw))
+    expected = {'source': source, 'P1': grants[0], 'P2': grants[1], 'P3': grants[2]}[state]
+    # At "source" KV already carries the P1 policy (written first), so all three steps match by policy.
+    trading = (grants[0] if state == 'source' else expected)['configuration']['trading_config']
+    values = {paper.KEY: admission, 'source-test': source, 'policy-1': grants[0], 'policy-2': grants[1],
+              'policy-3': grants[2], 'trading:config': trading,
+              'trading:risk_config': expected['configuration']['risk_config']}
+    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration',
+                        lambda: deepcopy(expected['configuration']))
+    monkeypatch.setattr(paper, 'validate_runtime_approval', lambda runtime, adm, now=None: runtime)
+    assert paper.verify_active_approval(admission) == expected
+
+
+def test_same_policy_chain_with_two_identical_steps_fails_closed(source_grant, monkeypatch):
+    from services import active8_paper_admission as paper, active8_nav_adoption, kv_client
+    admission, source, grants = _same_policy_chain(source_grant)
+    twin = seal({**deepcopy(grants[1]), 'source_reference': 'private synthetic twin'})
+    read = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: json.dumps({
+        'runtime_admission': 'source-test', 'policy_runtime_admissions': ['policy-2', 'policy-twin']})
+        if path.name == 'native_execution_behavior_release.json' else read(path, *a, **kw))
+    values = {paper.KEY: admission, 'source-test': source, 'policy-2': grants[1], 'policy-twin': twin,
+              'trading:config': grants[1]['configuration']['trading_config'],
+              'trading:risk_config': grants[1]['configuration']['risk_config']}
+    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration',
+                        lambda: deepcopy(grants[1]['configuration']))
+    monkeypatch.setattr(paper, 'validate_runtime_approval', lambda runtime, adm, now=None: runtime)
+    with pytest.raises(RuntimeError, match='active8_policy_grant_identity_ambiguous'):
+        paper.verify_active_approval(admission)

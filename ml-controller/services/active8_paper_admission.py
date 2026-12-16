@@ -391,29 +391,21 @@ def verify_active_approval(admission, *, now=None):
     behavior = json.loads(Path(__file__).with_name('native_execution_behavior_release.json').read_text())
     runtime = kv_client.get_json(behavior['runtime_admission'], default=None, strict=True)
     from services.l4_policy_activation import policy_keys
-    raw = None
-    for policy_key in policy_keys(behavior):
-        candidate = kv_client.get_json(policy_key, default=None, strict=True)
-        if candidate is not None and candidate.get('approved_l4_execution_policy_change') is not None:
-            # A staged grant does not switch an in-flight/old configuration.
-            # Unknown drift still fails verify_serving_configuration below.
-            if raw is None:
-                raw = kv_client.get_json('trading:config', default=None, strict=True) or {}
-            current_policy = raw.get('l4Distribution')
-            target_policy = candidate.get('configuration', {}).get('trading_config', {}).get('l4Distribution')
-            switched = target_policy is not None and digest(current_policy) == digest(target_policy)
-            from services.l4_opb_selection import is_v2
-            prior_risk = (candidate.get('prior_runtime_approval') or {}).get('configuration', {}).get('risk_config')
-            moves_risk = digest(prior_risk) != digest(candidate['configuration'].get('risk_config'))
-            if switched and (is_v2(target_policy) or moves_risk):
-                # v2 and risk-only activations move risk-owned fields (a risk-only grant keeps the
-                # policy of the grant before it); both KV writes must have landed.
-                risk = kv_client.get_json('trading:risk_config', default=None, strict=True)
-                switched = digest(risk) == digest(candidate['configuration'].get('risk_config'))
-            if switched:
-                # P1..Pn carry distinct policies, so at most one matches.
-                runtime = candidate
-                break
+    grants = [g for g in (kv_client.get_json(key, default=None, strict=True) for key in policy_keys(behavior))
+              if g is not None and g.get('approved_l4_execution_policy_change') is not None]
+    if grants:
+        # The step KV is on is the staged grant whose full runtime identity equals the live
+        # execution configuration: the same identity verify_serving_configuration enforces. Policy,
+        # risk, circuit and adaptive-meta steps are all told apart by it, whether or not a step moves
+        # the policy. A half-written step matches no grant and keeps the source grant, so serving
+        # still fails it as drift; two staged grants with one identity are never staged (policy_grants).
+        from services.active8_nav_adoption import current_execution_configuration
+        current = digest(runtime_configuration_identity(current_execution_configuration()))
+        exact = [g for g in grants if digest(runtime_configuration_identity(g['configuration'])) == current]
+        if len(exact) > 1:
+            raise RuntimeError('active8_policy_grant_identity_ambiguous')
+        if exact:
+            runtime = exact[0]
     if runtime is None and release_key == SWING_RUNTIME_RELEASE_KEY:
         runtime = kv_client.get_json(ADVISORY_DEBATE_HMM_RUNTIME_RELEASE_KEY, default=None, strict=True)
     if runtime is None and release_key == SWING_RUNTIME_RELEASE_KEY:

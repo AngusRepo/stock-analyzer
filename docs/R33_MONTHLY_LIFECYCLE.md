@@ -77,6 +77,8 @@ It returns `{"verdict": "ready" | "not_ready", "blocking_checks", "warnings", "c
 
 ## Runbook：10/28 trial 與 10/30 full capture（本機 CLI，Wei 執行）
 
+> **歷史參考（10 月版）**：本節 PowerShell 本機 runbook 屬 2026-10 月版本；自 2026-12 月起改由 Modal `finlab_v4_training_capture` 執行（並由下方「月訓前 capture 鏈」CLI 串接），本段僅留作參數與設計背景參考。
+
 這兩次 run 由 Wei 本人執行。若 Wei 對某一次 run 明確說 go，也可以由 parent session 代跑。每次 run 都要單獨取得 go。
 
 ### Run 會做什麼、不會做什麼
@@ -370,4 +372,63 @@ Invoke-RestMethod -Method Post -Uri "$ctrl/finlab/backfill/sequence-refresh" -He
 4. **送進 Wei go cutover AQ**：
    - 把 `diagnostics.json` 摘要（含 `n`、`mean`、`hac90_upper`、`blocking_series`、`crosscheck_arm_eval`、`oof_end`）與 `d12_receipt.py build-l3` 的 `receipt_sha256` 一併貼進 cutover AQ。
    - **阻斷規則**：若 `diagnostics.json` 的 `would_block_cutover` 為 `true`（任一條 `hac90_upper < min_upper_bound`）或 `verify_d12_receipt` 未通過（例如全部為新成員回 `receipt_invalid:kind_missing:recipe` 或交集天數不足回 `receipt_invalid:series`），**禁止切換**，直接將完整診斷交由 Wei 決定（不自行覆寫門檻、不跳過檢查）。
+
+## 月訓前 capture 鏈（`tools/r33_monthly_capture_chain.py`，board #113）
+
+將月訓前 3y full capture 的手動步驟（S0–S6）串成一支 fail-stop 本機 CLI，由 M1-c 在 Mac 的 live SHA detached worktree 內執行（T4 需本機 `torch`／`neuralforecast`）。本工具不改動 controller、Modal 或 Worker 程式路徑，也不會印出或寫入任何 token、bucket 名或 project id（輸出以 `<models-bucket>` 表示）。
+
+### 指令
+
+```bash
+# 1. 唯讀檢視（推算 end_date、run_id 與 S0 preflight）
+python tools/r33_monthly_capture_chain.py plan \
+  --state-dir /Volumes/FireCuda/CloudCode/state/r33-capture-202701
+
+# 2. 零寫入演練（merge 後用 12 月已封存 capture 驗證 S0..S5）
+python tools/r33_monthly_capture_chain.py run \
+  --state-dir /Volumes/FireCuda/CloudCode/state/r33-rehearsal-20261204 \
+  --rehearsal
+
+# 3. 正式執行（僅跑 S0..S5；S5 pass 後印出 S6 指令另問 go）
+python tools/r33_monthly_capture_chain.py run \
+  --state-dir /Volumes/FireCuda/CloudCode/state/r33-capture-202701 \
+  --authorization wei-go-20270102-jan-capture
+
+# 4. 一次跑到月訓 trigger（需 Wei AQ 明確授權 --through-trigger；trigger 前重驗 controller SHA）
+python tools/r33_monthly_capture_chain.py run \
+  --state-dir /Volumes/FireCuda/CloudCode/state/r33-capture-202701 \
+  --authorization wei-go-20270102-jan-capture \
+  --through-trigger
+
+# 5. 同 run_id 續跑（從第一個非 passed 步驟繼續，重驗已 passed 步驟證據）
+python tools/r33_monthly_capture_chain.py run \
+  --state-dir /Volumes/FireCuda/CloudCode/state/r33-capture-202701 \
+  --resume [--through-trigger]
+```
+
+### 步驟表
+
+| 步 | 名稱 | 性質 | 關鍵動作與通過條件 |
+|---|---|---|---|
+| `S0` | preflight | 唯讀 | 依週末與 KV `holiday:*` 推算最後交易日 `end_date`（有帶 `--end-date` 必相等）；驗 `run_id` 格式含 `-3y-` 且前綴為 `finlab-v4-3y-r33full-<YYYYMMDD>`、claim 不存在、worktree 乾淨且 `HEAD == controller /health provenance.sourceSha`、CD 無 `in_progress`/`waiting`/`queued`/`requested`/`pending`、可 import `polars`/`pytest`/`torch`/`neuralforecast`、磁碟剩餘 ≥ 10 GB（`plan`/`run` 皆必填 `--state-dir`） |
+| `S1` | capture | Modal（寫 GCS） | 呼叫 `stockvision-ml/finlab_v4_training_capture`（固定 7 key payload，`years=3`、6 lane、起日 `2020-05-04`、`fundamental_training_fields_only=true`）；**spawn 後立刻將 `function_call_id` 寫入 state** 再等上限 4 h；驗 `status=success`、`exit_code=0`、`backfill_status=ready`、`source_key_blockers=[]`、`claim.state` 為 `claimed`（或同 call `reentered`）且 `source_sha == S0` |
+| `S2` | capture 檢查 | 唯讀 GCS（逐物件逾時） | 直接讀 GCS manifest、calendar、`close`/`market_value`/`foreign_net` 的 `date` 欄、aux/long 收據與 `adj_close`/`adj_open`/`manifest.json` 存在性；驗 `ready`、0 blocker、`gcs_upload` 完整且 0 skipped、6 lane 齊全、`sessions ≥ _r33_required_price_sessions()`（1532）、calendar 結尾 == `end_date`、各來源起日 ≤ `2020-05-04` 後首交易日且 aux daily／broker 不晚於 price（不符即停並列出起日表交 Wei） |
+| `S3` | sequence-refresh | Controller POST → Modal | 先讀 `universal/sequence_long/runs/<run_id>/prep/sequence_manifest.json`，已 ready 則跳過 POST；否則 POST `/finlab/backfill/sequence-refresh` 一次（驗 `spawned`、單一 capture 來源與 prefix），每 60 s 輪詢上限 45 分；`skipped` 或逾時直接停，絕不重複 POST |
+| `S4` | PIT 收據 | 本機測試＋write-once 上傳 | 跑 T1/T2/T4/T5 pytest 產出 junit（禁 `-k`），跑 `services.pit_certification` 驗 `certified=true`、`reasons=[]` 與 `capture_run_root`，以 `if_generation_match=0` 上傳至 `<capture_run_root>/pit_certification.json`（已存在且 bytes 相同算 pass，不同則停）並讀回核對 sha256 |
+| `S5` | readiness | 唯讀 | `POST /walk_forward/oof/r33-readiness` 驗 `verdict=ready`、`blocking_checks=[]`、`sequence_selection` pass 且 prefix 一致、`selected_price_sessions ≥ 1532`、`pit_certification` pass；`warnings`（如 `l2_pool`）寫入 state 並印出但不擋 |
+| `S6` | trigger | Worker POST（選配） | 僅在帶 `--through-trigger` 時執行；先重驗 controller `/health sourceSha == S0`，再 `POST /api/admin/trigger/active8-oof-monthly?sync=1&date=<end_date>`，驗 `success=true`、`cadence=monthly`、`status=spawned`，印出「controller／Modal deploy 凍結開始，到 bundle 封存讀回為止」 |
+
+### Exit code 與重試規則
+
+- `0`：所有應執行步驟通過（沒帶 `--through-trigger` 時於 S5 結束並印出 S6 指令）。
+- `2`：CLI 參數錯誤（例如 `--rehearsal` 與 `--through-trigger` 同時帶，或傳入不允許的 flag）。
+- `10 + n`（`10`–`16`）：於 `S<n>` 失敗停止，標準輸出印出 `STOPPED at S<n>: <reason>` 與證據路徑，後續步驟一律不執行。**無 `--skip`、無 `--force`**。
+- 重試：僅唯讀呼叫（GCS 讀取、`/health`、readiness、KV holiday、CD 查詢）對 transport 錯誤或 5xx 最多重試 2 次、間隔 30 s；所有寫入／計費呼叫（S1 spawn、S3 POST、S4 上傳、S6 trigger）一律不重試。
+
+### 續跑（`--resume`）與演練（`--rehearsal`）
+
+- **State 檔**：`--state-dir/chain_state.json` 採 append-only 紀錄每步時間、狀態、原因與證據 sha256。
+- **續跑**：`--resume` 從第一個非 `passed` 步驟開始，對先前已 `passed` 的步驟必先唯讀重驗本機證據 sha256 與遠端狀態（失敗即停）。S1 續跑透過 `FunctionCall.from_id` 接回已記錄的 `function_call_id`（等待端網路中斷／逾時僅記 `wait_interrupted` 而非 `failed`，不會鎖死 `run_id`），不會再 spawn；僅在 capture 結果本身不符 pass 條件而記為 `failed` 時，原 `run_id` claim 永久佔住，必須換新 `run_id`（例如 `...b`）並向 Wei 取得新的 `--authorization` 字串。S3 於 POST 前即寫入 `post_attempted`，逾時或例外後續跑只輪詢 manifest、絕不重複 POST；S6 於 POST 前即寫入 `trigger_attempted`，未通過時續跑直接停於 S6 交由操作者查 scheduler run log，絕不自動重送。
+- **演練（`--rehearsal`）**：固定針對已封存的 `finlab-v4-3y-r33full-20261204`（`end_date=2026-12-04`）執行 S0–S5，全程零寫入／零 spawn（S0 略過 claim 不存在檢查、S1 改讀 claim 存在、S3 只讀 manifest、S4 本機驗證後比對 GCS 收據綁定欄位而不上傳、S6 一律不跑），且禁止與 `--through-trigger` 並用。
+
 

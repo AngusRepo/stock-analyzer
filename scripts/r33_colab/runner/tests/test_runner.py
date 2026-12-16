@@ -59,6 +59,7 @@ from scripts.r33_colab.runner.runner import (
     _render_stage_unpack_script,
     build_frozen_shim_tar,
     build_producer_code_tar,
+    compute_canonical_request_sha256,
     compute_shim_tree_sha256,
     external_heartbeat_gcs_path,
     extract_modal_image_id,
@@ -335,6 +336,8 @@ def _make_config_and_inputs(
     venv_lock_path: Path | None = None,
     gcs_bucket_name: str | None = None,
     run_key: str = "r33-202612-test-1",
+    cohort_id: str = "r33-2026-12",
+    request_payload_override: dict[str, Any] | None = None,
 ) -> tuple[RunnerConfig, list[StageItem]]:
     if shim_source_root is None:
         shim_source_root, computed_shim_sha = _make_frozen_shim_root(tmp_path)
@@ -353,21 +356,46 @@ def _make_config_and_inputs(
     prep_file.parent.mkdir(parents=True, exist_ok=True)
     prep_file.write_bytes(b"fake-prep-npz-bytes")
 
+    req_unsigned: dict[str, Any] = {
+        "cohort_id": cohort_id,
+        "prep_gcs_prefix": "universal/prep",
+        "sequence_gcs_prefix": "universal/sequence",
+    }
+    if run_mode == "full_fit":
+        req_unsigned["gcs_prefix"] = "universal/prep"
+    if request_payload_override:
+        req_unsigned.update(request_payload_override)
+    req_sha = compute_canonical_request_sha256(req_unsigned)
+    req_doc = {**req_unsigned, "request_sha256": req_sha}
+
+    if run_mode == "full_fit":
+        req_rel = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/2026-12-16.{run_key}.request.json"
+    else:
+        req_rel = f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
+    req_file = tmp_path / "inputs" / f"req_{run_key}_{run_mode}.json"
+    req_file.write_text(json.dumps(req_doc, sort_keys=True), encoding="utf-8")
+
     stage_items = [
         StageItem(
             rel_path="universal/prep/batch_0.npz",
             local_path=prep_file,
             sha256=sha256_file(prep_file),
             category="prep",
-        )
+        ),
+        StageItem(
+            rel_path=req_rel,
+            local_path=req_file,
+            sha256=sha256_file(req_file),
+            category="config",
+        ),
     ]
     cfg = RunnerConfig(
         run_key=run_key,
-        cohort_id="r33-2026-12",
+        cohort_id=cohort_id,
         run_mode=run_mode,  # type: ignore[arg-type]
         stage=stage,
         producer_source_sha=producer_sha,
-        request_sha256="f" * 64,
+        request_sha256=req_sha,
         lock_sha256=lock_sha,
         shim_sha256=effective_shim_sha,
         lock_receipt_path=lock_receipt,
@@ -1550,7 +1578,8 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
                 local_path=stage_items[0].local_path,
                 sha256="0" * 64,
                 category="prep",
-            )
+            ),
+            *stage_items[1:],
         ]
         t1 = FakeColabTransport()
         r1 = R33ColabRunner(cfg, t1)

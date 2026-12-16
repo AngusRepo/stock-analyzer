@@ -908,22 +908,15 @@ class TestSuggestionsS1ThroughS6:
         assert [s for s, _ in transport.stop_calls] == ["sv-s5"]
 
     def test_s6_run_auto_resolves_7_family_roster_from_staged_oof_request_json(self, tmp_path: Path) -> None:
-        """S6: Without explicit `required_families`, `run()` reads `oof_request.json` and accepts 7-family window."""
+        """S6: Without explicit `required_families`, `run()` reads bound `oof_request.json` and accepts 7-family window."""
         repo, sha = _make_mini_git_repo(tmp_path)
-        cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, window_ids=(0, 1))
         seven_families = ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer")
-        req_file = tmp_path / "inputs" / "oof_request.json"
-        req_file.write_text(
-            json.dumps({"models": list(seven_families), "challenger_slots": ["lgbm_mkt0"]}),
-            encoding="utf-8",
-        )
-        stage_items.append(
-            StageItem(
-                rel_path=f"walk_forward/oof_cohorts/{cfg.cohort_id}/oof_request.json",
-                local_path=req_file,
-                sha256=sha256_file(req_file),
-                category="config",
-            )
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path,
+            repo=repo,
+            producer_sha=sha,
+            window_ids=(0, 1),
+            request_payload_override={"models": list(seven_families), "challenger_slots": ["lgbm_mkt0"]},
         )
         # Seed w0 with ONLY the 7 families + LightGBM_MKT0 (no ALSTM, no other challengers).
         _seed_complete_window_15(

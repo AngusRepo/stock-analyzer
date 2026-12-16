@@ -22,8 +22,11 @@ Implements `#663-C3` (`SPEC.md` §2.1–§2.3, §4, §5.4; `SUBCARDS.md` C3; Wei
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -34,7 +37,7 @@ import shutil
 import subprocess
 import tarfile
 import time
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 from .ledger import (
     CuCheckResult,
@@ -53,6 +56,7 @@ from .ledger import (
     write_or_verify_run_json,
 )
 from .outbox_filter import (
+    OutboxPathError,
     classify_outbox_path,
     normalize_outbox_rel_path,
     should_include_outbox_path,
@@ -144,11 +148,21 @@ _FORBIDDEN_SYSTEM_PYTHON_PREFIXES: tuple[str, ...] = (
 )
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_COHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Process-level mutual-exclusion lock placed under `runs_root` (F1).
+RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
+DEFAULT_TERMINAL_DOWNLOAD_RETRIES = 3
+DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
 
 
 class RunnerError(RuntimeError):
     """Base redacted runner error."""
+
+
+class RunnerBusyError(RunnerError):
+    """Raised fail-closed when another runner process already holds the runs_root flock (F1)."""
 
 
 class ImageIdMismatchError(RunnerError):
@@ -205,6 +219,20 @@ def external_heartbeat_gcs_path(cohort_id: str) -> str:
     if not cid or any(tok in cid for tok in ("/", "\\", "..")) or not _SAFE_COHORT_RE.fullmatch(cid):
         raise ValueError(f"invalid_cohort_id:{cohort_id!r}")
     return f"walk_forward/oof_cohorts/{cid}/external_heartbeat.json"
+
+
+def compute_canonical_request_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute canonical request SHA-256 aligned with `ml-controller/services/external_producer.py:335-343`."""
+    unsigned = {key: value for key, value in payload.items() if key != "request_sha256"}
+    canonical = json.dumps(unsigned, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _path_under_prefix(rel_path: str, prefix: str) -> bool:
+    clean_prefix = str(prefix or "").strip().strip("/")
+    if not clean_prefix:
+        return True
+    return rel_path == clean_prefix or rel_path.startswith(f"{clean_prefix}/")
 
 
 @dataclass
@@ -371,6 +399,8 @@ class RunnerConfig:
     vm_entrypoint: tuple[str, ...] | None = None
     env_probe_command: tuple[str, ...] | None = None
     auto_resolve_models_from_request: bool = True
+    terminal_download_retries: int = DEFAULT_TERMINAL_DOWNLOAD_RETRIES
+    terminal_download_retry_delay_s: float = DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S
 
     @property
     def run_dir(self) -> Path:
@@ -1405,7 +1435,15 @@ class R33ColabRunner:
         self.logs.append(clean)
         return clean
 
-    def _emit_alert(self, *, code: str, message: str, session_name: str, details: Mapping[str, Any] | None = None) -> AlertEvent:
+    def _emit_alert(
+        self,
+        *,
+        code: str,
+        message: str,
+        session_name: str,
+        details: Mapping[str, Any] | None = None,
+        write_ledger: bool = True,
+    ) -> AlertEvent:
         event = AlertEvent(
             code=str(code),
             message=_redact_secrets(message, extra_secrets=self._extra_secrets),
@@ -1415,15 +1453,208 @@ class R33ColabRunner:
             details=redact_structure(dict(details or {}), extra_secrets=self._extra_secrets),
         )
         self.alerts.append(event)
-        append_ledger_event(
-            self.config.run_dir,
-            f"alert:{code}",
-            {"message": event.message, "session_name": session_name, "details": event.details},
-            extra_secrets=self._extra_secrets,
-        )
+        if write_ledger:
+            append_ledger_event(
+                self.config.run_dir,
+                f"alert:{code}",
+                {"message": event.message, "session_name": session_name, "details": event.details},
+                extra_secrets=self._extra_secrets,
+            )
         if self.on_alert is not None:
             self.on_alert(event)
         return event
+
+    @contextmanager
+    def _acquire_runner_lock(self, *, operation: str, session_name: str = "") -> Iterator[Path]:
+        """Acquire non-blocking exclusive `fcntl.flock` on `<runs_root>/.r33_colab_runner.lock` (F1).
+
+        Serializes `run()` and `reconnect()` across the entire `runs_root` so:
+        - A second worker can NEVER kill a live worker's VM via startup stale-session recovery.
+        - Concurrent `reconnect()` pollers can NEVER race on `session_state.json` / `colab stop`.
+        - Concurrent runs across different `run_key`s can NEVER bypass `check_monthly_cu_budget` (TOCTOU).
+        On lock contention, emits alert (without writing to `run_dir` state/ledger) and raises
+        `RunnerBusyError("runner_lock_held")`. Never unlinks the lock file on release.
+        """
+        lock_dir = Path(self.config.runs_root)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / RUNNER_LOCK_FILENAME
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
+                    exc, BlockingIOError
+                ):
+                    msg = f"runner_lock_held:operation={operation}:lock_path={lock_path}"
+                    self._emit_alert(
+                        code="runner_lock_held",
+                        message=msg,
+                        session_name=session_name,
+                        details={"operation": operation, "lock_path": str(lock_path)},
+                        write_ledger=False,
+                    )
+                    raise RunnerBusyError(
+                        _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                    ) from exc
+                raise
+            try:
+                meta = json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "run_key": self.config.run_key,
+                        "cohort_id": self.config.cohort_id,
+                        "operation": operation,
+                        "acquired_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                    },
+                    sort_keys=True,
+                )
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, (meta + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            try:
+                yield lock_path
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    def _validate_stage_binding(
+        self,
+        stage_items: Sequence[StageItem],
+    ) -> tuple[str, dict[str, Any]]:
+        """Fail-closed pre-VM stage binding check (CR r3 F2; second line of defense).
+
+        Executed BEFORE writing `run.json`, recovering stale sessions, consuming `AuthGrant`,
+        or calling `colab new`:
+        1. `stage_items` MUST be non-empty (`stage_items_empty`).
+        2. Any `rel_path` under `walk_forward/oof_cohorts/<X>/` MUST have `X == config.cohort_id`
+           (`stage_items_cohort_mismatch`).
+        3. Must contain EXACTLY ONE request item matching `run_mode` & `cohort_id`:
+           - OOF: `walk_forward/oof_cohorts/<cohort_id>/oof_request.json`
+           - Full-fit: `walk_forward/oof_cohorts/<cohort_id>/full_fit/*.request.json`
+           Missing -> `stage_request_missing`; >1 -> `stage_request_ambiguous`.
+        4. Request file MUST exist, match its staged SHA-256, parse as JSON object, and satisfy:
+           - canonical SHA-256 (excluding `request_sha256`, `sort_keys=True, allow_nan=False`) == `config.request_sha256`
+           - `payload["request_sha256"]` == `config.request_sha256`
+           - `payload["cohort_id"]` == `config.cohort_id`
+           Any mismatch -> `stage_request_mismatch`.
+        5. When request specifies `prep_gcs_prefix` (or full-fit `gcs_prefix`) / `sequence_gcs_prefix`,
+           every staged item with `category == "prep"` / `"sequence"` MUST fall under that prefix.
+        Returns `(bound_request_rel_path, bound_request_payload)` for downstream S6 model resolution.
+        """
+        if not stage_items:
+            raise StagingVerificationError("stage_items_empty")
+
+        cohort_id = str(self.config.cohort_id or "").strip()
+        expected_oof_req = f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
+        expected_ff_prefix = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/"
+
+        normalized_items: list[tuple[str, StageItem]] = []
+        matched_requests: list[tuple[str, StageItem]] = []
+
+        for item in stage_items:
+            try:
+                rel = normalize_outbox_rel_path(item.rel_path)
+            except OutboxPathError as exc:
+                raise StagingVerificationError(f"stage_item_invalid_path:{item.rel_path}:{exc}") from exc
+            normalized_items.append((rel, item))
+
+            if rel.startswith("walk_forward/oof_cohorts/"):
+                parts = rel.split("/")
+                if len(parts) < 4 or parts[2] != cohort_id:
+                    raise StagingVerificationError(
+                        f"stage_items_cohort_mismatch:item={rel}:expected_cohort={cohort_id}"
+                    )
+
+            if self.config.run_mode == "oof":
+                if rel == expected_oof_req:
+                    matched_requests.append((rel, item))
+            elif self.config.run_mode == "full_fit":
+                if rel.startswith(expected_ff_prefix):
+                    leaf = rel[len(expected_ff_prefix) :]
+                    if "/" not in leaf and leaf.endswith(".request.json") and len(leaf) > len(".request.json"):
+                        matched_requests.append((rel, item))
+            else:
+                raise StagingVerificationError(f"stage_request_unsupported_run_mode:{self.config.run_mode}")
+
+        if not matched_requests:
+            raise StagingVerificationError(
+                f"stage_request_missing:run_mode={self.config.run_mode}:cohort_id={cohort_id}"
+            )
+        if len(matched_requests) > 1:
+            raise StagingVerificationError(
+                f"stage_request_ambiguous:count={len(matched_requests)}:paths={[r for r, _ in matched_requests]}"
+            )
+
+        req_rel, req_item = matched_requests[0]
+        req_path = Path(req_item.local_path)
+        if not req_path.is_file():
+            raise StagingVerificationError(f"stage_request_mismatch:file_missing:{req_rel}")
+
+        actual_file_sha = sha256_file(req_path)
+        declared_item_sha = str(req_item.sha256 or "").strip().lower().removeprefix("sha256:")
+        if not declared_item_sha or actual_file_sha != declared_item_sha:
+            raise StagingVerificationError(
+                f"stage_input_sha256_mismatch:{req_rel}:actual={actual_file_sha}:expected={declared_item_sha}"
+            )
+
+        try:
+            req_payload = json.loads(req_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:invalid_json:{req_rel}:{type(exc).__name__}"
+            ) from exc
+        if not isinstance(req_payload, dict):
+            raise StagingVerificationError(f"stage_request_mismatch:not_an_object:{req_rel}")
+
+        expected_req_sha = str(self.config.request_sha256 or "").strip().lower().removeprefix("sha256:")
+        try:
+            computed_req_sha = compute_canonical_request_sha256(req_payload)
+        except (TypeError, ValueError) as exc:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:non_canonical_payload:{req_rel}:{exc}"
+            ) from exc
+        embedded_req_sha = str(req_payload.get("request_sha256") or "").strip().lower().removeprefix("sha256:")
+        embedded_cohort = str(req_payload.get("cohort_id") or "").strip()
+
+        if not expected_req_sha or computed_req_sha != expected_req_sha:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:canonical_sha:computed={computed_req_sha}:expected={expected_req_sha}"
+            )
+        if not embedded_req_sha or embedded_req_sha != expected_req_sha:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:embedded_sha:embedded={embedded_req_sha}:expected={expected_req_sha}"
+            )
+        if embedded_cohort != cohort_id:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:cohort_id:embedded={embedded_cohort!r}:expected={cohort_id!r}"
+            )
+
+        raw_prep_prefix = str(
+            req_payload.get("prep_gcs_prefix")
+            or (req_payload.get("gcs_prefix") if self.config.run_mode == "full_fit" else "")
+            or ""
+        ).strip().strip("/")
+        raw_seq_prefix = str(req_payload.get("sequence_gcs_prefix") or "").strip().strip("/")
+
+        for rel, item in normalized_items:
+            cat = str(item.category or "").strip().lower()
+            if cat == "prep" and raw_prep_prefix and not _path_under_prefix(rel, raw_prep_prefix):
+                raise StagingVerificationError(
+                    f"stage_prep_prefix_mismatch:item={rel}:expected_prefix={raw_prep_prefix}"
+                )
+            if cat == "sequence" and raw_seq_prefix and not _path_under_prefix(rel, raw_seq_prefix):
+                raise StagingVerificationError(
+                    f"stage_sequence_prefix_mismatch:item={rel}:expected_prefix={raw_seq_prefix}"
+                )
+
+        return req_rel, req_payload
 
     @property
     def _state_path(self) -> Path:
@@ -1803,6 +2034,7 @@ class R33ColabRunner:
         remote_status_path: str,
         remote_outbox_dir: str,
         remote_receipt_path: str,
+        stage_cu_cap: float | None = None,
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
         """Acquire an L4 Colab VM enforcing Wei D9×D5 (SPEC §9), Wei 12/16 AQ F1, and S1/S3 guards.
 
@@ -1852,6 +2084,9 @@ class R33ColabRunner:
             else 0
         )
         attempt = 0
+        effective_stage_cu_cap = (
+            float(stage_cu_cap) if stage_cu_cap is not None else float(self.config.stage_cu_cap)
+        )
 
         while True:
             attempt += 1
@@ -1861,6 +2096,31 @@ class R33ColabRunner:
             prior_run_cu = float(state.get("cumulative_cu") or 0.0)
             raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
             prior_month_cu = float(raw_monthly.get(attempt_month) or 0.0)
+            current_run_month_cu: float | None = (
+                float(raw_monthly.get(attempt_month) or 0.0) if raw_monthly else None
+            )
+            # S1 / SPEC §9: Re-verify calendar-month total CU budget before EVERY `create_session`
+            # attempt using `attempt_month` (protects cross-month D9 waits e.g. Dec 31 -> Jan 1).
+            try:
+                check_monthly_cu_budget(
+                    self.config.runs_root,
+                    stage=self.config.stage,
+                    stage_cu_cap=effective_stage_cu_cap,
+                    year_month=attempt_month,
+                    current_run_key=self.config.run_key,
+                    current_run_prior_cu=prior_run_cu,
+                    current_run_month_cu=current_run_month_cu,
+                )
+            except MonthlyCuBudgetExceededError as exc:
+                state["pending_session"] = None
+                self._save_state(state)
+                self._emit_alert(
+                    code="monthly_cu_budget_exceeded",
+                    message=str(exc),
+                    session_name=session_name,
+                    details={"stage": self.config.stage, "year_month": attempt_month, "attempt": attempt},
+                )
+                raise
             usage_start_dict = (
                 {
                     "remaining_cu": usage_baseline.remaining_cu,
@@ -2062,16 +2322,28 @@ class R33ColabRunner:
         downloaded_files: dict[str, str],
         excluded_outbox_paths: dict[str, str],
         fail_on_sha_mismatch: bool = False,
+        failed_downloads: list[str] | None = None,
     ) -> list[str]:
         """Download newly completed outbox artifacts, excluding non-manifest SA-banned paths.
 
-        S3: During active polling (`fail_on_sha_mismatch=False`), transient SHA-256 mismatches
-        caused by overwritable files (e.g. `training_call_journal/`, `ic_tracking.json`) being
-        mutated between VM scan and Mac download are skipped and retried on the next poll.
-        On final terminal sync (`fail_on_sha_mismatch=True`), any mismatch fails closed.
+        - Running phase (`fail_on_sha_mismatch=False`):
+          * Transient download errors (`TransportError` / `subprocess.TimeoutExpired`) are logged,
+            recorded in the ledger, appended to `failed_downloads`, and skipped for retry on the
+            next poll without aborting the run or killing the VM (F3).
+          * Transient SHA-256 mismatches or missing VM digests are skipped for retry on the next poll.
+        - Terminal phase (`fail_on_sha_mismatch=True`):
+          * Missing or non-64-hex VM `sha256` fails closed with `DownloadIntegrityError` (S2).
+          * Download errors retry up to `config.terminal_download_retries` times with
+            `config.terminal_download_retry_delay_s` backoff before failing closed with
+            `DownloadIntegrityError` (F3).
+          * Any SHA-256 mismatch fails closed with `DownloadIntegrityError`.
         """
         newly_downloaded: list[str] = []
         self.config.outbox_dir.mkdir(parents=True, exist_ok=True)
+        outbox_root = self.config.outbox_dir.resolve()
+        max_terminal_attempts = 1 + max(0, int(self.config.terminal_download_retries))
+        terminal_delay_s = max(0.0, float(self.config.terminal_download_retry_delay_s))
+
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
             if not raw_rel:
@@ -2087,8 +2359,15 @@ class R33ColabRunner:
                 continue
 
             vm_sha = str(entry.get("sha256") or "").strip().lower()
+            if not vm_sha or not _HEX64_RE.fullmatch(vm_sha):
+                if fail_on_sha_mismatch:
+                    raise DownloadIntegrityError(
+                        f"outbox_missing_or_invalid_vm_sha256:{rel}:vm_sha={vm_sha!r}"
+                    )
+                self._log(f"outbox_missing_or_invalid_vm_sha256_skip_running:{rel}")
+                continue
+
             local_dest = (self.config.outbox_dir / rel).resolve()
-            outbox_root = self.config.outbox_dir.resolve()
             try:
                 local_dest.relative_to(outbox_root)
             except ValueError as exc:
@@ -2098,9 +2377,65 @@ class R33ColabRunner:
                 continue
 
             remote_src = f"{remote_outbox_dir.rstrip('/')}/{rel}"
-            self.transport.download_file(session_name, remote_src, local_dest)
+            if not fail_on_sha_mismatch:
+                try:
+                    self.transport.download_file(session_name, remote_src, local_dest)
+                except (TransportError, subprocess.TimeoutExpired) as exc:
+                    local_dest.unlink(missing_ok=True)
+                    err_text = f"{type(exc).__name__}:{exc}"
+                    self._log(f"outbox_download_transient_error:{rel}:{err_text}")
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "outbox_download_transient_error",
+                        {
+                            "session_name": session_name,
+                            "rel_path": rel,
+                            "error": err_text,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    if failed_downloads is not None:
+                        failed_downloads.append(rel)
+                    continue
+            else:
+                last_dl_exc: Exception | None = None
+                for dl_attempt in range(1, max_terminal_attempts + 1):
+                    try:
+                        self.transport.download_file(session_name, remote_src, local_dest)
+                        last_dl_exc = None
+                        break
+                    except (TransportError, subprocess.TimeoutExpired) as exc:
+                        local_dest.unlink(missing_ok=True)
+                        last_dl_exc = exc
+                        err_text = f"{type(exc).__name__}:{exc}"
+                        self._log(
+                            f"outbox_terminal_download_retry:{rel}:attempt={dl_attempt}/{max_terminal_attempts}:{err_text}"
+                        )
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "outbox_terminal_download_retry",
+                            {
+                                "session_name": session_name,
+                                "rel_path": rel,
+                                "attempt": dl_attempt,
+                                "max_attempts": max_terminal_attempts,
+                                "error": err_text,
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        if dl_attempt < max_terminal_attempts and terminal_delay_s > 0.0:
+                            self.sleep_fn(terminal_delay_s)
+                if last_dl_exc is not None:
+                    raise DownloadIntegrityError(
+                        _redact_secrets(
+                            f"outbox_terminal_download_failed:{rel}:attempts={max_terminal_attempts}"
+                            f":{type(last_dl_exc).__name__}:{last_dl_exc}",
+                            extra_secrets=self._extra_secrets,
+                        )
+                    ) from last_dl_exc
+
             actual_sha = sha256_file(local_dest)
-            if vm_sha and actual_sha != vm_sha:
+            if actual_sha != vm_sha:
                 local_dest.unlink(missing_ok=True)
                 if fail_on_sha_mismatch:
                     raise DownloadIntegrityError(
@@ -2111,6 +2446,58 @@ class R33ColabRunner:
             downloaded_files[rel] = actual_sha
             newly_downloaded.append(rel)
         return newly_downloaded
+
+    def _quarantine_unlisted_outbox_files(
+        self,
+        *,
+        session_name: str,
+        remote_files: Sequence[Mapping[str, Any]],
+        downloaded_files: dict[str, str],
+        preserved_rel_paths: frozenset[str] | set[str],
+    ) -> list[str]:
+        """S3: Move running-phase files absent from final VM outbox list into `outbox_quarantine/`."""
+        final_included: set[str] = set()
+        for entry in remote_files:
+            raw_rel = str(entry.get("path") or "").strip()
+            if not raw_rel:
+                continue
+            rel = normalize_outbox_rel_path(raw_rel)
+            included, _ = classify_outbox_path(
+                rel,
+                allowed_prefixes=self.config.allowed_outbox_prefixes,
+            )
+            if included:
+                final_included.add(rel)
+
+        quarantined: list[str] = []
+        quarantine_root = self.config.run_dir / "outbox_quarantine"
+        outbox_root = self.config.outbox_dir.resolve()
+        for rel in sorted(list(downloaded_files.keys())):
+            if rel in final_included or rel in preserved_rel_paths:
+                continue
+            src = (self.config.outbox_dir / rel).resolve()
+            try:
+                src.relative_to(outbox_root)
+            except ValueError:
+                downloaded_files.pop(rel, None)
+                quarantined.append(rel)
+                continue
+            if src.is_file():
+                dst = quarantine_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+            downloaded_files.pop(rel, None)
+            quarantined.append(rel)
+            self._log(f"outbox_terminal_file_quarantined:{rel}")
+
+        if quarantined:
+            append_ledger_event(
+                self.config.run_dir,
+                "outbox_terminal_files_quarantined",
+                {"session_name": session_name, "quarantined_files": quarantined},
+                extra_secrets=self._extra_secrets,
+            )
+        return quarantined
 
     def _fetch_remote_status(self, session_name: str, remote_status_path: str) -> dict[str, Any]:
         local_status = self.config.run_dir / "remote_status.json"
@@ -2344,6 +2731,65 @@ class R33ColabRunner:
                     },
                 )
 
+        preserved_resumed: frozenset[str] = (
+            frozenset(resume_plan.staged_rel_paths)
+            if resume_plan is not None
+            else frozenset(str(p) for p in (state.get("resumed_staged_rel_paths") or ()) if str(p))
+        )
+
+        def _check_session_liveness_on_error_streak(*, error_source: str) -> bool:
+            """Return True if VM session vanished and caller must abort poll loop as `session_lost`."""
+            nonlocal final_status, final_detail, last_cu_check, last_alive_mono
+            live_sessions: list[str] | None = None
+            try:
+                live_sessions = self.transport.list_sessions()
+            except Exception as sess_exc:
+                # Mac offline / network down: cannot verify server sessions; wait for recovery.
+                self._log(
+                    f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
+                )
+            if live_sessions is None:
+                return False
+            if session_name not in live_sessions:
+                # F3: VM vanished mid-run! Abort immediately & cap wall-clock at last_alive_mono.
+                alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+                last_cu_check = cu_meter.evaluate(
+                    wall_s=alive_wall_s,
+                    current_usage=current_usage,
+                )
+                final_status = "session_lost"
+                final_detail = (
+                    f"vm_session_lost_mid_poll:{session_name}"
+                    f":source={error_source}:consecutive_errors={consecutive_status_errors}"
+                )
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage="session_lost",
+                        run_key=self.config.run_key,
+                        session_id=session_name,
+                        authorized_at=authorized_at,
+                        cu_used=last_cu_check.total_effective_cu,
+                        detail=final_detail,
+                    )
+                except Exception as hb_exc:
+                    self._log(f"heartbeat_write_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                self._emit_alert(
+                    code="session_lost",
+                    message=final_detail,
+                    session_name=session_name,
+                    details={
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_status_errors,
+                        "alive_wall_s": round(alive_wall_s, 3),
+                        "active_sessions": live_sessions,
+                    },
+                )
+                return True
+            # Confirmed VM is still alive on Colab server.
+            last_alive_mono = self.monotonic_fn()
+            return False
+
         try:
             while True:
                 poll_count += 1
@@ -2423,60 +2869,15 @@ class R33ColabRunner:
                     )
 
                     if consecutive_status_errors >= status_err_threshold:
-                        live_sessions: list[str] | None = None
-                        try:
-                            live_sessions = self.transport.list_sessions()
-                        except Exception as sess_exc:
-                            # Mac offline / network down: cannot verify server sessions; wait for recovery.
-                            self._log(
-                                f"poll_session_liveness_check_error:{type(sess_exc).__name__}:{sess_exc}"
-                            )
-                        if live_sessions is not None:
-                            if session_name not in live_sessions:
-                                # F3: VM vanished mid-run! Abort immediately & cap wall-clock at last_alive_mono.
-                                alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
-                                last_cu_check = cu_meter.evaluate(
-                                    wall_s=alive_wall_s,
-                                    current_usage=current_usage,
-                                )
-                                final_status = "session_lost"
-                                final_detail = (
-                                    f"vm_session_lost_mid_poll:{session_name}"
-                                    f":consecutive_errors={consecutive_status_errors}"
-                                )
-                                try:
-                                    self.heartbeat_writer.write(
-                                        cohort_id=self.config.cohort_id,
-                                        stage="session_lost",
-                                        run_key=self.config.run_key,
-                                        session_id=session_name,
-                                        authorized_at=authorized_at,
-                                        cu_used=last_cu_check.total_effective_cu,
-                                        detail=final_detail,
-                                    )
-                                except Exception as hb_exc:
-                                    self._log(f"heartbeat_write_transient_error:{type(hb_exc).__name__}:{hb_exc}")
-                                self._emit_alert(
-                                    code="session_lost",
-                                    message=final_detail,
-                                    session_name=session_name,
-                                    details={
-                                        "consecutive_errors": consecutive_status_errors,
-                                        "alive_wall_s": round(alive_wall_s, 3),
-                                        "active_sessions": live_sessions,
-                                    },
-                                )
-                                break
-                            # Confirmed VM is still alive on Colab server.
-                            last_alive_mono = self.monotonic_fn()
+                        if _check_session_liveness_on_error_streak(error_source="status_download"):
+                            break
 
                     # F3: Never skip 45-min idle check during transient status errors.
                     _maybe_emit_idle_alert(self.monotonic_fn())
                     self.sleep_fn(self.config.poll_interval_seconds)
                     continue
 
-                # Status fetch succeeded -> VM confirmed alive.
-                consecutive_status_errors = 0
+                # Status fetch succeeded -> VM confirmed alive at this instant.
                 last_alive_mono = self.monotonic_fn()
 
                 # 3. Write Mac GCS heartbeat (C4 contract) after confirming VM liveness.
@@ -2498,7 +2899,8 @@ class R33ColabRunner:
                 completed_tasks = tuple(sorted(str(t) for t in (remote_status.get("completed_tasks") or [])))
                 is_terminal = remote_state in ("completed", "failed", "killed_max_wall")
 
-                # 4. Incrementally download completed artifacts (filtered by outbox_filter; S3 retry while running).
+                # 4. Incrementally download completed artifacts (filtered by outbox_filter; F3 retry while running).
+                poll_failed_downloads: list[str] = []
                 newly_synced = self._sync_outbox_incremental(
                     session_name=session_name,
                     remote_outbox_dir=remote_outbox_dir,
@@ -2506,7 +2908,29 @@ class R33ColabRunner:
                     downloaded_files=downloaded_files,
                     excluded_outbox_paths=excluded_outbox_paths,
                     fail_on_sha_mismatch=is_terminal,
+                    failed_downloads=poll_failed_downloads,
                 )
+
+                # F3: Running-phase download errors count toward `status_error_session_check_threshold`
+                # so a vanished VM still transitions cleanly to `session_lost`, while transient glitches
+                # retry on the next poll without killing the VM.
+                if poll_failed_downloads:
+                    consecutive_status_errors += 1
+                    if consecutive_status_errors >= status_err_threshold:
+                        if _check_session_liveness_on_error_streak(error_source="outbox_download"):
+                            break
+                else:
+                    consecutive_status_errors = 0
+
+                if remote_state == "completed":
+                    # S3: Quarantine any running-phase downloads absent from final VM outbox list
+                    # (preserving complete windows resumed from prior sessions).
+                    self._quarantine_unlisted_outbox_files(
+                        session_name=session_name,
+                        remote_files=remote_files,
+                        downloaded_files=downloaded_files,
+                        preserved_rel_paths=preserved_resumed,
+                    )
 
                 # Track task progress for 45-min idle guard.
                 made_progress = bool(newly_synced) or (completed_tasks != last_completed_tasks)
@@ -2673,10 +3097,27 @@ class R33ColabRunner:
         code_tar_override: CodeTarResult | None = None,
         shim_tar_override: ShimTarResult | None = None,
     ) -> RunResult:
-        """Execute a full R33 Colab session with pre-VM guards, D9×D5 auth, pinned venv + frozen shim, and poll."""
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        """Execute a full R33 Colab session with runs_root flock, pre-VM guards, D9×D5 auth, pinned venv + frozen shim, and poll."""
+        with self._acquire_runner_lock(operation="run", session_name=session_name):
+            return self._run_locked(
+                auth_grant=auth_grant,
+                stage_items=stage_items,
+                session_name=session_name,
+                vm_env=vm_env,
+                code_tar_override=code_tar_override,
+                shim_tar_override=shim_tar_override,
+            )
 
+    def _run_locked(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        stage_items: Sequence[StageItem],
+        session_name: str,
+        vm_env: Mapping[str, str] | None = None,
+        code_tar_override: CodeTarResult | None = None,
+        shim_tar_override: ShimTarResult | None = None,
+    ) -> RunResult:
         # 0. Pre-VM F2 pinned venv validation (fail closed before touching VM if system python configured).
         resolved_venv_python = self.config.resolved_venv_python
         resolved_entrypoint = self.config.resolved_vm_entrypoint
@@ -2687,6 +3128,12 @@ class R33ColabRunner:
             vm_env=vm_env or {},
             staged_paths=[item.rel_path for item in stage_items],
         )
+
+        # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
+        _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
+
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
 
         # 2. Build/verify producer-SHA code tar on Mac & check Image.from_id == lock receipt (BEFORE opening VM).
         code_tar = code_tar_override or build_producer_code_tar(
@@ -2818,7 +3265,7 @@ class R33ColabRunner:
             )
             raise
 
-        # 5. Compute resume plan (F4: complete windows + recovery evidence for OOF; S6: auto-resolve from oof_request.json).
+        # 5. Compute resume plan (F4: complete windows + recovery evidence for OOF; S6/F2: auto-resolve ONLY from bound request).
         if self.config.run_mode == "oof":
             eff_families = self.config.required_families
             eff_challengers = self.config.required_challengers
@@ -2827,18 +3274,7 @@ class R33ColabRunner:
                 and eff_families == DEFAULT_REQUIRED_FAMILIES
                 and eff_challengers == DEFAULT_REQUIRED_CHALLENGERS
             ):
-                for item in stage_items:
-                    norm_rel = normalize_outbox_rel_path(item.rel_path)
-                    if norm_rel == "oof_request.json" or norm_rel.endswith("/oof_request.json"):
-                        req_path = Path(item.local_path)
-                        if req_path.is_file():
-                            try:
-                                req_doc = json.loads(req_path.read_text(encoding="utf-8"))
-                                if isinstance(req_doc, Mapping):
-                                    eff_families, eff_challengers = resolve_required_oof_models_from_request(req_doc)
-                            except Exception as req_exc:
-                                self._log(f"oof_request_model_resolve_skipped:{type(req_exc).__name__}:{req_exc}")
-                        break
+                eff_families, eff_challengers = resolve_required_oof_models_from_request(bound_request_payload)
             resume_plan = select_oof_resume_artifacts(
                 self.config.outbox_dir,
                 cohort_id=self.config.cohort_id,
@@ -2877,7 +3313,7 @@ class R33ColabRunner:
         remote_outbox_dir = f"{remote_root}/outbox"
         remote_receipt_path = f"{remote_root}/work/execution_receipt.json"
 
-        # 6 & 7. D9×D5 session acquisition with readback guard & S1 orphan cleanup (never falls back to A100/Modal).
+        # 6 & 7. D9×D5 session acquisition with readback guard, S1 per-attempt monthly cap, & S1 orphan cleanup.
         acquired, grant_id, usage_start, session_started_mono = self._acquire_session_with_d9_d5_guard(
             auth_grant=auth_grant,
             session_name=session_name,
@@ -2885,6 +3321,7 @@ class R33ColabRunner:
             remote_status_path=remote_status_path,
             remote_outbox_dir=remote_outbox_dir,
             remote_receipt_path=remote_receipt_path,
+            stage_cu_cap=persisted_record.stage_cu_cap,
         )
         if not acquired:
             return RunResult(
@@ -2908,6 +3345,9 @@ class R33ColabRunner:
                 resume_plan=resume_plan,
                 detail="l4_unavailable_6h",
             )
+
+        state["resumed_staged_rel_paths"] = list(resume_plan.staged_rel_paths)
+        self._save_state(state)
 
         cu_meter = DualCuMeter(
             stage_cu_cap=persisted_record.stage_cu_cap,
@@ -3116,12 +3556,29 @@ class R33ColabRunner:
     ) -> RunResult:
         """Reconnect Mac to an already-running detached Colab session (e.g. after 30-min Mac offline).
 
+        Acquires `<runs_root>/.r33_colab_runner.lock` (F1) before reading state or calling `colab`.
         Does NOT call `colab new` and does NOT require a new `AuthGrant`. Verifies frozen
         `run.json` versions (including `env_tree_sha256` / `shim_tar_sha256` when frozen) before
         resuming the 5-min poll & incremental outbox download loop. If the VM is already gone,
         reconciles & books the unclosed session's CU (`max(usage_delta, wall_cu)`) before returning
         `session_lost` (F3).
         """
+        with self._acquire_runner_lock(operation="reconnect"):
+            return self._reconnect_locked(
+                code_tar_sha256=code_tar_sha256,
+                image_id=image_id,
+                env_tree_sha256=env_tree_sha256,
+                shim_tar_sha256=shim_tar_sha256,
+            )
+
+    def _reconnect_locked(
+        self,
+        *,
+        code_tar_sha256: str,
+        image_id: str | None = None,
+        env_tree_sha256: str | None = None,
+        shim_tar_sha256: str | None = None,
+    ) -> RunResult:
         resolved_image_id = image_id or load_lock_receipt_image_id(self.config.lock_receipt_path)
         existing_run_path = self.config.run_dir / "run.json"
         existing_raw: Mapping[str, Any] = {}

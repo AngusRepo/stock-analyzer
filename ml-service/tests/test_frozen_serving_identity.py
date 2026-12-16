@@ -317,6 +317,8 @@ def test_torch_runtime_uses_registry_metadata_and_checksum_before_deserializatio
             }
         }
     }
+    from app import torch_safe_load
+
     load_calls = {"count": 0}
 
     def fake_torch_load(_buffer, **_kwargs):
@@ -326,7 +328,7 @@ def test_torch_runtime_uses_registry_metadata_and_checksum_before_deserializatio
             "state_dict": {},
         }
 
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=fake_torch_load))
+    monkeypatch.setattr(torch_safe_load, "load_torch_checkpoint_safe", fake_torch_load)
     monkeypatch.setattr(runtime, "_get_bucket", lambda: bucket)
     builder_name = (
         "_build_graphsage_ranker"
@@ -377,11 +379,13 @@ def test_torch_runtime_registry_checksum_mismatch_stops_before_deserialization(
             }
         }
     }
+    from app import torch_safe_load
+
     load_calls = {"count": 0}
-    monkeypatch.setitem(
-        sys.modules,
-        "torch",
-        SimpleNamespace(load=lambda *_args, **_kwargs: load_calls.__setitem__("count", 1)),
+    monkeypatch.setattr(
+        torch_safe_load,
+        "load_torch_checkpoint_safe",
+        lambda *_args, **_kwargs: load_calls.__setitem__("count", 1),
     )
     monkeypatch.setattr(gnn_batch_runtime, "_get_bucket", lambda: bucket)
     gnn_batch_runtime.clear_graphsage_artifact_cache()

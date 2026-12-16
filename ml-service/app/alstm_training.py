@@ -363,7 +363,7 @@ def train_alstm_universal(payload: dict | None = None, *, bucket=None, research_
 
 def load_serving_model(bucket, entry: dict):
     """Frozen pool entry -> (model, norm_stats); bytes must match the pinned checksum."""
-    import torch
+    from . import torch_safe_load
 
     path = str(entry.get("gcs_path") or "").strip()
     checksum = str(entry.get("checksum") or "").strip().lower()
@@ -372,7 +372,7 @@ def load_serving_model(bucket, entry: dict):
     raw = bucket.blob(path).download_as_bytes()
     if "sha256:" + _sha(raw) != checksum:
         raise ValueError("alstm_serving_artifact_checksum_mismatch")
-    blob = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    blob = torch_safe_load.load_torch_checkpoint_safe(io.BytesIO(raw), map_location="cpu")
     arch = blob.get("architecture") or {}
     if (blob.get("metadata") or {}).get("artifact_schema") != fam.ARTIFACT_SCHEMA or arch.get("type") != "alstm_gru":
         raise ValueError("alstm_serving_artifact_schema_invalid")

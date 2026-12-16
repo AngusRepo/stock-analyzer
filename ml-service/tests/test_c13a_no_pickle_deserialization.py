@@ -598,3 +598,288 @@ def test_artifact_contract_prefers_artifact_sha256_with_joblib_fallback() -> Non
         artifact_payload={"joblib_sha256": sha_old},
     )
     assert m2["artifact_checksum"] == sha_old
+
+
+# ---------------------------------------------------------------------------
+# 7. CR r2: deployment_refit plain Python str + single-owner torch_safe_load
+# ---------------------------------------------------------------------------
+
+# 6 real GCS full-fit `.pt` files identified by M1-c probe (2026-12-16, board#715)
+# that contain legacy `np.str_` scalars in `metadata.deployment_fit.*` and
+# `metadata.train_range`, and MUST remain loadable until removed under board#740.
+LEGACY_FULL_FIT_PT_MUST_LOAD_SHA256_PREFIXES: tuple[tuple[str, str, str], ...] = (
+    ("tabm", "universal/tabm/v20261109102955.pt", "0eb5d6d9f9d4"),
+    ("gnn", "universal/gnn/v20261109102955.pt", "4715d73f7a78"),
+    ("tabm_mkt9", "universal/tabm_mkt9/v20261206125447.pt", "55bcb1b8cfe0"),
+    ("alstm", "universal/alstm/v20261206125447.pt", "d8aeb7748f8e"),
+    ("tabm", "universal/tabm/v20261205053128.pt", "833eea536844"),
+    ("tabm_mkt9", "universal/tabm_mkt9/v20261205053128.pt", "95d09ca93b60"),
+)
+
+
+def test_deployment_refit_emits_plain_str_and_loads_with_default_weights_only() -> None:
+    import torch
+    from app.deployment_refit import validate_full_history
+
+    refit = validate_full_history(
+        signal_dates=np.asarray(["2026-01-02", "2026-11-27"], dtype=str),
+        label_known_dates=np.asarray(["2026-01-09", "2026-12-04"], dtype=str),
+        cutoff=np.str_("2026-12-06"),
+    )
+
+    # Save refit metadata directly via torch.save (no JSON clone) and load with
+    # vanilla torch.load(..., weights_only=True) and ZERO safe_globals.
+    tiny = torch.nn.Linear(2, 1)
+    buf = io.BytesIO()
+    torch.save(
+        {
+            "state_dict": tiny.state_dict(),
+            "metadata": {
+                "deployment_fit": refit,
+                "train_range": refit["train_range"],
+            },
+        },
+        buf,
+    )
+    loaded = torch.load(io.BytesIO(buf.getvalue()), map_location="cpu", weights_only=True)
+
+    assert type(refit["rows"]) is int
+    assert len(refit["train_range"]) == 2
+    assert type(refit["train_range"][0]) is str
+    assert type(refit["train_range"][1]) is str
+    assert type(refit["label_known_date_max"]) is str
+    assert type(refit["knowledge_cutoff_date"]) is str
+
+    loaded_fit = loaded["metadata"]["deployment_fit"]
+    assert loaded_fit["train_range"] == ["2026-01-02", "2026-11-27"]
+    assert loaded_fit["label_known_date_max"] == "2026-12-04"
+    assert loaded_fit["knowledge_cutoff_date"] == "2026-12-06"
+    assert type(loaded_fit["train_range"][0]) is str
+    assert type(loaded_fit["train_range"][1]) is str
+    assert type(loaded_fit["label_known_date_max"]) is str
+    assert type(loaded["metadata"]["train_range"][0]) is str
+    assert type(loaded["metadata"]["train_range"][1]) is str
+
+
+def test_torch_safe_load_allowlist_contract_and_single_owner() -> None:
+    import ast
+    from app import torch_safe_load
+
+    expected = (
+        np.core.multiarray.scalar,
+        np.dtype,
+        np.dtypes.StrDType,
+    )
+    assert len(torch_safe_load.LEGACY_FULL_FIT_PT_SAFE_GLOBALS) == 3
+    assert torch_safe_load.LEGACY_FULL_FIT_PT_SAFE_GLOBALS == expected
+    for actual_item, expected_item in zip(
+        torch_safe_load.LEGACY_FULL_FIT_PT_SAFE_GLOBALS, expected, strict=True
+    ):
+        assert actual_item is expected_item
+    assert np.dtypes.Float64DType not in torch_safe_load.LEGACY_FULL_FIT_PT_SAFE_GLOBALS
+    assert np.dtypes.Int64DType not in torch_safe_load.LEGACY_FULL_FIT_PT_SAFE_GLOBALS
+
+    app_dir = ROOT / "ml-service" / "app"
+
+    def _call_names_and_weights_only(py_path: Path) -> tuple[list[str], list[Any]]:
+        tree = ast.parse(py_path.read_text(encoding="utf-8-sig"), filename=str(py_path))
+        calls: list[str] = []
+        torch_load_wo: list[Any] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            parts: list[str] = []
+            while isinstance(func, ast.Attribute):
+                parts.append(func.attr)
+                func = func.value
+            if isinstance(func, ast.Name):
+                parts.append(func.id)
+            dotted = ".".join(reversed(parts))
+            calls.append(dotted)
+            if dotted == "torch.load" or dotted.endswith(".torch.load"):
+                wo = "<MISSING>"
+                for kw in node.keywords:
+                    if kw.arg == "weights_only":
+                        wo = kw.value.value if isinstance(kw.value, ast.Constant) else "<NON_LITERAL>"
+                torch_load_wo.append(wo)
+        return calls, torch_load_wo
+
+    # Single owner helper uses strictly weights_only=True
+    helper_calls, helper_wo = _call_names_and_weights_only(app_dir / "torch_safe_load.py")
+    assert helper_wo == [True]
+    assert any(c.endswith("safe_globals") for c in helper_calls)
+
+    # All 3 Tier-2 readers delegate exclusively to load_torch_checkpoint_safe
+    for reader_name in ("tabm_batch_runtime.py", "gnn_batch_runtime.py", "alstm_training.py"):
+        reader_calls, reader_wo = _call_names_and_weights_only(app_dir / reader_name)
+        assert reader_wo == [], f"{reader_name} must not call torch.load directly"
+        assert not any(c.endswith("safe_globals") for c in reader_calls), (
+            f"{reader_name} must not define its own safe_globals allowlist"
+        )
+        assert any(c.endswith("load_torch_checkpoint_safe") for c in reader_calls), (
+            f"{reader_name} must delegate to torch_safe_load.load_torch_checkpoint_safe"
+        )
+
+    # Across all of ml-service/app/**, only torch_safe_load.py (Tier 2 .pt) and
+    # nf_artifact_safe.py (legacy NF .ckpt) may invoke safe_globals.
+    safe_globals_owners: set[str] = set()
+    for py_path in sorted(app_dir.rglob("*.py")):
+        calls, _ = _call_names_and_weights_only(py_path)
+        if any(c.endswith("safe_globals") for c in calls):
+            safe_globals_owners.add(py_path.relative_to(app_dir).as_posix())
+    assert safe_globals_owners == {"nf_artifact_safe.py", "torch_safe_load.py"}
+
+
+def test_legacy_np_str_full_fit_pt_regression_and_minimal_allowlist_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+    from app import alstm_family as fam
+    from app import alstm_training, gnn_batch_runtime, tabm_batch_runtime, torch_safe_load
+
+    _SENTINEL_HITS.clear()
+
+    # Verify the 6 real M1-c probe must-load full-fit .pt sha256 prefixes are recorded
+    assert len(LEGACY_FULL_FIT_PT_MUST_LOAD_SHA256_PREFIXES) == 6
+    assert {prefix for _, _, prefix in LEGACY_FULL_FIT_PT_MUST_LOAD_SHA256_PREFIXES} == {
+        "0eb5d6d9f9d4",
+        "4715d73f7a78",
+        "55bcb1b8cfe0",
+        "d8aeb7748f8e",
+        "833eea536844",
+        "95d09ca93b60",
+    }
+    for _model, _gcs_path, prefix in LEGACY_FULL_FIT_PT_MUST_LOAD_SHA256_PREFIXES:
+        assert len(prefix) == 12
+        int(prefix, 16)
+
+    # Fixture reproducing pre-C13 deployment_refit.py np.str_ metadata in full-fit .pt
+    legacy_np_str_metadata = {
+        "train_range": [np.str_("2025-11-10"), np.str_("2026-11-27")],
+        "deployment_fit": {
+            "method": "full_known_history_refit_after_validation",
+            "rows": 1200,
+            "train_range": [np.str_("2025-11-10"), np.str_("2026-11-27")],
+            "label_known_date_max": np.str_("2026-12-04"),
+            "knowledge_cutoff_date": "2026-12-06",
+            "validation_models_are_not_served": True,
+        },
+    }
+    alstm_model = fam.build_model({"hidden_size": 8, "num_layers": 1, "dropout": 0.0})
+    alstm_buf = io.BytesIO()
+    torch.save(
+        {
+            "state_dict": alstm_model.state_dict(),
+            "architecture": {"type": "alstm_gru", "hidden_size": 8, "num_layers": 1, "dropout": 0.0},
+            "input_normalization": {
+                "median": [0.0] * (fam.N_FIELDS * fam.SEQ_LEN),
+                "scale": [1.0] * (fam.N_FIELDS * fam.SEQ_LEN),
+            },
+            "metadata": {
+                "artifact_schema": fam.ARTIFACT_SCHEMA,
+                **legacy_np_str_metadata,
+            },
+        },
+        alstm_buf,
+    )
+    alstm_raw = alstm_buf.getvalue()
+
+    # 1. Default torch.load(weights_only=True) MUST fail on np.str_ metadata
+    with pytest.raises(pickle.UnpicklingError, match=r"numpy\.core\.multiarray\.scalar"):
+        torch.load(io.BytesIO(alstm_raw), map_location="cpu", weights_only=True)
+
+    # 2. Single-owner helper MUST succeed
+    loaded = torch_safe_load.load_torch_checkpoint_safe(io.BytesIO(alstm_raw), map_location="cpu")
+    assert str(loaded["metadata"]["deployment_fit"]["label_known_date_max"]) == "2026-12-04"
+    assert [str(v) for v in loaded["metadata"]["train_range"]] == ["2025-11-10", "2026-11-27"]
+
+    # 3. End-to-end serving loaders (ALSTM, TabM, GNN) all read np.str_ legacy .pt
+    bucket = _MemBucket({"universal/alstm/v20261206125447.pt": alstm_raw})
+    restored_alstm, _ = alstm_training.load_serving_model(
+        bucket,
+        {
+            "gcs_path": "universal/alstm/v20261206125447.pt",
+            "checksum": "sha256:" + hashlib.sha256(alstm_raw).hexdigest(),
+        },
+    )
+    assert restored_alstm is not None
+
+    class _DummyModel:
+        def load_state_dict(self, _sd: dict) -> None:
+            pass
+
+        def eval(self) -> None:
+            pass
+
+    for runtime_mod, model_name, model_type, artifact_path, meta_path, builder_name, clear_name, loader_name in (
+        (
+            tabm_batch_runtime,
+            "TabM",
+            "tabular_neural_tabm",
+            "universal/tabm/v20261109102955.pt",
+            "universal/tabm/metadata_v20261109102955.json",
+            "_build_tabm_ranker",
+            "clear_tabm_artifact_cache",
+            "load_tabm_artifact",
+        ),
+        (
+            gnn_batch_runtime,
+            "GNN",
+            "graphsage",
+            "universal/gnn/v20261109102955.pt",
+            "universal/gnn/metadata_v20261109102955.json",
+            "_build_graphsage_ranker",
+            "clear_graphsage_artifact_cache",
+            "load_graphsage_artifact",
+        ),
+    ):
+        pt_buf = io.BytesIO()
+        torch.save(
+            {
+                "architecture": {"type": model_type, "n_features": 2},
+                "state_dict": {},
+                "metadata": legacy_np_str_metadata,
+            },
+            pt_buf,
+        )
+        pt_raw = pt_buf.getvalue()
+        pt_sha = "sha256:" + hashlib.sha256(pt_raw).hexdigest()
+        with pytest.raises(pickle.UnpicklingError):
+            torch.load(io.BytesIO(pt_raw), map_location="cpu", weights_only=True)
+        rt_bucket = _MemBucket({
+            artifact_path: pt_raw,
+            meta_path: json.dumps({
+                "model_name": model_name,
+                "version": "v20261109102955",
+                "checksum": pt_sha,
+                "model_type": model_type,
+                "architecture": {"type": model_type, "n_features": 2},
+            }).encode("utf-8"),
+        })
+        monkeypatch.setattr(runtime_mod, "_get_bucket", lambda b=rt_bucket: b)
+        monkeypatch.setattr(runtime_mod, builder_name, lambda *_a, **_k: _DummyModel())
+        getattr(runtime_mod, clear_name)()
+        pool = {
+            "models": {
+                model_name: {
+                    "status": "active",
+                    "version": "v20261109102955",
+                    "gcs_path": artifact_path,
+                    "metadata_path": meta_path,
+                    "checksum": pt_sha,
+                    "serving_artifact_id": f"{model_name}:v20261109102955:prod",
+                    "serving_owner": "frozen_pipeline_modal_serving_manifest",
+                }
+            }
+        }
+        artifact = getattr(runtime_mod, loader_name)(pool)
+        assert artifact.source_path == artifact_path
+
+    # 4. Minimal allowlist STILL rejects np.float64, np.int64, and __reduce__ poison
+    for disallowed_val in (np.float64(1.25), np.int64(7), _PoisonReduce("torch_safe_load")):
+        bad_buf = io.BytesIO()
+        torch.save({"bad": disallowed_val}, bad_buf)
+        with pytest.raises(pickle.UnpicklingError):
+            torch_safe_load.load_torch_checkpoint_safe(io.BytesIO(bad_buf.getvalue()), map_location="cpu")
+    assert _SENTINEL_HITS == []

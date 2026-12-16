@@ -12,12 +12,15 @@ from scripts.r33_colab.poller.auth_store import (
     AUTHORIZED_AUTHOR_LOGIN,
     AuthStateStore,
     AuthorizationAlreadyConsumedError,
+    CommentEditedError,
     InvalidActionError,
     InvalidCommandFormatError,
     InvalidTotpError,
+    PollerRunRecord,
+    ProcessFileLock,
     RequestDigestMismatchError,
     RunKeyMismatchError,
-    SessionNotReusableError,
+    StaleCommentError,
     TotpReplayError,
     UnauthorizedAuthorError,
     derive_run_key,
@@ -271,14 +274,8 @@ def test_d5_single_session_limit_and_restart_persistence(tmp_path: Path) -> None
             self.start_calls += 1
             return RunnerSessionResult(session_id=f"sess-{self.start_calls}", status="running")
 
-        def run_in_existing_session(self, session_id, request, grant_obj):
-            raise AssertionError("not expected")
-
         def poll_session(self, session_id, request):
             return RunnerStatus(session_id=session_id, status="running")
-
-        def is_session_active(self, session_id: str) -> bool:
-            return True
 
     runner = _CountingRunner()
     guard = SingleSessionRunnerGuard(runner, store)
@@ -322,14 +319,8 @@ def test_d5_no_retry_even_if_runner_start_session_crashes(tmp_path: Path) -> Non
             self.calls += 1
             raise RuntimeError("colab_new_failed_midway")
 
-        def run_in_existing_session(self, session_id, request, grant_obj):
-            raise AssertionError("not expected")
-
         def poll_session(self, session_id, request):
             raise AssertionError("not expected")
-
-        def is_session_active(self, session_id: str) -> bool:
-            return False
 
     runner = _CrashingRunner()
     guard = SingleSessionRunnerGuard(runner, store)
@@ -353,46 +344,182 @@ def test_d5_no_retry_even_if_runner_start_session_crashes(tmp_path: Path) -> Non
     assert runner.calls == 1
 
 
-def test_part2_run_in_existing_session_rejects_stopped_session(tmp_path: Path) -> None:
+def test_f2_comment_created_at_verification_and_freshness_window(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    keychain = _StaticKeychain()
+
+    # Comment posted at BASE_TIME; poller runs 299s later (just before 5-min interval).
+    code_1 = generate_totp(TEST_TOTP_SECRET, timestamp=BASE_TIME.timestamp())
+    poll_time = BASE_TIME + timedelta(seconds=299)
+    grant = store.authorize_comment(
+        author_login=AUTHORIZED_AUTHOR_LOGIN,
+        comment_body=f"go {TEST_RUN_KEY} {code_1}",
+        comment_id="c-299",
+        cohort_id=TEST_COHORT_ID,
+        request_kind="oof",
+        expected_run_key=TEST_RUN_KEY,
+        expected_request_sha256=TEST_REQ_SHA,
+        actual_request_sha256=TEST_REQ_SHA,
+        allowed_actions=("go",),
+        keychain=keychain,
+        now=poll_time,
+        comment_created_at=BASE_TIME.isoformat(),
+        comment_updated_at=BASE_TIME.isoformat(),
+        require_comment_timestamp=True,
+    )
+    # authorized_at stays anchored to poller verification time (aligned with #677).
+    assert grant.authorized_at == poll_time.isoformat()
+
+    # Exactly 15 minutes (900s) is accepted; 901s is rejected.
+    t2 = BASE_TIME + timedelta(seconds=60)
+    code_2 = generate_totp(TEST_TOTP_SECRET, timestamp=t2.timestamp())
+    grant2 = store.authorize_comment(
+        author_login=AUTHORIZED_AUTHOR_LOGIN,
+        comment_body=f"resume {TEST_RUN_KEY} {code_2}",
+        comment_id="c-900",
+        cohort_id=TEST_COHORT_ID,
+        request_kind="oof",
+        expected_run_key=TEST_RUN_KEY,
+        expected_request_sha256=TEST_REQ_SHA,
+        actual_request_sha256=TEST_REQ_SHA,
+        allowed_actions=("resume",),
+        keychain=keychain,
+        now=t2 + timedelta(seconds=900),
+        comment_created_at=t2.isoformat(),
+        comment_updated_at=t2.isoformat(),
+        require_comment_timestamp=True,
+    )
+    assert grant2.authorized_at == (t2 + timedelta(seconds=900)).isoformat()
+
+    t3 = BASE_TIME + timedelta(seconds=120)
+    code_3 = generate_totp(TEST_TOTP_SECRET, timestamp=t3.timestamp())
+    with pytest.raises(StaleCommentError, match="comment_expired_gt_15m"):
+        store.authorize_comment(
+            author_login=AUTHORIZED_AUTHOR_LOGIN,
+            comment_body=f"resume {TEST_RUN_KEY} {code_3}",
+            comment_id="c-901",
+            cohort_id=TEST_COHORT_ID,
+            request_kind="oof",
+            expected_run_key=TEST_RUN_KEY,
+            expected_request_sha256=TEST_REQ_SHA,
+            actual_request_sha256=TEST_REQ_SHA,
+            allowed_actions=("resume",),
+            keychain=keychain,
+            now=t3 + timedelta(seconds=901),
+            comment_created_at=t3.isoformat(),
+            comment_updated_at=t3.isoformat(),
+            require_comment_timestamp=True,
+        )
+
+    # Missing timestamp fails closed when require_comment_timestamp=True.
+    with pytest.raises(StaleCommentError, match="comment_created_at_missing"):
+        store.authorize_comment(
+            author_login=AUTHORIZED_AUTHOR_LOGIN,
+            comment_body=f"resume {TEST_RUN_KEY} {code_3}",
+            comment_id="c-missing-ts",
+            cohort_id=TEST_COHORT_ID,
+            request_kind="oof",
+            expected_run_key=TEST_RUN_KEY,
+            expected_request_sha256=TEST_REQ_SHA,
+            actual_request_sha256=TEST_REQ_SHA,
+            allowed_actions=("resume",),
+            keychain=keychain,
+            now=t3,
+            comment_created_at="",
+            require_comment_timestamp=True,
+        )
+
+    # Future timestamp beyond skew (>60s) fails closed.
+    with pytest.raises(StaleCommentError, match="comment_timestamp_in_future"):
+        store.authorize_comment(
+            author_login=AUTHORIZED_AUTHOR_LOGIN,
+            comment_body=f"resume {TEST_RUN_KEY} {code_3}",
+            comment_id="c-future-ts",
+            cohort_id=TEST_COHORT_ID,
+            request_kind="oof",
+            expected_run_key=TEST_RUN_KEY,
+            expected_request_sha256=TEST_REQ_SHA,
+            actual_request_sha256=TEST_REQ_SHA,
+            allowed_actions=("resume",),
+            keychain=keychain,
+            now=t3,
+            comment_created_at=(t3 + timedelta(seconds=120)).isoformat(),
+            require_comment_timestamp=True,
+        )
+
+
+def test_f2_edited_comment_rejected_before_keychain(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     keychain = _StaticKeychain()
     code = generate_totp(TEST_TOTP_SECRET, timestamp=BASE_TIME.timestamp())
-    grant = _authorize(store, keychain, comment_body=f"go {TEST_RUN_KEY} {code}", now=BASE_TIME)
+    with pytest.raises(CommentEditedError, match="comment_edited_rejected"):
+        store.authorize_comment(
+            author_login=AUTHORIZED_AUTHOR_LOGIN,
+            comment_body=f"go {TEST_RUN_KEY} {code}",
+            comment_id="c-edited",
+            cohort_id=TEST_COHORT_ID,
+            request_kind="oof",
+            expected_run_key=TEST_RUN_KEY,
+            expected_request_sha256=TEST_REQ_SHA,
+            actual_request_sha256=TEST_REQ_SHA,
+            allowed_actions=("go",),
+            keychain=keychain,
+            now=BASE_TIME + timedelta(seconds=10),
+            comment_created_at=BASE_TIME.isoformat(),
+            comment_updated_at=(BASE_TIME + timedelta(seconds=5)).isoformat(),
+            require_comment_timestamp=True,
+        )
+    assert keychain.calls == []
 
-    class _ToggleRunner:
-        def __init__(self) -> None:
-            self.alive = True
 
-        def start_session(self, request, grant_obj):
-            return RunnerSessionResult(session_id="sess-live", status="running")
+def test_s1_process_file_lock_non_blocking_mutual_exclusion(tmp_path: Path) -> None:
+    lock_path = tmp_path / "poller_state.json.lock"
+    lock_a = ProcessFileLock(lock_path)
+    lock_b = ProcessFileLock(lock_path)
 
-        def run_in_existing_session(self, session_id, request, grant_obj):
-            return RunnerSessionResult(session_id=session_id, status="running")
+    assert lock_a.acquire() is True
+    try:
+        mode = stat.S_IMODE(lock_path.stat().st_mode)
+        assert mode == 0o600
+        # Second lock holder on the same lock file fails immediately without blocking.
+        assert lock_b.acquire() is False
+    finally:
+        lock_a.release()
 
-        def poll_session(self, session_id, request):
-            return RunnerStatus(session_id=session_id, status="running")
+    # Once released, lock_b can acquire cleanly.
+    assert lock_b.acquire() is True
+    lock_b.release()
 
-        def is_session_active(self, session_id: str) -> bool:
-            return self.alive
 
-    runner = _ToggleRunner()
-    guard = SingleSessionRunnerGuard(runner, store)
-    req = ExternalRequest(
+def test_s2_failed_attempts_persist_and_lock_after_threshold(tmp_path: Path) -> None:
+    state_file = tmp_path / "lock_state.json"
+    store = AuthStateStore(state_file)
+    rec = PollerRunRecord(
+        run_key=TEST_RUN_KEY,
         cohort_id=TEST_COHORT_ID,
         request_kind="oof",
         request_path="walk_forward/oof_cohorts/x/oof_request.json",
         request_sha256=TEST_REQ_SHA,
-        run_key=TEST_RUN_KEY,
-        candidate_models=("lightgbm",),
-        payload={},
+        issue_number=701,
+        issue_url="https://github.com/AngusRepo/stockvision-board/issues/701",
     )
-    res = guard.start_session(req, grant, now=BASE_TIME)
-    # While alive: reusable.
-    reused = guard.run_in_existing_session(res.session_id, req, grant)
-    assert reused.session_id == "sess-live"
+    store.upsert_run(rec, now=BASE_TIME)
 
-    # Once stopped: fail-closed with SessionNotReusableError.
-    runner.alive = False
-    with pytest.raises(SessionNotReusableError):
-        guard.run_in_existing_session(res.session_id, req, grant)
+    for idx in range(1, 5):
+        updated = store.record_failed_auth_attempt(TEST_RUN_KEY, max_attempts=5, now=BASE_TIME)
+        assert updated is not None
+        assert updated.failed_totp_attempts == idx
+        assert updated.locked is False
+
+    locked_rec = store.record_failed_auth_attempt(TEST_RUN_KEY, max_attempts=5, now=BASE_TIME)
+    assert locked_rec is not None
+    assert locked_rec.failed_totp_attempts == 5
+    assert locked_rec.locked is True
+    assert locked_rec.lock_reason == "failed_totp_attempts_reached_5"
+
+    # Persists across restart.
+    reloaded = AuthStateStore(state_file).get_run(TEST_RUN_KEY)
+    assert reloaded is not None
+    assert reloaded.locked is True
+    assert reloaded.failed_totp_attempts == 5
 

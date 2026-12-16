@@ -1,16 +1,21 @@
 """Mac Studio launchd poller for R33 monthly Colab training authorization and lifecycle.
 
-Implements SPEC §2.1, §2.2, §4, §5.2 (G-B5), and Wei decisions D4 / D5:
+Implements SPEC §2.1, §2.2, §4, §5.2 (G-B5), §9, and Wei decisions D4 / D5:
 - Scans GCS for ``external_requested`` OOF (``oof_request.json``) and full-fit
   (``<cutoff>.<run_id>.request.json`` / ``full_fit_request.json``) requests.
-- Opens a monthly confirmation card with cohort, candidate list, CU balance,
-  estimated CU/time, ``request_sha256``, and deterministic ``run_key``.
-- Validates single-line ``go <run_key> <TOTP>`` / ``resume <run_key> <TOTP>`` comments
-  authored strictly by ``AngusRepo`` against macOS Keychain TOTP (±1 step, one-time use).
-- Enforces D5 single-session limit via ``SingleSessionRunnerGuard`` + ``AuthStateStore``.
-- Supports SPEC §2.2 Part 2 full-fit continuation on an active OOF session, and requires
-  a fresh ``resume <run_key> <TOTP>`` if the OOF session has stopped.
-- Redacts all logs, GitHub cards/comments, and Discord payloads before emission.
+- Opens a monthly confirmation card (added to GitHub Projects with Status=Todo) with
+  cohort, candidate list, CU balance, estimated CU/time, ``request_sha256``, and
+  deterministic ``run_key``.
+- Enforces Wei's 2026-12-16 invariant: EVERY request (both OOF and full-fit) requires
+  its own single-line ``go <run_key> <TOTP>`` / ``resume <run_key> <TOTP>`` comment
+  authored strictly by ``AngusRepo``.
+- Validates TOTP against GitHub's server ``comment.created_at`` (±1 step, one-time use,
+  freshness <= 15 min, unedited ``updated_at == created_at``), keeping ``authorized_at``
+  anchored to poller verification time and refreshing it on every re-authorization.
+- Enforces D5 single-session limit via ``SingleSessionRunnerGuard`` + ``AuthStateStore``,
+  protected by a non-blocking cross-process ``fcntl.flock`` and per-card failed-TOTP lockout.
+- Delegates execution to C3 ``R33ColabRunner`` via ``DetachedC3RunnerAdapter``.
+- Redacts all logs, GitHub cards/comments, Discord payloads, and uncaught exceptions.
 """
 from __future__ import annotations
 
@@ -34,10 +39,14 @@ from .auth_store import (
     AuthorizationAlreadyConsumedError,
     AuthorizationError,
     AuthorizationGrant,
+    CardLockedError,
+    DEFAULT_MAX_COMMENT_AGE_SECONDS,
+    DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
     PollerRunRecord,
+    ProcessFileLock,
     RequestDigestMismatchError,
     RequestKind,
-    SessionNotReusableError,
+    UnauthorizedAuthorError,
     derive_run_key,
     looks_like_authorization_attempt,
     validate_sha256_hex,
@@ -119,6 +128,7 @@ class IssueComment:
     author_login: str
     body: str
     created_at: str = ""
+    updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -142,10 +152,11 @@ class PollCycleReport:
     scanned_requests: int = 0
     cards_opened: list[str] = field(default_factory=list)
     sessions_started: list[str] = field(default_factory=list)
-    sessions_reused: list[str] = field(default_factory=list)
     runs_completed: list[str] = field(default_factory=list)
     runs_interrupted: list[str] = field(default_factory=list)
     runs_failed: list[str] = field(default_factory=list)
+    cards_locked: list[str] = field(default_factory=list)
+    cards_abandoned_closed: list[str] = field(default_factory=list)
     rejected_authorizations: list[dict[str, str]] = field(default_factory=list)
     skipped_invalid_requests: list[dict[str, str]] = field(default_factory=list)
 
@@ -192,17 +203,10 @@ class CuBalanceProvider(Protocol):
 
 
 class RunnerClient(Protocol):
-    """Decoupled interface to C3 Colab runner."""
+    """Decoupled non-blocking interface to C3 Colab runner (start / poll)."""
 
     def start_session(
         self,
-        request: ExternalRequest,
-        grant: AuthorizationGrant,
-    ) -> RunnerSessionResult: ...
-
-    def run_in_existing_session(
-        self,
-        session_id: str,
         request: ExternalRequest,
         grant: AuthorizationGrant,
     ) -> RunnerSessionResult: ...
@@ -212,8 +216,6 @@ class RunnerClient(Protocol):
         session_id: str,
         request: ExternalRequest,
     ) -> RunnerStatus: ...
-
-    def is_session_active(self, session_id: str) -> bool: ...
 
 
 # ---------------------------------------------------------------------------
@@ -248,28 +250,8 @@ class SingleSessionRunnerGuard:
         )
         return result
 
-    def run_in_existing_session(
-        self,
-        session_id: str,
-        request: ExternalRequest,
-        grant: AuthorizationGrant,
-    ) -> RunnerSessionResult:
-        stored = self._auth_store.get_grant(grant.grant_id)
-        if (
-            stored is None
-            or not stored.consumed
-            or not stored.session_active
-            or stored.session_id != session_id
-            or not self._runner.is_session_active(session_id)
-        ):
-            raise SessionNotReusableError("existing_session_not_active_resume_totp_required")
-        return self._runner.run_in_existing_session(session_id, request, stored)
-
     def poll_session(self, session_id: str, request: ExternalRequest) -> RunnerStatus:
         return self._runner.poll_session(session_id, request)
-
-    def is_session_active(self, session_id: str) -> bool:
-        return self._runner.is_session_active(session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +355,7 @@ class GhCliBoardClient:
         board_repo: str = "AngusRepo/stockvision-board",
         project_owner: str | None = None,
         project_number: int | None = None,
+        todo_status_option_id: str | None = None,
         done_status_option_id: str | None = None,
         project_id: str | None = None,
         status_field_id: str | None = None,
@@ -381,6 +364,7 @@ class GhCliBoardClient:
         self._board_repo = board_repo
         self._project_owner = project_owner
         self._project_number = project_number
+        self._todo_status_option_id = todo_status_option_id
         self._done_status_option_id = done_status_option_id
         self._project_id = project_id
         self._status_field_id = status_field_id
@@ -397,6 +381,24 @@ class GhCliBoardClient:
         if proc.returncode != 0:
             raise RuntimeError(f"gh_command_failed:rc={proc.returncode}")
         return proc.stdout
+
+    def _set_project_status(self, project_item_id: str, option_id: str) -> None:
+        if not (project_item_id and self._project_id and self._status_field_id and option_id):
+            return
+        self._run_gh(
+            [
+                "project",
+                "item-edit",
+                "--id",
+                project_item_id,
+                "--project-id",
+                self._project_id,
+                "--field-id",
+                self._status_field_id,
+                "--single-select-option-id",
+                option_id,
+            ]
+        )
 
     def create_confirmation_issue(
         self,
@@ -416,7 +418,9 @@ class GhCliBoardClient:
             body,
         ]
         for label in labels:
-            cmd.extend(["--label", label])
+            clean_label = str(label or "").strip()
+            if clean_label:
+                cmd.extend(["--label", clean_label])
         url = self._run_gh(cmd).strip().splitlines()[-1].strip()
         issue_number = int(url.rstrip("/").split("/")[-1])
         project_item_id: str | None = None
@@ -436,6 +440,8 @@ class GhCliBoardClient:
             )
             parsed = json.loads(raw_item)
             project_item_id = parsed.get("id")
+            if project_item_id and self._todo_status_option_id:
+                self._set_project_status(project_item_id, self._todo_status_option_id)
         return ConfirmationCardRef(
             issue_number=issue_number,
             issue_url=url,
@@ -462,6 +468,7 @@ class GhCliBoardClient:
                     author_login=str(user.get("login", "")),
                     body=str(row.get("body", "")),
                     created_at=str(row.get("created_at", "")),
+                    updated_at=str(row.get("updated_at", "")),
                 )
             )
         return comments
@@ -486,26 +493,8 @@ class GhCliBoardClient:
         project_item_id: str | None = None,
         close_issue: bool = True,
     ) -> None:
-        if (
-            project_item_id
-            and self._project_id
-            and self._status_field_id
-            and self._done_status_option_id
-        ):
-            self._run_gh(
-                [
-                    "project",
-                    "item-edit",
-                    "--id",
-                    project_item_id,
-                    "--project-id",
-                    self._project_id,
-                    "--field-id",
-                    self._status_field_id,
-                    "--single-select-option-id",
-                    self._done_status_option_id,
-                ]
-            )
+        if project_item_id and self._done_status_option_id:
+            self._set_project_status(project_item_id, self._done_status_option_id)
         if close_issue:
             self._run_gh(
                 [
@@ -618,6 +607,9 @@ class ColabPoller:
         keychain_service: str = DEFAULT_KEYCHAIN_SERVICE,
         totp_account: str = DEFAULT_TOTP_ACCOUNT,
         bucket_names: Iterable[str] = (),
+        card_labels: Sequence[str] = ("r33-colab-confirm",),
+        max_comment_age_seconds: int = DEFAULT_MAX_COMMENT_AGE_SECONDS,
+        max_failed_totp_attempts: int = DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
         dry_run: bool = False,
         now_fn: Callable[[], datetime] | None = None,
         logger: logging.Logger | None = None,
@@ -633,6 +625,11 @@ class ColabPoller:
         self._keychain_service = keychain_service
         self._totp_account = totp_account
         self._bucket_names = tuple(b for b in bucket_names if b)
+        self._card_labels = tuple(
+            lbl.strip() for lbl in card_labels if isinstance(lbl, str) and lbl.strip()
+        )
+        self._max_comment_age_seconds = int(max_comment_age_seconds)
+        self._max_failed_totp_attempts = max(1, int(max_failed_totp_attempts))
         self._dry_run = bool(dry_run)
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
@@ -658,12 +655,58 @@ class ColabPoller:
             return
         self._discord.send_message(safe_msg)
 
+    def _safe_notify_discord(self, message: str) -> None:
+        try:
+            self._notify_discord(message)
+        except Exception as exc:
+            self._logger.warning(
+                "Best-effort Discord notification failed (%s): %s",
+                type(exc).__name__,
+                self._redact(str(exc)),
+            )
+
     def _post_card_comment(self, issue_number: int, message: str) -> None:
         safe_msg = self._redact(message)
         if self._dry_run:
             self._logger.info("[dry-run] skip issue #%d comment: %s", issue_number, safe_msg)
             return
         self._board.post_issue_comment(issue_number, safe_msg)
+
+    def _safe_post_card_comment(self, issue_number: int, message: str) -> None:
+        if issue_number <= 0:
+            return
+        try:
+            self._post_card_comment(issue_number, message)
+        except Exception as exc:
+            self._logger.warning(
+                "Best-effort confirmation card #%d comment failed (%s): %s",
+                issue_number,
+                type(exc).__name__,
+                self._redact(str(exc)),
+            )
+
+    def _safe_mark_issue_done(
+        self,
+        issue_number: int,
+        *,
+        project_item_id: str | None = None,
+        close_issue: bool = True,
+    ) -> None:
+        if issue_number <= 0 or self._dry_run:
+            return
+        try:
+            self._board.mark_issue_done(
+                issue_number,
+                project_item_id=project_item_id,
+                close_issue=close_issue,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "Best-effort mark_issue_done #%d failed (%s): %s",
+                issue_number,
+                type(exc).__name__,
+                self._redact(str(exc)),
+            )
 
     def _write_heartbeat(
         self,
@@ -696,6 +739,36 @@ class ColabPoller:
         if detail:
             payload["detail"] = self._redact(detail)
         self._gcs.write_json(path, payload)
+
+    def _safe_write_heartbeat(
+        self,
+        *,
+        cohort_id: str,
+        stage: str,
+        run_key: str,
+        authorized_at: str | None = None,
+        session_id: str | None = None,
+        cu_used: float | None = None,
+        detail: str | None = None,
+    ) -> None:
+        try:
+            self._write_heartbeat(
+                cohort_id=cohort_id,
+                stage=stage,
+                run_key=run_key,
+                authorized_at=authorized_at,
+                session_id=session_id,
+                cu_used=cu_used,
+                detail=detail,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "Best-effort heartbeat write failed cohort=%s stage=%s (%s): %s",
+                cohort_id,
+                stage,
+                type(exc).__name__,
+                self._redact(str(exc)),
+            )
 
     def _verify_request_document(
         self,
@@ -928,85 +1001,20 @@ class ColabPoller:
         if existing is not None:
             return existing
 
-        # SPEC §2.2 Part 2: if full-fit arrives while the cohort's authorized OOF session is
-        # still alive, attach directly to that existing session without creating a new session.
+        # Wei 2026-12-16 AQ (SPEC §9): EVERY request (both OOF and full-fit) requires its own
+        # confirmation card and explicit Wei TOTP authorization. Full-fit NEVER reuses an OOF
+        # session without TOTP.
         prior_oof = (
             self._auth_store.find_run_by_cohort_and_kind(request.cohort_id, "oof")
             if request.request_kind == "full_fit"
             else None
-        )
-        if request.request_kind == "full_fit":
-            reusable_grant = self._auth_store.find_reusable_active_grant(request.cohort_id)
-            if reusable_grant is not None and reusable_grant.session_id:
-                if self._runner_guard.is_session_active(reusable_grant.session_id):
-                    if self._dry_run:
-                        self._logger.info(
-                            "[dry-run] would reuse active OOF session=%s for full_fit run_key=%s",
-                            reusable_grant.session_id,
-                            request.run_key,
-                        )
-                        return None
-                    result = self._runner_guard.run_in_existing_session(
-                        reusable_grant.session_id,
-                        request,
-                        reusable_grant,
-                    )
-                    issue_number = prior_oof.issue_number if prior_oof else 0
-                    issue_url = prior_oof.issue_url if prior_oof else ""
-                    project_item_id = prior_oof.project_item_id if prior_oof else None
-                    record = PollerRunRecord(
-                        run_key=request.run_key,
-                        cohort_id=request.cohort_id,
-                        request_kind="full_fit",
-                        request_path=request.request_path,
-                        request_sha256=request.request_sha256,
-                        issue_number=issue_number,
-                        issue_url=issue_url,
-                        project_item_id=project_item_id,
-                        status=result.status,
-                        session_count=0,  # 0 new sessions created (reused OOF session)
-                        requires_resume=False,
-                        active_grant_id=reusable_grant.grant_id,
-                        active_session_id=result.session_id,
-                        authorized_at=reusable_grant.authorized_at,
-                        parent_oof_run_key=reusable_grant.run_key,
-                    )
-                    self._auth_store.upsert_run(record, now=self._now())
-                    report.sessions_reused.append(request.run_key)
-                    self._write_heartbeat(
-                        cohort_id=request.cohort_id,
-                        stage="full_fit_running",
-                        run_key=request.run_key,
-                        authorized_at=reusable_grant.authorized_at,
-                        session_id=result.session_id,
-                        cu_used=result.cu_used,
-                        detail="reused_active_oof_session",
-                    )
-                    msg = (
-                        f"Part 2 Full-Fit 已沿用同 cohort 活躍 OOF session（`{result.session_id}`，"
-                        f"未新建 session，D5 合規），run_key=`{request.run_key}`。"
-                    )
-                    if issue_number > 0:
-                        self._post_card_comment(issue_number, msg)
-                    self._notify_discord(msg)
-                    if result.status in {"completed", "failed", "interrupted"}:
-                        self._handle_runner_status(record, request, result, report)
-                    return record
-                # The OOF session stopped in the meantime -> persist stopped state so resume TOTP is required.
-                self._auth_store.mark_session_stopped(reusable_grant.grant_id)
-
-        # Otherwise open a confirmation card (if prior OOF stopped, require fresh resume TOTP).
-        requires_resume = bool(
-            request.request_kind == "full_fit"
-            and prior_oof is not None
-            and prior_oof.session_count >= 1
         )
         cu_balance = self._cu_provider.get_cu_balance()
         title = self._redact(build_confirmation_card_title(request))
         body = build_confirmation_card_body(
             request,
             cu_balance,
-            requires_resume=requires_resume,
+            requires_resume=False,
             bucket_names=self._bucket_names,
         )
         if self._dry_run:
@@ -1021,7 +1029,7 @@ class ColabPoller:
         card = self._board.create_confirmation_issue(
             title=title,
             body=body,
-            labels=("r33-colab-confirm",),
+            labels=self._card_labels,
         )
         record = PollerRunRecord(
             run_key=request.run_key,
@@ -1034,7 +1042,7 @@ class ColabPoller:
             project_item_id=card.project_item_id,
             status="awaiting_auth",
             session_count=0,
-            requires_resume=requires_resume,
+            requires_resume=False,
             parent_oof_run_key=prior_oof.run_key if prior_oof else None,
         )
         self._auth_store.upsert_run(record, now=self._now())
@@ -1046,7 +1054,7 @@ class ColabPoller:
             request.request_kind,
             request.run_key,
         )
-        self._notify_discord(
+        self._safe_notify_discord(
             f"[R33 Colab] 已開立確認卡 #{card.issue_number}（{request.request_kind} / "
             f"cohort=`{request.cohort_id}` / run_key=`{request.run_key}`），等待 Wei TOTP 授權。"
         )
@@ -1082,6 +1090,7 @@ class ColabPoller:
             if (record.status == "interrupted" or record.requires_resume or record.session_count >= 1)
             else ("go",)
         )
+        expected_action_label = allowed_actions[0]
 
         comments = self._board.list_issue_comments(record.issue_number)
         for comment in comments:
@@ -1090,6 +1099,33 @@ class ColabPoller:
 
             if not looks_like_authorization_attempt(comment.body):
                 self._auth_store.mark_comment_processed(record.issue_number, comment.comment_id)
+                continue
+
+            # S2: If card is already locked due to excessive failed attempts, reject fail-closed.
+            if record.locked:
+                self._auth_store.mark_comment_processed(record.issue_number, comment.comment_id)
+                lock_exc = CardLockedError("card_locked_too_many_failed_totp")
+                reason = str(lock_exc)
+                self._logger.warning(
+                    "Rejected authorization on locked card comment_id=%s author=%s run_key=%s reason=%s",
+                    comment.comment_id,
+                    comment.author_login,
+                    record.run_key,
+                    reason,
+                )
+                report.rejected_authorizations.append(
+                    {
+                        "run_key": record.run_key,
+                        "comment_id": comment.comment_id,
+                        "reason": reason,
+                    }
+                )
+                locked_msg = (
+                    f"[R33 Colab] 授權遭拒（run_key=`{record.run_key}` / reason=`{reason}`）。"
+                    f"此確認卡已因連續錯誤次數達上限而鎖定，請人工檢查後再處理。"
+                )
+                self._safe_post_card_comment(record.issue_number, locked_msg)
+                self._safe_notify_discord(locked_msg)
                 continue
 
             try:
@@ -1107,6 +1143,10 @@ class ColabPoller:
                     keychain_service=self._keychain_service,
                     totp_account=self._totp_account,
                     now=self._now(),
+                    comment_created_at=comment.created_at,
+                    comment_updated_at=comment.updated_at,
+                    require_comment_timestamp=True,
+                    max_comment_age_seconds=self._max_comment_age_seconds,
                 )
             except AuthorizationError as exc:
                 self._auth_store.mark_comment_processed(record.issue_number, comment.comment_id)
@@ -1125,9 +1165,46 @@ class ColabPoller:
                         "reason": reason,
                     }
                 )
+
+                # S2: Only count attempts that passed exact author check (prevents third-party DoS).
+                newly_locked = False
+                if not isinstance(exc, UnauthorizedAuthorError):
+                    updated_rec = self._auth_store.record_failed_auth_attempt(
+                        record.run_key,
+                        max_attempts=self._max_failed_totp_attempts,
+                        now=self._now(),
+                    )
+                    if updated_rec is not None:
+                        newly_locked = updated_rec.locked and not record.locked
+                        record.failed_totp_attempts = updated_rec.failed_totp_attempts
+                        record.locked = updated_rec.locked
+                        record.locked_at = updated_rec.locked_at
+                        record.lock_reason = updated_rec.lock_reason
+
+                if newly_locked:
+                    report.cards_locked.append(record.run_key)
+                    lock_alert = (
+                        f"[R33 Colab] 安全鎖卡告警：確認卡 #{record.issue_number}（run_key=`{record.run_key}`）"
+                        f"連續授權失敗達上限（`{record.failed_totp_attempts}/{self._max_failed_totp_attempts}`，"
+                        f"最後原因=`{reason}`），已鎖定此卡不再接受 TOTP，請人工確認。"
+                    )
+                    self._logger.error(lock_alert)
+                    self._safe_post_card_comment(record.issue_number, lock_alert)
+                    self._safe_notify_discord(lock_alert)
+                    continue
+
+                # F2: Always reply on confirmation card + Discord with reason code only (NEVER TOTP).
+                reject_msg = (
+                    f"[R33 Colab] 授權遭拒（run_key=`{record.run_key}` / reason=`{reason}`）。"
+                    f"請由 Wei 本人以 AngusRepo 單行重發 `<{expected_action_label}> <run_key> <TOTP>`。"
+                )
+                self._safe_post_card_comment(record.issue_number, reject_msg)
+                self._safe_notify_discord(reject_msg)
                 continue
 
             self._auth_store.mark_comment_processed(record.issue_number, comment.comment_id)
+            self._auth_store.reset_failed_auth_attempts(record.run_key, now=self._now())
+            record.failed_totp_attempts = 0
             if self._dry_run:
                 self._logger.info(
                     "[dry-run] authorized grant=%s for run_key=%s; skipping runner start",
@@ -1140,13 +1217,15 @@ class ColabPoller:
             record.session_count += 1
             record.active_grant_id = grant.grant_id
             record.active_session_id = result.session_id
-            record.authorized_at = record.authorized_at or grant.authorized_at
+            # F1 (Wei AQ / SPEC §9): Always refresh authorized_at on every authorization/resume
+            # so Worker's 36h post-auth timeout restarts from this re-authorization.
+            record.authorized_at = grant.authorized_at
             record.status = result.status
             record.requires_resume = False
             self._auth_store.upsert_run(record, now=self._now())
             report.sessions_started.append(record.run_key)
 
-            self._write_heartbeat(
+            self._safe_write_heartbeat(
                 cohort_id=record.cohort_id,
                 stage=f"{record.request_kind}_started",
                 run_key=record.run_key,
@@ -1160,8 +1239,8 @@ class ColabPoller:
                 f"已建立單次 session=`{result.session_id}`（run_key=`{record.run_key}`）。"
             )
             self._logger.info(start_msg)
-            self._post_card_comment(record.issue_number, start_msg)
-            self._notify_discord(start_msg)
+            self._safe_post_card_comment(record.issue_number, start_msg)
+            self._safe_notify_discord(start_msg)
 
             if result.status in {"completed", "failed", "interrupted"}:
                 self._handle_runner_status(record, request, result, report)
@@ -1179,7 +1258,7 @@ class ColabPoller:
         detail_fragment = f"（{self._redact(status_obj.detail)}）" if status_obj.detail else ""
 
         if state == "running":
-            self._write_heartbeat(
+            self._safe_write_heartbeat(
                 cohort_id=record.cohort_id,
                 stage=f"{record.request_kind}_running",
                 run_key=record.run_key,
@@ -1190,24 +1269,16 @@ class ColabPoller:
             )
             return
 
-        # For OOF completion, preserve session_active=True ONLY if runner confirms the VM is
-        # still alive for immediate Part 2 full-fit handoff (SPEC §2.2).
+        # Terminal or interrupted session -> always mark session stopped (every next request needs TOTP).
         if record.active_grant_id:
-            keep_alive = (
-                state == "completed"
-                and record.request_kind == "oof"
-                and bool(status_obj.session_id)
-                and self._runner_guard.is_session_active(status_obj.session_id)
-            )
-            if not keep_alive:
-                self._auth_store.mark_session_stopped(record.active_grant_id)
+            self._auth_store.mark_session_stopped(record.active_grant_id)
 
         if state == "interrupted":
             record.status = "interrupted"
             record.requires_resume = True
             self._auth_store.upsert_run(record, now=self._now())
             report.runs_interrupted.append(record.run_key)
-            self._write_heartbeat(
+            self._safe_write_heartbeat(
                 cohort_id=record.cohort_id,
                 stage=f"{record.request_kind}_interrupted",
                 run_key=record.run_key,
@@ -1221,16 +1292,15 @@ class ColabPoller:
                 f"{cu_fragment}）{detail_fragment}。依 D5 不自動重試，請以新 TOTP 單行回覆 "
                 f"`<resume> <run_key> <TOTP>` 續跑。"
             )
-            if record.issue_number > 0:
-                self._post_card_comment(record.issue_number, msg)
-            self._notify_discord(msg)
+            self._safe_post_card_comment(record.issue_number, msg)
+            self._safe_notify_discord(msg)
             return
 
         if state == "completed":
             record.status = "completed"
             self._auth_store.upsert_run(record, now=self._now())
             report.runs_completed.append(record.run_key)
-            self._write_heartbeat(
+            self._safe_write_heartbeat(
                 cohort_id=record.cohort_id,
                 stage=f"{record.request_kind}_completed",
                 run_key=record.run_key,
@@ -1244,22 +1314,20 @@ class ColabPoller:
                 f"run_key=`{record.run_key}` / session=`{status_obj.session_id}`{cu_fragment}）"
                 f"{detail_fragment}。確認卡將移至 Done。"
             )
-            if record.issue_number > 0:
-                self._post_card_comment(record.issue_number, msg)
-                if not self._dry_run:
-                    self._board.mark_issue_done(
-                        record.issue_number,
-                        project_item_id=record.project_item_id,
-                        close_issue=True,
-                    )
-            self._notify_discord(msg)
+            self._safe_post_card_comment(record.issue_number, msg)
+            self._safe_mark_issue_done(
+                record.issue_number,
+                project_item_id=record.project_item_id,
+                close_issue=True,
+            )
+            self._safe_notify_discord(msg)
             return
 
         if state == "failed":
             record.status = "failed"
             self._auth_store.upsert_run(record, now=self._now())
             report.runs_failed.append(record.run_key)
-            self._write_heartbeat(
+            self._safe_write_heartbeat(
                 cohort_id=record.cohort_id,
                 stage=f"{record.request_kind}_failed",
                 run_key=record.run_key,
@@ -1273,15 +1341,46 @@ class ColabPoller:
                 f"run_key=`{record.run_key}` / session=`{status_obj.session_id}`{cu_fragment}）"
                 f"{detail_fragment}。確認卡將移至 Done。"
             )
-            if record.issue_number > 0:
-                self._post_card_comment(record.issue_number, msg)
-                if not self._dry_run:
-                    self._board.mark_issue_done(
-                        record.issue_number,
-                        project_item_id=record.project_item_id,
-                        close_issue=True,
-                    )
-            self._notify_discord(msg)
+            self._safe_post_card_comment(record.issue_number, msg)
+            self._safe_mark_issue_done(
+                record.issue_number,
+                project_item_id=record.project_item_id,
+                close_issue=True,
+            )
+            self._safe_notify_discord(msg)
+
+    def _is_request_abandoned_or_closed_externally(self, record: PollerRunRecord) -> str | None:
+        """Check whether an awaiting/interrupted run's GCS dispatch/receipt was abandoned or finished."""
+        cohort_dir = f"{self._cohorts_prefix}{record.cohort_id}"
+        if record.request_kind == "oof":
+            manifest = self._gcs.read_json(f"{cohort_dir}/manifest.json")
+            if isinstance(manifest, dict) and str(manifest.get("status") or "").strip() == "ready":
+                return "manifest_ready_externally"
+            dispatch = self._gcs.read_json(f"{cohort_dir}/dispatch.json")
+            if isinstance(dispatch, dict):
+                status = str(dispatch.get("status") or "").strip()
+                if status in {"external_abandoned", "abandoned", "cancelled", "failed", "terminal_failed"}:
+                    return f"dispatch_{status}"
+            return None
+
+        # full_fit: inspect direct request doc or receipt matching cohort
+        req_doc = self._gcs.read_json(record.request_path)
+        if isinstance(req_doc, dict):
+            req_status = str(req_doc.get("status") or "").strip()
+            if req_status in {"external_abandoned", "abandoned", "cancelled"}:
+                return f"request_{req_status}"
+        paths = self._gcs.list_paths(f"{cohort_dir}/full_fit/")
+        for path in paths:
+            if _FF_RECEIPT_RE.match(path):
+                receipt = self._gcs.read_json(path)
+                if not isinstance(receipt, dict):
+                    continue
+                rec_status = str(receipt.get("status") or "").strip()
+                if rec_status in {"external_abandoned", "abandoned", "cancelled", "failed"}:
+                    return f"receipt_{rec_status}"
+                if receipt.get("terminal_payload_path"):
+                    return "full_fit_terminal_exists"
+        return None
 
     def poll_once(self) -> PollCycleReport:
         """Execute a single 5-minute launchd polling cycle."""
@@ -1300,7 +1399,7 @@ class ColabPoller:
                 status_obj = self._runner_guard.poll_session(record.active_session_id, req)
                 self._handle_runner_status(record, req, status_obj, report)
 
-        # Also poll any active runs whose request disappeared or is still tracked.
+        # Also poll active runs or close cards whose dispatch was abandoned/completed externally (S5).
         for record in self._auth_store.list_runs():
             if record.run_key in requests_by_key:
                 continue
@@ -1316,8 +1415,42 @@ class ColabPoller:
                 )
                 status_obj = self._runner_guard.poll_session(record.active_session_id, synthetic_req)
                 self._handle_runner_status(record, synthetic_req, status_obj, report)
+            elif record.status in {"awaiting_auth", "interrupted"}:
+                close_reason = self._is_request_abandoned_or_closed_externally(record)
+                if close_reason:
+                    record.status = "abandoned"
+                    self._auth_store.upsert_run(record, now=self._now())
+                    report.cards_abandoned_closed.append(record.run_key)
+                    msg = (
+                        f"[R33 Colab] 請求已由外部終止或放棄（run_key=`{record.run_key}` / "
+                        f"reason=`{close_reason}`），確認卡將移至 Done。"
+                    )
+                    self._safe_post_card_comment(record.issue_number, msg)
+                    self._safe_mark_issue_done(
+                        record.issue_number,
+                        project_item_id=record.project_item_id,
+                        close_issue=True,
+                    )
+                    self._safe_notify_discord(msg)
 
         return report
+
+
+def _load_non_secret_config(config_path: Path | None) -> dict[str, Any]:
+    if config_path is None:
+        return {}
+    raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("poller_config_file_must_be_json_object")
+    return raw
+
+
+def _resolve_opt(cli_value: Any, cfg: dict[str, Any], key: str, default: Any = None) -> Any:
+    if cli_value is not None:
+        return cli_value
+    if key in cfg and cfg[key] is not None:
+        return cfg[key]
+    return default
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1329,6 +1462,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Scan and evaluate without creating issues, sending Discord, or starting Colab sessions.",
+    )
+    parser.add_argument(
+        "--config-file",
+        type=Path,
+        default=None,
+        help="Optional path to non-secret JSON config file (GitHub Project IDs, C3 runner paths).",
     )
     parser.add_argument(
         "--state-path",
@@ -1363,8 +1502,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--board-repo",
-        default="AngusRepo/stockvision-board",
-        help="GitHub repository hosting confirmation cards.",
+        default=None,
+        help="GitHub repository hosting confirmation cards (default AngusRepo/stockvision-board).",
+    )
+    parser.add_argument("--project-owner", default=None, help="GitHub Projects owner login.")
+    parser.add_argument("--project-number", type=int, default=None, help="GitHub Projects number.")
+    parser.add_argument("--project-id", default=None, help="GitHub Projects V2 node ID.")
+    parser.add_argument("--status-field-id", default=None, help="GitHub Projects Status field ID.")
+    parser.add_argument(
+        "--todo-status-option-id",
+        default=None,
+        help="GitHub Projects Status option ID for Todo on card creation.",
+    )
+    parser.add_argument(
+        "--done-status-option-id",
+        default=None,
+        help="GitHub Projects Status option ID for Done/terminal state on card close.",
+    )
+    parser.add_argument(
+        "--card-label",
+        default=None,
+        help="GitHub issue label for confirmation cards (default r33-colab-confirm; empty string disables).",
+    )
+    parser.add_argument(
+        "--runs-root",
+        type=Path,
+        default=None,
+        help="Local FireCuda directory root for C3 runner state and outboxes.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Local repository checkout root used by C3 runner.",
+    )
+    parser.add_argument("--lock-receipt-path", type=Path, default=None, help="Pinned Modal lock receipt JSON path.")
+    parser.add_argument("--lock-sha256", default=None, help="Frozen dependency lock sha256.")
+    parser.add_argument("--shim-sha256", default=None, help="Frozen shim tree sha256.")
+    parser.add_argument("--producer-source-sha", default=None, help="Frozen producer source git SHA.")
+    parser.add_argument("--stage-items-manifest", type=Path, default=None, help="JSON manifest of C3 StageItem rows.")
+    parser.add_argument(
+        "--max-comment-age-seconds",
+        type=int,
+        default=None,
+        help=f"Maximum age of an authorization comment in seconds (default {DEFAULT_MAX_COMMENT_AGE_SECONDS}).",
+    )
+    parser.add_argument(
+        "--max-failed-totp-attempts",
+        type=int,
+        default=None,
+        help=f"Consecutive failed attempts before locking a card (default {DEFAULT_MAX_FAILED_TOTP_ATTEMPTS}).",
     )
     return parser
 
@@ -1374,77 +1561,167 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logger = logging.getLogger("scripts.r33_colab.poller")
 
-    keychain = MacOSKeychainReader()
-    bucket_name = keychain.read_secret(
-        service=args.keychain_service,
-        account=args.bucket_keychain_account,
-    )
-    redacting_filter = RedactingLogFilter(bucket_names=(bucket_name,))
-    logger.addFilter(redacting_filter)
+    redacting_filter = RedactingLogFilter()
+    if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
+        logger.addFilter(redacting_filter)
     for handler in logging.getLogger().handlers:
-        handler.addFilter(redacting_filter)
+        if not any(isinstance(f, RedactingLogFilter) for f in handler.filters):
+            handler.addFilter(redacting_filter)
+
+    bucket_names: list[str] = []
 
     try:
-        from google.cloud import storage  # type: ignore[import-not-found]
-    except ImportError as exc:
-        logger.error("google-cloud-storage is required for live GCS polling: %s", exc)
-        return 2
+        cfg = _load_non_secret_config(args.config_file)
 
-    client = storage.Client()
-    gcs_store = GcsClientRequestStore(client.bucket(bucket_name))
-    board = GhCliBoardClient(board_repo=args.board_repo)
-    discord = KeychainDiscordNotifier(
-        keychain,
-        service=args.keychain_service,
-        account=args.discord_account,
-        bucket_names=(bucket_name,),
-    )
-    auth_store = AuthStateStore(args.state_path)
+        # S1: Cross-process non-blocking flock so overlapping launchd / manual runs never race.
+        lock_path = Path(args.state_path).with_suffix(Path(args.state_path).suffix + ".lock")
+        process_lock = ProcessFileLock(lock_path)
+        if not process_lock.acquire():
+            logger.info("Another poller instance holds the lock; skipping cycle.")
+            return 0
 
-    class _UnwiredRunnerClient:
-        def start_session(self, request: ExternalRequest, grant: AuthorizationGrant) -> RunnerSessionResult:
-            raise RuntimeError("c3_runner_client_not_wired")
+        try:
+            keychain = MacOSKeychainReader()
+            bucket_name = keychain.read_secret(
+                service=args.keychain_service,
+                account=args.bucket_keychain_account,
+            )
+            bucket_names.append(bucket_name)
+            redacting_filter.register_bucket(bucket_name)
 
-        def run_in_existing_session(
-            self,
-            session_id: str,
-            request: ExternalRequest,
-            grant: AuthorizationGrant,
-        ) -> RunnerSessionResult:
-            raise RuntimeError("c3_runner_client_not_wired")
+            try:
+                from google.cloud import storage  # type: ignore[import-not-found]
+            except ImportError as exc:
+                logger.error("google-cloud-storage is required for live GCS polling: %s", exc)
+                return 2
 
-        def poll_session(self, session_id: str, request: ExternalRequest) -> RunnerStatus:
-            raise RuntimeError("c3_runner_client_not_wired")
+            from .c3_adapter import (
+                C3AdapterConfig,
+                ColabCliCuBalanceProvider,
+                DetachedC3RunnerAdapter,
+            )
 
-        def is_session_active(self, session_id: str) -> bool:
-            return False
+            client = storage.Client()
+            gcs_store = GcsClientRequestStore(client.bucket(bucket_name))
 
-    poller = ColabPoller(
-        gcs_store=gcs_store,
-        board_client=board,
-        discord_notifier=discord,
-        runner_client=_UnwiredRunnerClient(),
-        auth_store=auth_store,
-        keychain=keychain,
-        cohorts_prefix=args.cohorts_prefix,
-        keychain_service=args.keychain_service,
-        totp_account=args.totp_account,
-        bucket_names=(bucket_name,),
-        dry_run=args.dry_run,
-        logger=logger,
-    )
-    report = poller.poll_once()
-    logger.info(
-        "Poll complete: scanned=%d opened=%d started=%d reused=%d completed=%d failed=%d rejected=%d",
-        report.scanned_requests,
-        len(report.cards_opened),
-        len(report.sessions_started),
-        len(report.sessions_reused),
-        len(report.runs_completed),
-        len(report.runs_failed),
-        len(report.rejected_authorizations),
-    )
-    return 0
+            board_repo = str(_resolve_opt(args.board_repo, cfg, "board_repo", "AngusRepo/stockvision-board"))
+            project_owner = _resolve_opt(args.project_owner, cfg, "project_owner")
+            project_number_raw = _resolve_opt(args.project_number, cfg, "project_number")
+            project_number = int(project_number_raw) if project_number_raw is not None else None
+            project_id = _resolve_opt(args.project_id, cfg, "project_id")
+            status_field_id = _resolve_opt(args.status_field_id, cfg, "status_field_id")
+            todo_opt = _resolve_opt(args.todo_status_option_id, cfg, "todo_status_option_id")
+            done_opt = _resolve_opt(args.done_status_option_id, cfg, "done_status_option_id")
+
+            card_label_raw = _resolve_opt(args.card_label, cfg, "card_label", "r33-colab-confirm")
+            card_labels: tuple[str, ...] = (
+                (str(card_label_raw).strip(),)
+                if isinstance(card_label_raw, str) and card_label_raw.strip()
+                else ()
+            )
+
+            board = GhCliBoardClient(
+                board_repo=board_repo,
+                project_owner=project_owner,
+                project_number=project_number,
+                project_id=project_id,
+                status_field_id=status_field_id,
+                todo_status_option_id=todo_opt,
+                done_status_option_id=done_opt,
+            )
+            discord = KeychainDiscordNotifier(
+                keychain,
+                service=args.keychain_service,
+                account=args.discord_account,
+                bucket_names=(bucket_name,),
+            )
+            auth_store = AuthStateStore(args.state_path)
+
+            runs_root_raw = _resolve_opt(
+                args.runs_root,
+                cfg,
+                "runs_root",
+                Path(args.state_path).parent / "r33_colab_runs",
+            )
+            repo_root_raw = _resolve_opt(args.repo_root, cfg, "repo_root", Path.cwd())
+            lock_receipt_raw = _resolve_opt(args.lock_receipt_path, cfg, "lock_receipt_path")
+            stage_manifest_raw = _resolve_opt(args.stage_items_manifest, cfg, "stage_items_manifest")
+            extra_runner_cfg = cfg.get("extra_runner_config") if isinstance(cfg.get("extra_runner_config"), dict) else {}
+
+            adapter_cfg = C3AdapterConfig(
+                runs_root=Path(runs_root_raw),
+                repo_root=Path(repo_root_raw),
+                lock_receipt_path=Path(lock_receipt_raw) if lock_receipt_raw else None,
+                lock_sha256=str(_resolve_opt(args.lock_sha256, cfg, "lock_sha256", "")),
+                shim_sha256=str(_resolve_opt(args.shim_sha256, cfg, "shim_sha256", "")),
+                producer_source_sha=str(_resolve_opt(args.producer_source_sha, cfg, "producer_source_sha", "")),
+                stage_items_manifest=Path(stage_manifest_raw) if stage_manifest_raw else None,
+                keychain_service=args.keychain_service,
+                bucket_keychain_account=args.bucket_keychain_account,
+                extra_runner_config=extra_runner_cfg,
+            )
+            runner_adapter = DetachedC3RunnerAdapter(
+                adapter_cfg,
+                bucket_names=(bucket_name,),
+            )
+            cu_provider = ColabCliCuBalanceProvider()
+
+            max_age_s = int(
+                _resolve_opt(
+                    args.max_comment_age_seconds,
+                    cfg,
+                    "max_comment_age_seconds",
+                    DEFAULT_MAX_COMMENT_AGE_SECONDS,
+                )
+            )
+            max_failed = int(
+                _resolve_opt(
+                    args.max_failed_totp_attempts,
+                    cfg,
+                    "max_failed_totp_attempts",
+                    DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
+                )
+            )
+
+            poller = ColabPoller(
+                gcs_store=gcs_store,
+                board_client=board,
+                discord_notifier=discord,
+                runner_client=runner_adapter,
+                auth_store=auth_store,
+                keychain=keychain,
+                cu_provider=cu_provider,
+                cohorts_prefix=args.cohorts_prefix,
+                keychain_service=args.keychain_service,
+                totp_account=args.totp_account,
+                bucket_names=(bucket_name,),
+                card_labels=card_labels,
+                max_comment_age_seconds=max_age_s,
+                max_failed_totp_attempts=max_failed,
+                dry_run=args.dry_run,
+                logger=logger,
+            )
+            report = poller.poll_once()
+            logger.info(
+                "Poll complete: scanned=%d opened=%d started=%d completed=%d interrupted=%d failed=%d locked=%d rejected=%d",
+                report.scanned_requests,
+                len(report.cards_opened),
+                len(report.sessions_started),
+                len(report.runs_completed),
+                len(report.runs_interrupted),
+                len(report.runs_failed),
+                len(report.cards_locked),
+                len(report.rejected_authorizations),
+            )
+            return 0
+        finally:
+            process_lock.release()
+    except Exception as exc:
+        # F3: Never let uncaught exceptions emit raw tracebacks (containing bucket names or SA emails)
+        # to launchd stderr logs.
+        safe_err = redact_sensitive_text(str(exc), bucket_names=bucket_names)
+        logger.error("Poller failed (%s): %s", type(exc).__name__, safe_err)
+        return 1
 
 
 if __name__ == "__main__":

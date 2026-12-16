@@ -1,4 +1,4 @@
-"""Redaction, Discord Keychain notifier, launchd plist template, and WORKFLOW proposal tests."""
+"""Redaction, F3 exception scrubbing, F4 GhCliBoardClient, S1 flock, and launchd plist tests."""
 from __future__ import annotations
 
 import json
@@ -6,12 +6,21 @@ import logging
 from pathlib import Path
 import plistlib
 import re
+import subprocess
+import sys
+import types
 
 import pytest
 
-from scripts.r33_colab.poller.poller import KeychainDiscordNotifier
+from scripts.r33_colab.poller.auth_store import ProcessFileLock
+from scripts.r33_colab.poller.poller import (
+    GhCliBoardClient,
+    KeychainDiscordNotifier,
+    main as poller_main,
+)
 from scripts.r33_colab.poller.redact import (
     REDACTED_BUCKET,
+    REDACTED_SA,
     REDACTED_SECRET,
     REDACTED_TOKEN,
     REDACTED_TOTP,
@@ -22,11 +31,11 @@ from scripts.r33_colab.poller.redact import (
 
 POLLER_DIR = Path(__file__).resolve().parent.parent
 PLIST_TEMPLATE_PATH = POLLER_DIR / "com.stockvision.r33-colab-poller.plist.template"
-WORKFLOW_PROPOSAL_PATH = POLLER_DIR / "WORKFLOW_PROPOSAL.md"
 
 
-def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_and_buckets() -> None:
+def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_buckets_and_sa() -> None:
     fake_bucket = "stockvision-private-models-bucket-xyz"
+    fake_sa = "r33-colab-poller@stockvision-demo-proj.iam.gserviceaccount.com"
     fake_secret = "JBSWY3DPEHPK3PXP" + "999999"
     fake_gh_token = "ghp_" + ("a1b2c3d4e5" * 3) + "f67890"
     fake_gcp_token = "ya29." + "fakeOAuthTokenSampleValue123456789"
@@ -38,7 +47,8 @@ def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_and_buckets() -> None
         f"totp={fake_totp} secret={fake_secret} "
         f"gh={fake_gh_token} gcp={fake_gcp_token} "
         f"hook={fake_webhook} uri=gs://{fake_bucket}/walk_forward/oof.json "
-        f"bucket_plain={fake_bucket}"
+        f"url=https://storage.googleapis.com/storage/v1/b/{fake_bucket}/o "
+        f"sa={fake_sa} bucket_plain={fake_bucket}"
     )
 
     scrubbed = redact_sensitive_text(
@@ -49,6 +59,7 @@ def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_and_buckets() -> None
 
     for forbidden in (
         fake_bucket,
+        fake_sa,
         fake_secret,
         fake_gh_token,
         fake_gcp_token,
@@ -58,9 +69,24 @@ def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_and_buckets() -> None
         assert forbidden not in scrubbed
 
     assert REDACTED_BUCKET in scrubbed
+    assert REDACTED_SA in scrubbed
     assert REDACTED_TOKEN in scrubbed
     assert REDACTED_WEBHOOK in scrubbed
     assert REDACTED_SECRET in scrubbed
+
+
+def test_redact_gcs_api_url_and_sa_even_without_bucket_names_arg() -> None:
+    fake_bucket = "unregistered-prod-models-bucket-42"
+    fake_sa = "colab-uploader@example-gcp-proj.iam.gserviceaccount.com"
+    msg = (
+        f"403 GET https://storage.googleapis.com/storage/v1/b/{fake_bucket}/o?prefix=walk_forward: "
+        f"{fake_sa} does not have storage.objects.list access"
+    )
+    scrubbed = redact_sensitive_text(msg)
+    assert fake_bucket not in scrubbed
+    assert fake_sa not in scrubbed
+    assert REDACTED_BUCKET in scrubbed
+    assert REDACTED_SA in scrubbed
 
 
 def test_redact_command_totp_without_extra_secrets() -> None:
@@ -69,28 +95,282 @@ def test_redact_command_totp_without_extra_secrets() -> None:
     assert REDACTED_TOTP in scrubbed
 
 
-def test_redacting_log_filter_scrubs_formatted_args_and_bucket() -> None:
+def test_redacting_log_filter_scrubs_formatted_args_bucket_and_exc_info() -> None:
     fake_bucket = "my-secret-gcs-bucket-99"
+    fake_sa = "poller-sa@demo-proj.iam.gserviceaccount.com"
     fake_totp = "604918"
-    logger = logging.getLogger("test.r33.poller.redact")
+    logger = logging.getLogger("test.r33.poller.redact.exc")
     logger.handlers.clear()
     logger.filters.clear()
     logger.propagate = False
     logger.setLevel(logging.INFO)
 
-    records: list[str] = []
+    formatted_lines: list[str] = []
+    formatter = logging.Formatter("%(levelname)s %(message)s")
 
     class _ListHandler(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
-            records.append(record.getMessage())
+            formatted_lines.append(formatter.format(record))
 
     logger.addHandler(_ListHandler())
     logger.addFilter(RedactingLogFilter(bucket_names=(fake_bucket,)))
 
     logger.info("Attempt on gs://%s/path with go r33-oof-demo-1234567890ab %s", fake_bucket, fake_totp)
-    assert len(records) == 1
-    assert fake_bucket not in records[0]
-    assert fake_totp not in records[0]
+    try:
+        raise RuntimeError(
+            f"403 GET https://storage.googleapis.com/storage/v1/b/{fake_bucket}/o "
+            f"denied for {fake_sa}"
+        )
+    except RuntimeError:
+        logger.exception("GCS call failed")
+
+    assert len(formatted_lines) == 2
+    for line in formatted_lines:
+        assert fake_bucket not in line
+        assert fake_sa not in line
+        assert fake_totp not in line
+
+
+def test_f3_main_catches_gcs_exception_and_scrubs_bucket_and_sa_from_stderr_and_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_bucket = "super-secret-models-bucket-f3"
+    fake_sa = "r33-poller@secret-proj.iam.gserviceaccount.com"
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return fake_bucket
+
+    class _ExplodingBucket:
+        def list_blobs(self, prefix: str):
+            raise RuntimeError(
+                f"403 GET https://storage.googleapis.com/storage/v1/b/{fake_bucket}/o?prefix={prefix}: "
+                f"{fake_sa} does not have storage.objects.list access to {fake_bucket}"
+            )
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            assert name == fake_bucket
+            return _ExplodingBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.MacOSKeychainReader", lambda: _FakeKeychain())
+
+    caplog.set_level(logging.INFO)
+    state_path = tmp_path / "poller_state.json"
+    rc = poller_main(["--once", "--state-path", str(state_path)])
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    combined_output = "\n".join([captured.out, captured.err, caplog.text])
+    assert fake_bucket not in combined_output
+    assert fake_sa not in combined_output
+    assert REDACTED_BUCKET in combined_output
+    assert REDACTED_SA in combined_output
+
+
+def test_f4_gh_cli_board_client_command_assembly_and_project_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invocations: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, capture_output=True, text=True, check=False, timeout=20.0):
+        invocations.append(list(cmd))
+        if cmd[:3] == ["gh", "issue", "create"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://github.com/AngusRepo/stockvision-board/issues/912\n", stderr=""
+            )
+        if cmd[:3] == ["gh", "project", "item-add"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"id": "PVTI_test_912"}), stderr=""
+            )
+        if cmd[:3] == ["gh", "project", "item-edit"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:2] == ["gh", "api"]:
+            rows = [
+                {
+                    "id": 55501,
+                    "user": {"login": "AngusRepo"},
+                    "body": "hello",
+                    "created_at": "2026-12-16T10:00:00Z",
+                    "updated_at": "2026-12-16T10:00:00Z",
+                }
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rows), stderr="")
+        if cmd[:3] == ["gh", "issue", "close"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected gh command: {cmd}")
+
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.subprocess.run", fake_subprocess_run)
+
+    client = GhCliBoardClient(
+        board_repo="AngusRepo/stockvision-board",
+        project_owner="AngusRepo",
+        project_number=1,
+        project_id="PVT_proj_1",
+        status_field_id="PVTSSF_status_1",
+        todo_status_option_id="opt_todo",
+        done_status_option_id="opt_done",
+    )
+
+    ref = client.create_confirmation_issue(
+        title="R33 Confirm",
+        body="card body",
+        labels=("r33-colab-confirm",),
+    )
+    assert ref.issue_number == 912
+    assert ref.project_item_id == "PVTI_test_912"
+
+    comments = client.list_issue_comments(912)
+    assert len(comments) == 1
+    assert comments[0].created_at == "2026-12-16T10:00:00Z"
+    assert comments[0].updated_at == "2026-12-16T10:00:00Z"
+
+    client.mark_issue_done(912, project_item_id=ref.project_item_id, close_issue=True)
+
+    assert invocations == [
+        [
+            "gh", "issue", "create", "-R", "AngusRepo/stockvision-board",
+            "--title", "R33 Confirm", "--body", "card body", "--label", "r33-colab-confirm",
+        ],
+        [
+            "gh", "project", "item-add", "1", "--owner", "AngusRepo",
+            "--url", "https://github.com/AngusRepo/stockvision-board/issues/912",
+            "--format", "json",
+        ],
+        [
+            "gh", "project", "item-edit", "--id", "PVTI_test_912",
+            "--project-id", "PVT_proj_1", "--field-id", "PVTSSF_status_1",
+            "--single-select-option-id", "opt_todo",
+        ],
+        [
+            "gh", "api", "repos/AngusRepo/stockvision-board/issues/912/comments", "--paginate",
+        ],
+        [
+            "gh", "project", "item-edit", "--id", "PVTI_test_912",
+            "--project-id", "PVT_proj_1", "--field-id", "PVTSSF_status_1",
+            "--single-select-option-id", "opt_done",
+        ],
+        [
+            "gh", "issue", "close", "912", "-R", "AngusRepo/stockvision-board",
+        ],
+    ]
+
+
+def test_f4_and_s1_main_wires_config_project_params_c3_adapter_and_respects_flock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bucket = "bucket-main-wiring-test"
+    cfg_path = tmp_path / "poller_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "board_repo": "AngusRepo/stockvision-board",
+                "project_owner": "AngusRepo",
+                "project_number": 1,
+                "project_id": "PVT_cfg_1",
+                "status_field_id": "PVTSSF_cfg_1",
+                "todo_status_option_id": "opt_todo_cfg",
+                "done_status_option_id": "opt_done_cfg",
+                "runs_root": str(tmp_path / "runs"),
+                "repo_root": str(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_path = tmp_path / "poller_state.json"
+    lock_path = state_path.with_suffix(state_path.suffix + ".lock")
+
+    # S1: While lock is held by another holder, main() exits 0 immediately without touching Keychain/GCS.
+    keychain_calls: list[tuple[str, str]] = []
+
+    class _TrackingKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            keychain_calls.append((service, account))
+            return fake_bucket
+
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.MacOSKeychainReader", lambda: _TrackingKeychain())
+    holder = ProcessFileLock(lock_path)
+    assert holder.acquire() is True
+    try:
+        rc_locked = poller_main(["--once", "--config-file", str(cfg_path), "--state-path", str(state_path)])
+        assert rc_locked == 0
+        assert keychain_calls == []
+    finally:
+        holder.release()
+
+    # After lock is released, main() wires GhCliBoardClient with project params and DetachedC3RunnerAdapter.
+    captured_board_kwargs: dict[str, object] = {}
+    captured_runner_cls_name: list[str] = []
+
+    class _EmptyBucket:
+        def list_blobs(self, prefix: str):
+            return []
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            return _EmptyBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+
+    orig_board_cls = GhCliBoardClient
+
+    def _capture_board(**kwargs):
+        captured_board_kwargs.update(kwargs)
+        return orig_board_cls(**kwargs)
+
+    from scripts.r33_colab.poller import poller as poller_mod
+
+    orig_poller_cls = poller_mod.ColabPoller
+
+    def _capture_poller(**kwargs):
+        captured_runner_cls_name.append(type(kwargs["runner_client"]).__name__)
+        return orig_poller_cls(**kwargs)
+
+    monkeypatch.setattr(poller_mod, "GhCliBoardClient", _capture_board)
+    monkeypatch.setattr(poller_mod, "ColabPoller", _capture_poller)
+
+    rc = poller_main(
+        [
+            "--once",
+            "--config-file",
+            str(cfg_path),
+            "--state-path",
+            str(state_path),
+            "--done-status-option-id",
+            "opt_done_cli_override",
+        ]
+    )
+    assert rc == 0
+    assert captured_board_kwargs["project_owner"] == "AngusRepo"
+    assert captured_board_kwargs["project_number"] == 1
+    assert captured_board_kwargs["project_id"] == "PVT_cfg_1"
+    assert captured_board_kwargs["status_field_id"] == "PVTSSF_cfg_1"
+    assert captured_board_kwargs["todo_status_option_id"] == "opt_todo_cfg"
+    assert captured_board_kwargs["done_status_option_id"] == "opt_done_cli_override"
+    assert captured_runner_cls_name == ["DetachedC3RunnerAdapter"]
 
 
 def test_keychain_discord_notifier_redacts_payload_and_errors() -> None:
@@ -145,6 +425,7 @@ def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets
     assert parsed["StartInterval"] == 300
     assert parsed["WorkingDirectory"] == "__REPO_ROOT__"
     assert "__PYTHON_BIN__" in parsed["ProgramArguments"]
+    assert "__CONFIG_PATH__" in parsed["ProgramArguments"]
     assert "__STATE_PATH__" in parsed["ProgramArguments"]
     assert "__LOG_DIR__" in parsed["StandardOutPath"]
     assert "__LOG_DIR__" in parsed["StandardErrorPath"]
@@ -166,14 +447,3 @@ def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets
         r"\b\d{6}\b",
     ):
         assert re.search(forbidden_pattern, raw_text) is None, f"Forbidden pattern matched: {forbidden_pattern}"
-
-
-def test_workflow_proposal_exists_and_has_no_six_digit_examples() -> None:
-    assert WORKFLOW_PROPOSAL_PATH.exists()
-    text = WORKFLOW_PROPOSAL_PATH.read_text(encoding="utf-8")
-    assert "AngusRepo" in text
-    assert "WORKFLOW.md" in text
-    assert "go <run_key>" in text
-    assert "resume <run_key>" in text
-    # Must never include a literal 6-digit TOTP example alongside go/resume.
-    assert re.search(r"\b(go|resume)\s+\S+\s+\d{6}\b", text) is None

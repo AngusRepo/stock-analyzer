@@ -11,6 +11,8 @@
     <string>-m</string>
     <string>scripts.r33_colab.poller</string>
     <string>--once</string>
+    <string>--config-file</string>
+    <string>__CONFIG_PATH__</string>
     <string>--state-path</string>
     <string>__STATE_PATH__</string>
     <string>--keychain-service</string>

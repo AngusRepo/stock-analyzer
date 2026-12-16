@@ -1,10 +1,12 @@
-"""End-to-end state-machine tests for ColabPoller (OOF, resume, Part 2 full-fit, zero-leakage)."""
+"""End-to-end state-machine tests for ColabPoller (F1, F2, Wei AQ, S2, S4, S5, zero-leakage)."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 from typing import Any, Sequence
+
+import pytest
 
 from scripts.r33_colab.poller.auth_store import (
     AUTHORIZED_AUTHOR_LOGIN,
@@ -51,6 +53,7 @@ SEVEN_CHALLENGERS = [
 class _FakeGcsStore:
     def __init__(self) -> None:
         self.objects: dict[str, dict[str, Any]] = {}
+        self.fail_writes: bool = False
 
     def put(self, path: str, payload: dict[str, Any]) -> None:
         self.objects[path] = dict(payload)
@@ -66,6 +69,8 @@ class _FakeGcsStore:
         return path in self.objects
 
     def write_json(self, path: str, payload: dict[str, Any]) -> None:
+        if self.fail_writes:
+            raise RuntimeError(f"gcs_write_failed:gs://{FAKE_BUCKET_NAME}/{path}")
         self.objects[path] = dict(payload)
 
 
@@ -118,8 +123,11 @@ class _FakeBoardClient:
 class _FakeDiscord:
     def __init__(self) -> None:
         self.messages: list[str] = []
+        self.fail_send: bool = False
 
     def send_message(self, content: str) -> None:
+        if self.fail_send:
+            raise RuntimeError("discord_webhook_503")
         self.messages.append(content)
 
 
@@ -136,7 +144,6 @@ class _FakeCuProvider:
 class _FakeRunner:
     def __init__(self) -> None:
         self.start_calls: list[tuple[str, str]] = []
-        self.reuse_calls: list[tuple[str, str]] = []
         self.session_states: dict[str, RunnerStatus] = {}
         self.active_sessions: set[str] = set()
         self._counter = 0
@@ -149,26 +156,8 @@ class _FakeRunner:
         self.session_states[sid] = RunnerStatus(session_id=sid, status="running", cu_used=2.5)
         return RunnerSessionResult(session_id=sid, status="running", cu_used=2.5)
 
-    def run_in_existing_session(self, session_id: str, request: ExternalRequest, grant) -> RunnerSessionResult:
-        self.reuse_calls.append((session_id, request.run_key))
-        self.session_states[session_id] = RunnerStatus(
-            session_id=session_id,
-            status="running",
-            detail="full_fit_attached",
-            cu_used=35.0,
-        )
-        return RunnerSessionResult(
-            session_id=session_id,
-            status="running",
-            detail="full_fit_attached",
-            cu_used=35.0,
-        )
-
     def poll_session(self, session_id: str, request: ExternalRequest) -> RunnerStatus:
         return self.session_states[session_id]
-
-    def is_session_active(self, session_id: str) -> bool:
-        return session_id in self.active_sessions
 
 
 class _Clock:
@@ -180,6 +169,25 @@ class _Clock:
 
     def advance(self, seconds: int) -> None:
         self.current = self.current + timedelta(seconds=seconds)
+
+
+def _make_comment(
+    comment_id: str,
+    author: str,
+    body: str,
+    created_at: datetime,
+    *,
+    updated_at: datetime | None = None,
+) -> IssueComment:
+    created_iso = created_at.isoformat()
+    updated_iso = (updated_at or created_at).isoformat()
+    return IssueComment(
+        comment_id=comment_id,
+        author_login=author,
+        body=body,
+        created_at=created_iso,
+        updated_at=updated_iso,
+    )
 
 
 def _seed_oof_request(gcs: _FakeGcsStore, cohort_id: str = COHORT_ID) -> tuple[str, str]:
@@ -255,6 +263,7 @@ def _build_poller(
     runner: _FakeRunner,
     clock: _Clock,
     dry_run: bool = False,
+    max_failed_totp_attempts: int = 5,
 ) -> tuple[ColabPoller, list[str], Path]:
     state_path = tmp_path / "poller_state.json"
     logger = logging.getLogger(f"test.poller.{tmp_path.name}")
@@ -279,6 +288,7 @@ def _build_poller(
         keychain=_FakeKeychain(),
         cu_provider=_FakeCuProvider(),
         bucket_names=(FAKE_BUCKET_NAME,),
+        max_failed_totp_attempts=max_failed_totp_attempts,
         dry_run=dry_run,
         now_fn=clock.now,
         logger=logger,
@@ -336,21 +346,24 @@ def test_e2e_oof_lifecycle_rejects_bad_auth_then_runs_completes_and_moves_done(t
         assert model in card_body
     assert len(discord.messages) == 1
 
-    # Tick 2: invalid authorization attempts are all rejected; runner is NEVER invoked.
+    # Tick 2: invalid authorization attempts are all rejected (with card + Discord notifications);
+    # 4 author-valid failures stay below the 5-attempt lockout threshold, and third-party does not count.
     valid_code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
     wrong_code = f"{(int(valid_code) + 7) % 1_000_000:06d}"
-    board.add_external_comment(issue_num, IssueComment("c-1", "attacker", f"go {run_key} {valid_code}"))
-    board.add_external_comment(issue_num, IssueComment("c-2", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key}"))
-    board.add_external_comment(issue_num, IssueComment("c-3", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {wrong_code}"))
-    board.add_external_comment(issue_num, IssueComment("c-4", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {valid_code} extra"))
-    board.add_external_comment(issue_num, IssueComment("c-5", AUTHORIZED_AUTHOR_LOGIN, f"go wrong-key-1234 {valid_code}"))
+    board.add_external_comment(issue_num, _make_comment("c-1", "attacker", f"go {run_key} {valid_code}", clock.now()))
+    board.add_external_comment(issue_num, _make_comment("c-2", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key}", clock.now()))
+    board.add_external_comment(issue_num, _make_comment("c-3", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {wrong_code}", clock.now()))
+    board.add_external_comment(issue_num, _make_comment("c-4", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {valid_code} extra", clock.now()))
+    board.add_external_comment(issue_num, _make_comment("c-5", AUTHORIZED_AUTHOR_LOGIN, f"go wrong-key-1234 {valid_code}", clock.now()))
 
     r2 = poller.poll_once()
     assert len(r2.rejected_authorizations) == 5
     assert runner.start_calls == []
+    assert len(board.posted_comments) == 5
+    assert len(discord.messages) == 6  # 1 open + 5 rejections
 
     # Tick 3: valid Wei comment starts exactly 1 session and writes external_heartbeat.json.
-    board.add_external_comment(issue_num, IssueComment("c-6", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {valid_code}"))
+    board.add_external_comment(issue_num, _make_comment("c-6", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {valid_code}", clock.now()))
     r3 = poller.poll_once()
     assert r3.sessions_started == [run_key]
     assert len(runner.start_calls) == 1
@@ -384,7 +397,8 @@ def test_e2e_oof_lifecycle_rejects_bad_auth_then_runs_completes_and_moves_done(t
     )
 
 
-def test_e2e_interruption_requires_fresh_resume_totp_for_second_session(tmp_path: Path) -> None:
+def test_f1_resume_restarts_authorized_at_in_heartbeat(tmp_path: Path) -> None:
+    """F1: Re-authorization via resume MUST update record.authorized_at and restart 36h clock."""
     gcs = _FakeGcsStore()
     board = _FakeBoardClient()
     discord = _FakeDiscord()
@@ -399,41 +413,50 @@ def test_e2e_interruption_requires_fresh_resume_totp_for_second_session(tmp_path
     poller.poll_once()
     issue_num = next(iter(board.issues))
 
-    code_1 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
-    board.add_external_comment(issue_num, IssueComment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code_1}"))
+    t0 = clock.now()
+    code_1 = generate_totp(FAKE_TOTP_SECRET, timestamp=t0.timestamp())
+    board.add_external_comment(issue_num, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code_1}", t0))
     poller.poll_once()
     assert len(runner.start_calls) == 1
+    hb0 = gcs.read_json(f"walk_forward/oof_cohorts/{COHORT_ID}/external_heartbeat.json")
+    assert hb0 is not None and hb0["authorized_at"] == t0.isoformat()
 
-    # Session interrupts mid-run (D5: NO automatic retry, card NOT closed).
+    # Interrupt mid-run.
     runner.active_sessions.discard("colab-sess-1")
     runner.session_states["colab-sess-1"] = RunnerStatus(
-        session_id="colab-sess-1",
-        status="interrupted",
-        cu_used=12.4,
-        detail="vm_preempted_at_w3",
+        session_id="colab-sess-1", status="interrupted", cu_used=12.4, detail="vm_preempted_at_w3"
     )
     r_int = poller.poll_once()
     assert r_int.runs_interrupted == [run_key]
     assert board.done_issues == []
-    assert len(runner.start_calls) == 1
 
-    # Advance 30s to next TOTP step.
-    clock.advance(30)
-    code_2 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    # 20 hours later: Wei posts resume comment; poller polls 120s after comment.
+    clock.advance(20 * 3600)
+    comment_time = clock.now()
+    code_2 = generate_totp(FAKE_TOTP_SECRET, timestamp=comment_time.timestamp())
 
-    # 1. Replaying code_1 with `resume` MUST fail.
-    board.add_external_comment(issue_num, IssueComment("c-2", AUTHORIZED_AUTHOR_LOGIN, f"resume {run_key} {code_1}"))
-    # 2. Using `go` instead of `resume` after interruption MUST fail.
-    board.add_external_comment(issue_num, IssueComment("c-3", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code_2}"))
+    # Replaying code_1 or using `go` MUST fail.
+    board.add_external_comment(issue_num, _make_comment("c-2", AUTHORIZED_AUTHOR_LOGIN, f"resume {run_key} {code_1}", comment_time))
+    board.add_external_comment(issue_num, _make_comment("c-3", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code_2}", comment_time))
     r_bad = poller.poll_once()
     assert len(r_bad.rejected_authorizations) == 2
     assert len(runner.start_calls) == 1
 
-    # 3. Valid `resume <run_key> <code_2>` starts session #2.
-    board.add_external_comment(issue_num, IssueComment("c-4", AUTHORIZED_AUTHOR_LOGIN, f"resume {run_key} {code_2}"))
+    # Valid resume comment posted at comment_time, polled 120s later at t1.
+    board.add_external_comment(issue_num, _make_comment("c-4", AUTHORIZED_AUTHOR_LOGIN, f"resume {run_key} {code_2}", comment_time))
+    clock.advance(120)
+    t1 = clock.now()
     r_resumed = poller.poll_once()
     assert r_resumed.sessions_started == [run_key]
     assert len(runner.start_calls) == 2
+
+    # Next 5-minute running heartbeat MUST carry t1 (the resume authorization time), NOT t0!
+    clock.advance(300)
+    poller.poll_once()
+    hb1 = gcs.read_json(f"walk_forward/oof_cohorts/{COHORT_ID}/external_heartbeat.json")
+    assert hb1 is not None
+    assert hb1["authorized_at"] == t1.isoformat()
+    assert hb1["authorized_at"] != t0.isoformat()
 
     # Session #2 finishes -> moves card to Done.
     runner.active_sessions.discard("colab-sess-2")
@@ -451,7 +474,145 @@ def test_e2e_interruption_requires_fresh_resume_totp_for_second_session(tmp_path
     )
 
 
-def test_e2e_part2_full_fit_reuses_live_oof_session_without_new_session(tmp_path: Path) -> None:
+@pytest.mark.parametrize("delay_s", [0, 45, 120, 240, 299])
+def test_f2_delayed_poll_up_to_299s_succeeds_and_anchors_authorized_at_to_poll_time(
+    tmp_path: Path, delay_s: int
+) -> None:
+    """F2: Wei posts a fresh TOTP at T; launchd StartInterval=300 runs at T+delay_s."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 10, 0, 5, tzinfo=timezone.utc))
+
+    run_key, _sha = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    comment_time = clock.now()
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=comment_time.timestamp())
+    board.add_external_comment(
+        issue_num,
+        _make_comment("c-delay", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", comment_time),
+    )
+
+    clock.advance(delay_s)
+    poll_time = clock.now()
+    rep = poller.poll_once()
+    assert rep.sessions_started == [run_key]
+    assert rep.rejected_authorizations == []
+    assert len(runner.start_calls) == 1
+
+    hb = gcs.read_json(f"walk_forward/oof_cohorts/{COHORT_ID}/external_heartbeat.json")
+    assert hb is not None
+    assert hb["authorized_at"] == poll_time.isoformat()
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code),
+    )
+
+
+def test_f2_comment_older_than_15m_rejected_with_safe_card_and_discord_reply(tmp_path: Path) -> None:
+    """F2: Comment polled 16 minutes after creation MUST be rejected with card & Discord notice."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 10, 0, 5, tzinfo=timezone.utc))
+
+    run_key, _sha = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+    discord_before = len(discord.messages)
+
+    comment_time = clock.now()
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=comment_time.timestamp())
+    board.add_external_comment(
+        issue_num,
+        _make_comment("c-stale", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", comment_time),
+    )
+
+    clock.advance(16 * 60)  # 16 minutes > 15 min cap
+    rep = poller.poll_once()
+    assert rep.sessions_started == []
+    assert runner.start_calls == []
+    assert len(rep.rejected_authorizations) == 1
+    assert rep.rejected_authorizations[0]["reason"] == "comment_expired_gt_15m"
+
+    # Confirmation card and Discord BOTH receive a safe rejection reply with reason code only.
+    assert len(board.posted_comments) == 1
+    assert "comment_expired_gt_15m" in board.posted_comments[0][1]
+    assert len(discord.messages) == discord_before + 1
+    assert "comment_expired_gt_15m" in discord.messages[-1]
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code),
+    )
+
+
+def test_f2_edited_comment_and_missing_timestamp_rejected_with_reply(tmp_path: Path) -> None:
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 10, 30, 5, tzinfo=timezone.utc))
+
+    run_key, _sha = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    # 1. Edited comment (updated_at != created_at)
+    board.add_external_comment(
+        issue_num,
+        _make_comment(
+            "c-edited",
+            AUTHORIZED_AUTHOR_LOGIN,
+            f"go {run_key} {code}",
+            clock.now(),
+            updated_at=clock.now() + timedelta(seconds=3),
+        ),
+    )
+    # 2. Comment missing created_at
+    board.add_external_comment(
+        issue_num,
+        IssueComment("c-no-ts", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", created_at="", updated_at=""),
+    )
+
+    rep = poller.poll_once()
+    assert runner.start_calls == []
+    reasons = [item["reason"] for item in rep.rejected_authorizations]
+    assert reasons == ["comment_edited_rejected", "comment_created_at_missing"]
+    assert len(board.posted_comments) == 2
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code),
+    )
+
+
+def test_wei_aq_part2_full_fit_never_reuses_live_oof_session_requires_own_totp(tmp_path: Path) -> None:
+    """Wei 2026-12-16 AQ (SPEC §9): Even if OOF session is still active, full-fit MUST NOT run without TOTP."""
     gcs = _FakeGcsStore()
     board = _FakeBoardClient()
     discord = _FakeDiscord()
@@ -463,80 +624,49 @@ def test_e2e_part2_full_fit_reuses_live_oof_session_without_new_session(tmp_path
         tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
     )
     poller.poll_once()
-    issue_num = next(iter(board.issues))
-
-    code_1 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
-    board.add_external_comment(issue_num, IssueComment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {oof_key} {code_1}"))
-    poller.poll_once()
-    assert len(runner.start_calls) == 1
-
-    # OOF completes while keeping Colab VM session alive for Part 2 handoff (SPEC §2.2).
-    runner.session_states["colab-sess-1"] = RunnerStatus(session_id="colab-sess-1", status="completed", cu_used=30.0)
-    poller.poll_once()
-    assert "colab-sess-1" in runner.active_sessions
-
-    # Part 2 full-fit request arrives while OOF session is still active -> reuses same session (0 new sessions!).
-    ff_key, _ = _seed_full_fit_request(gcs)
-    r_ff = poller.poll_once()
-    assert r_ff.sessions_reused == [ff_key]
-    assert r_ff.sessions_started == []
-    assert len(runner.start_calls) == 1
-    assert runner.reuse_calls == [("colab-sess-1", ff_key)]
-
-    _assert_zero_leakage(
-        logs=logs,
-        board=board,
-        discord=discord,
-        state_path=state_path,
-        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code_1),
-    )
-
-
-def test_e2e_part2_full_fit_after_stopped_oof_session_requires_resume_totp(tmp_path: Path) -> None:
-    gcs = _FakeGcsStore()
-    board = _FakeBoardClient()
-    discord = _FakeDiscord()
-    runner = _FakeRunner()
-    clock = _Clock(datetime(2026, 12, 16, 13, 0, 10, tzinfo=timezone.utc))
-
-    oof_key, _ = _seed_oof_request(gcs)
-    poller, logs, state_path = _build_poller(
-        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
-    )
-    poller.poll_once()
     oof_issue = next(iter(board.issues))
 
     code_1 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
-    board.add_external_comment(oof_issue, IssueComment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {oof_key} {code_1}"))
+    board.add_external_comment(
+        oof_issue, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {oof_key} {code_1}", clock.now())
+    )
     poller.poll_once()
+    assert len(runner.start_calls) == 1
 
-    # OOF finishes and VM stops.
-    runner.active_sessions.discard("colab-sess-1")
-    runner.session_states["colab-sess-1"] = RunnerStatus(session_id="colab-sess-1", status="completed", cu_used=31.0)
-    poller.poll_once()
+    # OOF session is STILL active (running or just finished with VM still listed active).
+    assert "colab-sess-1" in runner.active_sessions
 
-    # Now Part 2 full-fit request arrives -> must open card requiring `resume` + fresh TOTP.
+    # Part 2 full-fit request arrives while OOF session is alive -> MUST open its own confirmation card,
+    # NEVER auto-start without Wei's fresh TOTP!
     ff_key, _ = _seed_full_fit_request(gcs)
-    r_open = poller.poll_once()
-    assert r_open.sessions_reused == []
-    assert r_open.cards_opened == [ff_key]
+    r_ff_open = poller.poll_once()
+    assert r_ff_open.cards_opened == [ff_key]
+    assert r_ff_open.sessions_started == []
     assert len(runner.start_calls) == 1
 
     ff_issue = max(board.issues)
-    clock.advance(30)
-    code_2 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    assert ff_issue != oof_issue
 
-    # `go` is rejected because OOF session already stopped (SPEC §2.2 requires `resume`).
-    board.add_external_comment(ff_issue, IssueComment("c-ff-1", AUTHORIZED_AUTHOR_LOGIN, f"go {ff_key} {code_2}"))
-    r_rej = poller.poll_once()
-    assert len(r_rej.rejected_authorizations) == 1
+    # Next poll without TOTP -> still MUST NOT start.
+    r_still_waiting = poller.poll_once()
+    assert r_still_waiting.sessions_started == []
     assert len(runner.start_calls) == 1
 
-    # Valid `resume <ff_key> <code_2>` starts the full-fit session.
-    board.add_external_comment(ff_issue, IssueComment("c-ff-2", AUTHORIZED_AUTHOR_LOGIN, f"resume {ff_key} {code_2}"))
-    r_start = poller.poll_once()
-    assert r_start.sessions_started == [ff_key]
+    # Wei supplies a fresh TOTP for the full-fit card -> starts new full-fit session.
+    clock.advance(60)
+    code_2 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        ff_issue, _make_comment("c-ff-go", AUTHORIZED_AUTHOR_LOGIN, f"go {ff_key} {code_2}", clock.now())
+    )
+    clock.advance(100)
+    r_ff_start = poller.poll_once()
+    assert r_ff_start.sessions_started == [ff_key]
     assert len(runner.start_calls) == 2
+
+    hb = gcs.read_json(f"walk_forward/oof_cohorts/{COHORT_ID}/external_heartbeat.json")
+    assert hb is not None
+    assert hb["run_key"] == ff_key
+    assert hb["authorized_at"] == clock.now().isoformat()
 
     _assert_zero_leakage(
         logs=logs,
@@ -545,6 +675,140 @@ def test_e2e_part2_full_fit_after_stopped_oof_session_requires_resume_totp(tmp_p
         state_path=state_path,
         forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code_1, code_2),
     )
+
+
+def test_s2_card_locks_after_consecutive_failed_totp_and_third_party_cannot_dos(tmp_path: Path) -> None:
+    """S2: Third-party spam does not lock Wei's card; N consecutive failed TOTP attempts lock the card."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 13, 0, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path,
+        gcs=gcs,
+        board=board,
+        discord=discord,
+        runner=runner,
+        clock=clock,
+        max_failed_totp_attempts=3,
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    # 1. Six third-party attempts MUST NOT lock Wei's card.
+    valid_code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    for i in range(6):
+        board.add_external_comment(
+            issue_num,
+            _make_comment(f"atk-{i}", "random-attacker", f"go {run_key} {valid_code}", clock.now()),
+        )
+    r_atk = poller.poll_once()
+    assert len(r_atk.rejected_authorizations) == 6
+    assert r_atk.cards_locked == []
+    assert runner.start_calls == []
+
+    # 2. Three wrong TOTP attempts from AngusRepo lock the card and send lock alert.
+    wrong_code = f"{(int(valid_code) + 13) % 1_000_000:06d}"
+    for i in range(3):
+        board.add_external_comment(
+            issue_num,
+            _make_comment(f"bad-{i}", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {wrong_code}", clock.now()),
+        )
+    r_lock = poller.poll_once()
+    assert r_lock.cards_locked == [run_key]
+    assert runner.start_calls == []
+    assert any("安全鎖卡告警" in msg for msg in discord.messages)
+
+    # 3. Even after restart, a valid TOTP on the locked card MUST be rejected.
+    restarted_poller, _, _ = _build_poller(
+        tmp_path,
+        gcs=gcs,
+        board=board,
+        discord=discord,
+        runner=runner,
+        clock=clock,
+        max_failed_totp_attempts=3,
+    )
+    clock.advance(30)
+    fresh_valid = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num,
+        _make_comment("valid-after-lock", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {fresh_valid}", clock.now()),
+    )
+    r_after = restarted_poller.poll_once()
+    assert r_after.sessions_started == []
+    assert runner.start_calls == []
+    assert r_after.rejected_authorizations[-1]["reason"] == "card_locked_too_many_failed_totp"
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, valid_code, wrong_code, fresh_valid),
+    )
+
+
+def test_s4_notification_and_heartbeat_failures_do_not_abort_state_transition(tmp_path: Path) -> None:
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 14, 0, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, _, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    # Simulate both Discord and GCS heartbeat writes failing right after start_session.
+    discord.fail_send = True
+    gcs.fail_writes = True
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+    rep = poller.poll_once()
+    assert rep.sessions_started == [run_key]
+    assert len(runner.start_calls) == 1
+    rec = AuthStateStore(state_path).get_run(run_key)
+    assert rec is not None
+    assert rec.status == "running"
+    assert rec.active_session_id == "colab-sess-1"
+
+
+def test_s5_abandoned_dispatch_closes_awaiting_confirmation_card(tmp_path: Path) -> None:
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 14, 30, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, _, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+    assert board.done_issues == []
+
+    # Controller marks dispatch external_abandoned (D11 rollback).
+    gcs.put(
+        f"walk_forward/oof_cohorts/{COHORT_ID}/dispatch.json",
+        {"status": "external_abandoned", "producer": "colab"},
+    )
+    rep = poller.poll_once()
+    assert rep.cards_abandoned_closed == [run_key]
+    assert len(board.done_issues) == 1
+    assert board.done_issues[0][0] == issue_num
+    rec = AuthStateStore(state_path).get_run(run_key)
+    assert rec is not None and rec.status == "abandoned"
 
 
 def test_e2e_tampered_gcs_request_abandoned_and_dry_run(tmp_path: Path) -> None:
@@ -580,7 +844,9 @@ def test_e2e_tampered_gcs_request_abandoned_and_dry_run(tmp_path: Path) -> None:
     gcs.put(req_path, tampered)
 
     code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
-    board.add_external_comment(issue_num, IssueComment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}"))
+    board.add_external_comment(
+        issue_num, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
     r_tampered = poller.poll_once()
     assert r_tampered.sessions_started == []
     assert len(r_tampered.skipped_invalid_requests) == 1
@@ -597,7 +863,9 @@ def test_e2e_tampered_gcs_request_abandoned_and_dry_run(tmp_path: Path) -> None:
     )
     poller2.poll_once()
     issue2 = next(iter(board2.issues))
-    board2.add_external_comment(issue2, IssueComment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {rk2} {code}"))
+    board2.add_external_comment(
+        issue2, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {rk2} {code}", clock.now())
+    )
     poller2.poll_once()
     runner2.active_sessions.discard("colab-sess-1")
     runner2.session_states["colab-sess-1"] = RunnerStatus(
@@ -653,4 +921,3 @@ def test_e2e_skips_abandoned_and_ready_manifest_and_supports_direct_full_fit_req
     assert rep.scanned_requests == 1
     assert rep.cards_opened == [expected_key]
     assert "--" not in expected_key
-

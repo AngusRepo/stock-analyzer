@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
+import traceback
 from typing import Iterable
 
 REDACTED_TOTP = "<REDACTED_TOTP>"
@@ -14,6 +15,7 @@ REDACTED_SECRET = "<REDACTED_SECRET>"
 REDACTED_TOKEN = "<REDACTED_TOKEN>"
 REDACTED_WEBHOOK = "<REDACTED_DISCORD_WEBHOOK>"
 REDACTED_BUCKET = "<REDACTED_BUCKET>"
+REDACTED_SA = "<REDACTED_SERVICE_ACCOUNT>"
 
 # Order matters: more specific patterns run before broader key=value patterns.
 _AUTH_COMMAND_RE = re.compile(
@@ -30,11 +32,15 @@ _GITHUB_TOKEN_RE = re.compile(
 )
 _GCP_OAUTH_RE = re.compile(r"\bya29\.[A-Za-z0-9._-]{20,}\b")
 _GCP_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+_GCP_SA_EMAIL_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.iam\.gserviceaccount\.com\b"
+)
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{12,})")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
 _GCS_URI_RE = re.compile(r"\bgs://([a-z0-9][a-z0-9._-]{1,220})(?=/|\b)")
+_GCS_API_BUCKET_RE = re.compile(r"(/b/)([a-z0-9][a-z0-9._-]{1,220})(?=/|\?|\s|$)")
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(totp_secret|secret_key|api_key|access_token|refresh_token|auth_token|"
     r"service_token|webhook_url|private_key|password|passwd|token|secret)"
@@ -57,7 +63,7 @@ def redact_sensitive_text(
     extra_secrets: Iterable[str] = (),
     bucket_names: Iterable[str] = (),
 ) -> str:
-    """Scrub TOTP codes, tokens, Discord webhooks, secrets, and GCS bucket names."""
+    """Scrub TOTP codes, tokens, Discord webhooks, secrets, SA emails, and GCS bucket names."""
     if not text:
         return ""
 
@@ -70,8 +76,10 @@ def redact_sensitive_text(
     out = _GITHUB_TOKEN_RE.sub(REDACTED_TOKEN, out)
     out = _GCP_OAUTH_RE.sub(REDACTED_TOKEN, out)
     out = _GCP_API_KEY_RE.sub(REDACTED_TOKEN, out)
+    out = _GCP_SA_EMAIL_RE.sub(REDACTED_SA, out)
     out = _BEARER_RE.sub(rf"\1{REDACTED_TOKEN}", out)
     out = _GCS_URI_RE.sub(f"gs://{REDACTED_BUCKET}", out)
+    out = _GCS_API_BUCKET_RE.sub(rf"\1{REDACTED_BUCKET}", out)
     out = _AUTH_COMMAND_RE.sub(rf"\1\2\3\4{REDACTED_TOTP}", out)
     out = _LABELED_TOTP_RE.sub(rf"\1\2\3{REDACTED_TOTP}\3", out)
     out = _KV_SECRET_RE.sub(rf"\1\2\3{REDACTED_SECRET}\3", out)
@@ -79,7 +87,7 @@ def redact_sensitive_text(
 
 
 class RedactingLogFilter(logging.Filter):
-    """Logging filter that redacts formatted messages and arguments before emission."""
+    """Logging filter that redacts formatted messages, arguments, and exc_info before emission."""
 
     def __init__(
         self,
@@ -111,7 +119,18 @@ class RedactingLogFilter(logging.Filter):
         )
         record.msg = redacted
         record.args = ()
-        if record.exc_text:
+        if record.exc_info:
+            try:
+                formatted_exc = "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+            except Exception:
+                formatted_exc = str(record.exc_info)
+            record.exc_text = redact_sensitive_text(
+                formatted_exc,
+                extra_secrets=self._extra_secrets,
+                bucket_names=self._bucket_names,
+            )
+            record.exc_info = None
+        elif record.exc_text:
             record.exc_text = redact_sensitive_text(
                 record.exc_text,
                 extra_secrets=self._extra_secrets,

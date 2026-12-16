@@ -32,6 +32,7 @@ from services import (
     trading_config_loader,
 )
 from services.l4_distribution_runtime import run
+from services.l4_opb_selection import POLICY_SCHEMA as POLICY_V2
 from services.paired_nav_collection import capture_allocator_return_history, replay_allocator_return_history
 from services.recommendation_service import apply_sparse_tangent_allocation
 from hmm_test_support import certified_contract as _hmm_contract
@@ -200,8 +201,12 @@ def _node_recommend(monkeypatch, *, core, saved=None):
             'serving_manifest': manifest, 'serving_manifest_digest': graph._pipeline_modal_canonical_digest(manifest)}}
     if saved is not None:
         state['pipeline_allocator_history_context'] = deepcopy(saved)
+    # board#134 PR-A retired v1: the node reads the risk lookback from the v2 policy in trading:config.
+    # prepare_runtime_policy is stubbed below, so only policy_schema and constraints are read here.
     config = {'ranking': {'enabled': True}, 'fees': {'commission': .001, 'tax': .003},
-              'l4Distribution': {k: v for k, v in policy.items() if k != 'runtime'}}
+              'l4Distribution': {'policy_schema': POLICY_V2, 'scope': 'paper', 'artifact': deepcopy(policy['artifact']),
+                  'constraints': {'risk_aversion': 2.0, 'alpha_strength': 1.0, 'turnover_penalty': 0.0, 'l2_penalty': 0.0,
+                                  'return_history_lookback_sessions': 252, 'cost_objective': 'entry_round_trip_v1'}}}
     monkeypatch.setattr(graph, 'kv_client', SimpleNamespace(get_json=lambda key, **kw: 1.0 if key == 'ml:persona_score_weight' else {}))
     monkeypatch.setattr(graph, '_resolve_runtime_regime_contract',
         lambda *a, **kw: _hmm_contract(DAY, alpha_regime='bull', regime_surface={'bull': 1.0}))

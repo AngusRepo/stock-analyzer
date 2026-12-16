@@ -33,7 +33,7 @@ const repair=(f:ReturnType<typeof fixture>,extra:string[]=[])=>f.env.PAPER_DB.ba
 test('order96 correction updates cost/T+2 liability once, preserving price, cash and original evidence',async()=>{
   const f=fixture()
   try{
-    const cash=await getAvailableCash(f.env.PAPER_DB,1)
+    const cash=await getAvailableCash(f.env.PAPER_DB,1,{settlementDate:'2026-10-12'})
     await repair(f)
     const order:any=f.sqls.paper.prepare('SELECT * FROM paper_orders WHERE id=96').get()
     assert.equal(order.price,122);assert.equal(order.shares,31);assert.equal(order.commission,5);assert.equal(order.total_cost,3787)
@@ -43,7 +43,7 @@ test('order96 correction updates cost/T+2 liability once, preserving price, cash
     assert.equal(f.sqls.paper.prepare('SELECT amount FROM paper_settlements WHERE id=84').get()?.amount,3787)
     assert.equal(f.sqls.paper.prepare('SELECT settled FROM paper_settlements WHERE id=84').get()?.settled,0)
     assert.equal(f.sqls.paper.prepare('SELECT cash FROM paper_accounts WHERE id=1').get()?.cash,933951.13)
-    assert.equal(await getAvailableCash(f.env.PAPER_DB,1),cash+15)
+    assert.equal(await getAvailableCash(f.env.PAPER_DB,1,{settlementDate:'2026-10-12'}),cash+15)
     assert.equal(f.sqls.paper.prepare('SELECT detail_json FROM paper_execution_events WHERE id=170752').get()?.detail_json,'{"immutable":"original evidence"}')
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_execution_events WHERE status='completed' AND event_type='accounting_correction'").get()?.n,1)
     const beforeRetry=rows(f)

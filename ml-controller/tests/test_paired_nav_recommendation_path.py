@@ -235,7 +235,8 @@ def test_actual_recommend_node_persists_pre_filter_context_and_replays(monkeypat
     for payload in source['payloads']:
         payload['prices'] = [
             {'date': (datetime(2026, 9, 7) - timedelta(days=offset)).date().isoformat(),
-             'close': 100 + offset % 3, 'open': 100, 'high': 104, 'low': 98,
+             'close': 100 + offset % 3, 'adj_close': 100.0 + offset % 3 + offset * 0.01,
+             'open': 100, 'high': 104, 'low': 98,
              'volume': 1_000_000}
             for offset in reversed(range(70))
             if (datetime(2026, 9, 7) - timedelta(days=offset)).weekday() < 5]
@@ -260,7 +261,60 @@ def test_actual_recommend_node_persists_pre_filter_context_and_replays(monkeypat
     monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', SimpleNamespace(query=db.query, batch_execute=db.writer))
     monkeypatch.setattr(graph, '_resolve_runtime_regime_contract', lambda *a, **k:
         _hmm_contract(a[0]['run_date'], **{'alpha_regime': 'bull', 'regime_surface': {'bull': 1.0}}))
-    config = {'ranking': {'enabled': True}, 'fees': FEES,
+    from services import l4_distribution as l4_dist, l4_distribution_context, l4_risk_history
+    from services.l4_distribution_lifecycle import ACCEPTANCE_CHECKS, prepare_paper_release
+    from services.l4_distribution_runtime import distribution_policy_identity
+    from services.l4_opb_selection import OPB_SCHEMA as OPB_V2, POLICY_SCHEMA as POLICY_V2
+    from services.paired_nav_collection import baseline_model_identity
+    from test_l4_distribution_runtime import fixture as dist_fixture
+    l3_id = baseline_model_identity(manifest)
+    for pred in state['predictions'].values():
+        ev2 = pred.setdefault('ensemble_v2', {})
+        rank = float(ev2.get('avg_rank', 0.5))
+        pred.setdefault('rank_scores', {m: rank for m in l4_dist.MODELS})
+        pred.setdefault('model_score_lineage', {})['raw_scores'] = {m: rank for m in l4_dist.MODELS}
+        ev2.update({
+            'artifact_id': l3_id['artifact_id'], 'cohort_id': l3_id['cohort_id'],
+            'artifact_checksum': l3_id['payload_checksum'],
+            'base_artifact_set_checksum': l3_id['base_artifact_set_checksum'],
+            'avg_rank_semantic': 'compatibility_alias_probability_positive_net_return',
+            'lineage_status': 'complete',
+            'target_semantic_version': 'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4',
+            'forecast_horizon_bars': 5,
+            'forecast_return_5bar_source': 'active8_ensemble_expected_net_return',
+            'forecast_return_5bar_owner': 'active8_ensemble_artifact',
+            'forecast_return_5bar': 0.01,
+            'ml_expected_net_return': 0.01,
+        })
+    _, dist_policy, _ = dist_fixture()
+    dist_model = deepcopy(dist_policy['artifact']); dist_model.pop('release'); dist_model['l3_identity'] = deepcopy(l3_id)
+    dist_acc = {'schema_version': 'l4-paper-acceptance-v1', 'model_checksum': dist_model['model_checksum'],
+        'l3_identity_checksum': digest(l3_id), 'feature_schema': dist_model['feature_schema'],
+        'checks': dict.fromkeys(ACCEPTANCE_CHECKS, True), 'source_evidence_checksum': 'c' * 64,
+        'acceptance_mode': 'paper_experiment', 'efficacy_status': 'unproven',
+        'experiment_authorization': {'scope': 'paper', 'approved': True, 'source_reference': 'synthetic-test-only',
+            'model_checksum': dist_model['model_checksum']}}
+    v2_policy = {'policy_schema': POLICY_V2, 'scope': 'paper',
+        'artifact': prepare_paper_release(dist_model, dist_acc, signal_date='2026-09-07'),
+        'constraints': {'risk_aversion': 2.0, 'alpha_strength': 1.0, 'turnover_penalty': 0.0,
+            'l2_penalty': 0.0, 'return_history_lookback_sessions': 252, 'cost_objective': 'entry_round_trip_v1'},
+        'opb': {'schema_version': OPB_V2, 'enabled': False, 'reward_window_observations': 60,
+            'reward_half_life_observations': 20, 'arms': [{'id': 'base'}]}}
+    v2_policy['opb']['approved_policy_identity'] = distribution_policy_identity(v2_policy, l3_id)
+    v2_account = {'schema_version': 'l4-account-context-v1', 'account_id': 1, 'signal_date': '2026-09-07',
+        'active_plan_id': None, 'observed_at': datetime.now(timezone.utc).isoformat(), 'nav': 1000000.0,
+        'available_cash': 1000000.0, 'complete': True, 'holdings': [],
+        'risk_limits': {'exposure_cap': 0.95, 'name_cap': 0.25, 'max_positions': 5, 'min_trade_value': 1000, 'buys_halted': False},
+        'fees': {'buy_cost': FEES['commission'], 'sell_cost': FEES['commission'] + FEES['tax']}}
+    orig_prepare = l4_distribution_context.prepare_runtime_policy
+    monkeypatch.setattr(l4_distribution_context, 'prepare_runtime_policy', lambda **kw:
+        orig_prepare(**kw, account_reader=lambda _: {**deepcopy(v2_account), 'observed_at': datetime.now(timezone.utc).isoformat()},
+                     reward_reader=lambda: []))
+    monkeypatch.setattr(l4_risk_history, 'load_canonical_risk_payloads', lambda **kw:
+        [{**deepcopy(p), 'source': 'market.canonical_market_daily.adj_close', 'as_of_date': kw['signal_date'],
+          'role': 'canonical_risk_only', 'legacy_price_fallback': False}
+         for p in [*kw['payloads'], *kw['held_payloads']]])
+    config = {'ranking': {'enabled': True}, 'fees': FEES, 'l4Distribution': deepcopy(v2_policy),
               'alphaFramework': deepcopy(source['filter_options']['alpha_policy'])}
     monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda:
         SimpleNamespace(config=config, contract=SimpleNamespace(degraded=False)))
@@ -295,10 +349,8 @@ def test_actual_recommend_node_persists_pre_filter_context_and_replays(monkeypat
     from services.paired_nav_candidate_collection import collect_candidate_allocations
     candidates = collect_candidate_allocations(snapshot_id=receipt['snapshot_id'],
         query=db.query, writer=db.writer, bucket=bucket)
-    assert candidates['status'] == 'allocation_pairs_frozen'
-    assert len(candidates['plans']) == 2
-    for plan in candidates['plans']:
-        content = read_snapshot(db.query, plan['snapshot_id'])['payload']['content']
-        assert content['allocation_context_snapshot_id'] == receipt['snapshot_id']
-        assert content['nav_maturity_credit'] == 0
+    # Under policy v2 (l4Distribution active; v1 retired in board#134 PR-A), legacy EV candidates are retired.
+    assert candidates['status'] == 'awaiting_paired_l3_l4_release', candidates
+    assert candidates['owner_status']['expected_return'] == 'retired_legacy_ev_candidates'
+    assert candidates['plans'] == []
     assert not db.query('SELECT * FROM paired_nav_daily_journal_v1', [])

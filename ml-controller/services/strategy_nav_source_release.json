@@ -4,13 +4,13 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "88e91427ea973a6b4038c36d63ae76e7da80c939",
+  "production_baseline_source": "553cd3426b660bc88762725f133280dd91be9139",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "5f0b657b2eaa91aa015fe57163b9de6fecb4160e15d5c3c3a913515aac569e8b",
-  "prior_configuration_checksum": "48a72a376c84085857b9fa317e1124c606b24f911f325304537eeb8e6e437662",
+  "prior_approval_checksum": "8a21b3bd28cd11ff474ff05ee29353444da7b2d51b000ba81b5d60184af77f17",
+  "prior_configuration_checksum": "e6f4e84d30f25122771885dc977d42429b792d4ea6d4a4c456cde8987e5ed163",
   "approved_sources": {
     "allocator_source_identity": {
-      "recommendation_service.py": "5884a4339561a254bf2714e88d2e34154460440ca4fcb9d5cd369c9b6a8549be",
+      "recommendation_service.py": "cf721c9c842d61d5e3e1c89b827d33fc77438734ca82f75caa34e530994442de",
       "portfolio_allocation.py": "2016860b0083b4b23172c10b30b8937009fe7a0a7e152acd066a99519b870a67",
       "online_portfolio_bandit.py": "4f802541c026a61272f3f0d6bc93aaa58a200f9a0ed1486cd2cff876e36a2525",
       "alpha_framework.py": "d07f2315ab7eac566113e96e2325bfe2272ae1850025330facac3657e2ed3915",
@@ -19,8 +19,8 @@
       "paired_nav_intervention.py": "0163eca5ca9ca872bf151acf97e46f5f1f1b1ad59dcc4ffcd5316b82c5c6f244",
       "strategy_nav_distribution.py": "20d2f874f1355460b2198638227aae4da1f4ecc22e1805d7eefb43618865f8c0",
       "expected_return_numeric.py": "8a7b117581404a58c2fe3382c65ea3ba5ccffb3d503a1233e3f59b58b646e11c",
-      "active_model_policy.py": "3d51ff740bbd312533379f43dc0e313941b9d7b647feaf8719e8498d0b21aeb6",
-      "paired_nav_collection.py": "b4a3eadf0fdb63bb1f1015d0e50aff5a03153ec746ee80876fc1635e6477d5de",
+      "active_model_policy.py": "23f1a3f2973a8601948463b05754c7485b247c2bf866bae83fc902718962de93",
+      "paired_nav_collection.py": "8217b337b291ed13dc2bb7ca6538feb3ae4fcce7c22087027c194049569e8917",
       "paired_nav_opb_prior.py": "1a562eff2121c4bab8d5cfb7b13db4ea0aa769ea239bc27d5a7004a3bc0ca590",
       "opb_nav_control.py": "27d1875e1754a7f7eba142016422588596b7ba7100fecd82bf835bb954084136",
       "opb_nav_serving_source.json": "7f1fd9a3be8e2b383b77e12452ebcb2e449e7e46c43ab94138153092a9c4930d",
@@ -44,7 +44,7 @@
       "l4_position_constraints.py": "21350e3f1c757107e0ffd8ec9fdb15894abe4f7b75638278a9ee66fa0d894f47",
       "l4_sealed_execution.py": "f28235742bdd131594c26b6fd649cf193fe91779802ba3f3ab0c2c1501e4d70a",
       "l4_execution_evidence.py": "46346b4c003e822b5dff719ccebfd8bcfe1577fafa00f6bf758d021559f5578d",
-      "l4_opb_selection.py": "566621dc1fa10d08664776454574aff3b932a443c7c948756d59264a23643a76",
+      "l4_opb_selection.py": "4e28d747a0265fd9d240a9f4143e08db10b81f043dad2e4e24052f76bb97cc41",
       "l4_numeric_contract.py": "8328964aa3c15cdb0241945f3838097b7fce5c393049e5f2a454581999fb3203",
       "l4_opb_arm_replay.py": "48b27b909605fa1a27f0b21c32dce8594d646e18d17b19ff523845b2dcb83fbb",
       "forward_net_return.py": "8057de678399be65bf33d82254e640cef0aeb09c608dcd3c089f9c013e2f3eac",
@@ -61,7 +61,7 @@
       "paired_nav_l3_candidate.py": "e63dc44b6598c40c8b4383800180d4cfc49e764f3d6f0ca9b7559fa292a4a454",
       "paired_nav_l3_dispatch.py": "19bdfef7cff0231db33a76f76772bdded13ed8f96d35587bf6d0dbff76010f48",
       "paired_nav_strategy_bundle.py": "3dbe9efe0b8aefca708e71b9643f6d1de500accb0f350724a08075b00d3ee29c",
-      "recommendation_service.py": "5884a4339561a254bf2714e88d2e34154460440ca4fcb9d5cd369c9b6a8549be",
+      "recommendation_service.py": "cf721c9c842d61d5e3e1c89b827d33fc77438734ca82f75caa34e530994442de",
       "active8_paper_admission.py": "2520438ade9dd68645a8cb252d31df77ec69ebb8b92457477d3286a891955cd8",
       "strategy_nav_runtime_approval.py": "04636ce25fd6c7e8112978a7859735d7952e1279d5e0d6e0f5cd51a07aab376b",
       "active8_nav_adoption.py": "d43f734af091d0665bbc40fa0618f3924b9b2ec9bd931bf0f7d081186c6110d1",
@@ -101,27 +101,76 @@
       "alpha_model_roster.py": "ba91b5350e52dcd02c4693408a7466cd0f531e8a99a4cf3284fa9cf4b58c57c6"
     }
   },
-  "execution_owner_version": "native-paper-v1:90b4f20a3b4d4f570d2f001106917818302c52e3dfe2fe35e9e5160970768056",
+  "execution_owner_version": "native-paper-v1:e6c1a7d1db0964b985c590ae847412d1ec59835b4dc53c62e04cbd6ef3580f9e",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
   "policy_activations": [
     {
-      "schema_version": "l4-policy-risk-value-change-v1",
+      "schema_version": "l4-policy-drawdown-halt-owner-move-v1",
       "scope": "paper",
       "maturity_transfer": false,
       "account_reset": false,
-      "risk_config_changed_fields": {
-        "portfolio.orangeTargetExposure": {
-          "from": 0.45,
-          "to": 0.68
+      "moved_value": 0.15,
+      "risk_config_added_fields": {
+        "portfolio.drawdownHalt": 0.15
+      },
+      "removed_circuit_paths": [
+        "drawdownHalt"
+      ],
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "previous_circuit_checksum": "cbabf47a93642f008bd9774eb0847e55d312731f17d23bc0d7e89fd399fc209c",
+      "next_circuit_checksum": "aa18884481e509a4c9f10337e61b82f12aa95bea4de2ff9fa253283f02236755",
+      "previous_risk_config_checksum": "e3e1ce1bbd834ef0bfd198dce960aa6181fac009ffee3e82cfc10c1e9e06efc2",
+      "next_risk_config_checksum": "e95518edf5f41f84eccd1c54225f9fa1677c9f63ed9ba7741ed4132b1ed51cd3",
+      "engineering_receipt_checksum": "4eb16d38ce828afbad5d447b91f2c79a742b5a4e49bdaba2d4e537b939d37783",
+      "source_reference": "Wei 12/16 AQ「Go，全部照計畫上 (Recommended)」；#687 Wei 12/14 AQ「排 12/17 new-grant，第三階段另開卡 (Recommended)」；#134 ① Wei 12/14「新增 adaptive meta_layer link，併進 ② 一起改」"
+    },
+    {
+      "schema_version": "l4-policy-circuit-scales-change-v2",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "removed_circuit_paths": [
+        "highVolReducedPosPct",
+        "positionScales.lossStreak"
+      ],
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "previous_circuit_checksum": "aa18884481e509a4c9f10337e61b82f12aa95bea4de2ff9fa253283f02236755",
+      "next_circuit_checksum": "76f9cabcbc41e980cf605cac97de1f1491e6558521b1d6f3c3db607f5a09a44c",
+      "engineering_receipt_checksum": "4eb16d38ce828afbad5d447b91f2c79a742b5a4e49bdaba2d4e537b939d37783",
+      "source_reference": "Wei 12/16 AQ「Go，全部照計畫上 (Recommended)」；#687 Wei 12/14 AQ「排 12/17 new-grant，第三階段另開卡 (Recommended)」；#134 ① Wei 12/14「新增 adaptive meta_layer link，併進 ② 一起改」"
+    },
+    {
+      "schema_version": "l4-policy-adaptive-meta-change-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "adaptive_meta_changed_fields": {
+        "meta_layer.immutable_risk_boundaries": {
+          "from": [
+            "circuit",
+            "riskOverlay.hardGates",
+            "position.maxPctOfPortfolio",
+            "paperExecution.impossibleFillGuard"
+          ],
+          "to": [
+            "circuit",
+            "code:marketScreener.universeHardGate",
+            "risk_config.position.maxSingleNamePct",
+            "code:authoritativeExecutionSnapshot.impossibleFillGuard"
+          ]
         }
       },
       "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
       "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
       "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
-      "previous_risk_config_checksum": "86a5bcfc0246124669ccbafbd040c37bfa9d943ed265c377dfabed2061855a24",
-      "next_risk_config_checksum": "e3e1ce1bbd834ef0bfd198dce960aa6181fac009ffee3e82cfc10c1e9e06efc2",
-      "engineering_receipt_checksum": "20a8cbc276bb12ffcfe61170bc754c1c49dbeea8f002005a60a89ff49a75f9c4",
-      "source_reference": "Wei 12/15 AQ「今晚試上，20:00 前 CI＋admission 沒綠就停、改明天」；值：Wei 12/11 AQ「改 0.68，排 12/14 班 (Recommended)」"
+      "previous_adaptive_params_checksum": "bda2a2550f5d6a3c769afab893062878e0594cb21ba0cc267ac522290897a0cf",
+      "next_adaptive_params_checksum": "c3ca73c741beefc2fbf424a6d824f937f9af080fb80d656065b64ad2f49573ff",
+      "engineering_receipt_checksum": "4eb16d38ce828afbad5d447b91f2c79a742b5a4e49bdaba2d4e537b939d37783",
+      "source_reference": "Wei 12/16 AQ「Go，全部照計畫上 (Recommended)」；#687 Wei 12/14 AQ「排 12/17 new-grant，第三階段另開卡 (Recommended)」；#134 ① Wei 12/14「新增 adaptive meta_layer link，併進 ② 一起改」"
     }
   ]
 }

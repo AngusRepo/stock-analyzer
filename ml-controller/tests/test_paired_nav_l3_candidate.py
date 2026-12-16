@@ -297,6 +297,7 @@ def test_actual_daily_node_freezes_matching_model_and_collects_l3_plan(prepared,
     for payload in state['payloads']:
         payload['prices'] = [
             {'date': (NOW - timedelta(days=offset)).date().isoformat(), 'close': 100 + offset % 3,
+             'adj_close': 100.0 + offset % 3 + offset * 0.01,
              'open': 100, 'high': 104, 'low': 98, 'volume': 1_000_000}
             for offset in reversed(range(70)) if (NOW - timedelta(days=offset)).weekday() < 5]
     manifest = {**manifest, 'schema_version': graph.PIPELINE_MODAL_SERVING_MANIFEST_SCHEMA}
@@ -318,8 +319,56 @@ def test_actual_daily_node_freezes_matching_model_and_collects_l3_plan(prepared,
     monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', SimpleNamespace(query=db.query, batch_execute=db.writer))
     monkeypatch.setattr(graph, '_resolve_runtime_regime_contract', lambda *a, **k:
         _hmm_contract(a[0]['run_date'], **{'alpha_regime': 'bull', 'regime_surface': {'bull': 1.0}}))
+    from services import l4_distribution as l4_dist, l4_distribution_context, l4_risk_history
+    from services.l4_distribution_lifecycle import ACCEPTANCE_CHECKS, prepare_paper_release
+    from services.l4_distribution_runtime import distribution_policy_identity
+    from services.l4_opb_selection import OPB_SCHEMA as OPB_V2, POLICY_SCHEMA as POLICY_V2
+    from services.paired_nav_collection import baseline_model_identity
+    from test_l4_distribution_runtime import fixture as dist_fixture
+    l3_id = baseline_model_identity(manifest)
+    for pred in state['predictions'].values():
+        ev2 = pred.setdefault('ensemble_v2', {})
+        rank = float(ev2.get('avg_rank', 0.5))
+        pred.setdefault('rank_scores', {m: rank for m in l4_dist.MODELS})
+        pred.setdefault('model_score_lineage', {})['raw_scores'] = {m: rank for m in l4_dist.MODELS}
+        ev2.update({
+            'artifact_id': l3_id['artifact_id'], 'cohort_id': l3_id['cohort_id'],
+            'artifact_checksum': l3_id['payload_checksum'],
+            'base_artifact_set_checksum': l3_id['base_artifact_set_checksum'],
+            'avg_rank_semantic': 'compatibility_alias_probability_positive_net_return',
+            'lineage_status': 'complete',
+        })
+    _, dist_policy, _ = dist_fixture()
+    dist_model = deepcopy(dist_policy['artifact']); dist_model.pop('release'); dist_model['l3_identity'] = deepcopy(l3_id)
+    dist_acc = {'schema_version': 'l4-paper-acceptance-v1', 'model_checksum': dist_model['model_checksum'],
+        'l3_identity_checksum': digest(l3_id), 'feature_schema': dist_model['feature_schema'],
+        'checks': dict.fromkeys(ACCEPTANCE_CHECKS, True), 'source_evidence_checksum': 'c' * 64,
+        'acceptance_mode': 'paper_experiment', 'efficacy_status': 'unproven',
+        'experiment_authorization': {'scope': 'paper', 'approved': True, 'source_reference': 'synthetic-test-only',
+            'model_checksum': dist_model['model_checksum']}}
+    v2_policy = {'policy_schema': POLICY_V2, 'scope': 'paper',
+        'artifact': prepare_paper_release(dist_model, dist_acc, signal_date=DAY),
+        'constraints': {'risk_aversion': 2.0, 'alpha_strength': 1.0, 'turnover_penalty': 0.0,
+            'l2_penalty': 0.0, 'return_history_lookback_sessions': 252, 'cost_objective': 'entry_round_trip_v1'},
+        'opb': {'schema_version': OPB_V2, 'enabled': False, 'reward_window_observations': 60,
+            'reward_half_life_observations': 20, 'arms': [{'id': 'base'}]}}
+    v2_policy['opb']['approved_policy_identity'] = distribution_policy_identity(v2_policy, l3_id)
+    v2_account = {'schema_version': 'l4-account-context-v1', 'account_id': 1, 'signal_date': DAY,
+        'active_plan_id': None, 'observed_at': datetime.now(timezone.utc).isoformat(), 'nav': 1000000.0,
+        'available_cash': 1000000.0, 'complete': True, 'holdings': [],
+        'risk_limits': {'exposure_cap': 0.95, 'name_cap': 0.25, 'max_positions': 5, 'min_trade_value': 1000, 'buys_halted': False},
+        'fees': {'buy_cost': FEES['commission'], 'sell_cost': FEES['commission'] + FEES['tax']}}
+    orig_prepare = l4_distribution_context.prepare_runtime_policy
+    monkeypatch.setattr(l4_distribution_context, 'prepare_runtime_policy', lambda **kw:
+        orig_prepare(**kw, account_reader=lambda _: {**deepcopy(v2_account), 'observed_at': datetime.now(timezone.utc).isoformat()},
+                     reward_reader=lambda: []))
+    monkeypatch.setattr(l4_risk_history, 'load_canonical_risk_payloads', lambda **kw:
+        [{**deepcopy(p), 'source': 'market.canonical_market_daily.adj_close', 'as_of_date': kw['signal_date'],
+          'role': 'canonical_risk_only', 'legacy_price_fallback': False}
+         for p in [*kw['payloads'], *kw['held_payloads']]])
     monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda:
-        SimpleNamespace(config={'ranking': {'enabled': True}, 'fees': FEES}, contract=SimpleNamespace(degraded=False)))
+        SimpleNamespace(config={'ranking': {'enabled': True}, 'fees': FEES, 'l4Distribution': deepcopy(v2_policy)},
+                        contract=SimpleNamespace(degraded=False)))
     monkeypatch.setattr(graph, 'kv_client', SimpleNamespace(get_json=lambda key, **kw:
         {'maxSingleNamePct': .25} if key == 'trading:risk_config' else 1))
     monkeypatch.setattr(graph, 'load_pit_sector_alpha_experts', lambda *a, **k: {})
@@ -340,18 +389,11 @@ def test_actual_daily_node_freezes_matching_model_and_collects_l3_plan(prepared,
     assert content['native_execution_environment'] == captured_environment
     assert len(content['recommendation_context']['l3_candidate_selection']['candidates']) == (2 if multiple_bundles else 1)
     plans = collect_candidate_allocations(snapshot_id=receipt['snapshot_id'], query=db.query, writer=db.writer, bucket=bucket)
-    assert {p['owner'] for p in plans['plans']} == {'ensemble', 'l4_alpha_ev', 'allocator_ev_fusion'}
-    assert sum(p['owner'] == 'ensemble' for p in plans['plans']) == (2 if multiple_bundles else 1)
-    from services.paired_nav_evidence import read_verified_nav_evidence
-    population = read_verified_nav_evidence(business_date=DAY, query=db.query).summary()['candidate_population']
-    assert {f['owner'] for f in population['families']} == {'ensemble', 'l4_alpha_ev', 'allocator_ev_fusion'}
-    assert population['pair_count'] == (4 if multiple_bundles else 3)
-    assert population['selection_materialization_complete'] is True
-    assert all(p['execution_status'] == 'not_registered' and p['accounted_sessions'] == 0 for p in population['pairs'])
-    from services.paired_nav_execution_environment import execution_policy
-    for item in plans['plans']:
-        plan = read_snapshot(db.query, item['snapshot_id'])['payload']['content']
-        assert plan['configuration']['native_execution_policy'] == execution_policy(captured_environment)
+    # Under policy v2 (l4Distribution active; v1 retired in board#134 PR-A), legacy EV candidates are
+    # retired and L3-only candidates without a paired L3+L4 strategy bundle fail closed.
+    assert plans['owner_status']['expected_return'] == 'retired_legacy_ev_candidates', plans
+    assert plans['owner_status']['ensemble'] == 'failed', plans
+    assert plans['plans'] == []
     assert not db.query('SELECT * FROM active8_ensemble_pointer_v1', [])
 
 

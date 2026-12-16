@@ -10,6 +10,43 @@ import json
 from services.paired_nav_journal import _timestamp, digest
 
 
+def project_adaptive_params_policy_identity(adaptive):
+    """Pure projection of ml:adaptive_params matching frozen_policy_identity (without observed_at check).
+
+    Separates daily risk-assess telemetry fields from governing policy so prepare/grant/runtime
+    all compute identical ml:adaptive_params policy identity digests.
+    """
+    provenance = adaptive.get('provenance') if isinstance(adaptive, dict) else None
+    if (not isinstance(provenance, dict) or provenance.get('owner') != 'ml-controller'
+            or provenance.get('schema_version') != 'adaptive-params-v2'
+            or provenance.get('update_frequency') != 'daily_after_verify'
+            or provenance.get('source') not in {'ml-controller', 'risk-assess'}
+            or provenance.get('fallback') is not False):
+        return deepcopy(adaptive)
+    stable = deepcopy(adaptive)
+    for field in ('confidence_delta', 'threshold_components', 'position_pct_delta', 'sltp_add',
+                  'pf_quality_mult', 'screener', 'bandit_max_mult', 'bandit_force_explore',
+                  'computed_at', 'market_risk_score', 'recent_accuracy_30d', 'regime_at_compute',
+                  'regime_overrides', 'version', 'confidence_threshold', 'sl_tp_override', 'ml_confidence_hook'):
+        stable.pop(field, None)
+    for field in ('computed_at', 'updated_at', 'regime', 'regime_as_of_date'):
+        stable['provenance'].pop(field, None)
+    bandit = stable.get('bandit_context')
+    if isinstance(bandit, dict):
+        for field in ('losses_5d', 'total_5d', 'loss_rate', 'decision'):
+            bandit.pop(field, None)
+        # The raw controller response contains a daily effect explanation;
+        # Worker persists the independently-owned GA context instead. Preserve
+        # GA identity/policy; remove only the calculated before/after annotation.
+        effect = (bandit.get('ga_optimizer') or {}).get('applied_effect')
+        if isinstance(effect, dict):
+            for field in ('bandit_max_mult_before', 'bandit_max_mult_after', 'applied', 'reason'):
+                effect.pop(field, None)
+    # model_allocator, GA context, meta_layer, threshold constants and unknown
+    # fields deliberately remain. A Meta policy change is NOT a daily observation.
+    return stable
+
+
 def frozen_policy_identity(source):
     """Separate the canonical risk-assess daily state from its governing policy.
 
@@ -33,28 +70,7 @@ def frozen_policy_identity(source):
             continue
         if _timestamp(packet[field]) > observed:
             raise ValueError('paired_native_adaptive_observed_before_computed')
-    stable = deepcopy(adaptive)
-    for field in ('confidence_delta', 'threshold_components', 'position_pct_delta', 'sltp_add',
-                  'pf_quality_mult', 'screener', 'bandit_max_mult', 'bandit_force_explore',
-                  'computed_at', 'market_risk_score', 'recent_accuracy_30d', 'regime_at_compute',
-                  'regime_overrides', 'version', 'confidence_threshold', 'sl_tp_override', 'ml_confidence_hook'):
-        stable.pop(field, None)
-    for field in ('computed_at', 'updated_at', 'regime', 'regime_as_of_date'):
-        stable['provenance'].pop(field, None)
-    bandit = stable.get('bandit_context')
-    if isinstance(bandit, dict):
-        for field in ('losses_5d', 'total_5d', 'loss_rate', 'decision'):
-            bandit.pop(field, None)
-        # The raw controller response contains a daily effect explanation;
-        # Worker persists the independently-owned GA context instead. Preserve
-        # GA identity/policy; remove only the calculated before/after annotation.
-        effect = (bandit.get('ga_optimizer') or {}).get('applied_effect')
-        if isinstance(effect, dict):
-            for field in ('bandit_max_mult_before', 'bandit_max_mult_after', 'applied', 'reason'):
-                effect.pop(field, None)
-    # model_allocator, GA context, meta_layer, threshold constants and unknown
-    # fields deliberately remain. A Meta policy change is NOT a daily observation.
-    values['ml:adaptive_params'] = stable
+    values['ml:adaptive_params'] = project_adaptive_params_policy_identity(adaptive)
     return values
 
 

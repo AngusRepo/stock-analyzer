@@ -3,7 +3,7 @@
   "store": "gs://stockvision-config-private/kv-config/",
   "keys": {
     "trading:config": {
-      "digest": "2211460b44e01c54195c29062506ac53af06a46787c761e48d9aa25bf288097c",
+      "digest": "1aacf4c95baa97b148676205220ba90957930c44cedb3c4aa63d9c45a882e383",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
         "alphaFramework.allocation.opbArmPrior"

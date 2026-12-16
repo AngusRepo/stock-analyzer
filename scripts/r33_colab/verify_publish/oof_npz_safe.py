@@ -24,6 +24,7 @@ from __future__ import annotations
 import io
 import pickle
 import pickletools
+import struct
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,99 @@ _STRING_PUSH_OPCODES = frozenset({
     "SHORT_BINSTRING",
     "BINSTRING",
 })
+
+
+_ZIP_LOCAL_HEADER_SIG = b"PK\x03\x04"
+_ZIP_CENTRAL_DIR_SIG = b"PK\x01\x02"
+_ZIP_EOCD_SIG = b"PK\x05\x06"
+_ZIP64_EOCD_LOCATOR_SIG = b"PK\x06\x07"
+_ZIP64_EOCD_SIG = b"PK\x06\x06"
+_EOCD_MIN_SIZE = 22
+_EOCD_MAX_COMMENT = 65535
+_ZIP64_LOCATOR_SIZE = 20
+_ZIP64_EOCD_MIN_SIZE = 56
+
+
+def _extract_eocd_cd_bounds(raw: bytes) -> tuple[int, int, int] | None:
+    if len(raw) < _EOCD_MIN_SIZE:
+        return None
+    search_start = max(0, len(raw) - _EOCD_MIN_SIZE - _EOCD_MAX_COMMENT)
+    eocd_pos = -1
+    declared_cd_offset = 0
+    declared_cd_size = 0
+    cursor = len(raw) - _EOCD_MIN_SIZE
+    while cursor >= search_start:
+        idx = raw.rfind(_ZIP_EOCD_SIG, search_start, cursor + 4)
+        if idx == -1:
+            break
+        _, _, _, _, _, cd_size, cd_offset, comment_len = struct.unpack_from("<4sHHHHIIH", raw, idx)
+        if idx + _EOCD_MIN_SIZE + comment_len == len(raw):
+            eocd_pos = idx
+            declared_cd_size = cd_size
+            declared_cd_offset = cd_offset
+            break
+        cursor = idx - 1
+    if eocd_pos < 0:
+        return None
+    if eocd_pos >= _ZIP64_LOCATOR_SIZE:
+        loc_pos = eocd_pos - _ZIP64_LOCATOR_SIZE
+        if raw[loc_pos : loc_pos + 4] == _ZIP64_EOCD_LOCATOR_SIG:
+            _, _, z64_eocd_offset, _ = struct.unpack_from("<4sIQI", raw, loc_pos)
+            if (
+                z64_eocd_offset + _ZIP64_EOCD_MIN_SIZE > loc_pos
+                or raw[z64_eocd_offset : z64_eocd_offset + 4] != _ZIP64_EOCD_SIG
+            ):
+                return None
+            _, _, _, _, _, _, _, _, z64_cd_size, z64_cd_offset = struct.unpack_from(
+                "<4sQHHIIQQQQ",
+                raw,
+                z64_eocd_offset,
+            )
+            return z64_cd_offset, z64_eocd_offset - z64_cd_size, z64_cd_size
+    return declared_cd_offset, eocd_pos - declared_cd_size, declared_cd_size
+
+
+def _assert_strict_npz_zip_no_prefix(raw: bytes, zf: zipfile.ZipFile) -> None:
+    infos = zf.infolist()
+    if not infos:
+        raise VerificationError("npz_empty", "NPZ archive contains no members")
+    if raw[:4] != _ZIP_LOCAL_HEADER_SIG:
+        raise VerificationError(
+            "artifact_zip_prefixed_data",
+            "NPZ archive does not start with PK\\x03\\x04 at offset 0 (possible polyglot)",
+            details={"magic_hex": raw[:4].hex()},
+        )
+    min_header_offset = min(info.header_offset for info in infos)
+    if min_header_offset != 0:
+        raise VerificationError(
+            "artifact_zip_prefixed_data",
+            f"NPZ archive has non-zero first local header offset ({min_header_offset})",
+            details={"min_header_offset": min_header_offset},
+        )
+    bounds = _extract_eocd_cd_bounds(raw)
+    if bounds is None:
+        raise VerificationError(
+            "artifact_zip_prefixed_data",
+            "NPZ archive failed strict EOCD central directory boundary validation",
+        )
+    declared_cd_offset, actual_cd_offset, _ = bounds
+    if (
+        declared_cd_offset != actual_cd_offset
+        or zf.start_dir != declared_cd_offset
+        or raw[declared_cd_offset : declared_cd_offset + 4] != _ZIP_CENTRAL_DIR_SIG
+    ):
+        raise VerificationError(
+            "artifact_zip_prefixed_data",
+            (
+                f"NPZ archive has central directory offset gap "
+                f"(declared={declared_cd_offset}, actual={actual_cd_offset}, start_dir={zf.start_dir})"
+            ),
+            details={
+                "declared_cd_offset": declared_cd_offset,
+                "actual_cd_offset": actual_cd_offset,
+                "start_dir": zf.start_dir,
+            },
+        )
 
 
 def _open_zip_buffer(raw_or_path: bytes | bytearray | memoryview | Path | str | io.IOBase) -> io.BytesIO:
@@ -328,8 +422,10 @@ def inspect_npz_headers(
 ) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
     """Inspect EVERY `.npy` member header in a `.npz` archive (eager, fail-closed)."""
     buf = _open_zip_buffer(raw_or_path)
+    raw = buf.getvalue()
     try:
         with zipfile.ZipFile(buf, "r") as zf:
+            _assert_strict_npz_zip_no_prefix(raw, zf)
             parsed = _inspect_zip_headers(zf, allow_object=allow_object)
     except VerificationError:
         raise
@@ -349,8 +445,10 @@ def load_oof_npz(
     member before returning a `dict[str, np.ndarray]`.
     """
     buf = _open_zip_buffer(raw_or_path)
+    raw = buf.getvalue()
     try:
         with zipfile.ZipFile(buf, "r") as zf:
+            _assert_strict_npz_zip_no_prefix(raw, zf)
             # Phase 1 (M6): Eagerly inspect ALL member headers BEFORE reading any array!
             parsed = _inspect_zip_headers(zf, allow_object=legacy)
 

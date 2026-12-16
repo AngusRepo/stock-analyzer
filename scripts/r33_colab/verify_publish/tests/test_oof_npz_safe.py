@@ -190,3 +190,26 @@ def test_npz_rejects_non_npy_member_and_duplicate_member(tmp_path: Path):
     with pytest.raises(VerificationError) as exc_dup:
         load_oof_npz(dup_path, legacy=False)
     assert exc_dup.value.code == "npz_duplicate_member"
+
+
+def test_npz_rejects_pickle_prefix_polyglot_f3():
+    """F3: Reject pickle-prefix + valid .npz zip polyglot in both inspect_npz_headers and load_oof_npz."""
+    _POISON_SENTINEL_HITS.clear()
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        dates=np.array(["2026-12-04"], dtype=str),
+        raw_scores=np.array([0.5], dtype=np.float64),
+    )
+    polyglot = pickle.dumps(_PoisonReducePayload("npz_polyglot"), protocol=4) + buf.getvalue()
+
+    with pytest.raises(VerificationError) as exc_hdr:
+        inspect_npz_headers(polyglot, allow_object=False)
+    assert exc_hdr.value.code == "artifact_zip_prefixed_data"
+
+    for legacy_flag in (False, True):
+        with pytest.raises(VerificationError) as exc_load:
+            load_oof_npz(polyglot, legacy=legacy_flag)
+        assert exc_load.value.code == "artifact_zip_prefixed_data"
+
+    assert _POISON_SENTINEL_HITS == []

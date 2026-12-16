@@ -5,8 +5,12 @@ Tests run with ZERO `torch` import and ZERO pickle execution:
 - `.npz` object dtype rejected; pure numeric / `<U` accepted.
 - `.pt` static `pickletools` scanner accepts PyTorch tensor whitelist (proto 2 & proto 4)
   and rejects `os.system`, `posix.system`, `builtins.eval`, `INST`, `EXT1`, non-zip `.pt`.
-- NF `.zip` accepts (a) pickle-free `weights.safetensors` + `.json` and (b) transitional
-  0-global `.pkl` + torch/`neuralforecast.losses.pytorch.*` `.ckpt`, rejecting poisoned `.pkl`/`.ckpt`.
+- NF `.zip` accepts ONLY `nf-safetensors-v1` (manifest.json + alias_to_model.json +
+  configuration.json + paired hparams.json/weights.safetensors; rejects legacy .pkl/.ckpt
+  and non-manifest archives).
+- Zip-based artifacts (`.pt`, `.npz`, NF `.zip`) reject prepended-data / pickle+zip
+  polyglots (F3).
+- `.txt` rejects files whose first line does not contain `tree` (S5).
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import collections
 import importlib.util
 import io
 import json
+import os
 import pickle
 import zipfile
 from pathlib import Path
@@ -33,6 +38,7 @@ from scripts.r33_colab.verify_publish.artifact_gate import (
     validate_pt_archive,
 )
 from scripts.r33_colab.verify_publish.common import VerificationError, validate_outbox_upload_scope
+from scripts.r33_colab.verify_publish.oof_npz_safe import inspect_npz_headers, load_oof_npz
 
 from .conftest import (
     make_valid_extratrees_npz_bytes,
@@ -40,7 +46,57 @@ from .conftest import (
     make_valid_nf_zip_safetensors_bytes,
     make_valid_nf_zip_transitional_bytes,
     make_valid_pt_bytes,
+    make_valid_safetensors_bytes,
 )
+
+# F4: Literal 37-entry snapshot enforced in controller shard (no torch needed) so any whitelist drift
+# (e.g. swapping ("_codecs", "encode") -> ("builtins", "getattr")) fails immediately even without torch.
+EXPECTED_TORCH_EXACT_SAFE_GLOBALS: frozenset[tuple[str, str]] = frozenset({
+    ("torch._utils", "_rebuild_tensor"),
+    ("torch._utils", "_rebuild_tensor_v2"),
+    ("torch._utils", "_rebuild_tensor_v3"),
+    ("torch._utils", "_rebuild_parameter"),
+    ("torch._utils", "_rebuild_parameter_with_state"),
+    ("torch.storage", "TypedStorage"),
+    ("torch.storage", "UntypedStorage"),
+    ("torch", "Size"),
+    ("torch", "FloatStorage"),
+    ("torch", "DoubleStorage"),
+    ("torch", "HalfStorage"),
+    ("torch", "BFloat16Storage"),
+    ("torch", "IntStorage"),
+    ("torch", "LongStorage"),
+    ("torch", "ShortStorage"),
+    ("torch", "CharStorage"),
+    ("torch", "ByteStorage"),
+    ("torch", "BoolStorage"),
+    ("torch", "ComplexFloatStorage"),
+    ("torch", "ComplexDoubleStorage"),
+    ("torch", "float16"),
+    ("torch", "float32"),
+    ("torch", "float64"),
+    ("torch", "bfloat16"),
+    ("torch", "int8"),
+    ("torch", "int16"),
+    ("torch", "int32"),
+    ("torch", "int64"),
+    ("torch", "uint8"),
+    ("torch", "bool"),
+    ("torch", "complex64"),
+    ("torch", "complex128"),
+    ("collections", "OrderedDict"),
+    ("builtins", "bytearray"),
+    ("builtins", "complex"),
+    ("builtins", "set"),
+    ("_codecs", "encode"),
+})
+
+
+class _EvilPolyglotPayload:
+    """Simulated RCE pickle payload prepended before a valid zip archive (F3)."""
+
+    def __reduce__(self):
+        return (os.system, ("echo pwned",))
 
 
 @pytest.mark.parametrize(
@@ -71,7 +127,7 @@ def test_m7_valid_artifacts_pass_file_gate_and_scope_gate(tmp_path: Path):
         f"{prefix}/TabM_proto2.pt": make_valid_pt_bytes(protocol=2),
         f"{prefix}/TabM_proto4.pt": make_valid_pt_bytes(protocol=4),
         f"{prefix}/PatchTST_safetensors.zip": make_valid_nf_zip_safetensors_bytes("PatchTST", "v1"),
-        f"{prefix}/iTransformer_transitional.zip": make_valid_nf_zip_transitional_bytes("iTransformer"),
+        f"{prefix}/iTransformer_safetensors.zip": make_valid_nf_zip_safetensors_bytes("iTransformer", "v1"),
         f"{prefix}/meta.json": json.dumps({"ok": True}).encode("utf-8"),
     }
     for rel, raw in files.items():
@@ -133,42 +189,105 @@ def test_m7_pt_rejects_inst_ext_nonzip_and_missing_data_pkl():
     assert exc_ext.value.code == "artifact_pickle_forbidden_opcode"
 
 
-def test_m7_nf_zip_rejects_poisoned_pkl_and_poisoned_ckpt_and_invalid_layouts():
-    # Transitional NF .zip where .pkl contains a GLOBAL (even collections.OrderedDict) -> MUST be 0 globals!
+def test_m7_nf_zip_strict_v1_rejects_legacy_transitional_and_invalid_layouts():
+    """F1: NF .zip accepts ONLY nf-safetensors-v1; rejects legacy .pkl/.ckpt, missing manifest, .txt, unpaired models."""
+    assert not hasattr(artifact_gate_mod, "is_allowed_nf_ckpt_global")
+
+    # 1. Transitional / legacy NF .zip (.pkl + .ckpt) -> MUST be rejected!
+    transitional_clean = make_valid_nf_zip_transitional_bytes("PatchTST")
+    with pytest.raises(VerificationError) as exc_trans:
+        validate_nf_zip_archive(transitional_clean, label="legacy_PatchTST.zip")
+    assert exc_trans.value.code == "artifact_nf_zip_disallowed_member"
+
+    # Also reject transitional with poisoned .pkl or .ckpt.
     bad_pkl_zip = make_valid_nf_zip_transitional_bytes(
         "PatchTST",
         pkl_payload=collections.OrderedDict([("a", 1)]),
     )
     with pytest.raises(VerificationError) as exc_pkl:
         validate_nf_zip_archive(bad_pkl_zip, label="nf_bad_pkl.zip")
-    assert exc_pkl.value.code == "artifact_nf_zip_pkl_globals_forbidden"
+    assert exc_pkl.value.code == "artifact_nf_zip_disallowed_member"
 
-    # Transitional NF .zip where .ckpt contains os.system -> rejected!
     bad_ckpt_zip = make_valid_nf_zip_transitional_bytes(
         "PatchTST",
         ckpt_extra_globals=(("neuralforecast.losses.pytorch", "MAE"), ("os", "system")),
     )
     with pytest.raises(VerificationError) as exc_ckpt:
         validate_nf_zip_archive(bad_ckpt_zip, label="nf_bad_ckpt.zip")
-    assert exc_ckpt.value.code == "artifact_nf_ckpt_forbidden_pickle_global"
+    assert exc_ckpt.value.code == "artifact_nf_zip_disallowed_member"
 
-    # NF .zip with .json only (missing weights.safetensors and missing .ckpt) -> rejected!
-    buf_json_only = io.BytesIO()
-    with zipfile.ZipFile(buf_json_only, "w") as zf:
+    # 2. Missing manifest.json (old safetensors+json layout without manifest) -> MUST be rejected!
+    buf_no_manifest = io.BytesIO()
+    with zipfile.ZipFile(buf_no_manifest, "w") as zf:
+        zf.writestr("weights.safetensors", make_valid_safetensors_bytes())
         zf.writestr("configuration.json", json.dumps({"h": 5}))
-    with pytest.raises(VerificationError) as exc_layout:
-        validate_nf_zip_archive(buf_json_only.getvalue(), label="nf_json_only.zip")
-    assert exc_layout.value.code == "artifact_nf_zip_invalid_format"
+        zf.writestr("alias_to_model.json", json.dumps({"iTransformer": "itransformer"}))
+    with pytest.raises(VerificationError) as exc_no_manifest:
+        validate_nf_zip_archive(buf_no_manifest.getvalue(), label="no_manifest_iTransformer.zip")
+    assert exc_no_manifest.value.code == "artifact_nf_zip_missing_member"
+    assert exc_no_manifest.value.details["missing_member"] == "manifest.json"
 
-    # NF .zip sneaking a .joblib inside -> rejected!
-    buf_joblib = io.BytesIO()
-    with zipfile.ZipFile(buf_joblib, "w") as zf:
-        zf.writestr("weights.safetensors", b"x" * 16)
+    # 3. Wrong format_version in manifest.json -> rejected!
+    buf_bad_ver = io.BytesIO()
+    with zipfile.ZipFile(buf_bad_ver, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"format_version": "nf-legacy-v0", "models": []}))
+        zf.writestr("alias_to_model.json", "{}")
         zf.writestr("configuration.json", "{}")
-        zf.writestr("sneaky.joblib", b"nope")
-    with pytest.raises(VerificationError) as exc_inner:
-        validate_nf_zip_archive(buf_joblib.getvalue(), label="nf_joblib.zip")
-    assert exc_inner.value.code == "artifact_nf_zip_disallowed_member"
+    with pytest.raises(VerificationError) as exc_ver:
+        validate_nf_zip_archive(buf_bad_ver.getvalue(), label="nf_bad_version.zip")
+    assert exc_ver.value.code == "artifact_nf_zip_invalid_format_version"
+
+    # 4. Missing alias_to_model.json or configuration.json -> rejected!
+    for missing in ("alias_to_model.json", "configuration.json"):
+        buf_missing = io.BytesIO()
+        with zipfile.ZipFile(buf_missing, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"format_version": "nf-safetensors-v1", "models": []}))
+            if missing != "alias_to_model.json":
+                zf.writestr("alias_to_model.json", "{}")
+            if missing != "configuration.json":
+                zf.writestr("configuration.json", "{}")
+        with pytest.raises(VerificationError) as exc_req:
+            validate_nf_zip_archive(buf_missing.getvalue(), label=f"missing_{missing}.zip")
+        assert exc_req.value.code == "artifact_nf_zip_missing_member"
+        assert exc_req.value.details["missing_member"] == missing
+
+    # 5. Unpaired hparams_path / weights_path referenced in manifest.json -> rejected!
+    buf_unpaired = io.BytesIO()
+    with zipfile.ZipFile(buf_unpaired, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({
+                "format_version": "nf-safetensors-v1",
+                "models": [
+                    {
+                        "index": 0,
+                        "alias": "PatchTST",
+                        "model_class": "patchtst",
+                        "hparams_path": "models/0/hparams.json",
+                        "weights_path": "models/0/weights.safetensors",
+                    }
+                ],
+            }),
+        )
+        zf.writestr("alias_to_model.json", json.dumps({"PatchTST": "patchtst"}))
+        zf.writestr("configuration.json", json.dumps({"h": 5}))
+        zf.writestr("models/0/hparams.json", json.dumps({"h": 5}))
+        # Missing models/0/weights.safetensors!
+    with pytest.raises(VerificationError) as exc_pair:
+        validate_nf_zip_archive(buf_unpaired.getvalue(), label="nf_unpaired.zip")
+    assert exc_pair.value.code == "artifact_nf_zip_missing_model_pair"
+
+    # 6. Disallowed .txt or .joblib member inside nf-safetensors-v1 zip -> rejected!
+    for bad_member, bad_bytes in [("notes.txt", b"hello"), ("sneaky.joblib", b"nope")]:
+        buf_bad = io.BytesIO()
+        with zipfile.ZipFile(buf_bad, "w") as zf:
+            with zipfile.ZipFile(io.BytesIO(make_valid_nf_zip_safetensors_bytes("PatchTST", "v1")), "r") as src:
+                for info in src.infolist():
+                    zf.writestr(info.filename, src.read(info))
+            zf.writestr(bad_member, bad_bytes)
+        with pytest.raises(VerificationError) as exc_inner:
+            validate_nf_zip_archive(buf_bad.getvalue(), label=f"nf_{bad_member}.zip")
+        assert exc_inner.value.code == "artifact_nf_zip_disallowed_member"
 
 
 def test_m7_npz_with_object_dtype_rejected_by_scope_gate(tmp_path: Path):
@@ -204,16 +323,15 @@ def test_m7_pt_rejects_torch_storage_load_from_bytes_r1(protocol: int):
     assert "torch.storage._load_from_bytes" in exc_info.value.details["forbidden_globals"]
 
 
-def test_m7_nf_ckpt_and_fake_storage_names_rejected():
-    """R1 hardening: NF transitional .ckpt rejects _load_from_bytes; unknown *Storage names rejected."""
+def test_m7_nf_legacy_and_fake_storage_names_rejected():
+    """R1 + F1 hardening: legacy NF .ckpt zip rejected outright; unknown *Storage names rejected."""
     poisoned_nf = make_valid_nf_zip_transitional_bytes(
         "PatchTST",
         ckpt_extra_globals=(("torch.storage", "_load_from_bytes"),),
     )
     with pytest.raises(VerificationError) as exc_nf:
         validate_nf_zip_archive(poisoned_nf, label="nf_load_from_bytes.zip")
-    assert exc_nf.value.code == "artifact_nf_ckpt_forbidden_pickle_global"
-    assert "torch.storage._load_from_bytes" in exc_nf.value.details["forbidden_globals"]
+    assert exc_nf.value.code == "artifact_nf_zip_disallowed_member"
 
     for fake_global in [("torch.storage", "EvilStorage"), ("torch", "FakeStorage")]:
         assert not is_allowed_torch_global(*fake_global)
@@ -221,6 +339,75 @@ def test_m7_nf_ckpt_and_fake_storage_names_rejected():
         with pytest.raises(VerificationError) as exc_fake:
             validate_pt_archive(bad_pt, label="fake_storage.pt")
         assert exc_fake.value.code == "artifact_pt_forbidden_pickle_global"
+
+
+def test_m7_rejects_pickle_prefix_zip_polyglots_f3(tmp_path: Path):
+    """F3: Reject pickle-prefix + valid zip polyglots across .pt, .npz, and NF .zip."""
+    evil_prefix = pickle.dumps(_EvilPolyglotPayload(), protocol=4)
+
+    # 1. Polyglot .pt (pickle.dumps(Evil) + valid .pt zip) -> rejected!
+    poly_pt = evil_prefix + make_valid_pt_bytes(protocol=2)
+    with pytest.raises(VerificationError) as exc_pt:
+        validate_pt_archive(poly_pt, label="polyglot.pt")
+    assert exc_pt.value.code == "artifact_zip_prefixed_data"
+
+    pt_file = tmp_path / "polyglot.pt"
+    pt_file.write_bytes(poly_pt)
+    with pytest.raises(VerificationError) as exc_pt_file:
+        validate_artifact_file(pt_file, "models/candidates/v1/TabM.pt")
+    assert exc_pt_file.value.code == "artifact_zip_prefixed_data"
+
+    # 2. Polyglot .npz (pickle.dumps(Evil) + valid .npz zip) -> rejected!
+    poly_npz = evil_prefix + make_valid_extratrees_npz_bytes("ExtraTrees", "v1")
+    with pytest.raises(VerificationError) as exc_npz_hdr:
+        inspect_npz_headers(poly_npz, allow_object=False)
+    assert exc_npz_hdr.value.code == "artifact_zip_prefixed_data"
+
+    with pytest.raises(VerificationError) as exc_npz_load:
+        load_oof_npz(poly_npz, legacy=False)
+    assert exc_npz_load.value.code == "artifact_zip_prefixed_data"
+
+    npz_file = tmp_path / "polyglot.npz"
+    npz_file.write_bytes(poly_npz)
+    with pytest.raises(VerificationError) as exc_npz_file:
+        validate_artifact_file(npz_file, "models/candidates/v1/ExtraTrees.npz")
+    assert exc_npz_file.value.code == "artifact_zip_prefixed_data"
+
+    # 3. Polyglot NF .zip (pickle.dumps(Evil) + valid nf-safetensors-v1 zip) -> rejected!
+    poly_nf = evil_prefix + make_valid_nf_zip_safetensors_bytes("PatchTST", "v1")
+    with pytest.raises(VerificationError) as exc_nf:
+        validate_nf_zip_archive(poly_nf, label="polyglot_nf.zip")
+    assert exc_nf.value.code == "artifact_zip_prefixed_data"
+
+    # 4. Spoofed PK\x03\x04 prefix padding before valid zip -> caught by min(header_offset)==0 & EOCD gap!
+    spoofed_prefix_pt = b"PK\x03\x04" + b"JUNK_PADDING" + make_valid_pt_bytes(protocol=2)
+    with pytest.raises(VerificationError) as exc_spoof:
+        validate_pt_archive(spoofed_prefix_pt, label="spoofed_magic.pt")
+    assert exc_spoof.value.code == "artifact_zip_prefixed_data"
+
+
+def test_m7_txt_gate_requires_tree_first_line_s5(tmp_path: Path):
+    """S5: .txt artifact gate requires first line to contain 'tree' (LightGBM model_to_string)."""
+    good_txt = tmp_path / "LightGBM.txt"
+    good_txt.write_bytes(make_valid_lgbm_txt_bytes("LightGBM", "v1"))
+    validate_artifact_file(good_txt, "models/candidates/v1/LightGBM.txt")
+
+    for bad_name, content in [
+        ("empty.txt", b""),
+        ("wrong_header.txt", b"version=v4\ntree\n"),
+        ("plain_script.txt", b"import os; os.system('id')\n"),
+    ]:
+        bad_path = tmp_path / bad_name
+        bad_path.write_bytes(content)
+        with pytest.raises(VerificationError) as exc_txt:
+            validate_artifact_file(bad_path, f"models/candidates/v1/{bad_name}")
+        assert exc_txt.value.code == "artifact_txt_invalid_header"
+
+
+def test_m7_torch_whitelist_matches_expected_37_literal_set_f4():
+    """F4: Controller-shard (torch-free) exact 37-entry literal guard against whitelist drift."""
+    assert len(EXPECTED_TORCH_EXACT_SAFE_GLOBALS) == 37
+    assert _TORCH_EXACT_SAFE_GLOBALS == EXPECTED_TORCH_EXACT_SAFE_GLOBALS
 
 
 def test_m7_artifact_gate_never_imports_torch():
@@ -237,10 +424,12 @@ def test_m7_artifact_gate_never_imports_torch():
 
 
 def test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals():
-    """R1 contract test: 37-entry _TORCH_EXACT_SAFE_GLOBALS must be a strict subset of PyTorch weights_only."""
+    """R1 + F4 contract test: 37-entry _TORCH_EXACT_SAFE_GLOBALS must be a strict subset of PyTorch weights_only."""
     assert len(_TORCH_EXACT_SAFE_GLOBALS) == 37
     if importlib.util.find_spec("torch") is None:
-        pytest.skip("torch not installed in this venv; contract enforced in ml-service/.venv")
+        if os.environ.get("REQUIRE_TORCH_CONTRACT_TEST") == "1":
+            pytest.fail("REQUIRE_TORCH_CONTRACT_TEST=1 set, but torch is not installed in this environment")
+        pytest.skip("torch not installed in this venv; contract enforced in service suite (ml-service/.venv)")
 
     import torch
     from torch import _weights_only_unpickler as wou
@@ -252,7 +441,7 @@ def test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals():
     extra = sorted(gate_globals - allowed_globals)
     assert extra == [], f"_TORCH_EXACT_SAFE_GLOBALS contains non-weights_only globals: {extra}"
 
-    # Verify a real torch.save() checkpoint passes validate_pt_archive.
+    # Verify a real torch.save() checkpoint (ZIP64) passes validate_pt_archive.
     model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
     payload = {
         "state_dict": model.state_dict(),
@@ -261,7 +450,14 @@ def test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals():
     }
     buf = io.BytesIO()
     torch.save(payload, buf)
-    validate_pt_archive(buf.getvalue(), label="real_torch_save.pt")
+    real_pt_bytes = buf.getvalue()
+    validate_pt_archive(real_pt_bytes, label="real_torch_save.pt")
+
+    # Verify real torch.save() ZIP64 polyglot (pickle prefix + real torch.save zip) is rejected (F3).
+    poly_real_pt = pickle.dumps(_EvilPolyglotPayload(), protocol=4) + real_pt_bytes
+    with pytest.raises(VerificationError) as exc_poly:
+        validate_pt_archive(poly_real_pt, label="polyglot_real_torch_save.pt")
+    assert exc_poly.value.code == "artifact_zip_prefixed_data"
 
 
 def test_m7_validate_outbox_upload_scope_requires_outbox_dir_fail_closed():

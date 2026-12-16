@@ -397,7 +397,7 @@ def test_full_fit_m7_rejects_joblib_and_poisoned_pt_and_poisoned_nf_zip(tmp_path
         _run_verify(fx_pt)
     assert exc_pt.value.code == "artifact_pt_forbidden_pickle_global"
 
-    # 3. Poisoned PatchTST .zip (.ckpt with builtins.eval) -> rejected!
+    # 3. Legacy/transitional PatchTST .zip (.pkl + .ckpt) -> rejected by F1 nf-safetensors-v1 gate!
     fx_nf = build_full_fit_outbox_fixture(
         tmp_path / "nf_poison_case",
         release_models=("LightGBM", "PatchTST"),
@@ -422,7 +422,7 @@ def test_full_fit_m7_rejects_joblib_and_poisoned_pt_and_poisoned_nf_zip(tmp_path
 
     with pytest.raises(VerificationError) as exc_nf:
         _run_verify(fx_nf)
-    assert exc_nf.value.code == "artifact_nf_ckpt_forbidden_pickle_global"
+    assert exc_nf.value.code == "artifact_nf_zip_disallowed_member"
 
 
 # S3 (CR r2): non-colab uniform producer_runtime is rejected in full-fit verifier too!

@@ -122,6 +122,25 @@ case "$suite" in
     PYTHONPATH="$PWD:$(cd .. && pwd):$(cd ../ml-controller && pwd)" python -m pytest "${files[@]}" -q -p no:cacheprovider \
       --timeout=300 --durations=20 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" service >> "$out" || fail "service: pytest produced no report"
+    if [ -f "../scripts/r33_colab/verify_publish/tests/test_artifact_gate.py" ]; then
+      echo "== service: r33_colab torch weights_only contract test"
+      rm -f "$RUNNER_TEMP/junit-r33-torch.xml"
+      (
+        cd ..
+        REQUIRE_TORCH_CONTRACT_TEST=1 PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest \
+          scripts/r33_colab/verify_publish/tests/test_artifact_gate.py \
+          -k test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals \
+          -v -p no:cacheprovider --timeout=120 --continue-on-collection-errors \
+          --junitxml="$RUNNER_TEMP/junit-r33-torch.xml"
+      ) || true
+      if [ -f "$RUNNER_TEMP/junit-r33-torch.xml" ]; then
+        r33_torch_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-torch.xml" service)" \
+          || { fail "service: r33_colab torch contract pytest produced no report"; r33_torch_ids=""; }
+        [ -n "$r33_torch_ids" ] && printf '%s\n' "$r33_torch_ids" >> "$out" || true
+      else
+        fail "service: r33_colab torch contract pytest produced no report"
+      fi
+    fi
     ;;
   shioaji)
     # shioaji-proxy (shioaji==1.7.7) and shioaji-research (shioaji==1.8.0) pin different SDK versions;

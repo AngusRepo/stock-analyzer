@@ -121,12 +121,31 @@ def make_valid_safetensors_bytes(tensor_name: str = "weight") -> bytes:
 
 
 def make_valid_nf_zip_safetensors_bytes(model_name: str, version: str) -> bytes:
-    """Build a valid pickle-free NF `.zip` (format a: weights.safetensors + .json, 0 .pkl/.ckpt)."""
+    """Build a valid `nf-safetensors-v1` NF `.zip` aligned with `nf_artifact_safe._load_v1_safetensors_zip`."""
+    model_class = model_name.strip().lower()
+    hparams_path = "models/0/hparams.json"
+    weights_path = "models/0/weights.safetensors"
+    manifest = {
+        "format_version": "nf-safetensors-v1",
+        "neuralforecast_version": "3.0.0",
+        "models": [
+            {
+                "index": 0,
+                "alias": model_name,
+                "model_class": model_class,
+                "hparams_path": hparams_path,
+                "weights_path": weights_path,
+                "tensor_count": 1,
+            }
+        ],
+    }
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("weights.safetensors", make_valid_safetensors_bytes())
-        zf.writestr("configuration.json", json.dumps({"model": model_name, "version": version, "h": 5}))
-        zf.writestr("alias_to_model.json", json.dumps({model_name: model_name}))
+        zf.writestr("manifest.json", json.dumps(manifest, sort_keys=True))
+        zf.writestr("alias_to_model.json", json.dumps({model_name: model_class}, sort_keys=True))
+        zf.writestr("configuration.json", json.dumps({"model": model_name, "version": version, "h": 5, "freq": "D", "_fitted": True}, sort_keys=True))
+        zf.writestr(hparams_path, json.dumps({"h": 5, "input_size": 20, "loss": {"__nf_loss__": "MAE"}}, sort_keys=True))
+        zf.writestr(weights_path, make_valid_safetensors_bytes())
     return buf.getvalue()
 
 
@@ -136,7 +155,7 @@ def make_valid_nf_zip_transitional_bytes(
     pkl_payload: Any = None,
     ckpt_extra_globals: tuple[tuple[str, str], ...] = (("neuralforecast.losses.pytorch", "MAE"),),
 ) -> bytes:
-    """Build a transitional NF `.zip` (format b: 0-global .pkl + verified .ckpt)."""
+    """Build a legacy/transitional NF `.zip` (.pkl + .ckpt) for negative F1 rejection tests."""
     if pkl_payload is None:
         pkl_payload = {"alias": model_name, "h": 5, "freq": "D"}
     pkl_bytes = pickle.dumps(pkl_payload, protocol=4)

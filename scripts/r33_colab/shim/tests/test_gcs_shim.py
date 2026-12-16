@@ -92,11 +92,13 @@ def test_gcs_if_generation_match_zero_and_nonzero_and_delete(tmp_path: Path) -> 
     outbox = tmp_path / "outbox"
     (staged / "existing.txt").parent.mkdir(parents=True, exist_ok=True)
     (staged / "existing.txt").write_text("from-stage", encoding="utf-8")
+    (staged / "journal" / "preexisting.json").parent.mkdir(parents=True, exist_ok=True)
+    (staged / "journal" / "preexisting.json").write_text('{"pre":1}', encoding="utf-8")
 
     cfg = GcsShimConfig(
         staged_dir=staged,
         outbox_dir=outbox,
-        stage_list=("existing.txt",),
+        stage_list=("existing.txt", "journal/preexisting.json"),
         writable_prefixes=("journal/",),
     )
     with gcs_shim_context(cfg):
@@ -106,9 +108,15 @@ def test_gcs_if_generation_match_zero_and_nonzero_and_delete(tmp_path: Path) -> 
 
         bucket = storage.Client().bucket("mirror")
 
-        # 1. PreconditionFailed when if_generation_match=0 collides with staged object
+        # 1a. S6: Writing or deleting outside writable_prefixes fails closed with PermissionError
+        with pytest.raises(PermissionError, match="gcs_write_outside_writable_prefixes:existing.txt"):
+            bucket.blob("existing.txt").upload_from_string("overwrite")
+        with pytest.raises(PermissionError, match="gcs_delete_outside_writable_prefixes:existing.txt"):
+            bucket.blob("existing.txt").delete()
+
+        # 1b. PreconditionFailed when if_generation_match=0 collides with staged object inside writable prefix
         with pytest.raises(ApiPreconditionFailed):
-            bucket.blob("existing.txt").upload_from_string("overwrite", if_generation_match=0)
+            bucket.blob("journal/preexisting.json").upload_from_string("overwrite", if_generation_match=0)
 
         # 2. Writable prefix missing object raises NotFound on reload (TrainingCallJournal pattern)
         jblob = bucket.blob("journal/v1/step.json")
@@ -273,3 +281,55 @@ def test_gcs_unknown_apis_fail_closed(tmp_path: Path) -> None:
             blob.generate_signed_url()
         with pytest.raises(UnsupportedGcsApiError):
             blob.open("a")
+
+
+def test_gcs_stat_list_and_reads_avoid_state_rewrites_and_full_file_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3: stat/list_blobs/exists/read_bytes do not rewrite state.json or load full files on stat."""
+    staged = tmp_path / "staged"
+    outbox = tmp_path / "outbox"
+    (staged / "prep").mkdir(parents=True)
+    big_file = staged / "prep" / "batch_0.bin"
+    big_file.write_bytes(b"0123456789abcdef" * 1024)
+
+    cfg = GcsShimConfig(
+        staged_dir=staged,
+        outbox_dir=outbox,
+        stage_list=("prep/batch_0.bin",),
+    )
+    with gcs_shim_context(cfg) as store:
+        from google.cloud import storage
+
+        bucket = storage.Client().bucket("mirror")
+        state_file = store.state_dir / "state.json"
+
+        # 1. stat / exists / list_blobs / read_bytes must NOT create or rewrite state.json
+        assert bucket.blob("prep/batch_0.bin").exists() is True
+        blobs = bucket.list_blobs(prefix="prep/")
+        assert len(blobs) == 1
+        assert blobs[0].size == 16 * 1024
+        assert not state_file.exists(), "Read-only ops must not rewrite state.json"
+
+        # 2. stat() / list_blobs() must NOT call Path.read_bytes() on the data file
+        orig_read_bytes = Path.read_bytes
+
+        def _forbid_data_read_bytes(self: Path) -> bytes:
+            if self.resolve() == big_file.resolve():
+                raise AssertionError("stat/list_blobs must not read full file bytes")
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _forbid_data_read_bytes)
+        listed = bucket.list_blobs(prefix="prep/")
+        assert listed[0].size == 16 * 1024
+        b = bucket.get_blob("prep/batch_0.bin")
+        assert b is not None and b.size == 16 * 1024
+
+        # 3. Lazy md5_hash & etag compute via streaming and cache across accesses
+        md5_first = b.md5_hash
+        etag_first = b.etag
+        assert isinstance(md5_first, str) and len(md5_first) > 0
+        assert isinstance(etag_first, str) and etag_first.startswith('"')
+        assert b.md5_hash == md5_first
+        assert b.etag == etag_first
+        assert not state_file.exists()

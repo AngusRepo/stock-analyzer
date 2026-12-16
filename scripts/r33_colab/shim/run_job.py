@@ -35,6 +35,8 @@ def _default_writable_prefixes(
     prefixes: list[str] = [
         f"walk_forward/oof_cohorts/{cohort_id}/",
         f"{clean_prep}/oof/{cohort_id}/",
+        f"{clean_prep}/oos/",
+        f"{clean_prep}/manifests/",
         f"{clean_prep}/frozen_models/",
         "training_call_journal/",
         f"{clean_prep}/ic_tracking.json",
@@ -44,34 +46,32 @@ def _default_writable_prefixes(
     wids = list(window_ids) if window_ids else list(range(16))
     for wid in wids:
         prefixes.append(f"walk_forward/w{int(wid)}/")
+    default_slugs = (
+        "lightgbm",
+        "extratrees",
+        "xgboost",
+        "tabm",
+        "gnn",
+        "dlinear",
+        "patchtst",
+        "itransformer",
+        "timexer",
+        "alstm",
+        "lightgbm_mkt0",
+        "extratrees_mkt0",
+        "extratrees_mkt9",
+        "extratrees_mkt16",
+        "extratrees_mkt18",
+        "tabm_mkt9",
+        "lightgbm_noetf",
+    )
+    for slug in (*default_slugs, *model_slugs):
+        clean_slug = str(slug or "").strip().lower().replace("-", "_")
+        if clean_slug:
+            prefixes.append(f"{clean_prep}/{clean_slug}/")
     if run_mode == "full_fit":
-        prefixes.append(f"{clean_prep}/oos/")
-        prefixes.append(f"{clean_prep}/manifests/")
         prefixes.append(f"{clean_prep}/models/")
         prefixes.append(f"{clean_prep}/model_pool.json")
-        default_slugs = (
-            "lightgbm",
-            "extratrees",
-            "xgboost",
-            "tabm",
-            "gnn",
-            "dlinear",
-            "patchtst",
-            "itransformer",
-            "timexer",
-            "alstm",
-            "lightgbm_mkt0",
-            "extratrees_mkt0",
-            "extratrees_mkt9",
-            "extratrees_mkt16",
-            "extratrees_mkt18",
-            "tabm_mkt9",
-            "lightgbm_noetf",
-        )
-        for slug in (*default_slugs, *model_slugs):
-            clean_slug = str(slug or "").strip().lower().replace("-", "_")
-            if clean_slug:
-                prefixes.append(f"{clean_prep}/{clean_slug}/")
     return tuple(dict.fromkeys(prefixes))
 
 
@@ -216,7 +216,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ram-budget-mb", type=int, default=DEFAULT_RAM_BUDGET_MB)
     parser.add_argument("--execution-mode", default="auto", choices=("auto", "process", "thread"))
     parser.add_argument("--producer-runtime", default=DEFAULT_PRODUCER_RUNTIME)
-    parser.add_argument("--check-vm-credential-paths", action="store_true")
+    parser.add_argument(
+        "--check-vm-credential-paths",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fail-closed if standard GCP/Modal/Colab credential files exist on the VM (default: enabled).",
+    )
     args = parser.parse_args(argv)
 
     staged_dir = Path(args.staged_dir).resolve()

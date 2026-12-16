@@ -88,9 +88,24 @@ def _install_patches() -> None:
             return orig_connect_ex(self, address)
         _blocked("socket.connect_ex", address)
 
+    orig_sendto = socket.socket.sendto
+
+    def _guarded_sendto(self: socket.socket, *args: Any, **kwargs: Any) -> Any:
+        # socket.sendto(data, address) or socket.sendto(data, flags, address)
+        address = kwargs.get("address")
+        if address is None:
+            if len(args) == 2:
+                address = args[1]
+            elif len(args) >= 3:
+                address = args[2]
+        if address is not None and _is_allowed_socket_address(self, address):
+            return orig_sendto(self, *args, **kwargs)
+        _blocked("socket.sendto", address)
+
     _patch_attr(socket, "create_connection", _guarded_create_connection)
     _patch_attr(socket.socket, "connect", _guarded_connect)
     _patch_attr(socket.socket, "connect_ex", _guarded_connect_ex)
+    _patch_attr(socket.socket, "sendto", _guarded_sendto)
 
     # 2. urllib.request
     def _guarded_urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:

@@ -108,12 +108,14 @@ FORBIDDEN_CREDENTIAL_ENV_TOKENS: tuple[str, ...] = (
 
 
 def default_vm_credential_paths() -> tuple[Path, ...]:
-    """Standard GCP/Modal credential file paths that MUST NOT exist on a Colab VM."""
+    """Standard GCP/Modal/Colab credential file paths that MUST NOT exist on a Colab VM."""
     home = Path.home()
     return (
         Path("/tmp/gcs-credentials.json"),
         Path("/tmp/gcp-wif.json"),
         Path("/tmp/modal-identity-token.jwt"),
+        Path("/content/.config/application_default_credentials.json"),
+        Path("/content/.config/gcloud/application_default_credentials.json"),
         home / ".config" / "gcloud" / "application_default_credentials.json",
         home / ".modal.toml",
     )
@@ -460,6 +462,10 @@ class ShimRuntime:
             "shim_tree_sha256": self.shim_tree_sha256,
             "shim_sha256": self.shim_tree_sha256,
             "elapsed_s": elapsed_s,
+            "net_guard": {
+                "enabled": bool(self.config.enable_net_guard),
+                "scope": "python_tcp_udp_http_loopback_only",
+            },
             "outbox_file_count": len(outbox_files),
             "files": {
                 path: {"sha256": digest, "producer_runtime": self.config.producer_runtime}

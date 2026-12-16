@@ -178,14 +178,16 @@ def _build_canonical_prep_fixture(
     }
 
 
+@pytest.mark.parametrize("execution_mode", ["auto", "thread"])
 def test_e2e_mac_cpu_walk_forward_orchestrator_1_window_2_families_incl_challenger(
     tmp_path: Path,
+    execution_mode: str,
 ) -> None:
     """Run real `modal_app.walk_forward_orchestrator` on Mac CPU: 1 window, ExtraTrees + et_mkt0 challenger."""
     staged_dir = tmp_path / "staged"
     outbox_dir = tmp_path / "outbox"
     receipt_path = tmp_path / "work" / "oof_execution_receipt.json"
-    cohort_id = "r33-mac-smoke-w0"
+    cohort_id = f"r33-mac-smoke-w0-{execution_mode}"
 
     fixture = _build_canonical_prep_fixture(staged_dir, producer_sha=TEST_PRODUCER_SHA)
     days = fixture["days"]
@@ -199,6 +201,8 @@ def test_e2e_mac_cpu_walk_forward_orchestrator_1_window_2_families_incl_challeng
         writable_prefixes=(
             f"walk_forward/oof_cohorts/{cohort_id}/",
             f"universal/oof/{cohort_id}/",
+            "universal/oos/",
+            "universal/manifests/",
             "universal/frozen_models/",
             "walk_forward/w0/",
             "universal/extratrees/",
@@ -206,7 +210,7 @@ def test_e2e_mac_cpu_walk_forward_orchestrator_1_window_2_families_incl_challeng
         ),
         gpu_tokens=2,
         ram_budget_mb=16384,
-        execution_mode="thread",
+        execution_mode=execution_mode,  # type: ignore[arg-type]
     )
 
     saved_modal_app = sys.modules.pop("modal_app", None)
@@ -283,10 +287,12 @@ def test_e2e_mac_cpu_walk_forward_orchestrator_1_window_2_families_incl_challeng
             sys.modules["modal_app"] = saved_modal_app
 
 
+@pytest.mark.parametrize("execution_mode", ["auto", "thread"])
 def test_e2e_mac_cpu_retrain_orchestrator_1_tree_model_and_webhook_blocked(
     tmp_path: Path,
+    execution_mode: str,
 ) -> None:
-    """Run real `modal_app.retrain_orchestrator` on Mac CPU for 1 tree model (ExtraTrees); verify webhook blocked."""
+    """Run real `modal_app.retrain_orchestrator` on Mac CPU (both default `auto`/process and `thread`)."""
     staged_dir = tmp_path / "staged"
     outbox_dir = tmp_path / "outbox"
     receipt_path = tmp_path / "work" / "full_fit_execution_receipt.json"
@@ -294,7 +300,7 @@ def test_e2e_mac_cpu_retrain_orchestrator_1_tree_model_and_webhook_blocked(
     fixture = _build_canonical_prep_fixture(staged_dir, producer_sha=TEST_PRODUCER_SHA)
     days = fixture["days"]
 
-    candidate_version = "v20261216macsmoke"
+    candidate_version = f"v20261216macsmoke{execution_mode}"
     cfg = ShimRuntimeConfig(
         producer_sha=TEST_PRODUCER_SHA,
         staged_dir=staged_dir,
@@ -308,6 +314,7 @@ def test_e2e_mac_cpu_retrain_orchestrator_1_tree_model_and_webhook_blocked(
             "universal/ic_history/",
             "universal/oof/",
             "universal/oos/",
+            "universal/manifests/",
             "universal/frozen_models/",
             "universal/models/",
             "universal/model_pool.json",
@@ -315,7 +322,7 @@ def test_e2e_mac_cpu_retrain_orchestrator_1_tree_model_and_webhook_blocked(
         ),
         gpu_tokens=2,
         ram_budget_mb=16384,
-        execution_mode="thread",
+        execution_mode=execution_mode,  # type: ignore[arg-type]
     )
 
     saved_modal_app = sys.modules.pop("modal_app", None)
@@ -461,7 +468,7 @@ def test_run_shim_job_oof_discovery_and_full_fit_terminal_json(tmp_path: Path) -
         discover_reads=True,
         stage_list_output=stage_list_out,
         receipt_output=oof_receipt_out,
-        execution_mode="thread",
+        execution_mode="auto",
     )
     assert stage_list_out.is_file()
     discovered = json.loads(stage_list_out.read_text(encoding="utf-8"))
@@ -531,7 +538,7 @@ def test_run_shim_job_oof_discovery_and_full_fit_terminal_json(tmp_path: Path) -
         run_key="rk-ff-runjob",
         stage_list=tuple(discovered["paths"]),
         receipt_output=ff_receipt_out,
-        execution_mode="thread",
+        execution_mode="auto",
     )
     assert "followup" not in ff_summary["orchestrator_result"]
     term_rel = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{run_date}.mac-runjob-ff-001.terminal.json"

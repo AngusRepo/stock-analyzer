@@ -68,7 +68,7 @@ def test_net_guard_blocks_httpx_urllib_requests_urllib3_and_external_socket() ->
         with pytest.raises(OutboundNetworkBlockedError):
             urllib3.PoolManager().request("GET", "https://example.invalid/")
 
-        # 5. Low-level external socket connect / create_connection
+        # 5. Low-level external socket connect / create_connection / UDP sendto
         with pytest.raises(OutboundNetworkBlockedError):
             socket.create_connection(("1.1.1.1", 443), timeout=1.0)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -79,8 +79,16 @@ def test_net_guard_blocks_httpx_urllib_requests_urllib3_and_external_socket() ->
                 sock.connect_ex(("8.8.8.8", 53))
         finally:
             sock.close()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with pytest.raises(OutboundNetworkBlockedError):
+                udp.sendto(b"probe", ("8.8.8.8", 53))
+            with pytest.raises(OutboundNetworkBlockedError):
+                udp.sendto(b"probe", 0, ("1.1.1.1", 53))
+        finally:
+            udp.close()
 
-        # 6. Loopback socket remains allowed (required for local multiprocessing IPC)
+        # 6. Loopback TCP & UDP sockets remain allowed (required for local broker IPC)
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
@@ -93,6 +101,17 @@ def test_net_guard_blocks_httpx_urllib_requests_urllib3_and_external_socket() ->
         finally:
             cli.close()
             srv.close()
+
+        udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_srv.bind(("127.0.0.1", 0))
+        udp_cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp_cli.sendto(b"ping", udp_srv.getsockname())
+            data, _ = udp_srv.recvfrom(16)
+            assert data == b"ping"
+        finally:
+            udp_cli.close()
+            udp_srv.close()
 
     assert is_net_guard_active() is False
 
@@ -214,4 +233,54 @@ def test_shim_runtime_env_code_layout_and_shim_tree_sha256_receipt(tmp_path: Pat
     assert loaded["producer_source_sha"] == TEST_PRODUCER_SHA
     assert loaded["outbox_file_count"] == 1
     assert "walk_forward/oof_cohorts/c1/x.json" in loaded["files"]
+    assert loaded["net_guard"]["enabled"] is True
+    assert loaded["net_guard"]["scope"] == "python_tcp_udp_http_loopback_only"
     assert receipt["shim_tree_sha256"] == real_shim_sha
+
+
+def test_vm_credential_paths_include_colab_adc_and_run_job_defaults_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S5: default VM paths include Colab ADC path, and run_job CLI checks VM paths by default."""
+    from scripts.r33_colab.shim import run_job
+    from scripts.r33_colab.shim.runtime import default_vm_credential_paths
+
+    paths = default_vm_credential_paths()
+    assert Path("/content/.config/application_default_credentials.json") in paths
+    assert Path("/content/.config/gcloud/application_default_credentials.json") in paths
+
+    # Verify HOME-relative credential file triggers VmCredentialLeakError when check_default_vm_paths=True
+    fake_home = tmp_path / "fake_home"
+    adc = fake_home / ".config" / "gcloud" / "application_default_credentials.json"
+    adc.parent.mkdir(parents=True)
+    adc.write_text('{"type":"authorized_user"}', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    with pytest.raises(VmCredentialLeakError) as exc_info:
+        assert_zero_vm_credentials(env={"PATH": "/usr/bin"}, check_default_vm_paths=True)
+    assert str(adc) in str(exc_info.value)
+
+    # Verify run_job CLI defaults check_default_vm_credential_paths=True and supports --no-check-vm-credential-paths
+    captured: list[bool] = []
+
+    def _fake_run_shim_job(**kwargs):
+        captured.append(bool(kwargs["check_default_vm_credential_paths"]))
+        return {
+            "orchestrator_result": {},
+            "execution_receipt": {"shim_tree_sha256": "0" * 64, "outbox_file_count": 0},
+        }
+
+    req_file = tmp_path / "req.json"
+    req_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(run_job, "run_shim_job", _fake_run_shim_job)
+
+    base_argv = [
+        "--run-mode", "oof",
+        "--producer-sha", TEST_PRODUCER_SHA,
+        "--staged-dir", str(tmp_path / "staged"),
+        "--outbox-dir", str(tmp_path / "outbox"),
+        "--cohort-id", "c-test",
+        "--request-path", str(req_file),
+    ]
+    assert run_job.main(base_argv) == 0
+    assert run_job.main([*base_argv, "--no-check-vm-credential-paths"]) == 0
+    assert captured == [True, False]

@@ -82,12 +82,44 @@ def _matches_writable_prefix(rel_path: str, rules: tuple[tuple[str, bool], ...])
     return False
 
 
+_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer
+_EAGER_DIGEST_MAX_BYTES = 8 * 1024 * 1024  # Hash small reads eagerly; stream large blobs lazily on access
+
+
 def _sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
 def _md5_b64(raw: bytes) -> str:
     return base64.b64encode(hashlib.md5(raw).digest()).decode("ascii")
+
+
+def _file_digests_streaming(path: Path) -> tuple[str, str]:
+    """Compute `(md5_b64, etag)` via 1 MiB streaming reads (never loads full blob into RAM)."""
+    md5_h = hashlib.md5()
+    sha_h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            md5_h.update(chunk)
+            sha_h.update(chunk)
+    return (
+        base64.b64encode(md5_h.digest()).decode("ascii"),
+        f'"{sha_h.hexdigest()[:16]}"',
+    )
+
+
+def _sha256_file_streaming(path: Path) -> str:
+    sha_h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            sha_h.update(chunk)
+    return sha_h.hexdigest()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,6 +191,7 @@ class LocalGcsStore:
         self._discover_reads = bool(config.discover_reads)
         self._strict_exists = bool(config.strict_exists)
         self._thread_lock = threading.RLock()
+        self._digest_cache: dict[tuple[str, int, int], tuple[str, str]] = {}
         self._lock_path = self.state_dir / "state.lock"
         self._state_path = self.state_dir / "state.json"
 
@@ -173,10 +206,11 @@ class LocalGcsStore:
 
     @contextlib.contextmanager
     def _locked_state(self, *, write: bool = False) -> Iterator[dict[str, Any]]:
+        lock_mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
         with self._thread_lock:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             with self._lock_path.open("a+b") as lock_fh:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                fcntl.flock(lock_fh.fileno(), lock_mode)
                 try:
                     if self._state_path.is_file():
                         state = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -187,6 +221,7 @@ class LocalGcsStore:
                             "discovered_reads": [],
                             "content_types": {},
                             "metadata": {},
+                            "digests": {},
                         }
                     yield state
                     if write:
@@ -198,6 +233,53 @@ class LocalGcsStore:
                         os.replace(tmp, self._state_path)
                 finally:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _record_discovered_reads(self, rels: Iterable[str]) -> None:
+        new_items = [str(r) for r in rels if r]
+        if not new_items:
+            return
+        with self._locked_state(write=True) as state:
+            reads = set(state.get("discovered_reads") or ())
+            reads.update(new_items)
+            state["discovered_reads"] = sorted(reads)
+
+    def _lookup_cached_digests(
+        self,
+        path: Path,
+        st: os.stat_result,
+        *,
+        state_entry: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, str | None]:
+        cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+        with self._thread_lock:
+            hit = self._digest_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        if (
+            isinstance(state_entry, Mapping)
+            and int(state_entry.get("mtime_ns") or -1) == int(st.st_mtime_ns)
+            and int(state_entry.get("size") or -1) == int(st.st_size)
+            and state_entry.get("md5_hash")
+            and state_entry.get("etag")
+        ):
+            pair = (str(state_entry["md5_hash"]), str(state_entry["etag"]))
+            with self._thread_lock:
+                self._digest_cache[cache_key] = pair
+            return pair
+        return None, None
+
+    def get_file_digests(self, path: Path) -> tuple[str, str]:
+        """Return mtime+size-cached `(md5_hash, etag)` via streaming read outside `flock`."""
+        st = path.stat()
+        cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+        with self._thread_lock:
+            hit = self._digest_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        pair = _file_digests_streaming(path)
+        with self._thread_lock:
+            self._digest_cache[cache_key] = pair
+        return pair
 
     def _current_file_locked(self, state: dict[str, Any], rel: str) -> tuple[Path | None, str | None]:
         """Return `(path, source)` where source is `'outbox'` | `'staged'` | `None`."""
@@ -212,22 +294,31 @@ class LocalGcsStore:
             return staged_path, "staged"
         return None, None
 
+    def _generation_for_readonly(self, state: Mapping[str, Any], rel: str) -> int:
+        gens = state.get("generations") or {}
+        if rel in gens and int(gens[rel]) > 0:
+            return int(gens[rel])
+        # Stable positive generation for pre-staged immutable objects.
+        return 1
+
     def _generation_for_locked(self, state: dict[str, Any], rel: str, path: Path) -> int:
         gens: dict[str, Any] = state.setdefault("generations", {})
         if rel in gens and int(gens[rel]) > 0:
             return int(gens[rel])
-        # Stable positive generation for pre-staged immutable objects.
         gens[rel] = 1
         return 1
 
-    def _check_read_allowed_locked(
+    def _check_read_allowed_readonly(
         self,
-        state: dict[str, Any],
+        state: Mapping[str, Any],
         rel: str,
         *,
         for_exists: bool = False,
     ) -> tuple[Path | None, str | None, bool]:
-        """Validate stage_list / discover_reads rules and return `(file_path, source, state_dirty)`."""
+        """Read-only validation of stage_list / discover_reads rules.
+
+        Returns `(file_path, source, needs_discovery_record)` without mutating `state`.
+        """
         tombstones = set(state.get("tombstones") or ())
         if rel in tombstones:
             return None, None, False
@@ -241,14 +332,8 @@ class LocalGcsStore:
 
         if self._discover_reads:
             if staged_exists:
-                reads: list[str] = list(state.get("discovered_reads") or ())
-                dirty = False
-                if rel not in reads:
-                    reads.append(rel)
-                    reads.sort()
-                    state["discovered_reads"] = reads
-                    dirty = True
-                return staged_path, "staged", dirty
+                already_seen = rel in set(state.get("discovered_reads") or ())
+                return staged_path, "staged", (not already_seen)
             return None, None, False
 
         if self._stage_set is not None:
@@ -271,35 +356,42 @@ class LocalGcsStore:
             return None, None, False
         raise ColabStageMissingError(rel)
 
-    def _stat_info_locked(self, state: dict[str, Any], rel: str, path: Path) -> dict[str, Any]:
+    def _stat_info_readonly(self, state: Mapping[str, Any], rel: str, path: Path) -> dict[str, Any]:
         st = path.stat()
-        gen = self._generation_for_locked(state, rel, path)
-        raw = path.read_bytes()
+        gen = self._generation_for_readonly(state, rel)
+        digest_entry = (state.get("digests") or {}).get(rel)
+        md5_hash, etag = self._lookup_cached_digests(path, st, state_entry=digest_entry)
         return {
             "generation": gen,
-            "size": len(raw),
+            "size": int(st.st_size),
             "updated": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-            "md5_hash": _md5_b64(raw),
-            "etag": f'"{_sha256_bytes(raw)[:16]}"',
+            "md5_hash": md5_hash,
+            "etag": etag,
             "content_type": (state.get("content_types") or {}).get(rel),
             "metadata": dict((state.get("metadata") or {}).get(rel) or {}),
+            "_local_path": path,
         }
 
     def exists(self, rel_path: str) -> bool:
         rel = normalize_gcs_path(rel_path)
-        with self._locked_state(write=True) as state:
-            path, _, _ = self._check_read_allowed_locked(state, rel, for_exists=True)
-            return path is not None
+        with self._locked_state(write=False) as state:
+            path, _, needs_record = self._check_read_allowed_readonly(state, rel, for_exists=True)
+        if needs_record:
+            self._record_discovered_reads((rel,))
+        return path is not None
 
     def stat(self, rel_path: str, *, allow_missing: bool = False) -> dict[str, Any] | None:
         rel = normalize_gcs_path(rel_path)
-        with self._locked_state(write=True) as state:
-            path, _, _ = self._check_read_allowed_locked(state, rel, for_exists=False)
+        with self._locked_state(write=False) as state:
+            path, _, needs_record = self._check_read_allowed_readonly(state, rel, for_exists=False)
             if path is None:
                 if allow_missing:
                     return None
                 raise NotFound(f"404 GET local-gcs://{rel}: No such object")
-            return self._stat_info_locked(state, rel, path)
+            info = self._stat_info_readonly(state, rel, path)
+        if needs_record:
+            self._record_discovered_reads((rel,))
+        return info
 
     def read_bytes(
         self,
@@ -308,27 +400,44 @@ class LocalGcsStore:
         if_generation_match: int | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         rel = normalize_gcs_path(rel_path)
-        with self._locked_state(write=True) as state:
-            path, _, _ = self._check_read_allowed_locked(state, rel, for_exists=False)
+        with self._locked_state(write=False) as state:
+            path, _, needs_record = self._check_read_allowed_readonly(state, rel, for_exists=False)
             if path is None:
                 raise NotFound(f"404 GET local-gcs://{rel}: No such object")
-            gen = self._generation_for_locked(state, rel, path)
+            gen = self._generation_for_readonly(state, rel)
             if if_generation_match is not None and int(if_generation_match) != gen:
                 raise PreconditionFailed(
                     f"412 GET local-gcs://{rel}: generation_mismatch:{gen}!={int(if_generation_match)}"
                 )
-            raw = path.read_bytes()
-            st = path.stat()
-            info = {
-                "generation": gen,
-                "size": len(raw),
-                "updated": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-                "md5_hash": _md5_b64(raw),
-                "etag": f'"{_sha256_bytes(raw)[:16]}"',
-                "content_type": (state.get("content_types") or {}).get(rel),
-                "metadata": dict((state.get("metadata") or {}).get(rel) or {}),
-            }
-            return raw, info
+            content_type = (state.get("content_types") or {}).get(rel)
+            metadata = dict((state.get("metadata") or {}).get(rel) or {})
+            digest_entry = (state.get("digests") or {}).get(rel)
+
+        if needs_record:
+            self._record_discovered_reads((rel,))
+
+        # Read blob bytes outside flock so concurrent workers read prep files in parallel.
+        raw = path.read_bytes()
+        st = path.stat()
+        md5_hash, etag = self._lookup_cached_digests(path, st, state_entry=digest_entry)
+        if md5_hash is None and len(raw) <= _EAGER_DIGEST_MAX_BYTES:
+            md5_hash = _md5_b64(raw)
+            etag = f'"{_sha256_bytes(raw)[:16]}"'
+            cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+            with self._thread_lock:
+                self._digest_cache[cache_key] = (md5_hash, etag)
+
+        info = {
+            "generation": gen,
+            "size": len(raw),
+            "updated": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
+            "md5_hash": md5_hash,
+            "etag": etag,
+            "content_type": content_type,
+            "metadata": metadata,
+            "_local_path": path,
+        }
+        return raw, info
 
     def write_bytes(
         self,
@@ -342,6 +451,8 @@ class LocalGcsStore:
         rel = normalize_gcs_path(rel_path)
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"Expected bytes-like data, got {type(data).__name__}")
+        if self._writable_rules and not _matches_writable_prefix(rel, self._writable_rules):
+            raise PermissionError(f"gcs_write_outside_writable_prefixes:{rel}")
         raw = bytes(data)
 
         with self._locked_state(write=True) as state:
@@ -390,18 +501,30 @@ class LocalGcsStore:
                 state.setdefault("metadata", {})[rel] = dict(metadata)
 
             st = dest.stat()
+            md5_hash = _md5_b64(raw)
+            etag = f'"{_sha256_bytes(raw)[:16]}"'
+            state.setdefault("digests", {})[rel] = {
+                "mtime_ns": int(st.st_mtime_ns),
+                "size": int(st.st_size),
+                "md5_hash": md5_hash,
+                "etag": etag,
+            }
+            self._digest_cache[(str(dest), int(st.st_mtime_ns), int(st.st_size))] = (md5_hash, etag)
             return {
                 "generation": new_gen,
                 "size": len(raw),
                 "updated": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-                "md5_hash": _md5_b64(raw),
-                "etag": f'"{_sha256_bytes(raw)[:16]}"',
+                "md5_hash": md5_hash,
+                "etag": etag,
                 "content_type": (state.get("content_types") or {}).get(rel),
                 "metadata": dict((state.get("metadata") or {}).get(rel) or {}),
+                "_local_path": dest,
             }
 
     def delete(self, rel_path: str, *, if_generation_match: int | None = None) -> None:
         rel = normalize_gcs_path(rel_path)
+        if self._writable_rules and not _matches_writable_prefix(rel, self._writable_rules):
+            raise PermissionError(f"gcs_delete_outside_writable_prefixes:{rel}")
         with self._locked_state(write=True) as state:
             existing_path, existing_src = self._current_file_locked(state, rel)
             if existing_path is None:
@@ -422,6 +545,7 @@ class LocalGcsStore:
             state.setdefault("generations", {}).pop(rel, None)
             state.setdefault("content_types", {}).pop(rel, None)
             state.setdefault("metadata", {}).pop(rel, None)
+            state.setdefault("digests", {}).pop(rel, None)
 
     def list_paths(
         self,
@@ -431,7 +555,8 @@ class LocalGcsStore:
         match_glob: str | None = None,
     ) -> list[str]:
         norm_prefix = str(prefix or "").lstrip("/")
-        with self._locked_state(write=True) as state:
+        new_staged_reads: list[str] = []
+        with self._locked_state(write=False) as state:
             tombstones = set(state.get("tombstones") or ())
             found: set[str] = set()
             # Outbox files are always visible.
@@ -464,12 +589,18 @@ class LocalGcsStore:
                     break
 
             if self._discover_reads:
-                reads = set(state.get("discovered_reads") or ())
+                existing_reads = set(state.get("discovered_reads") or ())
                 for rel in matched:
-                    if not self._safe_child(self.outbox_dir, rel).is_file() and self._safe_child(self.staged_dir, rel).is_file():
-                        reads.add(rel)
-                state["discovered_reads"] = sorted(reads)
-            return matched
+                    if (
+                        rel not in existing_reads
+                        and not self._safe_child(self.outbox_dir, rel).is_file()
+                        and self._safe_child(self.staged_dir, rel).is_file()
+                    ):
+                        new_staged_reads.append(rel)
+
+        if new_staged_reads:
+            self._record_discovered_reads(new_staged_reads)
+        return matched
 
     def discovered_reads(self) -> list[str]:
         with self._locked_state(write=False) as state:
@@ -483,11 +614,10 @@ class LocalGcsStore:
             fp = self._safe_child(self.staged_dir, rel)
             if not fp.is_file():
                 continue
-            raw = fp.read_bytes()
             entries.append({
                 "path": rel,
-                "sha256": _sha256_bytes(raw),
-                "size": len(raw),
+                "sha256": _sha256_file_streaming(fp),
+                "size": int(fp.stat().st_size),
             })
         return {
             "schema_version": STAGE_LIST_SCHEMA_VERSION,
@@ -511,7 +641,7 @@ class LocalGcsStore:
             if not fp.is_file() or fp.name.endswith(".tmp"):
                 continue
             rel = normalize_gcs_path(fp.relative_to(self.outbox_dir).as_posix())
-            result[rel] = _sha256_bytes(fp.read_bytes())
+            result[rel] = _sha256_file_streaming(fp)
         return result
 
 
@@ -588,9 +718,10 @@ class LocalGcsBlob:
         self.generation: int | None = int(generation) if generation is not None else None
         self.size: int | None = None
         self.updated: datetime | None = None
-        self.md5_hash: str | None = None
+        self._md5_hash: str | None = None
         self.crc32c: str | None = None
-        self.etag: str | None = None
+        self._etag: str | None = None
+        self._local_path: Path | None = None
         self.content_type: str | None = None
         self.metadata: dict[str, Any] | None = None
 
@@ -598,12 +729,43 @@ class LocalGcsBlob:
     def _store(self) -> LocalGcsStore:
         return self.bucket._store
 
+    def _ensure_digests(self) -> None:
+        if self._md5_hash is not None and self._etag is not None:
+            return
+        local_path = self._local_path
+        if local_path is not None and local_path.is_file():
+            md5_hash, etag = self._store.get_file_digests(local_path)
+            self._md5_hash = md5_hash
+            self._etag = etag
+
+    @property
+    def md5_hash(self) -> str | None:
+        if self._md5_hash is None:
+            self._ensure_digests()
+        return self._md5_hash
+
+    @md5_hash.setter
+    def md5_hash(self, value: str | None) -> None:
+        self._md5_hash = value
+
+    @property
+    def etag(self) -> str | None:
+        if self._etag is None:
+            self._ensure_digests()
+        return self._etag
+
+    @etag.setter
+    def etag(self, value: str | None) -> None:
+        self._etag = value
+
     def _apply_info(self, info: Mapping[str, Any]) -> None:
         self.generation = int(info["generation"])
         self.size = int(info["size"])
         self.updated = info["updated"]
-        self.md5_hash = info.get("md5_hash")
-        self.etag = info.get("etag")
+        self._md5_hash = info.get("md5_hash")
+        self._etag = info.get("etag")
+        local_p = info.get("_local_path")
+        self._local_path = Path(local_p) if local_p is not None else None
         self.content_type = info.get("content_type")
         self.metadata = dict(info.get("metadata") or {})
 

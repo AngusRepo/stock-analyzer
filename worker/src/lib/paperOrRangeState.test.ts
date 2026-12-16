@@ -4,6 +4,7 @@ import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { assessSwingEntry, type SwingEntryInput, type SwingMinute } from './paperSwingPolicy'
 import { latchOrRange, openingRangeFromBars, openingRangeObservation, readOrRange, reconcileOrRange, OR_RANGE_MAX_REVISIONS } from './paperOrRangeState'
+import { loadOr15ResearchSessionBars } from './s12RuntimeBars'
 import { normalizeTwLimitPrice } from './twMarketRules'
 
 const MIN = 60_000
@@ -181,12 +182,32 @@ test('#729 T4/T5/T6/T7: openingRangeFromBars and openingRangeObservation honor p
     async () => full,
   )
   assert.deepEqual(resDirect, { skip: 'opening_minutes_incomplete' }, 'T7: research path ignores provenNoTradeMinutes')
-  const researchWithZeroVolLead = full.map((b, i) => i < 2 ? { ...b, open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: 0 } : b)
-  const lateStreamZeroResearch = await openingRangeObservation(
-    { bars: delayedHigh, source: 'streaming_start_label', subscribedAt: '2026-12-15T09:05:00.000+08:00' },
-    date,
-    async () => researchWithZeroVolLead.filter((b) => b.volume > 0),
-  )
-  assert.deepEqual(lateStreamZeroResearch, { skip: 'stream_missed_open_research_incomplete' },
-    'T7: research zero-volume leading bars dropped -> incomplete, never proven')
+  // T7: late stream calling real loadOr15ResearchSessionBars (D2) drops volume===0 leading bars -> incomplete.
+  const cache = new Map<string, string>()
+  const researchEnv = {
+    S12_RESEARCH_KBARS_URL: 'https://research.example',
+    PROXY_SERVICE_TOKEN: 'test-token',
+    KV: { get: async (k: string) => cache.get(k) ?? null, put: async (k: string, v: string) => { cache.set(k, v) } },
+  } as unknown as Parameters<typeof loadOr15ResearchSessionBars>[0]
+  const originalFetch = globalThis.fetch, originalNow = Date.now
+  try {
+    Date.now = () => Date.parse(`${date}T09:20:20+08:00`)
+    globalThis.fetch = async () => Response.json({
+      data: full.map((b, i) => ({
+        ts: new Date(b.startMs + MIN).toISOString(),
+        open: i < 2 ? 39.9 : b.open, high: i < 2 ? 39.9 : b.high, low: i < 2 ? 39.9 : b.low, close: i < 2 ? 39.9 : b.close,
+        volume: i < 2 ? 0 : b.volume,
+      })),
+    })
+    const lateStreamZeroResearch = await openingRangeObservation(
+      { bars: delayedHigh, source: 'streaming_start_label', subscribedAt: '2026-12-15T09:05:00.000+08:00' },
+      date,
+      () => loadOr15ResearchSessionBars(researchEnv, '8932', date),
+    )
+    assert.deepEqual(lateStreamZeroResearch, { skip: 'stream_missed_open_research_incomplete' },
+      'T7: research zero-volume leading bars dropped by D2 -> incomplete, never proven')
+  } finally {
+    globalThis.fetch = originalFetch
+    Date.now = originalNow
+  }
 })

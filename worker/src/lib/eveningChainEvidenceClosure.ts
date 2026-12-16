@@ -14,6 +14,7 @@ import { STRATEGY_ROUTE_AFFINITY_VERSION } from './strategyRouteCalibration'
 import { matrixRunSummaryCounts, matrixRunSummaryUsable, matrixRunSummaryUsableInline, matrixRunSummaryVersion, MATRIX_RUN_SUMMARY_SELECT } from './strategyLabelMatrixRunSummary'
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
 } from './strategySpec'
@@ -155,6 +156,7 @@ export async function auditFormalStrategyEvidenceFrontier(
       || row.reference_contract_version === SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION
     const supportedLabeler = [
       STRATEGY_FORMAL_LABELER_VERSION,
+      STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
       STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
     ].includes(String(row.matrix_labeler_version ?? '') as any)
@@ -346,7 +348,7 @@ export async function auditEveningChainEvidenceClosure(
             AND mr.producer_run_id=r.producer_run_id
             AND mr.status='ready'
             AND mr.reference_contract_version=?
-            AND mr.labeler_version IN (?, ?)
+            AND mr.labeler_version IN (?, ?, ?)
             AND mr.labeler_version=r.strategy_labeler_version
        )
   `).bind(
@@ -356,6 +358,7 @@ export async function auditEveningChainEvidenceClosure(
     producerRunId,
     SELECTION_REFERENCE_CONTRACT_VERSION,
     STRATEGY_FORMAL_LABELER_VERSION,
+    STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
     STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
   ).first<any>()
   const referenceRows = Number(current?.reference_rows ?? 0)
@@ -386,13 +389,14 @@ export async function auditEveningChainEvidenceClosure(
       FROM strategy_label_matrix_runs_v4 mr
      WHERE mr.producer_run_id=? AND mr.signal_date=? AND mr.status='ready'
        AND mr.reference_contract_version=?
-       AND mr.labeler_version IN (?, ?)
+       AND mr.labeler_version IN (?, ?, ?)
   `).bind(
     matrixRunSummaryVersion(STRATEGY_ROUTE_AFFINITY_VERSION),
     producerRunId,
     businessDate,
     SELECTION_REFERENCE_CONTRACT_VERSION,
     STRATEGY_FORMAL_LABELER_VERSION,
+    STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
     STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
   ).first<any>()
   const matrixSummary = matrixRunSummaryCounts(matrixHeader)
@@ -417,7 +421,7 @@ export async function auditEveningChainEvidenceClosure(
        AND m.labeler_version=r.labeler_version
      WHERE r.signal_date=? AND r.status='ready' AND r.producer_run_id=?
        AND r.reference_contract_version=?
-       AND r.labeler_version IN (?, ?)
+       AND r.labeler_version IN (?, ?, ?)
      GROUP BY r.producer_run_id
      LIMIT 1
   `).bind(
@@ -427,6 +431,7 @@ export async function auditEveningChainEvidenceClosure(
     producerRunId,
     SELECTION_REFERENCE_CONTRACT_VERSION,
     STRATEGY_FORMAL_LABELER_VERSION,
+    STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
     STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
   ).first<any>()
   const matrixRows = Number(matrix?.matrix_rows ?? 0)
@@ -526,7 +531,7 @@ export async function auditEveningChainEvidenceClosure(
         FROM strategy_label_matrix_runs_v4 mr
        WHERE signal_date=? AND producer_run_id=? AND status='ready'
          AND (
-           (reference_contract_version=? AND labeler_version IN (?, ?))
+           (reference_contract_version=? AND labeler_version IN (?, ?, ?))
            OR
            (reference_contract_version=? AND labeler_version IN (?, ?))
          )
@@ -541,6 +546,7 @@ export async function auditEveningChainEvidenceClosure(
       matureProducerRunId,
       SELECTION_REFERENCE_CONTRACT_VERSION,
       STRATEGY_FORMAL_LABELER_VERSION,
+      STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
       SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
       STRATEGY_FORMAL_LABELER_LEGACY_VERSION,

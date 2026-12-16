@@ -113,6 +113,9 @@ test('verifier 回報的變體：盤勢未切換不誤報、dry run 出錯標題
   const storage = schedulerSummaryZh('storage-capacity-report', fixture.jobs.find((job) => job.id === 'storage-capacity-report')!.summary)!
   assert.ok(storage.includes('market 71.9% 已超過 65% 警戒線'), storage)
   assert.equal(schedulerSummaryZh('strategy-learning-mature-evidence', 'mature_recovery=mature_signal_date=none inspected_dates=0 gaps_before=0 targeted=none projection_runs=0 labels_persisted=0 gaps_after=0 blocked=none labels=0 pending=0 unavailable=0')!.includes('尚無成熟訊號日'), true)
+  const matureThreePhase = schedulerSummaryZh('strategy-learning-mature-evidence', 'mature_recovery=mature_signal_date=2026-12-05 inspected_dates=90 gaps_before=10 targeted=none projection_runs=0 labels_persisted=0 gaps_after=10 blocked=2026-07-14,2026-08-06 labels=0 pending=0 unavailable=0 reward_source=120 reward_rows=120')!
+  assertHuman('strategy-learning-mature-evidence (3-phase)', matureThreePhase)
+  assert.ok(matureThreePhase.includes('成熟訊號日 2026-12-05') && matureThreePhase.includes('策略回饋紀錄 120 筆') && !matureThreePhase.includes('邊際效果'))
 })
 
 // ── 第二批：非 key=value 摘要、pipeline 執行中、排程框架句 ─────────────────

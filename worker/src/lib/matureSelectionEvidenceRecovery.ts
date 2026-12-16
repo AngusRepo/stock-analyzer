@@ -109,6 +109,8 @@ type InspectOptions = {
   pagePauseMs?: number
   // Tests only: observes each pause taken between coverage pages.
   onPagePause?: (ms: number) => void
+  // Tests only: deterministic clock for permanent-blocked re-probe TTL checks.
+  nowMs?: number
 }
 
 function dateOnly(value: unknown, field: string): string {
@@ -392,18 +394,88 @@ const VERIFIED_HEADS_CONTRACT = [
   CANONICAL_SELECTION_ADJUSTMENT_SOURCE,
 ].join('|')
 
-async function readVerifiedHeads(env: Bindings): Promise<Record<string, string> | null> {
+// Permanent blocked head policy (Card #656 PR-B, SA §6 (d)):
+// A head is permanently blocked only when:
+//   1. Its blockers are unrecoverable by recoverMatureSelectionEvidence
+//      (reference_universe_empty / reference_identity_incomplete / canonical_strategy_matrix_incomplete), AND
+//   2. signal_date is older than PERMANENT_BLOCKED_MIN_AGE_DAYS (30 calendar days before matureSignalDate),
+//      past the upstream hot-source retention and normal operational backfill window.
+// Unblock / release conditions (automatic):
+//   1. Periodic re-probe TTL: re-scanned every PERMANENT_BLOCKED_RECHECK_DAYS (14 days); if repaired in place,
+//      marker is cleared and promoted to verified (or surfaced as recoverable).
+//   2. Canonical run_id rotation: a new run_id in canonical_run_heads creates a new `${signalDate}|${runId}` key
+//      (scanned immediately) and prunes the old key.
+//   3. Contract version bump: changing VERIFIED_HEADS_CONTRACT invalidates all verified and blocked markers.
+//   4. Explicit scoped inspection: passing options.heads always scans every targeted head.
+export const PERMANENT_BLOCKED_MIN_AGE_DAYS = 30
+export const PERMANENT_BLOCKED_RECHECK_DAYS = 14
+
+interface PermanentBlockedHeadMarker {
+  marked_at: string
+  rechecked_at: string
+  gap: MatureSelectionEvidenceGap
+}
+
+interface StoredHeadMarkers {
+  verified: Record<string, string>
+  blocked: Record<string, PermanentBlockedHeadMarker>
+}
+
+function parsePermanentBlockedMarker(key: string, raw: unknown): PermanentBlockedHeadMarker | null {
+  if (!raw || typeof raw !== 'object') return null
+  const candidate = raw as Record<string, unknown>
+  if (typeof candidate.marked_at !== 'string' || typeof candidate.rechecked_at !== 'string') return null
+  const rawGap = candidate.gap as Record<string, unknown> | undefined
+  if (!rawGap || typeof rawGap !== 'object') return null
+  if (typeof rawGap.signalDate !== 'string' || typeof rawGap.producerRunId !== 'string') return null
+  if (headKey(rawGap.signalDate, rawGap.producerRunId) !== key) return null
+  if (!Array.isArray(rawGap.blockers) || rawGap.blockers.length === 0) return null
+  if (!rawGap.blockers.every((item) => typeof item === 'string')) return null
+  const gap: MatureSelectionEvidenceGap = {
+    signalDate: rawGap.signalDate,
+    producerRunId: rawGap.producerRunId,
+    referenceRows: positiveInt(rawGap.referenceRows),
+    identityRows: positiveInt(rawGap.identityRows),
+    horizonRows: positiveInt(rawGap.horizonRows),
+    horizonUnavailableRows: positiveInt(rawGap.horizonUnavailableRows),
+    labelRows: positiveInt(rawGap.labelRows),
+    labelUnavailableRows: positiveInt(rawGap.labelUnavailableRows),
+    matrixRows: positiveInt(rawGap.matrixRows),
+    expectedMatrixRows: positiveInt(rawGap.expectedMatrixRows),
+    persistedMatrixRows: positiveInt(rawGap.persistedMatrixRows),
+    blockers: [...rawGap.blockers],
+  }
+  // Never allow a recoverable gap to be suppressed via blocked_heads.
+  if (isMatureSelectionEvidenceGapRecoverable(gap)) return null
+  return {
+    marked_at: candidate.marked_at,
+    rechecked_at: candidate.rechecked_at,
+    gap,
+  }
+}
+
+async function readHeadMarkers(env: Bindings): Promise<StoredHeadMarkers | null> {
   if (!env.KV) return null
-  let stored: { contract?: unknown; heads?: unknown } | null
+  let stored: { contract?: unknown; heads?: unknown; blocked_heads?: unknown } | null
   try {
     stored = await env.KV.get(VERIFIED_HEADS_KEY, 'json') as typeof stored
   } catch (error) {
     console.warn(`[MatureSelectionEvidence] verified heads unreadable, full scan: ${error instanceof Error ? error.message : String(error)}`)
     return null
   }
-  if (stored?.contract !== VERIFIED_HEADS_CONTRACT || !stored.heads || typeof stored.heads !== 'object') return {}
-  return Object.fromEntries(Object.entries(stored.heads as Record<string, unknown>)
+  if (stored?.contract !== VERIFIED_HEADS_CONTRACT || !stored.heads || typeof stored.heads !== 'object') {
+    return { verified: {}, blocked: {} }
+  }
+  const verified = Object.fromEntries(Object.entries(stored.heads as Record<string, unknown>)
     .filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+  const blocked: Record<string, PermanentBlockedHeadMarker> = {}
+  if (stored.blocked_heads && typeof stored.blocked_heads === 'object') {
+    for (const [key, value] of Object.entries(stored.blocked_heads as Record<string, unknown>)) {
+      const parsed = parsePermanentBlockedMarker(key, value)
+      if (parsed) blocked[key] = parsed
+    }
+  }
+  return { verified, blocked }
 }
 
 function toGap(row: CoverageRow): MatureSelectionEvidenceGap | null {
@@ -467,44 +539,93 @@ export async function inspectMatureSelectionEvidenceGaps(
     : null
   const heads = only ? liveHeads.filter((head) => only.has(headKey(head.signal_date, head.run_id))) : liveHeads
   const learningDb = databaseForDataDomain(env, 'learning')
-  const verified = await readVerifiedHeads(env)
+  const markers = await readHeadMarkers(env)
+  const permanentBlockedCutoffDate = shiftDate(matureSignalDate, -PERMANENT_BLOCKED_MIN_AGE_DAYS)
+  const nowMs = options.nowMs ?? Date.now()
   let scanHeads = heads
+  let skippedBlockedHeads: CanonicalHeadRow[] = []
   // No usable marker for any head: every head is paged, as before the markers.
   let fullRescan = true
   let onPage: ((page: CanonicalHeadRow[], rows: CoverageRow[]) => Promise<void>) | undefined
-  if (verified) {
+  if (markers) {
+    const { verified, blocked } = markers
     const live = new Set(liveHeads.map((head) => headKey(head.signal_date, head.run_id)))
     // A historical replay sees an earlier window; markers newer than it stay.
     const oldestKept = shiftDate(matureSignalDate, -540)
-    for (const key of Object.keys(verified)) {
-      const date = key.slice(0, 10)
-      if (date < oldestKept || (date >= windowStart && date <= matureSignalDate && !live.has(key))) delete verified[key]
+    for (const map of [verified, blocked] as Array<Record<string, unknown>>) {
+      for (const key of Object.keys(map)) {
+        const date = key.slice(0, 10)
+        if (date < oldestKept || (date >= windowStart && date <= matureSignalDate && !live.has(key))) delete map[key]
+      }
     }
-    fullRescan = !heads.some((head) => verified[headKey(head.signal_date, head.run_id)])
-    const recheck = new Set(heads
-      .map((head) => headKey(head.signal_date, head.run_id))
-      .filter((key) => verified[key])
-      .sort((a, b) => verified[a].localeCompare(verified[b]) || a.localeCompare(b))
-      .slice(0, HEAD_PAGE_SIZE))
-    // Unverified heads go first so a retry after an overload spends its first
-    // pages on new heads rather than on the recheck page.
-    scanHeads = [
-      ...heads.filter((head) => !verified[headKey(head.signal_date, head.run_id)]),
-      ...heads.filter((head) => recheck.has(headKey(head.signal_date, head.run_id))),
-    ]
+    const isFreshPermanentBlocked = (head: CanonicalHeadRow): boolean => {
+      const key = headKey(head.signal_date, head.run_id)
+      const marker = blocked[key]
+      if (!marker) return false
+      if (head.signal_date > permanentBlockedCutoffDate) return false
+      const recheckedMs = Date.parse(marker.rechecked_at)
+      if (!Number.isFinite(recheckedMs)) return false
+      return nowMs - recheckedMs < PERMANENT_BLOCKED_RECHECK_DAYS * 86_400_000
+    }
+    if (only) {
+      // Explicit scoped inspection (options.heads) always scans every targeted head,
+      // acting as an immediate unblock/re-probe path for permanent blocked markers.
+      scanHeads = heads
+      fullRescan = !heads.some((head) => {
+        const key = headKey(head.signal_date, head.run_id)
+        return Boolean(verified[key] || blocked[key])
+      })
+    } else {
+      skippedBlockedHeads = heads.filter((head) => isFreshPermanentBlocked(head))
+      const skippedBlockedKeys = new Set(skippedBlockedHeads.map((head) => headKey(head.signal_date, head.run_id)))
+      fullRescan = !heads.some((head) => {
+        const key = headKey(head.signal_date, head.run_id)
+        return Boolean(verified[key] || skippedBlockedKeys.has(key))
+      })
+      const recheck = new Set(heads
+        .map((head) => headKey(head.signal_date, head.run_id))
+        .filter((key) => verified[key])
+        .sort((a, b) => verified[a].localeCompare(verified[b]) || a.localeCompare(b))
+        .slice(0, HEAD_PAGE_SIZE))
+      // Unverified heads (and due permanent-blocked re-probes) go first so a retry
+      // after an overload spends its first pages on new heads rather than recheck.
+      scanHeads = [
+        ...heads.filter((head) => {
+          const key = headKey(head.signal_date, head.run_id)
+          return !verified[key] && !skippedBlockedKeys.has(key)
+        }),
+        ...heads.filter((head) => recheck.has(headKey(head.signal_date, head.run_id))),
+      ]
+    }
     let writable = true
     // Saved after every page so an overloaded inspection still keeps its progress.
     onPage = async (page, pageRows) => {
       const byHead = new Map(pageRows.map((row) => [headKey(row.signal_date, row.producer_run_id), row]))
-      const verifiedAt = new Date().toISOString()
+      const checkedAt = new Date(options.nowMs ?? Date.now()).toISOString()
       for (const head of page) {
         const key = headKey(head.signal_date, head.run_id)
-        if (toGap(byHead.get(key) ?? emptyCoverageRow(head)) === null) verified[key] = verifiedAt
-        else delete verified[key]
+        const gap = toGap(byHead.get(key) ?? emptyCoverageRow(head))
+        if (gap === null) {
+          verified[key] = checkedAt
+          delete blocked[key]
+        } else if (!isMatureSelectionEvidenceGapRecoverable(gap) && head.signal_date <= permanentBlockedCutoffDate) {
+          delete verified[key]
+          blocked[key] = {
+            marked_at: blocked[key]?.marked_at ?? checkedAt,
+            rechecked_at: checkedAt,
+            gap,
+          }
+        } else {
+          delete verified[key]
+          delete blocked[key]
+        }
       }
       if (!writable) return
       try {
-        await env.KV.put(VERIFIED_HEADS_KEY, JSON.stringify({ contract: VERIFIED_HEADS_CONTRACT, heads: verified }))
+        const payload = Object.keys(blocked).length > 0
+          ? { contract: VERIFIED_HEADS_CONTRACT, heads: verified, blocked_heads: blocked }
+          : { contract: VERIFIED_HEADS_CONTRACT, heads: verified }
+        await env.KV.put(VERIFIED_HEADS_KEY, JSON.stringify(payload))
       } catch (error) {
         writable = false
         console.warn(`[MatureSelectionEvidence] verified heads not saved: ${error instanceof Error ? error.message : String(error)}`)
@@ -520,11 +641,20 @@ export async function inspectMatureSelectionEvidenceGaps(
   const rows = heads.filter((head) => scanned.has(headKey(head.signal_date, head.run_id))).map((head): CoverageRow => rowsByHead.get(
     headKey(head.signal_date, head.run_id),
   ) ?? emptyCoverageRow(head))
+  const scannedGaps = rows.map(toGap).filter((row): row is MatureSelectionEvidenceGap => row !== null)
+  const skippedBlockedGaps = markers
+    ? skippedBlockedHeads
+        .map((head) => markers.blocked[headKey(head.signal_date, head.run_id)]?.gap)
+        .filter((gap): gap is MatureSelectionEvidenceGap => Boolean(gap))
+    : []
+  const gaps = [...scannedGaps, ...skippedBlockedGaps].sort((a, b) => (
+    a.signalDate.localeCompare(b.signalDate) || a.producerRunId.localeCompare(b.producerRunId)
+  ))
   return {
     matureSignalDate,
     inspectedDates: liveHeads.length,
     scannedDates: scanHeads.length,
-    gaps: rows.map(toGap).filter((row): row is MatureSelectionEvidenceGap => row !== null),
+    gaps,
   }
 }
 

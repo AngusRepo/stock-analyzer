@@ -11,6 +11,7 @@ import {
   markIndicatorFinalizeStageStarted,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
+  normalizeIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
   readIndicatorFinalizeProgress,
   stageAfter,
@@ -2000,7 +2001,7 @@ export type MatureEvidenceRefreshOptions = {
   phaseTimes?: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>
 }
 
-/** One success-entry detail per phase, e.g. `phase=marginal_edge started_at=… finished_at=… wall_ms=…`. */
+/** One success-entry detail per phase, e.g. `phase=reward_ledger started_at=… finished_at=… wall_ms=…`. */
 export function matureEvidencePhaseTimeDetails(
   phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>,
 ): string[] {
@@ -2060,11 +2061,6 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         const canonicalRunIds = await runIds()
         const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
         finished[next] = `labels=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows}`
-      } else if (next === 'marginal_edge') {
-        const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
-        const canonicalRunIds = await runIds()
-        const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
-        finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
       } else {
         const { refreshStrategyRewardLedger, STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE } = await import('./strategyLearning')
         const canonicalRunIds = await runIds()
@@ -5464,8 +5460,9 @@ export async function processUpdateBatch(
 
     if (doneCount >= shardCount) {
       const carried = parseIndicatorFinalizeProgress(msg.finalizeProgress)
-      const hop = isIndicatorFinalizeStage(msg.finalizeStage) && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
-        ? { stage: msg.finalizeStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
+      const hopStage = normalizeIndicatorFinalizeStage(msg.finalizeStage)
+      const hop = hopStage && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
+        ? { stage: hopStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
         : null
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt, hop, carried)
       return

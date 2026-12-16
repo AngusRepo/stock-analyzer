@@ -279,7 +279,7 @@ test('bar_diagnostics: absent off the bar minute, present with the streaming che
     assert.deepEqual({ ...detail.bar_diagnostics, subscribed_at: undefined }, { used: 'streaming', stream_fetch: 'ok', unusable: null,
       research_fallback: null, stream_n: 25, stream_first: '09:00', stream_last: '09:24', subscribed_at: undefined,
       complete_until: '09:25', missing_n: 0, missing: [], missing_last: null, research_n: null, research_last: null,
-      filled_no_trade_minutes: 0, fill_rejected_reason: null, restored_until: null, partial_minutes: [], research_whole_day_reason: null,
+      filled_no_trade_minutes: 0, no_trade_leading_n: 0, fill_rejected_reason: null, restored_until: null, partial_minutes: [], research_whole_day_reason: null,
       patched_minutes_research: [], patched_n: 0, unpatched_n: 0, patch_error: null })
     assert.ok(new TextEncoder().encode(JSON.stringify(detail.bar_diagnostics)).length < 1100)
   } finally { x.f.close() }

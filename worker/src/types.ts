@@ -352,6 +352,7 @@ export interface UpdateQueueMsg {
     | 'scheduled_admin_task'
     | 'data_domain_shadow_backfill'
     | 'strategy_evidence_rebuild'
+    | 'strategy_neutral_relabel'
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
     | 'active8_callback_settlement'
@@ -404,6 +405,8 @@ export interface UpdateQueueMsg {
   scheduledTask?: 'external-evidence' | 'weekly-cleanup'
   force?: boolean
   strategyEvidenceMaxDates?: number
+  neutralRelabelMode?: 'relabel' | 'restore'
+  neutralRelabelRestoreR2Key?: string
   oofCadence?: 'daily' | 'weekly' | 'monthly'
   oofExpectedCohortId?: string
   oofContinuationAttempt?: number

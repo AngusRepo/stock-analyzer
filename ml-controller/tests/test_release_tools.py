@@ -1662,17 +1662,37 @@ def _dep_manifest(live_req: bytes, live_con: bytes, commit_req: bytes, commit_co
     return json.dumps(payload, indent=2).encode('utf-8')
 
 
-def test_committed_initial_dependency_release_manifest_is_inert():
+def test_committed_dependency_release_manifest_is_valid_and_inert_without_changes():
     manifest_path = ROOT / build.DEPENDENCY_MANIFEST_PATH
-    data = json.loads(manifest_path.read_text(encoding='utf-8'))
-    assert data == {
-        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
-        'authorization': None,
-        'base': {'requirements_sha256': None, 'constraints_sha256': None},
-        'target': {'requirements_sha256': None, 'constraints_sha256': None},
-        'changes': {},
-        'advisories': [],
-    }
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    assert data.get('schema_version') == build.DEPENDENCY_MANIFEST_SCHEMA
+    assert isinstance(data.get('base'), dict) and set(data['base']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('target'), dict) and set(data['target']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('changes'), dict)
+    assert isinstance(data.get('advisories'), list)
+
+    commit_req = (ROOT / 'ml-controller/requirements.txt').read_bytes()
+    commit_con = (ROOT / 'ml-controller/constraints.txt').read_bytes()
+    digest = 'sha256:' + '9' * 64
+    today = '2026-12-14'
+    # Rule 2: regardless of authorization state, unchanged live==commit stays inert (returns None).
+    assert build.dependency_release_check(commit_req, commit_con, commit_req, commit_con, raw, digest, today) is None
+
+    auth = data.get('authorization')
+    if auth is not None:
+        assert isinstance(auth, str) and build.DEPENDENCY_AUTH_RE.fullmatch(auth)
+        assert data['target'] == {
+            'requirements_sha256': build.sha(commit_req),
+            'constraints_sha256': build.sha(commit_con),
+        }
+        req_pins = build.parse_pinned_packages(commit_req, strict=False)
+        con_pins = build.parse_pinned_packages(commit_con, strict=True)
+        for pkg, ver in req_pins.items():
+            assert con_pins.get(pkg) == ver
+        # An authorized manifest bound to a specific base rejects any different live base.
+        with pytest.raises(RuntimeError, match='dependency_release_base_is_not_live'):
+            build.dependency_release_check(b'fastapi==0.0.1\n', b'fastapi==0.0.1\n', commit_req, commit_con, raw, digest, today)
 
 
 def test_dependency_release_check_matrix():

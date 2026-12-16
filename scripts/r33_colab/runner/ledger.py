@@ -9,7 +9,7 @@ Provenance:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -30,6 +30,8 @@ L4_WAIT_POLL_INTERVAL_S = 30 * 60  # 1,800 s L4 availability check interval (D9)
 L4_WAIT_MAX_SECONDS = 6 * 3600  # 21,600 s max L4 wait before l4_unavailable_6h (D9)
 
 # Stage CU caps from SPEC §5.4 (Wei D8).
+TAIPEI_TZ = timezone(timedelta(hours=8))
+DECEMBER_VALIDATION_MONTH = "2026-12"
 DECEMBER_TOTAL_CU_CAP = 400.0
 MONTHLY_TOTAL_CU_CAP = 250.0
 DECEMBER_VALIDATION_STAGES: frozenset[str] = frozenset({
@@ -78,8 +80,45 @@ class MonthlyCuBudgetExceededError(ValueError):
     """Raised fail-closed before `colab new` when total monthly/December CU budget would be exceeded."""
 
 
+_YM_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def to_taipei_year_month(value: datetime | str | None) -> str:
+    """Convert a datetime or ISO-8601 timestamp to Asia/Taipei (`UTC+8`) `YYYY-MM` (F2)."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TAIPEI_TZ).strftime("%Y-%m")
+    text = str(value).strip()
+    if not text:
+        return ""
+    if _YM_RE.fullmatch(text):
+        return text
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return text[:7] if len(text) >= 7 and _YM_RE.fullmatch(text[:7]) else ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(TAIPEI_TZ).strftime("%Y-%m")
+
+
+def resolve_monthly_total_cu_cap(year_month: str) -> float:
+    """Return calendar-month total CU cap across ALL stages (Wei D8 / SPEC §9 / F2).
+
+    `2026-12` (December validation month) shares a 400 CU cap across all stages;
+    all other calendar months share a 250 CU cap across all stages.
+    """
+    ym = to_taipei_year_month(year_month)
+    if ym == DECEMBER_VALIDATION_MONTH:
+        return DECEMBER_TOTAL_CU_CAP
+    return MONTHLY_TOTAL_CU_CAP
+
+
 def stage_budget_pool(stage: str) -> tuple[str, float]:
-    """Return `(pool_name, total_cap_cu)` for a SPEC §5.4 stage."""
+    """Validate stage and return its SPEC §5.4 classification `(pool_name, default_cap_cu)`."""
     key = str(stage or "").strip()
     if key in DECEMBER_VALIDATION_STAGES:
         return "december_validation", DECEMBER_TOTAL_CU_CAP
@@ -106,18 +145,21 @@ def resolve_stage_cu_cap(stage: str, *, override_cap: float | None = None) -> fl
     return spec_cap
 
 
-def compute_pool_cu_usage(
+def compute_monthly_cu_usage(
     runs_root: Path,
     *,
-    stage: str,
     year_month: str,
     exclude_run_key: str | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
-    """Scan `<runs_root>/*/session_state.json` + `run.json` for cumulative CU burned in the same month & pool.
+    """Scan `<runs_root>/*/session_state.json` + `run.json` for CU burned in `year_month` across ALL stages.
 
-    Implements SPEC §9 / S2 (250 CU monthly / 400 CU December validation cap enforcement).
+    Implements SPEC §9 / Wei D8 / F2:
+    - Aggregates ALL stages together by calendar month (Asia/Taipei `UTC+8`), never splitting by stage pool.
+    - Prefers per-session-month `monthly_cu[year_month]` when recorded; falls back to `cumulative_cu`
+      attributed by session start timestamp (`last_session_started_at` / `active_session.started_at_iso` /
+      `updated_at` / `run.json.created_at`) in Taiwan time.
     """
-    pool_name, _ = stage_budget_pool(stage)
+    target_ym = to_taipei_year_month(year_month)
     root = Path(runs_root)
     if not root.is_dir():
         return 0.0, []
@@ -138,45 +180,75 @@ def compute_pool_cu_usage(
         run_key = str(state_doc.get("run_key") or child.name).strip()
         if exclude_run_key and run_key == exclude_run_key:
             continue
-        cum_cu = float(state_doc.get("cumulative_cu") or 0.0)
-        if not math.isfinite(cum_cu) or cum_cu <= 0.0:
-            continue
 
         run_stage = ""
-        run_month = ""
+        run_created_at = ""
         run_file = child / "run.json"
         if run_file.is_file():
             try:
                 run_doc = json.loads(run_file.read_text(encoding="utf-8"))
                 if isinstance(run_doc, Mapping):
                     run_stage = str(run_doc.get("stage") or "").strip()
-                    created = str(run_doc.get("created_at") or "").strip()
-                    if len(created) >= 7:
-                        run_month = created[:7]
+                    run_created_at = str(run_doc.get("created_at") or "").strip()
             except Exception:
                 pass
         if not run_stage:
             run_stage = str(state_doc.get("stage") or "").strip()
-        if not run_month:
-            updated = str(state_doc.get("updated_at") or "").strip()
-            if len(updated) >= 7:
-                run_month = updated[:7]
 
-        # Match same budget pool and same YYYY-MM month (if month recorded).
-        if run_stage in STAGE_CU_CAPS:
-            other_pool, _ = stage_budget_pool(run_stage)
-            if other_pool != pool_name:
+        raw_monthly = state_doc.get("monthly_cu")
+        if isinstance(raw_monthly, Mapping) and raw_monthly:
+            month_cu = float(raw_monthly.get(target_ym) or 0.0)
+            if not math.isfinite(month_cu) or month_cu <= 0.0:
                 continue
-        if run_month and year_month and run_month != year_month:
+            total = round(total + month_cu, 6)
+            entries.append({
+                "run_key": run_key,
+                "stage": run_stage or "unknown",
+                "year_month": target_ym,
+                "cumulative_cu": round(month_cu, 6),
+            })
+            continue
+
+        cum_cu = float(state_doc.get("cumulative_cu") or 0.0)
+        if not math.isfinite(cum_cu) or cum_cu <= 0.0:
+            continue
+
+        active_sess = state_doc.get("active_session")
+        active_started = (
+            active_sess.get("started_at_iso") if isinstance(active_sess, Mapping) else None
+        )
+        run_month = (
+            to_taipei_year_month(state_doc.get("last_session_started_at"))
+            or to_taipei_year_month(active_started)
+            or to_taipei_year_month(state_doc.get("updated_at"))
+            or to_taipei_year_month(run_created_at)
+        )
+        if run_month and target_ym and run_month != target_ym:
             continue
         total = round(total + cum_cu, 6)
         entries.append({
             "run_key": run_key,
             "stage": run_stage or "unknown",
-            "year_month": run_month or year_month,
+            "year_month": run_month or target_ym,
             "cumulative_cu": round(cum_cu, 6),
         })
     return total, entries
+
+
+def compute_pool_cu_usage(
+    runs_root: Path,
+    *,
+    stage: str,
+    year_month: str,
+    exclude_run_key: str | None = None,
+) -> tuple[float, list[dict[str, Any]]]:
+    """Backwards-compatible wrapper delegating to calendar-month `compute_monthly_cu_usage` (F2)."""
+    stage_budget_pool(stage)
+    return compute_monthly_cu_usage(
+        runs_root,
+        year_month=year_month,
+        exclude_run_key=exclude_run_key,
+    )
 
 
 def check_monthly_cu_budget(
@@ -187,28 +259,40 @@ def check_monthly_cu_budget(
     year_month: str,
     current_run_key: str,
     current_run_prior_cu: float = 0.0,
+    current_run_month_cu: float | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed check before `colab new` enforcing SPEC §5.4 / §9 monthly (250) & December (400) total CU cap.
+    """Fail-closed check before `colab new` enforcing SPEC §5.4 / §9 / F2 calendar-month CU cap.
 
-    Ensures `other_runs_used_cu + max(stage_cu_cap, current_run_prior_cu) <= total_pool_cap`.
-    Also refuses if `current_run_prior_cu >= stage_cu_cap` (stage already exhausted).
+    - Aggregates ALL stages together in the same calendar month (Asia/Taipei `UTC+8`).
+    - Cap is 400 CU for `2026-12`, and 250 CU for all other calendar months.
+    - Refuses if `current_run_prior_cu >= stage_cu_cap` (stage already exhausted) OR if
+      `other_runs_used_cu + current_run_projected_month_cu > total_month_cap`.
     """
-    pool_name, total_cap = stage_budget_pool(stage)
-    other_used, breakdown = compute_pool_cu_usage(
+    stage_budget_pool(stage)
+    target_ym = to_taipei_year_month(year_month)
+    total_cap = resolve_monthly_total_cu_cap(target_ym)
+    budget_scope = "december_2026" if target_ym == DECEMBER_VALIDATION_MONTH else "monthly_calendar"
+    other_used, breakdown = compute_monthly_cu_usage(
         runs_root,
-        stage=stage,
-        year_month=year_month,
+        year_month=target_ym,
         exclude_run_key=current_run_key,
     )
     prior = round(max(0.0, float(current_run_prior_cu)), 6)
     cap = float(stage_cu_cap)
-    projected_total = round(other_used + max(cap, prior), 6)
+    if current_run_month_cu is None:
+        current_run_projected = max(cap, prior)
+    else:
+        month_prior = round(max(0.0, float(current_run_month_cu)), 6)
+        remaining_stage_headroom = max(0.0, cap - prior)
+        current_run_projected = round(month_prior + remaining_stage_headroom, 6)
+    projected_total = round(other_used + current_run_projected, 6)
     summary = {
-        "pool": pool_name,
-        "year_month": year_month,
+        "pool": budget_scope,
+        "year_month": target_ym,
         "total_cap_cu": total_cap,
         "other_runs_used_cu": other_used,
         "current_run_prior_cu": prior,
+        "current_run_month_cu": prior if current_run_month_cu is None else round(max(0.0, float(current_run_month_cu)), 6),
         "stage_cu_cap": cap,
         "projected_total_cu": projected_total,
         "remaining_after_stage_cu": round(total_cap - projected_total, 6),
@@ -220,7 +304,7 @@ def check_monthly_cu_budget(
         )
     if projected_total > total_cap + 1e-6:
         raise MonthlyCuBudgetExceededError(
-            f"monthly_cu_budget_exceeded:pool={pool_name}:month={year_month}"
+            f"monthly_cu_budget_exceeded:scope={budget_scope}:month={target_ym}"
             f":other_used={other_used}:stage_cap={cap}:projected={projected_total}:total_cap={total_cap}"
         )
     return summary
@@ -344,7 +428,7 @@ def _validate_hex64(value: str, field: str) -> str:
 
 @dataclass(frozen=True)
 class ImmutableRunRecord:
-    """Immutable `run.json` pinning lock, code_tar, shim, image_id, and caps for a run."""
+    """Immutable `run.json` pinning lock, code_tar, shim, env, shim_tar, image_id, and caps for a run."""
 
     run_key: str
     cohort_id: str
@@ -357,6 +441,8 @@ class ImmutableRunRecord:
     shim_sha256: str
     image_id: str
     stage_cu_cap: float
+    env_tree_sha256: str | None = None
+    shim_tar_sha256: str | None = None
     max_vm_wall_s: int = MAX_VM_WALL_S
     idle_alert_seconds: int = IDLE_ALERT_SECONDS
     created_at: str = ""
@@ -376,6 +462,10 @@ class ImmutableRunRecord:
         _validate_hex64(self.lock_sha256, "lock_sha256")
         _validate_hex64(self.code_tar_sha256, "code_tar_sha256")
         _validate_hex64(self.shim_sha256, "shim_sha256")
+        if self.env_tree_sha256 is not None:
+            _validate_hex64(self.env_tree_sha256, "env_tree_sha256")
+        if self.shim_tar_sha256 is not None:
+            _validate_hex64(self.shim_tar_sha256, "shim_tar_sha256")
         if not str(self.image_id or "").strip():
             raise ValueError("invalid_image_id")
         if not math.isfinite(float(self.stage_cu_cap)) or float(self.stage_cu_cap) <= 0.0:
@@ -384,7 +474,12 @@ class ImmutableRunRecord:
             raise ValueError(f"invalid_max_vm_wall_s:{self.max_vm_wall_s!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        frozen_versions: dict[str, Any] = {
+            "lock_sha256": self.lock_sha256.lower(),
+            "code_tar_sha256": self.code_tar_sha256.lower(),
+            "shim_sha256": self.shim_sha256.lower(),
+        }
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_key": self.run_key,
             "cohort_id": self.cohort_id,
@@ -400,18 +495,25 @@ class ImmutableRunRecord:
             "max_vm_wall_s": int(self.max_vm_wall_s),
             "idle_alert_seconds": int(self.idle_alert_seconds),
             "created_at": self.created_at or datetime.now(timezone.utc).isoformat(),
-            "frozen_versions": {
-                "lock_sha256": self.lock_sha256.lower(),
-                "code_tar_sha256": self.code_tar_sha256.lower(),
-                "shim_sha256": self.shim_sha256.lower(),
-            },
         }
+        if self.env_tree_sha256 is not None:
+            env_sha = self.env_tree_sha256.lower().removeprefix("sha256:")
+            payload["env_tree_sha256"] = env_sha
+            frozen_versions["env_tree_sha256"] = env_sha
+        if self.shim_tar_sha256 is not None:
+            tar_sha = self.shim_tar_sha256.lower().removeprefix("sha256:")
+            payload["shim_tar_sha256"] = tar_sha
+            frozen_versions["shim_tar_sha256"] = tar_sha
+        payload["frozen_versions"] = frozen_versions
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ImmutableRunRecord:
         if not isinstance(data, Mapping):
             raise RunRecordCorruptError("run_json_not_an_object")
         try:
+            raw_env_sha = data.get("env_tree_sha256")
+            raw_shim_tar_sha = data.get("shim_tar_sha256")
             return cls(
                 schema_version=str(data.get("schema_version") or RUN_RECORD_SCHEMA_VERSION),
                 run_key=str(data["run_key"]),
@@ -423,6 +525,8 @@ class ImmutableRunRecord:
                 lock_sha256=str(data["lock_sha256"]),
                 code_tar_sha256=str(data["code_tar_sha256"]),
                 shim_sha256=str(data["shim_sha256"]),
+                env_tree_sha256=str(raw_env_sha) if raw_env_sha is not None else None,
+                shim_tar_sha256=str(raw_shim_tar_sha) if raw_shim_tar_sha is not None else None,
                 image_id=str(data["image_id"]),
                 stage_cu_cap=float(data["stage_cu_cap"]),
                 max_vm_wall_s=int(data.get("max_vm_wall_s", MAX_VM_WALL_S)),
@@ -441,8 +545,9 @@ def write_or_verify_run_json(
 
     Returns `(persisted_record, created)`.
     If `run.json` already exists and ANY of the frozen version pins (`lock_sha256`,
-    `code_tar_sha256`, `shim_sha256`, `image_id`, `producer_source_sha`, `request_sha256`,
-    `cohort_id`, `run_mode`) differ, raises `FrozenVersionDriftError` fail-closed.
+    `code_tar_sha256`, `shim_sha256`, `env_tree_sha256`, `shim_tar_sha256`, `image_id`,
+    `producer_source_sha`, `request_sha256`, `cohort_id`, `run_mode`) differ,
+    raises `FrozenVersionDriftError` fail-closed.
     """
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -459,6 +564,8 @@ def write_or_verify_run_json(
             "lock_sha256",
             "code_tar_sha256",
             "shim_sha256",
+            "env_tree_sha256",
+            "shim_tar_sha256",
             "image_id",
             "producer_source_sha",
             "request_sha256",

@@ -134,6 +134,7 @@ _SESSION_NOT_FOUND_RE = re.compile(r"(?i)session\s+['\"]?[^'\"]+['\"]?\s+not\s+f
 _COLAB_SESSION_LINE_RE = re.compile(
     r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+Hardware:\s+.*)?$"
 )
+_UNNAMED_ENDPOINT_RE = re.compile(r"^m-s-[A-Za-z0-9_-]+$")
 
 
 class TransportError(RuntimeError):
@@ -376,13 +377,22 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
     raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
 
 
-def parse_colab_sessions_output(stdout: str) -> list[str]:
-    """Parse `colab sessions` output into active session names (or endpoints for orphans).
+@dataclass(frozen=True)
+class ColabSessionEntry:
+    """Structured session entry parsed from `colab sessions` preserving `[?]` orphan identity (F1)."""
+
+    identifier: str
+    is_unnamed_orphan: bool = False
+    endpoint: str | None = None
+
+
+def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
+    """Parse `colab sessions` output into structured entries preserving `[?]` orphan flag (F1).
 
     Handles real `colab-cli v0.8.1` formats (`colab_cli/commands/session.py:83,315`):
     - Empty: `[colab] No active sessions found on server.` / `[colab] No active sessions.`
-    - Active: `[sv-r33-1] m-s-abc123 | Hardware: L4 | Shape: STANDARD | Variant: GPU` -> `["sv-r33-1"]`
-    - Orphan (no local state): `[?] m-s-abc123 | Hardware: L4 | ...` -> `["m-s-abc123"]`
+    - Active named: `[sv-r33-1] m-s-abc123 | Hardware: L4 | ...` -> `identifier="sv-r33-1", is_unnamed_orphan=False`
+    - Unnamed orphan: `[?] m-s-abc123 | Hardware: L4 | ...` -> `identifier="m-s-abc123", is_unnamed_orphan=True`
     - JSON list/dict and plain `NAME STATUS` tables (for compatibility with fixtures).
     """
     text = stdout.strip()
@@ -405,21 +415,53 @@ def parse_colab_sessions_output(stdout: str) -> list[str]:
         parsed = None
 
     if isinstance(parsed, list):
-        names: list[str] = []
+        entries: list[ColabSessionEntry] = []
         for item in parsed:
             if isinstance(item, str) and item.strip():
-                names.append(item.strip())
+                s = item.strip()
+                m = _COLAB_SESSION_LINE_RE.match(s)
+                if m:
+                    bname = m.group(1).strip()
+                    ep = m.group(2).strip()
+                    is_orphan = bname in ("", "?")
+                    entries.append(
+                        ColabSessionEntry(
+                            identifier=ep if is_orphan else bname,
+                            is_unnamed_orphan=is_orphan,
+                            endpoint=ep,
+                        )
+                    )
+                else:
+                    entries.append(ColabSessionEntry(identifier=s, is_unnamed_orphan=False))
             elif isinstance(item, dict):
-                name = str(item.get("name") or item.get("session_name") or item.get("id") or "").strip()
-                if name:
-                    names.append(name)
-        return names
+                raw_name = str(item.get("name") or item.get("session_name") or "").strip()
+                raw_ep = str(item.get("endpoint") or item.get("id") or "").strip() or None
+                explicit_orphan = bool(item.get("is_unnamed_orphan")) or raw_name == "?"
+                if explicit_orphan or (not raw_name and raw_ep):
+                    ident = raw_ep or raw_name
+                    if ident:
+                        entries.append(
+                            ColabSessionEntry(
+                                identifier=ident,
+                                is_unnamed_orphan=explicit_orphan,
+                                endpoint=raw_ep,
+                            )
+                        )
+                elif raw_name:
+                    entries.append(
+                        ColabSessionEntry(
+                            identifier=raw_name,
+                            is_unnamed_orphan=False,
+                            endpoint=raw_ep,
+                        )
+                    )
+        return entries
     if isinstance(parsed, dict):
         if isinstance(parsed.get("sessions"), list):
-            return parse_colab_sessions_output(json.dumps(parsed["sessions"]))
+            return parse_colab_sessions_entries(json.dumps(parsed["sessions"]))
         return []
 
-    sessions: list[str] = []
+    sessions: list[ColabSessionEntry] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -437,15 +479,27 @@ def parse_colab_sessions_output(stdout: str) -> list[str]:
         if m:
             bracket_name = m.group(1).strip()
             endpoint = m.group(2).strip()
+            is_orphan = bracket_name in ("", "?")
             # Orphaned server-side assignment uses `[?]` -> return endpoint so `colab stop -s <endpoint>` works.
-            ident = endpoint if bracket_name in ("", "?") else bracket_name
+            ident = endpoint if is_orphan else bracket_name
             if ident:
-                sessions.append(ident)
+                sessions.append(
+                    ColabSessionEntry(
+                        identifier=ident,
+                        is_unnamed_orphan=is_orphan,
+                        endpoint=endpoint,
+                    )
+                )
             continue
         token = line.split()[0].strip()
         if token and not token.startswith("-"):
-            sessions.append(token)
+            sessions.append(ColabSessionEntry(identifier=token, is_unnamed_orphan=False))
     return sessions
+
+
+def parse_colab_sessions_output(stdout: str) -> list[str]:
+    """Parse `colab sessions` output into active session names (or endpoints for orphans)."""
+    return [entry.identifier for entry in parse_colab_sessions_entries(stdout)]
 
 
 def _is_l4_unavailable_detail(detail: str) -> bool:
@@ -618,7 +672,52 @@ class ColabTransport:
     def list_sessions(self) -> list[str]:
         """List active Colab sessions via `colab sessions`."""
         stdout = self._cli_ok("sessions", ["sessions"], timeout=min(60.0, self.cli_timeout_s))
-        return parse_colab_sessions_output(stdout)
+        entries = parse_colab_sessions_entries(stdout)
+        self._last_parsed_session_entries: list[ColabSessionEntry] | None = entries
+        self._last_parsed_session_names: list[str] | None = [e.identifier for e in entries]
+        return list(self._last_parsed_session_names)
+
+    def list_session_entries(self) -> list[ColabSessionEntry]:
+        """List active Colab sessions preserving whether each entry is an unnamed `[?]` orphan (F1).
+
+        Delegates through `self.list_sessions()` so subclasses/mocks overriding `list_sessions()`
+        work seamlessly. Real CLI calls preserve exact `[?]` flags from `parse_colab_sessions_entries`;
+        plain string mocks classify `[?] <endpoint>` or `m-s-...` server-assigned orphan endpoints.
+        """
+        self._last_parsed_session_entries = None
+        self._last_parsed_session_names = None
+        names = self.list_sessions()
+        if (
+            self._last_parsed_session_entries is not None
+            and self._last_parsed_session_names == names
+        ):
+            return list(self._last_parsed_session_entries)
+        entries: list[ColabSessionEntry] = []
+        for raw in names:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            m = _COLAB_SESSION_LINE_RE.match(s)
+            if m:
+                bname = m.group(1).strip()
+                ep = m.group(2).strip()
+                is_orphan = bname in ("", "?")
+                entries.append(
+                    ColabSessionEntry(
+                        identifier=ep if is_orphan else bname,
+                        is_unnamed_orphan=is_orphan,
+                        endpoint=ep,
+                    )
+                )
+            elif _UNNAMED_ENDPOINT_RE.fullmatch(s):
+                entries.append(
+                    ColabSessionEntry(identifier=s, is_unnamed_orphan=True, endpoint=s)
+                )
+            else:
+                entries.append(
+                    ColabSessionEntry(identifier=s, is_unnamed_orphan=False, endpoint=None)
+                )
+        return entries
 
     def verify_sessions_empty(
         self,

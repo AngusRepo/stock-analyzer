@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import type { L4PortfolioPlan } from './l4PortfolioPlan'
+import { isSymbolExposureGroup, type L4PortfolioPlan, type L4SymbolExposureGroup } from './l4PortfolioPlan'
 import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, type TradingConfig } from './tradingConfig'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
@@ -120,7 +120,8 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
     if(!book || book.ask==null || book.ask>auth.maxBuyPrice)continue
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
-    const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
+    const groupBudget=Object.values(plan.constraints.exposure_groups??{})
+      .filter((g): g is L4SymbolExposureGroup => isSymbolExposureGroup(g) && g.symbols.includes(replacement))
       .map(g=>g.effective_cap*nav-after.filter(p=>g.symbols.includes(p.symbol)).reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0))
     // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top,
     // down to the minimum order on this leg's NAV and no further (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買).

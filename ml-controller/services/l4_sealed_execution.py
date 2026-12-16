@@ -210,7 +210,18 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         for group in c.get('membership_groups',{}).values():
             if sum(w[symbols.index(s)]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
         for group in c.get('exposure_groups',{}).values():
-            if sum(w[symbols.index(s)] for s in group['symbols'])>group['effective_cap']+1e-8:return False
+            if 'loadings' in group:
+                loadings=group['loadings']
+                member_w=sum(w[symbols.index(s)] for s in loadings)
+                weighted_sum=sum(float(val)*w[symbols.index(s)] for s,val in loadings.items())
+                if group.get('lower') is not None:
+                    r_l=group['effective_lower_rhs'] if group.get('effective_lower_rhs') is not None else 0.0
+                    if weighted_sum-float(group['lower'])*member_w<r_l-1e-8:return False
+                if group.get('upper') is not None:
+                    r_u=group['effective_upper_rhs'] if group.get('effective_upper_rhs') is not None else 0.0
+                    if weighted_sum-float(group['upper'])*member_w>r_u+1e-8:return False
+            else:
+                if sum(w[symbols.index(s)] for s in group['symbols'])>group['effective_cap']+1e-8:return False
         for pair in c.get('excluded_pairs',[]):
             i,j=[symbols.index(s) for s in pair]
             if w[i]>WEIGHT_SUPPORT and w[j]>WEIGHT_SUPPORT and not (current[i]>WEIGHT_SUPPORT and current[j]>WEIGHT_SUPPORT and w[i]<=current[i]+1e-8 and w[j]<=current[j]+1e-8):return False

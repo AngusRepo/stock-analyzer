@@ -65,6 +65,9 @@ const domainMigrationTransientTables = new Set([
   'paper_retention_releases_v1',
   'core_retention_releases_v1',
   'meta_shadow_cold_stats_v1',
+  // Card #221 (learning/0084): accessed directly via databaseForDataDomain(env, 'learning')
+  // so dataDomainRegistry.ts (a native bundle input) stays reuse; register at the next re-pin.
+  'signal_strength_bucket_daily_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

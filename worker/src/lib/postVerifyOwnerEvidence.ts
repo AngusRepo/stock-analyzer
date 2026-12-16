@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { databaseForTable } from './dataDomainRegistry'
+import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { postVerifyOwnerAckEvidence, postVerifyControllerResponse, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
 import { normalizePaperChallengerCandidate, normalizePaperChallengerDailyMetrics, normalizePromotionAuditEvent } from './paperActiveChallenger'
 
@@ -111,6 +111,13 @@ export async function capturePostVerifyOwnerEvidence(env:Bindings,task:string,da
       throw new Error('post_verify_cache_invalidation_incomplete')
     return {schema:'post-verify-owner-operation-ack-v1',task,date,acks,cleared:deletes,expected:Number(counts[2])}
   }
+  if(task==='signal-strength-buckets') {
+    const writtenMatch=result.summary.match(/written=(\d+)\(([^)]*)\)/)
+    const writtenDates=writtenMatch&&writtenMatch[2]&&writtenMatch[2]!=='none'
+      ? writtenMatch[2].split(',').map(d=>d.trim()).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))
+      : []
+    return {schema:'post-verify-signal-buckets-v1',task,date,acks,writtenDates,summary_sha256:await sha(result.summary)}
+  }
   throw new Error(`post_verify_owner_evidence_adapter_missing:${task}`)
 }
 
@@ -129,5 +136,15 @@ export async function verifyPostVerifyOwnerEvidence(env:Bindings,task:string,dat
   if(task==='paper-intraday-cache-clear')return proof.schema==='post-verify-owner-operation-ack-v1'
     && Number.isSafeInteger(proof.cleared)&&proof.cleared===proof.expected
     && owners.filter(row=>row.kind==='storage'&&row.operation==='delete').reduce((n,row)=>n+Number(row.owner?.ack_count??0),0)===proof.cleared
+  if(task==='signal-strength-buckets') {
+    if(proof.schema!=='post-verify-signal-buckets-v1'||proof.summary_sha256!==await sha(result.summary))return false
+    const dates=Array.isArray(proof.writtenDates)?proof.writtenDates.filter((d:unknown)=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d)):[]
+    if(!dates.length)return true
+    const placeholders=dates.map(()=>'?').join(',')
+    const row=await databaseForDataDomain(env,'learning').prepare(
+      `SELECT COUNT(*) AS n FROM signal_strength_bucket_daily_v1 WHERE bucket_scheme='ehat-over-cost-v1' AND prediction_date IN (${placeholders})`,
+    ).bind(...dates).first<{n?:number}>()
+    return Number(row?.n??0)>=dates.length*7
+  }
   return false
 }

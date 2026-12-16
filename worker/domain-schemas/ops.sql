@@ -1176,3 +1176,31 @@ CREATE TABLE IF NOT EXISTS artifact_expected_digests_v1 (
   created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (artifact_path, generation)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS canonical_adjusted_rebase_repairs_v1 (
+  run_id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL,
+  business_date TEXT NOT NULL,
+  window_start TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('planned','applied','write_failed')),
+  rebased_total INTEGER NOT NULL,
+  repaired_count INTEGER NOT NULL,
+  remaining_count INTEGER NOT NULL,
+  repair_statements INTEGER NOT NULL,
+  remaining_statements_estimate INTEGER NOT NULL,
+  anchor_dates_json TEXT NOT NULL,
+  kbreak_dates_json TEXT NOT NULL,
+  repaired_symbols_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  applied_at TEXT,
+  event_closed_at TEXT,
+  labels_done_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_labels_pending
+  ON canonical_adjusted_rebase_repairs_v1 (business_date)
+  WHERE labels_done_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_event_open
+  ON canonical_adjusted_rebase_repairs_v1 (event_id)
+  WHERE event_closed_at IS NULL;

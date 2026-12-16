@@ -189,3 +189,161 @@ test('ROTGATE-ODDLOT-QUOTE: an odd-lot remainder is prepared on the broker odd-l
     assert.ok(reads.filter(r => r.startsWith('/orderbooks')).every(r => r.endsWith(':odd')), reads.join(','))
   } finally { f.close() }
 })
+
+type RotationLotScenario = {
+  nav: number
+  creditEnd: number
+  requestedShares?: number
+  filledShares?: number
+  boardLot503?: boolean
+  oddLot503?: boolean
+  boardPrice?: number
+  oddPrice?: number
+  mislabeledOddLot?: boolean
+}
+
+async function runRotationLotScenario(opts: RotationLotScenario) {
+  const f = l4NativeFixture(), day = '2026-10-16', at = (clock: string) => Date.parse(`${day}T${clock.length === 5 ? clock + ':00' : clock}+08:00`)
+  const id = 'a'.repeat(64), until = at('13:20'), reads: string[] = []
+  const boardPx = opts.boardPrice ?? 101, oddPx = opts.oddPrice ?? 101
+  f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+  f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+  f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+  f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input), time = new Date(f.ports.nowMs).toISOString()
+    const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+    reads.push(url.replace('https://fixture.invalid', '') + (odd ? ':odd' : ':board'))
+    const monitoring = { symbol: '2327', last: boardPx, price: boardPx, open: 100, high: boardPx, low: 100, reference_price: 100, total_volume: 100000,
+      bid: boardPx - 0.5, ask: boardPx, ts: time }
+    if (odd && opts.oddLot503 && (url.endsWith('/orderbooks') || url.includes('/orderbook/'))) {
+      return Response.json({ detail: { status: 'empty', count: 0, error_count: 1, data: {},
+        errors: { '2327': { ...STALE_ODD_BOOK, symbol: '2327' } }, lot_type: 'odd_lot' } }, { status: 503 })
+    }
+    if (!odd && opts.boardLot503 && (url.endsWith('/orderbooks') || url.includes('/orderbook/'))) {
+      return Response.json({ detail: { status: 'empty', count: 0, error_count: 1, data: {},
+        errors: { '2327': { ...STALE_ODD_BOOK, symbol: '2327', lot_type: 'board_lot' } }, lot_type: 'board_lot' } }, { status: 503 })
+    }
+    const px = odd ? oddPx : boardPx
+    const lotType = odd && !opts.mislabeledOddLot ? 'odd_lot' : 'board_lot'
+    const book = { symbol: '2327', status: 'ok', source_time: time, received_at: time, confirmed_at: time, quote_age_ms: 0, source_age_ms: 0,
+      lot_type: lotType, volume_unit: lotType === 'odd_lot' ? 'shares' : 'lots', last: px, price: px,
+      bid_prices: [px - 0.5, px - 1, px - 1.5, px - 2, px - 2.5], ask_prices: [px, px + 0.5, px + 1, px + 1.5, px + 2],
+      bid_volumes: Array(5).fill(10000), ask_volumes: Array(5).fill(10000) }
+    if (url.endsWith('/snapshots') || url.endsWith('/quotes')) return Response.json({ data: { '2327': monitoring } })
+    if (url.endsWith('/orderbooks')) return Response.json({ data: { '2327': book } })
+    if (url.includes('/orderbook/')) return Response.json({ data: book })
+    if (url.includes('/snapshot/')) return Response.json({ data: monitoring })
+    if (url.includes('trend')) return Response.json({ slope_5min: .002 })
+    throw new Error('unseeded_native_source:' + url)
+  }
+  const base: any = { schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', account_id: 1,
+    signal_date: '2026-10-15', plan_id: id, parent_plan_id: null, policy_identity: 'b'.repeat(64), model_checksum: 'c'.repeat(64),
+    nav_at_decision: opts.nav, account_anchor: { order_watermark: 0, cash: opts.nav, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+    weights: { '2327': .125 }, targets: { '2327': { weight: .125, current_weight: 0, locked: false, expected_return_gross: .03 } },
+    constraints: { exposure_cap: .45, name_cap: .125, min_weight: .03, max_positions: 5 },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' } }
+  const review = await sealDailyReview({ plan: base, tradeDate: day, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+  f.sqls.paper.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json,activated) VALUES(?,1,?,?,?,?,1)')
+    .run(id, base.signal_date, base.policy_identity, 'f'.repeat(64), JSON.stringify(base))
+  f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(id)
+  await persistDailyReview(f.env.PAPER_DB, base, review, review.finalizedAtMs)
+  const open = at('09:00'), bars = [100, 100, 100, 101].flatMap((close, n) => Array.from({ length: 5 }, (_, i) => ({ startMs: open + (n * 5 + i) * 60000, open: close, high: close, low: close, close, volume: 100 })))
+  const signal: any = { tradeDate: day, nowMs: at('09:20'), label: 'start', bars, benchmarkBars: bars.map(b => ({ ...b, open: 100, high: 100, low: 100, close: 100 })),
+    previousClose: 100, benchmarkPreviousClose: 100, previousSession: '2026-10-15',
+    benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
+    quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true }
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
+  await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, { tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
+    pendingBuys: [{ symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100, ml_stop_loss: null, ml_target1: null, ml_target2: null,
+      reason: 'fixture', watch_points: ['l4_plan:' + id], debate_verdict: 'PENDING', risk_pct: 0, kelly_pct: null }] }))
+  const filled = opts.filledShares ?? 0
+  if (filled > 0 && opts.requestedShares) {
+    const a = { schema: 'l4-entry-authorization-v1', id: `${id}:${review.checksum}:${day}:2327`, planId: id, review: review.checksum, tradeDate: day,
+      symbol: '2327', requestedShares: opts.requestedShares, maxPrice: 103, grossBudget: opts.requestedShares * 103, expiresAtMs: at('09:50') }
+    f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',?,101,?,?,'${day} 01:25:00')`)
+      .run(filled, filled * 101, JSON.stringify({ l4_plan_id: id, entry_authorization: a, paper_child_terminal: true, [L4_ENTRY_CONTINUATION_UNTIL_NOTE]: until }))
+  }
+  const plan = { ...base, execution_review: review, sealed_execution: { schema_version: 'l4-sealed-execution-v1', rotation_mode: 'selected_ready_or_filled', expiry: 'retain_until_next_seal',
+    exit_rules: { '3374': { mode: 'selected_ready_or_filled', reason: 'synthetic_sealed_rotation', credits: [{ symbol: '2327', credit_start: 0, credit_end: opts.creditEnd }] } } } }
+  // Fresh entry (no continuation) checks inside the 30-min recovery window (09:30); continuation checks at 10:00.
+  f.ports.nowMs = filled > 0 ? at('10:00') : at('09:30')
+  try {
+    const checked = (await withPaperExecutionScope(f.ports, () => checkL4RotationGate(f.env, { plan, symbol: '3374', reduceShares: 30, nav: opts.nav, cfg: f.cfg,
+      positions: [{ symbol: '3374', shares: 30, entry_date: '2026-10-15' }, ...(filled > 0 ? [{ symbol: '2327', shares: filled, entry_date: day }] : [])],
+      prices: new Map([['3374', 20], ['2327', boardPx]]),
+      risk: { halt: false, maxPositionPct: f.cfg.circuit.maxPositionPct, buyConfThreshold: .6, sellConfThreshold: .65, targetExposurePct: .8 } as any }))).result
+    return { checked, reads }
+  } finally { f.close() }
+}
+
+test('CARD-240(b): board-lot continuation and fresh whole-lot legs still pass when odd-lot book returns 503; odd-lot remainder credit stays fail-closed', async () => {
+  // PROBE-B: 3,000-share target with 1,000 filled -> 2,000-share board-lot remainder; odd-lot book is 503.
+  const cont = await runRotationLotScenario({ nav: 4e6, requestedShares: 3000, filledShares: 1000, creditEnd: 303_000, oddLot503: true })
+  assert.equal(cont.checked.satisfied, true, JSON.stringify(cont.checked))
+  assert.equal(cont.checked.evidence!['2327'].grossCredit, 101_000)
+  assert.equal(cont.checked.evidence!['2327'].preparedGross, 2000 * 101)
+  assert.ok(cont.reads.filter(r => r.startsWith('/orderbooks')).every(r => r.endsWith(':board')), cont.reads.join(','))
+
+  // Fresh replacement with ~1,856-share budget (nav 1.5M * 0.125 = 187.5k @ 101): credits ONLY the 1,000-share board-lot leg
+  // when odd-lot book is 503, never the unexecutable 856-share odd-lot remainder.
+  const wholeOnly = await runRotationLotScenario({ nav: 1.5e6, creditEnd: 101_000, oddLot503: true })
+  assert.equal(wholeOnly.checked.satisfied, true, JSON.stringify(wholeOnly.checked))
+  assert.equal(wholeOnly.checked.evidence!['2327'].preparedGross, 1000 * 101)
+  const overCredited = await runRotationLotScenario({ nav: 1.5e6, creditEnd: 151_500, oddLot503: true })
+  assert.equal(overCredited.checked.satisfied, false, 'odd-lot remainder must not be credited on a board-lot tick')
+  assert.equal(overCredited.checked.evidence!['2327'].preparedGross, 1000 * 101)
+})
+
+test('CARD-240(b) + ROTGATE-ODDLOT-QUOTE: sub-1,000-share legs still fail closed when odd-lot book is 503 even with healthy board-lot book', async () => {
+  // Continuation with 500-share odd-lot remainder: odd-lot 503 must fail closed and never touch board-lot book.
+  const oddCont = await runRotationLotScenario({ nav: 4e6, requestedShares: 1500, filledShares: 1000, creditEnd: 151_500, oddLot503: true })
+  assert.equal(oddCont.checked.satisfied, false, JSON.stringify(oddCont.checked))
+  assert.equal(oddCont.checked.evidence!['2327'].preparedGross, 0)
+  assert.ok(oddCont.reads.filter(r => r.startsWith('/orderbooks')).every(r => r.endsWith(':odd')), oddCont.reads.join(','))
+
+  // Fresh replacement sized < 1,000 shares (nav 600k * 0.125 = 75k @ 101 = ~742 shares): odd-lot 503 must fail closed.
+  const oddFresh = await runRotationLotScenario({ nav: 600_000, creditEnd: 50_000, oddLot503: true })
+  assert.equal(oddFresh.checked.satisfied, false, JSON.stringify(oddFresh.checked))
+  assert.equal(oddFresh.checked.evidence!['2327'].preparedGross, 0)
+})
+
+test('CARD-240(a): each leg uses its own authoritative lot-type quote cleanly with no cross-relabeling', async () => {
+  // Board-lot leg is unaffected when odd-lot ask exceeds maxBuyPrice (104 > 103).
+  const boardClean = await runRotationLotScenario({ nav: 4e6, requestedShares: 3000, filledShares: 1000, creditEnd: 303_000, boardPrice: 101, oddPrice: 104 })
+  assert.equal(boardClean.checked.satisfied, true, JSON.stringify(boardClean.checked))
+  assert.equal(boardClean.checked.evidence!['2327'].preparedGross, 2000 * 101)
+
+  // Fresh sub-1,000-share leg: board-lot ask 100 (budget ~74,997 -> 749 shares), odd-lot ask 102 (<= 103):
+  // re-sizes and prices strictly on odd-lot book (floor(budget / 102) * 102, never 749 * 100 or 749 * 102).
+  const oddResized = await runRotationLotScenario({ nav: 600_000, creditEnd: 70_000, boardPrice: 100, oddPrice: 102 })
+  assert.equal(oddResized.checked.satisfied, true, JSON.stringify(oddResized.checked))
+  const oddGross = oddResized.checked.evidence!['2327'].preparedGross
+  assert.equal(oddGross % 102, 0, `expected odd-lot fill at 102, got ${oddGross}`)
+  assert.ok(oddGross >= 730 * 102 && oddGross <= 736 * 102, `expected ~735 shares @ 102, got ${oddGross}`)
+
+  // Fresh sub-1,000-share leg where board-lot ask <= maxBuyPrice (101 <= 103) but odd-lot ask > maxBuyPrice (104 > 103): fail closed.
+  const oddTooHigh = await runRotationLotScenario({ nav: 600_000, creditEnd: 50_000, boardPrice: 101, oddPrice: 104 })
+  assert.equal(oddTooHigh.checked.satisfied, false, JSON.stringify(oddTooHigh.checked))
+  assert.equal(oddTooHigh.checked.evidence!['2327'].preparedGross, 0)
+
+  // Mislabeled lot_type ('board_lot' returned for an odd_lot request) is rejected.
+  const mislabeled = await runRotationLotScenario({ nav: 600_000, creditEnd: 50_000, mislabeledOddLot: true })
+  assert.equal(mislabeled.checked.satisfied, false, JSON.stringify(mislabeled.checked))
+  assert.equal(mislabeled.checked.evidence!['2327'].preparedGross, 0)
+})
+
+test('CARD-240(a)/(b): board-lot 503 with healthy odd-lot book passes genuine odd-lot legs and fails closed for >= 1,000-share targets', async () => {
+  // >= 1,000-share target with board-lot 503 must NOT fall back to odd-lot book.
+  const wholeBlocked = await runRotationLotScenario({ nav: 2e6, creditEnd: 100_000, boardLot503: true })
+  assert.equal(wholeBlocked.checked.satisfied, false, JSON.stringify(wholeBlocked.checked))
+  assert.equal(wholeBlocked.checked.evidence!['2327'].preparedGross, 0)
+
+  // Genuine < 1,000-share target (nav 600k * 0.125 = 75k @ 101 -> ~742 shares) with board-lot 503 still passes on odd-lot book.
+  const oddFallback = await runRotationLotScenario({ nav: 600_000, creditEnd: 70_000, boardLot503: true, oddPrice: 101 })
+  assert.equal(oddFallback.checked.satisfied, true, JSON.stringify(oddFallback.checked))
+  assert.ok(oddFallback.checked.evidence!['2327'].preparedGross >= 70_000, JSON.stringify(oddFallback.checked))
+})

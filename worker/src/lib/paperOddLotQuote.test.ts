@@ -397,3 +397,53 @@ test('#710 T1 exit wiring (mB): pollIntradayStopLoss passes KV l5OddLot=5000 to 
   assert.equal(baseline.sells[0].shares, 938)
   assert.equal(baseline.remaining, 0)
 })
+
+test('#710 F2 board-lot exit wiring (xG): pollIntradayStopLoss passes KV l5Board=1500 to board-lot exit sell fill (blocks 2500ms symbol_event; default 3000ms fills)', async () => {
+  const runBoardExit = async (executionQuoteMaxAgeMs?: { book: number; l5Board: number; l5OddLot: number; signal: number }) => {
+    const f = l4NativeFixture()
+    f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    f.ports.nowMs = Date.parse('2026-09-14T10:50:00+08:00')
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+    if (executionQuoteMaxAgeMs) {
+      f.cfg.position.executionQuoteMaxAgeMs = executionQuoteMaxAgeMs
+      f.kvs.set('trading:config', JSON.stringify(f.cfg))
+    }
+    f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const odd = String(init?.body ?? '').includes('odd_lot') || url.includes('lot_type=odd_lot')
+      const srcIso = new Date(f.ports.nowMs - 2_500).toISOString()
+      const recvIso = new Date(f.ports.nowMs - 100).toISOString()
+      const quote = {
+        symbol: '2206', status: 'ok',
+        confirmation_mode: 'symbol_event', session_epoch: 1,
+        source_time: srcIso, received_at: recvIso, confirmed_at: recvIso,
+        quote_age_ms: 100, source_age_ms: 2_500,
+        lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+        last: 38, price: 38, open: 38, high: 38.5, low: 37.5, reference_price: 38, total_volume: 1000,
+        bid: 37.95, ask: 38,
+        bid_prices: [37.95, 37.9, 37.85, 37.8, 37.75], ask_prices: [38, 38.05, 38.1, 38.15, 38.2],
+        bid_volumes: [10, 10, 10, 10, 10], ask_volumes: [10, 10, 10, 10, 10],
+      }
+      if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) return Response.json({ data: { '2206': quote } })
+      if (url.includes('/orderbook/') || url.includes('/snapshot/')) return Response.json({ data: quote })
+      return new Response('not seeded', { status: 404 })
+    }
+    f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) VALUES(1,'2206','board holding',1000,50,50,'2026-09-11',45)")
+    const risk: any = { halt: false, forceLiquidate: false, maxPositionPct: .25, buyConfThreshold: .6, sellConfThreshold: .65, targetExposurePct: .8 }
+    try {
+      await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))
+      const sells = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='2206' AND side='sell'").all() as any[]
+      const remaining = (f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2206'").get() as any)?.shares ?? 0
+      return { sells, remaining }
+    } finally { f.close() }
+  }
+
+  const tight = await runBoardExit({ book: 1500, l5Board: 1500, l5OddLot: 10000, signal: 90_000 })
+  assert.equal(tight.sells.length, 0, 'KV l5Board=1500 must reject 2500ms board-lot symbol_event exit fill')
+  assert.equal(tight.remaining, 1000)
+
+  const baseline = await runBoardExit()
+  assert.equal(baseline.sells.length, 1, 'default l5Board=3000 must fill 2500ms board-lot symbol_event exit')
+  assert.equal(baseline.sells[0].shares, 1000)
+  assert.equal(baseline.remaining, 0)
+})

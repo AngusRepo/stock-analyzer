@@ -99,7 +99,9 @@ export function lastEntryBlocker(preview?: PendingBuyExecutionPreview | null): s
   if(!blocker)return null
   const reasons=(blocker.detail?.match(/(?:^|[;:])l5_reasons=([^;]*)/)?.[1]??'').split('|').filter(Boolean)
   const labels:Record<string,string>={stale_l5_quote:'五檔時效未通過',wide_l5_spread:'買賣價差過大',
-    missing_l5_quote:'缺少有效五檔',thin_top_ask:'賣一深度不足',weak_l5_imbalance:'委託簿失衡',l5_depth_incomplete:'五檔深度不完整'}
+    missing_l5_quote:'缺少有效五檔',thin_top_ask:'賣一深度不足',weak_l5_imbalance:'委託簿失衡',l5_depth_incomplete:'五檔深度不完整',
+    execution_book_stale_or_incomplete:'五檔報價過期或資料不完整',execution_book_unavailable:'無法取得即時五檔委託簿',
+    non_shioaji_source:'非券商即時五檔來源',normalize_failed:'五檔報價格式異常'}
   const reason=reasons.length?reasons.map(r=>labels[r]??r).join('、'):describeOr15Reason(blocker.reason)
   return `最近一次執行阻擋 ${evidenceTime(blocker.checked_at)}：${reason}（歷史紀錄，非目前送單授權）`
 }

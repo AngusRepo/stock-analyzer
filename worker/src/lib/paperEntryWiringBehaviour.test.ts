@@ -37,6 +37,7 @@ type Options = {
   signalDate?: string; tradeDate?: string; cash?: number
   boardAsk?: number; oddAsk?: number; oddBookDown?: boolean; oddBookStaleMs?: number
   oddBookSymbolEventSourceAgeMs?: number; oddBookDepthLevels?: number
+  boardBookSymbolEventSourceAgeMs?: number; boardBookDepthLevels?: number
   executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs; l5MinDepthLevels?: L5MinDepthLevels
   // OR15 owner: the last trade price, and a minute ('HH:MM') whose bar re-crosses the opening range, after a dip in the minute before;
   // the opening range then reaches down to 19, so the structural stop leaves a net reward-risk the OR15 plan accepts.
@@ -82,6 +83,28 @@ async function nativeEntry(opts: Options = {}) {
     const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
     if (!odd && opts.boardAsk != null) Object.assign(quote, { ask: opts.boardAsk,
       ask_prices: [0, 1, 2, 3, 4].map(i => Math.round((opts.boardAsk! + i * .05) * 100) / 100) })
+    if (!odd && url.includes('orderbook') && opts.boardBookSymbolEventSourceAgeMs != null) {
+      const srcIso = new Date(f.ports.nowMs - opts.boardBookSymbolEventSourceAgeMs).toISOString()
+      const recvIso = new Date(f.ports.nowMs - 100).toISOString()
+      Object.assign(quote, {
+        confirmation_mode: 'symbol_event',
+        session_epoch: 1,
+        source_time: srcIso,
+        received_at: recvIso,
+        confirmed_at: recvIso,
+        quote_age_ms: 100,
+        source_age_ms: opts.boardBookSymbolEventSourceAgeMs,
+      })
+    }
+    if (!odd && opts.boardBookDepthLevels != null) {
+      const k = opts.boardBookDepthLevels
+      Object.assign(quote, {
+        bid_prices: quote.bid_prices.slice(0, k),
+        ask_prices: quote.ask_prices.slice(0, k),
+        bid_volumes: quote.bid_volumes.slice(0, k),
+        ask_volumes: quote.ask_volumes.slice(0, k),
+      })
+    }
     if (odd) {
       if (opts.oddBookDown && url.includes('orderbook')) return new Response('odd lot unavailable', { status: 503 })
       Object.assign(quote, { lot_type: 'odd_lot', volume_unit: 'shares', bid_volume: 10000, ask_volume: 31,
@@ -326,6 +349,46 @@ test('#710 T3 entry wiring (mA): KV l5MinDepthLevels.oddLot=3 passes 3-level odd
     const quality = JSON.parse(JSON.parse(blocked[0].detail_json).detail)
     assert.equal(quality.status, 'degraded')
     assert.deepEqual(quality.reasons, ['l5_depth_incomplete'])
+  } finally { baseline.f.close() }
+})
+
+test('#710 F2 board-lot entry wiring (xF): KV executionQuoteMaxAgeMs.l5Board=1500 rejects 2500ms board-lot symbol_event; default 3000ms fills', { skip }, async () => {
+  const tight = await nativeEntry({
+    executionQuoteMaxAgeMs: { book: 1500, l5Board: 1500, l5OddLot: 10000, signal: 90_000 },
+    boardBookSymbolEventSourceAgeMs: 2_500,
+  })
+  try {
+    tight.at('09:25:10')
+    await tight.run()
+    assert.deepEqual(tight.buys(), [], 'KV l5Board=1500 must reject 2500ms board-lot symbol_event')
+  } finally { tight.f.close() }
+
+  const baseline = await nativeEntry({ boardBookSymbolEventSourceAgeMs: 2_500 })
+  try {
+    baseline.at('09:25:10')
+    await baseline.run()
+    assert.equal(baseline.buys().length, 1, 'default l5Board=3000 must accept 2500ms board-lot symbol_event')
+  } finally { baseline.f.close() }
+})
+
+test('#710 F2 board-lot depth wiring (xI): KV l5MinDepthLevels.boardLot=3 passes 3-level board-lot book; default {5,5} marks degraded', { skip }, async () => {
+  const relaxed = await nativeEntry({
+    l5MinDepthLevels: { boardLot: 3, oddLot: 5 },
+    boardBookDepthLevels: 3,
+  })
+  try {
+    relaxed.at('09:25:00')
+    await relaxed.run()
+    assert.equal(relaxed.buys().length, 1, 'KV boardLot=3 must pass a 3-level board-lot book with complete L1')
+  } finally { relaxed.f.close() }
+
+  const baseline = await nativeEntry({ boardBookDepthLevels: 3 })
+  try {
+    baseline.at('09:25:00')
+    await baseline.run()
+    assert.deepEqual(baseline.buys(), [], 'default {5,5} must reject 3-level board-lot book as degraded')
+    const l5Event = baseline.events().find(e => String(e.detail_json ?? '').includes('l5_depth_incomplete'))
+    assert.ok(l5Event, `expected l5_depth_incomplete event, got ${JSON.stringify(baseline.events().map(e => [e.status, e.reason]))}`)
   } finally { baseline.f.close() }
 })
 

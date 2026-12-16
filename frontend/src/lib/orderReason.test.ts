@@ -89,6 +89,10 @@ test('R3-2: portfolio-level gates and L5 quality reasons have Chinese labels', (
     p9_state_unavailable: '盤中回撤無法評估，暫停新倉',
     intraday_nav_marks_missing: '持股缺報價、淨值無法估算，暫停新倉',
     l5_depth_incomplete: '五檔深度不足',
+    execution_book_stale_or_incomplete: '五檔報價過期或資料不完整',
+    execution_book_unavailable: '委託簿暫不可用',
+    non_shioaji_source: '非券商即時五檔來源',
+    normalize_failed: '五檔報價格式異常',
     auto_swap_replacement_not_executable: '換股標的目前無法成交',
   }
   for (const [code, label] of Object.entries(cases)) assert.equal(humanEntryReason(code, '其他原因'), label, code)

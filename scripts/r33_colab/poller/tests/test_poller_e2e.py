@@ -19,9 +19,11 @@ from scripts.r33_colab.poller.poller import (
     CuBalanceSnapshot,
     ExternalRequest,
     IssueComment,
+    RunnerAlert,
     RunnerSessionResult,
     RunnerStatus,
     compute_request_sha256,
+    main as poller_main,
 )
 from scripts.r33_colab.poller.totp import generate_totp
 
@@ -144,11 +146,19 @@ class _FakeCuProvider:
 class _FakeRunner:
     def __init__(self) -> None:
         self.start_calls: list[tuple[str, str]] = []
+        self.stop_calls: list[tuple[str, str]] = []
         self.session_states: dict[str, RunnerStatus] = {}
         self.active_sessions: set[str] = set()
+        self.preflight_errs: list[str] = []
+        self.fail_start: bool = False
         self._counter = 0
 
+    def preflight_errors(self, request: ExternalRequest | None = None) -> list[str]:
+        return list(self.preflight_errs)
+
     def start_session(self, request: ExternalRequest, grant) -> RunnerSessionResult:
+        if self.fail_start:
+            raise RuntimeError("detached_worker_spawn_failed:OSError:spawn_denied")
         self._counter += 1
         sid = f"colab-sess-{self._counter}"
         self.start_calls.append((request.run_key, grant.grant_id))
@@ -158,6 +168,10 @@ class _FakeRunner:
 
     def poll_session(self, session_id: str, request: ExternalRequest) -> RunnerStatus:
         return self.session_states[session_id]
+
+    def stop_session(self, session_id: str, request: ExternalRequest) -> None:
+        self.stop_calls.append((session_id, request.run_key))
+        self.active_sessions.discard(session_id)
 
 
 class _Clock:
@@ -921,3 +935,344 @@ def test_e2e_skips_abandoned_and_ready_manifest_and_supports_direct_full_fit_req
     assert rep.scanned_requests == 1
     assert rep.cards_opened == [expected_key]
     assert "--" not in expected_key
+
+
+def test_f1_preflight_blocks_auth_without_consuming_totp_and_resumes_once_fixed(tmp_path: Path) -> None:
+    """F1: Incomplete adapter preflight MUST hold authorization without consuming Wei's TOTP."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    runner.preflight_errs = ["colab_bin_not_found", "shim_sha256_missing"]
+    clock = _Clock(datetime(2026, 12, 16, 16, 0, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-go-held", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+
+    # Preflight fails -> TOTP NOT consumed, card NOT closed, start_session NOT called.
+    r_blocked = poller.poll_once()
+    assert len(r_blocked.preflight_blocked) == 1
+    assert r_blocked.sessions_started == []
+    assert runner.start_calls == []
+    assert board.done_issues == []
+    assert any("colab_bin_not_found" in body for _, body in board.posted_comments)
+
+    # Operator fixes config 2 minutes later -> same comment is still within 15m window and starts cleanly.
+    runner.preflight_errs = []
+    clock.advance(120)
+    r_ok = poller.poll_once()
+    assert r_ok.preflight_blocked == []
+    assert r_ok.sessions_started == [run_key]
+    assert len(runner.start_calls) == 1
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code),
+    )
+
+
+def test_f1_spawn_failure_keeps_card_open_and_marks_grant_stopped(tmp_path: Path) -> None:
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    runner.fail_start = True
+    clock = _Clock(datetime(2026, 12, 16, 16, 15, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, _, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-spawn-fail", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+    rep = poller.poll_once()
+    assert rep.sessions_started == []
+    assert len(rep.record_errors) == 1
+    assert board.done_issues == []
+    rec = AuthStateStore(state_path).get_run(run_key)
+    assert rec is not None
+    assert rec.status == "awaiting_auth"
+
+
+def test_f3_poller_forwards_running_idle_alert_to_card_and_discord_with_seq_dedupe(tmp_path: Path) -> None:
+    """F3: Running C3 alert (e.g. runner_idle_45m) reaches confirmation card + Discord exactly once per seq."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 16, 30, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, logs, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+    poller.poll_once()
+    sid = "colab-sess-1"
+    comments_before = len(board.posted_comments)
+    discord_before = len(discord.messages)
+
+    # C3 emits 45m idle alert while still running.
+    alert_1 = RunnerAlert(
+        seq=1,
+        code="runner_idle_45m",
+        message=f"No task progress for 45m on gs://{FAKE_BUCKET_NAME}/outbox",
+        session_name=sid,
+        created_at="2026-12-16T17:15:10+00:00",
+    )
+    runner.session_states[sid] = RunnerStatus(
+        session_id=sid,
+        status="running",
+        cu_used=3.2,
+        alerts=(alert_1,),
+    )
+
+    r1 = poller.poll_once()
+    assert len(r1.alerts_forwarded) == 1
+    assert r1.alerts_forwarded[0]["code"] == "runner_idle_45m"
+    assert len(board.posted_comments) == comments_before + 1
+    assert len(discord.messages) == discord_before + 1
+    assert "runner_idle_45m" in board.posted_comments[-1][1]
+    assert "runner_idle_45m" in discord.messages[-1]
+
+    # Next poll with same alert list MUST NOT duplicate notification.
+    r2 = poller.poll_once()
+    assert r2.alerts_forwarded == []
+    assert len(board.posted_comments) == comments_before + 1
+    assert len(discord.messages) == discord_before + 1
+
+    # Second alert (seq=2) on terminal failure is forwarded once.
+    alert_2 = RunnerAlert(
+        seq=2,
+        code="d9_retry_readback_violation",
+        message="Active session observed during D9 retry readback",
+        session_name=sid,
+    )
+    runner.session_states[sid] = RunnerStatus(
+        session_id=sid,
+        status="failed",
+        detail="d9_retry_readback_violation",
+        cu_used=3.5,
+        alerts=(alert_1, alert_2),
+    )
+    r3 = poller.poll_once()
+    assert [a["code"] for a in r3.alerts_forwarded] == ["d9_retry_readback_violation"]
+    assert any("d9_retry_readback_violation" in m for m in discord.messages)
+
+    _assert_zero_leakage(
+        logs=logs,
+        board=board,
+        discord=discord,
+        state_path=state_path,
+        forbidden_values=(FAKE_BUCKET_NAME, FAKE_TOTP_SECRET, code),
+    )
+
+
+def test_s4_unlock_card_cli_and_offline_expired_comments_do_not_lock_card(tmp_path: Path) -> None:
+    """S4: Expired offline comments do not lock card; --unlock-card CLI unlocks a locked card."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 17, 0, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, _, state_path = _build_poller(
+        tmp_path,
+        gcs=gcs,
+        board=board,
+        discord=discord,
+        runner=runner,
+        clock=clock,
+        max_failed_totp_attempts=2,
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    # 3 expired (>15m) comments caused by Mac offline MUST NOT lock the card.
+    old_ts = clock.now() - timedelta(minutes=20)
+    old_code = generate_totp(FAKE_TOTP_SECRET, timestamp=old_ts.timestamp())
+    for i in range(3):
+        board.add_external_comment(
+            issue_num,
+            _make_comment(f"exp-{i}", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {old_code}", old_ts),
+        )
+    r_exp = poller.poll_once()
+    assert r_exp.cards_locked == []
+    rec_after_exp = AuthStateStore(state_path).get_run(run_key)
+    assert rec_after_exp is not None and rec_after_exp.locked is False
+
+    # 2 wrong TOTP codes lock the card.
+    valid_code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    wrong_code = f"{(int(valid_code) + 7) % 1_000_000:06d}"
+    for i in range(2):
+        board.add_external_comment(
+            issue_num,
+            _make_comment(f"bad-{i}", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {wrong_code}", clock.now()),
+        )
+    r_lock = poller.poll_once()
+    assert r_lock.cards_locked == [run_key]
+    assert any("--unlock-card" in m for m in discord.messages)
+
+    # Operator runs CLI `--unlock-card <run_key>`.
+    rc_unlock = poller_main(["--state-path", str(state_path), "--unlock-card", run_key])
+    assert rc_unlock == 0
+    unlocked = AuthStateStore(state_path).get_run(run_key)
+    assert unlocked is not None and unlocked.locked is False and unlocked.failed_totp_attempts == 0
+
+    # After unlock, fresh TOTP succeeds.
+    clock.advance(30)
+    fresh = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("ok-after-unlock", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {fresh}", clock.now())
+    )
+    r_ok = poller.poll_once()
+    assert r_ok.sessions_started == [run_key]
+
+
+def test_s5_single_card_error_does_not_abort_other_running_polls(tmp_path: Path) -> None:
+    """S5: An exception on one awaiting card must not prevent another running card from polling/heartbeating."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 17, 30, 10, tzinfo=timezone.utc))
+
+    cohort_a = "active8-2026-cohort-a"
+    cohort_b = "active8-2026-cohort-b"
+    key_a, _ = _seed_oof_request(gcs, cohort_id=cohort_a)
+    key_b, _ = _seed_oof_request(gcs, cohort_id=cohort_b)
+
+    poller, _, _ = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_a, issue_b = sorted(board.issues)
+
+    # Authorize and start B; leave A awaiting.
+    code_b = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_b, _make_comment("c-b", AUTHORIZED_AUTHOR_LOGIN, f"go {key_b} {code_b}", clock.now())
+    )
+    poller.poll_once()
+    assert len(runner.start_calls) == 1
+
+    # Inject transient gh error on card A only.
+    orig_list = board.list_issue_comments
+
+    def _flaky_list(issue_num: int) -> list[IssueComment]:
+        if issue_num == issue_a:
+            raise RuntimeError("gh_transient_502")
+        return orig_list(issue_num)
+
+    board.list_issue_comments = _flaky_list  # type: ignore[assignment]
+    clock.advance(300)
+    rep = poller.poll_once()
+
+    assert len(rep.record_errors) == 1
+    assert rep.record_errors[0]["run_key"] == key_a
+    hb_b = gcs.read_json(f"walk_forward/oof_cohorts/{cohort_b}/external_heartbeat.json")
+    assert hb_b is not None
+    assert hb_b["stage"] == "oof_running"
+    assert hb_b["updated_at"] == clock.now().isoformat()
+
+
+def test_s6_abandoned_dispatch_stops_running_session_and_closes_card(tmp_path: Path) -> None:
+    """S6: When D11 marks a running OOF dispatch external_abandoned, poller stops the session and closes card."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 16, 18, 0, 10, tzinfo=timezone.utc))
+
+    run_key, _ = _seed_oof_request(gcs)
+    poller, _, state_path = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-1", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+    poller.poll_once()
+    assert len(runner.start_calls) == 1
+
+    # D11 fallback to Modal marks dispatch external_abandoned while Colab is still running.
+    gcs.put(
+        f"walk_forward/oof_cohorts/{COHORT_ID}/dispatch.json",
+        {"status": "external_abandoned", "producer": "colab"},
+    )
+    rep = poller.poll_once()
+    assert rep.cards_abandoned_closed == [run_key]
+    assert runner.stop_calls == [("colab-sess-1", run_key)]
+    assert len(board.done_issues) == 1
+    assert board.done_issues[0][0] == issue_num
+    rec = AuthStateStore(state_path).get_run(run_key)
+    assert rec is not None and rec.status == "abandoned"
+
+
+def test_s7_multi_card_authorizations_sorted_by_created_at_prevent_false_replay(tmp_path: Path) -> None:
+    """S7: Two awaiting cards authorized in reverse scan order must both succeed when sorted by created_at."""
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    t0 = datetime(2026, 12, 16, 18, 30, 5, tzinfo=timezone.utc)
+    clock = _Clock(t0)
+
+    # Note lexical scan order: cohort_1 is scanned BEFORE cohort_2.
+    cohort_1 = "active8-2026-01-first-scanned"
+    cohort_2 = "active8-2026-02-second-scanned"
+    key_1, _ = _seed_oof_request(gcs, cohort_id=cohort_1)
+    key_2, _ = _seed_oof_request(gcs, cohort_id=cohort_2)
+
+    poller, _, _ = _build_poller(
+        tmp_path, gcs=gcs, board=board, discord=discord, runner=runner, clock=clock
+    )
+    poller.poll_once()
+    issue_1 = next(num for num, info in board.issues.items() if cohort_1 in info["body"])
+    issue_2 = next(num for num, info in board.issues.items() if cohort_2 in info["body"])
+
+    # Wei authorizes card 2 FIRST (t0), then card 1 SECOND (t0 + 60s), and poller polls at t0 + 120s.
+    t_comment_2 = t0
+    t_comment_1 = t0 + timedelta(seconds=60)
+    code_2 = generate_totp(FAKE_TOTP_SECRET, timestamp=t_comment_2.timestamp())
+    code_1 = generate_totp(FAKE_TOTP_SECRET, timestamp=t_comment_1.timestamp())
+
+    board.add_external_comment(
+        issue_2, _make_comment("c-card2", AUTHORIZED_AUTHOR_LOGIN, f"go {key_2} {code_2}", t_comment_2)
+    )
+    board.add_external_comment(
+        issue_1, _make_comment("c-card1", AUTHORIZED_AUTHOR_LOGIN, f"go {key_1} {code_1}", t_comment_1)
+    )
+
+    clock.advance(120)
+    rep = poller.poll_once()
+    assert rep.rejected_authorizations == []
+    assert rep.sessions_started == [key_2, key_1]
+    assert len(runner.start_calls) == 2

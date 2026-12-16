@@ -46,6 +46,7 @@ from .auth_store import (
     ProcessFileLock,
     RequestDigestMismatchError,
     RequestKind,
+    StaleCommentError,
     UnauthorizedAuthorError,
     derive_run_key,
     looks_like_authorization_attempt,
@@ -132,11 +133,21 @@ class IssueComment:
 
 
 @dataclass(frozen=True)
+class RunnerAlert:
+    seq: int
+    code: str
+    message: str
+    session_name: str = ""
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
 class RunnerSessionResult:
     session_id: str
     status: RunnerState = "running"
     detail: str = ""
     cu_used: float | None = None
+    alerts: tuple[RunnerAlert, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +156,7 @@ class RunnerStatus:
     status: RunnerState
     detail: str = ""
     cu_used: float | None = None
+    alerts: tuple[RunnerAlert, ...] = ()
 
 
 @dataclass
@@ -157,6 +169,9 @@ class PollCycleReport:
     runs_failed: list[str] = field(default_factory=list)
     cards_locked: list[str] = field(default_factory=list)
     cards_abandoned_closed: list[str] = field(default_factory=list)
+    alerts_forwarded: list[dict[str, str]] = field(default_factory=list)
+    preflight_blocked: list[dict[str, Any]] = field(default_factory=list)
+    record_errors: list[dict[str, str]] = field(default_factory=list)
     rejected_authorizations: list[dict[str, str]] = field(default_factory=list)
     skipped_invalid_requests: list[dict[str, str]] = field(default_factory=list)
 
@@ -252,6 +267,17 @@ class SingleSessionRunnerGuard:
 
     def poll_session(self, session_id: str, request: ExternalRequest) -> RunnerStatus:
         return self._runner.poll_session(session_id, request)
+
+    def preflight_errors(self, request: ExternalRequest | None = None) -> list[str]:
+        fn = getattr(self._runner, "preflight_errors", None)
+        if callable(fn):
+            return list(fn(request))
+        return []
+
+    def stop_session(self, session_id: str, request: ExternalRequest) -> None:
+        fn = getattr(self._runner, "stop_session", None)
+        if callable(fn):
+            fn(session_id, request)
 
 
 # ---------------------------------------------------------------------------
@@ -1065,11 +1091,47 @@ class ColabPoller:
         record: PollerRunRecord,
         request: ExternalRequest,
         report: PollCycleReport,
+        *,
+        prefetched_comments: Sequence[IssueComment] | None = None,
     ) -> None:
         if record.status not in {"awaiting_auth", "interrupted"}:
             return
         if record.issue_number <= 0:
             return
+
+        # F1: Verify adapter preflight BEFORE validating/consuming Wei's TOTP so misconfigured
+        # adapter settings or missing `colab` CLI never burn Wei's grant or close the card.
+        if not self._dry_run:
+            preflight_errs = self._runner_guard.preflight_errors(request)
+            if preflight_errs:
+                self._logger.error(
+                    "Preflight blocked authorization for run_key=%s errors=%s (TOTP not consumed)",
+                    record.run_key,
+                    ",".join(preflight_errs),
+                )
+                report.preflight_blocked.append(
+                    {"run_key": record.run_key, "errors": list(preflight_errs)}
+                )
+                comments_check = (
+                    list(prefetched_comments)
+                    if prefetched_comments is not None
+                    else self._board.list_issue_comments(record.issue_number)
+                )
+                has_unprocessed_attempt = any(
+                    not self._auth_store.is_comment_processed(record.issue_number, c.comment_id)
+                    and looks_like_authorization_attempt(c.body)
+                    for c in comments_check
+                )
+                if has_unprocessed_attempt:
+                    err_summary = ", ".join(preflight_errs)
+                    block_msg = (
+                        f"[R33 Colab] 授權暫停（run_key=`{record.run_key}`）：本機 C3 adapter "
+                        f"設定未就緒（`{err_summary}`），本次授權尚未消耗且確認卡保持開啟，"
+                        f"請補齊設定後待下一輪自動處理。"
+                    )
+                    self._safe_post_card_comment(record.issue_number, block_msg)
+                    self._safe_notify_discord(block_msg)
+                return
 
         # Re-verify GCS request sha256 live before accepting any authorization.
         try:
@@ -1092,7 +1154,11 @@ class ColabPoller:
         )
         expected_action_label = allowed_actions[0]
 
-        comments = self._board.list_issue_comments(record.issue_number)
+        comments = (
+            list(prefetched_comments)
+            if prefetched_comments is not None
+            else self._board.list_issue_comments(record.issue_number)
+        )
         for comment in comments:
             if self._auth_store.is_comment_processed(record.issue_number, comment.comment_id):
                 continue
@@ -1122,7 +1188,8 @@ class ColabPoller:
                 )
                 locked_msg = (
                     f"[R33 Colab] 授權遭拒（run_key=`{record.run_key}` / reason=`{reason}`）。"
-                    f"此確認卡已因連續錯誤次數達上限而鎖定，請人工檢查後再處理。"
+                    f"此確認卡已因連續錯誤次數達上限而鎖定，請確認後於 Mac 執行 "
+                    f"`python -m scripts.r33_colab.poller --unlock-card {record.run_key}` 解鎖。"
                 )
                 self._safe_post_card_comment(record.issue_number, locked_msg)
                 self._safe_notify_discord(locked_msg)
@@ -1166,9 +1233,13 @@ class ColabPoller:
                     }
                 )
 
-                # S2: Only count attempts that passed exact author check (prevents third-party DoS).
+                # S2 / S4: Only count attempts that passed exact author check (prevents third-party DoS),
+                # and do not lock card due to Mac offline >15m staleness (`comment_expired_gt_15m`).
                 newly_locked = False
-                if not isinstance(exc, UnauthorizedAuthorError):
+                is_offline_expired = (
+                    isinstance(exc, StaleCommentError) and reason == "comment_expired_gt_15m"
+                )
+                if not isinstance(exc, UnauthorizedAuthorError) and not is_offline_expired:
                     updated_rec = self._auth_store.record_failed_auth_attempt(
                         record.run_key,
                         max_attempts=self._max_failed_totp_attempts,
@@ -1186,7 +1257,8 @@ class ColabPoller:
                     lock_alert = (
                         f"[R33 Colab] 安全鎖卡告警：確認卡 #{record.issue_number}（run_key=`{record.run_key}`）"
                         f"連續授權失敗達上限（`{record.failed_totp_attempts}/{self._max_failed_totp_attempts}`，"
-                        f"最後原因=`{reason}`），已鎖定此卡不再接受 TOTP，請人工確認。"
+                        f"最後原因=`{reason}`），已鎖定此卡不再接受 TOTP。確認無誤後可於 Mac 執行 "
+                        f"`python -m scripts.r33_colab.poller --unlock-card {record.run_key}` 解鎖。"
                     )
                     self._logger.error(lock_alert)
                     self._safe_post_card_comment(record.issue_number, lock_alert)
@@ -1213,7 +1285,29 @@ class ColabPoller:
                 )
                 return
 
-            result = self._runner_guard.start_session(request, grant, now=self._now())
+            try:
+                result = self._runner_guard.start_session(request, grant, now=self._now())
+            except Exception as exc:
+                self._auth_store.mark_session_stopped(grant.grant_id)
+                safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                self._logger.error(
+                    "Runner start_session failed for run_key=%s grant=%s err=%s",
+                    record.run_key,
+                    grant.grant_id,
+                    safe_err,
+                )
+                report.record_errors.append(
+                    {"run_key": record.run_key, "stage": "start_session", "error": safe_err}
+                )
+                spawn_err_msg = (
+                    f"[R33 Colab] 啟動本機 worker 失敗（run_key=`{record.run_key}` / "
+                    f"grant=`{grant.grant_id}` / err=`{safe_err}`）。"
+                    f"依 D5 該次授權已作廢但確認卡保持開啟，排除問題後請重新授權。"
+                )
+                self._safe_post_card_comment(record.issue_number, spawn_err_msg)
+                self._safe_notify_discord(spawn_err_msg)
+                return
+
             record.session_count += 1
             record.active_grant_id = grant.grant_id
             record.active_session_id = result.session_id
@@ -1246,6 +1340,44 @@ class ColabPoller:
                 self._handle_runner_status(record, request, result, report)
             return
 
+    def _forward_runner_alerts(
+        self,
+        record: PollerRunRecord,
+        status_obj: RunnerSessionResult | RunnerStatus,
+        report: PollCycleReport,
+    ) -> None:
+        """Forward newly observed C3 alerts to confirmation card + Discord with seq dedupe (F3)."""
+        alerts = tuple(getattr(status_obj, "alerts", ()) or ())
+        if not alerts:
+            return
+        sid = status_obj.session_id
+        last_seq = int(record.delivered_alert_seqs.get(sid, 0))
+        pending = sorted((a for a in alerts if int(a.seq) > last_seq), key=lambda a: int(a.seq))
+        if not pending:
+            return
+        max_delivered = last_seq
+        for alert in pending:
+            safe_code = self._redact(alert.code)
+            safe_msg = self._redact(alert.message)
+            alert_text = (
+                f"[R33 Colab] 執行告警（code=`{safe_code}` / run_key=`{record.run_key}` / "
+                f"session=`{sid}` / seq=`{alert.seq}`）：{safe_msg}"
+            )
+            self._logger.warning(alert_text)
+            self._safe_post_card_comment(record.issue_number, alert_text)
+            self._safe_notify_discord(alert_text)
+            report.alerts_forwarded.append(
+                {
+                    "run_key": record.run_key,
+                    "session_id": sid,
+                    "seq": str(alert.seq),
+                    "code": safe_code,
+                }
+            )
+            max_delivered = max(max_delivered, int(alert.seq))
+        record.delivered_alert_seqs[sid] = max_delivered
+        self._auth_store.upsert_run(record, now=self._now())
+
     def _handle_runner_status(
         self,
         record: PollerRunRecord,
@@ -1253,6 +1385,7 @@ class ColabPoller:
         status_obj: RunnerSessionResult | RunnerStatus,
         report: PollCycleReport,
     ) -> None:
+        self._forward_runner_alerts(record, status_obj, report)
         state = status_obj.status
         cu_fragment = f"，CU=`{status_obj.cu_used:.2f}`" if status_obj.cu_used is not None else ""
         detail_fragment = f"（{self._redact(status_obj.detail)}）" if status_obj.detail else ""
@@ -1382,56 +1515,183 @@ class ColabPoller:
                     return "full_fit_terminal_exists"
         return None
 
+    def _close_abandoned_record(
+        self,
+        record: PollerRunRecord,
+        close_reason: str,
+        report: PollCycleReport,
+        *,
+        request: ExternalRequest | None = None,
+    ) -> None:
+        """Stop active session if running (S6), mark abandoned, and move confirmation card to Done."""
+        if record.status == "running" and record.active_session_id:
+            req_obj = request or ExternalRequest(
+                cohort_id=record.cohort_id,
+                request_kind=record.request_kind,
+                request_path=record.request_path,
+                request_sha256=record.request_sha256,
+                run_key=record.run_key,
+                candidate_models=(),
+                payload={},
+            )
+            try:
+                self._runner_guard.stop_session(record.active_session_id, req_obj)
+            except Exception as exc:
+                self._logger.warning(
+                    "Best-effort stop_session failed on abandoned run_key=%s: %s",
+                    record.run_key,
+                    self._redact(f"{type(exc).__name__}:{exc}"),
+                )
+            if record.active_grant_id:
+                self._auth_store.mark_session_stopped(record.active_grant_id)
+
+        record.status = "abandoned"
+        self._auth_store.upsert_run(record, now=self._now())
+        report.cards_abandoned_closed.append(record.run_key)
+        msg = (
+            f"[R33 Colab] 請求已由外部終止或放棄（run_key=`{record.run_key}` / "
+            f"reason=`{close_reason}`），確認卡將移至 Done。"
+        )
+        self._safe_post_card_comment(record.issue_number, msg)
+        self._safe_mark_issue_done(
+            record.issue_number,
+            project_item_id=record.project_item_id,
+            close_issue=True,
+        )
+        self._safe_notify_discord(msg)
+
+    def _earliest_pending_auth_sort_key(
+        self,
+        record: PollerRunRecord,
+        comments: Sequence[IssueComment],
+    ) -> tuple[int, str, str]:
+        earliest: str | None = None
+        for comment in comments:
+            if self._auth_store.is_comment_processed(record.issue_number, comment.comment_id):
+                continue
+            if not looks_like_authorization_attempt(comment.body):
+                continue
+            ts = str(comment.created_at or "").strip()
+            if ts and (earliest is None or ts < earliest):
+                earliest = ts
+        if earliest is not None:
+            return (0, earliest, record.run_key)
+        return (1, "", record.run_key)
+
     def poll_once(self) -> PollCycleReport:
         """Execute a single 5-minute launchd polling cycle."""
+        self._auth_store.reload()
         report = PollCycleReport()
         pending_requests = self.scan_pending_requests(report=report)
         report.scanned_requests = len(pending_requests)
         requests_by_key = {req.run_key: req for req in pending_requests}
 
+        awaiting_items: list[tuple[PollerRunRecord, ExternalRequest]] = []
+        running_items: list[tuple[PollerRunRecord, ExternalRequest]] = []
+
         for req in pending_requests:
-            record = self._register_or_attach_request(req, report)
+            try:
+                record = self._register_or_attach_request(req, report)
+            except Exception as exc:
+                safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                self._logger.warning("Record attach failed run_key=%s err=%s", req.run_key, safe_err)
+                report.record_errors.append({"run_key": req.run_key, "stage": "attach", "error": safe_err})
+                continue
             if record is None:
                 continue
             if record.status in {"awaiting_auth", "interrupted"}:
-                self._process_authorization_comments(record, req, report)
+                awaiting_items.append((record, req))
             elif record.status == "running" and record.active_session_id:
-                status_obj = self._runner_guard.poll_session(record.active_session_id, req)
-                self._handle_runner_status(record, req, status_obj, report)
+                running_items.append((record, req))
 
-        # Also poll active runs or close cards whose dispatch was abandoned/completed externally (S5).
+        # S5: Isolate exceptions per record so one card's transient gh/GCS error never aborts other runs.
+        # Poll existing running sessions before processing new authorizations so freshly started
+        # runs update cohort heartbeat last and completed/abandoned runs settle first.
+        for record, req in running_items:
+            try:
+                # S6: Check if dispatch/receipt was externally abandoned (e.g. D11 fallback to Modal).
+                close_reason = self._is_request_abandoned_or_closed_externally(record)
+                if close_reason:
+                    self._close_abandoned_record(record, close_reason, report, request=req)
+                    continue
+                status_obj = self._runner_guard.poll_session(record.active_session_id or "", req)
+                self._handle_runner_status(record, req, status_obj, report)
+            except Exception as exc:
+                safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                self._logger.warning("Poll running session failed run_key=%s err=%s", record.run_key, safe_err)
+                report.record_errors.append({"run_key": record.run_key, "stage": "poll_running", "error": safe_err})
+
+        # S7: When multiple cards await authorization in the same cycle, sort by earliest
+        # unprocessed authorization comment `created_at` so monotonic TOTP step checks
+        # never falsely reject an earlier legitimate comment.
+        prefetched_by_key: dict[str, list[IssueComment]] = {}
+        if len(awaiting_items) > 1:
+            sortable: list[tuple[tuple[int, str, str], PollerRunRecord, ExternalRequest]] = []
+            for record, req in awaiting_items:
+                try:
+                    comments = self._board.list_issue_comments(record.issue_number)
+                    prefetched_by_key[record.run_key] = comments
+                    sort_key = self._earliest_pending_auth_sort_key(record, comments)
+                except Exception as exc:
+                    safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                    self._logger.warning("List comments failed run_key=%s err=%s", record.run_key, safe_err)
+                    report.record_errors.append(
+                        {"run_key": record.run_key, "stage": "list_comments", "error": safe_err}
+                    )
+                    continue
+                sortable.append((sort_key, record, req))
+            sortable.sort(key=lambda item: item[0])
+            ordered_awaiting = [(rec, req) for _k, rec, req in sortable]
+        else:
+            ordered_awaiting = awaiting_items
+
+        for record, req in ordered_awaiting:
+            try:
+                self._process_authorization_comments(
+                    record,
+                    req,
+                    report,
+                    prefetched_comments=prefetched_by_key.get(record.run_key),
+                )
+            except Exception as exc:
+                safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                self._logger.warning("Authorization check failed run_key=%s err=%s", record.run_key, safe_err)
+                report.record_errors.append({"run_key": record.run_key, "stage": "authorize", "error": safe_err})
+
+        # Also poll active runs or close cards whose dispatch was abandoned/completed externally (S5/S6).
         for record in self._auth_store.list_runs():
             if record.run_key in requests_by_key:
                 continue
-            if record.status == "running" and record.active_session_id:
-                synthetic_req = ExternalRequest(
-                    cohort_id=record.cohort_id,
-                    request_kind=record.request_kind,
-                    request_path=record.request_path,
-                    request_sha256=record.request_sha256,
-                    run_key=record.run_key,
-                    candidate_models=(),
-                    payload={},
+            try:
+                if record.status == "running" and record.active_session_id:
+                    synthetic_req = ExternalRequest(
+                        cohort_id=record.cohort_id,
+                        request_kind=record.request_kind,
+                        request_path=record.request_path,
+                        request_sha256=record.request_sha256,
+                        run_key=record.run_key,
+                        candidate_models=(),
+                        payload={},
+                    )
+                    # S6: D11 rollback while Colab session is running -> stop worker & Colab session, close card.
+                    close_reason = self._is_request_abandoned_or_closed_externally(record)
+                    if close_reason:
+                        self._close_abandoned_record(
+                            record, close_reason, report, request=synthetic_req
+                        )
+                        continue
+                    status_obj = self._runner_guard.poll_session(record.active_session_id, synthetic_req)
+                    self._handle_runner_status(record, synthetic_req, status_obj, report)
+                elif record.status in {"awaiting_auth", "interrupted"}:
+                    close_reason = self._is_request_abandoned_or_closed_externally(record)
+                    if close_reason:
+                        self._close_abandoned_record(record, close_reason, report)
+            except Exception as exc:
+                safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+                self._logger.warning("Background record poll failed run_key=%s err=%s", record.run_key, safe_err)
+                report.record_errors.append(
+                    {"run_key": record.run_key, "stage": "background_poll", "error": safe_err}
                 )
-                status_obj = self._runner_guard.poll_session(record.active_session_id, synthetic_req)
-                self._handle_runner_status(record, synthetic_req, status_obj, report)
-            elif record.status in {"awaiting_auth", "interrupted"}:
-                close_reason = self._is_request_abandoned_or_closed_externally(record)
-                if close_reason:
-                    record.status = "abandoned"
-                    self._auth_store.upsert_run(record, now=self._now())
-                    report.cards_abandoned_closed.append(record.run_key)
-                    msg = (
-                        f"[R33 Colab] 請求已由外部終止或放棄（run_key=`{record.run_key}` / "
-                        f"reason=`{close_reason}`），確認卡將移至 Done。"
-                    )
-                    self._safe_post_card_comment(record.issue_number, msg)
-                    self._safe_mark_issue_done(
-                        record.issue_number,
-                        project_item_id=record.project_item_id,
-                        close_issue=True,
-                    )
-                    self._safe_notify_discord(msg)
 
         return report
 
@@ -1542,6 +1802,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--producer-source-sha", default=None, help="Frozen producer source git SHA.")
     parser.add_argument("--stage-items-manifest", type=Path, default=None, help="JSON manifest of C3 StageItem rows.")
     parser.add_argument(
+        "--colab-bin",
+        default=None,
+        help="Path or executable name for official `colab` CLI (default: colab; auto-checks ~/.local/bin/colab).",
+    )
+    parser.add_argument(
+        "--unlock-card",
+        default=None,
+        help="Manually unlock a locked confirmation card by run_key in local state JSON and exit (S4).",
+    )
+    parser.add_argument(
         "--max-comment-age-seconds",
         type=int,
         default=None,
@@ -1581,6 +1851,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         try:
+            # S4: Operator manual card unlock subcommand (requires only local state lock, 0 CU).
+            if args.unlock_card:
+                auth_store = AuthStateStore(args.state_path)
+                unlocked = auth_store.unlock_card(str(args.unlock_card).strip())
+                logger.info(
+                    "Unlocked confirmation card #%d for run_key=%s",
+                    unlocked.issue_number,
+                    unlocked.run_key,
+                )
+                return 0
+
             keychain = MacOSKeychainReader()
             bucket_name = keychain.read_secret(
                 service=args.keychain_service,
@@ -1613,6 +1894,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             todo_opt = _resolve_opt(args.todo_status_option_id, cfg, "todo_status_option_id")
             done_opt = _resolve_opt(args.done_status_option_id, cfg, "done_status_option_id")
 
+            # S3: Warn explicitly when GitHub Projects parameters are incomplete.
+            missing_project_fields = [
+                name
+                for name, val in (
+                    ("project_owner", project_owner),
+                    ("project_number", project_number),
+                    ("project_id", project_id),
+                    ("status_field_id", status_field_id),
+                    ("todo_status_option_id", todo_opt),
+                    ("done_status_option_id", done_opt),
+                )
+                if not val
+            ]
+            if missing_project_fields:
+                logger.warning(
+                    "GitHub Projects parameters incomplete (%s); confirmation cards will not be synced to Projects board.",
+                    ",".join(missing_project_fields),
+                )
+
             card_label_raw = _resolve_opt(args.card_label, cfg, "card_label", "r33-colab-confirm")
             card_labels: tuple[str, ...] = (
                 (str(card_label_raw).strip(),)
@@ -1637,15 +1937,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             auth_store = AuthStateStore(args.state_path)
 
-            runs_root_raw = _resolve_opt(
-                args.runs_root,
-                cfg,
-                "runs_root",
-                Path(args.state_path).parent / "r33_colab_runs",
-            )
+            explicit_runs_root = _resolve_opt(args.runs_root, cfg, "runs_root", None)
+            if explicit_runs_root is None:
+                runs_root_raw = Path(args.state_path).parent / "r33_colab_runs"
+                # S1: Warn loudly when runs_root falls back to system disk instead of FireCuda.
+                logger.warning(
+                    "runs_root not explicitly configured; falling back to %s (configure FireCuda runs_root in config file for GB-scale outboxes).",
+                    runs_root_raw,
+                )
+            else:
+                runs_root_raw = explicit_runs_root
+
             repo_root_raw = _resolve_opt(args.repo_root, cfg, "repo_root", Path.cwd())
             lock_receipt_raw = _resolve_opt(args.lock_receipt_path, cfg, "lock_receipt_path")
             stage_manifest_raw = _resolve_opt(args.stage_items_manifest, cfg, "stage_items_manifest")
+            colab_bin_raw = str(_resolve_opt(args.colab_bin, cfg, "colab_bin", "colab")).strip() or "colab"
             extra_runner_cfg = cfg.get("extra_runner_config") if isinstance(cfg.get("extra_runner_config"), dict) else {}
 
             adapter_cfg = C3AdapterConfig(
@@ -1658,13 +1964,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_items_manifest=Path(stage_manifest_raw) if stage_manifest_raw else None,
                 keychain_service=args.keychain_service,
                 bucket_keychain_account=args.bucket_keychain_account,
+                colab_bin=colab_bin_raw,
                 extra_runner_config=extra_runner_cfg,
             )
+            preflight_issues = adapter_cfg.validate_preflight(require_producer_source_sha=False)
+            if preflight_issues:
+                logger.warning(
+                    "C3 adapter preflight incomplete (%s); authorizations will be held without consuming TOTP until configured.",
+                    ",".join(preflight_issues),
+                )
+
             runner_adapter = DetachedC3RunnerAdapter(
                 adapter_cfg,
                 bucket_names=(bucket_name,),
             )
-            cu_provider = ColabCliCuBalanceProvider()
+            cu_provider = ColabCliCuBalanceProvider(colab_bin=colab_bin_raw)
 
             max_age_s = int(
                 _resolve_opt(

@@ -177,6 +177,7 @@ class PollerRunRecord:
     locked: bool = False
     locked_at: str | None = None
     lock_reason: str | None = None
+    delivered_alert_seqs: dict[str, int] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
 
@@ -205,6 +206,12 @@ class PollerRunRecord:
             locked=bool(data.get("locked", False)),
             locked_at=data.get("locked_at"),
             lock_reason=data.get("lock_reason"),
+            delivered_alert_seqs={
+                str(k): int(v)
+                for k, v in (data.get("delivered_alert_seqs") or {}).items()
+            }
+            if isinstance(data.get("delivered_alert_seqs"), dict)
+            else {},
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
         )
@@ -487,6 +494,23 @@ class AuthStateStore:
             record.failed_totp_attempts = 0
             return self.upsert_run(record, now=now)
         return record
+
+    def unlock_card(
+        self,
+        run_key: str,
+        *,
+        now: datetime | None = None,
+    ) -> PollerRunRecord:
+        """Manually unlock a locked confirmation card and reset failed TOTP attempts (S4)."""
+        self.reload()
+        record = self.get_run(run_key)
+        if record is None:
+            raise KeyError(f"run_key_not_found:{run_key}")
+        record.locked = False
+        record.locked_at = None
+        record.lock_reason = None
+        record.failed_totp_attempts = 0
+        return self.upsert_run(record, now=now)
 
     def authorize_comment(
         self,

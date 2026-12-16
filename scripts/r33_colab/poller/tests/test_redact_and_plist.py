@@ -373,6 +373,66 @@ def test_f4_and_s1_main_wires_config_project_params_c3_adapter_and_respects_floc
     assert captured_runner_cls_name == ["DetachedC3RunnerAdapter"]
 
 
+def test_s1_s3_f1_main_warns_on_missing_runs_root_project_params_and_wires_colab_bin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_bucket = "bucket-warn-test"
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return fake_bucket
+
+    class _EmptyBucket:
+        def list_blobs(self, prefix: str):
+            return []
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            return _EmptyBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.MacOSKeychainReader", lambda: _FakeKeychain())
+
+    captured_colab_bins: list[str] = []
+    from scripts.r33_colab.poller import poller as poller_mod
+
+    orig_poller_cls = poller_mod.ColabPoller
+
+    def _capture_poller(**kwargs):
+        captured_colab_bins.append(kwargs["runner_client"]._config.colab_bin)
+        captured_colab_bins.append(kwargs["cu_provider"]._colab_bin)
+        return orig_poller_cls(**kwargs)
+
+    monkeypatch.setattr(poller_mod, "ColabPoller", _capture_poller)
+
+    caplog.set_level(logging.WARNING)
+    state_path = tmp_path / "poller_state.json"
+    rc = poller_main(
+        [
+            "--once",
+            "--state-path",
+            str(state_path),
+            "--colab-bin",
+            "/Users/test/.local/bin/colab",
+        ]
+    )
+    assert rc == 0
+    assert captured_colab_bins == ["/Users/test/.local/bin/colab", "/Users/test/.local/bin/colab"]
+    assert "GitHub Projects parameters incomplete" in caplog.text
+    assert "runs_root not explicitly configured" in caplog.text
+    assert "C3 adapter preflight incomplete" in caplog.text
+
+
 def test_keychain_discord_notifier_redacts_payload_and_errors() -> None:
     fake_webhook = "https://discord.com/api/" + "webhooks/999888777/" + "syntheticHookPart_999"
     fake_bucket = "secret-models-bucket-demo"
@@ -430,8 +490,11 @@ def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets
     assert "__LOG_DIR__" in parsed["StandardOutPath"]
     assert "__LOG_DIR__" in parsed["StandardErrorPath"]
 
-    # Ensure zero secrets, tokens, webhooks, bucket URIs, or secret env vars in plist.
+    # F1: launchd PATH MUST include __HOME__/.local/bin so uv-installed `colab` CLI is found.
     env_vars = parsed.get("EnvironmentVariables", {})
+    assert "__HOME__/.local/bin" in env_vars.get("PATH", "").split(":")
+
+    # Ensure zero secrets, tokens, webhooks, bucket URIs, or secret env vars in plist.
     for key in env_vars:
         upper = key.upper()
         assert not any(tok in upper for tok in ("SECRET", "TOKEN", "TOTP", "WEBHOOK", "BUCKET", "PASSWORD", "KEY"))

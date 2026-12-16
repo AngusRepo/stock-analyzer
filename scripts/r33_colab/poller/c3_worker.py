@@ -1,7 +1,15 @@
-"""Detached subprocess entrypoint invoking C3 ``R33ColabRunner.run()``.
+"""Detached subprocess entrypoint invoking C3 ``R33ColabRunner.run()`` or ``reconnect()``.
 
-Spawned by ``DetachedC3RunnerAdapter.start_session`` with ``start_new_session=True`` so
-launchd's 5-minute poller exits never kill an active Colab run monitor.
+Spawned by ``DetachedC3RunnerAdapter`` with ``start_new_session=True`` so launchd's
+5-minute poller exits never kill an active Colab run monitor.
+
+Contract alignment with C3 (PR #682 ``scripts/r33_colab/runner/``):
+- ``GcsHeartbeatWriter(gcs_bucket, extra_secrets=tuple(extra_redact))`` (F1)
+- ``ColabTransport(colab_bin=colab_bin, extra_secrets_to_redact=tuple(extra_redact))`` (F1)
+- ``R33ColabRunner(config=config, transport=transport, heartbeat_writer=heartbeat_writer, on_alert=...)`` (F3)
+- ``runner.run(auth_grant=c3_grant, stage_items=stage_items, session_name=session_id)``
+- ``runner.reconnect(code_tar_sha256=code_tar_sha256, image_id=image_id)`` (F2)
+- ``resolve_required_oof_models_from_request(request_models_hint)`` (S2)
 """
 from __future__ import annotations
 
@@ -14,12 +22,16 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Callable, Sequence
+import threading
+from typing import Any, Callable, Mapping, Sequence
 
 from .c3_adapter import (
     ADAPTER_STATUS_SCHEMA_VERSION,
+    DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     atomic_write_json_0600,
+    default_pid_start_time,
     map_c3_status_to_poller_state,
+    resolve_colab_bin,
 )
 from .keychain import KeychainReader, MacOSKeychainReader
 from .redact import RedactingLogFilter, redact_sensitive_text
@@ -79,14 +91,25 @@ def _build_filtered_runner_config(
     return runner_config_cls(**filtered)
 
 
+def _load_existing_status(status_path: Path | None) -> dict[str, Any]:
+    if status_path is None or not status_path.exists():
+        return {}
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def execute_job_spec(
     job_spec_path: Path,
     *,
     runner_module_loader: Callable[[], Any] = _load_default_runner_module,
     keychain: KeychainReader | None = None,
     gcs_bucket_loader: Callable[[str], Any] | None = None,
+    transport_factory: Callable[[Any, str, tuple[str, ...]], Any] | None = None,
 ) -> int:
-    """Execute one C3 detached job spec and persist redacted terminal status."""
+    """Execute one C3 detached job spec (``run`` or ``reconnect``) and persist redacted status."""
     logger = logging.getLogger("scripts.r33_colab.poller.c3_worker")
     redacting_filter = RedactingLogFilter()
     logger.addFilter(redacting_filter)
@@ -100,6 +123,86 @@ def execute_job_spec(
     run_key = ""
     cohort_id = ""
     request_kind = ""
+    reconnect_attempts = 0
+    pid = os.getpid()
+    pid_started_at = default_pid_start_time(pid)
+
+    status_lock = threading.Lock()
+    stop_heartbeat = threading.Event()
+    terminal_written = {"flag": False}
+    alerts_list: list[dict[str, Any]] = []
+    recorded_alert_keys: set[tuple[str, str]] = set()
+
+    def _build_status_payload(
+        *,
+        status: str,
+        c3_status: str,
+        detail: str,
+        cu_used: float | None,
+    ) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        return {
+            "schema_version": ADAPTER_STATUS_SCHEMA_VERSION,
+            "session_id": session_id,
+            "run_key": run_key,
+            "cohort_id": cohort_id,
+            "request_kind": request_kind,
+            "status": status,
+            "c3_status": c3_status,
+            "pid": pid,
+            "pid_started_at": pid_started_at,
+            "worker_heartbeat_at": now_iso,
+            "reconnect_attempts": reconnect_attempts,
+            "alerts": list(alerts_list),
+            "cu_used": cu_used,
+            "detail": redact_sensitive_text(detail, bucket_names=bucket_names),
+            "updated_at": now_iso,
+        }
+
+    def _write_running_heartbeat(*, c3_status: str = "running", detail: str = "detached_c3_worker_running") -> None:
+        if status_path is None:
+            return
+        with status_lock:
+            if terminal_written["flag"]:
+                return
+            payload = _build_status_payload(
+                status="running",
+                c3_status=c3_status,
+                detail=detail,
+                cu_used=None,
+            )
+            atomic_write_json_0600(status_path, payload)
+
+    def _record_alert(event: Any, *, persist_running: bool) -> None:
+        raw_code = str(getattr(event, "code", "") or "runner_alert")
+        raw_msg = str(getattr(event, "message", "") or "")
+        raw_sess = str(getattr(event, "session_name", "") or session_id)
+        safe_code = redact_sensitive_text(raw_code, bucket_names=bucket_names)
+        safe_msg = redact_sensitive_text(raw_msg, bucket_names=bucket_names)
+        safe_sess = redact_sensitive_text(raw_sess, bucket_names=bucket_names)
+        dedupe_key = (safe_code, safe_msg)
+        with status_lock:
+            if not persist_running and dedupe_key in recorded_alert_keys:
+                return
+            next_seq = max((int(a.get("seq", 0)) for a in alerts_list), default=0) + 1
+            alerts_list.append(
+                {
+                    "seq": next_seq,
+                    "code": safe_code,
+                    "message": safe_msg,
+                    "session_name": safe_sess,
+                    "created_at": _utc_now_iso(),
+                }
+            )
+            recorded_alert_keys.add(dedupe_key)
+            if persist_running and status_path is not None and not terminal_written["flag"]:
+                payload = _build_status_payload(
+                    status="running",
+                    c3_status="running",
+                    detail=f"alert:{safe_code}",
+                    cu_used=None,
+                )
+                atomic_write_json_0600(status_path, payload)
 
     def _write_terminal(
         *,
@@ -108,33 +211,75 @@ def execute_job_spec(
         detail: str,
         cu_used: float | None = None,
     ) -> None:
+        stop_heartbeat.set()
         if status_path is None:
             return
-        safe_detail = redact_sensitive_text(detail, bucket_names=bucket_names)
-        payload = {
-            "schema_version": ADAPTER_STATUS_SCHEMA_VERSION,
-            "session_id": session_id,
-            "run_key": run_key,
-            "cohort_id": cohort_id,
-            "request_kind": request_kind,
-            "status": status,
-            "c3_status": c3_status,
-            "pid": os.getpid(),
-            "cu_used": cu_used,
-            "detail": safe_detail,
-            "updated_at": _utc_now_iso(),
-        }
-        atomic_write_json_0600(status_path, payload)
+        with status_lock:
+            terminal_written["flag"] = True
+            payload = _build_status_payload(
+                status=status,
+                c3_status=c3_status,
+                detail=detail,
+                cu_used=cu_used,
+            )
+            atomic_write_json_0600(status_path, payload)
 
+    hb_thread: threading.Thread | None = None
     try:
         spec = json.loads(Path(job_spec_path).read_text(encoding="utf-8"))
         if not isinstance(spec, dict):
             raise ValueError("c3_job_spec_not_object")
+        mode = str(spec.get("mode") or "run").strip().lower()
+        if mode not in {"run", "reconnect"}:
+            raise ValueError(f"c3_job_spec_invalid_mode:{mode!r}")
+
         session_id = str(spec["session_id"])
         run_key = str(spec["run_key"])
         cohort_id = str(spec["cohort_id"])
         request_kind = str(spec["request_kind"])
         status_path = Path(spec["status_path"])
+
+        # Preserve prior alerts and reconnect_attempts across reconnects so poller alert seq stays monotonic.
+        prior_status = _load_existing_status(status_path)
+        reconnect_attempts = int(prior_status.get("reconnect_attempts") or 0)
+        if isinstance(prior_status.get("alerts"), list):
+            for idx, item in enumerate(prior_status["alerts"], start=1):
+                if isinstance(item, Mapping):
+                    code = str(item.get("code") or "runner_alert")
+                    msg = str(item.get("message") or "")
+                    alerts_list.append(
+                        {
+                            "seq": int(item.get("seq", idx)),
+                            "code": code,
+                            "message": msg,
+                            "session_name": str(item.get("session_name") or session_id),
+                            "created_at": str(item.get("created_at") or ""),
+                        }
+                    )
+                    recorded_alert_keys.add((code, msg))
+
+        hb_interval = float(
+            spec.get("worker_heartbeat_interval_seconds")
+            or DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS
+        )
+        _write_running_heartbeat(
+            c3_status="reconnecting" if mode == "reconnect" else "running",
+            detail="detached_c3_worker_reconnecting" if mode == "reconnect" else "detached_c3_worker_running",
+        )
+        if hb_interval > 0:
+            def _heartbeat_loop() -> None:
+                while not stop_heartbeat.wait(hb_interval):
+                    try:
+                        _write_running_heartbeat()
+                    except Exception:
+                        pass
+
+            hb_thread = threading.Thread(
+                target=_heartbeat_loop,
+                name="r33-c3-worker-heartbeat",
+                daemon=True,
+            )
+            hb_thread.start()
 
         keychain_reader = keychain or MacOSKeychainReader()
         bucket_account = str(spec.get("bucket_keychain_account") or "").strip()
@@ -149,15 +294,10 @@ def execute_job_spec(
             redacting_filter.register_bucket(bucket_name)
 
         runner_mod = runner_module_loader()
-        auth_grant_cls = getattr(runner_mod, "AuthGrant")
         runner_config_cls = getattr(runner_mod, "RunnerConfig")
         runner_cls = getattr(runner_mod, "R33ColabRunner")
-        stage_item_cls = getattr(runner_mod, "StageItem")
         transport_cls = getattr(runner_mod, "ColabTransport")
         heartbeat_writer_cls = getattr(runner_mod, "GcsHeartbeatWriter", None)
-
-        grant_kwargs = dict(spec["c3_grant"])
-        c3_grant = auth_grant_cls(**grant_kwargs)
 
         extra_cfg = dict(spec.get("extra_runner_config") or {})
         extra_redact = list(extra_cfg.get("extra_secrets_to_redact") or ())
@@ -183,8 +323,26 @@ def execute_job_spec(
             "runs_root": Path(spec["runs_root"]),
             "extra_secrets_to_redact": tuple(extra_redact),
         }
+
+        # S2: Resolve cohort-specific required_families / required_challengers from request hint.
+        models_hint = spec.get("request_models_hint")
+        resolver = getattr(runner_mod, "resolve_required_oof_models_from_request", None)
+        if (
+            request_kind == "oof"
+            and callable(resolver)
+            and isinstance(models_hint, Mapping)
+            and models_hint
+            and "required_families" not in extra_cfg
+        ):
+            req_families, req_challengers = resolver(models_hint)
+            if req_families:
+                candidate_cfg["required_families"] = tuple(req_families)
+            if "required_challengers" not in extra_cfg:
+                candidate_cfg["required_challengers"] = tuple(req_challengers)
+
         config = _build_filtered_runner_config(runner_config_cls, candidate_cfg)
 
+        # F1: Exact C3 contract — GcsHeartbeatWriter(bucket, *, now_fn=None, extra_secrets=()).
         heartbeat_writer = None
         if bucket_name and heartbeat_writer_cls is not None:
             if gcs_bucket_loader is not None:
@@ -195,21 +353,55 @@ def execute_job_spec(
                 gcs_bucket = storage.Client().bucket(bucket_name)
             heartbeat_writer = heartbeat_writer_cls(
                 gcs_bucket,
+                extra_secrets=tuple(extra_redact),
+            )
+
+        # F1: Exact C3 contract — ColabTransport(colab_bin=..., extra_secrets_to_redact=...).
+        raw_colab_bin = str(spec.get("colab_bin") or "colab").strip() or "colab"
+        resolved_colab_bin = resolve_colab_bin(raw_colab_bin) or raw_colab_bin
+        if transport_factory is not None:
+            transport = transport_factory(transport_cls, resolved_colab_bin, tuple(extra_redact))
+        else:
+            transport = transport_cls(
+                colab_bin=resolved_colab_bin,
                 extra_secrets_to_redact=tuple(extra_redact),
             )
 
-        transport = transport_cls()
+        # F3: Forward live C3 AlertEvents into status.json.alerts while running.
+        def _on_alert(event: Any) -> None:
+            _record_alert(event, persist_running=True)
+
         runner = runner_cls(
             config=config,
             transport=transport,
             heartbeat_writer=heartbeat_writer,
+            on_alert=_on_alert,
         )
-        stage_items = _load_stage_items(spec.get("stage_items_manifest"), stage_item_cls)
-        result = runner.run(
-            auth_grant=c3_grant,
-            stage_items=stage_items,
-            session_name=session_id,
-        )
+
+        if mode == "reconnect":
+            code_tar_sha256 = str(spec.get("code_tar_sha256") or "").strip()
+            if not code_tar_sha256:
+                raise ValueError("c3_reconnect_code_tar_sha256_required")
+            image_id_raw = spec.get("image_id")
+            image_id = str(image_id_raw).strip() if image_id_raw else None
+            result = runner.reconnect(
+                code_tar_sha256=code_tar_sha256,
+                image_id=image_id,
+            )
+        else:
+            auth_grant_cls = getattr(runner_mod, "AuthGrant")
+            stage_item_cls = getattr(runner_mod, "StageItem")
+            grant_kwargs = dict(spec["c3_grant"])
+            c3_grant = auth_grant_cls(**grant_kwargs)
+            stage_items = _load_stage_items(spec.get("stage_items_manifest"), stage_item_cls)
+            result = runner.run(
+                auth_grant=c3_grant,
+                stage_items=stage_items,
+                session_name=session_id,
+            )
+
+        for res_alert in getattr(result, "alerts", ()) or ():
+            _record_alert(res_alert, persist_running=False)
 
         mapped_state = map_c3_status_to_poller_state(getattr(result, "status", "failed"))
         cu_summary = getattr(result, "cu_summary", None)
@@ -230,13 +422,23 @@ def execute_job_spec(
     except Exception as exc:
         safe_msg = redact_sensitive_text(str(exc), bucket_names=bucket_names)
         logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
+        # If reconnect discovered there is no active session recorded, treat as interrupted (ask Wei to resume).
+        terminal_status = (
+            "interrupted"
+            if "reconnect_no_active_session_recorded" in safe_msg
+            else "failed"
+        )
         _write_terminal(
-            status="failed",
+            status=terminal_status,
             c3_status="worker_exception",
             detail=f"{type(exc).__name__}:{safe_msg}",
             cu_used=None,
         )
         return 1
+    finally:
+        stop_heartbeat.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=1.0)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

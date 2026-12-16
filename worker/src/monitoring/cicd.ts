@@ -38,10 +38,11 @@ type GhRun = { id: number; head_sha: string; status: string; conclusion: string 
 type GhStep = { name: string; status: string; conclusion: string | null; started_at?: string | null; completed_at?: string | null }
 type GhJob = { name: string; status: string; conclusion: string | null; created_at?: string | null; started_at: string | null; completed_at: string | null; steps?: GhStep[] }
 
-type UnitId = 'worker' | 'pages' | 'monitoring' | 'controller' | 'gateway'
+type UnitId = 'worker' | 'pages' | 'monitoring' | 'controller' | 'jobs' | 'modal' | 'modal_research' | 'gateway'
 /** rechecksMain: the deploy step itself checks main again and exits 0 without deploying once main moved (Deploy Pages,
- * Rollout); Deploy Worker and Deploy monitoring Worker deploy whatever the job's tip check let through. */
-type UnitStep = { unit: UnitId; job: string; plan: string; step: (name: string) => boolean; rechecksMain?: boolean; noopWhen?: (job: GhJob) => boolean }
+ * Rollout); Deploy Worker and Deploy monitoring Worker deploy whatever the job's tip check let through.
+ * bundledWith: sub-units deployed inside another unit's Rollout step; excluded from classifyRun's deployed label list. */
+type UnitStep = { unit: UnitId; job: string; plan: string; step: (name: string) => boolean; rechecksMain?: boolean; noopWhen?: (job: GhJob) => boolean; bundledWith?: UnitId }
 type Workflow = { file: string; label: string; units: UnitStep[] }
 
 const named = (want: string) => (name: string) => name === want
@@ -53,6 +54,7 @@ const verifiedNothing = (job: GhJob) => {
   const took = ms(verify?.completed_at) - ms(verify?.started_at)
   return verify?.conclusion === 'success' && Number.isFinite(took) && took < NOOP_VERIFY_MAX_MS
 }
+const rolloutStep = (name: string) => name.startsWith('Rollout')
 /** Step names are what the workflow files use; monitoringCicd.test.ts reads the YAML to keep them in step. */
 export const DEPLOY_WORKFLOWS: Workflow[] = [
   { file: 'deploy-cloudflare.yml', label: 'Cloudflare', units: [
@@ -61,7 +63,10 @@ export const DEPLOY_WORKFLOWS: Workflow[] = [
     { unit: 'pages', job: 'cloudflare', plan: 'plan', step: named('Deploy Pages'), rechecksMain: true },
   ] },
   { file: 'deploy-controller.yml', label: 'Controller', units: [
-    { unit: 'controller', job: 'controller', plan: 'plan', step: (name) => name.startsWith('Rollout'), rechecksMain: true, noopWhen: verifiedNothing },
+    { unit: 'controller', job: 'controller', plan: 'plan', step: rolloutStep, rechecksMain: true, noopWhen: verifiedNothing },
+    { unit: 'jobs', job: 'controller', plan: 'plan', step: rolloutStep, rechecksMain: true, noopWhen: verifiedNothing, bundledWith: 'controller' },
+    { unit: 'modal', job: 'controller', plan: 'plan', step: rolloutStep, rechecksMain: true, noopWhen: verifiedNothing, bundledWith: 'controller' },
+    { unit: 'modal_research', job: 'controller', plan: 'plan', step: rolloutStep, rechecksMain: true, noopWhen: verifiedNothing, bundledWith: 'controller' },
     // Deploy gateway exits 0 with skipped=main-moved, and then Verify gateway is skipped.
     { unit: 'gateway', job: 'gateway', plan: 'gateway-plan', step: named('Deploy gateway'), noopWhen: (job) => stepOf(job, 'Verify gateway')?.conclusion === 'skipped' },
   ] },
@@ -78,7 +83,16 @@ export type RunResult = 'deployed' | 'nothing' | 'noop' | 'failure' | 'gate_bloc
 export type RunRow = { workflow: string; run_id: number; url: string; sha: string; event: string; created_at: string; finished_at: string | null
   result: RunResult; step: string | null; units: string; waited_min: number | null }
 
-const UNIT_LABELS: Record<UnitId, string> = { worker: 'Worker', pages: 'Pages', monitoring: '監控 Worker', controller: 'Controller', gateway: 'Gateway' }
+const UNIT_LABELS: Record<UnitId, string> = {
+  worker: 'Worker',
+  pages: 'Pages',
+  monitoring: '監控 Worker',
+  controller: 'Controller',
+  jobs: 'Cloud Run jobs（10）',
+  modal: 'Modal ML',
+  modal_research: 'Modal 策略挖掘',
+  gateway: 'Gateway',
+}
 const minutes = (fromIso: string | null | undefined, toMs: number): number | null => {
   const from = fromIso ? Date.parse(fromIso) : NaN
   return Number.isFinite(from) ? Math.max(0, Math.round((toMs - from) / 60_000)) : null
@@ -118,7 +132,7 @@ export function classifyRun(workflow: Workflow, run: GhRun, jobs: GhJob[], nowMs
   const base = { workflow: workflow.label, run_id: run.id, url: run.html_url, sha: short(run.head_sha) ?? '', event: run.event, created_at: run.created_at,
     finished_at: run.status === 'completed' ? run.updated_at : null, step: null as string | null, units: '', waited_min: null as number | null }
   const outcomes = workflow.units.map((unit) => ({ unit, ...unitOutcome(unit, jobs, later) }))
-  const units = outcomes.filter((o) => o.outcome === 'deployed').map((o) => UNIT_LABELS[o.unit.unit]).join('、')
+  const units = outcomes.filter((o) => o.outcome === 'deployed' && !o.unit.bundledWith).map((o) => UNIT_LABELS[o.unit.unit]).join('、')
   // controller and gateway each wait for production approval: one can wait while the other runs.
   const waitingJob = jobs.find((j) => j.status === 'waiting')
   if (waitingJob) return { ...base, result: 'waiting', step: waitingJob.name, units, waited_min: minutes(waitingJob.started_at ?? waitingJob.created_at ?? run.created_at, nowMs) }
@@ -212,6 +226,14 @@ async function readJson(io: CicdIo, url: string, timeoutMs: number): Promise<any
 }
 
 const SHA40 = /^[0-9a-f]{40}$/
+const SHA64 = /^[0-9a-f]{64}$/
+const CONSISTENCY_UNITS: readonly UnitId[] = ['jobs', 'modal', 'modal_research']
+const MODAL_APP_BY_UNIT: Record<'modal' | 'modal_research', string> = {
+  modal: 'stockvision-ml',
+  modal_research: 'stockvision-strategy-mining',
+}
+export const MODAL_SPLIT_NOTE = 'Modal 與 controller 不同版'
+
 /** Public provenance per unit (tools/deploy_units.py LIVE, tools/release/release.py); the monitoring Worker reads its own tag. */
 export const UNIT_SOURCES: { unit: UnitId; url?: string; timeoutMs: number; pick: (body: any) => { sha: unknown; at?: unknown } }[] = [
   { unit: 'worker', url: 'https://stockvision-worker.angus-solo-dev.workers.dev/api/health', timeoutMs: UNIT_TIMEOUT_MS,
@@ -224,7 +246,186 @@ export const UNIT_SOURCES: { unit: UnitId; url?: string; timeoutMs: number; pick
   { unit: 'gateway', timeoutMs: 0, pick: () => ({ sha: null }) },
 ]
 
-type LiveSha = { sha: string | null; at: string | null; read: 'ok' | 'unreadable' | 'unreported'; stale?: boolean; read_at?: number }
+/** Derived from controller /health origin (SPEC §2b: never hardcode a second controller URL). */
+export const CONTROLLER_CONSISTENCY_URL = `${new URL(UNIT_SOURCES.find((s) => s.unit === 'controller')!.url!).origin}/deploy/consistency`
+
+type ConsistencyJob = {
+  name?: unknown
+  source_sha_env?: unknown
+  source_sha_label?: unknown
+  image_digest?: unknown
+  updated_at?: unknown
+  read?: unknown
+  error?: unknown
+}
+type ConsistencyModal = {
+  app?: unknown
+  source_sha?: unknown
+  tree_sha?: unknown
+  read?: unknown
+  error?: unknown
+}
+type ConsistencyPayload = {
+  read_at?: unknown
+  controller?: { source_sha?: unknown }
+  jobs?: ConsistencyJob[]
+  modal?: ConsistencyModal[]
+  aligned?: unknown
+}
+type ConsistencyRead =
+  | { status: 'ok'; payload: ConsistencyPayload }
+  | { status: 'unreported' }
+  | { status: 'unreadable'; allowStaleMemo: boolean }
+
+type LiveSha = {
+  sha: string | null
+  at: string | null
+  read: 'ok' | 'unreadable' | 'unreported' | 'split'
+  note?: string | null
+  stale?: boolean
+  read_at?: number
+}
+
+async function readControllerConsistency(env: MonitoringEnv, io: CicdIo, slot: Slot): Promise<ConsistencyRead> {
+  const readToken = env.MONITORING_CONTROLLER_READ_TOKEN?.trim()
+  if (!readToken) return { status: 'unreported' }
+  try {
+    const response = await slot(() => io.fetch(CONTROLLER_CONSISTENCY_URL, {
+      headers: {
+        accept: 'application/json',
+        'user-agent': 'stockvision-monitoring',
+        'X-Monitoring-Read-Token': readToken,
+      },
+      signal: AbortSignal.timeout(CONTROLLER_TIMEOUT_MS),
+    }))
+    if (response.status === 503) return { status: 'unreported' }
+    if (response.status === 401) return { status: 'unreadable', allowStaleMemo: false }
+    if (!response.ok) return { status: 'unreadable', allowStaleMemo: true }
+    const body = await response.json() as ConsistencyPayload
+    if (!body || !Array.isArray(body.jobs) || !Array.isArray(body.modal)) {
+      return { status: 'unreadable', allowStaleMemo: true }
+    }
+    return { status: 'ok', payload: body }
+  } catch {
+    return { status: 'unreadable', allowStaleMemo: true }
+  }
+}
+
+async function memoizeUnitLive(env: MonitoringEnv, unit: UnitId, live: LiveSha, slot: Slot, nowMs: number, allowStaleMemo: boolean): Promise<LiveSha> {
+  if (!env.MEMO) return live
+  const key = `cicd-live-v1|${unit}`
+  const last = (await slot(() => env.MEMO!.get<{ value: LiveSha }>(key)))?.value
+  if (live.read === 'ok') {
+    if (last?.sha !== live.sha || last?.at !== live.at || !(nowMs - (last?.read_at ?? 0) < LIVE_MEMO_REFRESH_MS)) {
+      await slot(() => env.MEMO!.put(key, { value: { sha: live.sha, at: live.at, read: 'ok', read_at: nowMs } }, LIVE_MEMO_TTL_S))
+    }
+    return live
+  }
+  if (!allowStaleMemo || last?.read !== 'ok') return live
+  const { read_at: _readAt, ...reused } = last
+  return { ...reused, stale: true }
+}
+
+function deriveJobsLive(payload: ConsistencyPayload, controllerSha: string): LiveSha {
+  const jobs = Array.isArray(payload.jobs) ? payload.jobs : []
+  if (!jobs.length) return { sha: null, at: null, read: 'unreadable' }
+  const okJobs = jobs.filter((j) => j?.read === 'ok')
+  const unreadableNames = jobs
+    .filter((j) => j?.read !== 'ok')
+    .map((j) => (typeof j?.name === 'string' && j.name ? j.name : 'unknown'))
+
+  // Check digest consensus across readable jobs (majority digest = reference; ties flag all readable jobs).
+  const digestCounts = new Map<string, number>()
+  for (const j of okJobs) {
+    if (typeof j.image_digest === 'string' && SHA64.test(j.image_digest)) {
+      digestCounts.set(j.image_digest, (digestCounts.get(j.image_digest) ?? 0) + 1)
+    }
+  }
+  const sortedDigests = [...digestCounts.entries()].sort((a, b) => b[1] - a[1])
+  const majorityDigest = sortedDigests.length > 1 && sortedDigests[0][1] > sortedDigests[1][1] ? sortedDigests[0][0] : null
+  const hasDigestSplit = digestCounts.size > 1 || okJobs.some((j) => !(typeof j.image_digest === 'string' && SHA64.test(j.image_digest)))
+
+  const splitNames: string[] = []
+  let sampleSplitSha: string | null = null
+  for (const j of okJobs) {
+    const name = typeof j.name === 'string' && j.name ? j.name : 'unknown'
+    const envSha = typeof j.source_sha_env === 'string' && SHA40.test(j.source_sha_env) ? j.source_sha_env : null
+    const labelSha = typeof j.source_sha_label === 'string' && SHA40.test(j.source_sha_label) ? j.source_sha_label : null
+    const shaMismatch = envSha !== controllerSha || labelSha !== controllerSha
+    const digestMissing = !(typeof j.image_digest === 'string' && SHA64.test(j.image_digest))
+    const digestMismatch = hasDigestSplit && (digestMissing || (majorityDigest ? j.image_digest !== majorityDigest : true))
+    if (shaMismatch || digestMismatch) {
+      splitNames.push(name)
+      if (!sampleSplitSha) {
+        if (envSha && envSha !== controllerSha) sampleSplitSha = envSha
+        else if (labelSha && labelSha !== controllerSha) sampleSplitSha = labelSha
+      }
+    }
+  }
+  if (splitNames.length > 0) {
+    return { sha: sampleSplitSha, at: null, read: 'split', note: splitNames.join('、') }
+  }
+  if (unreadableNames.length > 0) {
+    return { sha: null, at: null, read: 'unreadable', note: unreadableNames.join('、') }
+  }
+  const updatedAts = okJobs
+    .map((j) => (typeof j.updated_at === 'string' && j.updated_at ? j.updated_at : null))
+    .filter((v): v is string => v !== null)
+    .sort()
+  return { sha: controllerSha, at: updatedAts.length ? updatedAts[updatedAts.length - 1] : null, read: 'ok' }
+}
+
+function deriveModalLive(payload: ConsistencyPayload, appName: string, controllerSha: string): LiveSha {
+  const entries = Array.isArray(payload.modal) ? payload.modal : []
+  const entry = entries.find((m) => m?.app === appName)
+  if (!entry || entry.read !== 'ok' || typeof entry.source_sha !== 'string' || !SHA40.test(entry.source_sha)) {
+    return { sha: null, at: null, read: 'unreadable' }
+  }
+  if (entry.source_sha !== controllerSha) {
+    return { sha: entry.source_sha, at: null, read: 'split', note: MODAL_SPLIT_NOTE }
+  }
+  return { sha: entry.source_sha, at: null, read: 'ok' }
+}
+
+async function resolveConsistencyUnits(
+  env: MonitoringEnv,
+  consistency: ConsistencyRead,
+  controllerLive: LiveSha,
+  slot: Slot,
+  nowMs: number,
+): Promise<Map<UnitId, LiveSha>> {
+  const out = new Map<UnitId, LiveSha>()
+  if (consistency.status === 'unreported') {
+    for (const unit of CONSISTENCY_UNITS) out.set(unit, { sha: null, at: null, read: 'unreported' })
+    return out
+  }
+  if (consistency.status === 'unreadable') {
+    const resolved = await Promise.all(
+      CONSISTENCY_UNITS.map((unit) => memoizeUnitLive(env, unit, { sha: null, at: null, read: 'unreadable' }, slot, nowMs, consistency.allowStaleMemo)),
+    )
+    CONSISTENCY_UNITS.forEach((unit, i) => out.set(unit, resolved[i]))
+    return out
+  }
+  // SPEC §2b: If controller /health itself is unreadable or stale, jobs/Modal MUST NOT be judged split or aligned.
+  const controllerFreshSha = controllerLive.read === 'ok' && !controllerLive.stale && controllerLive.sha ? controllerLive.sha : null
+  if (!controllerFreshSha) {
+    for (const unit of CONSISTENCY_UNITS) {
+      out.set(unit, { sha: null, at: null, read: 'unreadable' })
+    }
+    return out
+  }
+  const rawByUnit: Record<'jobs' | 'modal' | 'modal_research', LiveSha> = {
+    jobs: deriveJobsLive(consistency.payload, controllerFreshSha),
+    modal: deriveModalLive(consistency.payload, MODAL_APP_BY_UNIT.modal, controllerFreshSha),
+    modal_research: deriveModalLive(consistency.payload, MODAL_APP_BY_UNIT.modal_research, controllerFreshSha),
+  }
+  // Persist fresh ok reads to memo; do NOT mask live 200 split/unreadable with stale memo.
+  const memoized = await Promise.all(
+    CONSISTENCY_UNITS.map((unit) => memoizeUnitLive(env, unit, rawByUnit[unit as 'jobs' | 'modal' | 'modal_research'], slot, nowMs, false)),
+  )
+  CONSISTENCY_UNITS.forEach((unit, i) => out.set(unit, memoized[i]))
+  return out
+}
 async function liveSha(env: MonitoringEnv, io: CicdIo, source: (typeof UNIT_SOURCES)[number], slot: Slot): Promise<LiveSha> {
   if (source.unit === 'monitoring') {
     // A version made by `wrangler secret put` may carry no tag: then 讀不到 until the next deploy.
@@ -240,7 +441,7 @@ async function liveSha(env: MonitoringEnv, io: CicdIo, source: (typeof UNIT_SOUR
   }
 }
 
-export type UnitState = 'current' | 'no_change' | 'waiting' | 'deploying' | 'manual' | 'blocked' | 'no_run' | 'behind' | 'stale'
+export type UnitState = 'current' | 'no_change' | 'waiting' | 'deploying' | 'manual' | 'blocked' | 'no_run' | 'behind' | 'split' | 'stale'
   | 'unreadable' | 'github_error' | 'unreported' | 'unknown'
 export type UnitRow = { unit: string; live_sha: string | null; behind_commits: number | null; state: UnitState; note: string | null; deployed_at: string | null }
 type Classified = { run: GhRun; jobs: GhJob[] | null; row: RunRow; later: Later }
@@ -248,7 +449,7 @@ type Classified = { run: GhRun; jobs: GhJob[] | null; row: RunRow; later: Later 
 /** The unit against main by the latest push run for the main tip (a dispatch run deploys what it was asked to, so its
  * skipped steps say nothing about the unit). Only the unit's own failed step is 落後 (red). */
 export function judgeUnit(unit: UnitStep, live: LiveSha, main: { sha: string; at: string } | null, tipRuns: Classified[] | null, nowMs: number): { state: UnitState; note: string | null } {
-  if (live.read !== 'ok') return { state: live.read, note: null }
+  if (live.read !== 'ok') return { state: live.read, note: live.note ?? null }
   // A reused version may predate a rollout that just finished (a cold new revision): never judged 落後 or 一致 from it.
   if (live.stale) return { state: 'stale', note: STALE_LIVE_NOTE }
   if (!main) return { state: 'github_error', note: null }
@@ -263,7 +464,7 @@ export function judgeUnit(unit: UnitStep, live: LiveSha, main: { sha: string; at
   if (!jobs) return { state: 'github_error', note: null }
   if (row.result === 'waiting') return { state: 'waiting', note: row.step }
   if (row.result === 'running' || row.result === 'queued') return { state: 'deploying', note: row.step }
-  if (row.result === 'manual' && unit.unit === 'controller') return { state: 'manual', note: null }
+  if (row.result === 'manual' && (unit.unit === 'controller' || unit.bundledWith === 'controller')) return { state: 'manual', note: null }
   const { outcome, step } = unitOutcome(unit, jobs, later)
   if (outcome === 'failed') return { state: 'behind', note: step?.name ?? null }
   if (outcome === 'deployed') return { state: 'behind', note: '已部署但線上版本不是 main' }
@@ -300,17 +501,22 @@ export async function cicdReport(env: MonitoringEnv, nowMs: number, io: CicdIo):
   const unitSteps = DEPLOY_WORKFLOWS.flatMap((workflow) => workflow.units.map((unit) => ({ workflow, unit })))
   const slot = limiter(IO_CONCURRENCY)
   const livesRead = Promise.all(UNIT_SOURCES.map((source) => liveWithMemo(env, io, source, slot, nowMs)))
+  const consistencyRead = readControllerConsistency(env, io, slot)
   if (!env.GITHUB_ACTIONS_TOKEN) {
-    const lives = await livesRead
-    const liveBy = new Map(UNIT_SOURCES.map((source, i) => [source.unit, lives[i]]))
+    const [lives, consistency] = await Promise.all([livesRead, consistencyRead])
+    const liveBy = new Map<UnitId, LiveSha>(UNIT_SOURCES.map((source, i) => [source.unit, lives[i]]))
+    const consistencyUnits = await resolveConsistencyUnits(env, consistency, liveBy.get('controller')!, slot, nowMs)
+    for (const [u, l] of consistencyUnits) liveBy.set(u, l)
+    const units = unitSteps.map(({ unit }) => {
+      const live = liveBy.get(unit.unit)!
+      const state: UnitState = live.read !== 'ok' ? live.read : live.stale ? 'stale' : 'unknown'
+      return { unit: UNIT_LABELS[unit.unit], live_sha: short(live.sha), behind_commits: null, state,
+        note: live.note ?? (live.stale ? STALE_LIVE_NOTE : null), deployed_at: live.at }
+    })
     return { status: 'unconfigured', repo: CICD_REPO, errors: [], main: null, runs: [], waiting: [], gate: { rows: [], latest: null, red: null },
-      units: unitSteps.map(({ unit }) => {
-        const live = liveBy.get(unit.unit)!
-        return { unit: UNIT_LABELS[unit.unit], live_sha: short(live.sha), behind_commits: null, state: live.read !== 'ok' ? live.read : live.stale ? 'stale' : 'unknown',
-          note: live.stale ? STALE_LIVE_NOTE : null, deployed_at: live.at }
-      }),
+      units,
       runs_complete: false,
-      summary: { units_behind: null, waiting: null, max_wait_min: null, gate_latest: null, gate_red: null, failures: null, gate_blocked: null, noop: null, manual: null } }
+      summary: { units_behind: null, units_split: units.filter((u) => u.state === 'split').length, waiting: null, max_wait_min: null, gate_latest: null, gate_red: null, failures: null, gate_blocked: null, noop: null, manual: null } }
   }
   const gh = github(env, io, slot)
   const errors = new Set<string>()
@@ -344,8 +550,10 @@ export async function cicdReport(env: MonitoringEnv, nowMs: number, io: CicdIo):
       return { run, result }
     }))
   })
-  const [lives, main, perWorkflow, gateRuns] = await Promise.all([livesRead, mainRead, workflowsRead, gateRead])
-  const liveBy = new Map(UNIT_SOURCES.map((source, i) => [source.unit, lives[i]]))
+  const [lives, consistency, main, perWorkflow, gateRuns] = await Promise.all([livesRead, consistencyRead, mainRead, workflowsRead, gateRead])
+  const liveBy = new Map<UnitId, LiveSha>(UNIT_SOURCES.map((source, i) => [source.unit, lives[i]]))
+  const consistencyUnits = await resolveConsistencyUnits(env, consistency, liveBy.get('controller')!, slot, nowMs)
+  for (const [u, l] of consistencyUnits) liveBy.set(u, l)
 
   const units = await Promise.all(unitSteps.map(async ({ workflow, unit }): Promise<UnitRow> => {
     const live = liveBy.get(unit.unit)!
@@ -380,6 +588,7 @@ export async function cicdReport(env: MonitoringEnv, nowMs: number, io: CicdIo):
     gate: { rows: gateRows, latest: gateLatest, red: gateRows.filter((row) => row.result === 'failure').length },
     summary: {
       units_behind: units.filter((u) => u.state === 'behind').length,
+      units_split: units.filter((u) => u.state === 'split').length,
       waiting: waiting.length,
       max_wait_min: waiting.length ? Math.max(...waiting.map((row) => row.waited_min ?? 0)) : 0,
       gate_latest: gateLatest,

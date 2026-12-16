@@ -14,6 +14,8 @@ export const CICD_GATE_LIMIT = 10
 const GITHUB_TIMEOUT_MS = 8_000
 /** ml-controller can take ~35 s to start cold (tools/release/release.py); the route stays cached either way. */
 const CONTROLLER_TIMEOUT_MS = 25_000
+/** /deploy/consistency waits up to 25 s for Modal cold start (board#706); give 5 s headroom so clean Modal TimeoutError JSON is received. */
+const CONTROLLER_CONSISTENCY_TIMEOUT_MS = 30_000
 const UNIT_TIMEOUT_MS = 8_000
 /** A Worker invocation holds at most 6 open connections (KV included): every fetch and KV call here shares these slots,
  * and each timeout starts once its slot opens. */
@@ -296,7 +298,7 @@ async function readControllerConsistency(env: MonitoringEnv, io: CicdIo, slot: S
         'user-agent': 'stockvision-monitoring',
         'X-Monitoring-Read-Token': readToken,
       },
-      signal: AbortSignal.timeout(CONTROLLER_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CONTROLLER_CONSISTENCY_TIMEOUT_MS),
     }))
     if (response.status === 503) return { status: 'unreported' }
     if (response.status === 401) return { status: 'unreadable', allowStaleMemo: false }

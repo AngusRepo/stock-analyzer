@@ -5,12 +5,15 @@ Implements SPEC §2a (board#217 OBS-DEPLOY):
   - Cloud Run application jobs: single source of truth from tools/application_job_inventory.py
     (read concurrently via ThreadPoolExecutor(max_workers=4), 8 s per-job RPC timeout).
   - Modal apps: stockvision-ml & stockvision-strategy-mining deployment_provenance read
-    concurrently with jobs via asyncio.wait_for(..., timeout=20.0), reusing
+    concurrently with jobs via asyncio.wait_for(..., timeout=25.0), reusing
     services.pipeline_runtime_preflight.validate_modal_provenance schema validation.
+    Successful Modal provenance reads are cached per app for 1800 s (30 min, board#706)
+    so 5-minute snapshot refreshes do not re-invoke Modal cold starts.
   - Strict sanitization: image_digest exposes ONLY the 64-hex sha256 digest (never registry
     path/project id), latest_execution.id exposes ONLY the final path segment, and error
     exposes ONLY type(exc).__name__ (never str(exc)).
-  - Process-level 300 s cache with per-event-loop lock to prevent stampedes.
+  - Process-level 300 s snapshot cache (jobs) + 1800 s per-app Modal cache with
+    per-event-loop lock to prevent stampedes.
 """
 from __future__ import annotations
 
@@ -30,10 +33,11 @@ import weakref
 from services.pipeline_runtime_preflight import validate_modal_provenance
 
 CACHE_TTL_SECONDS = 300.0
+MODAL_CACHE_TTL_SECONDS = 1800.0
 JOB_READ_TIMEOUT_SECONDS = 8.0
 JOB_BATCH_DEADLINE_SECONDS = 20.0
 JOB_MAX_WORKERS = 4
-MODAL_PROVENANCE_TIMEOUT_SECONDS = 20.0
+MODAL_PROVENANCE_TIMEOUT_SECONDS = 25.0
 MODAL_APPS: tuple[str, ...] = (
     "stockvision-ml",
     "stockvision-strategy-mining",
@@ -45,14 +49,16 @@ _SHORT_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_STATUS_RE = re.compile(r"^[A-Z0-9_]+$")
 
 _CACHE_ENTRY: tuple[dt.datetime, dict[str, Any]] | None = None
+_MODAL_APP_CACHE: dict[str, tuple[dt.datetime, dict[str, Any]]] = {}
 _LOOP_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _INVENTORY_MODULE: Any = None
 
 
 def clear_cache() -> None:
-    """Clear the process-level consistency snapshot cache (for tests)."""
+    """Clear the process-level snapshot and Modal provenance caches (for tests)."""
     global _CACHE_ENTRY
     _CACHE_ENTRY = None
+    _MODAL_APP_CACHE.clear()
 
 
 def _get_loop_lock() -> asyncio.Lock:
@@ -393,8 +399,9 @@ async def async_snapshot(
     per_job_timeout: float = JOB_READ_TIMEOUT_SECONDS,
     job_batch_deadline: float = JOB_BATCH_DEADLINE_SECONDS,
     modal_timeout: float = MODAL_PROVENANCE_TIMEOUT_SECONDS,
+    modal_cache_ttl: float = MODAL_CACHE_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Return cached (300 s TTL) or freshly read deployment consistency snapshot."""
+    """Return cached (300 s jobs / 1800 s Modal TTL) or freshly read consistency snapshot."""
     global _CACHE_ENTRY
 
     current_now = _normalize_now(now)
@@ -424,16 +431,51 @@ async def async_snapshot(
             per_job_timeout=per_job_timeout,
             batch_deadline=job_batch_deadline,
         )
+
+        cached_modal_by_app: dict[str, dict[str, Any]] = {}
+        apps_to_fetch: list[str] = []
+        for app_name in MODAL_APPS:
+            cached_modal = None if force_refresh else _MODAL_APP_CACHE.get(app_name)
+            if cached_modal is not None:
+                m_cached_at, m_entry = cached_modal
+                m_elapsed = (current_now - m_cached_at).total_seconds()
+                if (
+                    0.0 <= m_elapsed < modal_cache_ttl
+                    and ctrl_sha is not None
+                    and m_entry.get("source_sha") == ctrl_sha
+                ):
+                    cached_modal_by_app[app_name] = copy.deepcopy(m_entry)
+                    continue
+            apps_to_fetch.append(app_name)
+
         modal_tasks = [
             _read_modal_app(app_name, modal_reader=modal_reader, timeout=modal_timeout)
-            for app_name in MODAL_APPS
+            for app_name in apps_to_fetch
         ]
         gathered = await asyncio.gather(jobs_task, *modal_tasks)
         jobs_list: list[dict[str, Any]] = gathered[0]
-        modal_list: list[dict[str, Any]] = list(gathered[1:])
+        read_at_iso = _format_utc_iso(current_now)
+        fetched_modal_by_app: dict[str, dict[str, Any]] = {}
+        for app_name, entry in zip(apps_to_fetch, gathered[1:]):
+            entry_with_ts = dict(entry)
+            entry_with_ts["read_at"] = read_at_iso
+            fetched_modal_by_app[app_name] = entry_with_ts
+            # Only cache Modal provenance for 30 m when aligned with controller SHA (PR #668 CR F1):
+            # prevents pinning a transient pre-rollout strategy-mining SHA for 30 m after cutover.
+            if (
+                entry_with_ts.get("read") == "ok"
+                and ctrl_sha is not None
+                and entry_with_ts.get("source_sha") == ctrl_sha
+            ):
+                _MODAL_APP_CACHE[app_name] = (current_now, copy.deepcopy(entry_with_ts))
+
+        modal_list: list[dict[str, Any]] = [
+            cached_modal_by_app[app_name] if app_name in cached_modal_by_app else fetched_modal_by_app[app_name]
+            for app_name in MODAL_APPS
+        ]
 
         payload: dict[str, Any] = {
-            "read_at": _format_utc_iso(current_now),
+            "read_at": read_at_iso,
             "controller": {"source_sha": ctrl_sha},
             "jobs": jobs_list,
             "modal": modal_list,

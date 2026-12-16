@@ -4733,7 +4733,15 @@ def materialize_canonical_to_d1(
                 "rebased_total, repaired_count, remaining_count, "
                 "repair_statements, remaining_statements_estimate, "
                 "anchor_dates_json, kbreak_dates_json, repaired_symbols_json"
-                ") VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET "
+                "event_id=excluded.event_id, business_date=excluded.business_date, "
+                "window_start=excluded.window_start, status='planned', "
+                "rebased_total=excluded.rebased_total, repaired_count=excluded.repaired_count, "
+                "remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, "
+                "remaining_statements_estimate=excluded.remaining_statements_estimate, "
+                "anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, "
+                "repaired_symbols_json=excluded.repaired_symbols_json, applied_at=NULL",
                 [
                     manifest["run_id"],
                     adjusted_rebase.get("event_id") or manifest["run_id"],

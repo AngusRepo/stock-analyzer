@@ -12,6 +12,8 @@ import {
   isStatusStaleForRebaseLedger,
   loadPendingRebaseRepairLedgers,
   markCompletedRebaseRepairLedgers,
+  materializePriceHorizonLabels,
+  materializeStrategyMultiHorizonPriceLabels,
   planPriceHorizonWork,
   type RebaseRepairLedgerEntry,
 } from './priceHorizonProjection'
@@ -370,7 +372,210 @@ void (async () => {
   })
   assert.equal(await verifyPostVerifyLabelEvidence(readOnlyEnv, proof), true)
   sql.close()
-  console.log('priceHorizonProjection rebase stale + evidence tests passed')
+
+  // 4. Card #672 r2 (T6): loadPendingRebaseRepairLedgers returns [] when table is absent (pre-migration fallback)
+  {
+    const bareSql = new DatabaseSync(':memory:')
+    const bareDb: any = {
+      prepare(query: string) {
+        let values: any[] = []
+        const st: any = {
+          bind(...args: any[]) { values = args; return st },
+          async all() { return { success: true, results: bareSql.prepare(query).all(...values) } },
+        }
+        return st
+      },
+    }
+    assert.deepEqual(await loadPendingRebaseRepairLedgers(bareDb, '2026-12-08'), [])
+    bareSql.close()
+  }
+
+  // 5. Card #672 r2 (CR §9 / T8): real v1 + v2 materializePriceHorizonLabels / materializeStrategyMultiHorizonPriceLabels
+  //    integration test where h=10 has 10 stale keys (> REBASE_STALE_V2_MAX_DATES_PER_HORIZON=8 cap):
+  //    Day 1: v1 stale=5/processed=5, v2 stale=18/processed=16 (stale > processed) -> labels_done_at stays NULL.
+  //    Day 2: v1 stale=0/processed=0, v2 stale=2/processed=2 (stale == processed) -> labels_done_at is written.
+  {
+    const domains = ['core', 'market', 'learning', 'ops'] as const
+    const dbs: Record<string, DatabaseSync> = {}
+    const wrap = (sqliteDb: DatabaseSync): any => ({
+      prepare(query: string) {
+        let values: any[] = []
+        const st: any = {
+          bind(...args: any[]) { values = args; return st },
+          async all() { return { success: true, results: sqliteDb.prepare(query).all(...values) } },
+          async first() { return sqliteDb.prepare(query).get(...values) ?? null },
+          async run() {
+            const r = sqliteDb.prepare(query).run(...values)
+            return { success: true, meta: { changes: Number(r.changes) } }
+          },
+        }
+        return st
+      },
+      async batch(statements: any[]) {
+        const out = []
+        for (const s of statements) out.push(await s.run())
+        return out
+      },
+    })
+    const bindings: Record<string, any> = {}
+    for (const domain of domains) {
+      const s = new DatabaseSync(':memory:')
+      s.exec(readFileSync(new URL(`../../domain-schemas/${domain}.sql`, import.meta.url), 'utf8'))
+      dbs[domain] = s
+      bindings[`${domain.toUpperCase()}_DB`] = wrap(s)
+    }
+    const env: any = {
+      DB: bindings.CORE_DB,
+      ...bindings,
+      MULTI_D1_ACTIVE_DOMAINS: domains.join(','),
+      MULTI_D1_STRICT: 'true',
+    }
+
+    // Seed 25 consecutive weekday sessions from 2026-11-02 to 2026-12-04.
+    const sessions: string[] = []
+    for (let d = new Date('2026-11-02T00:00:00Z'); sessions.length < 25; d.setUTCDate(d.getUTCDate() + 1)) {
+      const dow = d.getUTCDay()
+      if (dow === 0 || dow === 6) continue
+      sessions.push(d.toISOString().slice(0, 10))
+    }
+    // Break on session index 15 (2026-11-23):
+    // For horizon h, signal s has entry = sessions[i+1], exit = sessions[i+h].
+    // entry < sessions[15] <= exit <=> i+1 < 15 <= i+h <=> 15 - h <= i <= 13:
+    //   h=3  -> i in [12..13] (2 stale)
+    //   h=5  -> i in [10..13] (4 stale)
+    //   h=10 -> i in [5..13]  (9 stale > cap 8!)
+    //   total v2 stale = 2 + 4 + 9 = 15, Day 1 processed = 2 + 4 + 8 = 14 (< 15!), Day 2 remaining = 1!
+    const breakDate = sessions[15]
+    const lastSession = sessions[sessions.length - 1]
+
+    // Seed 100 stocks in core + market so verifiedCanonicalSessions (>= 100/day) passes; candidate stock_id=1 ('2330').
+    dbs.core.exec('BEGIN')
+    for (let id = 1; id <= 100; id += 1) {
+      const sym = id === 1 ? '2330' : String(3000 + id)
+      dbs.core.prepare('INSERT INTO stocks (id, symbol, name, market) VALUES (?, ?, ?, ?)').run(id, sym, sym, 'TWSE')
+    }
+    dbs.core.exec('COMMIT')
+
+    dbs.market.exec('BEGIN')
+    const insSession = dbs.market.prepare(
+      "INSERT INTO finlab_source_sessions_v1 (session_date, source_run_id, positive_close_count, source_checksum, observed_at) VALUES (?, 'finlab-seed', 100, 'chk', ?)",
+    )
+    const insLegacy = dbs.market.prepare('INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume) VALUES (?, ?, 100, 102, 99, 101, 202, 1000)')
+    const insCanon = dbs.market.prepare(
+      "INSERT INTO canonical_market_daily (stock_id, date, source, open, high, low, close, adj_close, volume, as_of_date, lineage_json) VALUES (?, ?, 'finlab.price', 100, 102, 99, 101, 202, 1000, ?, '{}')",
+    )
+    const insBreadth = dbs.market.prepare(
+      'INSERT INTO market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, limit_down_count) VALUES (?, 50, 40, 10, 0.5, 100, 0)',
+    )
+    for (const dt of sessions) {
+      insSession.run(dt, `${dt}T13:00:00Z`)
+      insBreadth.run(dt)
+      for (let id = 1; id <= 100; id += 1) {
+        const sym = id === 1 ? '2330' : String(3000 + id)
+        insLegacy.run(id, dt)
+        insCanon.run(sym, dt, dt)
+      }
+    }
+    dbs.market.exec('COMMIT')
+
+    // Seed predictions + already-complete status rows (updated_at before ledger marked_at) for all mature signal dates.
+    const oldUpdatedAt = '2026-11-20 00:00:00'
+    dbs.learning.exec('BEGIN')
+    dbs.ops.exec('BEGIN')
+    for (let i = 0; i < sessions.length; i += 1) {
+      const sig = sessions[i]
+      dbs.learning.prepare(
+        "INSERT INTO predictions (stock_id, model_name, generated_at, prediction_date, horizon, trade_signal) VALUES (1, 'ensemble', ?, ?, 5, 'buy')",
+      ).run(`${sig} 08:00:00`, sig)
+      if (i + 5 < sessions.length) {
+        dbs.ops.prepare(`
+          INSERT INTO price_horizon_projection_status (
+            signal_date, entry_date, exit_date, candidate_count, materialized_count,
+            rejected_count, status, source, projection_version, updated_at
+          ) VALUES (?, ?, ?, 1, 1, 0, 'success', ?, ?, ?)
+        `).run(sig, sessions[i + 1], sessions[i + 5], PRICE_HORIZON_SOURCE, PRICE_HORIZON_PROJECTION_VERSION, oldUpdatedAt)
+      }
+      for (const h of [3, 5, 10]) {
+        if (i + h < sessions.length) {
+          dbs.ops.prepare(`
+            INSERT INTO price_horizon_projection_status_v2 (
+              signal_date, horizon_days, entry_date, exit_date, candidate_count, materialized_count,
+              rejected_count, status, source, projection_version, updated_at
+            ) VALUES (?, ?, ?, ?, 1, 1, 0, 'success', ?, ?, ?)
+          `).run(sig, h, sessions[i + 1], sessions[i + h], PRICE_HORIZON_SOURCE, STRATEGY_MULTI_HORIZON_PROJECTION_VERSION, oldUpdatedAt)
+        }
+      }
+    }
+    dbs.ops.prepare(`
+      INSERT INTO canonical_adjusted_rebase_repairs_v1 (
+        run_id, event_id, business_date, window_start, status,
+        rebased_total, repaired_count, remaining_count,
+        repair_statements, remaining_statements_estimate,
+        anchor_dates_json, kbreak_dates_json, repaired_symbols_json, applied_at
+      ) VALUES ('run-v2-e2e', 'evt-v2-e2e', ?, ?, 'applied', 1, 1, 0, 100, 0, '[]', ?, '["2330"]', '2026-12-01 00:00:00')
+    `).run(lastSession, sessions[14], JSON.stringify([breakDate]))
+    dbs.learning.exec('COMMIT')
+    dbs.ops.exec('COMMIT')
+
+    // Day 1: real v1 + v2 materialize with rebaseStale -> h=10 capped at 8/9 -> stale (15) > processed (14) -> NOT done!
+    const ledgersDay1 = await loadPendingRebaseRepairLedgers(bindings.OPS_DB, lastSession)
+    assert.deepEqual(ledgersDay1.map((l) => l.runId), ['run-v2-e2e'])
+    const v1Day1 = await materializePriceHorizonLabels(env, {
+      endDate: lastSession,
+      outcomeAsOfDate: lastSession,
+      maxSignalDates: 60,
+      maxProcessDates: 8,
+      rebaseStale: { ledgers: ledgersDay1, maxStaleDates: REBASE_STALE_V1_MAX_DATES },
+    })
+    const v2Day1 = await materializeStrategyMultiHorizonPriceLabels(env, {
+      endDate: lastSession,
+      outcomeAsOfDate: lastSession,
+      maxSignalDates: 60,
+      maxProcessDates: 3,
+      rebaseStale: { ledgers: ledgersDay1, maxStaleDates: REBASE_STALE_V2_MAX_DATES_PER_HORIZON },
+    })
+    assert.deepEqual(v1Day1.rebaseStaleByLedger?.['run-v2-e2e'], { stale: 4, processed: 4 })
+    assert.deepEqual(v2Day1.rebaseStaleByLedger?.['run-v2-e2e'], { stale: 15, processed: 14 })
+    assert.ok(v2Day1.rebaseStaleByLedger!['run-v2-e2e'].stale > v2Day1.rebaseStaleByLedger!['run-v2-e2e'].processed)
+    const doneDay1 = await markCompletedRebaseRepairLedgers(bindings.OPS_DB, ledgersDay1, [
+      v1Day1.rebaseStaleByLedger,
+      v2Day1.rebaseStaleByLedger,
+    ])
+    assert.equal(doneDay1, 0)
+    const rowAfterDay1: any = dbs.ops.prepare("SELECT labels_done_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-v2-e2e'").get()
+    assert.equal(rowAfterDay1.labels_done_at, null)
+
+    // Day 2: remaining 1 h=10 stale key is processed -> stale (1) == processed (1) -> labels_done_at written!
+    const ledgersDay2 = await loadPendingRebaseRepairLedgers(bindings.OPS_DB, lastSession)
+    assert.deepEqual(ledgersDay2.map((l) => l.runId), ['run-v2-e2e'])
+    const v1Day2 = await materializePriceHorizonLabels(env, {
+      endDate: lastSession,
+      outcomeAsOfDate: lastSession,
+      maxSignalDates: 60,
+      maxProcessDates: 8,
+      rebaseStale: { ledgers: ledgersDay2, maxStaleDates: REBASE_STALE_V1_MAX_DATES },
+    })
+    const v2Day2 = await materializeStrategyMultiHorizonPriceLabels(env, {
+      endDate: lastSession,
+      outcomeAsOfDate: lastSession,
+      maxSignalDates: 60,
+      maxProcessDates: 3,
+      rebaseStale: { ledgers: ledgersDay2, maxStaleDates: REBASE_STALE_V2_MAX_DATES_PER_HORIZON },
+    })
+    assert.deepEqual(v1Day2.rebaseStaleByLedger?.['run-v2-e2e'], { stale: 0, processed: 0 })
+    assert.deepEqual(v2Day2.rebaseStaleByLedger?.['run-v2-e2e'], { stale: 1, processed: 1 })
+    const doneDay2 = await markCompletedRebaseRepairLedgers(bindings.OPS_DB, ledgersDay2, [
+      v1Day2.rebaseStaleByLedger,
+      v2Day2.rebaseStaleByLedger,
+    ])
+    assert.equal(doneDay2, 1)
+    const rowAfterDay2: any = dbs.ops.prepare("SELECT labels_done_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-v2-e2e'").get()
+    assert.ok(rowAfterDay2.labels_done_at)
+
+    for (const s of Object.values(dbs)) s.close()
+  }
+
+  console.log('priceHorizonProjection rebase stale + v1/v2 e2e + evidence tests passed')
 })().catch((error) => {
   console.error(error)
   process.exit(1)

@@ -1884,6 +1884,111 @@ def test_kbreak_detection_finds_vendor_correction_and_seam_and_matches_ts_lookba
     assert tool.ADJUSTED_REBASE_KBREAK_LOOKBACK_DAYS >= ts_lookback + 14
 
 
+def test_partial_batching_enforces_strict_ascending_prefix_without_skipping_large_stock(monkeypatch, tmp_path):
+    """Card #672 r2 (M2): ascending stock_id prefix stops when the next stock exceeds budget instead of skipping it."""
+    tool = _load_tool_module()
+    monkeypatch.setattr(tool, "ADJUSTED_REBASE_MAX_STATEMENTS", 4)
+    monkeypatch.setattr(tool, "start_date_for_years", lambda _years: "2026-09-01")
+    # 1101 has 1 pre-window date (cost 2), 2330 has 2 pre-window dates (cost 4), 2357 has 1 pre-window date (cost 2).
+    # With cap=4: 1101 fits (2<=4), 2330 does not (2+4=6>4) -> must stop and NOT skip 2330 to grab 2357.
+    dates = pd.to_datetime(["2026-09-23", "2026-09-24"])
+    frames = {}
+    for field, val in (("close", 100.0), ("open", 99.0), ("high", 101.0), ("low", 98.0)):
+        df = pd.DataFrame({
+            "1101": [float("nan"), val],
+            "2330": [val, val],
+            "2357": [float("nan"), val],
+        }, index=dates)
+        frames[field] = df
+    frames["adj_close"] = frames["close"] * 2.0
+    frames["adj_open"] = frames["open"] * 2.0
+    frames = {f: tool.normalize_wide_index(df) for f, df in frames.items()}
+    tool.write_adjusted_price_vintage(frames, run_dir=tmp_path, years=3, end_date="2026-09-30")
+
+    anchor = [
+        {"stock_id": "1101", "date": "2026-09-24", "adj_close": 100.0},
+        {"stock_id": "2330", "date": "2026-09-24", "adj_close": 100.0},
+        {"stock_id": "2357", "date": "2026-09-24", "adj_close": 100.0},
+    ]
+    receipt, stmts = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "run-prefix"},
+        start_date="2026-09-29", end_date="2026-09-30",
+        query=_reader(anchor, ids={"1101": 1, "2330": 8, "2357": 77}),
+    )
+    assert receipt["status"] == "checked_partial"
+    assert receipt["rebased_total"] == 3
+    assert receipt["repaired_symbols"] == ["1101"]
+    assert receipt["remaining_count"] == 2
+    assert len(stmts) == 2
+
+
+def test_same_run_id_retry_upserts_ledger_after_write_failed(monkeypatch, tmp_path):
+    """Card #672 r2 (SA #4): retrying materialize_canonical_to_d1 with the same run_id after write_failed
+    updates the ledger row via ON CONFLICT(run_id) DO UPDATE instead of colliding on PK."""
+    import sqlite3
+
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, "
+        "adj_open REAL, adj_high REAL, adj_low REAL, adj_close REAL, lineage_json TEXT)"
+    )
+    db.execute("CREATE TABLE stock_prices (stock_id INTEGER, date TEXT, adj_close REAL)")
+    db.execute("CREATE TABLE stocks (id INTEGER, symbol TEXT)")
+    db.execute("INSERT INTO stocks VALUES (77, '2357')")
+    db.execute("INSERT INTO canonical_market_daily VALUES ('2357', '2026-09-24', 'finlab.price', 0, 0, 0, 100.0, '{}')")
+    db.execute("INSERT INTO stock_prices VALUES (77, '2026-09-24', 100.0)")
+    db.execute(
+        "CREATE TABLE canonical_adjusted_rebase_repairs_v1 ("
+        "run_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, business_date TEXT NOT NULL, window_start TEXT NOT NULL, "
+        "status TEXT NOT NULL, rebased_total INTEGER NOT NULL, repaired_count INTEGER NOT NULL, "
+        "remaining_count INTEGER NOT NULL, repair_statements INTEGER NOT NULL, "
+        "remaining_statements_estimate INTEGER NOT NULL, anchor_dates_json TEXT NOT NULL, "
+        "kbreak_dates_json TEXT NOT NULL, repaired_symbols_json TEXT NOT NULL, "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, applied_at TEXT, event_closed_at TEXT, labels_done_at TEXT)"
+    )
+    db.execute("CREATE TABLE system_logs (level TEXT, cron_name TEXT, message TEXT, meta TEXT, created_at TEXT)")
+
+    fail_market = {"flag": True}
+
+    def db_query(sql, params=None, *, domain=None):
+        return [dict(r) for r in db.execute(sql, list(params or [])).fetchall()]
+
+    def db_batch(statements, *args, **kwargs):
+        if fail_market["flag"] and kwargs.get("domain") == "market" and any(s.startswith("UPDATE") for s, _ in statements):
+            raise RuntimeError("transient market 503")
+        for sql, params in statements:
+            db.execute(sql, list(params))
+        n = len(statements)
+        return {"total": n, "success_count": n, "error_count": 0, "changes_total": n}
+
+    monkeypatch.setattr(tool, "d1_query", db_query)
+    monkeypatch.setattr(tool, "market_domain_active", lambda: True)
+    monkeypatch.setattr(tool, "ops_d1_batch_execute", db_batch)
+    monkeypatch.setattr(tool, "d1_batch_execute", db_batch)
+    monkeypatch.setattr(tool, "controller_d1_batch_execute", db_batch)
+    monkeypatch.setattr(tool, "partition_finlab_canonical_statements", lambda _all: ([], [], []))
+
+    manifest = {"run_id": "run-retry-same-id", "artifact_root": str(tmp_path), "generated_at": "2026-09-30T13:00:00Z"}
+    first = tool.materialize_canonical_to_d1(
+        manifest, start_date="2026-09-29", end_date="2026-09-30", datasets=["canonical_market_daily"]
+    )
+    assert first["adjusted_rebase"]["status"] == "repair_write_failed"
+    row1 = db_query("SELECT status, applied_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'")[0]
+    assert row1["status"] == "write_failed" and row1["applied_at"] is None
+
+    # Retry with the exact same run_id after market recovers -> must succeed without UNIQUE PK failure.
+    fail_market["flag"] = False
+    second = tool.materialize_canonical_to_d1(
+        manifest, start_date="2026-09-29", end_date="2026-09-30", datasets=["canonical_market_daily"]
+    )
+    assert second["adjusted_rebase"]["status"] == "checked"
+    row2 = db_query("SELECT status, applied_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'")[0]
+    assert row2["status"] == "applied" and row2["applied_at"] is not None
+
+
 def test_identity_lookup_is_chunked_under_the_d1_parameter_limit(monkeypatch, tmp_path):
     tool = _load_tool_module()
     _sealed_vintage(tool, tmp_path, monkeypatch)

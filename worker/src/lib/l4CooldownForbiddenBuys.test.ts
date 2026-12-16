@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   COOLDOWN_DAYS,
@@ -79,7 +80,7 @@ print(json.dumps({'weights': res['weights'], 'cash_weight': res['cash_weight']})
     encoding: 'utf8',
     env: {
       ...process.env,
-      PYTHONPATH: [ML_CONTROLLER_DIR, process.env.PYTHONPATH].filter(Boolean).join(':'),
+      PYTHONPATH: [ML_CONTROLLER_DIR, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
     },
   })
   assert.equal(out.status, 0, `allocator python failed: ${out.stderr}`)

@@ -219,3 +219,51 @@ test('M1-d: a failing deletable source still fails the policy and the route', as
   assert.doesNotMatch(String(result.policies[0].error), /cold_reader_not_verified/)
   assert.equal(result.blocked_datasets.length, 14)
 })
+
+test('Card #655 HC-15: research_runs_v1 dry-run blocks strategy_mining_runs without failing policy while other 5 sources stay eligible', async () => {
+  const db = {
+    prepare(sql: string) {
+      return {
+        bind(..._args: unknown[]) { return this },
+        async first() {
+          if (sql.includes('FROM data_retention_policies')) {
+            return {
+              policy_id: 'research_runs_v1',
+              hot_retention_days: 120,
+              cold_retention_days: 3650,
+              archive_store: 'r2',
+              action: 'archive_delete',
+              hard_reference_protected: 1,
+              status: 'active',
+            }
+          }
+          if (sql.includes('FROM sqlite_master') && sql.includes("type='table'")) return null
+          return null
+        },
+        async all() {
+          if (sql.includes('pragma_table_info')) return { results: [{ name: 'run_date' }, { name: 'created_at' }] }
+          if (sql.includes('WITH candidates AS MATERIALIZED')) return { results: [] }
+          return { results: [] }
+        },
+      }
+    },
+  }
+  const env = { DB: db, ARTIFACTS: {} } as unknown as Bindings
+  const result = await runRetentionHotWindowDrain(env, {
+    policyIds: ['research_runs_v1'],
+    businessDate: '2026-12-14',
+    maxRounds: 1,
+  })
+  assert.equal(result.dry_run, true)
+  assert.equal(result.status, 'dry_run')
+  assert.deepEqual(result.failed_policies, [])
+  assert.equal(result.policies[0].status, 'dry_run')
+  const mining = result.policies[0].datasets.find((d) => d.dataset_id === 'strategy_mining_runs')
+  assert(mining, 'strategy_mining_runs dataset result must be present')
+  assert.equal(mining.status, 'blocked')
+  assert.match(String(mining.error ?? ''), /^cold_reader_not_verified:strategy_mining_runs/)
+  assert.deepEqual(result.policies[0].blocked_datasets, ['strategy_mining_runs'])
+  const otherDatasets = result.policies[0].datasets.filter((d) => d.dataset_id !== 'strategy_mining_runs')
+  assert.equal(otherDatasets.length, 5)
+  assert.ok(otherDatasets.every((d) => d.status !== 'blocked' && d.status !== 'error'))
+})

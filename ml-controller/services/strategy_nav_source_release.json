@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "ac0ab09f2401184291ba37a4e23616f193fa066b",
+  "production_baseline_source": "08b6d87c50dd5c62b6af35562dc55d4c288d40f6",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "c655eea3761b9f09d6dc6dabad70ab2b52df283ba36d4e891fce316d7a1b8c97",
-  "prior_configuration_checksum": "e09d4a1647b03d89838114b5d52ca4e23f4bba162c21db927bdf571ac55c49ce",
+  "prior_approval_checksum": "91882c0a55c18bfe7231e13556570659d5508a485f40cb207afd01dc6e709c7c",
+  "prior_configuration_checksum": "4bf214537e13549f2a1ea494df32951478124d5d8e859c8ba586ab5ea3920dbc",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "cf721c9c842d61d5e3e1c89b827d33fc77438734ca82f75caa34e530994442de",
@@ -105,48 +105,215 @@
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
   "policy_activations": [
     {
-      "schema_version": "l4-policy-circuit-scales-change-v2",
+      "schema_version": "l4-policy-risk-change-v1",
       "scope": "paper",
       "maturity_transfer": false,
       "account_reset": false,
-      "removed_circuit_paths": [
-        "highVolReducedPosPct",
-        "positionScales.lossStreak"
-      ],
-      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
-      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
-      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
-      "previous_circuit_checksum": "aa18884481e509a4c9f10337e61b82f12aa95bea4de2ff9fa253283f02236755",
-      "next_circuit_checksum": "76f9cabcbc41e980cf605cac97de1f1491e6558521b1d6f3c3db607f5a09a44c",
-      "engineering_receipt_checksum": "4eb16d38ce828afbad5d447b91f2c79a742b5a4e49bdaba2d4e537b939d37783",
-      "source_reference": "Wei 12/16 AQ「Go，全部照計畫上 (Recommended)」；#687 Wei 12/14 AQ「排 12/17 new-grant，第三階段另開卡 (Recommended)」；#134 ① Wei 12/14「新增 adaptive meta_layer link，併進 ② 一起改」"
-    },
-    {
-      "schema_version": "l4-policy-adaptive-meta-change-v1",
-      "scope": "paper",
-      "maturity_transfer": false,
-      "account_reset": false,
-      "adaptive_meta_changed_fields": {
-        "meta_layer.immutable_risk_boundaries": {
-          "from": [
-            "circuit",
-            "riskOverlay.hardGates",
-            "position.maxPctOfPortfolio",
-            "paperExecution.impossibleFillGuard"
+      "risk_config_added_fields": {
+        "portfolio.slotFloorCapByLevel": {
+          "green": 0.75,
+          "yellow": 0.65,
+          "orange": 0.55,
+          "red": 0.45,
+          "black": 0
+        },
+        "portfolio.blackHaltsNewBuys": true,
+        "portfolio.factorPacketPolicy": {
+          "missingScore": 45,
+          "weights": {
+            "price_trend": 0.2,
+            "business_cycle": 0.15,
+            "chips": 0.15,
+            "leverage": 0.15,
+            "volatility": 0.1,
+            "macro": 0.1,
+            "global": 0.1,
+            "event_monitors": 0.05
+          },
+          "priceTrend": {
+            "bands": [
+              {
+                "op": "<=",
+                "cut": -6,
+                "score": 85
+              },
+              {
+                "op": "<=",
+                "cut": -3,
+                "score": 65
+              },
+              {
+                "op": ">=",
+                "cut": 3,
+                "score": 20
+              }
+            ],
+            "otherwise": 40,
+            "warn": {
+              "op": "<=",
+              "cut": -3
+            }
+          },
+          "businessCycle": {
+            "bands": [
+              {
+                "op": "<=",
+                "cut": 16,
+                "score": 85
+              },
+              {
+                "op": "<=",
+                "cut": 22,
+                "score": 62
+              },
+              {
+                "op": "<=",
+                "cut": 31,
+                "score": 38
+              },
+              {
+                "op": "<=",
+                "cut": 37,
+                "score": 55
+              }
+            ],
+            "otherwise": 72
+          },
+          "chips": {
+            "bands": [
+              {
+                "op": "<",
+                "cut": 0,
+                "score": 85
+              },
+              {
+                "op": ">",
+                "cut": 0,
+                "score": 20
+              }
+            ],
+            "otherwise": 40,
+            "warn": {
+              "op": "<",
+              "cut": 0
+            }
+          },
+          "leverage": {
+            "bands": [
+              {
+                "op": ">",
+                "cut": 8,
+                "score": 75
+              },
+              {
+                "op": ">",
+                "cut": 3,
+                "score": 55
+              },
+              {
+                "op": "<",
+                "cut": -5,
+                "score": 25
+              }
+            ],
+            "otherwise": 40,
+            "warn": {
+              "op": ">",
+              "cut": 3
+            }
+          },
+          "volatilityVix": {
+            "bands": [
+              {
+                "op": ">=",
+                "cut": 35,
+                "score": 85
+              },
+              {
+                "op": ">=",
+                "cut": 25,
+                "score": 65
+              },
+              {
+                "op": "<=",
+                "cut": 16,
+                "score": 25
+              }
+            ],
+            "otherwise": 40,
+            "warn": {
+              "op": ">=",
+              "cut": 25
+            }
+          },
+          "volatilityVol20": {
+            "bands": [
+              {
+                "op": ">=",
+                "cut": 35,
+                "score": 80
+              },
+              {
+                "op": ">=",
+                "cut": 24,
+                "score": 60
+              }
+            ],
+            "otherwise": 35,
+            "warn": {
+              "op": ">=",
+              "cut": 25
+            }
+          },
+          "evidenceStanceScores": {
+            "bearish": 75,
+            "bullish": 15,
+            "neutral": 40
+          },
+          "eventMonitorWarn": 0.7
+        },
+        "portfolio.riskLevelThresholds": {
+          "storedV1": [
+            25,
+            45,
+            65,
+            85
           ],
-          "to": [
-            "circuit",
-            "code:marketScreener.universeHardGate",
-            "risk_config.position.maxSingleNamePct",
-            "code:authoritativeExecutionSnapshot.impossibleFillGuard"
+          "storedV2": [
+            37.2,
+            56.4,
+            73.1,
+            91
+          ],
+          "factorPacket": [
+            25,
+            45,
+            65,
+            85
           ]
-        }
+        },
+        "portfolio.storedRiskV2": {
+          "groupCaps": {
+            "volatility": 35,
+            "trend": 15,
+            "flow": 20,
+            "leverage": 0,
+            "breadth": 8
+          },
+          "foreignNet5dTrigger": "net_sell",
+          "marginRatioPct": {
+            "elevated": 3.7,
+            "extreme": 3.8
+          }
+        },
+        "portfolio.regimeConfirmSessions": 2,
+        "portfolio.storedBlackRequiresFastConfirmation": true
       },
       "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
       "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
       "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
-      "previous_adaptive_params_checksum": "bda2a2550f5d6a3c769afab893062878e0594cb21ba0cc267ac522290897a0cf",
-      "next_adaptive_params_checksum": "c3ca73c741beefc2fbf424a6d824f937f9af080fb80d656065b64ad2f49573ff",
+      "previous_risk_config_checksum": "e95518edf5f41f84eccd1c54225f9fa1677c9f63ed9ba7741ed4132b1ed51cd3",
+      "next_risk_config_checksum": "f325e120bae3e46c9621d4828ae94089aedabb6046fb7ccb4f5147c934c3317b",
       "engineering_receipt_checksum": "4eb16d38ce828afbad5d447b91f2c79a742b5a4e49bdaba2d4e537b939d37783",
       "source_reference": "Wei 12/16 AQ「Go，全部照計畫上 (Recommended)」；#687 Wei 12/14 AQ「排 12/17 new-grant，第三階段另開卡 (Recommended)」；#134 ① Wei 12/14「新增 adaptive meta_layer link，併進 ② 一起改」"
     }

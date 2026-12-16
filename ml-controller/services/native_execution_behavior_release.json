@@ -5,11 +5,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/16 AQ「今天就有new grant，你今天遇到的問題不今天修，只上半套，想要我幫你通靈是嗎」(new-grant #735 fix + P2/P3 #134 #676)",
+  "authorization": "Wei 12/16 AQ「Go，今晚上 ng3 (Recommended)」(new-grant risk_config.portfolio 7 欄位補進 KV，值等於 effective)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261216-ng2",
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261216-ng3",
   "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:train-20261216-ng2-p1",
-    "ml:active8:paper_runtime_approval:v1:train-20261216-ng2-p2"
+    "ml:active8:paper_runtime_approval:v1:train-20261216-ng3-p1"
   ]
 }

@@ -17,7 +17,8 @@ import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { assessPositionCorrelation } from './positionRiskDistribution'
 import { validateOrder } from './validateOrder'
 import { getRiskConfig } from './riskConfig'
-import { getAvailableCash } from './dateUtils'
+import { getAvailableCash, getSettlementDate } from './dateUtils'
+import { calcCommission, calcTax } from './paperTradeMath'
 import { riskNameCap } from './riskPositionSizing'
 import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryContinuation'
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
@@ -88,8 +89,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
   const exitValue=input.reduceShares*(input.prices.get(symbol)??NaN)
-  let nav=input.nav-exitValue*(cfg.fees.commission+cfg.fees.tax)-cfg.fees.minCommission
-  let available=await getAvailableCash(db,paperAccountId())+exitValue*(1-cfg.fees.commission-cfg.fees.tax)-cfg.fees.minCommission
+  const exitHolding=input.positions.find(p=>p.symbol===symbol)
+  const validExit=Number.isFinite(exitValue) && exitValue>0 && Number.isSafeInteger(input.reduceShares) && input.reduceShares>0
+  const exitCommission=validExit?calcCommission(exitValue,cfg,input.reduceShares):input.reduceShares===0?0:NaN
+  const exitTax=validExit?calcTax(exitValue,cfg,exitHolding?.entry_date===date):input.reduceShares===0?0:NaN
+  const exitProceeds=validExit?exitValue-exitCommission-exitTax:input.reduceShares===0?0:NaN
+  let nav=input.nav-exitCommission-exitTax
+  const settlementDate=await getSettlementDate(date,env.KV)
+  let available=Number.isFinite(exitProceeds)
+    ? await getAvailableCash(db,paperAccountId(),{
+        settlementDate,
+        simulatedSettlements:exitProceeds>0?[{settlementDate,amount:exitProceeds,side:'sell'}]:[],
+      })
+    : NaN
   const limits=await db.prepare("SELECT COUNT(DISTINCT COALESCE(CASE WHEN json_valid(note) THEN json_extract(note,'$.entry_authorization.id') END,'order:'||id)) AS n,COALESCE(SUM(total_cost),0) AS spent FROM paper_orders WHERE account_id=? AND side='buy' AND created_at>=?")
     .bind(paperAccountId(),date).first<{n:number;spent:number}>()
   let entryCount=limits?.n??0,spent=limits?.spent??0

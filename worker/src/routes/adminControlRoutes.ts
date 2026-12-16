@@ -1084,30 +1084,42 @@ async function handleSchedulerCallback(c: any) {
             || (resolvedAuthorizedAt && resolvedAuthorizedAt !== storedTicketMeta.authorizedAt)
           )
         ) {
-          const opsDb = databaseForDataDomain(c.env, 'ops')
-          let setSql = "COALESCE(metadata_json,'{}')"
-          const binds: unknown[] = []
-          if (resolvedOofProducer) {
-            setSql = `json_set(${setSql},'$.oof_producer',?)`
-            binds.push(resolvedOofProducer)
+          try {
+            const opsDb = databaseForDataDomain(c.env, 'ops')
+            let setSql = "COALESCE(metadata_json,'{}')"
+            const binds: unknown[] = []
+            if (resolvedOofProducer) {
+              setSql = `json_set(${setSql},'$.oof_producer',?)`
+              binds.push(resolvedOofProducer)
+            }
+            if (resolvedFullFitProducer) {
+              setSql = `json_set(${setSql},'$.full_fit_producer',?)`
+              binds.push(resolvedFullFitProducer)
+            }
+            if (resolvedAuthorizedAt) {
+              setSql = `json_set(${setSql},'$.authorized_at',?)`
+              binds.push(resolvedAuthorizedAt)
+            }
+            if (isReauthorization) {
+              setSql = `json_set(${setSql},'$.reauthorized_count',?)`
+              binds.push(storedTicketMeta.reauthorizedCount + 1)
+            }
+            await opsDb.prepare(`
+              UPDATE scheduler_execution_tickets_v1
+                 SET metadata_json=${setSql}
+               WHERE ticket_id=? AND run_id=?
+            `).bind(...binds, callbackSchedulerTicketId, callbackSchedulerRunId).run()
+          } catch (metadataPersistError) {
+            console.warn('[active8-colab] failed to persist producer/authorized_at metadata (best-effort, continuing enqueue)', {
+              ticketId: callbackSchedulerTicketId,
+              runId: callbackSchedulerRunId,
+              oofProducer: resolvedOofProducer,
+              fullFitProducer: resolvedFullFitProducer,
+              authorizedAt: resolvedAuthorizedAt,
+              isReauthorization,
+              error: metadataPersistError instanceof Error ? metadataPersistError.message : String(metadataPersistError),
+            })
           }
-          if (resolvedFullFitProducer) {
-            setSql = `json_set(${setSql},'$.full_fit_producer',?)`
-            binds.push(resolvedFullFitProducer)
-          }
-          if (resolvedAuthorizedAt) {
-            setSql = `json_set(${setSql},'$.authorized_at',?)`
-            binds.push(resolvedAuthorizedAt)
-          }
-          if (isReauthorization) {
-            setSql = `json_set(${setSql},'$.reauthorized_count',?)`
-            binds.push(storedTicketMeta.reauthorizedCount + 1)
-          }
-          await opsDb.prepare(`
-            UPDATE scheduler_execution_tickets_v1
-               SET metadata_json=${setSql}
-             WHERE ticket_id=? AND run_id=?
-          `).bind(...binds, callbackSchedulerTicketId, callbackSchedulerRunId).run()
         }
       }
     } catch (error) {

@@ -1800,3 +1800,138 @@ test('S4: full-fit TOTP restarts 36h under latest-wins, while waiting for full-f
     Date.now = realNow
   }
 }))
+
+test('F1: best-effort producer/authorized_at/reauthorized_count D1 writeback failure logs warning, returns 200, and still enqueues continuation', async () => withFixture(async (f) => {
+  const realNow = Date.now
+  const prevWarn = console.warn
+  const prevFetch = globalThis.fetch
+  const warnings: unknown[][] = []
+  let metadataWriteFailures = 0
+
+  const t0Ms = Date.parse('2026-12-17T00:00:00.000Z')
+  const t0Iso = new Date(t0Ms).toISOString()
+  let fakeNowMs = t0Ms + 60_000
+
+  const firstAuthTicket = await f.admitMonthlyTicket({ oof_producer: 'colab', full_fit_producer: 'colab' })
+  const reauthTicket = await f.admitMonthlyTicket({
+    oof_producer: 'colab',
+    full_fit_producer: 'colab',
+    authorized_at: t0Iso,
+  })
+
+  const wrappedOps = new Proxy(f.ops, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (/UPDATE\s+scheduler_execution_tickets_v1[\s\S]*SET\s+metadata_json=[\s\S]*(oof_producer|full_fit_producer|authorized_at|reauthorized_count)/i.test(sql)) {
+            return {
+              bind: () => ({
+                run: async () => {
+                  metadataWriteFailures += 1
+                  throw new Error('D1_SIMULATED_METADATA_WRITE_FAILURE')
+                },
+              }),
+            }
+          }
+          return target.prepare(sql)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  f.env.OPS_DB = wrappedOps
+  f.env.DB = wrappedOps
+
+  Date.now = () => fakeNowMs
+  console.warn = (...args: unknown[]) => { warnings.push(args) }
+  const dispatchedBodies: Array<Record<string, unknown>> = []
+  globalThis.fetch = async (_input, init) => {
+    dispatchedBodies.push(JSON.parse(String(init?.body)))
+    return Response.json({
+      status: 'spawned',
+      reason: 'durable_prep_first_oof_job_dispatched',
+      cohort_id: 'r33-cohort-f1',
+    })
+  }
+
+  try {
+    // 1. First authorized_at writeback throws D1 error -> HTTP 200, triggered, continuation enqueued with resolved fields
+    f.queued.length = 0
+    const cbFirst = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'f1-first-auth-d1-fail',
+      attempt_id: 'exec-f1-1',
+      scheduler_ticket_id: firstAuthTicket.ticket_id,
+      scheduler_run_id: firstAuthTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-f1',
+        continuation_attempt: 3,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_oof_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        authorized_at: t0Iso,
+      },
+    })
+    assert.equal(cbFirst.status, 200, 'best-effort metadata_json writeback failure must still return HTTP 200')
+    assert.equal((await cbFirst.json() as any).status, 'triggered')
+    assert.equal(metadataWriteFailures, 1, 'injected D1 metadata_json failure must have been exercised on first auth')
+    assert.equal(f.queued.length, 1, 'callback must still enqueue continuation when metadata_json writeback fails')
+    assert.equal(f.queued[0].message.oofContinuationAttempt, 4)
+    assert.equal(f.queued[0].message.oofProducer, 'colab')
+    assert.equal(f.queued[0].message.fullFitProducer, 'colab')
+    assert.equal(f.queued[0].message.oofAuthorizedAt, t0Iso)
+    assert.equal((await f.row(firstAuthTicket.ticket_id)).status, 'triggered')
+    assert.ok(
+      warnings.some((entry) => String(entry[0]).includes('producer/authorized_at')),
+      'must emit warning log on producer/authorized_at metadata D1 write failure',
+    )
+
+    // 2. Re-authorization (authorized_at + reauthorized_count) writeback throws D1 error -> still HTTP 200 & enqueue,
+    //    and queue consumer carries forward msg.oofAuthorizedAt (latest-wins) so continuation dispatches past T0+36h
+    const reauthMs = t0Ms + 35 * 3600_000
+    const reauthIso = new Date(reauthMs).toISOString()
+    fakeNowMs = reauthMs + 2 * 3600_000 // T0 + 37h (past old T0+36h, within reauth+36h)
+    f.queued.length = 0
+    const cbReauth = await f.postCallback({
+      task: 'active8-oof-monthly',
+      status: 'triggered',
+      run_date: DAY,
+      run_id: 'f1-reauth-d1-fail',
+      attempt_id: 'exec-f1-2',
+      scheduler_ticket_id: reauthTicket.ticket_id,
+      scheduler_run_id: reauthTicket.run_id,
+      metadata: {
+        cadence: 'monthly',
+        lifecycle_status: 'pending',
+        cohort_id: 'r33-cohort-f1-reauth',
+        continuation_attempt: 12,
+        continuation_max_attempts: 64,
+        dependency_retry_reason: 'external_full_fit_pending',
+        oof_producer: 'colab',
+        full_fit_producer: 'colab',
+        full_fit_dispatch: { authorized_at: reauthIso },
+      },
+    })
+    assert.equal(cbReauth.status, 200, 'reauthorization metadata_json D1 failure must still return HTTP 200')
+    assert.equal((await cbReauth.json() as any).status, 'triggered')
+    assert.equal(metadataWriteFailures, 2, 'injected D1 metadata_json failure must have been exercised on reauthorization')
+    assert.equal(f.queued.length, 1, 'callback must still enqueue continuation on reauthorization metadata_json D1 failure')
+    assert.equal(f.queued[0].message.oofAuthorizedAt, reauthIso)
+
+    // Queue consumer receives msg.oofAuthorizedAt=reauthIso while ticket still has stale t0Iso -> latest-wins succeeds
+    await processUpdateBatch(f.queued[0].message, f.env, {} as any)
+    assert.equal(dispatchedBodies.length, 1, 'queue consumer must still dispatch controller using msg.oofAuthorizedAt')
+    assert.equal(dispatchedBodies[0].oof_producer, 'colab')
+    assert.equal(dispatchedBodies[0].full_fit_producer, 'colab')
+  } finally {
+    Date.now = realNow
+    console.warn = prevWarn
+    globalThis.fetch = prevFetch
+  }
+}))

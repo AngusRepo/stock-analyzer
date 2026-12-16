@@ -111,10 +111,28 @@ FORBIDDEN_VM_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(?:^|/)\.netrc$"),
 )
 
+# Capacity / temporary unavailability patterns matched against real `colab-cli v0.8.1`
+# (`colab_cli/commands/session.py:131-174`).
+# Note: HTTP 400 entitlement rejection (`Backend rejected accelerator`) and ReadTimeout
+# (`Allocation request for ... timed out`) are explicitly excluded so D9×D5 never misclassifies
+# them as clean zero-side-effect L4 unavailability.
+_NON_RETRYABLE_ALLOC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)backend\s+rejected\s+accelerator"),
+    re.compile(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out"),
+    re.compile(r"(?i)not\s+have\s+quota\s+or\s+entitlement"),
+)
 _L4_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)allocation\s+refused\s*\(\s*precondition\s+failed\s*\)"),
+    re.compile(r"(?i)temporary\s+usage\s+or\s+capacity\s+limit"),
+    re.compile(r"(?i)backend\s+returned\s+http\s+50[234]\s+while\s+allocating"),
+    re.compile(r"(?i)capacity\s+for\s+this\s+runtime\s+may\s+be\s+temporarily\s+unavailable"),
     re.compile(r"(?i)\b(?:no\s+l4|l4\s+(?:is\s+)?unavailable|no\s+gpu|gpu\s+unavailable)\b"),
-    re.compile(r"(?i)\b(?:capacity|no\s+available\s+(?:backend|runtime|accelerator)|cannot\s+connect\s+to\s+gpu)\b"),
+    re.compile(r"(?i)\b(?:no\s+available\s+(?:backend|runtime|accelerator)|cannot\s+connect\s+to\s+gpu)\b"),
     re.compile(r"(?i)\b(?:resource\s+exhausted|unavailable_accelerator|l4_unavailable)\b"),
+)
+_SESSION_NOT_FOUND_RE = re.compile(r"(?i)session\s+['\"]?[^'\"]+['\"]?\s+not\s+found")
+_COLAB_SESSION_LINE_RE = re.compile(
+    r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+Hardware:\s+.*)?$"
 )
 
 
@@ -124,6 +142,10 @@ class TransportError(RuntimeError):
 
 class L4UnavailableError(TransportError):
     """Raised when Colab reports L4 GPU capacity is currently unavailable."""
+
+
+class SessionCreationTimeoutError(TransportError):
+    """Raised when `colab new` times out (server assignment state unknown; must read back)."""
 
 
 class SessionCleanupError(TransportError):
@@ -272,6 +294,8 @@ class ColabUsageSnapshot:
     remaining_cu: float | None = None
     used_cu: float | None = None
     raw_redacted: str = ""
+    usage_rate_hourly: float | None = None
+    active_assignments: int | None = None
 
     def delta_from(self, baseline: ColabUsageSnapshot) -> float | None:
         """Compute non-negative CU delta consumed since `baseline`."""
@@ -281,10 +305,28 @@ class ColabUsageSnapshot:
             return round(max(0.0, float(baseline.remaining_cu) - float(self.remaining_cu)), 6)
         return None
 
+    def balance_decreased_from(self, baseline: ColabUsageSnapshot, *, tol: float = 1e-6) -> bool:
+        """Return True if CU balance decreased or used CU increased relative to `baseline`."""
+        delta = self.delta_from(baseline)
+        if delta is not None:
+            return delta > tol
+        return False
+
 
 def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
-    """Parse `colab usage` output from JSON or text formats into a ColabUsageSnapshot."""
+    """Parse `colab usage` output from real `colab-cli v0.8.1` text or JSON formats.
+
+    Real CLI format (`colab_cli/consumption.py:53`):
+        Current balance: 2467.06 compute units
+        Usage rate: 0.00/hr
+        Active assignments: 0
+    """
     redacted = _redact_secrets(stdout).strip()
+    rate_match = re.search(r"(?i)usage\s+rate\s*:\s*([0-9]+(?:\.[0-9]+)?)", stdout)
+    assign_match = re.search(r"(?i)active\s+assignments?\s*:\s*([0-9]+)", stdout)
+    usage_rate = float(rate_match.group(1)) if rate_match else None
+    active_assignments = int(assign_match.group(1)) if assign_match else None
+
     obj = _parse_last_json_obj(stdout)
     if obj is not None:
         rem = None
@@ -298,13 +340,19 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
                 used = float(obj[key])
                 break
         if rem is not None or used is not None:
-            return ColabUsageSnapshot(remaining_cu=rem, used_cu=used, raw_redacted=redacted)
+            return ColabUsageSnapshot(
+                remaining_cu=rem,
+                used_cu=used,
+                raw_redacted=redacted,
+                usage_rate_hourly=usage_rate,
+                active_assignments=active_assignments,
+            )
 
     used_match = re.search(
         r"(?i)(?:used|consumed)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cu\b)?", stdout
     )
     rem_match = re.search(
-        r"(?i)(?:remaining|available|balance|compute\s+units?)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cu\b)?",
+        r"(?i)(?:current\s+balance|remaining|available|balance|compute\s+units?)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:compute\s+units?|cu\b)?",
         stdout,
     )
     if used_match or rem_match:
@@ -312,25 +360,44 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
             remaining_cu=float(rem_match.group(1)) if rem_match else None,
             used_cu=float(used_match.group(1)) if used_match else None,
             raw_redacted=redacted,
+            usage_rate_hourly=usage_rate,
+            active_assignments=active_assignments,
         )
 
-    cu_plain = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*CU\b", stdout, re.IGNORECASE)
+    cu_plain = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:compute\s+units?|CU\b)", stdout, re.IGNORECASE)
     if cu_plain:
         return ColabUsageSnapshot(
             remaining_cu=float(cu_plain.group(1)),
             used_cu=None,
             raw_redacted=redacted,
+            usage_rate_hourly=usage_rate,
+            active_assignments=active_assignments,
         )
     raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
 
 
 def parse_colab_sessions_output(stdout: str) -> list[str]:
-    """Parse `colab sessions` output (JSON list/dict or plain lines) into active session names."""
+    """Parse `colab sessions` output into active session names (or endpoints for orphans).
+
+    Handles real `colab-cli v0.8.1` formats (`colab_cli/commands/session.py:83,315`):
+    - Empty: `[colab] No active sessions found on server.` / `[colab] No active sessions.`
+    - Active: `[sv-r33-1] m-s-abc123 | Hardware: L4 | Shape: STANDARD | Variant: GPU` -> `["sv-r33-1"]`
+    - Orphan (no local state): `[?] m-s-abc123 | Hardware: L4 | ...` -> `["m-s-abc123"]`
+    - JSON list/dict and plain `NAME STATUS` tables (for compatibility with fixtures).
+    """
     text = stdout.strip()
     if not text:
         return []
     lower = text.lower()
-    if lower in ("no active sessions", "no sessions", "none", "[]", "{}"):
+    if lower in (
+        "no active sessions",
+        "no sessions",
+        "none",
+        "[]",
+        "{}",
+        "[colab] no active sessions found on server.",
+        "[colab] no active sessions.",
+    ):
         return []
     try:
         parsed = json.loads(text)
@@ -357,7 +424,23 @@ def parse_colab_sessions_output(stdout: str) -> list[str]:
         line = raw_line.strip()
         if not line:
             continue
-        if re.match(r"(?i)^(?:no\s+(?:active\s+)?sessions|name\s+status|session\s+status|[-=]+)$", line):
+        # Ignore `[colab] ...` status/info banners (including empty-session messages).
+        if line.lower().startswith("[colab]"):
+            continue
+        if re.match(
+            r"(?i)^(?:no\s+(?:active\s+)?sessions(?:\s+found(?:\s+on\s+server)?)?\.?|name\s+status|session\s+status|[-=]+)$",
+            line,
+        ):
+            continue
+        # Real colab-cli v0.8.1 line: `[name] endpoint | Hardware: ...`
+        m = _COLAB_SESSION_LINE_RE.match(line)
+        if m:
+            bracket_name = m.group(1).strip()
+            endpoint = m.group(2).strip()
+            # Orphaned server-side assignment uses `[?]` -> return endpoint so `colab stop -s <endpoint>` works.
+            ident = endpoint if bracket_name in ("", "?") else bracket_name
+            if ident:
+                sessions.append(ident)
             continue
         token = line.split()[0].strip()
         if token and not token.startswith("-"):
@@ -366,7 +449,13 @@ def parse_colab_sessions_output(stdout: str) -> list[str]:
 
 
 def _is_l4_unavailable_detail(detail: str) -> bool:
+    if any(pattern.search(detail) for pattern in _NON_RETRYABLE_ALLOC_PATTERNS):
+        return False
     return any(pattern.search(detail) for pattern in _L4_UNAVAILABLE_PATTERNS)
+
+
+def _is_session_not_found_detail(detail: str) -> bool:
+    return bool(_SESSION_NOT_FOUND_RE.search(detail))
 
 
 @dataclass(frozen=True)
@@ -477,27 +566,8 @@ class ColabTransport:
             raise TransportError(f"colab_{op}_failed:{proc.returncode}:{detail}")
         return proc.stdout
 
-    def check_l4_availability(self) -> bool:
-        """Read-only probe for L4 GPU capacity (D9: never checks or requests A100)."""
-        proc = self._cli(["availability", "--gpu", ALLOWED_GPU_TYPE], timeout=min(60.0, self.cli_timeout_s))
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-        if proc.returncode != 0:
-            if _is_l4_unavailable_detail(combined):
-                return False
-            detail = self.redact(combined)[-500:]
-            raise TransportError(f"colab_availability_failed:{proc.returncode}:{detail}")
-        obj = _parse_last_json_obj(proc.stdout or "")
-        if obj is not None:
-            if "available" in obj:
-                return bool(obj["available"])
-            if "l4_available" in obj:
-                return bool(obj["l4_available"])
-        if _is_l4_unavailable_detail(combined):
-            return False
-        return True
-
     def create_session(self, session_name: str, *, gpu_type: str = ALLOWED_GPU_TYPE) -> dict[str, Any]:
-        """Run `colab new` strictly for L4 GPU (D9 forbids A100 fallback)."""
+        """Run `colab new -s <session_name> --gpu L4` strictly for L4 GPU (D9 forbids A100 fallback)."""
         clean_gpu = str(gpu_type or "").strip().upper()
         if clean_gpu != ALLOWED_GPU_TYPE:
             raise ValueError(
@@ -506,13 +576,19 @@ class ColabTransport:
         clean_name = str(session_name or "").strip()
         if not clean_name or any(ch in clean_name for ch in ("/", "\\", "..", " ")):
             raise ValueError(f"invalid_session_name:{session_name!r}")
-        proc = self._cli(
-            ["new", "--name", clean_name, "--gpu", ALLOWED_GPU_TYPE],
-            timeout=self.cli_timeout_s,
-        )
+        try:
+            proc = self._cli(
+                ["new", "-s", clean_name, "--gpu", ALLOWED_GPU_TYPE],
+                timeout=self.cli_timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            detail = self.redact(f"colab_new_timeout:{clean_name}:timeout_s={self.cli_timeout_s}:{exc}")
+            raise SessionCreationTimeoutError(detail) from exc
         if proc.returncode != 0:
-            raw_err = proc.stderr or proc.stdout or ""
+            raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             detail = self.redact(raw_err)[-1000:]
+            if re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_err):
+                raise SessionCreationTimeoutError(f"colab_new_backend_timeout:{detail}")
             if _is_l4_unavailable_detail(raw_err):
                 raise L4UnavailableError(f"colab_new_l4_unavailable:{detail}")
             raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
@@ -524,12 +600,20 @@ class ColabTransport:
             **{k: self.redact(v) if isinstance(v, str) else v for k, v in parsed.items()},
         }
 
-    def stop_session(self, session_name: str) -> None:
+    def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
         """Stop a Colab session via `colab stop -s <session_name>`."""
         try:
-            self._cli_ok("stop", ["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
+            proc = self._cli(["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
         except Exception as exc:
             raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
+        if proc.returncode != 0:
+            raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            if ignore_not_found and _is_session_not_found_detail(raw_err):
+                return
+            detail = self.redact(raw_err)[-1000:]
+            raise SessionCleanupError(
+                self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}")
+            )
 
     def list_sessions(self) -> list[str]:
         """List active Colab sessions via `colab sessions`."""

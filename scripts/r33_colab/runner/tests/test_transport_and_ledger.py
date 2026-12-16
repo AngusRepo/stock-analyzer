@@ -9,11 +9,15 @@ import sys
 import pytest
 
 from scripts.r33_colab.runner.ledger import (
+    DECEMBER_TOTAL_CU_CAP,
     DualCuMeter,
     FrozenVersionDriftError,
     ImmutableRunRecord,
     L4_CU_PER_HOUR,
     MAX_VM_WALL_S,
+    MONTHLY_TOTAL_CU_CAP,
+    MonthlyCuBudgetExceededError,
+    check_monthly_cu_budget,
     compute_wall_cu,
     resolve_stage_cu_cap,
     write_or_verify_run_json,
@@ -340,3 +344,84 @@ class TestDualCuMeterAndRunJsonFreeze:
             drifted = ImmutableRunRecord(**kwargs)  # type: ignore[arg-type]
             with pytest.raises(FrozenVersionDriftError, match=drift_field):
                 write_or_verify_run_json(tmp_path, drifted)
+
+    def test_stage_override_cannot_exceed_spec_cap_and_monthly_pool_caps_enforced(self, tmp_path: Path) -> None:
+        # S2 / SPEC §9: override may tighten a stage cap, but NEVER exceed SPEC §5.4 cap.
+        assert resolve_stage_cu_cap("monthly_oof", override_cap=80.0) == 80.0
+        with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
+            resolve_stage_cu_cap("shadow_b", override_cap=101.0)
+        with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
+            resolve_stage_cu_cap("monthly_oof", override_cap=151.0)
+
+        runs_root = tmp_path / "runs"
+        # Seed a prior monthly run in 2027-01 that burned 120 CU.
+        prior_run = runs_root / "r33-202701-prior"
+        prior_run.mkdir(parents=True)
+        (prior_run / "run.json").write_text(
+            json.dumps({"stage": "monthly_oof", "created_at": "2027-01-05T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        (prior_run / "session_state.json").write_text(
+            json.dumps({"run_key": "r33-202701-prior", "cumulative_cu": 120.0}),
+            encoding="utf-8",
+        )
+
+        # 120 + 150 = 270 > 250 monthly cap -> MUST fail closed.
+        with pytest.raises(MonthlyCuBudgetExceededError, match="monthly_cu_budget_exceeded"):
+            check_monthly_cu_budget(
+                runs_root,
+                stage="monthly_oof",
+                stage_cu_cap=150.0,
+                year_month="2027-01",
+                current_run_key="r33-202701-rerun",
+            )
+
+        # 120 + 50 = 170 <= 250 monthly cap -> allowed.
+        ok = check_monthly_cu_budget(
+            runs_root,
+            stage="monthly_full_fit",
+            stage_cu_cap=50.0,
+            year_month="2027-01",
+            current_run_key="r33-202701-ff",
+        )
+        assert ok["total_cap_cu"] == MONTHLY_TOTAL_CU_CAP
+        assert ok["projected_total_cu"] == pytest.approx(170.0)
+
+        # Different month (2027-02) is isolated -> allowed.
+        ok_next_month = check_monthly_cu_budget(
+            runs_root,
+            stage="monthly_oof",
+            stage_cu_cap=150.0,
+            year_month="2027-02",
+            current_run_key="r33-202702-oof",
+        )
+        assert ok_next_month["other_runs_used_cu"] == 0.0
+
+        # December validation pool has 400 CU cap.
+        dec_prior = runs_root / "r33-202612-shadow-a"
+        dec_prior.mkdir(parents=True)
+        (dec_prior / "run.json").write_text(
+            json.dumps({"stage": "shadow_a", "created_at": "2026-12-19T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        (dec_prior / "session_state.json").write_text(
+            json.dumps({"run_key": "r33-202612-shadow-a", "cumulative_cu": 320.0}),
+            encoding="utf-8",
+        )
+        with pytest.raises(MonthlyCuBudgetExceededError, match="monthly_cu_budget_exceeded"):
+            check_monthly_cu_budget(
+                runs_root,
+                stage="shadow_b",
+                stage_cu_cap=100.0,
+                year_month="2026-12",
+                current_run_key="r33-202612-shadow-b",
+            )
+        dec_ok = check_monthly_cu_budget(
+            runs_root,
+            stage="gc2_gc4",
+            stage_cu_cap=30.0,
+            year_month="2026-12",
+            current_run_key="r33-202612-gc2",
+        )
+        assert dec_ok["total_cap_cu"] == DECEMBER_TOTAL_CU_CAP
+        assert dec_ok["projected_total_cu"] == pytest.approx(350.0)

@@ -32,6 +32,20 @@ L4_WAIT_MAX_SECONDS = 6 * 3600  # 21,600 s max L4 wait before l4_unavailable_6h 
 # Stage CU caps from SPEC §5.4 (Wei D8).
 DECEMBER_TOTAL_CU_CAP = 400.0
 MONTHLY_TOTAL_CU_CAP = 250.0
+DECEMBER_VALIDATION_STAGES: frozenset[str] = frozenset({
+    "env_probe",
+    "smoke",
+    "shadow_a",
+    "shadow_b",
+    "gc2_gc4",
+    "rerun_reserve",
+})
+MONTHLY_PRODUCTION_STAGES: frozenset[str] = frozenset({
+    "monthly_staging_probe",
+    "monthly_oof",
+    "monthly_full_fit",
+    "monthly_reserve",
+})
 STAGE_CU_CAPS: Mapping[str, float] = {
     # December validation stages (total 400 CU)
     "env_probe": 8.0,
@@ -60,17 +74,156 @@ class RunRecordCorruptError(ValueError):
     """Raised when an existing immutable `run.json` cannot be parsed or fails schema validation."""
 
 
+class MonthlyCuBudgetExceededError(ValueError):
+    """Raised fail-closed before `colab new` when total monthly/December CU budget would be exceeded."""
+
+
+def stage_budget_pool(stage: str) -> tuple[str, float]:
+    """Return `(pool_name, total_cap_cu)` for a SPEC §5.4 stage."""
+    key = str(stage or "").strip()
+    if key in DECEMBER_VALIDATION_STAGES:
+        return "december_validation", DECEMBER_TOTAL_CU_CAP
+    if key in MONTHLY_PRODUCTION_STAGES:
+        return "monthly_production", MONTHLY_TOTAL_CU_CAP
+    raise ValueError(f"unknown_stage_for_cu_cap:{stage!r}")
+
+
 def resolve_stage_cu_cap(stage: str, *, override_cap: float | None = None) -> float:
-    """Resolve positive stage CU cap from SPEC §5.4 or validated explicit override."""
+    """Resolve positive stage CU cap from SPEC §5.4; override may only tighten (never exceed SPEC cap)."""
+    key = str(stage or "").strip()
+    if key not in STAGE_CU_CAPS:
+        raise ValueError(f"unknown_stage_for_cu_cap:{stage!r}")
+    spec_cap = float(STAGE_CU_CAPS[key])
     if override_cap is not None:
         cap = float(override_cap)
         if not math.isfinite(cap) or cap <= 0.0:
             raise ValueError(f"invalid_stage_cu_cap:{override_cap!r}")
+        if cap > spec_cap:
+            raise ValueError(
+                f"stage_cu_cap_override_exceeds_spec_cap:stage={key}:override={cap}:spec_cap={spec_cap}"
+            )
         return cap
-    key = str(stage or "").strip()
-    if key not in STAGE_CU_CAPS:
-        raise ValueError(f"unknown_stage_for_cu_cap:{stage!r}")
-    return float(STAGE_CU_CAPS[key])
+    return spec_cap
+
+
+def compute_pool_cu_usage(
+    runs_root: Path,
+    *,
+    stage: str,
+    year_month: str,
+    exclude_run_key: str | None = None,
+) -> tuple[float, list[dict[str, Any]]]:
+    """Scan `<runs_root>/*/session_state.json` + `run.json` for cumulative CU burned in the same month & pool.
+
+    Implements SPEC §9 / S2 (250 CU monthly / 400 CU December validation cap enforcement).
+    """
+    pool_name, _ = stage_budget_pool(stage)
+    root = Path(runs_root)
+    if not root.is_dir():
+        return 0.0, []
+    total = 0.0
+    entries: list[dict[str, Any]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        state_file = child / "session_state.json"
+        if not state_file.is_file():
+            continue
+        try:
+            state_doc = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(state_doc, Mapping):
+            continue
+        run_key = str(state_doc.get("run_key") or child.name).strip()
+        if exclude_run_key and run_key == exclude_run_key:
+            continue
+        cum_cu = float(state_doc.get("cumulative_cu") or 0.0)
+        if not math.isfinite(cum_cu) or cum_cu <= 0.0:
+            continue
+
+        run_stage = ""
+        run_month = ""
+        run_file = child / "run.json"
+        if run_file.is_file():
+            try:
+                run_doc = json.loads(run_file.read_text(encoding="utf-8"))
+                if isinstance(run_doc, Mapping):
+                    run_stage = str(run_doc.get("stage") or "").strip()
+                    created = str(run_doc.get("created_at") or "").strip()
+                    if len(created) >= 7:
+                        run_month = created[:7]
+            except Exception:
+                pass
+        if not run_stage:
+            run_stage = str(state_doc.get("stage") or "").strip()
+        if not run_month:
+            updated = str(state_doc.get("updated_at") or "").strip()
+            if len(updated) >= 7:
+                run_month = updated[:7]
+
+        # Match same budget pool and same YYYY-MM month (if month recorded).
+        if run_stage in STAGE_CU_CAPS:
+            other_pool, _ = stage_budget_pool(run_stage)
+            if other_pool != pool_name:
+                continue
+        if run_month and year_month and run_month != year_month:
+            continue
+        total = round(total + cum_cu, 6)
+        entries.append({
+            "run_key": run_key,
+            "stage": run_stage or "unknown",
+            "year_month": run_month or year_month,
+            "cumulative_cu": round(cum_cu, 6),
+        })
+    return total, entries
+
+
+def check_monthly_cu_budget(
+    runs_root: Path,
+    *,
+    stage: str,
+    stage_cu_cap: float,
+    year_month: str,
+    current_run_key: str,
+    current_run_prior_cu: float = 0.0,
+) -> dict[str, Any]:
+    """Fail-closed check before `colab new` enforcing SPEC §5.4 / §9 monthly (250) & December (400) total CU cap.
+
+    Ensures `other_runs_used_cu + max(stage_cu_cap, current_run_prior_cu) <= total_pool_cap`.
+    Also refuses if `current_run_prior_cu >= stage_cu_cap` (stage already exhausted).
+    """
+    pool_name, total_cap = stage_budget_pool(stage)
+    other_used, breakdown = compute_pool_cu_usage(
+        runs_root,
+        stage=stage,
+        year_month=year_month,
+        exclude_run_key=current_run_key,
+    )
+    prior = round(max(0.0, float(current_run_prior_cu)), 6)
+    cap = float(stage_cu_cap)
+    projected_total = round(other_used + max(cap, prior), 6)
+    summary = {
+        "pool": pool_name,
+        "year_month": year_month,
+        "total_cap_cu": total_cap,
+        "other_runs_used_cu": other_used,
+        "current_run_prior_cu": prior,
+        "stage_cu_cap": cap,
+        "projected_total_cu": projected_total,
+        "remaining_after_stage_cu": round(total_cap - projected_total, 6),
+        "other_runs": breakdown,
+    }
+    if prior >= cap:
+        raise MonthlyCuBudgetExceededError(
+            f"stage_cu_cap_already_exhausted:run_key={current_run_key}:prior={prior}:cap={cap}"
+        )
+    if projected_total > total_cap + 1e-6:
+        raise MonthlyCuBudgetExceededError(
+            f"monthly_cu_budget_exceeded:pool={pool_name}:month={year_month}"
+            f":other_used={other_used}:stage_cap={cap}:projected={projected_total}:total_cap={total_cap}"
+        )
+    return summary
 
 
 def compute_wall_cu(wall_seconds: float, *, rate_cu_per_hour: float = L4_CU_PER_HOUR) -> float:

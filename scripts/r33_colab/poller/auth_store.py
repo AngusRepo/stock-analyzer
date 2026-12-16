@@ -178,6 +178,7 @@ class PollerRunRecord:
     locked_at: str | None = None
     lock_reason: str | None = None
     delivered_alert_seqs: dict[str, int] = field(default_factory=dict)
+    preflight_notified_comment_ids: list[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
 
@@ -212,6 +213,13 @@ class PollerRunRecord:
             }
             if isinstance(data.get("delivered_alert_seqs"), dict)
             else {},
+            preflight_notified_comment_ids=[
+                str(cid)
+                for cid in (data.get("preflight_notified_comment_ids") or ())
+                if str(cid or "").strip()
+            ]
+            if isinstance(data.get("preflight_notified_comment_ids"), list)
+            else [],
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
         )
@@ -314,7 +322,12 @@ class ProcessFileLock:
     def acquire(self) -> bool:
         if self._fd is not None:
             return True
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if self.lock_path.parent.stat().st_uid == os.geteuid():
+                os.chmod(self.lock_path.parent, 0o700)
+        except OSError:
+            pass
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.fchmod(fd, 0o600)
@@ -378,7 +391,12 @@ class AuthStateStore:
         self._state = merged
 
     def _persist(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if self.state_path.parent.stat().st_uid == os.geteuid():
+                os.chmod(self.state_path.parent, 0o700)
+        except OSError:
+            pass
         serialized = json.dumps(self._state, sort_keys=True, indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             prefix=".r33_poller_state_",

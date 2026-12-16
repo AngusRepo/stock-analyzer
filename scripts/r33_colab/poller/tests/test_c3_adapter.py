@@ -22,47 +22,187 @@ from scripts.r33_colab.poller.c3_adapter import (
     C3AdapterConfig,
     ColabCliCuBalanceProvider,
     DetachedC3RunnerAdapter,
+    STAGE_MANIFEST_SCHEMA_VERSION,
     atomic_write_json_0600,
     map_c3_status_to_poller_state,
     map_poller_grant_to_c3_grant_dict,
+    plan_stage_objects_for_request,
     resolve_colab_bin,
 )
 from scripts.r33_colab.poller.c3_worker import execute_job_spec
-from scripts.r33_colab.poller.poller import ExternalRequest
+from scripts.r33_colab.poller.poller import ExternalRequest, compute_request_sha256
 
 COHORT_ID = "active8-2026-01-19-2026-11-27-tr60-te21"
-REQ_SHA = hashlib.sha256(b"c3-adapter-request-fixture").hexdigest()
+PREP_PREFIX = f"universal/cohorts/{COHORT_ID}"
+SEQ_PREFIX = f"universal/cohorts/{COHORT_ID}/seq"
+_DEFAULT_REQ_UNSIGNED: dict[str, Any] = {
+    "cohort_id": COHORT_ID,
+    "producer_source_sha": "abcdef1234567890abcdef1234567890abcdef12",
+    "prep_gcs_prefix": PREP_PREFIX,
+    "sequence_gcs_prefix": SEQ_PREFIX,
+}
+REQ_SHA = compute_request_sha256(_DEFAULT_REQ_UNSIGNED)
 RUN_KEY = derive_run_key(COHORT_ID, "oof", REQ_SHA)
 FAKE_BUCKET = "secret-c3-adapter-bucket-demo"
 FAKE_SA = "c3-worker@demo-proj.iam.gserviceaccount.com"
 CODE_TAR_SHA = "e" * 64
 
 
-def _make_request(*, payload: dict[str, Any] | None = None) -> ExternalRequest:
-    base_payload: dict[str, Any] = {
-        "producer_source_sha": "abcdef1234567890abcdef1234567890abcdef12",
-    }
+class _InMemoryGcsStore:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def put_bytes(self, path: str, data: bytes) -> None:
+        self.objects[path] = bytes(data)
+
+    def put_json(self, path: str, payload: Mapping[str, Any]) -> None:
+        self.objects[path] = json.dumps(dict(payload), sort_keys=True).encode("utf-8")
+
+    def list_paths(self, prefix: str) -> list[str]:
+        return sorted(p for p in self.objects if p.startswith(prefix))
+
+    def exists(self, path: str) -> bool:
+        return path in self.objects
+
+    def read_bytes(self, path: str) -> bytes | None:
+        return self.objects.get(path)
+
+    def read_json(self, path: str) -> dict[str, Any] | None:
+        raw = self.objects.get(path)
+        if raw is None:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+    def write_json(self, path: str, payload: dict[str, Any]) -> None:
+        self.put_json(path, payload)
+
+
+def _make_request(
+    *,
+    payload: dict[str, Any] | None = None,
+    cohort_id: str = COHORT_ID,
+    request_kind: str = "oof",
+    request_path: str | None = None,
+) -> ExternalRequest:
+    base_payload: dict[str, Any] = dict(_DEFAULT_REQ_UNSIGNED)
+    if cohort_id != COHORT_ID:
+        base_payload["cohort_id"] = cohort_id
+        base_payload["prep_gcs_prefix"] = f"universal/cohorts/{cohort_id}"
+        base_payload["sequence_gcs_prefix"] = f"universal/cohorts/{cohort_id}/seq"
     if payload is not None:
         base_payload.update(payload)
+    req_sha = compute_request_sha256(base_payload)
+    signed_payload = {**base_payload, "request_sha256": req_sha}
+    run_key = derive_run_key(cohort_id, request_kind, req_sha)  # type: ignore[arg-type]
+    rel_req_path = request_path or (
+        f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
+        if request_kind == "oof"
+        else f"walk_forward/oof_cohorts/{cohort_id}/full_fit/2026-12-16.run1.request.json"
+    )
     return ExternalRequest(
-        cohort_id=COHORT_ID,
-        request_kind="oof",
-        request_path=f"walk_forward/oof_cohorts/{COHORT_ID}/oof_request.json",
-        request_sha256=REQ_SHA,
-        run_key=RUN_KEY,
+        cohort_id=cohort_id,
+        request_kind=request_kind,  # type: ignore[arg-type]
+        request_path=rel_req_path,
+        request_sha256=req_sha,
+        run_key=run_key,
         candidate_models=("lightgbm", "extratrees"),
-        payload=base_payload,
+        payload=signed_payload,
     )
 
 
-def _make_grant(action: str = "go", grant_id: str = "grant-abcdef123456") -> AuthorizationGrant:
+def _seed_valid_stage_store(req: ExternalRequest) -> _InMemoryGcsStore:
+    store = _InMemoryGcsStore()
+    store.put_json(req.request_path, req.payload)
+    prep_prefix = str(req.payload.get("prep_gcs_prefix") or req.payload.get("gcs_prefix") or "").strip("/")
+    if prep_prefix:
+        batch_bytes = b"synthetic-prep-batch-0"
+        batch_rel = f"{prep_prefix}/prep/batch_0.npz"
+        store.put_bytes(batch_rel, batch_bytes)
+        store.put_json(f"{prep_prefix}/prep/feature_names.json", {"features": ["f1", "f2"]})
+        store.put_json(
+            f"{prep_prefix}/prep/manifest.json",
+            {
+                "status": "ready",
+                "cohort_id": req.cohort_id,
+                "output_gcs_prefix": prep_prefix,
+                "output_checksums": {batch_rel: hashlib.sha256(batch_bytes).hexdigest()},
+            },
+        )
+    seq_prefix = str(req.payload.get("sequence_gcs_prefix") or "").strip("/")
+    if seq_prefix:
+        store.put_bytes(f"{seq_prefix}/prep/batch_0.npz", b"synthetic-seq-batch-0")
+        store.put_json(
+            f"{seq_prefix}/prep/sequence_manifest.json",
+            {
+                "status": "ready",
+                "cohort_id": req.cohort_id,
+                "output_gcs_prefix": seq_prefix,
+            },
+        )
+    return store
+
+
+def _write_valid_local_stage_manifest(
+    tmp_path: Path,
+    *,
+    req: ExternalRequest,
+    name: str = "stage_manifest.json",
+) -> Path:
+    req_local = tmp_path / "staged_oof_request.json"
+    req_bytes = json.dumps(req.payload, sort_keys=True).encode("utf-8")
+    req_local.write_bytes(req_bytes)
+    prep_local = tmp_path / "staged_prep_batch_0.npz"
+    prep_bytes = b"synthetic-staged-prep-bytes"
+    prep_local.write_bytes(prep_bytes)
+    manifest_path = tmp_path / name
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
+                "cohort_id": req.cohort_id,
+                "run_key": req.run_key,
+                "request_kind": req.request_kind,
+                "request_path": req.request_path,
+                "request_sha256": req.request_sha256,
+                "items": [
+                    {
+                        "rel_path": req.request_path,
+                        "local_path": str(req_local),
+                        "sha256": hashlib.sha256(req_bytes).hexdigest(),
+                        "category": "config",
+                        "cohort_id": req.cohort_id,
+                    },
+                    {
+                        "rel_path": f"universal/cohorts/{req.cohort_id}/prep/batch_0.npz",
+                        "local_path": str(prep_local),
+                        "sha256": hashlib.sha256(prep_bytes).hexdigest(),
+                        "category": "prep",
+                        "cohort_id": req.cohort_id,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+def _make_grant(
+    action: str = "go",
+    grant_id: str = "grant-abcdef123456",
+    req: ExternalRequest | None = None,
+) -> AuthorizationGrant:
+    eff_run_key = req.run_key if req is not None else RUN_KEY
+    eff_cohort = req.cohort_id if req is not None else COHORT_ID
+    eff_kind = req.request_kind if req is not None else "oof"
+    eff_sha = req.request_sha256 if req is not None else REQ_SHA
     return AuthorizationGrant(
         grant_id=grant_id,
         action=action,  # type: ignore[arg-type]
-        run_key=RUN_KEY,
-        cohort_id=COHORT_ID,
-        request_kind="oof",
-        request_sha256=REQ_SHA,
+        run_key=eff_run_key,
+        cohort_id=eff_cohort,
+        request_kind=eff_kind,  # type: ignore[arg-type]
+        request_sha256=eff_sha,
         comment_id="c-101",
         author_login="AngusRepo",
         authorized_at="2026-12-16T11:00:10+00:00",
@@ -341,15 +481,17 @@ def test_detached_c3_adapter_start_poll_and_worker_crash_fail_closed(tmp_path: P
         shim_sha256="b" * 64,
         colab_bin="/opt/fake/bin/colab",
     )
+    req = _make_request()
+    gcs_store = _seed_valid_stage_store(req)
     adapter = DetachedC3RunnerAdapter(
         cfg,
+        gcs_store=gcs_store,
         bucket_names=(FAKE_BUCKET,),
         popen_fn=fake_popen,
         pid_alive_fn=lambda pid: pid in alive_pids,
         now_fn=lambda: datetime(2026, 12, 16, 11, 5, 0, tzinfo=timezone.utc),
     )
 
-    req = _make_request()
     grant = _make_grant(action="go")
     start_res = adapter.start_session(req, grant)
 
@@ -438,15 +580,17 @@ def test_f2_dead_worker_with_active_c3_session_spawns_reconnect_and_handles_sess
         shim_sha256="b" * 64,
         colab_bin="/opt/fake/bin/colab",
     )
+    req = _make_request()
+    gcs_store = _seed_valid_stage_store(req)
     adapter = DetachedC3RunnerAdapter(
         cfg,
+        gcs_store=gcs_store,
         bucket_names=(FAKE_BUCKET,),
         popen_fn=fake_popen,
         pid_alive_fn=lambda pid: pid in alive_pids,
         now_fn=lambda: now["dt"],
     )
 
-    req = _make_request()
     grant = _make_grant(action="go")
     start_res = adapter.start_session(req, grant)
     assert len(spawn_calls) == 1
@@ -532,9 +676,11 @@ def test_f2_dead_worker_with_active_c3_session_spawns_reconnect_and_handles_sess
 
 
 def test_f2_pid_reused_or_stale_heartbeat_is_not_treated_as_running(tmp_path: Path) -> None:
-    """F2: Reused PID (different process start time) or >15m stale heartbeat MUST NOT return running."""
+    """F2 + r4 F1: Reused PID is never killed; stale-heartbeat worker is terminated before interrupted."""
     now = {"dt": datetime(2026, 12, 16, 11, 0, 0, tzinfo=timezone.utc)}
     pid_starts = {60001: "Wed Dec 16 11:00:00 2026", 60002: "Wed Dec 16 11:05:00 2026"}
+    alive_pids = {60001, 60002}
+    killed: list[tuple[int, int]] = []
     next_pid = {"val": 60001}
 
     class _FakeProc:
@@ -546,6 +692,13 @@ def test_f2_pid_reused_or_stale_heartbeat_is_not_treated_as_running(tmp_path: Pa
         next_pid["val"] += 1
         return _FakeProc(pid)
 
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if sig == signal.SIGTERM:
+            alive_pids.discard(pid)
+
+    req = _make_request()
+    gcs_store = _seed_valid_stage_store(req)
     cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
@@ -553,13 +706,15 @@ def test_f2_pid_reused_or_stale_heartbeat_is_not_treated_as_running(tmp_path: Pa
     )
     adapter = DetachedC3RunnerAdapter(
         cfg,
+        gcs_store=gcs_store,
         popen_fn=fake_popen,
-        pid_alive_fn=lambda _pid: True,  # OS reports PID exists (e.g. reused after reboot!)
+        pid_alive_fn=lambda pid: pid in alive_pids,
         pid_start_time_fn=lambda pid: pid_starts.get(pid),
+        kill_pid_fn=fake_kill,
+        sleep_fn=lambda _s: None,
         now_fn=lambda: now["dt"],
     )
 
-    req = _make_request()
     res1 = adapter.start_session(req, _make_grant(action="go", grant_id="grant-pid-reuse"))
     assert adapter.poll_session(res1.session_id, req).status == "running"
 
@@ -568,11 +723,13 @@ def test_f2_pid_reused_or_stale_heartbeat_is_not_treated_as_running(tmp_path: Pa
     st_reused = adapter.poll_session(res1.session_id, req)
     assert st_reused.status == "interrupted"
     assert "pid_reused_or_start_time_mismatch" in st_reused.detail
+    assert killed == []  # MUST NOT kill unrelated reused PID!
 
-    # Case B: PID alive + same start time, but heartbeat stale > 15 min -> dead, NOT running.
+    # Case B: PID alive + same start time, heartbeat stale > 15m -> SIGTERM old worker first, then interrupted.
     res2 = adapter.start_session(req, _make_grant(action="resume", grant_id="grant-stale-hb"))
     now["dt"] = now["dt"] + timedelta(minutes=16)
     st_stale = adapter.poll_session(res2.session_id, req)
+    assert killed == [(60002, signal.SIGTERM)]
     assert st_stale.status == "interrupted"
     assert "worker_heartbeat_stale" in st_stale.detail
 
@@ -599,20 +756,8 @@ def test_c3_worker_executes_strict_c3_runner_end_to_end_forwards_alerts_and_reda
         def read_secret(self, service: str, account: str) -> str:
             return FAKE_BUCKET
 
-    manifest_path = tmp_path / "stage_manifest.json"
-    manifest_path.write_text(
-        json.dumps(
-            [
-                {
-                    "rel_path": "universal/prep.parquet",
-                    "local_path": str(tmp_path / "prep.parquet"),
-                    "sha256": "c" * 64,
-                    "category": "prep",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    req = _make_request()
+    manifest_path = _write_valid_local_stage_manifest(tmp_path, req=req)
     job_spec_path = tmp_path / "job_spec.json"
     atomic_write_json_0600(
         job_spec_path,
@@ -656,7 +801,7 @@ def test_c3_worker_executes_strict_c3_runner_end_to_end_forwards_alerts_and_reda
     assert len(captured_calls) == 1
     assert captured_calls[0]["grant"].authorized_by == "AngusRepo"
     assert captured_calls[0]["grant"].grant_kind == "initial"
-    assert len(captured_calls[0]["stage_items"]) == 1
+    assert len(captured_calls[0]["stage_items"]) == 2
     assert FAKE_BUCKET in captured_calls[0]["config"].extra_secrets_to_redact
     # F1: GcsHeartbeatWriter received `extra_secrets` and ColabTransport received `colab_bin`.
     assert FAKE_BUCKET in captured_calls[0]["heartbeat_writer"].extra_secrets
@@ -745,6 +890,11 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
             assert FAKE_BUCKET in self.heartbeat_writer.extra_secrets
             assert isinstance(auth_grant, real_c3.AuthGrant)
             assert auth_grant.authorized_by == "AngusRepo"
+            # Verify C7 stage items pass real C3 ab8c0c6f4 _validate_stage_binding (F2 cross-contract).
+            if hasattr(self, "_validate_stage_binding"):
+                bound_rel, bound_payload = self._validate_stage_binding(stage_items)
+                assert bound_rel.endswith("oof_request.json")
+                assert bound_payload["cohort_id"] == self.config.cohort_id
             # Emit a real C3 AlertEvent to prove on_alert -> status.json.alerts works end-to-end.
             self._emit_alert(
                 code="runner_idle_45m",
@@ -769,6 +919,10 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
             )
 
         monkeypatch.setattr(real_c3.R33ColabRunner, "run", _spy_run)
+        contract_req = _make_request()
+        contract_manifest = _write_valid_local_stage_manifest(
+            tmp_path, req=contract_req, name="real_contract_stage_manifest.json"
+        )
         job_spec_path = tmp_path / "real_run_spec.json"
         atomic_write_json_0600(
             job_spec_path,
@@ -785,6 +939,7 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
                 "lock_sha256": "2" * 64,
                 "shim_sha256": "3" * 64,
                 "lock_receipt_path": str(lock_receipt),
+                "stage_items_manifest": str(contract_manifest),
                 "repo_root": str(tmp_path),
                 "runs_root": str(runs_root),
                 "keychain_service": "com.stockvision.r33-colab-poller",
@@ -918,6 +1073,10 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
         assert "extra_secrets" in hb_sig.parameters
         assert "extra_secrets_to_redact" not in hb_sig.parameters
 
+        fallback_req = _make_request()
+        fallback_manifest = _write_valid_local_stage_manifest(
+            tmp_path, req=fallback_req, name="strict_stage_manifest.json"
+        )
         job_spec_path = tmp_path / "strict_run_spec.json"
         atomic_write_json_0600(
             job_spec_path,
@@ -934,6 +1093,7 @@ def test_f1_f2_f3_real_c3_runner_contract_when_installed_or_strict_fallback(
                 "lock_sha256": "2" * 64,
                 "shim_sha256": "3" * 64,
                 "lock_receipt_path": str(lock_receipt),
+                "stage_items_manifest": str(fallback_manifest),
                 "repo_root": str(tmp_path),
                 "runs_root": str(runs_root),
                 "keychain_service": "com.stockvision.r33-colab-poller",
@@ -966,6 +1126,13 @@ def test_s6_adapter_stop_session_kills_alive_worker_and_stops_colab_session(tmp_
     class _FakeProc:
         pid = 77001
 
+    def _kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if sig == signal.SIGTERM:
+            alive_pids.discard(pid)
+
+    req = _make_request()
+    gcs_store = _seed_valid_stage_store(req)
     cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
@@ -973,17 +1140,18 @@ def test_s6_adapter_stop_session_kills_alive_worker_and_stops_colab_session(tmp_
     )
     adapter = DetachedC3RunnerAdapter(
         cfg,
+        gcs_store=gcs_store,
         popen_fn=lambda *a, **kw: _FakeProc(),
         pid_alive_fn=lambda pid: pid in alive_pids,
         command_runner=lambda cmd, timeout_s: (
             stop_cmds.append(list(cmd))
             or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         ),
-        kill_pid_fn=lambda pid, sig: killed.append((pid, sig)),
+        kill_pid_fn=_kill,
+        sleep_fn=lambda _s: None,
         now_fn=lambda: datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc),
     )
 
-    req = _make_request()
     res = adapter.start_session(req, _make_grant(action="go"))
     adapter.stop_session(res.session_id, req)
 
@@ -1026,3 +1194,394 @@ def test_colab_cli_cu_balance_provider_parses_real_output_uses_local_bin_and_fal
     fallback = ColabCliCuBalanceProvider(command_runner=missing_runner).get_cu_balance()
     assert fallback.remaining_cu is None
     assert fallback.summary == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# CR r4 Tests: F1 (stale worker termination before reconnect), F2 (stage plan
+# preflight & materialization), and S4 (reconnect_attempts race protection)
+# ---------------------------------------------------------------------------
+
+
+def _seed_c3_active_session(runs_root: Path, req: ExternalRequest, session_id: str) -> None:
+    run_dir = runs_root / req.run_key
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "run_key": req.run_key,
+                "cohort_id": req.cohort_id,
+                "run_mode": req.request_kind,
+                "stage": "monthly_oof",
+                "producer_source_sha": "abcdef1234567890abcdef1234567890abcdef12",
+                "request_sha256": req.request_sha256,
+                "lock_sha256": "a" * 64,
+                "code_tar_sha256": CODE_TAR_SHA,
+                "shim_sha256": "b" * 64,
+                "image_id": "im-r4-test",
+                "stage_cu_cap": 150.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "cumulative_cu": 5.5,
+                "active_session": {
+                    "session_name": session_id,
+                    "remote_status_path": "/content/r33_colab/work/status.json",
+                    "remote_outbox_dir": "/content/r33_colab/outbox",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_r4_f1_stale_worker_terminated_sigterm_then_sigkill_and_never_parallel_if_unkillable(
+    tmp_path: Path,
+) -> None:
+    """F1: Stale heartbeat (>15m) MUST terminate old worker BEFORE reconnect; if unkillable, NEVER spawn 2nd C3."""
+    req = _make_request()
+    gcs_store = _seed_valid_stage_store(req)
+    receipt = tmp_path / "lock_receipt.json"
+    receipt.write_text(json.dumps({"modal_image_id": "im-r4-test"}), encoding="utf-8")
+
+    # Case 1: Old worker refuses to exit even after SIGTERM + SIGKILL (exact repro of CR r3 F1).
+    now_1 = {"dt": datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)}
+    spawned_1: list[int] = []
+    killed_1: list[tuple[int, int]] = []
+    pid_starts_1 = {70001: "Wed Dec 16 12:00:00 2026", 70002: "Wed Dec 16 12:16:00 2026"}
+    next_pid_1 = {"val": 70001}
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+    def popen_1(cmd, **kwargs):
+        pid = next_pid_1["val"]
+        next_pid_1["val"] += 1
+        spawned_1.append(pid)
+        return _FakeProc(pid)
+
+    cfg_1 = C3AdapterConfig(
+        runs_root=tmp_path / "runs_unkillable",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="a" * 64,
+        shim_sha256="b" * 64,
+        colab_bin="/opt/fake/bin/colab",
+        worker_stale_timeout_seconds=900.0,
+    )
+    adapter_1 = DetachedC3RunnerAdapter(
+        cfg_1,
+        gcs_store=gcs_store,
+        popen_fn=popen_1,
+        pid_alive_fn=lambda pid: pid in spawned_1,  # Stays alive despite signals!
+        pid_start_time_fn=lambda pid: pid_starts_1.get(pid),
+        kill_pid_fn=lambda pid, sig: killed_1.append((pid, sig)),
+        sleep_fn=lambda _s: None,
+        now_fn=lambda: now_1["dt"],
+    )
+    res_1 = adapter_1.start_session(req, _make_grant(action="go", grant_id="grant-r4-f1-unkill"))
+    _seed_c3_active_session(cfg_1.runs_root, req, res_1.session_id)
+    now_1["dt"] += timedelta(minutes=16)
+
+    st_1 = adapter_1.poll_session(res_1.session_id, req)
+    assert st_1.status == "running"
+    assert "stale_worker_terminating" in st_1.detail
+    assert killed_1 == [(70001, signal.SIGTERM), (70001, signal.SIGKILL)]
+    assert spawned_1 == [70001]  # ZERO second worker spawned while old PID is still alive!
+
+    # Case 2: Old worker ignores SIGTERM, exits on SIGKILL -> THEN reconnect spawns cleanly.
+    now_2 = {"dt": datetime(2026, 12, 16, 13, 0, 0, tzinfo=timezone.utc)}
+    spawned_2: list[int] = []
+    alive_2: set[int] = set()
+    killed_2: list[tuple[int, int]] = []
+    pid_starts_2 = {71001: "Wed Dec 16 13:00:00 2026", 71002: "Wed Dec 16 13:16:00 2026"}
+    next_pid_2 = {"val": 71001}
+
+    def popen_2(cmd, **kwargs):
+        pid = next_pid_2["val"]
+        next_pid_2["val"] += 1
+        spawned_2.append(pid)
+        alive_2.add(pid)
+        return _FakeProc(pid)
+
+    def kill_on_sigkill(pid: int, sig: int) -> None:
+        killed_2.append((pid, sig))
+        if sig == signal.SIGKILL:
+            alive_2.discard(pid)
+
+    cfg_2 = C3AdapterConfig(
+        runs_root=tmp_path / "runs_sigkill",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="a" * 64,
+        shim_sha256="b" * 64,
+        colab_bin="/opt/fake/bin/colab",
+        worker_stale_timeout_seconds=900.0,
+    )
+    adapter_2 = DetachedC3RunnerAdapter(
+        cfg_2,
+        gcs_store=gcs_store,
+        popen_fn=popen_2,
+        pid_alive_fn=lambda pid: pid in alive_2,
+        pid_start_time_fn=lambda pid: pid_starts_2.get(pid),
+        kill_pid_fn=kill_on_sigkill,
+        sleep_fn=lambda _s: None,
+        now_fn=lambda: now_2["dt"],
+    )
+    res_2 = adapter_2.start_session(req, _make_grant(action="go", grant_id="grant-r4-f1-sigkill"))
+    _seed_c3_active_session(cfg_2.runs_root, req, res_2.session_id)
+    now_2["dt"] += timedelta(minutes=16)
+
+    st_2 = adapter_2.poll_session(res_2.session_id, req)
+    assert killed_2 == [(71001, signal.SIGTERM), (71001, signal.SIGKILL)]
+    assert spawned_2 == [71001, 71002]
+    assert alive_2 == {71002}  # Only ONE C3 monitor alive!
+    assert st_2.status == "running"
+    assert "reconnecting_detached_c3_worker:worker_heartbeat_stale" in st_2.detail
+
+    # S4: reconnect_job_spec.json carries reconnect_attempts=1 so worker cannot reset it on race.
+    rec_spec = json.loads(
+        (cfg_2.runs_root / req.run_key / "poller_sessions" / res_2.session_id / "reconnect_job_spec.json")
+        .read_text(encoding="utf-8")
+    )
+    assert rec_spec["reconnect_attempts"] == 1
+
+    # Case 3: PID start time mismatches (PID reused) when heartbeat stale -> NEVER kill unrelated PID!
+    now_3 = {"dt": datetime(2026, 12, 16, 14, 0, 0, tzinfo=timezone.utc)}
+    spawned_3: list[int] = []
+    killed_3: list[tuple[int, int]] = []
+    pid_starts_3 = {72001: "Wed Dec 16 14:00:00 2026", 72002: "Wed Dec 16 14:16:00 2026"}
+    next_pid_3 = {"val": 72001}
+
+    def popen_3(cmd, **kwargs):
+        pid = next_pid_3["val"]
+        next_pid_3["val"] += 1
+        spawned_3.append(pid)
+        return _FakeProc(pid)
+
+    cfg_3 = C3AdapterConfig(
+        runs_root=tmp_path / "runs_reused",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="a" * 64,
+        shim_sha256="b" * 64,
+        colab_bin="/opt/fake/bin/colab",
+        worker_stale_timeout_seconds=900.0,
+    )
+    adapter_3 = DetachedC3RunnerAdapter(
+        cfg_3,
+        gcs_store=gcs_store,
+        popen_fn=popen_3,
+        pid_alive_fn=lambda _pid: True,
+        pid_start_time_fn=lambda pid: pid_starts_3.get(pid),
+        kill_pid_fn=lambda pid, sig: killed_3.append((pid, sig)),
+        sleep_fn=lambda _s: None,
+        now_fn=lambda: now_3["dt"],
+    )
+    res_3 = adapter_3.start_session(req, _make_grant(action="go", grant_id="grant-r4-f1-reused"))
+    _seed_c3_active_session(cfg_3.runs_root, req, res_3.session_id)
+    pid_starts_3[72001] = "Wed Dec 16 14:10:00 2026"  # Different OS process now holds PID 72001.
+    now_3["dt"] += timedelta(minutes=16)
+
+    st_3 = adapter_3.poll_session(res_3.session_id, req)
+    assert killed_3 == []  # Unrelated process was NOT signaled!
+    assert spawned_3 == [72001, 72002]
+    assert st_3.status == "running"
+
+    # Case 4 (TOCTOU): PID reused right between _is_worker_alive and _terminate_stale_worker -> NEVER kill!
+    killed_4: list[tuple[int, int]] = []
+    adapter_4 = DetachedC3RunnerAdapter(
+        cfg_3,
+        gcs_store=gcs_store,
+        pid_alive_fn=lambda _pid: True,
+        pid_start_time_fn=lambda _pid: "Wed Dec 16 14:99:99 2026",
+        kill_pid_fn=lambda pid, sig: killed_4.append((pid, sig)),
+        sleep_fn=lambda _s: None,
+    )
+    exited_4, reason_4 = adapter_4._terminate_stale_worker(
+        {"pid": 73001, "pid_started_at": "Wed Dec 16 14:00:00 2026"}
+    )
+    assert exited_4 is True
+    assert reason_4 == "pid_reused_do_not_kill"
+    assert killed_4 == []
+
+
+def test_r4_f2_stage_preflight_blocks_empty_missing_and_cross_cohort_and_materializes_valid(
+    tmp_path: Path,
+) -> None:
+    """F2 (SA ruling): C7 adapter builds per-request stage manifest; preflight fails closed on empty/missing/cross-cohort."""
+    receipt = tmp_path / "lock_receipt.json"
+    receipt.write_text(json.dumps({"modal_image_id": "im-f2"}), encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_colab, 0o755)
+
+    cfg = C3AdapterConfig(
+        runs_root=tmp_path / "runs",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="a" * 64,
+        shim_sha256="b" * 64,
+        producer_source_sha="1" * 40,
+        colab_bin=str(fake_colab),
+    )
+
+    valid_req = _make_request()
+
+    # 1. No GCS store attached -> preflight fails (exact CR r3 repro scenario).
+    adapter_no_gcs = DetachedC3RunnerAdapter(cfg, gcs_store=None)
+    errs_no_gcs = adapter_no_gcs.preflight_errors(valid_req)
+    assert "stage_items_manifest_missing" in errs_no_gcs
+
+    # 2. Request with no prep/sequence/stage inputs (empty stage list) -> blocked.
+    empty_req = _make_request(payload={"prep_gcs_prefix": "", "sequence_gcs_prefix": ""})
+    empty_gcs = _InMemoryGcsStore()
+    empty_gcs.put_json(empty_req.request_path, empty_req.payload)
+    adapter_empty = DetachedC3RunnerAdapter(cfg, gcs_store=empty_gcs)
+    assert "stage_items_empty" in adapter_empty.preflight_errors(empty_req)
+
+    # 3. Prep manifest or batch file missing in GCS -> blocked.
+    missing_gcs = _seed_valid_stage_store(valid_req)
+    missing_gcs.objects.pop(f"{PREP_PREFIX}/prep/batch_0.npz")
+    adapter_missing = DetachedC3RunnerAdapter(cfg, gcs_store=missing_gcs)
+    assert "stage_items_gcs_missing" in adapter_missing.preflight_errors(valid_req)
+
+    # 4. Cross-cohort prep prefix -> blocked.
+    other_cohort = "active8-2025-12-01-2025-12-31-tr60-te21"
+    cross_req = _make_request(payload={"prep_gcs_prefix": f"universal/cohorts/{other_cohort}"})
+    cross_gcs = _seed_valid_stage_store(cross_req)
+    adapter_cross = DetachedC3RunnerAdapter(cfg, gcs_store=cross_gcs)
+    assert "stage_items_cohort_mismatch" in adapter_cross.preflight_errors(cross_req)
+
+    # 5. Cross-cohort cohort_id inside prep/manifest.json -> blocked.
+    bad_manifest_gcs = _seed_valid_stage_store(valid_req)
+    bad_manifest = bad_manifest_gcs.read_json(f"{PREP_PREFIX}/prep/manifest.json")
+    assert bad_manifest is not None
+    bad_manifest["cohort_id"] = other_cohort
+    bad_manifest_gcs.put_json(f"{PREP_PREFIX}/prep/manifest.json", bad_manifest)
+    adapter_bad_man = DetachedC3RunnerAdapter(cfg, gcs_store=bad_manifest_gcs)
+    assert "stage_items_cohort_mismatch" in adapter_bad_man.preflight_errors(valid_req)
+
+    # 5b. Cross-cohort item inside stage_paths even when prep_gcs_prefix is shared -> blocked by _add_obj!
+    cross_item_path = f"walk_forward/oof_cohorts/{other_cohort}/leak.json"
+    cross_item_req = _make_request(payload={"stage_paths": [cross_item_path]})
+    cross_item_gcs = _seed_valid_stage_store(cross_item_req)
+    cross_item_gcs.put_json(cross_item_path, {"ok": True})
+    adapter_cross_item = DetachedC3RunnerAdapter(cfg, gcs_store=cross_item_gcs)
+    assert "stage_items_cohort_mismatch" in adapter_cross_item.preflight_errors(cross_item_req)
+
+    # 6. Valid full-fit request -> preflight passes AND materializes request + C2 canonical full_fit_request.json alias!
+    ff_req = _make_request(request_kind="full_fit")
+    ff_gcs = _seed_valid_stage_store(ff_req)
+    planned, errs_ff = plan_stage_objects_for_request(ff_req, ff_gcs)
+    assert errs_ff == []
+    rel_paths = {p.rel_path for p in planned}
+    assert ff_req.request_path in rel_paths
+    assert f"walk_forward/oof_cohorts/{COHORT_ID}/full_fit_request.json" in rel_paths
+
+    class _FakeProc:
+        pid = 88001
+
+    adapter_ok = DetachedC3RunnerAdapter(
+        cfg,
+        gcs_store=ff_gcs,
+        popen_fn=lambda *a, **kw: _FakeProc(),
+        pid_alive_fn=lambda _p: True,
+    )
+    assert adapter_ok.preflight_errors(ff_req) == []
+    res_ff = adapter_ok.start_session(ff_req, _make_grant(action="go", grant_id="grant-ff-ok", req=ff_req))
+    man_path = cfg.runs_root / ff_req.run_key / "poller_sessions" / res_ff.session_id / "stage_items_manifest.json"
+    assert man_path.is_file()
+    assert stat.S_IMODE(man_path.stat().st_mode) == 0o600
+    man_data = json.loads(man_path.read_text(encoding="utf-8"))
+    assert man_data["cohort_id"] == COHORT_ID
+    assert man_data["request_sha256"] == ff_req.request_sha256
+    assert len(man_data["items"]) >= 4
+    for row in man_data["items"]:
+        lp = Path(row["local_path"])
+        assert lp.is_file()
+        assert hashlib.sha256(lp.read_bytes()).hexdigest() == row["sha256"]
+
+
+def test_r4_f2_worker_refuses_missing_empty_cross_cohort_or_tampered_stage_manifest(
+    tmp_path: Path,
+) -> None:
+    """F2 defense-in-depth: c3_worker MUST fail BEFORE runner.run() on bad stage manifest."""
+    req = _make_request()
+    captured: list[dict[str, Any]] = []
+    strict_mod = _make_strict_c3_contract_module(captured_calls=captured)
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return FAKE_BUCKET
+
+    def _run_spec(manifest_path: str | None, tag: str) -> dict[str, Any]:
+        st_path = tmp_path / f"status_{tag}.json"
+        spec_path = tmp_path / f"spec_{tag}.json"
+        atomic_write_json_0600(
+            spec_path,
+            {
+                "mode": "run",
+                "session_id": f"r33-oof-{tag}",
+                "run_key": req.run_key,
+                "cohort_id": req.cohort_id,
+                "request_kind": "oof",
+                "request_path": req.request_path,
+                "request_sha256": req.request_sha256,
+                "stage": "monthly_oof",
+                "producer_source_sha": "1" * 40,
+                "lock_sha256": "2" * 64,
+                "shim_sha256": "3" * 64,
+                "lock_receipt_path": str(tmp_path / "lock_receipt.json"),
+                "stage_items_manifest": manifest_path,
+                "repo_root": str(tmp_path),
+                "runs_root": str(tmp_path / "runs"),
+                "keychain_service": "com.stockvision.r33-colab-poller",
+                "bucket_keychain_account": "gcs-models-bucket",
+                "colab_bin": "/opt/fake/bin/colab",
+                "worker_heartbeat_interval_seconds": 0,
+                "c3_grant": map_poller_grant_to_c3_grant_dict(_make_grant(action="go", req=req)),
+                "status_path": str(st_path),
+            },
+        )
+        rc = execute_job_spec(
+            spec_path,
+            runner_module_loader=lambda: strict_mod,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: {"bucket": name},
+        )
+        assert rc == 1
+        return json.loads(st_path.read_text(encoding="utf-8"))
+
+    # 1. None manifest
+    st_none = _run_spec(None, "none")
+    assert "stage_items_manifest_missing" in st_none["detail"]
+
+    # 2. Empty items list
+    empty_man = tmp_path / "empty_man.json"
+    empty_man.write_text(json.dumps({"cohort_id": COHORT_ID, "items": []}), encoding="utf-8")
+    st_empty = _run_spec(str(empty_man), "empty")
+    assert "stage_items_manifest_empty" in st_empty["detail"]
+
+    # 3. Cross-cohort manifest
+    other_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="cross_man.json")
+    cross_data = json.loads(other_man.read_text(encoding="utf-8"))
+    cross_data["cohort_id"] = "other-cohort-2025-11"
+    other_man.write_text(json.dumps(cross_data), encoding="utf-8")
+    st_cross = _run_spec(str(other_man), "cross")
+    assert "stage_items_cohort_mismatch" in st_cross["detail"]
+
+    # 4. Tampered request JSON file inside manifest
+    tampered_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="tampered_man.json")
+    t_data = json.loads(tampered_man.read_text(encoding="utf-8"))
+    req_file = Path(t_data["items"][0]["local_path"])
+    req_file.write_text(json.dumps({"cohort_id": COHORT_ID, "tampered": True}), encoding="utf-8")
+    st_tampered = _run_spec(str(tampered_man), "tampered")
+    assert "stage_items_request_digest_mismatch" in st_tampered["detail"]
+
+    # runner.run() was NEVER invoked in any of the 4 cases!
+    assert captured == []

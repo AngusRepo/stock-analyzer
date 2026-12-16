@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,10 +30,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable, Literal, Mapping, Sequence, TYPE_CHECKING
 
 from .auth_store import AuthorizationGrant
-from .keychain import DEFAULT_BUCKET_NAME_ACCOUNT, DEFAULT_KEYCHAIN_SERVICE
+from .keychain import (
+    DEFAULT_BUCKET_NAME_ACCOUNT,
+    DEFAULT_KEYCHAIN_SERVICE,
+    validate_runtime_user_isolation,
+)
 from .redact import redact_sensitive_text
 
 if TYPE_CHECKING:
@@ -47,9 +53,13 @@ if TYPE_CHECKING:
 
 ADAPTER_STATUS_SCHEMA_VERSION = "r33-colab-c3-adapter-status-v1"
 ADAPTER_JOB_SPEC_SCHEMA_VERSION = "r33-colab-c3-adapter-job-v1"
+STAGE_MANIFEST_SCHEMA_VERSION = "r33-colab-stage-manifest-v1"
 DEFAULT_WORKER_STALE_TIMEOUT_SECONDS = 900.0  # 15 minutes
 DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 60.0
 DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+DEFAULT_TERMINATE_GRACE_SECONDS = 3.0
+DEFAULT_TERMINATE_POLL_INTERVAL_SECONDS = 0.1
+DEFAULT_TERMINATE_KILL_VERIFY_SECONDS = 1.0
 
 C3_GRANT_KIND_MAP: dict[str, Literal["initial", "resume"]] = {
     "go": "initial",
@@ -57,10 +67,226 @@ C3_GRANT_KIND_MAP: dict[str, Literal["initial", "resume"]] = {
 }
 
 _SAFE_SESSION_TOKEN_RE = re.compile(r"[^a-z0-9-]+")
+_COHORT_PATH_SEGMENT_RE = re.compile(r"(?:^|/)(?:oof_cohorts|cohorts)/([^/]+)(?:/|$)")
 _COLAB_USAGE_BALANCE_RE = re.compile(
     r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units",
     re.IGNORECASE,
 )
+
+
+def extract_cohort_from_path(path: str) -> str | None:
+    """Return cohort segment embedded in a cohort-scoped GCS/relative path, if any."""
+    normalized = str(path or "").strip().replace("\\", "/")
+    match = _COHORT_PATH_SEGMENT_RE.search(normalized)
+    if not match:
+        return None
+    return match.group(1).strip() or None
+
+
+def path_matches_cohort(path: str, expected_cohort_id: str) -> bool:
+    """Return False if ``path`` embeds a cohort segment belonging to a different cohort."""
+    embedded = extract_cohort_from_path(path)
+    if embedded is None:
+        return True
+    return embedded == str(expected_cohort_id or "").strip()
+
+
+@dataclass(frozen=True)
+class PlannedStageObject:
+    """One GCS input object planned for Mac-side staging and SHA-256 verification."""
+
+    gcs_path: str
+    rel_path: str
+    category: str
+    cohort_id: str
+
+
+def _normalize_rel_gcs_path(raw: str) -> str:
+    cleaned = str(raw or "").strip().replace("\\", "/").lstrip("/")
+    if not cleaned or cleaned.startswith("../") or "/../" in cleaned or cleaned.endswith("/..") or cleaned == "..":
+        raise ValueError(f"invalid_stage_path:{raw!r}")
+    return cleaned
+
+
+def plan_stage_objects_for_request(
+    request: ExternalRequest,
+    gcs_store: Any | None,
+) -> tuple[list[PlannedStageObject], list[str]]:
+    """Derive and validate the cohort-bound stage list directly from ``request`` + GCS (F2 SA ruling).
+
+    Fail-closed error codes (empty list means ready for TOTP / staging):
+    - ``stage_items_manifest_missing`` / ``stage_gcs_store_missing``: no GCS store available
+    - ``stage_items_cohort_mismatch``: payload, prep/sequence prefix, manifest metadata, or any
+      item references a cohort_id different from ``request.cohort_id``
+    - ``stage_items_empty``: no prep/sequence/input stage items resolved for this request
+    - ``stage_items_gcs_missing``: one or more planned objects do not exist in GCS
+    """
+    errors: list[str] = []
+    if gcs_store is None:
+        return [], ["stage_items_manifest_missing", "stage_gcs_store_missing"]
+
+    expected_cohort = str(request.cohort_id or "").strip()
+    if not expected_cohort:
+        return [], ["stage_items_cohort_mismatch"]
+
+    payload = request.payload if isinstance(request.payload, Mapping) else {}
+    payload_cohort = str(payload.get("cohort_id") or "").strip()
+    if payload_cohort and payload_cohort != expected_cohort:
+        errors.append("stage_items_cohort_mismatch")
+
+    try:
+        req_rel_path = _normalize_rel_gcs_path(request.request_path)
+    except ValueError:
+        return [], ["stage_items_gcs_missing"]
+
+    if not path_matches_cohort(req_rel_path, expected_cohort):
+        errors.append("stage_items_cohort_mismatch")
+
+    planned_by_rel: dict[str, PlannedStageObject] = {}
+    has_non_request_data_item = False
+
+    def _add_obj(
+        gcs_path_raw: str,
+        *,
+        rel_path_raw: str | None = None,
+        category: str,
+        item_cohort: str | None = None,
+        counts_as_data: bool = True,
+    ) -> None:
+        nonlocal has_non_request_data_item
+        try:
+            g_path = _normalize_rel_gcs_path(gcs_path_raw)
+            r_path = _normalize_rel_gcs_path(rel_path_raw if rel_path_raw is not None else g_path)
+        except ValueError:
+            errors.append("stage_items_gcs_missing")
+            return
+        eff_cohort = str(item_cohort or "").strip() or expected_cohort
+        if eff_cohort != expected_cohort:
+            errors.append("stage_items_cohort_mismatch")
+        if not path_matches_cohort(g_path, expected_cohort) or not path_matches_cohort(r_path, expected_cohort):
+            errors.append("stage_items_cohort_mismatch")
+        if r_path not in planned_by_rel:
+            planned_by_rel[r_path] = PlannedStageObject(
+                gcs_path=g_path,
+                rel_path=r_path,
+                category=category,
+                cohort_id=eff_cohort,
+            )
+        if counts_as_data:
+            has_non_request_data_item = True
+
+    # 1. Request JSON itself (plus C2 canonical alias for full-fit if path is <cutoff>.<run_id>.request.json).
+    _add_obj(req_rel_path, category="config", counts_as_data=False)
+    if request.request_kind == "full_fit" and not req_rel_path.endswith("/full_fit_request.json"):
+        _add_obj(
+            req_rel_path,
+            rel_path_raw=f"walk_forward/oof_cohorts/{expected_cohort}/full_fit_request.json",
+            category="config",
+            counts_as_data=False,
+        )
+
+    # 2. Prep prefixes from top-level request and per-window entries.
+    prep_prefixes: list[str] = []
+    for key in ("prep_gcs_prefix", "gcs_prefix"):
+        val = str(payload.get(key) or "").strip().strip("/")
+        if val and val not in prep_prefixes:
+            prep_prefixes.append(val)
+    for win in payload.get("windows") or ():
+        if isinstance(win, Mapping):
+            for key in ("source_prep_gcs_prefix", "prep_gcs_prefix"):
+                val = str(win.get(key) or "").strip().strip("/")
+                if val and val not in prep_prefixes:
+                    prep_prefixes.append(val)
+
+    for prep_prefix in prep_prefixes:
+        if not path_matches_cohort(prep_prefix, expected_cohort):
+            errors.append("stage_items_cohort_mismatch")
+        manifest_path = f"{prep_prefix}/prep/manifest.json"
+        if not gcs_store.exists(manifest_path):
+            errors.append("stage_items_gcs_missing")
+        else:
+            _add_obj(manifest_path, category="prep", counts_as_data=True)
+            manifest_doc = gcs_store.read_json(manifest_path)
+            if isinstance(manifest_doc, Mapping):
+                for cid_key in ("cohort_id", "source_cohort_id"):
+                    man_cid = str(manifest_doc.get(cid_key) or "").strip()
+                    if man_cid and man_cid != expected_cohort:
+                        errors.append("stage_items_cohort_mismatch")
+                out_checksums = manifest_doc.get("output_checksums")
+                if isinstance(out_checksums, Mapping):
+                    for rel_key in sorted(out_checksums.keys()):
+                        _add_obj(str(rel_key), category="prep", counts_as_data=True)
+        for obj_path in gcs_store.list_paths(f"{prep_prefix}/prep/"):
+            if obj_path.endswith("/"):
+                continue
+            _add_obj(obj_path, category="prep", counts_as_data=True)
+
+    # 3. Sequence prefixes from top-level request and per-window entries.
+    seq_prefixes: list[str] = []
+    top_seq = str(payload.get("sequence_gcs_prefix") or "").strip().strip("/")
+    if top_seq:
+        seq_prefixes.append(top_seq)
+    for win in payload.get("windows") or ():
+        if isinstance(win, Mapping):
+            for key in ("source_sequence_gcs_prefix", "sequence_gcs_prefix"):
+                val = str(win.get(key) or "").strip().strip("/")
+                if val and val not in seq_prefixes:
+                    seq_prefixes.append(val)
+
+    for seq_prefix in seq_prefixes:
+        if not path_matches_cohort(seq_prefix, expected_cohort):
+            errors.append("stage_items_cohort_mismatch")
+        seq_manifest_path = f"{seq_prefix}/prep/sequence_manifest.json"
+        if not gcs_store.exists(seq_manifest_path):
+            errors.append("stage_items_gcs_missing")
+        else:
+            _add_obj(seq_manifest_path, category="sequence", counts_as_data=True)
+            seq_doc = gcs_store.read_json(seq_manifest_path)
+            if isinstance(seq_doc, Mapping):
+                for cid_key in ("cohort_id", "source_cohort_id"):
+                    seq_cid = str(seq_doc.get(cid_key) or "").strip()
+                    if seq_cid and seq_cid != expected_cohort:
+                        errors.append("stage_items_cohort_mismatch")
+        for obj_path in gcs_store.list_paths(f"{seq_prefix}/prep/"):
+            if obj_path.endswith("/"):
+                continue
+            _add_obj(obj_path, category="sequence", counts_as_data=True)
+
+    # 4. Optional explicit auxiliary paths in request payload.
+    for opt_key, cat in (("feature_pool_path", "config"), ("resume_manifest_path", "resume")):
+        opt_val = str(payload.get(opt_key) or "").strip()
+        if opt_val:
+            _add_obj(opt_val, category=cat, counts_as_data=True)
+
+    # 5. Optional explicit stage_items / stage_paths list in request payload.
+    explicit_entries = payload.get("stage_items")
+    if explicit_entries is None:
+        explicit_entries = payload.get("stage_paths")
+    if isinstance(explicit_entries, (list, tuple)):
+        for entry in explicit_entries:
+            if isinstance(entry, str) and entry.strip():
+                _add_obj(entry.strip(), category="input", counts_as_data=True)
+            elif isinstance(entry, Mapping):
+                g_raw = str(entry.get("gcs_path") or entry.get("rel_path") or "").strip()
+                r_raw = str(entry.get("rel_path") or g_raw).strip()
+                if g_raw:
+                    _add_obj(
+                        g_raw,
+                        rel_path_raw=r_raw,
+                        category=str(entry.get("category") or "input"),
+                        item_cohort=str(entry.get("cohort_id") or "").strip() or None,
+                        counts_as_data=True,
+                    )
+
+    planned = [planned_by_rel[k] for k in sorted(planned_by_rel.keys())]
+    if not has_non_request_data_item or not planned:
+        errors.append("stage_items_empty")
+
+    for obj in planned:
+        if not gcs_store.exists(obj.gcs_path):
+            errors.append("stage_items_gcs_missing")
+
+    return planned, list(dict.fromkeys(errors))
 
 
 def map_poller_grant_to_c3_grant_dict(grant: AuthorizationGrant) -> dict[str, Any]:
@@ -242,15 +468,23 @@ class C3AdapterConfig:
     producer_source_sha: str = ""
     stage_oof: str = "monthly_oof"
     stage_full_fit: str = "monthly_full_fit"
-    stage_items_manifest: Path | None = None
     keychain_service: str = DEFAULT_KEYCHAIN_SERVICE
     bucket_keychain_account: str = DEFAULT_BUCKET_NAME_ACCOUNT
+    keychain_path: Path | None = None
+    expected_user: str | None = None
+    forbidden_users: tuple[str, ...] = ()
+    enforce_isolation: bool = False
+    state_path: Path | None = None
+    config_path: Path | None = None
     python_bin: str = sys.executable
     colab_bin: str = "colab"
     worker_module: str = "scripts.r33_colab.poller.c3_worker"
     worker_stale_timeout_seconds: float = DEFAULT_WORKER_STALE_TIMEOUT_SECONDS
     worker_heartbeat_interval_seconds: float = DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS
     max_reconnect_attempts: int = DEFAULT_MAX_RECONNECT_ATTEMPTS
+    terminate_grace_seconds: float = DEFAULT_TERMINATE_GRACE_SECONDS
+    terminate_poll_interval_seconds: float = DEFAULT_TERMINATE_POLL_INTERVAL_SECONDS
+    terminate_kill_verify_seconds: float = DEFAULT_TERMINATE_KILL_VERIFY_SECONDS
     extra_runner_config: dict[str, Any] = field(default_factory=dict)
 
     def validate_preflight(
@@ -310,6 +544,7 @@ class DetachedC3RunnerAdapter:
         self,
         config: C3AdapterConfig,
         *,
+        gcs_store: Any | None = None,
         bucket_names: Sequence[str] = (),
         popen_fn: PopenFn = subprocess.Popen,
         pid_alive_fn: PidAliveFn = _default_pid_alive,
@@ -318,25 +553,37 @@ class DetachedC3RunnerAdapter:
         which_fn: Callable[[str], str | None] = shutil.which,
         home_dir: Path | None = None,
         command_runner: CommandRunnerFn = _default_usage_runner,
-        kill_pid_fn: Callable[[int, int], None] = os.kill,
+        kill_pid_fn: Callable[[int, int], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
+        self._gcs_store = gcs_store
         self._bucket_names = tuple(b for b in bucket_names if b)
         self._popen = popen_fn
         self._pid_alive = pid_alive_fn
         if pid_start_time_fn is not None:
             self._pid_start_time: PidStartTimeFn = pid_start_time_fn
+            self._has_pid_start_time = True
         elif pid_alive_fn is _default_pid_alive:
             self._pid_start_time = default_pid_start_time
+            self._has_pid_start_time = True
         else:
             # Test harness injected synthetic pid_alive_fn without pid_start_time_fn:
             # do not query real host `ps` for synthetic PIDs.
             self._pid_start_time = lambda _pid: None
+            self._has_pid_start_time = False
         self._now_fn = now_fn
         self._which_fn = which_fn
         self._home_dir = home_dir
         self._command_runner = command_runner
-        self._kill_pid = kill_pid_fn
+        if kill_pid_fn is not None:
+            self._kill_pid: Callable[[int, int], None] = kill_pid_fn
+        elif pid_alive_fn is _default_pid_alive:
+            self._kill_pid = os.kill
+        else:
+            # Synthetic test without kill_pid_fn: never signal real host PIDs.
+            self._kill_pid = lambda _pid, _sig: None
+        self._sleep = sleep_fn
 
     def _resolved_colab_bin(self) -> str:
         resolved = resolve_colab_bin(
@@ -347,17 +594,39 @@ class DetachedC3RunnerAdapter:
         return resolved or self._config.colab_bin
 
     def preflight_errors(self, request: ExternalRequest | None = None) -> list[str]:
-        """Validate C3 adapter config and colab CLI BEFORE consuming Wei's TOTP (F1)."""
+        """Validate C3 config, colab CLI, F2 stage list, and F4 user isolation BEFORE TOTP."""
         req_sha = ""
         if request is not None and isinstance(request.payload, Mapping):
             req_sha = str(request.payload.get("producer_source_sha") or "").strip()
         eff_producer_sha = str(self._config.producer_source_sha or req_sha).strip()
-        return self._config.validate_preflight(
+        errors = self._config.validate_preflight(
             producer_source_sha=eff_producer_sha,
             require_producer_source_sha=True,
             which_fn=self._which_fn,
             home_dir=self._home_dir,
         )
+        if request is not None:
+            _, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+            errors.extend(stage_errs)
+        if (
+            self._config.enforce_isolation
+            or self._config.expected_user
+            or self._config.forbidden_users
+            or self._config.keychain_path is not None
+        ):
+            errors.extend(
+                validate_runtime_user_isolation(
+                    expected_user=self._config.expected_user,
+                    forbidden_users=self._config.forbidden_users,
+                    reject_admin_user=True,
+                    keychain_path=self._config.keychain_path,
+                    state_path=self._config.state_path,
+                    runs_root=self._config.runs_root,
+                    repo_root=self._config.repo_root,
+                    config_path=self._config.config_path,
+                )
+            )
+        return list(dict.fromkeys(errors))
 
     def _session_dir(self, run_key: str, session_id: str) -> Path:
         return Path(self._config.runs_root) / run_key / "poller_sessions" / session_id
@@ -469,6 +738,173 @@ class DetachedC3RunnerAdapter:
 
         return True, "alive"
 
+    def _is_same_process_alive(self, pid: int, recorded_start: str) -> bool:
+        """Return True iff ``pid`` is alive AND still the same process (not a reused PID)."""
+        if pid <= 0 or not self._pid_alive(pid):
+            return False
+        if recorded_start:
+            current_start = self._pid_start_time(pid)
+            if not current_start or current_start != recorded_start:
+                return False
+        return True
+
+    def _wait_until_exited(self, pid: int, recorded_start: str, timeout_seconds: float) -> bool:
+        """Poll until ``pid`` exits (or PID start time changes). Returns True if confirmed exited."""
+        if not self._is_same_process_alive(pid, recorded_start):
+            return True
+        max_wait = max(0.0, float(timeout_seconds))
+        step = max(0.01, float(self._config.terminate_poll_interval_seconds))
+        elapsed = 0.0
+        while elapsed < max_wait:
+            sleep_chunk = min(step, max_wait - elapsed)
+            self._sleep(sleep_chunk)
+            elapsed += sleep_chunk
+            if not self._is_same_process_alive(pid, recorded_start):
+                return True
+        return not self._is_same_process_alive(pid, recorded_start)
+
+    def _terminate_stale_worker(self, data: Mapping[str, Any]) -> tuple[bool, str]:
+        """Verify PID + start time, then SIGTERM -> wait -> SIGKILL -> verify exited (F1).
+
+        Returns ``(confirmed_exited, reason)``. Callers MUST NOT spawn a reconnect worker
+        or ask for resume when ``confirmed_exited`` is False.
+        """
+        pid_raw = data.get("pid")
+        pid = int(pid_raw) if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) else None
+        if pid is None or pid <= 0:
+            return True, "pid_missing"
+        if not self._pid_alive(pid):
+            return True, "already_exited"
+
+        recorded_start = str(data.get("pid_started_at") or "").strip()
+        if recorded_start:
+            current_start = self._pid_start_time(pid)
+            if not current_start or current_start != recorded_start:
+                # Old worker already exited and OS reused the PID; do NOT signal unrelated process.
+                return True, "pid_reused_do_not_kill"
+        elif self._has_pid_start_time:
+            # Start-time tracking is active on this host, but status lacks pid_started_at:
+            # refuse to signal an unverified PID and refuse to spawn a parallel C3 monitor.
+            return False, "pid_identity_unverified"
+
+        try:
+            self._kill_pid(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True, "already_exited"
+        except OSError:
+            return False, "sigterm_failed"
+
+        if self._wait_until_exited(pid, recorded_start, self._config.terminate_grace_seconds):
+            return True, "terminated_sigterm"
+
+        # Re-verify identity before escalating to SIGKILL.
+        if recorded_start:
+            current_start = self._pid_start_time(pid)
+            if not current_start or current_start != recorded_start:
+                return True, "pid_reused_before_sigkill"
+
+        try:
+            self._kill_pid(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True, "exited_before_sigkill"
+        except OSError:
+            return False, "sigkill_failed"
+
+        if self._wait_until_exited(pid, recorded_start, self._config.terminate_kill_verify_seconds):
+            return True, "terminated_sigkill"
+
+        return False, "old_worker_still_alive"
+
+    def _read_gcs_object_bytes(self, gcs_path: str) -> bytes:
+        if self._gcs_store is None:
+            raise RuntimeError("stage_gcs_store_missing")
+        read_bytes_fn = getattr(self._gcs_store, "read_bytes", None)
+        if callable(read_bytes_fn):
+            raw = read_bytes_fn(gcs_path)
+            if raw is None:
+                raise FileNotFoundError(f"stage_gcs_object_missing:{gcs_path}")
+            return bytes(raw)
+        doc = self._gcs_store.read_json(gcs_path)
+        if doc is None:
+            raise FileNotFoundError(f"stage_gcs_object_missing:{gcs_path}")
+        return json.dumps(doc, sort_keys=True).encode("utf-8")
+
+    def _materialize_stage_manifest(
+        self,
+        *,
+        session_id: str,
+        request: ExternalRequest,
+    ) -> Path:
+        """Download planned GCS inputs to FireCuda, compute Mac SHA-256, and write 0600 manifest (F2)."""
+        planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+        if stage_errs:
+            raise RuntimeError(f"stage_preflight_failed:{','.join(stage_errs)}")
+
+        inputs_root = (Path(self._config.runs_root) / request.run_key / "stage" / "inputs").resolve()
+        inputs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(inputs_root, 0o700)
+        except OSError:
+            pass
+
+        cached_bytes: dict[str, bytes] = {}
+        manifest_items: list[dict[str, Any]] = []
+        for obj in planned:
+            if obj.gcs_path not in cached_bytes:
+                cached_bytes[obj.gcs_path] = self._read_gcs_object_bytes(obj.gcs_path)
+            raw_bytes = cached_bytes[obj.gcs_path]
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+
+            dest_path = (inputs_root / obj.rel_path).resolve()
+            if not dest_path.is_relative_to(inputs_root):
+                raise ValueError(f"stage_path_traversal_rejected:{obj.rel_path}")
+            dest_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".r33_stage_",
+                suffix=".tmp",
+                dir=str(dest_path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, dest_path)
+                os.chmod(dest_path, 0o600)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
+
+            manifest_items.append(
+                {
+                    "rel_path": obj.rel_path,
+                    "local_path": str(dest_path),
+                    "sha256": digest,
+                    "category": obj.category,
+                    "cohort_id": request.cohort_id,
+                }
+            )
+
+        manifest_path = self._session_dir(request.run_key, session_id) / "stage_items_manifest.json"
+        atomic_write_json_0600(
+            manifest_path,
+            {
+                "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
+                "cohort_id": request.cohort_id,
+                "run_key": request.run_key,
+                "request_kind": request.request_kind,
+                "request_path": request.request_path,
+                "request_sha256": request.request_sha256,
+                "generated_at": _utc_now_iso(self._now_fn),
+                "items": manifest_items,
+            },
+        )
+        return manifest_path
+
     def _spawn_worker_process(self, *, job_spec_path: Path, log_path: Path) -> Any:
         cmd = [
             self._config.python_bin,
@@ -496,6 +932,7 @@ class DetachedC3RunnerAdapter:
         session_id: str,
         request: ExternalRequest,
         grant: AuthorizationGrant,
+        stage_manifest_path: Path,
     ) -> dict[str, Any]:
         stage = (
             self._config.stage_oof
@@ -525,15 +962,16 @@ class DetachedC3RunnerAdapter:
                 if self._config.lock_receipt_path is not None
                 else None
             ),
-            "stage_items_manifest": (
-                str(self._config.stage_items_manifest)
-                if self._config.stage_items_manifest is not None
-                else None
-            ),
+            "stage_items_manifest": str(stage_manifest_path),
             "repo_root": str(self._config.repo_root),
             "runs_root": str(self._config.runs_root),
             "keychain_service": self._config.keychain_service,
             "bucket_keychain_account": self._config.bucket_keychain_account,
+            "keychain_path": (
+                str(self._config.keychain_path)
+                if self._config.keychain_path is not None
+                else None
+            ),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),
             "c3_grant": c3_grant,
@@ -550,8 +988,9 @@ class DetachedC3RunnerAdapter:
         active_session_name: str,
         request: ExternalRequest,
         run_json: Mapping[str, Any],
+        reconnect_attempts: int = 1,
     ) -> dict[str, Any]:
-        """Build a grant-free reconnect job spec aligned with immutable C3 ``run.json`` (F2)."""
+        """Build a grant-free reconnect job spec aligned with immutable C3 ``run.json`` (F2/S4)."""
         prior_spec = self._read_status_file(self._job_spec_path(request.run_key, session_id)) or {}
         stage = str(
             run_json.get("stage")
@@ -588,6 +1027,7 @@ class DetachedC3RunnerAdapter:
             "mode": "reconnect",
             "session_id": session_id,
             "active_session_name": active_session_name,
+            "reconnect_attempts": int(reconnect_attempts),
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
             "request_kind": str(run_json.get("run_mode") or request.request_kind),
@@ -605,6 +1045,11 @@ class DetachedC3RunnerAdapter:
             "runs_root": str(self._config.runs_root),
             "keychain_service": self._config.keychain_service,
             "bucket_keychain_account": self._config.bucket_keychain_account,
+            "keychain_path": (
+                str(self._config.keychain_path)
+                if self._config.keychain_path is not None
+                else prior_spec.get("keychain_path")
+            ),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),
             "request_models_hint": models_hint,
@@ -621,18 +1066,34 @@ class DetachedC3RunnerAdapter:
         from .poller import RunnerSessionResult
 
         session_id = build_c3_session_name(request, grant)
+        runs_root = Path(self._config.runs_root)
+        runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        run_dir = runs_root / request.run_key
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         session_dir = self._session_dir(request.run_key, session_id)
-        session_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(session_dir, 0o700)
-        except OSError:
-            pass
+        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for priv_dir in (runs_root, run_dir, session_dir):
+            try:
+                if priv_dir.stat().st_uid == os.geteuid():
+                    os.chmod(priv_dir, 0o700)
+            except OSError:
+                pass
+
+        stage_manifest_path = self._materialize_stage_manifest(
+            session_id=session_id,
+            request=request,
+        )
 
         job_spec_path = self._job_spec_path(request.run_key, session_id)
         status_path = self._status_path(request.run_key, session_id)
         log_path = self._worker_log_path(request.run_key, session_id)
 
-        job_spec = self._build_job_spec(session_id=session_id, request=request, grant=grant)
+        job_spec = self._build_job_spec(
+            session_id=session_id,
+            request=request,
+            grant=grant,
+            stage_manifest_path=stage_manifest_path,
+        )
         atomic_write_json_0600(job_spec_path, job_spec)
 
         now_iso = _utc_now_iso(self._now_fn)
@@ -738,6 +1199,7 @@ class DetachedC3RunnerAdapter:
             active_session_name=active_session_name,
             request=request,
             run_json=c3_run_json,
+            reconnect_attempts=prev_attempts + 1,
         )
         atomic_write_json_0600(reconnect_spec_path, reconnect_spec)
 
@@ -857,6 +1319,43 @@ class DetachedC3RunnerAdapter:
                 )
             data = refreshed
             alerts = self._parse_alerts(refreshed)
+            refreshed_alive, refreshed_reason = self._is_worker_alive(refreshed)
+            if refreshed_alive:
+                return RunnerStatus(
+                    session_id=session_id,
+                    status="running",
+                    detail=redact_sensitive_text(
+                        str(refreshed.get("detail") or "detached_c3_worker_running"),
+                        bucket_names=self._bucket_names,
+                    ),
+                    cu_used=cu_used,
+                    alerts=alerts,
+                )
+            alive_reason = refreshed_reason
+
+        # F1 (CR r3): When the old worker PID is still alive with a stale heartbeat (>15m),
+        # NEVER spawn a second parallel C3 monitor (or ask Wei for resume) before terminating
+        # the old worker and verifying it has exited.
+        if alive_reason == "worker_heartbeat_stale":
+            exited, term_reason = self._terminate_stale_worker(data)
+            if not exited:
+                term_detail = f"stale_worker_terminating:{term_reason}"
+                terminating_status = dict(data)
+                terminating_status["status"] = "running"
+                terminating_status["c3_status"] = "stale_worker_terminating"
+                terminating_status["detail"] = term_detail
+                terminating_status["updated_at"] = _utc_now_iso(self._now_fn)
+                try:
+                    atomic_write_json_0600(status_path, terminating_status)
+                except OSError:
+                    pass
+                return RunnerStatus(
+                    session_id=session_id,
+                    status="running",
+                    detail=term_detail,
+                    cu_used=cu_used,
+                    alerts=alerts,
+                )
 
         # F2: If C3 session_state.json still records a live active_session and run.json
         # exists, reconnect to the running VM instead of orphaning it and asking for resume.
@@ -898,17 +1397,19 @@ class DetachedC3RunnerAdapter:
         session_id: str,
         request: ExternalRequest,
     ) -> None:
-        """Stop detached worker (if genuinely alive) and remote Colab session (S6)."""
+        """Stop detached worker (if genuinely alive or stale-heartbeat) and remote Colab session (S6)."""
         status_path = self._status_path(request.run_key, session_id)
         data = self._read_status_file(status_path)
         if data is not None:
-            alive, _reason = self._is_worker_alive(data)
             pid_raw = data.get("pid")
-            if alive and isinstance(pid_raw, int) and pid_raw > 0:
-                try:
-                    self._kill_pid(pid_raw, signal.SIGTERM)
-                except OSError:
-                    pass
+            recorded_start = str(data.get("pid_started_at") or "").strip()
+            if (
+                isinstance(pid_raw, int)
+                and not isinstance(pid_raw, bool)
+                and pid_raw > 0
+                and self._is_same_process_alive(pid_raw, recorded_start)
+            ):
+                self._terminate_stale_worker(data)
 
         c3_state = self._read_c3_session_state(request.run_key)
         target_session = session_id

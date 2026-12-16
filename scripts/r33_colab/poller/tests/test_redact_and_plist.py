@@ -31,6 +31,7 @@ from scripts.r33_colab.poller.redact import (
 
 POLLER_DIR = Path(__file__).resolve().parent.parent
 PLIST_TEMPLATE_PATH = POLLER_DIR / "com.stockvision.r33-colab-poller.plist.template"
+RUNBOOK_PATH = POLLER_DIR / "INSTALL_RUNBOOK.md"
 
 
 def test_redact_sensitive_text_scrubs_totp_tokens_webhooks_buckets_and_sa() -> None:
@@ -476,23 +477,34 @@ def test_keychain_discord_notifier_redacts_payload_and_errors() -> None:
 
 
 def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets() -> None:
+    """F1 + F4: LaunchDaemon plist template has UserName/GroupName/Umask=0077, valid XML, 0 secrets."""
     assert PLIST_TEMPLATE_PATH.exists()
     raw_bytes = PLIST_TEMPLATE_PATH.read_bytes()
     raw_text = raw_bytes.decode("utf-8")
 
     parsed = plistlib.loads(raw_bytes)
     assert parsed["Label"] == "com.stockvision.r33-colab-poller"
+    assert parsed["UserName"] == "__POLLER_USER__"
+    assert parsed["GroupName"] == "__POLLER_GROUP__"
+    assert parsed["Umask"] == 0o077
     assert parsed["StartInterval"] == 300
     assert parsed["WorkingDirectory"] == "__REPO_ROOT__"
-    assert "__PYTHON_BIN__" in parsed["ProgramArguments"]
-    assert "__CONFIG_PATH__" in parsed["ProgramArguments"]
-    assert "__STATE_PATH__" in parsed["ProgramArguments"]
+    argv = parsed["ProgramArguments"]
+    assert "__PYTHON_BIN__" in argv
+    assert "__CONFIG_PATH__" in argv
+    assert "__STATE_PATH__" in argv
+    assert "--keychain-path" in argv
+    assert "__KEYCHAIN_PATH__" in argv
+    assert "--expected-user" in argv
+    assert "__POLLER_USER__" in argv
+    assert "--enforce-isolation" in argv
     assert "__LOG_DIR__" in parsed["StandardOutPath"]
     assert "__LOG_DIR__" in parsed["StandardErrorPath"]
 
-    # F1: launchd PATH MUST include __HOME__/.local/bin so uv-installed `colab` CLI is found.
+    # F1 + F4: launchd HOME & PATH MUST point to dedicated poller user's home and .local/bin.
     env_vars = parsed.get("EnvironmentVariables", {})
-    assert "__HOME__/.local/bin" in env_vars.get("PATH", "").split(":")
+    assert env_vars.get("HOME") == "__POLLER_HOME__"
+    assert "__POLLER_HOME__/.local/bin" in env_vars.get("PATH", "").split(":")
 
     # Ensure zero secrets, tokens, webhooks, bucket URIs, or secret env vars in plist.
     for key in env_vars:
@@ -510,3 +522,109 @@ def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets
         r"\b\d{6}\b",
     ):
         assert re.search(forbidden_pattern, raw_text) is None, f"Forbidden pattern matched: {forbidden_pattern}"
+
+
+def test_r4_f4_main_fails_closed_on_isolation_violation_and_s2_stage_config_wired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4 + S2: main() blocks startup (rc=2) before touching Keychain on isolation violation; stage_oof configurable."""
+    keychain_touched = {"flag": False}
+
+    class _ExplodingKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            keychain_touched["flag"] = True
+            return "bucket-demo"
+
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.MacOSKeychainReader", lambda **kw: _ExplodingKeychain())
+    caplog.set_level(logging.ERROR)
+    state_path = tmp_path / "iso_state" / "poller_state.json"
+
+    rc = poller_main(
+        [
+            "--once",
+            "--state-path",
+            str(state_path),
+            "--expected-user",
+            "definitely_not_the_current_user_xyz",
+            "--enforce-isolation",
+        ]
+    )
+    assert rc == 2
+    assert keychain_touched["flag"] is False
+    assert "poller_user_mismatch" in caplog.text
+
+    # S2: stage_oof and stage_full_fit from config file wire cleanly into C3AdapterConfig.
+    cfg_path = tmp_path / "s2_cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "runs_root": str(tmp_path / "runs_s2"),
+                "repo_root": str(tmp_path),
+                "stage_oof": "shadow_b",
+                "stage_full_fit": "monthly_full_fit",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _EmptyBucket:
+        def list_blobs(self, prefix: str):
+            return []
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            return _EmptyBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+
+    captured_stages: list[tuple[str, str]] = []
+    from scripts.r33_colab.poller import poller as poller_mod
+
+    orig_poller_cls = poller_mod.ColabPoller
+
+    def _capture_poller(**kwargs):
+        cfg_obj = kwargs["runner_client"]._config
+        captured_stages.append((cfg_obj.stage_oof, cfg_obj.stage_full_fit))
+        return orig_poller_cls(**kwargs)
+
+    monkeypatch.setattr(poller_mod, "ColabPoller", _capture_poller)
+    rc_s2 = poller_main(
+        ["--once", "--config-file", str(cfg_path), "--state-path", str(tmp_path / "s2_state.json")]
+    )
+    assert rc_s2 == 0
+    assert captured_stages == [("shadow_b", "monthly_full_fit")]
+
+
+def test_r4_f4_install_runbook_covers_isolation_and_readback_with_zero_secrets() -> None:
+    """F4: INSTALL_RUNBOOK.md exists, documents Wei account setup, M1-c LaunchDaemon 644, and readback."""
+    assert RUNBOOK_PATH.is_file()
+    text = RUNBOOK_PATH.read_text(encoding="utf-8")
+    assert "LaunchDaemons" in text
+    assert "root:wheel" in text
+    assert "0644" in text
+    assert "plutil -replace" in text
+    assert "plutil -lint" in text
+    assert "security find-generic-password" in text
+    assert "check_a_exit=44" in text
+    assert "dseditgroup -o checkmember" in text
+    assert "Wei" in text
+    for forbidden_pattern in (
+        r"gh[pousr]_",
+        r"github_pat_",
+        r"discord(?:app)?\.com/api/webhooks/\d+",
+        r"gs://[a-z0-9][a-z0-9._-]+",
+        r"ya29\.",
+        r"AIza",
+        r"PRIVATE KEY",
+    ):
+        assert re.search(forbidden_pattern, text) is None, f"Forbidden pattern in runbook: {forbidden_pattern}"

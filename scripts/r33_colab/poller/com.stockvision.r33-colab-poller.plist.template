@@ -5,6 +5,15 @@
   <key>Label</key>
   <string>com.stockvision.r33-colab-poller</string>
 
+  <key>UserName</key>
+  <string>__POLLER_USER__</string>
+
+  <key>GroupName</key>
+  <string>__POLLER_GROUP__</string>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
   <key>ProgramArguments</key>
   <array>
     <string>__PYTHON_BIN__</string>
@@ -23,6 +32,11 @@
     <string>discord-webhook-url</string>
     <string>--bucket-keychain-account</string>
     <string>gcs-models-bucket</string>
+    <string>--keychain-path</string>
+    <string>__KEYCHAIN_PATH__</string>
+    <string>--expected-user</string>
+    <string>__POLLER_USER__</string>
+    <string>--enforce-isolation</string>
   </array>
 
   <key>WorkingDirectory</key>
@@ -42,8 +56,10 @@
 
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key>
+    <string>__POLLER_HOME__</string>
     <key>PATH</key>
-    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>__POLLER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
   </dict>

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 from pathlib import Path
 from typing import Any, Sequence
@@ -55,20 +56,33 @@ SEVEN_CHALLENGERS = [
 class _FakeGcsStore:
     def __init__(self) -> None:
         self.objects: dict[str, dict[str, Any]] = {}
+        self.raw_objects: dict[str, bytes] = {}
         self.fail_writes: bool = False
 
     def put(self, path: str, payload: dict[str, Any]) -> None:
         self.objects[path] = dict(payload)
 
+    def put_bytes(self, path: str, raw: bytes) -> None:
+        self.raw_objects[path] = bytes(raw)
+
     def list_paths(self, prefix: str) -> list[str]:
-        return sorted(p for p in self.objects if p.startswith(prefix))
+        all_keys = set(self.objects) | set(self.raw_objects)
+        return sorted(p for p in all_keys if p.startswith(prefix))
 
     def read_json(self, path: str) -> dict[str, Any] | None:
         val = self.objects.get(path)
         return dict(val) if val is not None else None
 
+    def read_bytes(self, path: str) -> bytes | None:
+        if path in self.raw_objects:
+            return self.raw_objects[path]
+        val = self.objects.get(path)
+        if val is None:
+            return None
+        return json.dumps(val, sort_keys=True).encode("utf-8")
+
     def exists(self, path: str) -> bool:
-        return path in self.objects
+        return path in self.objects or path in self.raw_objects
 
     def write_json(self, path: str, payload: dict[str, Any]) -> None:
         if self.fail_writes:
@@ -1276,3 +1290,141 @@ def test_s7_multi_card_authorizations_sorted_by_created_at_prevent_false_replay(
     assert rep.rejected_authorizations == []
     assert rep.sessions_started == [key_2, key_1]
     assert len(runner.start_calls) == 2
+
+
+def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_consuming_totp(
+    tmp_path: Path,
+) -> None:
+    """F2 + S1 E2E: Real DetachedC3RunnerAdapter blocks empty/missing/cross-cohort stage lists
+    BEFORE TOTP validation (TOTP unconsumed, card open, 0 VM) and notifies at most once per comment.
+    """
+    import hashlib
+    import os
+    from scripts.r33_colab.poller.c3_adapter import C3AdapterConfig, DetachedC3RunnerAdapter
+
+    receipt = tmp_path / "lock_receipt.json"
+    receipt.write_text(json.dumps({"modal_image_id": "im-e2e-f2"}), encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_colab, 0o755)
+
+    # Case A: Request lacks prep files in GCS -> blocked, TOTP NOT consumed, S1 notifies only once.
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    spawned: list[list[str]] = []
+    clock = _Clock(datetime(2026, 12, 16, 19, 0, 10, tzinfo=timezone.utc))
+
+    cohort_a = "active8-2026-12-f2-missing-prep"
+    prep_prefix_a = f"universal/cohorts/{cohort_a}"
+    req_unsigned = {
+        "cohort_id": cohort_a,
+        "producer": "colab",
+        "models": FIFTEEN_MODELS,
+        "challenger_models": SEVEN_CHALLENGERS,
+        "prep_gcs_prefix": prep_prefix_a,
+        "producer_source_sha": "1" * 40,
+    }
+    req_sha = compute_request_sha256(req_unsigned)
+    req_doc = {**req_unsigned, "request_sha256": req_sha}
+    req_path = f"walk_forward/oof_cohorts/{cohort_a}/oof_request.json"
+    gcs.put(req_path, req_doc)
+    gcs.put(
+        f"walk_forward/oof_cohorts/{cohort_a}/dispatch.json",
+        {
+            "status": "external_requested",
+            "producer": "colab",
+            "request_path": req_path,
+            "request_sha256": req_sha,
+        },
+    )
+    run_key_a = derive_run_key(cohort_a, "oof", req_sha)
+
+    class _FakeProc:
+        pid = 91001
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append(list(cmd))
+        return _FakeProc()
+
+    adapter_cfg = C3AdapterConfig(
+        runs_root=tmp_path / "runs_a",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="a" * 64,
+        shim_sha256="b" * 64,
+        producer_source_sha="1" * 40,
+        colab_bin=str(fake_colab),
+    )
+    adapter = DetachedC3RunnerAdapter(
+        adapter_cfg,
+        gcs_store=gcs,
+        bucket_names=(FAKE_BUCKET_NAME,),
+        popen_fn=fake_popen,
+        pid_alive_fn=lambda _p: True,
+        now_fn=clock.now,
+    )
+    poller, _, state_path = _build_poller(
+        tmp_path / "case_a", gcs=gcs, board=board, discord=discord, runner=adapter, clock=clock
+    )
+    poller.poll_once()
+    issue_a = next(iter(board.issues))
+
+    code_a = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_a, _make_comment("c-f2-a", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key_a} {code_a}", clock.now())
+    )
+
+    rep_1 = poller.poll_once()
+    assert len(rep_1.preflight_blocked) == 1
+    assert "stage_items_gcs_missing" in rep_1.preflight_blocked[0]["errors"]
+    assert rep_1.sessions_started == []
+    assert spawned == []
+    assert board.done_issues == []
+    assert len(board.posted_comments) == 1
+    assert "重新發送" in board.posted_comments[0][1]
+
+    # Verify TOTP was NOT consumed in AuthStateStore!
+    store_after = AuthStateStore(state_path)
+    assert store_after.is_comment_processed(issue_a, "c-f2-a") is False
+    assert store_after._state["grants"] == {}
+    assert store_after._state["used_totp_hashes"] == []
+
+    # S1: Second poll 5 minutes later does NOT spam card or Discord for same comment_id.
+    clock.advance(300)
+    rep_2 = poller.poll_once()
+    assert len(rep_2.preflight_blocked) == 1
+    assert len(board.posted_comments) == 1
+    assert len(discord.messages) == 2  # 1 card opened + 1 preflight alert (not 2!)
+
+    # Case B: Cross-cohort prep manifest -> still blocked without consuming TOTP!
+    batch_bytes = b"synthetic-batch-0"
+    batch_rel = f"{prep_prefix_a}/prep/batch_0.npz"
+    gcs.put_bytes(batch_rel, batch_bytes)
+    gcs.put(
+        f"{prep_prefix_a}/prep/manifest.json",
+        {
+            "status": "ready",
+            "cohort_id": "other-cohort-2025-11",
+            "output_checksums": {batch_rel: hashlib.sha256(batch_bytes).hexdigest()},
+        },
+    )
+    rep_cross = poller.poll_once()
+    assert len(rep_cross.preflight_blocked) == 1
+    assert "stage_items_cohort_mismatch" in rep_cross.preflight_blocked[0]["errors"]
+    assert spawned == []
+    assert AuthStateStore(state_path)._state["used_totp_hashes"] == []
+
+    # Once prep manifest matches cohort_a -> same comment (still within 15m) succeeds!
+    gcs.put(
+        f"{prep_prefix_a}/prep/manifest.json",
+        {
+            "status": "ready",
+            "cohort_id": cohort_a,
+            "output_checksums": {batch_rel: hashlib.sha256(batch_bytes).hexdigest()},
+        },
+    )
+    rep_ok = poller.poll_once()
+    assert rep_ok.preflight_blocked == []
+    assert rep_ok.sessions_started == [run_key_a]
+    assert len(spawned) == 1

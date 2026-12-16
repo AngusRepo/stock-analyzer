@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import pwd
 import subprocess
+import types
 
 import pytest
 
@@ -17,6 +20,8 @@ from scripts.r33_colab.poller.keychain import (
     SECURITY_BIN,
     read_discord_webhook_url,
     read_totp_secret,
+    validate_keychain_file_isolation,
+    validate_runtime_user_isolation,
 )
 from scripts.r33_colab.poller.totp import (
     generate_totp,
@@ -162,3 +167,135 @@ def test_read_discord_webhook_url_requires_https() -> None:
 
     with pytest.raises(KeychainError):
         read_discord_webhook_url(_FakeKeychain("http://insecure.example/webhook"))
+
+
+def test_r4_f4_keychain_reader_passes_explicit_keychain_path_when_configured(tmp_path: Path) -> None:
+    """F4: LaunchDaemon poller queries dedicated user's keychain file explicitly."""
+    captured_cmds: list[list[str]] = []
+    kc_path = tmp_path / "login.keychain-db"
+
+    def fake_runner(args, timeout_s):
+        captured_cmds.append(list(args))
+        return subprocess.CompletedProcess(
+            args=list(args),
+            returncode=0,
+            stdout=f"{RFC6238_SHA1_SECRET_B32}\n",
+            stderr="",
+        )
+
+    reader = MacOSKeychainReader(keychain_path=kc_path, command_runner=fake_runner)
+    assert read_totp_secret(reader) == RFC6238_SHA1_SECRET_B32
+    assert captured_cmds == [
+        [
+            SECURITY_BIN,
+            "find-generic-password",
+            "-s",
+            DEFAULT_KEYCHAIN_SERVICE,
+            "-a",
+            DEFAULT_TOTP_ACCOUNT,
+            "-w",
+            str(kc_path),
+        ]
+    ]
+
+
+def test_r4_f4_runtime_user_and_permission_isolation_validation(tmp_path: Path) -> None:
+    """F4: Reject root, admin/wheel users, forbidden main user, wrong user, and open permissions."""
+    uid = os.geteuid()
+    kc_dir = tmp_path / "Keychains"
+    kc_dir.mkdir(mode=0o700)
+    os.chmod(kc_dir, 0o700)
+    kc_file = kc_dir / "login.keychain-db"
+    kc_file.write_text("placeholder-not-a-secret", encoding="utf-8")
+    os.chmod(kc_file, 0o600)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    os.chmod(state_dir, 0o700)
+    state_file = state_dir / "poller_state.json"
+    state_file.write_text("{}", encoding="utf-8")
+    os.chmod(state_file, 0o600)
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(mode=0o700)
+    os.chmod(runs_root, 0o700)
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(mode=0o700)
+    os.chmod(repo_root, 0o700)
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    os.chmod(cfg_file, 0o600)
+
+    def _pw(name: str, gid: int = 20):
+        return lambda _u: types.SimpleNamespace(pw_name=name, pw_gid=gid)
+
+    # 1. Valid dedicated non-admin user with strict 0600/0700 permissions -> 0 errors.
+    ok_errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        forbidden_users=("angus",),
+        reject_admin_user=True,
+        keychain_path=kc_file,
+        state_path=state_file,
+        runs_root=runs_root,
+        repo_root=repo_root,
+        config_path=cfg_file,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=_pw("r33poller"),
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert ok_errs == []
+
+    # 2. Root rejected.
+    root_errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        geteuid_fn=lambda: 0,
+        getpwuid_fn=_pw("root", 0),
+        get_user_groups_fn=lambda _u, _g: {"wheel"},
+    )
+    assert "poller_must_not_run_as_root" in root_errs
+    assert "poller_user_mismatch" in root_errs
+
+    # 3. Admin user rejected.
+    admin_errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        reject_admin_user=True,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=_pw("r33poller"),
+        get_user_groups_fn=lambda _u, _g: {"staff", "admin"},
+    )
+    assert "poller_user_is_admin" in admin_errs
+
+    # 4. Forbidden main/agent user rejected.
+    main_errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        forbidden_users=("angus",),
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=_pw("angus"),
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "poller_user_mismatch" in main_errs
+    assert "poller_running_as_forbidden_user" in main_errs
+
+    # 5. Open permissions on keychain (0644), runs_root (0755), repo_root (0775) all rejected.
+    os.chmod(kc_file, 0o644)
+    os.chmod(runs_root, 0o755)
+    os.chmod(repo_root, 0o775)
+    perm_errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        keychain_path=kc_file,
+        runs_root=runs_root,
+        repo_root=repo_root,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=_pw("r33poller"),
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "keychain_file_permissions_too_open" in perm_errs
+    assert "runs_root_permissions_too_open" in perm_errs
+    assert "repo_root_writable_by_group_or_other" in perm_errs
+
+    # 6. Symlink keychain rejected.
+    symlink_kc = tmp_path / "link.keychain-db"
+    symlink_kc.symlink_to(kc_file)
+    assert "keychain_file_is_symlink" in validate_keychain_file_isolation(symlink_kc, expected_uid=uid)

@@ -60,6 +60,7 @@ from .keychain import (
     KeychainReader,
     MacOSKeychainReader,
     read_discord_webhook_url,
+    validate_runtime_user_isolation,
 )
 from .redact import RedactingLogFilter, redact_sensitive_text
 
@@ -184,6 +185,7 @@ class PollCycleReport:
 class GcsRequestStore(Protocol):
     def list_paths(self, prefix: str) -> list[str]: ...
     def read_json(self, path: str) -> dict[str, Any] | None: ...
+    def read_bytes(self, path: str) -> bytes | None: ...
     def exists(self, path: str) -> bool: ...
     def write_json(self, path: str, payload: dict[str, Any]) -> None: ...
 
@@ -360,6 +362,12 @@ class GcsClientRequestStore:
         if not isinstance(data, dict):
             raise ValueError(f"gcs_json_not_object:{path}")
         return data
+
+    def read_bytes(self, path: str) -> bytes | None:
+        blob = self._bucket.blob(path)
+        if not blob.exists():
+            return None
+        return bytes(blob.download_as_bytes())
 
     def exists(self, path: str) -> bool:
         return bool(self._bucket.blob(path).exists())
@@ -1117,20 +1125,26 @@ class ColabPoller:
                     if prefetched_comments is not None
                     else self._board.list_issue_comments(record.issue_number)
                 )
-                has_unprocessed_attempt = any(
-                    not self._auth_store.is_comment_processed(record.issue_number, c.comment_id)
-                    and looks_like_authorization_attempt(c.body)
+                unnotified_attempts = [
+                    c.comment_id
                     for c in comments_check
-                )
-                if has_unprocessed_attempt:
+                    if not self._auth_store.is_comment_processed(record.issue_number, c.comment_id)
+                    and looks_like_authorization_attempt(c.body)
+                    and str(c.comment_id) not in record.preflight_notified_comment_ids
+                ]
+                if unnotified_attempts:
                     err_summary = ", ".join(preflight_errs)
                     block_msg = (
                         f"[R33 Colab] 授權暫停（run_key=`{record.run_key}`）：本機 C3 adapter "
-                        f"設定未就緒（`{err_summary}`），本次授權尚未消耗且確認卡保持開啟，"
-                        f"請補齊設定後待下一輪自動處理。"
+                        f"設定或 stage 清單未就緒（`{err_summary}`），本次授權尚未消耗且確認卡保持開啟，"
+                        f"請補齊設定後重新發送授權留言（原留言逾 15 分鐘將失效）。"
                     )
                     self._safe_post_card_comment(record.issue_number, block_msg)
                     self._safe_notify_discord(block_msg)
+                    record.preflight_notified_comment_ids.extend(
+                        str(cid) for cid in unnotified_attempts
+                    )
+                    self._auth_store.upsert_run(record, now=self._now())
                 return
 
         # Re-verify GCS request sha256 live before accepting any authorization.
@@ -1761,6 +1775,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="macOS Keychain account name storing the GCS models bucket name.",
     )
     parser.add_argument(
+        "--keychain-path",
+        type=Path,
+        default=None,
+        help="Explicit macOS Keychain file path for the dedicated poller user (F4 isolation).",
+    )
+    parser.add_argument(
+        "--expected-user",
+        default=None,
+        help="Required non-admin macOS username for running the poller (F4 isolation).",
+    )
+    parser.add_argument(
+        "--forbidden-user",
+        action="append",
+        default=None,
+        help="macOS username forbidden from running the poller (e.g. main/agent user; repeatable).",
+    )
+    parser.add_argument(
+        "--enforce-isolation",
+        action="store_true",
+        help="Fail closed on startup if F4 user/directory/keychain isolation checks fail.",
+    )
+    parser.add_argument(
         "--board-repo",
         default=None,
         help="GitHub repository hosting confirmation cards (default AngusRepo/stockvision-board).",
@@ -1800,7 +1836,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lock-sha256", default=None, help="Frozen dependency lock sha256.")
     parser.add_argument("--shim-sha256", default=None, help="Frozen shim tree sha256.")
     parser.add_argument("--producer-source-sha", default=None, help="Frozen producer source git SHA.")
-    parser.add_argument("--stage-items-manifest", type=Path, default=None, help="JSON manifest of C3 StageItem rows.")
+    parser.add_argument("--stage-oof", default=None, help="C3 CU budget stage name for OOF (e.g. monthly_oof or shadow_b).")
+    parser.add_argument("--stage-full-fit", default=None, help="C3 CU budget stage name for full-fit (default monthly_full_fit).")
     parser.add_argument(
         "--colab-bin",
         default=None,
@@ -1862,7 +1899,58 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
 
-            keychain = MacOSKeychainReader()
+            # F4: Resolve dedicated-user isolation parameters and verify BEFORE reading Keychain/GCS.
+            keychain_path_raw = _resolve_opt(args.keychain_path, cfg, "keychain_path")
+            keychain_path = Path(keychain_path_raw) if keychain_path_raw else None
+            expected_user_raw = _resolve_opt(args.expected_user, cfg, "expected_user")
+            expected_user = str(expected_user_raw).strip() if expected_user_raw else None
+            cfg_forbidden = cfg.get("forbidden_users") if isinstance(cfg.get("forbidden_users"), list) else []
+            cli_forbidden = list(args.forbidden_user or ())
+            forbidden_users = tuple(
+                dict.fromkeys(
+                    str(u).strip()
+                    for u in (*cfg_forbidden, *cli_forbidden)
+                    if str(u or "").strip()
+                )
+            )
+            enforce_isolation = bool(
+                args.enforce_isolation
+                or cfg.get("enforce_isolation", False)
+                or expected_user
+                or forbidden_users
+                or keychain_path is not None
+            )
+
+            explicit_runs_root = _resolve_opt(args.runs_root, cfg, "runs_root", None)
+            if explicit_runs_root is None:
+                runs_root_raw = Path(args.state_path).parent / "r33_colab_runs"
+            else:
+                runs_root_raw = explicit_runs_root
+            repo_root_raw = _resolve_opt(args.repo_root, cfg, "repo_root", Path.cwd())
+
+            if enforce_isolation:
+                isolation_errors = validate_runtime_user_isolation(
+                    expected_user=expected_user,
+                    forbidden_users=forbidden_users,
+                    reject_admin_user=True,
+                    keychain_path=keychain_path,
+                    state_path=Path(args.state_path),
+                    runs_root=Path(runs_root_raw),
+                    repo_root=Path(repo_root_raw),
+                    config_path=Path(args.config_file) if args.config_file is not None else None,
+                )
+                if isolation_errors:
+                    logger.error(
+                        "F4 runtime user/permission isolation check failed (%s); refusing to start.",
+                        ",".join(isolation_errors),
+                    )
+                    return 2
+
+            keychain = (
+                MacOSKeychainReader(keychain_path=keychain_path)
+                if keychain_path is not None
+                else MacOSKeychainReader()
+            )
             bucket_name = keychain.read_secret(
                 service=args.keychain_service,
                 account=args.bucket_keychain_account,
@@ -1937,20 +2025,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             auth_store = AuthStateStore(args.state_path)
 
-            explicit_runs_root = _resolve_opt(args.runs_root, cfg, "runs_root", None)
             if explicit_runs_root is None:
-                runs_root_raw = Path(args.state_path).parent / "r33_colab_runs"
                 # S1: Warn loudly when runs_root falls back to system disk instead of FireCuda.
                 logger.warning(
                     "runs_root not explicitly configured; falling back to %s (configure FireCuda runs_root in config file for GB-scale outboxes).",
                     runs_root_raw,
                 )
-            else:
-                runs_root_raw = explicit_runs_root
 
-            repo_root_raw = _resolve_opt(args.repo_root, cfg, "repo_root", Path.cwd())
             lock_receipt_raw = _resolve_opt(args.lock_receipt_path, cfg, "lock_receipt_path")
-            stage_manifest_raw = _resolve_opt(args.stage_items_manifest, cfg, "stage_items_manifest")
+            stage_oof_raw = str(_resolve_opt(args.stage_oof, cfg, "stage_oof", "monthly_oof")).strip() or "monthly_oof"
+            stage_full_fit_raw = str(_resolve_opt(args.stage_full_fit, cfg, "stage_full_fit", "monthly_full_fit")).strip() or "monthly_full_fit"
             colab_bin_raw = str(_resolve_opt(args.colab_bin, cfg, "colab_bin", "colab")).strip() or "colab"
             extra_runner_cfg = cfg.get("extra_runner_config") if isinstance(cfg.get("extra_runner_config"), dict) else {}
 
@@ -1961,9 +2045,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lock_sha256=str(_resolve_opt(args.lock_sha256, cfg, "lock_sha256", "")),
                 shim_sha256=str(_resolve_opt(args.shim_sha256, cfg, "shim_sha256", "")),
                 producer_source_sha=str(_resolve_opt(args.producer_source_sha, cfg, "producer_source_sha", "")),
-                stage_items_manifest=Path(stage_manifest_raw) if stage_manifest_raw else None,
+                stage_oof=stage_oof_raw,
+                stage_full_fit=stage_full_fit_raw,
                 keychain_service=args.keychain_service,
                 bucket_keychain_account=args.bucket_keychain_account,
+                keychain_path=keychain_path,
+                expected_user=expected_user,
+                forbidden_users=forbidden_users,
+                enforce_isolation=enforce_isolation,
+                state_path=Path(args.state_path),
+                config_path=Path(args.config_file) if args.config_file is not None else None,
                 colab_bin=colab_bin_raw,
                 extra_runner_config=extra_runner_cfg,
             )
@@ -1976,6 +2067,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             runner_adapter = DetachedC3RunnerAdapter(
                 adapter_cfg,
+                gcs_store=gcs_store,
                 bucket_names=(bucket_name,),
             )
             cu_provider = ColabCliCuBalanceProvider(colab_bin=colab_bin_raw)

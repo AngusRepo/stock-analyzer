@@ -31,9 +31,11 @@ from .c3_adapter import (
     atomic_write_json_0600,
     default_pid_start_time,
     map_c3_status_to_poller_state,
+    path_matches_cohort,
     resolve_colab_bin,
 )
 from .keychain import KeychainReader, MacOSKeychainReader
+from .poller import compute_request_sha256
 from .redact import RedactingLogFilter, redact_sensitive_text
 
 
@@ -45,28 +47,75 @@ def _load_default_runner_module() -> Any:
     return importlib.import_module("scripts.r33_colab.runner")
 
 
-def _load_stage_items(manifest_path: str | None, stage_item_cls: Any) -> list[Any]:
+def _load_stage_items(
+    manifest_path: str | None,
+    stage_item_cls: Any,
+    *,
+    expected_cohort_id: str,
+    expected_request_sha256: str,
+    expected_run_key: str,
+    expected_request_path: str = "",
+) -> list[Any]:
+    """Load and fail-closed verify per-request stage manifest BEFORE ``runner.run()`` (F2)."""
     if not manifest_path:
-        return []
+        raise ValueError("stage_items_manifest_missing")
     path = Path(manifest_path)
-    if not path.exists():
+    if not path.is_file():
         raise FileNotFoundError(f"stage_items_manifest_missing:{path}")
     raw = json.loads(path.read_text(encoding="utf-8"))
-    rows = raw.get("items", []) if isinstance(raw, dict) else raw
-    if not isinstance(rows, list):
-        raise ValueError("stage_items_manifest_invalid")
+    if isinstance(raw, dict):
+        man_cohort = str(raw.get("cohort_id") or "").strip()
+        if man_cohort and man_cohort != expected_cohort_id:
+            raise ValueError("stage_items_cohort_mismatch")
+        man_req_sha = str(raw.get("request_sha256") or "").strip().lower()
+        if man_req_sha and man_req_sha != expected_request_sha256.lower():
+            raise ValueError("stage_items_request_sha256_mismatch")
+        man_run_key = str(raw.get("run_key") or "").strip()
+        if man_run_key and man_run_key != expected_run_key:
+            raise ValueError("stage_items_run_key_mismatch")
+        rows = raw.get("items", [])
+    else:
+        rows = raw
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("stage_items_manifest_empty")
+
     items: list[Any] = []
     for row in rows:
         if not isinstance(row, dict):
-            continue
+            raise ValueError("stage_items_manifest_invalid_row")
+        rel_path = str(row.get("rel_path") or "").strip()
+        local_raw = str(row.get("local_path") or "").strip()
+        sha_hex = str(row.get("sha256") or "").strip()
+        if not rel_path or not local_raw or not sha_hex:
+            raise ValueError("stage_items_manifest_incomplete_row")
+        row_cohort = str(row.get("cohort_id") or "").strip()
+        if row_cohort and row_cohort != expected_cohort_id:
+            raise ValueError("stage_items_cohort_mismatch")
+        if not path_matches_cohort(rel_path, expected_cohort_id):
+            raise ValueError("stage_items_cohort_mismatch")
+        local_path = Path(local_raw)
+        if not local_path.is_file():
+            raise FileNotFoundError(f"stage_item_local_file_missing:{rel_path}")
+        if (
+            (expected_request_path and rel_path == expected_request_path)
+            or rel_path.endswith("/oof_request.json")
+            or rel_path.endswith("/full_fit_request.json")
+        ):
+            req_doc = json.loads(local_path.read_text(encoding="utf-8"))
+            if not isinstance(req_doc, dict):
+                raise ValueError("stage_items_request_doc_invalid")
+            if compute_request_sha256(req_doc).lower() != expected_request_sha256.lower():
+                raise ValueError("stage_items_request_digest_mismatch")
         items.append(
             stage_item_cls(
-                rel_path=str(row["rel_path"]),
-                local_path=Path(row["local_path"]),
-                sha256=str(row["sha256"]),
+                rel_path=rel_path,
+                local_path=local_path,
+                sha256=sha_hex,
                 category=str(row.get("category", "input")),
             )
         )
+    if not items:
+        raise ValueError("stage_items_manifest_empty")
     return items
 
 
@@ -239,9 +288,13 @@ def execute_job_spec(
         request_kind = str(spec["request_kind"])
         status_path = Path(spec["status_path"])
 
-        # Preserve prior alerts and reconnect_attempts across reconnects so poller alert seq stays monotonic.
+        # Preserve prior alerts and reconnect_attempts across reconnects so poller alert seq
+        # stays monotonic and reconnect_attempts cannot regress due to adapter/worker race (S4).
         prior_status = _load_existing_status(status_path)
-        reconnect_attempts = int(prior_status.get("reconnect_attempts") or 0)
+        reconnect_attempts = max(
+            int(spec.get("reconnect_attempts") or 0),
+            int(prior_status.get("reconnect_attempts") or 0),
+        )
         if isinstance(prior_status.get("alerts"), list):
             for idx, item in enumerate(prior_status["alerts"], start=1):
                 if isinstance(item, Mapping):
@@ -281,7 +334,10 @@ def execute_job_spec(
             )
             hb_thread.start()
 
-        keychain_reader = keychain or MacOSKeychainReader()
+        keychain_path_raw = spec.get("keychain_path")
+        keychain_reader = keychain or MacOSKeychainReader(
+            keychain_path=Path(keychain_path_raw) if keychain_path_raw else None
+        )
         bucket_account = str(spec.get("bucket_keychain_account") or "").strip()
         keychain_service = str(spec.get("keychain_service") or "").strip()
         bucket_name = ""
@@ -393,7 +449,14 @@ def execute_job_spec(
             stage_item_cls = getattr(runner_mod, "StageItem")
             grant_kwargs = dict(spec["c3_grant"])
             c3_grant = auth_grant_cls(**grant_kwargs)
-            stage_items = _load_stage_items(spec.get("stage_items_manifest"), stage_item_cls)
+            stage_items = _load_stage_items(
+                spec.get("stage_items_manifest"),
+                stage_item_cls,
+                expected_cohort_id=cohort_id,
+                expected_request_sha256=str(spec["request_sha256"]),
+                expected_run_key=run_key,
+                expected_request_path=str(spec.get("request_path") or ""),
+            )
             result = runner.run(
                 auth_grant=c3_grant,
                 stage_items=stage_items,

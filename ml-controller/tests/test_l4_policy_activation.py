@@ -1738,3 +1738,21 @@ def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
     tampered_after['native_execution_policy']['frozen_kv']['ml:adaptive_params']['model_allocator']['policy'] = 'tampered'
     with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
         validate_activation_chain(before, tampered_after, [p['activation'] for p in chain])
+
+
+def test_activate_refuses_a_staged_chain_whose_source_and_step_share_an_identity(tmp_path, monkeypatch):
+    """A grants file built before (or around) policy_grants' check cannot be activated (board#735)."""
+    world = _ActivateWorld(tmp_path, monkeypatch, at=0)
+    world.kv['grant:s'] = {**world.kv['grant:s'], 'configuration': world.kv['grant:p1']['configuration']}
+    with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+        world.activate('1', execute=False)
+    assert world.kv['trading:risk_config'] == world.states[0]['trading:risk_config']
+
+
+def test_require_distinct_grant_identities_compares_source_and_every_step():
+    from services.l4_policy_activation import require_distinct_grant_identities
+    s, p1, p2 = ({'configuration': {'trading_config': {'k': v}, 'risk_config': {}}} for v in (0, 1, 2))
+    require_distinct_grant_identities(s, [p1, p2])
+    for grants in ([p1, p1], [p1, s]):
+        with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+            require_distinct_grant_identities(s, grants)

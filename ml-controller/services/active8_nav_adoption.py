@@ -211,14 +211,17 @@ def load_committed_nav_serving_grant(*, query, now=None):
     if 'paper_admission' in receipt:
         from services.active8_paper_admission import verify_active_approval, verify_serving_configuration
         admission = receipt['paper_admission']
-        approval = verify_active_approval(admission, now=clock)
+        # One live read selects and verifies the grant; a second, fresh read proves nothing moved.
+        observed = current_execution_configuration()
+        approval = verify_active_approval(admission, now=clock, current=observed)
         from services.r33_cutover import verify_serving
         verify_serving(approval, admission, json.loads(publication.payload_json))
-        current = verify_serving_configuration(admission, approval)
+        current = verify_serving_configuration(admission, approval, current=observed)
+        fresh = current_execution_configuration()
         if (load_committed_publication(query=query, now=clock, allow_paper=True) != publication
-                or digest(current_execution_configuration()) != digest(current)):
+                or digest(fresh) != digest(current)):
             raise RuntimeError('active8_paper_serving_source_changed')
-        if verify_active_approval(admission, now=clock) != approval:
+        if verify_active_approval(admission, now=clock, current=fresh) != approval:
             raise RuntimeError('active8_paper_serving_approval_changed')
         return _ServingGrant(**{**vars(publication), 'seal': _SERVING_SEAL})
     configuration = receipt['nav_configuration']

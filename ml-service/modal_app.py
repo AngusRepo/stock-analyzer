@@ -3409,6 +3409,8 @@ def train_wf_hmm_window(payload: dict) -> dict:
             return {"error": "HMM fit did not converge", "window_id": window_id}
 
         gcs_prefix = f"walk_forward/w{window_id}"
+        cohort_id = str(payload.get("cohort_id") or "").strip()
+        digest_source_ref = f"{cohort_id}:w{window_id}" if cohort_id else f"train_wf_hmm_window:w{window_id}"
         saved = detector.save_to_gcs(
             gcs_prefix=gcs_prefix,
             extra_metadata={
@@ -3417,7 +3419,9 @@ def train_wf_hmm_window(payload: dict) -> dict:
                 "hmm_input_date": input_date,
                 "history_days": len(feat_mat),
             },
+            digest_source_ref=digest_source_ref,
         )
+        identity = getattr(detector, "saved_artifact_identity", None) or {}
         return {
             "window_id": window_id,
             "gcs_prefix": gcs_prefix,
@@ -3425,6 +3429,10 @@ def train_wf_hmm_window(payload: dict) -> dict:
             "history_days": len(feat_mat),
             "hmm_input_date": input_date,
             "saved": saved,
+            "artifact_path": identity.get("artifact_path"),
+            "artifact_generation": identity.get("generation"),
+            "artifact_sha256": identity.get("sha256"),
+            "digest_registration": identity.get("digest_registration"),
         }
     except Exception as e:
         import traceback
@@ -4262,6 +4270,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                     "window_id": wid,
                     "train_end": window["train_end"],
                     "market_env": hmm_window["env"],
+                    "cohort_id": cohort_id,
                 })
         except Exception as e:
             print(f"[WF-Orchestrator] w{wid} HMM crashed: {e}")

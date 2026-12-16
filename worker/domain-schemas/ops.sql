@@ -1165,3 +1165,14 @@ CREATE INDEX IF NOT EXISTS idx_retention_run_items_noop_completed
 CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_drain_eligible
   ON screener_funnel_items(date, id)
   WHERE stage NOT IN ('final_selection','scoring');
+
+CREATE TABLE IF NOT EXISTS artifact_expected_digests_v1 (
+  artifact_path TEXT NOT NULL,
+  generation    TEXT NOT NULL CHECK (generation GLOB '[0-9]*'),
+  sha256        TEXT NOT NULL CHECK (length(sha256) = 64),
+  artifact_kind TEXT NOT NULL,
+  source_ref    TEXT NOT NULL,
+  registered_by TEXT NOT NULL,
+  created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (artifact_path, generation)
+) WITHOUT ROWID;

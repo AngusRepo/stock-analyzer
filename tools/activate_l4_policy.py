@@ -678,6 +678,8 @@ def main():
             raise RuntimeError('staged_policy_grant_differs:' + key)
         validate_runtime_approval(grant, grant['admission'])
     source_grant = read(behavior['runtime_admission'])
+    from services.l4_policy_activation import require_distinct_grant_identities
+    require_distinct_grant_identities(source_grant, grants)
     source_config = source_grant['configuration']
     if source_config['risk_config'] != chain[0]['rollback_risk_config']:
         raise RuntimeError('source_grant_not_bound_to_rollback_risk_config')

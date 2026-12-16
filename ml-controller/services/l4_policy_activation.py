@@ -955,7 +955,21 @@ def policy_grants(source_grant, packets):
             'activation_checksums': [digest(p['activation']) for p in packets[:count]]}
         grant['approval_checksum'] = digest({k: v for k, v in grant.items() if k != 'approval_checksum'})
         grants.append(grant)
+    require_distinct_grant_identities(source_grant, grants)
     return grants
+
+
+def require_distinct_grant_identities(source_grant, grants):
+    """S and P1..Pn must each have their own runtime identity.
+
+    verify_active_approval finds the live step by runtime identity, so a packet that leaves the
+    identity unchanged is a no-op step. Checked where grants are built and again wherever a grants
+    file is staged or activated, so a hand-made or pre-check file cannot stage an ambiguous chain.
+    """
+    from services.active8_paper_admission import runtime_configuration_identity
+    identities = [digest(runtime_configuration_identity(g['configuration'])) for g in (source_grant, *grants)]
+    if len(set(identities)) != len(identities):
+        raise _fail('policy_grant_identity_not_distinct')
 
 
 KV_KEYS = ('trading:config', 'trading:risk_config', 'ml:adaptive_params')

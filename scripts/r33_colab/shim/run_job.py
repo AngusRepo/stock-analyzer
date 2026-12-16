@@ -1,0 +1,284 @@
+"""VM-side CLI entrypoint invoked by C3 runner (`python -m scripts.r33_colab.shim.run_job`).
+
+Runs unmodified `modal_app.walk_forward_orchestrator` (OOF) or `modal_app.retrain_orchestrator`
+(full-fit) under `ShimRuntime`, writes deterministic execution receipt (`shim_tree_sha256` +
+outbox digests), and for full-fit persists `durable_followup_payload` using `sort_keys=True`
+matching `walk_forward.py:1705`.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
+from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB
+
+
+def _load_json_file(path: Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _default_writable_prefixes(
+    *,
+    run_mode: str,
+    cohort_id: str,
+    prep_prefix: str = "universal",
+    window_ids: Sequence[int] = (),
+    model_slugs: Sequence[str] = (),
+) -> tuple[str, ...]:
+    clean_prep = str(prep_prefix or "universal").strip().strip("/")
+    prefixes: list[str] = [
+        f"walk_forward/oof_cohorts/{cohort_id}/",
+        f"{clean_prep}/oof/{cohort_id}/",
+        f"{clean_prep}/frozen_models/",
+        "training_call_journal/",
+        f"{clean_prep}/ic_tracking.json",
+        f"{clean_prep}/ic_history/",
+        "meta/",
+    ]
+    wids = list(window_ids) if window_ids else list(range(16))
+    for wid in wids:
+        prefixes.append(f"walk_forward/w{int(wid)}/")
+    if run_mode == "full_fit":
+        prefixes.append(f"{clean_prep}/oos/")
+        prefixes.append(f"{clean_prep}/manifests/")
+        prefixes.append(f"{clean_prep}/models/")
+        prefixes.append(f"{clean_prep}/model_pool.json")
+        default_slugs = (
+            "lightgbm",
+            "extratrees",
+            "xgboost",
+            "tabm",
+            "gnn",
+            "dlinear",
+            "patchtst",
+            "itransformer",
+            "timexer",
+            "alstm",
+            "lightgbm_mkt0",
+            "extratrees_mkt0",
+            "extratrees_mkt9",
+            "extratrees_mkt16",
+            "extratrees_mkt18",
+            "tabm_mkt9",
+            "lightgbm_noetf",
+        )
+        for slug in (*default_slugs, *model_slugs):
+            clean_slug = str(slug or "").strip().lower().replace("-", "_")
+            if clean_slug:
+                prefixes.append(f"{clean_prep}/{clean_slug}/")
+    return tuple(dict.fromkeys(prefixes))
+
+
+def _resolve_request_path(staged_dir: Path, run_mode: str, cohort_id: str) -> Path:
+    if run_mode == "oof":
+        candidates = [
+            staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json",
+            staged_dir / "oof_request.json",
+        ]
+    else:
+        candidates = [
+            staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/full_fit_request.json",
+            staged_dir / "full_fit_request.json",
+        ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(f"r33_request_json_missing:mode={run_mode}:cohort={cohort_id}")
+
+
+def run_shim_job(
+    *,
+    run_mode: str,
+    producer_sha: str,
+    staged_dir: Path,
+    outbox_dir: Path,
+    request_payload: Mapping[str, Any],
+    repo_root: Path,
+    cohort_id: str,
+    run_key: str = "",
+    stage_list: tuple[str, ...] | None = None,
+    cpu_map: Mapping[str, int | float] | None = None,
+    discover_reads: bool = False,
+    stage_list_output: Path | None = None,
+    receipt_output: Path | None = None,
+    gpu_tokens: int = DEFAULT_GPU_TOKENS,
+    ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB,
+    execution_mode: str = "auto",
+    producer_runtime: str = DEFAULT_PRODUCER_RUNTIME,
+    check_default_vm_credential_paths: bool = False,
+) -> dict[str, Any]:
+    """Execute OOF or full-fit orchestrator inside `ShimRuntime` and return result + receipt."""
+    if run_mode not in {"oof", "full_fit"}:
+        raise ValueError(f"unsupported_run_mode:{run_mode!r}")
+
+    prep_prefix = str(
+        request_payload.get("prep_gcs_prefix") or request_payload.get("gcs_prefix") or "universal"
+    ).strip().rstrip("/")
+    req_window_ids = [
+        int(w["window_id"])
+        for w in (request_payload.get("windows") or ())
+        if isinstance(w, Mapping) and "window_id" in w
+    ]
+    writable_prefixes = _default_writable_prefixes(
+        run_mode=run_mode,
+        cohort_id=cohort_id,
+        prep_prefix=prep_prefix,
+        window_ids=req_window_ids,
+    )
+
+    cfg = ShimRuntimeConfig(
+        producer_sha=producer_sha,
+        staged_dir=Path(staged_dir),
+        outbox_dir=Path(outbox_dir),
+        repo_root=Path(repo_root),
+        stage_list=stage_list,
+        writable_prefixes=writable_prefixes,
+        discover_reads=discover_reads,
+        gpu_tokens=gpu_tokens,
+        ram_budget_mb=ram_budget_mb,
+        cpu_map=dict(cpu_map or {}),
+        execution_mode=execution_mode,  # type: ignore[arg-type]
+        producer_runtime=producer_runtime,
+        enable_net_guard=True,
+        check_default_vm_credential_paths=check_default_vm_credential_paths,
+    )
+
+    with ShimRuntime(cfg) as rt:
+        sys.modules.pop("modal_app", None)
+        modal_app = importlib.import_module("modal_app")
+        payload = dict(request_payload)
+        if run_mode == "oof":
+            orchestrator_result = modal_app.walk_forward_orchestrator.local(payload)
+        else:
+            # External mode never passes followup_webhook_url (and net_guard blocks outbound HTTP too).
+            payload.pop("followup_webhook_url", None)
+            orchestrator_result = modal_app.retrain_orchestrator.local(payload)
+            durable = orchestrator_result.get("durable_followup_payload")
+            cutoff = str(payload.get("knowledge_cutoff_date") or payload.get("run_date") or "").strip()[:10]
+            run_id = str(payload.get("run_id") or "").strip()
+            if isinstance(durable, Mapping) and cutoff and run_id and rt.gcs_store is not None:
+                term_rel = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.terminal.json"
+                # Match walk_forward.py:1705 serialization (`json.dumps(payload, sort_keys=True)`).
+                rt.gcs_store.write_bytes(
+                    term_rel,
+                    json.dumps(durable, sort_keys=True).encode("utf-8"),
+                    content_type="application/json",
+                    if_generation_match=0,
+                )
+
+        if discover_reads and stage_list_output is not None and rt.gcs_store is not None:
+            rt.gcs_store.write_stage_list(stage_list_output)
+
+        if receipt_output is not None:
+            receipt = rt.write_execution_receipt(
+                receipt_output,
+                run_mode=run_mode,
+                cohort_id=cohort_id,
+                run_key=run_key or None,
+                run_id=str(payload.get("run_id") or "") or None,
+            )
+        else:
+            receipt = rt.build_execution_receipt(
+                run_mode=run_mode,
+                cohort_id=cohort_id,
+                run_key=run_key or None,
+                run_id=str(payload.get("run_id") or "") or None,
+            )
+
+    return {
+        "orchestrator_result": orchestrator_result,
+        "execution_receipt": receipt,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run R33 Colab OOF or full-fit orchestrator via shim")
+    parser.add_argument("--run-mode", default=os.environ.get("R33_RUN_MODE", "oof"), choices=("oof", "full_fit"))
+    parser.add_argument("--producer-sha", default=os.environ.get("STOCKVISION_SOURCE_SHA", ""))
+    parser.add_argument("--staged-dir", default=os.environ.get("R33_STAGED_DIR", ""))
+    parser.add_argument("--outbox-dir", default=os.environ.get("R33_OUTBOX_DIR", ""))
+    parser.add_argument("--cohort-id", default=os.environ.get("R33_COHORT_ID", ""))
+    parser.add_argument("--run-key", default=os.environ.get("R33_RUN_KEY", ""))
+    parser.add_argument("--repo-root", default=os.getcwd())
+    parser.add_argument("--request-path", default="")
+    parser.add_argument("--stage-list", default="")
+    parser.add_argument("--cpu-map", default="")
+    parser.add_argument("--discover-reads", action="store_true")
+    parser.add_argument("--stage-list-output", default="")
+    parser.add_argument("--receipt-output", default="")
+    parser.add_argument("--gpu-tokens", type=int, default=DEFAULT_GPU_TOKENS)
+    parser.add_argument("--ram-budget-mb", type=int, default=DEFAULT_RAM_BUDGET_MB)
+    parser.add_argument("--execution-mode", default="auto", choices=("auto", "process", "thread"))
+    parser.add_argument("--producer-runtime", default=DEFAULT_PRODUCER_RUNTIME)
+    parser.add_argument("--check-vm-credential-paths", action="store_true")
+    args = parser.parse_args(argv)
+
+    staged_dir = Path(args.staged_dir).resolve()
+    outbox_dir = Path(args.outbox_dir).resolve()
+    repo_root = Path(args.repo_root).resolve()
+
+    req_path = Path(args.request_path) if args.request_path else _resolve_request_path(
+        staged_dir, args.run_mode, args.cohort_id
+    )
+    request_payload = _load_json_file(req_path)
+
+    stage_list: tuple[str, ...] | None = None
+    if args.stage_list:
+        doc = _load_json_file(Path(args.stage_list))
+        if isinstance(doc, Mapping) and isinstance(doc.get("paths"), list):
+            stage_list = tuple(str(p) for p in doc["paths"])
+        elif isinstance(doc, list):
+            stage_list = tuple(str(p) for p in doc)
+        else:
+            raise ValueError("invalid_stage_list_json")
+
+    cpu_map: dict[str, int | float] = {}
+    if args.cpu_map:
+        raw_map = _load_json_file(Path(args.cpu_map))
+        if isinstance(raw_map, Mapping):
+            cpu_map = {str(k): v for k, v in raw_map.items()}
+
+    receipt_output = (
+        Path(args.receipt_output)
+        if args.receipt_output
+        else (outbox_dir.parent / "work" / "execution_receipt.json")
+    )
+    stage_list_output = Path(args.stage_list_output) if args.stage_list_output else None
+
+    summary = run_shim_job(
+        run_mode=args.run_mode,
+        producer_sha=args.producer_sha,
+        staged_dir=staged_dir,
+        outbox_dir=outbox_dir,
+        request_payload=request_payload,
+        repo_root=repo_root,
+        cohort_id=args.cohort_id,
+        run_key=args.run_key,
+        stage_list=stage_list,
+        cpu_map=cpu_map,
+        discover_reads=bool(args.discover_reads),
+        stage_list_output=stage_list_output,
+        receipt_output=receipt_output,
+        gpu_tokens=args.gpu_tokens,
+        ram_budget_mb=args.ram_budget_mb,
+        execution_mode=args.execution_mode,
+        producer_runtime=args.producer_runtime,
+        check_default_vm_credential_paths=bool(args.check_vm_credential_paths),
+    )
+    print(json.dumps({
+        "ok": True,
+        "run_mode": args.run_mode,
+        "shim_tree_sha256": summary["execution_receipt"]["shim_tree_sha256"],
+        "outbox_file_count": summary["execution_receipt"]["outbox_file_count"],
+    }, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

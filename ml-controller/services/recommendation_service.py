@@ -48,7 +48,6 @@ from services.alpha_framework import (
 from services.active_model_policy import (
     ACTIVE_ALPHA_MODELS,
     OPTIONAL_SEQUENCE_ALPHA_MODELS,
-    gnn_return_history_lookback,
 )
 from services.ensemble_v2 import ENSEMBLE_V2_SEMANTIC_VERSION, build_formal_model_input_contract
 from services.r33_ensemble import EVIDENCE_KEY as R33_EVIDENCE_KEY, RUNTIME_SCHEMA as R33_RUNTIME_SCHEMA
@@ -2078,10 +2077,12 @@ def _can_promote_ranking_candidate(row: dict, ranking_config: dict, alpha_policy
     return True
 
 
-def build_return_history_from_payloads(payloads: list[dict], *, lookback: int | None = None) -> dict[str, list[float]]:
+def build_return_history_from_payloads(payloads: list[dict], *, lookback: int) -> dict[str, list[float]]:
     """Build split/dividend-adjusted return history for allocator risk estimates."""
+    if lookback is None or isinstance(lookback, bool):
+        raise ValueError("allocator_return_history_lookback_required")
     history: dict[str, list[float]] = {}
-    safe_lookback = max(2, min(int(lookback or gnn_return_history_lookback()), 504))
+    safe_lookback = max(2, min(int(lookback), 504))
     for payload in payloads or []:
         symbol = str(payload.get("symbol") or payload.get("stock_id") or "").strip()
         if not symbol:

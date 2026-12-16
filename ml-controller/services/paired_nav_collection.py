@@ -96,11 +96,12 @@ def allocation_projection(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def capture_allocator_return_history(*, payloads, signal_date, saved=None, held_payloads=None, canonical_risk_payloads=None, lookback=None):
     """Freeze the original risk-window owner once; never infer it from length."""
-    from services.recommendation_service import build_return_history_from_payloads, gnn_return_history_lookback
+    from services.recommendation_service import build_return_history_from_payloads
     if saved is not None:
         replay_allocator_return_history(saved, payloads=payloads, signal_date=signal_date)
         return json.loads(encode(saved))
-    lookback = gnn_return_history_lookback() if lookback is None else lookback
+    if lookback is None or isinstance(lookback, bool):
+        raise ValueError('allocator_return_history_lookback_required')
     body = {'schema_version': 'allocator-return-history-context-v1', 'signal_date': signal_date,
         'lookback': lookback, 'payload_checksum': digest(payloads),
         'source_identity': allocator_source_identity(),

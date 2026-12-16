@@ -67,12 +67,6 @@ def daily_sequence_target_points() -> int:
     return _env_int("STOCKVISION_DAILY_SEQUENCE_TARGET_POINTS", 1024, min_value=128, max_value=2048)
 
 
-def gnn_return_history_lookback() -> int:
-    """Correlation/allocator history target for graph/risk layers."""
-
-    return _env_int("STOCKVISION_GNN_RETURN_HISTORY_LOOKBACK", 252, min_value=60, max_value=504)
-
-
 def long_history_sequence_prefix() -> str:
     return (
         os.environ.get("STOCKVISION_SEQUENCE_LONG_GCS_PREFIX")

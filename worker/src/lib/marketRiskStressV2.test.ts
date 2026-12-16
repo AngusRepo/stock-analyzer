@@ -130,12 +130,13 @@ assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'red', { ...portfolio.slotFloo
 
 // P3: black halts new buys exactly when the runtime says so (KV blackHaltsNewBuys); a non-halting black sizes like red.
 const p3Deps: any = { defaults: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 }, effectiveBuy: 0.6, effectiveSell: 0.65 }
+const p3Config = { ...DEFAULT_TRADING_CONFIG, circuit: { ...DEFAULT_TRADING_CONFIG.circuit, positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } } } }
 const p3Context: any = { status: 'ready', level: 'black', score: 90, date: '2026-11-20', reasons: ['x'], blockers: [], targetExposureCap: 0, deRiskExistingPositions: true }
 void (async () => {
-  const halted: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: true }, DEFAULT_TRADING_CONFIG, p3Deps)
+  const halted: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: true }, p3Config, p3Deps)
   assert.equal(halted.halt, true); assert.equal(halted.maxPositionPct, 0)
-  const open: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: false }, DEFAULT_TRADING_CONFIG, p3Deps)
-  const red: any = await checkP3MarketRisk({ ...p3Context, level: 'red', haltNewBuys: false }, DEFAULT_TRADING_CONFIG, p3Deps)
+  const open: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: false }, p3Config, p3Deps)
+  const red: any = await checkP3MarketRisk({ ...p3Context, level: 'red', haltNewBuys: false }, p3Config, p3Deps)
   assert.notEqual(open.halt, true); assert.equal(open.maxPositionPct, red.maxPositionPct)
 })().catch(error => { console.error(error); process.exit(1) })
 

@@ -4741,7 +4741,8 @@ def materialize_canonical_to_d1(
                 "remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, "
                 "remaining_statements_estimate=excluded.remaining_statements_estimate, "
                 "anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, "
-                "repaired_symbols_json=excluded.repaired_symbols_json, applied_at=NULL",
+                "repaired_symbols_json=excluded.repaired_symbols_json, "
+                "applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL",
                 [
                     manifest["run_id"],
                     adjusted_rebase.get("event_id") or manifest["run_id"],

@@ -1952,13 +1952,21 @@ def test_same_run_id_retry_upserts_ledger_after_write_failed(monkeypatch, tmp_pa
     db.execute("CREATE TABLE system_logs (level TEXT, cron_name TEXT, message TEXT, meta TEXT, created_at TEXT)")
 
     fail_market = {"flag": True}
+    mid_repair_rows: list[dict] = []
 
     def db_query(sql, params=None, *, domain=None):
         return [dict(r) for r in db.execute(sql, list(params or [])).fetchall()]
 
     def db_batch(statements, *args, **kwargs):
-        if fail_market["flag"] and kwargs.get("domain") == "market" and any(s.startswith("UPDATE") for s, _ in statements):
-            raise RuntimeError("transient market 503")
+        if kwargs.get("domain") == "market" and any(s.startswith("UPDATE") for s, _ in statements):
+            if fail_market["flag"]:
+                raise RuntimeError("transient market 503")
+            mid_repair_rows.extend(
+                db_query(
+                    "SELECT status, applied_at, labels_done_at, event_closed_at "
+                    "FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'"
+                )
+            )
         for sql, params in statements:
             db.execute(sql, list(params))
         n = len(statements)
@@ -1979,14 +1987,36 @@ def test_same_run_id_retry_upserts_ledger_after_write_failed(monkeypatch, tmp_pa
     row1 = db_query("SELECT status, applied_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'")[0]
     assert row1["status"] == "write_failed" and row1["applied_at"] is None
 
-    # Retry with the exact same run_id after market recovers -> must succeed without UNIQUE PK failure.
+    # Simulate stale post-verify completion / old payload on the same run_id before retrying (CR r2 S1 / M10 / M11).
+    db.execute(
+        "UPDATE canonical_adjusted_rebase_repairs_v1 "
+        "SET labels_done_at='2026-09-30T14:00:00Z', event_closed_at='2026-09-30T14:05:00Z', "
+        "kbreak_dates_json='[\"1999-01-01\"]', repaired_symbols_json='[\"0000\"]' "
+        "WHERE run_id='run-retry-same-id'"
+    )
+
+    # Retry with the exact same run_id after market recovers -> must reset status/timestamps and overwrite payload.
     fail_market["flag"] = False
     second = tool.materialize_canonical_to_d1(
         manifest, start_date="2026-09-29", end_date="2026-09-30", datasets=["canonical_market_daily"]
     )
     assert second["adjusted_rebase"]["status"] == "checked"
-    row2 = db_query("SELECT status, applied_at FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'")[0]
+    assert len(mid_repair_rows) == 1
+    assert mid_repair_rows[0]["status"] == "planned"
+    assert mid_repair_rows[0]["applied_at"] is None
+    assert mid_repair_rows[0]["labels_done_at"] is None
+    assert mid_repair_rows[0]["event_closed_at"] is None
+
+    row2 = db_query(
+        "SELECT status, applied_at, labels_done_at, event_closed_at, kbreak_dates_json, repaired_symbols_json "
+        "FROM canonical_adjusted_rebase_repairs_v1 WHERE run_id='run-retry-same-id'"
+    )[0]
     assert row2["status"] == "applied" and row2["applied_at"] is not None
+    assert row2["labels_done_at"] is None
+    assert row2["event_closed_at"] is not None and row2["event_closed_at"] != "2026-09-30T14:05:00Z"
+    assert json.loads(row2["kbreak_dates_json"]) == second["adjusted_rebase"]["kbreak_dates"]
+    assert json.loads(row2["kbreak_dates_json"]) != ["1999-01-01"]
+    assert json.loads(row2["repaired_symbols_json"]) == ["2357"]
 
 
 def test_identity_lookup_is_chunked_under_the_d1_parameter_limit(monkeypatch, tmp_path):

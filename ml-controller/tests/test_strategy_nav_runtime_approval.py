@@ -865,3 +865,38 @@ def test_same_policy_chain_with_two_identical_steps_fails_closed(source_grant, m
     monkeypatch.setattr(paper, 'validate_runtime_approval', lambda runtime, adm, now=None: runtime)
     with pytest.raises(RuntimeError, match='active8_policy_grant_identity_ambiguous'):
         paper.verify_active_approval(admission)
+
+
+def test_source_and_step_with_one_identity_fail_closed(source_grant, monkeypatch):
+    """S matching the live identity together with a staged step is ambiguous, not "the step"."""
+    from services import active8_paper_admission as paper, active8_nav_adoption, kv_client
+    admission, source, grants = _same_policy_chain(source_grant)
+    twin = seal({**deepcopy(grants[0]), 'configuration': deepcopy(source['configuration'])})
+    read = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: json.dumps({
+        'runtime_admission': 'source-test', 'policy_runtime_admissions': ['policy-twin']})
+        if path.name == 'native_execution_behavior_release.json' else read(path, *a, **kw))
+    values = {paper.KEY: admission, 'source-test': source, 'policy-twin': twin}
+    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration',
+                        lambda: deepcopy(source['configuration']))
+    monkeypatch.setattr(paper, 'validate_runtime_approval', lambda runtime, adm, now=None: runtime)
+    with pytest.raises(RuntimeError, match='active8_policy_grant_identity_ambiguous'):
+        paper.verify_active_approval(admission)
+
+
+def test_selection_uses_the_callers_live_read(source_grant, monkeypatch):
+    """With current= the selector does not read the live configuration again."""
+    from services import active8_paper_admission as paper, active8_nav_adoption, kv_client
+    admission, source, grants = _same_policy_chain(source_grant)
+    read = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: json.dumps({
+        'runtime_admission': 'source-test', 'policy_runtime_admissions': ['policy-1', 'policy-2', 'policy-3']})
+        if path.name == 'native_execution_behavior_release.json' else read(path, *a, **kw))
+    values = {paper.KEY: admission, 'source-test': source, 'policy-1': grants[0], 'policy-2': grants[1],
+              'policy-3': grants[2]}
+    monkeypatch.setattr(kv_client, 'get_json', lambda key, **kwargs: deepcopy(values.get(key)))
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration',
+                        lambda: pytest.fail('selector re-read the live configuration'))
+    monkeypatch.setattr(paper, 'validate_runtime_approval', lambda runtime, adm, now=None: runtime)
+    assert paper.verify_active_approval(admission, current=deepcopy(grants[1]['configuration'])) == grants[1]

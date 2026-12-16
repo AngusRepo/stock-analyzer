@@ -630,6 +630,8 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             for key, policy_grant in zip(keys, policy_grants):
                 validate_runtime_approval(policy_grant, policy_grant['admission'])
                 grant_size(policy_grant, key, warn_bytes)
+            from services.l4_policy_activation import require_distinct_grant_identities
+            require_distinct_grant_identities(grant, policy_grants)
     kv_state = {}
     if use_kv:
         kv_state['config'] = {'http_status': 200, 'body': load(OUT / 'config-before.json')}

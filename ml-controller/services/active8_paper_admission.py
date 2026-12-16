@@ -374,7 +374,8 @@ def _validate_capture_source_reapproval(approval, admission, *, now):
     return deepcopy(approval)
 
 
-def verify_active_approval(admission, *, now=None):
+def verify_active_approval(admission, *, now=None, current=None):
+    """current: the live execution configuration when the caller already read it (one read per check)."""
     from services import kv_client
     # Preserve the original key for its existing consumers and live-order guard.
     # Supplemental authorization cannot override revocation of that approval.
@@ -399,10 +400,13 @@ def verify_active_approval(admission, *, now=None):
         # risk, circuit and adaptive-meta steps are all told apart by it, whether or not a step moves
         # the policy. A half-written step matches no grant and keeps the source grant, so serving
         # still fails it as drift; two staged grants with one identity are never staged (policy_grants).
-        from services.active8_nav_adoption import current_execution_configuration
-        current = digest(runtime_configuration_identity(current_execution_configuration()))
-        exact = [g for g in grants if digest(runtime_configuration_identity(g['configuration'])) == current]
-        if len(exact) > 1:
+        if current is None:
+            from services.active8_nav_adoption import current_execution_configuration
+            current = current_execution_configuration()
+        live = digest(runtime_configuration_identity(current))
+        exact = [g for g in grants if digest(runtime_configuration_identity(g['configuration'])) == live]
+        source_matches = runtime is not None and digest(runtime_configuration_identity(runtime['configuration'])) == live
+        if len(exact) + source_matches > 1:
             raise RuntimeError('active8_policy_grant_identity_ambiguous')
         if exact:
             runtime = exact[0]
@@ -437,14 +441,15 @@ def verify_active_approval(admission, *, now=None):
     return validate_runtime_approval(runtime, admission, now=now)
 
 
-def verify_serving_configuration(admission, approval):
+def verify_serving_configuration(admission, approval, *, current=None):
     """Current configuration against the grant. The roster is not compared here: the meta_layer
     roster echo is descriptive (without_roster_echo), and the served roster is bound by the
     immutable published object (r33_cutover.verify_serving / validate_admission checksums)."""
     from services.active8_nav_adoption import current_execution_configuration, verify_current_configuration
     if approval == admission:
         return verify_current_configuration(admission['configuration'])
-    current = current_execution_configuration()
+    if current is None:
+        current = current_execution_configuration()
     expected = approval['configuration']
     if digest(runtime_configuration_identity(current)) != digest(runtime_configuration_identity(expected)):
         raise RuntimeError('active8_nav_current_configuration_changed_or_unverified')

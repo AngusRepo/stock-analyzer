@@ -246,7 +246,7 @@ void (async () => {
     assert.ok(match, table)
     sql.exec(match[0])
   }
-  sql.exec(readFileSync(new URL('../../domain-migrations/ops/0033_canonical_adjusted_rebase_repairs.sql', import.meta.url), 'utf8'))
+  sql.exec(readFileSync(new URL('../../domain-migrations/ops/0034_canonical_adjusted_rebase_repairs.sql', import.meta.url), 'utf8'))
   for (const name of ['price_horizon_labels_v1', 'price_horizon_label_rejections_v1']) {
     extract('domain-migrations/learning/0001_learning_baseline.sql', name)
   }

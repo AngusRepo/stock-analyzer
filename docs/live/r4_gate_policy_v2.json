@@ -1,0 +1,108 @@
+{
+  "schema_version": "r4-gate-policy-v2",
+  "status": "draft_pending_freeze",
+  "supersedes": {
+    "schema_version": "r4-gate-policy-v1",
+    "policy_sha256": "ed51ca2c4a73d184d84db0039b0b3e8cd38f1ce8c85f70ce6ae04d33ee4fae20",
+    "reason": "Wei 12/10 AQ: only a decision-identity change needs a D-12 replay receipt; a grant_key-only re-pin is recorded only"
+  },
+  "paper": {
+    "min_trading_days_under_slice_a_identity": 20,
+    "identity_fields": [
+      "grant_key",
+      "execution_owner_version",
+      "l3_identity",
+      "allocator_identity"
+    ],
+    "decision_identity_fields": [
+      "l3_identity",
+      "allocator_identity",
+      "execution_owner_version"
+    ],
+    "record_only_identity_fields": [
+      "grant_key"
+    ],
+    "count_floor": null
+  },
+  "d12_replay": {
+    "receipt_schema": "d12-replay-receipt-v1",
+    "required_kind": {
+      "l3_identity": "l3_monthly_nonregression",
+      "allocator_identity": "allocator_archive",
+      "execution_owner_version": "native_execution_attest"
+    },
+    "thresholds": {
+      "allocator_archive": {
+        "min_days_compared": 3,
+        "max_reproduction_error": 1e-09,
+        "max_weight_linf": 0.005,
+        "max_name_set_changes": 0,
+        "max_plan_refusal_mismatches": 0,
+        "name_support_weight": 1e-07
+      },
+      "native_execution_attest": {
+        "max_new_worker_failures": 0,
+        "max_worker_skipped": 0,
+        "max_new_controller_failures": 0
+      },
+      "l3_monthly_nonregression": {
+        "min_paired_days": 20,
+        "min_upper_bound": 0.0,
+        "hac_level": 0.9
+      }
+    }
+  },
+  "health": {
+    "zero_count_fields": [
+      "pending_buys_after_0845",
+      "nav_quote_date_mismatch",
+      "paper_execution_scope_violation",
+      "evening_chain_incomplete",
+      "ledger_cross_write"
+    ]
+  },
+  "signal": {
+    "target_horizon_trading_days": 5,
+    "z_tails": [
+      "1.5",
+      "2.0"
+    ],
+    "ci_level": 0.95,
+    "hac": "newey_west_bartlett_lag_equals_horizon_minus_1",
+    "tail_gate": "same_sign_as_oof AND ci_overlaps_oof; days_with_names >= tail_min_days_with_names[tail] (Wei 11/18: 1.5 -> 15, 2.0 -> 10); realized signal days >= min_trading_days - horizon",
+    "tail_cost_report": "mean and HAC CI net of one round-trip cost (2 * commission + tax) per tail are reported, not gated (Wei 10/29); the after-cost gate is net_excess",
+    "realized_rule": "a signal day counts when the holiday-KV calendar shows >= horizon trading days after it up to as_of",
+    "tail_min_days_with_names": {
+      "1.5": 15,
+      "2.0": 10
+    }
+  },
+  "net_excess": {
+    "cost_source": "trading:config.fees (2 * commission + tax per unit of one-way turnover)",
+    "gate": "point_estimate_above_zero"
+  },
+  "allocator_decisions_required": [
+    "R13",
+    "NEW-L08"
+  ],
+  "live_tests_required": [
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5",
+    "T6",
+    "T7"
+  ],
+  "live_receipts_required": [
+    "T8",
+    "T9"
+  ],
+  "freshness": "as_of is the latest trading day on or before the Taiwan date of generated_at",
+  "calendar": {
+    "official_closures": [
+      "2026-12-25"
+    ],
+    "note": "TWSE published market closures covering the gate window; filled from the TWSE announcement when Wei freezes this policy. Evidence may only add ad hoc closures (e.g. typhoon) that Wei confirmed one by one."
+  }
+}

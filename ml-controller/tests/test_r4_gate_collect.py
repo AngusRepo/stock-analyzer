@@ -1,4 +1,4 @@
-"""M12 collector: read-only sources in, an r4-gate-evidence-v1 bundle out; gaps fail the gate closed."""
+"""M12 collector (policy v2): read-only sources in, an r4-gate-evidence-v1 bundle out; gaps fail closed."""
 
 from __future__ import annotations
 
@@ -27,20 +27,55 @@ def _load(name):
 collect = _load("r4_gate_collect")
 gate = collect.gate
 
-DRAFT = json.loads((ROOT / "docs/live/r4_gate_policy_v1.json").read_text())
+DRAFT = json.loads((ROOT / "docs/live/r4_gate_policy_v2.json").read_text())
 OFFICIAL = "2026-11-26"
-POLICY = {**DRAFT, "status": "frozen", "calendar": {**DRAFT["calendar"], "official_closures": [OFFICIAL]}}
 TYPHOON = "2026-11-20"
 START = "2026-11-09"
+POLICY = {
+    **copy.deepcopy(DRAFT),
+    "status": "frozen",
+    "paper": {**DRAFT["paper"], "count_floor": START},
+    "calendar": {**DRAFT["calendar"], "official_closures": [OFFICIAL]},
+}
 NOW = datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)  # 21:00 Taiwan time
 WINDOW = gate.trading_days(START, "2026-12-08", {OFFICIAL, TYPHOON})
 PREVIOUS = "2026-11-06"  # the session before START
 L3 = {"artifact_id": "r33-a", "cohort_id": "c1", "payload_checksum": "p" * 8, "base_artifact_set_checksum": "b" * 8}
 POLICY_ID = "e" * 64
-RELEASE = {"effective_from": "2026-11-01", "grant_key": "ml:active8:paper_runtime_approval:v1:slice-a",
-           "execution_owner_version": "native-v7", "source_ref": "gs://stockvision-models/release-receipts/x"}
-SLICE_A = {"grant_key": RELEASE["grant_key"], "execution_owner_version": RELEASE["execution_owner_version"],
-           "l3_identity": gate.sha256_of(L3), "allocator_identity": POLICY_ID}
+COMMIT_1 = "1" * 40
+COMMIT_2 = "2" * 40
+RELEASE = {
+    "effective_from": "2026-11-01",
+    "grant_key": "ml:active8:paper_runtime_approval:v1:slice-a",
+    "execution_owner_version": "native-v7",
+    "manifest_commit": COMMIT_1,
+    "authorization": "Wei 2026-11-01 AQ: go on slice-a",
+    "source_ref": "git:11111111",
+}
+SLICE_A_ID = {
+    "grant_key": RELEASE["grant_key"],
+    "execution_owner_version": RELEASE["execution_owner_version"],
+    "l3_identity": gate.sha256_of(L3),
+    "allocator_identity": POLICY_ID,
+}
+SLICE_A = {
+    "first_paper_day": START,
+    "identity": dict(SLICE_A_ID),
+    "evidence_ref": "receipt#slice-a",
+}
+
+DEFAULT_MANIFESTS = {
+    COMMIT_1: {
+        "runtime_admission": RELEASE["grant_key"],
+        "execution_owner_version": RELEASE["execution_owner_version"],
+        "authorization": RELEASE["authorization"],
+    },
+    COMMIT_2: {
+        "runtime_admission": RELEASE["grant_key"],
+        "execution_owner_version": "native-v8",
+        "authorization": "Wei 2026-11-23 AQ: go on v8",
+    },
+}
 
 DDL = {
     "paper": """
@@ -132,7 +167,8 @@ def _signal():
 
 def _manual(**changes):
     manual = {
-        "slice_a_identity": dict(SLICE_A), "release_timeline": [RELEASE],
+        "slice_a_identity": copy.deepcopy(SLICE_A),
+        "release_timeline": [dict(RELEASE)],
         "ad_hoc_closures_confirmed": [{"date": TYPHOON, "wei_confirmed": True, "reason": "typhoon closure"}],
         "allocator_decisions": {k: {"decided_by": "wei", "receipt_ref": f"DECISIONS#{k}", "decided_at": WINDOW[0]}
                                 for k in POLICY["allocator_decisions_required"]},
@@ -147,12 +183,30 @@ def _manual(**changes):
     return manual
 
 
-def _collect(world=None, manual=None, signal="default", now=NOW):
+def _fake_read_manifest(manifests=None):
+    store = DEFAULT_MANIFESTS if manifests is None else manifests
+
+    def _read(commit: str):
+        if commit not in store:
+            raise FileNotFoundError(f"commit not found: {commit}")
+        return store[commit]
+
+    return _read
+
+
+def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=None, calendar_start="default"):
     world = world or World()
-    collector = collect.Collector(policy=POLICY, manual=manual if manual is not None else _manual(),
-                                  signal=_signal() if signal == "default" else signal,
-                                  query=world.query, kv_get=world.kv_get, now=now)
-    return collector.collect(START), collector, world
+    collector = collect.Collector(
+        policy=POLICY,
+        manual=manual if manual is not None else _manual(),
+        signal=_signal() if signal == "default" else signal,
+        query=world.query,
+        kv_get=world.kv_get,
+        now=now,
+        read_manifest=read_manifest if read_manifest is not None else _fake_read_manifest(),
+    )
+    start_arg = START if calendar_start == "default" else calendar_start
+    return collector.collect(start_arg), collector, world
 
 
 def _gate(evidence):
@@ -164,26 +218,58 @@ def _statuses(receipt):
 
 
 def test_a_full_collection_meets_every_gate_except_the_undefined_t3_counter():
-    evidence, collector, world = _collect()
+    evidence, collector, world = _collect(calendar_start=None)
     assert collector.gaps == ["health_undefined:ledger_cross_write"]
+    assert evidence["calendar_start"] == START
     assert evidence["as_of"] == WINDOW[-1] and len(evidence["paper_days"]) == 20
     assert evidence["ad_hoc_closures"] == [{"date": TYPHOON, "wei_confirmed": True, "reason": "typhoon closure"}]
-    assert evidence["paper_days"][0]["identity"] == SLICE_A
+    assert evidence["paper_days"][0]["identity"] == SLICE_A_ID
+    assert evidence["release_timeline"] == [RELEASE]
+    assert "release_timeline (grant/owner/authorization, verified against manifest_commit)" in evidence["collector"]["manual_fields"]
     assert all(set(d["health"].values()) == {0} for d in evidence["paper_days"])
     receipt = _gate(evidence)
     assert _statuses(receipt) == {"policy": "PASS", "G1_identity": "PASS", "G2_health": "FAIL", "G3_signal": "PASS",
                                   "G4_net_excess": "PASS", "G5_allocator": "PASS", "G6_live_tests": "PASS",
                                   "G7_config": "PASS"}
     assert "missing:ledger_cross_write" in receipt["gates"]["G2_health"]["error"]
-    # Once T3 is defined and counted, the bundle is gate-complete.
     patched = copy.deepcopy(evidence)
     for day in patched["paper_days"]:
         day["health"]["ledger_cross_write"] = 0
     assert _gate(patched)["overall"] == "PASS"
-    # Read-only: every D1 statement is a SELECT and KV is only read.
     assert world.sql and all(sql.lstrip().upper().startswith("SELECT") for _, sql in world.sql)
     assert evidence["collector"]["manual_sha256"] == gate.sha256_of(_manual())
     json.dumps(evidence, allow_nan=False)
+
+
+def test_release_timeline_authorization_mismatch_voids_entire_timeline():
+    tampered = {**RELEASE, "authorization": "forged wei approval"}
+    evidence, collector, _ = _collect(manual=_manual(release_timeline=[tampered]))
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert f"paper_day_identity_unavailable:{WINDOW[0]}:release_timeline_malformed" in collector.gaps
+    assert evidence["paper_days"] == []
+    assert evidence["release_timeline"] == []
+    assert _gate(evidence)["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+def test_unreadable_manifest_commit_adds_unverified_gap_and_fails_closed():
+    missing_commit = {**RELEASE, "manifest_commit": "f" * 40}
+    evidence, collector, _ = _collect(manual=_manual(release_timeline=[missing_commit]))
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert evidence["paper_days"] == []
+    assert evidence["release_timeline"] == []
+
+
+def test_legacy_d12_receipt_format_adds_collector_gap():
+    legacy = [{"from_identity_sha256": "1" * 64, "to_identity_sha256": "2" * 64, "wei_confirmed": True,
+               "receipt_sha256": "3" * 64}]
+    evidence, collector, _ = _collect(manual=_manual(d12_replay_receipts=legacy))
+    assert evidence["d12_replay_receipts"] == legacy
+    assert "d12_receipt_legacy_format:0" in collector.gaps
+
+
+def test_explicit_calendar_start_different_from_slice_a_raises():
+    with pytest.raises(ValueError, match="calendar_start_mismatch_slice_a"):
+        _collect(calendar_start="2026-11-10")
 
 
 def test_an_unconfirmed_holiday_kv_closure_is_listed_unconfirmed_and_fails_g1():
@@ -197,7 +283,7 @@ def test_an_unconfirmed_holiday_kv_closure_is_listed_unconfirmed_and_fails_g1():
 
 def test_a_closure_before_the_window_only_shapes_the_lookback():
     world = World()
-    world.kv[f"holiday:{PREVIOUS}"] = "1"  # the session before START closed: the previous one is 11-05
+    world.kv[f"holiday:{PREVIOUS}"] = "1"
     world.plan("2026-11-05", "plan-lookback")
     world.run("paper", "INSERT INTO paper_daily_snapshots VALUES (1,'2026-11-05',1000000,100,20000)")
     world.run("paper", "DELETE FROM l4_portfolio_plans_v1 WHERE signal_date=?", [PREVIOUS])
@@ -244,12 +330,19 @@ def test_a_day_without_one_clear_paper_identity_is_left_out(change, day):
 
 
 def test_the_release_timeline_sets_grant_and_owner_per_day():
-    later = {**RELEASE, "effective_from": "2026-11-23", "execution_owner_version": "native-v8"}
+    later = {
+        **RELEASE,
+        "effective_from": "2026-11-23",
+        "execution_owner_version": "native-v8",
+        "manifest_commit": COMMIT_2,
+        "authorization": "Wei 2026-11-23 AQ: go on v8",
+    }
     evidence, _, _ = _collect(manual=_manual(release_timeline=[RELEASE, later]))
     owners = {row["date"]: row["identity"]["execution_owner_version"] for row in evidence["paper_days"]}
     assert owners["2026-11-19"] == "native-v7" and owners["2026-11-23"] == "native-v8"
     g1 = _gate(evidence)["gates"]["G1_identity"]
-    assert g1["status"] == "FAIL" and g1["first_day"] == "2026-11-23"  # no D-12 bridge: the count restarts
+    # Policy v2: execution_owner_version is a decision identity field; without native_execution_attest the count restarts.
+    assert g1["status"] == "FAIL" and g1["first_day"] == "2026-11-23" and g1["start_reason"] == "unbridged_change"
     evidence, collector, _ = _collect(manual=_manual(release_timeline=[]))
     assert evidence["paper_days"] == [] and any("no_release" in g for g in collector.gaps)
 
@@ -257,12 +350,10 @@ def test_the_release_timeline_sets_grant_and_owner_per_day():
 def test_health_counters():
     world = World()
     d1, d2, d3, d4, d5 = WINDOW[1:6]
-    # pending buys: 08:44:59 Taiwan is on time, 08:45:01 is late, a superseded run never counts
     world.run("paper", "INSERT INTO pending_buy_runs VALUES (1,?,'ready'),(2,?,'superseded')", [d1, d1])
     world.run("paper", "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
                        "(1,'2330',?),(1,'2317',?),(2,'2454',?)",
               [f"{d1} 00:44:59", f"{d1} 00:45:01", f"{d1} 03:00:00"])
-    # marks: a stale price_date, a quote stamped the next Taiwan day, an unparseable stamp
     world.run("paper", "UPDATE paper_execution_events SET detail_json=? WHERE trade_date=?",
               [json.dumps({"mark_evidence": {"2330": {"price_date": WINDOW[0]},
                                              "2317": {"price_date": d2, "quote_time": f"{d2}T16:30:00Z"},
@@ -275,7 +366,7 @@ def test_health_counters():
     world.run("ops", "INSERT INTO scheduler_execution_tickets_v1 VALUES ('t-x','paper-x',?,'logical_child','error',"
                      "'clock_regression',?)", [d5, f"{d5} 10:00:00"])
     world.run("ops", "INSERT INTO scheduler_execution_tickets_v1 VALUES ('root-late','evening-chain',?,'physical_root',"
-                     "'error',NULL,?)", [d3, f"{d3} 15:00:00"])  # a later failed root supersedes the success
+                     "'error',NULL,?)", [d3, f"{d3} 15:00:00"])
     world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{d4}"])
     evidence, _, _ = _collect(world)
     health = {row["date"]: row["health"] for row in evidence["paper_days"]}
@@ -290,7 +381,6 @@ def test_health_counters():
 def test_turnover_return_and_gross_excess():
     world = World()
     day, before = WINDOW[1], WINDOW[0]
-    # Taiwan date: 15:59:59 UTC is still day, 16:00:00 UTC is the next day; the day before 16:00 is earlier
     world.run("paper", "INSERT INTO paper_orders (account_id,side,shares,price,commission,tax,created_at) VALUES "
                        "(1,'buy',1000,100,142.5,0,?),(1,'sell',500,200,142.5,300,?),(1,'buy',1,1,0,0,?),"
                        "(1,'buy',7,7,0,0,?),(2,'buy',9,9,0,0,?)",
@@ -327,7 +417,7 @@ def test_missing_navs_and_benchmarks_leave_days_out():
     world.run("paper", "UPDATE paper_daily_snapshots SET benchmark_value=NULL WHERE date=?", [WINDOW[8]])
     evidence, collector, _ = _collect(world)
     rows = {r["date"]: r for r in evidence["net_excess_days"]}
-    assert WINDOW[3] not in rows and WINDOW[4] not in rows  # its own NAV, then the next day's previous NAV
+    assert WINDOW[3] not in rows and WINDOW[4] not in rows
     assert "gross_excess" not in rows[WINDOW[8]] and "gross_excess" not in rows[WINDOW[9]]
     assert {f"paper_nav_missing:{WINDOW[3]}", f"benchmark_missing:{WINDOW[8]}"} <= set(collector.gaps)
     assert _gate(evidence)["gates"]["G4_net_excess"]["status"] == "FAIL"
@@ -386,6 +476,7 @@ def test_the_live_sources_are_select_only_shadow_clients():
 def test_main_writes_the_bundle(tmp_path, monkeypatch):
     world = World()
     monkeypatch.setattr(collect, "_live_sources", lambda: (world.query, world.kv_get))
+    monkeypatch.setattr(collect, "_default_read_manifest", _fake_read_manifest())
 
     class Clock(datetime):
         @classmethod
@@ -397,9 +488,11 @@ def test_main_writes_the_bundle(tmp_path, monkeypatch):
     signal.write_text(json.dumps(_signal()))
     policy = tmp_path / "p.json"
     policy.write_text(json.dumps(POLICY))
-    assert collect.main(["--calendar-start", START, "--manual", str(manual), "--signal", str(signal),
+    # --calendar-start omitted: defaults to manual.slice_a_identity.first_paper_day
+    assert collect.main(["--manual", str(manual), "--signal", str(signal),
                          "--policy", str(policy), "--out", str(out)]) == 0
     evidence = gate._strict_json(out.read_text())
+    assert evidence["calendar_start"] == START
     assert evidence["as_of"] == WINDOW[-1] and evidence["collector"]["gaps"] == ["health_undefined:ledger_cross_write"]
     assert evidence["collector"]["signal_sha256"] == gate.sha256_of(_signal())
 
@@ -436,18 +529,11 @@ def test_a_zero_previous_nav_or_benchmark_is_a_gap_not_a_division():
     assert {f"paper_nav_missing:{WINDOW[4]}", f"benchmark_missing:{WINDOW[9]}"} <= set(collector.gaps)
 
 
-def test_wei_confirmed_d12_receipts_pass_through():
-    receipts = [{"from_identity_sha256": "1" * 64, "to_identity_sha256": "2" * 64, "wei_confirmed": True,
-                 "receipt_sha256": "3" * 64}]
-    evidence, _, _ = _collect(manual=_manual(d12_replay_receipts=receipts))
-    assert evidence["d12_replay_receipts"] == receipts
-
-
 @pytest.mark.parametrize("column,value", [("total_value", 0), ("total_value", -5), ("benchmark_value", 0),
                                           ("benchmark_value", -50)])
 def test_a_non_positive_nav_or_benchmark_on_the_day_itself_is_a_gap(column, value):
     world = World()
-    day = WINDOW[-1]  # as_of: no later day would expose it as a previous value
+    day = WINDOW[-1]
     world.run("paper", f"UPDATE paper_daily_snapshots SET {column}=? WHERE date=?", [value, day])
     evidence, collector, _ = _collect(world)
     rows = {r["date"]: r for r in evidence["net_excess_days"]}
@@ -465,7 +551,6 @@ def test_a_non_positive_nav_or_benchmark_on_the_day_itself_is_a_gap(column, valu
     ([{**RELEASE, "grant_key": 7}], "release_incomplete"),
     ([{**RELEASE, "grant_key": "  "}], "release_incomplete"),
     ([{**RELEASE, "effective_from": "2026-11-1"}], "release_timeline_malformed"),
-    # A later row with a typo must not leave the earlier release in force.
     ([RELEASE, {**RELEASE, "effective_from": "2026-11-23 ", "execution_owner_version": "native-v8"}],
      "release_timeline_malformed"),
     ([RELEASE, "native-v8 from 11-23"], "release_timeline_malformed"),
@@ -496,11 +581,11 @@ def test_a_holding_without_a_mark_counts():
 
 
 @pytest.mark.parametrize("stamp,count", [
-    ("{day} 16:30:00", 0),  # naive broker time is Taiwan local (Worker quoteBelongsToSession)
+    ("{day} 16:30:00", 0),
     ("{day}T13:30:00", 0),
     ("{next} 00:30:00", 1),
-    ("{day}T16:00:00+00:00", 1),  # 00:00 the next Taiwan day
-    ("", 1),  # an empty quote_time is not replaced by observed_at
+    ("{day}T16:00:00+00:00", 1),
+    ("", 1),
 ])
 def test_quote_stamps(stamp, count):
     world = World()
@@ -513,7 +598,7 @@ def test_quote_stamps(stamp, count):
 def test_the_latest_verified_valuation_is_the_one_checked():
     world = World()
     day = WINDOW[2]
-    _marks(world, day, {"mark_evidence": {"2330": {"price_date": WINDOW[0]}}})  # superseded by the 18:25 rerun
+    _marks(world, day, {"mark_evidence": {"2330": {"price_date": WINDOW[0]}}})
     world.run("paper", "INSERT INTO paper_execution_events (account_id,trade_date,event_type,status,reason,detail_json)"
                        " VALUES (1,?,'snapshot_audit','verified','dated_marks_complete',?)",
               [day, json.dumps({"mark_evidence": {"2330": {"price_date": day}}})])
@@ -543,7 +628,7 @@ def test_other_jobs_and_markers():
 
 
 def test_as_of_follows_the_taiwan_date():
-    after_midnight_taipei = datetime(2026, 12, 8, 16, 30, tzinfo=timezone.utc)  # 12-09 00:30 in Taipei
+    after_midnight_taipei = datetime(2026, 12, 8, 16, 30, tzinfo=timezone.utc)
     assert _collect(now=after_midnight_taipei)[0]["as_of"] == "2026-12-09"
     before = datetime(2026, 12, 8, 15, 59, tzinfo=timezone.utc)
     assert _collect(now=before)[0]["as_of"] == "2026-12-08"
@@ -553,11 +638,12 @@ def test_main_refuses_a_non_finite_value(tmp_path, monkeypatch):
     world = World()
     world.kv["trading:live_config"] = '{"mode": "paper", "x": NaN}'
     monkeypatch.setattr(collect, "_live_sources", lambda: (world.query, world.kv_get))
+    monkeypatch.setattr(collect, "_default_read_manifest", _fake_read_manifest())
     manual, out, policy = tmp_path / "m.json", tmp_path / "e.json", tmp_path / "p.json"
     manual.write_text(json.dumps(_manual()))
     policy.write_text(json.dumps(POLICY))
     with pytest.raises(ValueError):
-        collect.main(["--calendar-start", START, "--manual", str(manual), "--policy", str(policy), "--out", str(out)])
+        collect.main(["--manual", str(manual), "--policy", str(policy), "--out", str(out)])
     assert not out.exists()
 
 
@@ -575,3 +661,15 @@ def test_an_unreadable_valuation_receipt_counts(detail):
     day = WINDOW[2]
     _marks(world, day, detail)
     assert _mismatch(world, day) == 1
+
+
+@pytest.mark.parametrize("mismatch_field", ["execution_owner_version", "runtime_admission"])
+def test_release_timeline_owner_or_grant_mismatch_voids_entire_timeline(mismatch_field):
+    # Covers CR M1 X6 (manifest execution_owner_version) and X13 (manifest runtime_admission / grant_key).
+    bad_manifest = dict(DEFAULT_MANIFESTS[COMMIT_1])
+    bad_manifest[mismatch_field] = "tampered-value"
+    evidence, collector, _ = _collect(read_manifest=_fake_read_manifest({COMMIT_1: bad_manifest}))
+    assert evidence["paper_days"] == []
+    assert evidence["release_timeline"] == []
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert any("release_timeline_malformed" in g for g in collector.gaps)

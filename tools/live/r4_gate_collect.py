@@ -6,7 +6,7 @@ the manual file (Wei/parent-filled, cited) or are left out, and every one of the
 is listed in collector.gaps, so r4_gate_check fails closed on them.
 
 Usage:
-    python tools/live/r4_gate_collect.py --calendar-start 2026-11-09 \
+    python tools/live/r4_gate_collect.py [--calendar-start 2026-12-08] \
         --manual manual.json [--signal signal.json] --out evidence.json
 """
 
@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,13 +31,23 @@ TW = gate.TW
 
 Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql, params) -> rows
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
+ReadManifest = Callable[[str], Mapping[str, Any]]
 
 PAPER_ACCOUNT_ID = 1
+MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
 # Manual fields copied verbatim; r4_gate_check validates each one.
 MANUAL_FIELDS = ("slice_a_identity", "allocator_decisions", "live_tests", "slippage_band")
 # G2 counters with no stored source or agreed definition yet (left out: G2 fails on them).
 UNDEFINED_HEALTH = ("ledger_cross_write",)
 SCOPE_ERROR_MARKERS = ("paper_execution_scope", "paper_execution_unscoped_database", "clock_regression")
+
+
+def _default_read_manifest(commit: str) -> Mapping[str, Any]:
+    raw = subprocess.check_output(
+        ["git", "-C", str(ROOT), "show", f"{commit}:{MANIFEST_REL_PATH}"],
+        text=True,
+    )
+    return json.loads(raw)
 
 
 def _day_minus(day: str, days: int) -> str:
@@ -63,12 +74,29 @@ def _iso_day(value: Any) -> str | None:
         return None
 
 
+def _non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 class Collector:
-    def __init__(self, *, policy: Mapping[str, Any], manual: Mapping[str, Any], query: Query, kv_get: KvGet,
-                 now: datetime, signal: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        policy: Mapping[str, Any],
+        manual: Mapping[str, Any],
+        query: Query,
+        kv_get: KvGet,
+        now: datetime,
+        signal: Mapping[str, Any] | None = None,
+        read_manifest: ReadManifest | None = None,
+    ) -> None:
         self.policy, self.manual, self.signal = policy, manual, signal
         self._query, self._kv, self.now = query, kv_get, now
+        self._read_manifest: ReadManifest = read_manifest if read_manifest is not None else _default_read_manifest
         self.gaps: list[str] = []
+        self._timeline_checked = False
+        self._verified_timeline: list[dict[str, Any]] | None = None
+        self._timeline_error: str | None = None
 
     def q(self, domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
         return self._query(domain, sql, params)
@@ -111,27 +139,76 @@ class Collector:
 
     # --- paper days ---------------------------------------------------------
 
-    def _release(self, day: str) -> Mapping[str, Any] | str:
-        """The release live on day, or why there is none. One malformed row voids the timeline:
-        skipping it could hide a later identity change behind an earlier release."""
+    def _validate_timeline(self) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Verify every release_timeline row against its git manifest_commit (fail-closed)."""
+        if self._timeline_checked:
+            return self._verified_timeline, self._timeline_error
+        self._timeline_checked = True
         timeline = self.manual.get("release_timeline")
         if not isinstance(timeline, list) or any(
-                not isinstance(r, Mapping) or _iso_day(r.get("effective_from")) is None for r in timeline):
-            return "release_timeline_malformed"
-        rows = [r for r in timeline if r["effective_from"] <= day]
+            not isinstance(r, Mapping) or _iso_day(r.get("effective_from")) is None for r in timeline
+        ):
+            self._timeline_error = "release_timeline_malformed"
+            return None, self._timeline_error
+        if any(
+            not _non_empty_str(r.get("grant_key")) or not _non_empty_str(r.get("execution_owner_version"))
+            for r in timeline
+        ):
+            self._timeline_error = "release_incomplete"
+            return None, self._timeline_error
+        dates = [r["effective_from"] for r in timeline]
+        if len(set(dates)) != len(dates):
+            self._timeline_error = "release_ambiguous"
+            return None, self._timeline_error
+        verified: list[dict[str, Any]] = []
+        unverified_any = False
+        for row in timeline:
+            eff = row["effective_from"]
+            commit = row.get("manifest_commit")
+            auth = row.get("authorization")
+            if not gate._is_git_sha(commit) or not _non_empty_str(auth):
+                self.gaps.append(f"release_timeline_unverified:{eff}")
+                unverified_any = True
+                continue
+            try:
+                manifest = self._read_manifest(commit)
+            except Exception:  # noqa: BLE001
+                self.gaps.append(f"release_timeline_unverified:{eff}")
+                unverified_any = True
+                continue
+            if (
+                not isinstance(manifest, Mapping)
+                or manifest.get("runtime_admission") != row["grant_key"]
+                or manifest.get("execution_owner_version") != row["execution_owner_version"]
+                or manifest.get("authorization") != auth
+            ):
+                self.gaps.append(f"release_timeline_unverified:{eff}")
+                unverified_any = True
+                continue
+            verified.append(dict(row))
+        if unverified_any:
+            self._timeline_error = "release_timeline_malformed"
+            return None, self._timeline_error
+        self._verified_timeline = verified
+        return verified, None
+
+    def _release(self, day: str) -> Mapping[str, Any] | str:
+        """The release live on day, or why there is none. One malformed or unverified row voids
+        the timeline: skipping it could hide a later identity change behind an earlier release."""
+        verified, err = self._validate_timeline()
+        if err is not None:
+            return err
+        rows = [r for r in (verified or []) if r["effective_from"] <= day]
         if not rows:
             return "no_release"
         latest = max(r["effective_from"] for r in rows)
         current = [r for r in rows if r["effective_from"] == latest]
         if len(current) != 1:
             return "release_ambiguous"
-        if any(not isinstance(current[0].get(k), str) or not current[0][k].strip()
-               for k in ("grant_key", "execution_owner_version")):
-            return "release_incomplete"
         return current[0]
 
     def identity(self, day: str, signal_date: str) -> dict[str, str] | None:
-        """grant_key/execution_owner_version from the cited release timeline (no per-day store exists);
+        """grant_key/execution_owner_version from the verified release timeline;
         l3/allocator identity from the activated L4 plan of the previous trading day."""
         plans = self.q("paper", "SELECT plan_id,policy_identity,payload_json FROM l4_portfolio_plans_v1 "
                                 "WHERE account_id=? AND activated=1 AND signal_date=? ORDER BY created_at",
@@ -262,7 +339,7 @@ class Collector:
 
     def kv_json(self, key: str) -> Any:
         raw = self._kv(key)
-        return None if raw is None else json.loads(str(raw).lstrip("﻿"))
+        return None if raw is None else json.loads(str(raw).lstrip("\ufeff"))
 
     def fees(self) -> dict[str, Any] | None:
         config = self.kv_json("trading:config")
@@ -290,20 +367,42 @@ class Collector:
 
     # --- bundle -------------------------------------------------------------
 
-    def collect(self, calendar_start: str) -> dict[str, Any]:
-        as_of, ad_hoc, days, _ = self.calendar(calendar_start)
-        window = [d for d in days if calendar_start <= d <= as_of]
+    def _resolve_calendar_start(self, calendar_start: str | None) -> str:
+        slice_a = self.manual.get("slice_a_identity")
+        first_day: str | None = None
+        if isinstance(slice_a, Mapping) and slice_a.get("first_paper_day") is not None:
+            first_day = gate._day(slice_a["first_paper_day"], "slice_a_identity.first_paper_day")
+        if calendar_start is None:
+            if first_day is None:
+                raise ValueError("calendar_start_missing_and_slice_a_first_paper_day_absent")
+            return first_day
+        resolved = gate._day(calendar_start, "calendar_start")
+        if first_day is not None and resolved != first_day:
+            raise ValueError(f"calendar_start_mismatch_slice_a:{resolved}!={first_day}")
+        return resolved
+
+    def collect(self, calendar_start: str | None = None) -> dict[str, Any]:
+        start_day = self._resolve_calendar_start(calendar_start)
+        as_of, ad_hoc, days, _ = self.calendar(start_day)
+        window = [d for d in days if start_day <= d <= as_of]
         previous = {d: days[days.index(d) - 1] for d in window if days.index(d) > 0}
         if len(previous) != len(window):
             raise RuntimeError("calendar_lookback_too_short")
         evidence: dict[str, Any] = {"schema_version": "r4-gate-evidence-v1", "as_of": as_of,
-                                    "calendar_start": calendar_start, "ad_hoc_closures": ad_hoc}
+                                    "calendar_start": start_day, "ad_hoc_closures": ad_hoc}
         for field in MANUAL_FIELDS:
             if field in self.manual:
                 evidence[field] = self.manual[field]
             else:
                 self.gaps.append(f"manual_missing:{field}")
-        evidence["d12_replay_receipts"] = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
+        receipts = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
+        evidence["d12_replay_receipts"] = receipts
+        if isinstance(receipts, list):
+            for idx, entry in enumerate(receipts):
+                if isinstance(entry, Mapping) and gate._is_legacy_d12_receipt(dict(entry)):
+                    self.gaps.append(f"d12_receipt_legacy_format:{idx}")
+        verified_timeline, _ = self._validate_timeline()
+        evidence["release_timeline"] = verified_timeline if verified_timeline is not None else []
         evidence["paper_days"] = self.paper_days(window, previous)
         evidence["net_excess_days"] = self.net_excess_days(window, previous)
         if isinstance(self.signal, Mapping) and {"oos_days", "oof"} <= set(self.signal):
@@ -320,7 +419,8 @@ class Collector:
             "generated_at": self.now.astimezone(timezone.utc).isoformat(),
             "manual_sha256": gate.sha256_of(self.manual),
             "signal_sha256": gate.sha256_of(self.signal) if self.signal is not None else None,
-            "manual_fields": [f for f in MANUAL_FIELDS if f in self.manual] + ["release_timeline (grant/owner)"],
+            "manual_fields": [f for f in MANUAL_FIELDS if f in self.manual]
+            + ["release_timeline (grant/owner/authorization, verified against manifest_commit)"],
             "gaps": self.gaps,
         }
         return evidence
@@ -342,7 +442,8 @@ def _live_sources() -> tuple[Query, KvGet]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--calendar-start", required=True)
+    parser.add_argument("--calendar-start", default=None,
+                        help="defaults to manual.slice_a_identity.first_paper_day; raises if different")
     parser.add_argument("--manual", required=True, type=Path)
     parser.add_argument("--signal", type=Path)
     parser.add_argument("--policy", default=gate.DEFAULT_POLICY, type=Path)
@@ -354,7 +455,8 @@ def main(argv: list[str] | None = None) -> int:
     query, kv_get = _live_sources()
     collector = Collector(policy=policy, manual=manual, signal=signal, query=query, kv_get=kv_get,
                           now=datetime.now(timezone.utc))
-    evidence = collector.collect(gate._day(args.calendar_start, "calendar_start"))
+    cal_start = gate._day(args.calendar_start, "calendar_start") if args.calendar_start is not None else None
+    evidence = collector.collect(cal_start)
     text = json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
     args.out.write_text(text + "\n", encoding="utf-8")
     print(json.dumps({"out": str(args.out), "sha256": hashlib.sha256(text.encode()).hexdigest(),

@@ -30,7 +30,7 @@ import { P7_ARTIFACT_A, seedP7Streak } from './p7R33Fixture.testSupport'
 const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 type Options = {
   signalDate?: string; tradeDate?: string; cash?: number
-  boardAsk?: number; oddAsk?: number; oddBookDown?: boolean
+  boardAsk?: number; oddAsk?: number; oddBookDown?: boolean; oddBookStaleMs?: number
   // OR15 owner: the last trade price, and a minute ('HH:MM') whose bar re-crosses the opening range, after a dip in the minute before;
   // the opening range then reaches down to 19, so the structural stop leaves a net reward-risk the OR15 plan accepts.
   last?: number; recrossAt?: string
@@ -79,6 +79,11 @@ async function nativeEntry(opts: Options = {}) {
       if (opts.oddBookDown && url.includes('orderbook')) return new Response('odd lot unavailable', { status: 503 })
       Object.assign(quote, { lot_type: 'odd_lot', volume_unit: 'shares', bid_volume: 10000, ask_volume: 31,
         bid_volumes: [10000, 10000, 10000, 10000, 10000], ask_volumes: [31, 0, 0, 0, 0] })
+      if (opts.oddBookStaleMs != null) {
+        const staleIso = new Date(f.ports.nowMs - opts.oddBookStaleMs).toISOString()
+        Object.assign(quote, { source_time: staleIso, received_at: staleIso, confirmed_at: staleIso,
+          quote_age_ms: opts.oddBookStaleMs, source_age_ms: opts.oddBookStaleMs })
+      }
       if (opts.oddAsk != null) Object.assign(quote, { ask: opts.oddAsk, bid: opts.oddAsk - .05,
         ask_prices: [0, 1, 2, 3, 4].map(i => Math.round((opts.oddAsk! + i * .05) * 100) / 100),
         bid_prices: [1, 2, 3, 4, 5].map(i => Math.round((opts.oddAsk! - i * .05) * 100) / 100) })
@@ -223,7 +228,22 @@ test('AUD-5 relock counter: an unavailable odd-lot book blocks the entry, never 
     assert.ok(!x.events().some(e => e.status === 'entry_lot_relocked'))
     const blocked = x.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
     assert.equal(blocked.length, 1, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    assert.deepEqual(JSON.parse(JSON.parse(blocked[0].detail_json).detail).reasons, ['missing_l5_quote'])
     assert.equal(x.f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_positions').get()?.n, 0)
+  } finally { x.f.close() }
+})
+
+test('#710 T2 replay: stale odd-lot book logs execution_book_stale_or_incomplete instead of missing_l5_quote', { skip }, async () => {
+  const x = await nativeEntry({ ...RELOCK, oddBookStaleMs: 5_000 })
+  try {
+    x.at('09:25:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [])
+    const blocked = x.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
+    assert.equal(blocked.length, 1, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    const quality = JSON.parse(JSON.parse(blocked[0].detail_json).detail)
+    assert.equal(quality.status, 'blocked')
+    assert.deepEqual(quality.reasons, ['execution_book_stale_or_incomplete'])
   } finally { x.f.close() }
 })
 

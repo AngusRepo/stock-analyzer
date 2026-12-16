@@ -27,7 +27,7 @@ import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
 import { resolveTwEquityPriceBand, resolveTwLotFirstMatchGate } from './twEquityMarketContract'
 import { buildTwOrderLegs, stepDownTwPriceTicks } from './twMarketRules'
-import { resolveAuthoritativeSellExecutionSnapshot, type AuthoritativeExecutionSnapshot } from './authoritativeExecutionSnapshot'
+import { resolveAuthoritativeSellExecutionSnapshot, type AuthoritativeExecutionSnapshot, type AuthoritativeSourceMaxAgeMs } from './authoritativeExecutionSnapshot'
 import { runLiveExecutionShadow } from './liveExecutionShadow'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { resolveTwEquitySessionPhase } from './twEquityMarketContract'
@@ -48,6 +48,7 @@ import {
   getCurrentRegime as getCurrentSltpRegime,
   getTradingConfig,
   resolveSltpForRegime,
+  type ExecutionQuoteMaxAgeMs,
   type TradingConfig,
 } from './tradingConfig'
 import { assessOr15VwapHolding } from './or15VwapHolding'
@@ -220,11 +221,25 @@ function resolveExitSellFill(
   }
 }
 
+/**
+ * #710 T1 / PAPER-EXEC-FILL-GAP E3: exit never waits on an invalid trading:config.position.executionQuoteMaxAgeMs;
+ * fall back to the full EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT bundle (book / l5Board / l5OddLot / signal together).
+ */
+export function resolveExitExecutionQuoteMaxAgeMs(cfg: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+  try {
+    return executionQuoteMaxAgeMs(cfg)
+  } catch (error) {
+    console.warn('[Exit] execution quote max age invalid; using default', error instanceof Error ? error.message : String(error))
+    return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
+  }
+}
+
 function buildSellShadowSnapshots(
   shares: number,
   books: { boardLot?: IntradayOHLC | null; oddLot?: IntradayOHLC | null },
   legLimitPrices: Partial<Record<'board_lot' | 'odd_lot', number>>,
   maxAgeMs: number,
+  sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs,
 ): Partial<Record<'board_lot' | 'odd_lot', AuthoritativeExecutionSnapshot>> {
   const snapshots: Partial<Record<'board_lot' | 'odd_lot', AuthoritativeExecutionSnapshot>> = {}
   for (const leg of buildTwOrderLegs(shares)) {
@@ -233,6 +248,7 @@ function buildSellShadowSnapshots(
       limitPrice: legLimitPrices[leg.lotType] ?? 0,
       lotType: leg.lotType,
       maxAgeMs,
+      sourceMaxAgeMs,
       observations: quote
         ? [{
             source: 'shioaji_hub',
@@ -263,9 +279,9 @@ function buildSellShadowSnapshots(
 export function resolvePositionExitSellFill(
   shares: number,
   books: { boardLot?: IntradayOHLC | null; oddLot?: IntradayOHLC | null },
-  // slippageTicks is required: callers pass trading:config.position.fillSlippageTicks.
+  // slippageTicks and sourceMaxAgeMs are required: callers pass trading:config values (or exit fail-open defaults).
   // limitDown (when the band is known) floors the protective limit: no sell below the down-limit price.
-  options: { slippageTicks: number; limitDown?: number | null; maxAgeMs?: number; nowMs?: number },
+  options: { slippageTicks: number; sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs; limitDown?: number | null; maxAgeMs?: number; nowMs?: number },
 ): {
   fillable: boolean
   price?: number
@@ -329,6 +345,7 @@ export function resolvePositionExitSellFill(
       limitPrice,
       lotType: leg.lotType,
       maxAgeMs,
+      sourceMaxAgeMs: options.sourceMaxAgeMs,
       nowMs,
       observations: [{
         source: 'shioaji_hub', lotType: quote.lotType ?? leg.lotType,
@@ -1192,11 +1209,13 @@ export async function pollIntradayStopLoss(
     onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
     onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }
-  // PAPER-EXEC-FILL-GAP E3: one owner with the entry path. An exit never waits on a config error: an invalid
-  // KV value (rejected at write by validateTradingConfig) falls back to the default here and is logged.
-  let executionMaxAgeMs: number = EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.book
-  try { executionMaxAgeMs = executionQuoteMaxAgeMs(cfg).book } catch (error) {
-    console.warn('[Exit] execution quote max age invalid; using default', error instanceof Error ? error.message : String(error))
+  // PAPER-EXEC-FILL-GAP E3 / #710 T1: one owner with the entry path. An exit never waits on a config error: an invalid
+  // KV value (rejected at write by validateTradingConfig) falls back to the full default bundle and is logged.
+  const executionQuoteAges = resolveExitExecutionQuoteMaxAgeMs(cfg)
+  const executionMaxAgeMs = executionQuoteAges.book
+  const exitSourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
+    boardLot: executionQuoteAges.l5Board,
+    oddLot: executionQuoteAges.l5OddLot,
   }
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
     batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
@@ -1492,6 +1511,7 @@ export async function pollIntradayStopLoss(
         limitDown: resolveTwEquityPriceBand(Number((freshExecutionBooks.boardLot ?? freshExecutionBooks.oddLot)?.referencePrice
           ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
         maxAgeMs: executionMaxAgeMs,
+        sourceMaxAgeMs: exitSourceMaxAgeMs,
         nowMs: executionSnapshotAtMs,
       })
       if (!sellFill.fillable || sellFill.price == null || sellFill.limitPrice == null) {
@@ -1532,6 +1552,7 @@ export async function pollIntradayStopLoss(
           },
           sellFill.legLimitPrices,
           executionMaxAgeMs,
+          exitSourceMaxAgeMs,
         ),
         referencePrice: shadowBand.referencePrice,
         limitUp: shadowBand.limitUp ?? 0,
@@ -1638,6 +1659,7 @@ export async function pollIntradayStopLoss(
         limitDown: resolveTwEquityPriceBand(Number((freshExecutionBooks.boardLot ?? freshExecutionBooks.oddLot)?.referencePrice
           ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
         maxAgeMs: executionMaxAgeMs,
+        sourceMaxAgeMs: exitSourceMaxAgeMs,
         nowMs: executionSnapshotAtMs,
       })
       if (!sellFill.fillable || sellFill.price == null || sellFill.limitPrice == null) {
@@ -1679,6 +1701,7 @@ export async function pollIntradayStopLoss(
           },
           sellFill.legLimitPrices,
           executionMaxAgeMs,
+          exitSourceMaxAgeMs,
         ),
         referencePrice: shadowBand.referencePrice,
         limitUp: shadowBand.limitUp ?? 0,

@@ -250,9 +250,13 @@ export interface TradingConfig {
     l4EntryContinuationDeadline?: string
     // #603 Phase 1-B (#644)：13:20 second_waiting 限價補買開關（boolean，single owner）。不放進 DEFAULT_TRADING_CONFIG；缺值或 false 等於關閉。
     l4SecondWaitingDeadlineFill?: boolean
-    // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
+    // PAPER-EXEC-FILL-GAP E3 / #710 T1：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、
+    // l5Board／l5OddLot＝交易所 source age 上限，同時是非 swing L5 品質閘門的時效上限（同一概念、一個 owner）、
     // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
     executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
+    // #710 T3：L5 最小深度檔數唯一 owner（boardLot／oddLot，整數 [1, 5]）。同 executionQuoteMaxAgeMs 不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；
+    // 缺值用 L5_MIN_DEPTH_LEVELS_DEFAULT（{ boardLot: 5, oddLot: 5 }）。
+    l5MinDepthLevels?: L5MinDepthLevels
     // #601：出場冷卻天數唯一 owner（trading:config.position.cooldownDays）。不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；
     // 缺值或部分設定時以 DEFAULT_COOLDOWN_DAYS 補齊（ModelRebalance/EhatDecay 預設 0）。
     cooldownDays?: CooldownDaysConfig
@@ -1835,6 +1839,28 @@ export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>):
   return { ...value }
 }
 
+export interface L5MinDepthLevels { boardLot: number; oddLot: number }
+/** #710 T3: defaults preserve legacy 5-level depth gate when KV field is unset. */
+export const L5_MIN_DEPTH_LEVELS_DEFAULT: Readonly<L5MinDepthLevels> =
+  Object.freeze({ boardLot: 5, oddLot: 5 })
+export const L5_MIN_DEPTH_LEVELS_BOUNDS: Readonly<Record<keyof L5MinDepthLevels, readonly [number, number]>> =
+  Object.freeze({ boardLot: [1, 5], oddLot: [1, 5] })
+function validL5MinDepthLevels(value: unknown): value is L5MinDepthLevels {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value).sort().join(',')
+  return keys === 'boardLot,oddLot' && Object.entries(value).every(([k, v]) => {
+    const [min, max] = L5_MIN_DEPTH_LEVELS_BOUNDS[k as keyof L5MinDepthLevels]
+    return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
+  })
+}
+/** #710 T3: single owner reader of L5 minimum depth levels. An invalid KV value fails closed. */
+export function l5MinDepthLevels(config: Pick<TradingConfig, 'position'>): L5MinDepthLevels {
+  const value = config.position.l5MinDepthLevels
+  if (value === undefined) return { ...L5_MIN_DEPTH_LEVELS_DEFAULT }
+  if (!validL5MinDepthLevels(value)) throw new Error('l5_min_depth_levels_invalid')
+  return { ...value }
+}
+
 export type PostExitCooldownCategory =
   | 'HardStop'
   | 'InitStop'
@@ -1987,6 +2013,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
     errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+  if (config.position.l5MinDepthLevels !== undefined && !validL5MinDepthLevels(config.position.l5MinDepthLevels))
+    errors.push('position.l5MinDepthLevels must set boardLot and oddLot, each an integer within L5_MIN_DEPTH_LEVELS_BOUNDS (1-5)')
   if (config.position.cooldownDays !== undefined && !validCooldownDays(config.position.cooldownDays))
     errors.push('position.cooldownDays must map valid exit categories to integer days in [0, 30]')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)

@@ -6,6 +6,7 @@ Never logs, stores, or prints any GCS bucket name.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
 import hashlib
 import json
@@ -21,6 +22,7 @@ EXECUTION_RECEIPT_SCHEMA = "r33-colab-execution-receipt-v1"
 # Contract shared with C6 (`ml-controller/services/r33_monthly_lifecycle.py`):
 # C6 cross-env guard strictly requires both `producer_runtime` and `lock_sha256`.
 EXECUTION_RECEIPT_REQUIRED_FIELDS: tuple[str, ...] = ("producer_runtime", "lock_sha256")
+CANONICAL_COLAB_PRODUCER = "colab"
 REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
 
 # Global production / serving prefixes that Colab outbox uploads MUST NEVER touch,
@@ -611,6 +613,121 @@ def verify_uniform_producer_runtime(
                 details={"producer_runtime": uniform_runtime, "normalized": normalized_family},
             )
     return uniform_runtime
+
+
+def compute_oof_manifest_checksum(manifest: Mapping[str, Any]) -> str:
+    """Compute canonical OOF cohort `manifest_checksum` matching `active8_oof_cohort_materializer._manifest_checksum`."""
+    unsigned = {key: value for key, value in manifest.items() if key != "manifest_checksum"}
+    payload = json.dumps(unsigned, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def stamp_oof_manifest_producer(
+    manifest: Mapping[str, Any],
+    *,
+    producer: str = CANONICAL_COLAB_PRODUCER,
+) -> tuple[dict[str, Any], bytes]:
+    """Stamp canonical R5d `producer` into cohort `manifest.json` and re-sign `manifest_checksum`.
+
+    Never mutates the caller's mapping or local outbox files on disk so idempotent
+    re-verification against `vm_sha256_manifest` stays strictly deterministic.
+    """
+    if not isinstance(manifest, Mapping):
+        raise VerificationError("oof_manifest_invalid", "Cohort manifest must be a JSON object")
+    if not isinstance(producer, str) or producer != CANONICAL_COLAB_PRODUCER:
+        raise VerificationError(
+            "oof_manifest_producer_invalid",
+            f"C5 cohort manifest producer must be {CANONICAL_COLAB_PRODUCER!r}, got {producer!r}",
+            details={"producer": producer, "expected": CANONICAL_COLAB_PRODUCER},
+        )
+    if "producer" in manifest and manifest["producer"] is not None:
+        existing = manifest["producer"]
+        if not isinstance(existing, str) or not existing.strip():
+            raise VerificationError(
+                "oof_manifest_producer_invalid",
+                f"Existing manifest.json producer is invalid: {existing!r}",
+                details={"producer": existing},
+            )
+        if existing != producer:
+            raise VerificationError(
+                "oof_manifest_producer_conflict",
+                f"Existing manifest.json producer {existing!r} conflicts with {producer!r}",
+                details={"actual": existing, "expected": producer},
+            )
+
+    stamped = copy.deepcopy(dict(manifest))
+    stamped["producer"] = producer
+    stamped["manifest_checksum"] = compute_oof_manifest_checksum(stamped)
+    try:
+        raw_bytes = (json.dumps(stamped, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise VerificationError(
+            "oof_manifest_serialization_failed",
+            f"Failed to serialize producer-stamped cohort manifest: {exc}",
+        ) from exc
+    return stamped, raw_bytes
+
+
+def validate_published_oof_manifest_bytes(
+    raw_bytes: bytes | None,
+    *,
+    expected_producer: str = CANONICAL_COLAB_PRODUCER,
+    expected_manifest_checksum: str | None = None,
+    expected_cohort_id: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed R5d validation that published cohort `manifest.json` carries a signed canonical `producer`."""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        raise VerificationError(
+            "oof_manifest_producer_missing",
+            "Published cohort manifest.json bytes missing; cannot attest R5d producer",
+        )
+    try:
+        doc = json.loads(bytes(raw_bytes).decode("utf-8"))
+    except Exception as exc:
+        raise VerificationError(
+            "oof_manifest_unreadable",
+            f"Published cohort manifest.json is not valid UTF-8 JSON: {exc}",
+        ) from exc
+    if not isinstance(doc, dict):
+        raise VerificationError("oof_manifest_invalid", "Published cohort manifest.json must be a JSON object")
+
+    raw_producer = doc.get("producer")
+    if raw_producer is None or (isinstance(raw_producer, str) and not raw_producer.strip()):
+        raise VerificationError(
+            "oof_manifest_producer_missing",
+            "Published cohort manifest.json missing required R5d 'producer' field (fail-closed)",
+        )
+    if not isinstance(raw_producer, str) or raw_producer != expected_producer:
+        raise VerificationError(
+            "oof_manifest_producer_invalid",
+            f"Published cohort manifest.json producer {raw_producer!r} != expected {expected_producer!r}",
+            details={"actual": raw_producer, "expected": expected_producer},
+        )
+
+    declared_checksum = str(doc.get("manifest_checksum") or "").strip().lower()
+    computed_checksum = compute_oof_manifest_checksum(doc)
+    if not is_hex64(declared_checksum) or declared_checksum != computed_checksum:
+        raise VerificationError(
+            "oof_manifest_checksum_mismatch",
+            "Published cohort manifest.json manifest_checksum does not sign the current manifest payload (including producer)",
+            details={"declared": declared_checksum, "computed": computed_checksum},
+        )
+    if expected_manifest_checksum is not None:
+        expected_norm = normalize_sha256(expected_manifest_checksum, field_name="manifest_checksum")
+        if declared_checksum != expected_norm:
+            raise VerificationError(
+                "oof_manifest_checksum_mismatch",
+                f"Published cohort manifest_checksum ({declared_checksum}) != verified ({expected_norm})",
+                details={"declared": declared_checksum, "expected": expected_norm},
+            )
+    if expected_cohort_id is not None:
+        actual_cid = str(doc.get("cohort_id") or "").strip()
+        if actual_cid != expected_cohort_id:
+            raise VerificationError(
+                "oof_manifest_cohort_id_mismatch",
+                f"Published cohort manifest cohort_id ({actual_cid!r}) != expected ({expected_cohort_id!r})",
+            )
+    return doc
 
 
 class LocalOutboxBlob:

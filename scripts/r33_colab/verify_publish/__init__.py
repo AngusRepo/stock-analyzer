@@ -13,6 +13,7 @@ from .artifact_gate import (
     validate_safetensors_bytes,
 )
 from .common import (
+    CANONICAL_COLAB_PRODUCER,
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     EXECUTION_RECEIPT_SCHEMA,
     REDACTED_BUCKET_TOKEN,
@@ -25,11 +26,14 @@ from .common import (
     canonical_full_fit_terminal_path,
     canonical_oof_execution_receipt_path,
     canonical_oof_manifest_path,
+    compute_oof_manifest_checksum,
     compute_request_sha256,
     normalize_producer_runtime,
     redact_bucket_references,
     serialize_execution_receipt,
+    stamp_oof_manifest_producer,
     validate_outbox_upload_scope,
+    validate_published_oof_manifest_bytes,
     verify_authorized_request,
     verify_outbox_sha256_manifest,
     verify_uniform_producer_runtime,
@@ -51,7 +55,13 @@ from .compare import (
     load_feature_list,
 )
 from .full_fit_verifier import VerifiedFullFitOutbox, verify_full_fit_outbox
-from .oof_npz_safe import LEGACY_ALLOWED_PICKLE_GLOBALS, inspect_npz_headers, load_oof_npz
+from .oof_npz_safe import (
+    LEGACY_ALLOWED_PICKLE_GLOBALS,
+    inspect_npz_headers,
+    is_colab_cohort_manifest,
+    load_oof_npz,
+    resolve_oof_legacy_mode,
+)
 from .oof_verifier import VerifiedOofOutbox, verify_oof_outbox
 from .publisher import (
     PublishConflictError,
@@ -66,6 +76,7 @@ from .publisher import (
 __all__ = [
     "ALLOWED_ARTIFACT_EXTENSIONS",
     "ArrayPayload",
+    "CANONICAL_COLAB_PRODUCER",
     "EXECUTION_RECEIPT_REQUIRED_FIELDS",
     "EXECUTION_RECEIPT_SCHEMA",
     "EquivalenceReport",
@@ -99,23 +110,28 @@ __all__ = [
     "compare_arrays",
     "compare_feature_lists",
     "compare_files",
+    "compute_oof_manifest_checksum",
     "compute_request_sha256",
     "inspect_npz_headers",
     "is_allowed_torch_global",
+    "is_colab_cohort_manifest",
     "load_array_payload",
     "load_feature_list",
     "load_oof_npz",
     "normalize_producer_runtime",
     "publish_verified_outbox",
     "redact_bucket_references",
+    "resolve_oof_legacy_mode",
     "scan_pickle_globals",
     "serialize_execution_receipt",
+    "stamp_oof_manifest_producer",
     "validate_artifact_extension",
     "validate_artifact_file",
     "validate_nf_zip_archive",
     "validate_outbox_artifact_formats",
     "validate_outbox_upload_scope",
     "validate_pt_archive",
+    "validate_published_oof_manifest_bytes",
     "validate_safetensors_bytes",
     "verify_authorized_request",
     "verify_full_fit_outbox",

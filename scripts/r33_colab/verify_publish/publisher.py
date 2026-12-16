@@ -15,6 +15,9 @@ Implements SPEC §2.4 (publisher) + CR r1 hardening (B1-B3, M2):
   * OOF: `manifest.json` MUST be uploaded strictly LAST.
   * Full-fit: `<cutoff>.<run_id>.terminal.json` MUST be uploaded strictly LAST.
   * `execution_receipt.json` is ALWAYS uploaded BEFORE manifest/terminal.
+- R5d cohort producer attestation (fail-closed):
+  * OOF `manifest.json` published by C5 MUST contain `"producer": "colab"` signed inside `manifest_checksum`
+    and verified by `load_verified_oof_manifest`; missing/invalid/unsigned `producer` halts fail-closed with 0 GCS writes.
 - Supports `--shadow-prefix` strictly as an outer prefix on top of canonical paths.
 - NEVER prints, logs, or returns any GCS bucket name (always redacts any bucket references).
 """
@@ -26,6 +29,7 @@ from pathlib import Path
 from typing import Any, Union
 
 from .common import (
+    CANONICAL_COLAB_PRODUCER,
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     FORBIDDEN_UPLOAD_EXACT_PATHS,
     FORBIDDEN_UPLOAD_PREFIXES,
@@ -38,7 +42,9 @@ from .common import (
     redact_bucket_references,
     serialize_execution_receipt,
     sha256_bytes,
+    stamp_oof_manifest_producer,
     validate_outbox_upload_scope,
+    validate_published_oof_manifest_bytes,
 )
 from .full_fit_verifier import VerifiedFullFitOutbox
 from .oof_verifier import VerifiedOofOutbox
@@ -229,6 +235,49 @@ def build_publish_plan(
 
     _validate_receipt_contract(verified.execution_receipt)
 
+    # R5d fail-closed gate: OOF cohort manifest.json published by C5 MUST carry a signed
+    # canonical `producer` ("colab") matching verified.manifest_checksum and execution_receipt.
+    commit_inline_bytes: bytes | None = None
+    if isinstance(verified, VerifiedOofOutbox):
+        if not isinstance(verified.producer, str) or not verified.producer.strip():
+            raise VerificationError(
+                "oof_manifest_producer_missing",
+                "VerifiedOofOutbox missing required R5d 'producer'; refusing to publish",
+            )
+        if verified.producer != CANONICAL_COLAB_PRODUCER:
+            raise VerificationError(
+                "oof_manifest_producer_invalid",
+                f"VerifiedOofOutbox producer {verified.producer!r} != expected {CANONICAL_COLAB_PRODUCER!r}",
+                details={"actual": verified.producer, "expected": CANONICAL_COLAB_PRODUCER},
+            )
+        validate_published_oof_manifest_bytes(
+            verified.published_manifest_bytes,
+            expected_producer=CANONICAL_COLAB_PRODUCER,
+            expected_manifest_checksum=verified.manifest_checksum,
+            expected_cohort_id=verified.cohort_id,
+        )
+        manifest_sha = sha256_bytes(verified.published_manifest_bytes)
+        if manifest_sha != verified.file_sha256_map[commit_rel_path]:
+            raise VerificationError(
+                "oof_manifest_sha256_mismatch",
+                "Published cohort manifest.json bytes sha256 does not match verified file_sha256_map",
+                details={
+                    "actual_sha256": manifest_sha,
+                    "expected_sha256": verified.file_sha256_map[commit_rel_path],
+                },
+            )
+        receipt_manifest_checksum = str(verified.execution_receipt.get("manifest_checksum") or "").strip().lower()
+        if receipt_manifest_checksum != str(verified.manifest_checksum).strip().lower():
+            raise VerificationError(
+                "execution_receipt_manifest_checksum_mismatch",
+                "execution_receipt manifest_checksum does not match verified producer-stamped cohort manifest",
+                details={
+                    "receipt_manifest_checksum": receipt_manifest_checksum,
+                    "verified_manifest_checksum": verified.manifest_checksum,
+                },
+            )
+        commit_inline_bytes = verified.published_manifest_bytes
+
     # Defense-in-depth upload scope, reference check (B2), and M7 Artifact Format Gate.
     explicit_allowlist = {commit_rel_path, expected_receipt_rel}
     all_planned_rel_paths = set(verified.file_sha256_map.keys()) | {expected_receipt_rel}
@@ -284,7 +333,8 @@ def build_publish_plan(
             target_path=apply_shadow_prefix(commit_rel_path, shadow_prefix),
             sha256=verified.file_sha256_map[commit_rel_path],
             content_type="application/json",
-            local_path=verified.outbox_dir / commit_rel_path,
+            local_path=None if commit_inline_bytes is not None else verified.outbox_dir / commit_rel_path,
+            inline_bytes=commit_inline_bytes,
             is_commit_object=True,
         )
     )

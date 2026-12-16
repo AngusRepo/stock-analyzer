@@ -9,10 +9,12 @@ from pathlib import Path
 import pytest
 
 from scripts.r33_colab.verify_publish.common import (
+    CANONICAL_COLAB_PRODUCER,
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     EXECUTION_RECEIPT_SCHEMA,
     LocalOutboxBucket,
     VerificationError,
+    compute_oof_manifest_checksum,
     compute_request_sha256,
     serialize_execution_receipt,
     sha256_bytes,
@@ -636,3 +638,47 @@ def test_oof_b3_m6_rejects_poisoned_object_npz_before_controller_validators(tmp_
         _run_verify(fx)
     assert exc_info.value.code == "npz_object_dtype_forbidden"
     assert _POISON_SENTINEL_HITS == []
+
+
+# R5d (12/16 SA ruling): verifier stamps & signs canonical `producer: "colab"`,
+# accepts already-stamped `"colab"`, and rejects conflicting/invalid `producer` fail-closed.
+def test_oof_r5d_stamps_producer_signs_checksum_and_rejects_conflicting_producer(tmp_path: Path):
+    # 1. Raw VM manifest without `producer` -> stamped with `"colab"` and signed into manifest_checksum.
+    fx = build_oof_outbox_fixture(tmp_path / "unstamped")
+    assert "producer" not in fx["manifest"]
+    verified = _run_verify(fx)
+    assert verified.producer == CANONICAL_COLAB_PRODUCER
+    stamped = json.loads(verified.published_manifest_bytes.decode("utf-8"))
+    assert stamped["producer"] == CANONICAL_COLAB_PRODUCER
+    assert stamped["manifest_checksum"] == compute_oof_manifest_checksum(stamped)
+    assert verified.manifest_checksum == stamped["manifest_checksum"]
+    assert verified.execution_receipt["manifest_checksum"] == stamped["manifest_checksum"]
+    assert verified.execution_receipt["verification_summary"]["manifest_producer"] == CANONICAL_COLAB_PRODUCER
+
+    # 2. Incoming VM manifest already carrying signed `producer: "colab"` -> accepted cleanly with same checksum.
+    fx_prestamped = build_oof_outbox_fixture(tmp_path / "prestamped")
+    pre_doc = copy.deepcopy(fx_prestamped["manifest"])
+    pre_doc["producer"] = CANONICAL_COLAB_PRODUCER
+    resign_oof_manifest(fx_prestamped, pre_doc)
+    verified_pre = _run_verify(fx_prestamped)
+    assert verified_pre.producer == CANONICAL_COLAB_PRODUCER
+    assert verified_pre.manifest_checksum == pre_doc["manifest_checksum"]
+
+    # 3. Incoming VM manifest carrying conflicting `producer: "modal"` -> rejected fail-closed.
+    fx_conflict = build_oof_outbox_fixture(tmp_path / "conflict")
+    conflict_doc = copy.deepcopy(fx_conflict["manifest"])
+    conflict_doc["producer"] = "modal"
+    resign_oof_manifest(fx_conflict, conflict_doc)
+    with pytest.raises(VerificationError) as exc_conflict:
+        _run_verify(fx_conflict)
+    assert exc_conflict.value.code == "oof_manifest_producer_conflict"
+
+    # 4. Incoming VM manifest carrying blank/non-string `producer` -> rejected fail-closed.
+    for idx, bad_prod in enumerate(("", "   ", 123)):
+        fx_bad = build_oof_outbox_fixture(tmp_path / f"bad_{idx}")
+        bad_doc = copy.deepcopy(fx_bad["manifest"])
+        bad_doc["producer"] = bad_prod
+        resign_oof_manifest(fx_bad, bad_doc)
+        with pytest.raises(VerificationError) as exc_bad:
+            _run_verify(fx_bad)
+        assert exc_bad.value.code == "oof_manifest_producer_invalid"

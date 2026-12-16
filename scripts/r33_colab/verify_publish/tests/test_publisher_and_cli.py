@@ -1,17 +1,22 @@
 """Unit & integration tests for write-once publisher, ordering, resume, redaction, and CLI."""
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import logging
 from pathlib import Path
 
 import pytest
 
 from scripts.r33_colab.verify_publish.cli import run_cli
 from scripts.r33_colab.verify_publish.common import (
+    CANONICAL_COLAB_PRODUCER,
     EXECUTION_RECEIPT_REQUIRED_FIELDS,
     VerificationError,
+    compute_oof_manifest_checksum,
     normalize_producer_runtime,
+    scoped_source_sha,
     sha256_bytes,
 )
 from scripts.r33_colab.verify_publish.full_fit_verifier import verify_full_fit_outbox
@@ -376,7 +381,8 @@ def test_cli_verify_oof_dry_upload_and_negative_blocks_upload(
     assert SENTINEL_BUCKET not in out_dry.out
     assert SENTINEL_BUCKET not in out_dry.err
 
-    # Upload run: canonical execution_receipt before manifest, 0 bucket name leakage.
+    # Upload run: canonical execution_receipt before manifest, 0 bucket name leakage,
+    # and published cohort manifest carries signed R5d producer="colab".
     up_bucket = FakeGcsBucket(name=SENTINEL_BUCKET)
     assert run_cli([*argv, "--upload"], injected_bucket=up_bucket) == 0
     out_up = capsys.readouterr()
@@ -384,6 +390,9 @@ def test_cli_verify_oof_dry_upload_and_negative_blocks_upload(
     assert up_bucket.upload_order[-1] == fx["manifest_rel_path"]
     assert SENTINEL_BUCKET not in out_up.out
     assert SENTINEL_BUCKET not in out_up.err
+    cli_published_manifest = json.loads(up_bucket.store[fx["manifest_rel_path"]].decode("utf-8"))
+    assert cli_published_manifest["producer"] == CANONICAL_COLAB_PRODUCER
+    assert cli_published_manifest["manifest_checksum"] == compute_oof_manifest_checksum(cli_published_manifest)
 
     # B2 negative case via CLI --upload: stray universal/serving/stray_pointer.json with valid VM sha -> 0 GCS writes!
     stray_rel = "universal/serving/stray_pointer.json"
@@ -561,4 +570,169 @@ def test_m7_r1_r2_publisher_blocks_load_from_bytes_and_missing_outbox_dir(tmp_pa
     with pytest.raises(VerificationError) as exc_r2:
         publish_verified_outbox(forged, bucket=bucket, upload=True)
     assert exc_r2.value.code == "outbox_dir_required"
+    assert bucket.write_calls == []
+
+
+def _import_oof_legacy_resolver():
+    """Import canonical R5d resolver (prefers ml-controller/services/oof_npz_safe once #683 merges)."""
+    try:
+        from services.oof_npz_safe import is_colab_cohort_manifest, resolve_oof_legacy_mode
+    except ImportError:
+        from scripts.r33_colab.verify_publish.oof_npz_safe import (
+            is_colab_cohort_manifest,
+            resolve_oof_legacy_mode,
+        )
+    return is_colab_cohort_manifest, resolve_oof_legacy_mode
+
+
+# R5d (12/16 SA ruling): publisher writes signed `producer: "colab"` into cohort manifest.json;
+# controller resolver reads ONLY manifest and resolves strict (`legacy=False`) with zero warnings.
+def test_r5d_publisher_writes_signed_producer_to_manifest_and_resolver_treats_as_strict(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from services.active8_oof_cohort_materializer import load_verified_oof_manifest
+
+    is_colab_cohort_manifest, resolve_oof_legacy_mode = _import_oof_legacy_resolver()
+
+    fx = build_oof_outbox_fixture(tmp_path)
+    # Prove VM outbox manifest starts WITHOUT `producer` (real modal_app.py behavior).
+    raw_disk_before = json.loads((fx["outbox_dir"] / fx["manifest_rel_path"]).read_text(encoding="utf-8"))
+    assert "producer" not in raw_disk_before
+
+    verified = _verify_oof(fx)
+    bucket = FakeGcsBucket()
+    res = publish_verified_outbox(verified, bucket=bucket, upload=True)
+
+    assert res.dry_run is False
+    assert bucket.upload_order[-2] == fx["execution_receipt_rel_path"]
+    assert bucket.upload_order[-1] == fx["manifest_rel_path"]
+
+    published_bytes = bucket.store[fx["manifest_rel_path"]]
+    published_manifest = json.loads(published_bytes.decode("utf-8"))
+    uploaded_receipt = json.loads(bucket.store[fx["execution_receipt_rel_path"]].decode("utf-8"))
+
+    # 1. Published manifest has canonical `producer: "colab"` signed inside `manifest_checksum`.
+    assert published_manifest["producer"] == CANONICAL_COLAB_PRODUCER
+    assert published_manifest["manifest_checksum"] == compute_oof_manifest_checksum(published_manifest)
+    assert published_manifest["manifest_checksum"] == verified.manifest_checksum
+    assert published_manifest["manifest_checksum"] == uploaded_receipt["manifest_checksum"]
+    assert published_manifest["manifest_checksum"] != raw_disk_before["manifest_checksum"]
+    assert uploaded_receipt["file_sha256_map"][fx["manifest_rel_path"]] == sha256_bytes(published_bytes)
+    assert uploaded_receipt["verification_summary"]["manifest_producer"] == CANONICAL_COLAB_PRODUCER
+
+    # 2. REAL controller `load_verified_oof_manifest` accepts the published GCS manifest.
+    with scoped_source_sha(fx["producer_sha"]):
+        loaded, _ = load_verified_oof_manifest(
+            fx["manifest_rel_path"],
+            bucket=bucket,
+            require_formal_lineage=True,
+            expected_producer_source_sha=fx["producer_sha"],
+        )
+    assert loaded["producer"] == CANONICAL_COLAB_PRODUCER
+    assert loaded["manifest_checksum"] == published_manifest["manifest_checksum"]
+
+    # 3. Controller resolver reads ONLY manifest -> resolves Colab cohort as strict (`legacy=False`), 0 warning!
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        assert is_colab_cohort_manifest(published_manifest) is True
+        assert resolve_oof_legacy_mode(published_manifest, context="r5d_published_colab") is False
+    assert not any("oof_npz_producer_unknown_fallback_legacy" in rec.message for rec in caplog.records)
+
+    # 4. Historical pre-Dec Modal manifest without `producer` -> falls back to `legacy=True` + warning.
+    legacy_modal_manifest = copy.deepcopy(raw_disk_before)
+    legacy_modal_manifest.pop("producer", None)
+    legacy_modal_manifest.pop("producer_runtime", None)
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        assert is_colab_cohort_manifest(legacy_modal_manifest) is None
+        assert resolve_oof_legacy_mode(legacy_modal_manifest, context="r5d_legacy_modal") is True
+    assert any("oof_npz_producer_unknown_fallback_legacy" in rec.message for rec in caplog.records)
+
+    # 5. Local outbox manifest on disk was NOT mutated (keeps idempotent re-verify against VM sha intact).
+    raw_disk_after = json.loads((fx["outbox_dir"] / fx["manifest_rel_path"]).read_text(encoding="utf-8"))
+    assert "producer" not in raw_disk_after
+    assert raw_disk_after == raw_disk_before
+
+
+# R5d fail-closed publisher gate: missing/invalid/unsigned `producer` MUST block publish with 0 GCS writes.
+def test_r5d_publisher_fails_closed_when_manifest_missing_or_invalid_producer(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    verified = _verify_oof(fx)
+    base_manifest = json.loads(verified.published_manifest_bytes.decode("utf-8"))
+
+    def _forged_with_manifest(doc: dict, *, resign: bool = True):
+        mutated = copy.deepcopy(doc)
+        if resign:
+            mutated["manifest_checksum"] = compute_oof_manifest_checksum(mutated)
+        raw = (json.dumps(mutated, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        new_sha_map = dict(verified.file_sha256_map)
+        new_sha_map[fx["manifest_rel_path"]] = sha256_bytes(raw)
+        new_receipt = copy.deepcopy(verified.execution_receipt)
+        new_receipt["manifest_checksum"] = mutated["manifest_checksum"]
+        new_receipt["file_sha256_map"] = new_sha_map
+        return dataclasses.replace(
+            verified,
+            manifest_checksum=mutated["manifest_checksum"],
+            file_sha256_map=new_sha_map,
+            execution_receipt=new_receipt,
+            published_manifest_bytes=raw,
+        )
+
+    # 1. Missing `producer` key (even if re-signed) -> fail-closed with 0 GCS writes!
+    no_producer_doc = copy.deepcopy(base_manifest)
+    no_producer_doc.pop("producer")
+    bucket = FakeGcsBucket()
+    with pytest.raises(VerificationError) as exc_missing:
+        publish_verified_outbox(_forged_with_manifest(no_producer_doc), bucket=bucket, upload=True)
+    assert exc_missing.value.code == "oof_manifest_producer_missing"
+    assert bucket.write_calls == []
+
+    # 2. Blank / None `producer` -> fail-closed with 0 GCS writes!
+    for bad_empty in ("", "   ", None):
+        empty_doc = copy.deepcopy(base_manifest)
+        empty_doc["producer"] = bad_empty
+        with pytest.raises(VerificationError) as exc_empty:
+            publish_verified_outbox(_forged_with_manifest(empty_doc), bucket=bucket, upload=True)
+        assert exc_empty.value.code == "oof_manifest_producer_missing"
+    assert bucket.write_calls == []
+
+    # 3. Non-canonical `producer` ("modal", "colab-l4-py311") -> fail-closed with 0 GCS writes!
+    for bad_val in ("modal", "colab-l4-py311", 123):
+        bad_doc = copy.deepcopy(base_manifest)
+        bad_doc["producer"] = bad_val
+        with pytest.raises(VerificationError) as exc_bad:
+            publish_verified_outbox(_forged_with_manifest(bad_doc), bucket=bucket, upload=True)
+        assert exc_bad.value.code == "oof_manifest_producer_invalid"
+    assert bucket.write_calls == []
+
+    # 4. `producer: "colab"` added WITHOUT re-signing `manifest_checksum` -> fail-closed!
+    unsigned_doc = copy.deepcopy(base_manifest)
+    unsigned_doc["manifest_checksum"] = fx["manifest"]["manifest_checksum"]
+    with pytest.raises(VerificationError) as exc_unsigned:
+        publish_verified_outbox(_forged_with_manifest(unsigned_doc, resign=False), bucket=bucket, upload=True)
+    assert exc_unsigned.value.code == "oof_manifest_checksum_mismatch"
+    assert bucket.write_calls == []
+
+    # 5. Forged VerifiedOofOutbox with published_manifest_bytes=None -> fail-closed!
+    forged_none = dataclasses.replace(verified, published_manifest_bytes=None)  # type: ignore[arg-type]
+    with pytest.raises(VerificationError) as exc_none:
+        publish_verified_outbox(forged_none, bucket=bucket, upload=True)
+    assert exc_none.value.code == "oof_manifest_producer_missing"
+    assert bucket.write_calls == []
+
+    # 6. Forged VerifiedOofOutbox with missing/non-colab `verified.producer` -> fail-closed!
+    with pytest.raises(VerificationError) as exc_prod_missing:
+        publish_verified_outbox(dataclasses.replace(verified, producer=""), bucket=bucket, upload=True)
+    assert exc_prod_missing.value.code == "oof_manifest_producer_missing"
+    with pytest.raises(VerificationError) as exc_prod_bad:
+        publish_verified_outbox(dataclasses.replace(verified, producer="modal"), bucket=bucket, upload=True)
+    assert exc_prod_bad.value.code == "oof_manifest_producer_invalid"
+    assert bucket.write_calls == []
+
+    # 7. Receipt manifest_checksum disagrees with stamped manifest_checksum -> fail-closed!
+    stale_receipt = copy.deepcopy(verified.execution_receipt)
+    stale_receipt["manifest_checksum"] = fx["manifest"]["manifest_checksum"]
+    with pytest.raises(VerificationError) as exc_rcpt:
+        publish_verified_outbox(dataclasses.replace(verified, execution_receipt=stale_receipt), bucket=bucket, upload=True)
+    assert exc_rcpt.value.code == "execution_receipt_manifest_checksum_mismatch"
     assert bucket.write_calls == []

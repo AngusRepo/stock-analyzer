@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import pickle
 import pickletools
 import struct
@@ -33,6 +34,8 @@ import numpy as np
 from numpy.lib import format as npy_format
 
 from .common import VerificationError
+
+logger = logging.getLogger(__name__)
 
 _NUMPY_RECONSTRUCT = (
     getattr(getattr(np, "_core", None), "multiarray", None)
@@ -57,6 +60,51 @@ _STRING_PUSH_OPCODES = frozenset({
     "SHORT_BINSTRING",
     "BINSTRING",
 })
+
+
+def is_colab_cohort_manifest(manifest: dict[str, Any] | None) -> bool | None:
+    """Return True if cohort manifest producer is `'colab'`, False if `'modal'`, else None (R5d)."""
+    if not isinstance(manifest, dict):
+        return None
+    candidates: list[Any] = [manifest.get("producer")]
+    dispatch = manifest.get("dispatch")
+    if isinstance(dispatch, dict):
+        candidates.append(dispatch.get("producer"))
+    orchestrator_result = manifest.get("orchestrator_result")
+    if isinstance(orchestrator_result, dict):
+        candidates.append(orchestrator_result.get("producer"))
+    for raw_producer in candidates:
+        if raw_producer is None:
+            continue
+        producer = str(raw_producer).strip().lower()
+        if not producer:
+            continue
+        if producer == "colab":
+            return True
+        if producer == "modal":
+            return False
+    return None
+
+
+def resolve_oof_legacy_mode(manifest: dict[str, Any] | None, *, context: str = "") -> bool:
+    """Resolve `legacy` flag for `load_oof_npz` from cohort manifest producer (R5d).
+
+    - `producer == "colab"` -> `legacy=False` (strict)
+    - `producer == "modal"` -> `legacy=True` (safe restricted legacy)
+    - unknown / missing     -> `legacy=True` + warning (safe fallback; never executes arbitrary code)
+    """
+    is_colab = is_colab_cohort_manifest(manifest)
+    if is_colab is True:
+        return False
+    if is_colab is False:
+        return True
+    cohort_id = manifest.get("cohort_id") if isinstance(manifest, dict) else None
+    logger.warning(
+        "oof_npz_producer_unknown_fallback_legacy context=%s cohort_id=%s",
+        context or "unspecified",
+        cohort_id,
+    )
+    return True
 
 
 _ZIP_LOCAL_HEADER_SIG = b"PK\x03\x04"

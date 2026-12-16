@@ -17,6 +17,8 @@ Implements SPEC §2.4 (OOF verification) + CR r1 hardening (B1-B4, M1-M2):
     * `r33_roster_selection.candidate_oof`
 - 4-way `producer_source_sha` consistency anchored to independent expected SHA.
 - Fold completeness, 100% row coverage, 0 challengers cancelled.
+- R5d cohort producer stamping: stamps canonical `"producer": "colab"` into cohort `manifest.json`,
+  re-signs `manifest_checksum`, and re-verifies the stamped bytes via `load_verified_oof_manifest`.
 - Emits deterministic `execution_receipt.json` targeting canonical
   `walk_forward/oof_cohorts/<cohort_id>/execution_receipt.json`.
 """
@@ -30,6 +32,7 @@ from typing import Any, Iterable, Mapping
 import polars as pl
 
 from .common import (
+    CANONICAL_COLAB_PRODUCER,
     ExecutionMetadata,
     LocalOutboxBucket,
     VerificationError,
@@ -41,10 +44,14 @@ from .common import (
     is_hex40,
     normalize_allowed_prefix,
     normalize_commit_sha,
+    normalize_producer_runtime,
     normalize_rel_path,
     scoped_source_sha,
+    sha256_bytes,
+    stamp_oof_manifest_producer,
     validate_cohort_id,
     validate_outbox_upload_scope,
+    validate_published_oof_manifest_bytes,
     verify_authorized_request,
     verify_outbox_sha256_manifest,
     verify_uniform_producer_runtime,
@@ -65,18 +72,54 @@ class VerifiedOofOutbox:
     cohort_id: str
     request_sha256: str
     manifest_checksum: str
+    producer: str
     producer_source_sha: str
     producer_runtime: str
     file_sha256_map: dict[str, str]
     allowed_gcs_prefixes: tuple[str, ...]
     referenced_rel_paths: frozenset[str]
     execution_receipt: dict[str, Any]
+    published_manifest_bytes: bytes
     window_ids: tuple[int, ...]
     family_models: tuple[str, ...]
     challenger_models: tuple[str, ...]
     rows_per_family: dict[str, int]
     rows_per_challenger: dict[str, int]
     receipt_output_path: Path | None = None
+
+
+class _SingleBlobOverrideBlob:
+    """Read-only blob returning in-memory stamped bytes for re-verification."""
+
+    def __init__(self, name: str, raw: bytes) -> None:
+        self.name = name
+        self._raw = raw
+
+    def exists(self) -> bool:
+        return True
+
+    def download_as_bytes(self) -> bytes:
+        return self._raw
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self._raw.decode(encoding)
+
+
+class _SingleBlobOverrideBucket:
+    """Read-only bucket overlay substituting one in-memory blob path for real controller re-verification."""
+
+    def __init__(self, base_bucket: Any, override_path: str, override_bytes: bytes) -> None:
+        self._base = base_bucket
+        self._override_path = normalize_rel_path(override_path)
+        self._override_bytes = bytes(override_bytes)
+
+    def blob(self, name: str) -> Any:
+        if normalize_rel_path(name) == self._override_path:
+            return _SingleBlobOverrideBlob(self._override_path, self._override_bytes)
+        return self._base.blob(name)
+
+    def list_blobs(self, *args: Any, **kwargs: Any) -> Any:
+        return self._base.list_blobs(*args, **kwargs)
 
 
 def _load_npz_metadata(bucket: Any, path: str) -> dict[str, Any]:
@@ -904,18 +947,70 @@ def verify_oof_outbox(
                 details={"model": model_name, "actual": actual_total, "expected": anchored_expected_rows_per_family},
             )
 
+    # 11b. R5d: Stamp canonical `producer` ("colab") into cohort manifest.json, re-sign `manifest_checksum`,
+    # and re-verify the stamped manifest bytes through the REAL controller `load_verified_oof_manifest`.
+    canonical_producer = normalize_producer_runtime(uniform_runtime)
+    if canonical_producer != CANONICAL_COLAB_PRODUCER:
+        raise VerificationError(
+            "oof_manifest_producer_invalid",
+            f"Normalized producer must be {CANONICAL_COLAB_PRODUCER!r}, got {canonical_producer!r}",
+            details={"producer_runtime": uniform_runtime, "normalized": canonical_producer},
+        )
+    stamped_manifest, published_manifest_bytes = stamp_oof_manifest_producer(
+        manifest,
+        producer=canonical_producer,
+    )
+    validate_published_oof_manifest_bytes(
+        published_manifest_bytes,
+        expected_producer=canonical_producer,
+        expected_manifest_checksum=str(stamped_manifest["manifest_checksum"]),
+        expected_cohort_id=actual_cohort_id,
+    )
+    with scoped_source_sha(norm_code_sha):
+        try:
+            reverified_manifest, _ = load_verified_oof_manifest(
+                norm_manifest_path,
+                bucket=_SingleBlobOverrideBucket(read_bucket, norm_manifest_path, published_manifest_bytes),
+                require_formal_lineage=True,
+                expected_producer_source_sha=anchored_expected_sha,
+            )
+        except Exception as exc:
+            raise VerificationError(
+                "oof_stamped_manifest_validation_failed",
+                f"load_verified_oof_manifest rejected producer-stamped manifest: {exc}",
+            ) from exc
+    if reverified_manifest.get("producer") != canonical_producer:
+        raise VerificationError(
+            "oof_manifest_producer_missing",
+            f"Re-verified cohort manifest producer {reverified_manifest.get('producer')!r} != {canonical_producer!r}",
+        )
+    published_manifest_checksum = str(reverified_manifest["manifest_checksum"])
+    if published_manifest_checksum != str(stamped_manifest["manifest_checksum"]):
+        raise VerificationError(
+            "oof_manifest_checksum_mismatch",
+            "Re-verified stamped manifest_checksum disagreed with stamped payload checksum",
+        )
+
+    vm_manifest_sha256 = mac_sha_map[norm_manifest_path]
+    published_manifest_sha256 = sha256_bytes(published_manifest_bytes)
+    published_file_sha_map = dict(mac_sha_map)
+    published_file_sha_map[norm_manifest_path] = published_manifest_sha256
+
     # 12. Build (and optionally write) deterministic execution_receipt.json (B1 & B3).
     receipt = build_execution_receipt(
         run_mode="oof",
         producer_runtime=uniform_runtime,
         execution_meta=execution_meta,
-        file_sha256_map=mac_sha_map,
+        file_sha256_map=published_file_sha_map,
         request_sha256=verified_request_sha256,
         cohort_id=actual_cohort_id,
-        manifest_checksum=str(manifest["manifest_checksum"]),
+        manifest_checksum=published_manifest_checksum,
         producer_source_sha=prep_sha,
         verification_summary={
             "manifest_path": norm_manifest_path,
+            "manifest_producer": canonical_producer,
+            "vm_manifest_sha256": vm_manifest_sha256,
+            "published_manifest_sha256": published_manifest_sha256,
             "execution_receipt_path": execution_receipt_rel_path,
             "request_sha256": verified_request_sha256,
             "window_ids": sorted_window_ids,
@@ -937,13 +1032,15 @@ def verify_oof_outbox(
         execution_receipt_rel_path=execution_receipt_rel_path,
         cohort_id=actual_cohort_id,
         request_sha256=verified_request_sha256,
-        manifest_checksum=str(manifest["manifest_checksum"]),
+        manifest_checksum=published_manifest_checksum,
+        producer=canonical_producer,
         producer_source_sha=prep_sha,
         producer_runtime=uniform_runtime,
-        file_sha256_map=mac_sha_map,
+        file_sha256_map=published_file_sha_map,
         allowed_gcs_prefixes=allowed_prefixes,
         referenced_rel_paths=frozen_referenced,
         execution_receipt=receipt,
+        published_manifest_bytes=published_manifest_bytes,
         window_ids=tuple(sorted_window_ids),
         family_models=family_models,
         challenger_models=challenger_models,

@@ -9,6 +9,11 @@
                   section.key=JSON, add-only, policy unchanged). With no chain in --out and no
                   --continue-from it starts the chain at the live step (read-only KV/Worker reads);
                   otherwise it appends to the chain end / continues like prepare-change
+  prepare-risk-nested-add  nested add-missing risk link (board#750 B1): add absent dotted
+                  trading:risk_config fields (depth >= 2, e.g. portfolio.storedRiskV2.memberRules;
+                  --risk-nested-set SECTION.PATH=JSON and/or --risk-nested-file JSON_MAP). Every
+                  parent must exist as a dict and existing keys are never overwritten. Starts /
+                  appends / continues like prepare-risk
   prepare-risk-value  risk value-change link (board#669 / #229): update existing whitelisted
                   trading:risk_config fields (--risk-change section.key=FROM:TO, policy and
                   trading:config unchanged). Starts at the live step / appends / continues like
@@ -210,8 +215,36 @@ def sealed_plans(paper):
                         [row['plan_id']])[0] for row in ids]
 
 
+def _has_nested_path(obj, path):
+    current = obj
+    for segment in path.split('.'):
+        if not isinstance(current, dict) or segment not in current:
+            return False
+        current = current[segment]
+    return True
+
+
+def _get_nested_path(obj, path):
+    current = obj
+    for segment in path.split('.'):
+        current = current[segment]
+    return current
+
+
+def _pop_nested_path(obj, path):
+    parts = path.split('.')
+    current = obj
+    for segment in parts[:-1]:
+        if not isinstance(current, dict) or segment not in current:
+            return False, None
+        current = current[segment]
+    if not isinstance(current, dict) or parts[-1] not in current:
+        return False, None
+    return True, current.pop(parts[-1])
+
+
 def effective_risk_change_allowed(before, after, declared, *, forward, free=()):
-    """Worker effective risk config before/after one step; only `declared` ('section.key') and
+    """Worker effective risk config before/after one step; only `declared` ('section.path...') and
     `free` paths may move, and forward the declared paths must show the declared values.
     Backward the declared paths are not compared at all: the raw KV rollback is already checked
     by step_writes and the write readback, and the Worker's view of an absent field is its own."""
@@ -219,15 +252,15 @@ def effective_risk_change_allowed(before, after, declared, *, forward, free=()):
         rest = json.loads(json.dumps(view))
         moved = {}
         for path in (*declared, *free):
-            section, _, key = path.partition('.')
-            if isinstance(rest.get(section), dict) and key in rest[section]:
-                moved[path] = rest[section].pop(key)
+            present, value = _pop_nested_path(rest, path)
+            if present:
+                moved[path] = value
         return rest, moved
     rest_before, _ = split(before)
     rest_after, moved_after = split(after)
     if rest_before != rest_after:
         return False
-    return not forward or all(moved_after.get(path) == value for path, value in declared.items())
+    return not forward or all(path in moved_after and moved_after[path] == value for path, value in declared.items())
 
 
 def risk_view_expectation(chain, start, target):
@@ -247,9 +280,8 @@ def risk_view_expectation(chain, start, target):
             touched.update(declared_risk_fields(chain[index]['activation']))
     declared, free = {}, []
     for path in touched:
-        section, _, key = path.partition('.')
-        if isinstance(raw.get(section), dict) and key in raw[section]:
-            declared[path] = raw[section][key]
+        if _has_nested_path(raw, path):
+            declared[path] = _get_nested_path(raw, path)
         else:
             free.append(path)
     return declared, tuple(free), True
@@ -281,16 +313,19 @@ def kv_readback_eventually(get, name, value, *, window=KV_READBACK_WINDOW_SECOND
         sleep(interval)
 
 
-def worker_risk_view_reader(call):
+def worker_risk_view_reader(call, *, require_no_repair=False):
     """fetch(timeout) for the Worker effective risk view; `call(timeout)` returns the reply of
     GET /api/admin/risk-config. Only an HTTP 200 view the Worker built from KV (source 'kv') counts:
     a non-200, a missing key or a KV read error (the Worker answers 200 with its FAIL_CLOSED view,
-    source 'missing' / 'error') is None, i.e. not available."""
+    source 'missing' / 'error') is None, i.e. not available. When `require_no_repair=True`, a view
+    whose response reports `needsRepair: True` is also rejected (retry / fail closed)."""
     def fetch(timeout):
         reply = call(timeout)
         body = reply.get('body')
         if (reply.get('http_status') != 200 or not isinstance(body, dict) or body.get('source') != 'kv'
                 or not isinstance(body.get('effective'), dict)):
+            return None
+        if require_no_repair and body.get('needsRepair') is True:
             return None
         return body['effective']
     return fetch
@@ -345,6 +380,24 @@ def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
     return wait_for_worker_risk_view(fetch, before, declared, forward=forward, free=free, **poll)
 
 
+def verify_risk_step_readbacks(chain, start, target, *, raw_after, worker_after):
+    """Explicit raw-KV + Worker-view readback verification for nested-add links (board#750 B1)."""
+    from services.l4_policy_activation import (
+        RISK_NESTED_ADD_SCHEMA,
+        verify_risk_nested_add_readback,
+    )
+    if target <= 0 or start > target:
+        return
+    packet = chain[target - 1]
+    activation = packet['activation']
+    if activation.get('schema_version') == RISK_NESTED_ADD_SCHEMA:
+        added = activation['risk_config_added_fields']
+        verify_risk_nested_add_readback(packet['rollback_risk_config'], packet['next_risk_config'], raw_after, added)
+        for path, expected_value in added.items():
+            if not _has_nested_path(worker_after, path) or _get_nested_path(worker_after, path) != expected_value:
+                raise RuntimeError('worker_nested_add_readback_mismatch:' + path)
+
+
 STEP_WRITTEN = ('trading_config', 'risk_config')
 
 
@@ -368,14 +421,16 @@ def pinned_before_write(expected, current=None, *, include_adaptive=False):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
-LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value',
+                 'prepare-opb', 'prepare-fees',
                  'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                  'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
+    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk',
+                                            'prepare-risk-nested-add', 'prepare-risk-value',
                                             'prepare-opb', 'prepare-fees', 'prepare-allocation',
                                             'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                                             'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
@@ -391,6 +446,10 @@ def main():
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
                         help='prepare-risk: an absent trading:risk_config field and its value')
+    parser.add_argument('--risk-nested-set', action='append', default=[], metavar='SECTION.PATH=JSON',
+                        help='prepare-risk-nested-add: an absent nested trading:risk_config field and its JSON value')
+    parser.add_argument('--risk-nested-file', type=Path, metavar='NESTED_FIELDS_JSON',
+                        help='prepare-risk-nested-add: JSON object mapping dotted risk_config paths to values')
     parser.add_argument('--risk-change', action='append', default=[], metavar='SECTION.KEY=FROM:TO',
                         help='prepare-risk-value: an existing whitelisted trading:risk_config field change FROM:TO')
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
@@ -410,6 +469,8 @@ def main():
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
     if bool(args.risk_change) != (args.command == 'prepare-risk-value'):
         raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
+    if (bool(args.risk_nested_set) or args.risk_nested_file is not None) != (args.command == 'prepare-risk-nested-add'):
+        raise SystemExit('--risk-nested-set / --risk-nested-file go with prepare-risk-nested-add, and prepare-risk-nested-add needs at least one')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     if args.command in ('grant', 'activate'):
@@ -478,7 +539,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -538,6 +599,41 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'risk_config_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-risk-nested-add':
+        from services.l4_release_packet import prepare_policy_risk_nested_add_packet
+        fields = {}
+        if args.risk_nested_file is not None:
+            loaded = load_explicit_json(args.risk_nested_file)
+            if not isinstance(loaded, dict) or not loaded:
+                raise SystemExit('--risk-nested-file must be a non-empty JSON object')
+            fields.update(loaded)
+        for item in args.risk_nested_set:
+            key, sep, value = item.partition('=')
+            if not sep or key in fields:
+                raise SystemExit('--risk-nested-set needs distinct SECTION.PATH=JSON items')
+            fields[key] = load_explicit_json_text(value, flag='--risk-nested-set')
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_risk_nested_add_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                risk_fields=fields, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_risk_nested_add_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                risk_fields=fields, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.risk_nested_file is not None:
+            packet['risk_nested_file_sha256'] = hashlib.sha256(args.risk_nested_file.read_bytes()).hexdigest()
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'risk_config_added_fields': sorted(fields), 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-risk-value':
         from services.l4_release_packet import prepare_policy_risk_value_packet
@@ -871,7 +967,13 @@ def main():
     # (G0b): forward they show exactly the declared values; backward they are not compared (the
     # raw KV rollback is verified above); every other field is unchanged either way. The Worker
     # reads KV through its edge cache, so poll (about a minute, bounded) instead of reading once.
-    verify_worker_risk_step(risk_view, risk_before, chain, start, target)
+    post_risk_view = worker_risk_view_reader(lambda timeout: request(
+        os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
+        headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout),
+        require_no_repair=(target > start or start == target))
+    worker_after = verify_worker_risk_step(post_risk_view, risk_before, chain, start, target)
+    raw_after_map = {k: read(k) for k in current}
+    verify_risk_step_readbacks(chain, start, target, raw_after=raw_after_map['trading:risk_config'], worker_after=worker_after)
     expected = grants[target - 1]['configuration'] if target else source_config
     actual = current_execution_configuration()
     if digest(runtime_configuration_identity(actual)) != digest(runtime_configuration_identity(expected)):
@@ -880,7 +982,7 @@ def main():
     if selected['approval_checksum'] != plan['grant_checksum']:
         raise RuntimeError('production_bundle_grant_not_switched')
     receipt.update(status='config_written_readback_verified', completed_at=datetime.now(timezone.utc).isoformat(),
-        selected_grant_checksum=selected['approval_checksum'], raw_values_after={k: read(k) for k in current},
+        selected_grant_checksum=selected['approval_checksum'], raw_values_after=raw_after_map,
         sealed_plans_written=0, sealed_plans_checksum_before_after=digest(sealed_before),
         worker_effective_risk_config_unchanged=True, real_order_writes=0, scope='paper')
     save(out, stem + '-receipt.json', receipt)

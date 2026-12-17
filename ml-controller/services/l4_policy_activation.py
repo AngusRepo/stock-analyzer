@@ -23,12 +23,14 @@ step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
 from copy import deepcopy
 import math
+import re
 
 from services.paired_nav_journal import digest
 
 SCHEMA = 'l4-policy-activation-v2'
 CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
+RISK_NESTED_ADD_SCHEMA = 'l4-policy-risk-nested-add-v1'
 RISK_VALUE_SCHEMA = 'l4-policy-risk-value-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
@@ -37,10 +39,12 @@ CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
 ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_VALUE_SCHEMA,
+           OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
            ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
+_RISK_PATH_SEGMENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
 # Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
 RISK_VALUE_EXPOSURE_LIGHTS = (
@@ -114,6 +118,72 @@ def apply_risk_fields(risk, filled):
             raise _fail('risk_field_present:' + path)
         target[key] = deepcopy(value)
     return result
+
+
+def _parse_risk_dotted_path(path, *, error_prefix):
+    """Parse a trading:risk_config dotted path of depth >= 2; reject empty or invalid segments."""
+    if not isinstance(path, str):
+        raise _fail(error_prefix + ':' + str(path))
+    parts = path.split('.')
+    if len(parts) < 2 or parts[0] not in RISK_SECTIONS or any(not _RISK_PATH_SEGMENT_RE.match(seg) for seg in parts[1:]):
+        raise _fail(error_prefix + ':' + path)
+    return tuple(parts)
+
+
+def _get_nested_risk_path(obj, parts):
+    current = obj
+    for seg in parts:
+        if not isinstance(current, dict) or seg not in current:
+            return False, None
+        current = current[seg]
+    return True, current
+
+
+def apply_risk_nested_fields(risk, filled):
+    """Add absent nested trading:risk_config fields (depth >= 2); every parent must exist as a dict and
+    no existing leaf may ever be overwritten (board#750 B1)."""
+    if not isinstance(risk, dict):
+        raise _fail('risk_nested_source_invalid')
+    if not isinstance(filled, dict) or not filled:
+        raise _fail('risk_nested_fields')
+    parsed = [(path, _parse_risk_dotted_path(path, error_prefix='risk_nested_path'), value)
+              for path, value in filled.items()]
+    paths = [path for path, _, _ in parsed]
+    for i, p1 in enumerate(paths):
+        for p2 in paths[i + 1:]:
+            if p2.startswith(p1 + '.') or p1.startswith(p2 + '.'):
+                raise _fail('risk_nested_path_conflict:' + p1 + ':' + p2)
+    result = deepcopy(risk)
+    for path, parts, value in parsed:
+        parent = result
+        for seg in parts[:-1]:
+            if not isinstance(parent, dict) or seg not in parent or not isinstance(parent[seg], dict):
+                raise _fail('risk_nested_parent_invalid:' + path)
+            parent = parent[seg]
+        leaf = parts[-1]
+        if leaf in parent:
+            raise _fail('risk_nested_field_present:' + path)
+        parent[leaf] = deepcopy(value)
+    return result
+
+
+def verify_risk_nested_add_readback(before_risk, expected_risk, readback_risk, added_fields):
+    """Readback verification for l4-policy-risk-nested-add-v1: exact digest, every nested leaf matches,
+    and every sibling / untouched key from before_risk is preserved verbatim."""
+    if not isinstance(readback_risk, dict) or digest(readback_risk) != digest(expected_risk):
+        raise _fail('risk_nested_add_readback_digest_mismatch')
+    stripped = deepcopy(readback_risk)
+    for path, expected_value in added_fields.items():
+        parts = _parse_risk_dotted_path(path, error_prefix='risk_nested_path')
+        present, actual_value = _get_nested_risk_path(readback_risk, parts)
+        if not present or actual_value != expected_value:
+            raise _fail('risk_nested_add_readback_value_mismatch:' + path)
+        parent = stripped
+        for seg in parts[:-1]:
+            parent = parent[seg]
+        del parent[parts[-1]]
+    if digest(stripped) != digest(before_risk):
+        raise _fail('risk_nested_add_readback_siblings_changed')
 
 
 def next_trading_config(config, *, l4, scales):
@@ -348,6 +418,26 @@ def risk_change_document(trading_config, risk_config, *, risk_fields, engineerin
     if not engineering_receipt_checksum or not source_reference:
         raise _fail('review_reference')
     activation = {'schema_version': RISK_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'risk_config_added_fields': deepcopy(risk_fields),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, risk
+
+
+def risk_nested_add_document(trading_config, risk_config, *, risk_fields, engineering_receipt_checksum,
+                             source_reference):
+    """Nested risk add-missing link (board#750 B1): add absent dotted risk_config fields (depth >= 2)
+    without overwriting existing keys; trading_config and its policy stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('risk_nested_add_source_policy')
+    risk = apply_risk_nested_fields(risk_config, risk_fields)
+    validate_added_risk_ranges(risk, risk_fields)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': RISK_NESTED_ADD_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
         'account_reset': False, 'risk_config_added_fields': deepcopy(risk_fields),
         'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
         'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
@@ -684,8 +774,8 @@ def drawdown_halt_move_document(trading_config, risk_config, *, engineering_rece
 
 
 def declared_risk_fields(activation):
-    """{'section.key': value} an activation sets in risk_config (the Worker effective view may change only there)."""
-    if activation.get('schema_version') in (RISK_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
+    """{'section.key...': value} an activation sets in risk_config (the Worker effective view may change only there)."""
+    if activation.get('schema_version') in (RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
         return dict(activation.get('risk_config_added_fields') or {})
     if activation.get('schema_version') == RISK_VALUE_SCHEMA:
         changed = activation.get('risk_config_changed_fields') or {}
@@ -778,6 +868,18 @@ def expected_configuration(state, activation):
                 or activation.get('next_risk_config_checksum') != digest(next_risk)
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('risk_change')
+        config = deepcopy(trading)
+    elif activation.get('schema_version') == RISK_NESTED_ADD_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('risk_nested_add_source_policy')
+        added = activation.get('risk_config_added_fields')
+        next_risk = apply_risk_nested_fields(risk, added)
+        validate_added_risk_ranges(next_risk, added)
+        if (activation.get('previous_risk_config_checksum') != digest(risk)
+                or activation.get('next_risk_config_checksum') != digest(next_risk)
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('risk_nested_add')
         config = deepcopy(trading)
     elif activation.get('schema_version') == RISK_VALUE_SCHEMA:
         l4 = trading.get('l4Distribution')

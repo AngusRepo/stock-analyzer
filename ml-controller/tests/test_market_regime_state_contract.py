@@ -3,11 +3,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from services import market_regime_state  # noqa: E402
 from services.market_regime_state import (  # noqa: E402
     MARKET_REGIME_STATE_KEY,
-    build_market_regime_contract_from_market_env,
     resolve_market_regime_contract,
 )
 
@@ -64,22 +66,24 @@ def test_market_regime_state_contract_falls_back_to_legacy_meta_during_migration
     assert contract["missing"] is False
 
 
-def test_daily_pipeline_recommendation_path_uses_market_regime_state_contract():
+def test_daily_pipeline_recommendation_path_uses_hmm_only_no_second_regime_detector():
     source = Path(__file__).resolve().parent.parent.joinpath("graphs", "daily_pipeline_v2.py").read_text(encoding="utf-8")
 
     assert "resolve_market_regime_contract" in source
-    assert "build_market_regime_contract_from_market_env" in source
+    assert "build_market_regime_contract_from_market_env" not in source
+    assert not hasattr(market_regime_state, "build_market_regime_contract_from_market_env")
     assert 'kv_client.get("ml:regime")' not in source
     assert 'kv_client.get_json("ml:regime:meta"' not in source
     assert "market_regime_state missing before {scope}" in source
 
 
-def test_market_env_fallback_builds_dated_regime_contract_when_kv_missing():
-    contract = build_market_regime_contract_from_market_env(
-        {
-            "twii_return_1d": 0.012,
-            "twii_return_5d": 0.041,
-            "twii_bias_20d": 0.02,
+def test_missing_kv_regime_fails_closed_even_when_market_env_is_populated(monkeypatch):
+    from graphs import daily_pipeline_v2
+
+    monkeypatch.setattr(daily_pipeline_v2, "kv_client", FakeKV({}))
+    state = {
+        "run_date": "2026-06-18",
+        "market_env": {
             "advance_ratio": 0.64,
             "bull_alignment_pct": 0.61,
             "history": {
@@ -88,12 +92,6 @@ def test_market_env_fallback_builds_dated_regime_contract_when_kv_missing():
                 "2026-06-18": {"market_return_1d": 0.012, "advance_ratio": 0.64},
             },
         },
-        run_date="2026-06-18",
-    )
-
-    assert contract["schema_version"] == "market-regime-state-v1"
-    assert contract["source"] == "market_env_fallback"
-    assert contract["run_date"] == "2026-06-18"
-    assert contract["missing"] is False
-    assert contract["alpha_regime"] in {"bull", "sideways", "volatile", "bear"}
-    assert contract["regime_surface"]
+    }
+    with pytest.raises(RuntimeError, match="market_regime_state missing before pipeline_preflight"):
+        daily_pipeline_v2._resolve_runtime_regime_contract(state, scope="pipeline_preflight")

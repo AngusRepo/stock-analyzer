@@ -1,200 +1,191 @@
-"""KD-06: market_env.history keeps the Worker ADL unit, market_breadth bull %, and missing as None."""
+"""Card #751 (#748): single-owner market_risk contract for payload_builder.load_market_env.
+
+Invariants (M1-M5):
+- M1: Missing market_risk date never recomputes a 0050 fallback risk_score/risk_level and reads
+      KV `trading:risk_config` 0 times; frozen storedV1 cut helpers are removed.
+- M2: No 0050 or stock_prices proxy queries/backfills exist in load_market_env or MarketEnv.
+- M3: load_market_env does not assemble history or zero-fill foreign flow columns.
+- M4: Top-level MarketEnv.risk_score / risk_level default to None (never 50 / "medium"),
+      exact-date zeros are preserved, and stale prior-date market_risk rows are masked to None.
+- M5: Downstream callers bind sealed capture history; load_market_env returns history={}.
+"""
 from __future__ import annotations
 
+import inspect
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from services import payload_builder  # noqa: E402
 
-DAYS = [f"2026-03-{day:02d}" for day in range(2, 12)]  # d0..d9, one market_breadth row per session
-ADVANCES = [900, 800, 700, 1000, 600, 950, 1100, 500, 990, 1200]
-DECLINES = [800, 900, None, 700, 1000, 850, 600, 1300, 1000, 500]  # d2 has no decline count
-BULL = {DAYS[7]: 25.0, DAYS[8]: 15.0}
-LIMIT_DOWN = {DAYS[8]: 4}
+MISSING_DAY = "2026-05-13"
+PRIOR_DAY = "2026-05-12"
+EXACT_DAY = "2026-05-14"
 
 
-def _market_query(sql, params, **_kwargs):
-    if "advance_count AS advances" in sql:
-        return [
-            {"date": d, "advances": a, "declines": c, "bull_alignment_pct": BULL.get(d)}
-            for d, a, c in zip(DAYS, ADVANCES, DECLINES)
-        ]
-    if "sample_size" in sql:
-        return [{"date": d, "total": 2000, "limit_down_count": LIMIT_DOWN.get(d)} for d in DAYS]
-    if "FROM us_market_signals" in sql or "advance_ratio, bull_alignment_pct" in sql:
-        return []
-    raise AssertionError(sql)
+def _run_load(monkeypatch, *, run_date: str, risk_rows: list[dict], breadth_rows: list[dict] | None = None):
+    core_sqls: list[tuple[str, list]] = []
+    market_sqls: list[tuple[str, list]] = []
+    kv_keys: list[str] = []
 
+    def core_query(sql, params, **_kwargs):
+        core_sqls.append((sql, list(params)))
+        if "FROM market_risk" in sql:
+            assert "LIMIT 500" not in sql, "load_market_env must not build history from market_risk"
+            return list(risk_rows)
+        raise AssertionError(f"unexpected core SQL: {sql}")
 
-def _core_query(sql, params, **_kwargs):
-    if "LIMIT 500" in sql:
-        common = {"risk_score": 30, "risk_level": "yellow", "market_bias_20d": 0.01,
-                  "foreign_consecutive_sell": 0, "foreign_net_5d": 0}
-        return [
-            # NULL Worker columns: the breadth fallback fills them.
-            {**common, "date": DAYS[8], "twii_close": 20000.0, "limit_down_count": None,
-             "limit_down_pct": None, "adl_value": None, "adl_trend": None},
-            # A real 0 is a value, not a gap.
-            {**common, "date": DAYS[9], "twii_close": 20100.0, "limit_down_count": 0,
-             "limit_down_pct": 0, "adl_value": 0, "adl_trend": "flat"},
-        ]
-    if "LIMIT 1" in sql:
-        return []
-    raise AssertionError(sql)
+    def market_query(sql, params, **_kwargs):
+        market_sqls.append((sql, list(params)))
+        if "FROM market_breadth" in sql and "advance_ratio, bull_alignment_pct" in sql:
+            return list(breadth_rows or [])
+        raise AssertionError(f"unexpected market SQL: {sql}")
 
+    def kv_get_json(key, default=None):
+        kv_keys.append(key)
+        if key == "trading:risk_config":
+            return {"portfolio": {"riskLevelThresholds": {"storedV1": [25, 45, 65, 85]}}}
+        return default
 
-def _env(monkeypatch, etf, core_query=_core_query, run_date=DAYS[-1]):
     monkeypatch.setattr(payload_builder.CORE_D1_CLIENT, "query", core_query)
-    monkeypatch.setattr(payload_builder.MARKET_D1_CLIENT, "query", _market_query)
-    monkeypatch.setattr(
-        payload_builder,
-        "_load_market_symbol_price_rows",
-        lambda symbols, run_date, limit: list(reversed(etf)) if symbols == ["0050"] else [],
-    )
-    monkeypatch.setattr(payload_builder.kv_client, "get_json", lambda key, default=None: default)
+    monkeypatch.setattr(payload_builder.MARKET_D1_CLIENT, "query", market_query)
+    monkeypatch.setattr(payload_builder.kv_client, "get_json", kv_get_json)
+
     env, *_ = payload_builder.load_market_env(run_date, include_pipeline_context=False)
-    return env
+    return env, core_sqls, market_sqls, kv_keys
 
 
-def _history(monkeypatch):
-    # Raw close is deliberately unrelated to adj_close: the 0050 fallback must only read adj_close.
-    etf = [{"date": d, "close": 999.0, "adj_close": 100.0 + i, "symbol": "0050"} for i, d in enumerate(DAYS)]
-    return _env(monkeypatch, etf).history
+def test_m1_missing_market_risk_date_never_scores_0050_or_reads_risk_config_kv(monkeypatch):
+    env, core_sqls, market_sqls, kv_keys = _run_load(
+        monkeypatch,
+        run_date=MISSING_DAY,
+        risk_rows=[],
+        breadth_rows=[{"date": MISSING_DAY, "advance_ratio": 0.42, "bull_alignment_pct": 18.0}],
+    )
+
+    # Missing date has no fabricated history row or risk_score.
+    assert env.history == {}
+    assert MISSING_DAY not in env.history
+    assert env.risk_score is None
+    assert env.risk_level is None
+    assert env.risk_as_of_date is None
+
+    # KV trading:risk_config is read 0 times (Worker owns storedV1 thresholds).
+    assert "trading:risk_config" not in kv_keys
+    assert kv_keys == [f"us:leading:{MISSING_DAY}"]
+
+    # Second risk scorer & storedV1 cut helpers are gone.
+    for removed in (
+        "STORED_RISK_V1_LEVEL_CUTS_DEFAULT",
+        "_stored_risk_v1_level_cuts",
+        "_stored_risk_v1_level",
+        "_load_market_symbol_price_rows",
+        "_etf_adjusted_closes",
+        "_window_return",
+        "_window_bias_20d",
+        "UsSessionAsOf",
+    ):
+        assert not hasattr(payload_builder, removed), f"removed symbol still present: {removed}"
+    assert len(core_sqls) == 1
+    assert len(market_sqls) == 1
 
 
-def test_adl_uses_worker_five_session_net_and_missing_stays_none(monkeypatch):
-    history = _history(monkeypatch)
-    net = [a - c if c is not None else None for a, c in zip(ADVANCES, DECLINES)]
+def test_m2_no_0050_backfill_or_top_level_proxy_fields(monkeypatch):
+    env, core_sqls, market_sqls, _ = _run_load(
+        monkeypatch,
+        run_date=EXACT_DAY,
+        risk_rows=[{"date": EXACT_DAY, "risk_score": 30, "risk_level": "yellow", "risk_summary": "ok"}],
+    )
 
-    # Windows touching d2 (no decline count) or shorter than 5 sessions stay missing.
-    for day in DAYS[:7]:
-        assert history[day]["adl_value"] is None and history[day]["adl_trend_numeric"] is None
-    window = net[3:8]
-    assert history[DAYS[7]]["adl_value"] == sum(window)
-    assert sum(window) - window[0] < -50 and history[DAYS[7]]["adl_trend_numeric"] == -1.0
-    # NULL market_risk ADL is filled from breadth in the same unit.
-    assert history[DAYS[8]]["adl_value"] == sum(net[4:9])
-    # A real 0 from market_risk is kept, not overwritten.
-    assert history[DAYS[9]]["adl_value"] == 0 and history[DAYS[9]]["adl_trend_numeric"] == 0.0
+    assert env.history == {}
+    assert env.risk_score == 30
+    assert env.risk_level == "yellow"
+    assert env.risk_as_of_date == EXACT_DAY
 
+    # Top-level 0050/TWII proxy fields are deleted from MarketEnv.
+    fields = set(payload_builder.MarketEnv.__dataclass_fields__)
+    for removed_field in (
+        "twii_return_1d",
+        "twii_return_5d",
+        "twii_bias_20d",
+        "market_proxy_symbol",
+        "market_proxy_source",
+        "market_proxy_latest_date",
+    ):
+        assert removed_field not in fields
 
-def test_limit_down_none_is_filled_and_zero_is_kept(monkeypatch):
-    history = _history(monkeypatch)
-    assert history[DAYS[8]]["limit_down_count"] == 4
-    assert history[DAYS[8]]["limit_down_pct"] == 0.002
-    assert history[DAYS[9]]["limit_down_count"] == 0 and history[DAYS[9]]["limit_down_pct"] == 0
-    # No breadth count -> missing, not 0.
-    assert history[DAYS[5]]["limit_down_count"] is None and history[DAYS[5]]["limit_down_pct"] is None
-
-
-def test_bull_alignment_reads_market_breadth_percent_not_0050_proxy(monkeypatch):
-    history = _history(monkeypatch)
-    assert history[DAYS[8]]["bull_alignment_pct"] == 15.0
-    assert history[DAYS[7]]["bull_alignment_pct"] == 25.0
-    assert history[DAYS[9]]["bull_alignment_pct"] is None
-    assert all(history[d]["bull_alignment_pct"] is None for d in DAYS[:7])
-    # 0050 fallback risk score follows Worker calcRiskScore (no bias/VIX here): missing adds 0,
-    # ADL down adds 8, bull alignment 25% (<30%) adds 4.
-    assert history[DAYS[6]]["risk_score"] == 0
-    assert history[DAYS[7]]["risk_score"] == 12
+    # Zero D1 queries touch stocks, stock_prices, or 0050.
+    all_sqls = [sql for sql, _ in [*core_sqls, *market_sqls]]
+    assert all("stock_prices" not in sql and "FROM stocks" not in sql and "0050" not in sql for sql in all_sqls)
 
 
-def test_fallback_risk_level_cuts_have_one_owner(monkeypatch):
-    # KV storedV1 is the owner; the frozen default equals the Worker riskConfig.ts default.
-    worker_cfg = (Path(__file__).resolve().parents[2] / "worker/src/lib/riskConfig.ts").read_text()
-    assert "storedV1: [25, 45, 65, 85]" in worker_cfg
-    assert payload_builder.STORED_RISK_V1_LEVEL_CUTS_DEFAULT == (25.0, 45.0, 65.0, 85.0)
-    monkeypatch.setattr(payload_builder.kv_client, "get_json", lambda key, default=None: default)
-    assert payload_builder._stored_risk_v1_level_cuts() == (25.0, 45.0, 65.0, 85.0)
-    kv = {"portfolio": {"riskLevelThresholds": {"storedV1": [20, 40, 60, 80]}}}
-    monkeypatch.setattr(payload_builder.kv_client, "get_json",
-                        lambda key, default=None: kv if key == "trading:risk_config" else default)
-    cuts = payload_builder._stored_risk_v1_level_cuts()
-    assert cuts == (20.0, 40.0, 60.0, 80.0)
-    levels = [payload_builder._stored_risk_v1_level(s, cuts) for s in (20, 21, 60, 80, 81)]
-    assert levels == ["green", "yellow", "orange", "red", "black"]
-    bad = {"portfolio": {"riskLevelThresholds": {"storedV1": [50, 40, 60, 80]}}}
-    monkeypatch.setattr(payload_builder.kv_client, "get_json", lambda key, default=None: bad)
-    assert payload_builder._stored_risk_v1_level_cuts() == (25.0, 45.0, 65.0, 85.0)
+def test_m3_no_history_assembly_or_foreign_flow_zero_fill(monkeypatch):
+    env, core_sqls, market_sqls, _ = _run_load(
+        monkeypatch,
+        run_date=EXACT_DAY,
+        risk_rows=[{"date": EXACT_DAY, "risk_score": 20, "risk_level": "green", "risk_summary": "ok"}],
+    )
+
+    assert env.history == {}
+    assert all("foreign_consecutive_sell" not in sql and "foreign_net_5d" not in sql for sql, _ in core_sqls)
+    assert all("us_market_signals" not in sql for sql, _ in market_sqls)
+
+    src = inspect.getsource(payload_builder.load_market_env)
+    assert "foreign_consecutive_sell" not in src
+    assert "foreign_net_5d" not in src
+    assert "stock_prices_0050_fallback" not in src
 
 
-# 12/3 legacy price fix: the 0050 fallback reads adj_close. Raw close carries the 2025-06 4:1
-# split (-75.5% in one day) once legacy stock_prices hold FinLab raw OHLC again.
-SPLIT_DAYS = [f"2025-05-{day:02d}" for day in range(1, 31)]  # 30 sessions, split at index 25
-SPLIT_AT = 25
-SPLIT_ADJ = [50.0 + 0.1 * i for i in range(len(SPLIT_DAYS))]
+def test_m4_default_risk_is_none_stale_row_is_masked_and_real_zero_is_preserved(monkeypatch):
+    # Default MarketEnv never fabricates 50 / "medium".
+    default_env = payload_builder.MarketEnv()
+    assert default_env.risk_score is None
+    assert default_env.risk_level is None
+    assert default_env.risk_as_of_date is None
+    assert default_env.history == {}
+
+    # Stale prior-date row (e.g., 2026-05-12 returned when run_date is 2026-05-13) is masked to None.
+    stale_env, core_sqls, _, _ = _run_load(
+        monkeypatch,
+        run_date=MISSING_DAY,
+        risk_rows=[{"date": PRIOR_DAY, "risk_score": 31, "risk_level": "yellow", "risk_summary": "stale"}],
+    )
+    assert "WHERE date = ?" in core_sqls[0][0]
+    assert stale_env.risk_score is None
+    assert stale_env.risk_level is None
+    assert stale_env.risk_as_of_date is None
+
+    # Exact-date SQL NULL stays None (never coerced to 50 / "medium").
+    null_env, *_ = _run_load(
+        monkeypatch,
+        run_date=EXACT_DAY,
+        risk_rows=[{"date": EXACT_DAY, "risk_score": None, "risk_level": None, "risk_summary": None}],
+    )
+    assert null_env.risk_score is None
+    assert null_env.risk_level is None
+    assert null_env.risk_as_of_date == EXACT_DAY
+
+    # Exact-date real zero is preserved (not treated as falsy/missing).
+    zero_env, *_ = _run_load(
+        monkeypatch,
+        run_date=EXACT_DAY,
+        risk_rows=[{"date": EXACT_DAY, "risk_score": 0, "risk_level": "green", "risk_summary": "calm"}],
+    )
+    assert zero_env.risk_score == 0
+    assert zero_env.risk_level == "green"
+    assert zero_env.risk_as_of_date == EXACT_DAY
 
 
-def _split_etf(null_adj_at=()):
-    return [
-        {"date": d, "close": adj * 4 if i < SPLIT_AT else adj,  # raw close drops 75% on the split day
-         "adj_close": None if i in null_adj_at else adj, "symbol": "0050"}
-        for i, (d, adj) in enumerate(zip(SPLIT_DAYS, SPLIT_ADJ))
-    ]
+def test_m5_market_env_round_trip_and_sealed_capture_history_contract():
+    env = payload_builder.MarketEnv(risk_score=None, risk_level=None, risk_as_of_date=None)
+    rebuilt = payload_builder.MarketEnv(
+        **{k: v for k, v in asdict(env).items() if k in payload_builder.MarketEnv.__dataclass_fields__}
+    )
+    assert rebuilt == env
+    assert rebuilt.history == {}
 
-
-def _no_market_risk(sql, params, **_kwargs):
-    if "LIMIT 500" in sql or "LIMIT 1" in sql:
-        return []
-    raise AssertionError(sql)
-
-
-def test_0050_fallback_uses_adj_close_not_split_raw_close(monkeypatch):
-    env = _env(monkeypatch, _split_etf(), core_query=_no_market_risk, run_date=SPLIT_DAYS[-1])
-    adj, k = SPLIT_ADJ, SPLIT_AT
-    split_day = env.history[SPLIT_DAYS[k]]
-    assert split_day["market_proxy_source"] == "stock_prices_0050_fallback"
-    assert split_day["market_return_1d"] == round((adj[k] - adj[k - 1]) / adj[k - 1], 6)
-    assert split_day["market_return_5d"] == round((adj[k] - adj[k - 5]) / adj[k - 5], 6)
-    ma20 = sum(adj[k - 19:k + 1]) / 20
-    assert split_day["market_bias_20d"] == round((adj[k] - ma20) / ma20, 6)
-    assert all(abs(env.history[d]["market_return_1d"]) < 0.01 for d in SPLIT_DAYS)
-    # The latest market proxy (no TAIEX rows) reads the same adjusted series.
-    assert env.market_proxy_source == "stock_prices_0050_fallback"
-    assert env.twii_return_1d == (adj[-1] - adj[-2]) / adj[-2]
-    assert env.twii_return_5d == (adj[-1] - adj[-6]) / adj[-6]
-    assert env.twii_bias_20d == (adj[-1] - sum(adj[-20:]) / 20) / (sum(adj[-20:]) / 20)
-
-
-def test_0050_fallback_null_adj_close_fails_closed_never_reads_close(monkeypatch):
-    env = _env(monkeypatch, _split_etf(null_adj_at={22}), core_query=_no_market_risk, run_date=SPLIT_DAYS[-1])
-    # Dates whose 1d/5d/MA20 window touches the NULL row get no fallback row at all.
-    assert all(d not in env.history for d in SPLIT_DAYS[22:])
-    assert all(d in env.history for d in SPLIT_DAYS[:22])
-    # Latest proxy: both 1d ends and both 5d ends are present; the MA20 window holds the NULL.
-    adj = SPLIT_ADJ
-    assert env.twii_return_1d == (adj[-1] - adj[-2]) / adj[-2]
-    assert env.twii_return_5d == (adj[-1] - adj[-6]) / adj[-6]
-    assert env.twii_bias_20d is None
-
-    env = _env(monkeypatch, _split_etf(null_adj_at={len(SPLIT_DAYS) - 1}), core_query=_no_market_risk,
-               run_date=SPLIT_DAYS[-1])
-    assert env.twii_return_1d is None and env.twii_return_5d is None and env.twii_bias_20d is None
-    assert SPLIT_DAYS[-1] not in env.history
-
-
-def test_0050_null_adj_close_keeps_market_risk_dates_and_breadth_fills(monkeypatch):
-    # A market_risk date keeps its own TAIEX values; a NULL 0050 adj leaves its missing bias None
-    # instead of filling it from raw close, while the ADL/limit-down fills still apply.
-    etf = [{"date": d, "close": 999.0, "adj_close": None if i == 8 else 100.0 + i, "symbol": "0050"}
-           for i, d in enumerate(DAYS)]
-
-    def core_query(sql, params, **kwargs):
-        rows = _core_query(sql, params, **kwargs)
-        if "LIMIT 500" in sql:
-            rows[0]["market_bias_20d"] = None
-        return rows
-
-    history = _env(monkeypatch, etf, core_query=core_query).history
-    assert history[DAYS[8]]["market_proxy_source"] == "market_risk_twii_close"
-    assert history[DAYS[8]]["market_bias_20d"] is None
-    assert history[DAYS[8]]["limit_down_count"] == 4
-    assert history[DAYS[7]]["market_proxy_source"] == "stock_prices_0050_fallback"
-
-
-def test_market_symbol_loader_selects_adj_close():
-    import inspect
-    source = inspect.getsource(payload_builder._load_market_symbol_price_rows)
-    assert "SELECT stock_id, date, close, adj_close FROM stock_prices" in source
+    pipeline_src = (Path(__file__).resolve().parents[1] / "graphs/daily_pipeline_v2.py").read_text(encoding="utf-8")
+    assert 'global_history=sources.get("global_market_history")' in pipeline_src
+    assert "market_env.history=global_history" in pipeline_src

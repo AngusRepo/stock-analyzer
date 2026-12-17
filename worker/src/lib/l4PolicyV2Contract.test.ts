@@ -13,7 +13,7 @@ const SCALES_WITH_TRANSITION = { ...SCALES, lossStreak: 0.5 }
 
 function config(maxPositionPct = 0.08, scales?: typeof SCALES): any {
   const cfg = structuredClone(DEFAULT_TRADING_CONFIG) as any
-  cfg.circuit = { ...cfg.circuit, maxPositionPct, highVolReducedPosPct: 0.04 }
+  cfg.circuit = { ...cfg.circuit, maxPositionPct }
   if (scales) cfg.circuit.positionScales = structuredClone(scales)
   return cfg
 }
@@ -24,19 +24,22 @@ const risk = (level: string, breadthLevel: string | null = null) => ({ status: '
   breadthLevel, advanceRatio: 0.2, bullAlignmentRatio: 0.5 }) as any
 
 async function run(): Promise<void> {
-  // Every circuit layer keeps today's absolute cap once the relative scales are written.
-  for (const level of ['orange', 'red']) {
-    const legacy = await checkP3MarketRisk(risk(level), config(), deps(0.08))
+  // Board#134 PR-A: P3 and P4 require circuit.positionScales (no highVolReducedPosPct fallback).
+  for (const [level, expected] of [['orange', 0.04], ['red', 0.02]] as const) {
+    const p3Missing = await checkP3MarketRisk(risk(level), config(), deps(0.08))
+    assert.equal(p3Missing!.halt, true, `P3 ${level} missing scales must fail closed`)
+    assert.match(p3Missing!.reason, /circuit_position_scales_missing/)
     const scaled = await checkP3MarketRisk(risk(level), config(0.08, SCALES), deps(0.08))
-    assert.equal(scaled!.maxPositionPct, legacy!.maxPositionPct, `P3 ${level}`)
-    const breadthLegacy = await checkP4Breadth(risk('green', level), config(), deps(0.08))
+    assert.equal(scaled!.maxPositionPct, expected, `P3 ${level}`)
+    const p4Missing = await checkP4Breadth(risk('green', level), config(), deps(0.08))
+    assert.equal(p4Missing!.halt, true, `P4 ${level} missing scales must fail closed`)
+    assert.match(p4Missing!.reason, /circuit_position_scales_missing/)
     const breadthScaled = await checkP4Breadth(risk('green', level), config(0.08, SCALES), deps(0.08))
-    assert.equal(breadthScaled!.maxPositionPct, breadthLegacy!.maxPositionPct, `P4 ${level}`)
+    assert.equal(breadthScaled!.maxPositionPct, expected, `P4 ${level}`)
   }
-  // A new baseline moves the scaled caps with it; the legacy absolute cap does not.
+  // A new baseline moves the scaled caps with it.
   const wider = await checkP3MarketRisk(risk('orange'), config(0.12, SCALES), deps(0.12))
   assert.equal(wider!.maxPositionPct, 0.06)
-  assert.equal((await checkP3MarketRisk(risk('orange'), config(0.12), deps(0.12)))!.maxPositionPct, 0.04)
   // Three-key positionScales (and transition 4-key with ignored lossStreak) validate identically and strip lossStreak.
   assert.deepEqual(circuitPositionScales({ positionScales: SCALES }), SCALES)
   assert.deepEqual(circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }), SCALES)

@@ -93,6 +93,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
 
   'weekly-audit': { kind: 'trading_week', holidayGated: true, description: 'weekly trading audit' },
   'model-ic-rolling': { kind: 'trading_day', holidayGated: true, description: 'post-verify rolling model IC evidence refresh' },
+  'signal-strength-buckets': { kind: 'trading_day', holidayGated: true, description: 'post-verify R33 signal strength bucket daily aggregation' },
   'model-ic-full-check': { kind: 'trading_week', holidayGated: true, description: 'Friday full model IC, promotion dry-run, and config evaluation' },
   'artifact-auto-promotion': { kind: 'research', holidayGated: false, description: 'evidence-complete artifact auto-promotion and serving projection readback' },
 

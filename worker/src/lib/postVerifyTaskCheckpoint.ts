@@ -29,7 +29,8 @@ type Row = { state: string; receipt_json: string }
  * have left such a claim was idempotent, or reconcile those claims first. linucb-reward-ledger no longer runs (LinUCB
  * retired 12/1) and stays listed only so a claim an earlier revision left is still released. */
 export const POST_VERIFY_RETRY_SAFE_TASKS: readonly string[] = ['price-horizon-projection', 'strategy-multi-horizon-outcomes',
-  'strategy-evidence-current', 'strategy-evidence-metric-backfill', 'linucb-reward-ledger', 'model-ic-rolling']
+  'strategy-evidence-current', 'strategy-evidence-metric-backfill', 'linucb-reward-ledger', 'model-ic-rolling',
+  'signal-strength-buckets']
 const PREFIX = 'post_verify_task_v1:'
 const RUNNING = PREFIX + 'running'
 const SUCCESS = PREFIX + 'success'

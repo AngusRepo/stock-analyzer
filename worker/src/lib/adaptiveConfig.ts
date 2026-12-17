@@ -75,11 +75,13 @@ export const ADAPTIVE_META_LAYER_GOVERNANCE: AdaptiveMetaLayerGovernance = {
     OnlinePortfolioBandit: 'production allocator controller for sparse_tangent_inverse_risk knobs; production-capable without replacing the final weight engine',
     NeuCB: 'research-only neural contextual bandit benchmark until experiment registry evidence exists',
   },
+  // A dotted entry is a KV path (trading:config, or trading:risk_config when prefixed risk_config.);
+  // a `code:` entry is a guard with no KV knob. p8AdaptiveMetaLayerContract.test.ts resolves each one.
   immutable_risk_boundaries: [
     'circuit',
-    'riskOverlay.hardGates',
+    'code:marketScreener.universeHardGate',
     'risk_config.position.maxSingleNamePct',
-    'paperExecution.impossibleFillGuard',
+    'code:authoritativeExecutionSnapshot.impossibleFillGuard',
   ],
 }
 

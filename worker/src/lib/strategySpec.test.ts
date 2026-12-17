@@ -5,6 +5,7 @@ import {
   assessStrategySpecEvaluability,
   deriveStrategyRawSignals,
   deriveStrategyThresholdScores,
+  explainFeatureRefDsl,
   resolveLegacyMonthlyRevenueEvidence,
   validateStrategySpec,
   STRATEGY_FEATURE_SEMANTIC_VERSION,
@@ -398,6 +399,139 @@ const legacyScoreThresholdKeys = ['minSeedScore', 'minChipScore', 'minTechScore'
     normalized.matches.some((match) => match.specId === 'alpha_miner_pymoo_nsga3_novelty_0193'),
     '0193 should match only when normalized margin and normalized/non-constant sentiment evidence are present',
   )
+
+  // Board #232 PR-A: 0193 neutral US sentiment [0.45, 0.55] evaluates as rank midpoint 0.5 (unbiased).
+  const spec0193Exact = {
+    ...spec,
+    thresholds: {
+      minPrice: 10,
+      minVolumeExpansion20: 0.5,
+      featureRefs: {
+        weightedScore: {
+          min: 0.58,
+          terms: [
+            { featureRef: 'us_sentiment_score', signal: 'factorSignals.us_sentiment_score', weight: 0.479025 },
+            { featureRef: 'margin_balance', signal: 'factorSignals.margin_balance', weight: 0.520975 },
+          ],
+        },
+      },
+    },
+  }
+
+  // Case 1: raw neutral sentiment (0.45, 0.5, 0.55) with missing rank -> evaluable, term value = 0.5
+  for (const neutralVal of [0.45, 0.5, 0.55]) {
+    const candidate = {
+      symbol: '2884',
+      current_price: 30,
+      raw_signals: {
+        volumeExpansion20: 0.9,
+        marginBalance: 68_793,
+        factorSignals: {
+          us_sentiment_score: neutralVal,
+          margin_balance: 68_793,
+          finlabCsMarginBalanceRank: 0.66,
+        },
+      },
+    }
+    const evalNeutral = assessStrategySpecEvaluability(candidate, spec0193Exact)
+    assert(evalNeutral.evaluable === true, `neutral raw=${neutralVal} must be evaluable`)
+    const explained = explainFeatureRefDsl(candidate.raw_signals, spec0193Exact.thresholds.featureRefs) as any
+    const sentimentTerm = explained?.terms?.find((t: any) => t.feature_ref === 'us_sentiment_score')
+    assert(sentimentTerm?.value === 0.5 && sentimentTerm?.present === true,
+      `neutral raw=${neutralVal} must resolve us_sentiment_score term to 0.5 (got ${JSON.stringify(sentimentTerm)})`)
+    const res = assessCandidateAgainstStrategySpecs(candidate, [spec0193Exact])
+    const match = res.matches.find((m) => m.specId === 'alpha_miner_pymoo_nsga3_novelty_0193')
+    assert(Boolean(match), `neutral raw=${neutralVal} with marginRank=0.66 must hit 0193`)
+    const expectedScore = 0.479025 * 0.5 + 0.520975 * 0.66
+    assert(
+      Math.abs((explained?.weighted_score ?? 0) - expectedScore) < 1e-6,
+      `neutral raw=${neutralVal} must use 0.5 midpoint (got ${explained?.weighted_score}, want ${expectedScore})`,
+    )
+  }
+
+  // Case 2: non-neutral raw (0.449, 0.551) with missing rank -> still missing_feature_ref
+  for (const nonNeutralVal of [0.449, 0.551]) {
+    const candidate = {
+      symbol: '2884',
+      current_price: 30,
+      raw_signals: {
+        volumeExpansion20: 0.9,
+        marginBalance: 68_793,
+        factorSignals: {
+          us_sentiment_score: nonNeutralVal,
+          margin_balance: 68_793,
+          finlabCsMarginBalanceRank: 0.8,
+        },
+      },
+    }
+    const evalNonNeutral = assessStrategySpecEvaluability(candidate, spec0193Exact)
+    assert(evalNonNeutral.evaluable === false, `non-neutral raw=${nonNeutralVal} without rank must remain unevaluable`)
+    assert(
+      evalNonNeutral.unavailableReasons.includes('missing_feature_ref:us_sentiment_score'),
+      `non-neutral raw=${nonNeutralVal} must report missing_feature_ref:us_sentiment_score (got ${JSON.stringify(evalNonNeutral.unavailableReasons)})`,
+    )
+  }
+
+  // Case 3: rank present -> uses rank value (0.9), NOT 0.5 fallback
+  {
+    const rankCandidate = {
+      symbol: '2884',
+      current_price: 30,
+      raw_signals: {
+        volumeExpansion20: 0.9,
+        marginBalance: 68_793,
+        factorSignals: {
+          us_sentiment_score: 0.5,
+          formal137UsSentimentScoreRank: 0.9,
+          margin_balance: 68_793,
+          finlabCsMarginBalanceRank: 0.3,
+        },
+      },
+    }
+    const explained = explainFeatureRefDsl(rankCandidate.raw_signals, spec0193Exact.thresholds.featureRefs) as any
+    const sentimentTerm = explained?.terms?.find((t: any) => t.feature_ref === 'us_sentiment_score')
+    assert(sentimentTerm?.value === 0.9, `present rank must take precedence over 0.5 (got ${sentimentTerm?.value})`)
+    const withRank = assessCandidateAgainstStrategySpecs(rankCandidate, [spec0193Exact])
+    const match = withRank.matches.find((m) => m.specId === 'alpha_miner_pymoo_nsga3_novelty_0193')
+    assert(Boolean(match), 'present rank=0.9 with marginRank=0.3 (score 0.5874 >= 0.58) must use rank instead of 0.5')
+    const expectedScore = 0.479025 * 0.9 + 0.520975 * 0.3
+    assert(Math.abs((explained?.weighted_score ?? 0) - expectedScore) < 1e-6, 'weighted_score must use rank 0.9')
+  }
+
+  // Case 4: threshold boundary on neutral day (min=0.58 -> margin rank >= 0.654): 0.66 hits, 0.64 misses (still evaluable)
+  {
+    const hit066 = assessCandidateAgainstStrategySpecs({
+      symbol: '2884',
+      current_price: 30,
+      raw_signals: {
+        volumeExpansion20: 0.9,
+        marginBalance: 68_793,
+        factorSignals: {
+          usSentimentScore: 0.5,
+          margin_balance: 68_793,
+          finlabCsMarginBalanceRank: 0.66,
+        },
+      },
+    }, [spec0193Exact])
+    assert(hit066.matches.length === 1, 'neutral day marginRank=0.66 must hit 0193')
+
+    const miss064Candidate = {
+      symbol: '2884',
+      current_price: 30,
+      raw_signals: {
+        volumeExpansion20: 0.9,
+        marginBalance: 68_793,
+        factorSignals: {
+          usSentimentScore: 0.5,
+          margin_balance: 68_793,
+          finlabCsMarginBalanceRank: 0.64,
+        },
+      },
+    }
+    assert(assessStrategySpecEvaluability(miss064Candidate, spec0193Exact).evaluable === true, 'marginRank=0.64 must still be evaluable')
+    const miss064 = assessCandidateAgainstStrategySpecs(miss064Candidate, [spec0193Exact])
+    assert(miss064.matches.length === 0, 'neutral day marginRank=0.64 (score 0.5729 < 0.58) must not hit 0193')
+  }
 }
 
 {

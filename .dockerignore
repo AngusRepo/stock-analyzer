@@ -117,6 +117,7 @@ tools/*
 !tools/finlab_strategy_spec_backtest.py
 !tools/feature_strategy_overlap_numeric.py
 !tools/repair_finlab_taxonomy_owner.py
+!tools/application_job_inventory.py
 *.sh
 
 # Runtime secrets are provided by the platform, never baked into the image.

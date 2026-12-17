@@ -65,6 +65,15 @@ const domainMigrationTransientTables = new Set([
   'paper_retention_releases_v1',
   'core_retention_releases_v1',
   'meta_shadow_cold_stats_v1',
+  // Card #221 (learning/0084): accessed directly via databaseForDataDomain(env, 'learning')
+  // so dataDomainRegistry.ts (a native bundle input) stays reuse; register at the next re-pin.
+  'signal_strength_bucket_daily_v1',
+  // Card #668 (ops/0033): accessed via databaseForDataDomain(env, 'ops') in adminWriteRoutes.ts;
+  // dataDomainRegistry.ts is a native bundle input, so register at the next re-pin.
+  'artifact_expected_digests_v1',
+  // Card #672 (ops/0034): read/written via databaseForDataDomain(env,'ops') so dataDomainRegistry.ts
+  // stays reuse; register at the next re-pin.
+  'canonical_adjusted_rebase_repairs_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

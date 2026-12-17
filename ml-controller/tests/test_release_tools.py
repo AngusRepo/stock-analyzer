@@ -212,8 +212,8 @@ def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(
     assert config['steps'][0]['args'][-1] == 'context' and config['steps'][1]['args'][-1] == '/audit/probe.py'
     assert config['serviceAccount'].endswith('/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com')
     args = build.submit_args()
-    assert '--async' in args and '--gcs-source-staging-dir=gs://gen-lang-client-0602998820_cloudbuild/source' in args
-    assert '--region=asia-east2' in args
+    assert '--async' in args and f'--gcs-source-staging-dir=gs://{runtime_context.PROJECT}-cb-staging-ae1/source' in args
+    assert '--region=asia-east1' in args
 
 
 def test_production_build_keeps_the_native_identity_assertion():
@@ -235,6 +235,70 @@ def test_build_wait_polls_describe_until_a_terminal_status(tmp_path):
         build.wait(tmp_path, describe=lambda: {'status': 'FAILURE'}, sleep=lambda s: None)
     with pytest.raises(RuntimeError, match='build_wait_limit'):
         build.wait(tmp_path, describe=lambda: {'status': 'WORKING'}, sleep=lambda s: None)
+
+
+def test_build_region_parses_resource_name_and_falls_back_to_build_region(tmp_path, monkeypatch):
+    """In-flight builds started in another region still describe after BUILD_REGION changes."""
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.build_region({'id': 'b1', 'name': 'projects/test-proj/locations/asia-east2/builds/b1'}) == 'asia-east2'
+    assert build.build_region({'id': 'b2', 'name': 'projects/test-proj/locations/asia-east1/builds/b2'}) == 'asia-east1'
+    for fallback in ({'id': 'b3'}, {'id': 'b4', 'name': ''}, {'id': 'b5', 'name': 'projects/p/builds/b5'}, {'id': 'b6', 'name': None}):
+        assert build.build_region(fallback) == 'asia-east1'
+
+    calls = []
+
+    def fake_gc(*argv):
+        calls.append(argv)
+        return json.dumps({'status': 'SUCCESS'})
+
+    monkeypatch.setattr(runtime_context, 'gc', fake_gc)
+    hk_start = tmp_path / 'build-start.json'
+    hk_start.write_text(json.dumps({'id': 'hk-1', 'name': 'projects/test-proj/locations/asia-east2/builds/hk-1'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, hk_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+
+    fallback_start = tmp_path / 'build-start-fallback.json'
+    fallback_start.write_text(json.dumps({'id': 'tw-1', 'name': 'unparseable'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, fallback_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'tw-1', '--region=asia-east1', '--format=json')
+    hk_start.write_text(json.dumps({'id': 'tw-2'}), encoding='utf-8')
+    (tmp_path / 'build-result.json').unlink()
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'tw-2', '--region=asia-east1', '--format=json')
+
+    import inspect
+    rollout_src = inspect.getsource(rollout.rollout)
+    assert 'describe_pinned_build(gc, build_start)' in rollout_src
+    assert "'builds', 'describe'" not in rollout_src
+
+
+def test_build_region_and_staging_have_a_single_owner():
+    """BUILD_REGION and STAGING are owned solely by tools/release/release_build.py."""
+    import deploy_gateway as dg
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.STAGING == f'gs://{runtime_context.PROJECT}-cb-staging-ae1/source'
+    assert dg.BUILD_REGION == build.BUILD_REGION and dg.STAGING == build.STAGING
+
+    scoped = sorted((ROOT / 'tools' / 'release').glob('*.py')) + [ROOT / 'tools' / 'deploy_gateway.py']
+    region_defs, staging_defs, staging_uses = [], [], []
+    for path in scoped:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding='utf-8')
+        assert 'asia-east2' not in text, f'stale build region literal in {rel}'
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r'^\s*BUILD_REGION\s*=', line):
+                region_defs.append((rel, lineno, line.strip()))
+            if re.match(r'^\s*STAGING\s*=', line):
+                staging_defs.append((rel, lineno, line.strip()))
+            if 'builds' in line and re.search(r'--region=asia-east\d', line):
+                raise AssertionError(f'hardcoded Cloud Build region in {rel}:{lineno}: {line.strip()}')
+            if 'STAGING' in line:
+                staging_uses.append((rel, lineno))
+    assert [(rel, src) for rel, _, src in region_defs] == [('tools/release/release_build.py', "BUILD_REGION = 'asia-east1'")]
+    assert len(staging_defs) == 1 and staging_defs[0][0] == 'tools/release/release_build.py'
+    assert {rel for rel, _ in staging_uses} == {'tools/release/release_build.py', 'tools/deploy_gateway.py'}
 
 
 def git(repo, *args):
@@ -1598,17 +1662,37 @@ def _dep_manifest(live_req: bytes, live_con: bytes, commit_req: bytes, commit_co
     return json.dumps(payload, indent=2).encode('utf-8')
 
 
-def test_committed_initial_dependency_release_manifest_is_inert():
+def test_committed_dependency_release_manifest_is_valid_and_inert_without_changes():
     manifest_path = ROOT / build.DEPENDENCY_MANIFEST_PATH
-    data = json.loads(manifest_path.read_text(encoding='utf-8'))
-    assert data == {
-        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
-        'authorization': None,
-        'base': {'requirements_sha256': None, 'constraints_sha256': None},
-        'target': {'requirements_sha256': None, 'constraints_sha256': None},
-        'changes': {},
-        'advisories': [],
-    }
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    assert data.get('schema_version') == build.DEPENDENCY_MANIFEST_SCHEMA
+    assert isinstance(data.get('base'), dict) and set(data['base']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('target'), dict) and set(data['target']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('changes'), dict)
+    assert isinstance(data.get('advisories'), list)
+
+    commit_req = (ROOT / 'ml-controller/requirements.txt').read_bytes()
+    commit_con = (ROOT / 'ml-controller/constraints.txt').read_bytes()
+    digest = 'sha256:' + '9' * 64
+    today = '2026-12-14'
+    # Rule 2: regardless of authorization state, unchanged live==commit stays inert (returns None).
+    assert build.dependency_release_check(commit_req, commit_con, commit_req, commit_con, raw, digest, today) is None
+
+    auth = data.get('authorization')
+    if auth is not None:
+        assert isinstance(auth, str) and build.DEPENDENCY_AUTH_RE.fullmatch(auth)
+        assert data['target'] == {
+            'requirements_sha256': build.sha(commit_req),
+            'constraints_sha256': build.sha(commit_con),
+        }
+        req_pins = build.parse_pinned_packages(commit_req, strict=False)
+        con_pins = build.parse_pinned_packages(commit_con, strict=True)
+        for pkg, ver in req_pins.items():
+            assert con_pins.get(pkg) == ver
+        # An authorized manifest bound to a specific base rejects any different live base.
+        with pytest.raises(RuntimeError, match='dependency_release_base_is_not_live'):
+            build.dependency_release_check(b'fastapi==0.0.1\n', b'fastapi==0.0.1\n', commit_req, commit_con, raw, digest, today)
 
 
 def test_dependency_release_check_matrix():

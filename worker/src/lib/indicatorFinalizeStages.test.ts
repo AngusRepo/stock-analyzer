@@ -4,12 +4,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
   INDICATOR_FINALIZE_STAGES,
+  MATURE_EVIDENCE_PHASES,
   QUEUE_CONSUMER_WALL_LIMIT_MS,
   describeIndicatorFinalizerWait,
   emptyIndicatorFinalizeProgress,
   indicatorFinalizeProgressKey,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
+  normalizeIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
   stageAfter,
 } from './indicatorFinalizeStages'
@@ -63,14 +65,20 @@ const hopMessage = (stage: string, leaseOwner: string, progress: unknown = null)
   finalizeStage: stage, finalizeLeaseOwner: leaseOwner, finalizeProgress: progress,
 }) as any
 
-test('stage order: regime, the four mature phases, then sector flow and the screener', () => {
+test('stage order: regime, the three mature phases, then sector flow and the screener', () => {
   assert.deepEqual([...INDICATOR_FINALIZE_STAGES], ['pre', 'recover_mature_selection', 'canonical_selection_labels',
-    'marginal_edge', 'reward_ledger', 'sector_screener'])
+    'reward_ledger', 'sector_screener'])
+  assert.deepEqual([...MATURE_EVIDENCE_PHASES], ['recover_mature_selection', 'canonical_selection_labels', 'reward_ledger'])
   assert.equal(nextIndicatorFinalizeStage({}), 'pre')
   assert.equal(nextIndicatorFinalizeStage({ pre: 'r', recover_mature_selection: 'm' }), 'canonical_selection_labels')
+  assert.equal(nextIndicatorFinalizeStage({ pre: 'r', recover_mature_selection: 'm', canonical_selection_labels: 'l' }), 'reward_ledger')
   assert.equal(nextIndicatorFinalizeStage(Object.fromEntries(INDICATOR_FINALIZE_STAGES.map((s) => [s, 'x']))), null)
+  assert.equal(stageAfter('canonical_selection_labels'), 'reward_ledger')
   assert.equal(stageAfter('reward_ledger'), 'sector_screener')
   assert.equal(stageAfter('sector_screener'), null)
+  assert.equal(normalizeIndicatorFinalizeStage('marginal_edge'), 'reward_ledger')
+  assert.equal(normalizeIndicatorFinalizeStage('reward_ledger'), 'reward_ledger')
+  assert.equal(normalizeIndicatorFinalizeStage('bogus'), null)
 })
 
 test('a malformed record reads as nothing finished, never as a skipped stage', () => {
@@ -107,26 +115,26 @@ test('screener wait text: stage in progress, cut off, or retry queued', () => {
   })
   const live = new Date(now + 10 * 60_000).toISOString()
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: progress('canonical_selection_labels'), finalized: false,
-    deferred: false, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/6（成熟證據 2/4）', interrupted: false })
+    deferred: false, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/5（成熟證據 2/3）', interrupted: false })
   // Between two hops: nothing current, lease kept for the queued next stage.
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: progress(null), finalized: false,
-    deferred: false, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/6（成熟證據 2/4）', interrupted: false })
+    deferred: false, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/5（成熟證據 2/3）', interrupted: false })
   // A stage older than one invocation can last was cut off; the lease clock says when the takeover comes.
   const overran = describeIndicatorFinalizerWait({ progress: progress('canonical_selection_labels', QUEUE_CONSUMER_WALL_LIMIT_MS / 60_000 + 1),
     finalized: false, deferred: false, leaseExpiresAt: '2026-12-03T14:51:34.000Z', nowMs: now })
-  assert.deepEqual(overran, { text: '收尾中斷於 3/6（成熟證據 2/4），22:51 lease 到期後接手', interrupted: true })
+  assert.deepEqual(overran, { text: '收尾中斷於 3/5（成熟證據 2/3），22:51 lease 到期後接手', interrupted: true })
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: progress(null), finalized: false, deferred: false,
-    leaseExpiresAt: at(1), nowMs: now }), { text: '收尾中斷於 3/6（成熟證據 2/4），等待接手', interrupted: true })
+    leaseExpiresAt: at(1), nowMs: now }), { text: '收尾中斷於 3/5（成熟證據 2/3），等待接手', interrupted: true })
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: progress('canonical_selection_labels'), finalized: false,
-    deferred: true, leaseExpiresAt: null, nowMs: now }), { text: '收尾 3/6（成熟證據 2/4） 等待重試', interrupted: false })
+    deferred: true, leaseExpiresAt: null, nowMs: now }), { text: '收尾 3/5（成熟證據 2/3） 等待重試', interrupted: false })
   // The marker outlives the retry's start: while an owner holds the lease, its stage decides the reading.
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: progress('canonical_selection_labels'), finalized: false,
-    deferred: true, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/6（成熟證據 2/4）', interrupted: false })
+    deferred: true, leaseExpiresAt: live, nowMs: now }), { text: '等待收尾 3/5（成熟證據 2/3）', interrupted: false })
   assert.equal(describeIndicatorFinalizerWait({ progress: progress(null), finalized: true, deferred: false,
     leaseExpiresAt: null, nowMs: now }), null)
   // No stage recorded yet and no lease: the finalizer has not started, which is not an interruption.
   assert.deepEqual(describeIndicatorFinalizerWait({ progress: null, finalized: false, deferred: false,
-    leaseExpiresAt: null, nowMs: now }), { text: '等待收尾 1/6（HMM 市場狀態）', interrupted: false })
+    leaseExpiresAt: null, nowMs: now }), { text: '等待收尾 1/5（HMM 市場狀態）', interrupted: false })
 })
 
 test('the scheduler page reads progress, lease and markers from their stores', async () => {
@@ -137,7 +145,7 @@ test('the scheduler page reads progress, lease and markers from their stores', a
   }))
   setLease('owner-a', 10 * 60_000)
   assert.deepEqual(await loadIndicatorFinalizerWait(env, date, runId, Date.now()),
-    { text: '等待收尾 2/6（成熟證據 1/4）', interrupted: false })
+    { text: '等待收尾 2/5（成熟證據 1/3）', interrupted: false })
   values.set(finalizedKey, '1')
   assert.equal(await loadIndicatorFinalizerWait(env, date, runId, Date.now()), null)
   const broken = { ...env, KV: { get: async () => { throw new Error('KV down') } } }
@@ -164,7 +172,7 @@ test('a hop takes the lease under a new owner; a duplicate delivery waits as a l
   setLease('owner-a', 10 * 60_000)
   // The pipeline already ran, so the stage closes at once; the hop path up to it is real.
   values.set(`scheduler:run:pipeline:${date}`, JSON.stringify({ status: 'success' }))
-  await processUpdateBatch(hopMessage('marginal_edge', 'owner-a'), env, {} as any)
+  await processUpdateBatch(hopMessage('reward_ledger', 'owner-a'), env, {} as any)
   assert.equal(values.get(finalizedKey), '1')
   const after = lease()!
   assert.notEqual(after.owner, 'owner-a', 'the hop ran under its own owner id')
@@ -176,13 +184,45 @@ test('a hop takes the lease under a new owner; a duplicate delivery waits as a l
   values.delete(finalizedKey)
   setLease('owner-b', 10 * 60_000)
   const carried = { done: { pre: 'r' }, current: null, mature_started_at: null, updated_at: 'x' }
-  await processUpdateBatch(hopMessage('marginal_edge', 'owner-a', carried), env, {} as any)
+  await processUpdateBatch(hopMessage('reward_ledger', 'owner-a', carried), env, {} as any)
   assert.equal(lease()!.owner, 'owner-b')
   assert.equal(values.get(finalizedKey), undefined)
   assert.equal(sent.length, 1)
   assert.equal(sent[0].message.finalizeStage, undefined, 'a waiter, not a second runner of the stage')
   assert.deepEqual(sent[0].message.finalizeProgress.done, { pre: 'r' })
   assert.ok(sent[0].options.delaySeconds >= 600, `waits for the lease to lapse (${sent[0].options.delaySeconds}s)`)
+})
+
+test('in-flight deploy guard: legacy marginal_edge hop forwards cleanly to reward_ledger without stalling or crashing', async () => {
+  // 1) Takeover succeeds and completes cleanly (pipeline already ran): lease is taken over under a new owner and finalized.
+  const first = fixture()
+  first.setLease('owner-a', 10 * 60_000)
+  first.values.set(`scheduler:run:pipeline:${date}`, JSON.stringify({ status: 'success' }))
+  const legacyCarried = {
+    done: { pre: 'r', recover_mature_selection: 'm', canonical_selection_labels: 'l', marginal_edge: 'edge=shadow' },
+    current: { stage: 'marginal_edge', started_at: '2026-12-03T14:20:00.000Z' },
+    mature_started_at: '2026-12-03T14:15:00.000Z',
+    updated_at: '2026-12-03T14:21:00.000Z',
+    stage_times: { marginal_edge: { started_at: '2026-12-03T14:20:00.000Z', finished_at: null } },
+  }
+  await processUpdateBatch(hopMessage('marginal_edge', 'owner-a', legacyCarried), first.env, {} as any)
+  assert.equal(first.values.get(finalizedKey), '1')
+  assert.notEqual(first.lease()!.owner, 'owner-a', 'legacy marginal_edge hop must take over the lease immediately')
+  assert.deepEqual(first.sent, [])
+
+  // 2) If the takeover write does not land, the retry preserves the normalized active stage (reward_ledger)
+  //    and strips retired marginal_edge fields from carried progress.
+  const retry = fixture()
+  retry.setLease('owner-a', 10 * 60_000, '2026-12-02')
+  await processUpdateBatch(hopMessage('marginal_edge', 'owner-a', legacyCarried), retry.env, {} as any)
+  assert.equal(retry.sent.length, 1)
+  assert.equal(retry.sent[0].message.finalizeStage, 'reward_ledger')
+  assert.equal(retry.sent[0].message.finalizeLeaseOwner, 'owner-a')
+  assert.deepEqual(retry.sent[0].message.finalizeProgress.done, {
+    pre: 'r', recover_mature_selection: 'm', canonical_selection_labels: 'l',
+  })
+  assert.equal(retry.sent[0].message.finalizeProgress.current, null)
+  assert.equal(nextIndicatorFinalizeStage(retry.sent[0].message.finalizeProgress.done), 'reward_ledger')
 })
 
 test('a hop whose takeover write does not land retries the same hop instead of waiting the lease out', async () => {
@@ -223,7 +263,7 @@ test('scheduler status: a screener with no receipt after the indicator queue say
   assert.equal(screener.lastStatus, 'waiting')
   assert.equal(screener.finalizerWait?.interrupted, true)
   assert.equal(screener.summaryZh, undefined, 'the page falls back to the summary, which is the wait sentence')
-  assert.match(screener.summary, /^收尾中斷於 5\/6（成熟證據 4\/4），\d{2}:\d{2} lease 到期後接手$/)
+  assert.match(screener.summary, /^收尾中斷於 4\/5（成熟證據 3\/3），\d{2}:\d{2} lease 到期後接手$/)
 })
 
 test('a stage that fails releases its lease and retries from the carried record', async () => {

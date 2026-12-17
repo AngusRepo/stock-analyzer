@@ -348,6 +348,9 @@ async def _run() -> int:
             )
             if result.get("entry_decision") == "no_new_entries":
                 summary += f" entry_decision=no_new_entries l1_empty_reason={result.get('l1_empty_reason')}"
+            held_risk = result.get("l4_held_risk_load")
+            if isinstance(held_risk, dict) and held_risk.get("status"):
+                summary += f" held_risk={held_risk['status']}"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -401,6 +404,10 @@ async def _run() -> int:
         # board#519 A: the Worker re-reads the funnel before treating the session as no-entry.
         overall_payload["entry_decision"] = "no_new_entries"
         overall_payload["l1_empty_reason"] = result.get("l1_empty_reason")
+    if (status == "success" and isinstance(result, dict) and isinstance(result.get("l4_held_risk_load"), dict)
+            and result["l4_held_risk_load"].get("status")):
+        # board#673: held-risk D1 read fell back to the sealed capture; the Worker alerts once per day.
+        overall_payload["l4_held_risk_load"] = result["l4_held_risk_load"]
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

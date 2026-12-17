@@ -3,7 +3,7 @@
   "store": "gs://stockvision-config-private/kv-config/",
   "keys": {
     "trading:config": {
-      "digest": "cdcebe3578edd73fc5a71655bb027b2214e59322538412eb30c20518a13c7e6d",
+      "digest": "1aacf4c95baa97b148676205220ba90957930c44cedb3c4aa63d9c45a882e383",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
         "alphaFramework.allocation.opbArmPrior"
@@ -318,7 +318,7 @@
       }
     },
     "trading:risk_config": {
-      "digest": "c3c390022137054fe0dfc4a4fc82ea123693a3a908ad00bf7538e3763cf56d20",
+      "digest": "3500d592023acef1706c78c00f839c56e8b6b4df07b907d26b80a9bdfc7313e6",
       "runtime_owned": [],
       "fields": {
         "portfolio.drawdownHalt": {

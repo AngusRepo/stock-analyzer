@@ -11,6 +11,7 @@ import {
   markIndicatorFinalizeStageStarted,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
+  normalizeIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
   readIndicatorFinalizeProgress,
   stageAfter,
@@ -2046,7 +2047,7 @@ export type MatureEvidenceRefreshOptions = {
   phaseTimes?: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>
 }
 
-/** One success-entry detail per phase, e.g. `phase=marginal_edge started_at=… finished_at=… wall_ms=…`. */
+/** One success-entry detail per phase, e.g. `phase=reward_ledger started_at=… finished_at=… wall_ms=…`. */
 export function matureEvidencePhaseTimeDetails(
   phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>,
 ): string[] {
@@ -2106,11 +2107,6 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         const canonicalRunIds = await runIds()
         const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
         finished[next] = `labels=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows}`
-      } else if (next === 'marginal_edge') {
-        const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
-        const canonicalRunIds = await runIds()
-        const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
-        finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
       } else {
         const { refreshStrategyRewardLedger, STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE } = await import('./strategyLearning')
         const canonicalRunIds = await runIds()
@@ -4429,6 +4425,46 @@ export async function processUpdateBatch(
     return
   }
 
+  if (msg.type === 'strategy_neutral_relabel') {
+    const signalDate = String(msg.triggerTime ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) {
+      throw new Error(`strategy_neutral_relabel_date_invalid:${signalDate}`)
+    }
+    const mode = msg.neutralRelabelMode === 'restore' ? 'restore' : 'relabel'
+    const {
+      isDeterministicNeutralRelabelAbort,
+      runStrategyNeutralRelabelForDate,
+      runStrategyNeutralRestoreForDate,
+    } = await import('./strategyNeutralRelabel')
+    const report = mode === 'restore'
+      ? await runStrategyNeutralRestoreForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+          restoreR2Key: msg.neutralRelabelRestoreR2Key,
+        })
+      : await runStrategyNeutralRelabelForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+        })
+    if (!report.ok || report.aborted) {
+      if (isDeterministicNeutralRelabelAbort(report.abort_reason)) {
+        console.error(JSON.stringify({
+          event: 'strategy_neutral_relabel_deterministic_abort',
+          mode,
+          signal_date: signalDate,
+          run_id: msg.runId ?? null,
+          abort_reason: report.abort_reason,
+          aborted: report.aborted,
+        }))
+        return
+      }
+      throw new Error(`strategy_neutral_relabel_failed:${mode}:${signalDate}:${report.abort_reason ?? 'unknown'}`)
+    }
+    return
+  }
+
   if (msg.type === 'maintenance_backlog_drain') {
     const { processMaintenanceBacklogDrain } = await import('./maintenanceBacklogDrain')
     await processMaintenanceBacklogDrain(env, msg)
@@ -5690,8 +5726,9 @@ export async function processUpdateBatch(
 
     if (doneCount >= shardCount) {
       const carried = parseIndicatorFinalizeProgress(msg.finalizeProgress)
-      const hop = isIndicatorFinalizeStage(msg.finalizeStage) && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
-        ? { stage: msg.finalizeStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
+      const hopStage = normalizeIndicatorFinalizeStage(msg.finalizeStage)
+      const hop = hopStage && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
+        ? { stage: hopStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
         : null
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt, hop, carried)
       return

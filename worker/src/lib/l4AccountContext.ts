@@ -1,5 +1,5 @@
 import { getPrevTradingDay } from './paperMarketData'
-import { twToday } from './dateUtils'
+import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
 import { decisionFees, getTradingConfig } from './tradingConfig'
@@ -13,7 +13,6 @@ import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
-import { getAvailableCash } from './dateUtils'
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
 import { listActiveCooldownSymbols } from './postExit'
 
@@ -49,7 +48,8 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   const heldValue = requireCompletePaperPositionValue(positions, marks)
   const settlement = await getUnsettledSettlementSummary(db, 1)
   const corporate = await corporateAccountRiskBounds(env, 1, marks)
-  const cash = await getAvailableCash(db, 1)
+  const targetSettlementDate = await getSettlementDate(twToday(), env.KV)
+  const cash = await getAvailableCash(db, 1, { settlementDate: targetSettlementDate })
   // An in-flight writer has not committed its final shares/cash yet. Never seal
   // a torn account or guess its reservation. A retry takes a fresh snapshot.
   const pending = await db.prepare("SELECT COUNT(*) AS n FROM paper_order_intents WHERE account_id=1 AND status='running'")
@@ -66,7 +66,7 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
     && JSON.stringify([...positions].sort((a,b)=>a.symbol.localeCompare(b.symbol)))===JSON.stringify(finalPositions)
     && initialHead?.plan_id===finalHead?.plan_id
     && JSON.stringify(settlement)===JSON.stringify(await getUnsettledSettlementSummary(db,1))
-    && cash===await getAvailableCash(db,1)
+    && cash===await getAvailableCash(db,1,{ settlementDate: targetSettlementDate })
   const { results: vetoRows } = await db.prepare(
     "SELECT o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE p.signal_date=? AND o.status<>'expired'",
   ).bind(signalDate).all<{request_json:string}>()

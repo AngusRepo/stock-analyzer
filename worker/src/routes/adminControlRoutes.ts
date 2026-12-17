@@ -1495,6 +1495,16 @@ async function handleSchedulerCallback(c: any) {
           businessDate: callbackRunDate, runId: callbackRunId, l1EmptyReason: body.l1_empty_reason,
         })
       }
+      if (body.status === 'success' && body.l4_held_risk_load != null) {
+        // board#673: held-risk D1 read fell back to the sealed capture; one alert per day.
+        try {
+          const { sendL4HeldRiskLoadAlertIfNeeded } = await import('../lib/l4HeldRiskLoadAlert')
+          await sendL4HeldRiskLoadAlertIfNeeded(c.env, callbackRunDate, body.l4_held_risk_load)
+        } catch (error) {
+          console.warn('[adminControlRoutes] l4_held_risk_load alert failed (non-fatal):',
+            error instanceof Error ? error.name : typeof error)
+        }
+      }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'
       const stage = await databaseForDataDomain(c.env, 'ops').prepare(`

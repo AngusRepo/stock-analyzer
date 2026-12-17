@@ -60,6 +60,7 @@ from .gcs_batch_io import (
 download_existing_blobs = _default_download_existing_blobs
 from .sequence_training import RANK_IC_SEMANTIC_VERSION, SEQUENCE_RETURN_SEMANTIC_VERSION
 from .features import FEATURE_IMPUTATION_SEMANTIC_VERSION, FEATURE_SEMANTIC_VERSION
+from .chip_source_coverage import chip_source_coverage, merge_chip_source_coverage
 
 
 from .target_rank_scope import (
@@ -741,19 +742,22 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
 
     t0 = time.time()
     pit_contract_sha256 = None
+    pit_lags: dict[str, int] = {}
     if req.pit_contract_sha256 is not None and req.pit_contract_version is None:
         raise ValueError("pit_contract_sha256_without_version")
     if req.pit_contract_version is not None:
         # The lags come from this image's contract file; refuse one the controller did not bind.
-        from .pit_contract import content_sha256, load
+        from .pit_contract import content_sha256, feature_lags, load
         pit_contract_sha256 = content_sha256(load(req.pit_contract_version))
         if req.pit_contract_sha256 != pit_contract_sha256:
             raise ValueError("pit_contract_sha256_mismatch")
+        pit_lags = feature_lags(req.pit_contract_version)
     payloads = req.payloads
     shared_history = req.shared_market_history or {}
     ps_ts_map = req.per_stock_ts_map or {}
 
     all_dfs = []
+    chip_coverage_items: list[dict] = []
     sequence_series: list[list[float]] = []
     sequence_records: list[dict] = []
     skipped = 0
@@ -812,6 +816,15 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
             if req.feature_warmup_rows:
                 # ret252/52w windows are undefined (safe-div zero) before this many rows.
                 df = df.slice(req.feature_warmup_rows)
+            try:
+                chip_coverage_items.append(
+                    chip_source_coverage(
+                        df["_date"].to_list(), chips_input, me.get("per_stock_ts") or {},
+                        market=market_upper, pit_lags=pit_lags,
+                    )
+                )
+            except Exception as exc:
+                chip_coverage_items.append({"error": type(exc).__name__})
             all_dfs.append(df)
             seq_record = build_sequence_record(
                 symbol=str(payload.get("symbol") or payload.get("stock_id") or ""),
@@ -917,6 +930,10 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
         cleaning_report["pit_contract_version"] = req.pit_contract_version
         cleaning_report["pit_contract_sha256"] = pit_contract_sha256
     cleaning_report["source_missingness_by_feature"] = missingness_by_feature
+    cleaning_report["chip_source_coverage"] = merge_chip_source_coverage(
+        chip_coverage_items,
+        pit_lags=pit_lags,
+    )
     cleaning_report["source_coverage_complete"] = all(rate < 1.0 for rate in missingness_by_feature.values())
     cleaning_report["sector_unknown_rows"] = int(np.isin(np.char.lower(sectors_arr.astype(str)), ["unknown", "", "0", "0.0"]).sum())
     cleaning_report["constant_features"] = [name for name in available if df_clean[name].n_unique() <= 1]

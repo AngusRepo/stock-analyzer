@@ -13,6 +13,7 @@ import json
 import io
 import logging
 import hashlib
+import re
 from .hmm_input_contract import CONTRACT_HASH, FEATURES, feature_vector, validate_environment
 from datetime import datetime, timezone
 from typing import Optional
@@ -59,6 +60,7 @@ class RegimeDetector:
         self.input_contract = None
         self.training_input_checksum = None
         self.artifact_identity = None
+        self.saved_artifact_identity: Optional[dict] = None
 
     # ── 訓練 ──────────────────────────────────────────────────────────────────
     def fit(self, features_raw: np.ndarray, *, input_contract: str | None = None, training_input_checksum: str | None = None) -> "RegimeDetector":
@@ -282,10 +284,13 @@ class RegimeDetector:
                     and np.shape(means) == (REGIME_FEATURE_WIDTH,) and np.shape(stds) == (REGIME_FEATURE_WIDTH,)
                     and np.isfinite(means).all() and np.isfinite(stds).all() and (np.asarray(stds) > 0).all())
 
+    _WALK_FORWARD_HMM_PREFIX_RE = re.compile(r"^walk_forward/w(\d+)$")
+
     def save_to_gcs(
         self,
         gcs_prefix: str = "market_regime",     # 2026-04-18 #32: walk-forward override
         extra_metadata: Optional[dict] = None,
+        digest_source_ref: Optional[str] = None,
     ) -> bool:
         """Save trained HMM to GCS.
 
@@ -304,8 +309,12 @@ class RegimeDetector:
             buf = io.BytesIO()
             joblib.dump(self, buf); buf.seek(0)
             model_bytes = buf.getvalue()
-            model_blob = bucket.blob(f"{prefix}/hmm_detector.joblib")
+            artifact_path = f"{prefix}/hmm_detector.joblib"
+            artifact_sha256 = hashlib.sha256(model_bytes).hexdigest()
+            model_blob = bucket.blob(artifact_path)
             model_blob.upload_from_file(buf)
+            # Capture the exact generation of our upload BEFORE reload() (SPEC §8.1).
+            generation = str(model_blob.generation)
             model_blob.reload()
             meta = {
                 "n_components": self.n_components,
@@ -317,13 +326,41 @@ class RegimeDetector:
                 "training_input_checksum": self.training_input_checksum,
                 "training_feature_checksum": self.training_feature_checksum,
                 "training_parameters": {"random_state":42,"covariance_type":"full","max_components":5,"n_iter":300},
-                "artifact_sha256": hashlib.sha256(model_bytes).hexdigest(),
-                "artifact_generation": str(model_blob.generation),
+                "artifact_sha256": artifact_sha256,
+                "artifact_generation": generation,
             }
             if extra_metadata:
                 meta.update({k: v for k, v in extra_metadata.items() if k not in meta})
             bucket.blob(f"{prefix}/metadata.json").upload_from_string(
                 json.dumps(meta), content_type="application/json")
+
+            wf_match = self._WALK_FORWARD_HMM_PREFIX_RE.fullmatch(prefix)
+            digest_registration: Optional[str] = None
+            if wf_match:
+                from . import artifact_digest_client
+
+                source_ref = str(digest_source_ref or "").strip() or "unspecified"
+                digest_registration = artifact_digest_client.register(
+                    artifact_path=artifact_path,
+                    generation=generation,
+                    sha256=artifact_sha256,
+                    artifact_kind="walk_forward_hmm",
+                    source_ref=source_ref,
+                    registered_by="modal",
+                )
+                if digest_registration != "registered":
+                    logger.warning(
+                        "HMM_DIGEST_REGISTRATION_FAILED w%s %s",
+                        wf_match.group(1),
+                        digest_registration,
+                    )
+
+            self.saved_artifact_identity = {
+                "artifact_path": artifact_path,
+                "generation": generation,
+                "sha256": artifact_sha256,
+                "digest_registration": digest_registration,
+            }
             logger.info(f"[Regime] 模型已儲存至 GCS: {prefix}")
             return True
         except Exception as e:

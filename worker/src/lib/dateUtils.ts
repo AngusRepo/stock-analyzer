@@ -39,35 +39,78 @@ export async function getSettlementDate(tradeDate: string, kv: KVNamespace): Pro
   return d.toISOString().slice(0, 10)
 }
 
+export interface SimulatedSettlement {
+  settlementDate: string
+  amount: number
+  side?: 'sell' | 'buy'
+}
+
+export type AvailableCashTarget =
+  | {
+      settlementDate: string
+      simulatedSettlements?: readonly SimulatedSettlement[]
+    }
+  | {
+      tradeDate: string
+      kv: KVNamespace
+      simulatedSettlements?: readonly SimulatedSettlement[]
+    }
+
 /**
- * 查詢 paper_settlements 算出可用購買力。
- * available = settled_cash - pending_buys + same_settlement_date_sell_offsets
+ * 查詢 paper_settlements 算出新買單（預計於 S = targetSettlementDate 交割）可用的購買力。
+ *
+ * 逐交割日累積淨現金流：
+ *   C(d) = settledCash + Σ unsettled_sell[settlement_date <= d] - Σ unsettled_buy[settlement_date <= d]
+ *   available = min_{d ∈ {S} ∪ {unsettled settlement_date > S}} C(d)
  */
-export async function getAvailableCash(db: D1Database, accountId: number): Promise<number> {
-  const acc = await db.prepare('SELECT cash FROM paper_accounts WHERE id=?').bind(accountId).first<{ cash: number }>()
+export async function getAvailableCash(
+  db: D1Database,
+  accountId: number,
+  target: AvailableCashTarget,
+): Promise<number> {
+  const targetSettlementDate = 'settlementDate' in target
+    ? target.settlementDate
+    : await getSettlementDate(target.tradeDate, target.kv)
+
+  const acc = await db.prepare('SELECT cash FROM paper_accounts WHERE id=?')
+    .bind(accountId)
+    .first<{ cash: number }>()
   const settledCash = acc?.cash ?? 0
 
-  // Pending buys（尚未結算的買入金額）
-  const pendingBuys = await db.prepare(
-    'SELECT COALESCE(SUM(amount), 0) as total FROM paper_settlements WHERE account_id=? AND side=\'buy\' AND settled=0'
-  ).bind(accountId).first<{ total: number }>()
+  // Single SQL query on idx_settlements_account(account_id, settled):
+  // fold all unsettled rows with settlement_date <= S into bucket S, keeping > S buckets ordered.
+  const settled = await db.prepare(
+    `SELECT
+       CASE WHEN settlement_date <= ? THEN ? ELSE settlement_date END AS bucket_date,
+       COALESCE(SUM(CASE WHEN side = 'sell' THEN amount ELSE 0 END), 0) AS sell_total,
+       COALESCE(SUM(CASE WHEN side = 'buy' THEN amount ELSE 0 END), 0) AS buy_total
+     FROM paper_settlements
+     WHERE account_id = ? AND settled = 0
+     GROUP BY bucket_date
+     ORDER BY bucket_date ASC`,
+  ).bind(targetSettlementDate, targetSettlementDate, accountId)
+    .all<{ bucket_date: string; sell_total: number; buy_total: number }>()
 
-  // Same-settlement-date sell offsets：同一 settlement_date 的賣出可抵銷買入
-  // 找出所有 pending buy 的 settlement_dates
-  const buySettleDates = await db.prepare(
-    'SELECT DISTINCT settlement_date FROM paper_settlements WHERE account_id=? AND side=\'buy\' AND settled=0'
-  ).bind(accountId).all<{ settlement_date: string }>()
-  const buyDates = (buySettleDates?.results ?? []).map(r => r.settlement_date)
-
-  let sellOffset = 0
-  if (buyDates.length > 0) {
-    // 查同 settlement_date 的 pending sells
-    const placeholders = buyDates.map(() => '?').join(',')
-    const sellResult = await db.prepare(
-      `SELECT COALESCE(SUM(amount), 0) as total FROM paper_settlements WHERE account_id=? AND side='sell' AND settled=0 AND settlement_date IN (${placeholders})`
-    ).bind(accountId, ...buyDates).first<{ total: number }>()
-    sellOffset = sellResult?.total ?? 0
+  const netByBucket = new Map<string, number>()
+  for (const row of settled?.results ?? []) {
+    const key = row.bucket_date
+    netByBucket.set(key, (netByBucket.get(key) ?? 0) + Number(row.sell_total ?? 0) - Number(row.buy_total ?? 0))
   }
 
-  return settledCash - (pendingBuys?.total ?? 0) + sellOffset
+  for (const sim of target.simulatedSettlements ?? []) {
+    if (!Number.isFinite(sim.amount)) return NaN
+    const key = sim.settlementDate <= targetSettlementDate ? targetSettlementDate : sim.settlementDate
+    const signed = (sim.side ?? 'sell') === 'buy' ? -sim.amount : sim.amount
+    netByBucket.set(key, (netByBucket.get(key) ?? 0) + signed)
+  }
+
+  let running = settledCash + (netByBucket.get(targetSettlementDate) ?? 0)
+  let available = running
+  const futureDates = [...netByBucket.keys()].filter((d) => d > targetSettlementDate).sort()
+  for (const d of futureDates) {
+    running += netByBucket.get(d)!
+    if (running < available) available = running
+  }
+
+  return available
 }

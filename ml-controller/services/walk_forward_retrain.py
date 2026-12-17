@@ -12,12 +12,11 @@ Design
 For each walk-forward window (~12 windows for 1y data with 60d train + 30d test):
   1. Train HMM on market_env history up to window.train_end (no future leak)
      → save to GCS walk_forward/w{id}/hmm_detector.joblib
-  2. Train 5 ML models on stock data with dates in [train_start, train_end]
-     → save to GCS walk_forward/w{id}/{model}.joblib
+  2. Train active tree models on stock data with dates in [train_start, train_end]
   3. Evaluate on OOS [test_start, test_end] → per-window IC
 
-Produces per-window model bank + HMM snapshots. Downstream consumers:
-  - predict_regime_at_date(date) — real HMM replay for backtest Mode B
+Downstream consumers:
+  - predict_regime_at_date(date) — verified per-window HMM replay (fail-closed digest check)
   - Per-regime robust Optuna (#33) — uses predict_regime_at_date for minimax
   - Champion-Challenger pool (ML_POOL_ARCHITECTURE) — aggregate metrics decide
     whether to promote per-window models to production
@@ -32,6 +31,8 @@ HMM training is fast (~1 min per window on CPU, max_containers=3).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import os
 from dataclasses import dataclass, field, asdict
@@ -153,11 +154,17 @@ def _get_bucket():
         return None
 
 
-def _load_hmm_for_window(window_id: int):
-    """Load per-window HMM detector from GCS walk_forward/w{id}/.
+class WalkForwardArtifactDigestError(RuntimeError):
+    """Raised fail-closed when a walk-forward HMM artifact fails expected-digest verification."""
 
-    Caches in-process to avoid repeated downloads when replaying many dates.
+
+def _load_hmm_for_window(window_id: int):
+    """Load per-window HMM detector from GCS walk_forward/w{id}/ with fail-closed digest verification.
+
+    Caches verified detectors in-process to avoid repeated downloads when replaying many dates.
     Returns None if no snapshot exists for that window.
+    Raises WalkForwardArtifactDigestError on unregistered digest, sha256 mismatch, missing generation,
+    or Worker lookup error (never swallowed and never cached as None).
     """
     if window_id in _HMM_CACHE:
         return _HMM_CACHE[window_id]
@@ -166,25 +173,58 @@ def _load_hmm_for_window(window_id: int):
     if bucket is None:
         return None
 
+    import io
+    import joblib
+    from services import artifact_digest_registry
+
+    prefix = f"walk_forward/w{window_id}"
+    artifact_path = f"{prefix}/hmm_detector.joblib"
     try:
-        import io
-        import joblib
-        prefix = f"walk_forward/w{window_id}"
-        blob = bucket.blob(f"{prefix}/hmm_detector.joblib")
-        if not blob.exists():
-            _HMM_CACHE[window_id] = None
-            return None
-        buf = io.BytesIO()
-        blob.download_to_file(buf)
-        buf.seek(0)
-        detector = joblib.load(buf)
-        _HMM_CACHE[window_id] = detector
-        logger.info(f"[WalkForward] Loaded HMM for window {window_id} from {prefix}")
-        return detector
+        blob_meta = bucket.get_blob(artifact_path)
+    except Exception as e:
+        logger.warning(f"[WalkForward] HMM metadata lookup failed w{window_id}: {e}")
+        _HMM_CACHE[window_id] = None
+        return None
+
+    if blob_meta is None:
+        _HMM_CACHE[window_id] = None
+        return None
+
+    generation = str(getattr(blob_meta, "generation", "") or "").strip()
+    if not generation or not generation.isdigit():
+        raise WalkForwardArtifactDigestError(f"missing_generation:w{window_id}")
+
+    try:
+        pinned_blob = bucket.blob(artifact_path, generation=int(generation))
+        raw_bytes = pinned_blob.download_as_bytes()
+    except Exception as e:
+        raise WalkForwardArtifactDigestError(
+            f"pinned_download_failed:w{window_id}:{type(e).__name__}"
+        ) from e
+
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        expected_sha256 = artifact_digest_registry.expected(artifact_path, generation)
+    except Exception as e:
+        raise WalkForwardArtifactDigestError(
+            f"digest_registry_error:w{window_id}:{type(e).__name__}"
+        ) from e
+
+    if expected_sha256 is None:
+        raise WalkForwardArtifactDigestError(f"digest_not_registered:w{window_id}:gen={generation}")
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        raise WalkForwardArtifactDigestError(f"digest_mismatch:w{window_id}:gen={generation}")
+
+    try:
+        detector = joblib.load(io.BytesIO(raw_bytes))
     except Exception as e:
         logger.warning(f"[WalkForward] HMM load failed w{window_id}: {e}")
         _HMM_CACHE[window_id] = None
         return None
+
+    _HMM_CACHE[window_id] = detector
+    logger.info(f"[WalkForward] Loaded verified HMM for window {window_id} from {prefix} gen={generation}")
+    return detector
 
 
 def _index_windows(dataset: BacktestDataset,
@@ -749,38 +789,3 @@ def load_current_universal_ic() -> dict:
     except Exception as e:
         logger.warning(f"[WalkForward] load_current_universal_ic failed: {e}")
         return {}
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Per-window model loader (for Mode B backtest)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def load_model_for_window(window_id: int, model_name: str):
-    """Load a per-window model from GCS walk_forward/w{id}/.
-
-    Returns (model, metadata) or (None, None).
-    Thin wrapper around ml-service model_store API (duplicated here for
-    backtest use from ml-controller without ml-service dep).
-    """
-    bucket = _get_bucket()
-    if bucket is None:
-        return None, None
-    try:
-        import io
-        import json
-        import joblib
-        prefix = f"walk_forward/w{window_id}"
-        model_key = model_name.lower().replace(" ", "_")
-        blob = bucket.blob(f"{prefix}/{model_key}.joblib")
-        meta_blob = bucket.blob(f"{prefix}/metadata_{model_key}.json")
-        if not blob.exists() or not meta_blob.exists():
-            return None, None
-        buf = io.BytesIO()
-        blob.download_to_file(buf)
-        buf.seek(0)
-        model = joblib.load(buf)
-        metadata = json.loads(meta_blob.download_as_text())
-        return model, metadata
-    except Exception as e:
-        logger.warning(f"[WalkForward] load_model_for_window w{window_id}/{model_name}: {e}")
-        return None, None

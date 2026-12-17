@@ -17,7 +17,7 @@ import { classifySchedulerSummary } from './schedulerRunLogger'
 
 const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
-  'strategy-evidence-metric-backfill','model-ic-rolling','artifact-auto-promotion','s12-replay-backfill',
+  'strategy-evidence-metric-backfill','model-ic-rolling','signal-strength-buckets','artifact-auto-promotion','s12-replay-backfill',
   'paper-intraday-cache-clear','adapt','paper-active-postmarket',
   'ga-shadow-daily','strategy-learning']
 

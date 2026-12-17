@@ -22,6 +22,8 @@ export type MonitoringEnv = AuthEnv & {
   MEMO?: Memo
   /** Read-only fine-grained GitHub token (Actions, Metadata: read) for /v1/cicd/status; Wei sets it. Never returned. */
   GITHUB_ACTIONS_TOKEN?: string
+  /** Optional read-only token for controller GET /deploy/consistency (header X-Monitoring-Read-Token). Never returned. */
+  MONITORING_CONTROLLER_READ_TOKEN?: string
   /** [version_metadata]: tag = the source SHA the deploy script tags the version with. */
   CF_VERSION_METADATA?: { id: string; tag?: string; timestamp: string }
 }

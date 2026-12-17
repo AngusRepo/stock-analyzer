@@ -197,7 +197,7 @@ jobs:
         run: |
           set -e
           for attempt in $(seq 1 6); do
-            flag="$(curl --max-time 20 -fsS -H 'Cache-Control: no-cache' "https://stockvision-worker.angus-solo-dev.workers.dev/api/health?t=${GITHUB_RUN_ID}-rc-${attempt}" | jq -r 'if .provenance.sourceSha == env.GITHUB_SHA then (.riskConfigNeedsRepair | tostring) else "stale" end' || true)"
+            flag="$(curl --max-time 20 -fsS -H 'Cache-Control: no-cache' "https://stockvision-worker.angus-solo-dev.workers.dev/api/health?t=${GITHUB_RUN_ID}-rc-${attempt}" | jq -r 'if .provenance.sourceSha != env.GITHUB_SHA then "stale" elif .riskConfigNeedsRepair == false then "false" else (.riskConfigNeedsRepair | tojson) end' || true)"
             echo "verify-worker-risk-config attempt ${attempt}/6: riskConfigNeedsRepair=${flag:-<empty>}"
             [ "$flag" = false ] && { echo "risk config needs no repair"; exit 0; }
             sleep 10

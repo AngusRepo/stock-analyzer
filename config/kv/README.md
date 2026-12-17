@@ -29,3 +29,20 @@ API, or a restore of an old GCS version) has no such guard, so:
    - Public `GET /api/health?t=<anything>`: `riskConfigNeedsRepair: false`.
 3. If either readback is still `true` after the cache window, put the previous complete version back from
    GCS, the same way as an unexpected drift (Wei go).
+
+### `activate_l4_policy` rollback to a version without the KV-owned fields
+
+`tools/activate_l4_policy.py` refuses a rollback whose `rollback_risk_config` lacks a KV-owned field, before
+its first receipt and PUT (nothing half-written). The 2026-12-16 ng3 chain (`chain[0].rollback_risk_config`,
+taken before the seven #256 portfolio fields were seeded) is such a version: `activate --to source` on it is
+refused by design, because writing it would stop new buys. To undo a policy change on that chain, roll back
+only the changed values (re-activate the earlier policy grant on a chain admitted after #736), never restore
+the pre-seed value. Every chain admitted after #736 snapshots the current, complete KV as its rollback value;
+after each new-grant, read back `chain[0].rollback_risk_config` with
+`python3 tools/risk_config_owned_fields.py check <file>` (`"complete": true`).
+
+### Adding a KV-owned field
+
+A new KV-owned field has no program default, so the Worker CD `Verify Worker risk config` step turns red until
+the field is in KV. Seed it first (activation link or `push-defaults` with the value supplied), read back
+`needsRepair: false`, then merge the code that requires it.

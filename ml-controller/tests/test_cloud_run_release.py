@@ -1,3 +1,4 @@
+import os
 import json
 
 import pytest
@@ -216,8 +217,14 @@ def test_worker_only_release_runs_the_risk_config_gate():
     # The jq filter passes only false from a Worker that reports this commit (jq ships on the runners).
     import shutil
     jq = run.split("jq -r '")[1].split("'")[0]
-    for body, expected in [] if shutil.which('jq') is None else ((dict(riskConfigNeedsRepair=False), 'false'), (dict(riskConfigNeedsRepair=True), 'true'),
-                           ({}, 'null'), (dict(riskConfigNeedsRepair=False, sha='old'), 'stale')):
+    if shutil.which('jq') is None:
+        # CI runners ship jq; a missing jq there must fail loudly, not skip the filter check.
+        assert not os.environ.get('CI'), 'jq missing on CI: the risk-config jq filter went unchecked'
+        pytest.skip('jq not installed locally')
+    # Only the JSON boolean false passes: the string "false", null, a missing field or a stale SHA must not.
+    for body, expected in ((dict(riskConfigNeedsRepair=False), 'false'), (dict(riskConfigNeedsRepair=True), 'true'),
+                           (dict(riskConfigNeedsRepair='false'), '"false"'), ({}, 'null'),
+                           (dict(riskConfigNeedsRepair=False, sha='old'), 'stale')):
         payload = {'provenance': {'sourceSha': body.pop('sha', 'abc')}, **body}
         result = subprocess.run([shutil.which('jq'), '-r', jq], input=json.dumps(payload), capture_output=True, text=True,
                                 env={'GITHUB_SHA': 'abc'}, check=True)

@@ -743,6 +743,93 @@ def market_d1_batch_execute(
     )
 
 
+STOCK_ID_VALIDATED_WIDE_LANES = frozenset(("chip_diversity",))
+
+
+def normalize_wide_stock_id_columns(
+    frame: pd.DataFrame,
+    *,
+    lane: str,
+    field: str,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Normalize and strictly validate stock_id column headers on security-keyed FinLab wide frames.
+
+    - Strips trailing security names (`"00400A 主動國泰動能高息"` -> `"00400A"`) and merges non-conflicting duplicates.
+    - Fails closed (raises `CanonicalStockIdError` + emits alert) on any active column with an invalid
+      stock_id or conflicting duplicate values.
+    """
+    from services.finlab_canonical_materializer import (
+        CanonicalStockIdError,
+        _alert_invalid_stock_id,
+        parse_canonical_wide_stock_id,
+    )
+
+    if frame.empty or frame.shape[1] == 0:
+        return frame, []
+    allow_margin_total = lane == "chip_diversity"
+    active_cols = [col for col in frame.columns if frame[col].notna().any()]
+    if not active_cols:
+        return frame, []
+
+    invalid_cols: list[str] = []
+    stripped_cols: list[str] = []
+    target_groups: dict[str, list[Any]] = {}
+    passthrough_empty: list[Any] = [col for col in frame.columns if col not in set(active_cols)]
+
+    for col in active_cols:
+        try:
+            clean_id, stripped = parse_canonical_wide_stock_id(
+                col,
+                field=field,
+                allow_margin_total_market_keys=allow_margin_total,
+            )
+        except CanonicalStockIdError:
+            invalid_cols.append(str(col))
+            continue
+        if stripped:
+            stripped_cols.append(str(col))
+        target_groups.setdefault(clean_id, []).append(col)
+
+    if invalid_cols:
+        samples = sorted(invalid_cols)[:10]
+        detail = f"finlab_canonical_invalid_stock_id:lane={lane}:field={field}:count={len(invalid_cols)}:samples={samples}"
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id", detail)
+        raise CanonicalStockIdError(detail, field=field, invalid_samples=samples, invalid_count=len(invalid_cols))
+
+    if not stripped_cols and all(len(cols) == 1 and str(cols[0]) == clean for clean, cols in target_groups.items()):
+        return frame, []
+
+    merged_series: dict[str, pd.Series] = {}
+    for clean_id, cols in target_groups.items():
+        if len(cols) == 1:
+            merged_series[clean_id] = frame[cols[0]]
+            continue
+        combined = frame[cols[0]].copy()
+        for dup_col in cols[1:]:
+            other = frame[dup_col]
+            both_valid = combined.notna() & other.notna()
+            if both_valid.any():
+                lhs = pd.to_numeric(combined[both_valid], errors="coerce")
+                rhs = pd.to_numeric(other[both_valid], errors="coerce")
+                diff_mask = (lhs - rhs).abs() > 1e-9
+                if diff_mask.any() or (lhs.isna() != rhs.isna()).any():
+                    detail = f"finlab_canonical_duplicate_stock_id_conflict:lane={lane}:field={field}:stock_id={clean_id}:raw_cols={cols}"
+                    _alert_invalid_stock_id("finlab_canonical_duplicate_stock_id_conflict", detail)
+                    raise CanonicalStockIdError(detail, field=field, invalid_samples=[clean_id], invalid_count=1)
+            combined = combined.combine_first(other)
+        merged_series[clean_id] = combined
+
+    for col in passthrough_empty:
+        col_str = str(col).strip()
+        if col_str not in merged_series:
+            merged_series[col_str] = frame[col]
+
+    out = pd.DataFrame(merged_series, index=frame.index)
+    out.index.name = frame.index.name
+    out.attrs = dict(getattr(frame, "attrs", {}) or {})
+    return out, sorted(stripped_cols)
+
+
 def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(df).copy()
     out.index = pd.to_datetime(out.index, errors="coerce")
@@ -2870,8 +2957,25 @@ def materialize_specs(
                         start_date=start,
                         end_date=source_end_date,
                     )
+                    normalized_stock_id_headers: list[str] = []
+                    if spec.lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                        frame, normalized_stock_id_headers = normalize_wide_stock_id_columns(
+                            frame,
+                            lane=spec.lane,
+                            field=field,
+                        )
+                        if normalized_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING normalized {len(normalized_stock_id_headers)} stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={normalized_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 except Exception as exc:
-                    status = source_key_status_for_exception(exc)
+                    from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                    is_invalid_stock_id = isinstance(exc, CanonicalStockIdError)
+                    status = "invalid_stock_id_format" if is_invalid_stock_id else source_key_status_for_exception(exc)
                     source_key_reports.append(source_key_report_row(
                         run_id=run_dir.name,
                         generated_at=generated_at,
@@ -2881,8 +2985,29 @@ def materialize_specs(
                         api_key=api_key_name,
                         status=status,
                         error=exc,
-                        metadata={"kind": spec.kind},
+                        metadata={
+                            "kind": spec.kind,
+                            **(
+                                {
+                                    "invalid_stock_id_count": exc.invalid_count,
+                                    "invalid_stock_id_samples": exc.invalid_samples[:10],
+                                }
+                                if is_invalid_stock_id
+                                else {}
+                            ),
+                        },
                     ))
+                    if is_invalid_stock_id:
+                        source_key_blockers.append({
+                            "lane": spec.lane,
+                            "field": field,
+                            "api_key": api_key_name,
+                            "kind": spec.kind,
+                            "reason": "invalid_stock_id_format",
+                            "error": str(exc),
+                            "invalid_count": exc.invalid_count,
+                            "invalid_samples": exc.invalid_samples[:10],
+                        })
                     if sealed_source is not None or status == "quota_blocked":
                         raise
                     continue
@@ -2915,6 +3040,16 @@ def materialize_specs(
                         "kind": spec.kind,
                         "shape": list(frame.shape),
                         "availability_proof": frame.attrs.get("financial_availability_proof"),
+                        **(
+                            {
+                                "normalized_stock_id_headers": {
+                                    "count": len(normalized_stock_id_headers),
+                                    "samples": normalized_stock_id_headers[:10],
+                                }
+                            }
+                            if normalized_stock_id_headers
+                            else {}
+                        ),
                         "date_alignment": (
                             "deadline_and_vendor_disclosure_next_session"
                             if api_key_name.startswith(PIT_DEADLINE_NAMESPACES)

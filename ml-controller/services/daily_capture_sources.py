@@ -77,6 +77,40 @@ def _send_chip_reconcile_alert(context: str, message: str) -> bool:
         return False
 
 
+def _full_capture_present_ordinary_symbols(bucket, *, price_capture: dict, decision_date: str) -> list[str] | None:
+    """Read ordinary symbols with non-null foreign_net or trust_net on decision_date from the full-market parquet."""
+    try:
+        import io
+        import polars as pl
+        manifest_path = str((price_capture or {}).get("capture_manifest_path") or "")
+        if "/daily_price_full_vintage/" not in manifest_path:
+            return None
+        root = manifest_path.rsplit("/daily_price_full_vintage/", 1)[0] + "/chip_diversity_full_vintage"
+        present: set[str] = set()
+        for field in ("foreign_net", "trust_net"):
+            raw = bucket.blob(f"{root}/{field}.parquet").download_as_bytes()
+            wide = pl.read_parquet(io.BytesIO(raw)).with_columns(pl.col("date").cast(pl.String).str.slice(0, 10))
+            day_df = wide.filter(pl.col("date") == decision_date)
+            if day_df.is_empty():
+                continue
+            row = day_df.row(0, named=True)
+            for col, val in row.items():
+                if col == "date" or val is None:
+                    continue
+                try:
+                    if not math.isfinite(float(val)):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                sym = str(col).strip()
+                if _is_ordinary_stock_symbol(sym):
+                    present.add(sym)
+        return sorted(present)
+    except Exception as exc:
+        logger.warning("[daily-capture-chip-reconcile] full capture symbol set read skipped for %s: %s", decision_date, exc)
+        return None
+
+
 def reconcile_daily_capture_chips(
     *,
     chips: dict,
@@ -84,16 +118,20 @@ def reconcile_daily_capture_chips(
     stocks: list[dict],
     decision_date: str,
     receipt: dict | None,
+    full_capture_present_symbols: list[str] | None = None,
     alert_fn=None,
 ) -> dict:
-    """Board #38 PR-B: reconcile daily GCS institutional capture against chip_institutional_reconcile_v1.
+    """Board #38 PR-B: read-only reconcile check on daily GCS institutional capture against Worker ops receipt.
 
-    Per Wei's finalized policy:
-    - Legitimate zero institutional trade (`official_absent`): fill 0.0 with institutional_source='official_absent'.
-    - Suspended / non-traded (`volume <= 0` or no price row on decision_date): preserve vendor null (mask).
-    - Reconcile-excluded or capture-dropped stocks: NEVER fail whole ml-predict; exclude ONLY those stocks
-      from today's L3 serving and emit warning + Discord alert listing exact stock_ids.
-    - Official unreconciled day (`status == 'unreconciled'`): emit warning + Discord alert and proceed.
+    Per Wei's finalized policy & SA定案:
+    - NEVER mutates L3 serving chip values (preserves vendor nulls per training_price_capture contract;
+      L3 feature definition fix is scheduled for January monthly retrain with #674).
+    - Records `official_absent_observed` as evidence only.
+    - Suspended / non-traded (`volume <= 0` or no price row on decision_date): preserved untouched (not excluded).
+    - Reconcile-excluded, capture-missing, or capture-extra-vs-official_absent stocks: NEVER fail whole
+      ml-predict; exclude ONLY those stocks from today's L3 serving and emit warning + Discord alert listing stock_ids.
+    - Never silent: `receipt_unavailable`, `retrying`, `unreconciled`, and `capture_sha256 != canonical_sha256`
+      all emit warning + Discord alert and proceed.
     """
     send_alert = alert_fn or _send_chip_reconcile_alert
 
@@ -116,17 +154,26 @@ def reconcile_daily_capture_chips(
                     return False
         return False
 
-    capture_present = []
-    for s in stocks:
-        sym = str(s.get("symbol") or "").strip()
-        if not _is_ordinary_stock_symbol(sym):
-            continue
-        row = _day_row(sym)
-        if row is not None and (row.get("foreign_net") is not None or row.get("trust_net") is not None):
-            capture_present.append(sym)
+    if full_capture_present_symbols is not None:
+        capture_present = [s for s in full_capture_present_symbols if _is_ordinary_stock_symbol(s)]
+    else:
+        capture_present = []
+        for s in stocks:
+            sym = str(s.get("symbol") or "").strip()
+            if not _is_ordinary_stock_symbol(sym):
+                continue
+            row = _day_row(sym)
+            if row is not None and (row.get("foreign_net") is not None or row.get("trust_net") is not None):
+                capture_present.append(sym)
     capture_sha256 = _sha256_symbol_set(capture_present)
 
     if not isinstance(receipt, dict):
+        msg = (
+            f"daily-capture chip reconcile for {decision_date}: Worker reconcile receipt unavailable "
+            "(missing ops observability_events row or D1 lookup unavailable); proceeding without failing ml-predict"
+        )
+        logger.warning("[daily-capture-chip-reconcile] %s", msg)
+        send_alert("daily-capture-chip-reconcile", msg)
         return {
             "schema_version": "daily-capture-chip-reconcile-v1",
             "decision_date": decision_date,
@@ -134,11 +181,13 @@ def reconcile_daily_capture_chips(
             "capture_sha256": capture_sha256,
             "official_sha256": "",
             "canonical_sha256": "",
-            "official_absent_applied": [],
+            "sha256_mismatch": False,
+            "official_absent_observed": [],
             "excluded_symbols": [],
             "capture_missing_symbols": [],
+            "capture_extra_symbols": [],
             "receipt_excluded_symbols": [],
-            "alert_sent": False,
+            "alert_sent": True,
         }
 
     receipt_status = str(receipt.get("status") or "").strip().lower()
@@ -151,30 +200,35 @@ def reconcile_daily_capture_chips(
         _parse_symbol_list(receipt.get("excluded_symbols") or receipt.get("excluded_symbols_json"))
     )
 
-    if receipt_status == "unreconciled":
-        msg = (
-            f"daily-capture chip reconcile for {decision_date}: Worker marked day unreconciled "
-            "(official TWSE/TPEx unavailable); proceeding without failing ml-predict"
+    if receipt_status in ("unreconciled", "retrying"):
+        reason = (
+            "Worker marked day unreconciled (official TWSE/TPEx unavailable)"
+            if receipt_status == "unreconciled"
+            else "Worker reconcile receipt still in retrying state (evening chain did not finish reconcile)"
         )
+        msg = f"daily-capture chip reconcile for {decision_date}: {reason}; proceeding without failing ml-predict"
         logger.warning("[daily-capture-chip-reconcile] %s", msg)
         send_alert("daily-capture-chip-reconcile", msg)
         return {
             "schema_version": "daily-capture-chip-reconcile-v1",
             "decision_date": decision_date,
-            "status": "unreconciled",
+            "status": receipt_status,
             "capture_sha256": capture_sha256,
             "official_sha256": official_sha256,
             "canonical_sha256": canonical_sha256,
-            "official_absent_applied": [],
+            "sha256_mismatch": bool(canonical_sha256) and (capture_sha256 != canonical_sha256),
+            "official_absent_observed": [],
             "excluded_symbols": [],
             "capture_missing_symbols": [],
+            "capture_extra_symbols": [],
             "receipt_excluded_symbols": [],
             "alert_sent": True,
         }
 
-    official_absent_applied: list[str] = []
+    official_absent_observed: list[str] = []
     excluded_from_receipt: list[str] = []
     capture_missing: list[str] = []
+    capture_extra: list[str] = []
 
     for s in stocks:
         sym = str(s.get("symbol") or "").strip()
@@ -190,13 +244,12 @@ def reconcile_daily_capture_chips(
             continue
 
         if sym in official_absent and traded:
-            if row is not None and not has_inst:
-                row["foreign_net"] = 0.0
-                row["trust_net"] = 0.0
-                if row.get("dealer_net") is None:
-                    row["dealer_net"] = 0.0
-                row["institutional_source"] = "official_absent"
-                official_absent_applied.append(sym)
+            if has_inst:
+                # Reverse mismatch (N3): capture has institutional values while Worker/official marked official_absent.
+                capture_extra.append(sym)
+            else:
+                # Read-only evidence only (N1): NEVER mutate chips[sym] vendor nulls before Jan retrain.
+                official_absent_observed.append(sym)
             continue
 
         if (
@@ -207,14 +260,22 @@ def reconcile_daily_capture_chips(
         ):
             capture_missing.append(sym)
 
-    excluded_symbols = sorted(set(excluded_from_receipt) | set(capture_missing))
+    excluded_symbols = sorted(set(excluded_from_receipt) | set(capture_missing) | set(capture_extra))
+    sha256_mismatch = bool(canonical_sha256) and (capture_sha256 != canonical_sha256)
     alert_sent = False
-    if excluded_symbols:
-        msg = (
-            f"daily-capture chip reconcile for {decision_date}: excluding {len(excluded_symbols)} stock(s) "
-            f"from L3 serving (ml-predict continues): stock_ids=[{','.join(excluded_symbols)}] "
-            f"(receipt_excluded={len(excluded_from_receipt)}, capture_missing={len(capture_missing)})"
-        )
+    if excluded_symbols or sha256_mismatch:
+        parts = []
+        if excluded_symbols:
+            parts.append(
+                f"excluding {len(excluded_symbols)} stock(s) from L3 serving (ml-predict continues): "
+                f"stock_ids=[{','.join(excluded_symbols)}] "
+                f"(receipt_excluded={len(excluded_from_receipt)}, capture_missing={len(capture_missing)}, capture_extra={len(capture_extra)})"
+            )
+        if sha256_mismatch:
+            parts.append(
+                f"symbol-set sha256 mismatch (capture={capture_sha256[:12]} != canonical={canonical_sha256[:12]})"
+            )
+        msg = f"daily-capture chip reconcile for {decision_date}: " + "; ".join(parts)
         logger.warning("[daily-capture-chip-reconcile] %s", msg)
         send_alert("daily-capture-chip-reconcile", msg)
         alert_sent = True
@@ -227,9 +288,11 @@ def reconcile_daily_capture_chips(
         "capture_sha256": capture_sha256,
         "official_sha256": official_sha256,
         "canonical_sha256": canonical_sha256,
-        "official_absent_applied": sorted(official_absent_applied),
+        "sha256_mismatch": sha256_mismatch,
+        "official_absent_observed": sorted(official_absent_observed),
         "excluded_symbols": excluded_symbols,
         "capture_missing_symbols": sorted(capture_missing),
+        "capture_extra_symbols": sorted(capture_extra),
         "receipt_excluded_symbols": sorted(excluded_from_receipt),
         "alert_sent": alert_sent,
     }
@@ -329,12 +392,18 @@ def bind_daily_capture_sources(packet, *, capture_source, decision_date, bucket=
     chips,institutional=load_training_institutional_capture(bucket,price_capture=price,run_date=decision_date,
         stock_rows=stocks,prices_map=prices,prior_chips=raw["chips_by_sym"])
     resolved_reconcile_receipt = reconcile_receipt if reconcile_receipt is not None else _fetch_ops_chip_reconcile_row(decision_date)
+    full_capture_present = (
+        _full_capture_present_ordinary_symbols(bucket, price_capture=price, decision_date=decision_date)
+        if isinstance(resolved_reconcile_receipt, dict) and resolved_reconcile_receipt.get("canonical_sha256")
+        else None
+    )
     chip_reconcile = reconcile_daily_capture_chips(
         chips=chips,
         prices_by_id=prices,
         stocks=stocks,
         decision_date=decision_date,
         receipt=resolved_reconcile_receipt,
+        full_capture_present_symbols=full_capture_present,
     )
     prior={sid:(misc.get("per_stock_ts") or {}) for sid,misc in raw["misc_by_id"].items()}
     dated,cap=load_training_market_cap_capture(bucket,price_capture=price,stock_rows=stocks,prices_map=prices,prior_ts=prior)

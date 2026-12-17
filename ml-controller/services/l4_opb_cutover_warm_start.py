@@ -54,6 +54,7 @@ _SEQUENCE_MANIFEST_FAMILIES = {
     'PatchTST': 'PatchTST_result',
     'iTransformer': 'iTransformer_result',
 }
+_NF_MANIFEST_FAMILIES = frozenset({'PatchTST', 'iTransformer'})
 
 
 def _is_iso_date(value) -> bool:
@@ -65,7 +66,13 @@ def _is_iso_date(value) -> bool:
         return False
 
 
-def _family_split_label_known_max(split, *, allow_sequence_purged_method: bool = False) -> str | None:
+def _family_split_label_known_max(
+    split,
+    *,
+    allow_sequence_purged_method: bool = False,
+    horizon: int = 5,
+    require_nf_complete_horizon: bool = False,
+) -> str | None:
     """Return attested ISO label_known_max from a family split metadata dict, or None (fail-closed)."""
     if not isinstance(split, dict):
         return None
@@ -78,21 +85,25 @@ def _family_split_label_known_max(split, *, allow_sequence_purged_method: bool =
     if purge_method is not None:
         return known if purge_method == 'actual_label_known_date' else None
     if allow_sequence_purged_method:
+        purge_horizon = split.get('purge_horizon')
+        nf_ok = (not require_nf_complete_horizon) or (split.get('nf_require_complete_horizon') is True)
         if (split.get('method') == 'outer_train_fixed_dense_test_purged_rank_ic'
                 and split.get('refit_inside_test') is False
-                and isinstance(split.get('purge_horizon'), int)
-                and split.get('purge_horizon') >= 1):
+                and type(purge_horizon) is int
+                and purge_horizon == int(horizon)
+                and nf_ok):
             return known
     return None
 
 
-def extract_window_label_known_max(window: dict, *, model_set=None) -> str | None:
+def extract_window_label_known_max(window: dict, *, model_set=None, horizon: int = 5) -> str | None:
     """Extract max(family train_label_known_max) for one OOF manifest window, or None (fail-closed).
 
     Cross-sectional families require `purge_method == 'actual_label_known_date'` and ISO
     `train_label_known_max`. Sequence/NF families (TimeXer/PatchTST/iTransformer) accept either
     that exact `purge_method` or their purged outer-train attestation (`refit_inside_test=False`,
-    `purge_horizon>=1`, `method='outer_train_fixed_dense_test_purged_rank_ic'`). Any missing or
+    `purge_horizon == horizon`, `method='outer_train_fixed_dense_test_purged_rank_ic'`, plus
+    `nf_require_complete_horizon=True` for NF families PatchTST/iTransformer). Any missing or
     non-conforming family returns None so `fold_trained_before` falls back to `train_end + horizon`.
     """
     if not isinstance(window, dict):
@@ -104,7 +115,7 @@ def extract_window_label_known_max(window: dict, *, model_set=None) -> str | Non
             return None
         dates = []
         for meta in fams.values():
-            known = _family_split_label_known_max(meta, allow_sequence_purged_method=False)
+            known = _family_split_label_known_max(meta, allow_sequence_purged_method=False, horizon=horizon)
             if known is None:
                 return None
             dates.append(known)
@@ -125,7 +136,7 @@ def extract_window_label_known_max(window: dict, *, model_set=None) -> str | Non
             else:
                 split = ((res.get('oof_artifact') or {}).get('split_metadata')
                          or (res.get('metadata') or {}).get('validation_split'))
-            known = _family_split_label_known_max(split, allow_sequence_purged_method=False)
+            known = _family_split_label_known_max(split, allow_sequence_purged_method=False, horizon=horizon)
             if known is None:
                 return None
             dates.append(known)
@@ -134,7 +145,12 @@ def extract_window_label_known_max(window: dict, *, model_set=None) -> str | Non
             if not isinstance(res, dict):
                 return None
             split = (res.get('oof_artifact') or {}).get('split_metadata')
-            known = _family_split_label_known_max(split, allow_sequence_purged_method=True)
+            known = _family_split_label_known_max(
+                split,
+                allow_sequence_purged_method=True,
+                horizon=horizon,
+                require_nf_complete_horizon=(name in _NF_MANIFEST_FAMILIES),
+            )
             if known is None:
                 return None
             dates.append(known)
@@ -755,10 +771,11 @@ def load_warm_inputs(bundle, *, bucket, ops_query):
     checks_fold_max = (_load_verified_oof_checks_fold_max(bundle, manifest, roster_models, bucket=bucket)
                        if has_challengers else None)
     model_set = manifest.get('model_set')
+    horizon = int(table['horizon'])
     windows = {}
     for w in manifest['windows']:
         fid = f"w{w['window_id']}"
-        manifest_known = extract_window_label_known_max(w, model_set=model_set)
+        manifest_known = extract_window_label_known_max(w, model_set=model_set, horizon=horizon)
         if manifest_known is not None and has_challengers:
             challenger_known = (checks_fold_max or {}).get(fid)
             actual_known = max(manifest_known, challenger_known) if _is_iso_date(challenger_known) else None
@@ -865,36 +882,89 @@ def live_bundle(ensemble, *, bucket):
 
 
 def _cutover_plan_with_digests(paper_query, l3_identity, *, through, scan_days, cover_days=None):
-    """Like cutover_plan, also returning per-day frozen plan digest (same indexed query, no scan)."""
-    import hashlib
+    """Like cutover_plan, also returning earliest-plan digests & plan_ids without transferring full payload_json."""
     import json
     rows = paper_query(
-        "SELECT signal_date,plan_id,allocation_snapshot_id,payload_json,"
-        "json_extract(payload_json,'$.l3_identity') AS l3 FROM l4_portfolio_plans_v1 "
-        "WHERE account_id=1 AND activated=1 AND signal_date<=? ORDER BY signal_date DESC LIMIT ?",
+        "SELECT signal_date,plan_id,allocation_snapshot_id,"
+        "json_extract(payload_json,'$.l3_identity') AS l3,"
+        "json_extract(payload_json,'$.opb.decision_inputs_digest') AS decision_inputs_digest "
+        "FROM l4_portfolio_plans_v1 "
+        "WHERE account_id=1 AND activated=1 AND signal_date<=? "
+        "ORDER BY signal_date DESC, created_at ASC, plan_id ASC LIMIT ?",
         [through, scan_days * _PLANS_PER_DAY],
     )
     by_day = {}
     plan_digests = {}
+    plan_ids = {}
     for row in rows:
         day = str(row['signal_date'])
         l3 = row['l3']
         by_day.setdefault(day, []).append(json.loads(l3) if isinstance(l3, str) else l3)
+        # ORDER BY created_at ASC, plan_id ASC puts the earliest activated plan first per day
+        # (aligned with replay's first_formal_plan).
         if day not in plan_digests:
+            pid = str(row.get('plan_id') or '')
+            plan_ids[day] = pid
             plan_digests[day] = checksum({
-                'plan_id': str(row.get('plan_id') or ''),
+                'plan_id': pid,
                 'allocation_snapshot_id': str(row.get('allocation_snapshot_id') or ''),
-                'payload_sha256': hashlib.sha256(str(row.get('payload_json') or '').encode('utf-8')).hexdigest(),
+                'decision_inputs_digest': str(row.get('decision_inputs_digest') or ''),
             })
     days = sorted(by_day, reverse=True)
     live_run = 0
     while live_run < len(days) and all(l3 == l3_identity for l3 in by_day[days[live_run]]):
         live_run += 1
     if days and (live_run >= (scan_days if cover_days is None else cover_days) or live_run == len(days)):
-        return None, [], False, {}
+        return None, [], False, {}, {}
     cutover = days[live_run - 1] if live_run else through
     old_days = [d for d in days[live_run:] if all(l3 != l3_identity for l3 in by_day[d])]
-    return cutover, old_days, not live_run, plan_digests
+    return cutover, old_days, not live_run, plan_digests, plan_ids
+
+
+def _load_plan_target_symbols(paper_query, plan_id: str) -> list[str]:
+    """Read target symbol keys for one formal plan via json_each (PK seek on plan_id, no full payload transfer)."""
+    if not plan_id:
+        return []
+    rows = paper_query(
+        "SELECT je.key AS symbol FROM l4_portfolio_plans_v1 p, json_each(p.payload_json, '$.targets') je "
+        "WHERE p.plan_id=?",
+        [plan_id],
+    )
+    return sorted({str(r['symbol']) for r in rows if r.get('symbol')})
+
+
+def _recompute_day_risk_checksum(live, *, day: str, plan_id: str, clients) -> str | None:
+    """Recompute live canonical risk evidence checksum for a previously failed day on the real path.
+
+    Returns the exact checksum `rebuild_five_session_risk_evidence` produces (`evidence['checksum']`
+    when covariance succeeds, or `packet['checksum']` when `measured_five_session_covariance` rejects
+    deterministically), or None if target symbols are unavailable (fail-open to recompute). Transient
+    D1/transport errors propagate so callers keep the day retryable rather than silently skipping it.
+    """
+    from services.l4_opb_selection import market_proxy
+    sealed = live.get('sealedExecution') if isinstance(live.get('sealedExecution'), dict) else {}
+    if not sealed.get('require_matched_risk_horizon'):
+        return None
+    symbols = _load_plan_target_symbols(clients['paper'].query, plan_id)
+    if not symbols:
+        return None
+    lookback = int((live.get('constraints') or {}).get('return_history_lookback_sessions', 252))
+    min_windows = int(sealed['minimum_covariance_windows'])
+    try:
+        _, evidence = rebuild_five_session_risk_evidence(
+            clients['market'].query,
+            symbols,
+            day=day,
+            lookback=lookback,
+            minimum_windows=min_windows,
+            proxy=market_proxy(live),
+        )
+        return str(evidence['checksum'])
+    except Exception as exc:
+        if _is_transient_warm_error(exc):
+            raise
+        cs = getattr(exc, 'warm_risk_evidence_checksum', None)
+        return str(cs) if cs else None
 
 
 def cutover_plan(paper_query, l3_identity, *, through, scan_days, cover_days=None):
@@ -1084,15 +1154,15 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     context = context_identity(live, l3)
     digests = {d for _, d in _arms(live)}
     cover_days = live['opb']['reward_window_observations'] + HORIZON_SESSIONS
-    cutover, old_days, provisional, plan_digests = _cutover_plan_with_digests(
+    cutover, old_days, provisional, plan_digests, plan_ids = _cutover_plan_with_digests(
         clients['paper'].query, l3, through=through,
         scan_days=cover_days + WARM_CANDIDATE_FACTOR * wanted,
         cover_days=cover_days,
     )
     receipt = {'context_identity': context, 'cutover_signal_date': cutover, 'cutover_provisional': provisional,
                'max_observations': wanted, 'booked_days': 0, 'progress': 0, 'risk_source': WARM_RISK_SOURCE,
-               'deferred_dates': [], 'failed_dates': [], 'rejected_dates': [], 'pending_dates': [],
-               'membership_match_dates': []}
+               'risk_evidence_checksums': {}, 'deferred_dates': [], 'failed_dates': [], 'rejected_dates': [],
+               'pending_dates': [], 'membership_match_dates': []}
     if cutover is None:
         return {**receipt, 'status': 'skipped', 'reason': 'live_evidence_covers_window'}
     candidates = old_days[:WARM_CANDIDATE_FACTOR * wanted]
@@ -1137,6 +1207,7 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     slots = booked = progress = spent = 0
     prior_rejected_terminal = 0
     results, deferred, failed, rejected, pending, membership_match = {}, [], [], [], [], []
+    risk_evidence_checksums: dict[str, str] = {}
     # The newest `wanted` candidates that can still book hold the slots (selection reads the
     # newest max_observations warm days). A booked day or one that may still book (retry)
     # keeps its slot; a terminal or pending outcome hands it to the next older candidate.
@@ -1202,12 +1273,31 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
             day_fold_known = _day_fold_label_known(inputs, day)
             # Check whether this day already settled terminally for the EXACT current input fingerprint.
             # Legacy rows (missing input_fingerprint or non-canonical risk_source) have a different
-            # fingerprint and recompute automatically once C1/C3/C4 deploy.
+            # fingerprint and recompute automatically once C1/C3/C4 deploy. On the real path
+            # (risk_checksum=None), previously risk-evaluated days recompute their live canonical risk
+            # checksum from D1 so a later price backfill automatically breaks the fingerprint match.
             probe_risk_cs = None
             if risk_checksum is not None:
                 probe_risk_cs = str(risk_checksum(day))
-            elif qdetail.get('risk_source') == WARM_RISK_SOURCE and qdetail.get('risk_evidence_checksum'):
-                probe_risk_cs = str(qdetail['risk_evidence_checksum'])
+            elif qrow is not None and stored_fp and qdetail.get('risk_source') == WARM_RISK_SOURCE:
+                stored_risk_cs = qdetail.get('risk_evidence_checksum')
+                if stored_risk_cs in ('not_computed', 'pending'):
+                    probe_risk_cs = str(stored_risk_cs)
+                elif stored_risk_cs and stored_risk_cs != 'hold_status':
+                    if (live.get('sealedExecution') or {}).get('require_matched_risk_horizon'):
+                        try:
+                            probe_risk_cs = _recompute_day_risk_checksum(
+                                live, day=day, plan_id=plan_ids.get(day, ''), clients=clients,
+                            )
+                        except Exception as exc:
+                            logger.exception('[L4 OPB warm start] %s live risk checksum probe failed', day)
+                            results[day] = {'status': 'failed', 'error_type': type(exc).__name__,
+                                            'reason': str(exc)[:200]}
+                            slots += 1
+                            failed.append(day)
+                            continue
+                    else:
+                        probe_risk_cs = str(stored_risk_cs)
             expected_fp = (warm_input_fingerprint(
                 context_identity=context, frozen_plan_digest=plan_digest,
                 risk_evidence_checksum=probe_risk_cs, fold_label_known=day_fold_known,
@@ -1276,6 +1366,9 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
                           'risk_evidence_checksum': actual_risk_cs, 'risk_source': actual_risk_source,
                           'fold_label_known': day_fold_known}
         results[day] = result
+        day_risk_cs = detail.get('risk_evidence_checksum') if isinstance(detail, dict) else None
+        if day_risk_cs and day_risk_cs not in ('not_computed', 'hold_status', 'pending'):
+            risk_evidence_checksums[day] = str(day_risk_cs)
         if result.get('status') == 'materialized':
             progress += int(result.get('rows') or 0)
             if result.get('pool_proof') == 'membership_match':
@@ -1315,6 +1408,7 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     receipt['rejected_total'] = prior_rejected_terminal + len(rejected)
     return {**receipt, 'status': 'failed' if setup_error else 'ok',
             **({'reason': setup_error} if setup_error else {}), 'booked_days': booked, 'progress': progress,
+            'risk_evidence_checksums': {d: risk_evidence_checksums[d] for d in sorted(risk_evidence_checksums)},
             'days': results, 'deferred_dates': sorted(deferred), 'failed_dates': sorted(failed),
             'rejected_dates': sorted(rejected), 'pending_dates': sorted(pending),
             'membership_match_dates': sorted(membership_match)}

@@ -880,15 +880,30 @@ def test_c4_fold_guard_uses_manifest_label_known_max_and_falls_back_fail_closed(
         'GNN_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
         'ALSTM_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
         'TimeXer_result': {'oof_artifact': {'split_metadata': {'training_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
-        'PatchTST_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
-        'iTransformer_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
+        'PatchTST_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False, 'nf_require_complete_horizon': True}}},
+        'iTransformer_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False, 'nf_require_complete_horizon': True}}},
     }
     model_set = ['ExtraTrees', 'LightGBM', 'TabM', 'GNN', 'ALSTM', 'TimeXer', 'PatchTST', 'iTransformer']
-    assert warm.extract_window_label_known_max(prod_window, model_set=model_set) == train_end
+    assert warm.extract_window_label_known_max(prod_window, model_set=model_set, horizon=5) == train_end
     broken_seq = deepcopy(prod_window)
     broken_seq['TimeXer_result']['oof_artifact']['split_metadata']['refit_inside_test'] = True
-    assert warm.extract_window_label_known_max(broken_seq, model_set=model_set) is None
+    assert warm.extract_window_label_known_max(broken_seq, model_set=model_set, horizon=5) is None
+    # Spec strictness (#743 r2): purge_horizon must equal horizon (not merely >= 1), and bool must not pass.
+    wrong_horizon = deepcopy(prod_window)
+    wrong_horizon['TimeXer_result']['oof_artifact']['split_metadata']['purge_horizon'] = 1
+    assert warm.extract_window_label_known_max(wrong_horizon, model_set=model_set, horizon=5) is None
+    bool_horizon = deepcopy(prod_window)
+    bool_horizon['TimeXer_result']['oof_artifact']['split_metadata']['purge_horizon'] = True
+    assert warm.extract_window_label_known_max(bool_horizon, model_set=model_set, horizon=1) is None
+    # NF families (PatchTST, iTransformer) must additionally declare nf_require_complete_horizon=True.
+    for nf_key in ('PatchTST_result', 'iTransformer_result'):
+        missing_nf = deepcopy(prod_window)
+        missing_nf[nf_key]['oof_artifact']['split_metadata'].pop('nf_require_complete_horizon')
+        assert warm.extract_window_label_known_max(missing_nf, model_set=model_set, horizon=5) is None
+        false_nf = deepcopy(prod_window)
+        false_nf[nf_key]['oof_artifact']['split_metadata']['nf_require_complete_horizon'] = False
+        assert warm.extract_window_label_known_max(false_nf, model_set=model_set, horizon=5) is None
     broken_cs = deepcopy(prod_window)
     broken_cs['TabM_result']['oof_artifact']['split_metadata']['purge_method'] = 'none'
-    assert warm.extract_window_label_known_max(broken_cs, model_set=model_set) is None
+    assert warm.extract_window_label_known_max(broken_cs, model_set=model_set, horizon=5) is None
 

@@ -37,26 +37,38 @@ function cfgWithAge(executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs): TradingCon
   }
 }
 
-test('#744 validator: rejects book > l5Board and book > l5OddLot before KV write; accepts equal and ordered bounds', () => {
-  // Rejects book > l5Board (exact CR S5 counterexample: book=5000, l5Board=2000)
+test('#744 validator: rejects book > l5Board and book > l5OddLot with single exact cross-field error; accepts equal and ordered bounds', () => {
+  // Rejects book > l5Board (exact CR S5 counterexample: book=5000, l5Board=2000) with ONLY the cross-field error
   const bookGtBoard: ExecutionQuoteMaxAgeMs = { book: 5000, l5Board: 2000, l5OddLot: 10_000, signal: 90_000 }
-  const errsBoard = validateTradingConfig(cfgWithAge(bookGtBoard))
-  assert.ok(errsBoard.some(e => e.includes('executionQuoteMaxAgeMs')), JSON.stringify(errsBoard))
+  const errsBoard = validateTradingConfig(cfgWithAge(bookGtBoard)).filter(e => e.includes('executionQuoteMaxAgeMs'))
+  assert.deepEqual(errsBoard, ['position.executionQuoteMaxAgeMs requires book (5000) <= l5Board (2000)'])
   assert.throws(() => executionQuoteMaxAgeMs(cfgWithAge(bookGtBoard)), /execution_quote_max_age_invalid/)
 
-  // Rejects book > l5OddLot (book=5000, l5Board=5000, l5OddLot=3000)
+  // Rejects book > l5OddLot (book=5000, l5Board=5000, l5OddLot=3000) with ONLY the cross-field error
   const bookGtOdd: ExecutionQuoteMaxAgeMs = { book: 5000, l5Board: 5000, l5OddLot: 3000, signal: 90_000 }
-  const errsOdd = validateTradingConfig(cfgWithAge(bookGtOdd))
-  assert.ok(errsOdd.some(e => e.includes('executionQuoteMaxAgeMs')), JSON.stringify(errsOdd))
+  const errsOdd = validateTradingConfig(cfgWithAge(bookGtOdd)).filter(e => e.includes('executionQuoteMaxAgeMs'))
+  assert.deepEqual(errsOdd, ['position.executionQuoteMaxAgeMs requires book (5000) <= l5OddLot (3000)'])
   assert.throws(() => executionQuoteMaxAgeMs(cfgWithAge(bookGtOdd)), /execution_quote_max_age_invalid/)
+
+  // Rejects both violations together with ONLY one exact cross-field error
+  const bookGtBoth: ExecutionQuoteMaxAgeMs = { book: 5000, l5Board: 2000, l5OddLot: 3000, signal: 90_000 }
+  const errsBoth = validateTradingConfig(cfgWithAge(bookGtBoth)).filter(e => e.includes('executionQuoteMaxAgeMs'))
+  assert.deepEqual(errsBoth, ['position.executionQuoteMaxAgeMs requires book (5000) <= l5Board (2000) and book (5000) <= l5OddLot (3000)'])
+  assert.throws(() => executionQuoteMaxAgeMs(cfgWithAge(bookGtBoth)), /execution_quote_max_age_invalid/)
+
+  // Out-of-bounds value reports ONLY the bounds error (no misleading cross-field error)
+  const outOfBounds: ExecutionQuoteMaxAgeMs = { book: 20_000, l5Board: 2000, l5OddLot: 10_000, signal: 90_000 }
+  const errsBounds = validateTradingConfig(cfgWithAge(outOfBounds)).filter(e => e.includes('executionQuoteMaxAgeMs'))
+  assert.equal(errsBounds.length, 1, JSON.stringify(errsBounds))
+  assert.match(errsBounds[0], /EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS/)
 
   // Accepts boundary equality (book === l5Board === l5OddLot) and strictly ordered valid values
   const equalBounds: ExecutionQuoteMaxAgeMs = { book: 3000, l5Board: 3000, l5OddLot: 3000, signal: 90_000 }
-  assert.equal(validateTradingConfig(cfgWithAge(equalBounds)).some(e => e.includes('executionQuoteMaxAgeMs')), false)
+  assert.deepEqual(validateTradingConfig(cfgWithAge(equalBounds)).filter(e => e.includes('executionQuoteMaxAgeMs')), [])
   assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(equalBounds)), equalBounds)
 
   const ordered: ExecutionQuoteMaxAgeMs = { book: 1000, l5Board: 1500, l5OddLot: 4000, signal: 90_000 }
-  assert.equal(validateTradingConfig(cfgWithAge(ordered)).some(e => e.includes('executionQuoteMaxAgeMs')), false)
+  assert.deepEqual(validateTradingConfig(cfgWithAge(ordered)).filter(e => e.includes('executionQuoteMaxAgeMs')), [])
   assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(ordered)), ordered)
 })
 

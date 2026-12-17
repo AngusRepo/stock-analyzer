@@ -24,7 +24,8 @@ import re
 import numpy as np
 
 from services.alpha_model_roster import is_r33_roster
-from services.r33_isotonic_calibration import VARIANTS, canonical_json, checksum, pava, predict
+from services.r33_crossfit_serving import tie_rule_of
+from services.r33_isotonic_calibration import PAVA_TIE_RULES, VARIANTS, canonical_json, checksum, pava, predict
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def current_round_trip_cost() -> float:
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _purged_heldout(table: dict, indicator, min_block_weight: float) -> tuple[np.ndarray, dict]:
+def _purged_heldout(table: dict, indicator, min_block_weight: float, *, tie_rule: str) -> tuple[np.ndarray, dict]:
     """Purged leave-one-day-out fit (training days at least one horizon away) and its Brier skill."""
     days = sorted(table["day_rows"])
     index, horizon = table["calendar_index"], table["horizon"]
@@ -54,7 +55,8 @@ def _purged_heldout(table: dict, indicator, min_block_weight: float) -> tuple[np
         if not train:
             continue
         rows = np.concatenate([table["day_rows"][d] for d in train])
-        blocks = pava(table["score"][rows], indicator[rows], table["weight"][rows], min_block_weight=min_block_weight)
+        blocks = pava(table["score"][rows], indicator[rows], table["weight"][rows],
+                      min_block_weight=min_block_weight, tie_rule=tie_rule)
         held = table["day_rows"][day]
         out[held] = predict(blocks, table["score"][held])
     loss = base = 0.0
@@ -84,19 +86,23 @@ def fit_probability_table(*, table: dict, serving_table: dict, round_trip_cost: 
         raise ValueError("r33_probability_min_block_weight_missing")
     if list(table["models"]) != list(serving_table["model_order"]):
         raise ValueError("r33_probability_roster_mismatch")
+    tie_rule = tie_rule_of(serving_table)
     rows = np.concatenate([table["day_rows"][d] for d in sorted(table["day_rows"])])
     if not len(rows):
         raise ValueError("r33_probability_no_rows")
     indicator = np.where(np.isfinite(table["excess"]), (table["excess"] > round_trip_cost).astype(float), np.nan)
-    blocks = pava(table["score"][rows], indicator[rows], table["weight"][rows], min_block_weight=float(min_block_weight))
+    blocks = pava(table["score"][rows], indicator[rows], table["weight"][rows],
+                  min_block_weight=float(min_block_weight), tie_rule=tie_rule)
     weight = table["weight"][rows]
     diagnostics = dict(rows=int(len(rows)), days=len(table["day_rows"]),
                        base_rate=float(np.sum(weight * indicator[rows]) / np.sum(weight)))
-    _, diagnostics["purged_leave_one_day_out"] = _purged_heldout(table, indicator, float(min_block_weight))
+    _, diagnostics["purged_leave_one_day_out"] = _purged_heldout(table, indicator, float(min_block_weight),
+                                                                 tie_rule=tie_rule)
     body = dict(schema_version=SCHEMA, target=TARGET, weighting="each_day_equal",
                 model_order=list(serving_table["model_order"]), variant=serving_table["variant"],
                 horizon_sessions=int(serving_table["horizon_sessions"]),
                 round_trip_cost=round_trip_cost, cost_owner=cost_owner(), min_block_weight=float(min_block_weight),
+                pava_tie_rule=tie_rule,
                 serving_table_checksum=serving_table["payload_checksum"],
                 source_calibration_checksum=inputs.get("source_calibration_checksum"),
                 blocks=[dict(score_lo=b["score_lo"], score_hi=b["score_hi"], probability=b["mean_excess"],
@@ -120,6 +126,8 @@ def validate_probability_table(payload: dict) -> dict:
             or not all(isinstance(payload.get(k), str) and _SHA256.match(payload[k])
                        for k in ("serving_table_checksum", "source_calibration_checksum"))):
         raise ValueError("r33_probability_table_contract_invalid")
+    if "pava_tie_rule" in payload and payload["pava_tie_rule"] not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
     blocks = payload.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         raise ValueError("r33_probability_table_blocks_empty")

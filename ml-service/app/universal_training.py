@@ -7,6 +7,7 @@ can be moved here incrementally without changing Modal or controller call sites.
 """
 from .formal_feature_contract import payload_semantic, FEATURE131_SEMANTIC, FEATURES131
 
+import gc
 import io
 import json
 import os
@@ -52,11 +53,14 @@ from .training_policy import (
 from .training_finalizer import build_oos_artifact_path, derive_oos_artifact_group
 from .gcs_batch_io import (
     diff_gcs_batch_cache_stats,
-    download_existing_blobs,
+    download_existing_blobs as _default_download_existing_blobs,
     get_gcs_batch_cache_stats,
+    iter_existing_blobs,
 )
+download_existing_blobs = _default_download_existing_blobs
 from .sequence_training import RANK_IC_SEMANTIC_VERSION, SEQUENCE_RETURN_SEMANTIC_VERSION
 from .features import FEATURE_IMPUTATION_SEMANTIC_VERSION, FEATURE_SEMANTIC_VERSION
+from .chip_source_coverage import chip_source_coverage, merge_chip_source_coverage
 
 
 from .target_rank_scope import (
@@ -738,19 +742,22 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
 
     t0 = time.time()
     pit_contract_sha256 = None
+    pit_lags: dict[str, int] = {}
     if req.pit_contract_sha256 is not None and req.pit_contract_version is None:
         raise ValueError("pit_contract_sha256_without_version")
     if req.pit_contract_version is not None:
         # The lags come from this image's contract file; refuse one the controller did not bind.
-        from .pit_contract import content_sha256, load
+        from .pit_contract import content_sha256, feature_lags, load
         pit_contract_sha256 = content_sha256(load(req.pit_contract_version))
         if req.pit_contract_sha256 != pit_contract_sha256:
             raise ValueError("pit_contract_sha256_mismatch")
+        pit_lags = feature_lags(req.pit_contract_version)
     payloads = req.payloads
     shared_history = req.shared_market_history or {}
     ps_ts_map = req.per_stock_ts_map or {}
 
     all_dfs = []
+    chip_coverage_items: list[dict] = []
     sequence_series: list[list[float]] = []
     sequence_records: list[dict] = []
     skipped = 0
@@ -809,6 +816,15 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
             if req.feature_warmup_rows:
                 # ret252/52w windows are undefined (safe-div zero) before this many rows.
                 df = df.slice(req.feature_warmup_rows)
+            try:
+                chip_coverage_items.append(
+                    chip_source_coverage(
+                        df["_date"].to_list(), chips_input, me.get("per_stock_ts") or {},
+                        market=market_upper, pit_lags=pit_lags,
+                    )
+                )
+            except Exception as exc:
+                chip_coverage_items.append({"error": type(exc).__name__})
             all_dfs.append(df)
             seq_record = build_sequence_record(
                 symbol=str(payload.get("symbol") or payload.get("stock_id") or ""),
@@ -914,6 +930,10 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
         cleaning_report["pit_contract_version"] = req.pit_contract_version
         cleaning_report["pit_contract_sha256"] = pit_contract_sha256
     cleaning_report["source_missingness_by_feature"] = missingness_by_feature
+    cleaning_report["chip_source_coverage"] = merge_chip_source_coverage(
+        chip_coverage_items,
+        pit_lags=pit_lags,
+    )
     cleaning_report["source_coverage_complete"] = all(rate < 1.0 for rate in missingness_by_feature.values())
     cleaning_report["sector_unknown_rows"] = int(np.isin(np.char.lower(sectors_arr.astype(str)), ["unknown", "", "0", "0.0"]).sum())
     cleaning_report["constant_features"] = [name for name in available if df_clean[name].n_unique() <= 1]
@@ -1020,6 +1040,208 @@ def prep_universal_batch_with_variants(req: UniversalPrepRequest, *, deadline: f
     return {**result, "pit_variants": variants}
 
 
+def _iter_prep_blobs(
+    bucket,
+    keys: list[str],
+    *,
+    lookahead: int = 2,
+    expected_generations: dict[str, str] | None = None,
+    recorded_generations: dict[str, str] | None = None,
+):
+    """Stream prep `.npz` blobs without writing `_BLOB_BYTES_CACHE` (A1).
+
+    Falls back to module-level `download_existing_blobs` only when monkeypatched in tests.
+    """
+    if download_existing_blobs is not _default_download_existing_blobs:
+        return download_existing_blobs(bucket, keys, max_workers=4)
+    return iter_existing_blobs(
+        bucket,
+        keys,
+        lookahead=lookahead,
+        memory_cache=False,
+        expected_generations=expected_generations,
+        recorded_generations=recorded_generations,
+    )
+
+
+def _resolve_tree_feature_dtype(models_filter: list[str] | None, raw_dtype: np.dtype) -> np.dtype:
+    """Use float32 for ExtraTrees-only children (A6); preserve float64 for LightGBM/XGBoost."""
+    if list(models_filter or []) == ["ExtraTrees"]:
+        return np.dtype(np.float32)
+    return np.dtype(raw_dtype)
+
+
+def _columnwise_nanmedian(arr: np.ndarray) -> np.ndarray:
+    """Compute column-wise nanmedian without copying the full 2D matrix."""
+    return np.array(
+        [np.nanmedian(arr[:, col_idx]) for col_idx in range(arr.shape[1])],
+        dtype=float,
+    )
+
+
+def _stream_float64_columnwise_nanmedian(
+    bucket,
+    batch_keys: list[str],
+    *,
+    scope_mask: np.ndarray,
+    scope_all_true: bool,
+    keep_idx: list[int] | None,
+    total_rows: int,
+    n_selected_features: int,
+    expected_generations: dict[str, str] | None = None,
+    target_chunk_bytes: int = 1_200_000_000,
+) -> tuple[np.ndarray, int]:
+    """Compute exact float64 column-wise nanmedians via bounded-memory column chunks.
+
+    Preserves bit-exact float64 `feature_medians` even when ExtraTrees trains on float32 (A6),
+    without holding a full float64 matrix alongside float32 `X` or writing to container `/tmp`.
+    """
+    bytes_per_col = max(1, total_rows * 8)
+    chunk_cols = max(1, min(n_selected_features, target_chunk_bytes // bytes_per_col))
+    medians = np.empty(n_selected_features, dtype=float)
+    passes = 0
+    for col_start in range(0, n_selected_features, chunk_cols):
+        col_end = min(n_selected_features, col_start + chunk_cols)
+        width = col_end - col_start
+        src_cols = keep_idx[col_start:col_end] if keep_idx is not None else slice(col_start, col_end)
+        buf = np.empty((total_rows, width), dtype=np.float64)
+        raw_off = 0
+        out_off = 0
+        for key, raw in _iter_prep_blobs(
+            bucket,
+            batch_keys,
+            lookahead=1,
+            expected_generations=expected_generations,
+        ):
+            if raw is None:
+                raise ValueError(f"prep_batch_missing:{key}")
+            with np.load(io.BytesIO(raw), allow_pickle=True) as data:
+                bx = np.asarray(data["X"])
+            del raw
+            n_raw = len(bx)
+            if not scope_all_true:
+                bx = bx[scope_mask[raw_off : raw_off + n_raw]]
+            raw_off += n_raw
+            if len(bx):
+                buf[out_off : out_off + len(bx)] = bx[:, src_cols]
+                out_off += len(bx)
+            del bx
+        if out_off != total_rows:
+            raise ValueError(f"prep_stream_median_mismatch:{out_off}/{total_rows}")
+        chunk_medians = _columnwise_nanmedian(buf)
+        medians[col_start:col_end] = chunk_medians
+        del buf, chunk_medians
+        gc.collect()
+        passes += 1
+    return medians, passes
+
+
+def _stream_split_features(
+    bucket,
+    batch_keys: list[str],
+    *,
+    scope_mask: np.ndarray,
+    scope_all_true: bool,
+    train_mask: np.ndarray,
+    test_mask: np.ndarray,
+    keep_idx: list[int] | None,
+    n_selected_features: int,
+    x_dtype: np.dtype,
+    expected_generations: dict[str, str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stream `X_train` and `X_test` directly from cached `.npz` batches without materializing full `X` (A3/A7)."""
+    n_train = int(train_mask.sum())
+    n_test = int(test_mask.sum())
+    X_train = np.empty((n_train, n_selected_features), dtype=x_dtype)
+    X_test = np.empty((n_test, n_selected_features), dtype=x_dtype)
+    raw_off = 0
+    adm_off = 0
+    tr_off = 0
+    te_off = 0
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=1,
+        expected_generations=expected_generations,
+    ):
+        if raw is None:
+            raise ValueError(f"prep_batch_missing:{key}")
+        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
+            bx = np.asarray(data["X"])
+        del raw
+        n_raw = len(bx)
+        if not scope_all_true:
+            b_scope = scope_mask[raw_off : raw_off + n_raw]
+            bx = bx[b_scope]
+        raw_off += n_raw
+        n_adm = len(bx)
+        if n_adm:
+            b_tr = train_mask[adm_off : adm_off + n_adm]
+            b_te = test_mask[adm_off : adm_off + n_adm]
+            if b_tr.any():
+                sel = bx[b_tr]
+                if keep_idx is not None:
+                    sel = sel[:, keep_idx]
+                X_train[tr_off : tr_off + len(sel)] = sel
+                tr_off += len(sel)
+                del sel
+            if b_te.any():
+                sel = bx[b_te]
+                if keep_idx is not None:
+                    sel = sel[:, keep_idx]
+                X_test[te_off : te_off + len(sel)] = sel
+                te_off += len(sel)
+                del sel
+            adm_off += n_adm
+        del bx
+    if tr_off != n_train or te_off != n_test:
+        raise ValueError(f"prep_stream_split_mismatch:train={tr_off}/{n_train}:test={te_off}/{n_test}")
+    return X_train, X_test
+
+
+def _stream_full_features(
+    bucket,
+    batch_keys: list[str],
+    *,
+    scope_mask: np.ndarray,
+    scope_all_true: bool,
+    keep_idx: list[int] | None,
+    total_rows: int,
+    n_selected_features: int,
+    x_dtype: np.dtype,
+    expected_generations: dict[str, str] | None = None,
+) -> np.ndarray:
+    """Stream full admitted `X` directly into a single pre-allocated array (A3/A4/A7)."""
+    X = np.empty((total_rows, n_selected_features), dtype=x_dtype)
+    raw_off = 0
+    out_off = 0
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=1,
+        expected_generations=expected_generations,
+    ):
+        if raw is None:
+            raise ValueError(f"prep_batch_missing:{key}")
+        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
+            bx = np.asarray(data["X"])
+        del raw
+        n_raw = len(bx)
+        if not scope_all_true:
+            b_scope = scope_mask[raw_off : raw_off + n_raw]
+            bx = bx[b_scope]
+        raw_off += n_raw
+        if len(bx):
+            if keep_idx is not None:
+                bx = bx[:, keep_idx]
+            X[out_off : out_off + len(bx)] = bx
+            out_off += len(bx)
+        del bx
+    if out_off != total_rows:
+        raise ValueError(f"prep_stream_full_mismatch:{out_off}/{total_rows}")
+    return X
+
+
 def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: dict | None = None,
                              research_arm: dict | None = None, variant_challenger: dict | None = None) -> dict:
     """market_conditioner (W4(a) OOF challengers only): {alias, conditioner} from app.market_conditioner.
@@ -1037,68 +1259,114 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         raise RuntimeError("GCS bucket not available")
 
     gcs_prefix = (req.gcs_prefix or "universal").rstrip("/")
+    walk_forward_mode = (
+        req.train_start is not None
+        and req.train_end is not None
+        and req.test_start is not None
+        and req.test_end is not None
+    )
+    from .deployment_refit import requested, validate_full_history
+    from .full_fit_scope import bounds, row_mask
+    full_fit = requested(req.model_dump())
+    stream_two_pass = (
+        (full_fit or walk_forward_mode)
+        and research_arm is None
+        and variant_challenger is None
+        and market_conditioner is None
+    )
+
     all_X, all_y, all_target_returns, all_dates, all_missingness_rates = [], [], [], [], []
     all_symbols, all_markets, all_label_known_dates = [], [], []
     cache_before = get_gcs_batch_cache_stats()
-    gcs_io = {"prep_objects": 0, "prep_bytes": 0, "download_elapsed_s": 0.0}
+    gcs_io = {"prep_objects": 0, "prep_bytes": 0, "download_elapsed_s": 0.0, "stream_passes": 1}
     gcs_t0 = time.time()
     batch_keys = [f"{gcs_prefix}/prep/batch_{i}.npz" for i in range(req.batch_count)]
-    for key, raw in download_existing_blobs(bucket, batch_keys, max_workers=4):
+    batch_generations: dict[str, str] = {}
+    batches_loaded = 0
+    archive_row_count = 0
+    n_raw_features = 0
+    raw_x_dtype: np.dtype | None = None
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=2,
+        recorded_generations=batch_generations,
+    ):
         if raw is None:
             raise ValueError(f"prep_batch_missing:{key}")
         gcs_io["prep_objects"] += 1
         gcs_io["prep_bytes"] += len(raw)
-        buf = io.BytesIO(raw)
-        data = np.load(buf, allow_pickle=True)
-        validate_tabular_batch(data, key=key)
-        all_X.append(data["X"])
-        all_y.append(data["y"])
-        if "target_returns" in data.files:
-            all_target_returns.append(data["target_returns"])
-        all_dates.append(data["dates"])
-        if "symbols" in data.files:
-            all_symbols.append(data["symbols"])
-        if "markets" in data.files:
-            all_markets.append(data["markets"])
-        if "label_known_dates" in data.files:
-            all_label_known_dates.append(data["label_known_dates"])
-        if "missingness_rates" in data.files:
-            all_missingness_rates.append(np.asarray(data["missingness_rates"], dtype=float))
-        print(f"[TrainUniversal] {key.split('/')[-1]}: {len(data['X'])} rows loaded")
+        with np.load(io.BytesIO(raw), allow_pickle=True) as data:
+            validate_tabular_batch(data, key=key)
+            bx = np.asarray(data["X"])
+            n_batch_rows = int(bx.shape[0])
+            n_raw_features = int(bx.shape[1])
+            if raw_x_dtype is None:
+                raw_x_dtype = bx.dtype
+            if not stream_two_pass:
+                all_X.append(bx)
+            del bx
+            all_y.append(data["y"])
+            if "target_returns" in data.files:
+                all_target_returns.append(data["target_returns"])
+            all_dates.append(data["dates"])
+            if "symbols" in data.files:
+                all_symbols.append(data["symbols"])
+            if "markets" in data.files:
+                all_markets.append(data["markets"])
+            if "label_known_dates" in data.files:
+                all_label_known_dates.append(data["label_known_dates"])
+            if "missingness_rates" in data.files:
+                all_missingness_rates.append(np.asarray(data["missingness_rates"], dtype=float))
+        del raw
+        batches_loaded += 1
+        archive_row_count += n_batch_rows
+        print(f"[TrainUniversal] {key.split('/')[-1]}: {n_batch_rows} rows loaded")
     gcs_io["download_elapsed_s"] = round(time.time() - gcs_t0, 3)
     gcs_io["cache"] = diff_gcs_batch_cache_stats(cache_before, get_gcs_batch_cache_stats())
 
-    if len(all_X) != req.batch_count:
+    if batches_loaded != req.batch_count:
         raise ValueError("prep_batch_inventory_incomplete")
-    if not all_X:
+    if not batches_loaded:
         raise ValueError("No prep batches found in GCS")
 
-    X = np.concatenate(all_X, axis=0)
+    if stream_two_pass:
+        X = None
+    else:
+        X = np.concatenate(all_X, axis=0)
+        all_X.clear()
+        del all_X
     batch_local_y = np.concatenate(all_y, axis=0)
+    all_y.clear()
     target_returns_arr = (
         np.concatenate(all_target_returns, axis=0)
-        if len(all_target_returns) == len(all_X)
+        if len(all_target_returns) == batches_loaded
         else np.asarray([], dtype=float)
     )
+    all_target_returns.clear()
     dates_arr = np.concatenate(all_dates, axis=0)
+    all_dates.clear()
     symbols_arr = (
         np.concatenate(all_symbols, axis=0)
-        if len(all_symbols) == len(all_X)
+        if len(all_symbols) == batches_loaded
         else np.asarray([], dtype=object)
     )
+    all_symbols.clear()
     markets_arr = (
         np.concatenate(all_markets, axis=0)
-        if len(all_markets) == len(all_X)
+        if len(all_markets) == batches_loaded
         else np.asarray([], dtype=object)
     )
+    all_markets.clear()
     label_known_dates_arr = (
         np.concatenate(all_label_known_dates, axis=0)
-        if len(all_label_known_dates) == len(all_X)
+        if len(all_label_known_dates) == batches_loaded
         else np.asarray([], dtype=object)
     )
-    if len(batch_local_y) != len(X):
+    all_label_known_dates.clear()
+    if len(batch_local_y) != archive_row_count:
         raise ValueError("prep_batch_rank_alignment_incomplete")
-    if len(target_returns_arr) != len(X):
+    if len(target_returns_arr) != archive_row_count:
         raise ValueError("global_cross_sectional_rank_requires_raw_target_returns")
     output_prefix, research_receipt = gcs_prefix, None
     if research_arm is not None:
@@ -1122,8 +1390,6 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             batch_local_y = np.zeros(len(X), dtype=float)
             print(f"[TrainUniversal] research arm {research_arm.get('alias')}: {research_receipt.get('transform')} "
                   f"rows {research_receipt.get('rows_in')} -> {research_receipt.get('rows_out')}")
-    from .full_fit_scope import bounds, row_mask
-    archive_row_count = len(X)
     if variant_challenger is not None:
         # A data variant (app.variant_challengers): after the archive count, which the immutable full-fit
         # snapshot binds (its dropped rows are excluded rows of the scope, never a rewritten receipt).
@@ -1143,14 +1409,21 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         print(f"[TrainUniversal] variant {variant_challenger.get('alias')}: {variant_receipt.get('transform')} "
               f"rows {variant_receipt.get('rows_in')} -> {variant_receipt.get('rows_out')}")
     scope_mask = row_mask(req.model_dump(), dates_arr, label_known_dates_arr)
-    if not scope_mask.all():
-        X, batch_local_y, target_returns_arr, dates_arr, symbols_arr, markets_arr, label_known_dates_arr = (
-            values[scope_mask] for values in (X, batch_local_y, target_returns_arr, dates_arr, symbols_arr, markets_arr, label_known_dates_arr)
-        )
+    scope_all_true = bool(scope_mask.all())
+    if not scope_all_true:
+        if X is not None:
+            X = X[scope_mask]
+        batch_local_y = batch_local_y[scope_mask]
+        target_returns_arr = target_returns_arr[scope_mask]
+        dates_arr = dates_arr[scope_mask]
+        symbols_arr = symbols_arr[scope_mask]
+        markets_arr = markets_arr[scope_mask]
+        label_known_dates_arr = label_known_dates_arr[scope_mask]
+    total_rows = int(len(dates_arr))
     y = recompute_global_cross_sectional_rank(
         target_returns_arr,
         dates_arr,
-        markets_arr if len(markets_arr) == len(X) else None,
+        markets_arr if len(markets_arr) == total_rows else None,
     )
     print(
         f"[TrainUniversal] target rank rebuilt after concat: "
@@ -1161,11 +1434,16 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     if not fn_blob.exists():
         raise ValueError("prep_feature_names_missing")
     feature_names = json.loads(fn_blob.download_as_text())
-    validate_feature_names(feature_names, X.shape[1])
+    validate_feature_names(feature_names, X.shape[1] if X is not None else n_raw_features)
     feature_semantic = payload_semantic(req.model_dump())
     if feature_semantic == FEATURE131_SEMANTIC and feature_names != list(FEATURES131):
         raise ValueError("formal131_training_inventory_mismatch")
     validate_prep_keys(dates_arr, symbols_arr, markets_arr)
+    batch_local_y = None
+    if not walk_forward_mode:
+        target_returns_arr = None
+        symbols_arr = None
+        markets_arr = None
     prep_missingness_rates = np.vstack(all_missingness_rates).mean(axis=0)
     if market_conditioner is not None:
         from .market_conditioner import apply_block
@@ -1191,6 +1469,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
 
     force_full_feature_pool = should_force_full_feature_pool(req.models_filter)
     effective_skip_feature_pool = req.skip_feature_pool or force_full_feature_pool
+    keep_idx: list[int] | None = None
     if effective_skip_feature_pool:
         reason = "skip_feature_pool=True"
         if force_full_feature_pool and not req.skip_feature_pool:
@@ -1201,10 +1480,12 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             if feature_pool_contract:
                 active = feature_pool_contract.get("tree_active") or feature_pool_contract.get("active", [])
                 if active:
-                    keep_idx = [i for i, name in enumerate(feature_names) if name in set(active)]
-                    if keep_idx:
+                    selected_idx = [i for i, name in enumerate(feature_names) if name in set(active)]
+                    if selected_idx:
                         orig_count = len(feature_names)
-                        X = X[:, keep_idx]
+                        keep_idx = selected_idx
+                        if X is not None:
+                            X = X[:, keep_idx]
                         feature_names = [feature_names[i] for i in keep_idx]
                         prep_missingness_rates = prep_missingness_rates[keep_idx]
                         print(f"[TrainUniversal] Feature pool filter ({pool_path}): {len(keep_idx)} active (from {orig_count} total)")
@@ -1217,14 +1498,10 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         except Exception as exc:
             print(f"[TrainUniversal] Feature pool load failed (using all): {exc}")
 
-    print(f"[TrainUniversal] Total: {len(X)} rows x {len(feature_names)} features")
+    n_selected_features = len(feature_names)
+    resolved_x_dtype = _resolve_tree_feature_dtype(req.models_filter, raw_x_dtype or np.dtype(np.float64))
+    print(f"[TrainUniversal] Total: {total_rows} rows x {n_selected_features} features")
 
-    walk_forward_mode = (
-        req.train_start is not None
-        and req.train_end is not None
-        and req.test_start is not None
-        and req.test_end is not None
-    )
     immutable_oof_mode = requires_immutable_oof_snapshot(req)
     immutable_prep_freshness = None
     if not walk_forward_mode and immutable_oof_mode:
@@ -1235,19 +1512,16 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         # to make the admitted count look like the original archive count.
         # Fail before any expensive fit when either boundary is invalid.
         immutable_prep_freshness = validate_immutable_oof_snapshot_for_registration(
-            req.dataset_snapshot, gcs_prefix=gcs_prefix, rows=len(X),
+            req.dataset_snapshot, gcs_prefix=gcs_prefix, rows=total_rows,
             dates=dates_arr, label_known_dates=label_known_dates_arr,
             run_date=req.run_date, release_training_contract=req.release_training_contract,
             source_rows=archive_row_count, input_scope=bounds(req.model_dump()),
         )
-    from .deployment_refit import requested, validate_full_history
-    full_fit = requested(req.model_dump())
     deployment_fit = validate_full_history(
         signal_dates=dates_arr, label_known_dates=label_known_dates_arr,
         cutoff=req.as_of_date or req.run_date,
     ) if full_fit else None
     if deployment_fit is not None:
-        from .full_fit_scope import bounds
         deployment_fit["input_scope"] = bounds(req.model_dump())
     original_output_version = req.output_model_version
     req = normalize_universal_lifecycle_request(
@@ -1283,7 +1557,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         from .purged_cv import purged_explicit_walk_forward_indices
 
         label_horizon_days = req.label_horizon_days or 5
-        if len(target_returns_arr) != len(X) or len(symbols_arr) != len(X) or len(markets_arr) != len(X) or len(label_known_dates_arr) != len(X):
+        if len(target_returns_arr) != total_rows or len(symbols_arr) != total_rows or len(markets_arr) != total_rows or len(label_known_dates_arr) != total_rows:
             raise ValueError("walk_forward_prep_missing_target_return_symbol_market_or_label_known_date_lineage")
         train_idx, test_idx, walk_forward_split_metadata = purged_explicit_walk_forward_indices(
             dates_arr,
@@ -1294,28 +1568,52 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             label_horizon_days=label_horizon_days,
             label_known_dates=label_known_dates_arr,
         )
-        X_train, y_train, dates_train = X[train_idx], y[train_idx], dates_arr[train_idx]
-        X_test, y_test, dates_test = X[test_idx], y[test_idx], dates_arr[test_idx]
+        y_train, dates_train = y[train_idx], dates_arr[train_idx]
+        y_test, dates_test = y[test_idx], dates_arr[test_idx]
         symbols_test = symbols_arr[test_idx]
         markets_test = markets_arr[test_idx]
         label_known_dates_test = label_known_dates_arr[test_idx]
         target_returns_test = target_returns_arr[test_idx]
+        if len(train_idx) < 500:
+            raise ValueError(
+                f"Walk-forward train window {req.train_start}..{req.train_end} has only "
+                f"{len(train_idx)} samples (<500 minimum)"
+            )
+        if len(test_idx) < 100:
+            raise ValueError(
+                f"Walk-forward test window {req.test_start}..{req.test_end} has only "
+                f"{len(test_idx)} samples (<100 minimum)"
+            )
+        if stream_two_pass:
+            train_mask = np.zeros(total_rows, dtype=bool)
+            train_mask[train_idx] = True
+            test_mask = np.zeros(total_rows, dtype=bool)
+            test_mask[test_idx] = True
+            X_train, X_test = _stream_split_features(
+                bucket,
+                batch_keys,
+                scope_mask=scope_mask,
+                scope_all_true=scope_all_true,
+                train_mask=train_mask,
+                test_mask=test_mask,
+                keep_idx=keep_idx,
+                n_selected_features=n_selected_features,
+                x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
+            )
+            gcs_io["stream_passes"] += 1
+            del train_mask, test_mask
+        else:
+            X_train = X[train_idx]
+            X_test = X[test_idx]
+            X = None  # walk-forward never refits or runs full-X CPCV
+            gc.collect()
         print(
             f"[TrainUniversal] Walk-forward split: train={len(X_train)}, test={len(X_test)}, "
             f"purged={walk_forward_split_metadata['purged_row_count']} rows/"
             f"{walk_forward_split_metadata['purged_date_count']} dates, "
             f"label_horizon={label_horizon_days}d"
         )
-        if len(X_train) < 500:
-            raise ValueError(
-                f"Walk-forward train window {req.train_start}..{req.train_end} has only "
-                f"{len(X_train)} samples (<500 minimum)"
-            )
-        if len(X_test) < 100:
-            raise ValueError(
-                f"Walk-forward test window {req.test_start}..{req.test_end} has only "
-                f"{len(X_test)} samples (<100 minimum)"
-            )
         validation_split_metadata = {
             **validation_split_metadata,
             **walk_forward_split_metadata,
@@ -1330,9 +1628,14 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             },
         }
     else:
-        if len(X) < 1000:
-            raise ValueError(f"Pooled rows below 1000 ({len(X)})")
-        from .purged_cv import cpcv_split_count, dynamic_embargo_days, purged_train_test_split
+        if total_rows < 1000:
+            raise ValueError(f"Pooled rows below 1000 ({total_rows})")
+        from .purged_cv import (
+            cpcv_split_count,
+            dynamic_embargo_days,
+            purged_train_test_masks,
+            purged_train_test_split,
+        )
 
         embargo_days = dynamic_embargo_days(
             len(np.unique(dates_arr)),
@@ -1340,13 +1643,36 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             embargo_pct=float(validation_policy["embargo_pct"]),
             max_days=int(validation_policy["max_embargo_days"]),
         )
-        X_train, y_train, dates_train, X_test, y_test, dates_test = purged_train_test_split(
-            X,
-            y,
-            dates_arr,
-            test_ratio=0.2,
-            embargo_days=embargo_days,
-        )
+        if stream_two_pass:
+            train_mask, test_mask, _ = purged_train_test_masks(
+                dates_arr,
+                test_ratio=0.2,
+                embargo_days=embargo_days,
+            )
+            y_train, dates_train = y[train_mask], dates_arr[train_mask]
+            y_test, dates_test = y[test_mask], dates_arr[test_mask]
+            X_train, X_test = _stream_split_features(
+                bucket,
+                batch_keys,
+                scope_mask=scope_mask,
+                scope_all_true=scope_all_true,
+                train_mask=train_mask,
+                test_mask=test_mask,
+                keep_idx=keep_idx,
+                n_selected_features=n_selected_features,
+                x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
+            )
+            gcs_io["stream_passes"] += 1
+            del train_mask, test_mask
+        else:
+            X_train, y_train, dates_train, X_test, y_test, dates_test = purged_train_test_split(
+                X,
+                y,
+                dates_arr,
+                test_ratio=0.2,
+                embargo_days=embargo_days,
+            )
         symbols_test = np.asarray([""] * len(y_test), dtype=object)
         markets_test = np.asarray([""] * len(y_test), dtype=object)
         label_known_dates_test = np.asarray([""] * len(y_test), dtype=object)
@@ -1371,6 +1697,10 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 ),
             },
         }
+
+    validation_train_rows = int(len(X_train))
+    validation_test_rows = int(len(X_test))
+    fitted_rows = total_rows if deployment_fit is not None else validation_train_rows
 
     results = {}
     trained_models: dict[str, object] = {}
@@ -1523,6 +1853,23 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         try:
             from .model_validation import evaluate_model_cpcv_rank_ic
 
+            if not walk_forward_mode and X is None:
+                # A5/A7: release split matrices before loading full X for non-WF CPCV (reused for refit).
+                X_train = X_test = None
+                gc.collect()
+                X = _stream_full_features(
+                    bucket,
+                    batch_keys,
+                    scope_mask=scope_mask,
+                    scope_all_true=scope_all_true,
+                    keep_idx=keep_idx,
+                    total_rows=total_rows,
+                    n_selected_features=n_selected_features,
+                    x_dtype=resolved_x_dtype,
+                    expected_generations=batch_generations,
+                )
+                gcs_io["stream_passes"] += 1
+
             # Nested diagnostics must not see the outer test or later prep rows.
             cpcv_X, cpcv_y, cpcv_dates = (
                 (X_train, y_train, dates_train) if walk_forward_mode else (X, y, dates_arr)
@@ -1645,7 +1992,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             family=model_result.get("family"),
             regime=model_result.get("regime"),
             stage="lifecycle",
-            sample_count=len(X_test),
+            sample_count=validation_test_rows,
             fold_count=int((model_cpcv_evidence_by_model.get(model_name) or {}).get("folds") or 0),
             search_trials=model_result.get("search_trials"),
         )
@@ -1654,7 +2001,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         weak_oos_ic = float(oos_policy.get("weak_oos_ic_mean") or min_oos_ic)
         ic_tracking[model_name] = {
             "oos_ic": oos_ic,
-            "oos_samples": len(X_test),
+            "oos_samples": validation_test_rows,
             "passed": oos_ic > min_oos_ic,
             "validation_policy_version": validation_policy["policy_version"],
             "validation_policy_source": validation_policy["source"],
@@ -1714,7 +2061,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 "models": ic_tracking,
                 "circuit_breaker": circuit_breaker_triggered,
                 "train_samples": fitted_rows,
-                "test_samples": len(X_test),
+                "test_samples": validation_test_rows,
             }
             if walk_forward_mode:
                 ic_record.update(
@@ -1747,20 +2094,6 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     if circuit_breaker_triggered:
         print("[IC-Breaker] At least one model OOS IC <= 0; models still saved, ensemble will downweight")
 
-    try:
-        medians_arr = np.nanmedian(X if full_fit else X_train, axis=0)
-        feature_medians = {
-            feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
-            for i in range(len(feature_names))
-        }
-    except Exception as med_err:
-        print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
-        feature_medians = {}
-    prep_missingness_by_feature = {
-        feature_names[i]: round(float(prep_missingness_rates[i]), 6)
-        for i in range(min(len(feature_names), len(prep_missingness_rates)))
-    }
-
     base_training_run_id = str(
         req.output_model_version
         or f"{gcs_prefix}:{now_utc_iso().replace(':', '').replace('-', '')}"
@@ -1778,7 +2111,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         gcs_prefix=gcs_prefix,
         batch_count=req.batch_count,
         feature_names=feature_names,
-        rows=len(X),
+        rows=total_rows,
         dates=dates_arr,
     )
     if not walk_forward_mode and immutable_oof_mode:
@@ -1787,7 +2120,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         prep_freshness = validate_monthly_dataset_snapshot_for_registration(
             req.dataset_snapshot,
             prep_lineage=prep_lineage,
-            rows=len(X),
+            rows=total_rows,
             dates=dates_arr,
             label_known_dates=label_known_dates_arr,
             run_date=req.run_date,
@@ -1803,26 +2136,101 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         )
     else:
         prep_freshness = {"status": "skipped", "reason": "walk_forward_or_explicit_native_research"}
+
+    if deployment_fit is not None:
+        # A5: release validation split arrays & dead 1D lineage arrays before loading/refitting full X.
+        X_train = X_test = None
+        y_train = y_test = dates_train = dates_test = None
+        symbols_test = markets_test = label_known_dates_test = target_returns_test = None
+        dates_arr = label_known_dates_arr = None
+        gc.collect()
+        if X is None:
+            # A7(i): stream full admitted X from disk cache after split matrices are freed.
+            X = _stream_full_features(
+                bucket,
+                batch_keys,
+                scope_mask=scope_mask,
+                scope_all_true=scope_all_true,
+                keep_idx=keep_idx,
+                total_rows=total_rows,
+                n_selected_features=n_selected_features,
+                x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
+            )
+            gcs_io["stream_passes"] += 1
+
+    need_streamed_f64_medians = (
+        full_fit
+        and stream_two_pass
+        and resolved_x_dtype != (raw_x_dtype or np.dtype(np.float64))
+    )
+    feature_medians: dict[str, float] = {}
+    if not need_streamed_f64_medians:
+        try:
+            median_source = X if full_fit else X_train
+            medians_arr = _columnwise_nanmedian(median_source)
+            feature_medians = {
+                feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
+                for i in range(len(feature_names))
+            }
+        except Exception as med_err:
+            print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
+            feature_medians = {}
+    prep_missingness_by_feature = {
+        feature_names[i]: round(float(prep_missingness_rates[i]), 6)
+        for i in range(min(len(feature_names), len(prep_missingness_rates)))
+    }
+
     if deployment_fit is not None:
         from sklearn.base import clone
         for model_name, validation_model in list(trained_models.items()):
-            print(f"[TrainUniversal] full-history refit {model_name} rows={len(X)}", flush=True)
+            print(f"[TrainUniversal] full-history refit {model_name} rows={total_rows}", flush=True)
             deployment_model = clone(validation_model)
             deployment_model.fit(X, y)
             trained_models[model_name] = deployment_model
         deployment_fit["performed"] = True
-    fitted_rows = len(X) if deployment_fit else len(X_train)
+        X = None
+        gc.collect()
+    if need_streamed_f64_medians:
+        # Compute bit-exact float64 feature_medians AFTER releasing float32 X so peak RAM stays flat.
+        try:
+            medians_arr, med_passes = _stream_float64_columnwise_nanmedian(
+                bucket,
+                batch_keys,
+                scope_mask=scope_mask,
+                scope_all_true=scope_all_true,
+                keep_idx=keep_idx,
+                total_rows=total_rows,
+                n_selected_features=n_selected_features,
+                expected_generations=batch_generations,
+            )
+            gcs_io["stream_passes"] += med_passes
+            feature_medians = {
+                feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
+                for i in range(len(feature_names))
+            }
+        except Exception as med_err:
+            if isinstance(med_err, RuntimeError) and "prep_batch_generation_changed" in str(med_err):
+                raise
+            print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
+            feature_medians = {}
+    gcs_io["cache"] = diff_gcs_batch_cache_stats(cache_before, get_gcs_batch_cache_stats())
+    print(
+        f"[TrainUniversal] Prep I/O summary: stream_passes={gcs_io['stream_passes']} "
+        f"gcs_downloads={gcs_io['cache'].get('gcs_downloads', 0)}"
+    )
+    fitted_rows = total_rows if deployment_fit else validation_train_rows
     manifest = build_training_run_manifest(
         run_id=training_run_id,
         model_names=list(trained_models.keys()),
         feature_names=feature_names,
         dataset={
             "source": f"{gcs_prefix}/prep",
-            "rows": int(len(X)),
+            "rows": int(total_rows),
             "train_rows": int(fitted_rows),
-            "validation_train_rows": int(len(X_train)),
+            "validation_train_rows": int(validation_train_rows),
             "deployment_fit": deployment_fit,
-            "test_rows": int(len(X_test)),
+            "test_rows": int(validation_test_rows),
             "date_min": date_min,
             "date_max": date_max,
             "walk_forward": bool(walk_forward_mode),
@@ -2023,7 +2431,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 "trained_at": trained_at_iso,
                 "gcs_prefix": req.gcs_prefix or "universal",
                 "window_id": req.window_id,
-                "total_samples": len(X),
+                "total_samples": total_rows,
                 "train_samples": fitted_rows,
                 "feature_count": len(feature_names),
                 "elapsed_s": elapsed,
@@ -2054,9 +2462,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
 
     return {
         "type": "universal",
-        "total_samples": len(X),
+        "total_samples": total_rows,
         "train_samples": fitted_rows,
-        "test_samples": len(X_test),
+        "test_samples": validation_test_rows,
         "feature_count": len(feature_names),
         "embargo_days": 10,
         "elapsed_s": elapsed,

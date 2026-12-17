@@ -7,6 +7,9 @@ import {
   setAdaptiveParams,
 } from './adaptiveConfig'
 import { DIRECT_ALPHA_VOTE_MODEL_NAMES } from './recommendationContext'
+import { normalizeRiskConfig } from './riskConfig'
+import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
+import { readFileSync } from 'node:fs'
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -92,6 +95,47 @@ assert(
   ADAPTIVE_META_LAYER_GOVERNANCE.immutable_risk_boundaries.includes('risk_config.position.maxSingleNamePct')
     && !ADAPTIVE_META_LAYER_GOVERNANCE.immutable_risk_boundaries.includes('position.maxPctOfPortfolio'),
   'single-name cap boundary must name the risk_config owner left after P1',
+)
+// board#676: every boundary must name something that exists. 'riskOverlay.hardGates' and
+// 'paperExecution.impossibleFillGuard' named no KV path and no code from 05-05 until this check.
+const CODE_BOUNDARY_MARKERS: Record<string, { file: string; markers: string[] }> = {
+  'code:marketScreener.universeHardGate': {
+    file: './marketScreener.ts',
+    markers: ['isEtfHardGateSymbol(stockId, info)', "reasonCode: 'price_out_of_range'", "reasonCode: 'zero_volume'"],
+  },
+  'code:authoritativeExecutionSnapshot.impossibleFillGuard': {
+    file: './authoritativeExecutionSnapshot.ts',
+    markers: ["'buy_fill_below_fresh_best_ask'", "'sell_fill_above_fresh_best_bid'"],
+  },
+}
+function resolveDottedPath(root: unknown, path: string): unknown {
+  return path.split('.').reduce<unknown>(
+    (node, key) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[key] : undefined),
+    root,
+  )
+}
+for (const boundary of ADAPTIVE_META_LAYER_GOVERNANCE.immutable_risk_boundaries) {
+  if (boundary.startsWith('code:')) {
+    const owner = CODE_BOUNDARY_MARKERS[boundary]
+    assert(owner, `immutable risk boundary ${boundary} has no code owner`)
+    const source = readFileSync(new URL(owner.file, import.meta.url), 'utf8')
+    for (const marker of owner.markers) {
+      assert(source.includes(marker), `immutable risk boundary ${boundary} lost its guard ${marker}`)
+    }
+    continue
+  }
+  const [root, path] = boundary.startsWith('risk_config.')
+    ? [normalizeRiskConfig({}), boundary.slice('risk_config.'.length)]
+    : [DEFAULT_TRADING_CONFIG, boundary]
+  assert(resolveDottedPath(root, path) !== undefined, `immutable risk boundary ${boundary} names no KV path`)
+}
+const controllerAdaptive = readFileSync(new URL('../../../ml-controller/services/adaptive.py', import.meta.url), 'utf8')
+const controllerBoundaries = controllerAdaptive.match(/"immutable_risk_boundaries": \[([^\]]*)\]/)
+assert(controllerBoundaries, 'controller adaptive.py must declare immutable_risk_boundaries')
+assert(
+  JSON.stringify([...controllerBoundaries![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]))
+    === JSON.stringify(ADAPTIVE_META_LAYER_GOVERNANCE.immutable_risk_boundaries),
+  'controller and Worker immutable_risk_boundaries must match',
 )
 const capInjection = normalizeAdaptiveParams({
   position: { maxSingleNamePct: 0.9 },

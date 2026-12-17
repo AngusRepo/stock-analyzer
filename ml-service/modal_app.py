@@ -330,8 +330,8 @@ def _prewarm_training_input_cache(
         from google.cloud import storage
         from app.gcs_batch_io import (
             diff_gcs_batch_cache_stats,
-            download_existing_blobs,
             get_gcs_batch_cache_stats,
+            prewarm_disk_cache_blobs,
             prune_gcs_batch_disk_cache,
         )
 
@@ -345,8 +345,8 @@ def _prewarm_training_input_cache(
             for index in range(count)
         ]
         before = get_gcs_batch_cache_stats()
-        loaded = download_existing_blobs(bucket, keys, max_workers=4)
-        missing = [key for key, raw in loaded if raw is None]
+        prewarmed = prewarm_disk_cache_blobs(bucket, [(key, None) for key in keys], max_workers=4)
+        missing = list(prewarmed["missing_objects"])
         retention = prune_gcs_batch_disk_cache() if prune_volume else None
         training_input_cache_volume.commit()
         cache_stats = diff_gcs_batch_cache_stats(before, get_gcs_batch_cache_stats())
@@ -358,8 +358,8 @@ def _prewarm_training_input_cache(
             "cache_role": "performance_only",
             "production_effect": False,
             "inputs": [{"gcs_prefix": prefix, "batch_count": count} for prefix, count in inputs],
-            "objects": sum(1 for _, raw in loaded if raw is not None),
-            "bytes": sum(len(raw) for _, raw in loaded if raw is not None),
+            "objects": int(prewarmed["objects"]),
+            "bytes": int(prewarmed["bytes"]),
             "missing_objects": missing,
             "cache_stats": cache_stats,
             "retention": retention,
@@ -423,6 +423,201 @@ def _close_training_input_cache(receipt: dict, function_name: str) -> None:
         print(f"[{function_name}] training_input_cache {json.dumps(receipt, sort_keys=True, default=str)}", flush=True)
     except Exception as exc:
         print(f"[{function_name}] training_input_cache commit failed: {str(exc)[:300]}", flush=True)
+
+
+def _walk_forward_prewarm_targets(
+    bucket: object,
+    payload: dict,
+) -> list[tuple[str, str | None]]:
+    """Collect every `.npz` shard read by walk-forward child trainers (deduplicated, deterministic).
+
+    Covers all three checksum manifests read by TimeXer (`canonical_adjusted_v6`, feature source
+    `oof_forward_prep_v2`, and `sequence_long`) plus the batch prefixes read by tree/TabM/GNN/
+    ALSTM/PatchTST/iTransformer/DLinear.
+    """
+    import json
+
+    targets: dict[str, str | None] = {}
+
+    def _add(path: str, sha: str | None = None) -> None:
+        normalized = str(path or "").strip().lstrip("/")
+        if not normalized.endswith(".npz"):
+            return
+        checksum = str(sha or "").strip().lower() or None
+        if normalized in targets:
+            existing = targets[normalized]
+            if existing and checksum and existing != checksum:
+                raise ValueError(f"prewarm_checksum_conflict:{normalized}")
+            if not existing and checksum:
+                targets[normalized] = checksum
+        else:
+            targets[normalized] = checksum
+
+    def _load_json_if_exists(path: str) -> dict | None:
+        blob = bucket.blob(path)
+        if not blob.exists():
+            return None
+        return json.loads(blob.download_as_bytes().decode("utf-8").lstrip("\ufeff"))
+
+    prep_prefix = str(payload.get("prep_gcs_prefix") or "universal").strip().rstrip("/")
+    batch_count = max(0, int(payload.get("batch_count") or 0))
+    prep_manifest_path = str(
+        payload.get("prep_manifest_path") or f"{prep_prefix}/prep/manifest.json"
+    ).strip()
+
+    prep_manifest = _load_json_if_exists(prep_manifest_path) or {}
+    # 1. Canonical prep `.npz` shards (tree/TabM/GNN/ALSTM + TimeXer canonical loop)
+    for path, sha in (prep_manifest.get("output_checksums") or {}).items():
+        _add(path, sha)
+    for idx in range(batch_count):
+        _add(f"{prep_prefix}/prep/batch_{idx}.npz")
+
+    # 2. TimeXer feature source `.npz` shards (e.g. `oof_forward_prep_v2`, ~65% of 12/06 OOF reads)
+    for path, sha in (prep_manifest.get("source_checksums") or {}).items():
+        _add(path, sha)
+    source_prefix = str(prep_manifest.get("source_gcs_prefix") or "").strip().rstrip("/")
+    if source_prefix:
+        receipt = _load_json_if_exists(f"{source_prefix}/prep/immutable_receipt.json") or {}
+        for path, sha in (receipt.get("output_checksums") or {}).items():
+            _add(path, sha)
+
+    # 3. Sequence `.npz` shards (PatchTST/iTransformer/DLinear + TimeXer sequence loop)
+    seq_prefixes: list[str] = []
+    for candidate in (
+        payload.get("sequence_gcs_prefix"),
+        prep_manifest.get("sequence_gcs_prefix"),
+    ):
+        norm = str(candidate or "").strip().rstrip("/")
+        if norm and norm not in seq_prefixes:
+            seq_prefixes.append(norm)
+    sequence_batch_count = max(0, int(payload.get("sequence_batch_count") or 0))
+    explicit_seq_manifest_path = str(payload.get("sequence_manifest_path") or "").strip()
+    seen_seq_manifests: set[str] = set()
+    for seq_prefix in seq_prefixes:
+        seq_manifest_path = (
+            explicit_seq_manifest_path
+            if explicit_seq_manifest_path and seq_prefix == seq_prefixes[0]
+            else f"{seq_prefix}/prep/sequence_manifest.json"
+        )
+        if seq_manifest_path not in seen_seq_manifests:
+            seen_seq_manifests.add(seq_manifest_path)
+            seq_manifest = _load_json_if_exists(seq_manifest_path) or {}
+            for path, sha in (seq_manifest.get("output_checksums") or {}).items():
+                _add(path, sha)
+        for idx in range(sequence_batch_count):
+            _add(f"{seq_prefix}/prep/batch_{idx}.npz")
+
+    return sorted(targets.items())
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    region="us",
+    cpu=2,
+    memory=8192,
+    timeout=1800,
+    scaledown_window=60,
+    max_containers=1,
+    retries=0,
+)
+def prewarm_walk_forward_training_input_cache(payload: dict) -> dict:
+    """Short-lived US-region prewarm for walk-forward OOF shared input cache (performance only).
+
+    Streams every canonical, feature-source (`oof_forward_prep_v2`), and sequence `.npz` shard into
+    `stockvision-training-input-cache-v1` (keyed by GCS generation, verified via `download_verified_blob`
+    when checksum-bound) without retaining full-dataset bytes in memory.
+
+    Prune policy (B1.5): intentionally does NOT call `prune_gcs_batch_disk_cache()` here so a single
+    walk-forward cohort (~3.26 GiB) can never evict its own freshly-written shards; retention pruning
+    continues to run only in `retrain_orchestrator` (`prune_volume=True`) with the default 4 GiB cap.
+    """
+    _setup_env()
+    import time
+
+    started = time.monotonic()
+    location = _training_input_cache_location()
+    if str(os.environ.get("STOCKVISION_MODAL_TRAINING_CACHE_ENABLED", "1")).strip() in {
+        "0",
+        "false",
+        "False",
+    }:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {
+            "status": "disabled",
+            "schema_version": "modal-training-input-cache-v1",
+            "cache_role": "performance_only",
+            "production_effect": False,
+            "prune_policy": "skip_on_walk_forward_prewarm",
+            "pruned": False,
+            "retention": None,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "bytes": 0,
+            "disk_hits": 0,
+            "misses": 0,
+            **location,
+        }
+    try:
+        training_input_cache_volume.reload()
+        os.environ["STOCKVISION_GCS_BATCH_CACHE_DIR"] = TRAINING_INPUT_CACHE_MOUNT
+        from google.cloud import storage
+        from app.gcs_batch_io import (
+            diff_gcs_batch_cache_stats,
+            get_gcs_batch_cache_stats,
+            prewarm_disk_cache_blobs,
+        )
+
+        bucket_name = _get_gcs_bucket_name()
+        if not bucket_name:
+            raise RuntimeError("GCS bucket not configured")
+        bucket = storage.Client().bucket(bucket_name)
+        targets = _walk_forward_prewarm_targets(bucket, payload)
+        before = get_gcs_batch_cache_stats()
+        summary = prewarm_disk_cache_blobs(bucket, targets, max_workers=4)
+        # B1.5: do not prune inside walk-forward prewarm (prevents evicting same-cohort shards).
+        training_input_cache_volume.commit()
+        cache_stats = diff_gcs_batch_cache_stats(before, get_gcs_batch_cache_stats())
+        missing = list(summary["missing_objects"])
+        return {
+            "status": "partial" if missing else "ready",
+            "schema_version": "modal-training-input-cache-v1",
+            "identity_schema_version": "stockvision-gcs-generation-cache-v1",
+            "source_authority": "gcs_generation",
+            "cache_role": "performance_only",
+            "production_effect": False,
+            "prune_policy": "skip_on_walk_forward_prewarm",
+            "pruned": False,
+            "retention": None,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "objects": int(summary["objects"]),
+            "bytes": int(summary["bytes"]),
+            "disk_hits": int(cache_stats.get("disk_hits", 0)),
+            "misses": int(cache_stats.get("misses", 0)),
+            "missing_objects": missing,
+            "cache_stats": cache_stats,
+            "target_counts": {
+                "total": len(targets),
+                "checksum_verified": sum(1 for _, sha in targets if sha),
+            },
+            **location,
+        }
+    except Exception as exc:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {
+            "status": "degraded",
+            "schema_version": "modal-training-input-cache-v1",
+            "cache_role": "performance_only",
+            "source_authority": "gcs_direct",
+            "production_effect": False,
+            "prune_policy": "skip_on_walk_forward_prewarm",
+            "pruned": False,
+            "retention": None,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "bytes": 0,
+            "disk_hits": 0,
+            "misses": 0,
+            "error": str(exc)[:300],
+            **location,
+        }
 
 
 def _load_sequence_records_from_gcs(gcs_prefix: str, batch_count: int) -> list[dict]:
@@ -2295,6 +2490,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             horizon_used=5,
             version=active_versions.get("PatchTST", "v1"),
             artifact_identity=_artifact_identity("PatchTST"),
+            signal_date=payload.get("run_date"),
         )
         return {"results": results, "n_input": len(series), "n_success": sum(1 for r in results if not r.get("error"))}
 
@@ -2307,6 +2503,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             horizon_used=5,
             version=active_versions.get("iTransformer", "v1"),
             artifact_identity=_artifact_identity("iTransformer"),
+            signal_date=payload.get("run_date"),
         )
         return {"results": results, "n_input": len(series), "n_success": sum(1 for r in results if not r.get("error"))}
 
@@ -2331,8 +2528,8 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             predictors={
                 "DLinear": dlinear_batch_predict,
                 "TimeXer": lambda **kwargs: _timexer_predict(shadow=True, **kwargs),
-                "PatchTST": patchtst_batch_predict,
-                "iTransformer": itransformer_batch_predict,
+                "PatchTST": lambda **kwargs: patchtst_batch_predict(signal_date=payload.get("run_date"), **kwargs),
+                "iTransformer": lambda **kwargs: itransformer_batch_predict(signal_date=payload.get("run_date"), **kwargs),
             },
         )
 
@@ -3212,6 +3409,8 @@ def train_wf_hmm_window(payload: dict) -> dict:
             return {"error": "HMM fit did not converge", "window_id": window_id}
 
         gcs_prefix = f"walk_forward/w{window_id}"
+        cohort_id = str(payload.get("cohort_id") or "").strip()
+        digest_source_ref = f"{cohort_id}:w{window_id}" if cohort_id else f"train_wf_hmm_window:w{window_id}"
         saved = detector.save_to_gcs(
             gcs_prefix=gcs_prefix,
             extra_metadata={
@@ -3220,7 +3419,9 @@ def train_wf_hmm_window(payload: dict) -> dict:
                 "hmm_input_date": input_date,
                 "history_days": len(feat_mat),
             },
+            digest_source_ref=digest_source_ref,
         )
+        identity = getattr(detector, "saved_artifact_identity", None) or {}
         return {
             "window_id": window_id,
             "gcs_prefix": gcs_prefix,
@@ -3228,6 +3429,10 @@ def train_wf_hmm_window(payload: dict) -> dict:
             "history_days": len(feat_mat),
             "hmm_input_date": input_date,
             "saved": saved,
+            "artifact_path": identity.get("artifact_path"),
+            "artifact_generation": identity.get("generation"),
+            "artifact_sha256": identity.get("sha256"),
+            "digest_registration": identity.get("digest_registration"),
         }
     except Exception as e:
         import traceback
@@ -4065,6 +4270,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                     "window_id": wid,
                     "train_end": window["train_end"],
                     "market_env": hmm_window["env"],
+                    "cohort_id": cohort_id,
                 })
         except Exception as e:
             print(f"[WF-Orchestrator] w{wid} HMM crashed: {e}")
@@ -4244,6 +4450,61 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             for (wid, name, _), r in zip(market_state["deferred"], outcomes):
                 by_id[wid].setdefault("challenger_metrics", {})[name] = _challenger_outcome(r)
         return results
+
+    # B1: prewarm shared training input cache in a short-lived US container before fold fan-out.
+    # Performance only: failure degrades cleanly to direct GCS reads in child trainers, and the
+    # receipt is logged only so manifest/fold checksums never depend on cache state.
+    if pending_windows:
+        if str(os.environ.get("STOCKVISION_MODAL_TRAINING_CACHE_ENABLED", "1")).strip() in {
+            "0",
+            "false",
+            "False",
+        }:
+            prewarm_receipt = {
+                "status": "disabled",
+                "schema_version": "modal-training-input-cache-v1",
+                "cache_role": "performance_only",
+                "production_effect": False,
+                "prune_policy": "skip_on_walk_forward_prewarm",
+                "pruned": False,
+                "elapsed_s": 0.0,
+                "bytes": 0,
+                "disk_hits": 0,
+                "misses": 0,
+                **_training_input_cache_location(),
+            }
+        else:
+            prewarm_started = time.monotonic()
+            try:
+                prewarm_receipt = prewarm_walk_forward_training_input_cache.remote({
+                    "prep_gcs_prefix": prep_prefix,
+                    "batch_count": int(batch_count),
+                    "sequence_gcs_prefix": sequence_prefix,
+                    "sequence_batch_count": int(sequence_batch_count),
+                    "prep_manifest_path": prep_manifest_path,
+                    "sequence_manifest_path": sequence_manifest_path,
+                })
+            except Exception as exc:
+                prewarm_receipt = {
+                    "status": "degraded",
+                    "schema_version": "modal-training-input-cache-v1",
+                    "cache_role": "performance_only",
+                    "source_authority": "gcs_direct",
+                    "production_effect": False,
+                    "prune_policy": "skip_on_walk_forward_prewarm",
+                    "pruned": False,
+                    "elapsed_s": round(time.monotonic() - prewarm_started, 3),
+                    "bytes": 0,
+                    "disk_hits": 0,
+                    "misses": 0,
+                    "error": f"{type(exc).__name__}:{str(exc)[:300]}",
+                    **_training_input_cache_location(),
+                }
+        print(
+            f"[WF-Orchestrator] training_input_cache_prewarm "
+            f"{json.dumps(prewarm_receipt, sort_keys=True, default=str)}",
+            flush=True,
+        )
 
     new_results = asyncio.run(_orchestrate())
     new_by_id = {int(row["window_id"]): row for row in new_results}
@@ -4904,6 +5165,7 @@ def patchtst_universal_predict(payload: dict) -> dict:
             series_list=payload.get("series_list") or [],
             horizon_used=payload.get("horizon_used", 5),
             version=payload.get("version", "v1"),
+            signal_date=payload.get("signal_date") or payload.get("run_date"),
         )
         return {"results": results, "n_input": len(payload.get("series_list") or []),
                 "n_success": sum(1 for r in results if not r.get("error"))}
@@ -4929,6 +5191,7 @@ def itransformer_universal_predict(payload: dict) -> dict:
             series_list=payload.get("series_list") or [],
             horizon_used=payload.get("horizon_used", 5),
             version=payload.get("version", "v1"),
+            signal_date=payload.get("signal_date") or payload.get("run_date"),
         )
         return {"results": results, "n_input": len(payload.get("series_list") or []),
                 "n_success": sum(1 for r in results if not r.get("error"))}

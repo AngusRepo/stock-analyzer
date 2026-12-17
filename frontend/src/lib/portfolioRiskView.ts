@@ -1,7 +1,7 @@
 /** 交易室「組合風險」bullet 列：數字、上限文字、底色分段（只用 KV 給的門檻）、狀態形狀＋顏色。 */
 import type { PortfolioRiskMetric, PortfolioRiskResponse } from './api'
 import type { StatusTone } from './colorTokens'
-import { formatNumber } from './format'
+import { formatDateShort, formatNumber } from './format'
 
 export type BandKind = 'safe' | 'warn' | 'danger' | 'plain'
 export type BulletView = {
@@ -21,7 +21,36 @@ export type BulletView = {
 }
 
 const LEVEL_LABEL: Record<string, string> = { green: '綠', yellow: '黃', orange: '橘', red: '紅', black: '黑' }
+const HEADER_LEVEL_LABEL: Record<string, string> = { green: '綠燈', yellow: '黃燈', orange: '橘燈', red: '紅燈', black: '黑燈' }
 const pct = (value: number, digits = 1) => `${(value * 100).toFixed(digits)}%`
+
+export type NavHeaderView = {
+  text: string
+  staleLabel: string | null
+  staleNote: string | null
+  warm: boolean
+  levelText: string | null
+}
+
+/** 組合風險面板標頭：{收盤日} 收盤價 · NAV $x（{快照日} 快照）；快照落後時附琥珀色「快照落後」與 tooltip 說明。 */
+export function navHeaderText(risk: PortfolioRiskResponse): NavHeaderView {
+  const closeDate = formatDateShort(risk.as_of)
+  const snapDate = risk.nav_source?.date ? formatDateShort(risk.nav_source.date) : null
+  const navPart = risk.nav != null ? `$${formatNumber(risk.nav, 0)}` : '—'
+  const snapPart = snapDate ? `（${snapDate} 快照）` : ''
+  const level = risk.market_risk_level ? HEADER_LEVEL_LABEL[risk.market_risk_level] ?? risk.market_risk_level : null
+  const isStale = risk.nav_source?.basis === 'snapshot_stale'
+  const staleNote = isStale
+    ? `快照落後：最新快照 ${snapDate ?? '—'}，收盤價已到 ${closeDate}；回撤面板用的也是這一列`
+    : null
+  return {
+    text: `${closeDate} 收盤價 · NAV ${navPart}${snapPart}`,
+    staleLabel: isStale ? '快照落後' : null,
+    staleNote,
+    warm: isStale,
+    levelText: level ? ` · 市場風險 ${level}` : null,
+  }
+}
 
 const STATUS: Record<PortfolioRiskMetric['status'], { tone: StatusTone; label: string }> = {
   safe: { tone: 'ok', label: '上限內' },
@@ -36,7 +65,7 @@ export function riskReasonText(reason: string | null | undefined): string {
   if (!reason) return '資料不足'
   if (reason.startsWith('price_missing:')) return `缺 ${reason.slice('price_missing:'.length).split(',').join('、')} 的收盤價`
   const map: Record<string, string> = {
-    nav_incomplete: '有權利尚無市價，NAV 不完整', nav_unavailable: 'NAV 算不出', no_positions: '目前沒有持股',
+    nav_snapshot_missing: '還沒有 paper NAV 快照', no_positions: '目前沒有持股',
     sector_missing: '持股在 stocks 表沒有產業（sector）',  correlation_window_missing: '缺相關性視窗設定', beta_history_insufficient: '日報酬重疊天數不足',
     fewer_than_two_positions: '持股不到 2 檔，沒有兩兩相關', correlation_history_insufficient: '日報酬重疊天數不足',
     adv_lookback_missing: '缺均量天數設定', volume_history_missing: '缺成交量資料',

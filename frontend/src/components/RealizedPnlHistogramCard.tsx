@@ -68,6 +68,14 @@ export function RealizedPnlHistogramCard() {
           </span>
         </span>
       </div>
+      {hist.legacyCount > 0 && (
+        <p
+          className="text-xs text-muted-foreground sv-num"
+          title="#126 之前的賣單：成本用首筆成交價、未含買進手續費；未回填"
+        >
+          含舊口徑 {hist.legacyCount} 筆
+        </p>
+      )}
 
       <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-0)] p-2">
         <svg

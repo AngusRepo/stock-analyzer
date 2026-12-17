@@ -328,13 +328,16 @@ def test_run_checks_requires_the_roster():
 # ---- core4 calibration, hinge/step tables and OOF checks stay byte-identical ---------------------
 # Digests computed on origin/main 54dd283c (no models= parameter; MODELS = R33_MODELS) from the same
 # synthetic cohort; the head passes the roster explicitly and must reproduce every byte.
+# Card #538: calibration/hinge/step digests stay pinned via tie_rule="sequential_v0" for legacy
+# byte-identity, while r33_oof_checks.run_checks uses the new aggregate_v1 PAVA tie-aggregation
+# default (design.md §2.2), updating oof_checks_sha256 accordingly.
 
 GOLDEN = {
     "calibration_bytes_sha256": "3c64b5d40f1c3fd4a887d0d28c5a4c94948cef247a38b4911ffa6491a15580ef",
     "calibration_payload_checksum": "ad36f6d83d77fe65d37ca0666bd35ef23a9fc7949bcacc408db3fc1d47160c5c",
     "hinge_table_bytes_sha256": "741f99a6df5757233f8859e1590117cbb89e0ecff46bcc12eef31b49b8fe6888",
     "step_table_bytes_sha256": "2bf30dd4a65a7a59e9572efac22f6196d46e81dba8762954b8ede552624e4a4d",
-    "oof_checks_sha256": "519626317af9510a319e54eb5ee55215a3d784ac47bc0df070c3a2f3d1d6aee3",
+    "oof_checks_sha256": "d7b8b1f191daf4442d31b3f0ff4a4ad7daa47003ecdf24293ca90dae19e9fc47",
 }
 
 
@@ -342,7 +345,8 @@ def test_core4_calibration_hinge_and_checks_are_byte_identical_to_main():
     oof = _oof()
     source = job.fit_calibration(oof=oof, pool_by_date=POOL, round_trip_cost=0.0018, models=CORE4,
                                  min_block_weight=job.MIN_BLOCK_DAYS,
-                                 inputs={"cohort_id": "c1", "manifest_checksum": "m" * 64})
+                                 inputs={"cohort_id": "c1", "manifest_checksum": "m" * 64},
+                                 tie_rule="sequential_v0")
     out = {"calibration_payload_checksum": source["payload_checksum"],
            "calibration_bytes_sha256": hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()}
     for name, estimator in (("hinge", serving.HINGE_ESTIMATOR), ("step", serving.ESTIMATOR)):

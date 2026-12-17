@@ -99,13 +99,15 @@ FINLAB_API_KEY_SECRET="${FINLAB_API_KEY_SECRET:-finlab-api-key:latest}"
 FINLAB_REFRESH_TOKEN_SECRET="${FINLAB_REFRESH_TOKEN_SECRET:-finlab-refresh-token:latest}"
 FINLAB_SESSION_ID_SECRET="${FINLAB_SESSION_ID_SECRET:-finlab-session-id:latest}"
 PROXY_SERVICE_TOKEN_SECRET="${PROXY_SERVICE_TOKEN_SECRET:-stockvision-shioaji-proxy-service-token:latest}"
+# Pinned to :3 to match stockvision-execution-gateway; update both together on token rotation to avoid 401 drift.
+EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET="${EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET:-stockvision-execution-gateway-service-token:3}"
 FINLAB_SECRET_BINDINGS="FINLAB_API_KEY=${FINLAB_API_KEY_SECRET},FINLAB_REFRESH_TOKEN=${FINLAB_REFRESH_TOKEN_SECRET},FINLAB_SESSION_ID=${FINLAB_SESSION_ID_SECRET}"
 BASE_SECRET_BINDINGS="${FINLAB_SECRET_BINDINGS},CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET},ML_CONTROLLER_SECRET=${ML_CONTROLLER_SECRET_SECRET},MODAL_TOKEN_ID=${MODAL_TOKEN_ID_SECRET},MODAL_TOKEN_SECRET=${MODAL_TOKEN_SECRET_SECRET}"
 STRATEGY_MINING_SECRET_BINDINGS="${FINLAB_SECRET_BINDINGS},STRATEGY_MINING_CALLBACK_TOKEN=${STRATEGY_MINING_CALLBACK_TOKEN_SECRET}"
 # Persist the dedicated inference/analytics binding on every release.
 BASE_SECRET_BINDINGS="${BASE_SECRET_BINDINGS},CF_WORKERS_AI_API_TOKEN=${CF_WORKERS_AI_API_TOKEN_SECRET}"
 RUN_SECRET_BINDINGS="${BASE_SECRET_BINDINGS}"
-SERVICE_SECRET_BINDINGS="${RUN_SECRET_BINDINGS},RETRAIN_CALLBACK_TOKEN=${RETRAIN_CALLBACK_TOKEN_SECRET},ML_SERVICE_SECRET=${ML_SERVICE_SECRET_SECRET}"
+SERVICE_SECRET_BINDINGS="${RUN_SECRET_BINDINGS},RETRAIN_CALLBACK_TOKEN=${RETRAIN_CALLBACK_TOKEN_SECRET},ML_SERVICE_SECRET=${ML_SERVICE_SECRET_SECRET},PROXY_SERVICE_TOKEN=${PROXY_SERVICE_TOKEN_SECRET},EXECUTION_GATEWAY_SERVICE_TOKEN=${EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET}"
 S12_STRUCTURE_SECRET_BINDINGS="CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET},PROXY_SERVICE_TOKEN=${PROXY_SERVICE_TOKEN_SECRET}"
 BACKTEST_RESEARCH_SECRET_BINDINGS="CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET}"
 MODAL_PREDICT_BATCH_SIZE_CANDIDATES="${MODAL_PREDICT_BATCH_SIZE_CANDIDATES:-80|120|160}"
@@ -653,7 +655,7 @@ sync_verify_job() {
         --max-retries="$VERIFY_JOB_MAX_RETRIES" \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "??Verify job update failed" >&2
       exit 4
@@ -707,7 +709,7 @@ sync_screener_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "??Screener job update failed" >&2
       exit 4
@@ -758,7 +760,7 @@ sync_s12_structure_job() {
       --max-retries=1 \
       "${service_account_args[@]}" \
       --update-labels="$PROVENANCE_LABELS" \
-      --update-secrets="$S12_STRUCTURE_SECRET_BINDINGS" \
+      --set-secrets="$S12_STRUCTURE_SECRET_BINDINGS" \
       --env-vars-file="$env_file"
   else
     echo "=== Create Job $S12_STRUCTURE_JOB_NAME ==="
@@ -815,7 +817,7 @@ sync_optuna_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "??Optuna job update failed" >&2
       exit 4
@@ -986,7 +988,7 @@ sync_oof_materialize_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "OOF materialize job update failed" >&2
       exit 4
@@ -1038,7 +1040,7 @@ sync_l4_distribution_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "L4 distribution candidate job update failed" >&2
       exit 4
@@ -1092,7 +1094,7 @@ sync_dataset_snapshot_job() {
         --max-retries=2 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --update-secrets="$RUN_SECRET_BINDINGS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "Dataset snapshot job update failed" >&2
       exit 4
@@ -1162,6 +1164,8 @@ run_preflight() {
   require_nonempty "RETRAIN_CALLBACK_TOKEN_SECRET" "Dedicated Secret Manager reference for Modal POST /retrain/followup"
   require_nonempty "MODAL_TOKEN_ID_SECRET" "Secret Manager reference for Modal token id, e.g. stockvision-modal-token-id:latest"
   require_nonempty "MODAL_TOKEN_SECRET_SECRET" "Secret Manager reference for Modal token secret, e.g. stockvision-modal-token-secret:latest"
+  require_nonempty "PROXY_SERVICE_TOKEN_SECRET" "Secret Manager reference for shioaji-proxy relay token, e.g. stockvision-shioaji-proxy-service-token:latest"
+  require_nonempty "EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET" "Secret Manager reference for execution-gateway relay token, e.g. stockvision-execution-gateway-service-token:3"
 
   for var_name in "${REQUIRED_ENV_VARS[@]}"; do
     print_preflight_value "$var_name"
@@ -1177,6 +1181,8 @@ run_preflight() {
   print_preflight_value "RETRAIN_CALLBACK_TOKEN_SECRET"
   print_preflight_value "MODAL_TOKEN_ID_SECRET"
   print_preflight_value "MODAL_TOKEN_SECRET_SECRET"
+  print_preflight_value "PROXY_SERVICE_TOKEN_SECRET"
+  print_preflight_value "EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET"
   print_preflight_value "SCREENER_JOB_TIMEOUT"
   print_preflight_value "OPTUNA_JOB_TIMEOUT"
   print_preflight_value "BACKTEST_RESEARCH_JOB_TIMEOUT"
@@ -1188,7 +1194,7 @@ run_preflight() {
     echo "  Live service already has all required env keys."
   else
     echo "  Live service missing required env keys: $LIVE_MISSING_ENV_NAMES"
-    echo "  Deploy is expected to repair this via --update-env-vars / --update-secrets."
+    echo "  Deploy is expected to repair this via --update-env-vars / --set-secrets."
   fi
   echo ""
 
@@ -1311,7 +1317,7 @@ if ! gcloud run deploy "$SERVICE" \
     --service-account="$SERVICE_RUNTIME_SERVICE_ACCOUNT" \
     --update-labels="$PROVENANCE_LABELS" \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS" \
-    --update-secrets="$SERVICE_SECRET_BINDINGS" \
+    --set-secrets="$SERVICE_SECRET_BINDINGS" \
     --quiet; then
   echo "❌ Service deploy failed" >&2
   exit 2
@@ -1387,7 +1393,7 @@ if ! gcloud run jobs update "$JOB" \
     --memory="${PIPELINE_JOB_MEMORY:-16Gi}" \
     --service-account="$JOB_RUNTIME_SERVICE_ACCOUNT" \
     --update-labels="$PROVENANCE_LABELS" \
-    --update-secrets="$RUN_SECRET_BINDINGS" \
+    --set-secrets="$RUN_SECRET_BINDINGS" \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS"; then
   echo "❌ Job update failed" >&2
   exit 4

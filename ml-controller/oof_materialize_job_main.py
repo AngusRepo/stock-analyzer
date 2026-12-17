@@ -97,6 +97,8 @@ async def _execute_account_lifecycle(
     expected_cohort_id: str | None,
     continuation_attempt: int,
     continuation_only: bool,
+    oof_producer: str | None = None,
+    full_fit_producer: str | None = None,
     _daily_config: dict | None = None,
 ) -> dict[str, Any]:
     """Run independent NAV reconciliation before prep can block the OOF branch.
@@ -107,7 +109,8 @@ async def _execute_account_lifecycle(
     """
     kwargs = dict(cadence=cadence, end_date=end_date, promote=promote,
         dispatch_full_fit=dispatch_full_fit, expected_cohort_id=expected_cohort_id,
-        continuation_attempt=continuation_attempt, continuation_only=continuation_only)
+        continuation_attempt=continuation_attempt, continuation_only=continuation_only,
+        oof_producer=oof_producer, full_fit_producer=full_fit_producer)
     if cadence != "daily":
         return await _execute_oof_lifecycle(**kwargs)
     from services.trading_config_loader import load_merged_trading_config_with_contract
@@ -329,11 +332,24 @@ def _nav_callback_summary(nav: dict[str, Any]) -> dict[str, Any]:
 async def _execute_oof_lifecycle(
     *, cadence: str, end_date: str | None, promote: bool, dispatch_full_fit: bool,
     expected_cohort_id: str | None, continuation_attempt: int, continuation_only: bool,
+    oof_producer: str | None = None, full_fit_producer: str | None = None,
 ) -> dict[str, Any]:
     from routers.walk_forward import OofLifecycleRequest, run_walk_forward_oof_lifecycle
     from services.active8_prep_lifecycle import (
         Active8PrepDependencyPending,
         ensure_active8_daily_prep,
+    )
+    from services.external_producer import validate_producer_mode
+
+    validated_oof_producer = (
+        validate_producer_mode(oof_producer, field_name="oof_producer")
+        if oof_producer is not None
+        else None
+    )
+    validated_full_fit_producer = (
+        validate_producer_mode(full_fit_producer, field_name="full_fit_producer")
+        if full_fit_producer is not None
+        else None
     )
 
     if continuation_only and expected_cohort_id and cadence != "daily":
@@ -355,7 +371,8 @@ async def _execute_oof_lifecycle(
                 from services.pipeline_input_events import InputDeferred
                 with prep_context(cadence=cadence, end_date=end_date, profile=profile, controls={
                         'promote':promote, 'dispatch_full_fit':dispatch_full_fit,
-                        'continuation_attempt':continuation_attempt, 'continuation_only':continuation_only}):
+                        'continuation_attempt':continuation_attempt, 'continuation_only':continuation_only,
+                        'oof_producer':validated_oof_producer, 'full_fit_producer':validated_full_fit_producer}):
                     try:
                         reconcile_current()
                         prep = await ensure_active8_daily_prep(end_date=end_date, dry_run=False, **prep_options)
@@ -372,17 +389,22 @@ async def _execute_oof_lifecycle(
                 "dependency_retry_required": True,
                 "prep_lifecycle": exc.evidence,
             }
-    result = await run_walk_forward_oof_lifecycle(OofLifecycleRequest(
-        model_profile_schema_version=os.environ.get("OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA", "active8-release-model-profiles-v3"),
-        cadence=cadence,
-        end_date=end_date,
-        dry_run=False,
-        promote=promote,
-        dispatch_full_fit=dispatch_full_fit,
-        expected_cohort_id=expected_cohort_id,
-        continuation_attempt=continuation_attempt,
-        continuation_only=continuation_only,
-    ))
+    lifecycle_req_kwargs: dict[str, Any] = {
+        "model_profile_schema_version": os.environ.get("OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA", "active8-release-model-profiles-v3"),
+        "cadence": cadence,
+        "end_date": end_date,
+        "dry_run": False,
+        "promote": promote,
+        "dispatch_full_fit": dispatch_full_fit,
+        "expected_cohort_id": expected_cohort_id,
+        "continuation_attempt": continuation_attempt,
+        "continuation_only": continuation_only,
+    }
+    if validated_oof_producer is not None:
+        lifecycle_req_kwargs["oof_producer"] = validated_oof_producer
+    if validated_full_fit_producer is not None:
+        lifecycle_req_kwargs["full_fit_producer"] = validated_full_fit_producer
+    result = await run_walk_forward_oof_lifecycle(OofLifecycleRequest(**lifecycle_req_kwargs))
     result["prep_lifecycle"] = prep
     return result
 
@@ -578,6 +600,11 @@ def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
         f"reason={summary_reason}",
         f"full_fit={str((result.get('full_fit_dispatch') or (result.get('receipt') or {}).get('full_fit_dispatch') or {}).get('status') or 'none')}",
     ]
+    if (
+        result.get("external_runner_stale") is True
+        or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
+    ):
+        parts.append("external_runner_stale=true")
     if result.get('comparison_review_status'):
         parts.extend(['comparison_review=' + result['comparison_review_status'],
             'completion_scope=' + result['completion_scope']])
@@ -681,6 +708,149 @@ def _oof_freshness_evidence(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_authorized_at(
+    result: dict[str, Any],
+    dispatch: dict[str, Any] | None = None,
+) -> str | None:
+    """Extract ISO-8601 authorized_at from lifecycle result, heartbeat, full_fit_dispatch, or dispatch.json."""
+    full_fit = result.get("full_fit_dispatch")
+    full_fit = full_fit if isinstance(full_fit, dict) else {}
+    heartbeat = result.get("external_heartbeat")
+    heartbeat = heartbeat if isinstance(heartbeat, dict) else {}
+    ff_heartbeat = full_fit.get("external_heartbeat")
+    ff_heartbeat = ff_heartbeat if isinstance(ff_heartbeat, dict) else {}
+    dispatch_doc = dispatch if isinstance(dispatch, dict) else {}
+    for candidate in (
+        result.get("authorized_at"),
+        heartbeat.get("authorized_at"),
+        full_fit.get("authorized_at"),
+        ff_heartbeat.get("authorized_at"),
+        dispatch_doc.get("authorized_at"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return None
+
+
+def _resolve_callback_producer_metadata_sync(
+    *,
+    cadence: str,
+    result: dict[str, Any],
+    expected_cohort_id: str | None,
+    env_oof_producer: str | None,
+    env_full_fit_producer: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve top-level (oof_producer, full_fit_producer, authorized_at) for callback metadata.
+
+    Truth priority:
+    1. Persisted GCS ``dispatch.json`` for the resolved cohort (single source of truth).
+    2. Lifecycle ``result`` top-level / ``cross_env_guard`` / ``full_fit_dispatch`` fields.
+    3. Validated job env (``OOF_MATERIALIZE_OOF_PRODUCER`` / ``OOF_MATERIALIZE_FULL_FIT_PRODUCER``),
+       preserving producers on prep-pending callbacks before ``dispatch.json`` exists.
+
+    For ``cadence == "monthly"`` or whenever any producer signal is present, both
+    ``oof_producer`` and ``full_fit_producer`` are emitted (defaulting any unset side to ``"modal"``).
+    Non-monthly Modal defaults remain untouched.
+    """
+    from services.external_producer import (
+        inspect_external_heartbeat,
+        load_cohort_dispatch,
+        read_dispatch_producers,
+        validate_producer_mode,
+    )
+
+    def _safe_producer(raw: Any) -> str | None:
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return validate_producer_mode(raw)
+        except ValueError:
+            return None
+
+    full_fit = result.get("full_fit_dispatch")
+    full_fit = full_fit if isinstance(full_fit, dict) else {}
+    cross_env_guard = result.get("cross_env_guard")
+    cross_env_guard = cross_env_guard if isinstance(cross_env_guard, dict) else {}
+    receipt = result.get("receipt")
+    receipt = receipt if isinstance(receipt, dict) else {}
+    ff_dispatch_inner = full_fit.get("dispatch")
+    ff_dispatch_inner = ff_dispatch_inner if isinstance(ff_dispatch_inner, dict) else {}
+    ff_orch = ff_dispatch_inner.get("orchestrator_result")
+    ff_orch = ff_orch if isinstance(ff_orch, dict) else {}
+
+    result_oof = (
+        _safe_producer(result.get("oof_producer"))
+        or _safe_producer(cross_env_guard.get("oof_producer"))
+    )
+    result_ff = (
+        _safe_producer(result.get("full_fit_producer"))
+        or _safe_producer(cross_env_guard.get("full_fit_producer"))
+        or _safe_producer(full_fit.get("producer"))
+        or _safe_producer(ff_orch.get("producer"))
+    )
+    env_oof = _safe_producer(env_oof_producer)
+    env_ff = _safe_producer(env_full_fit_producer)
+
+    has_producer_signal = (
+        cadence == "monthly"
+        or result_oof is not None
+        or result_ff is not None
+        or env_oof is not None
+        or env_ff is not None
+    )
+    cohort_id = (
+        str(result.get("cohort_id") or receipt.get("cohort_id") or expected_cohort_id or "").strip()
+        or None
+    )
+
+    dispatch_doc: dict[str, Any] | None = None
+    dispatch_oof: str | None = None
+    dispatch_ff: str | None = None
+    bucket: Any = None
+    if has_producer_signal and cohort_id:
+        try:
+            from services.walk_forward_retrain import _get_bucket
+
+            bucket = _get_bucket()
+            if bucket is not None:
+                dispatch_doc = load_cohort_dispatch(bucket, cohort_id)
+                dispatch_oof, dispatch_ff = read_dispatch_producers(dispatch_doc)
+        except Exception as exc:  # noqa: BLE001 - callback must close ticket even if GCS dispatch lookup fails.
+            logger.warning(
+                "[OofMaterializeJob] Unable to read dispatch.json producers for cohort=%s: %s",
+                cohort_id,
+                exc,
+            )
+
+    resolved_oof = dispatch_oof or result_oof or env_oof
+    resolved_ff = dispatch_ff or result_ff or env_ff
+    if has_producer_signal:
+        resolved_oof = resolved_oof or "modal"
+        resolved_ff = resolved_ff or "modal"
+
+    authorized_at = _extract_authorized_at(result, dispatch_doc)
+    if (
+        authorized_at is None
+        and bucket is not None
+        and cohort_id
+        and (resolved_oof == "colab" or resolved_ff == "colab")
+    ):
+        try:
+            heartbeat = inspect_external_heartbeat(bucket, cohort_id)
+            hb_auth = str(heartbeat.get("authorized_at") or "").strip()
+            if hb_auth:
+                authorized_at = hb_auth
+        except Exception as exc:  # noqa: BLE001 - heartbeat lookup is best-effort for callback metadata.
+            logger.warning(
+                "[OofMaterializeJob] Unable to read external_heartbeat.json for cohort=%s: %s",
+                cohort_id,
+                exc,
+            )
+
+    return resolved_oof, resolved_ff, authorized_at
+
+
 async def _run() -> int:
     mode = os.environ.get("OOF_MATERIALIZE_MODE", "oof_lifecycle").strip().lower()
     cadence = os.environ.get("OOF_MATERIALIZE_CADENCE", "daily").strip().lower()
@@ -697,6 +867,9 @@ async def _run() -> int:
     continuation_only = _truthy(
         os.environ.get("OOF_MATERIALIZE_CONTINUATION_ONLY", "0")
     )
+    from services.external_producer import validate_producer_mode
+    oof_producer_raw = os.environ.get("OOF_MATERIALIZE_OOF_PRODUCER", "").strip() or None
+    full_fit_producer_raw = os.environ.get("OOF_MATERIALIZE_FULL_FIT_PRODUCER", "").strip() or None
     forward_extension_manifest_path = (
         os.environ.get("OOF_MATERIALIZE_FORWARD_EXTENSION_MANIFEST_PATH", "").strip()
         or None
@@ -721,6 +894,8 @@ async def _run() -> int:
     error: str | None = None
     result: dict[str, Any] = {}
     freshness: dict[str, Any] | None = None
+    oof_producer: str | None = None
+    full_fit_producer: str | None = None
 
     try:
         if bool(scheduler_ticket_id) != bool(scheduler_run_id):
@@ -810,7 +985,17 @@ async def _run() -> int:
                 raise RuntimeError(f"invalid OOF materialize mode: {mode}")
             if cadence not in {"daily", "weekly", "monthly"}:
                 raise RuntimeError(f"invalid OOF materialize cadence: {cadence}")
-            result = await _execute_lifecycle(
+            oof_producer = (
+                validate_producer_mode(oof_producer_raw, field_name="OOF_MATERIALIZE_OOF_PRODUCER")
+                if oof_producer_raw is not None
+                else None
+            )
+            full_fit_producer = (
+                validate_producer_mode(full_fit_producer_raw, field_name="OOF_MATERIALIZE_FULL_FIT_PRODUCER")
+                if full_fit_producer_raw is not None
+                else None
+            )
+            exec_kwargs: dict[str, Any] = dict(
                 cadence=cadence,
                 end_date=end_date,
                 promote=promote,
@@ -819,6 +1004,11 @@ async def _run() -> int:
                 continuation_attempt=continuation_attempt,
                 continuation_only=continuation_only,
             )
+            if oof_producer is not None:
+                exec_kwargs["oof_producer"] = oof_producer
+            if full_fit_producer is not None:
+                exec_kwargs["full_fit_producer"] = full_fit_producer
+            result = await _execute_lifecycle(**exec_kwargs)
             status = str(result.get("status") or "").lower()
             continuation_max_attempts = continuation_limit(result)
             if result.get('materialization_owner') == 'r33_monthly_candidate' and status == 'failed':
@@ -935,6 +1125,25 @@ async def _run() -> int:
             payload['metadata']['strategy_nav_read_model'] = result['strategy_nav_read_model']
         if result.get("dependency_retry_required"):
             payload["metadata"]["dependency_retry_reason"] = _dependency_retry_reason(result)
+        if (
+            result.get("external_runner_stale") is True
+            or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
+        ):
+            payload["metadata"]["external_runner_stale"] = True
+        resolved_oof_producer, resolved_full_fit_producer, authorized_at = await asyncio.to_thread(
+            _resolve_callback_producer_metadata_sync,
+            cadence=cadence,
+            result=result,
+            expected_cohort_id=expected_cohort_id,
+            env_oof_producer=oof_producer if oof_producer is not None else oof_producer_raw,
+            env_full_fit_producer=full_fit_producer if full_fit_producer is not None else full_fit_producer_raw,
+        )
+        if authorized_at:
+            payload["metadata"]["authorized_at"] = authorized_at
+        if resolved_oof_producer:
+            payload["metadata"]["oof_producer"] = resolved_oof_producer
+        if resolved_full_fit_producer:
+            payload["metadata"]["full_fit_producer"] = resolved_full_fit_producer
         calendar = result.get("calendar")
         calendar = calendar if isinstance(calendar, dict) else {}
         payload["run_date"] = end_date or str(calendar.get("cutoff") or "")[:10]

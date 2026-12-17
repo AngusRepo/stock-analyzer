@@ -98,6 +98,106 @@ def aligned_covariance(config,runtime,symbols,signal_date,horizon,existing):
         raise ValueError('l4_measured_covariance_invalid')
     return matrix,{k:v for k,v in evidence.items() if k not in ('covariance','pair_observation_counts')}
 
+def forced_reductions(symbols, current, targets, mu, constraints, locked=()):
+    """Per-name constraint-excess weight reductions in fixed a->e order (Card #643 A2-2).
+
+    min_weight and excluded_pairs are never forced (min_weight is an order floor, not a risk cap;
+    excluded_pairs are grandfathered on hold). Raises l4_sealed_forced_uncovered if targets fail
+    to absorb constraint excess (fail-closed).
+    """
+    symbols = list(symbols)
+    w = np.asarray(current, float).copy()
+    targets = np.asarray(targets, float)
+    mu = np.asarray(mu, float)
+    locked_set = set(locked or ())
+    sym_to_idx = {s: i for i, s in enumerate(symbols)}
+    cap = np.array([0.0 if symbols[i] in locked_set else max(0.0, float(w[i] - targets[i]))
+                    for i in range(len(symbols))], float)
+    forced = np.zeros(len(symbols), float)
+    reasons = [[] for _ in symbols]
+
+    def _take(idx, amount, tag):
+        avail = max(0.0, float(cap[idx] - forced[idx]))
+        take = min(float(amount), avail)
+        if take > 1e-12:
+            forced[idx] += take
+            w[idx] = max(0.0, float(w[idx] - take))
+            if tag not in reasons[idx]:
+                reasons[idx].append(tag)
+        return take
+
+    # a. name_cap (per-name only)
+    name_caps = constraints.get('name_caps') or {}
+    base_name_cap = float(constraints['name_cap'])
+    for i, s in enumerate(symbols):
+        if s in locked_set:
+            continue
+        sym_cap = min(base_name_cap, float(name_caps[s])) if s in name_caps else base_name_cap
+        excess = max(0.0, float(w[i]) - sym_cap)
+        if excess > 1e-12:
+            taken = _take(i, excess, 'name_cap')
+            if excess - taken > 1e-8:
+                raise ValueError('l4_sealed_forced_uncovered')
+
+    # b. exposure_groups (mu ascending, symbol tiebreak)
+    for _, group in sorted((constraints.get('exposure_groups') or {}).items()):
+        g_idx = [sym_to_idx[s] for s in group['symbols'] if s in sym_to_idx]
+        excess = max(0.0, float(sum(w[i] for i in g_idx)) - float(group['effective_cap']))
+        if excess > 1e-12:
+            cands = sorted((i for i in g_idx if cap[i] - forced[i] > 1e-12), key=lambda i: (float(mu[i]), symbols[i]))
+            for i in cands:
+                if excess <= 1e-12:
+                    break
+                excess -= _take(i, excess, 'exposure_group')
+            if excess > 1e-8:
+                raise ValueError('l4_sealed_forced_uncovered')
+
+    # c. exposure_cap (mu ascending, symbol tiebreak)
+    locked_sum = sum(float(current[i]) for i, s in enumerate(symbols) if s in locked_set)
+    effective_e = max(float(constraints['exposure_cap']), locked_sum)
+    excess_e = max(0.0, float(w.sum()) - effective_e)
+    if excess_e > 1e-12:
+        cands = sorted((i for i in range(len(symbols)) if cap[i] - forced[i] > 1e-12), key=lambda i: (float(mu[i]), symbols[i]))
+        for i in cands:
+            if excess_e <= 1e-12:
+                break
+            excess_e -= _take(i, excess_e, 'exposure_cap')
+        if excess_e > 1e-8:
+            raise ValueError('l4_sealed_forced_uncovered')
+
+    # d. max_positions (target=0 reductions, mu ascending, symbol tiebreak)
+    max_pos = constraints.get('max_positions')
+    if max_pos is not None:
+        active = [i for i in range(len(symbols)) if w[i] > WEIGHT_SUPPORT]
+        excess_cnt = len(active) - int(max_pos)
+        if excess_cnt > 0:
+            cands = sorted(
+                (i for i in active if targets[i] <= WEIGHT_SUPPORT and symbols[i] not in locked_set and cap[i] - forced[i] > 1e-12),
+                key=lambda i: (float(mu[i]), symbols[i]),
+            )
+            if len(cands) < excess_cnt:
+                raise ValueError('l4_sealed_forced_uncovered')
+            for i in cands[:excess_cnt]:
+                _take(i, float(cap[i] - forced[i]), 'max_positions')
+
+    # e. membership_groups effective_count (target=0 reductions inside group, mu ascending)
+    for _, group in sorted((constraints.get('membership_groups') or {}).items()):
+        g_idx = [sym_to_idx[s] for s in group['symbols'] if s in sym_to_idx]
+        active = [i for i in g_idx if w[i] > WEIGHT_SUPPORT]
+        excess_cnt = len(active) - int(group['effective_count'])
+        if excess_cnt > 0:
+            cands = sorted(
+                (i for i in active if targets[i] <= WEIGHT_SUPPORT and symbols[i] not in locked_set and cap[i] - forced[i] > 1e-12),
+                key=lambda i: (float(mu[i]), symbols[i]),
+            )
+            if len(cands) < excess_cnt:
+                raise ValueError('l4_sealed_forced_uncovered')
+            for i in cands[:excess_cnt]:
+                _take(i, float(cap[i] - forced[i]), 'membership_count')
+
+    return {symbols[i]: (float(forced[i]), list(reasons[i])) for i in range(len(symbols)) if forced[i] > 1e-12}
+
+
 def seal_execution_evidence(config, symbols, current, gross, covariance, result, nav, uncertainty, locked_symbols=()):
     if config is None:return None
     current=np.asarray(current,float);mu=np.asarray(gross,float)
@@ -130,19 +230,24 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
                 'gross':float(mu@w),'risk':float(risk),'costs':float(costs),'uncertainty_penalty':float(ambiguity)}
     cash_weights=np.array([current[i] if s in locked_symbols else 0. for i,s in enumerate(symbols)])
     hold=utility(current);cash=utility(cash_weights)
+    forced_map=forced_reductions(symbols,current,targets,mu,c,locked=locked_symbols)
     buy_capacity={s:max(0.,targets[i]-current[i])*nav for i,s in enumerate(symbols)}
     used={s:0. for s in symbols};rules={}
     for i,s in enumerate(symbols):
         if not is_reduction(current[i],targets[i],nav):continue
-        reduction=reduction_value(current[i],targets[i],nav)
-        # Hard infeasibility and cash-preferred exits never wait for replacement.
-        if not hold['feasible'] or mu[i]<=0 or hold['utility']<=cash['utility']:
-            rules[s]={'mode':'unconditional','reason':'cash_or_risk_preferred'};continue
+        reduction_w=max(0.,float(current[i]-targets[i]))
+        # Per-name unconditional check: only E-hat <= 0 exits unconditionally in full (matches decay).
+        if mu[i]<=0:
+            rules[s]={'mode':'unconditional','reason':'ehat_nonpositive'};continue
+        forced_w,f_constraints=forced_map.get(s,(0.0,[]))
+        if forced_w>=reduction_w-1e-12:
+            rules[s]={'mode':'unconditional','reason':'constraint_excess','forced_constraints':list(f_constraints)};continue
+        cond_val=max(0.,reduction_w-forced_w)*nav
         # Sell and buy fees consume part of a funded rotation. Do not demand
         # that a replacement reinvest the gross pre-fee sale value.
         sell_rate=result.get('_sell_costs',[result['_sell_cost']]*len(symbols))[i]
         buy_rate=max(result.get('_buy_costs',[result['_buy_cost']]*len(symbols)),default=result['_buy_cost'])
-        remaining=reduction*(1-sell_rate)/(1+buy_rate);credits=[]
+        remaining=cond_val*(1-sell_rate)/(1+buy_rate);credits=[]
         for candidate in sorted(symbols,key=lambda v:(-mu[symbols.index(v)],v)):
             available=buy_capacity[candidate]-used[candidate]
             take=min(remaining,available)
@@ -153,19 +258,42 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         if remaining>1e-8:
             for credit in credits:used[credit['symbol']]-=credit['credit_end']-credit['credit_start']
             credits=[]
-        rules[s]={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
-                  'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation'}
+        rule={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
+              'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation',
+              'release':'proportional_v1'}
+        if forced_w*nav>REDUCTION_TOLERANCE:
+            rule['forced_weight']=float(forced_w)
+            rule['forced_constraints']=list(f_constraints)
+        rules[s]=rule
     scenarios={'hold_current':hold,'cash_after_exit':cash,'ideal_targets':utility(targets)}
+    def _credit_coverage(rule_credits,fills_map):
+        total=sum(r['credit_end']-r['credit_start'] for r in rule_credits)
+        if total<=1e-12:return 0.0
+        covered=sum(max(0.0,min(buy_capacity[r['symbol']]*fills_map.get(r['symbol'],0.0)-r['credit_start'],
+                                r['credit_end']-r['credit_start'])) for r in rule_credits)
+        return max(0.0,min(1.0,covered/total))
     # Deterministic stress cases are not invented fill probabilities or forecasts.
+    w_forced=current.copy()
+    for i,s in enumerate(symbols):
+        if not is_reduction(current[i],targets[i],nav):continue
+        rule=rules[s]
+        if rule['mode']=='unconditional':w_forced[i]=targets[i]
+        elif rule.get('forced_weight'):w_forced[i]=max(targets[i],current[i]-float(rule['forced_weight']))
+    scenarios['forced_only']=utility(w_forced)
     for name,fills in [('no_new_fills',{}),('all_new_fills',{s:1. for s in symbols})]+[
         ('missing_'+s,{v:float(v!=s) for v in symbols}) for s in symbols if buy_capacity[s]>0]:
         w=current+np.maximum(targets-current,0)*np.array([fills.get(s,0.) for s in symbols])
         for i,s in enumerate(symbols):
             if not is_reduction(current[i],targets[i],nav):continue
             rule=rules[s]
-            passed=rule['mode']=='unconditional' or rule['mode']=='selected_ready_or_filled' and all(
-                buy_capacity[r['symbol']]*fills.get(r['symbol'],0.)>=r['credit_end']-1e-8 for r in rule['credits'])
-            if passed:w[i]=targets[i]
+            if rule['mode']=='unconditional':
+                w[i]=targets[i]
+            else:
+                fw=float(rule.get('forced_weight') or 0.0)
+                cov=_credit_coverage(rule.get('credits') or [],fills) if rule['mode']=='selected_ready_or_filled' else 0.0
+                red=max(0.0,float(current[i]-targets[i]))
+                sold=min(red,fw+max(0.0,red-fw)*cov)
+                w[i]=max(targets[i],current[i]-sold)
         scenarios[name]=utility(w)
     return {'schema_version':SCHEMA,'rotation_mode':config['rotation_mode'],'expiry':config['expiry'],
             'exit_rules':rules,'decision_comparisons':scenarios,'scenario_probability_policy':'stress_only_no_invented_probabilities',

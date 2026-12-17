@@ -1,0 +1,3 @@
+{
+  "routers/obsidian.py:*": "未掛載（Wei 12/11 AQ D1：已從 main.py 移除掛載，保留檔案避免觸發 release_build.py:244-246 刪檔 guard）"
+}

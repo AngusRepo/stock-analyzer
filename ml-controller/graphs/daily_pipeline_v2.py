@@ -120,6 +120,52 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
 
+def _held_risk_load_error_code(exc: BaseException) -> str:
+    """Error class only; provider messages can carry URLs or SQL."""
+    match = re.match(r'D1 (?:raw )?request failed: HTTP (\d{3})', str(exc))
+    if match:
+        return f'http_{match.group(1)}'
+    if 'network error' in str(exc):
+        return 'network_error'
+    return 'overloaded'
+
+
+def _load_held_risk_payloads_or_placeholders(*, holdings, payloads, signal_date, lookback):
+    """board#673: a transient CORE/MARKET D1 failure here must not stop the whole plan.
+
+    Live held-risk prices come from the sealed FinLab capture by symbol
+    (_load_capture_risk_payloads); the D1 rows only fill the sealed context.
+    The placeholders keep every held symbol, so a capture without that column
+    still fails runtime (l4_risk_held_observations_insufficient). Non-transient
+    errors (bad SQL, auth, identity missing, code bugs) still raise.
+    """
+    from services.l4_risk_history import load_held_risk_payloads
+    try:
+        return load_held_risk_payloads(holdings=holdings, payloads=payloads,
+                                       signal_date=signal_date, lookback=lookback)
+    except Exception as exc:
+        from services.d1_client import is_transient_d1_error
+        if not is_transient_d1_error(exc):
+            raise
+        code = _held_risk_load_error_code(exc)
+    present = {str(row.get('symbol') or row.get('stock_id')) for row in payloads}
+    needed = sorted({row['symbol'] for row in holdings} - present)
+    logger.warning('[Pipeline V2] l4_held_risk_d1_load_failed held_symbols=%s error=%s', len(needed), code)
+    return [{'symbol': s, 'stock_id': None, 'prices': [], 'source': 'market.stock_prices.adj_close',
+             'as_of_date': signal_date, 'role': 'held_only_risk_not_l3_candidate', 'load_error': code}
+            for s in needed]
+
+
+def _l4_held_risk_load_status(allocator_history: dict | None) -> dict | None:
+    """Read from the sealed context so a saved-context resume reports the same day."""
+    held = (allocator_history or {}).get('held_payloads') or []
+    failed = [p for p in held if p.get('load_error')]
+    if not failed:
+        return None
+    return {'status': 'd1_load_failed', 'load_error': str(failed[0]['load_error']),
+            'held_symbols': len(held), 'risk_price_source': 'sealed_capture'}
+
+
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
     model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS, R33_CHALLENGER_BASE,
@@ -676,6 +722,7 @@ class PipelineStateV2(TypedDict, total=False):
     pipeline_hmm_contract: dict  # Frozen HMM version and certified input for this decision.
     paired_nav_atomic_allocation: dict      # Original sparse/OPB outputs; no native/ledger authority
     pipeline_screener_seed_context: dict    # Actual OPS/Core inputs and original merge, no historical PIT credit
+    screener_seed_drop_audit: dict          # Audit of seed rows dropped during OPS/Core merge (non-blocking telemetry)
     persona_computation: dict               # Explicit missing/failed source diagnostics
     persona_opinions_write: dict            # Formal persona_opinions D1 write status (advisory)
     pipeline_timesfm_context: dict          # Frozen release policy/version/sequence requirement shared by all slates
@@ -704,7 +751,7 @@ class PipelineStateV2(TypedDict, total=False):
     expected_return_owner_coverage: dict     # valid owner or explicit abstention for every screener seed
     pit_sector_alpha_coverage: dict          # prior completed PIT sector expert coverage
     l4_pending_plan: dict
-    dated_formal_publication: dict          # exact dated deferral; never NAV evidence
+    l4_held_risk_load: dict                 # board#673: held-risk D1 read degraded to sealed capture
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
 
@@ -753,6 +800,47 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             run_date=run_date,
             captured_context=seed_context,
         )
+    seed_drop_audit_schema = "screener_seed_drop_audit_v1"
+    try:
+        from services.screener_seed_drop_audit import SCHEMA as SEED_DROP_AUDIT_SCHEMA, audit_seed_drops
+        seed_drop_audit_schema = SEED_DROP_AUDIT_SCHEMA
+        if (
+            isinstance(seed_context, dict)
+            and seed_context.get("status") == "captured"
+            and isinstance(seed_context.get("inputs"), dict)
+        ):
+            seed_drop_audit = audit_seed_drops(
+                ops_seed_rows=seed_context["inputs"].get("ops_seed_rows") or [],
+                daily_rows=seed_context["inputs"].get("daily_rows") or [],
+                stock_rows=seed_context["inputs"].get("stock_rows") or [],
+                merged_rows=screener_recs,
+            )
+        else:
+            seed_drop_audit = {
+                "schema_version": seed_drop_audit_schema,
+                "status": "unavailable",
+                "reason": "screener_seed_context_not_captured",
+            }
+    except Exception as exc:  # noqa: BLE001 - observation only; never fail seed loading
+        seed_drop_audit = {
+            "schema_version": seed_drop_audit_schema,
+            "status": "audit_failed",
+            "error": type(exc).__name__,
+        }
+    drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+    if drop_count > 0:
+        logger.warning(
+            "[Pipeline V2] screener seed dropped symbols without stock_id: count=%d symbols=%s status=%s",
+            drop_count,
+            seed_drop_audit.get("dropped_no_stock_id_symbols") or [],
+            seed_drop_audit.get("status"),
+        )
+    elif seed_drop_audit.get("status") != "balanced":
+        logger.warning(
+            "[Pipeline V2] screener seed drop audit degraded: status=%s detail=%s",
+            seed_drop_audit.get("status"),
+            seed_drop_audit.get("reason") or seed_drop_audit.get("error") or "unbalanced",
+        )
     if not screener_recs:
         missing = (
             "screener_recs_missing: daily pipeline requires latest screener "
@@ -775,6 +863,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             "active_stocks": [],
             "screener_recs": [],
             "pipeline_screener_seed_context": seed_context,
+            "screener_seed_drop_audit": seed_drop_audit,
             "screener_run_id": evidence["screener_run_id"],
             "l1_no_new_entries": evidence,
         }
@@ -789,6 +878,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
         "active_stocks": active_stocks,
         "screener_recs": screener_recs,
         "pipeline_screener_seed_context": seed_context,
+        "screener_seed_drop_audit": seed_drop_audit,
         "screener_run_id": str(screener_recs[0].get("screener_run_id") or ""),
         "decision_universe_frozen_at": _screener_universe_cutoff_utc(
             screener_recs[0].get("decision_universe_frozen_at")
@@ -802,9 +892,8 @@ async def node_load_market_env(state: PipelineStateV2) -> dict:
     """
     logger.info("[Pipeline V2] node_load_market_env")
     run_date = state["run_date"]
-    market_env, _adaptive, barrier, lifecycle, trading_cfg = await _load_market_env_with_backoff(run_date)
+    market_env, adaptive, barrier, lifecycle, trading_cfg = await _load_market_env_with_backoff(run_date)
     hmm_contract = _resolve_runtime_regime_contract(state, scope='pipeline_preflight')
-    adaptive = load_effective_adaptive_params(run_date=run_date)
     adaptive_provenance = adaptive.get("provenance") if isinstance(adaptive, dict) else {}
     logger.info(
         "[Pipeline V2] adaptive params loaded: source=%s computed_at=%s provenance_computed_at=%s",
@@ -2626,13 +2715,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     from services.recommendation_source_context import capture_recommendation_sources
     from services.paired_nav_collection import shadow_failure
     atomic_prepared, atomic_recommendation, candidate_recs = None, None, {}
-    from services.dated_formal_publication import publication_deferral
-    publication_recovery = publication_deferral(state, trading_cfg)
-    if publication_recovery is not None:
-        if publication_recovery['paper_strategy'] != single_b:
-            raise ValueError('dated_publication_validated_model_changed')
-        logger.warning('[Pipeline V2] dated formal publication: comparison deferred; nav_credit=0')
-    if publication_recovery is None and state.get('paired_nav_atomic_inputs') and state['paired_nav_atomic_inputs'].get('status') != 'awaiting_paired_l3_l4_release':
+    if state.get('paired_nav_atomic_inputs') and state['paired_nav_atomic_inputs'].get('status') != 'awaiting_paired_l3_l4_release':
         try:
             from services.paired_nav_atomic_recommendation import prepare_atomic_recommendations
             atomic_prepared = prepare_atomic_recommendations(state)
@@ -2790,8 +2873,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     from services.l4_opb_selection import allocator_return_history_lookback
     risk_lookback = allocator_return_history_lookback(distribution_policy)
     if distribution_policy is not None and not state.get('pipeline_allocator_history_context'):
-        from services.l4_risk_history import load_held_risk_payloads, load_canonical_risk_payloads
-        held_risk_payloads = await asyncio.to_thread(load_held_risk_payloads,
+        from services.l4_risk_history import load_canonical_risk_payloads
+        held_risk_payloads = await asyncio.to_thread(_load_held_risk_payloads_or_placeholders,
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
             payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
         canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads,
@@ -2804,6 +2887,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
             or 'canonical_risk_payloads' not in allocator_history):
         raise ValueError('l4_risk_dated_history_required')
     return_history = allocator_history['return_history']
+    l4_held_risk_load = _l4_held_risk_load_status(allocator_history)
     logger.info('[Pipeline V2] recommend_l4_context seconds=%.3f', time.perf_counter() - l4_phase_started)
 
     if distribution_policy is not None:
@@ -2963,27 +3047,13 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "paired_nav_atomic_recommendation": atomic_recommendation,
         "pipeline_allocator_history_context": allocator_history,
         "l4_pending_plan": l4_pending_plan,
-        "dated_formal_publication": publication_recovery,
+        **({"l4_held_risk_load": l4_held_risk_load} if l4_held_risk_load is not None else {}),
     }
 
 
 async def node_paired_nav_setup(state: PipelineStateV2) -> dict:
     """After formal D1 writes, before terminal closure; never an advisory error."""
     _assert_pipeline_canonical_window(state)
-    if state.get('dated_formal_publication') is not None:
-        from services.dated_formal_publication import publication_deferral
-        from services.paper_strategy_mode import disabled_receipt
-        from services.paired_nav_journal import digest
-        config = state.get('trading_config') or {}
-        recovery = publication_deferral(state, config)
-        if recovery is None or recovery != state['dated_formal_publication']:
-            raise ValueError('dated_publication_deferral_changed')
-        snapshot_id = _require_frozen_allocation_context(state.get('paired_nav_collection'))
-        receipt = disabled_receipt(recovery['paper_strategy'],
-            signal_date=state['run_date'], snapshot_id=snapshot_id)
-        receipt.update(reason='dated_formal_publication_comparison_deferred', publication_recovery=recovery)
-        receipt['receipt_checksum'] = digest({k: v for k, v in receipt.items() if k != 'receipt_checksum'})
-        return {'paired_nav_collection': receipt}
     from services.paired_nav_pipeline import complete_pipeline_shadow
     collection = await asyncio.to_thread(complete_pipeline_shadow,
         state.get('paired_nav_collection'), query=LEARNING_D1_CLIENT.query,
@@ -3285,6 +3355,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         "alpha_skip_count": alpha_skip_count,
         "extreme_vol_admission": extreme_vol_admission,
         "liquidity_gate": liquidity_gate,
+        "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
     }
     if dispersion:
         metrics["prediction_dispersion"] = {
@@ -5407,6 +5478,7 @@ def _l1_no_new_entries_result(state: PipelineStateV2, *, run_date: str, elapsed:
             "recommendation_seed_rows": 0,
             "l4_plan_publication": {"status": "not_applicable", "reason": "l1_no_new_entries"},
             "dataset_snapshot_export": {"status": "not_applicable", "reason": "l1_no_new_entries"},
+            "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
         },
         "errors": errors,
         "advisory_errors": classified["advisory"],
@@ -5451,6 +5523,8 @@ def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed:
         "terminal_invariant_errors": invariant_errors,
         "paired_nav_collection": state.get('paired_nav_collection'),
     }
+    if state.get("l4_held_risk_load") is not None:
+        result["l4_held_risk_load"] = state["l4_held_risk_load"]
     if critical_errors:
         result["error"] = "; ".join(critical_errors[:3])
     return result
@@ -5467,13 +5541,6 @@ def _assert_pipeline_canonical_window(state: PipelineStateV2) -> None:
             raise ValueError('postclose_original_publication_unverified')
         if datetime.now(timezone.utc) < datetime.fromisoformat(receipt['trade_date']+'T13:30:00+08:00'):
             raise ValueError('postclose_before_market_close')
-        return
-    dated = state.get('dated_formal_publication')
-    if dated is not None:
-        from services.dated_formal_publication import publication_deferral
-        verified = publication_deferral(state, state.get('trading_config') or {})
-        if verified is None or dated != verified:
-            raise ValueError('dated_publication_write_scope_changed')
         return
     recovery = state.get("snapshot_recovery_lineage")
     if isinstance(recovery, dict) and (
@@ -5654,6 +5721,38 @@ async def run_pipeline_v2(run_date: str = "", producer_run_id: str = "") -> dict
         }
 
 
+def _seal_l2_inputs_sync(state: PipelineStateV2) -> tuple[str, str]:
+    """Encode L2 state once, upload partial_state, and seal checkpoint from the same in-memory bytes (HC-07 P1-1/P1-3)."""
+    from google.cloud import storage
+    from services.pipeline_input_events import seal_checkpoint
+    from services.runtime_phase_metrics import measured_phase
+
+    run_date = state["run_date"]
+    producer_run_id = state.get("producer_run_id") or f"pipeline-v2:{run_date}"
+    bucket_name, blob_name = _pipeline_async_bucket_and_blob(run_date=run_date, producer_run_id=producer_run_id)
+    with measured_phase("seal_l2_inputs.encode"):
+        persisted_state = {key: value for key, value in state.items() if key != "l3_payloads"}
+        payloads = persisted_state.get("payloads") if isinstance(persisted_state.get("payloads"), list) else []
+        persisted_state["pipeline_payload_identity"] = build_pipeline_payload_identity(payloads)
+        payload = {
+            "schema_version": STATE_SCHEMA_V2,
+            "run_date": run_date,
+            "producer_run_id": producer_run_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "state": persisted_state,
+        }
+        raw = encode_pipeline_state_envelope(payload)
+    with measured_phase("seal_l2_inputs.upload"):
+        storage.Client().bucket(bucket_name).blob(blob_name).upload_from_string(
+            raw,
+            content_type="application/gzip",
+        )
+        original_uri = f"gs://{bucket_name}/{blob_name}"
+    with measured_phase("seal_l2_inputs.seal"):
+        checkpoint_uri = seal_checkpoint(state, raw)
+    return original_uri, checkpoint_uri
+
+
 async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
     from services.pipeline_input_events import InputDeferred
     from services.pipeline_progress import phase
@@ -5662,13 +5761,9 @@ async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
     assert_canonical_window_open(run_date)
     try:
         # Seal observable L2 inputs before a detached dependency can complete.
-        from services.pipeline_input_events import input_context, seal_checkpoint
+        from services.pipeline_input_events import input_context
         async with phase('seal_l2_inputs'):
-            original_uri = _write_pipeline_async_state_artifact(state)
-            from google.cloud import storage
-            bucket_name, key = original_uri[5:].split("/", 1)
-            raw = storage.Client().bucket(bucket_name).blob(key).download_as_bytes()
-            checkpoint_uri = seal_checkpoint(state, raw)
+            original_uri, checkpoint_uri = await asyncio.to_thread(_seal_l2_inputs_sync, state)
         async with phase('prepare_prediction_request', deferred_exception=InputDeferred):
             with input_context(state, checkpoint_uri):
                 modal_payload = await _build_pipeline_modal_prediction_payload(state, state_gcs_uri="")
@@ -5964,6 +6059,8 @@ async def run_pipeline_v2_from_premarket(input_uri: str) -> dict:
         'errors':list(state.get('errors') or []),'critical_errors':critical,
         'advisory_errors':classified['advisory'],'terminal_invariant_errors':invariants,
         'serving_publication_checksum':publication['checksum'],'postclose_research':research}
+    if state.get('l4_held_risk_load') is not None:
+        result['l4_held_risk_load']=state['l4_held_risk_load']
     if critical:result['error']='; '.join(critical[:3])
     return result
 

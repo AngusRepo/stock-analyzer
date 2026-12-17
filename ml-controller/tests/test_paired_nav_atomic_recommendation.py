@@ -307,7 +307,6 @@ def test_actual_daily_node_runs_own_candidates_without_formal_writes(full_atomic
         formal_context=parent['recommendation_context'], source_context=result['pipeline_recommendation_source_context'])
     assert replay == own and len(source_db[1]) == count
     from services.paired_nav_atomic_allocation import run_atomic_allocations
-    monkeypatch.setenv('STOCKVISION_GNN_RETURN_HISTORY_LOOKBACK','504')
     again=run_atomic_allocations(snapshot_id=result['paired_nav_collection']['snapshot_id'],query=db.query,
         prepared=prepare_atomic_recommendations(state),recommendations=own)
     assert again==allocation

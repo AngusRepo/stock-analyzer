@@ -692,6 +692,104 @@
        }
       }
      ]
+    },
+    {
+     "uid": "sv-deploy-split",
+     "title": "部署一致性：job／Modal 與 controller 不同版",
+     "condition": "C",
+     "for": "30m",
+     "isPaused": true,
+     "noDataState": "OK",
+     "execErrState": "Error",
+     "labels": {
+      "severity": "warning",
+      "system": "stockvision",
+      "source": "monitoring-worker"
+     },
+     "annotations": {
+      "summary": "Cloud Run jobs 或 Modal 的線上版本與 controller 不一致，持續超過 30 分鐘。看「健康」頁的各單位線上版本表。",
+      "dashboard": "/d/sv-today"
+     },
+     "data": [
+      {
+       "refId": "A",
+       "relativeTimeRange": {
+        "from": 600,
+        "to": 0
+       },
+       "datasourceUid": "sv-monitoring",
+       "model": {
+        "refId": "A",
+        "type": "json",
+        "parser": "backend",
+        "format": "table",
+        "root_selector": "([{ 'n': $exists(summary.units_split) ? summary.units_split : 0 }])",
+        "columns": [
+         {
+          "selector": "n",
+          "text": "n",
+          "type": "number"
+         }
+        ],
+        "filters": [],
+        "datasource": {
+         "type": "yesoreyeram-infinity-datasource",
+         "uid": "sv-monitoring"
+        },
+        "source": "url",
+        "url": "/v1/cicd/status",
+        "url_options": {
+         "method": "GET",
+         "data": ""
+        }
+       }
+      },
+      {
+       "refId": "B",
+       "relativeTimeRange": {
+        "from": 600,
+        "to": 0
+       },
+       "datasourceUid": "__expr__",
+       "model": {
+        "refId": "B",
+        "type": "reduce",
+        "datasource": {
+         "type": "__expr__",
+         "uid": "__expr__"
+        },
+        "expression": "A",
+        "reducer": "last"
+       }
+      },
+      {
+       "refId": "C",
+       "relativeTimeRange": {
+        "from": 600,
+        "to": 0
+       },
+       "datasourceUid": "__expr__",
+       "model": {
+        "refId": "C",
+        "type": "threshold",
+        "datasource": {
+         "type": "__expr__",
+         "uid": "__expr__"
+        },
+        "expression": "B",
+        "conditions": [
+         {
+          "evaluator": {
+           "type": "gt",
+           "params": [
+            0
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ]
     }
    ]
   }

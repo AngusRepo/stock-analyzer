@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -46,10 +47,29 @@ ESBUILD_LOCKFILE_KEY = 'node_modules/esbuild'
 class RepinError(RuntimeError):
     """Fail-closed error whose `code` is printed on stderr line 1."""
 
-    def __init__(self, code: str, detail: str = '') -> None:
+    exit_code: int = 1
+
+    def __init__(self, code: str, detail: str = '', *, exit_code: int = 1) -> None:
         self.code = code
         self.detail = detail
+        self.exit_code = exit_code
         super().__init__(f'{code}: {detail}' if detail else code)
+
+
+def default_run_mark_live(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, check=False)
+
+
+def default_pr_body(pr_number: int) -> str:
+    proc = subprocess.run(
+        ['gh', 'pr', 'view', str(pr_number), '-R', REPO_SLUG, '--json', 'body', '--jq', '.body'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RepinError('pr_body_fetch_failed', f'gh_returncode={proc.returncode}')
+    return proc.stdout
 
 
 def default_run_admission(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -99,6 +119,8 @@ def _default_node_modules_donor() -> Path | None:
 class Deps:
     run_admission: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = default_run_admission
     run_policy_grant: Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]] = default_run_policy_grant
+    run_mark_live: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = default_run_mark_live
+    pr_body: Callable[[int], str] = default_pr_body
     esbuild_exec: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = default_esbuild_exec
     bundle: Callable[[Path, Path], Path] | None = None
     classify: Callable[[Path, str, str], dict[str, Any]] = admission.classify
@@ -220,16 +242,32 @@ def _is_inside(path: Path, parent: Path) -> bool:
     return p == root or root in p.parents
 
 
+def _check_replay_sandbox_env() -> None:
+    if os.environ.get('REPIN_SANDBOX') != '1':
+        raise RepinError('repin_replay_outside_sandbox', 'REPIN_SANDBOX_missing')
+    replay_dir = str((ROOT / 'ci' / 'repin_replay').resolve())
+    if replay_dir not in sys.path:
+        sys.path.insert(0, replay_dir)
+    import rules as replay_rules
+    forbidden = replay_rules.find_forbidden_env_keys(os.environ)
+    if forbidden:
+        raise RepinError('repin_replay_outside_sandbox', f'forbidden_env={",".join(forbidden)}')
+
+
 def run_preflight(
     source: Path,
     out: Path,
     *,
     expect_live: str | None,
     deps: Deps,
+    replay_snapshot: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """Shared preflight for prepare and formal. Returns (branch, head, live_sha)."""
-    if os.environ.get('GITHUB_ACTIONS', '').lower() == 'true':
-        raise RepinError('repin_tool_is_manual_only_in_phase1')
+    if replay_snapshot is None:
+        if os.environ.get('GITHUB_ACTIONS', '').lower() == 'true':
+            raise RepinError('repin_tool_is_manual_only_in_phase1')
+    else:
+        _check_replay_sandbox_env()
     if not source.is_dir():
         raise RepinError('source_not_found')
     if _is_inside(out, source):
@@ -239,12 +277,16 @@ def run_preflight(
     if admission.git(source, 'status', '--porcelain'):
         raise RepinError('source_tree_dirty')
     branch = admission.git(source, 'branch', '--show-current')
-    if not branch:
+    if not branch and replay_snapshot is None:
         raise RepinError('source_not_on_branch')
-    active_runs = deps.controller_runs_active()
+    if replay_snapshot is not None:
+        active_runs = list(replay_snapshot.get('controller_runs_active') or [])
+        live = str(replay_snapshot.get('live_sha') or '')
+    else:
+        active_runs = deps.controller_runs_active()
+        live = deps.live_sha()
     if active_runs:
         raise RepinError('controller_deploy_in_progress', f'active_runs={len(active_runs)}')
-    live = deps.live_sha()
     if not live:
         raise RepinError('live_sha_unavailable')
     if expect_live is not None and live != expect_live:
@@ -531,6 +573,8 @@ def run_prepare(
     review: str,
     policy_chain: Path | None = None,
     prior_dir: Path | None = None,
+    replay: Path | None = None,
+    expect_bundle_sha256: str | None = None,
     expect_live: str | None = None,
     expect_live_step: int | None = None,
     commit: bool = False,
@@ -539,7 +583,19 @@ def run_prepare(
     deps = deps or Deps()
     source = source.resolve()
     out = out.resolve()
-    _branch, head, live = run_preflight(source, out, expect_live=expect_live, deps=deps)
+    replay_snapshot: dict[str, Any] | None = None
+    effective_prior_dir = prior_dir
+    if replay is not None:
+        replay_path = replay.resolve()
+        if not replay_path.is_file():
+            raise RepinError('replay_snapshot_missing')
+        replay_snapshot = json.loads(replay_path.read_text(encoding='utf-8'))
+        if effective_prior_dir is None and replay_snapshot.get('prior_dir'):
+            effective_prior_dir = Path(str(replay_snapshot['prior_dir']))
+
+    _branch, head, live = run_preflight(
+        source, out, expect_live=expect_live, deps=deps, replay_snapshot=replay_snapshot,
+    )
 
     pre_decision = deps.classify(source, live, head)
     if pre_decision.get('mode') == 'reuse':
@@ -553,6 +609,11 @@ def run_prepare(
     auth_bytes, auth_text = read_authorization_verbatim(authorization_file)
     bundle_path = _run_bundle(source, out, deps)
     actual_bundle_sha = admission.sha(bundle_path.read_bytes())
+    if expect_bundle_sha256 is not None and actual_bundle_sha != expect_bundle_sha256:
+        raise RepinError(
+            'bundle_sha_ci_mismatch',
+            f'expected={expect_bundle_sha256} actual={actual_bundle_sha}',
+        )
 
     argv = _admission_argv(
         deps=deps,
@@ -564,7 +625,7 @@ def run_prepare(
         auth_text=auth_text,
         review=review,
         policy_chain=policy_chain,
-        prior_dir=prior_dir,
+        prior_dir=effective_prior_dir,
     )
     proc = deps.run_admission(argv, source)
     _write_subprocess_log(out / 'logs' / 'admission.log', proc)
@@ -832,6 +893,232 @@ def run_formal(
     return summary
 
 
+_PR_HEADER_KEY_RE = re.compile(r'^(Release-Id|Review|Policy-Chain-Sha256):[ \t]*(.*)$', re.IGNORECASE)
+_RELEASE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{5,90}$')
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+_REPIN_TRAILER_RE = re.compile(r'^Repin-Approval-Run:[ \t]+([0-9]+(?:/[0-9]+)?)$')
+
+
+def _board_header_patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    board_dir = str((ROOT / 'ci' / 'board').resolve())
+    if board_dir not in sys.path:
+        sys.path.insert(0, board_dir)
+    import mark_live
+    return mark_live.BOARD_HEADER_LINE, mark_live.STANDALONE_BOARD_REF_LINE
+
+
+def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
+    """Parse Release-Id / Review / optional Policy-Chain-Sha256 from PR opening header block.
+
+    Directly imports `BOARD_HEADER_LINE` and `STANDALONE_BOARD_REF_LINE` from `ci/board/mark_live.py`
+    so every header form accepted by `mark_live` (`Board:`, `Board：`, `Board issue:`, standalone
+    `stockvision-board#N`) is skipped cleanly, and requires any Board line to precede
+    `Release-Id`/`Review`/`Policy-Chain-Sha256` (else `pr_fields_missing:board_header_order`) so
+    `mark_live._header_board_refs` never stops before reaching the Board header.
+    """
+    board_header_re, standalone_board_re = _board_header_patterns()
+    fields: dict[str, str] = {}
+    started = False
+    seen_repin_field = False
+    seen_board_header = False
+    for raw in (body or '').splitlines():
+        line = raw.strip()
+        if not line:
+            if started:
+                break
+            continue
+        started = True
+        if board_header_re.match(line) or standalone_board_re.match(line):
+            if seen_repin_field:
+                raise RepinError('pr_fields_missing:board_header_order')
+            seen_board_header = True
+            continue
+        match = _PR_HEADER_KEY_RE.match(line)
+        if not match:
+            break
+        seen_repin_field = True
+        key = match.group(1).lower()
+        val = match.group(2).strip()
+        fields[key] = val
+
+    if not seen_board_header:
+        raise RepinError('pr_fields_missing:board')
+
+    release_id = fields.get('release-id', '')
+    if not release_id or not _RELEASE_ID_RE.fullmatch(release_id):
+        raise RepinError('pr_fields_missing:release_id')
+
+    review = fields.get('review', '')
+    if not review or review.startswith('/') or '\\' in review or '..' in Path(review).parts:
+        raise RepinError('pr_fields_missing:review')
+    review_path = (source.resolve() / review).resolve()
+    if source.resolve() not in review_path.parents or not review_path.is_file():
+        raise RepinError('pr_fields_missing:review')
+
+    chain_sha = fields.get('policy-chain-sha256', '')
+    if chain_sha and not _HEX64_RE.fullmatch(chain_sha):
+        raise RepinError('pr_fields_missing:policy_chain_sha256')
+
+    return {
+        'release_id': release_id,
+        'review': review,
+        'policy_chain_sha256': chain_sha,
+    }
+
+
+def _head_has_repin_trailer(source: Path, head: str) -> bool:
+    msg = admission.git(source, 'show', '-s', '--format=%B', head)
+    return any(_REPIN_TRAILER_RE.match(line.strip()) for line in msg.splitlines())
+
+
+def _write_github_output(output_path: Path | None, values: dict[str, str]) -> None:
+    if output_path is None:
+        return
+    with output_path.open('a', encoding='utf-8', newline='\n') as fh:
+        for k, v in values.items():
+            fh.write(f'{k}={v}\n')
+
+
+def run_detect(
+    *,
+    source: Path,
+    pr_number: int,
+    head: str,
+    head_branch: str = '',
+    body: str | None = None,
+    github_output: Path | None = None,
+    deps: Deps | None = None,
+) -> dict[str, Any]:
+    """Detect whether a PR is reuse, already-repinned, or new-grant (design §2.1)."""
+    deps = deps or Deps()
+    source = source.resolve()
+    live = deps.live_sha()
+    if not live:
+        raise RepinError('live_sha_unavailable')
+
+    decision = deps.classify(source, live, head)
+    mode = str(decision.get('mode') or '')
+    if mode == 'reuse':
+        result = {
+            'mode': 'reuse',
+            'pr_number': str(pr_number),
+            'head_sha': head,
+            'head_branch': head_branch,
+            'live_sha': live,
+            'release_id': '',
+            'review': '',
+            'policy_chain_sha256': '',
+        }
+        _write_github_output(github_output, result)
+        return result
+
+    if _head_has_repin_trailer(source, head) and _check_postrepin_classify(decision):
+        result = {
+            'mode': 'already-repinned',
+            'pr_number': str(pr_number),
+            'head_sha': head,
+            'head_branch': head_branch,
+            'live_sha': live,
+            'release_id': '',
+            'review': '',
+            'policy_chain_sha256': '',
+        }
+        _write_github_output(github_output, result)
+        return result
+
+    pr_body_text = body if body is not None else deps.pr_body(pr_number)
+    parsed = parse_pr_fields(pr_body_text, source)
+    result = {
+        'mode': 'new-grant',
+        'pr_number': str(pr_number),
+        'head_sha': head,
+        'head_branch': head_branch,
+        'live_sha': live,
+        'release_id': parsed['release_id'],
+        'review': parsed['review'],
+        'policy_chain_sha256': parsed['policy_chain_sha256'],
+    }
+    _write_github_output(github_output, result)
+    return result
+
+
+def run_bundle_only(
+    *,
+    source: Path,
+    out: Path,
+    github_output: Path | None = None,
+    deps: Deps | None = None,
+) -> dict[str, Any]:
+    """Build native-paper.cjs for PR detect job (#80) and emit bundle_sha256."""
+    deps = deps or Deps()
+    source = source.resolve()
+    out = out.resolve()
+    bundle_path = _run_bundle(source, out, deps)
+    bundle_sha = admission.sha(bundle_path.read_bytes())
+    esbuild_ver = lockfile_esbuild_version(source)
+    result = {
+        'bundle_sha256': bundle_sha,
+        'esbuild_version': esbuild_ver,
+    }
+    _write_github_output(github_output, result)
+    return result
+
+
+def run_finalize(
+    *,
+    source: Path,
+    release_out: Path,
+    deps: Deps | None = None,
+) -> dict[str, Any]:
+    """Record verified manual controller release on GitHub board via mark_live.py (design §2.8).
+
+    Exit codes:
+    - 0: board updated cleanly
+    - 1: precondition failed (release not verified, verify.json missing, live != sha != HEAD)
+    - 3: mark_live.py failed (`board_update_failed`; release is already verified, no rollback needed)
+    """
+    deps = deps or Deps()
+    source = source.resolve()
+    release_out = release_out.resolve()
+
+    ctrl_release_path = release_out / 'rollout' / 'controller-release.json'
+    ctrl_release = _load_json_or_none(ctrl_release_path)
+    if not isinstance(ctrl_release, dict) or ctrl_release.get('status') != 'verified':
+        raise RepinError('release_not_verified', f'path={ctrl_release_path}')
+
+    verify_path = release_out / 'verify' / 'verify.json'
+    if not verify_path.is_file():
+        raise RepinError('verify_receipt_missing', f'path={verify_path}')
+
+    source_sha = str(ctrl_release.get('source_sha') or '')
+    head_sha = admission.git(source, 'rev-parse', 'HEAD')
+    live_sha = deps.live_sha()
+    if not source_sha or source_sha != head_sha or live_sha != source_sha:
+        raise RepinError(
+            'live_sha_mismatch',
+            f'live={live_sha} release={source_sha} head={head_sha}',
+        )
+
+    argv = [
+        deps.python,
+        str(source / 'ci' / 'board' / 'mark_live.py'),
+        '--unit', 'controller',
+        '--sha', source_sha,
+    ]
+    proc = deps.run_mark_live(argv, source)
+    if proc.returncode != 0:
+        raise RepinError(
+            'board_update_failed',
+            'release 已 verified，不需回滾',
+            exit_code=3,
+        )
+    return {
+        'status': 'finalized',
+        'unit': 'controller',
+        'sha': source_sha,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -839,6 +1126,18 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest='command', required=True)
+
+    det = sub.add_parser('detect', help='Classify PR head and parse release fields for CI repin', allow_abbrev=False)
+    det.add_argument('--source', type=Path, required=True)
+    det.add_argument('--pr', type=int, required=True)
+    det.add_argument('--head', required=True)
+    det.add_argument('--head-branch', default='')
+    det.add_argument('--github-output', type=Path)
+
+    bnd = sub.add_parser('bundle', help='Build native-paper.cjs bundle (#80)', allow_abbrev=False)
+    bnd.add_argument('--source', type=Path, required=True)
+    bnd.add_argument('--out', type=Path, required=True)
+    bnd.add_argument('--github-output', type=Path)
 
     prep = sub.add_parser('prepare', help='Run local re-pin admission (--no-publish) and checks 1-14', allow_abbrev=False)
     prep.add_argument('--source', type=Path, required=True)
@@ -848,6 +1147,8 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument('--review', required=True)
     prep.add_argument('--policy-chain', type=Path)
     prep.add_argument('--prior-dir', type=Path)
+    prep.add_argument('--replay', type=Path)
+    prep.add_argument('--expect-bundle-sha256')
     prep.add_argument('--expect-live')
     prep.add_argument('--expect-live-step', type=int)
     prep.add_argument('--node-modules-donor', type=Path)
@@ -871,6 +1172,14 @@ def build_parser() -> argparse.ArgumentParser:
     frm.add_argument('--release-id')
     frm.add_argument('--review')
     frm.add_argument('--node-modules-donor', type=Path)
+
+    fin = sub.add_parser(
+        'finalize',
+        help='Update GitHub board after verified manual new-grant release (mark_live)',
+        allow_abbrev=False,
+    )
+    fin.add_argument('--source', type=Path, required=True)
+    fin.add_argument('--release-out', type=Path, required=True)
     return parser
 
 
@@ -880,6 +1189,28 @@ def main(argv: list[str] | None = None, *, deps: Deps | None = None) -> int:
     if getattr(args, 'node_modules_donor', None) is not None and deps is None:
         effective_deps.node_modules_donor = args.node_modules_donor
     try:
+        if args.command == 'detect':
+            result = run_detect(
+                source=args.source,
+                pr_number=args.pr,
+                head=args.head,
+                head_branch=args.head_branch,
+                github_output=args.github_output,
+                deps=effective_deps,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.command == 'bundle':
+            result = run_bundle_only(
+                source=args.source,
+                out=args.out,
+                github_output=args.github_output,
+                deps=effective_deps,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
         if args.command == 'prepare':
             result = run_prepare(
                 source=args.source,
@@ -889,6 +1220,8 @@ def main(argv: list[str] | None = None, *, deps: Deps | None = None) -> int:
                 review=args.review,
                 policy_chain=args.policy_chain,
                 prior_dir=args.prior_dir,
+                replay=args.replay,
+                expect_bundle_sha256=args.expect_bundle_sha256,
                 expect_live=args.expect_live,
                 expect_live_step=args.expect_live_step,
                 commit=args.commit,
@@ -898,6 +1231,15 @@ def main(argv: list[str] | None = None, *, deps: Deps | None = None) -> int:
                 print('no_repin_needed')
             else:
                 print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.command == 'finalize':
+            result = run_finalize(
+                source=args.source,
+                release_out=args.release_out,
+                deps=effective_deps,
+            )
+            print(json.dumps(result, ensure_ascii=False))
             return 0
 
         result = run_formal(
@@ -921,7 +1263,7 @@ def main(argv: list[str] | None = None, *, deps: Deps | None = None) -> int:
         print(err.code, file=sys.stderr)
         if err.detail:
             print(err.detail, file=sys.stderr)
-        return 1
+        return err.exit_code
     except subprocess.CalledProcessError as exc:
         print('subprocess_failed', file=sys.stderr)
         print(f'returncode={exc.returncode}', file=sys.stderr)

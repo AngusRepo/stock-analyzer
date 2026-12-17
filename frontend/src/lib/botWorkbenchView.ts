@@ -16,7 +16,7 @@ export interface CapitalWaterlineView {
  * 帳戶資金水位條：依持倉市值、可用現金與未交割在途計算比例（以真實 NAV 為分母）。
  * - 未交割為正（應收）：分母 = 持倉市值 + 可用現金 + 未交割應收。
  * - 未交割為負（待付，已包含於帳戶現金並於 NAV 扣除）：現金改列「淨可用現金 = max(0, cash + unsettled)」，
- *   分母 = 持倉市值 + 淨可用現金（等於真實 NAV，與組合風險「總曝險」口徑一致），待付款單獨標註扣抵（pct = 0，不重複加進分母）。
+ *   分母 = 持倉市值 + 淨可用現金（等於即時 NAV；組合風險面板則改以最新 paper 日快照 NAV 為分母），待付款單獨標註扣抵（pct = 0，不重複加進分母）。
  */
 export function computeCapitalWaterline(input: {
   positionValue: number
@@ -223,6 +223,7 @@ export interface RealizedHistogramBin {
 
 export interface RealizedPnlHistogramView {
   totalClosed: number
+  legacyCount: number
   winCount: number
   lossCount: number
   flatCount: number
@@ -257,6 +258,7 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
   }))
 
   let totalClosed = 0
+  let legacyCount = 0
   let winCount = 0
   let lossCount = 0
   let flatCount = 0
@@ -267,8 +269,10 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
     for (const order of orders) {
       if (String(order?.side ?? '').toLowerCase() !== 'sell') continue
       const note = parseNoteObject(order?.note)
-      let pnl = finiteOrNull(order?.realized_pnl ?? note.realized_pnl)
+      const storedPnl = finiteOrNull(order?.realized_pnl ?? note.realized_pnl)
+      let pnl = storedPnl
       let pct = finiteOrNull(order?.realized_pnl_pct ?? note.realized_pnl_pct)
+      let usedFrontendFallback = false
 
       if (pnl == null || pct == null) {
         const entryPrice = finiteOrNull(note.entry_price)
@@ -277,13 +281,22 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
         if (entryPrice != null && entryPrice > 0 && exitPrice != null && shares != null && shares > 0) {
           const commission = finiteOrNull(order?.commission) ?? 0
           const tax = finiteOrNull(order?.tax) ?? 0
-          if (pnl == null) pnl = Math.round((exitPrice - entryPrice) * shares - commission - tax)
+          if (pnl == null) {
+            pnl = Math.round((exitPrice - entryPrice) * shares - commission - tax)
+            usedFrontendFallback = true
+          }
           if (pct == null) pct = Math.round(((pnl / (entryPrice * shares)) * 100) * 100) / 100
         }
       }
 
       if (pct == null) continue
       totalClosed += 1
+      const isLegacy = usedFrontendFallback
+        ? true
+        : typeof order?.realized_pnl_legacy === 'boolean'
+          ? order.realized_pnl_legacy
+          : note.realized_pnl_basis !== 'position_vwap_net_v2'
+      if (isLegacy) legacyCount += 1
       const defIdx = HISTOGRAM_DEFS.findIndex((d) => d.match(pct!))
       if (defIdx >= 0) bins[defIdx].count += 1
 
@@ -306,6 +319,7 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
 
   return {
     totalClosed,
+    legacyCount,
     winCount,
     lossCount,
     flatCount,

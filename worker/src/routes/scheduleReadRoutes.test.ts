@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import * as governance from '../lib/schedulerManifestGovernance'
+import { signJWT } from '../lib/auth'
 import * as routes from './scheduleReadRoutes'
 
 const manifest = JSON.parse(fs.readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')) as {
@@ -10,10 +11,41 @@ const manifest = JSON.parse(fs.readFileSync('../infra/gcp-scheduler-jobs.json', 
 
 type Row = { task: string; tw_time: string; owner: string }
 
+const TEST_ENV = {
+  STOCKVISION_AUTH_TOKEN: 'test-service-token',
+  JWT_SECRET: 'test-jwt-secret-schedule',
+  KV: { async get() { return null } },
+} as any
+
 async function scheduleRows(): Promise<Row[]> {
-  const response = await routes.scheduleReadRoutes.request('/api/cron/schedule')
+  const response = await routes.scheduleReadRoutes.request(
+    '/api/cron/schedule',
+    { headers: { Authorization: 'Bearer test-service-token' } },
+    TEST_ENV,
+  )
+  assert.equal(response.status, 200)
   return ((await response.json()) as { schedule: Row[] }).schedule
 }
+
+test('GET /api/cron/schedule requires admin JWT or service token (401 anonymous, 403 role=user)', async () => {
+  const anon = await routes.scheduleReadRoutes.request('/api/cron/schedule', {}, TEST_ENV)
+  assert.equal(anon.status, 401)
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const userJwt = await signJWT({ sub: '2', email: 'u@example.com', role: 'user', exp }, TEST_ENV.JWT_SECRET)
+  const userRes = await routes.scheduleReadRoutes.request(
+    '/api/cron/schedule',
+    { headers: { Authorization: `Bearer ${userJwt}` } },
+    TEST_ENV,
+  )
+  assert.equal(userRes.status, 403)
+  const adminJwt = await signJWT({ sub: '1', email: 'admin@example.com', role: 'admin', exp }, TEST_ENV.JWT_SECRET)
+  const adminRes = await routes.scheduleReadRoutes.request(
+    '/api/cron/schedule',
+    { headers: { Authorization: `Bearer ${adminJwt}` } },
+    TEST_ENV,
+  )
+  assert.equal(adminRes.status, 200)
+})
 
 function derived(jobId: string): string | null {
   try { return governance.manifestTwWindow(jobId) } catch { return null }

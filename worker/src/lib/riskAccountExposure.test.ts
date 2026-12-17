@@ -24,6 +24,8 @@ const P = RISK_CONFIG_FIXTURE.portfolio
 const DEFAULT_LAYER7 = .3 // l4NativeFixture circuit.layer7ScaleRatio (tradingConfig default)
 
 function seedRisk(f: Fixture, level: 'green' | 'orange' | 'red' | 'black' = 'green', score = 10, bullAlignment = 60) {
+  f.cfg.circuit.positionScales = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } }
+  f.kvs.set('trading:config', JSON.stringify(f.cfg))
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
   f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   f.kvs.set('ml:adaptive_params', JSON.stringify({ ...DEFAULT_ADAPTIVE_PARAMS,

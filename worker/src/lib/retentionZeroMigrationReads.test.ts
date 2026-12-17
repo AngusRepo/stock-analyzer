@@ -360,8 +360,8 @@ test('A4: fundamentalAnchorScanEligibility preserves exact rowid parity and uses
   const db = loadDomainDb('market')
   try {
     const put = db.prepare(`
-      INSERT INTO canonical_fundamental_features(stock_id, period, as_of_date, available_date, source)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO canonical_fundamental_features(stock_id, period, as_of_date, available_date, source, lineage_json)
+      VALUES (?, ?, ?, ?, ?, '{}')
     `)
     const cutoff = day(220)
     db.exec('BEGIN')

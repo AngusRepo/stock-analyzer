@@ -2087,12 +2087,19 @@ export type PortfolioRiskMetric = {
   reason: string | null
   detail: Record<string, any>
 }
+export type PortfolioRiskNavSource = {
+  kind: 'paper_daily_snapshot'
+  date: string | null
+  total_value: number | null
+  basis: 'same_session' | 'snapshot_newer' | 'snapshot_stale' | 'unknown'
+}
 export type PortfolioRiskResponse = {
   status: 'success'
   market_risk_level: string | null
   as_of: string | null
   positions_value: number | null
   nav: number | null
+  nav_source: PortfolioRiskNavSource
   metrics: PortfolioRiskMetric[]
   holdings: Array<{ symbol: string; shares: number; close: number | null; weight_nav: number | null; sector: string | null;
     beta: number | null; beta_overlap: number; adv: number | null; adv_ratio: number | null; days_to_liquidate: number | null }>

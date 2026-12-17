@@ -743,11 +743,13 @@ function mobile(q) {
       desc: `失敗中的階段，近 14 天失敗最多的在上；原因後＝近 14 天第幾次（2 次起紅字）；超過 ${PHONE_LIST_ROWS} 站時最後一列寫還有幾站。日／盤／週／月＝每日、盤中、每週、每月鏈。` }),
   { 階段: [...PHONE_STAGES, '另有 99 站'], 原因: [...Object.values(PHONE_BRIEF_WORDS), '無訊息'].map((b) => `${b}・14 次`).concat('看完整版') })
   y += failed.gridPos.h
-  const deploy = fitPhone(phoneTable('線上版本', q(CICD, { root: `units.{ 'unit': unit, 'state': $lookup(${cicdWords(CICD_UNIT_STATES, true)}, state)
+  const phoneCicdUnits = { 'Cloud Run jobs（10）': 'CR jobs（10）', 'Modal 策略挖掘': 'Modal 挖掘' }
+  const phoneCicdStates = { ...CICD_UNIT_STATES, split: ['bad', '與 ctrl 不同版'] }
+  const deploy = fitPhone(phoneTable('線上版本', q(CICD, { root: `units.{ 'unit': ($u := $lookup(${JSON.stringify(phoneCicdUnits)}, unit); $u ? $u : unit), 'state': $lookup(${cicdWords(phoneCicdStates, true)}, state)
         & ($type(behind_commits) = 'number' and behind_commits > 0 ? '・差 ' & $string(behind_commits) : '') }`,
-    columns: [S('unit', '單位'), S('state', '狀態')] }), y, 5,
-    { auto: '單位', fixed: { 狀態: 190 }, tone: ['狀態'], empty: '讀不到部署狀態', desc: `${CICD_DESC_UNITS}差＝落後幾個 commit。` }),
-  { 單位: ['Worker', '監控 Worker', 'Pages', 'Controller', 'Gateway'], 狀態: Object.values(CICD_UNIT_STATES).map(([, w]) => `${w}・差 999`) })
+    columns: [S('unit', '單位'), S('state', '狀態')] }), y, 8,
+    { auto: '單位', fixed: { 狀態: 196 }, tone: ['狀態'], empty: '讀不到部署狀態', desc: `${CICD_DESC_UNITS}差＝落後幾個 commit。` }),
+  { 單位: ['Worker', '監控 Worker', 'Pages', 'Controller', 'CR jobs（10）', 'Modal ML', 'Modal 挖掘', 'Gateway'], 狀態: Object.values(phoneCicdStates).map(([, w]) => `${w}・差 999`) })
   return [verdict(q, 0, 0, 24, 3), chain, todo, margin, readiness, failed, deploy]
 }
 
@@ -1283,6 +1285,7 @@ function health6(q) {
 const SEAL = '/v1/policy/seal'
 const LEDGER = '/v1/opb/ledger'
 const SERVING = '/v1/models/serving'
+const SIGNAL_BUCKETS = '/v1/models/signal-buckets'
 const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
 /** Worker routes this checkout serves that prod does not yet: preview6live draws them over mock.mjs (示範資料).
@@ -1305,7 +1308,8 @@ function bgKpi(title, targets, x, y, w, h, fields, desc, textMode = 'value_and_n
 const CICD = '/v1/cicd/status'
 /** Unit states as '<tone>|<words>' (desktop TONE6 keys); the phone maps the same words onto its own tones. */
 const CICD_UNIT_STATES = { current: ['ok', '一致'], no_change: ['ok', '無需部署'], waiting: ['wait', '等核准'], deploying: ['info', '部署中'],
-  manual: ['warn', '需手動 release'], blocked: ['warn', '部署未完成'], no_run: ['warn', '沒有 CD run'], behind: ['bad', '落後'], unreadable: ['warn', '讀不到版本'],
+  manual: ['warn', '需手動 release'], blocked: ['warn', '部署未完成'], no_run: ['warn', '沒有 CD run'], behind: ['bad', '落後'],
+  split: ['bad', '與 controller 不同版'], unreadable: ['warn', '讀不到版本'],
   stale: ['warn', '沿用舊版本'],
   github_error: ['warn', '讀不到 GitHub'], unreported: ['na', '未回報版本'], unknown: ['na', '未設定 GitHub'] }
 const CICD_RUN_RESULTS = { deployed: ['ok', '已部署'], nothing: ['na', '無需部署'], noop: ['info', 'main 已前進'], failure: ['bad', '失敗'], gate_blocked: ['warn', 'CI gate 未過'],
@@ -1326,17 +1330,17 @@ const PHONE_TONE_OF = { ok: 'ok', info: 'run', wait: 'idle', na: 'skip', warn: '
 const cicdWords = (vocab, phone = false) => JSON.stringify(Object.fromEntries(Object.entries(vocab).map(([key, [tone, words]]) => [key, `${phone ? PHONE_TONE_OF[tone] : tone}|${words}`])))
 const CICD_STEP = (field) => `(${field} ? ($w := $lookup(${JSON.stringify(CICD_STEP_WORDS)}, ${field}); $w ? $w : $substring(${field}, 0, 7) = 'Rollout' ? 'Rollout' : ${field}) : '')`
 const TW_STAMP = (field) => `(${field} ? $fromMillis($toMillis(${field}), '[M01]/[D01] [H01]:[m01]', '+0800') : '—')`
-/** One cell for all units: red when one still owes a deploy, amber for a manual release or an unreadable unit (a reused version included). */
-const CICD_UNITS_CELL = `(status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $e := $count(units[state = 'github_error']);
+/** One cell for all units: red when one still owes a deploy or splits from controller, amber for a manual release or an unreadable unit (a reused version included). */
+const CICD_UNITS_CELL = `(status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $s := $count(units[state = 'split']); $e := $count(units[state = 'github_error']);
   $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);
   $w := $count(units[state in ['waiting', 'deploying']]);
-  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'
+  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $s > 0 ? 'bad|' & $string($s) & ' 個不同版' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'
     : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致'))`
 const CICD_DESC_UNITS = '每個部署單位線上跑的 commit 和 main 比（落後＝差幾個 commit）：一致＝就是 main；無需部署＝線上比 main 舊，但 main 之後的 commit 不影響這個單位'
   + '（CD 對 main 最新 commit 判定不必部署）；等核准／部署中＝main 最新 commit 的部署還在跑；需手動 release＝controller 這次改到 Paper 身分，CD 依規則停下，要走手動 release；'
   + '部署未完成＝main 最新 commit 的部署在這個單位之前就停了（CI gate、核准、別的單位失敗），還不知道它要不要部署（琥珀）；沒有 CD run＝main 最新 commit 15 分鐘後還沒有部署 run（琥珀）；'
-  + '落後＝這個單位自己的部署步驟失敗，線上還是舊版（紅）；讀不到版本＝版本端點沒回應；沿用舊版本＝版本端點這次沒回應（例如 controller 剛部署完冷啟動），沿用 6 小時內最後讀到的版本，不做判定；'
-  + '讀不到 GitHub＝GitHub 讀取失敗或 token 失效（以上都是琥珀）；Gateway 的健康檢查還沒有回報版本（灰）。'
+  + '落後＝這個單位自己的部署步驟失敗，線上還是舊版（紅）；與 controller 不同版＝Cloud Run jobs 或 Modal 的版本和 controller 不一致（紅）；讀不到版本＝版本端點沒回應；沿用舊版本＝版本端點這次沒回應（例如 controller 剛部署完冷啟動），沿用 6 小時內最後讀到的版本，不做判定；'
+  + '讀不到 GitHub＝GitHub 讀取失敗或 token 失效（以上都是琥珀）；Gateway 或未設定唯讀 token 的單位顯示未回報版本（灰）。'
   + '只看 main 的 push 部署；手動觸發的部署不算。'
 
 function cicd6(q, y) {
@@ -1360,7 +1364,7 @@ function cicd6(q, y) {
       'live': live_sha ? live_sha : '—', 'behind': $type(behind_commits) = 'number' ? (behind_commits = 0 ? '0' : $string(behind_commits) & ' 個') : '—',
       'at': ${TW_STAMP('deployed_at')}, 'note': ${CICD_STEP('note')} }`,
   columns: [S('unit', '單位'), S('state', '狀態'), S('live', '線上版本'), S('behind', '落後'), S('at', '部署時間'), S('note', '卡在')] }), 0, y + 3, 10, h,
-  { wd: { 狀態: 120, 線上版本: 100, 落後: 80, 部署時間: 106 }, mw: { 單位: 90 }, hidden: ['卡在'], details: { 單位: ['卡在'] }, empty: '讀不到部署狀態',
+  { wd: { 狀態: 160, 線上版本: 100, 落後: 80, 部署時間: 106 }, mw: { 單位: 90 }, hidden: ['卡在'], details: { 單位: ['卡在'] }, empty: '讀不到部署狀態',
     desc: `${CICD_DESC_UNITS}點單位看落後時卡在哪一步。` })
   const runs = table('近 20 次 CD', q(CICD, { root: `runs.{ 'time': ${TW_STAMP('created_at')}, 'flow': workflow, 'commit': sha,
       'result': $lookup(${cicdWords(CICD_RUN_RESULTS)}, result) & ($type(waited_min) = 'number' ? '・' & $string(waited_min) & ' 分' : ''),
@@ -1380,7 +1384,7 @@ function cicd6(q, y) {
     panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: col }, properties: [
       { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
   }
-  fitColumn('各單位線上版本', '狀態', Object.values(CICD_UNIT_STATES).map(([, w]) => w), 120)
+  fitColumn('各單位線上版本', '狀態', Object.values(CICD_UNIT_STATES).map(([, w]) => w), 160)
   fitColumn('各單位線上版本', '落後', ['999 個'], 80)
   fitColumn('各單位線上版本', '線上版本', ['a4685b2'], 100)
   fitColumn('各單位線上版本', '部署時間', ['12/31 23:59'], 106)
@@ -1511,7 +1515,9 @@ function model6(q) {
   if (lines.some((line) => !line)) throw new Error('④: a number without its small line')
   for (const stat of stats) stat.gridPos = { ...stat.gridPos, h: stat.gridPos.h * 2 }
   serving.gridPos = { ...serving.gridPos, w: 24 }
-  return [ledger, seal, guard, sealDays, ...panels.filter((panel) => !lines.includes(panel)), serving, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
+  const roster = rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)
+  const bucketY = Math.max(...roster.map((panel) => panel.gridPos.y + panel.gridPos.h))
+  return [ledger, seal, guard, sealDays, ...panels.filter((panel) => !lines.includes(panel)), serving, ...roster, ...signalBuckets6(q, bucketY)]
 }
 
 /** The monthly roster selection (r33_roster_selection_v1, learning 0076): every candidate (the families and the
@@ -1600,6 +1606,110 @@ function rosterSelection6(q, y) {
   const tail = bars('尾段關 HAC90 上界', `$type(tail_guard_value) = 'number'`, 'tail_guard_value', th([C.bad, null], [CALM_OK, 0]), 12,
     '最後 3 個 fold 全市場每日 IC 的 90% HAC 信賴區間上界：≥ 0 過（青）、< 0 沒過（紅），代表最近這段明確變差。至少要 3 天才算。')
   return [result, funnel, composite, exam, lower, tail]
+}
+
+/** Board #221 (OBS-SIGBUCKET): daily R33 signal strength bucket counts + pooled T+5 realized returns with HAC90.
+ * Cool palette verified on #181b1f dark surface (all >= 3.1:1 contrast, adjacent ΔE >= 20 normal / >= 16 deuteranopia;
+ * BUY 3 bands share one cyan-teal hue with increasing lightness L* 45 / 66 / 88; unscored is neutral grey; warm red
+ * only appears when a BUY bucket's HAC90 upper bound falls below 0). */
+const SIGNAL_BUCKET_SERIES = [
+  ['≤0', '#496c8c'],
+  ['0–0.5', '#626db0'],
+  ['0.5–1', '#9c9ef0'],
+  ['1–1.5', '#177494'],
+  ['1.5–2', '#22add0'],
+  ['>2', '#90eafb'],
+  ['無分數', '#686d79'],
+]
+function signalBuckets6(q, y) {
+  const counts = stackedBars(
+    '每天各強度的檔數（Ê／成本）',
+    [q(SIGNAL_BUCKETS, {
+      root: `rows.{ 'd': $substring(prediction_date, 5), 's': sell, 'hl': hold_low, 'hh': hold_high, 'bl': buy_low, 'bm': buy_mid, 'bh': buy_high, 'u': unscored }`,
+      columns: [S('d', '日期'), N('s', '≤0'), N('hl', '0–0.5'), N('hh', '0.5–1'), N('bl', '1–1.5'), N('bm', '1.5–2'), N('bh', '>2'), N('u', '無分數')],
+    })],
+    '日期', 0, y, 12, 8, SIGNAL_BUCKET_SERIES,
+    {
+      rotate: -45,
+      empty: '還沒有 R33 訊號強度分段資料',
+      desc: '只統計 R33 上線後的 ensemble 預測（買進條件為預期超額大於來回成本），依 Ê／來回成本（0.585%）固定刻度分成 6 段加無分數（左開右閉：k=1 屬 HOLD）：'
+        + '≤0＝SELL（鋼藍）、0–0.5／0.5–1＝HOLD（冷藍紫）、1–1.5／1.5–2／>2＝BUY（同色相青色由暗到亮）、無分數＝灰。每日列數異常偏少時總高會直接縮短；各段檔數見 tooltip。',
+    },
+  )
+
+  const perfTarget = q(SIGNAL_BUCKETS, {
+    root: `buckets[group != 'unscored'].{
+      'b': label,
+      'net': net_return.mean,
+      'ex': buy_alert = true ? null : excess_return.mean,
+      'ex_alert': buy_alert = true ? excess_return.mean : null,
+      'net_lo': net_return.ci90_low,
+      'net_hi': net_return.ci90_high,
+      'ex_lo': excess_return.ci90_low,
+      'ex_hi': excess_return.ci90_high,
+      'n': total_matured,
+      'days': matured_days
+    }`,
+    columns: [
+      S('b', '強度段'),
+      N('net', '淨報酬'),
+      N('ex', '超額報酬'),
+      N('ex_alert', 'BUY 超額告警（HAC90 上界 < 0）'),
+      N('net_lo', '淨報酬 HAC90 下界'),
+      N('net_hi', '淨報酬 HAC90 上界'),
+      N('ex_lo', '超額 HAC90 下界'),
+      N('ex_hi', '超額 HAC90 上界'),
+      N('n', '成熟樣本'),
+      N('days', '成熟日數'),
+    ],
+  })
+  const tooltipOnly = (name, unit = 'percentunit', dec = 2) => ({
+    matcher: { id: 'byName', options: name },
+    properties: [
+      { id: 'unit', value: unit },
+      { id: 'decimals', value: dec },
+      { id: 'custom.hideFrom', value: { viz: true, legend: true, tooltip: false } },
+    ],
+  })
+  const perf = {
+    type: 'barchart',
+    title: '各段 T+5 實現（pooled，附 HAC90）',
+    description: '依 Ê／成本分段的跨日 pooled T+5 實現報酬（只含 R33 已到期列，驗證標籤 close-net-v4）：藍＝扣來回成本後的淨報酬，青＝相對同日全部已到期列平均的超額報酬；'
+      + '虛線為 0 參考線。HAC90（Newey-West lag 4、依每日成熟樣本數加權）上下界與樣本數在 tooltip 顯示。只有當 BUY 段（>1×成本）的超額報酬 HAC90 上界 < 0 時才會轉紅提醒。',
+    gridPos: gp(12, y, 12, 8),
+    datasource: perfTarget.datasource,
+    targets: [perfTarget],
+    transformations: [{ id: 'organize', options: { excludeByName: {}, renameByName: {},
+      indexByName: Object.fromEntries(perfTarget.columns.map((c, i) => [c.text, i])) } }],
+    options: {
+      xField: '強度段', orientation: 'vertical', stacking: 'none', showValue: 'never',
+      barWidth: 0.72, groupWidth: 0.72, barRadius: 0, xTickLabelRotation: 0, xTickLabelSpacing: 0,
+      fullHighlight: false, tooltip: { mode: 'multi' },
+      legend: { showLegend: true, displayMode: 'list', placement: 'bottom', calcs: [] },
+    },
+    fieldConfig: {
+      defaults: {
+        unit: 'percentunit', decimals: 2, noValue: '還沒有已到期 R33 分段資料',
+        thresholds: th([C.line, null], [C.line, 0]),
+        custom: {
+          fillOpacity: 90, lineWidth: 0, gradientMode: 'none', axisPlacement: 'auto',
+          thresholdsStyle: { mode: 'line' },
+        },
+      },
+      overrides: [
+        { matcher: { id: 'byName', options: '淨報酬' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: '#6b9eff' } }] },
+        { matcher: { id: 'byName', options: '超額報酬' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: '#22add0' } }] },
+        { matcher: { id: 'byName', options: 'BUY 超額告警（HAC90 上界 < 0）' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: C.bad } }] },
+        tooltipOnly('淨報酬 HAC90 下界'),
+        tooltipOnly('淨報酬 HAC90 上界'),
+        tooltipOnly('超額 HAC90 下界'),
+        tooltipOnly('超額 HAC90 上界'),
+        tooltipOnly('成熟樣本', 'none', 0),
+        tooltipOnly('成熟日數', 'none', 0),
+      ],
+    },
+  }
+  return [counts, perf]
 }
 
 const V5 = { 'sv-today': today5, 'sv-health': health5, 'sv-resources': resources5, 'sv-model': model5 }

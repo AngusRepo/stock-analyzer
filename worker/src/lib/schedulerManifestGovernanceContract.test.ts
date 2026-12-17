@@ -66,6 +66,8 @@ assert(recoveryJobs.length === 1 && recoveryJobs[0].timeZone === 'Asia/Taipei', 
 // 61 roots (train-20261209): #424's two L-3a jobs + #494's finlab-fundamental-quarterly.
 // 57 roots: + corporate-history-weekly (Saturday research corporate-history export, 2026-11-28).
 // 56 roots: + finlab-taxonomy-refresh (M6 weekly industry owner refresh, created paused until Q01).
+// 2026-12-15 (board#626): finlab-taxonomy-refresh (board#530) and the MK-6a broker-rank/theme drains (board#631, 12/13)
+// were enabled in production with Wei go; the manifest now records them as ENABLED (default).
 // 55 roots: weekly-s12-smcvwap-calibration retired with S12 on 2026-12-02 (now a deletion target).
 // 55 roots: + retention-hot-window-drain-predictions (L-2 confirmed predictions drain, created paused until its pilot).
 // 54 roots: legacy-strategy-evidence-migration was deleted on 2026-11-07 once its cursor completed;
@@ -81,7 +83,7 @@ assert(summary.physicalRoots === 71, 'summary physical root count mismatch')
 assert(summary.uniqueLogicalTasks === 54 && summary.accountedLogicalTasks === 54, 'logical task accounting must be 54/54')
 assert(summary.reviewedDependencies === 37, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 17 && summary.unmappedTasks.length === 17, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02)')
-assert(summary.pausedPhysicalRoots === 19, '9 prior paused roots + 10 Card #631 PR-1 paused retention roots stay paused until Wei go')
+assert(summary.pausedPhysicalRoots === 17, '19 prior paused roots + adaptive-meta-policy-replay (board#656, 2026-12-13), minus 3 enabled with Wei go (finlab-taxonomy-refresh board#530; MK-6a broker-rank/theme board#631 12/13)')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
@@ -89,17 +91,15 @@ assert(
   JSON.stringify(paused.map((job) => job.id).sort()) === JSON.stringify([
     'active8-oof-monthly',
     'active8-oof-weekly',
+    'adaptive-meta-policy-replay',
     'audit-json-retention-core',
     'audit-json-retention-paper-pending',
-    'finlab-taxonomy-refresh',
     'linucb-multiplier-replay',
     'monthly-optuna',
     'retention-hot-window-drain-decision-log',
     'retention-hot-window-drain-decision-log-backlog',
     'retention-hot-window-drain-learning-hot',
-    'retention-hot-window-drain-market-broker-rank',
     'retention-hot-window-drain-market-short',
-    'retention-hot-window-drain-market-theme',
     'retention-hot-window-drain-ops-funnel',
     'retention-hot-window-drain-paper',
     'retention-hot-window-drain-pit-shadow',

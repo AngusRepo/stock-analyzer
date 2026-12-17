@@ -210,6 +210,32 @@ async def _run_deferred_snapshot_followup(*, run_date: str, run_id: str, premark
         })
 
 
+def _sequence_adj_open_null_alert(result: dict | None) -> dict | None:
+    """Extract non-zero serving sequence adj_open null telemetry for Worker operator alert (board#671)."""
+    if not isinstance(result, dict):
+        return None
+    metrics = result.get("metrics")
+    if not isinstance(metrics, dict):
+        return None
+    seq_summary = metrics.get("sequence_input_summary")
+    if not isinstance(seq_summary, dict):
+        return None
+    meta = seq_summary.get("sequence_dataset_meta")
+    if not isinstance(meta, dict):
+        return None
+    raw_count = meta.get("adj_open_null_count")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count <= 0:
+        return None
+    sample = meta.get("adj_open_null_symbols_sample")
+    return {
+        "adj_open_null_count": raw_count,
+        "affected_symbol_count": int(meta.get("adj_open_null_symbol_count") or 0),
+        "symbols_sample": [str(s) for s in sample[:10]] if isinstance(sample, list) else [],
+        "capture_id": str(meta.get("capture_id") or ""),
+        "decision_date": str(meta.get("decision_date") or ""),
+    }
+
+
 async def _run() -> int:
     """Execute run_pipeline_v2, callback Worker, return process exit code."""
     from graphs.daily_pipeline_v2 import (
@@ -322,6 +348,9 @@ async def _run() -> int:
             )
             if result.get("entry_decision") == "no_new_entries":
                 summary += f" entry_decision=no_new_entries l1_empty_reason={result.get('l1_empty_reason')}"
+            held_risk = result.get("l4_held_risk_load")
+            if isinstance(held_risk, dict) and held_risk.get("status"):
+                summary += f" held_risk={held_risk['status']}"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -354,6 +383,9 @@ async def _run() -> int:
         summary = f"run_id={run_id} {error[:120]}"
 
     elapsed_ms = int((time.time() - t0) * 1000)
+    seq_adj_open_alert = _sequence_adj_open_null_alert(result) if status in {"success", "triggered"} else None
+    if seq_adj_open_alert is not None:
+        summary += f" adj_open_null={seq_adj_open_alert['adj_open_null_count']}"
     overall_payload: dict = {
         "task": "pipeline",
         "status": status,
@@ -361,6 +393,8 @@ async def _run() -> int:
         "duration_ms": elapsed_ms,
         "run_id": run_id,
     }
+    if seq_adj_open_alert is not None:
+        overall_payload["sequence_adj_open_null"] = seq_adj_open_alert
     if isinstance(result,dict) and result.get('l3_receipt'):
         overall_payload['l3_receipt']=result['l3_receipt']
     if isinstance(result,dict) and result.get('serving_publication_checksum'):
@@ -370,6 +404,10 @@ async def _run() -> int:
         # board#519 A: the Worker re-reads the funnel before treating the session as no-entry.
         overall_payload["entry_decision"] = "no_new_entries"
         overall_payload["l1_empty_reason"] = result.get("l1_empty_reason")
+    if (status == "success" and isinstance(result, dict) and isinstance(result.get("l4_held_risk_load"), dict)
+            and result["l4_held_risk_load"].get("status")):
+        # board#673: held-risk D1 read fell back to the sealed capture; the Worker alerts once per day.
+        overall_payload["l4_held_risk_load"] = result["l4_held_risk_load"]
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

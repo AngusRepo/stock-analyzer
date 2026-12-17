@@ -583,7 +583,9 @@ test('cold reader: an exported-but-unreleased chunk is ignored only when a relea
 })
 
 // ---- L-3a (Wei 2026-12-03): strategy_decision_log 45-day hot window ----------------------------
+// 0082 (#651) recreates the 0079 floor-marker trigger with a D1-sized GLOB; apply both, as prod has them.
 const DECISION_FLOOR_MIGRATION = readFileSync('domain-migrations/learning/0079_decision_log_released_date_floor.sql', 'utf8')
+  + readFileSync('domain-migrations/learning/0082_release_floor_marker_short_glob.sql', 'utf8')
 const decisionRow = (symbol: string, date: string, strategy = 's1') => ({ ...decision(Number(symbol) - 2300, date), symbol,
   strategy_id: strategy, decision_id: `d-${date}-${symbol}-${strategy}` })
 // decision_log drains only when named in datasets= (default here); null = an unfiltered call.

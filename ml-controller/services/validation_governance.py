@@ -184,6 +184,11 @@ def _trial_distribution_checksum(values: list[float]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    parsed = _as_int(value, 0)
+    return parsed if parsed > 0 else None
+
+
 def deflated_sharpe_exact(
     return_series: Any,
     *,
@@ -191,8 +196,13 @@ def deflated_sharpe_exact(
     effective_trials: Any = None,
     trial_distribution_lineage: Any = None,
     min_probability: float = 0.70,
+    declared_total_trials: Any = None,
 ) -> dict[str, Any]:
-    """Promotion-grade DSR with immutable cross-trial Sharpe lineage."""
+    """Promotion-grade DSR with immutable cross-trial Sharpe lineage.
+
+    `declared_total_trials`: total trial count N for search ledgers that include
+    trials without Sharpe ratios (e.g. mining spec §10); must match lineage.
+    """
 
     returns = _float_series(return_series)
     trial_sharpes = _float_series(trial_sharpe_distribution)
@@ -202,7 +212,7 @@ def deflated_sharpe_exact(
     artifact_id = str(lineage.get("artifact_id") or "").strip()
     as_of_date = str(lineage.get("as_of_date") or "").strip()
     pit_fenced = lineage.get("pit_fenced") is True
-    lineage_valid = bool(
+    base_lineage_valid = bool(
         artifact_id
         and as_of_date
         and pit_fenced
@@ -210,35 +220,114 @@ def deflated_sharpe_exact(
         and lineage_checksum == computed_checksum
     )
     n = len(returns)
-    effective = _as_int(effective_trials, 0)
-    common = {
-        "method": "deflated_sharpe_bailey_lopez_de_prado_v2",
-        "exact_formula": True,
-        "trial_distribution_lineage_valid": lineage_valid,
-        "trial_distribution_artifact_id": artifact_id or None,
-        "trial_distribution_checksum": computed_checksum or None,
-        "trial_distribution_count": len(trial_sharpes),
-        "effective_trials": effective,
-        "sample_count": n,
-    }
-    if n < 5:
-        return {**common, "status": "FAIL", "passed": False, "reason": "return_series_lt_5", "probability": 0.0}
-    if len(trial_sharpes) < 2 or effective < 2 or effective > len(trial_sharpes):
-        return {
-            **common,
-            "status": "FAIL",
-            "passed": False,
-            "reason": "immutable_trial_sharpe_distribution_missing_or_invalid",
-            "probability": 0.0,
+    if declared_total_trials is None:
+        effective = _as_int(effective_trials, 0)
+        common = {
+            "method": "deflated_sharpe_bailey_lopez_de_prado_v2",
+            "exact_formula": True,
+            "trial_distribution_lineage_valid": base_lineage_valid,
+            "trial_distribution_artifact_id": artifact_id or None,
+            "trial_distribution_checksum": computed_checksum or None,
+            "trial_distribution_count": len(trial_sharpes),
+            "effective_trials": effective,
+            "sample_count": n,
         }
-    if not lineage_valid:
-        return {
-            **common,
-            "status": "FAIL",
-            "passed": False,
-            "reason": "trial_distribution_lineage_missing_or_checksum_mismatch",
-            "probability": 0.0,
+        if n < 5:
+            return {**common, "status": "FAIL", "passed": False, "reason": "return_series_lt_5", "probability": 0.0}
+        if len(trial_sharpes) < 2 or effective < 2 or effective > len(trial_sharpes):
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "immutable_trial_sharpe_distribution_missing_or_invalid",
+                "probability": 0.0,
+            }
+        if not base_lineage_valid:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "trial_distribution_lineage_missing_or_checksum_mismatch",
+                "probability": 0.0,
+            }
+    else:
+        declared_n = _parse_positive_int(declared_total_trials)
+        lineage_declared_n = _parse_positive_int(lineage.get("declared_total_trials"))
+        lineage_sharpe_count = _parse_positive_int(lineage.get("trial_sharpe_count"))
+        declared_lineage_match = bool(
+            declared_n is not None
+            and lineage_declared_n == declared_n
+            and lineage_sharpe_count == len(trial_sharpes)
+        )
+        lineage_valid = base_lineage_valid and declared_lineage_match
+        common = {
+            "method": "deflated_sharpe_bailey_lopez_de_prado_v2",
+            "exact_formula": True,
+            "trial_distribution_lineage_valid": lineage_valid,
+            "trial_distribution_artifact_id": artifact_id or None,
+            "trial_distribution_checksum": computed_checksum or None,
+            "trial_distribution_count": len(trial_sharpes),
+            "effective_trials": declared_n or 0,
+            "sample_count": n,
+            "trial_count_source": "declared_total_trials",
+            "declared_total_trials": declared_n,
+            "trials_without_sr": (
+                declared_n - len(trial_sharpes)
+                if declared_n is not None and declared_n >= len(trial_sharpes)
+                else None
+            ),
         }
+        if n < 5:
+            return {**common, "status": "FAIL", "passed": False, "reason": "return_series_lt_5", "probability": 0.0}
+        if effective_trials is not None:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "effective_trials_and_declared_total_trials_both_set",
+                "probability": 0.0,
+            }
+        if declared_n is None:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "declared_total_trials_invalid",
+                "probability": 0.0,
+            }
+        if len(trial_sharpes) < 2 or declared_n < 2:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "immutable_trial_sharpe_distribution_missing_or_invalid",
+                "probability": 0.0,
+            }
+        if declared_n < len(trial_sharpes):
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "declared_total_trials_lt_trial_sharpe_count",
+                "probability": 0.0,
+            }
+        if not base_lineage_valid:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "trial_distribution_lineage_missing_or_checksum_mismatch",
+                "probability": 0.0,
+            }
+        if not declared_lineage_match:
+            return {
+                **common,
+                "status": "FAIL",
+                "passed": False,
+                "reason": "declared_total_trials_lineage_mismatch",
+                "probability": 0.0,
+            }
+        effective = declared_n
 
     mean, skew, kurtosis = _sample_moments(returns)
     variance = sum((value - mean) ** 2 for value in returns) / max(n - 1, 1)
@@ -298,6 +387,7 @@ def deflated_sharpe_evidence(
             effective_trials=backtest.get("effective_trials"),
             trial_distribution_lineage=backtest.get("trial_distribution_lineage"),
             min_probability=min_probability,
+            declared_total_trials=backtest.get("declared_total_trials"),
         )
     diagnostic = deflated_sharpe_proxy(
         backtest.get("sharpe"),

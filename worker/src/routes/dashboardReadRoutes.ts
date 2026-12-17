@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { readStockModelSignals } from '../lib/retentionPredictionsReader'
 import { twToday } from '../lib/dateUtils'
-import { requireValidToken, requireAdminOrServiceToken } from '../lib/auth'
+import { requireAdminOrServiceToken } from '../lib/auth'
 import { controllerJson } from '../lib/controllerClient'
 import type { Bindings, Variables } from '../types'
 import { buildDashboardV4ChartPacket } from '../lib/dashboardV4Contract'
@@ -96,7 +96,7 @@ function isStateSpaceOverlay(name: string, model: Record<string, any>): boolean 
 }
 
 dashboardReadRoutes.get('/api/dashboard/v4/stocks/:id/chart', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const id = parseDashboardId(c.req.param('id'))
@@ -173,7 +173,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/stocks/:id/chart', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/dashboard/v4/data-runtime/status', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
@@ -185,7 +185,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/data-runtime/status', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/dashboard/v4/expected-return/status', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
@@ -207,7 +207,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/expected-return/status', async (c) =>
 })
 
 dashboardReadRoutes.get('/api/dashboard/v4/pipeline/maturity', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
@@ -231,7 +231,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/pipeline/maturity', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/dashboard/v4/pipeline/ev-calibration', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
   const date = twToday()
   const { readPipelineEvCalibration } = await import('../lib/pipelineEvCalibration')
@@ -251,7 +251,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/pipeline/ev-calibration', async (c) =
 })
 
 dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const row = await databaseForDataDomain(c.env, 'research').prepare(
@@ -261,7 +261,7 @@ dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/backtest/monte-carlo', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const row = await databaseForDataDomain(c.env, 'research').prepare(
@@ -271,7 +271,7 @@ dashboardReadRoutes.get('/api/backtest/monte-carlo', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/observability/decisions', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
@@ -282,7 +282,7 @@ dashboardReadRoutes.get('/api/observability/decisions', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/observability/model-health', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
@@ -334,7 +334,7 @@ dashboardReadRoutes.get('/api/observability/model-health', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/model-pool/status', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   try {
@@ -350,7 +350,7 @@ dashboardReadRoutes.get('/api/model-pool/status', async (c) => {
 // ?revalidate=<stale id> is the page's background refresh of a stale snapshot (accepts a newer
 // fresh snapshot or a peer observation in this isolate before starting its own).
 dashboardReadRoutes.get('/api/model-pool/workbench', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
   c.header('Cache-Control', 'private, no-store')
   const view = c.req.query('view') ?? 'full'
@@ -398,7 +398,7 @@ dashboardReadRoutes.get('/api/model-pool/workbench', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/model-pool/lineage', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   try {
@@ -409,7 +409,7 @@ dashboardReadRoutes.get('/api/model-pool/lineage', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/model-pool/artifact_registry', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const params = new URLSearchParams()
@@ -427,7 +427,7 @@ dashboardReadRoutes.get('/api/model-pool/artifact_registry', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/model-pool/artifact_registry/selection', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const params = new URLSearchParams()
@@ -445,7 +445,7 @@ dashboardReadRoutes.get('/api/model-pool/artifact_registry/selection', async (c)
 })
 
 dashboardReadRoutes.get('/api/model-pool/artifact_registry/promotion_queue', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const params = new URLSearchParams()
@@ -463,7 +463,7 @@ dashboardReadRoutes.get('/api/model-pool/artifact_registry/promotion_queue', asy
 })
 
 dashboardReadRoutes.post('/api/model-pool/artifact_registry/promotion_controller', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   try {
@@ -479,7 +479,7 @@ dashboardReadRoutes.post('/api/model-pool/artifact_registry/promotion_controller
 })
 
 dashboardReadRoutes.get('/api/model-pool/overview', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
   try {
     return c.json(await controllerJson<any>(c.env, '/model_pool/overview', { timeoutMs: 60_000 }))
@@ -489,7 +489,7 @@ dashboardReadRoutes.get('/api/model-pool/overview', async (c) => {
 })
 
 dashboardReadRoutes.get('/api/model-pool/artifact_registry/champion_pointers', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const params = new URLSearchParams()
@@ -507,7 +507,7 @@ dashboardReadRoutes.get('/api/model-pool/artifact_registry/champion_pointers', a
 })
 
 dashboardReadRoutes.get('/api/backtest/pbo', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
   const db = databaseForDataDomain(c.env, 'research')

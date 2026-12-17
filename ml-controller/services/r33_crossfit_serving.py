@@ -29,8 +29,8 @@ import numpy as np
 
 from services.alpha_model_roster import is_r33_roster
 from services.r33_calibration_job import crossfit_expected_excess, fit_calibration, pool_score_table
-from services.r33_isotonic_calibration import (VARIANTS, build_payload, canonical_json, checksum, pava, predict,
-                                               validate_payload)
+from services.r33_isotonic_calibration import (PAVA_TIE_RULES, VARIANTS, build_payload, canonical_json, checksum,
+                                               pava, predict, validate_payload)
 
 ESTIMATOR = "r33-purged-crossfit-recalibrated-v1"
 HINGE_ESTIMATOR = "r33-purged-cv-hinge-v1"
@@ -47,6 +47,13 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 def estimator_of(payload: dict) -> str | None:
     return (payload.get("inputs") or {}).get("estimator")
+
+
+def tie_rule_of(source: dict) -> str:
+    rule = (source.get("inputs") or {}).get("pava_tie_rule", "sequential_v0")
+    if rule not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
+    return rule
 
 
 def table_name(estimator: str) -> str:
@@ -319,9 +326,11 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
     validate_payload(source)
     inputs = source["inputs"]
     cost, min_weight = inputs["round_trip_cost"], inputs["min_block_weight"]
+    rule = tie_rule_of(source)
     refit = fit_calibration(oof=oof, pool_by_date=pool_by_date, round_trip_cost=cost, variant=source["variant"],
-                            min_block_weight=min_weight, models=source["model_order"],
-                            inputs={k: v for k, v in inputs.items() if k not in ("round_trip_cost", "min_block_weight")})
+                            min_block_weight=min_weight, models=source["model_order"], tie_rule=rule,
+                            inputs={k: v for k, v in inputs.items()
+                                    if k not in ("round_trip_cost", "min_block_weight", "pava_tie_rule")})
     if refit["payload_checksum"] != source["payload_checksum"]:
         raise ValueError("r33_crossfit_source_not_reproduced")
     table = pool_score_table(oof, pool_by_date, models=source["model_order"], variant=source["variant"])
@@ -342,12 +351,13 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
             score_quantiles=_weighted_quantiles(table["score"][every], table["weight"][every], SCORE_QUANTILE_PROBS),
             inputs=dict(inputs, estimator=HINGE_ESTIMATOR, source_calibration_checksum=source["payload_checksum"],
                         knot_quantiles=list(KNOT_QUANTILES), cv_folds=CV_FOLDS))
-    predicted, _ = crossfit_expected_excess(table, min_block_weight=min_weight)
+    predicted, _ = crossfit_expected_excess(table, min_block_weight=min_weight, tie_rule=rule)
     rows = np.concatenate([table["day_rows"][d] for d in sorted(table["day_rows"])])
     rows = rows[np.isfinite(predicted[rows])]
     if not len(rows):
         raise ValueError("r33_crossfit_no_heldout_rows")
-    honest = pava(predicted[rows], table["excess"][rows], table["weight"][rows], min_block_weight=min_weight)
+    honest = pava(predicted[rows], table["excess"][rows], table["weight"][rows],
+                  min_block_weight=min_weight, tie_rule=rule)
     blocks = _compose(source["blocks"], honest)
     serving = predict(blocks, table["score"])
     diagnostics = dict(source_blocks=source["blocks"], honest_blocks=honest, heldout_rows=int(len(rows)),

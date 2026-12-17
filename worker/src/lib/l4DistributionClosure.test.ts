@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { L4_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 import { inspectL4DistributionClosure, verifyL4DailyClosure, verifyL4DailyClosureWithRetry } from './l4DistributionClosure'
 import { active8DailyClosureFenceKey } from './active8DailyClosureFence'
+import { readDomainSchema, seedPaperL4PortfolioHead } from './domainSchemaReplay.testSupport'
 
 const id=(c:string)=>c.repeat(64)
 const l3={artifact_id:'l3-A',cohort_id:'cohort-A',payload_checksum:id('d'),base_artifact_set_checksum:id('e')}
@@ -27,8 +28,8 @@ const P1119=id('1'),P1120=id('2'),P1123=id('3'),P1124=id('4'),OTHER=id('5')
 /** 11-20 shape: 11-19 → 11-20 (traded) → 11-23 (head) [→ 11-24]. */
 function fixture(head:string=P1123) {
   const sql=new DatabaseSync(':memory:')
-  sql.exec(`CREATE TABLE paper_order_intents(intent_key TEXT PRIMARY KEY,account_id INTEGER,trade_date TEXT,symbol TEXT,side TEXT,source TEXT,status TEXT,created_at TEXT,updated_at TEXT,order_id INTEGER,error_message TEXT)`)
-  sql.exec(readFileSync(new URL('../../domain-migrations/paper/0005_l4_distribution.sql',import.meta.url),'utf8'))
+  sql.exec(readDomainSchema('paper'))
+  seedPaperL4PortfolioHead(sql)
   sql.exec(`CREATE TABLE daily_recommendations(date TEXT,symbol TEXT,alpha_allocation TEXT,has_buy_signal INTEGER,eligible_for_pending_buy INTEGER);
     CREATE TABLE paired_nav_frozen_manifests_v1(snapshot_id TEXT PRIMARY KEY);
     CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT);`)

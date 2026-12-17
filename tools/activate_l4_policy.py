@@ -9,6 +9,10 @@
                   section.key=JSON, add-only, policy unchanged). With no chain in --out and no
                   --continue-from it starts the chain at the live step (read-only KV/Worker reads);
                   otherwise it appends to the chain end / continues like prepare-change
+  prepare-risk-value  risk value-change link (board#669 / #229): update existing whitelisted
+                  trading:risk_config fields (--risk-change section.key=FROM:TO, policy and
+                  trading:config unchanged). Starts at the live step / appends / continues like
+                  prepare-risk
   prepare-opb     link that replaces the v2 relative-arms OPB block (or a v3 block, e.g. to add
                   D1b arm_reference_exposure_cap) with the v3 block read from
                   --opb-file (every v3 knob written out in the file; nothing defaulted here; the
@@ -159,11 +163,29 @@ def load_explicit_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=pairs, parse_constant=constant)
 
 
-def load_explicit_json_text(text):
-    """One --fees-set value: finite numbers only (NaN/Infinity is an error, not a float)."""
+def load_explicit_json_text(text, *, flag='--fees-set'):
+    """One numeric CLI value: finite numbers only (NaN/Infinity is an error, not a float)."""
     def constant(name):
-        raise SystemExit('non-finite number ' + name + ' in --fees-set')
+        raise SystemExit('non-finite number ' + name + ' in ' + flag)
     return json.loads(text, parse_constant=constant)
+
+
+def parse_risk_change_arg(item):
+    """Parse one `--risk-change SECTION.KEY=FROM:TO` item into `(path, {'from': frm, 'to': to})`."""
+    path, eq, pair = item.partition('=')
+    if not eq or not path:
+        raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+    frm_raw, colon, to_raw = pair.partition(':')
+    if not colon or not frm_raw or not to_raw or ':' in to_raw:
+        raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+    try:
+        frm = load_explicit_json_text(frm_raw, flag='--risk-change')
+        to = load_explicit_json_text(to_raw, flag='--risk-change')
+    except json.JSONDecodeError as exc:
+        raise SystemExit('invalid number in --risk-change: ' + str(exc)) from exc
+    if type(frm) not in (int, float) or type(to) not in (int, float):
+        raise SystemExit('--risk-change FROM and TO must be finite numbers')
+    return path, {'from': frm, 'to': to}
 
 
 def sealed_plans(paper):
@@ -311,7 +333,7 @@ def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
 STEP_WRITTEN = ('trading_config', 'risk_config')
 
 
-def pinned_before_write(expected, current=None):
+def pinned_before_write(expected, current=None, *, include_adaptive=False):
     """Fail before any KV write unless the live configuration already equals `expected` outside the
     fields this step writes."""
     from services.active8_paper_admission import runtime_configuration_identity
@@ -319,21 +341,29 @@ def pinned_before_write(expected, current=None):
     if current is None:
         from services.active8_nav_adoption import current_execution_configuration
         current = current_execution_configuration()
-    live, pinned = ({k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
-                    for config in (current, expected))
+    def _project(config):
+        projected = {k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
+        if include_adaptive:
+            frozen = (projected.get('native_execution_policy') or {}).get('frozen_kv')
+            if isinstance(frozen, dict):
+                frozen.pop('ml:adaptive_params', None)
+        return projected
+    live, pinned = _project(current), _project(expected)
     if digest(live) != digest(pinned):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
-LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation',
-                 'prepare-circuit-scales', 'prepare-drawdown-halt')
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
+                 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                 'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees',
-                                            'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt',
-                                            'grant', 'activate'))
+    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
+                                            'prepare-opb', 'prepare-fees', 'prepare-allocation',
+                                            'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                                            'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -346,6 +376,8 @@ def main():
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
                         help='prepare-risk: an absent trading:risk_config field and its value')
+    parser.add_argument('--risk-change', action='append', default=[], metavar='SECTION.KEY=FROM:TO',
+                        help='prepare-risk-value: an existing whitelisted trading:risk_config field change FROM:TO')
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-fees: an absent trading:config.fees field and its value')
     parser.add_argument('--opb-file', type=Path, metavar='OPB_V3_JSON',
@@ -361,6 +393,8 @@ def main():
         raise SystemExit('--continue-from and --step go together, with ' + ' / '.join(LINK_COMMANDS) + ' only')
     if bool(args.fees_set) != (args.command == 'prepare-fees'):
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
+    if bool(args.risk_change) != (args.command == 'prepare-risk-value'):
+        raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     if args.command in ('grant', 'activate'):
@@ -396,24 +430,14 @@ def main():
             raise SystemExit('prepare needs --cost-objective (no default: it is a policy decision)')
         if (out / 'policy-chain.json').exists():
             raise SystemExit('policy-chain.json exists; start a new --out for a new chain')
-        service = json.loads(gc('run', 'services', 'describe', 'ml-controller', '--region=' + REGION, '--format=json'))
-        env = {r['name']: r for r in service['spec']['template']['spec']['containers'][0]['env']}
-        # The packet pins the controller's own allocator window, not this host's.
-        name = 'STOCKVISION_GNN_RETURN_HISTORY_LOOKBACK'
-        if name in env and 'value' not in env[name]:
-            raise RuntimeError('lookback_env_not_literal')
-        os.environ.pop(name, None)
-        if name in env:
-            os.environ[name] = env[name]['value']
-        from services.active_model_policy import gnn_return_history_lookback
-        from services.l4_release_packet import prepare_policy_v2_packet
+        from services.l4_release_packet import S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, prepare_policy_v2_packet
         from services.worker_config_client import load_active_trading_config
         raw, risk = read('trading:config'), read('trading:risk_config')
         merged = load_active_trading_config()
         # Worker `effective` = DEFAULT_RISK_CONFIG merged under raw; absent raw keys carry the defaults.
         effective = read_worker_risk_view(risk_view)
         packet = prepare_policy_v2_packet(raw_config=raw, merged_config=merged, risk_config=risk,
-            risk_defaults=effective, lookback=gnn_return_history_lookback(),
+            risk_defaults=effective, lookback=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK,
             cost_objective=args.cost_objective,
             engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
         if read('trading:config') != raw or read('trading:risk_config') != risk:
@@ -439,7 +463,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -499,6 +523,34 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'risk_config_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-risk-value':
+        from services.l4_release_packet import prepare_policy_risk_value_packet
+        changes = {}
+        for item in args.risk_change:
+            path, spec = parse_risk_change_arg(item)
+            if path in changes:
+                raise SystemExit('--risk-change needs distinct SECTION.KEY=FROM:TO items')
+            changes[path] = spec
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_risk_value_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                risk_changes=changes, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_risk_value_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                risk_changes=changes, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'risk_config_changed_fields': changes, 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-opb':
         from services.l4_release_packet import prepare_policy_opb_packet
@@ -571,6 +623,61 @@ def main():
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
+    if args.command == 'prepare-circuit-dead-fields':
+        from services.l4_release_packet import prepare_policy_circuit_dead_fields_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_circuit_dead_fields_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_circuit_dead_fields_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-adaptive-meta':
+        from services.l4_release_packet import prepare_policy_adaptive_meta_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk, adaptive = read('trading:config'), read('trading:risk_config'), read('ml:adaptive_params')
+            merged = load_active_trading_config()
+            packet = prepare_policy_adaptive_meta_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                adaptive_params=adaptive,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if (read('trading:config') != raw or read('trading:risk_config') != risk
+                    or read('ml:adaptive_params') != adaptive):
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            prior_adaptive = next((p['next_adaptive_params'] for p in reversed(chain) if 'next_adaptive_params' in p), None)
+            if prior_adaptive is None and previous and 'next_adaptive_params' in previous:
+                prior_adaptive = previous['next_adaptive_params']
+            live_adaptive = read('ml:adaptive_params') if prior_adaptive is None else prior_adaptive
+            packet = prepare_policy_adaptive_meta_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                adaptive_params=live_adaptive,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if prior_adaptive is None and read('ml:adaptive_params') != live_adaptive:
+                raise RuntimeError('configuration_changed_during_prepare')
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'adaptive_meta_changed_fields': packet['activation']['adaptive_meta_changed_fields'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
     if args.command == 'prepare-drawdown-halt':
         from services.l4_release_packet import prepare_policy_drawdown_halt_packet
         if previous is None:
@@ -616,7 +723,7 @@ def main():
         return
 
     from services.active8_paper_admission import validate_runtime_approval
-    from services.l4_policy_activation import policy_keys, step_writes
+    from services.l4_policy_activation import chain_states, policy_keys, step_writes
     if args.command == 'grant':
         from services.l4_policy_activation import policy_grants
         source = load(args.source_grant)
@@ -634,9 +741,17 @@ def main():
     keys = policy_keys(behavior)
     if len(grants) != len(chain) or len(keys) != len(grants):
         raise RuntimeError('grants_not_bound_to_release_chain')
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    expected_adaptive_identity = None
     for count, (grant, packet) in enumerate(zip(grants, chain), 1):
+        if 'next_adaptive_identity' in packet:
+            expected_adaptive_identity = packet['next_adaptive_identity']
+        elif 'next_adaptive_params' in packet:
+            expected_adaptive_identity = project_adaptive_params_policy_identity(packet['next_adaptive_params'])
+        grant_adaptive = ((grant['configuration'].get('native_execution_policy') or {}).get('frozen_kv') or {}).get('ml:adaptive_params')
         if (grant['configuration']['trading_config'] != packet['next_merged_config']
                 or grant['configuration']['risk_config'] != packet['next_risk_config']
+                or (expected_adaptive_identity is not None and grant_adaptive != expected_adaptive_identity)
                 or grant.get('approved_l4_execution_policy_change')
                 != {'activation_checksums': [digest(p['activation']) for p in chain[:count]]}):
             raise RuntimeError('grant_not_bound_to_packet:' + str(count))
@@ -647,6 +762,8 @@ def main():
             raise RuntimeError('staged_policy_grant_differs:' + key)
         validate_runtime_approval(grant, grant['admission'])
     source_grant = read(behavior['runtime_admission'])
+    from services.l4_policy_activation import require_distinct_grant_identities
+    require_distinct_grant_identities(source_grant, grants)
     source_config = source_grant['configuration']
     if source_config['risk_config'] != chain[0]['rollback_risk_config']:
         raise RuntimeError('source_grant_not_bound_to_rollback_risk_config')
@@ -665,7 +782,8 @@ def main():
     if running:
         raise RuntimeError('wait_for_inflight_jobs:' + ','.join(running))
 
-    current = {key: read(key) for key in ('trading:config', 'trading:risk_config')}
+    active_keys = tuple(chain_states(chain)[0].keys())
+    current = {key: read(key) for key in active_keys}
     # One adjacent step; a run resumes only after its own first write landed. Anything else is drift.
     start, pending = step_writes(chain, current, target)
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
@@ -673,10 +791,13 @@ def main():
     paper = client_for_domain('paper')
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
-    # A step writes only trading/risk config; everything else the target grant pins (sources, native
+    # A step writes only trading/risk config (or ml:adaptive_params for adaptive-meta links); everything else the target grant pins (sources, native
     # owner, Worker variables) must already be live, or the KV writes below land and the readback
     # check fails after them (e.g. a Worker variable the release retires is still deployed).
-    pinned_before_write(grants[target - 1]['configuration'] if target else source_config)
+    pinned_before_write(
+        grants[target - 1]['configuration'] if target else source_config,
+        include_adaptive=('ml:adaptive_params' in active_keys),
+    )
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'from': label(start), 'to': label(target),
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],

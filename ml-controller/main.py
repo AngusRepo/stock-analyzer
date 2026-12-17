@@ -24,9 +24,9 @@ from services.json_logging import RootTicketMiddleware, configure_json_logging
 configure_json_logging()
 from services.modal_client import batch_predict_contract
 from services.trading_config_loader import DEFAULT_REQUIRED_CONFIG
-from routers import paper_corporate, paired_nav, research_validation, news
+from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency
 
-from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, obsidian, intraday, regime, walk_forward, debate, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure
+from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, intraday, regime, walk_forward, debate, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure
 # 2026-04-07 Phase 1.6: Optuna routes 從 Modal 移到 Cloud Run
 try:
     from routers import optuna as optuna_router
@@ -39,7 +39,18 @@ VERSION = "12.3.0"
 RUNTIME_VERSION = "ml-controller-mvc-refactor-2026-04-25"
 CONTROL_PLANE_VERSION = "control-plane-cutover-2026-04-25"
 
-app = FastAPI(title="StockVision ML Controller", version=VERSION)
+_CONTROLLER_TOKEN = os.environ.get("ML_CONTROLLER_SECRET", "")
+_ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
+_IS_CLOUD_RUNTIME = bool(os.environ.get("K_SERVICE") or os.environ.get("CLOUD_RUN_JOB"))
+_DISABLE_PUBLIC_DOCS = _ENVIRONMENT == "production" or _IS_CLOUD_RUNTIME
+
+app = FastAPI(
+    title="StockVision ML Controller",
+    version=VERSION,
+    docs_url=None if _DISABLE_PUBLIC_DOCS else "/docs",
+    redoc_url=None if _DISABLE_PUBLIC_DOCS else "/redoc",
+    openapi_url=None if _DISABLE_PUBLIC_DOCS else "/openapi.json",
+)
 
 
 def _cors_origins() -> list[str]:
@@ -65,9 +76,6 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
-
-_CONTROLLER_TOKEN = os.environ.get("ML_CONTROLLER_SECRET", "")
-_ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
 
 
 async def verify_token(request: Request) -> None:
@@ -98,7 +106,6 @@ app.include_router(pipeline.router,    dependencies=[Depends(verify_token)])
 app.include_router(pipeline.callback_router)
 app.include_router(audit.router,       dependencies=[Depends(verify_token)])
 app.include_router(adversarial.router, dependencies=[Depends(verify_token)])
-app.include_router(obsidian.router, prefix="/obsidian", dependencies=[Depends(verify_token)])
 app.include_router(intraday.router, dependencies=[Depends(verify_token)])
 # 2026-04-17 #30: HMM regime → ml:regime KV (Sprint 4-2 revisit)
 app.include_router(regime.router,   dependencies=[Depends(verify_token)])
@@ -132,6 +139,9 @@ app.include_router(l4_alpha_ev.router, dependencies=[Depends(verify_token)])
 app.include_router(allocator_ev_fusion.router, dependencies=[Depends(verify_token)])
 app.include_router(opb_arm_prior.router, dependencies=[Depends(verify_token)])
 app.include_router(s12_structure.router, dependencies=[Depends(verify_token)])
+# Read-only deploy consistency endpoint uses dedicated X-Monitoring-Read-Token
+# (fail-closed 503 when unconfigured, 401 on mismatch); isolated from X-Controller-Token.
+app.include_router(deploy_consistency.router)
 # 2026-04-07 Phase 1.6: optuna routes 從 Modal 移到 Cloud Run
 if optuna_router:
     app.include_router(optuna_router.router, dependencies=[Depends(verify_token)])

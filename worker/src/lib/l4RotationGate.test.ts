@@ -14,6 +14,9 @@ import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { SWING_POLICY_VERSION } from './paperSwingPolicy'
+import { getAvailableCash, getSettlementDate } from './dateUtils'
+import { executePaperSellBatch } from './paperSellTransaction'
+import { calcCommission, calcTax } from './paperTradeMath'
 
 const plan:any={schema_version:'l4-portfolio-plan-v1',owner:'l4_distribution',account_id:1,
   signal_date:'2026-10-13',plan_id:'a'.repeat(64),parent_plan_id:null,model_checksum:'b'.repeat(64),policy_identity:'c'.repeat(64),
@@ -205,4 +208,138 @@ test('L4-FILL-WINDOW-EXTEND: a held replacement continues past the 30-minute rec
     assert.equal(first.satisfied,false)
     assert.equal(first.evidence!['2327'].preparedGross,0)
   } finally {f.close()}
+})
+
+test('Card #711 parity: rotation gate simulated buying power equals post-sell getAvailableCash read by entry path', async () => {
+  const f = l4NativeFixture()
+  const day = '2026-10-16'
+  const prevDay = '2026-10-15'
+  const at = (clock: string) => Date.parse(`${day}T${clock.length === 5 ? clock + ':00' : clock}+08:00`)
+  const id = 'a'.repeat(64)
+  f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+  f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+  f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+  f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input), time = new Date(f.ports.nowMs).toISOString()
+    const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+    const quote = {
+      symbol: '2327', status: 'ok', source_time: time, received_at: time, confirmed_at: time,
+      quote_age_ms: 0, source_age_ms: 0, lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+      last: 100, price: 100, open: 100, high: 100, low: 100, reference_price: 100, total_volume: 100000,
+      bid: 99.5, ask: 100, bid_prices: [99.5, 99, 98.5, 98, 97.5], ask_prices: [100, 100.5, 101, 101.5, 102],
+      bid_volume: 10000, ask_volume: 10000, bid_volumes: Array(5).fill(10000), ask_volumes: Array(5).fill(10000),
+    }
+    if (url.includes('orderbooks') || url.includes('snapshots') || url.includes('/quotes')) return Response.json({ data: { '2327': quote } })
+    if (url.includes('/orderbook/') || url.includes('/snapshot/')) return Response.json({ data: quote })
+    if (url.includes('trend')) return Response.json({ slope_5min: .002 })
+    throw new Error('unseeded_native_source:' + url)
+  }
+
+  // Tight cash scenario: settledCash=40,000, T-1 sell=50,000 (settling T+1=2026-10-19), T-day buy=10,000 (settling T+2=2026-10-20).
+  // Rotating 3374 (204 shares @ 470.5 -> exitValue=95,982, commission=136, tax=288 -> proceeds=95,558).
+  // Total buying power = 40,000 + 50,000 - 10,000 + 95,558 = 175,558.
+  // Replacement 2327 needs 175,000 gross (+ fee 249 = 175,249 <= 175,558): affordable ONLY when both T-1 sell and simulated T sell count.
+  const exitShares = 204
+  const exitPrice = 470.5
+  const exitValue = exitShares * exitPrice
+  const exitCommission = calcCommission(exitValue, f.cfg, exitShares)
+  const exitTax = calcTax(exitValue, f.cfg, false)
+  const expectedProceeds = exitValue - exitCommission - exitTax
+  assert.equal(expectedProceeds, 95_558)
+
+  f.sqls.paper.exec('UPDATE paper_accounts SET cash=40000 WHERE id=1')
+  f.sqls.paper.prepare(
+    `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date)
+     VALUES(1,'3374','3374',204,450,450,?)`,
+  ).run(prevDay)
+  const sT1 = await getSettlementDate(prevDay, f.env.KV)
+  const sT2 = await getSettlementDate(day, f.env.KV)
+  f.sqls.paper.prepare(
+    `INSERT INTO paper_settlements(account_id,order_id,symbol,side,amount,trade_date,settlement_date)
+     VALUES(1,10,'2330','sell',50000,?,?),(1,11,'2317','buy',10000,?,?)`,
+  ).run(prevDay, sT1, day, sT2)
+
+  // Step 1: checkL4RotationGate pre-sell simulated buying power via unified getAvailableCash
+  const predictedAvailable = await getAvailableCash(f.env.PAPER_DB, 1, {
+    settlementDate: sT2,
+    simulatedSettlements: [{ settlementDate: sT2, amount: expectedProceeds, side: 'sell' }],
+  })
+  assert.equal(predictedAvailable, 175_558)
+
+  // Verify checkL4RotationGate itself uses this exact buying power to prepare 1,000 shares of 2327 @ 100 (= 100,000 gross,
+  // which exceeds settledCash=40,000 and settledCash+T1sell-Tbuy=80,000, so it succeeds ONLY with the simulated sell + T-1 sell).
+  const base: any = {
+    schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', account_id: 1,
+    signal_date: prevDay, plan_id: id, parent_plan_id: null, policy_identity: 'b'.repeat(64), model_checksum: 'c'.repeat(64),
+    nav_at_decision: 1e6, account_anchor: { order_watermark: 0, cash: 40_000, positions: [{ symbol: '3374', shares: 204 }], settlement: { unsettledBuyAmount: 10_000, unsettledSellAmount: 50_000 } },
+    weights: { '3374': 0, '2327': .25 }, targets: { '3374': { weight: 0, current_weight: .095, locked: false, expected_return_gross: .01 }, '2327': { weight: .25, current_weight: 0, locked: false, expected_return_gross: .03 } },
+    constraints: { exposure_cap: .8, name_cap: .25, min_weight: .03, max_positions: 5 },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 2, preselection: false },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+  }
+  const review = await sealDailyReview({ plan: base, tradeDate: day, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+  f.sqls.paper.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json,activated) VALUES(?,1,?,?,?,?,1)')
+    .run(id, base.signal_date, base.policy_identity, 'f'.repeat(64), JSON.stringify(base))
+  f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(id)
+  await persistDailyReview(f.env.PAPER_DB, base, review, review.finalizedAtMs)
+  const open = at('09:00')
+  const bars = [100, 100, 100, 100.5].flatMap((close, n) => Array.from({ length: 5 }, (_, i) => ({ startMs: open + (n * 5 + i) * 60000, open: close, high: close, low: close, close, volume: 100 })))
+  const signal: any = {
+    tradeDate: day, nowMs: at('09:20'), label: 'start', bars, benchmarkBars: bars.map((b) => ({ ...b, open: 100, high: 100, low: 100, close: 100 })),
+    previousClose: 100, benchmarkPreviousClose: 100, previousSession: prevDay,
+    benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
+    quote: { price: 100, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
+  }
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
+  await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
+    tradeDate: day, sourceRecoDate: prevDay, status: 'ready',
+    pendingBuys: [{
+      symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100, ml_stop_loss: null, ml_target1: null, ml_target2: null,
+      reason: 'fixture', watch_points: ['l4_plan:' + id], debate_verdict: 'PENDING', risk_pct: 0, kelly_pct: null,
+    }],
+  }))
+
+  const rotPlan = {
+    ...base,
+    execution_review: review,
+    sealed_execution: {
+      schema_version: 'l4-sealed-execution-v1', rotation_mode: 'selected_ready_or_filled', expiry: 'retain_until_next_seal',
+      exit_rules: { '3374': { mode: 'selected_ready_or_filled', reason: 'synthetic_sealed_rotation', credits: [{ symbol: '2327', credit_start: 0, credit_end: 100_000 }] } },
+    },
+  }
+
+  try {
+    f.ports.nowMs = at('09:25')
+    const gate = (await withPaperExecutionScope(f.ports, () => checkL4RotationGate(f.env, {
+      plan: rotPlan, symbol: '3374', reduceShares: exitShares, nav: 1e6, cfg: f.cfg,
+      positions: [{ symbol: '3374', shares: exitShares, entry_date: prevDay }],
+      prices: new Map([['3374', exitPrice], ['2327', 100]]),
+      risk: { halt: false, maxPositionPct: f.cfg.circuit.maxPositionPct, buyConfThreshold: .6, sellConfThreshold: .65, targetExposurePct: .8 } as any,
+    }))).result
+    assert.equal(gate.satisfied, true, JSON.stringify(gate))
+    assert.equal(gate.evidence!['2327'].preparedGross, 1000 * 100)
+
+    // Step 2: Execute the exact same sell through executePaperSellBatch (writing paper_settlements)
+    // and read back getAvailableCash from the entry path — must match gate's predicted buying power exactly!
+    await withPaperExecutionScope(f.ports, () => executePaperSellBatch(
+      f.env,
+      [
+        f.env.PAPER_DB.prepare('DELETE FROM paper_positions WHERE account_id=1 AND symbol=?').bind('3374'),
+        f.env.PAPER_DB.prepare(
+          `INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,source,note)
+           VALUES(1,'3374','3374','sell',?,?,?,?,?,'eod_exit','{}')`,
+        ).bind(exitShares, exitPrice, exitCommission, exitTax, expectedProceeds),
+      ],
+      '3374',
+      expectedProceeds,
+    ))
+    const postSellAvailable = await getAvailableCash(f.env.PAPER_DB, 1, { tradeDate: day, kv: f.env.KV })
+    assert.equal(postSellAvailable, predictedAvailable)
+    assert.equal(postSellAvailable, 175_558)
+  } finally {
+    f.close()
+  }
 })

@@ -50,6 +50,7 @@ import {
   resolveEveningChainBusinessDate,
 } from './retentionEveningChainGuard'
 import { buildBoundedRetentionSelect, buildExactRetentionDelete, buildRetentionBacklogProbe } from './retentionExactRows'
+import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import { RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
 import {
   GATED_DRAIN_POLICY_IDS,
@@ -171,12 +172,10 @@ function loadDomainDb(domain: 'ops' | 'paper' | 'core' | 'market' | 'learning'):
   db.exec('PRAGMA foreign_keys = ON;')
   db.exec(readFileSync(`domain-schemas/${domain}.sql`, 'utf8'))
   if (domain === 'ops') {
-    // Apply ops 0001 baseline policies + ops 0031 PR-1 draft gates (skip ALTER TABLE since ops.sql already has hot_window_unit).
+    // Apply ops 0001/0007 baseline policies + ops 0031 PR-1 draft gates (skip ALTER TABLE since ops.sql already has hot_window_unit).
+    seedOpsRetentionDefaults(db)
     const m31 = readFileSync('domain-migrations/ops/0031_d1_retention_batch_pr1.sql', 'utf8')
       .replace(/ALTER TABLE[\s\S]*?;/m, '')
-    // Seed learning_lineage_v1 parent policy so FK on data_retention_dataset_gates passes.
-    db.exec(`INSERT OR IGNORE INTO data_retention_policies VALUES
-      ('learning_lineage_v1','learning','*',120,3650,'r2','archive_delete',1,1,'active','seed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);`)
     db.exec(m31)
   }
   return db
@@ -316,7 +315,8 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       ['daily_recommendations', 'skipped', 'target_gate_off'],
     ])
 
-    // 5. All 10 new scheduler jobs in infra/gcp-scheduler-jobs.json are PAUSED.
+    // 5. The 10 PR-1 scheduler jobs were created PAUSED. The two MK-6a drains below were enabled on
+    //    2026-12-13 after the gate change and pilot (Wei go, board#631); every other PR-1 job stays PAUSED.
     const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
     const pr1Jobs = [
       'audit-json-retention-paper-pending', 'audit-json-retention-core',
@@ -325,10 +325,15 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       'retention-hot-window-drain-market-short', 'retention-hot-window-drain-price-horizon-v2',
       'retention-hot-window-drain-pit-shadow', 'retention-hot-window-drain-learning-hot',
     ]
+    const enabledAfterPilot = new Set(['retention-hot-window-drain-market-broker-rank', 'retention-hot-window-drain-market-theme'])
     for (const id of pr1Jobs) {
       const job = manifest.jobs.find((j: any) => j.id === id)
       assert.ok(job, `missing scheduler job ${id}`)
-      assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
+      if (enabledAfterPilot.has(id)) {
+        assert.equal(job.desiredState, undefined, `${id} was enabled after its pilot and must not be PAUSED`)
+      } else {
+        assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
+      }
     }
   } finally {
     ops.close(); paper.close(); market.close(); core.close(); learning.close()

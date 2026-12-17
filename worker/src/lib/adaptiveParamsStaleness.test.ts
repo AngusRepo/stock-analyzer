@@ -58,6 +58,8 @@ const FRESH_AT = '2026-09-11T14:40:00+08:00' // Fri post-market -> Mon morning, 
 const STALE_AT = '2026-09-04T14:40:00+08:00' // age 10 > 7
 
 function seed(f: ReturnType<typeof l4NativeFixture>, label: string, computedAt: string) {
+  f.cfg.circuit.positionScales = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } }
+  f.kvs.set('trading:config', JSON.stringify(f.cfg))
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
   // model_accuracy seeded at 25%: the retired P2 would have raised thresholds to drawdownRaisedConf; nothing reads it now.
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_artifacts_v1(artifact_id TEXT PRIMARY KEY,payload_json TEXT,state TEXT,production_effect TEXT,payload_checksum TEXT)')

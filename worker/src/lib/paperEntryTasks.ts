@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, resolveSltpForRegime } from './tradingConfig'
+import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -64,7 +64,7 @@ import {
 } from './intradayTechnicalSnapshot'
 import { buildCanonicalTradeLifecycle, serializeCanonicalTradeLifecycle } from './canonicalTradeLifecycle'
 import {
-  acquireIntradayExecutionLease,
+  acquireIntradayExecutionLeaseYieldingToEod,
   refreshIntradayExecutionLease,
   releaseIntradayExecutionLease,
 } from './intradayExecutionLease'
@@ -170,12 +170,39 @@ async function loadExecutionBlockedSymbols(env: Bindings, tradeDate: string): Pr
   return policy?.hardBlockedSymbols ?? new Set<string>()
 }
 
-interface IntradayTechnicalBaseline {
+export interface IntradayTechnicalBaseline {
   obvTemperature60: number | null
   adaptiveRsiUpper50: number | null
 }
 
-async function batchGetIntradayTechnicalBaselines(
+// D1 caps bound parameters at 100 per query; 90 stock IDs + 1 beforeDate = 91 <= 100.
+export const INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE = 90
+
+export function buildIntradayTechnicalBaselineSql(chunkSize: number): string {
+  if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    throw new RangeError(`invalid_intraday_technical_baseline_chunk_size:${chunkSize}`)
+  }
+  const valueRows = Array.from({ length: chunkSize }, () => '(?)').join(',')
+  return `
+      WITH s(id) AS (VALUES ${valueRows})
+      SELECT ti.stock_id,
+             ti.obv_temperature_60 AS obvTemperature60,
+             ti.adaptive_rsi_upper_50 AS adaptiveRsiUpper50
+        FROM s
+        JOIN technical_indicators ti
+          ON ti.stock_id = s.id
+         AND ti.date = (
+           SELECT t2.date
+             FROM technical_indicators t2
+            WHERE t2.stock_id = s.id
+              AND t2.date < ?
+            ORDER BY t2.date DESC
+            LIMIT 1
+         )
+    `
+}
+
+export async function batchGetIntradayTechnicalBaselines(
   env: Bindings,
   symbols: string[],
   beforeDate: string,
@@ -184,24 +211,18 @@ async function batchGetIntradayTechnicalBaselines(
   const byId = new Map([...identities.values()].map((row) => [Number(row.id), row.symbol]))
   const out = new Map<string, IntradayTechnicalBaseline>()
   const ids = [...byId.keys()]
-  for (let offset = 0; offset < ids.length; offset += 400) {
-    const chunk = ids.slice(offset, offset + 400)
-    const placeholders = chunk.map(() => '?').join(',')
-    const { results } = await databaseForDataDomain(env, 'market').prepare(`
-      SELECT ti.stock_id,
-             ti.obv_temperature_60 AS obvTemperature60,
-             ti.adaptive_rsi_upper_50 AS adaptiveRsiUpper50
-        FROM technical_indicators ti
-       WHERE ti.stock_id IN (${placeholders})
-         AND ti.date < ?
-       ORDER BY ti.stock_id, ti.date DESC
-    `).bind(...chunk, beforeDate).all<any>()
+  for (let offset = 0; offset < ids.length; offset += INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE)
+    const { results } = await databaseForDataDomain(env, 'market')
+      .prepare(buildIntradayTechnicalBaselineSql(chunk.length))
+      .bind(...chunk, beforeDate)
+      .all<any>()
     for (const row of results ?? []) {
       const symbol = byId.get(Number(row.stock_id))
       if (!symbol || out.has(symbol)) continue
       out.set(symbol, {
-        obvTemperature60: finiteNumber(row.obvTemperature60),
-        adaptiveRsiUpper50: finiteNumber(row.adaptiveRsiUpper50),
+        obvTemperature60: row.obvTemperature60 == null ? null : finiteNumber(row.obvTemperature60),
+        adaptiveRsiUpper50: row.adaptiveRsiUpper50 == null ? null : finiteNumber(row.adaptiveRsiUpper50),
       })
     }
   }
@@ -530,10 +551,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
+  const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   if (paperSwingOwner) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
     const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,
-      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async (pending,plan) => {
+      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,secondWaitingDeadlineFill},async (pending,plan) => {
       if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
       const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
       return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
@@ -551,6 +573,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         status:a.action,reason:a.reason,detail:{owner:SWING_POLICY_VERSION,signal:a,
           bar_source:receipt.barSource,bar_error:receipt.barError,
           ...(receipt.barDiagnostics?{bar_diagnostics:receipt.barDiagnostics}:{}),
+          deadline_fill:receipt.deadlineFill ?? {eligible:false,reason:secondWaitingDeadlineFill?'not_evaluated':'deadline_fill_disabled'},
           s12_role:'not_in_entry_path',paper_only:true},
         pendingRunId,source:SWING_POLICY_VERSION,
       })
@@ -656,7 +679,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (!acc) return holdingPoll
   const settledCash = Number(acc.cash ?? 0)
   const { getAvailableCash: getAvailCash } = await import('./dateUtils')
-  const availableCash = await getAvailCash(paperDomainDatabase(env), paperAccountId())
+  const availableCash = await getAvailCash(paperDomainDatabase(env), paperAccountId(), { tradeDate: today, kv: env.KV })
   ;(acc as any).cash = availableCash
   if (availableCash < cfg.position.minCashToTrade) return holdingPoll
 
@@ -1602,7 +1625,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordExecutionNote(pending.symbol, 'or15_price_plan', 'or15_unified_execution_plan', JSON.stringify(or15PricePlan))
     }
     const swingAssessment = swingSidecars.get(pending.symbol)
-    const swingAuthorization = paperSwingOwner ? swingExecutionAuthorization(swingAssessment) : null
+    const swingAuthorization = paperSwingOwner ? swingExecutionAuthorization(swingAssessment, entryDeadlineMs) : null
     const swingMaxBuyPrice = swingAuthorization?.maxBuyPrice ?? null
     const or15QuoteAboveStructure = paperSwingOwner ? swingAssessment?.action === 'pass' : or15Assessment?.action === 'pass' &&
       or15Assessment.orHigh != null && or15Assessment.vwap != null &&
@@ -1839,7 +1862,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     const fillPriceOverride = fill.fillPrice
 
-    if (!cfg.l4Distribution && await hasFilledBuyToday(env, pending.symbol, today)) {
+    if ((!cfg.l4Distribution || swingAuthorization?.triggerKind === 'deadline_second_waiting') && await hasFilledBuyToday(env, pending.symbol, today)) {
       console.log(`[Intraday] ${pending.symbol}: already filled today, removing stale pending buy`)
       recordExecutionEvent(pending.symbol, 'filled', 'already_filled_today')
       stateChanged = true
@@ -2254,13 +2277,36 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       authorizedTotalValue: l4AuthorizedShares * limitPrice })
     if (minPositionGate === 'below_min') {
       console.log('[Intraday] txValue below minimum', pending.symbol, txValue, minPosVal)
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_below_min_position',
+        `txValue=${Math.round(txValue)};minPosVal=${Math.round(minPosVal)}`,
+      )
       continue
     }
     if (minPositionGate === 'authorized_total') recordExecutionNote(pending.symbol, 'min_position_gate', 'min_position_by_authorized_total',
       `first=${Math.round(txValue)};authorized_shares=${l4AuthorizedShares};limit=${limitPrice};min=${minPosVal}`)
     const commission = calcCommission(txValue, cfg, shares)
     const totalCost = txValue + commission
-    if (totalCost > acc.cash || dailyBuyTotal + totalCost > DAILY_BUY_LIMIT) continue
+    if (totalCost > acc.cash) {
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_cash_insufficient',
+        `totalCost=${Math.round(totalCost)};availableCash=${Math.round(acc.cash)}`,
+      )
+      continue
+    }
+    if (dailyBuyTotal + totalCost > DAILY_BUY_LIMIT) {
+      recordExecutionNote(
+        pending.symbol,
+        'entry_skipped',
+        'entry_daily_buy_limit',
+        `dailyBuyTotal=${Math.round(dailyBuyTotal)};totalCost=${Math.round(totalCost)};dailyBuyLimit=${Math.round(DAILY_BUY_LIMIT)}`,
+      )
+      continue
+    }
     const brokerReconciliation = buildPaperBrokerReconciliation({
       intent: orderIntent,
       finlabPreview: finLabExecutionPreview,
@@ -2969,11 +3015,16 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
-  const acquired = await acquireIntradayExecutionLease(opsDb, runId, today)
-  if (!acquired) {
-    console.log('[Intraday] atomic D1 lease busy; overlapping trigger suppressed')
+  const lease = await acquireIntradayExecutionLeaseYieldingToEod(opsDb, runId, today)
+  if (!lease.acquired) {
+    console.log(lease.blockedBy === 'eod'
+      ? '[Intraday] EOD exit still held the lease after the bounded wait; tick skipped'
+      : lease.blockedBy === 'unknown'
+        ? '[Intraday] lease could not be acquired within the bounded wait; tick skipped'
+        : '[Intraday] atomic D1 lease busy; overlapping trigger suppressed')
     return { status: 'partial', positions: 0, quoted: 0, missing_symbols: [] }
   }
+  if (lease.waitedForEod) console.log('[Intraday] waited for the EOD exit lease; running the same-minute tick')
   try {
     return await runIntradayCheckUnlocked(env, runId)
   } finally {

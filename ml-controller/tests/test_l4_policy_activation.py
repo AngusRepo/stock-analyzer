@@ -12,8 +12,9 @@ WORKER = Path(__file__).resolve().parents[2] / 'worker/src/lib'
 
 
 def test_legacy_scales_match_worker_constants():
-    for name in ('riskChecks/p3MarketRisk.ts', 'riskChecks/p4Breadth.ts'):
-        assert f'cc.highVolReducedPosPct * {LEGACY_SEVERE_HIGH_VOL_SCALE}' in (WORKER / name).read_text(encoding='utf-8')
+    # LEGACY_SEVERE_HIGH_VOL_SCALE is a historical v1->v2 activation constant (Worker removed
+    # cc.highVolReducedPosPct fallback once circuit.positionScales became sole P3/P4 owner in board#134 PR-A).
+    assert LEGACY_SEVERE_HIGH_VOL_SCALE == 0.5
     zone = (WORKER / 'momentumZone.ts').read_text(encoding='utf-8')
     block = re.search(r'ZONE_MULTIPLIER: Record<MomentumZone, number> = \{([^}]*)\}', zone).group(1)
     assert {k: float(v) for k, v in re.findall(r'(RED|YELLOW): ([0-9.]+)', block)} == LEGACY_MOMENTUM_ZONE_SCALE
@@ -552,15 +553,14 @@ def test_prepare_never_packets_a_fail_closed_worker_view(tmp_path, monkeypatch, 
 def _v2_world():
     """Live raw / merged trading:config at a v2 policy (V1_POLICY after the owner move) and its risk_config."""
     from copy import deepcopy
-    from services.l4_release_packet import prepare_policy_v2_packet
-    from services.active_model_policy import gnn_return_history_lookback
+    from services.l4_release_packet import S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, prepare_policy_v2_packet
     from test_strategy_nav_runtime_approval import RISK_DEFAULTS, V1_POLICY
     raw = {'l4Distribution': deepcopy(V1_POLICY), 'position': {'maxPctOfPortfolio': .25, 'maxPositions': 5},
            'circuit': {'maxPositionPct': .08, 'highVolReducedPosPct': .04}, 'fees': {'commission': .001425}}
     risk = {'system': {'killSwitch': False}, 'portfolio': {'dailyPnlLossLimitPct': -.03},
             'position': {'maxSingleNamePct': .25}, 'order': {}}
     v2 = prepare_policy_v2_packet(raw_config=raw, merged_config=deepcopy(raw), risk_config=risk,
-        risk_defaults=RISK_DEFAULTS, lookback=gnn_return_history_lookback(), cost_objective='entry_round_trip_v1',
+        risk_defaults=RISK_DEFAULTS, lookback=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, cost_objective='entry_round_trip_v1',
         engineering_receipt={'r': 'v2'}, source_reference='test-only v2')
     return v2['next_config'], v2['next_merged_config'], v2['next_risk_config']
 
@@ -1290,3 +1290,497 @@ def test_circuit_scales_link_rejects_mismatched_or_missing_owners():
     with pytest.raises(ValueError, match='l4_policy_circuit_scales_raw_nothing_to_remove'):
         prepare_policy_circuit_scales_packet(raw_config=raw_without, merged_config=merged,
             risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')
+
+
+def _risk_value_world():
+    raw, merged, _ = _v2_world()
+    risk = {
+        'system': {'killSwitch': False, 'clockSkewTolerance': 30},
+        'portfolio': {
+            'greenTargetExposure': 0.95,
+            'yellowTargetExposure': 0.68,
+            'orangeTargetExposure': 0.45,
+            'redTargetExposure': 0.20,
+            'blackTargetExposure': 0.0,
+        },
+        'position': {
+            'maxPerSector': 2,
+            'maxSingleNamePct': 0.25,
+            'correlationThreshold': 0.7,
+            'correlationWindow': 60,
+        },
+        'order': {'maxOrderPct': 0.05},
+    }
+    return raw, merged, risk
+
+
+def test_risk_value_change_link_updates_orange_exposure_validates_chain_and_rolls_back():
+    from copy import deepcopy
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    import activate_l4_policy
+    from services.l4_policy_activation import (
+        RISK_SCHEMA,
+        RISK_VALUE_SCHEMA,
+        declared_risk_fields,
+        expected_configuration,
+        policy_grants,
+        validate_activation_chain,
+    )
+    from services.l4_release_packet import (
+        prepare_policy_risk_packet,
+        prepare_policy_risk_value_packet,
+    )
+    from services.paired_nav_journal import digest
+
+    raw, merged, risk = _risk_value_world()
+    changes = {'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}}
+    packet = prepare_policy_risk_value_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        risk_changes=changes,
+        engineering_receipt={'card': 669},
+        source_reference='wei-1214-aq-229',
+    )
+    activation = packet['activation']
+    assert packet['schema_version'] == 'l4-policy-risk-value-packet-v1'
+    assert activation['schema_version'] == RISK_VALUE_SCHEMA
+    assert activation['risk_config_changed_fields'] == changes
+    assert activation['previous_policy_checksum'] == activation['next_policy_checksum']
+    assert activation['previous_risk_config_checksum'] == digest(risk)
+    assert activation['next_risk_config_checksum'] == digest(packet['next_risk_config'])
+    assert packet['next_config'] == raw and packet['next_merged_config'] == merged
+    assert packet['rollback_config'] == raw and packet['rollback_risk_config'] == risk
+    assert packet['next_risk_config']['portfolio']['orangeTargetExposure'] == 0.68
+    assert packet['rollback_risk_config']['portfolio']['orangeTargetExposure'] == 0.45
+    assert packet['write_order'] == packet['rollback_order'] == ['trading:risk_config']
+
+    # declared_risk_fields & Worker effective risk view expectation (forward & rollback)
+    assert declared_risk_fields(activation) == {'portfolio.orangeTargetExposure': 0.68}
+    fwd_declared, fwd_free, fwd_dir = activate_l4_policy.risk_view_expectation([packet], 0, 1)
+    assert (fwd_declared, fwd_free, fwd_dir) == ({'portfolio.orangeTargetExposure': 0.68}, (), True)
+    assert activate_l4_policy.effective_risk_change_allowed(
+        risk, packet['next_risk_config'], fwd_declared, forward=True, free=fwd_free,
+    )
+    wrong_view = deepcopy(packet['next_risk_config'])
+    wrong_view['portfolio']['orangeTargetExposure'] = 0.50
+    assert not activate_l4_policy.effective_risk_change_allowed(
+        risk, wrong_view, fwd_declared, forward=True, free=fwd_free,
+    )
+
+    # expected_configuration recomputes identically and rejects tampered checksums
+    state = {'trading_config': merged, 'risk_config': risk}
+    assert expected_configuration(state, activation) == (merged, packet['next_risk_config'])
+    with pytest.raises(ValueError, match='risk_value_change'):
+        expected_configuration(state, {**activation, 'next_risk_config_checksum': 'f' * 64})
+    with pytest.raises(ValueError, match='risk_value_change'):
+        expected_configuration(state, {**activation, 'previous_risk_config_checksum': '0' * 64})
+
+    # Rollback via chain_states / step_writes restores exact original 0.45 risk_config
+    assert step_writes([packet], {T: raw, R: risk}, 1) == (0, [(R, risk, packet['next_risk_config'])])
+    assert step_writes([packet], {T: raw, R: packet['next_risk_config']}, 0) == (
+        1, [(R, packet['next_risk_config'], risk)],
+    )
+    assert step_writes([packet], {T: raw, R: packet['next_risk_config']}, 0)[1][0][2]['portfolio']['orangeTargetExposure'] == 0.45
+    bwd_declared, bwd_free, bwd_dir = activate_l4_policy.risk_view_expectation([packet], 1, 0)
+    assert bwd_dir is False
+    assert activate_l4_policy.effective_risk_change_allowed(
+        packet['next_risk_config'], risk, bwd_declared, forward=False, free=bwd_free,
+    )
+
+    # Chain continuation: P1 risk-change (add field) -> P2 risk-value-change (0.45 -> 0.68)
+    p1 = prepare_policy_risk_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        risk_fields={'position.minCorrelationOverlap': 20},
+        engineering_receipt={'card': 669, 'step': 1},
+        source_reference='p1-add',
+    )
+    p2 = prepare_policy_risk_value_packet(
+        raw_config=p1['next_config'],
+        merged_config=p1['next_merged_config'],
+        risk_config=p1['next_risk_config'],
+        risk_changes=changes,
+        engineering_receipt={'card': 669, 'step': 2},
+        source_reference='p2-val',
+    )
+    assert p1['activation']['schema_version'] == RISK_SCHEMA
+    assert p2['activation']['schema_version'] == RISK_VALUE_SCHEMA
+    states = chain_states([p1, p2])
+    assert len(states) == 3
+    assert states[0][R]['portfolio']['orangeTargetExposure'] == 0.45
+    assert 'minCorrelationOverlap' not in states[0][R]['position']
+    assert states[1][R]['position']['minCorrelationOverlap'] == 20
+    assert states[1][R]['portfolio']['orangeTargetExposure'] == 0.45
+    assert states[2][R]['position']['minCorrelationOverlap'] == 20
+    assert states[2][R]['portfolio']['orangeTargetExposure'] == 0.68
+
+    # Full validate_activation_chain over P1 -> P2 and tampered rejection
+    live_vars = {'LIVE_EXECUTION_CLIENT_ENABLED': '0', 'LIVE_EXECUTION_SUBMIT_GUARD_ENABLED': '0'}
+    before = {'trading_config': deepcopy(merged), 'risk_config': deepcopy(risk),
+              'native_execution_policy': {'variables': dict(live_vars)}}
+    after = {**deepcopy(before), 'risk_config': deepcopy(p2['next_risk_config'])}
+    validate_activation_chain(before, after, [p1['activation'], p2['activation']])
+    assert after['risk_config'] == before['risk_config']
+
+    tampered = {**deepcopy(before), 'risk_config': deepcopy(p2['next_risk_config'])}
+    tampered['risk_config']['portfolio']['redTargetExposure'] = 0.25
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, tampered, [p1['activation'], p2['activation']])
+
+    # Multi-field simultaneous change (yellow 0.68 -> 0.75, orange 0.45 -> 0.70) remains monotonic
+    multi = prepare_policy_risk_value_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        risk_changes={
+            'portfolio.yellowTargetExposure': {'from': 0.68, 'to': 0.75},
+            'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.70},
+        },
+        engineering_receipt={'card': 669, 'multi': True},
+        source_reference='multi-light',
+    )
+    assert multi['next_risk_config']['portfolio']['yellowTargetExposure'] == 0.75
+    assert multi['next_risk_config']['portfolio']['orangeTargetExposure'] == 0.70
+
+    # policy_grants binds P1 and P2 cleanly
+    source_grant = {
+        'configuration': {'trading_config': deepcopy(merged), 'risk_config': deepcopy(risk)},
+        'approval_checksum': '0' * 64,
+    }
+    grants = policy_grants(source_grant, [p1, p2])
+    assert len(grants) == 2
+    assert grants[1]['configuration']['risk_config']['portfolio']['orangeTargetExposure'] == 0.68
+
+
+def test_risk_value_change_rejects_all_invalid_inputs():
+    from copy import deepcopy
+    from services.l4_policy_activation import risk_value_change_document
+    from services.l4_release_packet import prepare_policy_risk_value_packet
+
+    raw, merged, risk = _risk_value_world()
+    call = lambda changes, *, t=merged, r=risk: risk_value_change_document(
+        t, r, risk_changes=changes, engineering_receipt_checksum='e' * 64, source_reference='test',
+    )
+
+    # 1. from mismatch -> risk_value_from_mismatch
+    with pytest.raises(ValueError, match='risk_value_from_mismatch'):
+        call({'portfolio.orangeTargetExposure': {'from': 0.40, 'to': 0.68}})
+
+    # 2. missing field -> risk_value_field_missing
+    missing_orange = deepcopy(risk)
+    del missing_orange['portfolio']['orangeTargetExposure']
+    with pytest.raises(ValueError, match='risk_value_field_missing'):
+        call({'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}}, r=missing_orange)
+
+    # 3. non-whitelisted fields -> risk_value_field_not_allowed
+    for bad_field in ('position.maxSingleNamePct', 'portfolio.drawdownHalt', 'system.killSwitch', 'order.maxOrderPct'):
+        with pytest.raises(ValueError, match='risk_value_field_not_allowed'):
+            call({bad_field: {'from': 0.25, 'to': 0.30}})
+
+    # 4. out of [0, 1], NaN, Inf, -Inf, bool -> fail closed
+    for bad_to in (-0.01, 1.01, float('nan'), float('inf'), float('-inf'), True, False, '0.68'):
+        with pytest.raises(ValueError, match='risk_value_range'):
+            call({'portfolio.orangeTargetExposure': {'from': 0.45, 'to': bad_to}})
+    for bad_from in (float('nan'), float('inf'), True, False, '0.45'):
+        with pytest.raises(ValueError, match='risk_value_from_invalid'):
+            call({'portfolio.orangeTargetExposure': {'from': bad_from, 'to': 0.68}})
+
+    # 5. monotonicity violations (orange 0.70 > yellow 0.68, red 0.50 > orange 0.45, etc.)
+    for bad_changes in (
+        {'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.70}},
+        {'portfolio.redTargetExposure': {'from': 0.20, 'to': 0.50}},
+        {'portfolio.yellowTargetExposure': {'from': 0.68, 'to': 0.96}},
+        {'portfolio.blackTargetExposure': {'from': 0.0, 'to': 0.25}},
+        {'portfolio.greenTargetExposure': {'from': 0.95, 'to': 0.60}},
+    ):
+        with pytest.raises(ValueError, match='risk_value_monotonicity'):
+            call(bad_changes)
+
+    # 6. to == from -> risk_value_noop
+    with pytest.raises(ValueError, match='risk_value_noop'):
+        call({'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.45}})
+
+    # 7. non-paper scope -> risk_value_change_source_policy
+    live_trading = deepcopy(merged)
+    live_trading['l4Distribution']['scope'] = 'live'
+    with pytest.raises(ValueError, match='risk_value_change_source_policy'):
+        call({'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}}, t=live_trading)
+
+    # 8. empty changes / malformed spec
+    for bad_changes in ({}, None, []):
+        with pytest.raises(ValueError, match='risk_value_changes'):
+            call(bad_changes)
+    for bad_spec in ({'to': 0.68}, {'from': 0.45}, {'from': 0.45, 'to': 0.68, 'extra': 1}, 0.68):
+        with pytest.raises(ValueError, match='risk_value_spec'):
+            call({'portfolio.orangeTargetExposure': bad_spec})
+
+    # 9. raw policy != merged policy in packet builder
+    with pytest.raises(ValueError, match='l4_policy_risk_value_raw_policy_not_merged_policy'):
+        prepare_policy_risk_value_packet(
+            raw_config={**raw, 'l4Distribution': {**raw['l4Distribution'], 'scope': 'live'}},
+            merged_config=merged,
+            risk_config=risk,
+            risk_changes={'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}},
+            engineering_receipt={'card': 669},
+            source_reference='test',
+        )
+
+
+# --- board#134 PR-A: circuit-dead-fields v2, adaptive-meta v1, GNN lookback removal ---------------
+
+def test_card134_circuit_dead_fields_v2_and_adaptive_meta_v1_chain_and_guards():
+    from copy import deepcopy
+    from services.adaptive import CANONICAL_IMMUTABLE_RISK_BOUNDARIES
+    from services.l4_opb_selection import allocator_return_history_lookback
+    from services.l4_policy_activation import (
+        ADAPTIVE_META_ALLOWED_PATH,
+        ADAPTIVE_META_SCHEMA,
+        CIRCUIT_DEAD_FIELDS_SCHEMA,
+        SCHEMAS,
+        adaptive_meta_change_document,
+        circuit_dead_fields_change_document,
+        expected_configuration,
+        policy_grants,
+        validate_activation_chain,
+    )
+    from services.l4_release_packet import (
+        prepare_policy_adaptive_meta_packet,
+        prepare_policy_circuit_dead_fields_packet,
+        prepare_policy_risk_value_packet,
+    )
+    from services.paired_nav_journal import digest
+    from test_strategy_nav_runtime_approval import V1_POLICY
+
+    assert CIRCUIT_DEAD_FIELDS_SCHEMA in SCHEMAS
+    assert ADAPTIVE_META_SCHEMA in SCHEMAS
+
+    # ③ v1 policy raises l4_policy_v1_retired
+    with pytest.raises(ValueError, match='l4_policy_v1_retired'):
+        allocator_return_history_lookback(V1_POLICY)
+
+    raw, merged, risk = _v2_world()
+    raw['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    merged['circuit']['lossGuard'] = {'scale': 0.5, 'trigger': 3}
+    risk['portfolio'].update({
+        'greenTargetExposure': 0.95,
+        'yellowTargetExposure': 0.68,
+        'orangeTargetExposure': 0.45,
+        'redTargetExposure': 0.20,
+        'blackTargetExposure': 0.0,
+    })
+    assert raw['circuit']['highVolReducedPosPct'] == 0.04
+    assert raw['circuit']['positionScales']['lossStreak'] == 0.5
+
+    # ② Normal path: remove BOTH highVolReducedPosPct and positionScales.lossStreak
+    pkt_both = prepare_policy_circuit_dead_fields_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        engineering_receipt={'card': 134},
+        source_reference='board#134-test',
+    )
+    assert pkt_both['activation']['schema_version'] == CIRCUIT_DEAD_FIELDS_SCHEMA
+    assert pkt_both['activation']['removed_circuit_paths'] == ['highVolReducedPosPct', 'positionScales.lossStreak']
+    assert 'highVolReducedPosPct' not in pkt_both['next_config']['circuit']
+    assert 'lossStreak' not in pkt_both['next_config']['circuit']['positionScales']
+    assert 'highVolReducedPosPct' not in pkt_both['next_merged_config']['circuit']
+    assert 'lossStreak' not in pkt_both['next_merged_config']['circuit']['positionScales']
+
+    # ② Only highVolReducedPosPct remains (lossStreak already removed) -> removes ['highVolReducedPosPct']
+    raw_hv_only, merged_hv_only = deepcopy(raw), deepcopy(merged)
+    del raw_hv_only['circuit']['positionScales']['lossStreak']
+    del merged_hv_only['circuit']['positionScales']['lossStreak']
+    pkt_hv = prepare_policy_circuit_dead_fields_packet(
+        raw_config=raw_hv_only,
+        merged_config=merged_hv_only,
+        risk_config=risk,
+        engineering_receipt={'card': 134},
+        source_reference='board#134-hv-only',
+    )
+    assert pkt_hv['activation']['removed_circuit_paths'] == ['highVolReducedPosPct']
+
+    # ② Guards: highVol disagrees (.05 != .08 * .5), lossStreak disagrees (.4 != .5), nothing to remove
+    bad_hv = deepcopy(merged)
+    bad_hv['circuit']['highVolReducedPosPct'] = 0.05
+    with pytest.raises(ValueError, match='high_vol_owner_disagrees'):
+        circuit_dead_fields_change_document(bad_hv, engineering_receipt_checksum='a' * 64, source_reference='t')
+
+    bad_ls = deepcopy(merged)
+    bad_ls['circuit']['positionScales']['lossStreak'] = 0.4
+    with pytest.raises(ValueError, match='loss_streak_owner_disagrees'):
+        circuit_dead_fields_change_document(bad_ls, engineering_receipt_checksum='a' * 64, source_reference='t')
+
+    with pytest.raises(ValueError, match='circuit_dead_fields_nothing_to_remove'):
+        circuit_dead_fields_change_document(
+            pkt_both['next_merged_config'], engineering_receipt_checksum='a' * 64, source_reference='t',
+        )
+
+    # Chain continuation: risk-value-change (#634) -> circuit-dead-fields-v2 (②) -> adaptive-meta-v1 (①)
+    pkt_rv = prepare_policy_risk_value_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        risk_changes={'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}},
+        engineering_receipt={'card': 634},
+        source_reference='board#634',
+    )
+    pkt_dead = prepare_policy_circuit_dead_fields_packet(
+        raw_config=pkt_rv['next_config'],
+        merged_config=pkt_rv['next_merged_config'],
+        risk_config=pkt_rv['next_risk_config'],
+        engineering_receipt={'card': 134},
+        source_reference='board#134-step2',
+    )
+    live_adaptive = {
+        'version': 9,
+        'computed_at': '2026-10-07T07:10:00Z',
+        'confidence_delta': 0.0615,
+        'threshold_components': {'effective_delta': 0.0615},
+        'screener': {'min_score': 60},
+        'model_allocator': {'policy': 'fixed'},
+        'provenance': {
+            'owner': 'ml-controller',
+            'schema_version': 'adaptive-params-v2',
+            'update_frequency': 'daily_after_verify',
+            'source': 'ml-controller',
+            'fallback': False,
+            'computed_at': '2026-10-07T07:10:00Z',
+            'updated_at': '2026-10-07T07:10:05Z',
+            'regime': 'bull_market',
+        },
+        'meta_layer': {
+            'alpha_vote_models': ['lgbm'],
+            'formal_layer3_slots': ['s1'],
+            'state_space_overlays': ['KalmanFilter', 'MarkovSwitching'],
+            'immutable_risk_boundaries': [
+                'circuit',
+                'riskOverlay.hardGates',
+                'position.maxPctOfPortfolio',
+                'paperExecution.impossibleFillGuard',
+            ],
+        },
+    }
+    pkt_meta = prepare_policy_adaptive_meta_packet(
+        raw_config=pkt_dead['next_config'],
+        merged_config=pkt_dead['next_merged_config'],
+        risk_config=pkt_dead['next_risk_config'],
+        adaptive_params=live_adaptive,
+        engineering_receipt={'card': 134},
+        source_reference='board#134-step3',
+    )
+    assert pkt_meta['activation']['schema_version'] == ADAPTIVE_META_SCHEMA
+    assert pkt_meta['next_adaptive_params']['meta_layer']['immutable_risk_boundaries'] == list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)
+    assert pkt_meta['next_adaptive_params']['confidence_delta'] == 0.0615
+    assert 'confidence_delta' not in pkt_meta['next_adaptive_identity']
+    assert 'computed_at' not in pkt_meta['next_adaptive_identity']
+    assert pkt_meta['next_adaptive_identity']['meta_layer']['immutable_risk_boundaries'] == list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)
+    assert pkt_meta['write_order'] == ['ml:adaptive_params']
+
+    # ① Guards: non-whitelisted path, from mismatch, non-canonical to, noop
+    with pytest.raises(ValueError, match='adaptive_meta_path_not_allowed'):
+        adaptive_meta_change_document(
+            pkt_dead['next_merged_config'], live_adaptive,
+            adaptive_meta_changes={'confidence_delta': {'from': 0.01, 'to': 0.02}},
+            engineering_receipt_checksum='a' * 64, source_reference='t',
+        )
+    with pytest.raises(ValueError, match='adaptive_meta_from_mismatch'):
+        adaptive_meta_change_document(
+            pkt_dead['next_merged_config'], live_adaptive,
+            adaptive_meta_changes={ADAPTIVE_META_ALLOWED_PATH: {'from': ['wrong'], 'to': list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)}},
+            engineering_receipt_checksum='a' * 64, source_reference='t',
+        )
+    with pytest.raises(ValueError, match='adaptive_meta_to_not_canonical_code'):
+        adaptive_meta_change_document(
+            pkt_dead['next_merged_config'], live_adaptive,
+            adaptive_meta_changes={ADAPTIVE_META_ALLOWED_PATH: {'from': live_adaptive['meta_layer']['immutable_risk_boundaries'], 'to': ['circuit']}},
+            engineering_receipt_checksum='a' * 64, source_reference='t',
+        )
+    with pytest.raises(ValueError, match='adaptive_meta_noop'):
+        prepare_policy_adaptive_meta_packet(
+            raw_config=pkt_dead['next_config'],
+            merged_config=pkt_dead['next_merged_config'],
+            risk_config=pkt_dead['next_risk_config'],
+            adaptive_params=pkt_meta['next_adaptive_params'],
+            engineering_receipt={'card': 134},
+            source_reference='noop',
+        )
+
+    # Full 3-link chain: chain_states, step_writes forward & rollback, policy_grants, validate_activation_chain!
+    chain = [pkt_rv, pkt_dead, pkt_meta]
+    states = chain_states(chain)
+    assert len(states) == 4
+    assert states[0]['ml:adaptive_params'] == live_adaptive
+    assert states[2]['ml:adaptive_params'] == live_adaptive
+    assert states[3]['ml:adaptive_params'] == pkt_meta['next_adaptive_params']
+
+    # Forward step 2 -> 3 writes ONLY ml:adaptive_params; rollback 3 -> 2 restores live_adaptive verbatim
+    start_f, writes_f = step_writes(chain, states[2], 3)
+    assert start_f == 2 and writes_f == [('ml:adaptive_params', live_adaptive, pkt_meta['next_adaptive_params'])]
+    start_r, writes_r = step_writes(chain, states[3], 2)
+    assert start_r == 3 and writes_r == [('ml:adaptive_params', pkt_meta['next_adaptive_params'], live_adaptive)]
+    # Rollback step 2 -> 1 restores both circuit dead fields
+    start_r2, writes_r2 = step_writes(chain, states[2], 1)
+    assert start_r2 == 2 and writes_r2 == [('trading:config', pkt_dead['next_config'], pkt_rv['next_config'])]
+    assert 'highVolReducedPosPct' in pkt_rv['next_config']['circuit']
+    assert 'lossStreak' in pkt_rv['next_config']['circuit']['positionScales']
+
+    # validate_activation_chain with real frozen_policy_identity projection + runtime_configuration_identity!
+    import json as _json
+    from services.active8_paper_admission import runtime_configuration_identity
+    from services.l4_policy_activation import LIVE_FLAGS
+    from services.paired_nav_execution_environment import frozen_policy_identity
+
+    observed_at = '2026-12-15T08:00:00+00:00'
+    def _observe(raw_val):
+        return frozen_policy_identity({
+            'observed_at': observed_at,
+            'frozen_kv': {'ml:adaptive_params': _json.dumps(raw_val)},
+        })['ml:adaptive_params']
+
+    source_grant = {
+        'configuration': {
+            'trading_config': deepcopy(merged),
+            'risk_config': deepcopy(risk),
+            'native_execution_policy': {
+                'variables': {flag: 'false' for flag in LIVE_FLAGS},
+                'frozen_kv': {'ml:adaptive_params': _observe(live_adaptive)},
+            },
+        },
+        'approval_checksum': '',
+    }
+    grants = policy_grants(source_grant, chain)
+    assert len(grants) == 3
+    grant_adaptive = grants[2]['configuration']['native_execution_policy']['frozen_kv']['ml:adaptive_params']
+    observed_after = _observe(pkt_meta['next_adaptive_params'])
+    assert digest(grant_adaptive) == digest(observed_after)
+    before = runtime_configuration_identity(source_grant['configuration'])
+    after = runtime_configuration_identity(grants[2]['configuration'])
+    validate_activation_chain(before, after, [p['activation'] for p in chain])
+    assert digest(after) == digest(before)
+
+    # Tampering a policy-retained field in adaptive_params MUST fail validate_activation_chain
+    tampered_after = runtime_configuration_identity(grants[2]['configuration'])
+    tampered_after['native_execution_policy']['frozen_kv']['ml:adaptive_params']['model_allocator']['policy'] = 'tampered'
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, tampered_after, [p['activation'] for p in chain])
+
+
+def test_activate_refuses_a_staged_chain_whose_source_and_step_share_an_identity(tmp_path, monkeypatch):
+    """A grants file built before (or around) policy_grants' check cannot be activated (board#735)."""
+    world = _ActivateWorld(tmp_path, monkeypatch, at=0)
+    world.kv['grant:s'] = {**world.kv['grant:s'], 'configuration': world.kv['grant:p1']['configuration']}
+    with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+        world.activate('1', execute=False)
+    assert world.kv['trading:risk_config'] == world.states[0]['trading:risk_config']
+
+
+def test_require_distinct_grant_identities_compares_source_and_every_step():
+    from services.l4_policy_activation import require_distinct_grant_identities
+    s, p1, p2 = ({'configuration': {'trading_config': {'k': v}, 'risk_config': {}}} for v in (0, 1, 2))
+    require_distinct_grant_identities(s, [p1, p2])
+    for grants in ([p1, p1], [p1, s]):
+        with pytest.raises(ValueError, match='policy_grant_identity_not_distinct'):
+            require_distinct_grant_identities(s, grants)

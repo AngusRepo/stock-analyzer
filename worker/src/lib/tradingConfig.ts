@@ -165,7 +165,6 @@ export interface TradingConfig {
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
     // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
     lowAccuracyThreshold: number
-    highVolReducedPosPct: number // 大盤高波動時縮減部位（預設 0.04）
     bullAlignmentThreshold: number // Layer4 多頭排列警戒線（預設 20）
     // ── Sprint 4-1: L2 drawdown scaling 常數 ───────────────────────────────
     drawdownScaleStart: number   // 開始縮減部位的回撤起點（預設 0.03）
@@ -249,9 +248,14 @@ export interface TradingConfig {
     // 缺值時讀取端用 L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT（13:20）。
     // PAPER-EXEC-FILL-GAP E1：同一個截止時間也是 swing 訊號首筆授權的期限（l4EntryDeadlineMs），一個 owner。
     l4EntryContinuationDeadline?: string
+    // #603 Phase 1-B (#644)：13:20 second_waiting 限價補買開關（boolean，single owner）。不放進 DEFAULT_TRADING_CONFIG；缺值或 false 等於關閉。
+    l4SecondWaitingDeadlineFill?: boolean
     // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
     // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
     executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
+    // #601：出場冷卻天數唯一 owner（trading:config.position.cooldownDays）。不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；
+    // 缺值或部分設定時以 DEFAULT_COOLDOWN_DAYS 補齊（ModelRebalance/EhatDecay 預設 0）。
+    cooldownDays?: CooldownDaysConfig
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -499,7 +503,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
     drawdownReducedPosPct: 0.04,
     drawdownRaisedConf: 0.70,
     lowAccuracyThreshold: 0.45,
-    highVolReducedPosPct: 0.04,
     bullAlignmentThreshold: 20,
     // Sprint 4-1
     drawdownScaleStart: 0.03,
@@ -1801,6 +1804,14 @@ export function l4EntryDeadlineMs(tradeDate: string, config: Pick<TradingConfig,
   return ms
 }
 
+/** #603 Phase 1-B (#644): single reader of position.l4SecondWaitingDeadlineFill. Unset = false; non-boolean fails closed. */
+export function l4SecondWaitingDeadlineFillEnabled(config: Pick<TradingConfig, 'position'>): boolean {
+  const value = config.position.l4SecondWaitingDeadlineFill
+  if (value === undefined) return false
+  if (typeof value !== 'boolean') throw new Error('l4_second_waiting_deadline_fill_invalid')
+  return value
+}
+
 export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
 /** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
 export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
@@ -1822,6 +1833,51 @@ export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>):
   if (value === undefined) return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
   if (!validExecutionQuoteMaxAgeMs(value)) throw new Error('execution_quote_max_age_invalid')
   return { ...value }
+}
+
+export type PostExitCooldownCategory =
+  | 'HardStop'
+  | 'InitStop'
+  | 'TrailStop'
+  | 'ML_SELL'
+  | 'TP1'
+  | 'TP2'
+  | 'TimeStop'
+  | 'ModelRebalance'
+  | 'EhatDecay'
+  | 'Unknown'
+
+export type CooldownDaysConfig = Partial<Record<PostExitCooldownCategory, number>>
+
+/** #601: single owner defaults for position.cooldownDays (missing KV field preserves legacy days; ModelRebalance/EhatDecay default 0). */
+export const DEFAULT_COOLDOWN_DAYS: Readonly<Record<PostExitCooldownCategory, number>> = Object.freeze({
+  HardStop: 5,
+  InitStop: 3,
+  TrailStop: 1,
+  ML_SELL: 2,
+  TP1: 0,
+  TP2: 0,
+  TimeStop: 1,
+  ModelRebalance: 0,
+  EhatDecay: 0,
+  Unknown: 1,
+})
+
+const POST_EXIT_COOLDOWN_CATEGORIES = new Set<string>(Object.keys(DEFAULT_COOLDOWN_DAYS))
+
+export function validCooldownDays(value: unknown): value is CooldownDaysConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  return Object.entries(value).every(([k, v]) =>
+    POST_EXIT_COOLDOWN_CATEGORIES.has(k) && Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= 30,
+  )
+}
+
+/** #601: resolve effective per-category cooldown days from trading:config.position.cooldownDays, falling back to DEFAULT_COOLDOWN_DAYS. */
+export function resolveCooldownDays(config?: Pick<TradingConfig, 'position'> | null): Record<PostExitCooldownCategory, number> {
+  const override = config?.position?.cooldownDays
+  if (override === undefined) return { ...DEFAULT_COOLDOWN_DAYS }
+  if (!validCooldownDays(override)) throw new Error('position_cooldown_days_invalid')
+  return { ...DEFAULT_COOLDOWN_DAYS, ...override }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
@@ -1926,8 +1982,13 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (config.position.l4EntryContinuationDeadline !== undefined
       && l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
     errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
+  if (config.position.l4SecondWaitingDeadlineFill !== undefined
+      && typeof config.position.l4SecondWaitingDeadlineFill !== 'boolean')
+    errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
     errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+  if (config.position.cooldownDays !== undefined && !validCooldownDays(config.position.cooldownDays))
+    errors.push('position.cooldownDays must map valid exit categories to integer days in [0, 30]')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)
     errors.push('barrier.upperMult must be 0.5-10')
   if (config.barrier.lowerMult < 0.5 || config.barrier.lowerMult > 10)

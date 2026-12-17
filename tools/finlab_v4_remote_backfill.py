@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -4247,15 +4248,54 @@ def _unverified_rebase(status: str, stage: str, exc: Exception | None = None, **
     return out
 
 
-# One vendor correction touches a few stocks (~2.5k statements each over 5 years). A rebase past
-# this size is a vendor-wide recalculation: it is reported and left to tools/canonical_adj_repair.py
-# instead of riding the daily batch.
+# Daily adjusted-price rebase repair budget (Wei 12/14: keep 50k/day). Events larger than
+# this cap are repaired across consecutive daily runs in whole-stock batches, pinned via
+# canonical_adjusted_rebase_repairs_v1 until the remaining count reaches zero.
 ADJUSTED_REBASE_MAX_STATEMENTS = 50_000
 CORE_IDENTITY_CHUNK = 90  # D1 binds at most 100 parameters per query
 # Each daily run rewrites its own window from its capture, and the window moves one trading date per run.
 # After n runs in a row skip or fail the check, the stale history still shows on the n-th trading date
 # before today's window, so comparing the last N dates finds it while fewer than N runs in a row missed.
 ADJUSTED_REBASE_ANCHOR_DATES = 20
+# Calendar lookback before window_start for pre-repair k-break detection: covers priceHorizonProjection
+# DEFAULT_LOOKBACK_DAYS (120) + h10 (~14 calendar days) + buffer (contract-tested against TS constant).
+ADJUSTED_REBASE_KBREAK_LOOKBACK_DAYS = 150
+ADJUSTED_REBASE_PROJECTED_RUNS_ERROR_THRESHOLD = 20
+
+
+def load_open_rebase_events(query: Any) -> list[dict[str, Any]]:
+    """Return open multi-day rebase events from ops ledger, keeping each event's initial anchor_dates."""
+    try:
+        rows = query(
+            "SELECT run_id, event_id, anchor_dates_json, remaining_count "
+            "FROM canonical_adjusted_rebase_repairs_v1 "
+            "WHERE event_closed_at IS NULL AND remaining_count > 0 "
+            "ORDER BY created_at ASC",
+            [],
+            domain="ops",
+        )
+    except Exception as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    by_event: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        event_id = str(row.get("event_id") or "").strip()
+        if not event_id or event_id in by_event:
+            continue
+        try:
+            anchors = json.loads(str(row.get("anchor_dates_json") or "[]"))
+            if not isinstance(anchors, list):
+                anchors = []
+        except Exception:
+            anchors = []
+        by_event[event_id] = {
+            "run_id": str(row.get("run_id") or ""),
+            "event_id": event_id,
+            "anchor_dates": sorted({str(d) for d in anchors if str(d)}),
+            "remaining_count": int(row.get("remaining_count") or 0),
+        }
+    return list(by_event.values())
 
 
 def plan_adjusted_rebase_repair(
@@ -4269,17 +4309,23 @@ def plan_adjusted_rebase_repair(
 
     The window [start_date, end_date] is rewritten from this capture whatever the
     check decides, and consecutive daily windows overlap, so the anchors are the
-    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window: a run that
-    skipped or failed the check leaves its pre-window history stale, and the next
-    sealed runs still find it there while fewer than that many runs in a row
-    missed (each miss is warned in system_logs). A stock with any moved anchor is
-    rewritten in the legacy stock_prices mirror (which only ever copies the
-    current date) and then in canonical_market_daily, date ascending, so a write
-    that stops part way leaves the stock's latest anchor stale. Never raises: a
-    failed read or plan returns an unverified status and no statements, and the
-    day's prices are written as usual.
+    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window (unioned
+    with any open multi-day event's initial pinned anchors from ops ledger).
+    A stock with any moved anchor is rewritten in the legacy stock_prices mirror
+    and then in canonical_market_daily, date ascending, so a write that stops
+    part way leaves the stock's latest anchor stale. When total statements exceed
+    ADJUSTED_REBASE_MAX_STATEMENTS, whole stocks are batched in ascending stock_id
+    order up to the cap (`checked_partial`) and the remainder continues on later
+    runs via pinned anchors. Never raises: a failed read or plan returns an
+    unverified status and no statements, and the day's prices are written as usual.
     """
-    from services.finlab_canonical_materializer import build_adjusted_rebase_repair, load_adjusted_price_vintage
+    import polars as pl
+    from services.finlab_canonical_materializer import (
+        adjusted_vintage_rows,
+        build_adjusted_rebase_repair,
+        compute_adjusted_rebase_kbreaks,
+        load_adjusted_price_vintage,
+    )
 
     query = query or d1_query
     if not end_date:
@@ -4294,12 +4340,6 @@ def plan_adjusted_rebase_repair(
     try:
         latest = query("SELECT MAX(date) AS max_date FROM canonical_market_daily "
                        "WHERE source='finlab.price' AND adj_close IS NOT NULL", [], domain="market")
-        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
-        anchor_dates = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
-        anchor = query(
-            "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
-            f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(anchor_dates))})",
-            anchor_dates, domain="market") if anchor_dates else []
     except Exception as exc:
         return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
     stored_through = str((latest or [{}])[0].get("max_date") or "")
@@ -4307,7 +4347,80 @@ def plan_adjusted_rebase_repair(
         # A replayed older capture would put newer, already repaired history back on its old basis.
         return {"status": "skipped_not_latest", "stored_through": stored_through}, []
     try:
-        repair = build_adjusted_rebase_repair(vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start)
+        open_events = load_open_rebase_events(query)
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "ops_open_events", exc), []
+    try:
+        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
+        today_anchors = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
+        pinned_anchors = {
+            d for event in open_events for d in event.get("anchor_dates") or []
+            if d < window_start
+        }
+        anchor_dates = sorted(set(today_anchors) | pinned_anchors)
+        anchor: list[dict[str, Any]] = []
+        for i in range(0, len(anchor_dates), CORE_IDENTITY_CHUNK):
+            chunk = anchor_dates[i:i + CORE_IDENTITY_CHUNK]
+            anchor.extend(query(
+                "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
+                f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(chunk))})",
+                chunk, domain="market"))
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
+    try:
+        scan = build_adjusted_rebase_repair(
+            vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start, symbols=[])
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "plan", exc), []
+    scan.pop("statements", None)
+    scan.pop("repair_rows", None)
+    scan["window_start"] = window_start
+    scan["canonical_rows"] = 0
+    scan["legacy_mirror_rows"] = 0
+    if (anchor and not scan["checked"]) or (not anchor and stored_through):
+        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
+        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **scan), []
+    all_symbols = [item["stock_id"] for item in scan["rebased"]]
+    if not all_symbols:
+        receipt: dict[str, Any] = {
+            "status": "checked",
+            **scan,
+            "rebased_total": 0,
+            "repaired_symbols": [],
+            "remaining_count": 0,
+            "remaining_statements_estimate": 0,
+            "kbreak_dates": [],
+        }
+        if open_events:
+            receipt["events_to_close"] = [event["event_id"] for event in open_events]
+        return receipt, []
+    try:
+        v_rows = adjusted_vintage_rows(vintage).filter(pl.col("stock_id").is_in(all_symbols))
+        mirror_counts = {str(s): int(n) for s, n in v_rows.group_by("stock_id").len().iter_rows()}
+        canon_counts = {
+            str(s): int(n)
+            for s, n in v_rows.filter(pl.col("date") < window_start).group_by("stock_id").len().iter_rows()
+        }
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "plan", exc), []
+    selected_symbols: list[str] = []
+    selected_cost = 0
+    remaining_symbols: list[str] = []
+    remaining_cost = 0
+    for sym in all_symbols:
+        sym_cost = canon_counts.get(sym, 0) + mirror_counts.get(sym, 0)
+        if not remaining_symbols and selected_cost + sym_cost <= ADJUSTED_REBASE_MAX_STATEMENTS:
+            selected_symbols.append(sym)
+            selected_cost += sym_cost
+        else:
+            remaining_symbols.append(sym)
+            remaining_cost += sym_cost
+    if not selected_symbols:
+        scan["canonical_rows"] = sum(canon_counts.values())
+        return _unverified_rebase("unverified_rebase_too_large", "plan", **scan), []
+    try:
+        repair = build_adjusted_rebase_repair(
+            vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start, symbols=selected_symbols)
     except Exception as exc:
         return _unverified_rebase("unverified_plan_failed", "plan", exc), []
     canonical = list(repair.pop("statements"))
@@ -4315,18 +4428,26 @@ def plan_adjusted_rebase_repair(
     repair["window_start"] = window_start
     repair["canonical_rows"] = len(canonical)
     repair["legacy_mirror_rows"] = 0
-    if (anchor and not repair["checked"]) or (not anchor and stored_through):
-        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
-        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **repair), []
-    symbols = [item["stock_id"] for item in repair["rebased"]]
-    if not symbols:
-        return {"status": "checked", **repair}, []
-    if len(canonical) + rows.height > ADJUSTED_REBASE_MAX_STATEMENTS:
-        return _unverified_rebase("unverified_rebase_too_large", "plan", **repair), []
+    # Compute k-breaks from pre-repair stored adj_close across [window_start - 150d, end_date]
+    # so both historical vendor corrections and any seam landing at/inside the daily window are captured.
+    kbreak_start = (date.fromisoformat(window_start) - timedelta(days=ADJUSTED_REBASE_KBREAK_LOOKBACK_DAYS)).isoformat()
+    kbreak_end = (date.fromisoformat(end_date) + timedelta(days=1)).isoformat()
+    kbreak_stored: list[dict[str, Any]] = []
+    try:
+        for i in range(0, len(selected_symbols), CORE_IDENTITY_CHUNK):
+            chunk = selected_symbols[i:i + CORE_IDENTITY_CHUNK]
+            kbreak_stored.extend(query(
+                "SELECT stock_id, date, adj_close FROM canonical_market_daily "
+                f"WHERE source='finlab.price' AND stock_id IN ({','.join('?' * len(chunk))}) "
+                "AND date>=? AND date<?",
+                [*chunk, kbreak_start, kbreak_end], domain="market"))
+        kbreak_dates = compute_adjusted_rebase_kbreaks(vintage, kbreak_stored, symbols=selected_symbols)
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "market_kbreak", exc), []
     ids: dict[str, Any] = {}
     try:
-        for i in range(0, len(symbols), CORE_IDENTITY_CHUNK):
-            chunk = symbols[i:i + CORE_IDENTITY_CHUNK]
+        for i in range(0, len(selected_symbols), CORE_IDENTITY_CHUNK):
+            chunk = selected_symbols[i:i + CORE_IDENTITY_CHUNK]
             identities = query(f"SELECT id, symbol FROM stocks WHERE symbol IN ({','.join('?' * len(chunk))})",
                                chunk, domain="core")
             ids.update({str(item["symbol"]): item["id"] for item in identities})
@@ -4336,7 +4457,17 @@ def plan_adjusted_rebase_repair(
                [row["adj_close"], ids[row["stock_id"]], row["date"]])
               for row in rows.iter_rows(named=True) if row["stock_id"] in ids]
     repair["legacy_mirror_rows"] = len(mirror)
-    repair["legacy_mirror_unmapped"] = sorted(set(symbols) - set(ids))
+    repair["legacy_mirror_unmapped"] = sorted(set(selected_symbols) - set(ids))
+    repair["event_id"] = open_events[0]["event_id"] if open_events else str(manifest["run_id"])
+    repair["continued_open_event"] = bool(open_events)
+    repair["rebased_total"] = len(all_symbols)
+    repair["repaired_symbols"] = selected_symbols
+    repair["remaining_count"] = len(remaining_symbols)
+    repair["remaining_statements_estimate"] = remaining_cost
+    repair["kbreak_dates"] = kbreak_dates
+    if remaining_symbols:
+        repair["projected_runs"] = math.ceil(remaining_cost / ADJUSTED_REBASE_MAX_STATEMENTS)
+        return {"status": "checked_partial", **repair}, mirror + canonical
     return {"status": "checked", **repair}, mirror + canonical
 
 
@@ -4346,9 +4477,50 @@ UNVERIFIED_ADJUSTED_REBASE_REASONS = {
     "unverified_plan_failed": "could not plan the repair",
     "unverified_anchor_not_in_capture": "has no capture rows for the stored anchor",
     "unverified_rebase_too_large": "found a rebase too large for the daily batch (use tools/canonical_adj_repair.py)",
+    "ledger_write_failed": "could not record the repair ledger before writing",
     "repair_write_failed": "could not write the repair",
     "skipped_not_latest": "is older than the stored history (a replayed capture)",
 }
+
+
+def report_partial_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any]) -> str:
+    """Record a multi-day partial adjusted-price rebase progress log in ops system_logs; never raises."""
+    repaired_count = len(rebase.get("repaired_symbols") or [])
+    rebased_total = int(rebase.get("rebased_total") or repaired_count)
+    remaining_count = int(rebase.get("remaining_count") or 0)
+    projected_runs = int(rebase.get("projected_runs") or 0)
+    level = "error" if projected_runs > ADJUSTED_REBASE_PROJECTED_RUNS_ERROR_THRESHOLD else "warn"
+    message = (
+        f"finlab adjusted rebase partial for {end_date}: run {run_id} "
+        f"repaired {repaired_count}/{rebased_total} stocks, {remaining_count} remaining "
+        f"(~{projected_runs} runs)"
+    )
+    print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
+    meta = {
+        "run_id": run_id,
+        "event_id": rebase.get("event_id"),
+        "end_date": end_date,
+        "status": rebase.get("status"),
+        "blocking": False,
+        "repaired_count": repaired_count,
+        "rebased_total": rebased_total,
+        "remaining_count": remaining_count,
+        "remaining_statements_estimate": int(rebase.get("remaining_statements_estimate") or 0),
+        "projected_runs": projected_runs,
+        "kbreak_dates": rebase.get("kbreak_dates") or [],
+    }
+    try:
+        result = ops_d1_batch_execute([(
+            "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, datetime('now'))",
+            [level, "finlab-adjusted-rebase", message, json.dumps(meta, sort_keys=True)],
+        )], timeout=60.0)
+        if int((result or {}).get("error_count") or 0):
+            print("[finlab-adjusted-rebase] partial_alert_failed system_logs write errors", file=sys.stderr)
+            return "failed"
+        return "system_logs"
+    except Exception as exc:
+        print(f"[finlab-adjusted-rebase] partial_alert_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+        return "failed"
 
 
 def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any] | None = None) -> str:
@@ -4532,17 +4704,101 @@ def materialize_canonical_to_d1(
         report_taxonomy_prune_skips(outputs.generated_at)
         if not dry_run and outputs.finlab_taxonomy_tags else []
     )
-    # The repair rides its own batch after today's rows: a failed repair never costs the day's prices or
-    # receipts, and its anchor rows, written last, stay stale for the next sealed run to find.
-    if not dry_run and rebase_statements:
+    # Close any open multi-day rebase events once pinned-anchor verification observes 0 remaining stocks.
+    if not dry_run and adjusted_rebase.get("events_to_close"):
+        close_stmts = [
+            (
+                "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                "SET event_closed_at=CURRENT_TIMESTAMP "
+                "WHERE event_id=? AND event_closed_at IS NULL",
+                [event_id],
+            )
+            for event_id in adjusted_rebase["events_to_close"]
+        ]
         try:
-            repair_result = market_batch(rebase_statements)
-            require_finlab_write_ack(repair_result, len(rebase_statements), phase="rebase_repair")
-            adjusted_rebase["apply_result"] = repair_result
+            close_result = ops_d1_batch_execute(close_stmts, timeout=60.0)
+            require_finlab_write_ack(close_result, len(close_stmts), phase="rebase_event_close")
+            adjusted_rebase["events_closed"] = list(adjusted_rebase["events_to_close"])
         except Exception as exc:
-            adjusted_rebase.update(_unverified_rebase("repair_write_failed", "write", exc, checked_status=adjusted_rebase["status"]))
+            print(f"[finlab-adjusted-rebase] event_close_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+    # The repair rides its own batch after today's rows: first write ops ledger status='planned'
+    # (fail-safe: if ledger write fails, skip market repair so stale anchors retry next run),
+    # then apply market repair and update ledger status to 'applied' or 'write_failed'.
+    if not dry_run and rebase_statements:
+        ledger_planned = False
+        try:
+            plan_stmt = [(
+                "INSERT INTO canonical_adjusted_rebase_repairs_v1 ("
+                "run_id, event_id, business_date, window_start, status, "
+                "rebased_total, repaired_count, remaining_count, "
+                "repair_statements, remaining_statements_estimate, "
+                "anchor_dates_json, kbreak_dates_json, repaired_symbols_json"
+                ") VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET "
+                "event_id=excluded.event_id, business_date=excluded.business_date, "
+                "window_start=excluded.window_start, status='planned', "
+                "rebased_total=excluded.rebased_total, repaired_count=excluded.repaired_count, "
+                "remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, "
+                "remaining_statements_estimate=excluded.remaining_statements_estimate, "
+                "anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, "
+                "repaired_symbols_json=excluded.repaired_symbols_json, "
+                "applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL",
+                [
+                    manifest["run_id"],
+                    adjusted_rebase.get("event_id") or manifest["run_id"],
+                    str(end_date),
+                    str(adjusted_rebase.get("window_start") or end_date),
+                    int(adjusted_rebase.get("rebased_total") or 0),
+                    len(adjusted_rebase.get("repaired_symbols") or []),
+                    int(adjusted_rebase.get("remaining_count") or 0),
+                    len(rebase_statements),
+                    int(adjusted_rebase.get("remaining_statements_estimate") or 0),
+                    json.dumps(adjusted_rebase.get("anchor_dates") or []),
+                    json.dumps(adjusted_rebase.get("kbreak_dates") or []),
+                    json.dumps(adjusted_rebase.get("repaired_symbols") or []),
+                ],
+            )]
+            plan_result = ops_d1_batch_execute(plan_stmt, timeout=60.0)
+            require_finlab_write_ack(plan_result, 1, phase="rebase_ledger_plan")
+            ledger_planned = True
+        except Exception as exc:
+            adjusted_rebase.update(_unverified_rebase(
+                "ledger_write_failed", "ops_ledger", exc, checked_status=adjusted_rebase["status"]))
+        if ledger_planned:
+            try:
+                repair_result = market_batch(rebase_statements)
+                require_finlab_write_ack(repair_result, len(rebase_statements), phase="rebase_repair")
+                adjusted_rebase["apply_result"] = repair_result
+                close_immediately = (
+                    int(adjusted_rebase.get("remaining_count") or 0) == 0
+                    and not adjusted_rebase.get("continued_open_event")
+                )
+                applied_sql = (
+                    "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                    "SET status='applied', applied_at=CURRENT_TIMESTAMP, event_closed_at=CURRENT_TIMESTAMP "
+                    "WHERE run_id=?"
+                    if close_immediately else
+                    "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                    "SET status='applied', applied_at=CURRENT_TIMESTAMP "
+                    "WHERE run_id=?"
+                )
+                try:
+                    ops_d1_batch_execute([(applied_sql, [manifest["run_id"]])], timeout=60.0)
+                except Exception as ledger_exc:
+                    print(f"[finlab-adjusted-rebase] ledger_applied_update_failed {type(ledger_exc).__name__}: {ledger_exc}", file=sys.stderr)
+            except Exception as exc:
+                try:
+                    ops_d1_batch_execute([(
+                        "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='write_failed' WHERE run_id=?",
+                        [manifest["run_id"]],
+                    )], timeout=60.0)
+                except Exception as ledger_exc:
+                    print(f"[finlab-adjusted-rebase] ledger_fail_update_failed {type(ledger_exc).__name__}: {ledger_exc}", file=sys.stderr)
+                adjusted_rebase.update(_unverified_rebase("repair_write_failed", "write", exc, checked_status=adjusted_rebase["status"]))
     if not dry_run and adjusted_rebase.get("status") in UNVERIFIED_ADJUSTED_REBASE_REASONS:
         adjusted_rebase["alert"] = report_unverified_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
+    elif not dry_run and adjusted_rebase.get("status") == "checked_partial":
+        adjusted_rebase["alert"] = report_partial_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
     # Publish metadata only after all data-domain writes have succeeded.
     if not dry_run and ops_statements:
         require_finlab_write_ack(apply_result, len(statements) + len(core_statements) + len(market_statements), phase="data")

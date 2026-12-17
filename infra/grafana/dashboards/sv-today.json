@@ -806,7 +806,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([{ 'k': 1, 'v': (status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $e := $count(units[state = 'github_error']);\n  $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);\n  $w := $count(units[state in ['waiting', 'deploying']]);\n  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'\n    : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致')) }])",
+     "root_selector": "([{ 'k': 1, 'v': (status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $s := $count(units[state = 'split']); $e := $count(units[state = 'github_error']);\n  $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);\n  $w := $count(units[state in ['waiting', 'deploying']]);\n  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $s > 0 ? 'bad|' & $string($s) & ' 個不同版' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'\n    : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致')) }])",
      "columns": [
       {
        "selector": "k",

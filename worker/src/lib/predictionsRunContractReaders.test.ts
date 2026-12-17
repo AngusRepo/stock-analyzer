@@ -17,14 +17,13 @@ const pinned = (path: string) => [...PINNED].some((p) => path === p || path.star
 const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions'> = {
   'src/routes/other.ts': 'hydrates', // /recommendations/daily; GET /ml/predict reads pinned keys only (below)
   'src/routes/paper.ts': 'hydrates', // /pending-buys card context
-  'src/routes/stocks.ts': 'hydrates', // /:id/predictions, /:id/ai-summary
+  'src/lib/signalStrengthBuckets.ts': 'hydrates', // Card #221: hydrates compact $rc_artifact rows before parsing signal_policy & ensemble_v2
   'src/lib/pendingBuyOrchestrator.ts': 'pinned_only', // ensemble_v2.{avg_rank,signal,semantic_version,target_semantic_version}, alpha_context, models
   'src/lib/observabilityEvents.ts': 'pinned_only', // ensemble_v2.{signal_policy,ml_threshold_policy,validation,artifact_*}
   'src/lib/runtimeTeacherEvidence.ts': 'pinned_only', // rank_score
   'src/lib/recommendationContext.ts': 'pinned_only', // rank_score of per-model rows; other helpers get hydrated rows
   'src/lib/retentionPredictionsReader.ts': 'pinned_only', // rank_score, ensemble_v2.avg_rank; whole rows go to hydrating callers
   'src/lib/riskChecks/p7Streak.ts': 'pinned_only', // ensemble_v2.{r33.role,forecast_return_5bar,signal_policy,semantic_version,...}
-  'src/lib/s12ReplaySplitReadModels.ts': 'pinned_only',
   'src/lib/metaLearningRewardLedger.ts': 'pinned_only',
   'src/lib/adaptiveMetaPolicyReplayRunner.ts': 'pinned_only',
   'src/lib/allocatorEvDailyLifecycle.ts': 'pinned_only', // IS NOT NULL only

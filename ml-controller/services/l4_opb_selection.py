@@ -152,11 +152,10 @@ def is_v2(policy):
 
 
 def allocator_return_history_lookback(l4_policy):
-    """The v2 L4 policy owns its risk window; v1 keeps the env-backed window."""
+    """The v2 L4 policy owns its risk window; v1 (S) is retired and fails closed."""
     if is_v2(l4_policy):
         return validate_constraints(l4_policy['constraints'])['return_history_lookback_sessions']
-    from services.active_model_policy import gnn_return_history_lookback
-    return gnn_return_history_lookback()
+    raise ValueError('l4_policy_v1_retired')
 
 
 def validate_constraints(constraints):

@@ -521,6 +521,30 @@
       "summary": "status=error previous_recovery_incomplete indicator queue stale shards re-enqueued for 2026-11-04; run_id=2026-11-04-test; recovery=4/6; done=2/4; cursors=2:0,3:0",
       "source": "worker/src/lib/indicatorQueueRecovery.ts:318-319",
       "expect": ["前次補救未完成", "2026-11-04 停滯的技術指標分片", "第 4/6 次補救"]
+    },
+    {
+      "id": "ml-predict",
+      "summary": "run_id=pipeline-v2-20261213 symbols=40/40 rows=320 models=8 incomplete_active_model_symbols=0 symbol_closure=True active_model_closure=True",
+      "source": "ml-controller/routers/pipeline.py:181",
+      "expect": ["L3 預測完成", "40/40 檔", "320 筆預測", "8 個模型"]
+    },
+    {
+      "id": "ml-predict",
+      "summary": "run_id=pipeline-v2-20261213 symbols=40/40 rows=320 models=8 incomplete_active_model_symbols=0 symbol_closure=True active_model_closure=True seed_dropped_no_stock_id=0",
+      "source": "ml-controller/routers/pipeline.py:181",
+      "expect": ["L3 預測完成", "40/40 檔", "320 筆預測", "8 個模型"]
+    },
+    {
+      "id": "ml-predict",
+      "summary": "run_id=pipeline-v2-20261213 symbols=40/40 rows=320 models=8 incomplete_active_model_symbols=0 symbol_closure=True active_model_closure=True seed_dropped_no_stock_id=2",
+      "source": "ml-controller/routers/pipeline.py:181",
+      "expect": ["L3 預測完成", "40/40 檔", "注意：2 檔因缺股票編號未進 seed"]
+    },
+    {
+      "id": "ml-predict",
+      "summary": "run_id=pipeline-v2-20261213 symbols=40/40 rows=320 models=8 incomplete_active_model_symbols=0 symbol_closure=True active_model_closure=True seed_dropped_no_stock_id=0 seed_drop_audit=unavailable",
+      "source": "ml-controller/routers/pipeline.py:181",
+      "expect": ["L3 預測完成", "40/40 檔", "seed 稽核：無法取得"]
     }
   ]
 }

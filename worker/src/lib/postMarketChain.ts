@@ -12,7 +12,13 @@ import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDeci
 import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
-import { DAILY_REPORT_RETIRED_DESIGN_DISABLED, LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
+import {
+  DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+  LINUCB_RETIRED_DESIGN_DISABLED,
+  META_LEARNING_RETIRED_DESIGN_DISABLED,
+  OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  R33_MONTHLY_PROMOTION_DESIGN_DISABLED,
+} from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
 import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkflows'
 import {
@@ -29,6 +35,10 @@ import {
   setPipelineStageCursorFenced,
 } from './pipelineStageLease'
 import {
+  REBASE_STALE_V1_MAX_DATES,
+  REBASE_STALE_V2_MAX_DATES_PER_HORIZON,
+  loadPendingRebaseRepairLedgers,
+  markCompletedRebaseRepairLedgers,
   materializePriceHorizonLabels,
   materializeStrategyMultiHorizonPriceLabels,
 } from './priceHorizonProjection'
@@ -48,6 +58,7 @@ import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from '.
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
 import { getTradingConfig } from './tradingConfig'
 import { precomputeP7Cache } from './riskChecks/p7Streak'
+import { runSignalStrengthBucketsRefresh } from './signalStrengthBuckets'
 
 export type ChainContext = {
   runDate?: string
@@ -201,6 +212,7 @@ const RETIRED_DESIGN_DISABLED_TOKEN = {
   linucb_retired: LINUCB_RETIRED_DESIGN_DISABLED,
   obsidian_retired: OBSIDIAN_RETIRED_DESIGN_DISABLED,
   daily_report_retired: DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+  meta_learning_retired: META_LEARNING_RETIRED_DESIGN_DISABLED,
 } as const
 
 async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: string,
@@ -784,7 +796,43 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
  * ga-shadow-daily (its active challenger fails every day on the 9/10 corporate gap). No later task reads their
  * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning. */
 export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear',
-  'paper-active-postmarket', 'meta-learning-shadow']
+  'paper-active-postmarket']
+
+export const ADAPT_RETRY_DELAY_MS = 30_000
+
+export function isRetryableAdaptiveError(error: unknown): boolean {
+  if (!error) return false
+  const name = error instanceof Error ? error.name : ''
+  const message = error instanceof Error ? error.message : String(error)
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  if (/\bHTTP 5\d\d\b/i.test(message)) return true
+  if (/\b(?:timed?\s*out|timeout|aborted|network|fetch failed|ECONNRESET|ETIMEDOUT)\b/i.test(message)) return true
+  return false
+}
+
+/** B8-3 Option A (Wei 12/13): retry adaptive update once after 30s on controller 5xx/timeout within task budget. */
+export async function runAdaptiveUpdateWithRetry(
+  env: Bindings,
+  options: {
+    deadlineAt?: number
+    retryDelayMs?: number
+    runner?: typeof runAdaptiveUpdate
+    sleep?: (ms: number) => Promise<void>
+  } = {},
+): Promise<string> {
+  const runner = options.runner ?? runAdaptiveUpdate
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? ADAPT_RETRY_DELAY_MS)
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  try {
+    return await runner(env, { refreshLedger: false })
+  } catch (error) {
+    if (!isRetryableAdaptiveError(error)) throw error
+    const remainingMs = options.deadlineAt != null ? options.deadlineAt - Date.now() : Number.POSITIVE_INFINITY
+    if (remainingMs <= retryDelayMs) throw error
+    if (retryDelayMs > 0) await sleep(retryDelayMs)
+    return await runner(env, { refreshLedger: false })
+  }
+}
 
 export async function runPostVerifyCallbackChain(
   env: Bindings,
@@ -824,7 +872,7 @@ export async function runPostVerifyCallbackChain(
     assertStageLease: ctx.assertStageLease, hop,
   })
   const runTask = async (task: string, fn: (scoped: Bindings, budget: { deadlineAt: number }) => Promise<unknown>,
-    options: { critical?: boolean; timeoutMs?: number } = {}) => {
+    options: { critical?: boolean; timeoutMs?: number; independentEffect?: boolean } = {}) => {
     const taskStarted = Date.now()
     const taskTimeoutMs = dependencies.taskTimeoutMs ?? options.timeoutMs ?? 180_000
     let producerRan = false
@@ -858,7 +906,7 @@ export async function runPostVerifyCallbackChain(
     }, { timeoutMs: taskTimeoutMs,
       critical:options.critical,
       retrySafe: POST_VERIFY_RETRY_SAFE_TASKS.includes(task),
-      independentEffect: POST_CLOSE_LIVE_EFFECT_TASKS.includes(task),
+      independentEffect: options.independentEffect ?? POST_CLOSE_LIVE_EFFECT_TASKS.includes(task),
       verifyResult:dependencies.taskRunner?undefined:async result=>{
         // Projection receipts are re-read from their status/run pointer rows first; outcomes always take the full capture
         // (a later hop skips both for a receipt settled within POST_VERIFY_FRESH_RECEIPT_SECONDS).
@@ -881,6 +929,8 @@ export async function runPostVerifyCallbackChain(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(outcomeAsOfDate)) throw new Error('post_verify_business_date_missing')
   const projectionTask = await runTask('price-horizon-projection', async env => {
     const stageMs: Record<string, number> = {}
+    const opsDb = databaseForDataDomain(env, 'ops')
+    const pendingRebaseLedgers = await loadPendingRebaseRepairLedgers(opsDb, outcomeAsOfDate)
     let stageStartedAt = Date.now()
     const canonical = await materializePriceHorizonLabels(env, {
       archivedEnsemble: (start, end) => readArchivedEnsembleStockDates(env, start, end),
@@ -888,6 +938,10 @@ export async function runPostVerifyCallbackChain(
       outcomeAsOfDate,
       maxSignalDates: 60,
       maxProcessDates: 8,
+      rebaseStale: {
+        ledgers: pendingRebaseLedgers,
+        maxStaleDates: REBASE_STALE_V1_MAX_DATES,
+      },
     })
     stageMs.canonical_labels = Date.now() - stageStartedAt
     stageStartedAt = Date.now()
@@ -897,11 +951,20 @@ export async function runPostVerifyCallbackChain(
       outcomeAsOfDate,
       maxSignalDates: 60,
       maxProcessDates: 3,
+      rebaseStale: {
+        ledgers: pendingRebaseLedgers,
+        maxStaleDates: REBASE_STALE_V2_MAX_DATES_PER_HORIZON,
+      },
     })
     stageMs.multi_horizon_labels = Date.now() - stageStartedAt
+    const ledgerDoneCount = await markCompletedRebaseRepairLedgers(opsDb, pendingRebaseLedgers, [
+      canonical.rebaseStaleByLedger,
+      multiHorizon.rebaseStaleByLedger,
+    ])
+    const rebaseStaleSummary = `rebase_stale=v1:${canonical.rebaseStaleProcessed ?? 0}/v2:${multiHorizon.rebaseStaleProcessed ?? 0} ledger_done=${ledgerDoneCount}`
     const evidence=await capturePostVerifyLabelEvidence(env,{task:'price-horizon-projection',businessDate:ctx.runDate!,
       canonicalRunId:ctx.upstreamRunId!,projectionRunId:canonical.runId,producerResult:{canonical,multiHorizon}})
-    return {summary:`${canonical.summary} | ${multiHorizon.summary} | stage_ms=${JSON.stringify(stageMs)}`,evidence}
+    return {summary:`${canonical.summary} | ${multiHorizon.summary} | ${rebaseStaleSummary} | stage_ms=${JSON.stringify(stageMs)}`,evidence}
   }, { timeoutMs: 240_000 })
   results.push(projectionTask)
   if (projectionTask.status === 'error') {
@@ -962,6 +1025,10 @@ export async function runPostVerifyCallbackChain(
   if (yieldToContinuation()) return 'continue'
 
   results.push(await runTask('model-ic-rolling', (env, budget) => runModelIcRollingRefresh(env, ctx.runDate, budget)))
+  results.push(await runTask('signal-strength-buckets', async env => {
+    const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!)
+    return bucketRes.summary
+  }, { critical: false, timeoutMs: 60_000 }))
   if (productionEligible) {
     results.push(await runTask('artifact-auto-promotion', env => runArtifactAutoPromotion(env), { critical: false }))
   } else {
@@ -972,24 +1039,28 @@ export async function runPostVerifyCallbackChain(
   }))
 
   // Same order in every scope; each task runs only under its own authority.
-  const liveTask = async (task: string, fn: (scoped: Bindings) => Promise<unknown>,
-    options: { critical?: boolean; timeoutMs?: number } = {}) =>
+  const liveTask = async (task: string, fn: (scoped: Bindings, budget: { deadlineAt: number }) => Promise<unknown>,
+    options: { critical?: boolean; timeoutMs?: number; independentEffect?: boolean } = {}) =>
     (POST_CLOSE_LIVE_EFFECT_TASKS.includes(task) ? liveEffectsEligible : productionEligible)
       ? runTask(task, fn, options)
       : logSkippedHistoricalTask(env, ctx, task)
   results.push(await liveTask('paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache(env), { critical: false }))
   // LinUCB retired (Wei 12/1, option C): no ledger refresh; the skip receipt settles the stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired'))
-  results.push(await liveTask('adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })))
+  // B8-3 Option A (Wei 12/13): /risk-assess is pure compute and no later post-verify task reads ml:adaptive_params,
+  // so a 5xx/timeout after 1 retry settles as a bounded non-critical ERROR instead of UNCERTAIN blocking downstream tasks.
+  results.push(await liveTask(
+    'adapt',
+    (env, budget) => runAdaptiveUpdateWithRetry(env, { deadlineAt: budget.deadlineAt }),
+    { critical: false, independentEffect: true },
+  ))
   // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): no report write or channel send; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired'))
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))
   // Obsidian sync retired (Wei 12/2, FG-11g): no controller call; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired'))
-  results.push(await liveTask('meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask(env, ctx, productionEligible), {
-    critical: false,
-    timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
-  }))
+  // Meta-learning shadow retired (Wei 12/13, board#656): stop daily enqueue, retain code & history; skip receipt settles the optional stage in every scope.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'meta-learning-shadow', 'meta_learning_retired'))
   results.push(await liveTask('ga-shadow-daily', env => enqueueGaOptimizerShadowClosureTask(env, ctx, productionEligible), {
     critical: false,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,

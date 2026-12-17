@@ -164,8 +164,8 @@ def test_l5_market_data_offloads_blocking_call(monkeypatch):
 
 
 @pytest.mark.parametrize("sql,op", [
-    ("SELECT 1 AS ok", "query"),
-    ("INSERT INTO t(a) VALUES (?)", "execute"),
+    ("SELECT 1 AS ok FROM canonical_market_daily LIMIT 1", "query"),
+    ("INSERT INTO canonical_market_daily(stock_id) VALUES (?)", "execute"),
 ])
 def test_finlab_d1_query_and_execute_offload_blocking_call(monkeypatch, sql, op):
     calls = []
@@ -207,7 +207,7 @@ def test_finlab_d1_batch_offloads_blocking_call(monkeypatch):
 
     monkeypatch.setattr(finlab, "_d1_proxy_client", lambda domain=None: StubClient())
     req = finlab.FinLabD1BatchRequest(
-        statements=[finlab.FinLabD1BatchStatement(sql="INSERT INTO t(a) VALUES (?)", params=[1])],
+        statements=[finlab.FinLabD1BatchStatement(sql="INSERT INTO canonical_market_daily(stock_id) VALUES (?)", params=[1])],
         domain="market",
     )
 
@@ -382,9 +382,9 @@ def test_finlab_d1_proxy_shared_lock_serializes_query_and_batch(monkeypatch):
                 self._exit()
 
     monkeypatch.setattr(finlab, "_d1_proxy_client", lambda domain=None: StubClient())
-    q_req = finlab.FinLabD1QueryRequest(sql="SELECT 1", params=[], domain="market")
+    q_req = finlab.FinLabD1QueryRequest(sql="SELECT 1 FROM canonical_market_daily LIMIT 1", params=[], domain="market")
     b_req = finlab.FinLabD1BatchRequest(
-        statements=[finlab.FinLabD1BatchStatement(sql="INSERT INTO t(a) VALUES (?)", params=[1])],
+        statements=[finlab.FinLabD1BatchStatement(sql="INSERT INTO canonical_market_daily(stock_id) VALUES (?)", params=[1])],
         domain="market",
     )
 

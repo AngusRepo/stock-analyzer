@@ -2,8 +2,8 @@
  * optunaQueue.ts — #28b Tier 1 (T1.5): event-triggered Optuna request queue.
  *
  * Why:
- *   Tier 1 event triggers (regime shift / rolling sharpe / drawdown spike) must
- *   fire Optuna re-tuning asynchronously — doing it inline in their originating
+ *   Tier 1 event triggers (regime shift) and manual research requests enqueue
+ *   Optuna re-tuning asynchronously — doing it inline in their originating
  *   cron risks overrunning worker budget. A lightweight KV-backed queue absorbs
  *   requests, and a separate 6-hr processor cron drains it against ml-controller
  *   /optuna/* endpoints, routing results to sandbox (T3.3 secure-by-default).
@@ -12,7 +12,7 @@
  *   [
  *     {
  *       id:            `${reason}:${YYYY-MM-DD}`,   // idempotency key — same reason same day deduped
- *       reason:        'regime_shift'|'sharpe_rolling'|'dd_spike'|'manual',
+ *       reason:        'regime_shift'|'manual',
  *       target:        'per_regime'|'sltp'|'barrier'|'signal'|...,
  *       enqueued_at:   ISO timestamp,
  *       regime_hint?:  'bull_market'|...,           // optional context for processor
@@ -38,9 +38,9 @@ export const OPTUNA_QUEUE_PROCESSOR_LOCK_KEY = 'lock:optuna-queue-processor'
 export const OPTUNA_QUEUE_PROCESSOR_D1_LOCK_KEY = 'optuna-queue:processor'
 const PROCESSED_TTL_DAYS = 7
 
-export type OptunaQueueReason = 'regime_shift' | 'sharpe_rolling' | 'dd_spike' | 'manual'
+export type OptunaQueueReason = 'regime_shift' | 'manual'
 export type OptunaQueueStatus = 'pending' | 'in_progress' | 'processed' | 'failed'
-export type OptunaTriggerSource = 'regime_change' | 'risk_anomaly' | 'manual_research' | 'queue'
+export type OptunaTriggerSource = 'regime_change' | 'manual_research' | 'queue'
 
 export interface OptunaQueueEntry {
   id: string
@@ -94,7 +94,6 @@ async function writeQueue(kv: KVNamespace, entries: OptunaQueueEntry[]): Promise
 
 export function optunaTriggerSourceForReason(reason: OptunaQueueReason): OptunaTriggerSource {
   if (reason === 'regime_shift') return 'regime_change'
-  if (reason === 'sharpe_rolling' || reason === 'dd_spike') return 'risk_anomaly'
   if (reason === 'manual') return 'manual_research'
   return 'queue'
 }

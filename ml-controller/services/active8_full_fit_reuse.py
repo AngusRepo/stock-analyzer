@@ -36,6 +36,8 @@ def find_prior_full_fit_receipt(*, bucket: Any, manifest: dict, plan: dict, cuto
             raise ValueError('full_fit_receipt_path_identity_mismatch')
         if not receipt.get('run_id'):
             continue
+        if receipt.get('status') == 'external_abandoned':
+            continue
         # A fit dispatched under another (or no) PIT receipt cannot report this one's flag.
         if (receipt.get('pit_certification_sha256') or None) != pit_certification_sha256:
             continue

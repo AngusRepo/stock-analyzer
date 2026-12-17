@@ -1,0 +1,11 @@
+{
+  "schema_version": "controller-source-deletion-release-v1",
+  "authorization": "wei-go-20261214-delete-dated-formal-publication",
+  "deletions": [
+    {
+      "path": "ml-controller/services/dated_formal_publication.py",
+      "live_blob": "2edb5a5c9b215329964d67d8211769d5167a1689",
+      "card": "board#664"
+    }
+  ]
+}

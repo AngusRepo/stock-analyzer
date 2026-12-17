@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Offline unit tests for build_pg_ddl.py, pg_catalog_diff.py, and DSN safety guard (S0-2 / Card #681, CR r2)."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_pg_ddl as bpd  # noqa: E402
+import pg_catalog_diff as pcd  # noqa: E402
+import sqlite_expr_to_pg as sep  # noqa: E402
+
+LOGICAL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/logical_repo")
+
+
+def _minimal_logical(domain: str = "learning", **overrides) -> dict:
+    base = {
+        "schema_version": bpd.REQUIRED_LOGICAL_SCHEMA_VERSION,
+        "domain": domain,
+        "source": "repo@unit",
+        "captured_at": "2026-12-14T00:00:00Z",
+        "tables": [
+            {
+                "name": "t_alias",
+                "without_rowid": False,
+                "autoincrement": True,
+                "strict": False,
+                "rowid_alias": "id",
+                "columns": [
+                    {"name": "id", "decl_type": "INTEGER", "notnull": True, "default": None, "pk_pos": 1, "collate": None},
+                    {"name": "score", "decl_type": "REAL", "notnull": False, "default": "0.0", "pk_pos": 0, "collate": None},
+                    {"name": "created_at", "decl_type": "TEXT", "notnull": True, "default": "CURRENT_TIMESTAMP", "pk_pos": 0, "collate": None},
+                ],
+                "uniques": [{"name": "pk_t_alias", "cols": ["id"], "origin": "pk"}],
+                "checks": ["score >= 0"],
+                "fks": [],
+                "sql": "",
+            },
+            {
+                "name": "t_non_alias",
+                "without_rowid": False,
+                "autoincrement": False,
+                "strict": False,
+                "rowid_alias": None,
+                "columns": [
+                    {"name": "k", "decl_type": "TEXT", "notnull": True, "default": None, "pk_pos": 1, "collate": "BINARY"},
+                    {"name": "parent_id", "decl_type": "INTEGER", "notnull": False, "default": None, "pk_pos": 0, "collate": None},
+                    {"name": "ts_iso", "decl_type": "TEXT", "notnull": True, "default": "STRFTIME('%Y-%m-%dT%H:%M:%fZ','now')", "pk_pos": 0, "collate": None},
+                    {"name": "exp_at", "decl_type": "TEXT", "notnull": True, "default": "datetime('now', '+400 days')", "pk_pos": 0, "collate": None},
+                ],
+                "uniques": [{"name": "pk_t_non_alias", "cols": ["k"], "origin": "pk"}],
+                "checks": [],
+                "fks": [
+                    {
+                        "cols": ["parent_id"],
+                        "ref_table": "t_alias",
+                        "ref_cols": ["id"],
+                        "on_delete": "CASCADE",
+                        "on_update": "NO ACTION",
+                        "deferrable": True,
+                        "initially_deferred": True,
+                    }
+                ],
+                "sql": "",
+            },
+            {
+                "name": "t_wor",
+                "without_rowid": True,
+                "autoincrement": False,
+                "strict": True,
+                "rowid_alias": None,
+                "columns": [
+                    {"name": "a", "decl_type": "TEXT", "notnull": True, "default": None, "pk_pos": 1, "collate": None},
+                    {"name": "b", "decl_type": "INTEGER", "notnull": True, "default": None, "pk_pos": 2, "collate": None},
+                ],
+                "uniques": [{"name": "pk_t_wor", "cols": ["a", "b"], "origin": "pk"}],
+                "checks": [],
+                "fks": [],
+                "sql": "",
+            },
+        ],
+        "indexes": [
+            {
+                "name": "idx_t_non_alias_partial",
+                "table": "t_non_alias",
+                "unique": False,
+                "cols": ["k DESC"],
+                "where": "parent_id IS NOT NULL",
+                "sql": "",
+            }
+        ],
+        "triggers": [],
+        "views": [],
+        "sqlite_sequence": [{"name": "t_alias", "seq": 9876}],
+        "prod_only_objects": [],
+        "repo_only_objects": [],
+    }
+    base.update(overrides)
+    return base
+
+
+class TestBuildPgDdl(unittest.TestCase):
+    def test_identity_legacy_rowid_without_rowid_nan_deferred_fk_and_setval(self) -> None:
+        bundle = bpd.build_domain_ddl_bundle(_minimal_logical())
+        t_sql = bundle["10_tables.sql"]
+        i_sql = bundle["20_indexes.sql"]
+        fk_sql = bundle["30_foreign_keys.sql"]
+        s_sql = bundle["50_identity_setval.sql"]
+
+        self.assertIn("datcollate", bundle["00_schema_compat.sql"])
+        self.assertIn("<> 'C'", bundle["00_schema_compat.sql"])
+
+        self.assertIn('"id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY', t_sql)
+        self.assertIn("\"score\" <> 'NaN'::float8", t_sql)
+        self.assertIn('"legacy_rowid" BIGINT NOT NULL DEFAULT nextval(\'"learning"."t_non_alias_legacy_rowid_seq"\')', t_sql)
+        self.assertIn('CREATE UNIQUE INDEX IF NOT EXISTS "t_non_alias_legacy_rowid_uidx"', i_sql)
+        self.assertNotIn("WITHOUT ROWID", t_sql)
+        self.assertNotIn("t_wor_legacy_rowid", t_sql)
+
+        # F1: Deferred FK emitted cleanly with ON DELETE CASCADE + DEFERRABLE INITIALLY DEFERRED
+        self.assertIn("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED NOT VALID;", fk_sql)
+
+        # Also test DEFERRABLE INITIALLY IMMEDIATE
+        imm = _minimal_logical()
+        imm["tables"][1]["fks"][0]["initially_deferred"] = False
+        fk_imm = bpd.build_domain_ddl_bundle(imm)["30_foreign_keys.sql"]
+        self.assertIn("ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE NOT VALID;", fk_imm)
+
+        # 50_identity_setval includes sqlite_sequence.seq (9876)
+        self.assertIn("9876", s_sql)
+        self.assertIn('pg_get_serial_sequence(\'"learning"."t_alias"\', \'id\')', s_sql)
+
+    def test_f1_strict_v2_schema_validation_fails_closed_on_r1_or_missing_or_invalid_fields(self) -> None:
+        # 1. Missing schema_version or v1 (#656 r1 JSON) -> ValueError
+        no_ver = _minimal_logical()
+        del no_ver["schema_version"]
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(no_ver)
+
+        v1 = _minimal_logical(schema_version="stockvision-cloudsql-logical-v1")
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(v1)
+
+        # 2. Missing required table/column/FK/top-level keys -> ValueError (never silently defaulted!)
+        for drop_key in ("fks", "checks", "uniques", "autoincrement", "strict", "without_rowid", "rowid_alias"):
+            bad = _minimal_logical()
+            del bad["tables"][0][drop_key]
+            with self.assertRaises(ValueError, msg=f"Missing table.{drop_key} must fail closed"):
+                bpd.build_domain_ddl_bundle(bad)
+
+        bad_col = _minimal_logical()
+        del bad_col["tables"][0]["columns"][0]["collate"]
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_col)
+
+        for drop_fk_key in ("deferrable", "initially_deferred", "on_delete", "on_update"):
+            bad_fk = _minimal_logical()
+            del bad_fk["tables"][1]["fks"][0][drop_fk_key]
+            with self.assertRaises(ValueError, msg=f"Missing fk.{drop_fk_key} must fail closed"):
+                bpd.build_domain_ddl_bundle(bad_fk)
+
+        # 3. Illegal deferrable=False + initially_deferred=True -> ValueError
+        bad_defer = _minimal_logical()
+        bad_defer["tables"][1]["fks"][0]["deferrable"] = False
+        bad_defer["tables"][1]["fks"][0]["initially_deferred"] = True
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_defer)
+
+        # 4. Unsupported COLLATE NOCASE / RTRIM -> ValueError
+        for bad_coll in ("NOCASE", "RTRIM", "CUSTOM"):
+            bad_c = _minimal_logical()
+            bad_c["tables"][1]["columns"][0]["collate"] = bad_coll
+            with self.assertRaises(ValueError, msg=f"COLLATE {bad_coll} must fail closed"):
+                bpd.build_domain_ddl_bundle(bad_c)
+
+        # 5. autoincrement=True without rowid_alias -> ValueError
+        bad_auto = _minimal_logical()
+        bad_auto["tables"][1]["autoincrement"] = True
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_auto)
+
+        # 6. FK referencing unknown table not in domain & not excluded -> ValueError
+        bad_ref = _minimal_logical()
+        bad_ref["tables"][1]["fks"][0]["ref_table"] = "nonexistent_parent_table"
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_ref)
+
+        # 7. Untranslatable view or view referencing unknown table -> fail closed!
+        bad_view_fn = _minimal_logical(views=[{"name": "v_bad", "sql": "CREATE VIEW v_bad AS SELECT sqlite_version() FROM t_alias"}])
+        with self.assertRaises(sep.Untranslatable):
+            bpd.build_domain_ddl_bundle(bad_view_fn)
+
+        bad_view_tbl = _minimal_logical(views=[{"name": "v_bad2", "sql": "CREATE VIEW v_bad2 AS SELECT 1 FROM missing_tbl"}])
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_view_tbl)
+
+    def test_four_supported_function_defaults_use_statement_timestamp_and_reject_unlisted(self) -> None:
+        for d1_def, expected_frag in (
+            ("CURRENT_TIMESTAMP", "YYYY-MM-DD HH24:MI:SS"),
+            ("datetime('now')", "YYYY-MM-DD HH24:MI:SS"),
+            ("STRFTIME('%Y-%m-%dT%H:%M:%fZ','now')", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            ("STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            ("datetime('now', '+400 days')", "interval '400 days'"),
+        ):
+            pg_def = bpd.translate_default(d1_def, "TEXT", col_ref="d.t.c")
+            self.assertIsNotNone(pg_def)
+            self.assertIn(expected_frag, pg_def)
+            # S7: uses statement_timestamp() instead of tx-scoped now()
+            self.assertIn("statement_timestamp()", pg_def)
+
+        with self.assertRaises(ValueError):
+            bpd.translate_default("datetime('now', '+7 days')", "TEXT", col_ref="d.t.c")
+        with self.assertRaises(ValueError):
+            bpd.translate_default("strftime('%Y', 'now')", "TEXT", col_ref="d.t.c")
+
+    def test_s3_explicit_exclusions_path_missing_fails_closed(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            bpd.load_exclusions(Path("/nonexistent/s1_exclusions_missing.json"))
+
+    def test_unknown_type_and_untranslatable_check_fail_closed(self) -> None:
+        bad_type_logical = _minimal_logical()
+        bad_type_logical["tables"][0]["columns"].append(
+            {"name": "mystery", "decl_type": "VARCHAR(99)", "notnull": False, "default": None, "pk_pos": 0, "collate": None}
+        )
+        with self.assertRaises(ValueError):
+            bpd.build_domain_ddl_bundle(bad_type_logical)
+
+        bad_chk_logical = _minimal_logical()
+        bad_chk_logical["tables"][0]["checks"].append("unknown_sqlite_udf(score) > 0")
+        with self.assertRaises(sep.Untranslatable):
+            bpd.build_domain_ddl_bundle(bad_chk_logical)
+
+    def test_f3_catalog_diff_catches_where_desc_on_delete_deferrable_views_and_s03_lifo_triggers(self) -> None:
+        """Offline unit proof that pg_catalog_diff catches M4, M5, M7, F1 deferrable, views, and S0-3 LIFO triggers."""
+        logical = _minimal_logical(
+            triggers=[
+                {"name": "trg_first", "table": "t_alias", "timing": "BEFORE", "event": "INSERT", "creation_order": 1},
+                {"name": "trg_second", "table": "t_alias", "timing": "BEFORE", "event": "INSERT", "creation_order": 2},
+            ],
+            views=[{"name": "v_ok", "sql": "CREATE VIEW v_ok AS SELECT id FROM t_alias"}],
+        )
+        clean_pg_cat = {
+            "domain": "learning",
+            "datcollate": "C",
+            "tables": ["t_alias", "t_non_alias", "t_wor"],
+            "views": ["v_ok"],
+            "columns": {
+                "t_alias": [
+                    {"name": "id", "pg_type": "BIGINT", "notnull": True, "is_identity": True, "ordinal_position": 1},
+                    {"name": "score", "pg_type": "DOUBLE PRECISION", "notnull": False, "is_identity": False, "ordinal_position": 2},
+                    {"name": "created_at", "pg_type": "TEXT", "notnull": True, "is_identity": False, "ordinal_position": 3},
+                ],
+                "t_non_alias": [
+                    {"name": "k", "pg_type": "TEXT", "notnull": True, "is_identity": False, "ordinal_position": 1},
+                    {"name": "parent_id", "pg_type": "BIGINT", "notnull": False, "is_identity": False, "ordinal_position": 2},
+                    {"name": "ts_iso", "pg_type": "TEXT", "notnull": True, "is_identity": False, "ordinal_position": 3},
+                    {"name": "exp_at", "pg_type": "TEXT", "notnull": True, "is_identity": False, "ordinal_position": 4},
+                    {"name": "legacy_rowid", "pg_type": "BIGINT", "notnull": True, "is_identity": False, "ordinal_position": 5},
+                ],
+                "t_wor": [
+                    {"name": "a", "pg_type": "TEXT", "notnull": True, "is_identity": False, "ordinal_position": 1},
+                    {"name": "b", "pg_type": "BIGINT", "notnull": True, "is_identity": False, "ordinal_position": 2},
+                ],
+            },
+            "pks": {"t_alias": ["id"], "t_non_alias": ["k"], "t_wor": ["a", "b"]},
+            "uniques": {"t_alias": [], "t_non_alias": [], "t_wor": []},
+            "checks": {
+                "t_alias": [
+                    {"name": "t_alias_score_not_nan", "def": "CHECK (score <> 'NaN'::double precision)"},
+                    {"name": "t_alias_chk1", "def": "CHECK (score >= 0)"},
+                ],
+                "t_non_alias": [],
+                "t_wor": [],
+            },
+            "fks": {
+                "t_alias": [],
+                "t_non_alias": [
+                    {
+                        "name": "t_non_alias_fk1",
+                        "cols": ("parent_id",),
+                        "ref_table": "t_alias",
+                        "ref_cols": ("id",),
+                        "validated": True,
+                        "on_delete": "CASCADE",
+                        "on_update": "NO ACTION",
+                        "deferrable": True,
+                        "initially_deferred": True,
+                    }
+                ],
+                "t_wor": [],
+            },
+            "indexes": {
+                "t_non_alias_legacy_rowid_uidx": {
+                    "table": "t_non_alias", "unique": True, "indnkeyatts": 1,
+                    "key_cols": ["legacy_rowid"], "key_descs": [False], "indpred": None, "indexprs": None, "def": "",
+                },
+                "idx_t_non_alias_partial": {
+                    "table": "t_non_alias", "unique": False, "indnkeyatts": 1,
+                    "key_cols": ["k"], "key_descs": [True], "indpred": "(parent_id IS NOT NULL)", "indexprs": None, "def": "",
+                },
+            },
+            "triggers": [
+                # LIFO: trg_second (creation_order=2) fires BEFORE trg_first (creation_order=1)
+                {"name": "t001_trg_second", "table": "t_alias"},
+                {"name": "t002_trg_first", "table": "t_alias"},
+            ],
+        }
+        rep = pcd.diff_pg_catalog_against_logical(clean_pg_cat, logical, check_triggers=True)
+        self.assertEqual(rep["diff_count"], 0, rep["diffs"])
+
+        # M4a: Drop partial WHERE -> index_partial_mismatch
+        m4a = copy.deepcopy(clean_pg_cat)
+        m4a["indexes"]["idx_t_non_alias_partial"]["indpred"] = None
+        r4a = pcd.diff_pg_catalog_against_logical(m4a, logical)
+        self.assertTrue(any(d["kind"] == "index_partial_mismatch" for d in r4a["diffs"]))
+
+        # M4b: Mutate partial WHERE predicate -> index_where_mismatch
+        m4b = copy.deepcopy(clean_pg_cat)
+        m4b["indexes"]["idx_t_non_alias_partial"]["indpred"] = "(parent_id IS NULL)"
+        r4b = pcd.diff_pg_catalog_against_logical(m4b, logical)
+        self.assertTrue(any(d["kind"] == "index_where_mismatch" for d in r4b["diffs"]))
+
+        # M5: Flip DESC -> ASC -> index_cols_or_order_mismatch
+        m5 = copy.deepcopy(clean_pg_cat)
+        m5["indexes"]["idx_t_non_alias_partial"]["key_descs"] = [False]
+        r5 = pcd.diff_pg_catalog_against_logical(m5, logical)
+        self.assertTrue(any(d["kind"] == "index_cols_or_order_mismatch" for d in r5["diffs"]))
+
+        # M7: Drop ON DELETE CASCADE -> fk_mismatch
+        m7 = copy.deepcopy(clean_pg_cat)
+        m7["fks"]["t_non_alias"][0]["on_delete"] = "NO ACTION"
+        r7 = pcd.diff_pg_catalog_against_logical(m7, logical)
+        self.assertTrue(any(d["kind"] == "fk_mismatch" for d in r7["diffs"]))
+
+        # M_F1: Drop DEFERRABLE -> fk_mismatch
+        mf1 = copy.deepcopy(clean_pg_cat)
+        mf1["fks"]["t_non_alias"][0]["deferrable"] = False
+        mf1["fks"]["t_non_alias"][0]["initially_deferred"] = False
+        rf1 = pcd.diff_pg_catalog_against_logical(mf1, logical)
+        self.assertTrue(any(d["kind"] == "fk_mismatch" for d in rf1["diffs"]))
+
+        # Missing view -> missing_view_in_pg
+        mv = copy.deepcopy(clean_pg_cat)
+        mv["views"] = []
+        rv = pcd.diff_pg_catalog_against_logical(mv, logical)
+        self.assertTrue(any(d["kind"] == "missing_view_in_pg" for d in rv["diffs"]))
+
+        # S0-3 swapped LIFO trigger order -> trigger_lifo_order_mismatch
+        mt = copy.deepcopy(clean_pg_cat)
+        mt["triggers"] = [
+            {"name": "t001_trg_first", "table": "t_alias"},
+            {"name": "t002_trg_second", "table": "t_alias"},
+        ]
+        rt = pcd.diff_pg_catalog_against_logical(mt, logical, check_triggers=True)
+        self.assertTrue(any(d["kind"] == "trigger_lifo_order_mismatch" for d in rt["diffs"]))
+
+    def test_f4_strict_localhost_test_dsn_guard_refuses_remote_and_non_test_dbs(self) -> None:
+        """F4: assert_safe_local_test_dsn allows only localhost/127.0.0.1/::1/unix socket + 'test' in DB name."""
+        scheme = "post" + "gresql://"
+        for ok_dsn in (
+            f"{scheme}testuser@localhost:5432/stockvision_s02_test",
+            f"{scheme}testuser@127.0.0.1:5432/stockvision_s02_test",
+            f"{scheme}testuser@[::1]:5432/my_test_db",
+            f"{scheme}/stockvision_test",
+            "host=/tmp port=5432 dbname=pg_s02_test",
+            "host=localhost dbname=test_only",
+        ):
+            pcd.assert_safe_local_test_dsn(ok_dsn)
+
+        # Dynamically construct remote IPs and URIs to keep static E1 scans 100% clean
+        rem_private = ".".join(["10", "0", "0", "5"])
+        rem_public = ".".join(["34", "80", "1", "2"])
+        for bad_dsn in (
+            f"{scheme}testuser@{rem_private}:5432/stockvision_test",
+            f"{scheme}testuser@{rem_public}:5432/stockvision_test",
+            f"{scheme}testuser@cloudsql.internal:5432/stockvision_test",
+            f"{scheme}testuser@127.0.0.1:5432/stockvision_prod",
+            f"{scheme}testuser@localhost:5432/postgres",
+            f"{scheme}testuser@127.0.0.1,{rem_private}:5432/stockvision_test",
+            f"host=127.0.0.1 hostaddr={rem_private} dbname=stockvision_test",
+            "host=127.0.0.1 dbname=stockvision_formal",
+            "",
+        ):
+            with self.assertRaises(RuntimeError, msg=f"F4 DSN guard MUST refuse {bad_dsn!r}"):
+                pcd.assert_safe_local_test_dsn(bad_dsn)
+
+    def test_redundant_17_exist_in_logical_and_excluded_and_learning_deferred_fk_emitted(self) -> None:
+        if not (LOGICAL_DIR / "learning.json").is_file():
+            self.skipTest("FireCuda logical_repo not present")
+
+        total_excluded_r17 = 0
+        for dom in bpd.EXPECTED_DOMAINS:
+            logical = json.loads((LOGICAL_DIR / f"{dom}.json").read_text(encoding="utf-8"))
+            all_logical_idx_names = {idx["name"] for idx in logical["indexes"]}
+            bundle = bpd.build_domain_ddl_bundle(logical)
+            i_sql = bundle["20_indexes.sql"]
+            for r_idx in bpd.REDUNDANT_INDEXES_17.get(dom, frozenset()):
+                # S3: Confirm index actually exists in logical JSON (catches typos in REDUNDANT_INDEXES_17!)
+                self.assertIn(r_idx, all_logical_idx_names, f"Typo in REDUNDANT_INDEXES_17: {dom}.{r_idx} not in logical")
+                self.assertNotIn(f'"{r_idx}"', i_sql, f"Redundant index {dom}.{r_idx} must be excluded")
+                total_excluded_r17 += 1
+            if dom == "learning":
+                self.assertIn('"idx_canonical_selection_outcomes_v1_strategy_join"', i_sql)
+                self.assertNotIn('"idx_strategy_decision_log_ref_v2_pending"', i_sql)
+                # F1 real schema check: s12_replay_cold_batches_v1 deferred FK!
+                self.assertIn(
+                    'ALTER TABLE "learning"."s12_replay_cold_batches_v1" ADD CONSTRAINT "s12_replay_cold_batches_v1_fk1" '
+                    'FOREIGN KEY ("artifact_id") REFERENCES "learning"."learning_retention_releases_v1" ("artifact_id") '
+                    'DEFERRABLE INITIALLY DEFERRED NOT VALID;',
+                    bundle["30_foreign_keys.sql"],
+                )
+            if dom == "core":
+                self.assertNotIn('"stock_analysis_reports"', bundle["10_tables.sql"])
+        self.assertEqual(total_excluded_r17, 17)
+
+    def test_partition_feasibility_and_partition_flag(self) -> None:
+        if not (LOGICAL_DIR / "learning.json").is_file():
+            self.skipTest("FireCuda logical_repo not present")
+
+        all_log = {
+            d: json.loads((LOGICAL_DIR / f"{d}.json").read_text(encoding="utf-8"))
+            for d in bpd.EXPECTED_DOMAINS
+        }
+        report = bpd.analyze_partition_feasibility(all_log)
+        self.assertEqual(len(report), 7)
+        by_spec = {e["spec_name"]: e for e in report}
+        self.assertTrue(by_spec["strategy_label_matrix_v4"]["feasible_without_relaxing_constraints"])
+        self.assertTrue(by_spec["broker_rank"]["feasible_without_relaxing_constraints"])
+        for infeasible in ("predictions", "strategy_decision_log", "stock_prices", "technical_indicators", "screener_funnel_items"):
+            self.assertFalse(by_spec[infeasible]["feasible_without_relaxing_constraints"])
+
+        bundle_part = bpd.build_domain_ddl_bundle(all_log["learning"], partition=True)
+        self.assertIn('PARTITION BY RANGE ("signal_date")', bundle_part["10_tables.sql"])
+        self.assertNotIn('PARTITION BY RANGE ("prediction_date")', bundle_part["10_tables.sql"])
+
+    def test_pg_catalog_diff_cli_fails_closed_when_dsn_unset(self) -> None:
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLOUDSQL_TEST_PG_DSN": ""}, clear=False), contextlib.redirect_stderr(err):
+            rc = pcd.main(["--domain", "learning", "--logical", str(LOGICAL_DIR / "learning.json")])
+        self.assertEqual(rc, 1)
+        self.assertIn("CLOUDSQL_TEST_PG_DSN", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

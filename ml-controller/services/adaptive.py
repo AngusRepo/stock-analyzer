@@ -458,6 +458,14 @@ def _apply_ga_optimizer_effect(
     }
 
 
+CANONICAL_IMMUTABLE_RISK_BOUNDARIES: tuple[str, ...] = (
+    "circuit",
+    "code:marketScreener.universeHardGate",
+    "risk_config.position.maxSingleNamePct",
+    "code:authoritativeExecutionSnapshot.impossibleFillGuard",
+)
+
+
 def compute_adaptive_params(
     risk_score: float,
     risk_level: str,
@@ -588,11 +596,12 @@ def compute_adaptive_params(
                 "OnlinePortfolioBandit": "production allocator controller for sparse_tangent_inverse_risk knobs; production-capable without replacing the final weight engine",
                 "NeuCB": "research-only neural contextual bandit benchmark until experiment registry evidence exists",
             },
+            # Same list as worker/src/lib/adaptiveConfig.ts ADAPTIVE_META_LAYER_GOVERNANCE.
             "immutable_risk_boundaries": [
                 "circuit",
-                "riskOverlay.hardGates",
+                "code:marketScreener.universeHardGate",
                 "risk_config.position.maxSingleNamePct",
-                "paperExecution.impossibleFillGuard",
+                "code:authoritativeExecutionSnapshot.impossibleFillGuard",
             ],
         },
         "version":               current_version + 1,

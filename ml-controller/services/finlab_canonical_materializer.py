@@ -3507,6 +3507,58 @@ def adjusted_vintage_rows(vintage: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def compute_adjusted_rebase_kbreaks(
+    vintage: pl.DataFrame,
+    stored_rows: list[dict[str, Any]],
+    *,
+    symbols: Iterable[str] | None = None,
+    tolerance: float = ADJUSTED_REBASE_TOLERANCE,
+) -> list[str]:
+    """Return sorted trading dates where k(d) = vintage_adj(d) / stored_adj(d) jumps for any symbol.
+
+    A new-basis seam date (where stored_adj already equals vintage_adj -> k=1 while the previous
+    trading date was on the old basis -> k!=1) automatically produces a k-break on the seam date.
+    """
+    rows = adjusted_vintage_rows(vintage)
+    if rows.is_empty() or not stored_rows:
+        return []
+    target_symbols = {str(s) for s in symbols} if symbols is not None else None
+    filtered_vintage = rows if target_symbols is None else rows.filter(pl.col("stock_id").is_in(sorted(target_symbols)))
+    vintage_map = {
+        (str(r["stock_id"]), str(r["date"])): float(r["adj_close"])
+        for r in filtered_vintage.select("stock_id", "date", "adj_close").iter_rows(named=True)
+    }
+    by_symbol: dict[str, list[tuple[str, float]]] = {}
+    for row in stored_rows:
+        sym = str(row.get("stock_id") or "")
+        if not sym or (target_symbols is not None and sym not in target_symbols):
+            continue
+        dt = str(row.get("date") or "")
+        stored_val = row.get("adj_close")
+        v_val = vintage_map.get((sym, dt))
+        if v_val is None or stored_val is None:
+            continue
+        try:
+            s_float = float(stored_val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(s_float) or s_float <= 0:
+            continue
+        k = v_val / s_float
+        if not math.isfinite(k):
+            continue
+        by_symbol.setdefault(sym, []).append((dt, k))
+    breaks: set[str] = set()
+    for series in by_symbol.values():
+        series.sort(key=lambda item: item[0])
+        for idx in range(1, len(series)):
+            _, prev_k = series[idx - 1]
+            cur_date, cur_k = series[idx]
+            if abs(cur_k - prev_k) > tolerance:
+                breaks.add(cur_date)
+    return sorted(breaks)
+
+
 def build_adjusted_rebase_repair(
     vintage: pl.DataFrame,
     anchor_rows: list[dict[str, Any]],
@@ -3514,6 +3566,7 @@ def build_adjusted_rebase_repair(
     run_id: str,
     source: str = "finlab.price",
     canonical_before: str | None = None,
+    symbols: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Rewrite the stored adjusted prices of every stock whose anchor disagrees with this capture.
 
@@ -3524,6 +3577,8 @@ def build_adjusted_rebase_repair(
     the capture are out of reach); as_of_date is left untouched. Rows on or after
     canonical_before are left to the run's own upsert window. Rows are ordered by
     date per stock, so a stock's latest anchor row is its last canonical write.
+    When `symbols` is provided, `repair_rows` and `statements` are emitted only
+    for the selected subset while `rebased` still reports all detected symbols.
     """
     rows = adjusted_vintage_rows(vintage)
     anchor_dates = sorted({str(r["date"]) for r in anchor_rows})
@@ -3547,8 +3602,9 @@ def build_adjusted_rebase_repair(
             if stock_id not in moved or str(row["date"]) > moved[stock_id][0]:
                 moved[stock_id] = (str(row["date"]), k)
     rebased = [{"stock_id": stock_id, "k": k} for stock_id, (_date, k) in moved.items()]
-    symbols = sorted(moved)
-    repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
+    all_symbols = sorted(moved)
+    selected_symbols = sorted(set(all_symbols) & {str(s) for s in symbols}) if symbols is not None else all_symbols
+    repair_rows = rows.filter(pl.col("stock_id").is_in(selected_symbols)).sort(["stock_id", "date"])
     canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
     lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase",
                      "anchor_first": anchor_dates[0] if anchor_dates else None,

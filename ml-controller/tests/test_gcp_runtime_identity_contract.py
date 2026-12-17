@@ -26,10 +26,10 @@ def test_no_runtime_workload_uses_default_compute_identity() -> None:
     assert contract["project_roles"]["builder"] == ["roles/run.builder"]
 
     pipeline_secrets = set(contract["secret_access"]["pipeline"])
-    assert {
-        "stockvision-github-token",
-        "stockvision-ml-service-secret",
-    } <= pipeline_secrets
+    assert "stockvision-github-token" in pipeline_secrets
+    assert "stockvision-ml-service-secret" not in pipeline_secrets
+    assert "stockvision-gemini-api-key" not in pipeline_secrets
+    assert "stockvision-anthropic-api-key" not in pipeline_secrets
     # deploy_ml_controller.sh binds ML_SERVICE_SECRET from this secret on the controller service.
     assert "stockvision-ml-service-token" in contract["secret_access"]["controller"]
 
@@ -171,3 +171,101 @@ def test_broker_credentials_are_isolated_to_execution_gateway() -> None:
         assert "/secrets/shioaji/" not in rendered_map[key]
     assert "ML_SERVICE_SECRET=" in rendered_map["SVC"]
     assert "RETRAIN_CALLBACK_TOKEN=" in rendered_map["SVC"]
+
+
+def test_deploy_ml_controller_never_binds_retired_gemini_api_key() -> None:
+    script = (ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+
+    assert "GEMINI_API_KEY" not in script
+    assert "stockvision-gemini-api-key" not in script
+
+
+def test_every_application_job_and_deploy_secret_is_declared_in_runtime_identities() -> None:
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location(
+        "application_job_inventory", ROOT / "tools" / "application_job_inventory.py"
+    )
+    assert spec is not None and spec.loader is not None
+    inventory = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inventory)
+
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+    app_jobs = set(inventory.APPLICATION_JOBS.keys())
+    assert app_jobs >= {
+        "l4-distribution-refresh",
+        "dataset-snapshot-export",
+        "weekly-backtest-research",
+        "s12-structure-batch",
+        "strategy-mining-research",
+    }
+
+    # Every application job in tools/application_job_inventory.py must be declared in
+    # jobs (running under pipeline SA), job_invokers.controller, and job_override_invokers.controller.
+    for job_name in sorted(app_jobs):
+        assert contract["jobs"].get(job_name) == "pipeline", f"missing/wrong SA in jobs: {job_name}"
+        assert job_name in contract["job_invokers"]["controller"], f"missing in job_invokers.controller: {job_name}"
+        assert contract["job_override_invokers"]["controller"].get(job_name) == "stockvisionJobOverrideRunner", (
+            f"missing/wrong role in job_override_invokers.controller: {job_name}"
+        )
+
+    # Render all secret binding variables from deploy_ml_controller.sh without calling gcloud.
+    script = (ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+    var_block_lines = []
+    for line in script.splitlines():
+        if line.startswith("gcloud_runtime_env_vars()"):
+            break
+        var_block_lines.append(line)
+    render_script = "\n".join(var_block_lines) + (
+        '\nprintf "SVC=%s\\nRUN=%s\\nMINING=%s\\nS12=%s\\nBACKTEST=%s\\n" '
+        '"$SERVICE_SECRET_BINDINGS" "$RUN_SECRET_BINDINGS" '
+        '"$STRATEGY_MINING_SECRET_BINDINGS" "$S12_STRUCTURE_SECRET_BINDINGS" '
+        '"$BACKTEST_RESEARCH_SECRET_BINDINGS"\n'
+    )
+    rendered = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", render_script],
+        check=True, capture_output=True, text=True,
+    ).stdout
+
+    def _secret_names(binding_csv: str) -> set[str]:
+        return {
+            entry.split("=", 1)[1].split(":", 1)[0]
+            for entry in binding_csv.split(",")
+            if "=" in entry
+        }
+
+    rendered_map = {k: _secret_names(v) for k, v in (line.split("=", 1) for line in rendered.strip().splitlines())}
+    controller_secrets = set(contract["secret_access"]["controller"])
+    pipeline_secrets = set(contract["secret_access"]["pipeline"])
+
+    assert rendered_map["SVC"] <= controller_secrets, sorted(rendered_map["SVC"] - controller_secrets)
+    required_pipeline = (
+        rendered_map["RUN"]
+        | rendered_map["MINING"]
+        | rendered_map["S12"]
+        | rendered_map["BACKTEST"]
+    )
+    assert required_pipeline <= pipeline_secrets, sorted(required_pipeline - pipeline_secrets)
+    # Explicitly assert strategy-mining-research's 3 aligned secrets are present on pipeline.
+    assert {
+        "finlab-refresh-token",
+        "finlab-session-id",
+        "stockvision-strategy-mining-callback-token",
+    } <= pipeline_secrets
+
+    # Strict #584 least-privilege guard: zero broker credentials on controller or pipeline.
+    forbidden_broker_secrets = {
+        "stockvision-finlab-exec-shioaji-api-key",
+        "stockvision-finlab-exec-shioaji-secret-key",
+        "stockvision-finlab-exec-shioaji-account-id",
+        "stockvision-finlab-exec-shioaji-cert-person-id",
+        "stockvision-finlab-exec-shioaji-cert-password",
+        "stockvision-finlab-exec-shioaji-cert-pfx",
+        "stockvision-shioaji-api-key",
+        "stockvision-shioaji-secret-key",
+        "stockvision-shioaji-account-id",
+        "stockvision-shioaji-person-id",
+    }
+    assert controller_secrets.isdisjoint(forbidden_broker_secrets)
+    assert pipeline_secrets.isdisjoint(forbidden_broker_secrets)

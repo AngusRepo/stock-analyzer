@@ -343,7 +343,7 @@ assert(
 )
 const rollingIcTask = postMarketChain.indexOf("'model-ic-rolling', (env, budget) => runModelIcRollingRefresh")
 assert(
-  rollingIcTask >= 0 && rollingIcTask < postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate"),
+  rollingIcTask >= 0 && rollingIcTask < postMarketChain.indexOf("'adapt',\n    (env, budget) => runAdaptiveUpdateWithRetry("),
   'post-verify chain must refresh rolling IC before adaptive params',
 )
 

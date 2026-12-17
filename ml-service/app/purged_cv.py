@@ -246,16 +246,14 @@ class CombinatorialPurgedCV:
         )
 
 
-def purged_train_test_split(
-    X: np.ndarray,
-    y: np.ndarray,
+def purged_train_test_masks(
     dates: np.ndarray,
     test_ratio: float = 0.2,
     embargo_days: int = 10,
     embargo_pct: float | None = None,
     max_embargo_days: int | None = 20,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Single purged train/test split for final training."""
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Compute boolean train/test masks for a single purged split without copying X."""
 
     unique_dates = np.sort(np.unique(dates))
     n_dates = len(unique_dates)
@@ -272,13 +270,34 @@ def purged_train_test_split(
     train_dates = set(str(d) for d in unique_dates[:cutoff_idx])
     test_dates = set(str(d) for d in unique_dates[embargo_end_idx:])
 
-    train_mask = np.array([str(d) in train_dates for d in dates])
-    test_mask = np.array([str(d) in test_dates for d in dates])
+    train_mask = np.array([str(d) in train_dates for d in dates], dtype=bool)
+    test_mask = np.array([str(d) in test_dates for d in dates], dtype=bool)
 
     embargo_count = int((~train_mask & ~test_mask).sum())
     print(
         f"[PurgedSplit] train={train_mask.sum()}, embargo={embargo_count} "
         f"({resolved_embargo}d), test={test_mask.sum()}"
+    )
+    return train_mask, test_mask, resolved_embargo
+
+
+def purged_train_test_split(
+    X: np.ndarray,
+    y: np.ndarray,
+    dates: np.ndarray,
+    test_ratio: float = 0.2,
+    embargo_days: int = 10,
+    embargo_pct: float | None = None,
+    max_embargo_days: int | None = 20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Single purged train/test split for final training."""
+
+    train_mask, test_mask, _ = purged_train_test_masks(
+        dates,
+        test_ratio=test_ratio,
+        embargo_days=embargo_days,
+        embargo_pct=embargo_pct,
+        max_embargo_days=max_embargo_days,
     )
 
     return (

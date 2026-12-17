@@ -11,6 +11,7 @@ import {
   markIndicatorFinalizeStageStarted,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
+  normalizeIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
   readIndicatorFinalizeProgress,
   stageAfter,
@@ -35,7 +36,11 @@ import {
 } from './historicalLearningLineageGuard'
 import { checkAlerts } from './localMaintenance'
 import { crawlAndStoreNews } from './news'
-import { prepareIndicatorUpsert } from './technicalIndicators'
+import {
+  buildIndicatorPriceReadStatement,
+  type IndicatorPriceRow,
+  prepareIndicatorUpsert,
+} from './technicalIndicators'
 import { fetchAndStoreStockData } from '../routes/stocks'
 import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDataReadiness'
 import { runRegimeCompute } from './controllerDailyWorkflows'
@@ -1996,7 +2001,7 @@ export type MatureEvidenceRefreshOptions = {
   phaseTimes?: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>
 }
 
-/** One success-entry detail per phase, e.g. `phase=marginal_edge started_at=… finished_at=… wall_ms=…`. */
+/** One success-entry detail per phase, e.g. `phase=reward_ledger started_at=… finished_at=… wall_ms=…`. */
 export function matureEvidencePhaseTimeDetails(
   phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>,
 ): string[] {
@@ -2056,11 +2061,6 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         const canonicalRunIds = await runIds()
         const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
         finished[next] = `labels=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows}`
-      } else if (next === 'marginal_edge') {
-        const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
-        const canonicalRunIds = await runIds()
-        const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
-        finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
       } else {
         const { refreshStrategyRewardLedger, STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE } = await import('./strategyLearning')
         const canonicalRunIds = await runIds()
@@ -3248,7 +3248,9 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
       return summary
     }
     const continuation = await continueAfterFinLabBackfill(env, twDate, force, `evening-ready-${twDate}`)
-    return `triggered evening-chain: ${fallbackReadiness.ok ? 'source readiness already ready' : 'FinLab canonical ready'} for ${twDate}; ${continuation}`
+    const { formatEveningMarketDrainRunwayNote } = await import('./storageCapacityTradingRunway')
+    const marketDrainNote = await formatEveningMarketDrainRunwayNote(env, twDate)
+    return `triggered evening-chain: ${fallbackReadiness.ok ? 'source readiness already ready' : 'FinLab canonical ready'} for ${twDate}; ${continuation}${marketDrainNote}`
   }
   const finlabLog = await readSchedulerRunLog(env, 'finlab-v4-backfill', twDate)
   if (!force && isFinLabQuotaLimitLog(finlabLog)) {
@@ -3318,11 +3320,13 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
     if (fullCapture) await env.KV.delete(finLabFullCaptureKey(twDate))
     throw new Error(`FinLab primary backfill did not start: ${finlabSummary}`)
   }
+  const { formatEveningMarketDrainRunwayNote } = await import('./storageCapacityTradingRunway')
+  const marketDrainNote = await formatEveningMarketDrainRunwayNote(env, twDate)
   if (finlabStatus === 'success') {
     const continuation = await continueAfterFinLabBackfill(env, twDate, force)
-    return `triggered evening-chain: ${continuation}`
+    return `triggered evening-chain: ${continuation}${marketDrainNote}`
   }
-  const summary = `FinLab canonical refresh triggered for ${twDate}; waiting for finlab-v4-backfill callback before TWSE/TPEX supplemental refresh + indicator queue`
+  const summary = `FinLab canonical refresh triggered for ${twDate}; waiting for finlab-v4-backfill callback before TWSE/TPEX supplemental refresh + indicator queue${marketDrainNote}`
   await logSchedulerResult(env.KV, 'update', {
     status: 'triggered',
     summary,
@@ -3335,7 +3339,7 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
     duration_ms: 0,
     run_date: twDate,
   })
-  return `triggered evening-chain: ${finlabSummary}; awaiting FinLab canonical callback`
+  return `triggered evening-chain: ${finlabSummary}; awaiting FinLab canonical callback${marketDrainNote}`
 }
 
 // The controller spawn is not idempotent and a timeout cannot tell whether it ran.
@@ -4191,6 +4195,46 @@ export async function processUpdateBatch(
     })
     if (report.successfulDates !== 1 || report.blockedDates !== 0) {
       throw new Error(`strategy_evidence_rebuild_incomplete:${signalDate}:${JSON.stringify(report)}`)
+    }
+    return
+  }
+
+  if (msg.type === 'strategy_neutral_relabel') {
+    const signalDate = String(msg.triggerTime ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) {
+      throw new Error(`strategy_neutral_relabel_date_invalid:${signalDate}`)
+    }
+    const mode = msg.neutralRelabelMode === 'restore' ? 'restore' : 'relabel'
+    const {
+      isDeterministicNeutralRelabelAbort,
+      runStrategyNeutralRelabelForDate,
+      runStrategyNeutralRestoreForDate,
+    } = await import('./strategyNeutralRelabel')
+    const report = mode === 'restore'
+      ? await runStrategyNeutralRestoreForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+          restoreR2Key: msg.neutralRelabelRestoreR2Key,
+        })
+      : await runStrategyNeutralRelabelForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+        })
+    if (!report.ok || report.aborted) {
+      if (isDeterministicNeutralRelabelAbort(report.abort_reason)) {
+        console.error(JSON.stringify({
+          event: 'strategy_neutral_relabel_deterministic_abort',
+          mode,
+          signal_date: signalDate,
+          run_id: msg.runId ?? null,
+          abort_reason: report.abort_reason,
+          aborted: report.aborted,
+        }))
+        return
+      }
+      throw new Error(`strategy_neutral_relabel_failed:${mode}:${signalDate}:${report.abort_reason ?? 'unknown'}`)
     }
     return
   }
@@ -5456,8 +5500,9 @@ export async function processUpdateBatch(
 
     if (doneCount >= shardCount) {
       const carried = parseIndicatorFinalizeProgress(msg.finalizeProgress)
-      const hop = isIndicatorFinalizeStage(msg.finalizeStage) && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
-        ? { stage: msg.finalizeStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
+      const hopStage = normalizeIndicatorFinalizeStage(msg.finalizeStage)
+      const hop = hopStage && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
+        ? { stage: hopStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
         : null
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt, hop, carried)
       return
@@ -5624,18 +5669,58 @@ export async function processUpdateBatch(
   const thinWatchlistStockIds = await loadThinWatchlistStockIds(marketDb, currentBatch)
   const watchlistNewsStocks: UpdateStockRow[] = []
   const failedStockIds: number[] = []
+  const failedStockIdSet = new Set<number>()
   const preparedUpserts: Array<{ stockId: number; stmt: D1PreparedStatement } | null> =
     new Array(currentBatch.length).fill(null)
 
-  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock, index) => {
-    try {
-      if (thinWatchlistStockIds.has(Number(stock.id))) {
+  if (thinWatchlistStockIds.size > 0) {
+    const thinStocks = currentBatch.filter((stock) => thinWatchlistStockIds.has(Number(stock.id)))
+    await runBounded(thinStocks, INDICATOR_BATCH_CONCURRENCY, async (stock) => {
+      try {
         await fetchAndStoreStockData(marketDb, env.KV, stock, env.FINMIND_TOKEN)
+      } catch (e) {
+        const stockId = Number(stock.id)
+        failedStockIds.push(stockId)
+        failedStockIdSet.add(stockId)
+        console.error(`[Queue] Failed ${stock.symbol}:`, e)
       }
+    })
+  }
 
-      const stmt = await prepareIndicatorUpsert(marketDb, stock.id)
+  // Batch per-stock AS_OF price reads in one D1 round-trip (same <=70 rows/stock as single reads,
+  // avoiding IN+window scan blowup while locking asOfDate=triggerTime for historical backfills).
+  const prefetchedPricesByStockId = new Map<number, IndicatorPriceRow[]>()
+  const priceReadTargets = currentBatch.filter((stock) => !failedStockIdSet.has(Number(stock.id)))
+  if (priceReadTargets.length > 0) {
+    try {
+      const readResults = await marketDb.batch<IndicatorPriceRow>(
+        priceReadTargets.map((stock) => buildIndicatorPriceReadStatement(marketDb, Number(stock.id), triggerTime)),
+      )
+      if (Array.isArray(readResults) && readResults.length === priceReadTargets.length) {
+        for (let i = 0; i < priceReadTargets.length; i++) {
+          const res = readResults[i]
+          if (res?.success === true && Array.isArray(res.results)) {
+            prefetchedPricesByStockId.set(Number(priceReadTargets[i].id), res.results)
+          }
+        }
+      }
+    } catch {
+      // Fall back to per-stock reads inside runBounded so a single-stock read error stays isolated.
+    }
+  }
+
+  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock, index) => {
+    const stockId = Number(stock.id)
+    if (failedStockIdSet.has(stockId)) return
+    try {
+      const stmt = await prepareIndicatorUpsert(
+        marketDb,
+        stock.id,
+        triggerTime,
+        prefetchedPricesByStockId.get(stockId),
+      )
       if (stmt) {
-        preparedUpserts[index] = { stockId: Number(stock.id), stmt }
+        preparedUpserts[index] = { stockId, stmt }
       }
       if (Number(stock.in_current_watchlist ?? 0) === 1) {
         watchlistNewsStocks.push({
@@ -5647,7 +5732,8 @@ export async function processUpdateBatch(
         })
       }
     } catch (e) {
-      failedStockIds.push(Number(stock.id))
+      failedStockIds.push(stockId)
+      failedStockIdSet.add(stockId)
       console.error(`[Queue] Failed ${stock.symbol}:`, e)
     }
   })

@@ -291,6 +291,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     )
     if (!c.req.query('force')) {
       const decision = await shouldRunScheduledTask({ task, kv: c.env.KV, checkAdHocClosure: true, alertEnv: c.env })
+      schedulerContext.policyReason = decision.reason
       if (!decision.shouldRun) {
         const summary = `skipped by scheduler policy: ${decision.reason}`
         await updateTicket('skipped', 'scheduler_http', summary)

@@ -22,6 +22,8 @@ SCHEMA = "r33-roster-isotonic-excess-v2"  # v1 named seven models
 # mean_z follows R33 literally; mean_z_restandardized rescales the composite to
 # unit cross-sectional dispersion each day (D9 compares the two on OOF).
 VARIANTS = ("mean_z", "mean_z_restandardized")
+PAVA_TIE_RULES = ("sequential_v0", "aggregate_v1")
+PAVA_TIE_RULE = "aggregate_v1"
 
 
 def canonical_json(value) -> str:
@@ -64,27 +66,14 @@ def pool_scores(ranks, available, *, variant, models):
     return score, z, uninformative
 
 
-def pava(x, y, w, *, min_block_weight=0.0):
-    """Weighted non-decreasing step fit; blocks are contiguous in sorted x.
-
-    A block lighter than min_block_weight is merged into its nearer-mean neighbour
-    until every block carries that much evidence; merging adjacent monotone blocks
-    keeps the fit monotone."""
+def _validate_pava_inputs(x, y, w):
     x, y, w = (np.asarray(v, dtype=float).reshape(-1) for v in (x, y, w))
     if not len(x) or not (len(x) == len(y) == len(w)) or not np.isfinite(np.r_[x, y, w]).all() or (w <= 0).any():
         raise ValueError("r33_calibration_input_invalid")
-    order = np.argsort(x, kind="stable")
-    blocks = []  # [sum_wy, sum_w, n, x_lo, x_hi]
-    for xi, yi, wi in zip(x[order], y[order], w[order]):
-        if blocks and blocks[-1][4] == xi:
-            last = blocks[-1]
-            last[0] += yi * wi; last[1] += wi; last[2] += 1
-        else:
-            blocks.append([yi * wi, wi, 1, xi, xi])
-        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
-            tail = blocks.pop()
-            head = blocks[-1]
-            head[0] += tail[0]; head[1] += tail[1]; head[2] += tail[2]; head[4] = tail[4]
+    return x, y, w
+
+
+def _merge_light_blocks(blocks, min_block_weight: float):
     while len(blocks) > 1 and min(b[1] for b in blocks) < min_block_weight:
         i = min(range(len(blocks)), key=lambda k: blocks[k][1])
         mean = blocks[i][0] / blocks[i][1]
@@ -94,6 +83,43 @@ def pava(x, y, w, *, min_block_weight=0.0):
         tail = blocks.pop(i)
         head = blocks[i - 1]
         head[0] += tail[0]; head[1] += tail[1]; head[2] += tail[2]; head[4] = tail[4]
+    return blocks
+
+
+def pava(x, y, w, *, min_block_weight=0.0, tie_rule: str = PAVA_TIE_RULE):
+    """Weighted non-decreasing step fit; blocks are contiguous in sorted x.
+
+    A block lighter than min_block_weight is merged into its nearer-mean neighbour
+    until every block carries that much evidence; merging adjacent monotone blocks
+    keeps the fit monotone."""
+    if tie_rule not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
+    x, y, w = _validate_pava_inputs(x, y, w)
+    order = np.argsort(x, kind="stable")
+    blocks = []  # [sum_wy, sum_w, n, x_lo, x_hi]
+    if tie_rule == "sequential_v0":
+        for xi, yi, wi in zip(x[order], y[order], w[order]):
+            if blocks and blocks[-1][4] == xi:
+                last = blocks[-1]
+                last[0] += yi * wi; last[1] += wi; last[2] += 1
+            else:
+                blocks.append([yi * wi, wi, 1, xi, xi])
+            while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+                tail = blocks.pop()
+                head = blocks[-1]
+                head[0] += tail[0]; head[1] += tail[1]; head[2] += tail[2]; head[4] = tail[4]
+    else:
+        xs = x[order]
+        ux, starts, counts = np.unique(xs, return_index=True, return_counts=True)
+        sw = np.add.reduceat(w[order], starts)
+        swy = np.add.reduceat(w[order] * y[order], starts)
+        for xi, wy_sum, w_sum, n in zip(ux, swy, sw, counts):
+            blocks.append([float(wy_sum), float(w_sum), int(n), xi, xi])
+            while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+                tail = blocks.pop()
+                head = blocks[-1]
+                head[0] += tail[0]; head[1] += tail[1]; head[2] += tail[2]; head[4] = tail[4]
+    _merge_light_blocks(blocks, min_block_weight)
     return [dict(score_lo=float(b[3]), score_hi=float(b[4]), mean_excess=float(b[0] / b[1]),
                  weight=float(b[1]), n=int(b[2])) for b in blocks]
 

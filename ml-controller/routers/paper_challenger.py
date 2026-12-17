@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
@@ -29,7 +30,8 @@ def _default_generated_at(run_date: str | None) -> str:
 
 @router.post("/postmarket_report")
 async def build_postmarket_report(req: PaperChallengerPostmarketRequest) -> dict[str, Any]:
-    return build_paper_challenger_postmarket_report(
+    return await asyncio.to_thread(
+        build_paper_challenger_postmarket_report,
         candidates=req.candidates,
         baseline_metrics_by_candidate=req.baseline_metrics_by_candidate,
         challenger_metrics_by_candidate=req.challenger_metrics_by_candidate,

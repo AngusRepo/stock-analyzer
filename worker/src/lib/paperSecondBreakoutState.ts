@@ -1,4 +1,5 @@
-import { SECOND_BREAKOUT_POLICY, recoveryDeadline, type SecondBreakoutEvidence } from './paperSecondBreakout'
+import { SECOND_BREAKOUT_POLICY, SECOND_WAITING_DEADLINE_POLICY, recoveryDeadline, type SecondBreakoutEvidence } from './paperSecondBreakout'
+import type { SwingEntryDecision } from './paperSwingPolicy'
 export async function readSecondBreakout(db:D1Database,account:number,date:string,symbol:string):Promise<SecondBreakoutEvidence|null> {
   const row=await db.prepare('SELECT evidence_json FROM paper_second_breakout_state_v2 WHERE account_id=? AND trade_date=? AND symbol=? AND policy=?')
     .bind(account,date,symbol,SECOND_BREAKOUT_POLICY).first<{evidence_json:string}>()
@@ -12,7 +13,13 @@ export async function latchSecondBreakout(db:D1Database,account:number,date:stri
   if(!value.firstSignalMs)return value
   const statements=[db.prepare(`INSERT INTO paper_second_breakout_state_v2(account_id,trade_date,symbol,policy,first_signal_ms,evaluated_ms,status,evidence_json)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,trade_date,symbol,policy) DO UPDATE SET
-    evaluated_ms=excluded.evaluated_ms,status=excluded.status,evidence_json=excluded.evidence_json
+    evaluated_ms=excluded.evaluated_ms,status=excluded.status,
+    evidence_json=CASE
+      WHEN json_extract(paper_second_breakout_state_v2.evidence_json,'$.deadlineAuthorization') IS NOT NULL
+        AND json_extract(excluded.evidence_json,'$.deadlineAuthorization') IS NULL
+      THEN json_set(excluded.evidence_json,'$.deadlineAuthorization',json(json_extract(paper_second_breakout_state_v2.evidence_json,'$.deadlineAuthorization')))
+      ELSE excluded.evidence_json
+    END
     WHERE paper_second_breakout_state_v2.status!='passed'
     AND paper_second_breakout_state_v2.first_signal_ms=excluded.first_signal_ms
     AND paper_second_breakout_state_v2.evaluated_ms<=excluded.evaluated_ms`)
@@ -49,4 +56,43 @@ export async function authorizeLatchedSecondBreakout(db:D1Database,account:numbe
  */
 export function secondBreakoutLateAuthorizationOpen(saved:SecondBreakoutEvidence|null|undefined,today:string,nowMs:number,entryDeadlineMs:number|null):boolean {
   return saved?.status==='passed' && !saved.authorization && Boolean(saved.triggerMs) && nowMs<recoveryDeadline(today,saved.triggerMs!,entryDeadlineMs)
+}
+/**
+ * #603 Phase 1-B (#644): latch a one-shot deadline authorization onto a `weak_waiting` row,
+ * write-once (`json_extract(evidence_json,'$.deadlineAuthorization') IS NULL`), and verify by readback.
+ */
+export async function latchDeadlineAuthorization(
+  db: D1Database,
+  account: number,
+  date: string,
+  symbol: string,
+  authorization: SwingEntryDecision,
+): Promise<SecondBreakoutEvidence> {
+  if (authorization.action !== 'pass' || authorization.recoveryPolicy !== SECOND_WAITING_DEADLINE_POLICY
+    || !authorization.signalKey || !Number.isFinite(authorization.signalMs) || !Number.isFinite(authorization.submitUntilMs)) {
+    throw new Error('swing_deadline_authorization_invalid')
+  }
+  const current = await readSecondBreakout(db, account, date, symbol)
+  if (!current || current.status !== 'weak_waiting' || !Number.isFinite(current.firstSignalMs)) {
+    throw new Error('swing_deadline_authorization_state_mismatch')
+  }
+  const stored: SwingEntryDecision = { ...authorization }
+  delete stored.atrOnce
+  delete stored.quotePrice
+  delete stored.quoteObservedAtMs
+  const next: SecondBreakoutEvidence = { ...current, deadlineAuthorization: stored }
+  const result = await db.prepare(`UPDATE paper_second_breakout_state_v2 SET evidence_json=?
+    WHERE account_id=? AND trade_date=? AND symbol=? AND policy=? AND status='weak_waiting'
+    AND json_extract(evidence_json,'$.deadlineAuthorization') IS NULL`)
+    .bind(JSON.stringify(next), account, date, symbol, SECOND_BREAKOUT_POLICY).run()
+  if (!result.success) throw new Error('swing_second_breakout_write_failed')
+  const saved = await readSecondBreakout(db, account, date, symbol)
+  if (!saved || saved.firstSignalMs !== current.firstSignalMs || !saved.deadlineAuthorization
+    || saved.deadlineAuthorization.recoveryPolicy !== SECOND_WAITING_DEADLINE_POLICY
+    || saved.deadlineAuthorization.signalKey !== stored.signalKey
+    || saved.deadlineAuthorization.signalMs !== stored.signalMs
+    || saved.deadlineAuthorization.submitUntilMs !== stored.submitUntilMs) {
+    throw new Error('swing_deadline_authorization_latch_mismatch')
+  }
+  return saved
 }

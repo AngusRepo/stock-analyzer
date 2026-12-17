@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { Bindings, Variables } from '../types'
+import { requireAdminOrServiceToken } from '../lib/auth'
 import { eodExitSchedule, manifestTwWindow } from '../lib/schedulerManifestGovernance'
 
 export const scheduleReadRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -67,4 +68,8 @@ const schedule: ScheduleRow[] = [
   { task: 'optuna-queue', tw_time: 'every 6h', owner: 'gcp_scheduler', parameter_mode: 'queue', layer: 'meta policy', description: 'Bounded queue processor for Optuna items.' },
 ]
 
-scheduleReadRoutes.get('/api/cron/schedule', (c) => c.json({ schedule }))
+scheduleReadRoutes.get('/api/cron/schedule', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+  return c.json({ schedule })
+})

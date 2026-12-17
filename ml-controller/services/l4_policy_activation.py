@@ -29,13 +29,28 @@ from services.paired_nav_journal import digest
 SCHEMA = 'l4-policy-activation-v2'
 CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
+RISK_VALUE_SCHEMA = 'l4-policy-risk-value-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
+CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
+ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA,
-           CIRCUIT_SCALES_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
+           ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
+           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
+ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
+# Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
+# Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
+RISK_VALUE_EXPOSURE_LIGHTS = (
+    'portfolio.greenTargetExposure',
+    'portfolio.yellowTargetExposure',
+    'portfolio.orangeTargetExposure',
+    'portfolio.redTargetExposure',
+    'portfolio.blackTargetExposure',
+)
+RISK_VALUE_ALLOWED_FIELDS = frozenset(RISK_VALUE_EXPOSURE_LIGHTS)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
@@ -341,6 +356,68 @@ def risk_change_document(trading_config, risk_config, *, risk_fields, engineerin
     return activation, risk
 
 
+def _is_finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def apply_risk_value_changes(risk, risk_changes):
+    """Update existing whitelisted numeric trading:risk_config fields with strict from/range/monotonicity checks."""
+    if not isinstance(risk_changes, dict) or not risk_changes:
+        raise _fail('risk_value_changes')
+    result = deepcopy(risk)
+    for path, spec in risk_changes.items():
+        if not isinstance(path, str) or path not in RISK_VALUE_ALLOWED_FIELDS:
+            raise _fail('risk_value_field_not_allowed:' + str(path))
+        if not isinstance(spec, dict) or set(spec) != {'from', 'to'}:
+            raise _fail('risk_value_spec:' + path)
+        frm, to = spec['from'], spec['to']
+        if not _is_finite_number(frm):
+            raise _fail('risk_value_from_invalid:' + path)
+        if not _is_finite_number(to) or not (0 <= to <= 1):
+            raise _fail('risk_value_range:' + path)
+        if to == frm:
+            raise _fail('risk_value_noop:' + path)
+        section, _, key = path.partition('.')
+        target = result.get(section)
+        if not isinstance(target, dict) or key not in target:
+            raise _fail('risk_value_field_missing:' + path)
+        current = target[key]
+        if not _is_finite_number(current) or current != frm:
+            raise _fail('risk_value_from_mismatch:' + path)
+        target[key] = to
+    portfolio = result.get('portfolio')
+    if not isinstance(portfolio, dict):
+        raise _fail('risk_value_lights_incomplete')
+    lights = []
+    for path in RISK_VALUE_EXPOSURE_LIGHTS:
+        key = path.partition('.')[2]
+        val = portfolio.get(key, _ABSENT)
+        if val is _ABSENT or not _is_finite_number(val) or not (0 <= val <= 1):
+            raise _fail('risk_value_lights_incomplete:' + path)
+        lights.append(val)
+    if any(lights[i] < lights[i + 1] for i in range(len(lights) - 1)):
+        raise _fail('risk_value_monotonicity')
+    return result
+
+
+def risk_value_change_document(trading_config, risk_config, *, risk_changes, engineering_receipt_checksum,
+                               source_reference):
+    """Risk value-change activation: update whitelisted existing risk_config fields; trading_config and policy stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('risk_value_change_source_policy')
+    risk = apply_risk_value_changes(risk_config, risk_changes)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': RISK_VALUE_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'risk_config_changed_fields': deepcopy(risk_changes),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, risk
+
+
 def validate_fees_fields(fields):
     """{key: value} a fees link adds: known keys only; commissionDiscountFactor a number in (0, 1]
     (the Worker validateTradingConfig domain) and equal to strategy_ab.FEE_TERMS['discount_factor'].
@@ -430,6 +507,134 @@ def circuit_scales_change_document(trading_config, *, engineering_receipt_checks
     return activation, config
 
 
+def next_circuit_dead_fields_config(trading_config):
+    """Remove retired circuit.highVolReducedPosPct and (if still present) circuit.positionScales.lossStreak (board#134)."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('circuit_dead_fields_source_policy')
+    circuit = trading_config.get('circuit')
+    if not isinstance(circuit, dict):
+        raise _fail('circuit_dead_fields_source')
+    loss_guard = circuit.get('lossGuard')
+    if not isinstance(loss_guard, dict):
+        raise _fail('circuit_dead_fields_loss_guard_missing')
+    guard_scale = loss_guard.get('scale')
+    if isinstance(guard_scale, bool) or type(guard_scale) not in (int, float) or not math.isfinite(guard_scale) or not (0 < guard_scale <= 1):
+        raise _fail('circuit_dead_fields_loss_guard_scale_invalid')
+    scales = circuit.get('positionScales')
+    if not isinstance(scales, dict):
+        raise _fail('circuit_dead_fields_position_scales_missing')
+    max_pos = circuit.get('maxPositionPct')
+    high_vol_scale = scales.get('highVol')
+    if (isinstance(max_pos, bool) or type(max_pos) not in (int, float) or not math.isfinite(max_pos) or max_pos <= 0
+            or isinstance(high_vol_scale, bool) or type(high_vol_scale) not in (int, float)
+            or not math.isfinite(high_vol_scale) or not (0 < high_vol_scale <= 1)):
+        raise _fail('high_vol_owner_disagrees')
+    config = deepcopy(trading_config)
+    removed = []
+    if 'highVolReducedPosPct' in circuit:
+        reduced = circuit['highVolReducedPosPct']
+        if isinstance(reduced, bool) or type(reduced) not in (int, float) or not math.isfinite(reduced):
+            raise _fail('high_vol_owner_disagrees')
+        if max_pos * high_vol_scale != reduced:
+            raise _fail('high_vol_owner_disagrees')
+        del config['circuit']['highVolReducedPosPct']
+        removed.append('highVolReducedPosPct')
+    else:
+        raise _fail('circuit_dead_fields_nothing_to_remove' if 'lossStreak' not in scales else 'high_vol_reduced_pos_pct_missing')
+    if 'lossStreak' in scales:
+        streak_scale = scales['lossStreak']
+        if isinstance(streak_scale, bool) or type(streak_scale) not in (int, float) or streak_scale != guard_scale:
+            raise _fail('loss_streak_owner_disagrees')
+        del config['circuit']['positionScales']['lossStreak']
+        removed.append('positionScales.lossStreak')
+    removed = sorted(removed)
+    if not removed:
+        raise _fail('circuit_dead_fields_nothing_to_remove')
+    return config, removed
+
+
+def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    """Circuit dead-fields link v2: remove circuit.highVolReducedPosPct and optional positionScales.lossStreak."""
+    config, removed = next_circuit_dead_fields_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {'schema_version': CIRCUIT_DEAD_FIELDS_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'removed_circuit_paths': removed,
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_circuit_checksum': digest(trading_config.get('circuit')),
+        'next_circuit_checksum': digest(config['circuit']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
+def _adaptive_params_identity(adaptive_params):
+    """Project and normalize ml:adaptive_params identically to frozen_policy_identity + runtime_configuration_identity."""
+    from services.active8_paper_admission import runtime_configuration_identity
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    projected = project_adaptive_params_policy_identity(adaptive_params)
+    wrapped = {'native_execution_policy': {'frozen_kv': {'ml:adaptive_params': projected}}}
+    return runtime_configuration_identity(wrapped)['native_execution_policy']['frozen_kv']['ml:adaptive_params']
+
+
+def apply_adaptive_meta_change(adaptive_params, meta_changes):
+    """Update ONLY ml:adaptive_params.meta_layer.immutable_risk_boundaries to the exact code list (board#134/#676)."""
+    from services.adaptive import CANONICAL_IMMUTABLE_RISK_BOUNDARIES
+    if not isinstance(adaptive_params, dict):
+        raise _fail('adaptive_meta_source_invalid')
+    if not isinstance(meta_changes, dict) or set(meta_changes) != {ADAPTIVE_META_ALLOWED_PATH}:
+        raise _fail('adaptive_meta_path_not_allowed')
+    spec = meta_changes[ADAPTIVE_META_ALLOWED_PATH]
+    if not isinstance(spec, dict) or set(spec) != {'from', 'to'}:
+        raise _fail('adaptive_meta_change_spec_invalid')
+    frm, to = spec['from'], spec['to']
+    if (not isinstance(frm, list) or not all(isinstance(x, str) for x in frm)
+            or not isinstance(to, list) or not all(isinstance(x, str) for x in to)):
+        raise _fail('adaptive_meta_values_must_be_string_lists')
+    meta_layer = adaptive_params.get('meta_layer')
+    if not isinstance(meta_layer, dict) or 'immutable_risk_boundaries' not in meta_layer:
+        raise _fail('adaptive_meta_layer_missing')
+    current = meta_layer['immutable_risk_boundaries']
+    if current != frm:
+        raise _fail('adaptive_meta_from_mismatch')
+    canonical_to = list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES)
+    if to != canonical_to:
+        raise _fail('adaptive_meta_to_not_canonical_code')
+    if frm == to:
+        raise _fail('adaptive_meta_noop')
+    result = deepcopy(adaptive_params)
+    result['meta_layer']['immutable_risk_boundaries'] = deepcopy(to)
+    return result
+
+
+def adaptive_meta_change_document(trading_config, adaptive_params, *, adaptive_meta_changes,
+                                  engineering_receipt_checksum, source_reference):
+    """Adaptive meta_layer link: update ml:adaptive_params.meta_layer.immutable_risk_boundaries; trading/risk stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('adaptive_meta_change_source_policy')
+    next_adaptive = apply_adaptive_meta_change(adaptive_params, adaptive_meta_changes)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {
+        'schema_version': ADAPTIVE_META_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'adaptive_meta_changed_fields': deepcopy(adaptive_meta_changes),
+        'previous_policy_checksum': digest(l4),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_adaptive_params_checksum': digest(_adaptive_params_identity(adaptive_params)),
+        'next_adaptive_params_checksum': digest(_adaptive_params_identity(next_adaptive)),
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
+    return activation, next_adaptive
+
+
 def next_drawdown_halt_owner(trading_config, risk_config):
     """Move circuit.drawdownHalt from trading:config to trading:risk_config.portfolio.drawdownHalt."""
     l4 = trading_config.get('l4Distribution')
@@ -482,8 +687,21 @@ def declared_risk_fields(activation):
     """{'section.key': value} an activation sets in risk_config (the Worker effective view may change only there)."""
     if activation.get('schema_version') in (RISK_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
         return dict(activation.get('risk_config_added_fields') or {})
+    if activation.get('schema_version') == RISK_VALUE_SCHEMA:
+        changed = activation.get('risk_config_changed_fields') or {}
+        return {path: deepcopy(spec['to']) for path, spec in changed.items()
+                if isinstance(spec, dict) and 'to' in spec}
     if activation.get('schema_version') == SCHEMA:
         return dict(activation.get('risk_config_filled_fields') or {})
+    return {}
+
+
+def declared_adaptive_meta_fields(activation):
+    """{'meta_layer.immutable_risk_boundaries': [...]} an adaptive-meta link declares."""
+    if activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
+        changed = activation.get('adaptive_meta_changed_fields') or {}
+        return {path: deepcopy(spec['to']) for path, spec in changed.items()
+                if isinstance(spec, dict) and 'to' in spec}
     return {}
 
 
@@ -561,6 +779,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('risk_change')
         config = deepcopy(trading)
+    elif activation.get('schema_version') == RISK_VALUE_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('risk_value_change_source_policy')
+        next_risk = apply_risk_value_changes(risk, activation.get('risk_config_changed_fields'))
+        if (activation.get('previous_risk_config_checksum') != digest(risk)
+                or activation.get('next_risk_config_checksum') != digest(next_risk)
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('risk_value_change')
+        config = deepcopy(trading)
     elif activation.get('schema_version') == FEES_SCHEMA:
         l4 = trading.get('l4Distribution')
         if not isinstance(l4, dict) or l4.get('scope') != 'paper':
@@ -579,6 +807,26 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('circuit_scales_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
+    elif activation.get('schema_version') == CIRCUIT_DEAD_FIELDS_SCHEMA:
+        config, removed = next_circuit_dead_fields_config(trading)
+        if (activation.get('removed_circuit_paths') != removed
+                or activation.get('previous_circuit_checksum') != digest(trading.get('circuit'))
+                or activation.get('next_circuit_checksum') != digest(config['circuit'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('circuit_dead_fields_change')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
+    elif activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('adaptive_meta_change_source_policy')
+        adaptive = state.get('adaptive_params')
+        next_adaptive = apply_adaptive_meta_change(adaptive, activation.get('adaptive_meta_changed_fields'))
+        if (activation.get('previous_adaptive_params_checksum') != digest(_adaptive_params_identity(adaptive))
+                or activation.get('next_adaptive_params_checksum') != digest(_adaptive_params_identity(next_adaptive))
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('adaptive_meta_change')
+        config, next_risk = deepcopy(trading), deepcopy(risk)
+        state['_next_adaptive_params'] = next_adaptive
     elif activation.get('schema_version') == DRAWDOWN_HALT_MOVE_SCHEMA:
         config, next_risk, value = next_drawdown_halt_owner(trading, risk)
         if (activation.get('moved_value') != value
@@ -605,8 +853,12 @@ def validate_activation_chain(before, after, chain):
     fail = lambda: RuntimeError('l4_execution_policy_activation_invalid')
     if not isinstance(chain, list) or not chain or not all(isinstance(a, dict) for a in chain):
         raise fail()
-    state = {'trading_config': before['trading_config'], 'risk_config': before['risk_config']}
+    before_adaptive = ((before.get('native_execution_policy') or {}).get('frozen_kv') or {}).get('ml:adaptive_params')
+    after_adaptive = ((after.get('native_execution_policy') or {}).get('frozen_kv') or {}).get('ml:adaptive_params')
+    state = {'trading_config': before['trading_config'], 'risk_config': before['risk_config'],
+             'adaptive_params': deepcopy(before_adaptive)}
     seen_v3_by_id, seen_v3_by_digest = {}, {}
+    adaptive_touched = False
 
     def _track_v3_arms(trading):
         l4 = trading.get('l4Distribution')
@@ -624,18 +876,26 @@ def validate_activation_chain(before, after, chain):
         _track_v3_arms(state['trading_config'])
         for activation in chain:
             trading, risk = expected_configuration(state, activation)
+            next_adaptive = state.pop('_next_adaptive_params', state['adaptive_params'])
+            if activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
+                adaptive_touched = True
             _track_v3_arms(trading)
-            state = {'trading_config': trading, 'risk_config': risk}
+            state = {'trading_config': trading, 'risk_config': risk, 'adaptive_params': next_adaptive}
     except (KeyError, TypeError, ValueError):
         raise fail()
     if (digest(after['trading_config']) != digest(state['trading_config'])
             or digest(after['risk_config']) != digest(state['risk_config'])):
         raise fail()
+    if adaptive_touched:
+        if digest(_adaptive_params_identity(after_adaptive)) != digest(_adaptive_params_identity(state['adaptive_params'])):
+            raise fail()
     for flag in LIVE_FLAGS:
         if str(after['native_execution_policy']['variables'].get(flag, '')).lower() not in ('0', 'false', 'off', 'disabled'):
             raise fail()
     after['trading_config'] = deepcopy(before['trading_config'])
     after['risk_config'] = deepcopy(before['risk_config'])
+    if adaptive_touched:
+        after['native_execution_policy']['frozen_kv']['ml:adaptive_params'] = deepcopy(before_adaptive)
 
 
 def manifest_chain(manifest):
@@ -678,31 +938,69 @@ def with_policy_activations(manifest, behavior, *, chain, keys):
 
 def policy_grants(source_grant, packets):
     """P1..Pn: grant k = the S grant with packet k's configuration, naming the chain prefix 1..k."""
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
     grants = []
+    current_adaptive_identity = None
     for count, packet in enumerate(packets, 1):
         grant = deepcopy(source_grant)
         grant['configuration']['trading_config'] = deepcopy(packet['next_merged_config'])
         grant['configuration']['risk_config'] = deepcopy(packet['next_risk_config'])
+        if 'next_adaptive_identity' in packet:
+            current_adaptive_identity = deepcopy(packet['next_adaptive_identity'])
+        elif 'next_adaptive_params' in packet:
+            current_adaptive_identity = project_adaptive_params_policy_identity(packet['next_adaptive_params'])
+        if current_adaptive_identity is not None:
+            grant['configuration'].setdefault('native_execution_policy', {}).setdefault('frozen_kv', {})['ml:adaptive_params'] = deepcopy(current_adaptive_identity)
         grant['approved_l4_execution_policy_change'] = {
             'activation_checksums': [digest(p['activation']) for p in packets[:count]]}
         grant['approval_checksum'] = digest({k: v for k, v in grant.items() if k != 'approval_checksum'})
         grants.append(grant)
+    require_distinct_grant_identities(source_grant, grants)
     return grants
 
 
-KV_KEYS = ('trading:config', 'trading:risk_config')
+def require_distinct_grant_identities(source_grant, grants):
+    """S and P1..Pn must each have their own runtime identity.
+
+    verify_active_approval finds the live step by runtime identity, so a packet that leaves the
+    identity unchanged is a no-op step. Checked where grants are built and again wherever a grants
+    file is staged or activated, so a hand-made or pre-check file cannot stage an ambiguous chain.
+    """
+    from services.active8_paper_admission import runtime_configuration_identity
+    identities = [digest(runtime_configuration_identity(g['configuration'])) for g in (source_grant, *grants)]
+    if len(set(identities)) != len(identities):
+        raise _fail('policy_grant_identity_not_distinct')
+
+
+KV_KEYS = ('trading:config', 'trading:risk_config', 'ml:adaptive_params')
 
 
 def chain_states(chain):
     """Raw KV values at S (0) and after each packet (1..n); packets must link end to start."""
     first = chain[0]
-    states = [{'trading:config': first['rollback_config'], 'trading:risk_config': first['rollback_risk_config']}]
+    adaptive_packets = [p for p in chain if 'ml:adaptive_params' in p.get('write_order', ()) or 'rollback_adaptive_params' in p]
+    track_adaptive = bool(adaptive_packets)
+    initial_state = {'trading:config': first['rollback_config'], 'trading:risk_config': first['rollback_risk_config']}
+    if track_adaptive:
+        if 'rollback_adaptive_params' not in adaptive_packets[0]:
+            raise _fail('chain_not_linked')
+        initial_state['ml:adaptive_params'] = adaptive_packets[0]['rollback_adaptive_params']
+    states = [initial_state]
     for packet in chain:
         if (packet['rollback_config'] != states[-1]['trading:config']
                 or packet['rollback_risk_config'] != states[-1]['trading:risk_config']
                 or set(packet['write_order']) - set(KV_KEYS) or set(packet['rollback_order']) != set(packet['write_order'])):
             raise _fail('chain_not_linked')
-        states.append({'trading:config': packet['next_config'], 'trading:risk_config': packet['next_risk_config']})
+        next_state = {'trading:config': packet['next_config'], 'trading:risk_config': packet['next_risk_config']}
+        if track_adaptive:
+            if 'ml:adaptive_params' in packet.get('write_order', ()) or 'rollback_adaptive_params' in packet:
+                if ('rollback_adaptive_params' not in packet or 'next_adaptive_params' not in packet
+                        or packet['rollback_adaptive_params'] != states[-1]['ml:adaptive_params']):
+                    raise _fail('chain_not_linked')
+                next_state['ml:adaptive_params'] = packet['next_adaptive_params']
+            else:
+                next_state['ml:adaptive_params'] = states[-1]['ml:adaptive_params']
+        states.append(next_state)
     return states
 
 
@@ -713,9 +1011,10 @@ def step_writes(chain, current, target):
     backward steps its rollback order; any other KV value is drift.
     """
     states = chain_states(chain)
+    active_keys = tuple(states[0].keys())
     if type(target) is not int or not 0 <= target < len(states):
         raise _fail('step_target')
-    if all(current[key] == states[target][key] for key in KV_KEYS):
+    if all(current[key] == states[target][key] for key in active_keys):
         return target, []
     for start, packet, order in ((target - 1, chain[target - 1] if target > 0 else None, 'write_order'),
                                  (target + 1, chain[target] if target + 1 < len(states) else None, 'rollback_order')):
@@ -725,7 +1024,7 @@ def step_writes(chain, current, target):
                   if states[start][key] != states[target][key]]
         state = dict(states[start])
         for done in range(len(writes)):
-            if all(current[key] == state[key] for key in KV_KEYS):
+            if all(current[key] == state[key] for key in active_keys):
                 return start, writes[done:]
             key, _, value = writes[done]
             state[key] = value

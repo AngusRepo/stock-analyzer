@@ -21,6 +21,7 @@ import { listLinUcbRewardSourceRows, listLinUcbRewardSourceRowsAcrossDomains } f
 import { listAdaptiveMetaPolicyReplayRowsAcrossDomains } from './adaptiveMetaPolicyReplayRunner'
 import { META_SHADOW_COLD_MARK_LIMIT, hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDecisions'
 import { PREDICTION_COLD_STATS_COLUMNS } from './retentionPredictionColdStats'
+import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import type { Bindings } from '../types'
 
 const BUSINESS_DATE = '2026-12-02'
@@ -63,6 +64,7 @@ async function fixture(drained: boolean) {
   const sql = new DatabaseSync(':memory:')
   sql.exec(readFileSync('domain-schemas/learning.sql', 'utf8'))
   sql.exec(readFileSync('domain-schemas/ops.sql', 'utf8'))
+  seedOpsRetentionDefaults(sql)
   sql.prepare(`UPDATE data_retention_policies SET hot_retention_days=120, cold_retention_days=3650,
     archive_store='r2', action='archive_delete', hard_reference_protected=1, status='active'
     WHERE policy_id='learning_lineage_v1'`).run()
@@ -248,8 +250,7 @@ test('UI reads (dashboard model signals, stock latest predictions) match before 
     }
   }
   const stocksRoute = readFileSync('src/routes/stocks.ts', 'utf8')
-  assert.match(stocksRoute, /readDailyRecommendationPredictions\(\s*c\.env, databaseForDataDomain\(c\.env, 'learning'\), recRow\.date, \[id\]/)
-  assert.match(stocksRoute, /predictions_status: predictionsStatus/)
+  assert.doesNotMatch(stocksRoute, /ai-summary/, 'retired unauthenticated /ai-summary route must not return to stocks.ts')
 })
 
 test('price-horizon candidate dates and stock ids keep archived ensemble predictions', async () => {

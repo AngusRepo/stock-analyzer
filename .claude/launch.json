@@ -7,6 +7,12 @@
       "runtimeArgs": ["run", "dev"],
       "port": 5173,
       "cwd": "frontend"
+    },
+    {
+      "name": "verify-ui",
+      "runtimeExecutable": "python3.12",
+      "runtimeArgs": ["scripts/verify_ui/verify_ui.py", "serve"],
+      "port": 5197
     }
   ]
 }

@@ -1254,6 +1254,16 @@ async function handleSchedulerCallback(c: any) {
           businessDate: callbackRunDate, runId: callbackRunId, l1EmptyReason: body.l1_empty_reason,
         })
       }
+      if (body.status === 'success' && body.l4_held_risk_load != null) {
+        // board#673: held-risk D1 read fell back to the sealed capture; one alert per day.
+        try {
+          const { sendL4HeldRiskLoadAlertIfNeeded } = await import('../lib/l4HeldRiskLoadAlert')
+          await sendL4HeldRiskLoadAlertIfNeeded(c.env, callbackRunDate, body.l4_held_risk_load)
+        } catch (error) {
+          console.warn('[adminControlRoutes] l4_held_risk_load alert failed (non-fatal):',
+            error instanceof Error ? error.name : typeof error)
+        }
+      }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'
       const stage = await databaseForDataDomain(c.env, 'ops').prepare(`
@@ -1370,6 +1380,14 @@ async function handleSchedulerCallback(c: any) {
       summary: `awaiting_premarket l3_sealed=true cloud_compute_stopped=true run_id=${callbackRunId}`,
       duration_ms: 0, run_id: callbackRunId, run_date: callbackRunDate,
     })
+  }
+  if (
+    body.task === 'pipeline'
+    && body.sequence_adj_open_null
+    && (body.status === 'success' || body.status === 'triggered')
+  ) {
+    const { notifySequenceAdjOpenNullIfNeeded } = await import('../lib/sequenceAdjOpenNullAlert')
+    await notifySequenceAdjOpenNullIfNeeded(c.env, body.sequence_adj_open_null, callbackRunDate)
   }
   if (body.task === 'finlab-v4-backfill' && ['success', 'error', 'skipped'].includes(String(body.status)) && callbackRunDate) {
     const dispatchAttempt = Number(

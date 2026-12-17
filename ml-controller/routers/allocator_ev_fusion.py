@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -204,132 +205,139 @@ def _registry_record(
     }
 
 
+_ALLOCATOR_EV_FUSION_LOCK = asyncio.Lock()
+_ALLOCATOR_EV_BACKFILL_LOCK = asyncio.Lock()
+
+
 @router.post("/refresh")
 async def refresh_allocator_ev_fusion_artifact(req: AllocatorEvFusionRefreshReq) -> dict[str, Any]:
     """Build and persist a research candidate; Active8 OOF lifecycle owns promotion."""
 
-    from services.trading_config_loader import load_merged_trading_config_with_contract
-    if load_merged_trading_config_with_contract().config.get('l4Distribution') is not None:
-        raise HTTPException(status_code=410,detail='legacy_ev_refresh_retired_use_l4_distribution')
-    if req.promote:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": DIRECT_REFRESH_PROMOTION_DETAIL,
-                "promotion_owner": DIRECT_REFRESH_PROMOTION_OWNER,
-                "promotion_endpoint": DIRECT_REFRESH_PROMOTION_ENDPOINT,
-            },
-        )
-    defaults = _defaults_for_cadence(req.cadence)
-    lookback_days = req.lookback_days or defaults["lookback_days"]
-    min_samples = req.min_samples or defaults["min_samples"]
-    min_dates = req.min_dates or defaults["min_dates"]
-    row_limit = req.limit or (20000 if req.evidence_mode == "purged_oof" else 6000)
-    cohort_id: str | None = None
-    generation_mode = "native"
-    if req.evidence_mode == "purged_oof":
-        cohort_id = str(req.cohort_id or "").strip() or _latest_ready_oof_cohort()
-        if not req.end_date:
+    def _run_refresh_sync() -> dict[str, Any]:
+        from services.trading_config_loader import load_merged_trading_config_with_contract
+        if load_merged_trading_config_with_contract().config.get('l4Distribution') is not None:
+            raise HTTPException(status_code=410,detail='legacy_ev_refresh_retired_use_l4_distribution')
+        if req.promote:
             raise HTTPException(
-                status_code=422,
-                detail="purged_oof_requires_knowledge_cutoff_end_date",
+                status_code=409,
+                detail={
+                    "code": DIRECT_REFRESH_PROMOTION_DETAIL,
+                    "promotion_owner": DIRECT_REFRESH_PROMOTION_OWNER,
+                    "promotion_endpoint": DIRECT_REFRESH_PROMOTION_ENDPOINT,
+                },
             )
-        try:
-            rows = load_allocator_ev_fusion_oof_training_rows(
-                LEARNING_D1_CLIENT.query,
-                cohort_id=cohort_id,
-                knowledge_cutoff_date=req.end_date,
-                limit=row_limit,
-                bucket=_get_oof_bucket(),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        generation_mode = "purged_oof"
-        end_date = max(
-            str(row.get("prediction_date") or row.get("snapshot_date") or "")[:10]
-            for row in rows
-        )
-        knowledge_cutoff_date = req.end_date
-    else:
-        end_date = _latest_mature_feature_date(req.end_date)
-        knowledge_cutoff_date = req.end_date or end_date
-        rows = load_allocator_ev_fusion_training_rows(
-            LEARNING_D1_CLIENT.query,
-            core_query_fn=CORE_D1_CLIENT.query,
-            end_date=end_date,
-            lookback_days=lookback_days,
-            limit=row_limit,
-            knowledge_cutoff_date=knowledge_cutoff_date,
-        )
-    if not rows:
-        raise HTTPException(
-            status_code=409,
-            detail=f"allocator_ev_fusion_{req.evidence_mode}_training_rows_empty",
-        )
-    result = build_allocator_ev_fusion_artifact_from_rows(
-        rows,
-        trained_until=end_date,
-        lookback_days=lookback_days,
-        min_samples=min_samples,
-        min_dates=min_dates,
-        knowledge_cutoff_date=knowledge_cutoff_date,
-        generation_mode=generation_mode,
-        cohort_id=cohort_id,
-        search_trial_count=req.search_trial_count,
-        multiple_testing_evidence=req.multiple_testing_evidence,
-        benchmark_panel_id=req.benchmark_panel_id,
-    )
-    artifact = result.get("artifact") if isinstance(result, dict) else None
-    validation = result.get("validation_packet") if isinstance(result, dict) else None
-    decision = str((validation or {}).get("decision") or "").upper()
-    registry_error: str | None = None
-    if isinstance(artifact, dict) and not req.dry_run:
-        try:
-            upsert_artifact_record(
-                _registry_record(
-                    artifact=artifact,
-                    validation=validation if isinstance(validation, dict) else {},
-                    cadence=req.cadence,
-                    end_date=end_date,
-                    lookback_days=lookback_days,
-                    rows_loaded=len(rows),
+        defaults = _defaults_for_cadence(req.cadence)
+        lookback_days = req.lookback_days or defaults["lookback_days"]
+        min_samples = req.min_samples or defaults["min_samples"]
+        min_dates = req.min_dates or defaults["min_dates"]
+        row_limit = req.limit or (20000 if req.evidence_mode == "purged_oof" else 6000)
+        cohort_id: str | None = None
+        generation_mode = "native"
+        if req.evidence_mode == "purged_oof":
+            cohort_id = str(req.cohort_id or "").strip() or _latest_ready_oof_cohort()
+            if not req.end_date:
+                raise HTTPException(
+                    status_code=422,
+                    detail="purged_oof_requires_knowledge_cutoff_end_date",
                 )
+            try:
+                rows = load_allocator_ev_fusion_oof_training_rows(
+                    LEARNING_D1_CLIENT.query,
+                    cohort_id=cohort_id,
+                    knowledge_cutoff_date=req.end_date,
+                    limit=row_limit,
+                    bucket=_get_oof_bucket(),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            generation_mode = "purged_oof"
+            end_date = max(
+                str(row.get("prediction_date") or row.get("snapshot_date") or "")[:10]
+                for row in rows
             )
-        except Exception as exc:  # noqa: BLE001 - surface candidate registry persistence failure.
-            registry_error = str(exc)
+            knowledge_cutoff_date = req.end_date
+        else:
+            end_date = _latest_mature_feature_date(req.end_date)
+            knowledge_cutoff_date = req.end_date or end_date
+            rows = load_allocator_ev_fusion_training_rows(
+                LEARNING_D1_CLIENT.query,
+                core_query_fn=CORE_D1_CLIENT.query,
+                end_date=end_date,
+                lookback_days=lookback_days,
+                limit=row_limit,
+                knowledge_cutoff_date=knowledge_cutoff_date,
+            )
+        if not rows:
+            raise HTTPException(
+                status_code=409,
+                detail=f"allocator_ev_fusion_{req.evidence_mode}_training_rows_empty",
+            )
+        result = build_allocator_ev_fusion_artifact_from_rows(
+            rows,
+            trained_until=end_date,
+            lookback_days=lookback_days,
+            min_samples=min_samples,
+            min_dates=min_dates,
+            knowledge_cutoff_date=knowledge_cutoff_date,
+            generation_mode=generation_mode,
+            cohort_id=cohort_id,
+            search_trial_count=req.search_trial_count,
+            multiple_testing_evidence=req.multiple_testing_evidence,
+            benchmark_panel_id=req.benchmark_panel_id,
+        )
+        artifact = result.get("artifact") if isinstance(result, dict) else None
+        validation = result.get("validation_packet") if isinstance(result, dict) else None
+        decision = str((validation or {}).get("decision") or "").upper()
+        registry_error: str | None = None
+        if isinstance(artifact, dict) and not req.dry_run:
+            try:
+                upsert_artifact_record(
+                    _registry_record(
+                        artifact=artifact,
+                        validation=validation if isinstance(validation, dict) else {},
+                        cadence=req.cadence,
+                        end_date=end_date,
+                        lookback_days=lookback_days,
+                        rows_loaded=len(rows),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - surface candidate registry persistence failure.
+                registry_error = str(exc)
 
-    status = "validated" if decision == "PASS" else "failed_validation"
+        status = "validated" if decision == "PASS" else "failed_validation"
 
-    return {
-        **result,
-        "status": status,
-        "cadence": req.cadence,
-        "evidence_mode": req.evidence_mode,
-        "cohort_id": cohort_id,
-        "end_date": end_date,
-        "lookback_days": lookback_days,
-        "min_samples": min_samples,
-        "min_dates": min_dates,
-        "row_limit": row_limit,
-        "rows_loaded": len(rows),
-        "promoted": False,
-        "existing_champion_preserved": True,
-        "registry_error": registry_error,
-        "production_mutation_allowed": False,
-        "promotion_owner": DIRECT_REFRESH_PROMOTION_OWNER,
-        "promotion_endpoint": DIRECT_REFRESH_PROMOTION_ENDPOINT,
-        "summary": (
-            f"allocator_ev_fusion_refresh status={status} cadence={req.cadence} "
-            f"evidence_mode={req.evidence_mode} cohort_id={cohort_id or 'none'} "
-            f"end_date={end_date} model_version={(artifact or {}).get('model_version', 'unknown')} "
-            f"decision={decision or 'UNKNOWN'} tier={(artifact or {}).get('promotion_tier', 'unknown')} "
-            "mode=candidate_research_only"
-        ),
-    }
+        return {
+            **result,
+            "status": status,
+            "cadence": req.cadence,
+            "evidence_mode": req.evidence_mode,
+            "cohort_id": cohort_id,
+            "end_date": end_date,
+            "lookback_days": lookback_days,
+            "min_samples": min_samples,
+            "min_dates": min_dates,
+            "row_limit": row_limit,
+            "rows_loaded": len(rows),
+            "promoted": False,
+            "existing_champion_preserved": True,
+            "registry_error": registry_error,
+            "production_mutation_allowed": False,
+            "promotion_owner": DIRECT_REFRESH_PROMOTION_OWNER,
+            "promotion_endpoint": DIRECT_REFRESH_PROMOTION_ENDPOINT,
+            "summary": (
+                f"allocator_ev_fusion_refresh status={status} cadence={req.cadence} "
+                f"evidence_mode={req.evidence_mode} cohort_id={cohort_id or 'none'} "
+                f"end_date={end_date} model_version={(artifact or {}).get('model_version', 'unknown')} "
+                f"decision={decision or 'UNKNOWN'} tier={(artifact or {}).get('promotion_tier', 'unknown')} "
+                "mode=candidate_research_only"
+            ),
+        }
+
+    async with _ALLOCATOR_EV_FUSION_LOCK:
+        return await asyncio.to_thread(_run_refresh_sync)
 
 
-@router.post("/feature_snapshots/backfill")
-async def backfill_allocator_ev_feature_snapshots_route(req: AllocatorEvFeatureSnapshotBackfillReq) -> dict[str, Any]:
+def _backfill_allocator_ev_feature_snapshots_sync(req: AllocatorEvFeatureSnapshotBackfillReq) -> dict[str, Any]:
     """Build no-leakage day-t L0-L4 feature snapshots for Fusion training.
 
     This route writes an independent training snapshot table only. It never
@@ -403,3 +411,14 @@ async def backfill_allocator_ev_feature_snapshots_route(req: AllocatorEvFeatureS
             f"{json.dumps(result.get('skip_reasons') or {}, separators=(',', ':'))}"
         ),
     }
+
+
+@router.post("/feature_snapshots/backfill")
+async def backfill_allocator_ev_feature_snapshots_route(req: AllocatorEvFeatureSnapshotBackfillReq) -> dict[str, Any]:
+    """Build no-leakage day-t L0-L4 feature snapshots for Fusion training.
+
+    This route writes an independent training snapshot table only. It never
+    mutates historical daily_recommendations rows.
+    """
+    async with _ALLOCATOR_EV_BACKFILL_LOCK:
+        return await asyncio.to_thread(_backfill_allocator_ev_feature_snapshots_sync, req)

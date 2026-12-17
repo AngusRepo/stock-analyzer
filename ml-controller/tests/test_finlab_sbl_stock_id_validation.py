@@ -44,6 +44,9 @@ def _load_backfill_tool():
     # CR r1 mandatory #1: name starting with digits (real 12/11 header)
     ("6741 91APP*-KY", ("6741", True)),
     ("8454 85度C-KY", ("8454", True)),
+    # CR r2 S3: full-width space (U+3000) and NBSP (U+00A0)
+    ("2330\u3000台積電", ("2330", True)),
+    ("6741\u00a091APP*-KY", ("6741", True)),
 ])
 def test_parse_canonical_wide_stock_id_valid_and_name_stripped(raw, expected):
     assert parse_canonical_wide_stock_id(raw, field="security_lending_sell_balance") == expected
@@ -107,13 +110,17 @@ def test_build_chip_rows_1211_real_header_shape_and_1012_nan_column_isolate_with
     }).write_parquet(chip_dir / "foreign_net.parquet")
 
     # 12/11 security_lending_sell_balance: clean + '{code} {name}' (incl. 6741 91APP*-KY) + 10/12-style 'nan'
-    pl.DataFrame({
+    # Include 19 valid non-empty columns + 1 'nan' = 1/20 = 5.0% (within Wei AQ 5% isolation threshold)
+    sbl_cols: dict[str, list[float | str]] = {
         "date": ["2026-12-11"],
         "00400A 主動國泰動能高息": [3000.0],
         "2330 台積電": [15000.0],
         "6741 91APP*-KY": [4200.0],
         "nan": [16_000_000_000.0],
-    }).write_parquet(chip_dir / "security_lending_sell_balance.parquet")
+    }
+    for code in range(1101, 1117):
+        sbl_cols[str(code)] = [100.0]
+    pl.DataFrame(sbl_cols).write_parquet(chip_dir / "security_lending_sell_balance.parquet")
 
     pl.DataFrame({
         "date": ["2026-12-11"],
@@ -131,7 +138,8 @@ def test_build_chip_rows_1211_real_header_shape_and_1012_nan_column_isolate_with
         end_date="2026-12-11",
     )
     by_id = {r["stock_id"]: r for r in rows}
-    assert set(by_id) == {"00400A", "2330", "6741", "上市融資交易張數"}
+    expected_ids = {"00400A", "2330", "6741", "上市融資交易張數"} | {str(c) for c in range(1101, 1117)}
+    assert set(by_id) == expected_ids
     assert "nan" not in by_id
     assert by_id["6741"]["foreign_net"] == 800.0
     assert by_id["6741"]["security_lending_sell_balance"] == 4200.0
@@ -214,16 +222,16 @@ def test_backfill_materialize_specs_real_wiring_normalizes_isolates_and_blocks_c
     monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
     monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
 
-    # Case A: 12/11 named headers (incl. 6741 91APP*-KY) + 10/12 'nan' column -> MUST NOT block lane!
-    frame_ok = pd.DataFrame(
-        {
-            "00400A 主動國泰動能高息": [250.0],
-            "6741 91APP*-KY": [4200.0],
-            "2330": [500.0],
-            "nan": [16_000_000_000.0],
-        },
-        index=pd.to_datetime(["2026-12-11"]),
-    )
+    # Case A: 12/11 named headers (incl. 6741 91APP*-KY) + 10/12 'nan' column (1/20 = 5.0% <= 5%) -> MUST NOT block lane!
+    frame_ok_data: dict[str, list[float]] = {
+        "00400A 主動國泰動能高息": [250.0],
+        "6741 91APP*-KY": [4200.0],
+        "2330": [500.0],
+        "nan": [16_000_000_000.0],
+    }
+    for code in range(1101, 1117):
+        frame_ok_data[str(code)] = [100.0]
+    frame_ok = pd.DataFrame(frame_ok_data, index=pd.to_datetime(["2026-12-11"]))
 
     class SourceOk:
         def get(self, key: str):
@@ -240,10 +248,10 @@ def test_backfill_materialize_specs_real_wiring_normalizes_isolates_and_blocks_c
         source_end_date="2026-12-11",
         count_stockvision=False,
     )
-    assert blockers_ok == [], "12/11 headers and 10/12 'nan' column must NOT block chip_diversity lane"
+    assert blockers_ok == [], "12/11 headers and 10/12 'nan' column (<=5%) must NOT block chip_diversity lane"
     written = pl.read_parquet(run_ok / "raw" / "chip_diversity" / "security_lending_sell_balance.parquet")
     written_cols = {c for c in written.columns if c != "date"}
-    assert written_cols == {"00400A", "2330", "6741"}
+    assert written_cols == ({"00400A", "2330", "6741"} | {str(c) for c in range(1101, 1117)})
     rep = [r for r in reports_ok if r["field"] == "security_lending_sell_balance"][0]
     meta = json.loads(rep["metadata_json"]) if isinstance(rep.get("metadata_json"), str) else (rep.get("metadata") or {})
     assert meta["normalized_stock_id_headers"]["count"] == 2
@@ -288,13 +296,16 @@ def test_write_chip_pit_window_normalizes_headers_and_fails_soft_on_conflict(tmp
     tool = _load_backfill_tool()
     monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
 
+    pit_data: dict[str, list[float]] = {
+        "6741 91APP*-KY": [1200.0],
+        "00400A 主動國泰動能高息": [300.0],
+        "nan": [16_000_000_000.0],
+    }
+    for code in range(1101, 1118):
+        pit_data[str(code)] = [100.0]
     frames = {
         "security_lending_sell_balance": pd.DataFrame(
-            {
-                "6741 91APP*-KY": [1200.0],
-                "00400A 主動國泰動能高息": [300.0],
-                "nan": [16_000_000_000.0],
-            },
+            pit_data,
             index=pd.to_datetime(["2026-12-11"]),
         )
     }
@@ -309,7 +320,9 @@ def test_write_chip_pit_window_normalizes_headers_and_fails_soft_on_conflict(tmp
     )
     assert errors == []
     pit_df = pl.read_parquet(tmp_path / "pit-ok" / "raw" / "chip_pit_window" / "security_lending_sell_balance.parquet")
-    assert {c for c in pit_df.columns if c not in ("date", "__index_level_0__")} == {"00400A", "6741"}
+    assert {c for c in pit_df.columns if c not in ("date", "__index_level_0__")} == (
+        {"00400A", "6741"} | {str(c) for c in range(1101, 1118)}
+    )
 
     # Conflict in PIT window must fail soft (chip_pit_window_failed), never raise!
     conflict_frames = {
@@ -329,3 +342,194 @@ def test_write_chip_pit_window_normalizes_headers_and_fails_soft_on_conflict(tmp
     )
     assert len(conflict_errors) == 1
     assert conflict_errors[0]["step"] == "write_window"
+
+
+def test_wei_aq_5pct_isolation_ratio_gate_exact_exceed_and_all_invalid(tmp_path: Path, monkeypatch):
+    """Wei 2026-12-17 AQ: exact 5% isolates without blocking; 5%+1 col and 100% invalid fail-closed & block lane."""
+    from services.finlab_canonical_materializer import stock_id_max_isolated_ratio
+
+    tool = _load_backfill_tool()
+    monkeypatch.delenv("FINLAB_STOCK_ID_MAX_ISOLATED_RATIO", raising=False)
+    assert stock_id_max_isolated_ratio() == pytest.approx(0.05)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: alerts.append((ctx, err)) or True)
+
+    # 1. Exact 5.0% (5 invalid / 100 non-empty cols) -> isolates, does NOT raise
+    exact_data = {f"{1100 + i}": [10.0] for i in range(95)}
+    for j in range(5):
+        exact_data[f"BAD_{j}"] = [1.0]
+    df_exact = pd.DataFrame(exact_data, index=pd.to_datetime(["2026-12-17"]))
+    out_exact, _, iso_exact = tool.normalize_wide_stock_id_columns(
+        df_exact, lane="chip_diversity", field="security_lending_sell"
+    )
+    assert len(iso_exact) == 5
+    assert out_exact.shape[1] == 95
+
+    # Also verify materializer _wide_field_to_long allows exact 5.0%
+    chip_exact = tmp_path / "exact" / "raw" / "chip_diversity"
+    chip_exact.mkdir(parents=True)
+    pl.DataFrame({"date": ["2026-12-17"], **exact_data}).write_parquet(chip_exact / "security_lending_sell.parquet")
+    rows_exact = build_chip_rows(
+        tmp_path / "exact",
+        run_id="r-exact",
+        generated_at="2026-12-17T14:00:00Z",
+        start_date="2026-12-17",
+        end_date="2026-12-17",
+    )
+    assert len(rows_exact) == 95
+
+    # 2. 5% + 1 column (6 invalid / 100 non-empty cols = 6.0% > 5.0%) -> MUST fail-closed (both backfill & materializer)
+    exceed_data = {f"{1100 + i}": [10.0] for i in range(94)}
+    for j in range(6):
+        exceed_data[f"BAD_{j}"] = [1.0]
+    df_exceed = pd.DataFrame(exceed_data, index=pd.to_datetime(["2026-12-17"]))
+    with pytest.raises(CanonicalStockIdError, match="finlab_canonical_invalid_stock_id_ratio_exceeded") as exc_info:
+        tool.normalize_wide_stock_id_columns(df_exceed, lane="chip_diversity", field="security_lending_sell")
+    assert exc_info.value.reason == "invalid_stock_id_isolation_ratio_exceeded"
+    assert exc_info.value.invalid_count == 6
+    assert exc_info.value.non_empty_col_count == 100
+
+    chip_exceed = tmp_path / "exceed" / "raw" / "chip_diversity"
+    chip_exceed.mkdir(parents=True)
+    pl.DataFrame({"date": ["2026-12-17"], **exceed_data}).write_parquet(chip_exceed / "security_lending_sell.parquet")
+    with pytest.raises(CanonicalStockIdError, match="finlab_canonical_invalid_stock_id_ratio_exceeded"):
+        build_chip_rows(
+            tmp_path / "exceed",
+            run_id="r-exceed",
+            generated_at="2026-12-17T14:00:00Z",
+            start_date="2026-12-17",
+            end_date="2026-12-17",
+        )
+
+    # 3. 100% columns invalid -> MUST fail-closed and block lane in real materialize_specs!
+    all_bad_df = pd.DataFrame(
+        {"BAD_A": [1.0], "BAD_B": [2.0], "BAD_C": [3.0]},
+        index=pd.to_datetime(["2026-12-17"]),
+    )
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "finlab",
+        SimpleNamespace(data=SimpleNamespace(get=lambda key: all_bad_df.copy()), login=lambda *a, **kw: None),
+    )
+    _, _, rep_all_bad, blk_all_bad = tool.materialize_specs(
+        years=3,
+        run_dir=tmp_path / "all-bad",
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"security_lending_sell"}},
+        source_start_date="2026-12-17",
+        source_end_date="2026-12-17",
+        count_stockvision=False,
+    )
+    assert len(blk_all_bad) == 1
+    assert blk_all_bad[0]["reason"] == "invalid_stock_id_isolation_ratio_exceeded"
+    assert blk_all_bad[0]["isolated_ratio"] == pytest.approx(1.0)
+    assert "canonical_chip_daily" in tool.canonical_datasets_for_source_key_blockers(blk_all_bad)
+
+    # 4. Env/KV threshold override (0.10 allows 6/100 = 6%)
+    monkeypatch.setenv("FINLAB_STOCK_ID_MAX_ISOLATED_RATIO", "0.10")
+    out_override, _, iso_override = tool.normalize_wide_stock_id_columns(
+        df_exceed, lane="chip_diversity", field="security_lending_sell"
+    )
+    assert len(iso_override) == 6 and out_override.shape[1] == 94
+
+
+def test_s1_combine_first_preserves_multi_date_values_across_clean_and_named_columns(monkeypatch):
+    """CR r2 S1 (kills M-d): clean col has 12/10 value, named col has 12/11 value -> BOTH dates preserved."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+    df = pd.DataFrame(
+        {
+            "6741": [100.0, float("nan")],
+            "6741 91APP*-KY": [float("nan"), 250.0],
+        },
+        index=pd.to_datetime(["2026-12-10", "2026-12-11"]),
+    )
+    out, stripped, isolated = tool.normalize_wide_stock_id_columns(
+        df, lane="chip_diversity", field="security_lending_sell_balance"
+    )
+    assert isolated == []
+    assert stripped == ["6741 91APP*-KY"]
+    assert list(out.columns) == ["6741"]
+    assert out.loc[pd.Timestamp("2026-12-10"), "6741"] == pytest.approx(100.0)
+    assert out.loc[pd.Timestamp("2026-12-11"), "6741"] == pytest.approx(250.0)
+
+
+def test_s2_vintage_writers_normalize_stock_id_headers(tmp_path: Path, monkeypatch):
+    """CR r2 S2: write_institutional_vintage and write_training_auxiliary_vintage normalize headers before write."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+
+    inst_df = pd.DataFrame(
+        {"6741 91APP*-KY": [500.0], "2330": [1000.0]},
+        index=pd.to_datetime(["2026-12-11"]),
+    )
+    frames = {
+        "foreign_net": inst_df.copy(),
+        "trust_net": inst_df.copy(),
+        "dealer_self_net": inst_df.copy(),
+        "dealer_hedge_net": inst_df.copy(),
+        "margin_balance": inst_df.copy(),
+        "short_balance": inst_df.copy(),
+    }
+    tool.write_institutional_vintage(frames, run_dir=tmp_path / "inst", years=1, end_date="2026-12-11")
+    written_inst = pl.read_parquet(tmp_path / "inst" / "raw" / "chip_diversity_full_vintage" / "foreign_net.parquet")
+    assert {c for c in written_inst.columns if c not in ("date", "__index_level_0__")} == {"2330", "6741"}
+
+    tool.write_training_auxiliary_vintage(
+        frames,
+        lane="chip_diversity",
+        run_dir=tmp_path / "aux",
+        years=1,
+        end_date="2026-12-11",
+        requested_fields={"margin_balance", "short_balance"},
+    )
+    written_aux = pl.read_parquet(tmp_path / "aux" / "raw" / "training_auxiliary_full_vintage" / "margin_balance.parquet")
+    assert {c for c in written_aux.columns if c not in ("date", "__index_level_0__")} == {"2330", "6741"}
+
+
+def test_f1_modal_callback_forwards_stock_id_validation_alerts_to_worker(monkeypatch):
+    """CR r2 F1: backfill collects deduplicated stock_id_validation_alerts and Modal forwards them in callback result."""
+    tool = _load_backfill_tool()
+    reports = [
+        {
+            "lane": "chip_diversity",
+            "field": "security_lending_sell",
+            "metadata_json": json.dumps({
+                "isolated_invalid_stock_id_headers": {
+                    "count": 1,
+                    "non_empty_col_count": 2235,
+                    "samples": ["nan"],
+                }
+            }),
+        },
+        # Duplicate report row for same (lane, field) must deduplicate
+        {
+            "lane": "chip_diversity",
+            "field": "security_lending_sell",
+            "metadata_json": json.dumps({
+                "isolated_invalid_stock_id_headers": {
+                    "count": 1,
+                    "non_empty_col_count": 2235,
+                    "samples": ["nan"],
+                }
+            }),
+        },
+    ]
+    alerts = tool.collect_stock_id_validation_alerts(reports, [])
+    assert len(alerts) == 1
+    assert alerts[0]["lane"] == "chip_diversity"
+    assert alerts[0]["field"] == "security_lending_sell"
+    assert alerts[0]["isolated_count"] == 1
+    assert alerts[0]["non_empty_col_count"] == 2235
+    assert alerts[0]["blocked"] is False
+    assert alerts[0]["samples"] == ["nan"]
+
+    # Verify modal_app._post_worker_scheduler_callback forwards stock_id_validation_alerts in body["result"]
+    modal_path = Path(__file__).resolve().parents[2] / "ml-service" / "modal_app.py"
+    modal_src = modal_path.read_text(encoding="utf-8")
+    assert '"stock_id_validation_alerts": result.get("stock_id_validation_alerts")' in modal_src
+    assert 'stock_id_validation_alerts={len(stock_id_alerts)}' in modal_src

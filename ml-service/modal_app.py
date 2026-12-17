@@ -5463,6 +5463,11 @@ def _post_worker_scheduler_callback(payload: dict, result: dict, status: str, su
             "summary": result.get("summary"),
             "requested_lanes": result.get("requested_lanes") or payload.get("lanes"),
             "canonical_d1_apply": result.get("canonical_d1_apply"),
+            **(
+                {"stock_id_validation_alerts": result.get("stock_id_validation_alerts")}
+                if result.get("stock_id_validation_alerts")
+                else {}
+            ),
             "force": bool(payload.get("force")),
             "continue_evening_chain": bool(payload.get("continue_evening_chain")),
             "daily_source_refresh": bool(payload.get("daily_source_refresh")),
@@ -5810,6 +5815,8 @@ def finlab_v4_backfill(payload: dict) -> dict:
         # block the evening-chain callback after canonical D1 apply succeeds.
         backfill_ready = str(result.get("backfill_status") or "").strip().lower() == "ready"
         status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error else "error"
+        stock_id_alerts = result.get("stock_id_validation_alerts") or []
+        stock_id_alert_suffix = f" stock_id_validation_alerts={len(stock_id_alerts)}" if stock_id_alerts else ""
         summary = (
             f"FinLab V4 backfill run_id={result.get('run_id', run_id)} "
             f"status={result.get('backfill_status', 'ready')} "
@@ -5817,6 +5824,7 @@ def finlab_v4_backfill(payload: dict) -> dict:
             f"rows={result.get('summary', {}).get('finlab_rows', 'n/a')} "
             f"macro_context={result.get('macro_context_writeback', {}).get('status', 'ok')} "
             f"external_evidence={result.get('external_evidence_writeback', {}).get('status', 'ok')}"
+            f"{stock_id_alert_suffix}"
         )
         callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms)
         result["callback"] = callback

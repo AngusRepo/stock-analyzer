@@ -5,6 +5,9 @@
     "FINLAB_KEY_LEVEL_RETRY_ENABLED": true,
     "FINLAB_ARTIFACT_REUSE_ENABLED": true
   },
+  "stock_id_validation": {
+    "max_isolated_non_empty_col_ratio": 0.05
+  },
   "statuses": [
     "ok",
     "empty",

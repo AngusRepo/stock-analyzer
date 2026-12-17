@@ -21,8 +21,8 @@ SCHEMA_VERSION = "finlab-canonical-materializer-v1"
 _SOURCE_CONTRACT = "finlab_source_contract.json"
 CANONICAL_STOCK_ID_RE = re.compile(r"^[0-9]{4,6}(?:[A-Z][A-Z0-9]?)?$")
 # Name token after whitespace must be non-empty and contain at least one non-digit/non-decimal char
-# (accepts e.g. "6741 91APP*-KY", "00400A 主動國泰動能高息"; rejects "2330 2317", "2330 123.45").
-CANONICAL_STOCK_ID_WITH_NAME_RE = re.compile(r"^([0-9]{4,6}(?:[A-Z][A-Z0-9]?)?)[ \t]+(?=\S*[^\d\s.,])\S.*$")
+# (accepts e.g. "6741 91APP*-KY", "00400A 主動國泰動能高息", full-width space / NBSP; rejects "2330 2317", "2330 123.45").
+CANONICAL_STOCK_ID_WITH_NAME_RE = re.compile(r"^([0-9]{4,6}(?:[A-Z][A-Z0-9]?)?)\s+(?=\S*[^\d\s.,])\S.*$")
 MARGIN_BALANCE_TOTAL_FIELDS = frozenset((
     "margin_balance_total_buy",
     "margin_balance_total_sell",
@@ -49,11 +49,49 @@ class CanonicalStockIdError(ValueError):
         field: str = "",
         invalid_samples: list[str] | None = None,
         invalid_count: int = 0,
+        non_empty_col_count: int = 0,
+        isolated_ratio: float | None = None,
+        max_isolated_ratio: float | None = None,
+        reason: str = "invalid_stock_id_format",
     ) -> None:
         super().__init__(message)
         self.field = field
         self.invalid_samples = list(invalid_samples or [])
         self.invalid_count = int(invalid_count)
+        self.non_empty_col_count = int(non_empty_col_count)
+        self.isolated_ratio = isolated_ratio
+        self.max_isolated_ratio = max_isolated_ratio
+        self.reason = reason
+
+
+def stock_id_max_isolated_ratio() -> float:
+    """Resolve max allowed isolated-to-non-empty column ratio from env override or data/finlab_source_contract.json.
+
+    Wei 2026-12-17 AQ: threshold must NOT be hardcoded; owner is data/finlab_source_contract.json
+    (`stock_id_validation.max_isolated_non_empty_col_ratio`, default 0.05) with optional env/KV override
+    `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO`. Fails closed if missing or outside (0, 1].
+    """
+    env_override = str(os.environ.get("FINLAB_STOCK_ID_MAX_ISOLATED_RATIO") or "").strip()
+    if env_override:
+        try:
+            ratio = float(env_override)
+        except ValueError as exc:
+            raise ValueError(f"invalid_finlab_stock_id_max_isolated_ratio_env:{env_override!r}") from exc
+        if not math.isfinite(ratio) or ratio <= 0.0 or ratio > 1.0:
+            raise ValueError(f"out_of_range_finlab_stock_id_max_isolated_ratio_env:{ratio}")
+        return ratio
+    here = Path(__file__).resolve()
+    for path in (here.parents[1] / "data" / _SOURCE_CONTRACT, here.parents[2] / "data" / _SOURCE_CONTRACT):
+        if path.is_file():
+            contract = json.loads(path.read_text(encoding="utf-8"))
+            raw = (contract.get("stock_id_validation") or {}).get("max_isolated_non_empty_col_ratio")
+            if raw is None:
+                raise RuntimeError("finlab_source_contract_missing_stock_id_max_isolated_ratio")
+            ratio = float(raw)
+            if not math.isfinite(ratio) or ratio <= 0.0 or ratio > 1.0:
+                raise ValueError(f"out_of_range_finlab_stock_id_max_isolated_ratio:{ratio}")
+            return ratio
+    raise RuntimeError("finlab_source_contract_missing")
 
 
 def is_valid_canonical_stock_id(value: Any) -> bool:
@@ -326,10 +364,33 @@ def _wide_field_to_long(
             stripped_samples.append(raw_id)
     if invalid_samples:
         samples = sorted(invalid_samples)[:10]
-        detail = f"finlab_canonical_invalid_stock_id_isolated:field={field}:count={len(invalid_samples)}:samples={samples}"
+        non_empty_count = len(raw_ids)
+        isolated_count = len(invalid_samples)
+        ratio = isolated_count / non_empty_count if non_empty_count > 0 else 1.0
+        max_ratio = stock_id_max_isolated_ratio()
+        if ratio > max_ratio:
+            detail = (
+                f"finlab_canonical_invalid_stock_id_ratio_exceeded:field={field}:"
+                f"isolated={isolated_count}/{non_empty_count} ({ratio:.4f} > {max_ratio:.4f}):samples={samples}"
+            )
+            _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_ratio_exceeded", detail)
+            raise CanonicalStockIdError(
+                detail,
+                field=field,
+                invalid_samples=samples,
+                invalid_count=isolated_count,
+                non_empty_col_count=non_empty_count,
+                isolated_ratio=ratio,
+                max_isolated_ratio=max_ratio,
+                reason="invalid_stock_id_isolation_ratio_exceeded",
+            )
+        detail = (
+            f"finlab_canonical_invalid_stock_id_isolated:field={field}:"
+            f"count={isolated_count}/{non_empty_count} ({ratio:.4f} <= {max_ratio:.4f}):samples={samples}"
+        )
         _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
-        # Wei 2026-12-17 AQ: isolate invalid columns + alert without blocking the lane;
-        # duplicate value conflicts on the same stock_id still fail closed below.
+        # Wei 2026-12-17 AQ: isolate invalid columns when ratio <= threshold without blocking the lane;
+        # ratio > threshold or duplicate value conflicts on the same stock_id fail closed.
         long_df = long_df.filter(~pl.col("stock_id").is_in(invalid_samples))
         if long_df.is_empty():
             return long_df

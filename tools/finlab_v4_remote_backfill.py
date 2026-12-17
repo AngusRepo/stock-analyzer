@@ -751,25 +751,33 @@ def normalize_wide_stock_id_columns(
     *,
     lane: str,
     field: str,
+    max_isolated_ratio: float | None = None,
 ) -> tuple[pd.DataFrame, list[str], list[str]]:
     """Normalize and validate stock_id column headers on security-keyed FinLab wide frames.
 
     Per Wei 2026-12-17 AQ:
-    - Strips trailing security names (`"00400A 主動國泰動能高息"`, `"6741 91APP*-KY"`) and merges non-conflicting duplicates.
-    - Isolates invalid headers (e.g. `"nan"` or malformed columns): drops them, emits alert, and returns them in
-      `isolated_invalid_cols` so `source_key_reports` records them WITHOUT blocking the lane.
+    - Strips trailing security names (`"00400A 主動國泰動能高息"`, `"6741 91APP*-KY"`, including full-width space/NBSP)
+      and merges non-conflicting duplicates.
+    - When `isolated_count / non_empty_col_count > max_isolated_ratio` (default 0.05 from
+      `data/finlab_source_contract.json` `stock_id_validation.max_isolated_non_empty_col_ratio`, overridable via
+      `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO`): fails closed (`CanonicalStockIdError`) + alerts so the lane is blocked.
+    - When `ratio <= max_isolated_ratio`: isolates invalid headers (drops them), emits alert, and returns them in
+      `isolated_invalid_cols` so `source_key_reports` and Modal callback alerts record them WITHOUT blocking the lane.
     - Fails closed (raises `CanonicalStockIdError` + emits alert) on conflicting duplicate values for the same stock_id.
     """
     from services.finlab_canonical_materializer import (
         CanonicalStockIdError,
         _alert_invalid_stock_id,
         parse_canonical_wide_stock_id,
+        stock_id_max_isolated_ratio,
     )
 
     if frame.empty or frame.shape[1] == 0:
         return frame, [], []
     allow_margin_total = lane == "chip_diversity"
     active_col_set = {col for col in frame.columns if frame[col].notna().any()}
+    active_col_count = len(active_col_set)
+    threshold = stock_id_max_isolated_ratio() if max_isolated_ratio is None else float(max_isolated_ratio)
 
     isolated_invalid_cols: list[str] = []
     dropped_empty_invalid_cols: list[str] = []
@@ -801,9 +809,27 @@ def normalize_wide_stock_id_columns(
 
     if isolated_invalid_cols:
         samples = sorted(isolated_invalid_cols)[:10]
+        isolated_count = len(isolated_invalid_cols)
+        ratio = isolated_count / active_col_count if active_col_count > 0 else 1.0
+        if ratio > threshold:
+            detail = (
+                f"finlab_canonical_invalid_stock_id_ratio_exceeded:lane={lane}:field={field}:"
+                f"isolated={isolated_count}/{active_col_count} ({ratio:.4f} > {threshold:.4f}):samples={samples}"
+            )
+            _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_ratio_exceeded", detail)
+            raise CanonicalStockIdError(
+                detail,
+                field=field,
+                invalid_samples=samples,
+                invalid_count=isolated_count,
+                non_empty_col_count=active_col_count,
+                isolated_ratio=ratio,
+                max_isolated_ratio=threshold,
+                reason="invalid_stock_id_isolation_ratio_exceeded",
+            )
         detail = (
             f"finlab_canonical_invalid_stock_id_isolated:lane={lane}:field={field}:"
-            f"count={len(isolated_invalid_cols)}:samples={samples}"
+            f"count={isolated_count}/{active_col_count} ({ratio:.4f} <= {threshold:.4f}):samples={samples}"
         )
         _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
 
@@ -844,6 +870,78 @@ def normalize_wide_stock_id_columns(
     out.index.name = frame.index.name
     out.attrs = dict(getattr(frame, "attrs", {}) or {})
     return out, sorted(stripped_cols), sorted(isolated_invalid_cols)
+
+
+def collect_stock_id_validation_alerts(
+    source_key_reports: list[dict[str, Any]],
+    source_key_blockers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a deduplicated list of stock_id isolation/blocking alerts for the Modal->Worker callback (Board #746 F1)."""
+    from services.finlab_canonical_materializer import stock_id_max_isolated_ratio
+
+    max_ratio = stock_id_max_isolated_ratio()
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for report in source_key_reports or []:
+        if not isinstance(report, dict):
+            continue
+        meta_raw = report.get("metadata_json")
+        meta: dict[str, Any] = {}
+        if isinstance(meta_raw, dict):
+            meta = meta_raw
+        elif isinstance(meta_raw, str) and meta_raw.strip():
+            try:
+                parsed = json.loads(meta_raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except json.JSONDecodeError:
+                meta = {}
+        iso = meta.get("isolated_invalid_stock_id_headers")
+        if not isinstance(iso, dict):
+            continue
+        iso_count = int(iso.get("count") or 0)
+        if iso_count <= 0:
+            continue
+        lane = str(report.get("lane") or "unknown")
+        field = str(report.get("field") or "")
+        non_empty = int(iso.get("non_empty_col_count") or 0)
+        ratio = round(iso_count / non_empty, 6) if non_empty > 0 else None
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": iso_count,
+            "non_empty_col_count": non_empty,
+            "ratio": ratio,
+            "max_isolated_ratio": max_ratio,
+            "blocked": False,
+            "reason": "isolated_invalid_stock_id",
+            "samples": list(iso.get("samples") or [])[:10],
+        }
+
+    for blocker in source_key_blockers or []:
+        if not isinstance(blocker, dict):
+            continue
+        reason = str(blocker.get("reason") or "")
+        if not reason.startswith("invalid_stock_id"):
+            continue
+        lane = str(blocker.get("lane") or "unknown")
+        field = str(blocker.get("field") or "")
+        iso_count = int(blocker.get("invalid_count") or 0)
+        non_empty = int(blocker.get("non_empty_col_count") or 0)
+        ratio = blocker.get("isolated_ratio")
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": max(1, iso_count),
+            "non_empty_col_count": non_empty,
+            "ratio": round(float(ratio), 6) if ratio is not None else None,
+            "max_isolated_ratio": blocker.get("max_isolated_ratio", max_ratio),
+            "blocked": True,
+            "reason": reason,
+            "samples": list(blocker.get("invalid_samples") or [])[:10],
+        }
+
+    return [by_key[k] for k in sorted(by_key)]
 
 
 def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -903,6 +1001,8 @@ def write_training_auxiliary_vintage(frames, *, lane, run_dir, years, end_date, 
         # The reader needs the last already-published value before its first session.
         # Keep observed availability dates; never manufacture a boundary observation.
         frame=filter_date_range(frames[source],start_date=None if persistent else requested_start,end_date=end_date)
+        if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+            frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=source)
         if frame.empty or not frame.notna().any().any():raise ValueError("training_auxiliary_empty:"+target)
         output=root/(target+".parquet");write_parquet(output,frame)
         manifest["fields"][target]={"sha256":hashlib.sha256(output.read_bytes()).hexdigest(),
@@ -1678,6 +1778,7 @@ def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Pat
     checksums = {}
     for field in fields:
         frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
+        frame, _, _ = normalize_wide_stock_id_columns(frame, lane="chip_diversity", field=field)
         path = root / f"{field}.parquet"
         write_parquet(path, frame)
         checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -3029,9 +3130,12 @@ def materialize_specs(
                             "field": field,
                             "api_key": api_key_name,
                             "kind": spec.kind,
-                            "reason": "invalid_stock_id_format",
+                            "reason": getattr(exc, "reason", "invalid_stock_id_format"),
                             "error": str(exc),
                             "invalid_count": exc.invalid_count,
+                            "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                            "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                            "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
                             "invalid_samples": exc.invalid_samples[:10],
                         })
                     if sealed_source is not None or status == "quota_blocked":
@@ -3080,6 +3184,7 @@ def materialize_specs(
                             {
                                 "isolated_invalid_stock_id_headers": {
                                     "count": len(isolated_invalid_stock_id_headers),
+                                    "non_empty_col_count": int(frame.notna().any(axis=0).sum()) + len(isolated_invalid_stock_id_headers),
                                     "samples": isolated_invalid_stock_id_headers[:10],
                                 }
                             }
@@ -5437,6 +5542,10 @@ def main() -> int:
             from services.daily_inference_producer import publish_daily_inference_head
             publish_daily_inference_head(storage.Client().bucket(args.gcs_bucket), manifest["inference_composition"])
 
+    manifest["stock_id_validation_alerts"] = collect_stock_id_validation_alerts(
+        source_key_reports,
+        source_key_blockers,
+    )
     print(json.dumps({
         "run_id": run_id,
         "years": args.years,
@@ -5447,6 +5556,7 @@ def main() -> int:
         "inference_composition": manifest.get("inference_composition"),
         "source_key_report_writeback": manifest.get("source_key_report_writeback"),
         "source_key_blockers": manifest.get("source_key_blockers"),
+        "stock_id_validation_alerts": manifest.get("stock_id_validation_alerts"),
         "materialized_datasets": manifest.get("materialized_datasets"),
         "blocked_datasets": manifest.get("blocked_datasets"),
         "failed_datasets": manifest.get("failed_datasets"),

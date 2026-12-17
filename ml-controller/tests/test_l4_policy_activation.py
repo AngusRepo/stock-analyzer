@@ -298,13 +298,17 @@ class _ActivateWorld:
               'approved_l4_execution_policy_change': {'activation_checksums': [digest(packet['activation'])]}}
         self.grants = [source, p1]
         self.kv = {'grant:s': source, 'grant:p1': p1, **json.loads(json.dumps(self.states[at]))}
-        self.out, controller = tmp_path / 'out', tmp_path / 'controller'
-        (controller / 'services').mkdir(parents=True)
-        (controller / 'services/native_execution_behavior_release.json').write_text(
+        self.out, self.controller = tmp_path / 'out', tmp_path / 'controller'
+        self.admission = tmp_path / 'admission'
+        (self.controller / 'services').mkdir(parents=True)
+        (self.controller / 'services/native_execution_behavior_release.json').write_text(
             json.dumps({'runtime_admission': 'grant:s', 'policy_runtime_admissions': ['grant:p1']}), encoding='utf-8')
+        (self.controller / 'services/strategy_nav_source_release.json').write_text(
+            json.dumps({'source': 'test'}), encoding='utf-8')
         self.out.mkdir()
         (self.out / 'policy-chain.json').write_text(json.dumps(self.chain), encoding='utf-8')
         (self.out / 'policy-grants.json').write_text(json.dumps([p1]), encoding='utf-8')
+        self.sync_admission()
         self.script, self.worker_timeouts, self.expectations = [], [], []
 
         def kv_get(key):
@@ -350,9 +354,32 @@ class _ActivateWorld:
         def spy(chain, start, target):
             self.expectations.append((start, target))
             return expectation(chain, start, target)
+        monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
         monkeypatch.setattr(self.tool, 'risk_view_expectation', spy)
         monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'activate', '--workspace-root', str(tmp_path),
-                                          '--out', str(self.out), '--controller', str(controller)])
+                                          '--out', str(self.out), '--controller', str(self.controller),
+                                          '--admission-dir', str(self.admission)])
+
+    def sync_admission(self):
+        """Bind self.admission to the current controller manifests, policy-chain.json, and S grant."""
+        import hashlib
+        import json
+        sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        self.admission.mkdir(exist_ok=True)
+        bundle = self.admission / 'native-paper.cjs'
+        bundle.write_bytes(b'test-bundle')
+        s_grant = self.grants[0]
+        (self.admission / 'source-grant.json').write_text(json.dumps(s_grant), encoding='utf-8')
+        receipt = {
+            'mode': 'new-grant',
+            'native_bundle_sha256': sha(bundle),
+            'new_key': 'grant:s',
+            'approval_checksum': s_grant['approval_checksum'],
+            'manifest_sha256': {name: sha(self.controller / 'services' / name)
+                                for name in self.tool.ADMITTED_MANIFESTS},
+            'policy_chain_sha256': sha(self.out / 'policy-chain.json'),
+        }
+        (self.admission / 'admission-receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
 
     def view(self, state=None):
         """The Worker effective view of a raw risk_config: the KV-owned overlap fails closed to 0."""
@@ -364,6 +391,7 @@ class _ActivateWorld:
 
     def activate(self, to, *, execute=True):
         import sys
+        self.sync_admission()
         sys.argv += ['--to', to] + (['--execute'] if execute else [])
         self.tool.main()
 

@@ -8,7 +8,8 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { swingExecutionAuthorization } from './paperSwingExecution'
-import { batchGetExecutionOrderbooks,batchGetIntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,type IntradayOHLC } from './paperIntradayData'
+import { executionBookQuoteAgeMs,executionBookSourceFromLotType,type ExecutionBookSource } from './executionBookTiming'
 import { shioajiBookObservation } from './paperExecutionBook'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
@@ -23,7 +24,19 @@ import { riskNameCap } from './riskPositionSizing'
 import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryContinuation'
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
 
-export interface RotationCandidateEvidence {grossCredit:number;preparedGross:number;validUntilMs?:number}
+export interface RotationCandidateEvidence {grossCredit:number;preparedGross:number;validUntilMs?:number;book_source?:ExecutionBookSource|null;quote_age_ms?:number|null}
+export function summarizeRotationGateBookTelemetry(
+  evidence?: Record<string, RotationCandidateEvidence>,
+): { book_source: ExecutionBookSource | null; quote_age_ms: number | null } {
+  if (!evidence) return { book_source: null, quote_age_ms: null }
+  const observed = Object.values(evidence).filter((e) => e.book_source != null)
+  if (observed.length === 0) return { book_source: null, quote_age_ms: null }
+  const sources = [...new Set(observed.map((e) => e.book_source!))]
+  return {
+    book_source: sources.length === 1 ? sources[0] : null,
+    quote_age_ms: observed.length === 1 ? (observed[0].quote_age_ms ?? null) : null,
+  }
+}
 /** Fraction in [0, 1] of sealed rotation credits covered by confirmed fills plus unexpired prepared buys. */
 export function rotationCreditCoverage(
   credits:Array<{symbol:string;credit_start:number;credit_end:number}>,
@@ -146,15 +159,21 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     //   whole-lot leg (#240(b)). If sized < 1,000 shares (or if board-lot is unavailable for a genuinely < 1,000-share leg),
     //   evaluate and re-size strictly on the odd-lot book (#240(a)); never relabel a board-lot quote for an odd-lot leg
     //   or execute a >= 1,000-share target on an odd-lot book.
+    const recordBookEvidence=(lot:'board_lot'|'odd_lot',bookObs:IntradayOHLC|undefined,explicitAgeMs?:number|null)=>{
+      evidence[replacement].book_source=executionBookSourceFromLotType(lot)
+      evidence[replacement].quote_age_ms=explicitAgeMs!==undefined?explicitAgeMs:executionBookQuoteAgeMs(bookObs,paperExecutionNow())
+    }
     const oddLotOnly=continuation!=null && continuation.remainingShares<1000
     let lotType:'board_lot'|'odd_lot'=oddLotOnly?'odd_lot':'board_lot'
     let signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType,requireBrokerQuote:true})).get(replacement)
     let book=signalBook && signalBook.ask!=null && signalBook.last>0 ? await readExecBook(lotType) : undefined
+    recordBookEvidence(lotType,book)
     if(!oddLotOnly && !book) {
       lotType='odd_lot'
       signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
-      if(!signalBook || signalBook.ask==null || signalBook.last<=0)continue
+      if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);continue}
       book=await readExecBook('odd_lot')
+      recordBookEvidence('odd_lot',book)
       if(!book)continue
       const probe=rawSharesForBook(book)
       if((!held && probe.budget<cfg.position.minPositionValue) || probe.quantity<1 || probe.quantity>=1000)continue
@@ -167,6 +186,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(lotType==='board_lot' && quantity<1000) {
       lotType='odd_lot'
       book=await readExecBook('odd_lot')
+      recordBookEvidence('odd_lot',book)
       if(!book)continue
       ;({budget,quantity}=rawSharesForBook(book))
     }
@@ -178,6 +198,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(book)]})
+    if(snapshot.status==='ready' && snapshot.ageMs!=null)recordBookEvidence(lotType,book,snapshot.ageMs)
     if(snapshot.status!=='ready')continue
     const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
@@ -192,9 +213,11 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
     if(quantity<1)continue
     const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType})).get(replacement)
+    recordBookEvidence(lotType,fresh && (fresh.lotType??'board_lot')===lotType ? fresh : undefined)
     if(!fresh)continue
     const current=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(fresh)]})
+    if(current.status==='ready' && current.ageMs!=null)recordBookEvidence(lotType,fresh,current.ageMs)
     if(current.status!=='ready')continue
     const depth=matchPaperOrderAgainstAuthoritativeDepth({snapshot:current,requestedShares:quantity,limitPrice})
     const expires=Math.min(continuation?.continuationUntilMs??auth.submitUntilMs,

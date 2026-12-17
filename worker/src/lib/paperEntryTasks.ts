@@ -14,7 +14,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
 import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
-import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
+import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
@@ -561,7 +561,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
     })
     await Promise.all(pendingBuys.map(async pending => {
-      const receipt = await assess(pending,priceMap.get(pending.symbol) ?? NaN,ohlcMap.get(pending.symbol))
+      const ohlc = ohlcMap.get(pending.symbol)
+      const receipt = await assess(pending,priceMap.get(pending.symbol) ?? NaN,ohlc)
       const a = receipt.assessment
       swingSidecars.set(pending.symbol,a)
       or15Sidecars.set(pending.symbol,{action:a.action,reason:a.reason,signalMs:a.signalMs??null,
@@ -574,6 +575,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           bar_source:receipt.barSource,bar_error:receipt.barError,
           ...(receipt.barDiagnostics?{bar_diagnostics:receipt.barDiagnostics}:{}),
           deadline_fill:receipt.deadlineFill ?? {eligible:false,reason:secondWaitingDeadlineFill?'not_evaluated':'deadline_fill_disabled'},
+          book_source:executionBookSourceFromLotType(ohlc?.lotType),
+          quote_age_ms:executionBookQuoteAgeMs(ohlc,paperExecutionNow()),
           s12_role:'not_in_entry_path',paper_only:true},
         pendingRunId,source:SWING_POLICY_VERSION,
       })
@@ -2708,6 +2711,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         l4_sparse_allocation_target_budget: allocationTargetBudget == null ? null : Math.round(allocationTargetBudget),
         quote_bid: currentOhlc?.bid ?? null,
         quote_ask: currentOhlc?.ask ?? null,
+        book_source: executionBookSourceFromLotType(authoritativeSnapshot.lotType),
+        quote_age_ms: authoritativeSnapshot.ageMs ?? executionBookQuoteAgeMs(currentOhlc, paperExecutionNow()),
         quote_total_volume: intradayExecutableVolume || null,
         partial_fill_liquidity_base_volume: liquidityBaseVolume || null,
         partial_fill_liquidity_base_source: avgVolume20dMap.has(pending.symbol) ? 'avg_volume_20d' : 'intraday_total_volume',

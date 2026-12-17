@@ -103,9 +103,15 @@ export async function notifyFinLabStockIdValidationIfNeeded(
   const message = formatFinLabStockIdValidationMessage(items, effectiveDate, runId)
   try {
     const writeLog = deps.writeLog ?? writeSystemLog
-    if (env.DB || env.OPS_DB) {
+    let opsDb: D1Database | null = null
+    try {
+      opsDb = databaseForDataDomain(env as Bindings, 'ops')
+    } catch {
+      opsDb = null
+    }
+    if (opsDb) {
       await writeLog(
-        databaseForDataDomain(env as Bindings, 'ops'),
+        opsDb,
         'warn',
         'finlab-stock-id-validation',
         message,

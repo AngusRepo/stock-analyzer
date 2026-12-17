@@ -29,7 +29,7 @@ async function runTests(): Promise<void> {
     },
   ]
   const resIso = await notifyFinLabStockIdValidationIfNeeded(
-    { DB: {} } as any,
+    { OPS_DB: {}, MULTI_D1_ACTIVE_DOMAINS: 'ops', MULTI_D1_STRICT: 'true' } as any,
     isoPayload,
     '2026-10-12',
     'finlab-20261012',

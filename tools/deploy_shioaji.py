@@ -591,9 +591,10 @@ def manual_rollback_command(spec: ServiceSpec, previous: str) -> str:
     return f'gcloud run services update-traffic {spec.service} --region={REGION} --to-revisions={previous}=100'
 
 
-def deploy(service_key: str, image: str, expected_revision: str, now=None) -> dict[str, str]:
+def deploy(service_key: str, image: str, expected_revision: str, now=None, *, now_fn=None) -> dict[str, str]:
     spec = resolve_spec(service_key)
-    now = now or datetime.now(timezone.utc)
+    get_now = now_fn or ((lambda: now) if now is not None else (lambda: datetime.now(timezone.utc)))
+    started = get_now()
     head = git('rev-parse', 'HEAD')
     if not re.fullmatch(re.escape(spec.repo) + r'@sha256:[0-9a-f]{64}', image):
         raise RuntimeError(f'{spec.service}_image_not_digest_pinned')
@@ -604,8 +605,8 @@ def deploy(service_key: str, image: str, expected_revision: str, now=None) -> di
     if before != expected_revision:
         raise RuntimeError(f'{spec.service}_serving_revision_changed_since_decide:{before}')
     # Approval and the build can take hours after decide: re-check the trading-hours guard right before write.
-    guard_window(spec, now)
-    suffix = cd_prefix(head) + now.strftime('%m%d%H%M%S')
+    guard_window(spec, started)
+    suffix = cd_prefix(head) + started.strftime('%m%d%H%M%S')
     revision = f'{spec.service}-{suffix}'
     gc(*update_args(spec, image, suffix, head, extra_secrets), timeout=900)
     check_revision(spec, describe_revision(spec, revision), image)
@@ -627,6 +628,15 @@ def deploy(service_key: str, image: str, expected_revision: str, now=None) -> di
     if tag_sha != head:
         raise RuntimeError(f'{spec.service}_tag_health_source_sha:{tag_sha or "none"}!={head}')
     print(f'verified tag /health for {revision} ({head[:12]})', file=sys.stderr)
+    # Wei 12/17 AQ: staging + tag readback can span minutes; re-check trading hours right before cutover.
+    guard_window(spec, get_now())
+    # Emit manual rollback command BEFORE mutating traffic so it is recorded even if cutover + auto-rollback fail.
+    rollback_cmd = manual_rollback_command(spec, before)
+    print(f'manual rollback command: {rollback_cmd}', file=sys.stderr)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as stream:
+            stream.write(f'### {spec.service} manual rollback\n`{rollback_cmd}`\n')
     try:
         move_traffic(spec, revision)
     except BaseException as error:
@@ -634,12 +644,6 @@ def deploy(service_key: str, image: str, expected_revision: str, now=None) -> di
               file=sys.stderr)
         move_traffic(spec, before)
         raise
-    rollback_cmd = manual_rollback_command(spec, before)
-    print(f'manual rollback command: {rollback_cmd}', file=sys.stderr)
-    summary = os.environ.get('GITHUB_STEP_SUMMARY')
-    if summary:
-        with open(summary, 'a', encoding='utf-8') as stream:
-            stream.write(f'### {spec.service} manual rollback\n`{rollback_cmd}`\n')
     return {'revision': revision}
 
 

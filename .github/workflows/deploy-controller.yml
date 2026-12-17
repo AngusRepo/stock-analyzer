@@ -529,6 +529,7 @@ jobs:
     timeout-minutes: 370
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         service: ${{ fromJSON(needs.shioaji-plan.outputs.services || '[]') }}
     permissions:

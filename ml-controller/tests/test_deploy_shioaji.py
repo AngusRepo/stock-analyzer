@@ -501,20 +501,110 @@ def test_deploy_strips_extra_secret_with_remove_secrets_only(monkeypatch):
     ds.verify('proxy', HEAD, res['revision'])
 
 
-def test_deploy_does_not_move_traffic_when_tag_url_source_sha_mismatches(monkeypatch):
+@pytest.mark.parametrize('tag_sha, expected_label', [
+    (LIVE, LIVE),
+    ('', 'none'),
+])
+def test_deploy_does_not_move_traffic_when_tag_url_source_sha_mismatches(tag_sha, expected_label, monkeypatch):
     old_rev = 'shioaji-proxy-sv-old'
     image = f'{PROXY.repo}@{DIGEST}'
-    wrong_sha_health = {**HEALTHY_PROXY, 'provenance': {'sourceSha': LIVE, 'schema': 'v1'}}
-    fake, _ = setup_cloud(monkeypatch, PROXY, old_rev, {None: wrong_sha_health})
+    bad_sha_health = {**HEALTHY_PROXY, 'provenance': {'sourceSha': tag_sha, 'schema': 'v1'}}
+    fake, _ = setup_cloud(monkeypatch, PROXY, old_rev, {None: bad_sha_health})
 
-    with pytest.raises(RuntimeError, match=f'shioaji-proxy_tag_health_source_sha:{LIVE}!={HEAD}'):
+    with pytest.raises(RuntimeError, match=f'shioaji-proxy_tag_health_source_sha:{expected_label}!={HEAD}'):
         ds.deploy('proxy', image, old_rev, now=AFTER_CLOSE)
     # Traffic was NEVER moved away from old_rev
     assert fake.serving == old_rev
     assert not any('--to-revisions=' in ' '.join(w) for w in fake.writes)
 
 
-def test_deploy_rolls_back_when_traffic_switch_fails(monkeypatch):
+@pytest.mark.parametrize('spec, health_doc', [
+    (PROXY, HEALTHY_PROXY),
+    (RESEARCH, HEALTHY_RESEARCH),
+])
+def test_deploy_entry_guard_blocks_trading_hours_with_zero_writes_unless_overridden(spec, health_doc, monkeypatch):
+    old_rev = f'{spec.service}-sv-old'
+    image = f'{spec.repo}@{DIGEST}'
+    mon_open = tw('2026-12-07T10:00:00')
+    fake, _ = setup_cloud(monkeypatch, spec, old_rev, {None: health_doc})
+
+    with pytest.raises(RuntimeError, match=f'{spec.service}_trading_hours_guard:twse_trading_hours'):
+        ds.deploy(spec.key, image, old_rev, now=mon_open)
+    assert fake.writes == [] and fake.serving == old_rev
+
+    # Valid same-day TW override allows deploy.
+    monkeypatch.setenv(ds.OVERRIDE_ENV, 'wei-go-20261207-shioaji-hotfix')
+    res = ds.deploy(spec.key, image, old_rev, now=mon_open)
+    assert fake.serving == res['revision']
+
+
+@pytest.mark.parametrize('spec, health_doc', [
+    (PROXY, HEALTHY_PROXY),
+    (RESEARCH, HEALTHY_RESEARCH),
+])
+def test_deploy_pre_cutover_guard_leaves_new_revision_at_zero_traffic_when_window_opens(spec, health_doc, monkeypatch):
+    old_rev = f'{spec.service}-sv-old'
+    image = f'{spec.repo}@{DIGEST}'
+    fake, _ = setup_cloud(monkeypatch, spec, old_rev, {None: health_doc})
+    # Starts at 08:29 TW (passes entry guard), crosses into 08:30 TW before move_traffic.
+    ticks = iter([tw('2026-12-07T08:29:00'), tw('2026-12-07T08:30:00')])
+
+    with pytest.raises(RuntimeError, match=f'{spec.service}_trading_hours_guard:twse_trading_hours'):
+        ds.deploy(spec.key, image, old_rev, now_fn=ticks.__next__)
+    assert fake.serving == old_rev
+    assert not any('--to-revisions=' in ' '.join(w) for w in fake.writes)
+
+
+@pytest.mark.parametrize('spec, health_doc', [
+    (PROXY, HEALTHY_PROXY),
+    (RESEARCH, HEALTHY_RESEARCH),
+])
+def test_decide_guards_trading_hours_only_when_deploy_is_true(spec, health_doc, monkeypatch):
+    old_rev = f'{spec.service}-sv-old'
+    mon_open = tw('2026-12-07T10:00:00')
+    # When live == HEAD -> deploy=false -> read-only no-op does not raise during trading hours.
+    setup_cloud(monkeypatch, spec, old_rev, {None: health_doc})
+    assert ds.decide(spec.key, 'changed', now=mon_open) == {
+        'deploy': 'false', 'gate_base': '', 'live_sha': HEAD, 'revision': old_rev,
+    }
+    # When live has no commit -> deploy=true -> blocked during trading hours.
+    no_sha_health = {**health_doc, 'provenance': {'sourceSha': '', 'schema': 'v1'}}
+    setup_cloud(monkeypatch, spec, old_rev, {None: no_sha_health})
+    with pytest.raises(RuntimeError, match=f'{spec.service}_trading_hours_guard:twse_trading_hours'):
+        ds.decide(spec.key, 'changed', now=mon_open)
+
+
+def test_deploy_refuses_unready_revision_and_traffic_drift_before_tag_readback(monkeypatch):
+    old_rev = 'shioaji-proxy-sv-old'
+    image = f'{PROXY.repo}@{DIGEST}'
+    expected_new = f'shioaji-proxy-cd-{HEAD[:12]}-1204070203'
+
+    # MK: staged revision Ready != True -> fails closed before tagging or traffic cutover.
+    fake_unready, _ = setup_cloud(monkeypatch, PROXY, old_rev, {None: HEALTHY_PROXY})
+    fake_unready.revisions[expected_new] = make_revision_doc(image, ready='False')
+    with pytest.raises(RuntimeError, match='shioaji-proxy_revision_not_ready'):
+        ds.deploy('proxy', image, old_rev, now=AFTER_CLOSE)
+    assert [w[2] for w in fake_unready.writes] == ['update'] and fake_unready.serving == old_rev
+
+    # MA: traffic moved by an external actor while attaching cd-verify tag -> fails closed before cutover.
+    fake_drift, _ = setup_cloud(monkeypatch, PROXY, old_rev, {None: HEALTHY_PROXY})
+    orig_gc = fake_drift.gc
+
+    def gc_with_drift(*args, timeout=120):
+        out = orig_gc(*args, timeout=timeout)
+        if args[:3] == ('run', 'services', 'update-traffic') and any(a.startswith('--update-tags=') for a in args):
+            fake_drift.serving = 'shioaji-proxy-external-move'
+        return out
+
+    monkeypatch.setattr(ds, 'gc', gc_with_drift)
+    with pytest.raises(RuntimeError, match='shioaji-proxy_traffic_changed_before_tag_readback'):
+        ds.deploy('proxy', image, old_rev, now=AFTER_CLOSE)
+    assert not any('--to-revisions=' in ' '.join(w) for w in fake_drift.writes)
+
+
+def test_deploy_rolls_back_when_traffic_switch_fails(monkeypatch, tmp_path):
+    summary = tmp_path / 'summary.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
     old_rev = 'shioaji-proxy-sv-old'
     image = f'{PROXY.repo}@{DIGEST}'
     expected_new = f'shioaji-proxy-cd-{HEAD[:12]}-1204070203'
@@ -526,6 +616,10 @@ def test_deploy_rolls_back_when_traffic_switch_fails(monkeypatch):
     to_rev_writes = [to_revisions(w) for w in fake.writes if any(a.startswith('--to-revisions=') for a in w)]
     assert to_rev_writes == [f'{expected_new}=100', f'{old_rev}=100']
     assert fake.serving == old_rev
+    # Manual rollback command is already written BEFORE move_traffic so it survives cutover failure.
+    summary_text = summary.read_text(encoding='utf-8')
+    assert f'gcloud run services update-traffic shioaji-proxy --region=asia-east1 --to-revisions={old_rev}=100' in summary_text
+    assert APP_TOKEN not in summary_text and ID_TOKEN not in summary_text
 
 
 def test_verify_enforces_service_specific_health_invariants(monkeypatch):
@@ -542,6 +636,14 @@ def test_verify_enforces_service_specific_health_invariants(monkeypatch):
         setup_cloud(monkeypatch, PROXY, rev_p, {None: mutated})
         with pytest.raises(RuntimeError, match=pattern):
             ds.verify('proxy', HEAD, rev_p)
+
+    # ME: extra undeclared secret still present after deploy -> verify fails closed.
+    setup_cloud(
+        monkeypatch, PROXY, rev_p, {None: HEALTHY_PROXY},
+        secrets={**PROXY.declared_secrets, 'LEFTOVER_SECRET': ('unused-secret', 'latest')},
+    )
+    with pytest.raises(RuntimeError, match='shioaji-proxy_undeclared_secrets_present:LEFTOVER_SECRET'):
+        ds.verify('proxy', HEAD, rev_p)
 
     rev_r = f'shioaji-research-cd-{HEAD[:12]}-1204070203'
     setup_cloud(monkeypatch, RESEARCH, rev_r, {None: HEALTHY_RESEARCH})
@@ -657,6 +759,7 @@ def test_deploy_controller_workflow_shioaji_contract():
     assert job['name'] == 'shioaji (${{ matrix.service }})'
     assert job['environment'] == 'production'
     assert job['strategy']['fail-fast'] is False
+    assert job['strategy']['max-parallel'] == 1
     assert job['permissions']['id-token'] == 'write'
     assert "inputs.units == 'shioaji'" in jobs['plan']['if']
     assert "inputs.units == 'shioaji'" in jobs['gateway-plan']['if']

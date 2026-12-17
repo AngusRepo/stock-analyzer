@@ -154,7 +154,7 @@ async function testReuseAndReplay1216(): Promise<void> {
     const opsDb = await mf.getD1Database('OPS')
     const learningDb = await mf.getD1Database('LEARNING')
     const paperDb = await mf.getD1Database('PAPER')
-    const kv = await mf.getKVNamespace('KV')
+    const kv = await mf.getKVNamespace('KV') as unknown as KVNamespace
     await applySql(opsDb, opsMigration)
     for (const stmt of domainSchemaStatements('paper')) {
       await paperDb.prepare(stmt).run()

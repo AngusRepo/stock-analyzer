@@ -1822,10 +1822,14 @@ export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQ
 function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const keys = Object.keys(value).sort().join(',')
-  return keys === 'book,l5Board,l5OddLot,signal' && Object.entries(value).every(([k, v]) => {
+  if (keys !== 'book,l5Board,l5OddLot,signal') return false
+  if (!Object.entries(value).every(([k, v]) => {
     const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
     return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
-  })
+  })) return false
+  const { book, l5Board, l5OddLot } = value as ExecutionQuoteMaxAgeMs
+  // #744: execution book freshness ceiling must not exceed L5 quality age gates (book <= l5Board && book <= l5OddLot).
+  return book <= l5Board && book <= l5OddLot
 }
 /** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
 export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
@@ -2005,6 +2009,13 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('momentum.avgVolumeLookbackDays must be an integer between 1 and 120')
   if (!isFiniteNumber(config.momentum.intradayVolumeLotSize) || config.momentum.intradayVolumeLotSize <= 0 || config.momentum.intradayVolumeLotSize > 10_000)
     errors.push('momentum.intradayVolumeLotSize must be >0 and <=10000')
+  const eqAge = config.position.executionQuoteMaxAgeMs
+  if (eqAge && typeof eqAge === 'object' && !Array.isArray(eqAge)
+      && Number.isSafeInteger(eqAge.book)
+      && ((Number.isSafeInteger(eqAge.l5Board) && eqAge.book > eqAge.l5Board)
+        || (Number.isSafeInteger(eqAge.l5OddLot) && eqAge.book > eqAge.l5OddLot))) {
+    errors.push('position.executionQuoteMaxAgeMs requires book <= l5Board and book <= l5OddLot')
+  }
   // Cross-field: when transition circuit.drawdownHalt is present, validate (0, 1) and
   // drawdownScaleStart < drawdownHalt (otherwise MDD formula produces NaN/Infinity).
   const cc = config.circuit

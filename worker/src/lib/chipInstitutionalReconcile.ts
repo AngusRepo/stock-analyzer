@@ -356,53 +356,85 @@ async function persistChipReconcileEvent(opsDb: D1Database, outcome: ChipReconci
 
 /**
  * Record an unexpected exception from reconcileDailyInstitutionalChips without falling into
- * TWSE/TPEx supplemental fetch (N3): alert, persist `unreconciled`, and queue a 10m background retry.
+ * TWSE/TPEx supplemental fetch (N3): alert, persist receipt (preserving prior active retrying/
+ * partial_excluded exclusions so an error never lifts exclusion prematurely), and queue retry.
  */
 export async function recordChipReconcileUnhandledFailure(
   env: Bindings,
   businessDate: string,
   errorMessage: string,
-  deps: Pick<OfficialChipsFetchDeps, 'scheduleBackgroundRetry' | 'sendAlert'> = {},
+  deps: Pick<OfficialChipsFetchDeps, 'scheduleBackgroundRetry' | 'sendAlert' | 'isBackgroundRetry' | 'retryAttempt'> = {},
 ): Promise<void> {
   const opsDb = databaseForDataDomain(env, 'ops')
   const sendAlert = deps.sendAlert ?? defaultSendChipReconcileAlert
   const scheduleBackgroundRetry = deps.scheduleBackgroundRetry ?? defaultScheduleChipReconcileRetry
-  const msg = `chip-reconcile unhandled error for ${businessDate} (${errorMessage}); marking unreconciled, queuing 10m background retry, and proceeding`
+  const isBg = Boolean(deps.isBackgroundRetry)
+  const bgAttempt = isBg ? Math.max(1, Math.floor(deps.retryAttempt ?? 1)) : 0
+  const nextRetryAttempt = isBg ? bgAttempt + 1 : 1
+  const canScheduleBg = nextRetryAttempt <= CHIP_RECONCILE_MAX_ATTEMPTS
+  const nextDelaySeconds = canScheduleBg ? (CHIP_RECONCILE_BACKOFF_SECONDS[nextRetryAttempt - 1] ?? 2400) : undefined
+
+  const prevReceipts = await loadChipReconcileReceipts(opsDb, [businessDate])
+  const prev = prevReceipts.get(businessDate)
+  const preserveExclusion = Boolean(
+    prev && (prev.status === 'retrying' || prev.status === 'partial_excluded') && prev.excludedSymbols.size > 0,
+  )
+  const carriedExcluded = preserveExclusion ? [...prev!.excludedSymbols].sort() : []
+  const carriedOfficialAbsent = preserveExclusion ? [...prev!.officialAbsentSymbols].sort() : []
+  const persistedStatus: ChipReconcileStatus = preserveExclusion
+    ? (canScheduleBg ? 'retrying' : 'partial_excluded')
+    : 'unreconciled'
+  const retryReason: ChipReconcileRetryReason = preserveExclusion ? 'canonical_mismatch' : 'official_unavailable'
+
+  const msg = preserveExclusion
+    ? `chip-reconcile unhandled error for ${businessDate} (${errorMessage}); preserving ${carriedExcluded.length} pending exclusion(s) as ${persistedStatus} until confirmed ok`
+    : `chip-reconcile unhandled error for ${businessDate} (${errorMessage}); marking unreconciled, queuing 10m background retry, and proceeding`
   await sendAlert(
     env,
-    `cron:alert:chip-reconcile-error:${businessDate}`,
+    `cron:alert:chip-reconcile-error:${businessDate}:bg${bgAttempt}`,
     'chip-reconcile',
     msg,
-    { business_date: businessDate, status: 'unreconciled', error: errorMessage },
+    {
+      business_date: businessDate,
+      status: persistedStatus,
+      error: errorMessage,
+      ...(preserveExclusion ? { excluded_symbols: carriedExcluded } : {}),
+    },
   )
   const outcome: ChipReconcileOutcome = {
     businessDate,
-    status: 'unreconciled',
-    attempt: 0,
+    status: persistedStatus,
+    attempt: bgAttempt,
     proceed: true,
-    delaySeconds: CHIP_RECONCILE_BACKOFF_SECONDS[0],
+    ...(nextDelaySeconds != null ? { delaySeconds: nextDelaySeconds } : {}),
     tradedCount: 0,
     okCount: 0,
-    noInstitutionalTradeCount: 0,
+    noInstitutionalTradeCount: carriedOfficialAbsent.length,
     notTradedCount: 0,
     droppedCount: 0,
     extraCount: 0,
     valueMismatchCount: 0,
-    officialAbsentSymbols: [],
-    excludedSymbols: [],
+    officialAbsentSymbols: carriedOfficialAbsent,
+    excludedSymbols: carriedExcluded,
     droppedSymbols: [],
     extraSymbols: [],
     valueMismatchSymbols: [],
-    officialSha256: '',
-    canonicalSha256: '',
+    officialSha256: prev?.officialSha256 ?? '',
+    canonicalSha256: prev?.canonicalSha256 ?? '',
     alertSent: true,
-    summary: `chip_reconcile=unreconciled err=${errorMessage}`,
+    summary: `chip_reconcile=${persistedStatus} err=${errorMessage}`,
   }
-  await persistChipReconcileEvent(opsDb, outcome, { unhandled_error: errorMessage, background_retry_scheduled: true })
-  try {
-    await scheduleBackgroundRetry(env, businessDate, 1, CHIP_RECONCILE_BACKOFF_SECONDS[0], 'official_unavailable')
-  } catch (schedErr) {
-    console.warn(`[chip-reconcile] failed to schedule background retry after unhandled error for ${businessDate}:`, schedErr)
+  await persistChipReconcileEvent(opsDb, outcome, {
+    unhandled_error: errorMessage,
+    background_retry_scheduled: canScheduleBg,
+    preserved_prior_exclusion: preserveExclusion,
+  })
+  if (canScheduleBg && nextDelaySeconds != null) {
+    try {
+      await scheduleBackgroundRetry(env, businessDate, nextRetryAttempt, nextDelaySeconds, retryReason)
+    } catch (schedErr) {
+      console.warn(`[chip-reconcile] failed to schedule background retry after unhandled error for ${businessDate}:`, schedErr)
+    }
   }
 }
 
@@ -505,55 +537,80 @@ export async function reconcileDailyInstitutionalChips(
     const nextRetryAttempt = isBackgroundRetry ? backgroundAttempt + 1 : 1
     const canScheduleBg = nextRetryAttempt <= CHIP_RECONCILE_MAX_ATTEMPTS
     const nextDelaySeconds = canScheduleBg ? (CHIP_RECONCILE_BACKOFF_SECONDS[nextRetryAttempt - 1] ?? 2400) : undefined
+
+    // CR r3 N3 (Wei 12/17 AQ): if an earlier receipt for this date is `retrying` or `partial_excluded`
+    // with pending excluded symbols, an official outage MUST NOT lift exclusion before `ok` is confirmed.
+    const prevReceipts = await loadChipReconcileReceipts(opsDb, [businessDate])
+    const prev = prevReceipts.get(businessDate)
+    const preserveExclusion = Boolean(
+      prev && (prev.status === 'retrying' || prev.status === 'partial_excluded') && prev.excludedSymbols.size > 0,
+    )
+    const carriedExcluded = preserveExclusion ? [...prev!.excludedSymbols].sort() : []
+    const carriedOfficialAbsent = preserveExclusion ? [...prev!.officialAbsentSymbols].sort() : []
+    const outageStatus: ChipReconcileStatus = preserveExclusion
+      ? (canScheduleBg ? 'retrying' : 'partial_excluded')
+      : 'unreconciled'
+    const retryReason: ChipReconcileRetryReason = preserveExclusion ? 'canonical_mismatch' : 'official_unavailable'
+
     if (canScheduleBg && nextDelaySeconds != null) {
-      await scheduleBackgroundRetry(env, businessDate, nextRetryAttempt, nextDelaySeconds, 'official_unavailable')
+      await scheduleBackgroundRetry(env, businessDate, nextRetryAttempt, nextDelaySeconds, retryReason)
     }
-    const msg = canScheduleBg
-      ? `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} (bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, err=${officialError}); marking unreconciled, scheduling background retry #${nextRetryAttempt} in ${nextDelaySeconds}s, and proceeding`
-      : `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} after all ${CHIP_RECONCILE_MAX_ATTEMPTS} background retries (10/20/40m, err=${officialError}); remaining unreconciled`
+    const msg = preserveExclusion
+      ? (
+        canScheduleBg
+          ? `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} (bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, err=${officialError}); preserving ${carriedExcluded.length} pending exclusion(s) as retrying, scheduling retry #${nextRetryAttempt} in ${nextDelaySeconds}s`
+          : `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} after all ${CHIP_RECONCILE_MAX_ATTEMPTS} retries (err=${officialError}); finalizing ${carriedExcluded.length} unverified symbol(s) as partial_excluded [${carriedExcluded.slice(0, 20).join(',')}]`
+      )
+      : (
+        canScheduleBg
+          ? `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} (bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, err=${officialError}); marking unreconciled, scheduling background retry #${nextRetryAttempt} in ${nextDelaySeconds}s, and proceeding`
+          : `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} after all ${CHIP_RECONCILE_MAX_ATTEMPTS} background retries (10/20/40m, err=${officialError}); remaining unreconciled`
+      )
     await sendAlert(
       env,
-      `cron:alert:chip-reconcile-unreconciled:${businessDate}:bg${backgroundAttempt}`,
+      `cron:alert:chip-reconcile-${outageStatus}:${businessDate}:bg${backgroundAttempt}`,
       'chip-reconcile',
       msg,
       {
         business_date: businessDate,
-        status: 'unreconciled',
+        status: outageStatus,
         attempts: officialAttempts,
         background_attempt: backgroundAttempt,
         next_retry_attempt: canScheduleBg ? nextRetryAttempt : null,
         next_delay_seconds: nextDelaySeconds ?? null,
         error: officialError,
+        ...(preserveExclusion ? { excluded_symbols: carriedExcluded } : {}),
       },
     )
     const outcome: ChipReconcileOutcome = {
       businessDate,
-      status: 'unreconciled',
+      status: outageStatus,
       attempt: backgroundAttempt || officialAttempts,
       proceed: true,
       ...(nextDelaySeconds != null ? { delaySeconds: nextDelaySeconds } : {}),
       tradedCount: tradedSymbols.length,
       okCount: 0,
-      noInstitutionalTradeCount: 0,
+      noInstitutionalTradeCount: carriedOfficialAbsent.length,
       notTradedCount: 0,
       droppedCount: 0,
       extraCount: 0,
       valueMismatchCount: 0,
-      officialAbsentSymbols: [],
-      excludedSymbols: [],
+      officialAbsentSymbols: carriedOfficialAbsent,
+      excludedSymbols: carriedExcluded,
       droppedSymbols: [],
       extraSymbols: [],
       valueMismatchSymbols: [],
-      officialSha256: '',
+      officialSha256: prev?.officialSha256 ?? '',
       canonicalSha256,
       alertSent: true,
-      summary: `chip_reconcile=unreconciled bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}${nextDelaySeconds != null ? ` next_retry=${nextRetryAttempt} delay=${nextDelaySeconds}s` : ' exhausted'} err=${officialError}`,
+      summary: `chip_reconcile=${outageStatus} bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}${nextDelaySeconds != null ? ` next_retry=${nextRetryAttempt} delay=${nextDelaySeconds}s` : ' exhausted'} err=${officialError}`,
     }
     await persistChipReconcileEvent(opsDb, outcome, {
       error: officialError,
       official_attempts: officialAttempts,
       background_attempt: backgroundAttempt,
       next_delay_seconds: nextDelaySeconds ?? null,
+      preserved_prior_exclusion: preserveExclusion,
     })
     return outcome
   }
@@ -613,7 +670,7 @@ export async function reconcileDailyInstitutionalChips(
     await scheduleBackgroundRetry(env, businessDate, attempt, delaySeconds, 'canonical_mismatch')
     const retryMsg =
       `chip-reconcile mismatch for ${businessDate} (retry=${attempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, delay=${delaySeconds}s): ` +
-      `scheduling background FinLab refetch + re-reconcile without blocking evening chain; ` +
+      `scheduling background chip-lane FinLab refetch (verified on next retry) + re-reconcile without blocking evening chain; ` +
       `pending_stock_ids=[${cls.excludedSymbols.slice(0, 20).join(',')}] ` +
       `(dropped=${cls.droppedSymbols.length}, extra=${cls.extraSymbols.length}, mismatch=${cls.valueMismatchSymbols.length})`
     await sendAlert(
@@ -729,9 +786,10 @@ export async function loadChipReconcileReceipts(
       status: ChipReconcileStatus
       evidence: string | null
     }>()
+    const finalizedDates = new Set<string>()
     for (const row of results ?? []) {
       const d = String(row.date ?? '')
-      if (!d || out.has(d)) continue
+      if (!d || finalizedDates.has(d)) continue
       let parsed: Record<string, unknown> = {}
       try {
         if (row.evidence) parsed = JSON.parse(row.evidence) as Record<string, unknown>
@@ -740,15 +798,41 @@ export async function loadChipReconcileReceipts(
       }
       const toSet = (val: unknown): Set<string> =>
         new Set(Array.isArray(val) ? val.map(String) : [])
-      out.set(d, {
+      const status = (parsed.status as ChipReconcileStatus) ?? row.status
+      const record: ChipReconcileRecord = {
         businessDate: d,
-        status: (parsed.status as ChipReconcileStatus) ?? row.status,
+        status,
         attempt: Number(parsed.attempt) || 1,
         officialAbsentSymbols: toSet(parsed.official_absent_symbols),
         excludedSymbols: toSet(parsed.excluded_symbols),
         officialSha256: String(parsed.official_sha256 ?? ''),
         canonicalSha256: String(parsed.canonical_sha256 ?? ''),
-      })
+      }
+      if (!out.has(d)) {
+        out.set(d, record)
+        // CR r3 N3 defense-in-depth: if latest row is `unreconciled`, peek older rows on the same date
+        // so a transient outage receipt never lifts an active `retrying`/`partial_excluded` exclusion
+        // unless an explicit `ok` receipt superseded it.
+        if (status !== 'unreconciled') {
+          finalizedDates.add(d)
+        }
+        continue
+      }
+      // Latest row for `d` was `unreconciled`; inspect older rows until `ok` or an active exclusion is found.
+      if (status === 'ok') {
+        finalizedDates.add(d)
+      } else if ((status === 'retrying' || status === 'partial_excluded') && record.excludedSymbols.size > 0) {
+        const latest = out.get(d)!
+        out.set(d, {
+          ...latest,
+          status,
+          excludedSymbols: record.excludedSymbols,
+          officialAbsentSymbols: latest.officialAbsentSymbols.size > 0
+            ? latest.officialAbsentSymbols
+            : record.officialAbsentSymbols,
+        })
+        finalizedDates.add(d)
+      }
     }
   } catch (err) {
     console.warn(`[chip-reconcile] loadChipReconcileReceipts failed for dates=[${uniqueDates.join(',')}]:`, err)

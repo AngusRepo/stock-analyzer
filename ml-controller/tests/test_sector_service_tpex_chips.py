@@ -99,3 +99,107 @@ def test_fetch_tpex_chips_wires_24col_parser():
     assert rows[1]["symbol"] == "6488"
     assert rows[1]["trust_net"] == 15_000
     assert rows[1]["dealer_net"] == -2_000
+
+
+def test_chip_reconcile_full_lane_key_scope_preserves_margin_and_non_institutional_columns(tmp_path):
+    """CR r3 N1: key_scope_json={'chip_diversity': []} selects ALL chip_diversity keys so canonical_chip_daily
+    upsert does NOT overwrite margin_balance / short_balance / foreign_buy with NULL."""
+    import importlib.util
+    import re
+    import sqlite3
+    import sys
+    from pathlib import Path
+    import pandas as pd
+    from services.finlab_canonical_materializer import (
+        FinLabCanonicalOutputs,
+        build_chip_rows,
+        build_d1_upsert_statements,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    spec_mod = importlib.util.spec_from_file_location("finlab_v4_remote_backfill", root / "tools" / "finlab_v4_remote_backfill.py")
+    assert spec_mod and spec_mod.loader
+    backfill = importlib.util.module_from_spec(spec_mod)
+    sys.modules["finlab_v4_remote_backfill"] = backfill
+    spec_mod.loader.exec_module(backfill)
+
+    chip_spec = [s for s in backfill.CORE_SPECS if s.lane == "chip_diversity"][0]
+    full_keys = backfill.spec_keys_for_scope(chip_spec, {"chip_diversity": set()})
+    # Must include BOTH institutional nets AND margin/short/buy/sell columns (not just 4 keys!)
+    for required_field in ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net", "foreign_buy", "margin_balance", "short_balance"):
+        assert required_field in full_keys, f"full chip_diversity scope missing {required_field}"
+
+    # Verify via real SQLite upsert using build_chip_rows + build_d1_upsert_statements:
+    run_dir = tmp_path / "full_lane"
+    raw_dir = run_dir / "raw" / "chip_diversity"
+    raw_dir.mkdir(parents=True)
+    idx = pd.to_datetime(["2026-12-16"])
+    for fname, val in [
+        ("foreign_net", 1000.0),
+        ("trust_net", 200.0),
+        ("dealer_self_net", 50.0),
+        ("dealer_hedge_net", 10.0),
+        ("foreign_buy", 9.0),
+        ("margin_balance", 55555.0),
+        ("short_balance", 777.0),
+    ]:
+        pd.DataFrame({"2330": [val]}, index=idx).to_parquet(raw_dir / f"{fname}.parquet")
+
+    rows = build_chip_rows(
+        run_dir,
+        run_id="r1",
+        generated_at="2026-12-16T09:00:00Z",
+        start_date="2026-12-16",
+        end_date="2026-12-16",
+    )
+    assert len(rows) == 1
+    def _outputs(chip_rows):
+        return FinLabCanonicalOutputs(
+            run_id="r1",
+            generated_at="2026-12-16T09:00:00Z",
+            artifact_root=str(run_dir),
+            canonical_market_daily=[],
+            canonical_institutional_amount_daily=[],
+            canonical_market_index_daily=[],
+            canonical_futures_daily=[],
+            canonical_market_summary_daily=[],
+            canonical_regime_context_daily=[],
+            canonical_chip_daily=chip_rows,
+            canonical_revenue_monthly=[],
+            canonical_fundamental_features=[],
+            canonical_broker_flow_daily=[],
+            canonical_broker_rank_daily=[],
+            finlab_taxonomy_tags=[],
+            data_source_inventory=[],
+            source_quality_metrics=[],
+            manifest={},
+        )
+
+    stmts = [s for s in build_d1_upsert_statements(_outputs(rows)) if "INSERT INTO canonical_chip_daily" in s[0]]
+    assert stmts
+    cols_match = re.search(r"INSERT INTO canonical_chip_daily \(([^)]+)\)", stmts[0][0])
+    assert cols_match
+    cols = [c.strip() for c in cols_match.group(1).split(",")]
+    conn = sqlite3.connect(":memory:")
+    col_defs = ", ".join(f"{c} TEXT" if c in ("stock_id", "date", "market_segment", "source", "run_id", "as_of_date", "created_at", "updated_at", "metadata_json") else f"{c} REAL" for c in cols)
+    conn.execute(f"CREATE TABLE canonical_chip_daily ({col_defs}, PRIMARY KEY (stock_id, date, source))")
+    for sql, params in stmts:
+        conn.execute(sql, params)
+
+    # Full-lane refetch updates foreign_net=2000 while keeping margin_balance/short_balance/foreign_buy intact!
+    pd.DataFrame({"2330": [2000.0]}, index=idx).to_parquet(raw_dir / "foreign_net.parquet")
+    rows2 = build_chip_rows(
+        run_dir,
+        run_id="r2",
+        generated_at="2026-12-16T09:10:00Z",
+        start_date="2026-12-16",
+        end_date="2026-12-16",
+    )
+    for sql, params in build_d1_upsert_statements(_outputs(rows2)):
+        if "INSERT INTO canonical_chip_daily" in sql:
+            conn.execute(sql, params)
+
+    got = conn.execute(
+        "SELECT foreign_net, foreign_buy, margin_balance, short_balance FROM canonical_chip_daily WHERE stock_id='2330'"
+    ).fetchone()
+    assert got == (2000.0, 9.0, 55555.0, 777.0)

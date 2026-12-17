@@ -1250,15 +1250,20 @@ async function scheduleSourceReadinessRetry(
   }, { delaySeconds: SOURCE_READINESS_RETRY_DELAY_SECONDS } as any)
 }
 
+// #38 PR-A r4 N1: Explicit empty array for chip_diversity instructs FinLab remote backfill
+// (`spec_keys_for_scope`) to refetch ALL chip_diversity fields (preserving margin/short/lending/
+// buy/sell/broker columns in canonical_chip_daily instead of overwriting them with NULL), while
+// preventing fallback to env FINLAB_DAILY_*_KEY_SCOPE_JSON and skipping all other lanes.
 const CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON = JSON.stringify({
-  chip_diversity: ['foreign_net', 'trust_net', 'dealer_self_net', 'dealer_hedge_net'],
+  chip_diversity: [],
 })
 
 /**
- * #38 PR-A F1: Refetch ONLY the institutional chip keys in `chip_diversity` via `runFinLabV4Backfill`
+ * #38 PR-A F1 + r4 N1: Refetch the full `chip_diversity` lane via `runFinLabV4Backfill`
  * with `reuseSuccessfulArtifacts: false` and `continueEveningChain: false`.
- * Never calls `runDailyUpdate`, never touches `finlab_market` stage (`rearmFinLabMarketCompletion`),
- * and never triggers `runQueueUpdate`.
+ * Note (S-d): `dailySourceRefresh: true` with `continueEveningChain: false` runs Modal in non-daily
+ * mode (does not touch composition or chip_pit). Never calls `runDailyUpdate`, never touches
+ * `finlab_market` stage (`rearmFinLabMarketCompletion`), and never triggers `runQueueUpdate`.
  */
 export async function dispatchChipReconcileFinLabRefetch(
   env: Bindings,
@@ -1287,10 +1292,11 @@ export interface ChipReconcileRetryHandlerDeps {
 }
 
 /**
- * #38 Wei AQ Q1(b) + CR r2 F1/S3: Background 10/20/40m institutional chip reconcile retry.
- * Runs asynchronously without blocking the evening chain; for canonical mismatches it triggers
- * ONLY a chip-lane FinLab refetch (`dispatchChipReconcileFinLabRefetch`) + mirror sync before
- * re-reconciling and overwriting the receipt in `observability_events`. Never throws into Queue redelivery.
+ * #38 Wei AQ Q1(b) + CR r2 F1/S3 + r3 N2: Background 10/20/40m institutional chip reconcile retry.
+ * Because Modal FinLab backfill is asynchronous, each retry first syncs canonical -> reconciles
+ * (verifying any refetch dispatched on the previous retry), and ONLY dispatches a new chip-lane
+ * FinLab refetch when the outcome is still `retrying` (a subsequent retry will verify it; final
+ * attempt never dispatches an unverified refetch). Never throws into Queue redelivery.
  */
 export async function handleChipReconcileRetryMessage(
   env: Bindings,
@@ -1310,13 +1316,6 @@ export async function handleChipReconcileRetryMessage(
 
   if (reason === 'canonical_mismatch') {
     try {
-      await refetchFinLab(env, triggerTime)
-      refetched = true
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err)
-      console.warn(`[Queue] chip_reconcile_retry chip-lane FinLab refetch failed for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
-    }
-    try {
       await syncCanonical(env, triggerTime)
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
@@ -1330,13 +1329,27 @@ export async function handleChipReconcileRetryMessage(
   })
   try {
     const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
+    // N2: dispatch async chip-lane FinLab refetch ONLY when still `retrying` (next retry verifies it;
+    // final attempt transitions to `ok` or `partial_excluded` and must NOT dispatch an unverified refetch).
+    if (reason === 'canonical_mismatch' && outcome.status === 'retrying') {
+      try {
+        const refetchSummary = await refetchFinLab(env, triggerTime)
+        refetched = String(refetchSummary ?? '').startsWith('triggered')
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        console.warn(`[Queue] chip_reconcile_retry chip-lane FinLab refetch failed for ${triggerTime} (attempt=${attempt}; next retry will verify): ${errMsg}`)
+      }
+    }
     return { status: outcome.status, summary: outcome.summary, refetched }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     console.warn(`[Queue] chip_reconcile_retry reconcile failed for ${triggerTime} (attempt=${attempt}); acknowledged without redelivery:`, errMsg)
     try {
       const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
-      await recordChipReconcileUnhandledFailure(env, triggerTime, `bg_retry_attempt_${attempt}:${errMsg}`)
+      await recordChipReconcileUnhandledFailure(env, triggerTime, `bg_retry_attempt_${attempt}:${errMsg}`, {
+        isBackgroundRetry: true,
+        retryAttempt: attempt,
+      })
     } catch (recErr) {
       console.warn(`[Queue] chip_reconcile_retry failed to record unhandled failure:`, recErr)
     }

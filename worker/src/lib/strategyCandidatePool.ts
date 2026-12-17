@@ -880,12 +880,23 @@ export function passesLayer1TopUpQualityGuard(candidate: StrategyCandidatePoolCa
     || (closeAboveMa20Pct != null && closeAboveMa20Pct <= -0.08)
     || (closeAboveMa60Pct != null && closeAboveMa60Pct <= -0.08)
     || (rsi14 != null && rsi14 < 40)
+  const chipEvidenceStatus = String(
+    (candidate as any)?.chip_evidence?.evidenceStatus
+    ?? (candidate as any)?.chip_evidence?.evidence_status
+    ?? '',
+  )
+  const chipUnknown =
+    chipEvidenceStatus.startsWith('missing')
+    || chipEvidenceStatus === 'partial_window'
+    || (foreignTrustNet5d == null && brokerNetAmount5d == null && chip <= 0)
   const unsupportedChip =
-    chip <= 0
-    || (
-      (foreignTrustNet5d != null && foreignTrustNet5d < 0)
-      && (brokerNetAmount5d == null || brokerNetAmount5d <= 0)
-      && (brokerCount == null || brokerCount < 3)
+    !chipUnknown && (
+      chip <= 0
+      || (
+        (foreignTrustNet5d != null && foreignTrustNet5d < 0)
+        && (brokerNetAmount5d == null || brokerNetAmount5d <= 0)
+        && (brokerCount == null || brokerCount < 3)
+      )
     )
   if (brokenTrend && unsupportedChip) return false
 
@@ -893,9 +904,11 @@ export function passesLayer1TopUpQualityGuard(candidate: StrategyCandidatePoolCa
     (closeAboveMa20Pct != null && closeAboveMa20Pct >= -0.02 && (volumeExpansion20 ?? 1) >= 1.1 && (rsi14 == null || rsi14 >= 45))
     || (tech >= 16 && (volumeExpansion20 ?? 1) >= 0.9)
   const constructiveChip =
-    (foreignTrustNet5d != null && foreignTrustNet5d > 0)
-    || (brokerNetAmount5d != null && brokerNetAmount5d > 0)
-    || (brokerCount != null && brokerCount >= 3 && chip > 0)
+    !chipUnknown && (
+      (foreignTrustNet5d != null && foreignTrustNet5d > 0)
+      || (brokerNetAmount5d != null && brokerNetAmount5d > 0)
+      || (brokerCount != null && brokerCount >= 3 && chip > 0)
+    )
   const constructiveQuality =
     (monthlyRevenueYoY != null && monthlyRevenueYoY >= 8)
     && (eps != null && eps > 0)

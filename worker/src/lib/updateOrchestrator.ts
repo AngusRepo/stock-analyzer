@@ -1685,8 +1685,13 @@ export async function runBulkFetch(env: Bindings, force = false, runDate?: strin
     finlabMirrorSummary = mirror.summary
     if (supplementalMode !== 'always') {
       const ready = await assertMarketDataReady(env, twDate, { requireIndicators: false, requireMargin: true })
+      const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+      const reconcile = await reconcileDailyInstitutionalChips(env, twDate)
+      if (!reconcile.proceed) {
+        return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
+      }
       await env.KV.put(lockKey, '1', { expirationTtl: 86400 })
-      return `${ready.summary}; ${mirror.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
+      return `${ready.summary}; ${mirror.summary}; ${reconcile.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)

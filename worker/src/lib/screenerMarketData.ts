@@ -1,6 +1,7 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
 import { sendOperatorAlertOnce } from './operatorAlert'
+import { loadChipReconcileReceipts } from './chipInstitutionalReconcile'
 import type { Bindings } from '../types'
 import { classifyBoard } from './boardTradability'
 import { loadCoreStockIdentitiesByIds, resolveVenue } from './stockIdentityMarketBridge'
@@ -189,6 +190,10 @@ function netToChip(row: {
   market_segment?: string | null
   source?: string | null
 }, role: string, net: number | null | undefined, extras: Partial<CanonicalScreenerChip> = {}, options: { preserveZeroNet?: boolean } = {}): CanonicalScreenerChip | null {
+  if (net == null && !options.preserveZeroNet) {
+    const hasMetadata = extras.broker_count != null || extras.estimated_amount != null || extras.concentration != null
+    if (!hasMetadata) return null
+  }
   const value = Number(net ?? 0)
   const hasMetadata = extras.broker_count != null || extras.estimated_amount != null || extras.concentration != null
   if (!Number.isFinite(value) || (value === 0 && !options.preserveZeroNet && !hasMetadata)) return null
@@ -214,9 +219,14 @@ export function canonicalChipRowsToFmChips(
 ): CanonicalScreenerChip[] {
   const chips: CanonicalScreenerChip[] = []
   for (const row of rows) {
-    const foreign = netToChip(row, 'foreign', row.foreign_net)
-    const trust = netToChip(row, 'trust', row.trust_net)
-    const dealer = netToChip(row, 'dealer', row.dealer_net)
+    // #38: preserve genuine 0-net institutional rows so real 0 is distinguished from missing (null).
+    const foreign = row.foreign_net != null ? netToChip(row, 'foreign', row.foreign_net, {}, { preserveZeroNet: true }) : null
+    const trust = row.trust_net != null ? netToChip(row, 'trust', row.trust_net, {}, { preserveZeroNet: true }) : null
+    // Only emit dealer when foreign/trust exist or dealer is non-zero (FinLab writes dealer_net=0 on margin-only rows).
+    const hasCoreInst = row.foreign_net != null || row.trust_net != null
+    const dealer = row.dealer_net != null && (hasCoreInst || row.dealer_net !== 0)
+      ? netToChip(row, 'dealer', row.dealer_net, {}, { preserveZeroNet: hasCoreInst })
+      : null
     if (foreign) chips.push(foreign)
     if (trust) chips.push(trust)
     if (dealer) chips.push(dealer)
@@ -346,10 +356,9 @@ export function mergeCanonicalFirstChips(canonical: CanonicalScreenerChip[], fal
   return merged
 }
 
-async function loadCanonicalChipsFromD1(
+export async function loadCanonicalChipsFromD1(
   db: D1Database,
-  maxAllowedDate: string,
-  chipLookback: number,
+  sessionDates: readonly string[],
   chipDays: number,
 ): Promise<{
   chips: CanonicalScreenerChip[]
@@ -363,14 +372,19 @@ async function loadCanonicalChipsFromD1(
   const sourceSummary: Record<string, number> = {}
   let institutionalKeys = new Set<string>()
   let institutionalMinDate: string | null = null
+  const sortedSessions = [...new Set(sessionDates)].sort()
+  if (!sortedSessions.length) {
+    return { chips, brokerChips, sourceSummary, institutionalKeys, institutionalMinDate }
+  }
+  const minSessionDate = sortedSessions[0]
+  const maxSessionDate = sortedSessions[sortedSessions.length - 1]
 
   try {
     const { results: canonicalDates } = await db.prepare(
       `SELECT DISTINCT date FROM canonical_chip_daily
-       WHERE date <= ?
-         AND date >= date(?, '-${chipLookback} days')
+       WHERE date >= ? AND date <= ?
        ORDER BY date DESC LIMIT ?`,
-    ).bind(maxAllowedDate, maxAllowedDate, chipDays).all<{ date: string }>()
+    ).bind(minSessionDate, maxSessionDate, chipDays).all<{ date: string }>()
     const dates = (canonicalDates ?? []).map(row => row.date).sort()
     if (dates.length) {
       let results: CanonicalChipRow[] = []
@@ -412,10 +426,9 @@ async function loadCanonicalChipsFromD1(
   try {
     const { results: brokerDates } = await db.prepare(
       `SELECT DISTINCT date FROM canonical_broker_flow_daily
-       WHERE date <= ?
-         AND date >= date(?, '-${chipLookback} days')
+       WHERE date >= ? AND date <= ?
        ORDER BY date DESC LIMIT ?`,
-    ).bind(maxAllowedDate, maxAllowedDate, chipDays).all<{ date: string }>()
+    ).bind(minSessionDate, maxSessionDate, chipDays).all<{ date: string }>()
     const dates = (brokerDates ?? []).map(row => row.date).sort()
     if (dates.length) {
       const { results } = await db.prepare(
@@ -673,9 +686,9 @@ export async function loadMarketDataFromD1(
   laneCounts: { tradable: number; emerging_watchlist: number; research_only: number; stale_excluded: number }
   chipSourceSummary: Record<string, number>
   chipFreshness: ScreenerChipFreshness
+  chipReconcileExcludedSymbols: Set<string>
 }> {
   const lookbackDays = Math.ceil(priceDays * 1.5) + 7
-  const chipLookback = Math.ceil(chipDays * 1.5) + 5
 
   const maxAllowedDate = asOfDate || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 
@@ -700,19 +713,23 @@ export async function loadMarketDataFromD1(
       laneCounts: { tradable: 0, emerging_watchlist: 0, research_only: 0, stale_excluded: 0 },
       chipSourceSummary: {},
       chipFreshness: screenerChipFreshness([], []),
+      chipReconcileExcludedSymbols: new Set(),
     }
   }
   const maxDate = tradingDates[tradingDates.length - 1]
+  // #38: use exact trading sessions (tradingDates.slice(-chipDays)), never calendar-day lookback (-13d breaks after long holidays).
+  const chipSessionDates = tradingDates.slice(-chipDays)
+  const minChipSessionDate = chipSessionDates[0]
+  const maxChipSessionDate = chipSessionDates[chipSessionDates.length - 1]
 
   const priceRows = await loadScreenerPriceRowsPaged(env, tradingDates)
   const { allPrices, tpexSymbols, laneCounts } = splitPriceRowsByBoard(priceRows ?? [], maxDate)
 
   const { results: chipDateRows } = await marketDb.prepare(
     `SELECT DISTINCT date FROM chip_data
-     WHERE date <= ?
-       AND date >= date(?, '-${chipLookback} days')
+     WHERE date >= ? AND date <= ?
      ORDER BY date DESC LIMIT ?`,
-  ).bind(maxAllowedDate, maxAllowedDate, chipDays).all<{ date: string }>()
+  ).bind(minChipSessionDate, maxChipSessionDate, chipDays).all<{ date: string }>()
   const chipDates = (chipDateRows ?? []).map((r) => r.date).sort()
 
   const {
@@ -723,8 +740,7 @@ export async function loadMarketDataFromD1(
     institutionalMinDate: canonicalInstitutionalMinDate,
   } = await loadCanonicalChipsFromD1(
     marketDb,
-    maxAllowedDate,
-    chipLookback,
+    chipSessionDates,
     chipDays,
   )
   let fallbackChips: CanonicalScreenerChip[] = []
@@ -741,11 +757,33 @@ export async function loadMarketDataFromD1(
 
     fallbackChips = legacyChipRowsToFallbackChips(chipRows ?? [], canonicalInstitutional, canonicalInstitutionalMinDate)
   }
+
+  // #38: apply daily official institutional reconcile receipts (zero-trade -> 0 with source=official_absent; exhausted -> exclude only those symbols).
+  const reconcileReceipts = await loadChipReconcileReceipts(databaseForDataDomain(env, 'ops'), chipSessionDates)
+  const officialAbsentChips: CanonicalScreenerChip[] = []
+  for (const [d, rec] of reconcileReceipts.entries()) {
+    for (const sym of rec.officialAbsentSymbols) {
+      if (canonicalInstitutional.has(chipStockDateKey(sym, d))) continue
+      for (const role of ['foreign', 'trust', 'dealer'] as const) {
+        officialAbsentChips.push({
+          date: d,
+          stock_id: sym,
+          name: role,
+          buy: 0,
+          sell: 0,
+          source: 'official_absent',
+        })
+      }
+    }
+  }
+  const latestReconcile = reconcileReceipts.get(maxDate)
+  const chipReconcileExcludedSymbols = new Set<string>(latestReconcile?.excludedSymbols ?? [])
+
   // Broker rows go last: buildStockData keeps the last source per day, and brokerEstimatedAmountTwd needs the
   // broker lineage even on a day legacy fills. Names differ, so the order does not change dedup.
-  const allChips = mergeCanonicalFirstChips(canonicalChips, [...fallbackChips, ...canonicalBrokerChips])
+  const allChips = mergeCanonicalFirstChips(canonicalChips, [...officialAbsentChips, ...fallbackChips, ...canonicalBrokerChips])
   const chipSourceSummary = { ...canonicalChipSources }
-  for (const chip of fallbackChips) {
+  for (const chip of [...officialAbsentChips, ...fallbackChips]) {
     const source = chip.source ?? 'legacy.chip_data'
     chipSourceSummary[source] = (chipSourceSummary[source] ?? 0) + 1
   }
@@ -758,5 +796,6 @@ export async function loadMarketDataFromD1(
     laneCounts,
     chipSourceSummary,
     chipFreshness: screenerChipFreshness(allChips, tradingDates),
+    chipReconcileExcludedSymbols,
   }
 }

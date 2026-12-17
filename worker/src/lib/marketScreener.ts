@@ -1,12 +1,12 @@
 /**
- * marketScreener.ts ???典??渲???+ ?黎頛芸??菜葫
+ * marketScreener.ts — 全市場自動選股 + 族群輪動偵測
  *
- * 瘥?嗥敺銵?14:00 TW = 06:00 UTC cron嚗?敺撣蝭拚??~25 ?臬??
- * ?芸??湔 stocks 銵剁?source='screener'嚗?霈?蝥?ML pipeline ??
+ * 每日收盤後執行（14:00 TW = 06:00 UTC cron），從全市場篩選出 ~25 支候選股
+ * 自動更新 stocks 表（source='screener'），讓後續 ML pipeline 分析
  *
- * ?拚?畾菜???QuantConnect Coarse+Fine pattern嚗?
- *   Stage 1: Sector Heat Score ??top 5 ?梢??黎
- *   Stage 2: Individual Stock Filter ??瘥?蝢?top 5-8 ??
+ * 兩階段漏斗（QuantConnect Coarse+Fine pattern）：
+ *   Stage 1: Sector Heat Score → top 5 熱門族群
+ *   Stage 2: Individual Stock Filter → 每個族群 top 5-8 支
  */
 
 import type { Bindings } from '../types'
@@ -144,10 +144,10 @@ export interface SectorHeatScore {
   sector: string
   score: number           // 0-100
   components: {
-    chipFlow: number      // 瘜犖鞈??葉摨?(40%)
-    relativeStrength: number  // ?黎?詨?撘瑕漲 (30%)
-    volumeExpansion: number   // ?漱?撘?(20%)
-    momentum: number      // ??頞典 (10%)
+    chipFlow: number      // 法人資金集中度 (40%)
+    relativeStrength: number  // 族群相對強度 (30%)
+    volumeExpansion: number   // 成交量擴張 (20%)
+    momentum: number      // 動量趨勢 (10%)
   }
   stockCount: number
   topStocks: string[]     // representative symbols
@@ -173,7 +173,7 @@ export interface ScreenerPerformanceTelemetry {
 // ??? Internal helpers ????????????????????????????????????????????????????????
 
 function today(): string {
-  // ?典????UTC+8嚗?蝣箔??嗥敺??啁憭抵???
+  // 用台北時間（UTC+8），確保收盤後取到當天資料
   const tw = new Date(Date.now() + 8 * 3600_000)
   return tw.toISOString().slice(0, 10)
 }
@@ -1349,7 +1349,7 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
 }
 
-/** 撠?憪潛???normalize ??[0, maxScore] */
+/** 將原始值線性 normalize 到 [0, maxScore] */
 function normalize(value: number, lower: number, upper: number, maxScore: number): number {
   if (upper === lower) return maxScore / 2
   return clamp(((value - lower) / (upper - lower)) * maxScore, 0, maxScore)
@@ -1390,17 +1390,17 @@ interface SectorMap {
 }
 
 /**
- * 敺?D1 stocks 銵典?撌脫???sector mapping??
- * Sector 甈???canonical stock metadata / official TWSE/TPEX refresh 撖怠??
- * 蝯?敹怠???KV嚗??勗?唬?甈∴???
+ * 從 D1 stocks 表取已有的 sector mapping，
+ * 再用 FinMind TaiwanStockInfo 補全未知股票的 sector。
+ * 結果快取到 KV（每週刷新一次）。
  */
 async function getSectorMapping(env: Bindings): Promise<SectorMap> {
-  // ? KV 敹怠?
+  // 先查 KV 快取
   const cacheKey = 'screener:sector-map:v5-finlab'
   const cached = await env.KV.get(cacheKey, 'json') as SectorMap | null
   if (cached) return cached
 
-  // D1 stocks 銵剁?sector 撌脩 TWSE opendata ??screener ????憛怠嚗?
+  // D1 stocks 表（sector 已由 TWSE opendata 在 screener 初始化時填入）
   const { results: dbStocks } = await databaseForDataDomain(env, 'core').prepare(
     "SELECT symbol, name, sector, market FROM stocks WHERE sector IS NOT NULL AND sector != ''"
   ).all<{ symbol: string; name: string; sector: string; market?: string }>()
@@ -1409,17 +1409,18 @@ async function getSectorMapping(env: Bindings): Promise<SectorMap> {
     map[s.symbol] = { name: s.name, sector: s.sector, market: s.market }
   }
 
-  // 敹怠? 7 憭?
+  // 快取 7 天
   await env.KV.put(cacheKey, JSON.stringify(map), { expirationTtl: 7 * 86400 })
   return map
 }
 
 // ??? Stage 1: Sector Heat Detection ?????????????????????????????????????????
 
-interface ChipDayNet {
-  foreign: number
-  trust: number
-  dealer?: number
+export interface ChipDayNet {
+  foreign: number | null
+  trust: number | null
+  dealer?: number | null
+  institutionalSource?: string | null
   brokerFlow?: number
   marginBalance?: number | null
   shortBalance?: number | null
@@ -1447,9 +1448,18 @@ interface ChipDayNet {
   concentration?: number | null
 }
 
+function hasInstitutionalChip(row: ChipDayNet | undefined): boolean {
+  if (!row) return false
+  return (
+    finiteOrNull(row.foreign) != null
+    || finiteOrNull(row.trust) != null
+    || finiteOrNull(row.dealer) != null
+  )
+}
+
 interface StockDailyData {
-  prices: Map<string, CanonicalScreenerPrice[]>   // stockId ??sorted prices
-  chips: Map<string, Map<string, ChipDayNet>>  // stockId ??date ??net
+  prices: Map<string, CanonicalScreenerPrice[]>   // stockId -> sorted prices
+  chips: Map<string, Map<string, ChipDayNet>>  // stockId -> date -> net
 }
 
 interface StrategyRawFundamentalSignals {
@@ -1615,13 +1625,22 @@ export function buildStockData(
   for (const c of allChips) {
     if (!chips.has(c.stock_id)) chips.set(c.stock_id, new Map())
     const dateMap = chips.get(c.stock_id)!
-    if (!dateMap.has(c.date)) dateMap.set(c.date, { foreign: 0, trust: 0 })
+    if (!dateMap.has(c.date)) dateMap.set(c.date, { foreign: null, trust: null })
     const entry = dateMap.get(c.date)!
     const net = c.buy - c.sell
     const chipName = String(c.name ?? '').toLowerCase()
-    if (chipName.includes('foreign')) entry.foreign += net
-    if (chipName.includes('trust')) entry.trust += net
-    if (chipName.includes('dealer')) entry.dealer = (entry.dealer ?? 0) + net
+    if (chipName.includes('foreign')) {
+      entry.foreign = (entry.foreign ?? 0) + net
+      entry.institutionalSource = c.source ?? entry.institutionalSource ?? null
+    }
+    if (chipName.includes('trust')) {
+      entry.trust = (entry.trust ?? 0) + net
+      entry.institutionalSource = c.source ?? entry.institutionalSource ?? null
+    }
+    if (chipName.includes('dealer')) {
+      entry.dealer = (entry.dealer ?? 0) + net
+      entry.institutionalSource = c.source ?? entry.institutionalSource ?? null
+    }
     if (chipName.includes('broker_flow')) {
       entry.brokerFlow = (entry.brokerFlow ?? 0) + net
     }
@@ -1657,8 +1676,8 @@ export function buildStockData(
 }
 
 /**
- * 閮?憭抒 5 ?亙?祉?嚗????撣撟喳?嚗?
- * ?ㄐ?典撣蝑?撟喳?餈撮
+ * 計算大盤 5 日報酬率（用加權指數或全市場平均）
+ * 這裡用全市場等權平均近似
  */
 function finiteOrNull(value: unknown): number | null {
   if (value == null || value === '') return null
@@ -2141,13 +2160,28 @@ function deriveStrategyRawSignals(
   const bosBullish = smc?.bullishBos ? 1 : 0
   const liquiditySweepBullish = smc?.bullishLiquiditySweep ? 1 : 0
   const chochBullish = smc?.bullishChoch ? 1 : 0
-  const chipRows = [...(chipDates?.entries() ?? [])]
+  const chipEntries = [...(chipDates?.entries() ?? [])]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .slice(-5)
-    .map(([, value]) => value)
-  const foreignNet5d = chipRows.reduce((sum, row) => sum + (finiteOrNull(row.foreign) ?? 0), 0)
-  const trustNet5d = chipRows.reduce((sum, row) => sum + (finiteOrNull(row.trust) ?? 0), 0)
-  const dealerNet5d = chipRows.reduce((sum, row) => sum + (finiteOrNull(row.dealer) ?? 0), 0)
+  const chipRows = chipEntries.map(([, value]) => value)
+  const activeRecentDates = prices.slice(-5).filter((p) => p.Trading_Volume > 0).map((p) => p.date)
+  const institutionalEntries = chipEntries.filter(([, row]) => hasInstitutionalChip(row))
+  const hasOverlapWithActive = activeRecentDates.some((d) => chipDates?.has(d))
+  const presentActiveInstitutional = activeRecentDates.filter((d) => hasInstitutionalChip(chipDates?.get(d))).length
+  const institutionalWindowComplete = institutionalEntries.length > 0
+    && (!hasOverlapWithActive || presentActiveInstitutional >= activeRecentDates.length)
+  const foreignNet5d = institutionalWindowComplete
+    ? institutionalEntries.reduce((sum, [, row]) => sum + (finiteOrNull(row.foreign) ?? 0), 0)
+    : null
+  const trustNet5d = institutionalWindowComplete
+    ? institutionalEntries.reduce((sum, [, row]) => sum + (finiteOrNull(row.trust) ?? 0), 0)
+    : null
+  const dealerNet5d = institutionalWindowComplete
+    ? institutionalEntries.reduce((sum, [, row]) => sum + (finiteOrNull(row.dealer) ?? 0), 0)
+    : null
+  const foreignTrustNet5d = foreignNet5d != null && trustNet5d != null
+    ? foreignNet5d + trustNet5d
+    : null
   const brokerNetShares5d = chipRows.reduce((sum, row) => sum + (finiteOrNull(row.brokerFlow) ?? 0), 0)
   const brokerNetAmount5d = chipRows.reduce((sum, row) => sum + (finiteOrNull(row.estimatedAmount) ?? 0), 0)
   const latestBroker = [...chipRows].reverse().find((row) => row.brokerCount != null || row.concentration != null)
@@ -2193,7 +2227,7 @@ function deriveStrategyRawSignals(
     foreignNet5d,
     trustNet5d,
     dealerNet5d,
-    foreignTrustNet5d: foreignNet5d + trustNet5d,
+    foreignTrustNet5d,
     brokerNetShares5d,
     brokerNetAmount5d,
     marginBalance: finiteOrNull(latestMargin?.marginBalance),
@@ -3103,9 +3137,9 @@ export async function updateScreenerWatchlist(db: D1Database, candidates: Screen
   hasOwnerIndustry: (symbol: string) => boolean): Promise<void> {
   const candidateSymbols = candidates.map(c => c.symbol)
 
-  // ?? Step 1: ?銝?頛芰???pinned screener ?∠巨 ?????????????????????????
-  // source='screener' 銝? pinned ???券???剁?? Step 2 ???祈憚?
-  // pinned=1嚗蝙?刻?????瘞賊?銝◤ screener 頛芣?敶梢
+  // ── Step 1: 停用上一輪的非 pinned screener 股票 ─────────────────────────
+  // source='screener' 且非 pinned → 全部先停用，再由 Step 2 重新啟用本輪候選
+  // pinned=1（使用者手動加的）永遠不被 screener 輪換影響
   if (!candidates.length) {
     await db.prepare("UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0").run()
     return
@@ -3125,11 +3159,11 @@ export async function updateScreenerWatchlist(db: D1Database, candidates: Screen
     await db.batch(batch)
   }
 
-  // ?? Step 2: Upsert ??∠巨 ????????????????????????????????????????????
-  // pinned ?∠巨嚗?湔 in_current_watchlist=1?ector嚗???source
-  // ??pinned ?∠巨嚗ource 閮剔 screener嚗?銝頛芸鋡急迤蝣箄憚??
+  // ── Step 2: Upsert 候選股票 ────────────────────────────────────────────
+  // pinned 股票：只更新 in_current_watchlist=1、sector，不動 source
+  // 非 pinned 股票：source 設為 screener，下一輪可被正確輪換
   const batch = candidates.map(c => {
-    // ?寞?鞈?靘??斗撣嚗PEX API 靘???OTC嚗擗 TWSE
+    // 根據資料來源判斷市場：TPEX API 來的是 OTC，其餘為 TWSE
     const market = tpexSymbolSet.has(c.symbol) ? 'OTC' : 'TWSE'
     return db.prepare(`
       INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source)
@@ -3179,9 +3213,9 @@ async function storeSectorHeat(
 
 // ??? Main Entry ??????????????????????????????????????????????????????????????
 
-// ????????????????????????????????????????????????????????????????????????????????
+// ═══════════════════════════════════════════════════════════════════════════════
 // Bottom-up multi-factor screener v2.
-// ????????????????????????????????????????????????????????????????????????????????
+// ═══════════════════════════════════════════════════════════════════════════════
 
 /** FinLab formal industry mapping; no stock_tags or stocks.sector fallback. */
 async function getIndustryMapping(db: D1Database, kv: KVNamespace): Promise<Map<string, string>> {
@@ -3205,17 +3239,17 @@ async function getIndustryMapping(db: D1Database, kv: KVNamespace): Promise<Map<
   `).all<{ symbol: string; tag: string }>()
   for (const row of results ?? []) map.set(row.symbol, row.tag)
 
-  // 敹怠? 7 憭?
+  // 快取 7 天
   await kv.put(cacheKey, JSON.stringify(Object.fromEntries(map)), { expirationTtl: 7 * 86400 })
   return map
 }
 
 /**
- * Step 2: 憭?摮???FinLab ?芸???
+ * Step 2: 多因子評分（FinLab 優化版）
  *
- * 蝐Ⅳ(0-40): ??5 ?交?鈭箸楊鞎瑁? / 20 ?亙??漱??嚗?之????炊
- * ?銵?0-30): 頞典?釭?嚗? RSI ?芾??箏??踝?銝?憸券皛踹?
- * ?(0-20): 頞??梢 + ?瘥?+ ?寞???? + RSI ??
+ * 籌碼(0-40): 用 5 日法人淨買超 / 20 日均成交金額，避免大型股金額偏誤
+ * 技術(0-30): 趨勢品質分數；高 RSI 只視為動能，不當成無風險滿分
+ * 動能(0-20): 超額報酬 + 量能比 + 價格意圖因子 + RSI 鈍化
  */
 // Sprint 6a.7b: exported for cross-runtime parity test
 // (ml-controller/tests/test_screener_parity.py)
@@ -3238,13 +3272,16 @@ export function scoreMultiFactor(
   const reasons: string[] = []
   const latest = prices[prices.length - 1]
 
-  // ?? P0-1: 蝐Ⅳ??(0-40) ???函撠?靘?瘨憭批???榆 ??
+  // ── P0-1: 籌碼面 (0-40) — 用相對比例，消除大小型股偏差 ──
   let chip_score = 0
   let canonicalBrokerSummary: BrokerFlowSummary | null = null
   let canonicalBrokerScore = 0
   let creditLendingSummary: CreditLendingPressureSummary | null = null
   let chipEvidenceStatus = 'missing_chip_evidence'
   let chipEvidenceSource = 'none'
+  let institutionalStatus: 'complete' | 'partial_window' | 'missing_institutional_chip' = 'missing_institutional_chip'
+  let institutionalObservedDays = 0
+  let institutionalExpectedDays = prices.slice(-5).filter((p) => p.Trading_Volume > 0).length
   if (chipDates) {
     const brokerSummary = summarizeBrokerFlowChip(chipDates, prices, latestClose)
     canonicalBrokerSummary = brokerSummary
@@ -3255,44 +3292,60 @@ export function scoreMultiFactor(
       reasons.push(...scoredBroker.reasons)
       reasons.push(`broker_flow:${brokerSummary.latestSource} net=${Math.round(brokerSummary.netShares5d)} source_date=${brokerSummary.latestDate}`)
     } else {
-      let netBuyShares = 0  // 5 ?交楊鞎瑁??⊥
+      let netBuyShares = 0  // 5 日淨買超股數
       let consecBuyDays = 0
       // Sprint 6a.7b M11 fix (2026-04-08): count consecutive buy days from the
       // most recent day going back, stopping at the first non-positive day.
       // Previous impl zeroed consecBuyDays when hitting a negative mid-loop,
-      // which lost the count entirely ??e.g. [-,+,+,+,+] returned 0 instead of 4.
+      // which lost the count entirely — e.g. [-,+,+,+,+] returned 0 instead of 4.
       // Python backtest_engine.score_multi_factor had this semantics already.
       // See memory/mistake.md M11.
       const sortedDates = [...chipDates.keys()].sort().slice(-5)
-      let streakBroken = false
-      for (let i = sortedDates.length - 1; i >= 0; i--) {
-        const d = sortedDates[i]
-        const nets = chipDates.get(d)!
-        const dayNet = nets.foreign + nets.trust + (nets.dealer ?? 0)
-        netBuyShares += dayNet
-        if (!streakBroken) {
-          if (dayNet > 0) consecBuyDays++
-          else streakBroken = true
+      const institutionalDates = sortedDates.filter((d) => hasInstitutionalChip(chipDates.get(d)))
+      const activeRecentDates = prices.slice(-5).filter((p) => p.Trading_Volume > 0).map((p) => p.date)
+      const activeOverlap = activeRecentDates.some((d) => chipDates.has(d))
+      const presentActiveInstitutional = activeRecentDates.filter((d) => hasInstitutionalChip(chipDates.get(d))).length
+      institutionalObservedDays = activeOverlap ? presentActiveInstitutional : institutionalDates.length
+      if (!activeOverlap) institutionalExpectedDays = institutionalDates.length
+
+      if (institutionalDates.length === 0) {
+        institutionalStatus = 'missing_institutional_chip'
+        chipEvidenceStatus = 'missing_institutional_chip'
+        reasons.push('missing_institutional_chip')
+      } else {
+        const isPartialWindow = activeOverlap && presentActiveInstitutional < activeRecentDates.length
+        institutionalStatus = isPartialWindow ? 'partial_window' : 'complete'
+        if (isPartialWindow) reasons.push('institutional_chip_partial_window')
+        let streakBroken = false
+        for (let i = institutionalDates.length - 1; i >= 0; i--) {
+          const d = institutionalDates[i]
+          const nets = chipDates.get(d)!
+          const dayNet = (finiteOrNull(nets.foreign) ?? 0) + (finiteOrNull(nets.trust) ?? 0) + (finiteOrNull(nets.dealer) ?? 0)
+          netBuyShares += dayNet
+          if (!streakBroken) {
+            if (dayNet > 0) consecBuyDays++
+            else streakBroken = true
+          }
         }
+
+        // chip_intensity = 5 日法人淨買超金額 ÷ 近 70 個交易日（primary window，上市未滿者用實際天數）日均成交金額（比例）
+        const netBuyAmount = netBuyShares * latestClose  // 元
+        const avgDailyTurnover = prices.reduce((s, p) => s + p.Trading_Volume * p.close, 0) / prices.length
+        const chipIntensity = avgDailyTurnover > 0 ? netBuyAmount / avgDailyTurnover : 0
+
+        chip_score = scoreInstitutionalChipIntensity(chipIntensity)
+
+        if (Math.abs(chipIntensity) > 0.03) {
+          const side = chipIntensity >= 0 ? '+' : ''
+          reasons.push(`institutional_turnover_intensity_${side}${(chipIntensity * 100).toFixed(1)}%`)
+        }
+
+        // 連續買超天數 bonus
+        const cbBonus = sc?.consecBuyBonusTiers ?? [3, 1]
+        const cbDays = sc?.consecBuyDayThresholds ?? [5, 3]
+        if (chipIntensity > 0 && consecBuyDays >= cbDays[0]) { chip_score += cbBonus[0]; reasons.push(`consecutive_buy_days_${consecBuyDays}`) }
+        else if (chipIntensity > 0 && consecBuyDays >= cbDays[1]) { chip_score += cbBonus[1] }
       }
-
-      // chip_intensity = 瘛刻眺頞?憿?/ 20?亙??漱??嚗?靘?
-      const netBuyAmount = netBuyShares * latestClose  // ??
-      const avgDailyTurnover = prices.reduce((s, p) => s + p.Trading_Volume * p.close, 0) / prices.length
-      const chipIntensity = avgDailyTurnover > 0 ? netBuyAmount / avgDailyTurnover : 0
-
-      chip_score = scoreInstitutionalChipIntensity(chipIntensity)
-
-      if (Math.abs(chipIntensity) > 0.03) {
-        const side = chipIntensity >= 0 ? '+' : ''
-        reasons.push(`institutional_turnover_intensity_${side}${(chipIntensity * 100).toFixed(1)}%`)
-      }
-
-      // ???鞎瑁?憭拇 bonus
-      const cbBonus = sc?.consecBuyBonusTiers ?? [3, 1]
-      const cbDays = sc?.consecBuyDayThresholds ?? [5, 3]
-      if (chipIntensity > 0 && consecBuyDays >= cbDays[0]) { chip_score += cbBonus[0]; reasons.push(`consecutive_buy_days_${consecBuyDays}`) }
-      else if (chipIntensity > 0 && consecBuyDays >= cbDays[1]) { chip_score += cbBonus[1] }
     }
   }
   if (canonicalBrokerSummary) {
@@ -3304,9 +3357,13 @@ export function scoreMultiFactor(
     }
     chip_score += canonicalBrokerScore
     chipEvidenceStatus = chip_score > 0 ? 'materialized_chip_evidence' : 'materialized_neutral_or_bearish_chip_evidence'
-    chipEvidenceSource = 'canonical_chip_daily+canonical_broker_flow_daily'
-  } else if (chipDates?.size) {
-    chipEvidenceStatus = chip_score > 0 ? 'materialized_institutional_only' : 'materialized_neutral_or_bearish_institutional_only'
+    chipEvidenceSource = institutionalStatus === 'missing_institutional_chip'
+      ? 'canonical_broker_flow_daily'
+      : 'canonical_chip_daily+canonical_broker_flow_daily'
+  } else if (chipDates?.size && institutionalStatus !== 'missing_institutional_chip') {
+    chipEvidenceStatus = institutionalStatus === 'partial_window'
+      ? 'partial_window_institutional_chip'
+      : chip_score > 0 ? 'materialized_institutional_only' : 'materialized_neutral_or_bearish_institutional_only'
     chipEvidenceSource = 'canonical_chip_daily'
   }
   creditLendingSummary = scoreCreditLendingPressure(chipDates, prices, latestClose)
@@ -3321,6 +3378,9 @@ export function scoreMultiFactor(
     schema_version: 'canonical_chip_evidence_v2',
     evidenceStatus: chipEvidenceStatus,
     evidence_status: chipEvidenceStatus,
+    institutionalStatus,
+    institutionalObservedDays,
+    institutionalExpectedDays,
     source: chipEvidenceSource,
     scoringPolicy: 'continuous_signed_institutional_broker_credit_lending_seed',
     scoring_policy: 'continuous_signed_institutional_broker_credit_lending_seed',
@@ -3362,10 +3422,10 @@ export function scoreMultiFactor(
       : null,
   }
 
-  // ?? P0-2: ?銵 (0-30) ??頞典?釭嚗??鞎瑁?⊥?隞嗆遛????
+  // ── P0-2: 技術面 (0-30) — 趨勢品質，避免超買股無條件滿分 ──
   let tech_score = 0
 
-  // RSI 14嚗?0-68 ?航隅?Ｗ摨瑕?嚗?5+ 隞?”?撘瑚?餈賡?憸券銋?擃?
+  // RSI 14：50-68 是趨勢健康區；75+ 代表動能強但追高風險也升高。
   let rsiValue = 50
   if (prices.length >= 15) {
     const changes14 = prices.slice(-15).map((p, i, arr) =>
@@ -3390,7 +3450,7 @@ export function scoreMultiFactor(
     else if (macdHistogram != null && macdHistogram > -(sc?.macdNegativeFactor ?? 0.5) * latestClose / 100) tech_score += 2
   }
 
-  // ????
+  // 均線排列
   if (prices.length >= 5) {
     const ma5 = prices.slice(-5).reduce((s, p) => s + p.close, 0) / 5
     if (latest.close > ma5) tech_score += 1
@@ -3401,7 +3461,7 @@ export function scoreMultiFactor(
 
   }
 
-  // P3-5: NATR 雿郭????雿郭??+ 頞典銝?= 蝛拙銝撞嚗?
+  // P3-5: NATR 低波動加分（低波動 + 趨勢中 = 穩健上漲）
   if (prices.length >= 14) {
     const trueRanges = prices.slice(-15).map((p, i, arr) => {
       if (i === 0) return p.max - p.min
@@ -3411,7 +3471,7 @@ export function scoreMultiFactor(
     const atr14 = trueRanges.reduce((s, v) => s + v, 0) / trueRanges.length
     const natr = latestClose > 0 ? (atr14 / latestClose) * 100 : 0
 
-    // ?舐蝝?蝒
+    // 肯特納通道突破
     const ma20 = prices.slice(-Math.min(20, prices.length)).reduce((s, p) => s + p.close, 0) / Math.min(20, prices.length)
     const keltnerMult = sc?.keltnerMultiplier ?? 1.5
     if (latest.close > ma20 + keltnerMult * atr14 && atr14 > 0) {
@@ -3419,15 +3479,15 @@ export function scoreMultiFactor(
       reasons.push('keltner_breakout')
     }
 
-    // NATR 雿郭??< threshold 銝??銝 = 蝛拙頞典嚗inLab IC 撽?嚗?
+    // NATR 低波動：< threshold 且在均線上方 = 穩健趨勢（FinLab IC 驗證）
     if (natr < (sc?.natrThreshold ?? 3) && latest.close > ma20) tech_score += 1
   }
   tech_score = clamp(tech_score, 0, 30)
 
-  // ?? ???(0-20) ????寞???? ??
+  // ── 動能面 (0-20) — 加入價格意圖因子 ──
   let momentum_score = 0
 
-  // 5d excess return vs 憭抒 (0-7)
+  // 5d excess return vs 大盤 (0-7)
   if (prices.length >= 6) {
     const stockReturn = (latest.close - prices[prices.length - 6].close) / prices[prices.length - 6].close
     const excess = stockReturn - marketReturn5d
@@ -3436,7 +3496,7 @@ export function scoreMultiFactor(
     if (excess > 0.02) reasons.push(`超額+${(excess * 100).toFixed(1)}%`)
   }
 
-  // ?瘥?餈?3 ??vs 20 ?亙???(0-5)
+  // 量能比：近 3 日 vs 20 日均量 (0-5)
   if (prices.length >= 5) {
     const recent3 = prices.slice(-3).reduce((s, p) => s + p.Trading_Volume, 0) / 3
     const volumeWindow = prices.slice(-20)
@@ -3447,8 +3507,8 @@ export function scoreMultiFactor(
     if (volRatio > 1.5) reasons.push(`volume_ratio_${volRatio.toFixed(1)}x`)
   }
 
-  // P1-3: ?寞???? (0-5) ??FinLab 蝺批?摮?
-  // price_intent = N?亙??/ N?交??亦?撠?祉蜇??1=?渡?銝撞嚗?=?嚗?
+  // P1-3: 價格意圖因子 (0-5) — FinLab 線性因子
+  // price_intent = N日報酬 / N日每日絕對報酬總和（1=直線上漲，0=震盪）
   if (prices.length >= 15) {
     const n = Math.min(20, prices.length - 1)
     const retN = (latest.close - prices[prices.length - 1 - n].close) / prices[prices.length - 1 - n].close
@@ -3457,13 +3517,13 @@ export function scoreMultiFactor(
       if (prices[d - 1].close > 0) sumAbsRet += Math.abs((prices[d].close - prices[d - 1].close) / prices[d - 1].close)
     }
     const priceIntent = sumAbsRet > 0 ? retN / sumAbsRet : 0
-    // intent > 0.5 = 憭折?撞撟?渡?銝撞嚗蜓?風?方???
+    // intent > 0.5 = 大部分漲幅是直線上漲（主力護盤訊號）
     if (priceIntent > 0.5) { momentum_score += 5; reasons.push(`意圖${(priceIntent * 100).toFixed(0)}%`) }
     else if (priceIntent > 0.3) momentum_score += 3
     else if (priceIntent > 0.1) momentum_score += 1
   }
 
-  // RSI ??嚗SI > 75 ??3+ 憭抬??瑼餃? 80 ? 75嚗?
+  // RSI 鈍化：RSI > 75 連 3+ 天（門檻從 80 降到 75）
   if (rsiValue > 75 && prices.length >= 6) {
     const recentChanges = prices.slice(-6).map((p, i, arr) =>
       i === 0 ? 0 : p.close - arr[i - 1].close
@@ -3512,7 +3572,7 @@ export function scoreMultiFactor(
 
 
 /**
- * Bottom-up ?典??湧?∩蜓瘚?嚗2嚗?
+ * Bottom-up 全市場選股主流程（v2）
  */
 export interface BottomUpScreenerRunOptions {
   producerRunId?: string | null
@@ -3616,7 +3676,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   const funnelItems: ScreenerFunnelItemInput[] = []
   markScreenerStage('bootstrap_config_and_regime')
 
-  // ?? 鞈???嚗像銵???
+  // ── 資料抓取（平行）──
   const { detectPttBuzz, storePttBuzz, loadBuzzKeywords } = await import('./pttBuzz')
   const { detectNewsBuzz } = await import('./newsBuzz')
   const { detectAnueBuzz } = await import('./anueBuzz')
@@ -3634,6 +3694,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   let tpexSymbolSet = new Set<string>()
   let chipSourceSummary: Record<string, number> = {}
   let chipFreshness: ScreenerChipFreshness | null = null
+  let chipReconcileExcludedSet = new Set<string>()
   let combinedBuzz: BuzzResult = []
   let conceptBuzzScore = new Map<string, number>()
   let conceptEvidenceBreakdown = new Map<string, Record<string, number>>()
@@ -3664,8 +3725,9 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     tpexSymbolSet = marketData.tpexSymbols
     chipSourceSummary = marketData.chipSourceSummary ?? {}
     chipFreshness = marketData.chipFreshness
+    chipReconcileExcludedSet = marketData.chipReconcileExcludedSymbols ?? new Set()
 
-    // ?蔥 buzz嚗-score 璅???same as before嚗?
+    // 合併 buzz（Z-score 標準化，same as before）
     const themeEvidence = combineMultiSourceThemeEvidence([
       buzzResultsToThemeEvidence('ptt', pttBuzz),
       buzzResultsToThemeEvidence('news', newsBuzz),
@@ -3685,6 +3747,9 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     // C28-18: observability only; chip scoring keeps using the latest available dates. The stale warn is
     // sent by the Worker screener watchdog from the funnel metadata (this job has no webhook).
     debugLog.push(`[Data] chip_freshness=${JSON.stringify(chipFreshness)}`)
+    if (chipReconcileExcludedSet.size > 0) {
+      debugLog.push(`[Data] chip_reconcile_excluded=${chipReconcileExcludedSet.size}`)
+    }
   } catch (e) {
     throw new Error(
       `screener_market_data_load_failed:run_date=${endDate}:${screenerInfrastructureFingerprint(e)}`,
@@ -3710,13 +3775,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     throw new Error(`screener_market_data_empty:run_date=${endDate}`)
   }
 
-  // ?? ?蔭?⊥?????
+  // ── 處置股排除 ──
   const restrictionPolicy = await loadRestrictedScreenerSymbols(env, endDate, monthlyRevenue.evidenceMode)
   const punishedSet = restrictionPolicy.hardBlockedSymbols
   const restrictionRiskSet = restrictionPolicy.riskEvidenceSymbols
   debugLog.push(`[Guard] trading restriction policy hard_block=${punishedSet.size} risk_evidence=${restrictionRiskSet.size} (attention/notice soft; disposition/punish hard)`)
 
-  // ?? 霈???寧璆?mapping + 璁艙璅惜 ??
+  // ── 讀取官方產業 mapping + 概念標籤 ──
   const projection = await syncFinLabIndustryProjection(env)
   debugLog.push(`[Taxonomy] owner=${projection.owner} projection_updated=${projection.updated} cleared=${projection.cleared}`)
   const industryMap = await getIndustryMapping(databaseForDataDomain(env, 'market'), env.KV)
@@ -3737,15 +3802,15 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
   debugLog.push(`[Taxonomy] FinLab four-layer profiles=${taxonomyProfiles.size}/${taxonomyUniverse.length} tags=${tagRows.length}`)
 
-  // ?? ?∠巨?迂 mapping ??
+  // ── 股票名稱 mapping ──
   const sectorMap = await getSectorMapping(env)
   markScreenerStage('restrictions_taxonomy_and_sector')
 
-  // ?? 撱箄???瑽???
+  // ── 建資料結構 ──
   const data = buildStockData(allPrices, allChips)
   const stockTechnicalLongData = buildStockData(stockTechnicalLongPrices.length ? stockTechnicalLongPrices : allPrices, [])
-  // 憭抒 5d return嚗 D1 ??0050嚗?憭批??0 ETF嚗???benchmark
-  // 0050 餈質馱???嚗?蝛拙??之?支誨?瘝?撠梁???餈撮
+  // 大盤 5d return：用 D1 的 0050（元大台灣50 ETF）作為 benchmark
+  // 0050 追蹤加權指數，是最穩定的大盤代理。若沒有就用加權指數近似
   let marketReturn5d = 0
   try {
     const latestDate = await databaseForDataDomain(env, 'market').prepare(
@@ -3758,7 +3823,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     ).bind(endDate).first<{ date: string }>()
 
     if (latestDate?.d && fiveDaysAgoDate?.date) {
-      // ?岫 0050 ETF
+      // 嘗試 0050 ETF
       const identity0050 = (await loadCoreStockIdentitiesBySymbols(env, ['0050'])).get('0050')
       const row0050 = identity0050
         ? await databaseForDataDomain(env, 'market').prepare(`
@@ -3776,7 +3841,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       if (row0050?.latest && row0050?.old && row0050.old > 0) {
         marketReturn5d = (row0050.latest - row0050.old) / row0050.old
       } else {
-        // Fallback: ?典??港葉雿嚗Ⅱ摰改?銝 LIMIT嚗?
+        // Fallback: 全市場中位數（確定性，不用 LIMIT）
         const { results: allRets } = await databaseForDataDomain(env, 'market').prepare(`
           SELECT (sp1.close - sp2.close) / sp2.close as ret
           FROM stock_prices sp1
@@ -3786,13 +3851,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
         if (allRets?.length) {
           const sorted = allRets.map(r => r.ret).sort((a, b) => a - b)
-          marketReturn5d = sorted[Math.floor(sorted.length / 2)]  // 銝凋???
+          marketReturn5d = sorted[Math.floor(sorted.length / 2)]  // 中位數
         }
       }
     }
   } catch (e) {
     marketReturn5d = calcMarketReturn5d(data)
-    console.warn('[Screener v2] D1 marketReturn ?亥岷憭望?嚗allback API:', e)
+    console.warn('[Screener v2] D1 marketReturn 查詢失敗，fallback API:', e)
   }
 
   // ?? Step 1: Universe hard filter ??
@@ -3845,6 +3910,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'hard_trading_restriction_block', evidence: { restricted: true, policy: 'hard_block' } })
       continue
     }
+    if (chipReconcileExcludedSet.has(stockId)) {
+      pushFunnelItem(funnelItems, {
+        symbol: stockId,
+        stage: 'universe',
+        decision: 'drop',
+        reasonCode: 'chip_institutional_reconcile_excluded',
+        evidence: { excluded: true, runDate: endDate },
+      })
+      continue
+    }
 
     const liquidityCapacity = evaluateL05LiquidityCapacity(prices, sc.minDailyTurnover)
     if (!liquidityCapacity.passed) {
@@ -3876,7 +3951,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   debugLog.push(universeMsg)
   if (skipEtf > 0) debugLog.push(`[Step 1] hard gate excluded ETFs=${skipEtf}`)
 
-  // ?? Step 2: 憭?摮?????
+  // ── Step 2: 多因子評分 ──
   const rawFundamentalLoad = await loadStrategyRawFundamentalSignals(
     env,
     universe.map((row) => row.stockId),
@@ -4034,7 +4109,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   )
 
   // Step 2 debug: top 30 scored
-  debugLog.push(`[Step 2] 憭?摮????? ${scored.length} 瑼?| 憭抒 5d return=${(marketReturn5d * 100).toFixed(2)}%`)
+  debugLog.push(`[Step 2] 多因子評分完成: ${scored.length} 檔 | 大盤 5d return=${(marketReturn5d * 100).toFixed(2)}%`)
   const scoredSorted = [...scored].sort((a, b) => b.score - a.score)
   const featureEnrichedUniverse = dedupeScreenerCandidatesBySymbol(scored)
   debugLog.push(`[Step 2] Top 15 (base_score):`)
@@ -4042,12 +4117,12 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     debugLog.push(`  ${c.symbol} ${c.name} ${c.industry} | base=${c.score.toFixed(1)} chip=${c.chip_score} tech=${c.tech_score} mom=${c.momentum_score.toFixed(1)} | ${c.reason}`)
   }
 
-  // Score ??
+  // Score 分布
   const ranges = [
     { label: '60+', min: 60 }, { label: '50-60', min: 50 }, { label: '40-50', min: 40 },
     { label: '30-40', min: 30 }, { label: '20-30', min: 20 }, { label: '<20', min: 0 },
   ]
-  debugLog.push(`[Step 2] ???: ${ranges.map(r => `${r.label}=${scored.filter(c => c.score >= r.min && (r.min === 0 || c.score < r.min + 10)).length}`).join(' ')}`)
+  debugLog.push(`[Step 2] 分數分布: ${ranges.map(r => `${r.label}=${scored.filter(c => c.score >= r.min && (r.min === 0 || c.score < r.min + 10)).length}`).join(' ')}`)
 
   markScreenerStage('universe_and_base_scoring')
   const coarseQueueSize = screenerPolicy.sizing.coarseMlQueueSize
@@ -4734,14 +4809,14 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     debugLog.push('[Step 3] PIT residual shadow skipped (empty scored)')
   }
 
-  // ?? Step 4: ???Ｗ?????
-  // 4a. ?啗???嚗1 ?亥岷嚗?
+  // ── Step 4: 情緒面加分 ──
+  // 4a. 新聞情緒（D1 查詢）
   try {
-    // ?寞活?交???? 7 憭拇??蝺?
+    // 批次查所有候選的近 7 天新聞情緒
     const topSymbols = [...overlayEligibleSymbols]
     { // An explicitly empty universe is a successful empty read, not a missing stage.
       const newsObservedAt = new Date().toISOString()
-      // ??stocks 銵冽 stock_id
+      // 查 stocks 表拿 stock_id
       const newsRead = await atomicOverlayCapture.partitioned('news_sentiment', topSymbols, atomicOverlayUniverse, async (symbols) => {
         const newsAgg: { symbol: string; sentiment: string; cnt: number }[] = []
         const identities = await loadCoreStockIdentitiesBySymbols(env, symbols, { requireQuerySuccess: true })
@@ -4765,13 +4840,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     console.warn('[Screener v2] News sentiment failed:', e)
   }
 
-  // 4b. PTT buzz ??璁艙 ?????
+  // 4b. PTT buzz → 概念 → 個股加分
   const hotConcepts = new Set(combinedBuzz.slice(0, 10).map(b => b.concept))
   for (const event of applyScreenerBuzz(scored, overlayEligibleSymbols, {
     hotConcepts, symbolConceptTags, conceptBuzzScore, conceptCrowding, conceptEvidenceBreakdown,
   })) pushFunnelItem(funnelItems, event)
 
-  // ?? Step 5: ?? + ?駁? + ?芣 ??
+  // ── Step 5: 排序 + 過濾 + 截斷 ──
   try {
     const riskObservedAt = new Date().toISOString()
     const riskRead = await atomicOverlayCapture.partitioned('external_risk', [...overlayEligibleSymbols], atomicOverlayUniverse,
@@ -4786,7 +4861,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
 
   // Step 4 debug
-  debugLog.push(`[Step 4] ???Ｗ?????| PTT hot concepts: ${[...hotConcepts].join(', ')}`)
+  debugLog.push(`[Step 4] 情緒面加分完成 | PTT hot concepts: ${[...hotConcepts].join(', ')}`)
   debugLog.push(`[Step 4] Theme evidence now includes PTT/news/Anue plus runtime theme_signals when available`)
   const afterSentiment = [...scored].sort((a, b) => b.score - a.score)
   debugLog.push(`[Step 4] Top 10 (with sentiment):`)
@@ -4796,8 +4871,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   scored.sort((a, b) => b.score - a.score)
 
-  // ?? P2-10: 憭?瘛刻眺頞予?訾?瘥?憭抒撅斤? risk overlay嚗??
-  // P3-11: ATR V 頧?璅?
+  // ── P2-10: 外資淨買超天數佔比（大盤層級 risk overlay）──
+  // P3-11: ATR V 轉指標
   try {
     const { rows: foreignRows, source: foreignSource } =
       await atomicOverlayCapture.read('foreign_flow', null,
@@ -4805,7 +4880,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
     const foreignBuyRatio = applyScreenerForeignFlow(scored, foreignRows)
     if (foreignBuyRatio !== null) {
-      // < 0.4 = 憭???鞈?? ???券?????
+      // < 0.4 = 外資持續賣超 → 全體候選扣分
       if (foreignBuyRatio < 0.35) {
 
         debugLog.push(`[Step 4d] Foreign net weak: source=${foreignSource} buy_ratio=${foreignBuyRatio.toFixed(2)} penalty=-3`)
@@ -4816,10 +4891,10 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       }
     }
   } catch (e) {
-    console.warn('[Screener v2] 憭?憭拇雿?憭望?:', e)
+    console.warn('[Screener v2] 外資天數佔比失敗:', e)
   }
 
-  // ?? Step 4c: 頞典?釭 + ADX + 瘚??批?蝝?D1 60 憭拇風?莎???
+  // ── Step 4c: 趨勢品質 + ADX + 流動性分級（D1 60 天歷史）──
   try {
     const policyPoolSymbols = [...overlayEligibleSymbols]
     { // The bridge performs no SQL for an explicitly empty symbol list.
@@ -4840,18 +4915,18 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       // Keep the bounded 65-session bridge window; indicator calculations below require at most 60 bars.
       histRows.sort((a, b) => a.symbol.localeCompare(b.symbol) || a.date.localeCompare(b.date))
 
-      // ??symbol ??
+      // 按 symbol 分組
       const { trendPenalty, intentPenalty, adxPenalty, liqPenalty, p10, p20 } =
         applyScreenerTechnicalOverlay(scored, histRows, policyPoolSymbols)
 
-      debugLog.push(`[Step 4c] 頞典?釭: 頝?暺?${trendPenalty} intent=${intentPenalty} ADX?∟隅??${adxPenalty} 雿???${liqPenalty}`)
+      debugLog.push(`[Step 4c] 趨勢品質: 距高點=${trendPenalty} intent=${intentPenalty} ADX無趨勢=${adxPenalty} 低流動性=${liqPenalty}`)
       debugLog.push(`[Step 4c] Intent adaptive: p10=${p10.toFixed(3)} p20=${p20.toFixed(3)}`)
     }
   } catch (e) {
-    console.warn('[Screener v2] 頞典?釭 filter 憭望?:', e)
+    console.warn('[Screener v2] 趨勢品質 filter 失敗:', e)
   }
 
-  // 5a+5b: ?璆凋???
+  // 5a+5b: 同產業上限
   let selectionFlagMap = new Map<string, ScreenerSelectionFlag>()
   try {
     const policyPoolSymbols = [...overlayEligibleSymbols]
@@ -4897,7 +4972,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     `theme_over_${dynamicThemeCap}=${countAbove(themeExposure, dynamicThemeCap)} ` +
     `subindustry_over_${dynamicSubindustryCap}=${countAbove(subindustryExposure, dynamicSubindustryCap)}`,
   )
-  // 5d: top N ?芣嚗trategy pool 撌脣 Step 2c嚗??函′蝭拙??RG/?駁???摰???
+  // 5d: top N 截斷；strategy pool 已在 Step 2c（安全硬篩後、RRG/去重前）完成。
   let finalCandidates: ScreenerCandidate[] = []
   if (layer1BreadthPool.length > 0) {
     const layer1TargetSize = selectionTargetSize
@@ -5000,23 +5075,23 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       `in_scope_hits=${JSON.stringify(emptyPool.in_scope_hits_by_strategy)} out_of_scope_setup_hits=${emptyPool.out_of_scope_setup_hits}`,
     )
   }
-  const step5Msg = `[Step 5] ${scored.length} 瑼????璆凌${maxPerIndustry} ??${afterIndustryLimit.length} 瑼???coarse ${coarseQueueSize} ??${finalCandidates.length} 瑼???core target ${maxCandidates}`
+  const step5Msg = `[Step 5] ${scored.length} 檔 → 同產業≤${maxPerIndustry} → ${afterIndustryLimit.length} 檔 → top ${maxCandidates} → ${finalCandidates.length} 檔`
   debugLog.push(step5Msg)
   debugLog.push(`[Step 5] L1 seed=${finalCandidates.length}; controller L2 keep ratio=${screenerPolicy.sizing.coarseMlKeepRatio}; controller L3 target=${maxCandidates}`)
 
-  // 鋡怎璆凋??祟??
+  // 被產業上限篩掉的
   const removedByIndustry = scored.filter(c => !afterIndustryLimit.includes(c)).slice(0, 10)
   if (removedByIndustry.length) {
-    debugLog.push(`[Step 5b] 鋡怠??Ｘ平銝?蝭拇?嚗? 10嚗?`)
+    debugLog.push(`[Step 5b] 被同產業上限篩掉（前 10）:`)
     for (const c of removedByIndustry) {
       debugLog.push(`  ${c.symbol} ${c.name} ${c.industry} score=${c.score.toFixed(1)}`)
     }
   }
 
-  // 鋡怠?祟??
+  // 被去重篩掉的
   const afterDedupSet = new Set(afterIndustryLimit.map(c => c.symbol))
   const removedByDedup = afterIndustryLimit.filter(c => !afterDedupSet.has(c.symbol))
-  // 鋡急?瑞?
+  // 被截斷的
   const selectedAtL1 = new Set(finalCandidates.map((candidate) => String(candidate.symbol || '').trim()))
   const routeFloorRejected = afterIndustryLimit.filter(
     (candidate) => !selectedAtL1.has(String(candidate.symbol || '').trim()),
@@ -5033,6 +5108,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       for (const [stockId, prices] of emergingData.prices) {
         if (prices.length < 3) continue
         if (punishedSet.has(stockId)) continue
+        if (chipReconcileExcludedSet.has(stockId)) continue
         const latest = prices[prices.length - 1]
         if (latest.close < sc.minPrice || latest.close > sc.maxPrice) continue
         if (latest.Trading_Volume === 0) continue
@@ -5085,7 +5161,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     }
   }
 
-  // ?? Step 6: 鞈??釭嚗elistingMonitor嚗??
+  // ── Step 6: 資料品質（DelistingMonitor）──
   let delistingMonitorMaxSessions = DELISTING_MONITOR_DEFAULT_MAX_SESSIONS
   try {
     const candSymbols = finalCandidates.map(c => c.symbol)
@@ -5240,7 +5316,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     })
   })
 
-  // ?? DB 撖怠 ??
+  // ── DB 寫入 ──
   try {
     await updateScreenerWatchlist(databaseForDataDomain(env, 'core'), finalCandidates, tpexSymbolSet,
       (symbol) => Boolean(taxonomyProfiles.get(symbol)?.industry || industryMap.get(symbol)))
@@ -5248,17 +5324,17 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     console.error('[Screener v2] Watchlist update failed:', e)
   }
 
-  // ?? #15 Selection frequency tag (dannyquant_tw ?, 2026-04-21) ??????????
-  // Query ??20 憭?/ 30 憭拍? screener selection history 銝衣?祆?蝞??flag:
+  // ── #15 Selection frequency tag (dannyquant_tw 啟發, 2026-04-21) ──────────
+  // Query 前 20 天 / 30 天的 screener selection history 並為本日候選算兩個 flag:
   //   high_freq: 20d count ??12
-  //   new_money: 30d count = 0 (隞予擐活?箇)
-  // Forward-only: deploy ?亥絲蝝舐?嚗?0d 敺?high_freq ????0d 敺?new_money ?縑摨?
+  //   new_money: 30d count = 0 (今天首次出現)
+  // Forward-only: deploy 日起累積，20d 後 high_freq 才成熟、30d 後 new_money 有信度
   debugLog.push('[Step 4e] selection history flags reused from candidate-pool superset; no final refresh query')
 
-  // ?? #16 Sector leader correlation bonus (2026-04-21, dannyquant_tw ?) ??
+  // ── #16 Sector leader correlation bonus (2026-04-21, dannyquant_tw 啟發) ──
   // sectorLeaderBonus(symbol, sector) ??bonus points if avg 60d corr > threshold.
-  // ????黎 leaders ? = 頝?ETF/?粹? flow ??嚗????迨 edge??
-  // Fire-and-forget: table 蝻箸???憭望???0 bonus 銝?銝餅?蝔?
+  // 連動族群 leaders 的候選 = 跟 ETF/基金 flow 同向，加分反映此 edge。
+  // Fire-and-forget: table 缺或運算失敗皆 0 bonus 不擋主流程。
   const sectorBonusMap = new Map<string, { bonus: number; avgCorr: number | null }>()
   try {
     const { readSectorLeaderBonusSnapshot } = await import('./sectorCorrelationSource')
@@ -5284,7 +5360,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     console.warn('[Screener v2] #16 sector bonus failed (table missing or cold start):', e)
   }
 
-  // Screener ?芾?鞎?seed chip/tech/price嚗L-enriched recommendations ??ml-controller ????
+  // Screener 只負責 seed chip/tech/price；ML-enriched recommendations 由 ml-controller 擁有。
   let themeRuntimeTelemetry: Record<string, unknown> = { status: 'not_started' }
   const atomicCoreSeedReceipts: unknown[] = []
   const coreSourceCandidates = atomicShadowSource?.inputs.universe ?? finalCandidates
@@ -5359,7 +5435,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     ].map(s => String(s || '').trim()).filter(Boolean)
     await pruneScreenerSeedRows(databaseForDataDomain(env, 'core'), endDate, seedSymbols)
 
-    // 靽?????in_current_watchlist=1嚗甇?updateScreenerWatchlist batch 憭望?????瘜?
+    // 保證所有候選都 in_current_watchlist=1（防止 updateScreenerWatchlist batch 失敗的邊界情況）
     if (finalCandidates.length > 0) {
       for (const chunk of chunkArray(finalCandidates.map(c => c.symbol), D1_IN_CHUNK_SIZE)) {
         const ph = chunk.map(() => '?').join(',')
@@ -5399,7 +5475,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       console.warn('[Screener v2] theme runtime materialization failed:', e)
     }
 
-    // #15 ?郊撖?screener_selection_history 靘?甈?run 閮? freq flag
+    // #15 同步寫 screener_selection_history 供下次 run 計算 freq flag
     try {
       const identities = await loadCoreStockIdentitiesBySymbols(env, finalCandidates.map((row) => row.symbol))
       const marketDb = databaseForDataDomain(env, 'market')
@@ -5426,7 +5502,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       console.warn('[Screener v2] #15 history insert failed (table may be missing, skip):', e)
     }
 
-    // 撠撩 technical_indicators ??∠??唾?蝞?銝? Queue嚗??ML NO_SIGNAL嚗?
+    // 對缺 technical_indicators 的新股立即計算（不等 Queue，避免 ML NO_SIGNAL）
     try {
       const seedSymbolsForIndicators = [
         ...finalCandidates.map(c => c.symbol),
@@ -5468,10 +5544,10 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
         }
       }
     } catch (e) {
-      console.warn('[Screener v2] ?啗 TI 鋆?憭望? (non-blocking):', e)
+      console.warn('[Screener v2] 新股 TI 補算失敗 (non-blocking):', e)
     }
   } catch (e) {
-    console.warn('[Screener v2] daily_recommendations 撖怠憭望?:', e)
+    console.warn('[Screener v2] daily_recommendations 寫入失敗:', e)
     throw new Error('screener_seed_persistence_failed', { cause: e })
   }
 
@@ -5506,7 +5582,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     console.warn('[Screener v2] buzz write failed:', e)
   }
 
-  // Discord ?
+  // Discord 通知
   try {
     const { sendOperatorAlert } = await import('./operatorAlert')
     // Sector rotation stays outside screener authority; notification keeps no leading-industry inference.
@@ -5525,7 +5601,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // Final debug summary
   markScreenerStage('selection_enrichment_and_side_effects')
-  debugLog.push(`[Final] ${finalCandidates.length} 瑼?`)
+  debugLog.push(`[Final] ${finalCandidates.length} 檔:`)
   for (const c of finalCandidates) {
     debugLog.push(`  ${c.symbol} ${(c as any).name ?? ''} ${(c as any).industry ?? c.sector} score=${c.score.toFixed(1)}`)
   }
@@ -5620,14 +5696,14 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   return { hotSectors: sectorHeatScores, candidates: finalCandidates, emergingResearchCandidates, debugLog, performance }
 }
 
-// ????????????????????????????????????????????????????????????????????????????????
-// P2-7: IC嚗nformation Coefficient嚗?霅???
-// P3-6: Z-score 撌亙
-// ????????????????????????????????????????????????????????????????????????????????
+// ═══════════════════════════════════════════════════════════════════════════════
+// P2-7: IC（Information Coefficient）驗證框架
+// P3-6: Z-score 工具
+// ═══════════════════════════════════════════════════════════════════════════════
 
 /**
- * P3-6: Z-score 璅??極??
- * 撠遙??潮????Z-score嚗??[-3, 3]
+ * P3-6: Z-score 標準化工具
+ * 將任意數值陣列轉為 Z-score，截斷 [-3, 3]
  */
 function zScore(values: number[]): number[] {
   const mean = values.reduce((a, b) => a + b, 0) / values.length
@@ -5636,9 +5712,9 @@ function zScore(values: number[]): number[] {
 }
 
 /**
- * P2-7: ?? IC 閮? ????摮??芯? N ?亙?祉? Spearman rank correlation
- * ?冽撽? Score V2 鈭??Ｚ? finalScore ??皜砍?
- * ?瑼鳴?IC > 0.05 (ML), > 0.01 (Factor)
+ * P2-7: 因子 IC 計算 — 各因子與未來 N 日報酬的 Spearman rank correlation
+ * 用於驗證 Score V2 五構面與 finalScore 的預測力
+ * 門檻：IC > 0.05 (ML), > 0.01 (Factor)
  */
 export async function calcFactorIC(env: Bindings): Promise<{
   factors: { name: string; ic_5d: number; ic_10d: number; ic_20d: number; sample: number }[]
@@ -5653,13 +5729,13 @@ export async function calcFactorIC(env: Bindings): Promise<{
 
   if (!recRows?.length) return { factors: [] }
 
-  // ?交??航蟡函??芯??梢嚗?d, 10d, 20d嚗?
+  // 查每支股票的未來報酬（5d, 10d, 20d）
   const symbols = [...new Set(recRows.map(r => r.symbol))]
   const priceRows = (await loadMarketPriceHistoryBySymbols(env, symbols, { rowsPerSymbol: 60 }))
     .map((row) => ({ symbol: row.symbol, date: row.date, close: Number(row.close ?? 0) }))
     .filter((row) => Number.isFinite(row.close) && row.close > 0)
 
-  // 撱?symbol ??date ??close map
+  // 建 symbol → date → close map
   const priceMap = new Map<string, Map<string, number>>()
   for (const r of (priceRows ?? [])) {
     if (!priceMap.has(r.symbol)) priceMap.set(r.symbol, new Map())
@@ -5682,7 +5758,7 @@ export async function calcFactorIC(env: Bindings): Promise<{
     return ranks
   }
 
-  // 閮? Score V2 taxonomy ????IC
+  // 計算 Score V2 taxonomy 因子的 IC
   const factors = [
     {
       name: 'mlEdge',
@@ -5710,7 +5786,7 @@ export async function calcFactorIC(env: Bindings): Promise<{
   for (const factor of factors) {
     const ic: { [horizon: string]: number[] } = { '5d': [], '10d': [], '20d': [] }
 
-    // ???蝯?璈急??IC
+    // 按日期分組算橫截面 IC
     const byDate = new Map<string, typeof recRows>()
     for (const r of recRows) {
       if (!byDate.has(r.date)) byDate.set(r.date, [])

@@ -1204,3 +1204,25 @@ CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_labels_pending
 CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_event_open
   ON canonical_adjusted_rebase_repairs_v1 (event_id)
   WHERE event_closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS chip_institutional_reconcile_v1 (
+  business_date TEXT PRIMARY KEY,
+  status TEXT NOT NULL CHECK(status IN ('ok', 'retrying', 'partial_excluded', 'unreconciled')),
+  attempt INTEGER NOT NULL DEFAULT 1,
+  traded_count INTEGER NOT NULL DEFAULT 0,
+  ok_count INTEGER NOT NULL DEFAULT 0,
+  no_institutional_trade_count INTEGER NOT NULL DEFAULT 0,
+  not_traded_count INTEGER NOT NULL DEFAULT 0,
+  dropped_count INTEGER NOT NULL DEFAULT 0,
+  extra_count INTEGER NOT NULL DEFAULT 0,
+  value_mismatch_count INTEGER NOT NULL DEFAULT 0,
+  official_absent_symbols_json TEXT NOT NULL DEFAULT '[]',
+  excluded_symbols_json TEXT NOT NULL DEFAULT '[]',
+  dropped_symbols_json TEXT NOT NULL DEFAULT '[]',
+  extra_symbols_json TEXT NOT NULL DEFAULT '[]',
+  value_mismatch_symbols_json TEXT NOT NULL DEFAULT '[]',
+  official_sha256 TEXT NOT NULL DEFAULT '',
+  canonical_sha256 TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

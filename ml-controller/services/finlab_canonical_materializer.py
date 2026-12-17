@@ -67,9 +67,10 @@ class CanonicalStockIdError(ValueError):
 def stock_id_max_isolated_ratio() -> float:
     """Resolve max allowed isolated-to-non-empty column ratio from env override or data/finlab_source_contract.json.
 
-    Wei 2026-12-17 AQ: threshold must NOT be hardcoded; owner is data/finlab_source_contract.json
-    (`stock_id_validation.max_isolated_non_empty_col_ratio`, default 0.05) with optional env/KV override
-    `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO`. Fails closed if missing or outside (0, 1].
+    Wei 2026-12-17 AQ: threshold must NOT be hardcoded; single production owner is
+    `data/finlab_source_contract.json` (`stock_id_validation.max_isolated_non_empty_col_ratio`, default 0.05),
+    with optional local env override `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO` (not forwarded to Modal containers
+    and not read by Worker). Fails closed if missing or outside (0, 1].
     """
     env_override = str(os.environ.get("FINLAB_STOCK_ID_MAX_ISOLATED_RATIO") or "").strip()
     if env_override:

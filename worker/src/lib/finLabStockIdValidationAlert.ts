@@ -124,7 +124,7 @@ export async function notifyFinLabStockIdValidationIfNeeded(
     const sendOnce = deps.sendOnce ?? sendOperatorAlertOnce
     const dedupSeed = `${effectiveDate}:${items.map((i) => `${i.lane}.${i.field}:${i.blocked ? 'b' : 'i'}:${i.isolated_count}`).sort().join(',')}`
     const key = await eventKey('finlab-stock-id-validation', dedupSeed)
-    return await sendOnce(env, key, 'finlab-stock-id-validation', message, { newEvent: true })
+    return await sendOnce(env, key, 'finlab-stock-id-validation', message)
   } catch (error) {
     const label = error instanceof Error ? error.name : typeof error
     console.warn(`[FinLabStockIdValidationAlert] alert failed (non-fatal): ${label}`)

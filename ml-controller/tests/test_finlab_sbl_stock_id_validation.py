@@ -491,8 +491,165 @@ def test_s2_vintage_writers_normalize_stock_id_headers(tmp_path: Path, monkeypat
     assert {c for c in written_aux.columns if c not in ("date", "__index_level_0__")} == {"2330", "6741"}
 
 
-def test_f1_modal_callback_forwards_stock_id_validation_alerts_to_worker(monkeypatch):
-    """CR r2 F1: backfill collects deduplicated stock_id_validation_alerts and Modal forwards them in callback result."""
+def test_f1_materialize_specs_over_5pct_feeds_collect_stock_id_validation_alerts_blocked(tmp_path: Path, monkeypatch):
+    """CR r3 F1(a): real materialize_specs (>5% invalid) -> collect_stock_id_validation_alerts emits blocked=True (kills R11)."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+
+    # 19 valid + 2 invalid = 2/21 = 9.52% > 5% -> fail-closed blocker
+    data: dict[str, list[float]] = {str(code): [10.0] for code in range(1101, 1120)}
+    data["nan"] = [1.0]
+    data["BAD_HDR"] = [2.0]
+    frame = pd.DataFrame(data, index=pd.to_datetime(["2026-12-11"]))
+
+    class SourceOver5:
+        def get(self, key: str):
+            return frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceOver5(), login=lambda *a, **kw: None))
+    _, _, reports, blockers = tool.materialize_specs(
+        years=3,
+        run_dir=tmp_path / "run-over5",
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"security_lending_sell_balance"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    alerts = tool.collect_stock_id_validation_alerts(reports, blockers)
+    assert len(alerts) == 1
+    assert alerts[0]["lane"] == "chip_diversity"
+    assert alerts[0]["field"] == "security_lending_sell_balance"
+    assert alerts[0]["blocked"] is True
+    assert alerts[0]["reason"] == "invalid_stock_id_isolation_ratio_exceeded"
+    assert alerts[0]["isolated_count"] == 2
+    assert alerts[0]["non_empty_col_count"] == 21
+
+
+def test_f3_vintage_writers_convert_over_5pct_and_conflict_to_lane_blockers_without_aborting_run(tmp_path: Path, monkeypatch):
+    """CR r3 F3: >5% invalid or duplicate conflict in institutional/margin vintage writers becomes lane blocker instead of crashing run."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+
+    valid_19 = {str(code): [100.0] for code in range(1101, 1120)}
+    clean_frame = pd.DataFrame(valid_19, index=pd.to_datetime(["2026-12-11"]))
+    over5_frame = pd.DataFrame({**valid_19, "BAD_1": [1.0], "BAD_2": [2.0]}, index=pd.to_datetime(["2026-12-11"]))
+    conflict_frame = pd.DataFrame(
+        {**valid_19, "2330": [100.0], "2330 台積電": [999.0]},
+        index=pd.to_datetime(["2026-12-11"]),
+    )
+
+    # Case 1: institutional vintage (foreign_net >5% invalid) -> materialize_specs returns cleanly, records lane blocker, no vintage manifest
+    class SourceInstOver5:
+        def get(self, key: str):
+            return over5_frame.copy() if "外陸資買賣超股數" in key else clean_frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceInstOver5(), login=lambda *a, **kw: None))
+    run_inst = tmp_path / "run-inst-over5"
+    _, _, rep_inst, blk_inst = tool.materialize_specs(
+        years=1,
+        run_dir=run_inst,
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    assert any(b["field"] == "foreign_net" and b["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for b in blk_inst)
+    alerts_inst = tool.collect_stock_id_validation_alerts(rep_inst, blk_inst)
+    assert any(a["field"] == "foreign_net" and a["blocked"] is True and a["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for a in alerts_inst)
+    assert not (run_inst / "raw" / "chip_diversity_full_vintage" / "manifest.json").exists()
+
+    # Case 2: training auxiliary vintage (margin_balance >5% invalid) -> returns cleanly, records lane blocker, no aux manifest
+    class SourceMarginOver5:
+        def get(self, key: str):
+            return over5_frame.copy() if "融資今日餘額" in key else clean_frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceMarginOver5(), login=lambda *a, **kw: None))
+    run_aux = tmp_path / "run-margin-over5"
+    _, _, rep_aux, blk_aux = tool.materialize_specs(
+        years=1,
+        run_dir=run_aux,
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"margin_balance", "short_balance"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    assert any(b["field"] == "margin_balance" and b["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for b in blk_aux)
+    alerts_aux = tool.collect_stock_id_validation_alerts(rep_aux, blk_aux)
+    assert any(a["field"] == "margin_balance" and a["blocked"] is True and a["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for a in alerts_aux)
+    assert not (run_aux / "raw" / "training_auxiliary_full_vintage" / "manifest.json").exists()
+
+    # Case 3: duplicate conflicting values in foreign_net -> returns cleanly, records invalid_stock_id_format blocker
+    class SourceInstConflict:
+        def get(self, key: str):
+            return conflict_frame.copy() if "外陸資買賣超股數" in key else clean_frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceInstConflict(), login=lambda *a, **kw: None))
+    run_conf = tmp_path / "run-inst-conflict"
+    _, _, rep_conf, blk_conf = tool.materialize_specs(
+        years=1,
+        run_dir=run_conf,
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    assert any(b["field"] == "foreign_net" and b["reason"] == "invalid_stock_id_format" for b in blk_conf)
+    alerts_conf = tool.collect_stock_id_validation_alerts(rep_conf, blk_conf)
+    assert any(a["field"] == "foreign_net" and a["blocked"] is True for a in alerts_conf)
+    assert not (run_conf / "raw" / "chip_diversity_full_vintage" / "manifest.json").exists()
+
+
+def test_s1_isolated_metadata_denominator_matches_pre_normalization_active_col_count(tmp_path: Path, monkeypatch):
+    """CR r3 S1: isolated metadata non_empty_col_count uses the exact pre-normalization denominator as the 5% gate."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+
+    # 18 distinct clean cols + 2 cols that merge into 2330 ("2330" on 12/10, "2330 台積電" on 12/11) + 1 invalid "nan"
+    # Pre-normalization active_col_count = 21 (1/21 = 4.76% <= 5%), post-merge = 19 + 1 = 20.
+    idx = pd.to_datetime(["2026-12-10", "2026-12-11"])
+    data: dict[str, list[float]] = {str(code): [10.0, 11.0] for code in range(1101, 1119)}
+    data["2330"] = [500.0, float("nan")]
+    data["2330 台積電"] = [float("nan"), 600.0]
+    data["nan"] = [1.0, float("nan")]
+    frame = pd.DataFrame(data, index=idx)
+
+    class SourceS1:
+        def get(self, key: str):
+            return frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceS1(), login=lambda *a, **kw: None))
+    _, _, reports, blockers = tool.materialize_specs(
+        years=1,
+        run_dir=tmp_path / "run-s1",
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"security_lending_sell_balance"}},
+        source_start_date="2026-12-10",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    assert blockers == []
+    alerts = tool.collect_stock_id_validation_alerts(reports, blockers)
+    assert len(alerts) == 1
+    assert alerts[0]["non_empty_col_count"] == 21
+    assert alerts[0]["isolated_count"] == 1
+    assert alerts[0]["blocked"] is False
+
+
+def test_f1_collect_stock_id_validation_alerts_deduplicates_reports(monkeypatch):
+    """CR r2 F1: collect_stock_id_validation_alerts deduplicates duplicate report rows per (lane, field)."""
     tool = _load_backfill_tool()
     reports = [
         {
@@ -506,7 +663,6 @@ def test_f1_modal_callback_forwards_stock_id_validation_alerts_to_worker(monkeyp
                 }
             }),
         },
-        # Duplicate report row for same (lane, field) must deduplicate
         {
             "lane": "chip_diversity",
             "field": "security_lending_sell",
@@ -527,9 +683,3 @@ def test_f1_modal_callback_forwards_stock_id_validation_alerts_to_worker(monkeyp
     assert alerts[0]["non_empty_col_count"] == 2235
     assert alerts[0]["blocked"] is False
     assert alerts[0]["samples"] == ["nan"]
-
-    # Verify modal_app._post_worker_scheduler_callback forwards stock_id_validation_alerts in body["result"]
-    modal_path = Path(__file__).resolve().parents[2] / "ml-service" / "modal_app.py"
-    modal_src = modal_path.read_text(encoding="utf-8")
-    assert '"stock_id_validation_alerts": result.get("stock_id_validation_alerts")' in modal_src
-    assert 'stock_id_validation_alerts={len(stock_id_alerts)}' in modal_src

@@ -869,6 +869,7 @@ def normalize_wide_stock_id_columns(
     out = pd.DataFrame(merged_series, index=frame.index)
     out.index.name = frame.index.name
     out.attrs = dict(getattr(frame, "attrs", {}) or {})
+    out.attrs["_stock_id_validation_non_empty_col_count"] = active_col_count
     return out, sorted(stripped_cols), sorted(isolated_invalid_cols)
 
 
@@ -995,6 +996,7 @@ def write_training_auxiliary_vintage(frames, *, lane, run_dir, years, end_date, 
         **sealed_raw_source_binding(run_dir)}
     if manifest["capture_id"]!=run_dir.name or manifest["end_date"]!=end_date:
         raise ValueError("training_auxiliary_capture_identity_mismatch")
+    normalized_aux: list[tuple[str, str, pd.DataFrame, str, bool]] = []
     for source,target in required.items():
         requested_start=start_date or start_date_for_years(years)
         persistent=target in {"eps","roe","revenue_growth_yoy","revenue","revenue_yoy","revenue_mom"}
@@ -1004,6 +1006,8 @@ def write_training_auxiliary_vintage(frames, *, lane, run_dir, years, end_date, 
         if lane in STOCK_ID_VALIDATED_WIDE_LANES:
             frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=source)
         if frame.empty or not frame.notna().any().any():raise ValueError("training_auxiliary_empty:"+target)
+        normalized_aux.append((source, target, frame, requested_start, persistent))
+    for source, target, frame, requested_start, persistent in normalized_aux:
         output=root/(target+".parquet");write_parquet(output,frame)
         manifest["fields"][target]={"sha256":hashlib.sha256(output.read_bytes()).hexdigest(),
             "rows":len(frame),"columns":list(frame.columns),"start_date":str(frame.index.min())[:10],
@@ -1774,13 +1778,16 @@ def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Pat
     fields = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
     if not all(field in frames for field in fields):
         return
-    root = run_dir / "raw" / "chip_diversity_full_vintage"
-    checksums = {}
+    normalized_inst: dict[str, pd.DataFrame] = {}
     for field in fields:
         frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
         frame, _, _ = normalize_wide_stock_id_columns(frame, lane="chip_diversity", field=field)
+        normalized_inst[field] = frame
+    root = run_dir / "raw" / "chip_diversity_full_vintage"
+    checksums = {}
+    for field in fields:
         path = root / f"{field}.parquet"
-        write_parquet(path, frame)
+        write_parquet(path, normalized_inst[field])
         checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
     write_json(root / "manifest.json", {
         "schema_version": "finlab-institutional-single-capture-v1", "capture_id": run_dir.name,
@@ -3184,7 +3191,10 @@ def materialize_specs(
                             {
                                 "isolated_invalid_stock_id_headers": {
                                     "count": len(isolated_invalid_stock_id_headers),
-                                    "non_empty_col_count": int(frame.notna().any(axis=0).sum()) + len(isolated_invalid_stock_id_headers),
+                                    "non_empty_col_count": int(
+                                        frame.attrs.get("_stock_id_validation_non_empty_col_count")
+                                        or (int(frame.notna().any(axis=0).sum()) + len(isolated_invalid_stock_id_headers))
+                                    ),
                                     "samples": isolated_invalid_stock_id_headers[:10],
                                 }
                             }
@@ -3231,17 +3241,53 @@ def materialize_specs(
                         from services.daily_history_capture import seal_daily_history
                         seal_daily_history(run_dir,updated_history)
             if spec.lane == "chip_diversity":
-                write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "institutional_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
             if chip_pit_fields:
                 write_chip_pit_window_soft(unsliced_frames, lane=spec.lane, fields=chip_pit_fields, run_dir=run_dir,
                                            end_date=source_end_date, errors=chip_pit_errors)
             if spec.lane in TRAINING_AUX_FIELDS:
-                write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
-                    years=years, end_date=source_end_date,
-                    start_date=training_capture_start_date if daily_refresh else start,
-                    # A reused artifact is the clipped daily-tail frame, never the full vendor window this
-                    # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
-                    requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
+                        years=years, end_date=source_end_date,
+                        start_date=training_capture_start_date if daily_refresh else start,
+                        # A reused artifact is the clipped daily-tail frame, never the full vendor window this
+                        # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
+                        requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "training_auxiliary_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
             field_errors = required_wide_field_errors(
                 spec.lane,
                 field_frames,

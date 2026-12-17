@@ -415,7 +415,6 @@ test('P2 role=user exhaustive: passes home whitelist (daily view=card), returns 
       ['POST', '/api/ml/predict/1'],
       ['GET', '/api/chat/sessions'],
       ['GET', '/api/system/status'],
-      ['GET', '/api/admin/debate-ab/stats'],
     ]
     for (const [method, path] of explicit403) {
       const hasBody = method !== 'GET'
@@ -443,6 +442,8 @@ test('P2 admin JWT (Wei) passes RBAC and retains userId context on watchlist/cha
   assert.equal((await app.request('/api/backtest/latest', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/backtest/monte-carlo', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=card', { headers }, env)).status, 200)
+  // PR-A (#754): retired /api/admin/debate-ab/stats must stay removed (404 even for admin).
+  assert.equal((await app.request('/api/admin/debate-ab/stats', { headers }, env)).status, 404)
   assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=pipeline', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/recommendations/history', { headers }, env)).status, 200)
 

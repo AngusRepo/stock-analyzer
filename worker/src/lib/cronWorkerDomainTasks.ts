@@ -5,7 +5,6 @@ import { runDailySnapshot } from './paperWorkerTasks'
 import { runEODExit } from './paperExitTasks'
 import { runEodExitUnderIntradayLease } from './eodExitLease'
 import { runWeeklyModelRegistryCheck } from './controllerWorkflows'
-import { databaseForTable } from './dataDomainRegistry'
 import { eodExitSchedule } from './schedulerManifestGovernance'
 
 interface WorkerCronDeps {
@@ -52,14 +51,6 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
     runWithLog('adapt', async () => {
       const { runAdaptiveUpdate } = await import('./adaptiveEngine')
       return runAdaptiveUpdate(env)
-    })
-    return true
-  }
-
-  if (cron === '0 19 * * *') {
-    runWithLog('debate-memory-retention', async () => {
-      const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
-      return deleteExpiredDebateMemory(databaseForTable(env, 'debate_memory'))
     })
     return true
   }

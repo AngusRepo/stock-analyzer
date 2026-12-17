@@ -24,4 +24,3 @@ const rowStatusBody = page.slice(page.indexOf('function rowStatus('), page.index
 assert.ok(rowStatusBody.includes('if (batchGap) return { label: batchGap'), 'rowStatus checks the gap first')
 assert.ok(page.includes('pendingBatchGap({'), 'page computes the gap')
 assert.ok(page.includes("batchGap ?? '未進待買批次'"), 'detail trail uses the gap reason')
-assert.ok(page.includes('{batchGap ? `${batchGap}，尚無辯論。`'), 'debate note uses the gap reason')

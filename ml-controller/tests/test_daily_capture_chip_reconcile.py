@@ -79,20 +79,70 @@ def test_n2_receipt_unavailable_and_retrying_both_alert_and_proceed():
     assert len(alerts_unavail) == 1
     assert "unavailable" in alerts_unavail[0][1]
 
-    # Case 2: receipt status == 'retrying' -> MUST alert + proceed
+    # Case 2: Wei 12/17 AQ — receipt status == 'retrying' MUST alert AND immediately exclude pending mismatch stocks!
     alerts_retry = []
+    stocks_retry = [
+        {"id": 1, "symbol": "2330"},
+        {"id": 2, "symbol": "2454"},
+    ]
+    prices_retry = {
+        1: [{"date": DAY, "volume": 10000}],
+        2: [{"date": DAY, "volume": 5000}],
+    }
+    chips_retry = {
+        "2330": [{"date": DAY, "foreign_net": 100.0, "trust_net": 0.0, "dealer_net": 0.0}],
+        "2454": [{"date": DAY, "foreign_net": 500.0, "trust_net": 0.0, "dealer_net": 0.0}],
+    }
     res_retry = reconcile_daily_capture_chips(
+        chips=chips_retry,
+        prices_by_id=prices_retry,
+        stocks=stocks_retry,
+        decision_date=DAY,
+        receipt={
+            "business_date": DAY,
+            "status": "retrying",
+            "official_absent_symbols": [],
+            "excluded_symbols": ["2454"],
+            "canonical_sha256": _sha256_symbol_set(["2330", "2454"]),
+        },
+        alert_fn=lambda ctx, msg: alerts_retry.append((ctx, msg)) or True,
+    )
+    assert res_retry["status"] == "retrying"
+    assert res_retry["excluded_symbols"] == ["2454"], "Wei AQ: retrying must immediately exclude pending mismatch symbols"
+    assert res_retry["receipt_excluded_symbols"] == ["2454"]
+    assert res_retry["alert_sent"] is True
+    assert len(alerts_retry) == 1
+    assert "background 10/20/40m" in alerts_retry[0][1]
+    assert "did not finish reconcile" not in alerts_retry[0][1]
+
+    # S4: alert_sent must reflect actual alert_fn return value (False when webhook/alert fails)
+    res_unavail_false = reconcile_daily_capture_chips(
         chips=chips,
         prices_by_id=prices,
         stocks=stocks,
         decision_date=DAY,
-        receipt={"business_date": DAY, "status": "retrying", "official_absent_symbols": [], "excluded_symbols": []},
-        alert_fn=lambda ctx, msg: alerts_retry.append((ctx, msg)) or True,
+        receipt=None,
+        alert_fn=lambda ctx, msg: False,
     )
-    assert res_retry["status"] == "retrying"
-    assert res_retry["alert_sent"] is True
-    assert len(alerts_retry) == 1
-    assert "retrying" in alerts_retry[0][1]
+    assert res_unavail_false["alert_sent"] is False
+
+    # Contrast: once reconcile overwrites receipt with `ok`, exclusion is lifted!
+    res_lifted = reconcile_daily_capture_chips(
+        chips=chips_retry,
+        prices_by_id=prices_retry,
+        stocks=stocks_retry,
+        decision_date=DAY,
+        receipt={
+            "business_date": DAY,
+            "status": "ok",
+            "official_absent_symbols": [],
+            "excluded_symbols": [],
+            "canonical_sha256": _sha256_symbol_set(["2330", "2454"]),
+        },
+        alert_fn=lambda ctx, msg: True,
+    )
+    assert res_lifted["status"] == "ok"
+    assert res_lifted["excluded_symbols"] == []
 
 
 def test_n3_excludes_receipt_excluded_capture_missing_and_capture_extra_plus_sha256_mismatch():
@@ -252,3 +302,102 @@ def test_bind_daily_capture_sources_and_pipeline_exclude_only_flagged_stock(monk
     update = asyncio.run(graph.node_build_payloads(state))
     assert update["payloads"] == []
     assert update["payload_source_observations"]["single_capture_binding"]["chip_reconcile"]["excluded_symbols"] == ["3004"]
+
+
+def test_f1_full_capture_sha256_matches_worker_pr_a_including_non_traded_ordinary_stock(monkeypatch):
+    """CR r2 F1 + S1 (kills A6): fake GCS parquet includes a non-traded ordinary stock (2937) with institutional values;
+    full-capture sha256 must match Worker PR-A (#703) canonical_sha256 with sha256_mismatch=False."""
+    import io
+    import polars as pl
+    from services import daily_capture_sources as capture
+    from services.daily_capture_sources import _full_capture_present_ordinary_symbols
+
+    # Build real parquet bytes in a fake GCS bucket: 2330 (traded) + 2937 (NOT traded today, yet has foreign_net) + 0050 (ETF)
+    foreign_buf = io.BytesIO()
+    pl.DataFrame({"date": [DAY], "2330": [1000.0], "2937": [-500.0], "0050": [9000.0]}).write_parquet(foreign_buf)
+    trust_buf = io.BytesIO()
+    pl.DataFrame({"date": [DAY], "2330": [0.0], "2937": [None], "0050": [0.0]}).write_parquet(trust_buf)
+    blobs = {
+        "finlab/v4/backfill/run-f1/raw/chip_diversity_full_vintage/foreign_net.parquet": foreign_buf.getvalue(),
+        "finlab/v4/backfill/run-f1/raw/chip_diversity_full_vintage/trust_net.parquet": trust_buf.getvalue(),
+    }
+
+    class FakeBlob:
+        def __init__(self, data: bytes | None):
+            self._data = data
+
+        def exists(self) -> bool:
+            return self._data is not None
+
+        def download_as_bytes(self) -> bytes:
+            assert self._data is not None
+            return self._data
+
+    class FakeBucket:
+        def blob(self, name: str) -> FakeBlob:
+            return FakeBlob(blobs.get(name))
+
+    full_present = _full_capture_present_ordinary_symbols(
+        FakeBucket(),
+        price_capture={"capture_manifest_path": "finlab/v4/backfill/run-f1/raw/daily_price_full_vintage/manifest.json"},
+        decision_date=DAY,
+    )
+    assert full_present == ["2330", "2937"]
+
+    # Exact Worker PR-A (#703) evidence JSON & sha256SymbolSet(["2330", "2937"]) cross-language lock (S1)
+    worker_pr_a_evidence = json.loads(json.dumps({
+        "business_date": DAY,
+        "status": "ok",
+        "attempt": 1,
+        "official_absent_symbols": [],
+        "excluded_symbols": [],
+        "official_sha256": "f90ecb4858afdc7951b559988b8555b7ee1184480a19a25cfcfe2b9cd471150b",
+        "canonical_sha256": "f90ecb4858afdc7951b559988b8555b7ee1184480a19a25cfcfe2b9cd471150b",
+    }))
+    assert _sha256_symbol_set(full_present) == worker_pr_a_evidence["canonical_sha256"]
+
+    # Even though active serving slate only has traded stock 2330 (2937 is NOT traded), passing full_capture_present_symbols
+    # from _full_capture_present_ordinary_symbols must produce sha256_mismatch=False and zero false alerts!
+    alerts = []
+    res = reconcile_daily_capture_chips(
+        chips={"2330": [{"date": DAY, "foreign_net": 1000.0, "trust_net": 0.0, "dealer_net": 0.0}]},
+        prices_by_id={1: [{"date": DAY, "volume": 10000}]},
+        stocks=[{"id": 1, "symbol": "2330"}],
+        decision_date=DAY,
+        receipt=worker_pr_a_evidence,
+        full_capture_present_symbols=full_present,
+        alert_fn=lambda ctx, msg: alerts.append((ctx, msg)) or True,
+    )
+    assert res["sha256_mismatch"] is False
+    assert res["alert_sent"] is False
+    assert alerts == []
+
+    # Wire check through bind_daily_capture_sources using real sealed bucket_base (kills A6 mutation!)
+    from routers import retrain_trigger
+    monkeypatch.setattr(
+        retrain_trigger,
+        "_training_stock_rows",
+        lambda req: [{"id": 1, "symbol": "3004", "market": "TWSE"}],
+    )
+    bucket_base, source_base, packet_base = fixture()
+    expected_fixture_sha = _sha256_symbol_set(["3004"])
+    alerts_bind = []
+    monkeypatch.setattr(capture, "_send_chip_reconcile_alert", lambda ctx, msg: alerts_bind.append((ctx, msg)) or True)
+    bound = bind_daily_capture_sources(
+        packet_base,
+        capture_source=source_base,
+        decision_date=DAY,
+        bucket=bucket_base,
+        reconcile_receipt={
+            "business_date": DAY,
+            "status": "ok",
+            "official_absent_symbols": [],
+            "excluded_symbols": [],
+            "official_sha256": expected_fixture_sha,
+            "canonical_sha256": expected_fixture_sha,
+        },
+    )
+    rec_summary = bound["single_capture_binding"]["chip_reconcile"]
+    assert rec_summary["capture_sha256"] == expected_fixture_sha
+    assert rec_summary["sha256_mismatch"] is False
+    assert alerts_bind == []

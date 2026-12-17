@@ -173,7 +173,7 @@ def reconcile_daily_capture_chips(
             "(missing ops observability_events row or D1 lookup unavailable); proceeding without failing ml-predict"
         )
         logger.warning("[daily-capture-chip-reconcile] %s", msg)
-        send_alert("daily-capture-chip-reconcile", msg)
+        alert_sent = bool(send_alert("daily-capture-chip-reconcile", msg))
         return {
             "schema_version": "daily-capture-chip-reconcile-v1",
             "decision_date": decision_date,
@@ -187,7 +187,7 @@ def reconcile_daily_capture_chips(
             "capture_missing_symbols": [],
             "capture_extra_symbols": [],
             "receipt_excluded_symbols": [],
-            "alert_sent": True,
+            "alert_sent": alert_sent,
         }
 
     receipt_status = str(receipt.get("status") or "").strip().lower()
@@ -200,15 +200,13 @@ def reconcile_daily_capture_chips(
         _parse_symbol_list(receipt.get("excluded_symbols") or receipt.get("excluded_symbols_json"))
     )
 
-    if receipt_status in ("unreconciled", "retrying"):
-        reason = (
-            "Worker marked day unreconciled (official TWSE/TPEx unavailable)"
-            if receipt_status == "unreconciled"
-            else "Worker reconcile receipt still in retrying state (evening chain did not finish reconcile)"
+    if receipt_status == "unreconciled":
+        msg = (
+            f"daily-capture chip reconcile for {decision_date}: Worker marked day unreconciled "
+            "(official TWSE/TPEx unavailable; background 10/20/40m re-reconcile scheduled); proceeding without failing ml-predict"
         )
-        msg = f"daily-capture chip reconcile for {decision_date}: {reason}; proceeding without failing ml-predict"
         logger.warning("[daily-capture-chip-reconcile] %s", msg)
-        send_alert("daily-capture-chip-reconcile", msg)
+        alert_sent = bool(send_alert("daily-capture-chip-reconcile", msg))
         return {
             "schema_version": "daily-capture-chip-reconcile-v1",
             "decision_date": decision_date,
@@ -222,7 +220,7 @@ def reconcile_daily_capture_chips(
             "capture_missing_symbols": [],
             "capture_extra_symbols": [],
             "receipt_excluded_symbols": [],
-            "alert_sent": True,
+            "alert_sent": alert_sent,
         }
 
     official_absent_observed: list[str] = []
@@ -239,6 +237,8 @@ def reconcile_daily_capture_chips(
         row = _day_row(sym)
         has_inst = row is not None and (row.get("foreign_net") is not None or row.get("trust_net") is not None)
 
+        # Wei 2026-12-17 AQ: immediately exclude pending mismatched symbols during BOTH `retrying` and `partial_excluded`
+        # (hard stops and evening chain stay unaffected; lifted automatically when reconcile overwrites receipt with `ok`).
         if sym in receipt_excluded:
             excluded_from_receipt.append(sym)
             continue
@@ -253,7 +253,7 @@ def reconcile_daily_capture_chips(
             continue
 
         if (
-            receipt_status in ("ok", "partial_excluded")
+            receipt_status in ("ok", "partial_excluded", "retrying")
             and _is_ordinary_stock_symbol(sym)
             and traded
             and not has_inst
@@ -263,8 +263,13 @@ def reconcile_daily_capture_chips(
     excluded_symbols = sorted(set(excluded_from_receipt) | set(capture_missing) | set(capture_extra))
     sha256_mismatch = bool(canonical_sha256) and (capture_sha256 != canonical_sha256)
     alert_sent = False
-    if excluded_symbols or sha256_mismatch:
+    if receipt_status == "retrying" or excluded_symbols or sha256_mismatch:
         parts = []
+        if receipt_status == "retrying":
+            parts.append(
+                "Worker reconcile receipt is in retrying state (background 10/20/40m re-reconcile in progress); "
+                "applying immediate exclusion for pending mismatch stocks per Wei AQ until confirmed ok"
+            )
         if excluded_symbols:
             parts.append(
                 f"excluding {len(excluded_symbols)} stock(s) from L3 serving (ml-predict continues): "
@@ -277,10 +282,13 @@ def reconcile_daily_capture_chips(
             )
         msg = f"daily-capture chip reconcile for {decision_date}: " + "; ".join(parts)
         logger.warning("[daily-capture-chip-reconcile] %s", msg)
-        send_alert("daily-capture-chip-reconcile", msg)
-        alert_sent = True
+        alert_sent = bool(send_alert("daily-capture-chip-reconcile", msg))
 
-    effective_status = "partial_excluded" if excluded_symbols else (receipt_status or "ok")
+    effective_status = (
+        "retrying"
+        if receipt_status == "retrying"
+        else ("partial_excluded" if excluded_symbols else (receipt_status or "ok"))
+    )
     return {
         "schema_version": "daily-capture-chip-reconcile-v1",
         "decision_date": decision_date,

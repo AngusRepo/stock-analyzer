@@ -196,6 +196,26 @@ def prepare_policy_risk_nested_add_packet(*,raw_config,merged_config,risk_config
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def prepare_policy_risk_retired_remove_packet(*,raw_config,merged_config,risk_config,removed_paths,engineering_receipt,source_reference):
+    """A retired-field removal risk link (board#750 B1): delete explicitly retired trading:risk_config leaves
+    (never live KV-owned fields); trading:config is not written."""
+    from services.l4_policy_activation import risk_retired_remove_document
+    from services.paired_nav_journal import digest as approval_digest
+    activation,next_risk=risk_retired_remove_document(merged_config,risk_config,removed_paths=removed_paths,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_risk_retired_remove_raw_policy_not_merged_policy')
+    return {'schema_version':'l4-policy-risk-retired-remove-packet-v1','activation':activation,
+        'next_config':deepcopy(raw_config),'next_merged_config':deepcopy(merged_config),'next_risk_config':next_risk,
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(raw_config),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(next_risk),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:risk_config'],'rollback_order':['trading:risk_config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
 def prepare_policy_fees_packet(*,raw_config,merged_config,risk_config,fees_fields,engineering_receipt,source_reference):
     """A fees link: add absent trading:config.fees fields (Wei 12/2: commissionDiscountFactor, the L4
     decision commission net of the month-end rebate). Only trading:config is written; the policy and
@@ -300,7 +320,7 @@ def prepare_policy_position_packet(*,raw_config,merged_config,risk_config,positi
 
 
 POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4-policy-risk-packet-v1',
-    'l4-policy-risk-nested-add-packet-v1',
+    'l4-policy-risk-nested-add-packet-v1','l4-policy-risk-retired-remove-packet-v1',
     'l4-policy-risk-value-packet-v1','l4-policy-opb-packet-v1','l4-policy-fees-packet-v1',
     'l4-policy-allocation-packet-v1','l4-policy-circuit-scales-packet-v1',
     'l4-policy-circuit-dead-fields-packet-v1','l4-policy-intraday-dead-fields-packet-v1',

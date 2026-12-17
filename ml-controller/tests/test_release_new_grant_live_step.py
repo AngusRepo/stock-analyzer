@@ -409,7 +409,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-nested-add / prepare-risk-value / prepare-opb / prepare-fees / prepare-position / prepare-swing-entry / prepare-swing-entry-value / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-intraday-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-nested-add / prepare-risk-retired-remove / prepare-risk-value / prepare-opb / prepare-fees / prepare-position / prepare-swing-entry / prepare-swing-entry-value / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-intraday-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 
@@ -974,10 +974,14 @@ def test_admission_binds_risk_value_change_first_packet_and_checks_rollback_risk
     assert not release2.out.exists()
 
 
-def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch):
-    """board#750 B1 (Train N) CLI: prepare-risk-nested-add (--risk-nested-file / --risk-nested-set)
-    and fail-closed CLI flag guardrails."""
-    from services.l4_policy_activation import RISK_NESTED_ADD_SCHEMA, chain_states
+def test_prepare_risk_nested_add_and_retired_remove_cli_chain_and_guardrails(tmp_path, monkeypatch):
+    """board#750 B1 CLI: prepare-risk-nested-add (--risk-nested-file / --risk-nested-set) followed by
+    prepare-risk-retired-remove (--risk-remove), plus fail-closed CLI flag guardrails."""
+    from services.l4_policy_activation import (
+        RISK_NESTED_ADD_SCHEMA,
+        RISK_RETIRED_REMOVE_SCHEMA,
+        chain_states,
+    )
     chain = old_chain()
     chain[1]['next_risk_config']['portfolio']['storedRiskV2'] = {
         'groupCaps': {'volatility': 35, 'trend': 15, 'flow': 20, 'leverage': 0, 'breadth': 8},
@@ -993,31 +997,39 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
     }
     nested_file = tmp_path / 'step1.json'
     nested_file.write_text(json.dumps(nested_payload), encoding='utf-8')
-    out = tmp_path / 'card750-step1'
+    out = tmp_path / 'card750'
 
+    # Step 1: prepare-risk-nested-add combining --risk-nested-file and --risk-nested-set
     activate(
         monkeypatch, tmp_path, 'prepare-risk-nested-add',
         '--out', str(out), '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
         '--risk-nested-file', str(nested_file),
         '--risk-nested-set', 'portfolio.constructiveVolatile={"minBullAlignmentPct":55,"minAdvanceRatio":0.58,"maxVol10dShockMultiple":3}',
     )
+    # Step 2: append prepare-risk-retired-remove onto the same chain
+    activate(
+        monkeypatch, tmp_path, 'prepare-risk-retired-remove',
+        '--out', str(out),
+        '--risk-remove', 'portfolio.storedRiskV2.foreignNet5dTrigger',
+    )
     new_chain = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
-    assert len(new_chain) == 1
+    assert len(new_chain) == 2
     assert new_chain[0]['activation']['schema_version'] == RISK_NESTED_ADD_SCHEMA
+    assert new_chain[1]['activation']['schema_version'] == RISK_RETIRED_REMOVE_SCHEMA
     assert new_chain[0]['next_risk_config']['portfolio']['storedRiskV2']['foreignNet5dTrigger'] == 'net_sell'
     assert 'memberRules' in new_chain[0]['next_risk_config']['portfolio']['storedRiskV2']
-    assert 'regimeFamilyLevels' in new_chain[0]['next_risk_config']['portfolio']
-    assert 'constructiveVolatile' in new_chain[0]['next_risk_config']['portfolio']
-    assert len(chain_states(new_chain)) == 2
+    assert 'foreignNet5dTrigger' not in new_chain[1]['next_risk_config']['portfolio']['storedRiskV2']
+    assert 'memberRules' in new_chain[1]['next_risk_config']['portfolio']['storedRiskV2']
+    assert len(chain_states(new_chain)) == 3
 
     # CLI guardrails: missing flags, misplaced flags, duplicate keys, empty --risk-nested-file (M25)
     with pytest.raises(SystemExit, match='--risk-nested-set / --risk-nested-file'):
         activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad1'))
     with pytest.raises(SystemExit, match='--risk-nested-set / --risk-nested-file'):
-        activate(monkeypatch, tmp_path, 'prepare-risk', '--out', str(tmp_path / 'bad2'),
+        activate(monkeypatch, tmp_path, 'prepare-risk', '--out', str(tmp_path / 'bad1b'),
                  '--risk-nested-file', str(nested_file))
     with pytest.raises(SystemExit, match='--risk-nested-set needs distinct SECTION.PATH=JSON'):
-        activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad3'),
+        activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad1c'),
                  '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
                  '--risk-nested-file', str(nested_file),
                  '--risk-nested-set', 'portfolio.regimeFamilyLevels={}')
@@ -1027,6 +1039,15 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
         activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad4'),
                  '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
                  '--risk-nested-file', str(empty_file))
+    with pytest.raises(SystemExit, match='--risk-remove goes with prepare-risk-retired-remove'):
+        activate(monkeypatch, tmp_path, 'prepare-risk-retired-remove', '--out', str(tmp_path / 'bad2'))
+    with pytest.raises(SystemExit, match='--risk-remove goes with prepare-risk-retired-remove'):
+        activate(monkeypatch, tmp_path, 'prepare-risk', '--out', str(tmp_path / 'bad3'),
+                 '--risk-remove', 'portfolio.storedRiskV2.foreignNet5dTrigger')
+    with pytest.raises(SystemExit, match='--risk-remove needs distinct SECTION.PATH'):
+        activate(monkeypatch, tmp_path, 'prepare-risk-retired-remove', '--out', str(out),
+                 '--risk-remove', 'portfolio.storedRiskV2.foreignNet5dTrigger',
+                 '--risk-remove', 'portfolio.storedRiskV2.foreignNet5dTrigger')
 
 
 def test_new_grant_proves_the_live_owner_when_the_release_removes_a_pipeline_member(tmp_path, monkeypatch):

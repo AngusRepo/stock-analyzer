@@ -33,19 +33,36 @@ def _parse_symbol_list(raw) -> list[str]:
     return []
 
 
+CHIP_RECONCILE_EVENT_DOMAIN = "chip_institutional_reconcile_v1"
+
+
 def _fetch_ops_chip_reconcile_row(decision_date: str) -> dict | None:
-    """Read chip_institutional_reconcile_v1 from ops D1 when D1 credentials are configured."""
+    """Read latest chip_institutional_reconcile_v1 receipt from ops observability_events."""
     if not (os.environ.get("CF_ACCOUNT_ID") and os.environ.get("CF_API_TOKEN")):
         return None
     try:
         from services.d1_domain_client import DomainD1Client, D1DataDomain
         rows = DomainD1Client(D1DataDomain.OPS).query(
-            "SELECT business_date, status, attempt, official_absent_symbols_json, excluded_symbols_json, "
-            "official_sha256, canonical_sha256 "
-            "FROM chip_institutional_reconcile_v1 WHERE business_date = ? LIMIT 1",
-            [decision_date],
+            "SELECT date, status, evidence "
+            "FROM observability_events "
+            "WHERE domain = ? AND date = ? "
+            "ORDER BY id DESC LIMIT 1",
+            [CHIP_RECONCILE_EVENT_DOMAIN, decision_date],
         )
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        row = rows[0]
+        evidence = row.get("evidence")
+        parsed = json.loads(evidence) if isinstance(evidence, str) and evidence.strip() else (evidence if isinstance(evidence, dict) else {})
+        return {
+            "business_date": parsed.get("business_date") or row.get("date") or decision_date,
+            "status": parsed.get("status") or row.get("status") or "",
+            "attempt": parsed.get("attempt") or 1,
+            "official_absent_symbols": parsed.get("official_absent_symbols") or [],
+            "excluded_symbols": parsed.get("excluded_symbols") or [],
+            "official_sha256": parsed.get("official_sha256") or "",
+            "canonical_sha256": parsed.get("canonical_sha256") or "",
+        }
     except Exception as exc:
         logger.warning("[daily-capture-chip-reconcile] ops D1 lookup skipped for %s: %s", decision_date, exc)
         return None

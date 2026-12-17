@@ -307,12 +307,21 @@ test('twse-holiday-sync admin task invokes runTwseHolidaySyncBounded and debate-
   const noKvSummary = await tasks['twse-holiday-sync']()
   assert.equal(noKvSummary, 'holiday_sync=skipped:no_kv')
 
-  const { kv } = fakeKv()
+  const { kv, store, puts } = fakeKv()
   stubFetch({ openapi: [], rwd: { 2026: EMPTY(2026), 2027: RWD_2027 } })
   const tasksWithKv = buildAdminWorkerDomainTaskMap({
     env: { KV: kv } as any,
     req: { query: () => undefined, queries: () => undefined },
   }, {} as any)
-  const summary = await tasksWithKv['twse-holiday-sync']()
-  assert.match(summary, /^holiday_sync=/)
+  const realDateNow = Date.now
+  Date.now = () => DEC_05
+  try {
+    const summary = await tasksWithKv['twse-holiday-sync']()
+    assert.equal(summary, 'holiday_sync=2026:unavailable,2027:ok+26')
+    const writtenHolidayPuts = puts.filter((key) => key.startsWith('holiday:2027-'))
+    assert.equal(writtenHolidayPuts.length, 26)
+    assert.equal(holidayKeys(store, 2027).length, 26)
+  } finally {
+    Date.now = realDateNow
+  }
 })

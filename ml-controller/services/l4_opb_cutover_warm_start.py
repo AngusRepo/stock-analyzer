@@ -731,10 +731,17 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
     ]
     if attested_fold_dates:
         label_known_max = max(label_known_max, max(attested_fold_dates))
-    out = replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
-                        learning=clients['learning'], market=clients['market'], run=run,
-                        row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
-                        artifact=warm_artifact(live['artifact'], day=day, label_known_max=label_known_max))
+    try:
+        out = replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
+                            learning=clients['learning'], market=clients['market'], run=run,
+                            row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
+                            artifact=warm_artifact(live['artifact'], day=day, label_known_max=label_known_max))
+    except Exception as exc:
+        if override.risk_evidence_checksum is not None and not getattr(exc, 'warm_risk_evidence_checksum', None):
+            setattr(exc, 'warm_risk_evidence_checksum', override.risk_evidence_checksum)
+            if override.risk_source is not None and not getattr(exc, 'warm_risk_source', None):
+                setattr(exc, 'warm_risk_source', override.risk_source)
+        raise
     if isinstance(out, dict):
         extra = {}
         if override.pool_proof is not None:
@@ -882,7 +889,10 @@ def live_bundle(ensemble, *, bucket):
 
 
 def _cutover_plan_with_digests(paper_query, l3_identity, *, through, scan_days, cover_days=None):
-    """Like cutover_plan, also returning earliest-plan digests & plan_ids without transferring full payload_json."""
+    """Like cutover_plan, also returning earliest-plan digests & plan_ids without transferring full payload_json.
+
+    Note: replay's `first_formal_plan` additionally filters `execution_scope=='paper'` and pre-09:00 entry
+    creation; any mismatch here can only cause an extra fingerprint recompute, never a stale skip."""
     import json
     rows = paper_query(
         "SELECT signal_date,plan_id,allocation_snapshot_id,"

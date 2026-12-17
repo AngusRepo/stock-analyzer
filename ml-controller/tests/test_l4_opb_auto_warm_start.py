@@ -1226,3 +1226,169 @@ def test_r2_real_path_risk_checksum_recomputes_from_d1_without_hook_and_propagat
     persisted = json.loads(_receipts(learning_db, cutover_day)[-1]['warm_start_json'])
     assert persisted['risk_evidence_checksums'] == {target_day: booked_cs}
 
+
+def test_r3_post_override_replay_exception_attaches_risk_checksum_and_recomputes_on_d1_change(monkeypatch):
+    """#743 CR r3 必修 2: exception raised in replay_day_v3 AFTER frozen_override still records risk checksum and recomputes on D1 change."""
+    from datetime import date, timedelta
+    import numpy as np
+    from services.l4_opb_selection import MARKET_PROXY_DEFAULT
+    from services.r33_ensemble import build_ensemble
+    from test_l4_opb_cutover_warm_start import _pool as _warm_pool, _table as _warm_table
+    from test_r33_rank_pool import MODELS, SOURCE, _calibration, _identity
+
+    table = _warm_table()
+    cal = sorted(table['calendar_index'], key=table['calendar_index'].get)
+    target_day = cal[29]
+    cutover_day = cal[36]
+    symbols = [f'S{i:03d}' for i in range(20)]
+    models = tuple(MODELS)
+    ensemble = build_ensemble(
+        cohort_id='c1',
+        base_artifacts={m: {'artifact_id': f'{m}:c1', 'version': 'v1', 'checksum': 'a' * 64} for m in models},
+        source_bundle={'path': 'p', 'sha256': 'b' * 64, 'manifest_checksum': 'c' * 64,
+                       'oof_checks_checksum': 'd' * 64, 'source_calibration_checksum': SOURCE},
+        serving_calibration=_calibration(),
+        validation={'decision': 'PASS', 'oof_checks_status': 'pass', 'pit_certified': True,
+                    'pit_certification_sha256': 'e' * 64},
+    )
+    identity = _identity(ensemble)
+
+    # Build 130 weekday sessions ending on target_day + the 7 forward calendar sessions up to cutover_day.
+    d = date.fromisoformat(target_day)
+    hist_sessions = []
+    while len(hist_sessions) < 130:
+        if d.weekday() < 5:
+            hist_sessions.append(d.isoformat())
+        d -= timedelta(days=1)
+    hist_sessions.reverse()
+    hold_sessions = [c for c in cal[30:35]]
+    all_sessions = sorted(set(hist_sessions) | set(hold_sessions))
+    assert hold_sessions[-1] < cutover_day
+
+    # Market DB: full 130+5 sessions so frozen_override's canonical risk rebuild SUCCEEDS.
+    market_db = SqliteClient('market/0002_runtime_owned_tables.sql', tables=('canonical_market_daily',))
+    rng = np.random.default_rng(7433)
+    market_db.batch_execute([
+        ("INSERT INTO canonical_market_daily(stock_id,date,source,adj_close,volume,lineage_json,as_of_date) "
+         "VALUES(?,?,'finlab.price',?,?, '{}', ?)",
+         [s, day_str, float(p), 500000.0, day_str])
+        for s in symbols + [MARKET_PROXY_DEFAULT]
+        for day_str, p in zip(all_sessions, 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, size=len(all_sessions))))
+    ])
+
+    # Paper DB: formal plan with targets == symbols.
+    plans_db = SqliteClient('paper/0005_l4_distribution.sql', tables=('l4_portfolio_plans_v1',))
+    plans_db.batch_execute([
+        ("INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,"
+         "allocation_snapshot_id,payload_json,created_at) VALUES(?,1,?,'p',1,?,?,?)",
+         ['plan-t', target_day, 'snap-t',
+          json.dumps({'l3_identity': OLD, 'targets': {s: {'target_weight': 0.05} for s in symbols},
+                      'opb': {'decision_inputs_digest': 'dig-t'}}),
+          f'{target_day}T13:00:00Z']),
+        ("INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,"
+         "allocation_snapshot_id,payload_json,created_at) VALUES(?,1,?,'p',1,?,?,?)",
+         ['plan-c', cutover_day, 'snap-c',
+          json.dumps({'l3_identity': identity, 'targets': {}, 'opb': {'decision_inputs_digest': 'dig-c'}}),
+          f'{cutover_day}T13:00:00Z']),
+    ])
+
+    windows = {'w5': {
+        'train_end': cal[28], 'test_start': target_day, 'test_end': target_day,
+        'train_label_known_max': cal[28], 'purge_method': 'actual_label_known_date',
+        'label_known_attested': True,
+    }}
+    oof_rows = [
+        {'prediction_date': target_day, 'symbol': s, 'model_name': m, 'raw_score': float(k + 1), 'fold_id': 'w5'}
+        for k, s in enumerate(symbols) for m in models
+    ]
+
+    policy = live(max_observations=1)
+    policy['artifact']['l3_identity'] = identity
+    policy['constraints']['return_history_lookback_sessions'] = 129
+    policy['sealedExecution'] = {'require_matched_risk_horizon': True, 'minimum_covariance_windows': 20}
+    learning_db = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
+
+    replay_calls = []
+    fail_after_override = [True]
+    pool_members, pool_receipt = _warm_pool(symbols)
+    pool_receipt = {**pool_receipt, 'signal_date': target_day}
+    pool_sha = pool_receipt['membership_sha256']
+
+    def fake_replay_day_v3(*, frozen_override, signal_date, **kw):
+        replay_calls.append(signal_date)
+        runtime = {
+            'signal_date': signal_date,
+            'l3_identity': dict(OLD),
+            'r33_rank_pool': {'screener_run_id': 'run-1', 'pool_membership_sha256': pool_sha},
+            'account': {'holdings': [{'symbol': symbols[0]}]},
+            'predictions': {},
+        }
+        recs = [{'symbol': s} for s in symbols]
+        # Runs real frozen_override (which runs real rebuild_five_session_risk_evidence and sets override.risk_evidence_checksum).
+        frozen_override(runtime, recs)
+        if fail_after_override[0]:
+            raise ValueError('l4_five_session_held_observations_insufficient')
+        Booker()(live=policy, day=signal_date, cutover_signal_date=cutover_day, inputs={}, ensemble={},
+                 clients={'learning': learning_db}, admission={})
+        return {'status': 'materialized', 'rows': 10}
+
+    monkeypatch.setattr(replay, 'replay_day_v3', fake_replay_day_v3)
+
+    def book_via_real_replay(*, live, day, cutover_signal_date, inputs, ensemble, clients, admission):
+        return warm.replay_warm_day(
+            live=live, day=day, cutover_business_date=warm.business_date_after(cutover_signal_date),
+            oof_rows=inputs['oof_rows'], windows=inputs['windows'], table=inputs['table'],
+            ensemble=ensemble, clients=clients,
+            pool=(pool_members, pool_receipt),
+        )
+
+    def load_inputs(live_, *, clients, raw_config, bucket):
+        return {
+            'inputs': {'table': table, 'windows': windows, 'oof_rows': oof_rows, 'oof_days': [target_day]},
+            'ensemble': ensemble,
+            'admission': {},
+            'clients': clients,
+        }
+
+    # 1) First run: frozen_override succeeds (computes 64-hex risk checksum), then replay_day_v3 raises downstream error.
+    out1 = warm.auto_warm_start(
+        {'l4Distribution': policy}, cutover_day,
+        clients={'paper': plans_db, 'learning': learning_db, 'market': market_db},
+        load_inputs=load_inputs, book_day=book_via_real_replay,
+    )
+    assert replay_calls == [target_day]
+    assert out1['rejected_dates'] == [target_day] and out1['booked_days'] == 0
+    qrow = learning_db.query('SELECT attempts,detail_json FROM l4_opb_arm_replay_retry_v1 WHERE signal_date=?',
+                             [target_day])[0]
+    qdetail = json.loads(qrow['detail_json'])
+    assert qrow['attempts'] == warm.WARM_MAX_ATTEMPTS
+    assert qdetail['risk_source'] == warm.WARM_RISK_SOURCE
+    assert qdetail['risk_evidence_checksum'] != 'not_computed' and len(qdetail['risk_evidence_checksum']) == 64
+
+    # 2) Rerun with UNCHANGED D1: probe recomputes identical 64-hex evidence checksum -> skipped (0 replay calls).
+    replay_calls.clear()
+    out2 = warm.auto_warm_start(
+        {'l4Distribution': policy}, cutover_day,
+        clients={'paper': plans_db, 'learning': learning_db, 'market': market_db},
+        load_inputs=load_inputs, book_day=book_via_real_replay,
+    )
+    assert replay_calls == []
+    assert out2['rejected_total'] == 1
+
+    # 3) Modify ONE D1 canonical price -> live checksum changes -> fingerprint breaks -> recomputes and books!
+    market_db.batch_execute([
+        ("UPDATE canonical_market_daily SET adj_close = adj_close * 1.07 WHERE stock_id=? AND date=? AND source='finlab.price'",
+         [symbols[0], hist_sessions[-10]]),
+    ])
+    fail_after_override[0] = False
+    replay_calls.clear()
+    out3 = warm.auto_warm_start(
+        {'l4Distribution': policy}, cutover_day,
+        clients={'paper': plans_db, 'learning': learning_db, 'market': market_db},
+        load_inputs=load_inputs, book_day=book_via_real_replay,
+    )
+    assert replay_calls == [target_day]
+    assert out3['booked_days'] == 1 and out3['rejected_dates'] == []
+    assert learning_db.query('SELECT * FROM l4_opb_arm_replay_retry_v1 WHERE signal_date=?', [target_day]) == []
+    assert out3['risk_evidence_checksums'][target_day] != qdetail['risk_evidence_checksum']
+

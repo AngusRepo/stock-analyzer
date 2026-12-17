@@ -907,3 +907,119 @@ def test_c4_fold_guard_uses_manifest_label_known_max_and_falls_back_fail_closed(
     broken_cs['TabM_result']['oof_artifact']['split_metadata']['purge_method'] = 'none'
     assert warm.extract_window_label_known_max(broken_cs, model_set=model_set, horizon=5) is None
 
+
+def test_c4_challenger_oof_checks_attestation_and_fail_closed_guards(monkeypatch):
+    """#743 CR r3 必修 1 (kills M10, M14-M17): load_warm_inputs verifies oof_checks SHA/leakage/manifest/roster and takes max."""
+    import hashlib
+    import polars as pl
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
+
+    table = _table()
+    calendar = sorted(table['calendar_index'], key=table['calendar_index'].get)
+    train_end = calendar[29]
+    day = calendar[30]  # immediately after train_end: fallback train_end + horizon(5) rejects it
+    challenger = sorted(R33_CHALLENGER_BASE)[0]
+    roster = ['ExtraTrees', 'ALSTM', challenger]
+    manifest_sha = 'm' * 64
+
+    manifest = {
+        'manifest_checksum': manifest_sha,
+        'model_set': ['ExtraTrees', 'ALSTM'],
+        'windows': [{
+            'window_id': 5,
+            'train_range': [calendar[0], train_end],
+            'test_range': [day, calendar[35]],
+            'tree_result': {'artifact_registrations': {
+                'ExtraTrees': {'metadata': {'validation_split': {
+                    'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date',
+                }}},
+            }},
+            'ALSTM_result': {'oof_artifact': {'split_metadata': {
+                'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date',
+            }}},
+        }],
+    }
+    oof_df = pl.DataFrame([
+        {'prediction_date': day, 'symbol': '2330', 'model_name': m, 'raw_score': 0.5, 'fold_id': 'w5'}
+        for m in roster
+    ])
+
+    monkeypatch.setattr('services.r33_crossfit_serving.load_bundle_inputs',
+                        lambda bundle, *, bucket, ops_query: ({'model_order': list(roster), 'variant': 'v1'}, oof_df, {}))
+    monkeypatch.setattr('services.r33_calibration_job.pool_score_table',
+                        lambda oof, pool_by_date, *, models, variant: table)
+    monkeypatch.setattr('services.active8_oof_cohort_materializer.load_verified_oof_manifest',
+                        lambda path, *, bucket, require_formal_lineage=True: (manifest, {}))
+
+    def run_load(report_obj, *, override_sha=None):
+        raw = json.dumps(report_obj).encode('utf-8')
+        sha = hashlib.sha256(raw).hexdigest() if override_sha is None else override_sha
+
+        class FakeBucket:
+            def blob(self, name):
+                assert name == 'r33/c1/oof_checks.json'
+                return type('B', (), {'download_as_bytes': lambda self: raw})()
+
+        bundle = {
+            'manifest_path': 'r33/c1/oof_manifest.json',
+            'oof_checks': {'path': 'r33/c1/oof_checks.json', 'checksum': sha},
+        }
+        return warm.load_warm_inputs(bundle, bucket=FakeBucket(), ops_query=None)
+
+    base_report = {
+        'manifest_checksum': manifest_sha,
+        'result': {'checks': {'leakage': {'passed': True}}},
+        'fold_receipts': [{
+            'fold_id': 'w5',
+            'per_model': {'ExtraTrees': train_end, 'ALSTM': train_end, challenger: train_end},
+        }],
+    }
+
+    # 1) Valid attestation: challenger <= train_end < day -> attested and fold_trained_before passes on `day`.
+    ok = run_load(base_report)
+    assert ok['windows']['w5']['label_known_attested'] is True
+    assert ok['windows']['w5']['train_label_known_max'] == train_end
+    warm.fold_trained_before(ok['windows'], ['w5'], day, table)
+
+    # 2) M10: challenger per_model date >= day -> max(manifest_known, challenger_known) == day -> REJECTED!
+    leaky_challenger = deepcopy(base_report)
+    leaky_challenger['fold_receipts'][0]['per_model'][challenger] = day
+    out_leaky = run_load(leaky_challenger)
+    assert out_leaky['windows']['w5']['train_label_known_max'] == day
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(out_leaky['windows'], ['w5'], day, table)
+
+    # 3) M14: oof_checks SHA-256 mismatch -> fail-closed fallback (label_known_attested=False -> REJECTED).
+    out_bad_sha = run_load(base_report, override_sha='0' * 64)
+    assert out_bad_sha['windows']['w5']['label_known_attested'] is False
+    assert out_bad_sha['windows']['w5']['train_label_known_max'] is None
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(out_bad_sha['windows'], ['w5'], day, table)
+
+    # 4) M15: leakage.passed is not True -> fail-closed fallback -> REJECTED.
+    bad_leakage = deepcopy(base_report)
+    bad_leakage['result']['checks']['leakage']['passed'] = False
+    out_bad_leak = run_load(bad_leakage)
+    assert out_bad_leak['windows']['w5']['label_known_attested'] is False
+    assert out_bad_leak['windows']['w5']['train_label_known_max'] is None
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(out_bad_leak['windows'], ['w5'], day, table)
+
+    # 5) M16: manifest_checksum mismatch -> fail-closed fallback -> REJECTED.
+    bad_manifest = deepcopy(base_report)
+    bad_manifest['manifest_checksum'] = 'x' * 64
+    out_bad_mf = run_load(bad_manifest)
+    assert out_bad_mf['windows']['w5']['label_known_attested'] is False
+    assert out_bad_mf['windows']['w5']['train_label_known_max'] is None
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(out_bad_mf['windows'], ['w5'], day, table)
+
+    # 6) M17: roster missing one model in per_model -> fail-closed fallback -> REJECTED.
+    missing_model = deepcopy(base_report)
+    missing_model['fold_receipts'][0]['per_model'].pop(challenger)
+    out_missing = run_load(missing_model)
+    assert out_missing['windows']['w5']['label_known_attested'] is False
+    assert out_missing['windows']['w5']['train_label_known_max'] is None
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(out_missing['windows'], ['w5'], day, table)
+

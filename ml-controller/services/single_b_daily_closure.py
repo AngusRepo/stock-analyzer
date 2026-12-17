@@ -1,4 +1,4 @@
-"""Same read-only daily Paper closure before dispatch and inside the durable job."""
+"""Read-only daily Paper closure run inside the durable OOF job (single-B / R33 mode)."""
 from __future__ import annotations
 
 

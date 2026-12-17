@@ -443,6 +443,8 @@ export async function runActive8OofLifecycle(
     continuationOnly?: boolean
     schedulerTicketId?: string
     schedulerRunId?: string
+    force?: boolean
+    manualTrigger?: boolean
   } = {},
 ) {
   requireController(env)
@@ -536,9 +538,44 @@ export async function runActive8OofLifecycle(
       'R33: native L4 refresh skipped', { reason, cadence, run_date: runDate ?? null, model_profile: modelProfile })
     return `active8_oof_lifecycle status=skipped reason=${reason} job_dispatched=false cadence=${cadence}`
   }
-  if (cadence === 'daily' && runDate) {
-    const { assertActive8DailyClosureRedispatchable } = await import('./active8DailyClosureFence')
-    await assertActive8DailyClosureRedispatchable(env, runDate)
+  const forcedRedispatch = cadence === 'daily' && options.force === true
+    && options.manualTrigger === true && options.continuationAttempt == null
+  if (cadence === 'daily' && runDate && !forcedRedispatch) {
+    const { evaluateActive8DailyClosureRedispatch } = await import('./active8DailyClosureFence')
+    const decision = await evaluateActive8DailyClosureRedispatch(env, runDate)
+    if (decision.action === 'reuse_verified') {
+      const reused = decision.receipt
+      let readinessOk = true
+      try {
+        const { runDailyAllocatorEvReadiness } = await import('./updateOrchestrator')
+        const readiness = await runDailyAllocatorEvReadiness(env, runDate, {
+          knowledgeCutoffDate: runDate,
+          runId: `${options.schedulerRunId ?? reused.run_id ?? `active8-oof-daily:${runDate}`}:allocator-readiness:reuse`,
+          attemptId: reused.attempt_id ?? 'reused-verified-closure',
+        })
+        readinessOk = readiness.ok
+      } catch (error) {
+        readinessOk = false
+        console.warn(`[active8-daily] reuse allocator readiness refresh failed date=${runDate}; dispatch proceeds:`, error)
+      }
+      if (readinessOk) {
+        const sourceRunId = reused.run_id ?? `active8-oof-daily:${runDate}:resolve-after-prep`
+        return [
+          `run_id=${sourceRunId}`,
+          'status=native_l4_daily_accounted',
+          `signal_date=${runDate}`,
+          'completion_scope=verified_formal_paper_plan',
+          `forward_data=${reused.forward_status}`,
+          `forward_observed=${reused.forward_observed ?? 'none'}`,
+          `forward_mature=${reused.forward_mature ?? 'none'}`,
+          'evidence=reused_verified_daily_closure',
+          `source_attempt=${reused.attempt_id ?? 'unknown'}`,
+          ...(reused.scheduler_ticket_id ? [`source_ticket=${reused.scheduler_ticket_id}`] : []),
+          ...(reused.scheduler_run_id ? [`source_run=${reused.scheduler_run_id}`] : []),
+          'job_dispatched=false',
+        ].join(' ')
+      }
+    }
   }
   const resp = await controllerFetch(env, '/walk_forward/oof/lifecycle', {
     method: 'POST',
@@ -582,7 +619,7 @@ export async function runActive8OofLifecycle(
     // Do not let an older/misrouted response settle the queue ticket as success.
     throw new Error(`active8_daily_completion_requires_original_job_callback:${status}`)
   }
-  const receiptSummaryFields: string[] = []
+  const receiptSummaryFields: string[] = forcedRedispatch ? ['forced_redispatch=1'] : []
   if (status === 'idempotent_complete' && cadence !== 'daily') {
     if (!options.schedulerRunId) throw new Error('active8_reused_cadence_scheduler_identity_missing')
     const { freshnessFromReusedCadenceReceipt, persistActive8OofFreshnessAudit } = await import('./active8OofFreshness')

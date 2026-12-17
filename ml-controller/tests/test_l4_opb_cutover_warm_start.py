@@ -674,3 +674,173 @@ def test_t9_pre_r33_legacy_day_rejects_signal_date_mismatch():
     )
     with pytest.raises(ValueError, match='l2_pool_mismatch'):
         override(_legacy_runtime(day='2026-11-10'), [{'symbol': s} for s in symbols])
+
+
+def _canonical_market_db(symbols, trading_days, *, prices_by_symbol, source_by_symbol=None):
+    """In-memory SQLite using real canonical_market_daily PK(stock_id, date, source) schema."""
+    import sqlite3
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.execute(
+        'CREATE TABLE canonical_market_daily ('
+        'stock_id TEXT NOT NULL, date TEXT NOT NULL, source TEXT NOT NULL, '
+        'volume REAL, adj_close REAL, PRIMARY KEY(stock_id, date, source))'
+    )
+    for s in symbols:
+        src = (source_by_symbol or {}).get(s, 'finlab.price')
+        for d in trading_days:
+            val = prices_by_symbol[s].get(d)
+            if val is not None:
+                db.execute('INSERT INTO canonical_market_daily VALUES(?,?,?,?,?)', [s, d, src, 5000.0, float(val)])
+    return db
+
+
+def test_743_c3_canonical_risk_rebuild_passes_forbids_short_names_no_ffill_and_uses_index():
+    """#743 C3: rebuilds 5-session risk evidence from D1 canonical (finlab.price > rotc_price),
+    keeps per-name insufficient symbols in forbidden_buys, never forward-fills gaps, and uses PK SEARCH."""
+    from datetime import date, timedelta
+    import sqlite3
+    # Build 120 trading days (119 intervals -> 23 non-overlapping 5-session windows; threshold=20).
+    start = date(2026, 4, 1)
+    days = []
+    cur = start
+    while len(days) < 120:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+    sig_day = days[-1]
+    symbols = ['2330', '2317', '2454', '3008']
+    rng = np.random.default_rng(743)
+    prices = {}
+    for s in symbols:
+        p = 100.0
+        series = {}
+        for d in days:
+            p = round(p * (1.0 + float(rng.normal(0.0005, 0.01))), 4)
+            series[d] = p
+        prices[s] = series
+    # '3008' has an interior gap of 25 sessions (breaks 5+ five-session windows -> <20 valid windows).
+    # Without ffill: observed_windows < 20 -> MUST be in forbidden_buys!
+    # With ffill (mutation): every window would become valid and '3008' would leave forbidden_buys.
+    for d in days[40:65]:
+        prices['3008'].pop(d)
+    # '2454' comes only from finlab.rotc_price, while '2330' has both finlab.price and a bogus finlab.rotc_price.
+    db = _canonical_market_db(
+        symbols, days, prices_by_symbol=prices,
+        source_by_symbol={'2454': 'finlab.rotc_price'},
+    )
+    db.execute('INSERT INTO canonical_market_daily VALUES(?,?,?,?,?)', ['2330', sig_day, 'finlab.rotc_price', 5000.0, 999999.0])
+
+    def query(sql, params):
+        return [dict(r) for r in db.execute(sql, params).fetchall()]
+
+    # 1) Verify SQL EXPLAIN uses PK autoindex SEARCH, zero SCAN.
+    plan_proxy = db.execute(
+        "EXPLAIN QUERY PLAN SELECT date FROM canonical_market_daily "
+        "WHERE stock_id=? AND source='finlab.price' AND date<=? ORDER BY date DESC LIMIT ?",
+        ['2330', sig_day, 120],
+    ).fetchall()
+    plan_batch = db.execute(
+        "EXPLAIN QUERY PLAN SELECT stock_id, date, adj_close, source FROM canonical_market_daily "
+        "WHERE stock_id IN (?,?) AND date>=? AND date<=? "
+        "AND source IN ('finlab.price','finlab.rotc_price') ORDER BY stock_id, date, source",
+        ['2330', '2317', days[0], sig_day],
+    ).fetchall()
+    for plan_rows in (plan_proxy, plan_batch):
+        details = ' '.join(str(r['detail']) for r in plan_rows)
+        assert 'SEARCH canonical_market_daily' in details and 'SCAN' not in details, details
+
+    # 2) Rebuild risk evidence directly (minimum_windows=20).
+    ev = warm.rebuild_five_session_risk_evidence(
+        query, symbols=symbols, day=sig_day, lookback=119, minimum_windows=20, proxy_symbol='2330',
+    )
+    assert ev['schema_version'] == 'l4-measured-horizon-covariance-v1'
+    assert ev['signal_date'] == sig_day
+    assert ev['coverage']['2330']['new_buys_allowed'] is True
+    assert ev['coverage']['2317']['new_buys_allowed'] is True
+    assert ev['coverage']['2454']['new_buys_allowed'] is True  # rotc_price fallback works
+    assert ev['coverage']['3008']['new_buys_allowed'] is False  # gap NOT forward-filled!
+    assert ev['coverage']['3008']['observed_windows'] < 20
+    assert ev['forbidden_buys'] == ['3008']
+    assert len(ev['incomplete_windows']) > 0
+
+    # 3) Verify finlab.price won over bogus finlab.rotc_price on '2330'.
+    ev_without_rotc_2330 = warm.rebuild_five_session_risk_evidence(
+        lambda sql, params: [r for r in query(sql, params) if not (r.get('stock_id') == '2330' and r.get('source') == 'finlab.rotc_price')],
+        symbols=symbols, day=sig_day, lookback=119, minimum_windows=20, proxy_symbol='2330',
+    )
+    assert ev['checksum'] == ev_without_rotc_2330['checksum']
+
+    # 4) frozen_override.apply() injects runtime['five_session_risk_evidence'] and records provenance.
+    raws = {s: {m: 0.1 * (i + 1) for i, m in enumerate(MODELS)} for s in symbols}
+    ops = _ops_query_from_runs({sig_day: [('run-legacy-c3', f'{sig_day}T08:05:00Z', symbols)]})
+    override = warm.frozen_override(
+        day=sig_day, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+        curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=query,
+        load_latest=lambda: warm.load_latest_pool(ops, sig_day),
+        minimum_covariance_windows=20, return_history_lookback=119, risk_proxy_symbol='2330',
+    )
+    out_runtime, _ = override(_legacy_runtime(day=sig_day), [{'symbol': s} for s in symbols])
+    assert out_runtime['five_session_risk_evidence']['checksum'] == ev['checksum']
+    assert override.risk_source == warm.WARM_RISK_SOURCE
+    assert override.risk_evidence_checksum == ev['checksum']
+    assert out_runtime['five_session_risk_evidence']['forbidden_buys'] == ['3008']
+
+
+def test_743_c4_fold_guard_uses_manifest_train_label_known_max_and_falls_back_fail_closed():
+    """#743 C4: uses manifest train_label_known_max < day when all families attest explicit purging;
+    falls back fail-closed to train_end + horizon when any family lacks the field or purge_method differs."""
+    calendar = [f'2026-09-{d:02d}' for d in range(15, 25)] + [f'2026-10-{d:02d}' for d in range(1, 10)]
+    table = {'calendar_index': {d: i for i, d in enumerate(calendar)}, 'horizon': 5}
+    train_end = '2026-09-23'
+    test_day = '2026-09-24'  # train_end + 5 sessions would be 2026-10-05 > 2026-09-24!
+
+    # 1) Manifest with all 7 families properly attested -> extracts '2026-09-23', passes for 2026-09-24.
+    model_set = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'iTransformer', 'ALSTM']
+    attested_window = {
+        'window_id': 5, 'train_range': ['2021-08-18', train_end], 'test_range': [test_day, '2026-10-09'],
+        'tree_result': {'artifact_registrations': {
+            m: {'metadata': {'validation_split': {'purge_method': 'actual_label_known_date', 'train_label_known_max': train_end}}}
+            for m in ('LightGBM', 'ExtraTrees')
+        }},
+        'TabM_result': {'oof_artifact': {'split_metadata': {'purge_method': 'actual_label_known_date', 'train_label_known_max': train_end}}},
+        'GNN_result': {'oof_artifact': {'split_metadata': {'purge_method': 'actual_label_known_date', 'train_label_known_max': train_end}}},
+        'ALSTM_result': {'oof_artifact': {'split_metadata': {'purge_method': 'actual_label_known_date', 'train_label_known_max': train_end}}},
+        'TimeXer_result': {'oof_artifact': {'split_metadata': {
+            'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False,
+            'training_label_known_max': train_end,
+        }}},
+        'PatchTST_result': {'oof_artifact': {'split_metadata': {
+            'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False,
+            'nf_require_complete_horizon': True, 'train_label_known_max': train_end,
+        }}},
+        'iTransformer_result': {'oof_artifact': {'split_metadata': {
+            'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False,
+            'nf_require_complete_horizon': True, 'train_label_known_max': train_end,
+        }}},
+    }
+    known_max = warm._window_label_known_max(attested_window, model_set=model_set)
+    assert known_max == train_end
+    windows = {'w5': {'train_end': train_end, 'test_start': test_day, 'test_end': '2026-10-09', 'train_label_known_max': known_max}}
+    # Passes on 2026-09-24 (train_label_known_max 09-23 < 09-24)
+    warm.fold_trained_before(windows, ['w5'], test_day, table)
+    # Rejects when train_label_known_max >= day
+    with pytest.raises(ValueError, match='l4_opb_warm_start_fold_labels_not_before_day:w5'):
+        warm.fold_trained_before(windows, ['w5'], train_end, table)
+
+    # 2) Missing field on ANY family -> returns None -> fold_trained_before falls back to train_end + horizon and REJECTS 09-24!
+    missing_tabm = deepcopy(attested_window)
+    del missing_tabm['TabM_result']['oof_artifact']['split_metadata']['train_label_known_max']
+    assert warm._window_label_known_max(missing_tabm, model_set=model_set) is None
+
+    # 3) Wrong purge_method ('observed_date_horizon_approximation') -> returns None -> fallback rejects 09-24!
+    bad_purge = deepcopy(attested_window)
+    bad_purge['GNN_result']['oof_artifact']['split_metadata']['purge_method'] = 'observed_date_horizon_approximation'
+    assert warm._window_label_known_max(bad_purge, model_set=model_set) is None
+
+    # 4) Fallback check directly in fold_trained_before (kills mutation removing fallback!).
+    fallback_windows = {'w5': {'train_end': train_end, 'test_start': test_day, 'test_end': '2026-10-09'}}
+    with pytest.raises(ValueError, match='l4_opb_warm_start_fold_labels_not_before_day:w5'):
+        warm.fold_trained_before(fallback_windows, ['w5'], test_day, table)
+    # Still passes once index[day] > index[train_end] + horizon
+    warm.fold_trained_before(fallback_windows, ['w5'], '2026-10-06', table)

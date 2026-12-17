@@ -880,6 +880,8 @@ async function handleSchedulerCallback(c: any) {
         } else {
           if (verification.status==='failed' && callbackRunDate) {
             // Deterministic: the remaining watchdog slots re-check this receipt instead of re-running the job.
+            await closureFence.clearActive8DailyClosureVerified(c.env.KV, callbackRunDate)
+              .catch(error => console.warn('[scheduler-callback] verified closure clear failed:', error))
             await closureFence.recordActive8DailyClosureUnverified(c.env, callbackRunDate, {
               receipt: nativeClosure, reason: verification.reason, runId: callbackRunId, attemptId: callbackAttemptId,
             }).catch(error => console.warn('[scheduler-callback] closure fence write failed:', error))
@@ -951,7 +953,7 @@ async function handleSchedulerCallback(c: any) {
       }
     }
     if (body.task === 'active8-oof-daily' && body.status === 'success'
-      && active8FreshnessStatus === 'fresh' && callbackRunDate) {
+      && (active8FreshnessStatus === 'fresh' || verifiedNativeL4Closure) && callbackRunDate) {
       // The materialization callback must refresh its real serving consumer
       // BEFORE settling child/root tickets. A detached best-effort refresh could
       // leave a successful root with stale state and no durable retry.
@@ -978,6 +980,28 @@ async function handleSchedulerCallback(c: any) {
           run_id: callbackRunId, attempt_id: callbackAttemptId, run_date: readinessRunDate,
         })
       }
+    }
+    const forwardLearningData = callbackMetadata?.forward_learning_data
+      && typeof callbackMetadata.forward_learning_data === 'object'
+      && !Array.isArray(callbackMetadata.forward_learning_data)
+      ? callbackMetadata.forward_learning_data as Record<string, unknown>
+      : null
+    if (body.task === 'active8-oof-daily' && body.status === 'success'
+      && verifiedNativeL4Closure && nativeClosure && callbackRunDate
+      && forwardLearningData?.status === 'refreshed') {
+      const closureFence = await import('../lib/active8DailyClosureFence')
+      await closureFence.recordActive8DailyClosureVerified(c.env, callbackRunDate, {
+        receipt: nativeClosure,
+        forwardStatus: String(forwardLearningData.status),
+        forwardObserved: typeof forwardLearningData.latest_observed_signal_date === 'string'
+          ? forwardLearningData.latest_observed_signal_date : null,
+        forwardMature: typeof forwardLearningData.latest_mature_evaluation_date === 'string'
+          ? forwardLearningData.latest_mature_evaluation_date : null,
+        runId: callbackRunId,
+        attemptId: callbackAttemptId,
+        schedulerTicketId: callbackSchedulerTicketId || undefined,
+        schedulerRunId: callbackSchedulerRunId || undefined,
+      }).catch(error => console.warn('[scheduler-callback] verified closure receipt write failed:', error))
     }
     const lifecycleStatus = String(callbackMetadata?.lifecycle_status ?? '').toLowerCase()
     const expectedCohortId = String(callbackMetadata?.cohort_id ?? '').trim()

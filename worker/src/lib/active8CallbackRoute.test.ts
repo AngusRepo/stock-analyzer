@@ -4,8 +4,11 @@ import { test } from 'node:test'
 import { Miniflare } from 'miniflare'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { active8OofContinuationDelay } from './active8OofContinuationPolicy'
-import { active8DailyClosureFenceKey } from './active8DailyClosureFence'
+import { active8DailyClosureFenceKey, active8DailyClosureVerifiedKey } from './active8DailyClosureFence'
+import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
 import { runActive8OofLifecycle } from './controllerResearchWorkflows'
+import { L4_ACCEPTANCE_CHECKS, L4_FEATURE_SCHEMA } from './l4ReleaseEvidence'
+import { classifySchedulerRunSummary } from './schedulerRunLogger'
 import { admitSchedulerExecutionTicket, schedulerDeliveryIdentity, updateSchedulerExecutionTicket } from './schedulerExecutionTickets'
 import { domainSchemaStatements } from './domainSchemaReplay.testSupport'
 
@@ -40,12 +43,14 @@ async function fixture(run: (f: any) => Promise<void>) {
     const env: any = { DB: ops, OPS_DB: ops, LEARNING_DB: learning, PAPER_DB: paper, KV: kv,
       MULTI_D1_ACTIVE_DOMAINS: 'ops,learning,paper', MULTI_D1_STRICT: 'true', STOCKVISION_AUTH_TOKEN: 'route-token',
       UPDATE_QUEUE: { send: async (message: any, options: any) => { queued.push({ message, options }) } } }
+    let ticketSeq = 0
     const ticket = async (task = 'active8-oof-daily') => {
+      const seq = String(ticketSeq++).padStart(2, '0')
       const admitted = await admitSchedulerExecutionTicket(ops as any, {
         identity: schedulerDeliveryIdentity(new Headers({
           'X-CloudScheduler-JobName': 'projects/local/locations/asia-east1/jobs/active8-oof-daily-watchdog',
-          'X-CloudScheduler-ScheduleTime': `${day}T18:25:00Z`,
-        })), task, requestedRunDate: day, proposedRunId: `${task}:${day}:watchdog` })
+          'X-CloudScheduler-ScheduleTime': `${day}T18:25:${seq}Z`,
+        })), task, requestedRunDate: day, proposedRunId: `${task}:${day}:watchdog:${seq}` })
       await updateSchedulerExecutionTicket(ops as any, { ticketId: admitted.ticket.ticket_id,
         runId: admitted.ticket.run_id, status: 'triggered', authority: 'scheduler_http', summary: 'job dispatched' })
       return admitted.ticket
@@ -200,4 +205,215 @@ test('a ready dataset snapshot queues the exact Active-8 child continuation', as
   assert.equal(child.task, 'active8-oof-daily')
   assert.equal(child.run_id, message.runId)
   assert.equal(JSON.parse(child.metadata_json).active8_callback_run_id, `active8-oof-daily:${day}:resolve-after-prep`)
+}))
+
+async function seedVerifiedNativeL4Closure(f: any, signalDate = day) {
+  const hex = (c: string) => c.repeat(64)
+  const model = hex('b')
+  const planId = hex('3')
+  const snapshotId = hex('c')
+  const l3 = { artifact_id: 'l3-A', cohort_id: 'cohort-A', payload_checksum: hex('d'), base_artifact_set_checksum: hex('e') }
+  const plan = {
+    schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', parent_plan_id: null, plan_id: planId,
+    signal_date: signalDate, account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+    policy_identity: hex('a'), model_checksum: model, account_id: 1, nav_at_decision: 1e6, l3_identity: l3,
+    weights: { A: 0.3, B: 0.2, C: 0 },
+    targets: {
+      A: { weight: 0.3, current_weight: 0.1, locked: false, expected_return_gross: 0.02 },
+      B: { weight: 0.2, current_weight: 0, locked: false, expected_return_gross: -0.001 },
+      C: { weight: 0, current_weight: 0.1, locked: false, expected_return_gross: -0.02 },
+    },
+    constraints: { exposure_cap: 0.8, name_cap: 0.3, min_weight: 0.03, max_positions: 2 },
+    proof: { within_tolerance: true, absolute_objective_gap: 1e-10, tolerance: 1e-8, evaluated_candidate_count: 3, preselection: false },
+    prediction_coverage: { available: 3, candidate_count: 3, unavailable: {} },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+  }
+  await f.ops.prepare(`CREATE TABLE IF NOT EXISTS daily_recommendations(date TEXT,symbol TEXT,alpha_allocation TEXT,has_buy_signal INTEGER,eligible_for_pending_buy INTEGER)`).run()
+  await f.learning.prepare(`CREATE TABLE IF NOT EXISTS paired_nav_frozen_manifests_v1(snapshot_id TEXT PRIMARY KEY)`).run()
+  await f.learning.prepare(`CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)`).run()
+  await f.learning.prepare('INSERT OR REPLACE INTO active8_ensemble_pointer_v1 VALUES(1,?,?,?,?)').bind(l3.artifact_id, l3.cohort_id, l3.payload_checksum, l3.base_artifact_set_checksum).run()
+  await f.paper.prepare('INSERT OR REPLACE INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json) VALUES(?,1,?,?,1,?,?)')
+    .bind(planId, signalDate, plan.policy_identity, snapshotId, JSON.stringify(plan)).run()
+  await f.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').bind(planId).run()
+  await f.learning.prepare('INSERT OR IGNORE INTO paired_nav_frozen_manifests_v1 VALUES(?)').bind(snapshotId).run()
+  for (const symbol of ['A', 'B', 'C']) {
+    await f.ops.prepare('INSERT INTO daily_recommendations VALUES(?,?,?,0,0)').bind(signalDate, symbol, JSON.stringify({ expected_return_owner: 'l4_distribution', plan_id: planId })).run()
+  }
+  f.env.CORE_DB = f.ops
+  f.env.MULTI_D1_ACTIVE_DOMAINS = 'ops,learning,paper,core'
+  const valReceipt = {
+    schema_version: 'l4-paper-acceptance-v1', feature_schema: L4_FEATURE_SCHEMA,
+    checks: Object.fromEntries([...L4_ACCEPTANCE_CHECKS, 'native_l3_baseline_preserved', 'incremental_comparison_contract'].map(k => [k, true])),
+    model_checksum: model, acceptance_mode: 'paper_experiment', efficacy_status: 'unproven',
+    experiment_authorization: { approved: true, scope: 'paper', model_checksum: model, source_reference: 'synthetic-test-only' },
+  }
+  await f.kv.put('trading:config', JSON.stringify({
+    l4Distribution: {
+      scope: 'paper',
+      artifact: {
+        schema_version: 'l4-distribution-v1', feature_schema: L4_FEATURE_SCHEMA, model_checksum: model, l3_identity: l3,
+        release: {
+          scope: 'paper', decision: 'PASS', model_checksum: model, acceptance_mode: 'paper_experiment', efficacy_status: 'unproven',
+          validation_receipt: valReceipt, validation_receipt_checksum: hex('f'),
+        },
+      },
+    },
+  }))
+  const closureReceipt = {
+    schema_version: 'l4-daily-plan-closure-v1', signal_date: signalDate, plan_id: planId,
+    model_checksum: model, legacy_oof_maturity_requested: false, training_dispatched: false, promoted: false,
+  }
+  return { closureReceipt, planId, model, l3 }
+}
+
+test('#743 T1: verified+success+refreshed writes receipt; unverified, transient, refreshed_with_exclusions, and readiness failure do not', async () => fixture(async f => {
+  const { closureReceipt } = await seedVerifiedNativeL4Closure(f, day)
+  const forwardRefreshed = { status: 'refreshed', latest_observed_signal_date: day, latest_mature_evaluation_date: '2026-11-18' }
+
+  // 1) refreshed_with_exclusions -> must NOT write verified receipt
+  const tExcl = await f.ticket()
+  const rExcl = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'exec-excl', scheduler_ticket_id: tExcl.ticket_id, scheduler_run_id: tExcl.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted', native_l4_daily_closure: closureReceipt,
+      forward_learning_data: { ...forwardRefreshed, status: 'refreshed_with_exclusions' } }),
+  })
+  assert.equal(rExcl.status, 200)
+  assert.equal((await rExcl.json() as any).status, 'success')
+  assert.equal(await f.kv.get(active8DailyClosureVerifiedKey(day)), null, 'refreshed_with_exclusions must not write verified receipt')
+
+  // 2) unverified closure -> must NOT write verified receipt
+  const tUnv = await f.ticket()
+  const rUnv = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'exec-unv', scheduler_ticket_id: tUnv.ticket_id, scheduler_run_id: tUnv.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted',
+      native_l4_daily_closure: { ...closureReceipt, plan_id: '0'.repeat(64) }, forward_learning_data: forwardRefreshed }),
+  })
+  assert.equal(rUnv.status, 200)
+  assert.equal((await rUnv.json() as any).status, 'error')
+  assert.equal(await f.kv.get(active8DailyClosureVerifiedKey(day)), null, 'unverified closure must not write verified receipt')
+
+  // 3) transient verification error -> must NOT write verified receipt
+  const origPaper = f.env.PAPER_DB
+  f.env.PAPER_DB = { prepare: () => ({ bind() { return this }, first: async () => { throw new Error('D1_ERROR: D1 DB is overloaded.') }, all: async () => { throw new Error('D1_ERROR: D1 DB is overloaded.') } }) }
+  const tTrans = await f.ticket()
+  const rTrans = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'exec-trans', scheduler_ticket_id: tTrans.ticket_id, scheduler_run_id: tTrans.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted', native_l4_daily_closure: closureReceipt, forward_learning_data: forwardRefreshed }),
+  })
+  f.env.PAPER_DB = origPaper
+  assert.equal(rTrans.status, 200)
+  assert.equal((await rTrans.json() as any).status, 'triggered')
+  assert.equal(await f.kv.get(active8DailyClosureVerifiedKey(day)), null, 'transient verification must not write verified receipt')
+
+  // 4) allocator readiness failure -> must NOT write verified receipt
+  const origKv = f.env.KV
+  f.env.KV = {
+    get: (k: string, t?: any) => origKv.get(k, t),
+    delete: (k: string) => origKv.delete(k),
+    list: (o?: any) => origKv.list(o),
+    put: async (k: string, v: string, o?: any) => {
+      if (k === `scheduler:run:allocator-ev-readiness:${day}` && JSON.parse(v).status === 'success') {
+        throw new Error('simulated_readiness_write_failure')
+      }
+      return origKv.put(k, v, o)
+    },
+  }
+  const tReadyFail = await f.ticket()
+  const rReadyFail = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'exec-rfail', scheduler_ticket_id: tReadyFail.ticket_id, scheduler_run_id: tReadyFail.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted', native_l4_daily_closure: closureReceipt, forward_learning_data: forwardRefreshed }),
+  })
+  f.env.KV = origKv
+  assert.equal(rReadyFail.status, 200)
+  assert.equal((await rReadyFail.json() as any).status, 'triggered')
+  assert.equal(await f.kv.get(active8DailyClosureVerifiedKey(day)), null, 'readiness failure must not write verified receipt')
+
+  // 5) verified + success + refreshed + readiness ok -> writes verified receipt
+  const tOk = await f.ticket()
+  const rOk = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'exec-ok', scheduler_ticket_id: tOk.ticket_id, scheduler_run_id: tOk.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted', native_l4_daily_closure: closureReceipt, forward_learning_data: forwardRefreshed }),
+  })
+  assert.equal(rOk.status, 200)
+  assert.equal((await rOk.json() as any).status, 'success')
+  const stored = await f.kv.get(active8DailyClosureVerifiedKey(day), 'json') as any
+  assert.equal(stored.schema_version, 'active8-daily-closure-verified-v1')
+  assert.equal(stored.business_date, day)
+  assert.equal(stored.forward_status, 'refreshed')
+  assert.equal(stored.forward_observed, day)
+  assert.equal(stored.forward_mature, '2026-11-18')
+  assert.equal(stored.attempt_id, 'exec-ok')
+  assert.equal(stored.scheduler_ticket_id, tOk.ticket_id)
+  assert.deepEqual(stored.receipt, closureReceipt)
+}))
+
+test('#743 T2/T3/T6: verified receipt reuses with 0 controller dispatches; re-check fail/transient/KV error dispatches; force=1 is admin manual only', async () => fixture(async f => {
+  const { closureReceipt } = await seedVerifiedNativeL4Closure(f, day)
+  const forwardRefreshed = { status: 'refreshed', latest_observed_signal_date: day, latest_mature_evaluation_date: '2026-11-18' }
+  const tOk = await f.ticket()
+  const rOk = await f.post({
+    task: 'active8-oof-daily', status: 'success', run_date: day, run_id: `active8-oof-daily:${day}:resolve-after-prep`,
+    attempt_id: 'wqdmq', scheduler_ticket_id: tOk.ticket_id, scheduler_run_id: tOk.run_id,
+    metadata: metadata({ cadence: 'daily', lifecycle_status: 'native_l4_daily_accounted', native_l4_daily_closure: closureReceipt, forward_learning_data: forwardRefreshed }),
+  })
+  assert.equal((await rOk.json() as any).status, 'success')
+
+  const previousFetch = globalThis.fetch
+  let dispatches = 0
+  globalThis.fetch = async () => { dispatches++; return Response.json({ status: 'spawned' }) }
+  f.env.ML_CONTROLLER_URL = 'https://isolated-controller.test'
+  try {
+    // T2: verified receipt + live re-check passes -> 0 dispatches, success summary with reuse evidence
+    const reused = await runActive8OofLifecycle(f.env, day, 'daily')
+    assert.equal(dispatches, 0, 'T2: verified receipt must not dispatch Cloud Run')
+    assert.equal(classifySchedulerRunSummary(reused), 'success')
+    assert.match(reused, /\bstatus=native_l4_daily_accounted\b/)
+    assert.match(reused, /\bevidence=reused_verified_daily_closure\b/)
+    assert.match(reused, /\bsource_attempt=wqdmq\b/)
+    assert.match(reused, /\bjob_dispatched=false\b/)
+
+    // T6: force=1 ignored on scheduler & queue; honored ONLY on manual admin trigger
+    const queueIgnored = await runActive8OofLifecycle(f.env, day, 'daily', { force: true, manualTrigger: true, continuationAttempt: 1 })
+    assert.equal(dispatches, 0, 'T6: queue continuation must ignore force=1')
+    assert.match(queueIgnored, /\bevidence=reused_verified_daily_closure\b/)
+
+    const schedulerC = { env: f.env, req: { query: (k: string) => k === 'date' ? day : k === 'force' ? '1' : undefined, header: (h: string) => h === 'X-CloudScheduler-JobName' ? 'projects/p/locations/l/jobs/active8-oof-daily-watchdog' : undefined } }
+    const schedSummary = await buildAdminGcpTriggerTaskMap(schedulerC, {} as any, { businessDate: day })['active8-oof-daily']()
+    assert.equal(dispatches, 0, 'T6: Cloud Scheduler header must ignore force=1')
+    assert.match(schedSummary, /\bevidence=reused_verified_daily_closure\b/)
+
+    const manualC = { env: f.env, req: { query: (k: string) => k === 'date' ? day : k === 'force' ? '1' : undefined, header: () => undefined } }
+    const manualSummary = await buildAdminGcpTriggerTaskMap(manualC, {} as any, { businessDate: day })['active8-oof-daily']()
+    assert.equal(dispatches, 1, 'T6: manual admin force=1 must dispatch')
+    assert.match(manualSummary, /\bforced_redispatch=1\b/)
+
+    // T3a: KV read throws -> fail-open to dispatch
+    const origKv = f.env.KV
+    f.env.KV = {
+      get: (k: string, t?: any) => k === active8DailyClosureVerifiedKey(day) ? Promise.reject(new Error('KV 503')) : origKv.get(k, t),
+      put: origKv.put.bind(origKv), delete: origKv.delete.bind(origKv), list: origKv.list.bind(origKv),
+    }
+    await runActive8OofLifecycle(f.env, day, 'daily')
+    f.env.KV = origKv
+    assert.equal(dispatches, 2, 'T3a: unreadable verified KV must dispatch')
+
+    // T3b: re-verification hits transient D1 error -> fail-open to dispatch
+    const origCore = f.env.CORE_DB
+    f.env.CORE_DB = { prepare: () => ({ bind() { return this }, all: async () => { throw new Error('D1_ERROR: D1 DB is overloaded.') }, first: async () => { throw new Error('D1_ERROR: D1 DB is overloaded.') } }) }
+    await runActive8OofLifecycle(f.env, day, 'daily')
+    f.env.CORE_DB = origCore
+    assert.equal(dispatches, 3, 'T3b: transient re-verification must dispatch')
+
+    // T3c: re-verification fails (recommendations deleted) -> fail-open to dispatch
+    await f.ops.prepare('DELETE FROM daily_recommendations WHERE date=?').bind(day).run()
+    await runActive8OofLifecycle(f.env, day, 'daily')
+    assert.equal(dispatches, 4, 'T3c: failed re-verification must dispatch')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
 }))

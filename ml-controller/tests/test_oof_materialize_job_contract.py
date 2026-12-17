@@ -700,3 +700,37 @@ def test_missing_plan_job_callback_is_terminal_even_at_first_attempt(monkeypatch
     assert callbacks[0]['status']=='error'
     assert 'awaiting=paper_plan_activation' in callbacks[0]['error']
     assert 'continuation_exhausted' not in callbacks[0]['error']
+
+
+def test_743_t8_opb_arm_replay_summary_reports_warm_counts_dates_and_worker_parity_tokens():
+    """#743 T8 + C1: opb_arm_replay summary never hides warm failures under failed=0 and emits
+    identical opb_warm_* tokens as worker/src/lib/opbIndependentReplay.ts."""
+    result = {
+        'status': 'ok',
+        'progress': 7,
+        'failed_dates': [],
+        'deferred_dates': [],
+        'rejected_dates': [],
+        'warm_start': {
+            'status': 'ok',
+            'failed_dates': ['2026-09-23', '2026-10-05', '2026-10-06', '2026-10-07'],
+            'rejected_dates': ['2026-09-24', '2026-09-29', '2026-09-30', '2026-10-01', '2026-10-02'],
+            'deferred_dates': ['2026-09-21', '2026-09-22'],
+        },
+    }
+    summary = oof_materialize_job_main._summary('opb-arm-replay:2026-12-15', result, mode='opb_arm_replay')
+    assert 'failed=4' in summary
+    assert 'rejected=5' in summary
+    assert 'deferred=2' in summary
+    assert 'warm_failed=4 warm_rejected=5 warm_deferred=2' in summary
+    assert 'failed_dates=2026-09-23,2026-10-05,2026-10-06,2026-10-07' in summary
+    assert 'rejected_dates=2026-09-24,2026-09-29,2026-09-30,2026-10-01,2026-10-02' in summary
+    assert 'attention=opb_warm_rejected:5,opb_warm_failed:4,opb_warm_deferred:2' in summary
+
+    # Cross-language token parity against Worker opbIndependentReplay.ts
+    worker_src = (ROOT / 'worker/src/lib/opbIndependentReplay.ts').read_text(encoding='utf-8')
+    for token in ('opb_warm_rejected:', 'opb_warm_failed:', 'opb_warm_deferred:',
+                  'opb_warm_run_failed', 'opb_warm_unfinished'):
+        assert token in worker_src
+    assert oof_materialize_job_main._opb_attention({'status': 'ok', 'warm_start': {'status': 'failed'}}) == 'attention=opb_warm_run_failed'
+    assert oof_materialize_job_main._opb_attention({'status': 'ok', 'warm_start': {'status': 'running'}}) == 'attention=opb_warm_unfinished'

@@ -905,3 +905,89 @@ def test_t10_auto_warm_start_and_run_receipt_persist_membership_match_dates():
     rows = _receipts(learning, '2026-11-20')
     body = json.loads(rows[-1]['warm_start_json'])
     assert body['membership_match_dates'] == ['2026-11-10', '2026-11-12']
+
+
+def test_743_c1_fingerprint_stops_same_input_and_recomputes_on_checksum_or_legacy_change():
+    """#743 C1 + T7: deterministic ValueError (incl. measured_risk / JSONDecodeError) is terminal for its
+    input fingerprint, transient errors retry, and any change in evidence checksum or legacy row triggers recompute."""
+    policy = live(max_observations=2)
+    plans = paper([(d, OLD) for d in DAYS[:10]] + [(d, NEW) for d in DAYS[10:]])
+    learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
+
+    # 1) Non-whitelisted ValueError (l4_measured_risk_per_name_windows_insufficient) and JSONDecodeError
+    # are terminal immediately (rejected) and hand their slot to older candidates; transient TimeoutError & D1 transient retry.
+    d1_transient = RuntimeError('D1_ERROR: D1 DB is overloaded. Requests queued for too long.')
+    booker = Booker({
+        DAYS[9]: ValueError('l4_measured_risk_per_name_windows_insufficient'),
+        DAYS[8]: json.JSONDecodeError('bad json', '{', 1),
+        DAYS[7]: TimeoutError('upstream timed out'),
+        DAYS[6]: d1_transient,
+    })
+    fp_state = {'risk_checksum': 'ev-v1'}
+
+    def fp_hook(*, day, context_identity, **kw):
+        return {
+            'input_fingerprint': warm.warm_input_fingerprint(
+                context_identity=context_identity,
+                frozen_plan_digest=f'plan-{day}',
+                risk_evidence_checksum=fp_state['risk_checksum'],
+                fold_label_known=[['w5', None]],
+            ),
+            'frozen_plan_digest': f'plan-{day}',
+            'risk_evidence_checksum': fp_state['risk_checksum'],
+            'fold_label_known': [['w5', None]],
+        }
+
+    out1 = warm.auto_warm_start(
+        {'l4Distribution': policy}, '2026-11-20',
+        clients={'paper': plans, 'learning': learning, 'market': Calendar()},
+        load_inputs=lambda *a, **k: {'inputs': {}, 'ensemble': {}, 'clients': k['clients'], 'admission': {}},
+        book_day=booker, fingerprint_day=fp_hook,
+    )
+    assert out1['rejected_dates'] == [DAYS[8], DAYS[9]]
+    assert out1['failed_dates'] == [DAYS[6], DAYS[7]]
+    assert [d for d, _ in booker.calls] == [DAYS[9], DAYS[8], DAYS[7], DAYS[6]]
+
+    # 2) Same fingerprint: DAYS[9] and DAYS[8] are NOT recomputed; transient DAYS[7]/DAYS[6] DO retry.
+    booker.calls.clear()
+    out2 = warm.auto_warm_start(
+        {'l4Distribution': policy}, '2026-11-20',
+        clients={'paper': plans, 'learning': learning, 'market': Calendar()},
+        load_inputs=lambda *a, **k: {'inputs': {}, 'ensemble': {}, 'clients': k['clients'], 'admission': {}},
+        book_day=booker, fingerprint_day=fp_hook,
+    )
+    assert [d for d, _ in booker.calls] == [DAYS[7], DAYS[6]]
+    assert out2['rejected_dates'] == [] and out2['rejected_total'] == 2
+
+    # 3) Evidence checksum changes (simulating D1 canonical backfill / C3 deploy): DAYS[9] and DAYS[8] RECOMPUTE!
+    fp_state['risk_checksum'] = 'ev-v2-rebuilt'
+    booker.outcomes.pop(DAYS[9])
+    booker.outcomes.pop(DAYS[8])
+    booker.calls.clear()
+    out3 = warm.auto_warm_start(
+        {'l4Distribution': policy}, '2026-11-20',
+        clients={'paper': plans, 'learning': learning, 'market': Calendar()},
+        load_inputs=lambda *a, **k: {'inputs': {}, 'ensemble': {}, 'clients': k['clients'], 'admission': {}},
+        book_day=booker, fingerprint_day=fp_hook,
+    )
+    assert [d for d, _ in booker.calls] == [DAYS[9], DAYS[8]]
+    assert out3['booked_days'] == 2
+    assert not learning.query('SELECT 1 FROM l4_opb_arm_replay_retry_v1 WHERE signal_date IN (?,?)', [DAYS[9], DAYS[8]])
+
+    # 4) Legacy pre-C1 row (attempts=3, no input_fingerprint in detail_json) also recomputes under C1.
+    ctx_key = warm.WARM_QUEUE_PREFIX + context_identity(policy, NEW)
+    learning.batch_execute([warm._queue_statement(
+        ctx_key, DAYS[5], reason='failed', outcome='rejected',
+        detail={'error_type': 'ValueError', 'reason': 'l4_opb_warm_start_fold_labels_not_before_day:w5'},
+        terminal=True, at='2026-12-16T03:25:00Z', reset=True,
+    )])
+    booker.outcomes.pop(DAYS[7], None)
+    booker.outcomes.pop(DAYS[6], None)
+    booker.calls.clear()
+    out4 = warm.auto_warm_start(
+        {'l4Distribution': live(max_observations=5)}, '2026-11-20',
+        clients={'paper': plans, 'learning': learning, 'market': Calendar()},
+        load_inputs=lambda *a, **k: {'inputs': {}, 'ensemble': {}, 'clients': k['clients'], 'admission': {}},
+        book_day=booker, fingerprint_day=fp_hook,
+    )
+    assert DAYS[5] in [d for d, _ in booker.calls] and out4['booked_days'] == 5

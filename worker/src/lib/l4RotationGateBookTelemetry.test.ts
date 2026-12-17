@@ -38,8 +38,13 @@ type TelemetryScenario = {
   oddPrice?: number
   oddLot503?: boolean
   boardLot503?: boolean
+  oddMislabeled?: boolean
+  oddFreshMislabeledOnCall?: number
+  oddFreshMislabeledAgeMs?: number
+  oddFresh503OnCall?: number
   latchAuthorization?: boolean
   unconditional?: boolean
+  skipPendingCandidate?: boolean
 }
 
 async function runRotationTelemetryScenario(opts: TelemetryScenario) {
@@ -52,6 +57,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
   const oddPx = opts.oddPrice ?? 101
   const boardAge = opts.boardAgeMs === undefined ? 240 : opts.boardAgeMs
   const oddAge = opts.oddAgeMs === undefined ? 510 : opts.oddAgeMs
+  let oddOrderbookCalls = 0
   f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
   f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
   f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
@@ -62,11 +68,13 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
     const url = String(input)
     const nowIso = new Date(f.ports.nowMs).toISOString()
     const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+    const isOrderbookUrl = url.endsWith('/orderbooks') || url.includes('/orderbook/')
+    if (odd && isOrderbookUrl) oddOrderbookCalls += 1
     const monitoring = {
       symbol: '2327', last: boardPx, price: boardPx, open: 100, high: boardPx, low: 100,
       reference_price: 100, total_volume: 100000, bid: boardPx - 0.5, ask: boardPx, ts: nowIso,
     }
-    if (odd && opts.oddLot503 && (url.endsWith('/orderbooks') || url.includes('/orderbook/'))) {
+    if (odd && isOrderbookUrl && (opts.oddLot503 || (opts.oddFresh503OnCall != null && oddOrderbookCalls === opts.oddFresh503OnCall))) {
       return Response.json({
         detail: {
           status: 'empty', count: 0, error_count: 1, data: {},
@@ -74,7 +82,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
         },
       }, { status: 503 })
     }
-    if (!odd && opts.boardLot503 && (url.endsWith('/orderbooks') || url.includes('/orderbook/'))) {
+    if (!odd && opts.boardLot503 && isOrderbookUrl) {
       return Response.json({
         detail: {
           status: 'empty', count: 0, error_count: 1, data: {},
@@ -82,11 +90,17 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
         },
       }, { status: 503 })
     }
+    const mislabelThisOddCall = odd && isOrderbookUrl && (
+      opts.oddMislabeled === true
+      || (opts.oddFreshMislabeledOnCall != null && oddOrderbookCalls === opts.oddFreshMislabeledOnCall)
+    )
     const px = odd ? oddPx : boardPx
-    const age = odd ? oddAge : boardAge
+    const age = mislabelThisOddCall && opts.oddFreshMislabeledAgeMs !== undefined
+      ? opts.oddFreshMislabeledAgeMs
+      : (odd ? oddAge : boardAge)
     const missingTs = odd ? opts.oddMissingTimestamps : opts.boardMissingTimestamps
     const tsIso = missingTs ? null : (age != null ? new Date(f.ports.nowMs - age).toISOString() : nowIso)
-    const lotType = odd ? 'odd_lot' : 'board_lot'
+    const lotType = odd && !mislabelThisOddCall ? 'odd_lot' : 'board_lot'
     const book = {
       symbol: '2327', status: 'ok',
       source_time: tsIso, received_at: tsIso, confirmed_at: tsIso,
@@ -144,7 +158,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
 
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
     tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
-    pendingBuys: [{
+    pendingBuys: opts.skipPendingCandidate ? [] : [{
       symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100,
       ml_stop_loss: null, ml_target1: null, ml_target2: null,
       reason: 'fixture', watch_points: ['l4_plan:' + id], debate_verdict: 'PENDING', risk_pct: 0, kelly_pct: null,
@@ -197,6 +211,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       plan, symbol: '3374', reduceShares: 2000, nav: opts.nav, cfg: f.cfg, positions, prices, risk,
     }))).result
 
+    oddOrderbookCalls = 0
     const exitDecision = (await withPaperExecutionScope(f.ports, () => evaluateL4ExitDecision(f.env, {
       tradeDate: day, symbol: '3374', shares: 2000, originalShares: 2000, currentPrice: 20,
       l4CurrentNav: opts.nav, applicableL4Plan: plan, riskDecision: null,
@@ -238,22 +253,66 @@ test('CARD-761 unit: executionBookSourceFromLotType, executionBookQuoteAgeMs, an
   )
   assert.equal(executionBookQuoteAgeMs({ quoteTime: new Date(now - 750).toISOString() }, now), 750)
   assert.equal(executionBookQuoteAgeMs({ quoteTime: new Date(now + 100).toISOString() }, now), null)
+  // M9 guard: when timingReceipt is present but invalid, MUST return null and NEVER fall back to broker quoteAgeMs/quoteTime.
+  assert.strictEqual(
+    executionBookQuoteAgeMs({
+      timingReceipt: { requestStartedAtMs: now - 10, responseReceivedAtMs: now - 50, quoteAgeMs: 100, sourceAgeMs: 100 },
+      quoteAgeMs: 120,
+      confirmationTime: new Date(now - 120).toISOString(),
+      quoteTime: new Date(now - 120).toISOString(),
+    }, now),
+    null,
+  )
+  assert.strictEqual(
+    executionBookQuoteAgeMs({
+      timingReceipt: { requestStartedAtMs: now - 50, responseReceivedAtMs: now + 10, quoteAgeMs: 100, sourceAgeMs: 100 },
+      quoteAgeMs: 80,
+      quoteTime: new Date(now - 80).toISOString(),
+    }, now),
+    null,
+  )
+  assert.strictEqual(
+    executionBookQuoteAgeMs({
+      timingReceipt: { requestStartedAtMs: now - 50, responseReceivedAtMs: now - 10, quoteAgeMs: -5, sourceAgeMs: 100 },
+      quoteAgeMs: 80,
+    }, now),
+    null,
+  )
 
-  assert.deepEqual(summarizeRotationGateBookTelemetry(undefined), { book_source: null, quote_age_ms: null })
   assert.deepEqual(
-    summarizeRotationGateBookTelemetry({ '2327': { grossCredit: 0, preparedGross: 0 } }),
-    { book_source: null, quote_age_ms: null },
+    summarizeRotationGateBookTelemetry(undefined),
+    { book_source: null, signal_book_source: null, quote_age_ms: null, skip_stage: null },
   )
   assert.deepEqual(
-    summarizeRotationGateBookTelemetry({ '2327': { grossCredit: 0, preparedGross: 0, book_source: 'odd_lot', quote_age_ms: null } }),
-    { book_source: 'odd_lot', quote_age_ms: null },
+    summarizeRotationGateBookTelemetry({ '2327': { grossCredit: 0, preparedGross: 0 } }),
+    { book_source: null, signal_book_source: null, quote_age_ms: null, skip_stage: null },
+  )
+  assert.deepEqual(
+    summarizeRotationGateBookTelemetry({ '2327': { grossCredit: 0, preparedGross: 0, skip_stage: 'no_pending_candidate' } }),
+    { book_source: null, signal_book_source: null, quote_age_ms: null, skip_stage: 'no_pending_candidate' },
   )
   assert.deepEqual(
     summarizeRotationGateBookTelemetry({
-      '2327': { grossCredit: 0, preparedGross: 100000, book_source: 'board', quote_age_ms: 120 },
-      '2330': { grossCredit: 0, preparedGross: 50000, book_source: 'odd_lot', quote_age_ms: 480 },
+      '2327': {
+        grossCredit: 0, preparedGross: 0, book_source: 'odd_lot', signal_book_source: 'board',
+        quote_age_ms: null, skip_stage: 'odd_lot_book_unavailable',
+      },
     }),
-    { book_source: null, quote_age_ms: null },
+    { book_source: 'odd_lot', signal_book_source: 'board', quote_age_ms: null, skip_stage: 'odd_lot_book_unavailable' },
+  )
+  assert.deepEqual(
+    summarizeRotationGateBookTelemetry({
+      '2327': { grossCredit: 0, preparedGross: 100000, book_source: 'board', signal_book_source: 'board', quote_age_ms: 120, skip_stage: null },
+      '2330': { grossCredit: 0, preparedGross: 50000, book_source: 'odd_lot', signal_book_source: 'board', quote_age_ms: 480, skip_stage: 'odd_lot_book_unavailable' },
+    }),
+    { book_source: null, signal_book_source: 'board', quote_age_ms: null, skip_stage: 'odd_lot_book_unavailable' },
+  )
+  assert.deepEqual(
+    summarizeRotationGateBookTelemetry({
+      '2327': { grossCredit: 0, preparedGross: 0, book_source: 'board', signal_book_source: 'board', quote_age_ms: 120, skip_stage: 'no_entry_authorization' },
+      '2330': { grossCredit: 0, preparedGross: 0, book_source: 'odd_lot', signal_book_source: 'odd_lot', quote_age_ms: null, skip_stage: 'odd_lot_book_unavailable' },
+    }),
+    { book_source: null, signal_book_source: null, quote_age_ms: null, skip_stage: null },
   )
 })
 
@@ -266,7 +325,9 @@ test('CARD-761 (board): rotation gate records book_source=board and exact quote_
   assert.equal(satisfiedRun.gate.satisfied, true)
   assert.equal(satisfiedRun.gate.evidence!['2327'].preparedGross, 2000 * 101)
   assert.equal(satisfiedRun.gate.evidence!['2327'].book_source, 'board')
+  assert.equal(satisfiedRun.gate.evidence!['2327'].signal_book_source, 'board')
   assert.equal(satisfiedRun.gate.evidence!['2327'].quote_age_ms, 240)
+  assert.strictEqual(satisfiedRun.gate.evidence!['2327'].skip_stage, null)
   assert.equal(satisfiedRun.exitDecision?.action, 'full_sell')
   assert.equal(satisfiedRun.exitDecision?.sellShares, 2000)
 
@@ -274,35 +335,45 @@ test('CARD-761 (board): rotation gate records book_source=board and exact quote_
   assert.equal(satisfiedRun.events[0].status, 'ready')
   assert.equal(satisfiedRun.events[0].reason, 'l4_rotation_selected_leg_satisfied')
   assert.equal(satisfiedRun.events[0].detail.book_source, 'board')
+  assert.equal(satisfiedRun.events[0].detail.signal_book_source, 'board')
   assert.equal(satisfiedRun.events[0].detail.quote_age_ms, 240)
+  assert.strictEqual(satisfiedRun.events[0].detail.skip_stage, null)
   assert.equal(satisfiedRun.events[0].detail.gate.evidence['2327'].book_source, 'board')
+  assert.equal(satisfiedRun.events[0].detail.gate.evidence['2327'].signal_book_source, 'board')
   assert.equal(satisfiedRun.events[0].detail.gate.evidence['2327'].quote_age_ms, 240)
+  assert.strictEqual(satisfiedRun.events[0].detail.gate.evidence['2327'].skip_stage, null)
 
-  // Waiting event (no entry authorization yet, mirroring 12/17 8932 prod evaluations) records board + exact age.
+  // Waiting event (no entry authorization yet, mirroring 12/17 8932 prod evaluations) records board + exact age + skip_stage.
   const waitingRun = await runRotationTelemetryScenario({
     nav: 1.5e6, creditEnd: 101_000, boardAgeMs: 315, latchAuthorization: false,
   })
   assert.equal(waitingRun.gate.satisfied, false)
   assert.equal(waitingRun.gate.evidence!['2327'].preparedGross, 0)
   assert.equal(waitingRun.gate.evidence!['2327'].book_source, 'board')
+  assert.equal(waitingRun.gate.evidence!['2327'].signal_book_source, 'board')
   assert.equal(waitingRun.gate.evidence!['2327'].quote_age_ms, 315)
+  assert.equal(waitingRun.gate.evidence!['2327'].skip_stage, 'no_entry_authorization')
   assert.equal(waitingRun.exitDecision, null)
 
   assert.equal(waitingRun.events.length, 1)
   assert.equal(waitingRun.events[0].status, 'pending')
   assert.equal(waitingRun.events[0].reason, 'l4_rotation_waiting_selected_leg')
   assert.equal(waitingRun.events[0].detail.book_source, 'board')
+  assert.equal(waitingRun.events[0].detail.signal_book_source, 'board')
   assert.equal(waitingRun.events[0].detail.quote_age_ms, 315)
+  assert.equal(waitingRun.events[0].detail.skip_stage, 'no_entry_authorization')
   assert.equal(waitingRun.events[0].detail.gate.evidence['2327'].book_source, 'board')
+  assert.equal(waitingRun.events[0].detail.gate.evidence['2327'].signal_book_source, 'board')
   assert.equal(waitingRun.events[0].detail.gate.evidence['2327'].quote_age_ms, 315)
+  assert.equal(waitingRun.events[0].detail.gate.evidence['2327'].skip_stage, 'no_entry_authorization')
 
   // Unconditional exit rules emit no rotation gate telemetry events.
   const uncond = await runRotationTelemetryScenario({ nav: 4e6, creditEnd: 100_000, unconditional: true })
   assert.equal(uncond.events.length, 0)
 })
 
-test('CARD-761 (odd_lot): rotation gate records book_source=odd_lot and exact odd-lot quote_age_ms without board-lot bleed', async () => {
-  // Odd-lot continuation (500-share remainder) with odd_lot age=510ms.
+test('CARD-761 (odd_lot): rotation gate records book_source=odd_lot, signal_book_source, exact quote_age_ms, and null skip_stage on prepared legs', async () => {
+  // Odd-lot continuation (500-share remainder) with odd_lot age=510ms (both signal and execution use odd_lot).
   const contOdd = await runRotationTelemetryScenario({
     nav: 4e6, requestedShares: 1500, filledShares: 1000, creditEnd: 151_500,
     boardAgeMs: 120, oddAgeMs: 510,
@@ -310,46 +381,60 @@ test('CARD-761 (odd_lot): rotation gate records book_source=odd_lot and exact od
   assert.equal(contOdd.gate.satisfied, true)
   assert.equal(contOdd.gate.evidence!['2327'].preparedGross, 500 * 101)
   assert.equal(contOdd.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(contOdd.gate.evidence!['2327'].signal_book_source, 'odd_lot')
   assert.equal(contOdd.gate.evidence!['2327'].quote_age_ms, 510)
+  assert.strictEqual(contOdd.gate.evidence!['2327'].skip_stage, null)
   assert.equal(contOdd.events.length, 1)
   assert.equal(contOdd.events[0].reason, 'l4_rotation_selected_leg_satisfied')
   assert.equal(contOdd.events[0].detail.book_source, 'odd_lot')
+  assert.equal(contOdd.events[0].detail.signal_book_source, 'odd_lot')
   assert.equal(contOdd.events[0].detail.quote_age_ms, 510)
+  assert.strictEqual(contOdd.events[0].detail.skip_stage, null)
 
-  // Fresh sub-1,000-share leg starts on board (age=120ms, px=100), switches to odd_lot (age=680ms, px=102).
-  // Must record odd_lot and 680ms, never board or 120ms.
+  // Fresh sub-1,000-share leg starts on board (signal=board, age=120ms, px=100), switches to odd_lot (execution=odd_lot, age=680ms, px=102).
+  // Must record signal_book_source='board', book_source='odd_lot', quote_age_ms=680, skip_stage=null.
   const freshOdd = await runRotationTelemetryScenario({
     nav: 600_000, creditEnd: 70_000, boardPrice: 100, oddPrice: 102,
     boardAgeMs: 120, oddAgeMs: 680,
   })
   assert.equal(freshOdd.gate.satisfied, true)
   assert.equal(freshOdd.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(freshOdd.gate.evidence!['2327'].signal_book_source, 'board')
   assert.equal(freshOdd.gate.evidence!['2327'].quote_age_ms, 680)
+  assert.strictEqual(freshOdd.gate.evidence!['2327'].skip_stage, null)
   assert.equal(freshOdd.events.length, 1)
   assert.equal(freshOdd.events[0].detail.book_source, 'odd_lot')
+  assert.equal(freshOdd.events[0].detail.signal_book_source, 'board')
   assert.equal(freshOdd.events[0].detail.quote_age_ms, 680)
+  assert.strictEqual(freshOdd.events[0].detail.skip_stage, null)
   assert.equal(freshOdd.events[0].detail.gate.evidence['2327'].book_source, 'odd_lot')
+  assert.equal(freshOdd.events[0].detail.gate.evidence['2327'].signal_book_source, 'board')
   assert.equal(freshOdd.events[0].detail.gate.evidence['2327'].quote_age_ms, 680)
+  assert.strictEqual(freshOdd.events[0].detail.gate.evidence['2327'].skip_stage, null)
 })
 
-test('CARD-761 (odd_lot missing): missing odd-lot book or missing quote age is recorded faithfully as null, never backfilled', async () => {
+test('CARD-761 (odd_lot missing & mislabeled): missing/503/mislabeled odd-lot book records null age and exact skip_stage without backfill', async () => {
   // (a) Fresh sub-1,000-share leg: board book healthy (age=150ms), odd-lot book returns 503.
-  // Event MUST record book_source='odd_lot' and quote_age_ms=null (NOT 150, NOT 0).
+  // Event MUST record signal_book_source='board', book_source='odd_lot', quote_age_ms=null, skip_stage='odd_lot_book_unavailable'.
   const switched503 = await runRotationTelemetryScenario({
     nav: 600_000, creditEnd: 50_000, boardAgeMs: 150, oddLot503: true,
   })
   assert.equal(switched503.gate.satisfied, false)
   assert.equal(switched503.gate.evidence!['2327'].preparedGross, 0)
   assert.equal(switched503.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(switched503.gate.evidence!['2327'].signal_book_source, 'board')
   assert.strictEqual(switched503.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(switched503.gate.evidence!['2327'].skip_stage, 'odd_lot_book_unavailable')
   assert.equal(switched503.exitDecision, null)
   assert.equal(switched503.events.length, 1)
   assert.equal(switched503.events[0].reason, 'l4_rotation_waiting_selected_leg')
   assert.equal(switched503.events[0].detail.book_source, 'odd_lot')
+  assert.equal(switched503.events[0].detail.signal_book_source, 'board')
   assert.strictEqual(switched503.events[0].detail.quote_age_ms, null)
+  assert.equal(switched503.events[0].detail.skip_stage, 'odd_lot_book_unavailable')
   assert.strictEqual(switched503.events[0].detail.gate.evidence['2327'].quote_age_ms, null)
 
-  // (b) Odd-lot continuation (oddLotOnly=true) with odd-lot book 503 -> book_source='odd_lot', quote_age_ms=null.
+  // (b) Odd-lot continuation (oddLotOnly=true) with odd-lot book 503 -> signal_book_source=null, book_source='odd_lot', quote_age_ms=null.
   const cont503 = await runRotationTelemetryScenario({
     nav: 4e6, requestedShares: 1500, filledShares: 1000, creditEnd: 151_500,
     boardAgeMs: 150, oddLot503: true,
@@ -357,35 +442,132 @@ test('CARD-761 (odd_lot missing): missing odd-lot book or missing quote age is r
   assert.equal(cont503.gate.satisfied, false)
   assert.equal(cont503.gate.evidence!['2327'].preparedGross, 0)
   assert.equal(cont503.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.strictEqual(cont503.gate.evidence!['2327'].signal_book_source, null)
   assert.strictEqual(cont503.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(cont503.gate.evidence!['2327'].skip_stage, 'odd_lot_book_unavailable')
   assert.equal(cont503.events.length, 1)
   assert.equal(cont503.events[0].detail.book_source, 'odd_lot')
+  assert.strictEqual(cont503.events[0].detail.signal_book_source, null)
   assert.strictEqual(cont503.events[0].detail.quote_age_ms, null)
+  assert.equal(cont503.events[0].detail.skip_stage, 'odd_lot_book_unavailable')
 
   // (c) Odd-lot book responds status=ok, lot_type=odd_lot, but quote_age_ms=null and timestamps missing,
-  // while board book had quote_age_ms=150. Must record book_source='odd_lot' and quote_age_ms=null (fail-closed, no 0/150 backfill).
+  // while board book had quote_age_ms=150. Must record book_source='odd_lot', quote_age_ms=null, skip_stage='odd_lot_snapshot_not_ready'.
   const oddMissingAge = await runRotationTelemetryScenario({
     nav: 600_000, creditEnd: 50_000, boardAgeMs: 150, oddAgeMs: null, oddMissingTimestamps: true,
   })
   assert.equal(oddMissingAge.gate.satisfied, false)
   assert.equal(oddMissingAge.gate.evidence!['2327'].preparedGross, 0)
   assert.equal(oddMissingAge.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(oddMissingAge.gate.evidence!['2327'].signal_book_source, 'board')
   assert.strictEqual(oddMissingAge.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(oddMissingAge.gate.evidence!['2327'].skip_stage, 'odd_lot_snapshot_not_ready')
   assert.equal(oddMissingAge.events.length, 1)
   assert.equal(oddMissingAge.events[0].detail.book_source, 'odd_lot')
+  assert.equal(oddMissingAge.events[0].detail.signal_book_source, 'board')
   assert.strictEqual(oddMissingAge.events[0].detail.quote_age_ms, null)
+  assert.equal(oddMissingAge.events[0].detail.skip_stage, 'odd_lot_snapshot_not_ready')
 
-  // (d) Both board-lot and odd-lot books 503 -> fallback attempts odd_lot and records book_source='odd_lot', quote_age_ms=null.
+  // (d) Both board-lot and odd-lot books 503 -> fallback attempts odd_lot and records signal_book_source=null, book_source='odd_lot', quote_age_ms=null.
   const both503 = await runRotationTelemetryScenario({
     nav: 600_000, creditEnd: 50_000, boardLot503: true, oddLot503: true,
   })
   assert.equal(both503.gate.satisfied, false)
   assert.equal(both503.gate.evidence!['2327'].preparedGross, 0)
   assert.equal(both503.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.strictEqual(both503.gate.evidence!['2327'].signal_book_source, null)
   assert.strictEqual(both503.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(both503.gate.evidence!['2327'].skip_stage, 'odd_lot_book_unavailable')
   assert.equal(both503.events.length, 1)
   assert.equal(both503.events[0].detail.book_source, 'odd_lot')
+  assert.strictEqual(both503.events[0].detail.signal_book_source, null)
   assert.strictEqual(both503.events[0].detail.quote_age_ms, null)
+  assert.equal(both503.events[0].detail.skip_stage, 'odd_lot_book_unavailable')
+
+  // (e) M8 part (i): fresh < 1,000-share leg switches to odd_lot, proxy returns mislabeled lot_type='board_lot' with valid age=190ms.
+  // Must reject mislabeled book -> book_source='odd_lot', quote_age_ms=null, skip_stage='odd_lot_book_unavailable', preparedGross=0.
+  const oddMislabeled = await runRotationTelemetryScenario({
+    nav: 600_000, creditEnd: 50_000, boardAgeMs: 150, oddAgeMs: 190, oddMislabeled: true,
+  })
+  assert.equal(oddMislabeled.gate.satisfied, false)
+  assert.equal(oddMislabeled.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(oddMislabeled.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(oddMislabeled.gate.evidence!['2327'].signal_book_source, 'board')
+  assert.strictEqual(oddMislabeled.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(oddMislabeled.gate.evidence!['2327'].skip_stage, 'odd_lot_book_unavailable')
+  assert.equal(oddMislabeled.events.length, 1)
+  assert.equal(oddMislabeled.events[0].detail.book_source, 'odd_lot')
+  assert.equal(oddMislabeled.events[0].detail.signal_book_source, 'board')
+  assert.strictEqual(oddMislabeled.events[0].detail.quote_age_ms, null)
+  assert.equal(oddMislabeled.events[0].detail.skip_stage, 'odd_lot_book_unavailable')
+
+  // (f) M8 part (ii): initial odd_lot read succeeds (lot_type='odd_lot', age=510ms), second fresh read returns mislabeled lot_type='board_lot' (age=190ms).
+  // Kills M8: fresh read lot-match guard MUST record quote_age_ms=null (NOT 190, NOT 510) and skip_stage='odd_lot_fresh_book_unavailable'.
+  const oddFreshMislabeled = await runRotationTelemetryScenario({
+    nav: 600_000, creditEnd: 50_000, boardAgeMs: 150, oddAgeMs: 510,
+    oddFreshMislabeledOnCall: 2, oddFreshMislabeledAgeMs: 190,
+  })
+  assert.equal(oddFreshMislabeled.gate.satisfied, false)
+  assert.equal(oddFreshMislabeled.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(oddFreshMislabeled.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(oddFreshMislabeled.gate.evidence!['2327'].signal_book_source, 'board')
+  assert.strictEqual(oddFreshMislabeled.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(oddFreshMislabeled.gate.evidence!['2327'].skip_stage, 'odd_lot_fresh_book_unavailable')
+  assert.equal(oddFreshMislabeled.events.length, 1)
+  assert.equal(oddFreshMislabeled.events[0].detail.book_source, 'odd_lot')
+  assert.equal(oddFreshMislabeled.events[0].detail.signal_book_source, 'board')
+  assert.strictEqual(oddFreshMislabeled.events[0].detail.quote_age_ms, null)
+  assert.equal(oddFreshMislabeled.events[0].detail.skip_stage, 'odd_lot_fresh_book_unavailable')
+
+  // (g) Fresh odd_lot read returns 503 after initial odd_lot read succeeded -> quote_age_ms=null, skip_stage='odd_lot_fresh_book_unavailable'.
+  const oddFresh503 = await runRotationTelemetryScenario({
+    nav: 600_000, creditEnd: 50_000, boardAgeMs: 150, oddAgeMs: 510, oddFresh503OnCall: 2,
+  })
+  assert.equal(oddFresh503.gate.satisfied, false)
+  assert.equal(oddFresh503.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(oddFresh503.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.strictEqual(oddFresh503.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(oddFresh503.gate.evidence!['2327'].skip_stage, 'odd_lot_fresh_book_unavailable')
+  assert.equal(oddFresh503.events[0].detail.skip_stage, 'odd_lot_fresh_book_unavailable')
+})
+
+test('CARD-761 (skip_stage coverage): non-odd-lot skip branches record exact skip_stage without altering gate decisions', async () => {
+  // Board signal passes authorization (px=101 <= maxBuyPrice=103), switches to odd_lot where ask=105 > maxBuyPrice -> skip_stage='above_max_buy_price'.
+  const aboveMax = await runRotationTelemetryScenario({
+    nav: 600_000, creditEnd: 50_000, boardPrice: 101, oddPrice: 105, boardAgeMs: 220, oddAgeMs: 410,
+  })
+  assert.equal(aboveMax.gate.satisfied, false)
+  assert.equal(aboveMax.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(aboveMax.gate.evidence!['2327'].signal_book_source, 'board')
+  assert.equal(aboveMax.gate.evidence!['2327'].quote_age_ms, 410)
+  assert.equal(aboveMax.gate.evidence!['2327'].skip_stage, 'above_max_buy_price')
+  assert.equal(aboveMax.events[0].detail.skip_stage, 'above_max_buy_price')
+  assert.equal(aboveMax.events[0].detail.signal_book_source, 'board')
+  assert.equal(aboveMax.events[0].detail.book_source, 'odd_lot')
+
+  // Whole-lot (>= 1,000-share) leg when board book is 503 while odd-lot book is healthy -> skip_stage='board_book_unavailable'.
+  const boardDownWholeLot = await runRotationTelemetryScenario({
+    nav: 4e6, creditEnd: 200_000, boardLot503: true, oddAgeMs: 420,
+  })
+  assert.equal(boardDownWholeLot.gate.satisfied, false)
+  assert.equal(boardDownWholeLot.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(boardDownWholeLot.gate.evidence!['2327'].signal_book_source, 'odd_lot')
+  assert.equal(boardDownWholeLot.gate.evidence!['2327'].quote_age_ms, 420)
+  assert.equal(boardDownWholeLot.gate.evidence!['2327'].skip_stage, 'board_book_unavailable')
+  assert.equal(boardDownWholeLot.events[0].detail.skip_stage, 'board_book_unavailable')
+
+  // Missing pending candidate -> skip_stage='no_pending_candidate', book_source/signal_book_source/quote_age_ms all null.
+  const noPending = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, skipPendingCandidate: true,
+  })
+  assert.equal(noPending.gate.satisfied, false)
+  assert.strictEqual(noPending.gate.evidence!['2327'].book_source, null)
+  assert.strictEqual(noPending.gate.evidence!['2327'].signal_book_source, null)
+  assert.strictEqual(noPending.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(noPending.gate.evidence!['2327'].skip_stage, 'no_pending_candidate')
+  assert.equal(noPending.events[0].detail.skip_stage, 'no_pending_candidate')
+  assert.strictEqual(noPending.events[0].detail.book_source, null)
+  assert.strictEqual(noPending.events[0].detail.signal_book_source, null)
 })
 
 test('CARD-761 (entry authorization events): intraday_technical_decision and paper_order_created record book_source and quote_age_ms', async () => {
@@ -557,6 +739,7 @@ test('CARD-761 (entry authorization events): intraday_technical_decision and pap
   assert.equal(boardEntry.techDetail.quote_age_ms, 180)
   assert.ok(boardEntry.fillDetail, 'paper_order fill event expected: ' + JSON.stringify(boardEntry.allEvents))
   assert.equal(boardEntry.fillDetail.book_source, 'board')
+  assert.equal(boardEntry.fillDetail.signal_book_source, 'board')
   assert.equal(boardEntry.fillDetail.quote_age_ms, 180)
 
   // Odd-lot entry (budget 800k * 0.08 = 64k @ 101 -> ~633 shares on odd-lot book with age=620ms).
@@ -566,6 +749,7 @@ test('CARD-761 (entry authorization events): intraday_technical_decision and pap
   assert.equal(oddEntry.techDetail.quote_age_ms, 180)
   assert.ok(oddEntry.fillDetail, 'paper_order odd-lot fill event expected: ' + JSON.stringify(oddEntry.allEvents))
   assert.equal(oddEntry.fillDetail.book_source, 'odd_lot')
+  assert.equal(oddEntry.fillDetail.signal_book_source, 'board')
   assert.equal(oddEntry.fillDetail.quote_age_ms, 620)
 
   // Missing orderbook (degraded to lot-less monitoring snapshot with no timestamp): records null, never backfills 'board' or 0.

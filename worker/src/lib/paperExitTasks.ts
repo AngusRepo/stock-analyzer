@@ -1845,7 +1845,9 @@ export async function evaluateL4ExitDecision(
         gate, coverage: gate.coverage, forced_shares: forcedShares, released_shares: reduceShares,
         weights_unchanged: reduceShares === 0,
         book_source: bookTelemetry.book_source,
+        signal_book_source: bookTelemetry.signal_book_source,
         quote_age_ms: bookTelemetry.quote_age_ms,
+        skip_stage: bookTelemetry.skip_stage,
       },
     }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
   }

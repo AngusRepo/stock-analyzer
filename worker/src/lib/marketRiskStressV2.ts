@@ -1,21 +1,47 @@
 /**
  * Stored market risk v2: every factor group is counted once.
  *
- * Member severities reuse the frozen v1 point table (market_risk.risk_score keeps v1 semantics and is
- * never rewritten), except two unit fixes: foreign_net_5d triggers on any 5-day net sell (sign only, see
- * `foreignNet5dTrigger`) and margin_ratio uses KV percent cuts of margin balance / margin limit. A group contributes max(member severity) × group cap; the total is rescaled to 0–100
- * over the active caps. Levels use `riskLevelThresholds.storedV2`, calibrated so the v2 level distribution
- * matches the v1 stored distribution. `calibrated_score` maps the v2 score onto the v1 scale piecewise
- * linearly through the two threshold sets, so score consumers keep the v1 scale.
+ * Member severities come solely from `trading:risk_config.portfolio.storedRiskV2.memberRules` (board#750 /
+ * #732 D3 Phase 1), except `margin_ratio` which uses KV percent cuts `marginRatioPct` (margin balance /
+ * margin limit). A group contributes max(member severity) × group cap; the total is rescaled to 0–100 over
+ * the active caps. Levels use `riskLevelThresholds.storedV2`, calibrated so the v2 level distribution matches
+ * the v1 stored distribution. `calibrated_score` maps the v2 score onto the v1 scale piecewise linearly
+ * through the two threshold sets, so score consumers keep the v1 scale.
  */
-import type { RiskConfig, StoredRiskV2Policy } from './riskConfig'
-import { canonicalRiskJson, riskPacketChecksum } from './riskPacketCodec'
+import { createHash } from 'node:crypto'
+import type {
+  MemberRule,
+  MemberRuleBandOp,
+  RiskConfig,
+  StoredRiskV2MemberRules,
+  StoredRiskV2Policy,
+  StoredRiskV2RuleMember,
+} from './riskConfig'
+import { STORED_RISK_V2_RULE_MEMBERS } from './riskConfig'
+import { canonicalRiskJson } from './riskPacketCodec'
 
 export type RiskLevel = 'green' | 'yellow' | 'orange' | 'red' | 'black'
 export const RISK_LEVELS: readonly RiskLevel[] = ['green', 'yellow', 'orange', 'red', 'black']
 export const STORED_RISK_V2_SCHEMA = 'market-risk-stress-v2'
 export type StoredRiskV2Group = keyof StoredRiskV2Policy['groupCaps']
 export type StoredRiskV2MissingPolicy = 'upper_bound' | 'omit'
+
+const BAND_OPS: readonly MemberRuleBandOp[] = ['<', '<=', '>', '>=']
+const BAND_TRANSFORMS = ['none', 'abs'] as const
+const BAND_RULE_KEYS = ['kind', 'transform', 'interp', 'bands', 'otherwise'] as const
+const BAND_KEYS = ['op', 'cut', 'severity'] as const
+const CATEGORY_RULE_KEYS = ['kind', 'map'] as const
+const POLICY_KEYS = ['groupCaps', 'marginRatioPct', 'memberRules'] as const
+// board#750 / Wei 12/17 AQ (two-step zero-downtime retirement): tolerate legacy `foreignNet5dTrigger: 'net_sell'`
+// during Step 1 so live main and PR #706 accept the same transition KV; ignored during scoring and never persisted.
+const TRANSITION_LEGACY_FNT_KEY = 'foreignNet5dTrigger'
+const TRANSITION_LEGACY_FNT_VALUE = 'net_sell'
+const CATEGORY_MEMBERS: ReadonlySet<StoredRiskV2RuleMember> = new Set(['adl_trend'])
+
+const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const validSeverity = (value: unknown): value is number => finite(value) && value >= 0 && value <= 1
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
 
 export function validRiskLevelThresholds(value: unknown): value is [number, number, number, number] {
   return Array.isArray(value) && value.length === 4
@@ -29,17 +55,72 @@ export function scoreToRiskLevel(score: number, thresholds: readonly number[]): 
   return 'black'
 }
 
+export function validMemberRule(rule: unknown, expectedKind?: 'bands' | 'category'): rule is MemberRule {
+  if (!isPlainRecord(rule)) return false
+  if (expectedKind !== undefined && rule.kind !== expectedKind) return false
+  if (rule.kind === 'bands') {
+    if (!Object.keys(rule).every(key => (BAND_RULE_KEYS as readonly string[]).includes(key))) return false
+    if (!(BAND_TRANSFORMS as readonly string[]).includes(rule.transform as string)) return false
+    // Phase 1 accepts only 'step'; any other interpolation value fails closed as a runtime blocker.
+    if (rule.interp !== 'step') return false
+    if (!Array.isArray(rule.bands) || rule.bands.length === 0) return false
+    if (!validSeverity(rule.otherwise)) return false
+    return rule.bands.every(band =>
+      isPlainRecord(band)
+      && Object.keys(band).every(key => (BAND_KEYS as readonly string[]).includes(key))
+      && BAND_OPS.includes(band.op as MemberRuleBandOp)
+      && finite(band.cut)
+      && validSeverity(band.severity),
+    )
+  }
+  if (rule.kind === 'category') {
+    if (!Object.keys(rule).every(key => (CATEGORY_RULE_KEYS as readonly string[]).includes(key))) return false
+    if (!isPlainRecord(rule.map)) return false
+    const entries = Object.entries(rule.map)
+    if (entries.length === 0) return false
+    return entries.every(([key, value]) => key.length > 0 && validSeverity(value))
+  }
+  return false
+}
+
+export function validStoredRiskV2MemberRules(rules: unknown): rules is StoredRiskV2MemberRules {
+  if (!isPlainRecord(rules)) return false
+  const keys = Object.keys(rules)
+  if (keys.length !== STORED_RISK_V2_RULE_MEMBERS.length) return false
+  if (!keys.every(key => (STORED_RISK_V2_RULE_MEMBERS as readonly string[]).includes(key))) return false
+  return STORED_RISK_V2_RULE_MEMBERS.every(member => {
+    if (!Object.prototype.hasOwnProperty.call(rules, member)) return false
+    const expectedKind = CATEGORY_MEMBERS.has(member) ? 'category' : 'bands'
+    return validMemberRule(rules[member], expectedKind)
+  })
+}
+
+export function storedRiskV2MemberRulesDigest(memberRules: StoredRiskV2MemberRules): string {
+  return createHash('sha256').update(canonicalRiskJson(memberRules)).digest('hex')
+}
+
 export function validStoredRiskV2Policy(policy: unknown): policy is StoredRiskV2Policy {
-  const p = policy as StoredRiskV2Policy | null
-  const caps = p?.groupCaps
-  const capValues = caps ? [caps.volatility, caps.trend, caps.flow, caps.leverage, caps.breadth] : []
-  const named = ['volatility', 'trend', 'flow', 'leverage', 'breadth']
+  if (!isPlainRecord(policy)) return false
+  // Reject unknown keys; tolerate only legacy `foreignNet5dTrigger: 'net_sell'` for Step-1 zero-downtime retirement.
+  for (const key of Object.keys(policy)) {
+    if (key === TRANSITION_LEGACY_FNT_KEY) {
+      if (policy[key] !== TRANSITION_LEGACY_FNT_VALUE) return false
+      continue
+    }
+    if (!(POLICY_KEYS as readonly string[]).includes(key)) return false
+  }
+  const caps = policy.groupCaps
+  if (!isPlainRecord(caps)) return false
+  const named = ['volatility', 'trend', 'flow', 'leverage', 'breadth'] as const
   // Unknown group keys would change the rescale denominator without a group behind them: reject.
-  return !!p && !!caps && Object.keys(caps).every(key => named.includes(key)) && capValues.length === 5 && capValues.every(cap => typeof cap === 'number' && Number.isFinite(cap) && cap >= 0)
-    && capValues.reduce((sum, cap) => sum + cap, 0) > 0
-    && p.foreignNet5dTrigger === 'net_sell'
-    && typeof p.marginRatioPct?.elevated === 'number' && typeof p.marginRatioPct?.extreme === 'number'
-    && Number.isFinite(p.marginRatioPct.elevated) && p.marginRatioPct.extreme > p.marginRatioPct.elevated && p.marginRatioPct.elevated > 0
+  if (!Object.keys(caps).every(key => (named as readonly string[]).includes(key))) return false
+  const capValues = named.map(key => caps[key])
+  if (!capValues.every(cap => finite(cap) && cap >= 0)) return false
+  if ((capValues as number[]).reduce((sum, cap) => sum + cap, 0) <= 0) return false
+  const margin = policy.marginRatioPct
+  if (!isPlainRecord(margin)) return false
+  if (!finite(margin.elevated) || !finite(margin.extreme) || margin.elevated <= 0 || margin.extreme <= margin.elevated) return false
+  return validStoredRiskV2MemberRules(policy.memberRules)
 }
 
 /** Null when any threshold set or the v2 policy is unusable; the runtime then fails closed. */
@@ -92,17 +173,32 @@ export interface StoredRiskV2Result {
   groups: Record<StoredRiskV2Group, { cap: number; severity: number; points: number; members: Record<string, StoredRiskV2Member> }>
   missing: string[]
   missing_policy: StoredRiskV2MissingPolicy
-  policy: { group_caps: StoredRiskV2Policy['groupCaps']; foreign_net_5d_trigger: StoredRiskV2Policy['foreignNet5dTrigger']; margin_ratio_pct: StoredRiskV2Policy['marginRatioPct']; thresholds: number[]; v1_thresholds: number[] }
+  policy: {
+    group_caps: StoredRiskV2Policy['groupCaps']
+    margin_ratio_pct: StoredRiskV2Policy['marginRatioPct']
+    member_rules: StoredRiskV2MemberRules
+    member_rules_digest: string
+    thresholds: number[]
+    v1_thresholds: number[]
+  }
 }
 
-const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+function matchBandOp(op: MemberRuleBandOp, value: number, cut: number): boolean {
+  return op === '<' ? value < cut : op === '<=' ? value <= cut : op === '>' ? value > cut : value >= cut
+}
 
-// Severities are the frozen v1 points divided by each member's v1 maximum.
-const vixSeverity = (vix: number) => vix >= 40 ? 1 : vix >= 30 ? 25 / 35 : vix >= 20 ? 15 / 35 : vix >= 15 ? 5 / 35 : 0
-const volSeverity = (vol: number) => vol >= 40 ? 1 : vol >= 25 ? 12 / 20 : vol >= 18 ? 6 / 20 : 0
-const biasSeverity = (bias: number) => Math.abs(bias) >= 10 ? 1 : Math.abs(bias) >= 6 ? 8 / 15 : Math.abs(bias) >= 3 ? 3 / 15 : 0
-const sellStreakSeverity = (days: number) => days <= -5 ? 1 : days <= -3 ? 12 / 20 : days <= -1 ? 5 / 20 : 0
-const alignmentSeverity = (pct: number) => pct < 20 ? 1 : pct < 30 ? 0.5 : 0
+export function evaluateBandsRule(rule: Extract<MemberRule, { kind: 'bands' }>, rawValue: number): number {
+  const value = rule.transform === 'abs' ? Math.abs(rawValue) : rawValue
+  for (const band of rule.bands) {
+    if (matchBandOp(band.op, value, band.cut)) return band.severity
+  }
+  return rule.otherwise
+}
+
+export function evaluateCategoryRule(rule: Extract<MemberRule, { kind: 'category' }>, rawValue: unknown): number | null {
+  if (typeof rawValue !== 'string' || !Object.prototype.hasOwnProperty.call(rule.map, rawValue)) return null
+  return rule.map[rawValue]
+}
 
 /**
  * `upper_bound` (production) scores a missing member at full severity, like market-risk-quality-v1; a bounded
@@ -120,6 +216,10 @@ export function computeStoredRiskV2(input: {
   /** The v1 quality receipt status; a blocked receipt (critical input such as twii_close missing) stays blocked. */
   qualityStatus?: unknown
 }): StoredRiskV2Result {
+  if (!validStoredRiskV2MemberRules(input.policy?.memberRules)) {
+    throw new Error('stored_risk_v2_member_rules_invalid')
+  }
+  const rules = input.policy.memberRules
   const missingPolicy = input.missingPolicy ?? 'upper_bound'
   const data = input.inputs ?? {}
   const missing: string[] = []
@@ -128,6 +228,9 @@ export function computeStoredRiskV2(input: {
     if (!valid) missing.push(key)
     return { value: finite(value) || typeof value === 'string' ? value as number | string : null, severity: valid ? severity() : absent, missing: !valid }
   }
+  const bandsRule = (name: Exclude<StoredRiskV2RuleMember, 'adl_trend'>) =>
+    rules[name] as Extract<MemberRule, { kind: 'bands' }>
+  const adlRule = rules.adl_trend as Extract<MemberRule, { kind: 'category' }>
   const vix = data.vix, vol = data.twiiVol20, bias = data.twiiBias, net = data.foreignNet5d
   const margin = data.marginRatio, adl = data.adlTrend, alignment = data.bullAlignmentPct
   const flowValid = finite(net)
@@ -141,17 +244,21 @@ export function computeStoredRiskV2(input: {
     missing.push('margin_ratio')
     return { value: upper, severity: marginSeverity(upper), missing: true }
   }
+  const adlSeverity = evaluateCategoryRule(adlRule, adl)
   const members: Record<StoredRiskV2Group, Record<string, StoredRiskV2Member>> = {
     volatility: {
-      vix: member('vix', vix, finite(vix) && vix > 0, () => vixSeverity(vix as number)),
-      twii_vol20: member('twii_vol20', vol, finite(vol) && vol >= 0, () => volSeverity(vol as number)),
+      vix: member('vix', vix, finite(vix) && vix > 0, () => evaluateBandsRule(bandsRule('vix'), vix as number)),
+      twii_vol20: member('twii_vol20', vol, finite(vol) && vol >= 0, () => evaluateBandsRule(bandsRule('twii_vol20'), vol as number)),
     },
-    trend: { twii_bias: member('twii_bias', bias, finite(bias), () => biasSeverity(bias as number)) },
+    trend: {
+      twii_bias: member('twii_bias', bias, finite(bias), () => evaluateBandsRule(bandsRule('twii_bias'), bias as number)),
+    },
     flow: {
       // The v1 receipt marks the whole foreign-flow source missing when the 5-day net is absent.
       foreign_consecutive_sell: member('foreign_consecutive_sell', data.foreignConsecutiveSell, flowValid,
-        () => sellStreakSeverity(finite(data.foreignConsecutiveSell) ? data.foreignConsecutiveSell : 0)),
-      foreign_net_5d: member('foreign_net_5d', net, flowValid, () => (net as number) < 0 ? 1 : 0),
+        () => evaluateBandsRule(bandsRule('foreign_consecutive_sell'), finite(data.foreignConsecutiveSell) ? data.foreignConsecutiveSell : 0)),
+      foreign_net_5d: member('foreign_net_5d', net, flowValid,
+        () => evaluateBandsRule(bandsRule('foreign_net_5d'), net as number)),
     },
     leverage: {
       margin_ratio: marginValid || marginBound == null || missingPolicy === 'omit'
@@ -159,9 +266,9 @@ export function computeStoredRiskV2(input: {
         : boundedMargin(marginBound),
     },
     breadth: {
-      adl_trend: member('adl_trend', adl, ['up', 'flat', 'down'].includes(String(adl ?? '')), () => adl === 'down' ? 1 : 0),
+      adl_trend: member('adl_trend', adl, adlSeverity !== null, () => adlSeverity as number),
       bull_alignment_pct: member('bull_alignment_pct', alignment, finite(alignment) && alignment >= 0 && alignment <= 100,
-        () => alignmentSeverity(alignment as number)),
+        () => evaluateBandsRule(bandsRule('bull_alignment_pct'), alignment as number)),
     },
   }
   const caps = input.policy.groupCaps
@@ -187,8 +294,9 @@ export function computeStoredRiskV2(input: {
     missing_policy: missingPolicy,
     policy: {
       group_caps: { ...caps },
-      foreign_net_5d_trigger: input.policy.foreignNet5dTrigger,
       margin_ratio_pct: { ...input.policy.marginRatioPct },
+      member_rules: structuredClone(rules),
+      member_rules_digest: storedRiskV2MemberRulesDigest(rules),
       thresholds: [...input.thresholds],
       v1_thresholds: [...input.v1Thresholds],
     },
@@ -208,61 +316,4 @@ export function storedRiskV2FromQuality(decoded: any, portfolio: RiskConfig['por
     policy: levels.storedRiskV2,
     qualityStatus: decoded.status,
   })
-}
-
-export interface StoredRiskV2DriftResult {
-  date: string | null
-  /** False when the stored row is not what its own quality receipt and echoed KV policy recompute to. */
-  ok: boolean
-  mismatches: string[]
-  /** The KV policy echoed in the row differs from the current KV (expected after a KV change; not a drift). */
-  policyChanged: boolean
-  /** Level the runtime would derive today from the same receipt under the current KV. */
-  currentLevel: RiskLevel | null
-}
-
-/**
- * Drift check for a market_risk_stress_v2 row: its columns, checksum and quality checksum must agree with the
- * json, and the json must equal a recompute of the quality receipt under the KV policy echoed in the row (the
- * KV of the write). The runtime never reads this row (it recomputes from the receipt with the current KV), so a
- * mismatch means the audit row no longer describes what the code computes and must alert.
- */
-export async function storedRiskV2Drift(
-  row: Record<string, any> | null | undefined,
-  quality: Record<string, any> | null | undefined,
-  currentPortfolio: RiskConfig['portfolio'],
-): Promise<StoredRiskV2DriftResult> {
-  const mismatches: string[] = []
-  const date = typeof row?.date === 'string' ? row.date : null
-  const result = (policyChanged = false, currentLevel: RiskLevel | null = null): StoredRiskV2DriftResult =>
-    ({ date, ok: mismatches.length === 0, mismatches, policyChanged, currentLevel })
-  if (!row || !quality) { mismatches.push(row ? 'quality_missing' : 'row_missing'); return result() }
-  let stored: any, receipt: any
-  try { stored = JSON.parse(row.json) } catch { mismatches.push('json_invalid'); return result() }
-  try { receipt = JSON.parse(quality.json) } catch { mismatches.push('quality_json_invalid'); return result() }
-  if (await riskPacketChecksum(stored) !== row.checksum) mismatches.push('checksum')
-  if (await riskPacketChecksum(receipt) !== quality.checksum) mismatches.push('quality_checksum_invalid')
-  if (row.quality_checksum !== quality.checksum) mismatches.push('quality_checksum')
-  for (const key of ['date', 'schema_version', 'status', 'score', 'calibrated_score', 'level'])
-    if (stored?.[key] !== row[key]) mismatches.push('column_' + key)
-  if (receipt?.date !== row.date) mismatches.push('quality_date')
-  const echoed = stored?.policy
-  const policy = { groupCaps: echoed?.group_caps, foreignNet5dTrigger: echoed?.foreign_net_5d_trigger, marginRatioPct: echoed?.margin_ratio_pct }
-  if (!validStoredRiskV2Policy(policy) || !validRiskLevelThresholds(echoed?.thresholds) || !validRiskLevelThresholds(echoed?.v1_thresholds)
-    || !['upper_bound', 'omit'].includes(stored?.missing_policy) || !receipt?.inputs || typeof receipt.inputs !== 'object') {
-    mismatches.push('echoed_policy_invalid')
-    return result()
-  }
-  const recomputed = computeStoredRiskV2({
-    date: row.date, inputs: receipt.inputs, marginSource: receipt.sources?.margin, thresholds: echoed.thresholds,
-    v1Thresholds: echoed.v1_thresholds, policy, missingPolicy: stored.missing_policy, qualityStatus: receipt.status,
-  })
-  if (canonicalRiskJson(recomputed) !== canonicalRiskJson(stored)) {
-    for (const key of ['score', 'calibrated_score', 'level', 'status', 'missing', 'groups'] as const)
-      if (canonicalRiskJson(recomputed[key]) !== canonicalRiskJson(stored[key])) mismatches.push('recompute_' + key)
-    if (!mismatches.some(item => item.startsWith('recompute_'))) mismatches.push('recompute_json')
-  }
-  const current = storedRiskV2FromQuality(receipt, currentPortfolio)
-  if (!current) mismatches.push('current_policy_invalid')
-  return result(!current || canonicalRiskJson(current.policy) !== canonicalRiskJson(stored.policy), current?.level ?? null)
 }

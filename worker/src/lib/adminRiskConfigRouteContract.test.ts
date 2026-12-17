@@ -84,7 +84,11 @@ void (async () => {
   }
   for (const [section, fields] of [['portfolio', KV_OWNED_PORTFOLIO_FIELDS], ['position', KV_OWNED_POSITION_FIELDS]] as const) {
     for (const key of fields) {
-      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete raw[section][key]; delete raw.system
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete raw.system
+      const parts = key.split('.')
+      let target = raw[section]
+      for (const seg of parts.slice(0, -1)) target = target[seg]
+      delete target[parts[parts.length - 1]]
       const before = JSON.stringify(raw)
       kv.store.set(RISK_CONFIG_KV_KEY, before)
       const res = await confirmedWrite()

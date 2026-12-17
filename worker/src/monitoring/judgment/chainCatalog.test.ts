@@ -64,8 +64,8 @@ const WRITER_STAGES: Record<Exclude<ChainId, 'daily_readiness'>, Record<string, 
   intraday_guard: { 'intraday-check': false, 'eod-exit': false, 'post-close-price-refresh': false, 'daily-snapshot': false,
     'rescore-10': false, 'rescore-11': false, 'rescore-12': false, 'rescore-1230': false },
   weekly_research: { 'weekly-audit': false, 'storage-integrity-audit': false, 'model-ic-full-check': false, 'weekly-backtest': false,
-    'alpha-quality': false, 'active8-oof-weekly': false, 'weekly-optuna': true, 'sector-leaders': true, 'adaptive-meta-policy-replay': true,
-    's12-smcvwap-calibration': true, 'linucb-multiplier-replay': true, 'weekly-cleanup': false, 'weekly-readiness': false },
+    'alpha-quality': false, 'weekly-optuna': true, 'sector-leaders': true,
+    's12-smcvwap-calibration': true, 'weekly-cleanup': false, 'weekly-readiness': false },
   monthly_artifact: { 'monthly-strategy-mining': false, 'monthly-optuna': false, 'active8-oof-monthly': false, 'monthly-readiness': false },
 }
 

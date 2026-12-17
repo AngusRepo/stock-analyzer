@@ -20,11 +20,14 @@ for (const cadence of ['weekly', 'monthly'] as const) {
     'an ENABLED job stays required')
 }
 
-// End to end: every required job succeeded, the PAUSED active8 job last failed weeks ago -> readiness closes.
-async function pausedActive8DoesNotBlockWeeklyReadiness() {
-  const date = '2026-11-01'
-  const { required, pausedExpected } = cadenceRequiredTasks('weekly')
-  assert.ok(pausedExpected.includes('active8-oof-weekly'), 'manifest pauses active8-oof-weekly; update this test when it is re-enabled')
+// End to end: every required job succeeded, the PAUSED active8 monthly job last failed weeks ago -> readiness closes.
+async function pausedActive8DoesNotBlockMonthlyReadiness() {
+  const date = '2026-11-08'
+  const weekly = cadenceRequiredTasks('weekly')
+  assert.ok(!weekly.required.includes('active8-oof-weekly') && !weekly.pausedExpected.includes('active8-oof-weekly'),
+    'active8-oof-weekly scheduler root retired (board#742)')
+  const { required, pausedExpected } = cadenceRequiredTasks('monthly')
+  assert.ok(pausedExpected.includes('active8-oof-monthly'), 'manifest pauses active8-oof-monthly; update this test when it is re-enabled')
   const sql = new DatabaseSync(':memory:')
   sql.exec(`CREATE TABLE pipeline_stage_runs (business_date TEXT,stage TEXT,canonical_run_id TEXT,status TEXT,cursor_key TEXT,
     processed_count INTEGER DEFAULT 0,persisted_count INTEGER DEFAULT 0,expected_count INTEGER,attempt_count INTEGER DEFAULT 0,
@@ -44,22 +47,26 @@ async function pausedActive8DoesNotBlockWeeklyReadiness() {
     put: async (key: string, value: string) => { values.set(key, JSON.parse(value)) },
     list: async () => ({ keys: [], list_complete: true }),
   }
+  const dailyAggregate: Record<string, any> = {}
   for (const task of required) {
-    values.set(`scheduler:run:${task}:${date}`, { task, status: 'success', run_date: date, summary: 'ok', duration_ms: 10, timestamp: '2026-10-31T20:00:00Z' })
+    const entry = { task, status: 'success', run_date: date, summary: 'ok', duration_ms: 10, timestamp: '2026-11-07T23:00:00Z' }
+    values.set(`scheduler:run:${task}:${date}`, entry)
+    dailyAggregate[task] = entry
   }
-  values.set('scheduler:run:active8-oof-weekly:2026-10-19', {
-    task: 'active8-oof-weekly', status: 'error', run_date: '2026-10-19', summary: 'paused job', duration_ms: 10, timestamp: '2026-10-18T23:05:00Z',
+  values.set(`scheduler:run:daily:${date}`, dailyAggregate)
+  values.set('scheduler:run:active8-oof-monthly:2026-10-04', {
+    task: 'active8-oof-monthly', status: 'error', run_date: '2026-10-04', summary: 'paused job', duration_ms: 10, timestamp: '2026-10-03T18:00:00Z',
   })
   try {
-    const out = await runCadenceReadiness({ DB: db, OPS_DB: db, KV: kv } as any, 'weekly', date)
-    assert.match(out, /^weekly_readiness_closed /)
-    assert.match(out, /paused_expected=\["active8-oof-weekly"\]/)
+    const out = await runCadenceReadiness({ DB: db, OPS_DB: db, KV: kv } as any, 'monthly', date)
+    assert.match(out, /^monthly_readiness_closed /)
+    assert.match(out, /paused_expected=\["monthly-optuna","active8-oof-monthly"\]/)
   } finally {
     sql.close()
   }
 }
 
-pausedActive8DoesNotBlockWeeklyReadiness().then(() => {
+pausedActive8DoesNotBlockMonthlyReadiness().then(() => {
   console.log('cadence readiness paused-job tests passed')
 }).catch((error) => {
   console.error(error)

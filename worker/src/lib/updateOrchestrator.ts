@@ -1250,6 +1250,61 @@ async function scheduleSourceReadinessRetry(
   }, { delaySeconds: SOURCE_READINESS_RETRY_DELAY_SECONDS } as any)
 }
 
+export interface ChipReconcileRetryHandlerDeps {
+  refetchFinLab?: (env: Bindings, date: string) => Promise<string>
+  syncCanonical?: (env: Bindings, date: string) => Promise<unknown>
+  reconcile?: (
+    env: Bindings,
+    date: string,
+    deps: { isBackgroundRetry: true; retryAttempt: number },
+  ) => Promise<{ status: string; summary: string }>
+}
+
+/**
+ * #38 Wei AQ Q1(b): Background 10/20/40m institutional chip reconcile retry.
+ * Runs asynchronously without blocking the evening chain; for canonical mismatches it triggers
+ * a FinLab refetch + mirror sync before re-reconciling and overwriting the receipt in `observability_events`.
+ */
+export async function handleChipReconcileRetryMessage(
+  env: Bindings,
+  msg: Pick<UpdateQueueMsg, 'triggerTime' | 'attempt' | 'reconcileReason'>,
+  deps: ChipReconcileRetryHandlerDeps = {},
+): Promise<{ status: string; summary: string; refetched: boolean }> {
+  const triggerTime = String(msg.triggerTime ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
+    console.warn(`[Queue] Invalid chip_reconcile_retry date ${triggerTime}, skipping.`)
+    return { status: 'skipped_invalid_date', summary: `invalid_date:${triggerTime}`, refetched: false }
+  }
+  const attempt = Math.max(1, Math.floor(Number(msg.attempt) || 1))
+  const reason = msg.reconcileReason === 'official_unavailable' ? 'official_unavailable' : 'canonical_mismatch'
+  const refetchFinLab = deps.refetchFinLab ?? ((e, d) => runDailyUpdate(e, true, d))
+  const syncCanonical = deps.syncCanonical ?? ((e, d) => syncLegacyMarketDataFromFinLabCanonical(e, d))
+  let refetched = false
+
+  if (reason === 'canonical_mismatch') {
+    try {
+      await refetchFinLab(env, triggerTime)
+      refetched = true
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.warn(`[Queue] chip_reconcile_retry FinLab refetch failed for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
+    }
+    try {
+      await syncCanonical(env, triggerTime)
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.warn(`[Queue] chip_reconcile_retry canonical mirror sync skipped for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
+    }
+  }
+
+  const runReconcile = deps.reconcile ?? (async (e, d, opts) => {
+    const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+    return reconcileDailyInstitutionalChips(e, d, opts)
+  })
+  const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
+  return { status: outcome.status, summary: outcome.summary, refetched }
+}
+
 type ProcessUpdateBatchDeps = {
   runMarketScreener: (env: Bindings, runDate?: string) => Promise<any>
   runMarketScreenerAsync?: (
@@ -1685,13 +1740,29 @@ export async function runBulkFetch(env: Bindings, force = false, runDate?: strin
     finlabMirrorSummary = mirror.summary
     if (supplementalMode !== 'always') {
       const ready = await assertMarketDataReady(env, twDate, { requireIndicators: false, requireMargin: true })
-      const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
-      const reconcile = await reconcileDailyInstitutionalChips(env, twDate)
-      if (!reconcile.proceed) {
-        return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
+      // N3: isolate institutional chip reconcile in its own try/catch so a reconcile error NEVER falls
+      // into the TWSE/TPEX supplemental fetch fallback below.
+      let reconcileSummary = 'chip_reconcile=unreconciled'
+      try {
+        const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+        const reconcile = await reconcileDailyInstitutionalChips(env, twDate)
+        reconcileSummary = reconcile.summary
+        if (!reconcile.proceed) {
+          return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
+        }
+      } catch (reconcileErr) {
+        const reconcileMessage = reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+        reconcileSummary = `chip_reconcile=unreconciled_error err=${reconcileMessage}`
+        console.warn(`[Cron] chip reconcile failed for ${twDate}; marking unreconciled and proceeding:`, reconcileMessage)
+        try {
+          const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+          await recordChipReconcileUnhandledFailure(env, twDate, reconcileMessage)
+        } catch (recordErr) {
+          console.warn(`[Cron] failed to persist chip reconcile error for ${twDate}:`, recordErr)
+        }
       }
       await env.KV.put(lockKey, '1', { expirationTtl: 86400 })
-      return `${ready.summary}; ${mirror.summary}; ${reconcile.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
+      return `${ready.summary}; ${mirror.summary}; ${reconcileSummary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
@@ -2864,6 +2935,9 @@ async function continueAfterFinLabBackfillWork(
     const message = e instanceof Error ? e.message : String(e)
     return waitForOfficialSourceOrCutoff(env, twDate, message,
       `source waiting; queued same-day market data retry for ${twDate}; ${message}`)
+  }
+  if (bulkSummary.startsWith('source waiting;')) {
+    return bulkSummary
   }
   const readiness = await checkEveningChainSourceReadiness(env, twDate)
   if (!readiness.ok) {
@@ -5452,6 +5526,15 @@ export async function processUpdateBatch(
         return
       }
       const bulkSummary = await runBulkFetch(env, false, triggerTime)
+      if (bulkSummary.startsWith('source waiting;')) {
+        await logSchedulerResult(env.KV, 'evening-chain', {
+          status: 'running',
+          summary: `source retry still waiting for ${triggerTime}; ${bulkSummary}`,
+          duration_ms: 0,
+          run_date: triggerTime,
+        })
+        return
+      }
       await runQueueUpdate(env, triggerTime, false)
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'running',
@@ -5469,6 +5552,11 @@ export async function processUpdateBatch(
       }
       await scheduleSourceReadinessRetry(env, triggerTime, attempt, message)
     }
+    return
+  }
+
+  if (msg.type === 'chip_reconcile_retry') {
+    await handleChipReconcileRetryMessage(env, msg)
     return
   }
 

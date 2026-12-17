@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   classifyInstitutionalChipReconcile,
   reconcileDailyInstitutionalChips,
+  recordChipReconcileUnhandledFailure,
   loadChipReconcileReceipts,
   CHIP_RECONCILE_BACKOFF_SECONDS,
+  type ChipReconcileRetryReason,
 } from './chipInstitutionalReconcile'
 import {
   buildStockData,
@@ -21,6 +24,7 @@ import {
   DEFAULT_STRATEGY_SPECS,
 } from './strategySpec'
 import { passesLayer1TopUpQualityGuard } from './strategyCandidatePool'
+import { handleChipReconcileRetryMessage } from './updateOrchestrator'
 
 type MockRow = Record<string, unknown>
 
@@ -114,11 +118,11 @@ async function runTests(): Promise<void> {
     assert.deepEqual(cls.excludedSymbols, ['2317', '2454', '3008'])
   }
 
-  // ── T2: Reconcile backoff 10/20/40m (max 3 retries) -> 4th call excludes ONLY mismatched stocks + alerts with stock_id; update DOES NOT fail ──
+  // ── T2: Wei AQ Q1(b) + N2 — background 10/20/40m retries (never blocks evening chain, alerts immediately, partial_excluded only after 3 retries) ──
   {
     const kv = createMockKV()
     const persistedRows: MockRow[] = []
-    const dispatches: Array<{ date: string; delay: number }> = []
+    const scheduled: Array<{ date: string; attempt: number; delay: number; reason: ChipReconcileRetryReason }> = []
     const alerts: Array<{ key: string; msg: string; meta: Record<string, unknown> }> = []
 
     const db = createMockD1({
@@ -163,50 +167,67 @@ async function runTests(): Promise<void> {
     })
 
     const env = { DB: db, KV: kv } as any
-    const deps = {
+    const baseDeps = {
       fetchOfficial: async () => [
         { symbol: '2330', foreign_net: 50000, trust_net: 1000, dealer_net: 0 },
         { symbol: '2454', foreign_net: 12000, trust_net: 3000, dealer_net: 0 },
       ],
       sleep: async () => {},
-      dispatchRetry: async (_env: any, date: string, delay: number) => {
-        dispatches.push({ date, delay })
-        return 1
+      scheduleBackgroundRetry: async (
+        _env: any,
+        date: string,
+        attempt: number,
+        delay: number,
+        reason: ChipReconcileRetryReason,
+      ) => {
+        scheduled.push({ date, attempt, delay, reason })
       },
       sendAlert: async (_env: any, key: string, _cron: string, msg: string, meta: Record<string, unknown>) => {
         alerts.push({ key, msg, meta })
       },
     }
 
-    // Retries 1, 2, 3 -> backoff 600, 1200, 2400s, proceed = false, no alert yet
-    for (let i = 0; i < 3; i++) {
-      const res = await reconcileDailyInstitutionalChips(env, '2026-11-18', deps)
-      assert.equal(res.status, 'retrying')
-      assert.equal(res.proceed, false)
-      assert.equal(res.delaySeconds, CHIP_RECONCILE_BACKOFF_SECONDS[i])
-      assert.equal(alerts.length, 0)
-    }
-    assert.deepEqual(dispatches.map((d) => d.delay), [600, 1200, 2400])
+    // Initial evening-chain run + background retries 1 & 2 -> schedule 10m (600s), 20m (1200s), 40m (2400s);
+    // proceed = true (does NOT block evening chain), alertSent = true (never silent!)
+    const initial = await reconcileDailyInstitutionalChips(env, '2026-11-18', baseDeps)
+    assert.equal(initial.status, 'retrying')
+    assert.equal(initial.proceed, true, 'Wei Q1(b): retrying must not block evening chain')
+    assert.equal(initial.delaySeconds, 600)
+    assert.equal(initial.alertSent, true, 'N2: retrying must alert immediately (never silent)')
 
-    // 4th call (after 3 retries exhausted) -> proceed = true (update does NOT fail), excludes ONLY 2454, alert lists 2454!
-    const exhausted = await reconcileDailyInstitutionalChips(env, '2026-11-18', deps)
+    const bg1 = await reconcileDailyInstitutionalChips(env, '2026-11-18', { ...baseDeps, isBackgroundRetry: true, retryAttempt: 1 })
+    assert.equal(bg1.status, 'retrying')
+    assert.equal(bg1.delaySeconds, 1200)
+    assert.equal(bg1.alertSent, true)
+
+    const bg2 = await reconcileDailyInstitutionalChips(env, '2026-11-18', { ...baseDeps, isBackgroundRetry: true, retryAttempt: 2 })
+    assert.equal(bg2.status, 'retrying')
+    assert.equal(bg2.delaySeconds, 2400)
+    assert.equal(bg2.alertSent, true)
+
+    assert.deepEqual(scheduled.map((d) => d.delay), [...CHIP_RECONCILE_BACKOFF_SECONDS])
+    assert.deepEqual(scheduled.map((d) => d.reason), ['canonical_mismatch', 'canonical_mismatch', 'canonical_mismatch'])
+
+    // Background retry 3 (after 10/20/40m retries exhausted) -> partial_excluded with exact stock_id + alert
+    const exhausted = await reconcileDailyInstitutionalChips(env, '2026-11-18', { ...baseDeps, isBackgroundRetry: true, retryAttempt: 3 })
     assert.equal(exhausted.status, 'partial_excluded')
     assert.equal(exhausted.proceed, true, 'exhausted reconcile must NOT fail update; it excludes only mismatched stocks')
     assert.deepEqual(exhausted.excludedSymbols, ['2454'])
     assert.deepEqual(exhausted.officialAbsentSymbols, ['8272'])
     assert.equal(exhausted.alertSent, true)
-    assert.equal(alerts.length, 1)
-    assert.ok(alerts[0].msg.includes('2454'), `operator alert must list excluded stock_id, got: ${alerts[0].msg}`)
-    assert.ok(!alerts[0].msg.includes('2330'), 'non-excluded ok symbol must not be listed as excluded')
+    assert.equal(alerts.length, 4)
+    assert.ok(alerts[3].msg.includes('2454'), `operator alert must list excluded stock_id, got: ${alerts[3].msg}`)
+    assert.ok(!alerts[3].msg.includes('2330'), 'non-excluded ok symbol must not be listed as excluded')
     assert.equal(persistedRows.at(-1)?.status, 'partial_excluded')
     assert.deepEqual(persistedRows.at(-1)?.excluded_symbols, ['2454'])
   }
 
-  // ── T3: Official TWSE/TPEx page unreachable -> 3 retries with backoff -> unreconciled + alert + proceed=true (never silent) ──
+  // ── T3: Official TWSE/TPEx unreachable -> alert + unreconciled + background 10/20/40m retry (Wei Q1(b)) ──
   {
     const kv = createMockKV()
     let officialCalls = 0
     const sleeps: number[] = []
+    const scheduled: Array<{ attempt: number; delay: number; reason: ChipReconcileRetryReason }> = []
     const alerts: Array<{ msg: string; meta: Record<string, unknown> }> = []
     const db = createMockD1({
       all: (sql) => {
@@ -223,6 +244,9 @@ async function runTests(): Promise<void> {
         throw new Error('HTTP 503 TWSE unavailable')
       },
       sleep: async (ms) => { sleeps.push(ms) },
+      scheduleBackgroundRetry: async (_env, _date, attempt, delay, reason) => {
+        scheduled.push({ attempt, delay, reason })
+      },
       sendAlert: async (_env, _key, _cron, msg, meta) => { alerts.push({ msg, meta }) },
     })
     assert.equal(officialCalls, 3, 'must retry official fetch 3 times')
@@ -230,6 +254,8 @@ async function runTests(): Promise<void> {
     assert.equal(res.status, 'unreconciled')
     assert.equal(res.proceed, true)
     assert.equal(res.alertSent, true)
+    assert.equal(res.delaySeconds, 600, 'Wei Q1(b): official outage must schedule 10m background reconcile retry')
+    assert.deepEqual(scheduled, [{ attempt: 1, delay: 600, reason: 'official_unavailable' }])
     assert.equal(alerts.length, 1, 'official failure must NEVER be silent')
     assert.ok(alerts[0].msg.includes('unreconciled'))
   }
@@ -268,11 +294,17 @@ async function runTests(): Promise<void> {
     const rawMissing = deriveScreenerStrategyRawSignals(prices8272, builtMissing.chips.get('8272'))
     assert.equal(rawMissing.foreignTrustNet5d, null, 'missing active-day institutional chip must mask foreignTrustNet5d as null')
 
-    // Contrast: if 11/18 was suspended (Trading_Volume === 0), 11/18 is masked out and 4 active days still sum cleanly!
+    // Contrast: if 11/18 was suspended (Trading_Volume === 0), stock's own last 5 active sessions are [11/13,11/16,11/17,11/19,11/20]
+    const chipsWith1113: CanonicalScreenerChip[] = [
+      { date: '2026-11-13', stock_id: '8272', name: 'foreign', buy: 10000, sell: 0, source: 'finlab.institutional_investors_trading_summary' },
+      { date: '2026-11-13', stock_id: '8272', name: 'trust', buy: 0, sell: 0, source: 'finlab.institutional_investors_trading_summary' },
+      ...missing1118Chips,
+    ]
     const suspendedVols = dates.map((d) => (d === '2026-11-18' ? 0 : 1_000_000))
     const pricesSuspended = makePrices('8272', dates, suspendedVols)
-    const rawSuspended = deriveScreenerStrategyRawSignals(pricesSuspended, builtMissing.chips.get('8272'))
-    assert.equal(rawSuspended.foreignTrustNet5d, 31505, 'suspended day (volume=0) must be masked without breaking active-day sum')
+    const builtSuspended = buildStockData(pricesSuspended, chipsWith1113)
+    const rawSuspended = deriveScreenerStrategyRawSignals(pricesSuspended, builtSuspended.chips.get('8272'))
+    assert.equal(rawSuspended.foreignTrustNet5d, 41505, 'suspended day (volume=0) uses stock own last 5 active sessions (10000 + 31505 = 41505)')
   }
 
   // ── T5: 9-day Lunar New Year holiday -> tradingDates.slice(-5) still loads all 5 trading sessions (unlike -13d calendar) ──
@@ -423,10 +455,291 @@ async function runTests(): Promise<void> {
     assert.equal(rec.status, 'partial_excluded')
     assert.ok(rec.officialAbsentSymbols.has('8272'))
     assert.ok(rec.excludedSymbols.has('2454'))
-    assert.equal(typeof loadMarketDataFromD1, 'function')
   }
 
-  console.log('✅ chipInstitutionalReconcile.test.ts PASS (7/7 suites)')
+  // ── T8: N2 + N3 orchestrator wiring — background retry refetches FinLab & overwrites receipt; reconcile throw isolated from TWSE/TPEx fallback ──
+  {
+    const kv = createMockKV()
+    const insertedEvents: Array<{ status: string; evidence: Record<string, unknown> }> = []
+    let canonicalFixed = false
+    const db = createMockD1({
+      all: (sql) => {
+        if (sql.includes('FROM stock_prices')) return [{ stock_id: '2330', volume: 1_000_000 }, { stock_id: '2454', volume: 500_000 }]
+        if (sql.includes('FROM canonical_chip_daily')) {
+          return canonicalFixed
+            ? [
+                { stock_id: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 },
+                { stock_id: '2454', foreign_net: 2000, trust_net: 0, dealer_net: 0 },
+              ]
+            : [{ stock_id: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 }]
+        }
+        if (sql.includes('FROM stocks')) return [{ id: 1, symbol: '2330' }, { id: 2, symbol: '2454' }]
+        return []
+      },
+      run: (sql, args) => {
+        if (sql.includes('INSERT INTO observability_events')) {
+          insertedEvents.push({ status: String(args[5]), evidence: JSON.parse(String(args[9] ?? '{}')) })
+        }
+      },
+    })
+    const sentQueueMsgs: any[] = []
+    const env = {
+      DB: db,
+      KV: kv,
+      UPDATE_QUEUE: { send: async (msg: any, opts?: any) => { sentQueueMsgs.push({ msg, opts }) } },
+    } as any
+
+    // Step 1: canonical_mismatch background retry refetches FinLab, syncs canonical, and overwrites receipt to ok
+    let refetchCalled = 0
+    let syncCalled = 0
+    const retryRes = await handleChipReconcileRetryMessage(
+      env,
+      { triggerTime: '2026-11-18', attempt: 1, reconcileReason: 'canonical_mismatch' },
+      {
+        refetchFinLab: async () => {
+          refetchCalled += 1
+          canonicalFixed = true
+          return 'ok'
+        },
+        syncCanonical: async () => { syncCalled += 1 },
+        reconcile: async (e, d, opts) => reconcileDailyInstitutionalChips(e, d, {
+          ...opts,
+          fetchOfficial: async () => [
+            { symbol: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 },
+            { symbol: '2454', foreign_net: 2000, trust_net: 0, dealer_net: 0 },
+          ],
+          sleep: async () => {},
+          sendAlert: async () => {},
+        }),
+      },
+    )
+    assert.equal(refetchCalled, 1, 'canonical_mismatch background retry must trigger FinLab refetch')
+    assert.equal(syncCalled, 1, 'canonical_mismatch background retry must sync canonical mirror')
+    assert.equal(retryRes.status, 'ok', 'recovered background retry must overwrite receipt with status=ok')
+    assert.equal(insertedEvents.at(-1)?.status, 'ok')
+
+    // Step 2: official_unavailable background retry does NOT refetch FinLab, only re-reconciles & overwrites receipt
+    let refetchOfficial = 0
+    const offRes = await handleChipReconcileRetryMessage(
+      env,
+      { triggerTime: '2026-11-18', attempt: 1, reconcileReason: 'official_unavailable' },
+      {
+        refetchFinLab: async () => { refetchOfficial += 1; return 'ok' },
+        syncCanonical: async () => {},
+        reconcile: async (e, d, opts) => reconcileDailyInstitutionalChips(e, d, {
+          ...opts,
+          fetchOfficial: async () => [
+            { symbol: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 },
+            { symbol: '2454', foreign_net: 2000, trust_net: 0, dealer_net: 0 },
+          ],
+          sleep: async () => {},
+          sendAlert: async () => {},
+        }),
+      },
+    )
+    assert.equal(refetchOfficial, 0, 'official_unavailable retry should not unnecessarily re-trigger FinLab')
+    assert.equal(offRes.status, 'ok')
+
+    // Step 3: N3 recordChipReconcileUnhandledFailure alerts, persists unreconciled, and schedules 10m retry
+    const errAlerts: string[] = []
+    await recordChipReconcileUnhandledFailure(env, '2026-11-18', 'd1_timeout', {
+      sendAlert: async (_e, _k, _c, m) => { errAlerts.push(m) },
+    })
+    assert.equal(errAlerts.length, 1)
+    assert.equal(insertedEvents.at(-1)?.status, 'unreconciled')
+    assert.equal(sentQueueMsgs.at(-1)?.msg?.type, 'chip_reconcile_retry')
+    assert.equal(sentQueueMsgs.at(-1)?.opts?.delaySeconds, 600)
+
+    // Step 4: Structural guard on updateOrchestrator.ts (kills M1 & N3 regressions)
+    const orchSrc = readFileSync(new URL('./updateOrchestrator.ts', import.meta.url), 'utf8')
+    assert.ok(orchSrc.includes("if (msg.type === 'chip_reconcile_retry')"), 'queue handler must dispatch chip_reconcile_retry')
+    assert.ok(orchSrc.includes('recordChipReconcileUnhandledFailure'), 'runBulkFetch must isolate reconcile errors from TWSE/TPEx fallback')
+    const waitingGuards = orchSrc.match(/if \(bulkSummary\.startsWith\('source waiting;'\)\)/g) ?? []
+    assert.equal(waitingGuards.length, 2, 'both continueAfterFinLabBackfillWork and source_readiness_retry must honor source waiting;')
+  }
+
+  // ── T9: N4 + N5/Wei Q2(b) + N7 loadMarketDataFromD1 end-to-end integration (kills M2, M3, N2 silent exclude, N4, N5) ──
+  {
+    // 7 market sessions: D1..D7.
+    // - 8272 trades all 7 days, zero institutional trade on D5 (11/18), canonical nets on D3..D7 sum to 31505 (95505-18000+0-2000-44000).
+    // - 4174 (suspended stock): trades D1, D2, D3, NO PRICE ROWS on D4 & D5 (suspended!), resumes D6 & D7.
+    //   Its own last 5 active price sessions are [D1, D2, D3, D6, D7] -> canonical nets [1000, 2000, 3000, 4000, 5000] = 15000!
+    // - 9999 trades all 7 days, flagged in latest receipt's excluded_symbols.
+    const allDates = ['2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20']
+    const makeIntegrationEnv = (receipts: MockRow[], options?: { staleMaxDate?: boolean }) => {
+      const kv = createMockKV()
+      const opsLogs: string[] = []
+      const canonicalAll: MockRow[] = [
+        // 8272: D3=95505, D4=-18000, D5=(absent zero-trade!), D6=-2000, D7=-44000
+        { stock_id: '8272', date: '2026-11-16', market_segment: 'OTC', foreign_net: 95505, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '8272', date: '2026-11-17', market_segment: 'OTC', foreign_net: -18000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '8272', date: '2026-11-19', market_segment: 'OTC', foreign_net: -2000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '8272', date: '2026-11-20', market_segment: 'OTC', foreign_net: -44000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        // 4174: D1=1000, D2=2000, D3=3000, (D4 & D5 suspended), D6=4000, D7=5000 -> own 5d net = 15000!
+        { stock_id: '4174', date: '2026-11-12', market_segment: 'OTC', foreign_net: 1000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '4174', date: '2026-11-13', market_segment: 'OTC', foreign_net: 2000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '4174', date: '2026-11-16', market_segment: 'OTC', foreign_net: 3000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '4174', date: '2026-11-19', market_segment: 'OTC', foreign_net: 4000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '4174', date: '2026-11-20', market_segment: 'OTC', foreign_net: 5000, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        // 9999: present on D5 so D5 has institutional market data even without 8272
+        { stock_id: '9999', date: '2026-11-16', market_segment: 'LISTED', foreign_net: 500, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '9999', date: '2026-11-17', market_segment: 'LISTED', foreign_net: 500, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '9999', date: '2026-11-18', market_segment: 'LISTED', foreign_net: 500, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '9999', date: '2026-11-19', market_segment: 'LISTED', foreign_net: 500, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+        { stock_id: '9999', date: '2026-11-20', market_segment: 'LISTED', foreign_net: 500, trust_net: 0, dealer_net: 0, source: 'finlab.institutional_investors_trading_summary' },
+      ].filter((r) => !(options?.staleMaxDate && r.date === '2026-11-20'))
+
+      const priceRows: MockRow[] = []
+      for (const d of allDates) {
+        priceRows.push({ stock_id: 1, date: d, open: 100, high: 102, low: 99, close: 101, volume: 200_000, avg_price: 100.5 })
+        if (d !== '2026-11-17' && d !== '2026-11-18') {
+          // 4174 has NO price rows on D4 (11/17) & D5 (11/18) — real suspension pattern!
+          priceRows.push({ stock_id: 2, date: d, open: 50, high: 52, low: 49, close: 51, volume: 150_000, avg_price: 50.5 })
+        }
+        priceRows.push({ stock_id: 3, date: d, open: 80, high: 82, low: 79, close: 81, volume: 300_000, avg_price: 80.5 })
+      }
+
+      const db = createMockD1({
+        all: (sql, args) => {
+          if (/WITH RECURSIVE[\s\S]*FROM stock_prices/.test(sql)) {
+            return [...allDates].reverse().map((date) => ({ date }))
+          }
+          if (/FROM stock_prices/.test(sql)) {
+            const [minD, maxD] = args as [string, string]
+            return priceRows.filter((r) => String(r.date) >= minD && String(r.date) <= maxD)
+          }
+          if (/FROM stocks/.test(sql)) {
+            return [
+              { id: 1, symbol: '8272', market: 'OTC', in_current_watchlist: 1 },
+              { id: 2, symbol: '4174', market: 'OTC', in_current_watchlist: 1 },
+              { id: 3, symbol: '9999', market: 'TWSE', in_current_watchlist: 1 },
+            ]
+          }
+          if (/DISTINCT date FROM chip_data/.test(sql) || /FROM chip_data/.test(sql)) return []
+          if (/DISTINCT date FROM canonical_chip_daily/.test(sql)) {
+            const [minD, maxD] = args as [string, string]
+            const ds = [...new Set(canonicalAll.map((r) => String(r.date)))].filter((d) => d >= minD && d <= maxD).sort().reverse()
+            return ds.map((date) => ({ date }))
+          }
+          if (/FROM canonical_chip_daily/.test(sql)) {
+            if (sql.includes('WHERE date IN (')) {
+              const dateSet = new Set(args.filter((a) => /^\d{4}-\d{2}-\d{2}$/.test(String(a))).map(String))
+              const symSet = new Set(args.filter((a) => /^\d{4}$/.test(String(a))).map(String))
+              return canonicalAll.filter((r) => dateSet.has(String(r.date)) && symSet.has(String(r.stock_id)))
+            }
+            const [minD, maxD] = args as [string, string]
+            return canonicalAll.filter((r) => String(r.date) >= minD && String(r.date) <= maxD)
+          }
+          if (/FROM canonical_broker_flow_daily/.test(sql)) return []
+          if (/FROM observability_events/.test(sql)) {
+            const requested = new Set(args.slice(1).map(String))
+            return receipts.filter((r) => requested.has(String(r.date)))
+          }
+          return []
+        },
+        run: (sql, args) => {
+          if (sql.includes('INSERT INTO system_logs')) opsLogs.push(String(args[2] ?? ''))
+        },
+      })
+      return { env: { DB: db, KV: kv } as any, opsLogs }
+    }
+
+    // (a) Verified receipts: 8272 official_absent -> 31505 (kills M2); 9999 partial_excluded -> excluded (kills M3);
+    //     4174 resumed after missing-price-row suspension on D4/D5 -> own 5 active sessions sum to 15000 (verifies N5 / Wei Q2(b))!
+    {
+      const { env } = makeIntegrationEnv([
+        {
+          date: '2026-11-18',
+          status: 'ok',
+          evidence: JSON.stringify({ status: 'ok', attempt: 1, official_absent_symbols: ['8272'], excluded_symbols: [] }),
+        },
+        {
+          date: '2026-11-20',
+          status: 'partial_excluded',
+          evidence: JSON.stringify({ status: 'partial_excluded', attempt: 4, official_absent_symbols: [], excluded_symbols: ['9999'] }),
+        },
+      ])
+      const data = await loadMarketDataFromD1(env, 20, 5, '2026-11-20')
+      assert.ok(data.chipReconcileExcludedSymbols.has('9999'), 'M3: partial_excluded receipt must populate chipReconcileExcludedSymbols')
+      assert.ok(!data.chipReconcileExcludedSymbols.has('8272'))
+      const chip8272_1118 = data.allChips.find((c) => c.stock_id === '8272' && c.date === '2026-11-18' && c.name === 'foreign')
+      assert.equal(chip8272_1118?.source, 'official_absent', 'M2: verified ok receipt must inject source=official_absent')
+
+      const built = buildStockData(data.allPrices, data.allChips)
+      const raw8272 = deriveScreenerStrategyRawSignals(built.prices.get('8272')!, built.chips.get('8272'))
+      assert.equal(raw8272.foreignTrustNet5d, 31505, 'M2: loadMarketDataFromD1 -> buildStockData -> 8272 5d net must be 31505')
+
+      const raw4174 = deriveScreenerStrategyRawSignals(built.prices.get('4174')!, built.chips.get('4174'))
+      assert.equal(raw4174.foreignTrustNet5d, 15000, 'N5/Q2(b): resumed stock 4174 (missing price rows on D4/D5) must sum its own last 5 active sessions (15000), NOT null')
+    }
+
+    // (b) N2: retrying receipt must NOT silently exclude 9999 AND must emit screener alert!
+    {
+      const { env, opsLogs } = makeIntegrationEnv([
+        {
+          date: '2026-11-20',
+          status: 'retrying',
+          evidence: JSON.stringify({ status: 'retrying', attempt: 1, official_absent_symbols: [], excluded_symbols: ['9999'] }),
+        },
+      ])
+      const data = await loadMarketDataFromD1(env, 20, 5, '2026-11-20')
+      assert.equal(data.chipReconcileExcludedSymbols.has('9999'), false, 'N2: retrying receipt must NOT exclude symbols before retries exhaust')
+      assert.ok(opsLogs.some((m) => m.includes('retrying')), 'N2: retrying receipt in screener must emit alert (never silent)')
+    }
+
+    // (c) N4: missing receipt (pre-deploy / unreconciled day) keeps traded-without-row = 0 with source='unverified' (5d net NOT null!)
+    {
+      const { env } = makeIntegrationEnv([])
+      const data = await loadMarketDataFromD1(env, 20, 5, '2026-11-20')
+      const chip8272_1118 = data.allChips.find((c) => c.stock_id === '8272' && c.date === '2026-11-18' && c.name === 'foreign')
+      assert.equal(chip8272_1118?.source, 'unverified', 'N4: unverified/pre-deploy zero-trade day must get source=unverified')
+      const built = buildStockData(data.allPrices, data.allChips)
+      const raw8272 = deriveScreenerStrategyRawSignals(built.prices.get('8272')!, built.chips.get('8272'))
+      assert.equal(raw8272.foreignTrustNet5d, 31505, 'N4: missing receipt must NOT mask 8272 5d net to null')
+    }
+
+    // (d) N4 safety: genuinely stale chip date (zero market institutional rows on maxDate) must NOT fabricate unverified rows!
+    {
+      const { env } = makeIntegrationEnv([], { staleMaxDate: true })
+      const data = await loadMarketDataFromD1(env, 20, 5, '2026-11-20')
+      assert.equal(data.allChips.some((c) => c.date === '2026-11-20'), false, 'stale date with zero market chips must not fabricate unverified rows')
+      assert.equal(data.chipFreshness.stale, true)
+    }
+  }
+
+  // ── T10: N6 passesLayer1TopUpQualityGuard recognizes 'partial_window_institutional_chip' (kills M7) ──
+  {
+    const baseCandidate = {
+      symbol: '2330',
+      score: 48,
+      chip_score: 0,
+      tech_score: 10, // brokenTrend = true (tech < 12)
+      momentum_score: 12,
+      raw_signals: {
+        closeAboveMa20Pct: -0.01,
+        volumeExpansion20: 1.2,
+        rsi14: 55,
+        foreignTrustNet5d: -5000,
+        brokerNetAmount5d: 0,
+        monthlyRevenueYoY: 15,
+        eps: 5,
+        roe: 12,
+      },
+    }
+    const partialGuard = passesLayer1TopUpQualityGuard({
+      ...baseCandidate,
+      chip_evidence: { evidenceStatus: 'partial_window_institutional_chip' },
+    } as any)
+    assert.equal(partialGuard, true, 'N6/M7: partial_window_institutional_chip must be treated as chipUnknown, not unsupportedChip')
+
+    const materializedGuard = passesLayer1TopUpQualityGuard({
+      ...baseCandidate,
+      chip_evidence: { evidenceStatus: 'materialized_institutional_only' },
+    } as any)
+    assert.equal(materializedGuard, false, 'contrast: materialized negative chip with brokenTrend must still be rejected')
+  }
+
+  console.log('✅ chipInstitutionalReconcile.test.ts PASS (10/10 suites)')
 }
 
 runTests().catch((err) => {

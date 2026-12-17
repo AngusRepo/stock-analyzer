@@ -887,7 +887,7 @@ export function passesLayer1TopUpQualityGuard(candidate: StrategyCandidatePoolCa
   )
   const chipUnknown =
     chipEvidenceStatus.startsWith('missing')
-    || chipEvidenceStatus === 'partial_window'
+    || chipEvidenceStatus === 'partial_window_institutional_chip'
     || (foreignTrustNet5d == null && brokerNetAmount5d == null && chip <= 0)
   const unsupportedChip =
     !chipUnknown && (

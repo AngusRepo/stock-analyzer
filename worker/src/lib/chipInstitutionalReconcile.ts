@@ -8,14 +8,14 @@
  * - Zero institutional trade (traded stock absent from BOTH official & canonical): legitimate 0 (`source='official_absent'`).
  * - Suspended / non-traded (no price row or volume <= 0): mask (`not_traded`).
  * - Official has / canonical misses, canonical has extra, or value mismatch:
- *   re-dispatch FinLab with backoff 10 / 20 / 40 min (max 3 attempts). After 3rd attempt,
- *   exclude ONLY those stocks from today's scoring + send operator alert listing stock_id (update does NOT fail).
- * - Official page/proxy unavailable: retry official fetch up to 3 times with backoff; if still unavailable,
- *   send operator alert, mark day `unreconciled`, and proceed (never silent).
+ *   do NOT block the evening chain; alert + enqueue background `chip_reconcile_retry` with backoff 10 / 20 / 40 min
+ *   (max 3 retries, refetching FinLab & overwriting the receipt on success). After 3rd retry exhausts,
+ *   write `partial_excluded` listing ONLY those stocks + alert (update does NOT fail).
+ * - Official page/proxy unavailable: alert + mark `unreconciled` + enqueue background `chip_reconcile_retry`
+ *   at 10 / 20 / 40 min without blocking the evening chain; if official recovers, overwrite receipt for subsequent sessions.
  */
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { dispatchFinLabCompletion } from './finlabCompletionOutbox'
 import { sendOperatorAlertOnce } from './operatorAlert'
 import { writeSystemLog } from './notify'
 
@@ -205,11 +205,41 @@ export function classifyInstitutionalChipReconcile(params: {
   }
 }
 
+export type ChipReconcileRetryReason = 'canonical_mismatch' | 'official_unavailable'
+
 export interface OfficialChipsFetchDeps {
   fetchOfficial?: (date: string) => Promise<OfficialChipSnapshotRow[]>
   sleep?: (ms: number) => Promise<void>
-  dispatchRetry?: (env: Bindings, date: string, delaySeconds: number) => Promise<number>
+  scheduleBackgroundRetry?: (
+    env: Bindings,
+    date: string,
+    attempt: number,
+    delaySeconds: number,
+    reason: ChipReconcileRetryReason,
+  ) => Promise<void>
   sendAlert?: (env: Bindings, dedupKey: string, cron: string, message: string, meta: Record<string, unknown>) => Promise<void>
+  isBackgroundRetry?: boolean
+  retryAttempt?: number
+}
+
+export async function defaultScheduleChipReconcileRetry(
+  env: Bindings,
+  date: string,
+  attempt: number,
+  delaySeconds: number,
+  reason: ChipReconcileRetryReason,
+): Promise<void> {
+  if (!env.UPDATE_QUEUE?.send) {
+    console.warn(`[chip-reconcile] UPDATE_QUEUE unavailable; cannot schedule background retry ${attempt} for ${date}`)
+    return
+  }
+  await env.UPDATE_QUEUE.send({
+    type: 'chip_reconcile_retry',
+    cursor: 0,
+    triggerTime: date,
+    attempt,
+    reconcileReason: reason,
+  }, { delaySeconds } as any)
 }
 
 async function fetchOfficialInstitutionalChipsViaProxy(env: Bindings, date: string): Promise<OfficialChipSnapshotRow[]> {
@@ -311,6 +341,58 @@ async function persistChipReconcileEvent(opsDb: D1Database, outcome: ChipReconci
 }
 
 /**
+ * Record an unexpected exception from reconcileDailyInstitutionalChips without falling into
+ * TWSE/TPEx supplemental fetch (N3): alert, persist `unreconciled`, and queue a 10m background retry.
+ */
+export async function recordChipReconcileUnhandledFailure(
+  env: Bindings,
+  businessDate: string,
+  errorMessage: string,
+  deps: Pick<OfficialChipsFetchDeps, 'scheduleBackgroundRetry' | 'sendAlert'> = {},
+): Promise<void> {
+  const opsDb = databaseForDataDomain(env, 'ops')
+  const sendAlert = deps.sendAlert ?? defaultSendChipReconcileAlert
+  const scheduleBackgroundRetry = deps.scheduleBackgroundRetry ?? defaultScheduleChipReconcileRetry
+  const msg = `chip-reconcile unhandled error for ${businessDate} (${errorMessage}); marking unreconciled, queuing 10m background retry, and proceeding`
+  await sendAlert(
+    env,
+    `cron:alert:chip-reconcile-error:${businessDate}`,
+    'chip-reconcile',
+    msg,
+    { business_date: businessDate, status: 'unreconciled', error: errorMessage },
+  )
+  const outcome: ChipReconcileOutcome = {
+    businessDate,
+    status: 'unreconciled',
+    attempt: 0,
+    proceed: true,
+    delaySeconds: CHIP_RECONCILE_BACKOFF_SECONDS[0],
+    tradedCount: 0,
+    okCount: 0,
+    noInstitutionalTradeCount: 0,
+    notTradedCount: 0,
+    droppedCount: 0,
+    extraCount: 0,
+    valueMismatchCount: 0,
+    officialAbsentSymbols: [],
+    excludedSymbols: [],
+    droppedSymbols: [],
+    extraSymbols: [],
+    valueMismatchSymbols: [],
+    officialSha256: '',
+    canonicalSha256: '',
+    alertSent: true,
+    summary: `chip_reconcile=unreconciled err=${errorMessage}`,
+  }
+  await persistChipReconcileEvent(opsDb, outcome, { unhandled_error: errorMessage, background_retry_scheduled: true })
+  try {
+    await scheduleBackgroundRetry(env, businessDate, 1, CHIP_RECONCILE_BACKOFF_SECONDS[0], 'official_unavailable')
+  } catch (schedErr) {
+    console.warn(`[chip-reconcile] failed to schedule background retry after unhandled error for ${businessDate}:`, schedErr)
+  }
+}
+
+/**
  * Reconcile canonical_chip_daily institutional rows against official TWSE/TPEx pages for `businessDate`.
  */
 export async function reconcileDailyInstitutionalChips(
@@ -323,8 +405,10 @@ export async function reconcileDailyInstitutionalChips(
   const opsDb = databaseForDataDomain(env, 'ops')
   const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)))
   const fetchOfficial = deps.fetchOfficial ?? ((d: string) => fetchOfficialInstitutionalChipsViaProxy(env, d))
-  const dispatchRetry = deps.dispatchRetry ?? dispatchFinLabCompletion
+  const scheduleBackgroundRetry = deps.scheduleBackgroundRetry ?? defaultScheduleChipReconcileRetry
   const sendAlert = deps.sendAlert ?? defaultSendChipReconcileAlert
+  const isBackgroundRetry = Boolean(deps.isBackgroundRetry)
+  const backgroundAttempt = isBackgroundRetry ? Math.max(1, Math.floor(deps.retryAttempt ?? 1)) : 0
 
   // Offline unit-test harnesses without a proxy binding or with OFFICIAL_SUPPLEMENTAL_FETCH_MODE=disabled skip remote reconcile quietly.
   const officialModeDisabled = String(env.OFFICIAL_SUPPLEMENTAL_FETCH_MODE ?? '').trim().toLowerCase() === 'disabled'
@@ -407,19 +491,36 @@ export async function reconcileDailyInstitutionalChips(
       .filter((r) => hasCanonicalInstitutionalRow(r) && isOrdinaryStockSymbol(String(r.stock_id ?? '').trim()))
       .map((r) => String(r.stock_id).trim())
     const canonicalSha256 = await sha256SymbolSet(canonicalPresent)
-    const msg = `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} after ${officialAttempts} attempts (${officialError}); marking day unreconciled and proceeding`
+    const nextRetryAttempt = isBackgroundRetry ? backgroundAttempt + 1 : 1
+    const canScheduleBg = nextRetryAttempt <= CHIP_RECONCILE_MAX_ATTEMPTS
+    const nextDelaySeconds = canScheduleBg ? (CHIP_RECONCILE_BACKOFF_SECONDS[nextRetryAttempt - 1] ?? 2400) : undefined
+    if (canScheduleBg && nextDelaySeconds != null) {
+      await scheduleBackgroundRetry(env, businessDate, nextRetryAttempt, nextDelaySeconds, 'official_unavailable')
+    }
+    const msg = canScheduleBg
+      ? `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} (bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, err=${officialError}); marking unreconciled, scheduling background retry #${nextRetryAttempt} in ${nextDelaySeconds}s, and proceeding`
+      : `chip-reconcile official TWSE/TPEx unavailable for ${businessDate} after all ${CHIP_RECONCILE_MAX_ATTEMPTS} background retries (10/20/40m, err=${officialError}); remaining unreconciled`
     await sendAlert(
       env,
-      `cron:alert:chip-reconcile-unreconciled:${businessDate}`,
+      `cron:alert:chip-reconcile-unreconciled:${businessDate}:bg${backgroundAttempt}`,
       'chip-reconcile',
       msg,
-      { business_date: businessDate, status: 'unreconciled', attempts: officialAttempts, error: officialError },
+      {
+        business_date: businessDate,
+        status: 'unreconciled',
+        attempts: officialAttempts,
+        background_attempt: backgroundAttempt,
+        next_retry_attempt: canScheduleBg ? nextRetryAttempt : null,
+        next_delay_seconds: nextDelaySeconds ?? null,
+        error: officialError,
+      },
     )
     const outcome: ChipReconcileOutcome = {
       businessDate,
       status: 'unreconciled',
-      attempt: officialAttempts,
+      attempt: backgroundAttempt || officialAttempts,
       proceed: true,
+      ...(nextDelaySeconds != null ? { delaySeconds: nextDelaySeconds } : {}),
       tradedCount: tradedSymbols.length,
       okCount: 0,
       noInstitutionalTradeCount: 0,
@@ -435,9 +536,14 @@ export async function reconcileDailyInstitutionalChips(
       officialSha256: '',
       canonicalSha256,
       alertSent: true,
-      summary: `chip_reconcile=unreconciled attempts=${officialAttempts} err=${officialError}`,
+      summary: `chip_reconcile=unreconciled bg_attempt=${backgroundAttempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}${nextDelaySeconds != null ? ` next_retry=${nextRetryAttempt} delay=${nextDelaySeconds}s` : ' exhausted'} err=${officialError}`,
     }
-    await persistChipReconcileEvent(opsDb, outcome, { error: officialError, official_attempts: officialAttempts })
+    await persistChipReconcileEvent(opsDb, outcome, {
+      error: officialError,
+      official_attempts: officialAttempts,
+      background_attempt: backgroundAttempt,
+      next_delay_seconds: nextDelaySeconds ?? null,
+    })
     return outcome
   }
 
@@ -485,18 +591,41 @@ export async function reconcileDailyInstitutionalChips(
     return outcome
   }
 
-  // 4. Mismatch / dropped / extra found -> backoff re-dispatch FinLab up to 3 times; after 3rd attempt exclude ONLY those stocks + alert.
-  const attempt = prevAttempts + 1
+  // 4. Mismatch / dropped / extra found -> background retry 10/20/40m (does NOT block evening chain);
+  //    alert immediately on retrying (never silent), overwrite receipt if FinLab refetch resolves mismatch,
+  //    and mark partial_excluded ONLY after all 3 retries exhaust.
+  const attempt = isBackgroundRetry ? backgroundAttempt + 1 : prevAttempts + 1
   await env.KV.put(kvKey, String(attempt), { expirationTtl: 86400 }).catch(() => {})
 
   if (attempt <= CHIP_RECONCILE_MAX_ATTEMPTS) {
     const delaySeconds = CHIP_RECONCILE_BACKOFF_SECONDS[attempt - 1] ?? 2400
-    await dispatchRetry(env, businessDate, delaySeconds)
+    await scheduleBackgroundRetry(env, businessDate, attempt, delaySeconds, 'canonical_mismatch')
+    const retryMsg =
+      `chip-reconcile mismatch for ${businessDate} (retry=${attempt}/${CHIP_RECONCILE_MAX_ATTEMPTS}, delay=${delaySeconds}s): ` +
+      `scheduling background FinLab refetch + re-reconcile without blocking evening chain; ` +
+      `pending_stock_ids=[${cls.excludedSymbols.slice(0, 20).join(',')}] ` +
+      `(dropped=${cls.droppedSymbols.length}, extra=${cls.extraSymbols.length}, mismatch=${cls.valueMismatchSymbols.length})`
+    await sendAlert(
+      env,
+      `cron:alert:chip-reconcile-retrying:${businessDate}:a${attempt}`,
+      'chip-reconcile',
+      retryMsg,
+      {
+        business_date: businessDate,
+        status: 'retrying',
+        attempt,
+        delay_seconds: delaySeconds,
+        excluded_symbols: cls.excludedSymbols,
+        dropped_symbols: cls.droppedSymbols,
+        extra_symbols: cls.extraSymbols,
+        value_mismatch_symbols: cls.valueMismatchSymbols,
+      },
+    )
     const outcome: ChipReconcileOutcome = {
       businessDate,
       status: 'retrying',
       attempt,
-      proceed: false,
+      proceed: true,
       delaySeconds,
       tradedCount: cls.tradedCount,
       okCount: cls.okSymbols.length,
@@ -512,10 +641,10 @@ export async function reconcileDailyInstitutionalChips(
       valueMismatchSymbols: cls.valueMismatchSymbols,
       officialSha256,
       canonicalSha256,
-      alertSent: false,
+      alertSent: true,
       summary: `chip_reconcile=retrying retry=${attempt}/${CHIP_RECONCILE_MAX_ATTEMPTS} delay=${delaySeconds}s dropped=${cls.droppedSymbols.length} extra=${cls.extraSymbols.length} mismatch=${cls.valueMismatchSymbols.length}`,
     }
-    await persistChipReconcileEvent(opsDb, outcome, { delay_seconds: delaySeconds })
+    await persistChipReconcileEvent(opsDb, outcome, { delay_seconds: delaySeconds, background_retry_scheduled: true })
     return outcome
   }
 
@@ -610,8 +739,8 @@ export async function loadChipReconcileReceipts(
         canonicalSha256: String(parsed.canonical_sha256 ?? ''),
       })
     }
-  } catch {
-    // Graceful when observability_events is absent in minimal test fixtures.
+  } catch (err) {
+    console.warn(`[chip-reconcile] loadChipReconcileReceipts failed for dates=[${uniqueDates.join(',')}]:`, err)
   }
   return out
 }

@@ -2160,16 +2160,20 @@ function deriveStrategyRawSignals(
   const bosBullish = smc?.bullishBos ? 1 : 0
   const liquiditySweepBullish = smc?.bullishLiquiditySweep ? 1 : 0
   const chochBullish = smc?.bullishChoch ? 1 : 0
-  const chipEntries = [...(chipDates?.entries() ?? [])]
+  const sortedChipEntries = [...(chipDates?.entries() ?? [])]
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .slice(-5)
-  const chipRows = chipEntries.map(([, value]) => value)
-  const activeRecentDates = prices.slice(-5).filter((p) => p.Trading_Volume > 0).map((p) => p.date)
-  const institutionalEntries = chipEntries.filter(([, row]) => hasInstitutionalChip(row))
+  const chipRows = sortedChipEntries.slice(-5).map(([, value]) => value)
+  // Wei 2026-12-17 AQ Q2(b): use the stock's OWN last 5 active (volume > 0) price sessions (parity with L3 owner).
+  // Suspended sessions (missing price row or volume <= 0) are masked without collapsing the 5d net after resumption.
+  const activeRecentDates = prices.filter((p) => p.Trading_Volume > 0).slice(-5).map((p) => p.date)
   const hasOverlapWithActive = activeRecentDates.some((d) => chipDates?.has(d))
-  const presentActiveInstitutional = activeRecentDates.filter((d) => hasInstitutionalChip(chipDates?.get(d))).length
+  const institutionalEntries = hasOverlapWithActive
+    ? activeRecentDates
+        .map((d) => [d, chipDates?.get(d)] as const)
+        .filter((entry): entry is [string, ChipDayNet] => hasInstitutionalChip(entry[1]))
+    : sortedChipEntries.slice(-5).filter(([, row]) => hasInstitutionalChip(row))
   const institutionalWindowComplete = institutionalEntries.length > 0
-    && (!hasOverlapWithActive || presentActiveInstitutional >= activeRecentDates.length)
+    && (!hasOverlapWithActive || institutionalEntries.length >= activeRecentDates.length)
   const foreignNet5d = institutionalWindowComplete
     ? institutionalEntries.reduce((sum, [, row]) => sum + (finiteOrNull(row.foreign) ?? 0), 0)
     : null
@@ -3300,20 +3304,21 @@ export function scoreMultiFactor(
       // which lost the count entirely — e.g. [-,+,+,+,+] returned 0 instead of 4.
       // Python backtest_engine.score_multi_factor had this semantics already.
       // See memory/mistake.md M11.
-      const sortedDates = [...chipDates.keys()].sort().slice(-5)
-      const institutionalDates = sortedDates.filter((d) => hasInstitutionalChip(chipDates.get(d)))
-      const activeRecentDates = prices.slice(-5).filter((p) => p.Trading_Volume > 0).map((p) => p.date)
+      // Wei 2026-12-17 AQ Q2(b): use the stock's OWN last 5 active (volume > 0) price sessions (parity with L3 owner).
+      const activeRecentDates = prices.filter((p) => p.Trading_Volume > 0).slice(-5).map((p) => p.date)
       const activeOverlap = activeRecentDates.some((d) => chipDates.has(d))
-      const presentActiveInstitutional = activeRecentDates.filter((d) => hasInstitutionalChip(chipDates.get(d))).length
-      institutionalObservedDays = activeOverlap ? presentActiveInstitutional : institutionalDates.length
-      if (!activeOverlap) institutionalExpectedDays = institutionalDates.length
+      const institutionalDates = activeOverlap
+        ? activeRecentDates.filter((d) => hasInstitutionalChip(chipDates.get(d)))
+        : [...chipDates.keys()].sort().slice(-5).filter((d) => hasInstitutionalChip(chipDates.get(d)))
+      institutionalObservedDays = institutionalDates.length
+      institutionalExpectedDays = activeOverlap ? activeRecentDates.length : institutionalDates.length
 
       if (institutionalDates.length === 0) {
         institutionalStatus = 'missing_institutional_chip'
         chipEvidenceStatus = 'missing_institutional_chip'
         reasons.push('missing_institutional_chip')
       } else {
-        const isPartialWindow = activeOverlap && presentActiveInstitutional < activeRecentDates.length
+        const isPartialWindow = activeOverlap && institutionalDates.length < activeRecentDates.length
         institutionalStatus = isPartialWindow ? 'partial_window' : 'complete'
         if (isPartialWindow) reasons.push('institutional_chip_partial_window')
         let streakBroken = false
@@ -4846,7 +4851,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     hotConcepts, symbolConceptTags, conceptBuzzScore, conceptCrowding, conceptEvidenceBreakdown,
   })) pushFunnelItem(funnelItems, event)
 
-  // ── Step 5: 排序 + 過濾 + 截斷 ──
+  // ── Step 5: 排序 + 過濾 + 去重 ──
   try {
     const riskObservedAt = new Date().toISOString()
     const riskRead = await atomicOverlayCapture.partitioned('external_risk', [...overlayEligibleSymbols], atomicOverlayUniverse,

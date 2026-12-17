@@ -337,6 +337,7 @@ export interface UpdateQueueMsg {
     | 's12_intraday_setup_watch_complete'
     | 'news_batch'
     | 'source_readiness_retry'
+    | 'chip_reconcile_retry'
     | 'finlab_backfill_complete'
     | 'finlab_sequence_refresh'
     | 'strategy_learning_materialize'
@@ -373,6 +374,7 @@ export interface UpdateQueueMsg {
   shardIndex?: number // 多 shard 平行更新時的 shard index
   shardCount?: number // 多 shard 平行更新時的總 shard 數
   attempt?: number    // finalize watchdog retry count
+  reconcileReason?: 'canonical_mismatch' | 'official_unavailable' // #38 background chip reconcile retry reason
   continuationAttempt?: number // durable finalizer continuation retry count
   finalizeStage?: string // indicator finalizer hop: the stage this delivery runs (indicatorFinalizeStages)
   finalizeLeaseOwner?: string // indicator finalizer hop: lease owner that handed this stage off

@@ -37,7 +37,12 @@ CHIP_RECONCILE_EVENT_DOMAIN = "chip_institutional_reconcile_v1"
 
 
 def _fetch_ops_chip_reconcile_row(decision_date: str) -> dict | None:
-    """Read latest chip_institutional_reconcile_v1 receipt from ops observability_events."""
+    """Read latest chip_institutional_reconcile_v1 receipt from ops observability_events.
+
+    Aligned with Worker PR-A (#703 N3): if the latest receipt is `unreconciled`, inspect older rows
+    on the same decision_date so a transient official outage never lifts an active `retrying` /
+    `partial_excluded` exclusion unless an explicit `ok` receipt superseded it.
+    """
     if not (os.environ.get("CF_ACCOUNT_ID") and os.environ.get("CF_API_TOKEN")):
         return None
     try:
@@ -46,23 +51,40 @@ def _fetch_ops_chip_reconcile_row(decision_date: str) -> dict | None:
             "SELECT date, status, evidence "
             "FROM observability_events "
             "WHERE domain = ? AND date = ? "
-            "ORDER BY id DESC LIMIT 1",
+            "ORDER BY id DESC LIMIT 20",
             [CHIP_RECONCILE_EVENT_DOMAIN, decision_date],
         )
         if not rows:
             return None
-        row = rows[0]
-        evidence = row.get("evidence")
-        parsed = json.loads(evidence) if isinstance(evidence, str) and evidence.strip() else (evidence if isinstance(evidence, dict) else {})
-        return {
-            "business_date": parsed.get("business_date") or row.get("date") or decision_date,
-            "status": parsed.get("status") or row.get("status") or "",
-            "attempt": parsed.get("attempt") or 1,
-            "official_absent_symbols": parsed.get("official_absent_symbols") or [],
-            "excluded_symbols": parsed.get("excluded_symbols") or [],
-            "official_sha256": parsed.get("official_sha256") or "",
-            "canonical_sha256": parsed.get("canonical_sha256") or "",
-        }
+
+        def _parse_row(raw_row: dict) -> dict:
+            ev = raw_row.get("evidence")
+            parsed = json.loads(ev) if isinstance(ev, str) and ev.strip() else (ev if isinstance(ev, dict) else {})
+            return {
+                "business_date": parsed.get("business_date") or raw_row.get("date") or decision_date,
+                "status": parsed.get("status") or raw_row.get("status") or "",
+                "attempt": parsed.get("attempt") or 1,
+                "official_absent_symbols": parsed.get("official_absent_symbols") or [],
+                "excluded_symbols": parsed.get("excluded_symbols") or [],
+                "official_sha256": parsed.get("official_sha256") or "",
+                "canonical_sha256": parsed.get("canonical_sha256") or "",
+            }
+
+        latest = _parse_row(rows[0])
+        if latest["status"] == "unreconciled":
+            for older_raw in rows[1:]:
+                older = _parse_row(older_raw)
+                if older["status"] == "ok":
+                    break
+                if older["status"] in ("retrying", "partial_excluded") and older["excluded_symbols"]:
+                    latest = {
+                        **latest,
+                        "status": older["status"],
+                        "excluded_symbols": older["excluded_symbols"],
+                        "official_absent_symbols": latest["official_absent_symbols"] or older["official_absent_symbols"],
+                    }
+                    break
+        return latest
     except Exception as exc:
         logger.warning("[daily-capture-chip-reconcile] ops D1 lookup skipped for %s: %s", decision_date, exc)
         return None

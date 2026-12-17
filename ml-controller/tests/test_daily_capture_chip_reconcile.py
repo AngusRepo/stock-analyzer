@@ -3,6 +3,8 @@ import asyncio
 from copy import deepcopy
 import json
 
+import pytest
+
 from services.daily_capture_sources import (
     _sha256_symbol_set,
     bind_daily_capture_sources,
@@ -250,7 +252,8 @@ def test_reconcile_unreconciled_day_alerts_and_proceeds():
     assert "unreconciled" in alerts[0][1]
 
 
-def test_bind_daily_capture_sources_and_pipeline_exclude_only_flagged_stock(monkeypatch):
+@pytest.mark.parametrize("status", ["partial_excluded", "retrying"])
+def test_bind_daily_capture_sources_and_pipeline_exclude_only_flagged_stock(monkeypatch, status):
     from graphs import daily_pipeline_v2 as graph
     from routers import retrain_trigger
     from services import active8_prep_lifecycle as prep, daily_capture_sources as capture
@@ -264,7 +267,7 @@ def test_bind_daily_capture_sources_and_pipeline_exclude_only_flagged_stock(monk
     monkeypatch.setattr(capture, "_send_chip_reconcile_alert", lambda ctx, msg: alerts.append((ctx, msg)) or True)
     receipt = {
         "business_date": DAY,
-        "status": "partial_excluded",
+        "status": status,
         "official_absent_symbols": [],
         "excluded_symbols": ["3004"],
         "official_sha256": _sha256_symbol_set(["3004"]),
@@ -372,7 +375,8 @@ def test_f1_full_capture_sha256_matches_worker_pr_a_including_non_traded_ordinar
     assert res["alert_sent"] is False
     assert alerts == []
 
-    # Wire check through bind_daily_capture_sources using real sealed bucket_base (kills A6 mutation!)
+    # Wire check through bind_daily_capture_sources: full-capture set ["3004", "9999"] differs from
+    # serving slate ["3004"], locking bind wiring and killing both A6 & R8! (CR r3 S5)
     from routers import retrain_trigger
     monkeypatch.setattr(
         retrain_trigger,
@@ -380,7 +384,12 @@ def test_f1_full_capture_sha256_matches_worker_pr_a_including_non_traded_ordinar
         lambda req: [{"id": 1, "symbol": "3004", "market": "TWSE"}],
     )
     bucket_base, source_base, packet_base = fixture()
-    expected_fixture_sha = _sha256_symbol_set(["3004"])
+    monkeypatch.setattr(
+        capture,
+        "_full_capture_present_ordinary_symbols",
+        lambda *args, **kwargs: ["3004", "9999"],
+    )
+    expected_fixture_sha = _sha256_symbol_set(["3004", "9999"])
     alerts_bind = []
     monkeypatch.setattr(capture, "_send_chip_reconcile_alert", lambda ctx, msg: alerts_bind.append((ctx, msg)) or True)
     bound = bind_daily_capture_sources(
@@ -401,3 +410,71 @@ def test_f1_full_capture_sha256_matches_worker_pr_a_including_non_traded_ordinar
     assert rec_summary["capture_sha256"] == expected_fixture_sha
     assert rec_summary["sha256_mismatch"] is False
     assert alerts_bind == []
+
+
+def test_fetch_ops_chip_reconcile_row_preserves_retrying_exclusion_across_unreconciled_outage(monkeypatch):
+    """Aligned with Worker PR-A (#703 N3): unreconciled over retrying (without intervening ok) keeps exclusion;
+    unreconciled after ok keeps exclusion lifted."""
+    from services import d1_domain_client, daily_capture_sources as capture
+
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("CF_API_TOKEN", "tok")
+
+    retrying_row = {
+        "date": DAY,
+        "status": "retrying",
+        "evidence": json.dumps({
+            "business_date": DAY,
+            "status": "retrying",
+            "attempt": 1,
+            "official_absent_symbols": ["8272"],
+            "excluded_symbols": ["3004"],
+        }),
+    }
+    unreconciled_row = {
+        "date": DAY,
+        "status": "unreconciled",
+        "evidence": json.dumps({
+            "business_date": DAY,
+            "status": "unreconciled",
+            "attempt": 2,
+            "official_absent_symbols": [],
+            "excluded_symbols": [],
+        }),
+    }
+    ok_row = {
+        "date": DAY,
+        "status": "ok",
+        "evidence": json.dumps({
+            "business_date": DAY,
+            "status": "ok",
+            "attempt": 2,
+            "official_absent_symbols": [],
+            "excluded_symbols": [],
+        }),
+    }
+
+    fake_rows: list[dict] = [unreconciled_row, retrying_row]
+
+    class FakeClient:
+        def __init__(self, domain):
+            self.domain = domain
+
+        def query(self, sql, params):
+            return fake_rows
+
+    monkeypatch.setattr(d1_domain_client, "DomainD1Client", FakeClient)
+
+    # Case 1: retrying -> unreconciled (no ok) preserves retrying + excluded_symbols=["3004"]
+    got1 = capture._fetch_ops_chip_reconcile_row(DAY)
+    assert got1 is not None
+    assert got1["status"] == "retrying"
+    assert got1["excluded_symbols"] == ["3004"]
+    assert got1["official_absent_symbols"] == ["8272"]
+
+    # Case 2: retrying -> ok -> unreconciled keeps exclusion lifted (status=unreconciled, excluded=[])
+    fake_rows = [unreconciled_row, ok_row, retrying_row]
+    got2 = capture._fetch_ops_chip_reconcile_row(DAY)
+    assert got2 is not None
+    assert got2["status"] == "unreconciled"
+    assert got2["excluded_symbols"] == []

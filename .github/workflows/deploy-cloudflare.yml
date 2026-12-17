@@ -187,6 +187,22 @@ jobs:
             sleep 10
           done
           echo "worker health reports ${live:-nothing}, expected $GITHUB_SHA"; exit 1
+      # board#736 ③a: trading:risk_config needs no repair under the Worker now live (every KV-owned field in KV).
+      # Here so a Worker-only release passes it too; the controller Verify repeats it through /api/admin/risk-config,
+      # and its rollout refuses to start while the Worker is behind (release_rollout.require_worker_not_behind).
+      # /api/health carries only the boolean (workerHealth.ts, same needsRepair as /api/admin/risk-config, read
+      # uncached). Retries cover transient reads; a true stops the run before Pages and the board, like Verify Worker.
+      - name: Verify Worker risk config
+        if: steps.tip.outputs.current == 'true' && env.WORKER == 'true'
+        run: |
+          set -e
+          for attempt in $(seq 1 6); do
+            flag="$(curl --max-time 20 -fsS -H 'Cache-Control: no-cache' "https://stockvision-worker.angus-solo-dev.workers.dev/api/health?t=${GITHUB_RUN_ID}-rc-${attempt}" | jq -r 'if .provenance.sourceSha == env.GITHUB_SHA then (.riskConfigNeedsRepair | tostring) else "stale" end' || true)"
+            echo "verify-worker-risk-config attempt ${attempt}/6: riskConfigNeedsRepair=${flag:-<empty>}"
+            [ "$flag" = false ] && { echo "risk config needs no repair"; exit 0; }
+            sleep 10
+          done
+          echo "::error::Worker /api/health riskConfigNeedsRepair=${flag:-<empty>} for $GITHUB_SHA; repair trading:risk_config (E-7 runbook) and re-run"; exit 1
       - name: Deploy monitoring Worker
         if: steps.tip.outputs.current == 'true' && steps.monitoring.outcome == 'success' && steps.monitoring.outputs.deploy == 'true'
         env:

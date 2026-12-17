@@ -66,6 +66,21 @@ for (const value of JSON.parse(require('node:fs').readFileSync(0,'utf8')))
 '''
 
 
+def chain_label(start, target):
+    return ('source' if start == 0 else 'P' + str(start)) + '->' + ('source' if target == 0 else 'P' + str(target))
+
+
+def refuse_incomplete_risk_writes(pending, context):
+    """board#736: a trading:risk_config value missing a KV-owned field is never written, forward or rollback
+    (every packet kind of l4_release_packet / l4_policy_activation reaches KV only through this step)."""
+    if str(REPO / 'tools') not in sys.path:
+        sys.path.insert(0, str(REPO / 'tools'))
+    from risk_config_owned_fields import require_complete_risk_config
+    for key, _, to in pending:
+        if key == 'trading:risk_config':
+            require_complete_risk_config(to, context)
+
+
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
@@ -702,6 +717,7 @@ def main():
     current = {key: read(key) for key in active_keys}
     # One adjacent step; a run resumes only after its own first write landed. Anything else is drift.
     start, pending = step_writes(chain, current, target)
+    refuse_incomplete_risk_writes(pending, chain_label(start, target))
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
     from services.d1_domain_client import client_for_domain
     paper = client_for_domain('paper')

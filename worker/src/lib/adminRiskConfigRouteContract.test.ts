@@ -1,5 +1,6 @@
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
-import { RISK_CONFIG_KV_KEY } from './riskConfig'
+import { KV_OWNED_PORTFOLIO_FIELDS, KV_OWNED_POSITION_FIELDS, RISK_CONFIG_KV_KEY } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import type { Bindings } from '../types'
 
 function assert(condition: unknown, message: string): void {
@@ -67,22 +68,44 @@ void (async () => {
     assert(!kv.store.has(RISK_CONFIG_KV_KEY), 'unconfirmed write must not write trading:risk_config')
   }
 
+  const confirmedWrite = () => adminConfigCoreRoutes.request('/api/admin/risk-config/push-defaults', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer service-token', 'Content-Type': 'application/json', 'X-Confirm-Risk-Config': 'true' },
+    body: JSON.stringify({ dry_run: false }),
+  }, env)
+
+  // board#736 write guard: a seed that would lack a KV-owned field (no program default) is refused, KV untouched.
   {
-    const res = await adminConfigCoreRoutes.request('/api/admin/risk-config/push-defaults', {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer service-token',
-        'Content-Type': 'application/json',
-        'X-Confirm-Risk-Config': 'true',
-      },
-      body: JSON.stringify({ dry_run: false }),
-    }, env)
+    const res = await confirmedWrite()
+    assert(res.status === 409, 'seeding an empty trading:risk_config must be refused (KV-owned fields have no default)')
+    const body = await res.json() as any
+    assert(/^risk_config_write_refused_missing_kv_owned:/.test(body.detail) && body.production_effect === false, String(body.detail))
+    assert(!kv.store.has(RISK_CONFIG_KV_KEY), 'refused write must not write trading:risk_config')
+  }
+  for (const [section, fields] of [['portfolio', KV_OWNED_PORTFOLIO_FIELDS], ['position', KV_OWNED_POSITION_FIELDS]] as const) {
+    for (const key of fields) {
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete raw[section][key]; delete raw.system
+      const before = JSON.stringify(raw)
+      kv.store.set(RISK_CONFIG_KV_KEY, before)
+      const res = await confirmedWrite()
+      const body = await res.json() as any
+      assert(res.status === 409 && String(body.detail).includes(`${section}.${key}`), `${section}.${key}: ${res.status} ${body.detail}`)
+      assert(kv.store.get(RISK_CONFIG_KV_KEY) === before, `${section}.${key}: refused write must leave KV unchanged`)
+    }
+  }
+
+  {
+    // Every KV-owned field present, a defaulted section absent: the seed fills it and writes.
+    const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete raw.system
+    kv.store.set(RISK_CONFIG_KV_KEY, JSON.stringify(raw))
+    const res = await confirmedWrite()
     assert(res.status === 200, 'confirmed risk-config write should succeed')
     const body = await res.json() as any
     const stored = JSON.parse(kv.store.get(RISK_CONFIG_KV_KEY)!)
     assert(body.mode === 'persisted', 'confirmed write should persist missing config')
     assert(body.written === true, 'confirmed write should report written=true')
     assert(stored.system.killSwitch === false, 'default risk config seed should set explicit killSwitch=false')
+    assert(JSON.stringify(stored.portfolio.factorPacketPolicy) === JSON.stringify(RISK_CONFIG_FIXTURE.portfolio.factorPacketPolicy), 'KV-owned values kept')
   }
 
   console.log('adminRiskConfigRouteContract.test.ts passed')

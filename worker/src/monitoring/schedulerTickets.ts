@@ -146,8 +146,11 @@ export function parseKvDriftSummary(text: string) {
   const [kvPart, storedPart = ''] = text.replace(/^Error:\s*/, '').split(' | ')
   const keys = [...kvPart.matchAll(/(\S+)=(match|drift|missing|invalid)(?::[0-9a-f]{12})?/g)].map((match) => ({ key: match[1], status: match[2] }))
   const storedFailed = /\bstored_risk_v2_drift\b.*?\bfailed=(\d+)/.exec(storedPart)?.[1]
+  // board#736 ③b: third segment, the trading:risk_config ownership audit (fields from default / KV-owned missing).
+  const ownership = /\| risk_config_ownership(_error| failed| ok)\b/.exec(text)?.[1]
   return {
     keys,
+    risk_config_ownership: ownership == null ? null : ownership === ' ok' ? 'ok' as const : 'failed' as const,
     stored_risk_v2: storedPart.startsWith('stored_risk_v2_drift_error') ? 'error' : storedFailed == null ? null : Number(storedFailed) === 0 ? 'match' : 'drift',
     stored_risk_v2_failed: storedFailed == null ? null : Number(storedFailed),
     summary: withoutDigests(text).slice(0, 500),
@@ -170,10 +173,12 @@ export async function kvDriftReport(env: MonitoringEnv, nowMs: number) {
       business_date: ticket.business_date, status: ticket.status, completed_at: ticket.completed_at, updated_at: ticket.updated_at,
       // An unsettled ticket has no verdict yet; a finished one with no parsable keys is unknown, not a match.
       drift: ticket.status === 'running' || ticket.status === 'triggered' || ticket.status === 'accepted' || ticket.status === 'queued' ? null
-        : parsed.keys.length ? drifted.length > 0 || parsed.stored_risk_v2 === 'drift' || parsed.stored_risk_v2 === 'error' : null,
+        : parsed.keys.length ? drifted.length > 0 || parsed.stored_risk_v2 === 'drift' || parsed.stored_risk_v2 === 'error'
+          || parsed.risk_config_ownership === 'failed' : null,
       drifted_keys: drifted.join(','),
       ...Object.fromEntries(parsed.keys.map((key) => [key.key, key.status])),
-      stored_risk_v2: parsed.stored_risk_v2, stored_risk_v2_failed: parsed.stored_risk_v2_failed, summary: parsed.summary,
+      stored_risk_v2: parsed.stored_risk_v2, stored_risk_v2_failed: parsed.stored_risk_v2_failed,
+      risk_config_ownership: parsed.risk_config_ownership, summary: parsed.summary,
     }
   })
   return { job_id: KV_DRIFT_JOB_ID, since, days: KV_DRIFT_DAYS, latest: rows[0] ?? null, rows }

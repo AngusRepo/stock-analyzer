@@ -8,6 +8,7 @@ import { withR33LossGuard } from './r33LossGuard.testSupport'
 import { buildDailyMarketRiskPacket, riskPacketChecksum } from './dailyMarketRiskPacket'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { KV_OWNED_PORTFOLIO_FIXTURE } from './riskConfig.testSupport'
 // 2026-10-07 canonical inputs and the trading:config / trading:risk_config readback of that day,
 // copied from the dynamic-risk P9 audit so the test runs on any machine and on CI.
 const fixtures=new URL('../../test-fixtures/daily-market-risk/',import.meta.url)
@@ -16,6 +17,9 @@ const policy=JSON.parse(fs.readFileSync(new URL('policy-source-readback.json',fi
 // The 10/07 readback predates the KV swing exit fields (the ORL exit then kept -8%/20 in code);
 // the Worker now requires them in every mode.
 policy['trading:config']=withR33LossGuard(withSwingExit(policy['trading:config']))
+// The 10/07 readback also predates the #256 KV-owned portfolio fields (board#736: no program default), which
+// prod KV holds since 12/16 with these values.
+policy['trading:risk_config']={...policy['trading:risk_config'],portfolio:{...policy['trading:risk_config'].portfolio,...structuredClone(KV_OWNED_PORTFOLIO_FIXTURE)}}
 // The 10-07 readback predates policy v2. NEW-H1f retires v1, so lift it to v2 with the same allocator values
 // (the v1 packet read them from alphaFramework.allocation and its code defaults) and the circuit scales v2 requires.
 {const tc=policy['trading:config'],old=tc.l4Distribution.constraints

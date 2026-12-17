@@ -3,11 +3,11 @@ import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { fixtureQuality } from './riskProtocol.testSupport'
 import { storedRiskV2Drift, storedRiskV2FromQuality } from './marketRiskStressV2'
 import { runStoredRiskV2DriftCheck } from './marketRiskMaterialization'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { canonicalRiskJson, riskPacketChecksum } from './riskPacketCodec'
 
 // A stored v2 row must equal a recompute of its quality receipt under the KV policy echoed in it.
-const portfolio = DEFAULT_RISK_CONFIG.portfolio
+const portfolio = RISK_CONFIG_FIXTURE.portfolio
 const altPortfolio = { ...portfolio, riskLevelThresholds: { ...portfolio.riskLevelThresholds, storedV2: [1, 2, 3, 4] as [number, number, number, number] } }
 const inputs = { vix: 22, twiiVol20: 19, twiiBias: -4, foreignConsecutiveSell: -2, foreignNet5d: -10, marginRatio: 3.75, adlTrend: 'down', bullAlignmentPct: 25 }
 

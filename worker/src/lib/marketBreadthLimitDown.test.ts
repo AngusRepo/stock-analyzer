@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { test } from 'node:test'
 import { calcMarketRisk } from './marketRisk'
 import { isTwEquityLimitDownClose } from './twEquityMarketContract'
@@ -65,10 +66,10 @@ test('market risk carries same-day limit-down count and fraction from market_bre
     },
   } as unknown as D1Database)
   try {
-    const risk = await calcMarketRisk(breadth(18), undefined, undefined, target)
+    const risk = await calcMarketRisk(breadth(18), undefined, undefined, target, RISK_CONFIG_FIXTURE.portfolio.riskLevelThresholds.storedV1)
     assert.equal(risk.limitDownCount, 18)
     assert.equal(risk.limitDownPct, 0.009)
-    const missing = await calcMarketRisk(breadth(null), undefined, undefined, target)
+    const missing = await calcMarketRisk(breadth(null), undefined, undefined, target, RISK_CONFIG_FIXTURE.portfolio.riskLevelThresholds.storedV1)
     assert.equal(missing.limitDownCount, null)
     assert.equal(missing.limitDownPct, null)
   } finally { globalThis.fetch = realFetch }

@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
-import { buildMarketRegimeFactorPacket, factorPacketBandScore, factorPacketBandWarn, validFactorPacketPolicy } from './marketRegimeFactorPacket'
-import { DEFAULT_RISK_CONFIG, getRiskConfig } from './riskConfig'
+import { buildMarketRegimeFactorPacket as buildPacket, factorPacketBandScore, factorPacketBandWarn, validFactorPacketPolicy } from './marketRegimeFactorPacket'
+import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
+
+// The builder has no program policy (board#736): every call passes the KV cuts and bands, here the KV fixture's.
+const buildMarketRegimeFactorPacket = (db: any, row: any, state: any,
+  thresholds: readonly number[] = RISK_CONFIG_FIXTURE.portfolio.riskLevelThresholds.factorPacket,
+  policy: unknown = RISK_CONFIG_FIXTURE.portfolio.factorPacketPolicy) => buildPacket(db, row, state, thresholds, policy)
 
 // The packet is point-in-time: building it must not touch the network, so a rebuild reproduces the original.
 // Moving the bands to KV changes no score: the KV defaults reproduce the hardcoded expressions they replace on a
 // dense grid. Exception, decided separately: chips is the sign rule (<0 -> 85, >0 -> 20, else 40; warn <0), not
 // HEAD's net-flow bands (< -250 -> 85, < -80 -> 65, > 120 -> 20; warn < -80).
 {
-  const P = DEFAULT_RISK_CONFIG.portfolio.factorPacketPolicy
+  const P = RISK_CONFIG_FIXTURE.portfolio.factorPacketPolicy
   const old = {
     priceTrend: (v: number) => [v <= -6 ? 85 : v <= -3 ? 65 : v >= 3 ? 20 : 40, v <= -3],
     businessCycle: (v: number) => [v <= 16 ? 85 : v <= 22 ? 62 : v <= 31 ? 38 : v <= 37 ? 55 : 72, false],
@@ -41,13 +47,13 @@ import { DEFAULT_RISK_CONFIG, getRiskConfig } from './riskConfig'
   assert.equal(bad(p => { p.evidenceStanceScores.bearish = -1 }), false)
   assert.equal(bad(p => { p.priceTrend = null }), false)
 }
-// KV merge: a partial policy keeps the other defaults; a wrong-typed one is kept so the builder refuses it.
+// KV owns the policy whole (board#736): a partial one is never filled from a program value, so the builder
+// refuses it and market risk is unavailable (the other KV-owned fields are missing too).
 void (async () => {
   const partial = await getRiskConfig({ get: async () => ({ portfolio: { factorPacketPolicy: { weights: { chips: 0.10, leverage: 0.20 } } } }) } as any)
-  assert.equal(partial.portfolio.factorPacketPolicy.weights.chips, 0.10)
-  assert.equal(partial.portfolio.factorPacketPolicy.weights.price_trend, 0.20)
-  assert.deepEqual(partial.portfolio.factorPacketPolicy.chips, DEFAULT_RISK_CONFIG.portfolio.factorPacketPolicy.chips)
-  assert.equal(validFactorPacketPolicy(partial.portfolio.factorPacketPolicy), true)
+  assert.deepEqual(partial.portfolio.factorPacketPolicy, { weights: { chips: 0.10, leverage: 0.20 } })
+  assert.equal(validFactorPacketPolicy(partial.portfolio.factorPacketPolicy), false)
+  assert.equal(riskConfigUnavailable(partial), true)
   const wrong = await getRiskConfig({ get: async () => ({ portfolio: { factorPacketPolicy: [1] } }) } as any)
   assert.equal(validFactorPacketPolicy(wrong.portfolio.factorPacketPolicy), false)
 })().catch(error => { console.error(error); process.exit(1) })
@@ -87,7 +93,7 @@ void (async () => {
     assert.equal(chips(none).score, 45); assert.equal(chips(none).status, 'missing')
     await assert.rejects(buildMarketRegimeFactorPacket(db, row, regimeState, undefined, 'cuts'), /factor_packet_policy_invalid/)
     // A KV policy drives the bands: chips sell scores 99 instead of 85 -> contribution +2.1.
-    const custom = structuredClone(DEFAULT_RISK_CONFIG.portfolio.factorPacketPolicy)
+    const custom = structuredClone(RISK_CONFIG_FIXTURE.portfolio.factorPacketPolicy)
     custom.chips.bands[0].score = 99
     const customPacket = await buildMarketRegimeFactorPacket(db, row, regimeState, undefined, custom)
     assert.equal(chips(customPacket).score, 99); assert.equal(chips(customPacket).contribution, 14.9)

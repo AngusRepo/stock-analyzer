@@ -587,7 +587,7 @@ const FORMATTERS: Record<string, Formatter> = {
     let storedBad = Boolean(stored?.[1])
     if (stored?.[1]) storedPart = '已存風控 v2 漂移檢查失敗'
     else if (stored) {
-      const s = parse(stored[2])
+      const s = parse(stored[2].split(' | ')[0])
       // failed>0 時 task 會 throw 記成 error（adminTriggerWorkerDomainTasks），標題不能講完成
       storedBad = Number(s.map.get('failed') ?? 0) > 0
       storedPart = clause(
@@ -597,7 +597,11 @@ const FORMATTERS: Record<string, Formatter> = {
         s.map.has('skipped_pre_v2') && `略過 v2 前 ${n(s.map.get('skipped_pre_v2'))} 筆`,
       )
     }
-    return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
+    // board#736 ③b: risk_config 欄位歸屬檢查（packet config_fields_from_default 非空、KV-owned 欄位缺或無效）
+    const ownership = /risk_config_ownership(_error| failed| ok)/.exec(p.raw)
+    const ownershipBad = Boolean(ownership && ownership[1] !== ' ok')
+    const ownershipPart = ownership ? ownershipBad ? '風控設定欄位歸屬檢查失敗（有欄位取自程式預設或 KV 缺欄位）' : '風控設定欄位皆由 KV 提供' : undefined
+    return join(bad.length ? 'KV 設定比對發現漂移' : storedBad || ownershipBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart, ownershipPart)
   },
 
   'paper-or-range-audit': (p) => {

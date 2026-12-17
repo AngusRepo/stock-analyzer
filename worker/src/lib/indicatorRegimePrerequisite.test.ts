@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { prepareIndicatorRegime } from './indicatorRegimePrerequisite'
 import { recomputeDailyMarketRisk } from './marketRiskMaterialization'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 
 async function main() {
   const date = '2026-10-06'
@@ -32,7 +32,7 @@ async function main() {
   const frozen = JSON.parse(fs.readFileSync(new URL('../../test-fixtures/daily-market-risk/readonly-sources.json', import.meta.url), 'utf8'))
   const f = l4NativeFixture(), nativeMarket = f.env.MARKET_DB, originalFetch = globalThis.fetch
   // recomputeDailyMarketRisk fails closed without a readable trading:risk_config.
-  f.kvs.set('trading:risk_config', JSON.stringify(DEFAULT_RISK_CONFIG))
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   try {
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input)

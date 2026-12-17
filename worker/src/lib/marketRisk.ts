@@ -17,7 +17,6 @@
  *   black  86+   → 極端風險，保留現金
  */
 
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import { parseTwseOfficialDate, parseTwseOfficialNumber } from './twseOfficialParse'
 import { scoreToRiskLevel, validRiskLevelThresholds } from './marketRiskStressV2'
 
@@ -399,11 +398,11 @@ export function calcRiskScore(data: Omit<MarketRiskResult, 'riskScore' | 'riskLe
 // ── 主函式：計算今日大盤風險 ──────────────────────────────────────────────────
 export async function calcMarketRisk(
   db: D1Database,
-  controllerUrl?: string,
-  controllerSecret?: string,
-  runDate?: string,
-  // v1 cuts come from trading:risk_config.portfolio.riskLevelThresholds.storedV1 (single owner).
-  levelThresholds: readonly number[] = DEFAULT_RISK_CONFIG.portfolio.riskLevelThresholds.storedV1,
+  controllerUrl: string | undefined,
+  controllerSecret: string | undefined,
+  runDate: string | undefined,
+  // v1 cuts come from trading:risk_config.portfolio.riskLevelThresholds.storedV1 (single owner, no program default).
+  levelThresholds: readonly number[],
 ): Promise<MarketRiskResult> {
   if (!validRiskLevelThresholds(levelThresholds)) throw new Error('market_risk_level_thresholds_invalid')
   const today = runDate || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)

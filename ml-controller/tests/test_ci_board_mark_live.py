@@ -372,7 +372,7 @@ def test_workflow_verify_steps_export_live_sha_cache_bust_and_curl_max_time():
         for line in (step.get("run") or "").splitlines()
         if "curl " in line
     ]
-    assert len(curl_lines) == 5
+    assert len(curl_lines) == 6  # + Verify Worker risk config (board#736)
     for step_name, line in curl_lines:
         assert "--max-time 20" in line, f"{step_name} curl missing --max-time 20: {line}"
 

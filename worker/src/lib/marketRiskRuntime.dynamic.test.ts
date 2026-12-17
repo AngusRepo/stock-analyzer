@@ -4,10 +4,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { buildCanonicalMarketRiskContext as originalBuild } from './marketRiskRuntime'
 import { normalizeRiskConfig } from './riskConfig'
+import { KV_OWNED_PORTFOLIO_FIXTURE } from './riskConfig.testSupport'
 const source=JSON.parse(fs.readFileSync(new URL('../../test-fixtures/daily-market-risk/risk-canonical-inputs.json', import.meta.url),'utf8'))
 const state=JSON.parse(source.hmm[0].state_json)
+// The fixture's risk_config predates the #256 KV-owned portfolio fields (board#736): provide prod's KV values.
 const base:any={marketRiskRows:source.market_risk,factorPacket:source.factors[0],breadth:{...source.breadth[0],advance_ratio:.6,bull_alignment_pct:60},regimeState:state,
- policy:normalizeRiskConfig(source.risk_config).portfolio,expectedSession:'2026-10-06'}
+ policy:normalizeRiskConfig({...source.risk_config,portfolio:{...source.risk_config.portfolio,...KV_OWNED_PORTFOLIO_FIXTURE}}).portfolio,expectedSession:'2026-10-06'}
 const risk=(patch:any={})=>buildCanonicalMarketRiskContext({...base,...patch})
 assert.equal(risk().level,'yellow');assert.equal(risk().targetExposureCap,.68)
 assert(risk().reasons.includes('volatile_direction_confirmed_no_stress'))

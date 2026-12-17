@@ -55,7 +55,7 @@ import { adminOptunaRoutes } from './routes/adminOptunaRoutes'
 import { finlabExecutionLoopRoutes } from './routes/finlabExecutionLoopRoutes'
 import { buildAdminTriggerTaskMap } from './lib/adminTriggerTaskMap'
 import { createAdminTriggerRoutes } from './routes/adminTriggerRoutes'
-import { buildWorkerHealthPayload } from './lib/runtimeVersion'
+import { buildWorkerHealthResponse } from './lib/workerHealth'
 import { stocks } from './routes/stocks'
 import { market, llm, watchlist, alerts, news, ml, notifications, system, recommendations, chat } from './routes/other'
 import { paper } from './routes/paper'
@@ -173,7 +173,7 @@ app.route('/',                    researchValidationRoutes)
 app.route('/',                    adminOptunaRoutes)
 app.route('/',                    finlabExecutionLoopRoutes)
 app.route('/',                    adminTriggerRoutes)
-app.get('/api/health', (c) => c.json(buildWorkerHealthPayload(c.env.CF_VERSION_METADATA)))
+app.get('/api/health', async (c) => c.json(await buildWorkerHealthResponse(c.env)))
 // Every entrypoint runs inside the observability request scope (env + scheduler ticket), so helpers
 // called without env (logSchedulerRunResult) still alert and record chain stage state.
 export default {

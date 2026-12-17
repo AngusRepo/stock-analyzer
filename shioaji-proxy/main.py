@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 import sys
 from pydantic import BaseModel
 
@@ -40,6 +40,11 @@ PERSON_ID  = os.environ.get("SHIOAJI_PERSON_ID", "")
 ACCOUNT_ID = os.environ.get("SHIOAJI_ACCOUNT_ID", "")
 SERVICE_TOKEN = os.environ.get("PROXY_SERVICE_TOKEN", "")  # Worker 驗證用
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
+IS_CLOUD_RUNTIME = bool(
+    os.environ.get("K_SERVICE")
+    or os.environ.get("K_REVISION")
+    or os.environ.get("CLOUD_RUN_JOB")
+)
 STOP_BREACH_WEBHOOK_URL = os.environ.get("STOP_BREACH_WEBHOOK_URL", "").strip()
 STOP_BREACH_WEBHOOK_TOKEN = os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", SERVICE_TOKEN).strip()
 
@@ -2457,19 +2462,48 @@ async def lifespan(app: FastAPI):
     log_phase("shutdown_done")
 
 
-app = FastAPI(title="Shioaji Quote Proxy", version="1.0.0", lifespan=lifespan)
+_EXPOSE_API_DOCS = ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
+app = FastAPI(
+    title="Shioaji Quote Proxy",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _EXPOSE_API_DOCS else None,
+    redoc_url="/redoc" if _EXPOSE_API_DOCS else None,
+    openapi_url="/openapi.json" if _EXPOSE_API_DOCS else None,
+)
 
 
 # ── Auth Middleware ──────────────────────────────────────────────────────────
 def verify_token(authorization: str | None):
     if not SERVICE_TOKEN:
-        if ENVIRONMENT == "production":
+        if ENVIRONMENT == "production" or IS_CLOUD_RUNTIME:
             raise HTTPException(500, "PROXY_SERVICE_TOKEN not configured")
         return  # 未設定 token → 不驗證（開發模式）
-    if not authorization or not authorization.startswith("Bearer "):
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Unauthorized")
-    if not hmac.compare_digest(authorization[7:].encode("utf-8"), SERVICE_TOKEN.encode("utf-8")):
+    if not hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    ):
         raise HTTPException(401, "Invalid token")
+
+
+def require_service_token(authorization: str | None = Header(default=None)) -> None:
+    verify_token(authorization)
+
+
+def _is_authorized_health_request(authorization: str | None) -> bool:
+    if not SERVICE_TOKEN:
+        return ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    )
+
+
+protected_router = APIRouter(dependencies=[Depends(require_service_token)])
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
@@ -2500,7 +2534,19 @@ def orderbook_recovery_health_summary() -> dict:
 
 
 @app.get("/health")
-def health():
+def health(authorization: str | None = Header(default=None)):
+    status_value = (
+        "poisoned" if _process_poisoned
+        else "disconnected" if not connected
+        else "reconnecting" if not _quote_session_up
+        else "ok"
+    )
+    if not _is_authorized_health_request(authorization):
+        return {
+            "status": status_value,
+            "service": "shioaji-proxy",
+            "ok": status_value == "ok",
+        }
     orderbook_health = orderbook_health_summary()
     market_hours = is_market_hours()
     watchdog_alive = bool(_watchdog_thread and _watchdog_thread.is_alive())
@@ -2523,12 +2569,9 @@ def health():
         )
     )
     return {
-        "status": (
-            "poisoned" if _process_poisoned
-            else "disconnected" if not connected
-            else "reconnecting" if not _quote_session_up
-            else "ok"
-        ),
+        "status": status_value,
+        "service": "shioaji-proxy",
+        "ok": status_value == "ok",
         "connected": connected,
         "quote_session_up": _quote_session_up,
         "quote_session_event_code": _quote_session_event_code,
@@ -2580,7 +2623,7 @@ def _quote_miss_diagnostics(symbol: str) -> dict:
     }
 
 
-@app.get("/quote/{symbol}")
+@protected_router.get("/quote/{symbol}")
 def quote(symbol: str, authorization: str | None = Header(default=None)):
     """單支 execution 報價；只讀 streaming tick cache。"""
     verify_token(authorization)
@@ -2623,7 +2666,7 @@ class StopBreachRequest(BaseModel):
 
 
 
-@app.post("/quotes")
+@protected_router.post("/quotes")
 def batch_quotes(req: BatchRequest, authorization: str | None = Header(default=None)):
     """批次 execution 報價；只讀 streaming tick cache。"""
     verify_token(authorization)
@@ -2651,7 +2694,7 @@ def batch_quotes(req: BatchRequest, authorization: str | None = Header(default=N
     }
 
 
-@app.post("/display-quotes")
+@protected_router.post("/display-quotes")
 def display_quotes(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Display only: no SDK calls, subscriptions, recovery or executable order book."""
     verify_token(authorization)
@@ -2679,12 +2722,12 @@ def display_quotes(req: BatchRequest, authorization: str | None = Header(default
     }
 
 
-@app.post("/snapshots")
+@protected_router.post("/snapshots")
 def batch_snapshots(req: BatchRequest, authorization: str | None = Header(default=None)):
     """相容 alias；execution snapshot 同樣只讀 streaming tick cache。"""
     return batch_quotes(req, authorization)
 
-@app.post("/execution/stop-watches")
+@protected_router.post("/execution/stop-watches")
 def register_stop_watches(req: StopWatchRequest, authorization: str | None = Header(default=None)):
     """Register position stops evaluated synchronously inside the Tick callback.
 
@@ -2726,7 +2769,7 @@ def register_stop_watches(req: StopWatchRequest, authorization: str | None = Hea
     }
 
 
-@app.post("/execution/stop-breaches")
+@protected_router.post("/execution/stop-breaches")
 def read_stop_breaches(req: StopBreachRequest, authorization: str | None = Header(default=None)):
     """Return latched breaches without consuming them; Worker D1 is the durable owner."""
     verify_token(authorization)
@@ -2747,7 +2790,7 @@ def read_stop_breaches(req: StopBreachRequest, authorization: str | None = Heade
 
 
 
-@app.get("/snapshot/{symbol}")
+@protected_router.get("/snapshot/{symbol}")
 def snapshot_endpoint(symbol: str, authorization: str | None = Header(default=None)):
     """強制用 snapshot API 取最新值（繞過 tick cache）"""
     verify_token(authorization)
@@ -2758,7 +2801,7 @@ def snapshot_endpoint(symbol: str, authorization: str | None = Header(default=No
     raise HTTPException(404, f"No snapshot for {symbol}")
 
 
-@app.get("/kbars/{symbol}")
+@protected_router.get("/kbars/{symbol}")
 def kbars_endpoint(
     symbol: str,
     start: str | None = None,
@@ -2804,7 +2847,7 @@ def kbars_endpoint(
 
 
 # ── F4: Trend endpoint（買入二次確認用）────────────────────────────────────
-@app.get("/trend/{symbol}")
+@protected_router.get("/trend/{symbol}")
 def trend(symbol: str, minutes: int = 5, authorization: str | None = Header(default=None)):
     """回傳近 N 分鐘價格趨勢（slope + prices），用於買入二次確認。"""
     verify_token(authorization)
@@ -2837,7 +2880,7 @@ def trend(symbol: str, minutes: int = 5, authorization: str | None = Header(defa
 _market_risk_cache: dict = {}
 _market_risk_ts: float = 0
 
-@app.get("/market-risk")
+@protected_router.get("/market-risk")
 def market_risk(authorization: str | None = Header(default=None)):
     """
     Execution-safe market risk. Reads a subscribed ETF proxy tick only and
@@ -3120,7 +3163,7 @@ def _orderbook_payload(
         return 500, _orderbook_diagnostic(symbol, "error", message=str(e), lot_type=lot_type)
 
 
-@app.get("/orderbook/{symbol}")
+@protected_router.get("/orderbook/{symbol}")
 def orderbook(symbol: str, lot_type: str = "board_lot", authorization: str | None = Header(default=None)):
     """Return latest streaming BidAsk L5 depth and derived orderbook features."""
     verify_token(authorization)
@@ -3130,7 +3173,7 @@ def orderbook(symbol: str, lot_type: str = "board_lot", authorization: str | Non
     return payload
 
 
-@app.post("/orderbooks")
+@protected_router.post("/orderbooks")
 def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Batch orderbook endpoint used by Worker execution and S12 realtime checks."""
     verify_token(authorization)
@@ -3209,7 +3252,7 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
 
 # ── TWSE/TPEX Chips Proxy（CF Workers IP 被擋，透過 GCP proxy）────────────────
 
-@app.post("/orderbook/watchlist")
+@protected_router.post("/orderbook/watchlist")
 def orderbook_watchlist(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Prewarm BidAsk subscriptions for symbols that may need executable quotes."""
     verify_token(authorization)
@@ -3248,7 +3291,7 @@ def _validated_chips_date(value: str) -> str:
     return value
 
 
-@app.post("/twse-chips")
+@protected_router.post("/twse-chips")
 async def twse_chips(req: ChipsRequest, authorization: str | None = Header(default=None)):
     """Proxy TWSE institutional trading data (T86) for CF Workers"""
     verify_token(authorization)
@@ -3305,7 +3348,7 @@ async def twse_chips(req: ChipsRequest, authorization: str | None = Header(defau
     return {"chips": chips, "margins": margins, "date": req.date}
 
 
-@app.post("/tpex-chips")
+@protected_router.post("/tpex-chips")
 async def tpex_chips(req: ChipsRequest, authorization: str | None = Header(default=None)):
     """Proxy TPEX institutional trading data for CF Workers (TPEX blocks CF IPs)"""
     verify_token(authorization)
@@ -3366,6 +3409,9 @@ async def tpex_chips(req: ChipsRequest, authorization: str | None = Header(defau
         print(f"[TPEX-Chips] margin failed: {e}")
 
     return {"chips": chips, "margins": margins, "date": req.date}
+
+
+app.include_router(protected_router)
 
 
 # ── Entry Point ─────────────────────────────────────────────────────────────

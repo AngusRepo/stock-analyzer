@@ -731,13 +731,14 @@ def _first_float(*values: Any) -> float | None:
     return None
 
 
-def _score_v2_seed_inputs(row: dict) -> dict[str, float]:
+def _score_v2_seed_inputs(row: dict) -> dict[str, float | None]:
     seeds = row.get("score_seed_inputs")
     if not isinstance(seeds, dict):
         seeds = row.get("seedComponents")
     if isinstance(seeds, dict):
+        raw_chip = seeds.get("chipFlowSeed40")
         return {
-            "chipFlowSeed40": _score_number(seeds.get("chipFlowSeed40")),
+            "chipFlowSeed40": None if raw_chip is None else _score_number(raw_chip),
             "technicalSeed30": _score_number(seeds.get("technicalSeed30")),
             "screenerMomentumSeed20": _score_number(seeds.get("screenerMomentumSeed20")),
             "mlEdgeSeed30": _score_number(seeds.get("mlEdgeSeed30")),
@@ -746,13 +747,14 @@ def _score_v2_seed_inputs(row: dict) -> dict[str, float]:
     raise ValueError("Score V2 seed inputs required: missing score_seed_inputs")
 
 
-def _score_v2_seed_inputs_from_payload(payload: dict[str, Any] | None, *, ml_score: float) -> dict[str, float] | None:
+def _score_v2_seed_inputs_from_payload(payload: dict[str, Any] | None, *, ml_score: float) -> dict[str, float | None] | None:
     if not payload:
         return None
     seeds = payload.get("seedComponents")
     if isinstance(seeds, dict):
+        raw_chip = seeds.get("chipFlowSeed40")
         return {
-            "chipFlowSeed40": _score_number(seeds.get("chipFlowSeed40")),
+            "chipFlowSeed40": None if raw_chip is None else _score_number(raw_chip),
             "technicalSeed30": _score_number(seeds.get("technicalSeed30")),
             "screenerMomentumSeed20": _score_number(seeds.get("screenerMomentumSeed20")),
             "mlEdgeSeed30": ml_score,
@@ -761,7 +763,12 @@ def _score_v2_seed_inputs_from_payload(payload: dict[str, Any] | None, *, ml_sco
     components = payload.get("components")
     if not isinstance(components, dict):
         return None
-    chip_seed = _rescale_score(components.get("chipFlow"), SCORE_V2_WEIGHTS["chipFlow"], 40)
+    raw_comp_chip = components.get("chipFlow")
+    chip_seed = (
+        None
+        if raw_comp_chip is None
+        else _rescale_score(raw_comp_chip, SCORE_V2_WEIGHTS["chipFlow"], 40)
+    )
     combined_technical_seed = _rescale_score(
         components.get("technicalStructure"),
         SCORE_V2_WEIGHTS["technicalStructure"],
@@ -870,12 +877,31 @@ def load_fundamental_quality_by_symbol(screener_recs: list[dict], decision_date:
     return out
 
 
-def _score_v2_components_from_row(row: dict) -> dict[str, float]:
+def _renormalize_score_v2_total(components: dict[str, float | None]) -> tuple[float, float]:
+    """Renormalize Score V2 total over available weights when chipFlow is masked (None)."""
+    if components.get("chipFlow") is None:
+        available_weight = (
+            SCORE_V2_WEIGHTS["mlEdge"]
+            + SCORE_V2_WEIGHTS["technicalStructure"]
+            + SCORE_V2_WEIGHTS["fundamentalQuality"]
+        )
+        raw_sum = (
+            float(components.get("mlEdge") or 0.0)
+            + float(components.get("technicalStructure") or 0.0)
+            + float(components.get("fundamentalQuality") or 0.0)
+            + float(components.get("newsTheme") or 0.0)
+        )
+        return _clamp_score(raw_sum * 100.0 / available_weight, 100), round(available_weight / 100.0, 2)
+    return _round1(sum(float(v) for v in components.values() if v is not None)), 1.0
+
+
+def _score_v2_components_from_row(row: dict) -> dict[str, float | None]:
     payload = _parse_score_components_payload(row.get("score_components"))
     if isinstance(payload, dict) and payload.get("version") == SCORE_V2_VERSION and isinstance(payload.get("components"), dict):
         components = payload["components"]
         ml_edge = _clamp_score(components.get("mlEdge"), SCORE_V2_WEIGHTS["mlEdge"])
-        chip_flow = _clamp_score(components.get("chipFlow"), SCORE_V2_WEIGHTS["chipFlow"])
+        raw_chip = components.get("chipFlow")
+        chip_flow: float | None = None if raw_chip is None else _clamp_score(raw_chip, SCORE_V2_WEIGHTS["chipFlow"])
         technical_structure = _clamp_score(
             components.get("technicalStructure"),
             SCORE_V2_WEIGHTS["technicalStructure"],
@@ -886,9 +912,13 @@ def _score_v2_components_from_row(row: dict) -> dict[str, float]:
         if "score_seed_inputs" in row:
             seeds = _score_v2_seed_inputs(row)
             ml_edge = _rescale_score(seeds["mlEdgeSeed30"], 30, SCORE_V2_WEIGHTS["mlEdge"])
-            chip_flow = _rescale_score(seeds["chipFlowSeed40"], 40, SCORE_V2_WEIGHTS["chipFlow"])
+            chip_flow = (
+                None
+                if seeds["chipFlowSeed40"] is None
+                else _rescale_score(seeds["chipFlowSeed40"], 40, SCORE_V2_WEIGHTS["chipFlow"])
+            )
             technical_structure = _rescale_score(
-                seeds["technicalSeed30"] + seeds["screenerMomentumSeed20"],
+                (seeds["technicalSeed30"] or 0.0) + (seeds["screenerMomentumSeed20"] or 0.0),
                 50,
                 SCORE_V2_WEIGHTS["technicalStructure"],
             )
@@ -905,9 +935,13 @@ def _score_v2_components_from_row(row: dict) -> dict[str, float]:
     seeds = _score_v2_seed_inputs(row)
     return {
         "mlEdge": _rescale_score(seeds["mlEdgeSeed30"], 30, SCORE_V2_WEIGHTS["mlEdge"]),
-        "chipFlow": _rescale_score(seeds["chipFlowSeed40"], 40, SCORE_V2_WEIGHTS["chipFlow"]),
+        "chipFlow": (
+            None
+            if seeds["chipFlowSeed40"] is None
+            else _rescale_score(seeds["chipFlowSeed40"], 40, SCORE_V2_WEIGHTS["chipFlow"])
+        ),
         "technicalStructure": _rescale_score(
-            seeds["technicalSeed30"] + seeds["screenerMomentumSeed20"],
+            (seeds["technicalSeed30"] or 0.0) + (seeds["screenerMomentumSeed20"] or 0.0),
             50,
             SCORE_V2_WEIGHTS["technicalStructure"],
         ),
@@ -916,7 +950,7 @@ def _score_v2_components_from_row(row: dict) -> dict[str, float]:
     }
 
 
-def _require_canonical_score_v2_components(row: dict) -> dict[str, float]:
+def _require_canonical_score_v2_components(row: dict) -> dict[str, float | None]:
     payload = _parse_score_components_payload(row.get("score_components"))
     if not isinstance(payload, dict) or not isinstance(payload.get("components"), dict):
         symbol = row.get("symbol") or row.get("stock_id") or "unknown"
@@ -933,7 +967,7 @@ def _score_v2_final_score_for_ranking(row: dict) -> float:
     if final is None:
         final = payload.get("total")
     if final is None:
-        final = sum(_score_v2_components_from_row({"score_components": payload}).values())
+        final, _ = _renormalize_score_v2_total(_score_v2_components_from_row({"score_components": payload}))
     return _clamp_score(final, 100)
 
 
@@ -1093,7 +1127,7 @@ def build_score_components(row: dict, *, raw_score: float, alpha_policy: dict | 
         "details": _build_alpha_adjustment_details(alpha_context if isinstance(alpha_context, dict) else {}, alpha_policy),
     }
     components = _score_v2_components_from_row(row)
-    total = _round1(sum(components.values()))
+    total, coverage = _renormalize_score_v2_total(components)
     technical_breakdown = _score_v2_technical_breakdown(row, components["technicalStructure"])
     final_score = _clamp_score(total + _score_number(alpha_adjustment), 100)
     payload: dict[str, Any] = {
@@ -1102,6 +1136,7 @@ def build_score_components(row: dict, *, raw_score: float, alpha_policy: dict | 
         "weights": SCORE_V2_WEIGHTS,
         "components": components,
         "total": total,
+        "coverage": coverage,
         "technicalBreakdown": technical_breakdown,
         "technicalSignals": {
             "plusDi14": _first_float(row.get("plus_di14"), row.get("plusDi14")),
@@ -1695,12 +1730,17 @@ def filter_and_score_recommendations(
         if upstream_chip_evidence is not None:
             chip_evidence = upstream_chip_evidence
 
-        total_score = round((
-            score_seed_inputs["chipFlowSeed40"]
-            + score_seed_inputs["technicalSeed30"]
-            + score_seed_inputs["mlEdgeSeed30"]
-            + score_seed_inputs["personaAlphaSeed"]
-        ) * 10) / 10
+        chip_seed_val = score_seed_inputs["chipFlowSeed40"]
+        non_chip_seed_sum = (
+            (score_seed_inputs["technicalSeed30"] or 0.0)
+            + (score_seed_inputs["mlEdgeSeed30"] or 0.0)
+            + (score_seed_inputs["personaAlphaSeed"] or 0.0)
+        )
+        if chip_seed_val is None:
+            # Renormalize over available 60/100 seed weight when chipFlow is masked (None).
+            total_score = round((non_chip_seed_sum * (100.0 / 60.0)) * 10) / 10
+        else:
+            total_score = round((chip_seed_val + non_chip_seed_sum) * 10) / 10
 
         # ML model votes from prediction
         ml_models_total = 0
@@ -2798,11 +2838,12 @@ def _allocator_edge_quality(
     status_quality = 0.90 if status == "loaded" else 0.72 if status == "setup_only" else 0.50
     if execution_ready is False:
         status_quality = min(status_quality, 0.72)
-    component_floor = min(
-        float(components.get("chipFlow") or 0.0) / 25.0,
-        float(components.get("technicalStructure") or 0.0) / 25.0,
-        float(components.get("fundamentalQuality") or 0.0) / 25.0,
-    )
+    floor_parts = [
+        float(val) / 25.0
+        for key in ("chipFlow", "technicalStructure", "fundamentalQuality")
+        if (val := components.get(key)) is not None
+    ]
+    component_floor = min(floor_parts) if floor_parts else 0.0
     quality = (
         (0.35 * score_quality)
         + (0.20 * heat_quality)

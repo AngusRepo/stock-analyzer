@@ -25,7 +25,7 @@ export interface ScreenerPolicy {
 
 export interface ScreenerScoreCandidate {
   score: number
-  chip_score: number
+  chip_score: number | null
   tech_score: number
   momentum_score?: number
   score_components?: string
@@ -193,12 +193,13 @@ function calibrateCandidates<T extends ScreenerScoreCandidate>(
   const momentumValues = pool.map(c => finiteNumber(c.momentum_score) ?? 0)
 
   for (const c of targets) {
-    const rawChip = finiteNumber(c.chip_score) ?? 0
+    const rawChip = finiteNumber(c.chip_score)
     const rawTech = finiteNumber(c.tech_score) ?? 0
     const rawMomentum = finiteNumber(c.momentum_score) ?? 0
-    const chip = chipValues.length > 1 && hasMaterializedChipEvidence(c)
-      ? calibrateComponent(rawChip, chipValues, 40, policy)
-      : rawChip
+    const chipMaterialized = rawChip !== null && hasMaterializedChipEvidence(c)
+    const chip: number | null = chipMaterialized
+      ? (chipValues.length > 1 ? calibrateComponent(rawChip, chipValues, 40, policy) : rawChip)
+      : null
     const tech = calibrateComponent(rawTech, techValues, 30, policy)
     const momentum = calibrateComponent(rawMomentum, momentumValues, 20, policy)
     c.chip_score = chip

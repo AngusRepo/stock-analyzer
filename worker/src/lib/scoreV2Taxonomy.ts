@@ -38,7 +38,7 @@ export interface PartialScreenerScoreV2Input {
 
 export interface ScoreV2Components {
   mlEdge: number
-  chipFlow: number
+  chipFlow: number | null
   technicalStructure: number
   fundamentalQuality: number
   newsTheme: number
@@ -49,6 +49,7 @@ export interface ScoreV2Payload {
   weights: typeof SCORE_V2_WEIGHTS
   components: ScoreV2Components
   total: number
+  coverage?: number
   finalScore?: number
   alphaAdjustment?: number
   technicalBreakdown?: Required<ScoreV2TechnicalBreakdown>
@@ -73,6 +74,7 @@ export interface ScoreV2Snapshot {
   payload: ScoreV2Payload
   components: ScoreV2Components
   total: number
+  coverage: number
   finalScore: number
   alphaAdjustment: number
   technicalBreakdown?: Required<ScoreV2TechnicalBreakdown>
@@ -92,6 +94,7 @@ export interface ScoreV2SnapshotSummary {
   weights: typeof SCORE_V2_WEIGHTS
   components: ScoreV2Components
   total: number
+  coverage: number
   finalScore: number
   alphaAdjustment: number
   technicalBreakdown?: Required<ScoreV2TechnicalBreakdown>
@@ -145,6 +148,13 @@ function rescale(value: unknown, oldMax: number, newMax: number): number {
   return clampScore((Math.max(0, Math.min(oldMax, n)) / oldMax) * newMax, newMax)
 }
 
+function rescaleOrNull(value: unknown, oldMax: number, newMax: number): number | null {
+  if (value === null) return null
+  const n = finiteNumber(value)
+  if (n == null || oldMax <= 0) return null
+  return clampScore((Math.max(0, Math.min(oldMax, n)) / oldMax) * newMax, newMax)
+}
+
 function parseJsonRecord(value: unknown): Record<string, unknown> | null {
   if (!value) return null
   if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
@@ -172,11 +182,15 @@ function parseScoreV2Payload(value: unknown): ScoreV2Payload | null {
   if (!record || record.version !== SCORE_V2_VERSION) return null
   const components = parseComponentsRecord(record.components)
   if (!components) return null
+  const storedCoverage = finiteNumber(record.coverage)
+  const isPartialMasked = components.chipFlow === null && (
+    storedCoverage === 0.5
+    || (finiteNumber(components.mlEdge) === 0 && finiteNumber(components.fundamentalQuality) === 0 && storedCoverage == null)
+  )
   const payload = buildScoreV2Components({
-    mlEdge: components.mlEdge,
-    chipFlow: components.chipFlow,
+    ...(isPartialMasked ? {} : { mlEdge: components.mlEdge, fundamentalQuality: components.fundamentalQuality }),
+    chipFlow: components.chipFlow === null ? null : components.chipFlow,
     technicalStructure: components.technicalStructure,
-    fundamentalQuality: components.fundamentalQuality,
     newsTheme: components.newsTheme,
     technicalBreakdown: parseComponentsRecord(record.technicalBreakdown) as ScoreV2TechnicalBreakdown | null,
     riskFlags: Array.isArray(record.riskFlags) ? record.riskFlags.map(String) : [],
@@ -186,6 +200,7 @@ function parseScoreV2Payload(value: unknown): ScoreV2Payload | null {
   const alphaAdjustment = finiteNumber(record.alphaAdjustment)
   return {
     ...payload,
+    ...(storedCoverage != null ? { coverage: Math.max(0, Math.min(1, Math.round(storedCoverage * 100) / 100)) } : {}),
     ...(finalScore != null ? { finalScore: clampScore(finalScore, 100) } : {}),
     ...(alphaAdjustment != null ? { alphaAdjustment: round1(alphaAdjustment) } : {}),
     ...(parseComponentsRecord(record.technicalSignals) ? { technicalSignals: parseComponentsRecord(record.technicalSignals)! } : {}),
@@ -203,20 +218,47 @@ function pct(value: number, total: number): number {
 }
 
 export function buildScoreV2Components(input: ScoreV2Input): ScoreV2Payload {
+  const chipMasked = input.chipFlow === null
+  const mlEdge = clampScore(input.mlEdge, SCORE_V2_WEIGHTS.mlEdge)
+  const chipFlow: number | null = chipMasked ? null : clampScore(input.chipFlow, SCORE_V2_WEIGHTS.chipFlow)
+  const technicalStructure = clampScore(input.technicalStructure, SCORE_V2_WEIGHTS.technicalStructure)
+  const fundamentalQuality = clampScore(input.fundamentalQuality, SCORE_V2_WEIGHTS.fundamentalQuality)
+  const newsTheme = clampScore(input.newsTheme, SCORE_V2_WEIGHTS.newsTheme)
   const components: ScoreV2Components = {
-    mlEdge: clampScore(input.mlEdge, SCORE_V2_WEIGHTS.mlEdge),
-    chipFlow: clampScore(input.chipFlow, SCORE_V2_WEIGHTS.chipFlow),
-    technicalStructure: clampScore(input.technicalStructure, SCORE_V2_WEIGHTS.technicalStructure),
-    fundamentalQuality: clampScore(input.fundamentalQuality, SCORE_V2_WEIGHTS.fundamentalQuality),
-    newsTheme: clampScore(input.newsTheme, SCORE_V2_WEIGHTS.newsTheme),
+    mlEdge,
+    chipFlow,
+    technicalStructure,
+    fundamentalQuality,
+    newsTheme,
   }
-  const total = round1(Object.values(components).reduce((sum, value) => sum + value, 0))
+  const hasFullDimensions = input.mlEdge !== undefined || input.fundamentalQuality !== undefined
+  let total: number
+  let coverage: number
+  if (chipFlow === null) {
+    if (hasFullDimensions) {
+      // Full 4-dimension Score V2 with chipFlow masked: renormalize over available 75/100 weights.
+      const availableWeight = SCORE_V2_WEIGHTS.mlEdge + SCORE_V2_WEIGHTS.technicalStructure + SCORE_V2_WEIGHTS.fundamentalQuality
+      const rawSum = mlEdge + technicalStructure + fundamentalQuality + newsTheme
+      total = clampScore((rawSum * 100) / availableWeight, 100)
+      coverage = Math.round((availableWeight / 100) * 100) / 100
+    } else {
+      // Partial screener Score V2 (50pt max: chipFlow 25 + technicalStructure 25): renormalize technicalStructure * 2.
+      const screenerMax = SCORE_V2_WEIGHTS.chipFlow + SCORE_V2_WEIGHTS.technicalStructure
+      const availableWeight = SCORE_V2_WEIGHTS.technicalStructure
+      total = clampScore((technicalStructure * screenerMax) / availableWeight, screenerMax)
+      coverage = Math.round((availableWeight / screenerMax) * 100) / 100
+    }
+  } else {
+    total = round1(mlEdge + chipFlow + technicalStructure + fundamentalQuality + newsTheme)
+    coverage = 1
+  }
   const technicalBreakdown = buildTechnicalBreakdown(input.technicalBreakdown)
   return {
     version: SCORE_V2_VERSION,
     weights: SCORE_V2_WEIGHTS,
     components,
     total,
+    coverage,
     ...(technicalBreakdown ? { technicalBreakdown } : {}),
     ...(input.chipEvidence ? { chipEvidence: input.chipEvidence } : {}),
     riskFlags: [...new Set((input.riskFlags ?? []).map(String).filter(Boolean))],
@@ -230,11 +272,13 @@ export function readScoreV2Snapshot(row: ScoreV2StorageRow): ScoreV2Snapshot | n
   const payload = canonical
   const finalScore = payload.finalScore ?? payload.total
   const alphaAdjustment = payload.alphaAdjustment ?? round1(finalScore - payload.total)
+  const coverage = payload.coverage ?? (payload.components.chipFlow === null ? 0.75 : 1)
   return {
     source: 'score_v2',
     payload,
     components: payload.components,
     total: payload.total,
+    coverage,
     finalScore: clampScore(finalScore, 100),
     alphaAdjustment,
     ...(payload.technicalBreakdown ? { technicalBreakdown: payload.technicalBreakdown } : {}),
@@ -256,6 +300,7 @@ export function serializeScoreV2Snapshot(snapshot: ScoreV2Snapshot): ScoreV2Snap
     weights: snapshot.payload.weights,
     components: snapshot.components,
     total: snapshot.total,
+    coverage: snapshot.coverage,
     finalScore: snapshot.finalScore,
     alphaAdjustment: snapshot.alphaAdjustment,
     ...(snapshot.technicalBreakdown ? { technicalBreakdown: snapshot.technicalBreakdown } : {}),
@@ -273,7 +318,7 @@ export function serializeScoreV2Snapshot(snapshot: ScoreV2Snapshot): ScoreV2Snap
 export function scoreV2ComponentPercentages(snapshot: ScoreV2Snapshot): ScoreV2ComponentPct {
   return {
     mlPct: pct(snapshot.components.mlEdge, snapshot.total),
-    chipPct: pct(snapshot.components.chipFlow, snapshot.total),
+    chipPct: snapshot.components.chipFlow == null ? 0 : pct(snapshot.components.chipFlow, snapshot.total),
     technicalPct: pct(snapshot.components.technicalStructure, snapshot.total),
     fundamentalPct: pct(snapshot.components.fundamentalQuality, snapshot.total),
     newsPct: pct(snapshot.components.newsTheme, snapshot.total),
@@ -285,8 +330,11 @@ export function buildPartialScreenerScoreV2(input: PartialScreenerScoreV2Input):
   const legacyMomentum = finiteNumber(input.momentumScore20) ?? 0
   const technicalStructure = rescale(legacyTech + legacyMomentum, 50, SCORE_V2_WEIGHTS.technicalStructure)
   const volumeConfirmation = rescale(legacyMomentum, 20, 6)
+  const chipFlow = input.chipScore40 === null
+    ? null
+    : rescaleOrNull(input.chipScore40, 40, SCORE_V2_WEIGHTS.chipFlow)
   return buildScoreV2Components({
-    chipFlow: rescale(input.chipScore40, 40, SCORE_V2_WEIGHTS.chipFlow),
+    chipFlow,
     technicalStructure,
     technicalBreakdown: {
       volumeConfirmation,

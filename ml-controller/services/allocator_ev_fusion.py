@@ -189,6 +189,7 @@ def _feature_values(
         "ml_edge_norm": (ml_edge / 25.0) if ml_edge is not None else 0.0,
         "fundamental_quality_norm": (fundamental / 25.0) if fundamental is not None else 0.0,
         "chip_flow_norm": (chip / 25.0) if chip is not None else 0.0,
+        "chip_flow_available": 1.0 if chip is not None else 0.0,
         "technical_structure_norm": (technical / 25.0) if technical is not None else 0.0,
         "ensemble_directional_margin": (avg_rank - 0.5) if avg_rank is not None else 0.0,
         "score_v2_available": 1.0 if all(value is not None for value in score_values) else 0.0,

@@ -149,13 +149,14 @@ async function runTests(): Promise<void> {
         return []
       },
       run: (sql, args) => {
-        if (sql.includes('INSERT INTO chip_institutional_reconcile_v1')) {
+        if (sql.includes('INSERT INTO observability_events')) {
+          const evidence = JSON.parse(String(args[9] ?? '{}'))
           persistedRows.push({
-            business_date: args[0],
-            status: args[1],
-            attempt: args[2],
-            official_absent_symbols_json: args[10],
-            excluded_symbols_json: args[11],
+            business_date: args[1],
+            status: args[5],
+            attempt: evidence.attempt,
+            official_absent_symbols: evidence.official_absent_symbols,
+            excluded_symbols: evidence.excluded_symbols,
           })
         }
       },
@@ -198,7 +199,7 @@ async function runTests(): Promise<void> {
     assert.ok(alerts[0].msg.includes('2454'), `operator alert must list excluded stock_id, got: ${alerts[0].msg}`)
     assert.ok(!alerts[0].msg.includes('2330'), 'non-excluded ok symbol must not be listed as excluded')
     assert.equal(persistedRows.at(-1)?.status, 'partial_excluded')
-    assert.equal(persistedRows.at(-1)?.excluded_symbols_json, '["2454"]')
+    assert.deepEqual(persistedRows.at(-1)?.excluded_symbols, ['2454'])
   }
 
   // ── T3: Official TWSE/TPEx page unreachable -> 3 retries with backoff -> unreconciled + alert + proceed=true (never silent) ──
@@ -379,20 +380,39 @@ async function runTests(): Promise<void> {
     assert.equal(guardUnknown, true, 'unknown chip with healthy tech/score must not be wrongly rejected as unsupportedChip')
   }
 
-  // ── T7: loadChipReconcileReceipts + loadMarketDataFromD1 injects official_absent=0 & returns excluded symbols ──
+  // ── T7: loadChipReconcileReceipts reads latest observability_events receipt per date ──
   {
     const db = createMockD1({
       all: (sql) => {
-        if (sql.includes('FROM chip_institutional_reconcile_v1')) {
-          return [{
-            business_date: '2026-11-18',
-            status: 'partial_excluded',
-            attempt: 4,
-            official_absent_symbols_json: '["8272"]',
-            excluded_symbols_json: '["2454"]',
-            official_sha256: 'abc',
-            canonical_sha256: 'def',
-          }]
+        if (sql.includes('FROM observability_events')) {
+          return [
+            {
+              date: '2026-11-18',
+              status: 'partial_excluded',
+              evidence: JSON.stringify({
+                business_date: '2026-11-18',
+                status: 'partial_excluded',
+                attempt: 4,
+                official_absent_symbols: ['8272'],
+                excluded_symbols: ['2454'],
+                official_sha256: 'abc',
+                canonical_sha256: 'def',
+              }),
+            },
+            {
+              date: '2026-11-18',
+              status: 'retrying',
+              evidence: JSON.stringify({
+                business_date: '2026-11-18',
+                status: 'retrying',
+                attempt: 1,
+                official_absent_symbols: ['8272'],
+                excluded_symbols: ['2454', '9999'],
+                official_sha256: 'old',
+                canonical_sha256: 'old',
+              }),
+            },
+          ]
         }
         return []
       },

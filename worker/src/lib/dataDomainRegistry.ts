@@ -244,7 +244,6 @@ const EXTENDED_PRODUCTION_TABLE_OWNERSHIP: readonly TableOwnershipMetadata[] = [
   { table: 'workers_ai_debate_calls_v2', domain: 'ops', disposition: 'active_window', route_ready: true, shadow_ready: false },
   { table: 'workers_ai_debate_days_v2', domain: 'ops', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 'finlab_materialization_receipts_v1', domain: 'ops', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
-  { table: 'chip_institutional_reconcile_v1', domain: 'ops', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 'sector_flow_pit_generations_v1', domain: 'market', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 'ipo_shadow_candidates_v1', domain: 'learning', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 'paired_nav_cold_objects_v1', domain: 'learning', disposition: 'full_scalar', route_ready: true, shadow_ready: false },

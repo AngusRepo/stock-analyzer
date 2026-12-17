@@ -264,58 +264,49 @@ async function defaultSendChipReconcileAlert(
   }
 }
 
-async function upsertChipReconcileRow(opsDb: D1Database, outcome: ChipReconcileOutcome, detail: Record<string, unknown>): Promise<void> {
+export const CHIP_RECONCILE_EVENT_DOMAIN = 'chip_institutional_reconcile_v1'
+
+async function persistChipReconcileEvent(opsDb: D1Database, outcome: ChipReconcileOutcome, detail: Record<string, unknown>): Promise<void> {
   try {
+    const severity = outcome.status === 'ok' ? 'ok' : outcome.status === 'retrying' ? 'info' : 'warn'
+    const evidence = JSON.stringify({
+      business_date: outcome.businessDate,
+      status: outcome.status,
+      attempt: outcome.attempt,
+      traded_count: outcome.tradedCount,
+      ok_count: outcome.okCount,
+      no_institutional_trade_count: outcome.noInstitutionalTradeCount,
+      not_traded_count: outcome.notTradedCount,
+      dropped_count: outcome.droppedCount,
+      extra_count: outcome.extraCount,
+      value_mismatch_count: outcome.valueMismatchCount,
+      official_absent_symbols: outcome.officialAbsentSymbols,
+      excluded_symbols: outcome.excludedSymbols,
+      dropped_symbols: outcome.droppedSymbols,
+      extra_symbols: outcome.extraSymbols,
+      value_mismatch_symbols: outcome.valueMismatchSymbols,
+      official_sha256: outcome.officialSha256,
+      canonical_sha256: outcome.canonicalSha256,
+      detail,
+    })
     await opsDb.prepare(
-      `INSERT INTO chip_institutional_reconcile_v1 (
-         business_date, status, attempt, traded_count, ok_count,
-         no_institutional_trade_count, not_traded_count,
-         dropped_count, extra_count, value_mismatch_count,
-         official_absent_symbols_json, excluded_symbols_json,
-         dropped_symbols_json, extra_symbols_json, value_mismatch_symbols_json,
-         official_sha256, canonical_sha256, detail_json, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-       ON CONFLICT(business_date) DO UPDATE SET
-         status=excluded.status,
-         attempt=excluded.attempt,
-         traded_count=excluded.traded_count,
-         ok_count=excluded.ok_count,
-         no_institutional_trade_count=excluded.no_institutional_trade_count,
-         not_traded_count=excluded.not_traded_count,
-         dropped_count=excluded.dropped_count,
-         extra_count=excluded.extra_count,
-         value_mismatch_count=excluded.value_mismatch_count,
-         official_absent_symbols_json=excluded.official_absent_symbols_json,
-         excluded_symbols_json=excluded.excluded_symbols_json,
-         dropped_symbols_json=excluded.dropped_symbols_json,
-         extra_symbols_json=excluded.extra_symbols_json,
-         value_mismatch_symbols_json=excluded.value_mismatch_symbols_json,
-         official_sha256=excluded.official_sha256,
-         canonical_sha256=excluded.canonical_sha256,
-         detail_json=excluded.detail_json,
-         updated_at=CURRENT_TIMESTAMP`,
+      `INSERT INTO observability_events (
+         event_id, date, severity, domain, source, status, title, summary, owner, evidence
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
+      `chip_reconcile:${outcome.businessDate}:attempt:${outcome.attempt}:${outcome.status}`,
       outcome.businessDate,
+      severity,
+      CHIP_RECONCILE_EVENT_DOMAIN,
+      'chip-reconcile',
       outcome.status,
-      outcome.attempt,
-      outcome.tradedCount,
-      outcome.okCount,
-      outcome.noInstitutionalTradeCount,
-      outcome.notTradedCount,
-      outcome.droppedCount,
-      outcome.extraCount,
-      outcome.valueMismatchCount,
-      JSON.stringify(outcome.officialAbsentSymbols),
-      JSON.stringify(outcome.excludedSymbols),
-      JSON.stringify(outcome.droppedSymbols),
-      JSON.stringify(outcome.extraSymbols),
-      JSON.stringify(outcome.valueMismatchSymbols),
-      outcome.officialSha256,
-      outcome.canonicalSha256,
-      JSON.stringify(detail),
+      `Institutional chip reconcile ${outcome.businessDate}`,
+      outcome.summary,
+      'worker.updateOrchestrator',
+      evidence,
     ).run()
   } catch (err) {
-    console.warn(`[chip-reconcile] failed to persist chip_institutional_reconcile_v1 for ${outcome.businessDate}:`, err)
+    console.warn(`[chip-reconcile] failed to persist observability_events reconcile receipt for ${outcome.businessDate}:`, err)
   }
 }
 
@@ -446,7 +437,7 @@ export async function reconcileDailyInstitutionalChips(
       alertSent: true,
       summary: `chip_reconcile=unreconciled attempts=${officialAttempts} err=${officialError}`,
     }
-    await upsertChipReconcileRow(opsDb, outcome, { error: officialError, official_attempts: officialAttempts })
+    await persistChipReconcileEvent(opsDb, outcome, { error: officialError, official_attempts: officialAttempts })
     return outcome
   }
 
@@ -490,7 +481,7 @@ export async function reconcileDailyInstitutionalChips(
       alertSent: false,
       summary: `chip_reconcile=ok traded=${cls.tradedCount} ok=${cls.okSymbols.length} official_absent=${cls.officialAbsentSymbols.length} not_traded=${cls.notTradedSymbols.length}`,
     }
-    await upsertChipReconcileRow(opsDb, outcome, { source: 'official_twse_tpex' })
+    await persistChipReconcileEvent(opsDb, outcome, { source: 'official_twse_tpex' })
     return outcome
   }
 
@@ -524,7 +515,7 @@ export async function reconcileDailyInstitutionalChips(
       alertSent: false,
       summary: `chip_reconcile=retrying retry=${attempt}/${CHIP_RECONCILE_MAX_ATTEMPTS} delay=${delaySeconds}s dropped=${cls.droppedSymbols.length} extra=${cls.extraSymbols.length} mismatch=${cls.valueMismatchSymbols.length}`,
     }
-    await upsertChipReconcileRow(opsDb, outcome, { delay_seconds: delaySeconds })
+    await persistChipReconcileEvent(opsDb, outcome, { delay_seconds: delaySeconds })
     return outcome
   }
 
@@ -571,13 +562,13 @@ export async function reconcileDailyInstitutionalChips(
     alertSent: true,
     summary: `chip_reconcile=partial_excluded attempt=${attempt} excluded=${cls.excludedSymbols.length} [${cls.excludedSymbols.slice(0, 10).join(',')}]`,
   }
-  await upsertChipReconcileRow(opsDb, outcome, { partial_excluded: true })
+  await persistChipReconcileEvent(opsDb, outcome, { partial_excluded: true })
   return outcome
 }
 
 /**
- * Load chip_institutional_reconcile_v1 receipts for a list of trading session dates.
- * Returns empty map gracefully if the table does not exist in older local/preview D1 snapshots.
+ * Load latest chip institutional reconcile receipts from existing ops `observability_events`
+ * (`domain = 'chip_institutional_reconcile_v1'`). Returns empty map gracefully if absent.
  */
 export async function loadChipReconcileReceipts(
   opsDb: D1Database,
@@ -589,40 +580,38 @@ export async function loadChipReconcileReceipts(
   try {
     const placeholders = uniqueDates.map(() => '?').join(',')
     const { results } = await opsDb.prepare(
-      `SELECT business_date, status, attempt, official_absent_symbols_json, excluded_symbols_json,
-              official_sha256, canonical_sha256
-       FROM chip_institutional_reconcile_v1
-       WHERE business_date IN (${placeholders})`,
-    ).bind(...uniqueDates).all<{
-      business_date: string
+      `SELECT date, status, evidence
+       FROM observability_events
+       WHERE domain = ? AND date IN (${placeholders})
+       ORDER BY id DESC`,
+    ).bind(CHIP_RECONCILE_EVENT_DOMAIN, ...uniqueDates).all<{
+      date: string
       status: ChipReconcileStatus
-      attempt: number
-      official_absent_symbols_json: string
-      excluded_symbols_json: string
-      official_sha256: string
-      canonical_sha256: string
+      evidence: string | null
     }>()
     for (const row of results ?? []) {
-      const parseList = (raw: string): Set<string> => {
-        try {
-          const parsed = JSON.parse(raw || '[]')
-          return new Set(Array.isArray(parsed) ? parsed.map(String) : [])
-        } catch {
-          return new Set()
-        }
+      const d = String(row.date ?? '')
+      if (!d || out.has(d)) continue
+      let parsed: Record<string, unknown> = {}
+      try {
+        if (row.evidence) parsed = JSON.parse(row.evidence) as Record<string, unknown>
+      } catch {
+        parsed = {}
       }
-      out.set(String(row.business_date), {
-        businessDate: String(row.business_date),
-        status: row.status,
-        attempt: Number(row.attempt) || 1,
-        officialAbsentSymbols: parseList(row.official_absent_symbols_json),
-        excludedSymbols: parseList(row.excluded_symbols_json),
-        officialSha256: String(row.official_sha256 ?? ''),
-        canonicalSha256: String(row.canonical_sha256 ?? ''),
+      const toSet = (val: unknown): Set<string> =>
+        new Set(Array.isArray(val) ? val.map(String) : [])
+      out.set(d, {
+        businessDate: d,
+        status: (parsed.status as ChipReconcileStatus) ?? row.status,
+        attempt: Number(parsed.attempt) || 1,
+        officialAbsentSymbols: toSet(parsed.official_absent_symbols),
+        excludedSymbols: toSet(parsed.excluded_symbols),
+        officialSha256: String(parsed.official_sha256 ?? ''),
+        canonicalSha256: String(parsed.canonical_sha256 ?? ''),
       })
     }
   } catch {
-    // Graceful when table is absent in legacy test fixtures.
+    // Graceful when observability_events is absent in minimal test fixtures.
   }
   return out
 }

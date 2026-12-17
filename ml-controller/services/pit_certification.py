@@ -26,10 +26,15 @@ REQUIRED_TESTS = {
     "T4": "ml-service/tests/test_sequence_scale_invariance.py",
     "T5": "ml-controller/tests/test_pit_revision_fixture.py",
 }
-# The six capture lanes (docs/R33_MONTHLY_LIFECYCLE.md) and what binds each one.
+# The seven capture lanes (docs/R33_MONTHLY_LIFECYCLE.md + #747/#753) and what binds each one.
+# Single-owner separation: `chip_diversity` owns per-stock institutional shares in L3 (#38);
+# `institutional_amount_summary` owns market-level official TWSE BFI82U + TPEx summary
+# foreign amounts (excl. foreign_dealer, excl. TPEx bond ETFs 00xxxB). Market-level foreign
+# values MUST NOT be derived by summing per-stock shares.
 LANE_MANIFESTS = {
     "daily_price": "/daily_price_full_vintage/manifest.json",
     "chip_diversity": "/chip_diversity_full_vintage/manifest.json",
+    "institutional_amount_summary": "/institutional_amount_summary_full_vintage/manifest.json",
     "broker_flow_diversity": "/training_long_full_vintage/broker.json",
     "training_shareholding": "/training_long_full_vintage/holding.json",
 }
@@ -45,7 +50,8 @@ AUXILIARY_FIELD_DATASETS = {
     "revenue": "monthly_revenue", "revenue_yoy": "monthly_revenue", "revenue_mom": "monthly_revenue",
     "eps": "eps", "roe": "roe", "revenue_growth_yoy": "revenue_growth_yoy",
 }
-LANES = ("daily_price", "chip_diversity", "revenue", "fundamental_factor_diversity",
+LANES = ("daily_price", "chip_diversity", "institutional_amount_summary",
+         "revenue", "fundamental_factor_diversity",
          "training_shareholding", "broker_flow_diversity")
 # Feature-layer columns that carry each dataset's lag. A dataset with lag_sessions > 0 must
 # be listed here with every column in feature_lags, or the declared lag would not be applied.

@@ -52,7 +52,7 @@ const DOT_FIELDS = Object.fromEntries(DOTS.map(([, check, name]) => [check, name
 
 /** Names that would wrap in a box, shortened; the tooltip's title keeps the full name. */
 export const SHORT_LABELS = { 'active8-oof-daily': 'Active-8 daily', recommendation: 'L4 推薦', 'allocator-ev-feature-snapshot-backfill': 'EV snapshot',
-  'active8-oof-weekly': 'Active-8 weekly', 'active8-oof-monthly': 'Active-8 monthly' }
+  'active8-oof-monthly': 'Active-8 monthly' }
 const shortLabel = (id, stage) => SHORT_LABELS[id] ?? stage.label
 
 const fixed = (color) => ({ color: { fixed: color } })

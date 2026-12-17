@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { fixtureQuality } from './riskProtocol.testSupport'
 import { recomputeDailyMarketRisk } from './marketRiskMaterialization'
-import { DEFAULT_RISK_CONFIG, FAIL_CLOSED_RISK_CONFIG, getRiskConfig, normalizeRiskConfig, riskConfigUnavailable } from './riskConfig'
+import { FAIL_CLOSED_RISK_CONFIG, getRiskConfig, normalizeRiskConfig, riskConfigUnavailable } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { marketRiskLevelPolicy, storedRiskV2Drift } from './marketRiskStressV2'
 
 // Backfill (preserved) path: a complete receipt for a past date is kept as is; v2 and the packet are rebuilt
@@ -28,11 +29,14 @@ void (async () => {
     const cfg = await getRiskConfig({ get: async () => raw } as any)
     assert.equal(riskConfigUnavailable(cfg), true, JSON.stringify(raw)); assert.equal(marketRiskLevelPolicy(cfg.portfolio), null)
   }
-  assert.equal(riskConfigUnavailable(await getRiskConfig({ get: async () => ({ portfolio: {} }) } as any)), false)
+  // board#736: a portfolio without its KV-owned fields is unavailable too (no program default fills them).
+  assert.equal(riskConfigUnavailable(await getRiskConfig({ get: async () => ({ portfolio: {} }) } as any)), true)
+  assert.equal(riskConfigUnavailable(await getRiskConfig({ get: async () => ({ portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }) } as any)), false)
   // The admin repair view reports the same availability as the runtime.
   assert.equal(normalizeRiskConfig({ system: { killSwitch: false } }).portfolio.configUnavailable, true)
-  assert.equal(normalizeRiskConfig({ portfolio: {} }).portfolio.configUnavailable, undefined)
-  const forged = await getRiskConfig({ get: async () => ({ portfolio: { configUnavailable: true } }) } as any)
+  assert.equal(normalizeRiskConfig({ portfolio: {} }).portfolio.configUnavailable, true)
+  assert.equal(normalizeRiskConfig({ portfolio: RISK_CONFIG_FIXTURE.portfolio }).portfolio.configUnavailable, undefined)
+  const forged = await getRiskConfig({ get: async () => ({ portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, configUnavailable: true } }) } as any)
   assert.equal(riskConfigUnavailable(forged), false); assert.equal(forged.portfolio.configUnavailable, undefined)
 
   const f = l4NativeFixture()
@@ -46,11 +50,11 @@ void (async () => {
 
     // KV present but an invalid level policy / factor packet policy: rejected before any write.
     const kv = f.env.KV
-    const D = DEFAULT_RISK_CONFIG.portfolio
-    f.kvs.set('trading:risk_config', JSON.stringify({ ...DEFAULT_RISK_CONFIG,
+    const D = RISK_CONFIG_FIXTURE.portfolio
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE,
       portfolio: { ...D, riskLevelThresholds: { ...D.riskLevelThresholds, storedV2: [90, 10, 50, 20] } } }))
     await assert.rejects(recomputeDailyMarketRisk(f.env, date), /market_risk_level_policy_invalid/)
-    f.kvs.set('trading:risk_config', JSON.stringify({ ...DEFAULT_RISK_CONFIG,
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE,
       portfolio: { ...D, factorPacketPolicy: { ...D.factorPacketPolicy, missingScore: 200 } } }))
     await assert.rejects(recomputeDailyMarketRisk(f.env, date), /factor_packet_policy_invalid/)
     assert.deepEqual(counts(f), { risk: 1, quality: 1, v2: 0, packet: 0 })
@@ -69,7 +73,7 @@ void (async () => {
     f.env.KV = kv
 
     // With KV present the preserved path writes v2 + packet and leaves the receipt and v1 row untouched.
-    f.kvs.set('trading:risk_config', JSON.stringify(DEFAULT_RISK_CONFIG))
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
     const riskBefore = f.sqls.core.prepare('SELECT * FROM market_risk WHERE date=?').get(date)
     const result = await recomputeDailyMarketRisk(f.env, date)
     assert.equal(result.quality_checksum, q.checksum); assert.equal(result.quality_status, 'complete')
@@ -79,7 +83,7 @@ void (async () => {
     assert.equal(result.risk_config_unavailable, false)
     const row: any = f.sqls.core.prepare('SELECT * FROM market_risk_stress_v2 WHERE date=?').get(date)
     assert.equal(row.quality_checksum, q.checksum)
-    const drift = await storedRiskV2Drift(row, { date, json: q.json, checksum: q.checksum }, DEFAULT_RISK_CONFIG.portfolio)
+    const drift = await storedRiskV2Drift(row, { date, json: q.json, checksum: q.checksum }, RISK_CONFIG_FIXTURE.portfolio)
     assert.equal(drift.ok, true, JSON.stringify(drift)); assert.equal(drift.policyChanged, false)
     // VOL max(vix 22 -> 15/35, vol20 19 -> 6/20) x35 = 15; TREND |bias| 4 -> 3/15 x15 = 3; FLOW net sell -> 1 x20 = 20;
     // LEV 0.5 x0 = 0; BREADTH adl down -> 1 x8 = 8. 46 / 78 x100 = 59.0 -> orange (56.4 < 59 <= 73.1).

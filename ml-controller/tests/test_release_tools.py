@@ -630,6 +630,54 @@ def test_verify_refuses_a_rolled_back_or_incomplete_rollout(tmp_path):
         release.verify_release(tmp_path, publish=False, sha='b' * 40)
 
 
+def test_verify_release_stops_at_a_risk_config_that_needs_repair(tmp_path, monkeypatch):
+    """board#736 ③a (review F2): verify_release raises at the risk-config gate and goes no further: no Modal
+    provenance read, no verify.json. The ok control shows the same stubs reach the step after the gate."""
+    import types
+    import runtime_context
+    import verify_cloud_run_release as vcr
+    release_sha = 'c' * 40
+    for name, value in (('admission/admission-receipt.json', {'mode': 'reuse'}),
+                        ('build/deployment-build-packet.json', {'source_sha': release_sha, 'tree': 't', 'scheduler_sha256': 's'}),
+                        ('rollout/controller-release.json', {'status': 'verified', 'source_sha': release_sha, 'revision': 'r', 'image': 'i'}),
+                        ('rollout/modal-release.json', {'provenance': {'source_sha': release_sha}}),
+                        ('rollout/bootstrap-verification.json', {'status': 'PASS'})):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(json.dumps(value))
+    service = {'spec': {'template': {'spec': {'containers': [{'image': 'i'}]}}}, 'status': {'url': 'https://ctl'}}
+    steps = []
+    monkeypatch.setenv('ML_CONTROLLER_SECRET', 'x')
+    monkeypatch.setattr(runtime_context, 'load_environment', lambda: {'url': 'https://ctl'})
+    monkeypatch.setattr(runtime_context, 'gc', lambda *args: json.dumps(service))
+    monkeypatch.setattr(runtime_context, 'request', lambda url, **_: {'http_status': 200, 'body': {}})
+    for name in ('verify_traffic', 'verify_health', 'verify_paper_runtime'):
+        monkeypatch.setattr(vcr, name, lambda *args, _n=name: steps.append(_n))
+    risk_config = {}
+    def worker(path, **_):
+        steps.append(path)
+        return {'http_status': 200, 'body': risk_config}
+    monkeypatch.setattr(runtime_context, 'worker', worker)
+    def remote():
+        steps.append('modal_provenance')
+        return {'source_sha': 'other'}
+    fake_modal = types.SimpleNamespace(Function=types.SimpleNamespace(
+        from_name=lambda *args: types.SimpleNamespace(remote=remote)))
+    monkeypatch.setitem(sys.modules, 'modal', fake_modal)
+    ok = {'key': 'trading:risk_config', 'exists': True, 'source': 'kv', 'complete': True, 'needsRepair': False, 'repairReasons': []}
+    for payload in ({**ok, 'needsRepair': True, 'repairReasons': ['missing_portfolio.factorPacketPolicy']},
+                    {**ok, 'source': 'error', 'exists': False}):
+        risk_config.clear(); risk_config.update(payload); steps.clear()
+        with pytest.raises(ValueError, match='risk_config_needs_repair'):
+            release.verify_release(tmp_path, publish=False)
+        assert steps == ['verify_traffic', 'verify_health', 'verify_paper_runtime', '/api/admin/risk-config'], steps
+        assert not (tmp_path / 'verify/verify.json').exists()
+    # Control: a clean risk config continues to the Modal provenance read (and fails there on the stub).
+    risk_config.clear(); risk_config.update(ok); steps.clear()
+    with pytest.raises(RuntimeError, match='modal_source_mismatch'):
+        release.verify_release(tmp_path, publish=False)
+    assert steps[-2:] == ['/api/admin/risk-config', 'modal_provenance']
+
+
 def test_receipts_are_rehashed_against_the_current_json_digests(monkeypatch):
     modal_release = json.dumps({'status': 'verified'}).encode()
     files = {'rollout/modal-release.json': hashlib.sha256(modal_release).hexdigest()}
@@ -1560,7 +1608,7 @@ def test_every_release_health_read_goes_through_the_bounded_retry():
     rollout_tree, rollout_parents, rollout_calls = check_health_calls(rollout.rollout, {'read_health'})
     assert rollout_calls == 5
     _, _, verify_calls = check_health_calls(release.verify_release, {'require_200'})
-    assert verify_calls == 1
+    assert verify_calls == 2    # controller /health + Worker /api/admin/risk-config (board#736)
 
     # read_health saves health-reads.json in a finally block so transport errors still leave records.
     read_health_fn = next(n for n in ast.walk(rollout_tree) if isinstance(n, ast.FunctionDef) and n.name == 'read_health')

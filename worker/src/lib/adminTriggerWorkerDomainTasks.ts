@@ -1615,20 +1615,30 @@ export function buildAdminWorkerDomainTaskMap(
     'kv-config-drift': async () => {
       const { runKvConfigDriftCheck } = await import('./kvConfigDigest')
       const { runStoredRiskV2DriftCheck } = await import('./marketRiskMaterialization')
-      const { getRiskConfig } = await import('./riskConfig')
+      const { getRiskConfig, riskConfigOwnershipAudit } = await import('./riskConfig')
       const { twDaysAgo } = await import('./dateUtils')
-      // Both checks always run; either drift fails the task so the scheduler alerts.
-      const [kvResult, storedV2] = await Promise.allSettled([
+      // All checks always run; any drift fails the task so the scheduler alerts. board#736 ③b: the risk_config
+      // ownership audit fails when the daily packet's config_fields_from_default is non-empty or a KV-owned
+      // field is missing / invalid (market risk then fails closed), so neither stays silent.
+      const [kvResult, storedV2, ownership] = await Promise.allSettled([
         runKvConfigDriftCheck(c.env.KV),
         getRiskConfig(c.env.KV).then(config => runStoredRiskV2DriftCheck(
           databaseForDataDomain(c.env, 'core'), config.portfolio, twDaysAgo(45))),
+        riskConfigOwnershipAudit(c.env.KV),
       ])
       const kvSummary = kvResult.status === 'fulfilled' ? kvResult.value : String((kvResult.reason as Error)?.message ?? kvResult.reason)
       const v2Summary = storedV2.status === 'fulfilled'
         ? storedV2.value.summary + (storedV2.value.ok ? '' : ' ' + JSON.stringify(storedV2.value.failures.slice(0, 10)))
         : 'stored_risk_v2_drift_error ' + String((storedV2.reason as Error)?.message ?? storedV2.reason)
-      const summary = kvSummary + ' | ' + v2Summary
-      if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
+      const ownershipSummary = ownership.status === 'fulfilled' ? ownership.value.summary
+        : 'risk_config_ownership_error ' + String((ownership.reason as Error)?.message ?? ownership.reason)
+      const summary = kvSummary + ' | ' + v2Summary + ' | ' + ownershipSummary
+      const failed = [
+        kvResult.status === 'rejected' && 'kv_config_drift',
+        (storedV2.status === 'rejected' || !storedV2.value.ok) && 'stored_risk_v2_drift',
+        (ownership.status === 'rejected' || !ownership.value.ok) && 'risk_config_ownership',
+      ].filter(Boolean)
+      if (failed.length) throw new Error(summary + ' | failed_checks=' + failed.join(','))
       return summary
     },
     'paper-or-range-audit': async () => {

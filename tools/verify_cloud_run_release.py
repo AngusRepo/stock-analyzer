@@ -43,6 +43,16 @@ def verify_paper_runtime(payload: dict[str, Any]) -> None:
         raise ValueError('candidate_paper_runtime_unverified')
 
 
+def verify_risk_config(payload: dict[str, Any]) -> None:
+    """board#736 ③a: the Worker's GET /api/admin/risk-config view must be built from KV and need no repair.
+    A KV-owned field missing or invalid there fails market risk closed (no new buys), so a release that
+    verifies over it would serve a blocked runtime. Only field names (repairReasons) go into the error."""
+    if (not isinstance(payload, dict) or payload.get('source') != 'kv' or payload.get('exists') is not True
+            or payload.get('needsRepair') is not False or payload.get('repairReasons') != []):
+        reasons = payload.get('repairReasons') if isinstance(payload, dict) else None
+        raise ValueError('risk_config_needs_repair:' + json.dumps(reasons if isinstance(reasons, list) else None))
+
+
 # CD-PAPER-TRANSIENT-1130 (11/29 46282694257): the live view answered 200 + FAIL
 # canonical_serving_authority_unverified once at before-traffic and PASSed when re-read. That reason is the
 # router's exception fallback: it can be a transient read failure, or a persistent state change raised as an

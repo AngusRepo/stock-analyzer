@@ -22,6 +22,10 @@
                   policy and risk_config unchanged), e.g. commissionDiscountFactor=0.25 (Wei 12/2: L4
                   decides on the commission net of the month-end rebate). Starts at the live step /
                   appends / continues like prepare-risk
+  prepare-position  position link: add absent trading:config.position switches (--position-set KEY=JSON,
+                  add-only, real booleans only, policy and risk_config unchanged), e.g.
+                  l4SecondWaitingDeadlineFill=true (board#644). Starts at the live step / appends /
+                  continues like prepare-risk
   prepare-allocation  link that removes the alphaFramework.allocation copies of the allocator knobs
                   policy v2 owns (alphaStrength, riskAversion, turnoverPenalty, l2Penalty and their
                   snake_case aliases; NEW-H1f). Only trading:config is written; the Worker must no
@@ -369,14 +373,14 @@ def pinned_before_write(expected, current=None, *, include_adaptive=False):
 
 
 LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
-                 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                 'prepare-position', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                  'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
-                                            'prepare-opb', 'prepare-fees', 'prepare-allocation',
+                                            'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-allocation',
                                             'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                                             'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
@@ -395,6 +399,8 @@ def main():
                         help='prepare-risk-value: an existing whitelisted trading:risk_config field change FROM:TO')
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-fees: an absent trading:config.fees field and its value')
+    parser.add_argument('--position-set', action='append', default=[], metavar='KEY=JSON',
+                        help='prepare-position: an absent trading:config.position switch and its boolean value')
     parser.add_argument('--opb-file', type=Path, metavar='OPB_V3_JSON',
                         help='prepare-opb: the complete v3 opb block (approved_policy_identity is derived)')
     parser.add_argument('--to', help='source, or the 1-based grant index to step to')
@@ -408,6 +414,8 @@ def main():
         raise SystemExit('--continue-from and --step go together, with ' + ' / '.join(LINK_COMMANDS) + ' only')
     if bool(args.fees_set) != (args.command == 'prepare-fees'):
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
+    if bool(args.position_set) != (args.command == 'prepare-position'):
+        raise SystemExit('--position-set goes with prepare-position, and prepare-position needs it')
     if bool(args.risk_change) != (args.command == 'prepare-risk-value'):
         raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
@@ -478,7 +486,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -510,6 +518,34 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'fees_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-position':
+        from services.l4_release_packet import prepare_policy_position_packet
+        fields = {}
+        for item in args.position_set:
+            key, sep, value = item.partition('=')
+            if not sep or key in fields:
+                raise SystemExit('--position-set needs distinct KEY=JSON items')
+            fields[key] = load_explicit_json_text(value, flag='--position-set')
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_position_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                position_fields=fields, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_position_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                position_fields=fields, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'position_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-risk':
         from services.l4_release_packet import prepare_policy_risk_packet

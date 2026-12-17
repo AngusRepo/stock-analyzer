@@ -20,7 +20,9 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = "finlab-canonical-materializer-v1"
 _SOURCE_CONTRACT = "finlab_source_contract.json"
 CANONICAL_STOCK_ID_RE = re.compile(r"^[0-9]{4,6}(?:[A-Z][A-Z0-9]?)?$")
-CANONICAL_STOCK_ID_WITH_NAME_RE = re.compile(r"^([0-9]{4,6}(?:[A-Z][A-Z0-9]?)?)(?:[ \t]+[^\d].*)?$")
+# Name token after whitespace must be non-empty and contain at least one non-digit/non-decimal char
+# (accepts e.g. "6741 91APP*-KY", "00400A 主動國泰動能高息"; rejects "2330 2317", "2330 123.45").
+CANONICAL_STOCK_ID_WITH_NAME_RE = re.compile(r"^([0-9]{4,6}(?:[A-Z][A-Z0-9]?)?)[ \t]+(?=\S*[^\d\s.,])\S.*$")
 MARGIN_BALANCE_TOTAL_FIELDS = frozenset((
     "margin_balance_total_buy",
     "margin_balance_total_sell",
@@ -324,9 +326,13 @@ def _wide_field_to_long(
             stripped_samples.append(raw_id)
     if invalid_samples:
         samples = sorted(invalid_samples)[:10]
-        detail = f"finlab_canonical_invalid_stock_id:field={field}:count={len(invalid_samples)}:samples={samples}"
-        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id", detail)
-        raise CanonicalStockIdError(detail, field=field, invalid_samples=samples, invalid_count=len(invalid_samples))
+        detail = f"finlab_canonical_invalid_stock_id_isolated:field={field}:count={len(invalid_samples)}:samples={samples}"
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
+        # Wei 2026-12-17 AQ: isolate invalid columns + alert without blocking the lane;
+        # duplicate value conflicts on the same stock_id still fail closed below.
+        long_df = long_df.filter(~pl.col("stock_id").is_in(invalid_samples))
+        if long_df.is_empty():
+            return long_df
     if not mapping:
         return long_df
     if stripped_samples:

@@ -751,12 +751,14 @@ def normalize_wide_stock_id_columns(
     *,
     lane: str,
     field: str,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Normalize and strictly validate stock_id column headers on security-keyed FinLab wide frames.
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Normalize and validate stock_id column headers on security-keyed FinLab wide frames.
 
-    - Strips trailing security names (`"00400A 主動國泰動能高息"` -> `"00400A"`) and merges non-conflicting duplicates.
-    - Fails closed (raises `CanonicalStockIdError` + emits alert) on any active column with an invalid
-      stock_id or conflicting duplicate values.
+    Per Wei 2026-12-17 AQ:
+    - Strips trailing security names (`"00400A 主動國泰動能高息"`, `"6741 91APP*-KY"`) and merges non-conflicting duplicates.
+    - Isolates invalid headers (e.g. `"nan"` or malformed columns): drops them, emits alert, and returns them in
+      `isolated_invalid_cols` so `source_key_reports` records them WITHOUT blocking the lane.
+    - Fails closed (raises `CanonicalStockIdError` + emits alert) on conflicting duplicate values for the same stock_id.
     """
     from services.finlab_canonical_materializer import (
         CanonicalStockIdError,
@@ -765,18 +767,18 @@ def normalize_wide_stock_id_columns(
     )
 
     if frame.empty or frame.shape[1] == 0:
-        return frame, []
+        return frame, [], []
     allow_margin_total = lane == "chip_diversity"
-    active_cols = [col for col in frame.columns if frame[col].notna().any()]
-    if not active_cols:
-        return frame, []
+    active_col_set = {col for col in frame.columns if frame[col].notna().any()}
 
-    invalid_cols: list[str] = []
+    isolated_invalid_cols: list[str] = []
+    dropped_empty_invalid_cols: list[str] = []
     stripped_cols: list[str] = []
     target_groups: dict[str, list[Any]] = {}
-    passthrough_empty: list[Any] = [col for col in frame.columns if col not in set(active_cols)]
+    empty_valid_cols: dict[str, Any] = {}
 
-    for col in active_cols:
+    for col in frame.columns:
+        is_active = col in active_col_set
         try:
             clean_id, stripped = parse_canonical_wide_stock_id(
                 col,
@@ -784,20 +786,35 @@ def normalize_wide_stock_id_columns(
                 allow_margin_total_market_keys=allow_margin_total,
             )
         except CanonicalStockIdError:
-            invalid_cols.append(str(col))
+            if is_active:
+                isolated_invalid_cols.append(str(col))
+            else:
+                dropped_empty_invalid_cols.append(str(col))
             continue
-        if stripped:
-            stripped_cols.append(str(col))
-        target_groups.setdefault(clean_id, []).append(col)
+        if is_active:
+            if stripped:
+                stripped_cols.append(str(col))
+            target_groups.setdefault(clean_id, []).append(col)
+        else:
+            if clean_id not in empty_valid_cols:
+                empty_valid_cols[clean_id] = col
 
-    if invalid_cols:
-        samples = sorted(invalid_cols)[:10]
-        detail = f"finlab_canonical_invalid_stock_id:lane={lane}:field={field}:count={len(invalid_cols)}:samples={samples}"
-        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id", detail)
-        raise CanonicalStockIdError(detail, field=field, invalid_samples=samples, invalid_count=len(invalid_cols))
+    if isolated_invalid_cols:
+        samples = sorted(isolated_invalid_cols)[:10]
+        detail = (
+            f"finlab_canonical_invalid_stock_id_isolated:lane={lane}:field={field}:"
+            f"count={len(isolated_invalid_cols)}:samples={samples}"
+        )
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
 
-    if not stripped_cols and all(len(cols) == 1 and str(cols[0]) == clean for clean, cols in target_groups.items()):
-        return frame, []
+    if (
+        not isolated_invalid_cols
+        and not dropped_empty_invalid_cols
+        and not stripped_cols
+        and all(len(cols) == 1 and str(cols[0]) == clean for clean, cols in target_groups.items())
+        and all(str(col) == clean for clean, col in empty_valid_cols.items())
+    ):
+        return frame, [], []
 
     merged_series: dict[str, pd.Series] = {}
     for clean_id, cols in target_groups.items():
@@ -819,15 +836,14 @@ def normalize_wide_stock_id_columns(
             combined = combined.combine_first(other)
         merged_series[clean_id] = combined
 
-    for col in passthrough_empty:
-        col_str = str(col).strip()
-        if col_str not in merged_series:
-            merged_series[col_str] = frame[col]
+    for clean_id, col in empty_valid_cols.items():
+        if clean_id not in merged_series:
+            merged_series[clean_id] = frame[col]
 
     out = pd.DataFrame(merged_series, index=frame.index)
     out.index.name = frame.index.name
     out.attrs = dict(getattr(frame, "attrs", {}) or {})
-    return out, sorted(stripped_cols)
+    return out, sorted(stripped_cols), sorted(isolated_invalid_cols)
 
 
 def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -1688,8 +1704,10 @@ def write_chip_pit_window(frames: dict[str, pd.DataFrame], *, lane: str, run_dir
     from services.chip_pit import CAPTURE_WINDOW_SESSIONS
     for field in chip_pit_lane_fields(lane):
         if field in frames:
-            frame = filter_date_range(frames[field], end_date=end_date)
-            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame.tail(CAPTURE_WINDOW_SESSIONS))
+            frame = filter_date_range(frames[field], end_date=end_date).tail(CAPTURE_WINDOW_SESSIONS)
+            if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=field)
+            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame)
 
 
 def chip_pit_window_failed(errors: list[dict[str, Any]], *, lane: str, step: str, exc: Exception) -> None:
@@ -2958,8 +2976,9 @@ def materialize_specs(
                         end_date=source_end_date,
                     )
                     normalized_stock_id_headers: list[str] = []
+                    isolated_invalid_stock_id_headers: list[str] = []
                     if spec.lane in STOCK_ID_VALIDATED_WIDE_LANES:
-                        frame, normalized_stock_id_headers = normalize_wide_stock_id_columns(
+                        frame, normalized_stock_id_headers, isolated_invalid_stock_id_headers = normalize_wide_stock_id_columns(
                             frame,
                             lane=spec.lane,
                             field=field,
@@ -2968,6 +2987,13 @@ def materialize_specs(
                             print(
                                 f"[finlab-backfill] WARNING normalized {len(normalized_stock_id_headers)} stock_id headers "
                                 f"in lane={spec.lane} field={field} samples={normalized_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if isolated_invalid_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING isolated {len(isolated_invalid_stock_id_headers)} invalid stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={isolated_invalid_stock_id_headers[:5]}",
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -3048,6 +3074,16 @@ def materialize_specs(
                                 }
                             }
                             if normalized_stock_id_headers
+                            else {}
+                        ),
+                        **(
+                            {
+                                "isolated_invalid_stock_id_headers": {
+                                    "count": len(isolated_invalid_stock_id_headers),
+                                    "samples": isolated_invalid_stock_id_headers[:10],
+                                }
+                            }
+                            if isolated_invalid_stock_id_headers
                             else {}
                         ),
                         "date_alignment": (

@@ -674,3 +674,221 @@ def test_t9_pre_r33_legacy_day_rejects_signal_date_mismatch():
     )
     with pytest.raises(ValueError, match='l2_pool_mismatch'):
         override(_legacy_runtime(day='2026-11-10'), [{'symbol': s} for s in symbols])
+
+
+# --- Board #743 C3 & C4 tests ---
+
+def _canonical_sessions(n=140, end_day='2026-10-07'):
+    from datetime import date, timedelta
+    d = date.fromisoformat(end_day)
+    out = []
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d.isoformat())
+        d -= timedelta(days=1)
+    return list(reversed(out))
+
+
+def test_c3_rebuilds_five_session_risk_from_canonical_without_ffill_and_keeps_forbidden_buys():
+    """C3: missing-price frozen history passes after canonical rebuild; insufficient per-name stays forbidden; no ffill."""
+    from services.l4_dated_risk import build_dated_risk
+    from services.l4_execution_evidence import measured_five_session_covariance
+    from services.l4_opb_selection import MARKET_PROXY_DEFAULT
+
+    sessions = _canonical_sessions(130, end_day=DAY)  # 129 intervals -> 25 five-session windows (>= 20)
+    symbols, raws = _book()
+    short_sym = symbols[-1]        # only 12 sessions (< 20 windows -> must enter forbidden_buys)
+    gap_sym = symbols[-2]          # missing 10 middle sessions -> NO forward fill, reduces observed_windows
+    rotc_sym = symbols[-3]         # only in finlab.rotc_price, must still be loaded
+
+    # 1) Frozen legacy packet with big missing segment fails measured_five_session_covariance (<= 14 windows).
+    frozen_payloads = [
+        {'symbol': s, 'prices': [{'date': d, 'adj_close': (100.0 + i * 0.2) if i >= 75 else None}
+                                 for i, d in enumerate(sessions)]}
+        for s in symbols
+    ]
+    frozen_packet = build_dated_risk(frozen_payloads, signal_date=DAY, lookback=129)
+    with pytest.raises(ValueError, match='l4_measured_risk_per_name_windows_insufficient'):
+        measured_five_session_covariance(frozen_packet, sorted(symbols), 20)
+
+    # 2) Current canonical D1 fixture has full history for most symbols, short history for short_sym,
+    #    explicit gap for gap_sym (indices 40..49 missing), rotc_price for rotc_sym.
+    gap_indices = set(range(40, 50))
+    rng = np.random.default_rng(743)
+    base_prices = {s: 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, size=len(sessions))) for s in symbols}
+
+    def market_q(sql, params):
+        if sql.startswith('SELECT date FROM canonical_market_daily'):
+            assert params[0] == MARKET_PROXY_DEFAULT
+            return [{'date': d} for d in reversed(sessions) if d <= params[1]][:params[2]]
+        if 'adj_close' in sql:
+            chunk, start_d, end_d = params[:-2], params[-2], params[-1]
+            rows = []
+            for s in chunk:
+                for i, d in enumerate(sessions):
+                    if not (start_d <= d <= end_d):
+                        continue
+                    if s == short_sym and i < len(sessions) - 12:
+                        continue
+                    if s == gap_sym and i in gap_indices:
+                        continue
+                    src = 'finlab.rotc_price' if s == rotc_sym else 'finlab.price'
+                    rows.append({'stock_id': s, 'date': d, 'source': src, 'adj_close': float(base_prices[s][i])})
+                    # Also emit a lower-priority rotc_price with a bad value for a finlab.price symbol to verify priority.
+                    if s == symbols[0]:
+                        rows.append({'stock_id': s, 'date': d, 'source': 'finlab.rotc_price', 'adj_close': 99999.0})
+            return rows
+        # Volume query for liquidity
+        return [{'stock_id': s, 'date': d, 'volume': 1e6} for s in params[:-2] for d in sessions[-20:]]
+
+    runtime = {
+        'signal_date': DAY,
+        'l3_identity': {'cohort_id': 'old'},
+        'r33_rank_pool': {'screener_run_id': 'run-1', 'pool_membership_sha256': 'p' * 64},
+        'account': {'holdings': []},
+        'predictions': {},
+    }
+    ov = warm.frozen_override(
+        day=DAY, scores=raws, pool=_pool(symbols), ensemble=_ensemble(),
+        l3_identity={**IDENTITY, 'cohort_id': 'c1'}, curve=_curve(),
+        ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=market_q,
+        risk_lookback=129, minimum_covariance_windows=20, market_proxy=MARKET_PROXY_DEFAULT,
+    )
+    out, _ = ov(deepcopy(runtime), [{'symbol': s} for s in symbols])
+    ev = out['five_session_risk_evidence']
+    assert ov.risk_source == warm.WARM_RISK_SOURCE
+    assert ov.risk_evidence_checksum == ev['checksum']
+    assert ev['minimum_windows'] == 20 and ev['signal_date'] == DAY
+    # Per-name insufficient symbol still lands in forbidden_buys.
+    assert short_sym in ev['forbidden_buys']
+    assert symbols[0] not in ev['forbidden_buys']
+    assert rotc_sym not in ev['forbidden_buys']
+    # Gap symbol MUST NOT be forward-filled: its missing 10 sessions knock out >= 2 five-session windows!
+    assert ev['coverage'][gap_sym]['missing_windows'] >= 2
+    assert ev['coverage'][gap_sym]['observed_windows'] <= ev['total_windows'] - 2
+    # Also verify raw payloads contain explicit None across the gap (kills any ffill mutation!).
+    payloads = warm.load_canonical_risk_payloads(market_q, [gap_sym], day=DAY, lookback=129)
+    gap_bars = {b['date']: b['adj_close'] for b in payloads[0]['prices']}
+    for idx in gap_indices:
+        assert gap_bars[sessions[idx]] is None, 'missing canonical dates must stay None (no forward fill)'
+
+
+def test_c3_canonical_risk_sql_uses_pk_search_no_scan():
+    """C3 D1 gate: both canonical_market_daily queries use PK/index SEARCH (zero SCAN) on real market DDL."""
+    import sqlite3
+    from pathlib import Path
+    from services.l4_opb_selection import MARKET_PROXY_DEFAULT
+
+    ddl_path = Path(__file__).resolve().parents[2] / 'worker' / 'domain-migrations' / 'market' / '0002_runtime_owned_tables.sql'
+    script = ddl_path.read_text()
+    stmts = [s for s in script.split(';') if 'canonical_market_daily' in s and 'CREATE' in s]
+    assert stmts, 'canonical_market_daily DDL missing'
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript(';'.join(stmts) + ';')
+
+    sessions = _canonical_sessions(30, end_day=DAY)
+    with db:
+        for d in sessions:
+            db.execute("INSERT INTO canonical_market_daily(stock_id,date,source,adj_close,lineage_json,as_of_date) VALUES(?,?,?,?,?,?)",
+                       (MARKET_PROXY_DEFAULT, d, 'finlab.price', 100.0, '{}', d))
+            db.execute("INSERT INTO canonical_market_daily(stock_id,date,source,adj_close,lineage_json,as_of_date) VALUES(?,?,?,?,?,?)",
+                       ('2330', d, 'finlab.price', 500.0, '{}', d))
+
+    plans = []
+
+    def explaining_query(sql, params):
+        plan = ' '.join(r['detail'] for r in db.execute('EXPLAIN QUERY PLAN ' + sql, list(params)).fetchall())
+        plans.append((sql, plan))
+        assert 'SCAN' not in plan, f'table scan forbidden: {plan} for {sql}'
+        assert 'SEARCH canonical_market_daily' in plan, plan
+        return [dict(r) for r in db.execute(sql, list(params)).fetchall()]
+
+    payloads = warm.load_canonical_risk_payloads(explaining_query, ['2330'], day=DAY, lookback=25)
+    assert len(plans) == 2 and len(payloads) == 1 and len(payloads[0]['prices']) == 26
+
+
+def test_c4_fold_guard_uses_manifest_label_known_max_and_falls_back_fail_closed():
+    """C4: manifest train_label_known_max < day passes on test_start; missing field or wrong purge_method falls back and rejects."""
+    table = _table()
+    calendar = sorted(table['calendar_index'], key=table['calendar_index'].get)
+    train_end = calendar[29]
+    day = calendar[30]  # immediately after train_end: old train_end + horizon(5) rejects it!
+
+    # 1) Attested manifest window with train_label_known_max == train_end < day -> PASSES.
+    attested_window = {
+        'window_id': 5,
+        'train_range': [calendar[0], train_end],
+        'test_range': [day, calendar[35]],
+        'families': {
+            'ExtraTrees': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'},
+            'TabM': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'},
+        },
+    }
+    extracted = warm.extract_window_label_known_max(attested_window)
+    assert extracted == train_end
+    warm.fold_trained_before(
+        {'w5': {'train_end': train_end, 'test_start': day, 'test_end': calendar[35],
+                'train_label_known_max': extracted, 'purge_method': 'actual_label_known_date',
+                'label_known_attested': True}},
+        ['w5'], day, table,
+    )
+    # Actual known == day still fails closed (< day is strict).
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(
+            {'w5': {'train_end': train_end, 'test_start': day, 'test_end': calendar[35],
+                    'train_label_known_max': day, 'purge_method': 'actual_label_known_date',
+                    'label_known_attested': True}},
+            ['w5'], day, table,
+        )
+
+    # 2) Missing field on ANY family -> extract returns None -> fallback to train_end + horizon -> REJECTS `day`.
+    missing_field = deepcopy(attested_window)
+    missing_field['families']['TabM'].pop('train_label_known_max')
+    assert warm.extract_window_label_known_max(missing_field) is None
+
+    # 3) Non-actual purge_method on ANY family -> extract returns None -> fallback -> REJECTS `day`.
+    bad_purge = deepcopy(attested_window)
+    bad_purge['families']['TabM']['purge_method'] = 'naive_embargo'
+    assert warm.extract_window_label_known_max(bad_purge) is None
+
+    fallback_windows = {
+        'w5': {'train_end': train_end, 'test_start': day, 'test_end': calendar[35],
+               'train_label_known_max': None, 'purge_method': None, 'label_known_attested': False},
+    }
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(fallback_windows, ['w5'], day, table)
+    # Even if train_label_known_max is populated without valid purge_method/attestation -> fallback rejects!
+    unattested_windows = {
+        'w5': {'train_end': train_end, 'test_start': day, 'test_end': calendar[35],
+               'train_label_known_max': train_end, 'purge_method': 'unverified', 'label_known_attested': False},
+    }
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.fold_trained_before(unattested_windows, ['w5'], day, table)
+
+    # 4) Production manifest shape (cross-sectional + sequence/NF families) extracts max cleanly,
+    #    and fails closed if any cross-sectional family drops purge_method or sequence family sets refit_inside_test=True.
+    prod_window = {
+        'window_id': 5,
+        'train_range': [calendar[0], train_end],
+        'test_range': [day, calendar[35]],
+        'tree_result': {'artifact_registrations': {
+            'ExtraTrees': {'metadata': {'validation_split': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
+            'LightGBM': {'metadata': {'validation_split': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
+        }},
+        'TabM_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
+        'GNN_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
+        'ALSTM_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'purge_method': 'actual_label_known_date'}}},
+        'TimeXer_result': {'oof_artifact': {'split_metadata': {'training_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
+        'PatchTST_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
+        'iTransformer_result': {'oof_artifact': {'split_metadata': {'train_label_known_max': train_end, 'method': 'outer_train_fixed_dense_test_purged_rank_ic', 'purge_horizon': 5, 'refit_inside_test': False}}},
+    }
+    model_set = ['ExtraTrees', 'LightGBM', 'TabM', 'GNN', 'ALSTM', 'TimeXer', 'PatchTST', 'iTransformer']
+    assert warm.extract_window_label_known_max(prod_window, model_set=model_set) == train_end
+    broken_seq = deepcopy(prod_window)
+    broken_seq['TimeXer_result']['oof_artifact']['split_metadata']['refit_inside_test'] = True
+    assert warm.extract_window_label_known_max(broken_seq, model_set=model_set) is None
+    broken_cs = deepcopy(prod_window)
+    broken_cs['TabM_result']['oof_artifact']['split_metadata']['purge_method'] = 'none'
+    assert warm.extract_window_label_known_max(broken_cs, model_set=model_set) is None
+

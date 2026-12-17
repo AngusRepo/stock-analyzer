@@ -233,7 +233,7 @@ def test_guards_fail_closed_and_terminal_failures_retry_then_stop():
     learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
     booker = Booker({DAYS[9]: ValueError('l4_opb_warm_start_fold_not_out_of_sample:w3'),
                      DAYS[8]: {'status': 'skipped', 'reason': 'hold_not_closed_before_cutover'},
-                     DAYS[7]: RuntimeError('gcs read reset')})
+                     DAYS[7]: ConnectionResetError('gcs read reset')})
     out = run(policy, plans, learning, booker)
     # A guard (rejected) and a skip are terminal and hand their slot to an older day; a plain
     # failure keeps its slot and is retried on the next run.
@@ -905,3 +905,108 @@ def test_t10_auto_warm_start_and_run_receipt_persist_membership_match_dates():
     rows = _receipts(learning, '2026-11-20')
     body = json.loads(rows[-1]['warm_start_json'])
     assert body['membership_match_dates'] == ['2026-11-10', '2026-11-12']
+
+
+# --- Board #743 C1 tests: input-fingerprint accounting, typed transient retries, truthful summary ---
+
+def test_c1_fingerprint_prevents_same_input_recompute_and_recomputes_when_evidence_or_fold_changes():
+    """C1: deterministic failure with same fingerprint is never recomputed; changing risk checksum or fold value recomputes."""
+    policy = live(max_observations=2)
+    plans = paper([(d, OLD) for d in DAYS[:10]] + [(d, NEW) for d in DAYS[10:]])
+    learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
+
+    # Unseen deterministic ValueError (NO error-code whitelist) -> terminal immediately for this fingerprint!
+    err = ValueError('l4_measured_risk_per_name_windows_insufficient')
+    setattr(err, 'warm_risk_evidence_checksum', 'risk-cs-v1')
+    setattr(err, 'warm_risk_source', warm.WARM_RISK_SOURCE)
+    unseen = ValueError('brand_new_unlisted_deterministic_guard')
+    setattr(unseen, 'warm_risk_evidence_checksum', 'risk-cs-unseen')
+    setattr(unseen, 'warm_risk_source', warm.WARM_RISK_SOURCE)
+
+    booker = Booker({DAYS[9]: err, DAYS[8]: unseen})
+    checksums = {DAYS[9]: 'risk-cs-v1', DAYS[8]: 'risk-cs-unseen'}
+    out1 = run(policy, plans, learning, booker, risk_checksum=lambda d: checksums.get(d, 'default'))
+    assert out1['rejected_dates'] == [DAYS[8], DAYS[9]]
+    assert out1['failed_dates'] == []
+    assert out1['booked_days'] == 2
+    assert [d for d, _ in booker.calls] == [DAYS[9], DAYS[8], DAYS[7], DAYS[6]]
+
+    # Rerun with IDENTICAL risk checksum -> neither DAYS[9] nor DAYS[8] is recomputed!
+    booker.calls.clear()
+    out2 = run(live(max_observations=3), plans, learning, booker, risk_checksum=lambda d: checksums.get(d, 'default'))
+    assert DAYS[9] not in [d for d, _ in booker.calls]
+    assert DAYS[8] not in [d for d, _ in booker.calls]
+    assert out2['rejected_total'] == 2
+
+    # Now canonical evidence checksum changes for DAYS[9] -> fingerprint changes -> DAYS[9] recomputes and books!
+    checksums[DAYS[9]] = 'risk-cs-v2-rebuilt'
+    booker.outcomes.pop(DAYS[9])
+    booker.calls.clear()
+    out3 = run(live(max_observations=3), plans, learning, booker, risk_checksum=lambda d: checksums.get(d, 'default'))
+    assert DAYS[9] in [d for d, _ in booker.calls]
+    assert not learning.query('SELECT 1 FROM l4_opb_arm_replay_retry_v1 WHERE signal_date=?', [DAYS[9]])
+    assert out3['booked_days'] == 3
+
+
+def test_c1_legacy_terminal_retry_rows_without_fingerprint_recompute_automatically():
+    """C1: pre-deploy prod retry rows (attempts=3, no input_fingerprint) recompute once C1/C3/C4 land."""
+    policy = live(max_observations=2)
+    plans = paper([(d, OLD) for d in DAYS[:10]] + [(d, NEW) for d in DAYS[10:]])
+    learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
+    key = warm.WARM_QUEUE_PREFIX + context_identity(policy, NEW)
+    # Seed legacy prod rows: 1 attempt risk error (DAYS[9]) + 3 attempts fold rejection (DAYS[8]), NO input_fingerprint.
+    learning.batch_execute([
+        ('INSERT INTO l4_opb_arm_replay_retry_v1(context_identity,signal_date,reason,detail_json,attempts,last_attempt_at) VALUES(?,?,?,?,?,?)',
+         [key, DAYS[9], 'failed', json.dumps({'outcome': 'failed', 'reason': 'l4_measured_risk_per_name_windows_insufficient'}), 1, 't0']),
+        ('INSERT INTO l4_opb_arm_replay_retry_v1(context_identity,signal_date,reason,detail_json,attempts,last_attempt_at) VALUES(?,?,?,?,?,?)',
+         [key, DAYS[8], 'failed', json.dumps({'outcome': 'rejected', 'reason': 'l4_opb_warm_start_fold_labels_not_before_day:w5'}), 3, 't0']),
+    ])
+    booker = Booker()
+    out = run(policy, plans, learning, booker)
+    assert [d for d, _ in booker.calls] == [DAYS[9], DAYS[8]]
+    assert out['booked_days'] == 2
+    assert learning.query('SELECT * FROM l4_opb_arm_replay_retry_v1', []) == []
+
+
+def test_c1_transient_exceptions_retry_by_type_and_summary_reports_warm_failures_truthfully():
+    """C1: TimeoutError / ConnectionError / D1 transient retry; Finished summary never prints failed=0 when warm failed."""
+    import oof_materialize_job_main as job
+
+    policy = live(max_observations=1)
+    plans = paper([(d, OLD) for d in DAYS[:10]] + [(d, NEW) for d in DAYS[10:]])
+    learning = SqliteClient('learning/0075_l4_opb_arm_replay_v2.sql')
+    booker = Booker({DAYS[9]: TimeoutError('d1 timeout')})
+
+    out1 = run(policy, plans, learning, booker)
+    assert out1['failed_dates'] == [DAYS[9]] and out1['rejected_dates'] == []
+    # Attempt 2 still retries TimeoutError.
+    booker.outcomes[DAYS[9]] = ConnectionError('reset by peer')
+    out2 = run(policy, plans, learning, booker)
+    assert out2['failed_dates'] == [DAYS[9]]
+    # Attempt 3 succeeds on transient recovery.
+    booker.outcomes.pop(DAYS[9])
+    out3 = run(policy, plans, learning, booker)
+    assert out3['booked_days'] == 1 and out3['failed_dates'] == []
+
+    # Truthful summary & Cloud Logging Finished line: warm failures/rejections MUST appear in failed=/rejected= + dates + attention.
+    replay_result = {
+        'status': 'ok',
+        'progress': 0,
+        'failed_dates': [],
+        'deferred_dates': [],
+        'rejected_dates': [],
+        'warm_start': {
+            'status': 'ok',
+            'progress': 0,
+            'failed_dates': ['2026-09-23', '2026-10-05'],
+            'rejected_dates': ['2026-09-24'],
+            'deferred_dates': ['2026-09-21'],
+        },
+    }
+    summary = job._summary('opb-arm-replay:2026-12-15', replay_result, mode='opb_arm_replay')
+    assert 'failed=2' in summary and 'failed=0' not in summary
+    assert 'rejected=1' in summary
+    assert 'warm_failed=2' in summary and 'warm_failed_dates=2026-09-23,2026-10-05' in summary
+    assert 'warm_rejected=1' in summary and 'warm_rejected_dates=2026-09-24' in summary
+    assert 'attention=opb_warm_rejected:1,opb_warm_failed:2,opb_warm_deferred:1' in summary
+

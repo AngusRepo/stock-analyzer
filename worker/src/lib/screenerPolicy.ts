@@ -158,10 +158,25 @@ function hasMaterializedChipEvidence(candidate: ScreenerScoreCandidate): boolean
   return !status.startsWith('missing') && !status.includes('not_materialized')
 }
 
+function normalizeUnmaterializedChipMask<T extends ScreenerScoreCandidate>(candidates: T[]): void {
+  for (const candidate of candidates) {
+    const rawChip = finiteNumber(candidate.chip_score)
+    const chipMaterialized = rawChip !== null && hasMaterializedChipEvidence(candidate)
+    if (!chipMaterialized) {
+      candidate.chip_score = null
+      const scoreV2Total = syncScoreV2Payload(candidate)
+      candidate.score = scoreV2Total
+    }
+  }
+}
+
 export function applyScreenerScoreCalibration<T extends ScreenerScoreCandidate>(
   candidates: T[],
   policy: ScreenerScoreCalibrationPolicy,
 ): T[] {
+  // Always mask non-materialized chip evidence before any calibration early return or small-group skip,
+  // so missing-chip semantics never depend on scoreCalibrationEnabled / minCrossSectionSize.
+  normalizeUnmaterializedChipMask(candidates)
   if (!policy.enabled || candidates.length < policy.minCrossSectionSize) return candidates
 
   const groups = new Map<string, T[]>()

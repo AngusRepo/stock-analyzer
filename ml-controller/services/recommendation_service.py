@@ -731,12 +731,41 @@ def _first_float(*values: Any) -> float | None:
     return None
 
 
+def _optional_chip_value(mapping: dict[str, Any], key: str) -> float | None:
+    """Unified chip mask contract (parity with Worker scoreV2Taxonomy):
+    - key omitted -> legacy 0.0 (backward-compatible with pre-mask payloads)
+    - key present with None or non-finite value (NaN/Inf/invalid) -> None (masked)
+    - key present with finite value -> float value
+    """
+    if key not in mapping:
+        return 0.0
+    raw = mapping[key]
+    if raw is None:
+        return None
+    return _float_or_none(raw)
+
+
+def _compute_seed_total_score(score_seed_inputs: dict[str, float | None]) -> float:
+    chip_seed_val = score_seed_inputs["chipFlowSeed40"]
+    base_non_chip_seed_sum = (
+        (score_seed_inputs["technicalSeed30"] or 0.0)
+        + (score_seed_inputs["mlEdgeSeed30"] or 0.0)
+    )
+    persona_seed_val = score_seed_inputs["personaAlphaSeed"] or 0.0
+    # Derive non-chip seed weight from seed maxima (technicalSeed30=30 + mlEdgeSeed30=30 = 60 of 100);
+    # personaAlphaSeed is an additive bonus and must not be scaled up when chip is masked.
+    non_chip_seed_weight = 30.0 + 30.0
+    if chip_seed_val is None:
+        return round((base_non_chip_seed_sum * (100.0 / non_chip_seed_weight) + persona_seed_val) * 10) / 10
+    return round((chip_seed_val + base_non_chip_seed_sum + persona_seed_val) * 10) / 10
+
+
 def _score_v2_seed_inputs(row: dict) -> dict[str, float | None]:
     seeds = row.get("score_seed_inputs")
     if not isinstance(seeds, dict):
         seeds = row.get("seedComponents")
     if isinstance(seeds, dict):
-        raw_chip = seeds.get("chipFlowSeed40")
+        raw_chip = _optional_chip_value(seeds, "chipFlowSeed40")
         return {
             "chipFlowSeed40": None if raw_chip is None else _score_number(raw_chip),
             "technicalSeed30": _score_number(seeds.get("technicalSeed30")),
@@ -752,7 +781,7 @@ def _score_v2_seed_inputs_from_payload(payload: dict[str, Any] | None, *, ml_sco
         return None
     seeds = payload.get("seedComponents")
     if isinstance(seeds, dict):
-        raw_chip = seeds.get("chipFlowSeed40")
+        raw_chip = _optional_chip_value(seeds, "chipFlowSeed40")
         return {
             "chipFlowSeed40": None if raw_chip is None else _score_number(raw_chip),
             "technicalSeed30": _score_number(seeds.get("technicalSeed30")),
@@ -763,7 +792,7 @@ def _score_v2_seed_inputs_from_payload(payload: dict[str, Any] | None, *, ml_sco
     components = payload.get("components")
     if not isinstance(components, dict):
         return None
-    raw_comp_chip = components.get("chipFlow")
+    raw_comp_chip = _optional_chip_value(components, "chipFlow")
     chip_seed = (
         None
         if raw_comp_chip is None
@@ -900,7 +929,7 @@ def _score_v2_components_from_row(row: dict) -> dict[str, float | None]:
     if isinstance(payload, dict) and payload.get("version") == SCORE_V2_VERSION and isinstance(payload.get("components"), dict):
         components = payload["components"]
         ml_edge = _clamp_score(components.get("mlEdge"), SCORE_V2_WEIGHTS["mlEdge"])
-        raw_chip = components.get("chipFlow")
+        raw_chip = _optional_chip_value(components, "chipFlow")
         chip_flow: float | None = None if raw_chip is None else _clamp_score(raw_chip, SCORE_V2_WEIGHTS["chipFlow"])
         technical_structure = _clamp_score(
             components.get("technicalStructure"),
@@ -1730,17 +1759,7 @@ def filter_and_score_recommendations(
         if upstream_chip_evidence is not None:
             chip_evidence = upstream_chip_evidence
 
-        chip_seed_val = score_seed_inputs["chipFlowSeed40"]
-        non_chip_seed_sum = (
-            (score_seed_inputs["technicalSeed30"] or 0.0)
-            + (score_seed_inputs["mlEdgeSeed30"] or 0.0)
-            + (score_seed_inputs["personaAlphaSeed"] or 0.0)
-        )
-        if chip_seed_val is None:
-            # Renormalize over available 60/100 seed weight when chipFlow is masked (None).
-            total_score = round((non_chip_seed_sum * (100.0 / 60.0)) * 10) / 10
-        else:
-            total_score = round((chip_seed_val + non_chip_seed_sum) * 10) / 10
+        total_score = _compute_seed_total_score(score_seed_inputs)
 
         # ML model votes from prediction
         ml_models_total = 0

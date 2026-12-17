@@ -46,9 +46,11 @@ export interface ScoreV2Components {
 
 export interface ScoreV2Payload {
   version: typeof SCORE_V2_VERSION
+  scope?: 'partial_screener' | 'full'
   weights: typeof SCORE_V2_WEIGHTS
   components: ScoreV2Components
   total: number
+  /** Available weight fraction after chipFlow masking (1.0 when chipFlow is present; 0.75 full / 0.5 partial when masked). */
   coverage?: number
   finalScore?: number
   alphaAdjustment?: number
@@ -117,6 +119,7 @@ export interface ScoreV2ComponentPct {
 }
 
 function finiteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
   const n = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(n) ? n : null
 }
@@ -182,14 +185,26 @@ function parseScoreV2Payload(value: unknown): ScoreV2Payload | null {
   if (!record || record.version !== SCORE_V2_VERSION) return null
   const components = parseComponentsRecord(record.components)
   if (!components) return null
-  const storedCoverage = finiteNumber(record.coverage)
-  const isPartialMasked = components.chipFlow === null && (
-    storedCoverage === 0.5
-    || (finiteNumber(components.mlEdge) === 0 && finiteNumber(components.fundamentalQuality) === 0 && storedCoverage == null)
+  const storedCoverage = typeof record.coverage === 'number' && Number.isFinite(record.coverage)
+    ? record.coverage
+    : null
+  const hasChipKey = Object.prototype.hasOwnProperty.call(components, 'chipFlow')
+  const chipFlowInput = hasChipKey ? components.chipFlow : undefined
+  const chipFlowMasked = hasChipKey && finiteNumber(chipFlowInput) === null
+  const partialCoverageRatio = Math.round(
+    (SCORE_V2_WEIGHTS.technicalStructure / (SCORE_V2_WEIGHTS.chipFlow + SCORE_V2_WEIGHTS.technicalStructure)) * 100,
+  ) / 100
+  const explicitScope = record.scope === 'partial_screener' || record.scope === 'full' ? record.scope : undefined
+  const isPartialMasked = chipFlowMasked && (
+    explicitScope === 'partial_screener'
+    || (explicitScope === undefined && (
+      storedCoverage === partialCoverageRatio
+      || (finiteNumber(components.mlEdge) === 0 && finiteNumber(components.fundamentalQuality) === 0 && storedCoverage == null)
+    ))
   )
   const payload = buildScoreV2Components({
     ...(isPartialMasked ? {} : { mlEdge: components.mlEdge, fundamentalQuality: components.fundamentalQuality }),
-    chipFlow: components.chipFlow === null ? null : components.chipFlow,
+    chipFlow: chipFlowMasked ? null : chipFlowInput,
     technicalStructure: components.technicalStructure,
     newsTheme: components.newsTheme,
     technicalBreakdown: parseComponentsRecord(record.technicalBreakdown) as ScoreV2TechnicalBreakdown | null,
@@ -200,6 +215,7 @@ function parseScoreV2Payload(value: unknown): ScoreV2Payload | null {
   const alphaAdjustment = finiteNumber(record.alphaAdjustment)
   return {
     ...payload,
+    ...(explicitScope ? { scope: explicitScope } : {}),
     ...(storedCoverage != null ? { coverage: Math.max(0, Math.min(1, Math.round(storedCoverage * 100) / 100)) } : {}),
     ...(finalScore != null ? { finalScore: clampScore(finalScore, 100) } : {}),
     ...(alphaAdjustment != null ? { alphaAdjustment: round1(alphaAdjustment) } : {}),
@@ -218,7 +234,10 @@ function pct(value: number, total: number): number {
 }
 
 export function buildScoreV2Components(input: ScoreV2Input): ScoreV2Payload {
-  const chipMasked = input.chipFlow === null
+  // Unified chip mask contract (parity with Python recommendation_service):
+  // - null or non-finite chipFlow -> masked (chipFlow = null, renormalize over available weights)
+  // - omitted / undefined chipFlow -> legacy 0 (coverage = 1, backward-compatible with pre-mask payloads)
+  const chipMasked = input.chipFlow !== undefined && finiteNumber(input.chipFlow) === null
   const mlEdge = clampScore(input.mlEdge, SCORE_V2_WEIGHTS.mlEdge)
   const chipFlow: number | null = chipMasked ? null : clampScore(input.chipFlow, SCORE_V2_WEIGHTS.chipFlow)
   const technicalStructure = clampScore(input.technicalStructure, SCORE_V2_WEIGHTS.technicalStructure)
@@ -232,6 +251,7 @@ export function buildScoreV2Components(input: ScoreV2Input): ScoreV2Payload {
     newsTheme,
   }
   const hasFullDimensions = input.mlEdge !== undefined || input.fundamentalQuality !== undefined
+  const scope: 'partial_screener' | 'full' = hasFullDimensions ? 'full' : 'partial_screener'
   let total: number
   let coverage: number
   if (chipFlow === null) {
@@ -239,14 +259,14 @@ export function buildScoreV2Components(input: ScoreV2Input): ScoreV2Payload {
       // Full 4-dimension Score V2 with chipFlow masked: renormalize over available 75/100 weights.
       const availableWeight = SCORE_V2_WEIGHTS.mlEdge + SCORE_V2_WEIGHTS.technicalStructure + SCORE_V2_WEIGHTS.fundamentalQuality
       const rawSum = mlEdge + technicalStructure + fundamentalQuality + newsTheme
-      total = clampScore((rawSum * 100) / availableWeight, 100)
+      total = availableWeight > 0 ? clampScore((rawSum * 100) / availableWeight, 100) : 0
       coverage = Math.round((availableWeight / 100) * 100) / 100
     } else {
       // Partial screener Score V2 (50pt max: chipFlow 25 + technicalStructure 25): renormalize technicalStructure * 2.
       const screenerMax = SCORE_V2_WEIGHTS.chipFlow + SCORE_V2_WEIGHTS.technicalStructure
       const availableWeight = SCORE_V2_WEIGHTS.technicalStructure
-      total = clampScore((technicalStructure * screenerMax) / availableWeight, screenerMax)
-      coverage = Math.round((availableWeight / screenerMax) * 100) / 100
+      total = availableWeight > 0 ? clampScore((technicalStructure * screenerMax) / availableWeight, screenerMax) : 0
+      coverage = screenerMax > 0 ? Math.round((availableWeight / screenerMax) * 100) / 100 : 0
     }
   } else {
     total = round1(mlEdge + chipFlow + technicalStructure + fundamentalQuality + newsTheme)
@@ -255,6 +275,7 @@ export function buildScoreV2Components(input: ScoreV2Input): ScoreV2Payload {
   const technicalBreakdown = buildTechnicalBreakdown(input.technicalBreakdown)
   return {
     version: SCORE_V2_VERSION,
+    scope,
     weights: SCORE_V2_WEIGHTS,
     components,
     total,
@@ -330,8 +351,11 @@ export function buildPartialScreenerScoreV2(input: PartialScreenerScoreV2Input):
   const legacyMomentum = finiteNumber(input.momentumScore20) ?? 0
   const technicalStructure = rescale(legacyTech + legacyMomentum, 50, SCORE_V2_WEIGHTS.technicalStructure)
   const volumeConfirmation = rescale(legacyMomentum, 20, 6)
-  const chipFlow = input.chipScore40 === null
-    ? null
+  // Same contract as buildScoreV2Components:
+  // - omitted / undefined -> legacy 0 (coverage = 1)
+  // - null or non-finite -> masked (chipFlow = null, coverage = 0.5)
+  const chipFlow = input.chipScore40 === undefined
+    ? 0
     : rescaleOrNull(input.chipScore40, 40, SCORE_V2_WEIGHTS.chipFlow)
   return buildScoreV2Components({
     chipFlow,

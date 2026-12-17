@@ -2,6 +2,17 @@ import { isSingleBMode, R33_ROSTER_ISOTONIC } from './paperStrategyMode'
 import { writeSystemLog } from './notify'
 import { publishedAlphaModelOrder } from './alphaModelRoster'
 import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS } from './active8OofContinuationPolicy'
+import {
+  assertActive8OofProducerCadenceAllowed,
+  evaluateColabContinuationBudget,
+  extractAuthorizedAtFromPayload,
+  isColabProducerSelection,
+  latestAuthorizedAtWithNow,
+  parseAuthorizedAtIsoUtc,
+  parseOptionalActive8OofProducer,
+  reconcileActive8OofProducers,
+  type Active8OofProducer,
+} from './active8OofProducerPolicy'
 import type { Bindings } from '../types'
 import { controllerFetch, controllerJson, controllerPostJson } from './controllerClient'
 import { opsCorrelationHeaders } from './opsRuntimeScope'
@@ -443,9 +454,24 @@ export async function runActive8OofLifecycle(
     continuationOnly?: boolean
     schedulerTicketId?: string
     schedulerRunId?: string
+    oofProducer?: Active8OofProducer
+    fullFitProducer?: Active8OofProducer
+    externalAuthorizedAt?: string
   } = {},
 ) {
   requireController(env)
+  const requestedOofProducer = parseOptionalActive8OofProducer(options.oofProducer, 'oof_producer')
+  const requestedFullFitProducer = parseOptionalActive8OofProducer(options.fullFitProducer, 'full_fit_producer')
+  assertActive8OofProducerCadenceAllowed(cadence, {
+    oofProducer: requestedOofProducer,
+    fullFitProducer: requestedFullFitProducer,
+  })
+  const nowMs = Date.now()
+  const requestedAuthorizedAt = parseAuthorizedAtIsoUtc(options.externalAuthorizedAt, 'external_authorized_at', { nowMs })
+  const isColabRequest = isColabProducerSelection({
+    oofProducer: requestedOofProducer,
+    fullFitProducer: requestedFullFitProducer,
+  })
   if (cadence === 'daily' && runDate) {
     const { assertActive8DailyFailureFenceOpen } = await import('./active8DailyFailureFence')
     await assertActive8DailyFailureFenceOpen(env.KV, runDate)
@@ -555,10 +581,21 @@ export async function runActive8OofLifecycle(
       // Daily uses the same input-deduplicated factory when a mature batch is ready.
       dispatch_full_fit: true,
       expected_cohort_id: options.expectedCohortId,
-      continuation_attempt: Math.max(0, Math.min(ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, Number(options.continuationAttempt ?? 0))),
+      // Colab enforces a 36h post-authorization wall-clock cap on the Worker side; cap the
+      // controller-facing attempt below 64 so healthy pre-auth or 32-36h Colab waits never
+      // trip the controller's Modal-sized 64-attempt limit (while still failing at 12 on errors).
+      continuation_attempt: Math.max(
+        0,
+        Math.min(
+          isColabRequest ? ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS - 1 : ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
+          Number(options.continuationAttempt ?? 0),
+        ),
+      ),
       continuation_only: options.continuationOnly === true,
       scheduler_ticket_id: options.schedulerTicketId,
       scheduler_run_id: options.schedulerRunId,
+      ...(requestedOofProducer ? { oof_producer: requestedOofProducer } : {}),
+      ...(requestedFullFitProducer ? { full_fit_producer: requestedFullFitProducer } : {}),
     },
     // The controller only dispatches a durable Cloud Run Job. The terminal
     // result arrives through /api/admin/scheduler-callback.
@@ -582,7 +619,47 @@ export async function runActive8OofLifecycle(
     // Do not let an older/misrouted response settle the queue ticket as success.
     throw new Error(`active8_daily_completion_requires_original_job_callback:${status}`)
   }
+  const reasonText = String(data.reason ?? '')
+  const isPreDispatchAck = (
+    (status === 'spawned' && (reasonText === 'durable_prep_first_oof_job_dispatched' || reasonText === ''))
+    || (status === 'pending' && reasonText === 'materialization_job_active')
+  )
+  const reconciledProducers = reconcileActive8OofProducers({
+    cadence,
+    expectedOofProducer: requestedOofProducer,
+    expectedFullFitProducer: requestedFullFitProducer,
+    payload: data,
+    requireProducerWhenColab: !isPreDispatchAck,
+    expectModalWhenUnset: true,
+  })
+  const responseNowMs = Date.now()
+  const resolvedAuthorizedAt = latestAuthorizedAtWithNow(
+    [
+      requestedAuthorizedAt,
+      extractAuthorizedAtFromPayload(data, { nowMs: responseNowMs }),
+    ],
+    responseNowMs,
+  )
+  if (reconciledProducers.isColab && ['pending', 'spawned'].includes(status) && resolvedAuthorizedAt) {
+    const colabBudget = evaluateColabContinuationBudget({
+      authorizedAt: resolvedAuthorizedAt,
+      nowMs: responseNowMs,
+      attempt: Math.max(1, Number(options.continuationAttempt ?? 1)),
+    })
+    if (!colabBudget.allowed) {
+      throw new Error(colabBudget.reason)
+    }
+  }
   const receiptSummaryFields: string[] = []
+  if (reconciledProducers.oofProducer) {
+    receiptSummaryFields.push(`oof_producer=${reconciledProducers.oofProducer}`)
+  }
+  if (reconciledProducers.fullFitProducer) {
+    receiptSummaryFields.push(`full_fit_producer=${reconciledProducers.fullFitProducer}`)
+  }
+  if (resolvedAuthorizedAt) {
+    receiptSummaryFields.push(`authorized_at=${resolvedAuthorizedAt}`)
+  }
   if (status === 'idempotent_complete' && cadence !== 'daily') {
     if (!options.schedulerRunId) throw new Error('active8_reused_cadence_scheduler_identity_missing')
     const { freshnessFromReusedCadenceReceipt, persistActive8OofFreshnessAudit } = await import('./active8OofFreshness')
@@ -612,6 +689,9 @@ export async function runActive8OofLifecycle(
       oofCadence: cadence,
       oofExpectedCohortId: cleanText(data.cohort_id),
       oofContinuationAttempt: 1,
+      ...(reconciledProducers.oofProducer ? { oofProducer: reconciledProducers.oofProducer } : {}),
+      ...(reconciledProducers.fullFitProducer ? { fullFitProducer: reconciledProducers.fullFitProducer } : {}),
+      ...(resolvedAuthorizedAt ? { oofAuthorizedAt: resolvedAuthorizedAt } : {}),
     }, { delaySeconds: 300 })
   }
   return [

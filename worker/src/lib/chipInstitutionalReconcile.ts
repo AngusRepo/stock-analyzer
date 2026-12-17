@@ -102,6 +102,20 @@ function hasCanonicalInstitutionalRow(row: CanonicalChipSnapshotRow | undefined)
   return toFiniteNumber(row.foreign_net) != null || toFiniteNumber(row.trust_net) != null
 }
 
+export function canonicalPresentOrdinarySymbols(canonicalRows: readonly CanonicalChipSnapshotRow[]): string[] {
+  // Unified definition across ok / retrying / partial_excluded / unreconciled AND PR-B (#701):
+  // ALL ordinary stocks present in canonical_chip_daily with institutional values (foreign_net or trust_net),
+  // regardless of trading volume on that date.
+  const out = new Set<string>()
+  for (const r of canonicalRows) {
+    const sym = String(r.stock_id ?? '').trim()
+    if (hasCanonicalInstitutionalRow(r) && isOrdinaryStockSymbol(sym)) {
+      out.add(sym)
+    }
+  }
+  return [...out].sort()
+}
+
 export async function sha256SymbolSet(symbols: readonly string[]): Promise<string> {
   const canonical = JSON.stringify([...new Set(symbols)].sort())
   const bytes = new TextEncoder().encode(canonical)
@@ -487,10 +501,7 @@ export async function reconcileDailyInstitutionalChips(
   }
 
   if (!officialRows) {
-    const canonicalPresent = (canonicalRows ?? [])
-      .filter((r) => hasCanonicalInstitutionalRow(r) && isOrdinaryStockSymbol(String(r.stock_id ?? '').trim()))
-      .map((r) => String(r.stock_id).trim())
-    const canonicalSha256 = await sha256SymbolSet(canonicalPresent)
+    const canonicalSha256 = await sha256SymbolSet(canonicalPresentOrdinarySymbols(canonicalRows ?? []))
     const nextRetryAttempt = isBackgroundRetry ? backgroundAttempt + 1 : 1
     const canScheduleBg = nextRetryAttempt <= CHIP_RECONCILE_MAX_ATTEMPTS
     const nextDelaySeconds = canScheduleBg ? (CHIP_RECONCILE_BACKOFF_SECONDS[nextRetryAttempt - 1] ?? 2400) : undefined
@@ -556,7 +567,7 @@ export async function reconcileDailyInstitutionalChips(
   })
   const [officialSha256, canonicalSha256] = await Promise.all([
     sha256SymbolSet(cls.officialCanonicalSymbols),
-    sha256SymbolSet(cls.canonicalPresentSymbols),
+    sha256SymbolSet(canonicalPresentOrdinarySymbols(canonicalRows ?? [])),
   ])
 
   const kvKey = `cron:chip-reconcile:${businessDate}`

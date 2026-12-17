@@ -5,6 +5,8 @@ import {
   reconcileDailyInstitutionalChips,
   recordChipReconcileUnhandledFailure,
   loadChipReconcileReceipts,
+  canonicalPresentOrdinarySymbols,
+  sha256SymbolSet,
   CHIP_RECONCILE_BACKOFF_SECONDS,
   type ChipReconcileRetryReason,
 } from './chipInstitutionalReconcile'
@@ -24,7 +26,11 @@ import {
   DEFAULT_STRATEGY_SPECS,
 } from './strategySpec'
 import { passesLayer1TopUpQualityGuard } from './strategyCandidatePool'
-import { handleChipReconcileRetryMessage } from './updateOrchestrator'
+import {
+  dispatchChipReconcileFinLabRefetch,
+  handleChipReconcileRetryMessage,
+  runChipReconcileIsolatedForBulkFetch,
+} from './updateOrchestrator'
 
 type MockRow = Record<string, unknown>
 
@@ -550,10 +556,108 @@ async function runTests(): Promise<void> {
     assert.equal(sentQueueMsgs.at(-1)?.msg?.type, 'chip_reconcile_retry')
     assert.equal(sentQueueMsgs.at(-1)?.opts?.delaySeconds, 600)
 
-    // Step 4: Structural guard on updateOrchestrator.ts (kills M1 & N3 regressions)
+    // Step 4: F1 real default path test — dispatchChipReconcileFinLabRefetch sends chip-only lane,
+    // reuse_successful_artifacts=false, continue_evening_chain=false (NEVER calls runDailyUpdate/rearmFinLabMarketCompletion/runQueueUpdate!)
+    {
+      const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = []
+      const origFetch = globalThis.fetch
+      globalThis.fetch = (async (input: any, init?: any) => {
+        capturedRequests.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? '{}')),
+        })
+        return new Response(JSON.stringify({ run_id: 'chip-reconcile-test', function_call_id: 'fc-chip-1' }), { status: 200 })
+      }) as any
+      try {
+        const fetchEnv = {
+          ...env,
+          ML_CONTROLLER_URL: 'https://controller.test',
+          ML_CONTROLLER_SECRET: 'tok',
+          FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED: 'true',
+          FINLAB_BACKFILL_GCS_BUCKET: 'test-bucket',
+        } as any
+        await dispatchChipReconcileFinLabRefetch(fetchEnv, '2026-11-18')
+      } finally {
+        globalThis.fetch = origFetch
+      }
+      assert.equal(capturedRequests.length, 1, 'F1: chip reconcile refetch must dispatch exactly one controller request')
+      const reqBody = capturedRequests[0].body
+      assert.equal(reqBody.lanes, 'chip_diversity', 'F1: must refetch ONLY chip_diversity lane')
+      assert.equal(reqBody.canonical_datasets, 'canonical_chip_daily')
+      assert.equal(reqBody.reuse_successful_artifacts, false, 'F1: must disable artifact reuse so fresh FinLab data is fetched')
+      assert.equal(reqBody.continue_evening_chain, false, 'F1: must NOT continue evening chain or trigger runQueueUpdate')
+      assert.equal(reqBody.daily_source_refresh, true)
+      assert.equal(reqBody.callback_mode, undefined, 'F1: must NOT run evening_chain callback continuation')
+      assert.ok(String(reqBody.key_scope_json ?? '').includes('foreign_net'))
+    }
+
+    // Step 5: S1 behavioral test — runChipReconcileIsolatedForBulkFetch catches throw without rethrowing (kills X6!)
+    {
+      const recordedFailures: string[] = []
+      const isolated = await runChipReconcileIsolatedForBulkFetch(env, '2026-11-18', {
+        reconcile: async () => { throw new Error('simulated_d1_boom') },
+        recordFailure: async (_e, _d, msg) => { recordedFailures.push(msg) },
+      })
+      assert.equal(isolated.proceed, true, 'S1/N3: reconcile throw must be caught and proceed without hitting TWSE/TPEx fallback')
+      assert.ok(isolated.summary.includes('unreconciled_error'))
+      assert.deepEqual(recordedFailures, ['simulated_d1_boom'])
+    }
+
+    // Step 6: S3 behavioral test — handleChipReconcileRetryMessage catches reconcile throw without redelivery loop
+    {
+      const bgErrRes = await handleChipReconcileRetryMessage(
+        env,
+        { triggerTime: '2026-11-18', attempt: 2, reconcileReason: 'official_unavailable' },
+        {
+          reconcile: async () => { throw new Error('simulated_bg_boom') },
+        },
+      )
+      assert.equal(bgErrRes.status, 'unreconciled')
+      assert.ok(bgErrRes.summary.includes('bg_retry_error'))
+    }
+
+    // Step 7: F2 unified canonical_sha256 — includes ALL ordinary stocks in canonical_chip_daily regardless of trading volume
+    {
+      // 2937 has institutional row in canonical_chip_daily even though NOT traded on 2026-12-16 (same as prod 12/16 finding!)
+      const canonicalRowsF2 = [
+        { stock_id: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 },
+        { stock_id: '2937', foreign_net: -500, trust_net: 0, dealer_net: 0 }, // non-traded stock with institutional value
+        { stock_id: '0050', foreign_net: 9000, trust_net: 0, dealer_net: 0 }, // ETF ignored
+      ]
+      const expectedSet = canonicalPresentOrdinarySymbols(canonicalRowsF2)
+      assert.deepEqual(expectedSet, ['2330', '2937'])
+      const expectedSha = await sha256SymbolSet(expectedSet)
+
+      const dbF2 = createMockD1({
+        all: (sql) => {
+          if (sql.includes('FROM stock_prices')) return [{ stock_id: '2330', volume: 1_000_000 }] // 2937 NOT traded!
+          if (sql.includes('FROM canonical_chip_daily')) return canonicalRowsF2
+          if (sql.includes('FROM stocks')) return [{ id: 1, symbol: '2330' }, { id: 2, symbol: '2937' }]
+          return []
+        },
+      })
+      const okOutcome = await reconcileDailyInstitutionalChips({ DB: dbF2, KV: createMockKV() } as any, '2026-12-16', {
+        fetchOfficial: async () => [{ symbol: '2330', foreign_net: 1000, trust_net: 0, dealer_net: 0 }],
+        sleep: async () => {},
+        sendAlert: async () => {},
+      })
+      const unrecOutcome = await reconcileDailyInstitutionalChips({ DB: dbF2, KV: createMockKV() } as any, '2026-12-16', {
+        fetchOfficial: async () => { throw new Error('503') },
+        sleep: async () => {},
+        scheduleBackgroundRetry: async () => {},
+        sendAlert: async () => {},
+      })
+      assert.equal(okOutcome.canonicalSha256, expectedSha, 'F2: ok receipt canonical_sha256 must include non-traded ordinary stocks (parity with PR-B #701)')
+      assert.equal(unrecOutcome.canonicalSha256, expectedSha, 'F2: unreconciled receipt canonical_sha256 must match ok receipt identically')
+      // Cross-language SHA-256 contract lock (parity with Python json.dumps(["2330","2937"], separators=(",",":")))
+      assert.equal(expectedSha, 'f90ecb4858afdc7951b559988b8555b7ee1184480a19a25cfcfe2b9cd471150b')
+    }
+
+    // Step 8: Structural guard on updateOrchestrator.ts (kills M1 & F1/N3 regressions)
     const orchSrc = readFileSync(new URL('./updateOrchestrator.ts', import.meta.url), 'utf8')
     assert.ok(orchSrc.includes("if (msg.type === 'chip_reconcile_retry')"), 'queue handler must dispatch chip_reconcile_retry')
-    assert.ok(orchSrc.includes('recordChipReconcileUnhandledFailure'), 'runBulkFetch must isolate reconcile errors from TWSE/TPEx fallback')
+    assert.ok(orchSrc.includes('runChipReconcileIsolatedForBulkFetch'), 'runBulkFetch must isolate reconcile errors from TWSE/TPEx fallback')
+    assert.ok(!orchSrc.includes('deps.refetchFinLab ?? ((e, d) => runDailyUpdate'), 'F1: background retry must NOT default to runDailyUpdate')
     const waitingGuards = orchSrc.match(/if \(bulkSummary\.startsWith\('source waiting;'\)\)/g) ?? []
     assert.equal(waitingGuards.length, 2, 'both continueAfterFinLabBackfillWork and source_readiness_retry must honor source waiting;')
   }
@@ -673,7 +777,8 @@ async function runTests(): Promise<void> {
       assert.equal(raw4174.foreignTrustNet5d, 15000, 'N5/Q2(b): resumed stock 4174 (missing price rows on D4/D5) must sum its own last 5 active sessions (15000), NOT null')
     }
 
-    // (b) N2: retrying receipt must NOT silently exclude 9999 AND must emit screener alert!
+    // (b) Wei 2026-12-17 AQ: retrying receipt MUST immediately exclude pending mismatch symbols (9999) AND emit alert;
+    //     once background reconcile overwrites with `ok`, exclusion is lifted!
     {
       const { env, opsLogs } = makeIntegrationEnv([
         {
@@ -683,8 +788,20 @@ async function runTests(): Promise<void> {
         },
       ])
       const data = await loadMarketDataFromD1(env, 20, 5, '2026-11-20')
-      assert.equal(data.chipReconcileExcludedSymbols.has('9999'), false, 'N2: retrying receipt must NOT exclude symbols before retries exhaust')
+      assert.equal(data.chipReconcileExcludedSymbols.has('9999'), true, 'Wei AQ: retrying receipt MUST exclude pending mismatch symbols immediately')
+      assert.equal(data.chipReconcileExcludedSymbols.has('8272'), false, 'non-mismatched symbols must stay eligible during retrying')
       assert.ok(opsLogs.some((m) => m.includes('retrying')), 'N2: retrying receipt in screener must emit alert (never silent)')
+
+      // Contrast: once overwritten with `ok`, 9999 exclusion is lifted
+      const { env: okEnv } = makeIntegrationEnv([
+        {
+          date: '2026-11-20',
+          status: 'ok',
+          evidence: JSON.stringify({ status: 'ok', attempt: 2, official_absent_symbols: [], excluded_symbols: [] }),
+        },
+      ])
+      const okData = await loadMarketDataFromD1(okEnv, 20, 5, '2026-11-20')
+      assert.equal(okData.chipReconcileExcludedSymbols.has('9999'), false, 'Wei AQ: ok receipt must lift previous retrying exclusion')
     }
 
     // (c) N4: missing receipt (pre-deploy / unreconciled day) keeps traded-without-row = 0 with source='unverified' (5d net NOT null!)

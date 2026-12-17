@@ -1250,6 +1250,32 @@ async function scheduleSourceReadinessRetry(
   }, { delaySeconds: SOURCE_READINESS_RETRY_DELAY_SECONDS } as any)
 }
 
+const CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON = JSON.stringify({
+  chip_diversity: ['foreign_net', 'trust_net', 'dealer_self_net', 'dealer_hedge_net'],
+})
+
+/**
+ * #38 PR-A F1: Refetch ONLY the institutional chip keys in `chip_diversity` via `runFinLabV4Backfill`
+ * with `reuseSuccessfulArtifacts: false` and `continueEveningChain: false`.
+ * Never calls `runDailyUpdate`, never touches `finlab_market` stage (`rearmFinLabMarketCompletion`),
+ * and never triggers `runQueueUpdate`.
+ */
+export async function dispatchChipReconcileFinLabRefetch(
+  env: Bindings,
+  twDate: string,
+): Promise<string> {
+  const runId = `chip-reconcile-${twDate}-${Date.now()}`
+  return String(await runFinLabV4Backfill(env, twDate, true, {
+    continueEveningChain: false,
+    dailySourceRefresh: true,
+    lanes: 'chip_diversity',
+    canonicalDatasets: 'canonical_chip_daily',
+    keyScopeJson: CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON,
+    reuseSuccessfulArtifacts: false,
+    runId,
+  }))
+}
+
 export interface ChipReconcileRetryHandlerDeps {
   refetchFinLab?: (env: Bindings, date: string) => Promise<string>
   syncCanonical?: (env: Bindings, date: string) => Promise<unknown>
@@ -1261,9 +1287,10 @@ export interface ChipReconcileRetryHandlerDeps {
 }
 
 /**
- * #38 Wei AQ Q1(b): Background 10/20/40m institutional chip reconcile retry.
+ * #38 Wei AQ Q1(b) + CR r2 F1/S3: Background 10/20/40m institutional chip reconcile retry.
  * Runs asynchronously without blocking the evening chain; for canonical mismatches it triggers
- * a FinLab refetch + mirror sync before re-reconciling and overwriting the receipt in `observability_events`.
+ * ONLY a chip-lane FinLab refetch (`dispatchChipReconcileFinLabRefetch`) + mirror sync before
+ * re-reconciling and overwriting the receipt in `observability_events`. Never throws into Queue redelivery.
  */
 export async function handleChipReconcileRetryMessage(
   env: Bindings,
@@ -1277,7 +1304,7 @@ export async function handleChipReconcileRetryMessage(
   }
   const attempt = Math.max(1, Math.floor(Number(msg.attempt) || 1))
   const reason = msg.reconcileReason === 'official_unavailable' ? 'official_unavailable' : 'canonical_mismatch'
-  const refetchFinLab = deps.refetchFinLab ?? ((e, d) => runDailyUpdate(e, true, d))
+  const refetchFinLab = deps.refetchFinLab ?? dispatchChipReconcileFinLabRefetch
   const syncCanonical = deps.syncCanonical ?? ((e, d) => syncLegacyMarketDataFromFinLabCanonical(e, d))
   let refetched = false
 
@@ -1287,7 +1314,7 @@ export async function handleChipReconcileRetryMessage(
       refetched = true
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
-      console.warn(`[Queue] chip_reconcile_retry FinLab refetch failed for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
+      console.warn(`[Queue] chip_reconcile_retry chip-lane FinLab refetch failed for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
     }
     try {
       await syncCanonical(env, triggerTime)
@@ -1301,8 +1328,51 @@ export async function handleChipReconcileRetryMessage(
     const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
     return reconcileDailyInstitutionalChips(e, d, opts)
   })
-  const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
-  return { status: outcome.status, summary: outcome.summary, refetched }
+  try {
+    const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
+    return { status: outcome.status, summary: outcome.summary, refetched }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err)
+    console.warn(`[Queue] chip_reconcile_retry reconcile failed for ${triggerTime} (attempt=${attempt}); acknowledged without redelivery:`, errMsg)
+    try {
+      const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+      await recordChipReconcileUnhandledFailure(env, triggerTime, `bg_retry_attempt_${attempt}:${errMsg}`)
+    } catch (recErr) {
+      console.warn(`[Queue] chip_reconcile_retry failed to record unhandled failure:`, recErr)
+    }
+    return { status: 'unreconciled', summary: `chip_reconcile=bg_retry_error err=${errMsg}`, refetched }
+  }
+}
+
+export async function runChipReconcileIsolatedForBulkFetch(
+  env: Bindings,
+  twDate: string,
+  deps: {
+    reconcile?: (env: Bindings, date: string) => Promise<{ proceed: boolean; summary: string }>
+    recordFailure?: (env: Bindings, date: string, message: string) => Promise<void>
+  } = {},
+): Promise<{ proceed: boolean; summary: string }> {
+  try {
+    const reconcileFn = deps.reconcile ?? (async (e, d) => {
+      const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+      return reconcileDailyInstitutionalChips(e, d)
+    })
+    const reconcile = await reconcileFn(env, twDate)
+    return { proceed: reconcile.proceed, summary: reconcile.summary }
+  } catch (reconcileErr) {
+    const reconcileMessage = reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+    console.warn(`[Cron] chip reconcile failed for ${twDate}; marking unreconciled and proceeding:`, reconcileMessage)
+    try {
+      const recordFailure = deps.recordFailure ?? (async (e, d, msg) => {
+        const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+        await recordChipReconcileUnhandledFailure(e, d, msg)
+      })
+      await recordFailure(env, twDate, reconcileMessage)
+    } catch (recordErr) {
+      console.warn(`[Cron] failed to persist chip reconcile error for ${twDate}:`, recordErr)
+    }
+    return { proceed: true, summary: `chip_reconcile=unreconciled_error err=${reconcileMessage}` }
+  }
 }
 
 type ProcessUpdateBatchDeps = {
@@ -1742,27 +1812,12 @@ export async function runBulkFetch(env: Bindings, force = false, runDate?: strin
       const ready = await assertMarketDataReady(env, twDate, { requireIndicators: false, requireMargin: true })
       // N3: isolate institutional chip reconcile in its own try/catch so a reconcile error NEVER falls
       // into the TWSE/TPEX supplemental fetch fallback below.
-      let reconcileSummary = 'chip_reconcile=unreconciled'
-      try {
-        const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
-        const reconcile = await reconcileDailyInstitutionalChips(env, twDate)
-        reconcileSummary = reconcile.summary
-        if (!reconcile.proceed) {
-          return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
-        }
-      } catch (reconcileErr) {
-        const reconcileMessage = reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
-        reconcileSummary = `chip_reconcile=unreconciled_error err=${reconcileMessage}`
-        console.warn(`[Cron] chip reconcile failed for ${twDate}; marking unreconciled and proceeding:`, reconcileMessage)
-        try {
-          const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
-          await recordChipReconcileUnhandledFailure(env, twDate, reconcileMessage)
-        } catch (recordErr) {
-          console.warn(`[Cron] failed to persist chip reconcile error for ${twDate}:`, recordErr)
-        }
+      const reconcile = await runChipReconcileIsolatedForBulkFetch(env, twDate)
+      if (!reconcile.proceed) {
+        return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
       }
       await env.KV.put(lockKey, '1', { expirationTtl: 86400 })
-      return `${ready.summary}; ${mirror.summary}; ${reconcileSummary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
+      return `${ready.summary}; ${mirror.summary}; ${reconcile.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)

@@ -782,43 +782,49 @@ export async function loadMarketDataFromD1(
 
   // Load targeted older institutional chips ONLY for stocks whose own last `chipDays` active price rows
   // predate `minChipSessionDate` (resumed-after-suspension stocks). Zero extra queries in normal sessions.
+  // S2: bound D1 bind parameters to <= 90 per query (D1 hard cap is 100) by chunking both dates and symbols.
   const extraDatesSorted = [...extraChipDates].sort()
   if (extraChipSymbols.size > 0 && extraDatesSorted.length > 0) {
     const symList = [...extraChipSymbols]
-    const datePlaceholders = extraDatesSorted.map(() => '?').join(',')
-    const symChunkSize = 40
-    for (let i = 0; i < symList.length; i += symChunkSize) {
-      const symChunk = symList.slice(i, i + symChunkSize)
-      const symPlaceholders = symChunk.map(() => '?').join(',')
-      try {
-        const { results: extraCanonicalRows } = await marketDb.prepare(
-          `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
-                  margin_balance, short_balance, source, as_of_date
-           FROM canonical_chip_daily
-           WHERE date IN (${datePlaceholders}) AND stock_id IN (${symPlaceholders})`,
-        ).bind(...extraDatesSorted, ...symChunk).all<CanonicalChipRow>()
-        for (const key of canonicalInstitutionalKeys(extraCanonicalRows ?? [])) {
-          canonicalInstitutional.add(key)
+    const MAX_D1_BIND_PARAMS = 90
+    const dateChunkSize = Math.min(45, extraDatesSorted.length)
+    for (let dIdx = 0; dIdx < extraDatesSorted.length; dIdx += dateChunkSize) {
+      const dateChunk = extraDatesSorted.slice(dIdx, dIdx + dateChunkSize)
+      const datePlaceholders = dateChunk.map(() => '?').join(',')
+      const symChunkSize = Math.max(1, MAX_D1_BIND_PARAMS - dateChunk.length)
+      for (let i = 0; i < symList.length; i += symChunkSize) {
+        const symChunk = symList.slice(i, i + symChunkSize)
+        const symPlaceholders = symChunk.map(() => '?').join(',')
+        try {
+          const { results: extraCanonicalRows } = await marketDb.prepare(
+            `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
+                    margin_balance, short_balance, source, as_of_date
+             FROM canonical_chip_daily
+             WHERE date IN (${datePlaceholders}) AND stock_id IN (${symPlaceholders})`,
+          ).bind(...dateChunk, ...symChunk).all<CanonicalChipRow>()
+          for (const key of canonicalInstitutionalKeys(extraCanonicalRows ?? [])) {
+            canonicalInstitutional.add(key)
+          }
+          for (const chip of canonicalChipRowsToFmChips(extraCanonicalRows ?? [])) {
+            canonicalChips.push(chip)
+            const source = chip.source ?? 'canonical_chip_daily'
+            canonicalChipSources[source] = (canonicalChipSources[source] ?? 0) + 1
+          }
+        } catch {
+          // Older local D1 snapshots may not have canonical_chip_daily.
         }
-        for (const chip of canonicalChipRowsToFmChips(extraCanonicalRows ?? [])) {
-          canonicalChips.push(chip)
-          const source = chip.source ?? 'canonical_chip_daily'
-          canonicalChipSources[source] = (canonicalChipSources[source] ?? 0) + 1
+        try {
+          const { results: extraLegacyRows } = await marketDb.prepare(
+            `SELECT symbol, date, foreign_buy, foreign_sell,
+                    trust_buy, trust_sell, dealer_buy, dealer_sell
+             FROM chip_data
+             WHERE date IN (${datePlaceholders}) AND symbol IN (${symPlaceholders})`,
+          ).bind(...dateChunk, ...symChunk).all<LegacyChipDataRow>()
+          const extraFallback = legacyChipRowsToFallbackChips(extraLegacyRows ?? [], canonicalInstitutional, null)
+          fallbackChips.push(...extraFallback)
+        } catch {
+          // Ignore if chip_data absent in minimal fixtures.
         }
-      } catch {
-        // Older local D1 snapshots may not have canonical_chip_daily.
-      }
-      try {
-        const { results: extraLegacyRows } = await marketDb.prepare(
-          `SELECT symbol, date, foreign_buy, foreign_sell,
-                  trust_buy, trust_sell, dealer_buy, dealer_sell
-           FROM chip_data
-           WHERE date IN (${datePlaceholders}) AND symbol IN (${symPlaceholders})`,
-        ).bind(...extraDatesSorted, ...symChunk).all<LegacyChipDataRow>()
-        const extraFallback = legacyChipRowsToFallbackChips(extraLegacyRows ?? [], canonicalInstitutional, null)
-        fallbackChips.push(...extraFallback)
-      } catch {
-        // Ignore if chip_data absent in minimal fixtures.
       }
     }
   }
@@ -887,8 +893,13 @@ export async function loadMarketDataFromD1(
     }
   }
 
+  // Wei 2026-12-17 AQ: exclude mismatched symbols immediately during BOTH `retrying` and `partial_excluded`,
+  // so screener does not score or buy unverified symbols while background 10/20/40m re-reconcile runs.
+  // Exclusion is lifted automatically once a subsequent reconcile overwrites the receipt with `ok`.
   const latestReconcile = reconcileReceipts.get(maxDate)
-  const chipReconcileExcludedSymbols = latestReconcile?.status === 'partial_excluded'
+  const chipReconcileExcludedSymbols = (
+    latestReconcile?.status === 'partial_excluded' || latestReconcile?.status === 'retrying'
+  )
     ? new Set<string>(latestReconcile.excludedSymbols)
     : new Set<string>()
   if (latestReconcile?.status === 'retrying') {
@@ -896,12 +907,12 @@ export async function loadMarketDataFromD1(
       env,
       `cron:alert:screener-chip-reconcile-retrying:${maxDate}`,
       'screener-chip-reconcile',
-      `screener running while chip reconcile is still retrying for ${maxDate} (attempt=${latestReconcile.attempt}, pending=${latestReconcile.excludedSymbols.size}); not excluding until retries exhaust`,
+      `screener excluding ${latestReconcile.excludedSymbols.size} pending mismatch symbol(s) while chip reconcile is retrying for ${maxDate} (attempt=${latestReconcile.attempt}; background 10/20/40m retry in progress, exclusion lifts when confirmed ok)`,
       {
         run_date: maxDate,
         status: latestReconcile.status,
         attempt: latestReconcile.attempt,
-        pending_symbols: [...latestReconcile.excludedSymbols],
+        excluded_symbols: [...latestReconcile.excludedSymbols],
       },
     )
   }

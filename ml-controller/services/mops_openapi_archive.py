@@ -56,6 +56,8 @@ FORBIDDEN_HOSTS: frozenset[str] = frozenset({
 
 GENERIC_USER_AGENT = "Mozilla/5.0 (compatible; OpenDataArchive/1.0)"
 DEFAULT_BUCKET_ENV = "MOPS_ARCHIVE_GCS_BUCKET"
+DEFAULT_ARCHIVE_START_DATE_ENV = "MOPS_ARCHIVE_START_DATE"
+DEFAULT_GAP_WINDOW_DAYS = 14
 MOPS_OPENAPI_PREFIX = "mops_openapi"
 MOPSFIN_DIVIDEND_PREFIX = "mopsfin_dividend"
 
@@ -359,6 +361,48 @@ def detect_trading_day_gaps(
     return gaps
 
 
+def detect_recent_trading_day_gaps(
+    prior_scheduled_dates: list[str] | set[str],
+    current_snapshot_date: str,
+    holidays: set[str] | frozenset[str],
+    *,
+    window_days: int = DEFAULT_GAP_WINDOW_DAYS,
+    archive_start_date: str | None = None,
+) -> list[str]:
+    """Check only the newly closed interval (latest prior scheduled snapshot, current_snapshot_date),
+    clamped to [current_snapshot_date - window_days, current_snapshot_date) and >= archive_start_date.
+
+    Prevents: (1) an already-reported gap re-alerting forever on subsequent days,
+    (2) holidays older than the Worker's KV holiday lookback window becoming false gaps,
+    (3) pre-launch seed/manual snapshots triggering Day-1 permanent gap errors.
+    """
+    valid_prior = sorted({d for d in prior_scheduled_dates if isinstance(d, str) and len(d) == 10})
+    if current_snapshot_date in valid_prior:
+        return []
+    earlier = [d for d in valid_prior if d < current_snapshot_date]
+    if not earlier:
+        return []
+
+    prev_d = date.fromisoformat(earlier[-1])
+    curr_d = date.fromisoformat(current_snapshot_date)
+    cursor = prev_d + timedelta(days=1)
+    if window_days >= 0:
+        window_floor = curr_d - timedelta(days=window_days)
+        if cursor < window_floor:
+            cursor = window_floor
+    if archive_start_date:
+        start_floor = date.fromisoformat(archive_start_date)
+        if cursor < start_floor:
+            cursor = start_floor
+
+    gaps: list[str] = []
+    while cursor < curr_d:
+        if is_taiwan_trading_day(cursor, holidays):
+            gaps.append(cursor.isoformat())
+        cursor += timedelta(days=1)
+    return gaps
+
+
 def _latest_manifest_sha(store: ArchiveStore, raw_prefix: str) -> str | None:
     manifests = [p for p in store.list_paths(raw_prefix) if p.endswith(".manifest.json")]
     for path in reversed(manifests):
@@ -371,20 +415,58 @@ def _latest_manifest_sha(store: ArchiveStore, raw_prefix: str) -> str | None:
     return None
 
 
-def _archived_snapshot_dates(store: ArchiveStore, market: str) -> set[str]:
+def _archived_snapshot_dates(
+    store: ArchiveStore,
+    market: str,
+    *,
+    scheduled_only: bool = False,
+) -> set[str]:
     prefix = f"{MOPS_OPENAPI_PREFIX}/raw/{market}/"
     dates: set[str] = set()
     for path in store.list_paths(prefix):
         if not path.endswith(".manifest.json"):
             continue
         parts = path[len(prefix):].split("/")
-        if len(parts) >= 2 and len(parts[0]) == 10:
+        if len(parts) < 2 or len(parts[0]) != 10:
+            continue
+        try:
+            date.fromisoformat(parts[0])
+        except ValueError:
+            continue
+        if scheduled_only:
             try:
-                date.fromisoformat(parts[0])
-                dates.add(parts[0])
-            except ValueError:
-                pass
+                doc = json.loads(store.read_bytes(path).decode("utf-8"))
+            except Exception:
+                continue
+            if doc.get("capture_mode") != "scheduled":
+                continue
+            if doc.get("status") not in ("ok", "unchanged"):
+                continue
+        dates.add(parts[0])
     return dates
+
+
+def _has_successful_dividend_manifest(
+    store: ArchiveStore,
+    market: str,
+    min_snapshot_date: str,
+) -> bool:
+    prefix = f"{MOPSFIN_DIVIDEND_PREFIX}/raw/{market}/"
+    for path in reversed(store.list_paths(prefix)):
+        if not path.endswith(".manifest.json"):
+            continue
+        parts = path[len(prefix):].split("/")
+        if len(parts) < 2 or len(parts[0]) != 10:
+            continue
+        if parts[0] < min_snapshot_date:
+            continue
+        try:
+            doc = json.loads(store.read_bytes(path).decode("utf-8"))
+        except Exception:
+            continue
+        if doc.get("status") in ("ok", "unchanged"):
+            return True
+    return False
 
 
 def _previous_month(day: date) -> str:
@@ -484,6 +566,8 @@ def archive_mops_openapi_market(
     capture_mode: str = "scheduled",
     source_sha: str | None = None,
     url_override: str | None = None,
+    gap_window_days: int = DEFAULT_GAP_WINDOW_DAYS,
+    archive_start_date: str | None = None,
 ) -> dict[str, Any]:
     """Fetch, validate, deduplicate, write-once archive, and gap-check one MOPS OpenAPI market."""
     url = validate_archive_url(url_override or MOPS_OPENAPI_URLS[market])
@@ -515,6 +599,11 @@ def archive_mops_openapi_market(
         return {"market": market, "status": f"error:{exc}", "url": url, "error": str(exc)}
 
     primary_snapshot_date = max(snapshot_dates.keys())
+    prior_scheduled_dates = (
+        _archived_snapshot_dates(store, market, scheduled_only=True)
+        if capture_mode == "scheduled"
+        else set()
+    )
     raw_sha = _sha256(res.body)
     latest_sha = _latest_manifest_sha(store, f"{MOPS_OPENAPI_PREFIX}/raw/{market}/")
     unchanged = (latest_sha is not None and latest_sha == raw_sha)
@@ -522,6 +611,7 @@ def archive_mops_openapi_market(
     raw_path = f"{MOPS_OPENAPI_PREFIX}/raw/{market}/{primary_snapshot_date}/{captured_at_utc}.json.gz"
     manifest_path = f"{MOPS_OPENAPI_PREFIX}/raw/{market}/{primary_snapshot_date}/{captured_at_utc}.manifest.json"
     status = "unchanged" if unchanged else "ok"
+    fields = list(payload[0].keys()) if payload and isinstance(payload[0], dict) else []
 
     try:
         if not unchanged:
@@ -535,6 +625,7 @@ def archive_mops_openapi_market(
             "bytes": len(res.body),
             "sha256": raw_sha,
             "rows": len(rows),
+            "fields": fields,
             "snapshot_dates": snapshot_dates,
             "published_dates": published_dates,
             "captured_at_utc": captured_at_utc,
@@ -548,8 +639,22 @@ def archive_mops_openapi_market(
     except ObjectAlreadyExistsError as exc:
         return {"market": market, "status": "error:object_exists", "url": url, "error": str(exc)}
 
-    all_dates = _archived_snapshot_dates(store, market) | {primary_snapshot_date}
-    gaps = detect_trading_day_gaps(all_dates, holidays)
+    resolved_start = (
+        archive_start_date
+        if archive_start_date is not None
+        else (os.environ.get(DEFAULT_ARCHIVE_START_DATE_ENV, "").strip() or None)
+    )
+    gaps = (
+        detect_recent_trading_day_gaps(
+            prior_scheduled_dates,
+            primary_snapshot_date,
+            holidays,
+            window_days=gap_window_days,
+            archive_start_date=resolved_start,
+        )
+        if capture_mode == "scheduled"
+        else []
+    )
     return {
         "market": market,
         "status": status,
@@ -598,7 +703,10 @@ def archive_mopsfin_dividend_market(
     try:
         store.write_once(attempt_path, _json_bytes(attempt_doc), content_type="application/json")
     except ObjectAlreadyExistsError:
-        return {"market": market, "status": "skipped:already_attempted", "target_date": target_iso, "attempt_path": attempt_path}
+        # Preserve once-per-day HTTP ceiling (0 HTTP calls), but do NOT mask a failed prior attempt as ok.
+        if _has_successful_dividend_manifest(store, market, min_snapshot_date=target_iso):
+            return {"market": market, "status": "skipped:already_attempted", "target_date": target_iso, "attempt_path": attempt_path}
+        return {"market": market, "status": "error:prior_attempt_failed", "target_date": target_iso, "attempt_path": attempt_path}
 
     try:
         res = fetcher(url)
@@ -724,6 +832,8 @@ def run_mops_openapi_daily_archive(
     fetcher: HttpFetcher = default_http_fetch,
     now_utc: datetime | None = None,
     source_sha: str | None = None,
+    gap_window_days: int = DEFAULT_GAP_WINDOW_DAYS,
+    archive_start_date: str | None = None,
 ) -> dict[str, Any]:
     """Idempotent daily archive run for MOPS OpenAPI (TWSE/TPEx) + mopsfin dividend CSVs."""
     if not run_id or not run_id.strip():
@@ -751,6 +861,8 @@ def run_mops_openapi_daily_archive(
             holidays=holiday_set,
             capture_mode=capture_mode,
             source_sha=resolved_sha,
+            gap_window_days=gap_window_days,
+            archive_start_date=archive_start_date,
         )
 
     parquet_result: dict[str, Any] = {"status": "skipped"}

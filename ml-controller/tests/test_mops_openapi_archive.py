@@ -4,7 +4,7 @@ All HTTP and storage calls use in-memory fakes (0 external network calls, 0 prod
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import gzip
 import io
 import json
@@ -378,7 +378,7 @@ def test_mopsfin_dividend_trading_day_attempt_marker_bom_header_pin_and_dedup():
     r_fail1 = archive_mopsfin_dividend_market("tpex", target_date=date(2026, 12, 16), run_id="r3", store=store, fetcher=fail_fetcher, now_utc=now, holidays=frozenset())
     r_fail2 = archive_mopsfin_dividend_market("tpex", target_date=date(2026, 12, 16), run_id="r4", store=store, fetcher=fail_fetcher, now_utc=now, holidays=frozenset())
     assert r_fail1["status"] == "error:http_503"
-    assert r_fail2["status"] == "skipped:already_attempted"
+    assert r_fail2["status"] == "error:prior_attempt_failed"
     assert fail_calls == 1
 
     # Next trading day with same content sha -> unchanged (raw NOT rewritten)
@@ -555,4 +555,196 @@ def test_default_http_fetch_disables_redirects_and_kills_m2(monkeypatch):
     assert res.status_code == 302
     assert res.redirect_url == "https://redirected.invalid/final"
     assert seen_urls == [TPEX_MOPS_OPENAPI_URL], "follow_redirects must stay False (never follow 302)"
+
+
+def _roc_yyyymmdd(d: date) -> str:
+    return f"{d.year - 1911:03d}{d.month:02d}{d.day:02d}"
+
+
+def test_gap_detection_alerts_once_ignores_old_holidays_and_seed_history():
+    # Pre-populate GCS with pre-launch seed_local/manual_prelaunch snapshots matching live bucket (12/04, 12/11, 12/12)
+    store = FakeArchiveStore()
+    for seed_day, mode in (
+        (date(2026, 12, 4), "seed_local"),
+        (date(2026, 12, 11), "manual_prelaunch"),
+        (date(2026, 12, 12), "manual_prelaunch"),
+    ):
+        roc = _roc_yyyymmdd(seed_day)
+        res = archive_mops_openapi_market(
+            "twse",
+            store=store,
+            fetcher=lambda _u, r=roc: HttpFetchResult(200, "application/json", _twse_mops_fixture(r, r)),
+            now_utc=datetime(seed_day.year, seed_day.month, seed_day.day, 14, 0, tzinfo=timezone.utc),
+            holidays=frozenset(),
+            capture_mode=mode,
+        )
+        assert res["status"] == "ok" and res["gaps"] == []
+
+    # First scheduled run on 2026-12-22 must NOT trigger false gaps against pre-launch seed dates (12/07-12/10, 12/15-12/21)
+    r_day1 = archive_mops_openapi_market(
+        "twse",
+        store=store,
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", _twse_mops_fixture("1151222", "1151222")),
+        now_utc=datetime(2026, 12, 22, 16, 40, tzinfo=timezone.utc),
+        holidays=frozenset(),
+        capture_mode="scheduled",
+    )
+    assert r_day1["status"] == "ok" and r_day1["gaps"] == []
+    # Manifest records top-level fields for schema-drift visibility
+    m_day1 = json.loads(store.read_bytes(r_day1["manifest_path"]).decode("utf-8"))
+    assert "出表日期" in m_day1["fields"] and "公司代號" in m_day1["fields"]
+
+    # Scenario A: miss trading day 2026-12-23 -> 12/24 alerts ONCE, 12/25+ does NOT re-alert 12/23!
+    r_24 = archive_mops_openapi_market(
+        "twse",
+        store=store,
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", _twse_mops_fixture("1151224", "1151224")),
+        now_utc=datetime(2026, 12, 24, 16, 40, tzinfo=timezone.utc),
+        holidays=frozenset(),
+        capture_mode="scheduled",
+    )
+    assert r_24["gaps"] == ["2026-12-23"]
+
+    # Same-day repeat / unchanged run does not re-alert 12/23
+    r_24_repeat = archive_mops_openapi_market(
+        "twse",
+        store=store,
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", _twse_mops_fixture("1151224", "1151224")),
+        now_utc=datetime(2026, 12, 24, 17, 40, tzinfo=timezone.utc),
+        holidays=frozenset(),
+        capture_mode="scheduled",
+    )
+    assert r_24_repeat["status"] == "unchanged" and r_24_repeat["gaps"] == []
+
+    # Next day 12/25 must NOT re-alert old 12/23 gap
+    r_25 = archive_mops_openapi_market(
+        "twse",
+        store=store,
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", _twse_mops_fixture("1151225", "1151225")),
+        now_utc=datetime(2026, 12, 25, 16, 40, tzinfo=timezone.utc),
+        holidays=frozenset(),
+        capture_mode="scheduled",
+    )
+    assert r_25["status"] == "ok" and r_25["gaps"] == []
+
+    # Scenario B: holiday 2027-01-01 ages >14 days past Worker's 14-day KV holiday lookback window -> 0 false gaps
+    store_b = FakeArchiveStore()
+    all_holidays = {"2027-01-01"}
+    day = date(2026, 12, 28)
+    while day <= date(2027, 1, 22):
+        if day.weekday() < 5 and day.isoformat() not in all_holidays:
+            # Emulate Worker's 14-day rolling holiday window: 2027-01-01 drops out starting 2027-01-16
+            visible_holidays = frozenset(
+                h for h in all_holidays if 0 <= (day - date.fromisoformat(h)).days <= 14
+            )
+            roc = _roc_yyyymmdd(day)
+            res = archive_mops_openapi_market(
+                "twse",
+                store=store_b,
+                fetcher=lambda _u, r=roc: HttpFetchResult(200, "application/json", _twse_mops_fixture(r, r)),
+                now_utc=datetime(day.year, day.month, day.day, 16, 40, tzinfo=timezone.utc),
+                holidays=visible_holidays,
+                capture_mode="scheduled",
+            )
+            assert res["gaps"] == [], f"Unexpected gap on {day}: {res['gaps']}"
+        day += timedelta(days=1)
+
+
+def test_dividend_retry_with_new_run_id_after_failure_stays_error_with_zero_extra_http():
+    store = FakeArchiveStore()
+    dividend_http_calls: list[str] = []
+
+    def fetcher(url: str) -> HttpFetchResult:
+        if url == TWSE_MOPS_OPENAPI_URL:
+            return HttpFetchResult(200, "application/json", _twse_mops_fixture("1151215", "1151214"))
+        if url == TPEX_MOPS_OPENAPI_URL:
+            return HttpFetchResult(200, "application/json", _tpex_mops_fixture("1151215", "1151214"))
+        dividend_http_calls.append(url)
+        if url == TWSE_MOPSFIN_DIVIDEND_URL:
+            raise TimeoutError("mopsfin timed out")
+        return HttpFetchResult(200, "text/csv", _dividend_csv_fixture("1151215"))
+
+    # First attempt fails on TWSE dividend fetch -> overall_status == error
+    r1 = run_mops_openapi_daily_archive(
+        run_id="mops-openapi-archive-2026-12-16-aaaa1111",
+        run_date="2026-12-16",
+        holidays=[],
+        store=store,
+        fetcher=fetcher,
+        now_utc=datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc),
+    )
+    assert r1["status"] == "error"
+    assert r1["mopsfin_dividend"]["twse"]["status"] == "error:fetch_failed:TimeoutError"
+    assert r1["mopsfin_dividend"]["tpex"]["status"] == "ok"
+    assert len(dividend_http_calls) == 2
+
+    # Scheduler retry arrives with a NEW run_id -> MUST stay error (never mask as ok) and issue 0 extra dividend HTTP calls!
+    r2 = run_mops_openapi_daily_archive(
+        run_id="mops-openapi-archive-2026-12-16-bbbb2222",
+        run_date="2026-12-16",
+        holidays=[],
+        store=store,
+        fetcher=fetcher,
+        now_utc=datetime(2026, 12, 15, 16, 45, tzinfo=timezone.utc),
+    )
+    assert r2["status"] == "error"
+    assert r2["mopsfin_dividend"]["twse"]["status"] == "error:prior_attempt_failed"
+    assert r2["mopsfin_dividend"]["tpex"]["status"] == "skipped:already_attempted"
+    assert len(dividend_http_calls) == 2, "retry must never issue extra HTTP requests to mopsfin"
+
+
+def test_gcs_archive_store_enforces_if_generation_match_zero_and_maps_precondition_failed():
+    from google.api_core.exceptions import PreconditionFailed
+    from services.mops_openapi_archive import GcsArchiveStore
+
+    upload_calls: list[dict[str, object]] = []
+    written: set[str] = set()
+
+    class FakeBlob:
+        def __init__(self, name: str):
+            self.name = name
+
+        def upload_from_string(self, data: bytes, *, content_type: str, if_generation_match: int | None = None):
+            upload_calls.append({
+                "name": self.name,
+                "data": data,
+                "content_type": content_type,
+                "if_generation_match": if_generation_match,
+            })
+            if if_generation_match == 0 and self.name in written:
+                raise PreconditionFailed("At least one of the pre-conditions you specified did not hold.")
+            written.add(self.name)
+
+    class FakeBucket:
+        def blob(self, path: str) -> FakeBlob:
+            return FakeBlob(path)
+
+    class FakeClient:
+        def bucket(self, name: str) -> FakeBucket:
+            assert name == "unit-test-archive-bucket"
+            return FakeBucket()
+
+    gcs = GcsArchiveStore(bucket_name="unit-test-archive-bucket", client=FakeClient())
+    gcs.write_once("mops_openapi/raw/twse/2026-12-16/a.json.gz", b"payload", content_type="application/gzip")
+    assert len(upload_calls) == 1
+    assert upload_calls[0]["if_generation_match"] == 0
+    assert upload_calls[0]["content_type"] == "application/gzip"
+
+    with pytest.raises(ObjectAlreadyExistsError):
+        gcs.write_once("mops_openapi/raw/twse/2026-12-16/a.json.gz", b"payload2", content_type="application/gzip")
+
+
+def test_mops_openapi_non_200_valid_json_array_fails_with_zero_writes():
+    store = FakeArchiveStore()
+    valid_twse_body = _twse_mops_fixture("1151215", "1151214")
+    res = archive_mops_openapi_market(
+        "twse",
+        store=store,
+        fetcher=lambda _u: HttpFetchResult(500, "application/json", valid_twse_body),
+        now_utc=datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc),
+        holidays=frozenset(),
+    )
+    assert res["status"] == "error:http_500"
+    assert store.list_paths("mops_openapi/raw/") == [], "HTTP 500 must perform 0 store writes even with valid JSON body"
+
 

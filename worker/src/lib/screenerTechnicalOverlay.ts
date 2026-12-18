@@ -25,7 +25,7 @@ export function applyScreenerTechnicalOverlay<T extends { symbol: string; score:
     histBySymbol.get(r.symbol)!.push({ close: r.close, high: r.high ?? r.close, low: r.low ?? r.close, volume: r.volume ?? 0 })
   }
 
-  // ?? G1: ??universe ??intent ?曉?雿???adaptive ?瑼鳴???
+  // ── G1: 全 universe 的 intent 百分位排名（adaptive 門檻）──
   const intentMap = new Map<string, number>()
   for (const [sym, bars] of histBySymbol) {
     if (bars.length < 20) continue
@@ -38,7 +38,7 @@ export function applyScreenerTechnicalOverlay<T extends { symbol: string; score:
     const netReturn = first > 0 ? (latest - first) / first : 0
     intentMap.set(sym, sumAbsRet > 0 ? netReturn / sumAbsRet : 0)
   }
-  // 閮??曉?雿?瑼?
+  // 計算百分位門檻
   const intentValues = [...intentMap.values()].sort((a, b) => a - b)
   const p10 = intentValues[Math.floor(intentValues.length * 0.10)] ?? -0.3
   const p20 = intentValues[Math.floor(intentValues.length * 0.20)] ?? -0.1
@@ -53,30 +53,30 @@ export function applyScreenerTechnicalOverlay<T extends { symbol: string; score:
     const first = bars[0].close
     const high60 = Math.max(...bars.map(b => b.close))
 
-    // ??頝 60 ?仿?暺???
+    // ① 距離 60 日高點回落
     const fromHigh = (latest - high60) / high60
     if (fromHigh < -0.15) {
       c.score -= 8
-      c.reason += `嚗?擃?${(fromHigh * 100).toFixed(0)}%`
+      c.reason += `；距高點${(fromHigh * 100).toFixed(0)}%`
       trendPenalty++
     } else if (fromHigh < -0.10) {
       c.score -= 5
       trendPenalty++
     }
 
-    // ??G1: Intent adaptive ?曉?雿??
+    // ② G1: Intent adaptive 百分位扣分
     const intent = intentMap.get(c.symbol) ?? 0
     if (intent < p10 && intent < 0) {
-      c.score -= 8  // ?撌?10%嚗楊頝?擃??迎?
+      c.score -= 8  // 最差 10%（淨跌+高震盪）
       intentPenalty++
     } else if (intent < p20 && intent < 0) {
-      c.score -= 5  // ?撌?20%
+      c.score -= 5  // 最差 20%
       intentPenalty++
     } else if (intent > 0.4) {
-      c.score += 3  // ?芾釭?渡?銝撞
+      c.score += 3  // 優質直線上漲
     }
 
-    // ??G2+ADX: ?梁摰 ADX 14 閮?嚗????DX 餈撮 ADX??
+    // ③ G2+ADX: 共用完整 ADX 14 計算，避免用最新 DX 近似 ADX。
     if (bars.length >= 28) {
       const technicals = computeTechnicalIndicators(
         bars.map(b => b.close),
@@ -95,7 +95,7 @@ export function applyScreenerTechnicalOverlay<T extends { symbol: string; score:
       }
     }
 
-    // ??G4: 瘚??批?蝝?銝?擃′?瑼鳴??典??豢??塚?
+    // ④ G4: 流動性分級（不提高硬門檻，用分數機制）
     const avgTurnover = bars.reduce((s, b) => s + b.close * b.volume, 0) / bars.length
     if (avgTurnover < 10_000_000) {        // < 1000 ??
       c.score -= 5
@@ -104,7 +104,7 @@ export function applyScreenerTechnicalOverlay<T extends { symbol: string; score:
       c.score -= 2
       liqPenalty++
     } else if (avgTurnover > 100_000_000) { // > 1 ??
-      c.score += 2  // 擃??批??
+      c.score += 2  // 高流動性優勢
     }
   }
   return { trendPenalty, intentPenalty, adxPenalty, liqPenalty, p10, p20 }

@@ -95,6 +95,35 @@ def test_error_callback_carries_the_classifier_head_and_the_failing_frames(backf
     assert '[finlab_v4_backfill] error run_id=finlab-v4-daily-20261116-1' in logged and 'Traceback' in logged
 
 
+def test_modal_backfill_forwards_canonical_keep_existing_when_null_flag(backfill):
+    """#38 PR-A r5 N1b: modal_app.finlab_v4_backfill forwards --canonical-keep-existing-when-null to backfill argv."""
+    run, _, _, _, _ = backfill
+    captured_argv: list[str] = []
+
+    def capture_argv_main():
+        captured_argv.extend(sys.argv)
+        argv = sys.argv
+        run_dir = Path(argv[argv.index('--output-dir') + 1]) / argv[argv.index('--run-id') + 1]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        print(json.dumps({'run_id': run_dir.name, 'backfill_status': 'ready', 'summary': {'finlab_rows': 1}}))
+        return 0
+
+    res = run(
+        {
+            'continue_evening_chain': False,
+            'lanes': 'chip_diversity',
+            'canonical_datasets': 'canonical_chip_daily',
+            'key_scope_json': '{"chip_diversity":[]}',
+            'canonical_keep_existing_when_null': 'canonical_chip_daily',
+        },
+        capture_argv_main,
+    )
+    assert res['status'] == 'success'
+    assert '--canonical-keep-existing-when-null' in captured_argv
+    idx = captured_argv.index('--canonical-keep-existing-when-null')
+    assert captured_argv[idx + 1] == 'canonical_chip_daily'
+
+
 def test_f1_modal_backfill_forwards_stock_id_validation_alerts_in_http_callback_body(monkeypatch, tmp_path):
     """CR r3 F1(b): real finlab_v4_backfill -> _post_worker_scheduler_callback HTTP POST includes stock_id_validation_alerts (kills R13)."""
     import io

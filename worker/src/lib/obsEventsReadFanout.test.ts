@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { Miniflare } from 'miniflare'
 import { twToday } from './dateUtils'
+import { toSingleLineExecSql } from './sqliteTestHarness.testSupport'
 
 // One /obs events request must read the scheduler status and the data-quality report once,
 // not once more inside the deploy gate. Rows are Miniflare D1 meta.rows_read.
@@ -75,10 +76,7 @@ async function obsFixture() {
     const raw: Record<string, any> = {}
     for (const domain of DOMAINS) {
       const db = raw[domain] = await mf.getD1Database(`${domain.toUpperCase()}_DB`)
-      const ddl = domainSchema(domain)
-        .map((stmt) => stmt.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').trim().replace(/;$/, ''))
-        .filter(Boolean)
-        .join(';\n')
+      const ddl = toSingleLineExecSql(domainSchema(domain))
       if (ddl) await db.exec(`${ddl};`)
     }
     const today = twToday()

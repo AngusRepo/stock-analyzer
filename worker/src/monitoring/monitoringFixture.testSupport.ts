@@ -3,6 +3,7 @@
  * tables from P2's migration when present, else from p2p3_contract.md. miniflare is wrangler's pinned dependency. */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { Miniflare } from 'miniflare'
+import { createMemoryKV, toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import type { MonitoringEnv } from './env'
 import type { ExecutedQuery } from './readOnlyD1'
 
@@ -94,23 +95,18 @@ export async function startFixture(): Promise<Fixture> {
   const bindings = ['DB', 'CORE_DB', 'MARKET_DB', 'LEARNING_DB', 'OPS_DB', 'EXECUTION_DB', 'PAPER_DB', 'RESEARCH_DB']
   const mf = new Miniflare({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }) } }',
-    d1Databases: Object.fromEntries(bindings.map((name) => [name, name.toLowerCase()])), kvNamespaces: ['KV'],
+    d1Databases: Object.fromEntries(bindings.map((name) => [name, name.toLowerCase()])),
   })
   try {
     const raw: Record<string, D1Database> = {}
     for (const name of bindings) raw[name] = await mf.getD1Database(name) as unknown as D1Database
-    const toOneLineExec = (stmts: string[]) =>
-      stmts
-        .map((stmt) => stmt.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').trim().replace(/;$/, ''))
-        .filter(Boolean)
-        .join(';\n')
     for (const [domain, { binding, tables }] of Object.entries(FIXTURE_TABLES)) {
-      const ddl = toOneLineExec(domainDdl(domain, tables))
+      const ddl = toSingleLineExecSql(domainDdl(domain, tables))
       if (ddl) await raw[binding].exec(`${ddl};`)
     }
-    const chainSql = toOneLineExec(chainDdl())
+    const chainSql = toSingleLineExecSql(chainDdl())
     if (chainSql) await raw.OPS_DB.exec(`${chainSql};`)
-    const kv = await mf.getKVNamespace('KV') as unknown as KVNamespace
+    const kv = createMemoryKV()
     const env = { ...raw, KV: kv } as unknown as MonitoringEnv
     return { mf, env, raw, kv }
   } catch (error) {
@@ -190,17 +186,32 @@ export async function insertRows(db: D1Database, table: string, rows: Array<Reco
   }
 }
 
+const explainCache = new WeakMap<D1Database, Map<string, string[]>>()
+
+async function explainDetails(db: D1Database, query: ExecutedQuery): Promise<string[]> {
+  let byKey = explainCache.get(db)
+  if (!byKey) {
+    byKey = new Map()
+    explainCache.set(db, byKey)
+  }
+  const key = `${query.sql}\0${JSON.stringify(query.params)}`
+  const cached = byKey.get(key)
+  if (cached) return cached
+  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
+  const details = plan.map((row) => row.detail)
+  byKey.set(key, details)
+  return details
+}
+
 /** Temp B-trees for ORDER BY / GROUP BY / DISTINCT: D1 bills each sorted row as a second read. */
 export async function tempSorts(db: D1Database, query: ExecutedQuery): Promise<string[]> {
-  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
-  return plan.map((row) => row.detail).filter((detail) => /TEMP B-TREE/.test(detail))
+  return (await explainDetails(db, query)).filter((detail) => /TEMP B-TREE/.test(detail))
 }
 
 /** Plan rows that read a whole table or index (SCAN <table|alias> [USING ...]). EQP names a table by its alias,
  * so every named SCAN counts; only constant-row and subquery scans (`SCAN (subquery-1)`) are not table reads. */
 export async function tableScans(db: D1Database, query: ExecutedQuery): Promise<string[]> {
-  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
-  return plan.map((row) => row.detail).filter((detail) => /^SCAN \w+/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail))
+  return (await explainDetails(db, query)).filter((detail) => /^SCAN \w+/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail))
 }
 
 export const day = (base: string, offset: number) => new Date(Date.parse(`${base}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10)

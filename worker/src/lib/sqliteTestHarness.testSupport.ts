@@ -8,12 +8,171 @@
  * ephemeral port table (`EADDRNOTAVAIL` -> `TypeError: fetch failed`) and triggering
  * `assert(message?.id === id)` / timeout hangs under `--test-concurrency=8`.
  *
- * Reserve real `Miniflare` strictly for tests that exercise `workerd` runtime behavior or
- * real D1 `meta.rows_read` billing counts.
+ * Guidelines for new tests:
+ * - Default to `createLocalBindings(...)` from this harness for D1 / KV / R2 unit & route tests.
+ * - Reserve real `Miniflare` strictly for tests that exercise `workerd` runtime behavior or
+ *   real D1 `meta.rows_read` billing counts, and always seed bulk fixtures with single-statement
+ *   multi-row `INSERT` / `WITH RECURSIVE` + `try / catch { await mf.dispose(); throw err }`.
  */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 
 const MAX_D1_BOUND_PARAMS = 100
+const MAX_D1_LIKE_GLOB_PATTERN_BYTES = 50
+const D1_DISALLOWED_FUNCTION_RE =
+  /\b(sqlite_version|sqlite_source_id|sqlite_compileoption_used|sqlite_compileoption_get|sqlite_offset|load_extension|fts3_tokenizer|sqlite_log|icu_load_collation)\s*\(/i
+
+function stripSqlCommentsAndStrings(sql: string): string {
+  let out = ''
+  let i = 0
+  while (i < sql.length) {
+    const ch = sql[i]
+    if (ch === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i + 2)
+      i = nl < 0 ? sql.length : nl + 1
+      out += ' '
+      continue
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2)
+      i = end < 0 ? sql.length : end + 2
+      out += ' '
+      continue
+    }
+    if (ch === "'") {
+      i++
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2
+          continue
+        }
+        if (sql[i] === "'") {
+          i++
+          break
+        }
+        i++
+      }
+      out += "''"
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+function assertD1AuthorizedFunctions(sql: string): void {
+  const cleaned = stripSqlCommentsAndStrings(sql)
+  const match = D1_DISALLOWED_FUNCTION_RE.exec(cleaned)
+  if (match) {
+    throw new Error(`D1_ERROR: not authorized to use function: ${match[1].toLowerCase()}: SQLITE_ERROR`)
+  }
+}
+
+function toAsciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32))
+}
+
+function escapeRegexChar(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function matchSqliteLike(patternRaw: unknown, subjectRaw: unknown, escapeRaw?: unknown): number | null {
+  if (patternRaw === null || patternRaw === undefined || subjectRaw === null || subjectRaw === undefined) {
+    return null
+  }
+  const pattern = String(patternRaw)
+  if (Buffer.byteLength(pattern, 'utf8') > MAX_D1_LIKE_GLOB_PATTERN_BYTES) {
+    throw new Error('D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR')
+  }
+  let escChar: string | null = null
+  if (escapeRaw !== undefined) {
+    if (escapeRaw === null) return null
+    const escStr = String(escapeRaw)
+    if ([...escStr].length !== 1) {
+      throw new Error('D1_ERROR: ESCAPE expression must be a single character: SQLITE_ERROR')
+    }
+    escChar = toAsciiLower(escStr)
+  }
+
+  const patLower = toAsciiLower(pattern)
+  const subjLower = toAsciiLower(String(subjectRaw))
+  let re = '^'
+  for (let i = 0; i < patLower.length; i++) {
+    const ch = patLower[i]
+    if (escChar !== null && ch === escChar) {
+      if (i + 1 < patLower.length) {
+        re += escapeRegexChar(patLower[++i])
+      } else {
+        re += escapeRegexChar(ch)
+      }
+    } else if (ch === '%') {
+      re += '[\\s\\S]*'
+    } else if (ch === '_') {
+      re += '[\\s\\S]'
+    } else {
+      re += escapeRegexChar(ch)
+    }
+  }
+  re += '$'
+  return new RegExp(re).test(subjLower) ? 1 : 0
+}
+
+function matchSqliteGlob(patternRaw: unknown, subjectRaw: unknown): number | null {
+  if (patternRaw === null || patternRaw === undefined || subjectRaw === null || subjectRaw === undefined) {
+    return null
+  }
+  const pattern = String(patternRaw)
+  if (Buffer.byteLength(pattern, 'utf8') > MAX_D1_LIKE_GLOB_PATTERN_BYTES) {
+    throw new Error('D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR')
+  }
+  const subject = String(subjectRaw)
+  let re = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      re += '[\\s\\S]*'
+    } else if (ch === '?') {
+      re += '[\\s\\S]'
+    } else if (ch === '[') {
+      let j = i + 1
+      let body = ''
+      if (j < pattern.length && (pattern[j] === '^' || pattern[j] === '!')) {
+        body += '^'
+        j++
+      }
+      if (j < pattern.length && pattern[j] === ']') {
+        body += '\\]'
+        j++
+      }
+      while (j < pattern.length && pattern[j] !== ']') {
+        const c = pattern[j]
+        body += c === '\\' ? '\\\\' : c
+        j++
+      }
+      if (j < pattern.length && pattern[j] === ']') {
+        re += `[${body}]`
+        i = j
+      } else {
+        re += '\\['
+      }
+    } else {
+      re += escapeRegexChar(ch)
+    }
+  }
+  re += '$'
+  return new RegExp(re).test(subject) ? 1 : 0
+}
+
+function installD1SqlGuards(db: DatabaseSync): void {
+  db.function('like', { deterministic: true, varargs: true }, (...args: SQLInputValue[]) => {
+    if (args.length === 2) return matchSqliteLike(args[0], args[1])
+    if (args.length === 3) return matchSqliteLike(args[0], args[1], args[2])
+    throw new Error(`D1_ERROR: wrong number of arguments to function like(): SQLITE_ERROR`)
+  })
+  db.function('glob', { deterministic: true }, (pattern: SQLInputValue, subject: SQLInputValue) =>
+    matchSqliteGlob(pattern, subject),
+  )
+}
 
 function normalizeD1Param(value: unknown): SQLInputValue {
   if (value === undefined) {
@@ -37,10 +196,18 @@ function toPlainRow<T>(row: T): T {
 }
 
 function wrapSqliteError(err: unknown): Error {
-  if (err instanceof Error && (err.message.startsWith('D1_ERROR:') || err.message.startsWith('D1_TYPE_ERROR:'))) {
+  if (
+    err instanceof Error &&
+    (err.message.startsWith('D1_ERROR:') ||
+      err.message.startsWith('D1_TYPE_ERROR:') ||
+      err.message.startsWith('D1_COLUMN_NOTFOUND:'))
+  ) {
     return err
   }
   const msg = err instanceof Error ? err.message : String(err)
+  if (msg.includes('D1_ERROR:')) {
+    return new Error(msg.slice(msg.indexOf('D1_ERROR:')), { cause: err })
+  }
   return new Error(`D1_ERROR: ${msg}`, { cause: err })
 }
 
@@ -124,9 +291,11 @@ export interface LocalTestR2Bucket {
 }
 
 export function createSqliteD1(db: DatabaseSync): LocalTestD1Database {
+  installD1SqlGuards(db)
   let savepointSeq = 0
 
   const executeStatement = (sql: string, rawParams: unknown[], mode: 'all' | 'run' | 'first' | 'raw', colName?: string, rawOpts?: { columnNames?: boolean }) => {
+    assertD1AuthorizedFunctions(sql)
     const params = rawParams.map(normalizeD1Param)
     if (params.length > MAX_D1_BOUND_PARAMS) {
       throw new Error(`D1_ERROR: too many SQL variables (${params.length} > ${MAX_D1_BOUND_PARAMS}): SQLITE_ERROR`)
@@ -280,6 +449,7 @@ export function createSqliteD1(db: DatabaseSync): LocalTestD1Database {
     },
     async exec(query: string): Promise<D1ExecResult> {
       try {
+        assertD1AuthorizedFunctions(query)
         db.exec(query)
         return { count: 1, duration: 0 }
       } catch (err) {
@@ -527,6 +697,39 @@ export function createMemoryR2(): LocalTestR2Bucket {
       }
     },
   } as unknown as LocalTestR2Bucket
+}
+
+/** Collapses DDL statements into single-line `;\n`-delimited SQL for D1 `exec()` without mangling `--` inside strings. */
+export function toSingleLineExecSql(statements: readonly string[]): string {
+  return statements
+    .map((stmt) => {
+      let out = ''
+      let i = 0
+      while (i < stmt.length) {
+        const ch = stmt[i]
+        if (ch === "'") {
+          const start = i++
+          while (i < stmt.length) {
+            if (stmt[i] === "'" && stmt[i + 1] === "'") { i += 2; continue }
+            if (stmt[i] === "'") { i++; break }
+            i++
+          }
+          out += stmt.slice(start, i)
+          continue
+        }
+        if (ch === '-' && stmt[i + 1] === '-') {
+          const nl = stmt.indexOf('\n', i + 2)
+          i = nl < 0 ? stmt.length : nl + 1
+          out += ' '
+          continue
+        }
+        out += ch === '\r' || ch === '\n' ? ' ' : ch
+        i++
+      }
+      return out.trim().replace(/;$/, '')
+    })
+    .filter(Boolean)
+    .join(';\n')
 }
 
 export interface LocalBindingsOptions {

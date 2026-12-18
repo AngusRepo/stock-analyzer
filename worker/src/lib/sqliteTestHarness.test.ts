@@ -92,3 +92,89 @@ test('sqliteTestHarness matches D1 type errors, booleans, SQL error prefix, atom
     await mf.dispose()
   }
 })
+
+test('sqliteTestHarness enforces D1 LIKE/GLOB 50-byte pattern limit, disallowed function denylist, and 100-bind cap', async () => {
+  const mf = createLocalBindings({ d1Databases: ['DB'] })
+  try {
+    const db = await mf.getD1Database('DB')
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT NOT NULL);')
+    await db.prepare('INSERT INTO t VALUES (1, ?), (2, ?), (3, ?), (4, ?)')
+      .bind('Hello_World_100%', 'hello_world_100%', 'a'.repeat(50), '你好世界')
+      .run()
+
+    // Must-Fix 1: LIKE 50 bytes passes (ASCII case-insensitive + ESCAPE), 51 bytes throws D1_ERROR
+    const exact50 = 'a'.repeat(50)
+    const over51 = 'a'.repeat(51)
+    assert.equal(
+      ((await db.prepare('SELECT id FROM t WHERE s LIKE ?').bind(exact50).all()).results).length,
+      1,
+    )
+    assert.equal(
+      ((await db.prepare('SELECT id FROM t WHERE s LIKE ?').bind('hello%').all()).results).length,
+      2,
+      'LIKE must be ASCII case-insensitive',
+    )
+    assert.equal(
+      ((await db.prepare("SELECT id FROM t WHERE s LIKE ? ESCAPE '\\'").bind('hello\\_world\\_100\\%').all()).results).length,
+      2,
+      'LIKE ESCAPE (3-arg) must match literal _ and %',
+    )
+    await assert.rejects(
+      () => db.prepare('SELECT id FROM t WHERE s LIKE ?').bind(over51).all(),
+      /D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR/,
+    )
+    // Multibyte UTF-8: 17 Chinese chars = 51 bytes -> rejected
+    await assert.rejects(
+      () => db.prepare('SELECT id FROM t WHERE s LIKE ?').bind('你'.repeat(17)).all(),
+      /D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR/,
+    )
+
+    // Must-Fix 1 (GLOB): 50 bytes passes (case-sensitive), 51 bytes throws D1_ERROR
+    assert.equal(
+      ((await db.prepare('SELECT id FROM t WHERE s GLOB ?').bind('Hello*').all()).results).length,
+      1,
+      'GLOB must be case-sensitive',
+    )
+    assert.equal(
+      ((await db.prepare('SELECT id FROM t WHERE s GLOB ?').bind(exact50).all()).results).length,
+      1,
+    )
+    await assert.rejects(
+      () => db.prepare('SELECT id FROM t WHERE s GLOB ?').bind(over51).all(),
+      /D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR/,
+    )
+
+    // Must-Fix 2: D1 disallowed SQLite functions rejected in prepare() and exec(); string literals allowed
+    for (const q of [
+      'SELECT sqlite_version()',
+      'SELECT sqlite_source_id()',
+      "SELECT load_extension('mod_spatialite')",
+      "SELECT sqlite_compileoption_used('FTS5')",
+    ]) {
+      await assert.rejects(() => db.prepare(q).all(), /not authorized to use function/)
+    }
+    await assert.rejects(() => db.exec('SELECT sqlite_version();'), /not authorized to use function/)
+    assert.equal(
+      await db.prepare("SELECT 'sqlite_version()' AS txt").first('txt'),
+      'sqlite_version()',
+      'string literals containing function names must not be falsely rejected',
+    )
+
+    // Must-Fix 3: 100 bind params allowed, 101 throws too many SQL variables (kills bind-cap mutation)
+    await db.exec('CREATE TABLE nums (v INTEGER);')
+    const p100 = Array.from({ length: 100 }, () => '(?)').join(', ')
+    const v100 = Array.from({ length: 100 }, (_, i) => i + 1)
+    await db.prepare(`INSERT INTO nums (v) VALUES ${p100}`).bind(...v100).run()
+    assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM nums').first('n'), 100)
+
+    const p101 = Array.from({ length: 101 }, () => '(?)').join(', ')
+    const v101 = Array.from({ length: 101 }, (_, i) => i + 1)
+    await assert.rejects(
+      () => db.prepare(`INSERT INTO nums (v) VALUES ${p101}`).bind(...v101).run(),
+      /too many SQL variables/,
+    )
+  } finally {
+    await mf.dispose()
+  }
+})
+

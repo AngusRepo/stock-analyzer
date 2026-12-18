@@ -105,7 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     # Options of the shared Modal argv this entry refuses (fail closed rather than ignore them).
     for flag in ("--write-d1", "--daily-refresh", "--require-official-market-summary", "--reuse-successful-artifacts"):
         parser.add_argument(flag, action="store_true")
-    for flag in ("--canonical-start-date", "--canonical-end-date", "--canonical-limit-per-dataset", "--key-scope-json"):
+    for flag in ("--canonical-start-date", "--canonical-end-date", "--canonical-limit-per-dataset", "--key-scope-json",
+                 "--canonical-keep-existing-when-null"):
         parser.add_argument(flag, default="")
     return parser
 
@@ -113,7 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(args: argparse.Namespace) -> dict[str, str]:
     refused = [name for name in ("write_d1", "daily_refresh", "require_official_market_summary",
                                  "reuse_successful_artifacts", "canonical_start_date", "canonical_end_date",
-                                 "canonical_limit_per_dataset", "key_scope_json") if getattr(args, name)]
+                                 "canonical_limit_per_dataset", "key_scope_json",
+                                 "canonical_keep_existing_when_null") if getattr(args, name)]
     if refused:
         # D5: canonical only (no macro, external evidence or runtime tables); the index date is resolved here.
         raise ValueError("monthly_release_refused_options:" + ",".join(refused))

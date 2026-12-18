@@ -82,26 +82,21 @@ def as_unicode_array(values: Any) -> np.ndarray:
 
 
 def is_colab_cohort_manifest(manifest: dict[str, Any] | None) -> bool | None:
-    """Return True if cohort manifest producer is `'colab'`, False if `'modal'`, else None (R5d)."""
+    """Return True if top-level manifest `producer` is `'colab'`, False if `'modal'`, else None (R5d).
+
+    R5d single-owner rule: reads ONLY top-level `manifest.get("producer")`; never falls back to
+    unsigned nested records such as `dispatch.producer` or `orchestrator_result.producer`.
+    """
     if not isinstance(manifest, dict):
         return None
-    candidates: list[Any] = [manifest.get("producer")]
-    dispatch = manifest.get("dispatch")
-    if isinstance(dispatch, dict):
-        candidates.append(dispatch.get("producer"))
-    orchestrator_result = manifest.get("orchestrator_result")
-    if isinstance(orchestrator_result, dict):
-        candidates.append(orchestrator_result.get("producer"))
-    for raw_producer in candidates:
-        if raw_producer is None:
-            continue
-        producer = str(raw_producer).strip().lower()
-        if not producer:
-            continue
-        if producer == "colab":
-            return True
-        if producer == "modal":
-            return False
+    raw_producer = manifest.get("producer")
+    if not isinstance(raw_producer, str):
+        return None
+    producer = raw_producer.strip().lower()
+    if producer == "colab":
+        return True
+    if producer == "modal":
+        return False
     return None
 
 

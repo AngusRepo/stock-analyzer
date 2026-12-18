@@ -811,15 +811,52 @@ def test_m6_controller_metadata_only_entries_reject_poisoned_non_metadata_member
 
 
 def test_r5d_producer_dispatch_and_unknown_warning(caplog: pytest.LogCaptureFixture) -> None:
+    # Top-level producer is the sole signed authority (R5d).
     assert is_colab_cohort_manifest({"producer": "colab"}) is True
-    assert is_colab_cohort_manifest({"dispatch": {"producer": "COLAB"}}) is True
-    assert is_colab_cohort_manifest({"orchestrator_result": {"producer": "colab"}}) is True
+    assert is_colab_cohort_manifest({"producer": " COLAB "}) is True
     assert is_colab_cohort_manifest({"producer": "modal"}) is False
-    assert is_colab_cohort_manifest({"cohort_id": "legacy-dec"}) is None
+    assert is_colab_cohort_manifest({"producer": " Modal "}) is False
+    assert is_colab_cohort_manifest({"producer": "colab", "dispatch": {"producer": "modal"}}) is True
 
-    assert resolve_oof_legacy_mode({"producer": "colab"}) is False
-    assert resolve_oof_legacy_mode({"producer": "modal"}) is True
+    # Missing, blank, non-string, or unrecognized top-level producer -> None.
+    assert is_colab_cohort_manifest(None) is None
+    assert is_colab_cohort_manifest({"cohort_id": "legacy-dec"}) is None
+    assert is_colab_cohort_manifest({"producer": ""}) is None
+    assert is_colab_cohort_manifest({"producer": "   "}) is None
+    assert is_colab_cohort_manifest({"producer": None}) is None
+    assert is_colab_cohort_manifest({"producer": 123}) is None
+    assert is_colab_cohort_manifest({"producer": ["colab"]}) is None
+    assert is_colab_cohort_manifest({"producer": "local"}) is None
+
+    # Unsigned nested records (`dispatch.producer`, `orchestrator_result.producer`) must NEVER
+    # be consulted when top-level `producer` is missing or empty (CR r3 F1).
+    assert is_colab_cohort_manifest({"dispatch": {"producer": "colab"}}) is None
+    assert is_colab_cohort_manifest({"dispatch": {"producer": "COLAB"}}) is None
+    assert is_colab_cohort_manifest({"dispatch": {"producer": "modal"}}) is None
+    assert is_colab_cohort_manifest({"orchestrator_result": {"producer": "colab"}}) is None
+    assert is_colab_cohort_manifest({"orchestrator_result": {"producer": "modal"}}) is None
+    assert is_colab_cohort_manifest({"producer": "", "dispatch": {"producer": "colab"}}) is None
+    assert is_colab_cohort_manifest({"producer": None, "dispatch": {"producer": "modal"}}) is None
 
     with caplog.at_level(logging.WARNING):
-        assert resolve_oof_legacy_mode({"cohort_id": "legacy-dec"}, context="unit_test") is True
-    assert any("oof_npz_producer_unknown_fallback_legacy" in rec.message for rec in caplog.records)
+        caplog.clear()
+        assert resolve_oof_legacy_mode({"producer": "colab"}, context="unit_test") is False
+        assert resolve_oof_legacy_mode({"producer": "modal"}, context="unit_test") is True
+    assert not any("oof_npz_producer_unknown_fallback_legacy" in rec.message for rec in caplog.records)
+
+    unknown_cases = [
+        {"cohort_id": "legacy-dec"},
+        {"cohort_id": "nested-dispatch-colab", "dispatch": {"producer": "colab"}},
+        {"cohort_id": "nested-dispatch-modal", "dispatch": {"producer": "modal"}},
+        {"cohort_id": "nested-orch-colab", "orchestrator_result": {"producer": "colab"}},
+        {"cohort_id": "nested-orch-modal", "orchestrator_result": {"producer": "modal"}},
+    ]
+    for case in unknown_cases:
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            assert resolve_oof_legacy_mode(case, context="unit_test") is True
+        assert any(
+            "oof_npz_producer_unknown_fallback_legacy" in rec.message
+            and case["cohort_id"] in rec.message
+            for rec in caplog.records
+        ), f"Expected unknown-producer fallback warning for {case!r}"

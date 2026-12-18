@@ -27,7 +27,8 @@ def _metadata(**override):
 # ---- roster ---------------------------------------------------------------------------------------
 
 def test_alstm_is_the_eighth_r33_family_and_servable():
-    assert R33_FAMILY_ADDITIONS == ("ALSTM",) and R33_MODELS == (*R33_SEVEN_FAMILY_MODELS, "ALSTM")
+    assert R33_FAMILY_ADDITIONS == ("ALSTM", "ModernNCA", "MASTER")
+    assert R33_MODELS == (*R33_SEVEN_FAMILY_MODELS, *R33_FAMILY_ADDITIONS)
     assert "ALSTM" in SERVABLE_MODELS and "ALSTM" not in LEGACY_MODELS + TIMEXER_MODELS
     assert R33_SLOT_ORDER.index("ALSTM") == len(TIMEXER_MODELS)  # after the families, before challengers
     assert model_order(R33_MODELS, complete=True) == R33_MODELS

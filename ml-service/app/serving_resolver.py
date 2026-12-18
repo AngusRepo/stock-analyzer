@@ -98,6 +98,8 @@ ARTIFACT_EXTENSIONS = {
     "PatchTST": "zip",
     "iTransformer": "zip",
     "ALSTM": "pt",
+    "ModernNCA": "pt",
+    "MASTER": "pt",
     "TimesFM": "json",
 }
 # N13: a market-conditioner challenger artifact is its base family's artifact type.
@@ -886,6 +888,16 @@ def _artifact_block_reason(artifact: dict[str, Any] | None, *, model_name: str, 
             blocker = alstm_metadata_blocker(metadata)
             if blocker:
                 return f"artifact_alstm_{blocker}_invalid"
+        if model_name == "ModernNCA":
+            from services.active8_release_model_profiles import modernnca_metadata_blocker
+            blocker = modernnca_metadata_blocker(metadata)
+            if blocker:
+                return f"artifact_modernnca_{blocker}_invalid"
+        if model_name == "MASTER":
+            from services.active8_release_model_profiles import master_metadata_blocker
+            blocker = master_metadata_blocker(metadata)
+            if blocker:
+                return f"artifact_master_{blocker}_invalid"
         if model_name in _CHALLENGER_BASE:
             from services.active8_release_model_profiles import market_challenger_metadata_blocker
             blocker = market_challenger_metadata_blocker(model_name, metadata)

@@ -38,9 +38,10 @@ CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
 ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
+SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
-           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, SWING_ENTRY_SCHEMA)
+           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
 # Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
@@ -594,6 +595,65 @@ def swing_entry_change_document(trading_config, *, swing_entry_fields, engineeri
     return activation, config
 
 
+def _strict_swing_entry_equal(left, right):
+    """JSON-strict equality for swingEntry values (bool is never equal to int/float)."""
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left == right
+    if type(left) in (int, float) and type(right) in (int, float):
+        return math.isfinite(left) and math.isfinite(right) and left == right
+    return type(left) is type(right) and left == right
+
+
+def apply_swing_entry_value_changes(config, swing_entry_changes):
+    """Update existing whitelisted trading:config.position.swingEntry fields with strict FROM:TO and merged cross-field checks."""
+    if not isinstance(swing_entry_changes, dict) or not swing_entry_changes:
+        raise _fail('swing_entry_value_changes')
+    result = deepcopy(config)
+    position = result.get('position')
+    if not isinstance(position, dict):
+        raise _fail('swing_entry_position_section')
+    swing_entry = position.get('swingEntry')
+    if not isinstance(swing_entry, dict):
+        raise _fail('swing_entry_section_missing')
+    to_fields = {}
+    for key, spec in swing_entry_changes.items():
+        if not isinstance(key, str) or key not in SWING_ENTRY_FIELDS:
+            raise _fail('swing_entry_value_field_not_allowed:' + str(key))
+        if not isinstance(spec, dict) or set(spec) != {'from', 'to'}:
+            raise _fail('swing_entry_value_spec:' + key)
+        if key not in swing_entry:
+            raise _fail('swing_entry_value_field_missing:' + key)
+        frm, to = spec['from'], spec['to']
+        current = swing_entry[key]
+        if not _strict_swing_entry_equal(current, frm):
+            raise _fail('swing_entry_value_from_mismatch:' + key)
+        if _strict_swing_entry_equal(frm, to):
+            raise _fail('swing_entry_value_noop:' + key)
+        to_fields[key] = to
+    validate_swing_entry_fields(to_fields, existing=swing_entry)
+    for key, to in to_fields.items():
+        swing_entry[key] = deepcopy(to)
+    return result
+
+
+def swing_entry_value_change_document(trading_config, *, swing_entry_changes, engineering_receipt_checksum, source_reference):
+    """Swing-entry value-change link (Wei 12/18 AQ): update existing position.swingEntry fields after FROM match."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('swing_entry_value_change_source_policy')
+    config = apply_swing_entry_value_changes(trading_config, swing_entry_changes)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': SWING_ENTRY_VALUE_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'swing_entry_changed_fields': deepcopy(swing_entry_changes),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_position_checksum': digest(trading_config.get('position')),
+        'next_position_checksum': digest(config['position']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
 def next_circuit_scales_config(trading_config):
     """Remove retired circuit.positionScales.lossStreak once circuit.lossGuard.scale owns P5."""
     l4 = trading_config.get('l4Distribution')
@@ -936,6 +996,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_position_checksum') != digest(config['position'])
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('swing_entry_change')
+        next_risk = deepcopy(risk)
+    elif activation.get('schema_version') == SWING_ENTRY_VALUE_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('swing_entry_value_change_source_policy')
+        config = apply_swing_entry_value_changes(trading, activation.get('swing_entry_changed_fields'))
+        if (activation.get('previous_position_checksum') != digest(trading.get('position'))
+                or activation.get('next_position_checksum') != digest(config['position'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('swing_entry_value_change')
         next_risk = deepcopy(risk)
     elif activation.get('schema_version') == CIRCUIT_SCALES_SCHEMA:
         config = next_circuit_scales_config(trading)

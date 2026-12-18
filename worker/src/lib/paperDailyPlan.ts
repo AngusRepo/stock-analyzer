@@ -62,7 +62,8 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
         || fromTarget.current_weight > 0 || toTarget.current_weight > 0
         || fromTarget.weight <= WEIGHT_SUPPORT || toTarget.weight > WEIGHT_SUPPORT
         || !Number.isFinite(cutoffMs) || b.atMs < cutoffMs
-        || b.weight > fromTarget.weight + 1e-8 || review.weights[b.fromSymbol] !== 0)
+        || b.weight > fromTarget.weight + 1e-8 || b.weight < plan.constraints.min_weight - 1e-8
+        || review.weights[b.fromSymbol] !== 0)
         throw new Error('daily_plan_backfill_invalid')
       seenFrom.add(b.fromSymbol)
       seenTo.add(b.toSymbol)
@@ -86,8 +87,6 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
       const target = plan.targets[symbol]
       const cap = Math.min(c.name_cap, c.name_caps?.[symbol] ?? 1)
       if (!target.locked && weight > cap + 1e-8) throw new Error('daily_plan_backfill_constraint_violation')
-      if (backfilledCapBySymbol.has(symbol) && weight > WEIGHT_SUPPORT && weight < c.min_weight - 1e-8)
-        throw new Error('daily_plan_backfill_constraint_violation')
       sum += weight
       if (weight > WEIGHT_SUPPORT) count += 1
     }
@@ -129,7 +128,8 @@ export async function sealDailyReview(input:{plan:L4PortfolioPlan;tradeDate:stri
   const reasons:Record<string,string[]>=Object.fromEntries(Object.keys(weights).map(s=>[s,[...(previous?.reasons[s]??[])]]))
   for(const cap of input.restrictions) {
     const target=p.targets[cap.symbol]
-    if (!target || !finite(cap.maxWeight) || cap.maxWeight<0 || cap.maxWeight>target.weight || !cap.reason.trim())
+    const ceiling = previous ? Math.max(target?.weight ?? 0, previous.weights[cap.symbol] ?? 0) : (target?.weight ?? 0)
+    if (!target || !finite(cap.maxWeight) || cap.maxWeight<0 || cap.maxWeight>ceiling + 1e-8 || !cap.reason.trim())
       throw new Error('daily_plan_restriction_invalid')
     if (target.locked && cap.maxWeight<target.weight) throw new Error('daily_plan_locked_target')
     weights[cap.symbol]=Math.min(weights[cap.symbol],cap.maxWeight)

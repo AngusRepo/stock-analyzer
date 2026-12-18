@@ -18,6 +18,8 @@ import { assessSecondBreakout, authorizeSecondWaitingDeadline, SECOND_BREAKOUT_P
 import { openingRangeFromBars } from './paperOrRangeState'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import {
+  isEligibleBackfillCandidate,
+  isEligibleBackfillDonor,
   isRetryableOrderbookDiagnostic,
   isSimtradeActiveDiagnostic,
   recheckSignalBoundaryOrderbooks,
@@ -33,9 +35,10 @@ import {
   persistDailyReview,
   sealDailyReview,
   selectL4InPlanBackfills,
+  validateDailyReview,
 } from './paperDailyPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
-import { replacePendingBuyState } from './pendingBuyStore'
+import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
 import { withPaperExecutionScope } from './paperExecutionScope'
 
 const MIN = 60_000
@@ -107,7 +110,7 @@ async function setupIntradayHarness(opts: {
   clock: string
   swingEntry?: unknown
   orderbooksHandler: (url: string, init?: RequestInit) => Response | Promise<Response>
-  kbarsHandler?: (symbol: string) => Array<{ startMs: number; open: number; high: number; low: number; close: number; volume: number }>
+  kbarsHandler?: (symbol: string) => Array<{ startMs: number; open: number; high: number; low: number; close: number; volume: number }> | Response
 }) {
   invalidateConfigCache()
   const f = l4NativeFixture()
@@ -237,9 +240,10 @@ async function setupIntradayHarness(opts: {
     if (url.includes('/orderbook')) return Promise.resolve(opts.orderbooksHandler(url, init))
     if (url.includes('/kbars/')) {
       const sym = url.split('/kbars/')[1]?.split('?')[0] ?? ''
-      const rawBars = opts.kbarsHandler
-        ? opts.kbarsHandler(sym)
-        : makeBarsFromCloses(DAY, [
+      const handled = opts.kbarsHandler ? opts.kbarsHandler(sym) : null
+      if (handled instanceof Response) return Promise.resolve(handled)
+      const rawBars = handled
+        ?? makeBarsFromCloses(DAY, [
           { open: 100, high: 100.5, low: 99.5, close: 100 },
           { open: 100, high: 100.5, low: 99.5, close: 100 },
           { open: 100, high: 100.5, low: 99.5, close: 100 },
@@ -1003,7 +1007,7 @@ test('Part B-7 (Arm ①): L4 in-plan backfill transfers budget at cutoff respect
     { open: 100, high: 100.5, low: 99.5, close: 100 },
     { open: 100, high: 100.5, low: 99.5, close: 100 },
     { open: 100, high: 100.5, low: 99.5, close: 100 },
-    { open: 100, high: 100.5, low: 99.8, close: 100.2 },
+    { open: 100, high: 100.3, low: 99.8, close: 100.2 }, // stays below ORH=100.5 so 09:25 is a clean passed first signal
     { open: 100.2, high: 102.0, low: 100.0, close: 102.0 },
     ...Array.from({ length: 13 }, () => ({ open: 101.8, high: 102.0, low: 101.5, close: 101.8 })),
   ])
@@ -1207,5 +1211,370 @@ test('Part B/C Mutation Killers (M2, M7, M9, M13, M14) & auxiliary warning KV al
     const warnKv = fRecheck.kvs.get(`paper:alert:swing-entry-kv-warnings:${DAY}`)
     assert.ok(warnKv, 'auxiliary invalid field must record once-daily warning KV alert')
     assert.ok(!e3045.some((e) => e.reason === 'swing_entry_config_invalid'), 'auxiliary warning must NOT fail-close swing entry')
+  }
+})
+
+test('Part B-8 (Arm ① CR r2 mutation killers R3-R10, R17, R18 + §3-2/§3-3/§3-4 + §4-3)', async () => {
+  const l3 = {
+    artifact_id: 'l3-fixture',
+    cohort_id: 'cohort-fixture',
+    payload_checksum: 'a'.repeat(64),
+    base_artifact_set_checksum: 'b'.repeat(64),
+  }
+  const makePlan = (overrides: {
+    weights: Record<string, number>
+    targets: Record<string, any>
+    constraints: Record<string, any>
+  }): any => ({
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    execution_scope: 'paper',
+    account_id: 1,
+    signal_date: PREV,
+    plan_id: '3'.repeat(64),
+    parent_plan_id: null,
+    policy_identity: 'b'.repeat(64),
+    model_checksum: 'c'.repeat(64),
+    l3_identity: l3,
+    nav_at_decision: 1_000_000,
+    weights: overrides.weights,
+    targets: overrides.targets,
+    constraints: overrides.constraints,
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: Object.keys(overrides.targets).length, preselection: false },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+  })
+
+  // R3: membership_groups is the ONLY constraint blocking backup 2308
+  {
+    const plan = makePlan({
+      weights: { '2330': 0.10, '2454': 0.10, '2308': 0 },
+      targets: {
+        '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2454': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2308': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+      },
+      constraints: {
+        exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5,
+        membership_groups: { tech: { symbols: ['2454', '2308'], max_count: 1, effective_count: 1, inherited_count: 0 } },
+      },
+    })
+    const review = await sealDailyReview({ plan, tradeDate: DAY, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    const res = selectL4InPlanBackfills({
+      plan, review, tradeDate: DAY, nowMs: at('10:30:00'), backfillCutoff: '10:30', roundTripCost: 0.005,
+      donorSymbolsWithoutFirstSignal: new Set(['2330']),
+      candidatesWithFirstSignal: new Set(['2308']),
+    })
+    assert.deepEqual(res, [], 'R3: membership_groups must block 2308')
+  }
+
+  // R4: exposure_groups is the ONLY constraint blocking backup 2308
+  {
+    const plan = makePlan({
+      weights: { '2330': 0.10, '2454': 0.10, '2308': 0 },
+      targets: {
+        '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2454': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2308': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+      },
+      constraints: {
+        exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5,
+        exposure_groups: { semi: { symbols: ['2454', '2308'], cap: 0.15, effective_cap: 0.15, locked_inherited_weight: 0 } },
+      },
+    })
+    const review = await sealDailyReview({ plan, tradeDate: DAY, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    const res = selectL4InPlanBackfills({
+      plan, review, tradeDate: DAY, nowMs: at('10:30:00'), backfillCutoff: '10:30', roundTripCost: 0.005,
+      donorSymbolsWithoutFirstSignal: new Set(['2330']),
+      candidatesWithFirstSignal: new Set(['2308']),
+    })
+    assert.deepEqual(res, [], 'R4: exposure_groups must block 2308 (0.10+0.10 > 0.15)')
+  }
+
+  // R5: E-hat <= roundTripCost is the ONLY constraint blocking sole backup 2317
+  {
+    const plan = makePlan({
+      weights: { '2330': 0.10, '2317': 0 },
+      targets: {
+        '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2317': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.002 },
+      },
+      constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5 },
+    })
+    const review = await sealDailyReview({ plan, tradeDate: DAY, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    const res = selectL4InPlanBackfills({
+      plan, review, tradeDate: DAY, nowMs: at('10:30:00'), backfillCutoff: '10:30', roundTripCost: 0.005,
+      donorSymbolsWithoutFirstSignal: new Set(['2330']),
+      candidatesWithFirstSignal: new Set(['2317']),
+    })
+    assert.deepEqual(res, [], 'R5: sole candidate with E-hat <= roundTripCost must be rejected')
+  }
+
+  // R6: max_positions is the ONLY constraint blocking backup 2303 (held 2881 + active 2454 = 2 = max_positions)
+  {
+    const plan = makePlan({
+      weights: { '2330': 0.10, '2454': 0.10, '2303': 0 },
+      targets: {
+        '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2454': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2303': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.04 },
+      },
+      constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 2 },
+    })
+    const review = await sealDailyReview({ plan, tradeDate: DAY, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    const res = selectL4InPlanBackfills({
+      plan, review, tradeDate: DAY, nowMs: at('10:30:00'), backfillCutoff: '10:30', roundTripCost: 0.005,
+      donorSymbolsWithoutFirstSignal: new Set(['2330']),
+      candidatesWithFirstSignal: new Set(['2303']),
+      activePositionSymbols: new Set(['2881']),
+      maxPositions: 2,
+    })
+    assert.deepEqual(res, [], 'R6: max_positions must block 2303 when held(2881)+active(2454)+cand(2303)=3 > 2')
+  }
+
+  // R17: name_cap / name_caps caps transferred weight (0.10 -> 0.06) and rejects when cap < min_weight
+  {
+    const plan = makePlan({
+      weights: { '2330': 0.10, '2303': 0, '2881': 0 },
+      targets: {
+        '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+        '2303': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.04 },
+        '2881': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+      },
+      constraints: {
+        exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5,
+        name_caps: { '2881': 0.02, '2303': 0.06 },
+      },
+    })
+    const review = await sealDailyReview({ plan, tradeDate: DAY, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    const res = selectL4InPlanBackfills({
+      plan, review, tradeDate: DAY, nowMs: at('10:30:00'), backfillCutoff: '10:30', roundTripCost: 0.005,
+      donorSymbolsWithoutFirstSignal: new Set(['2330']),
+      candidatesWithFirstSignal: new Set(['2303', '2881']),
+    })
+    assert.equal(res.length, 1)
+    assert.equal(res[0].toSymbol, '2303', 'R17: 2881 cap 0.02 < min_weight 0.03 must be skipped')
+    assert.equal(res[0].weight, 0.06, 'R17: transferred weight must be capped at name_caps[2303]=0.06')
+
+    // R9: validateDailyReview rejects tampered review where donor weight != 0
+    const rev1 = await applyBackfillsToDailyReview({ plan, previous: review, tradeDate: DAY, nowMs: at('10:30:00'), transfers: res })
+    assert.throws(
+      () => validateDailyReview(plan, { ...rev1, weights: { ...rev1.weights, '2330': 0.04 } }),
+      /daily_plan_backfill_invalid/,
+      'R9: validateDailyReview must reject donor weight !== 0',
+    )
+
+    // CR §4-3: sealDailyReview restriction with 0 < weight_cap <= backfilledWeight succeeds on backfilled 2303!
+    const rev2Restricted = await sealDailyReview({
+      plan, previous: rev1, tradeDate: DAY, contextHash: rev1.contextHash, nowMs: at('10:35:00'),
+      restrictions: [{ symbol: '2303', maxWeight: 0.04, reason: 'intraday_cap' }],
+    })
+    assert.equal(rev2Restricted.weights['2303'], 0.04, '§4-3: weight_cap > 0 on backfilled target must succeed')
+    assert.equal(rev2Restricted.backfills?.length, 1)
+
+    // R10: persistDailyReview rejects revision 2 that drops/shrinks backfills from revision 1
+    const fDb = l4NativeFixture()
+    fDb.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    await persistDailyReview(fDb.env.PAPER_DB, plan, review, review.finalizedAtMs)
+    await persistDailyReview(fDb.env.PAPER_DB, plan, rev1, at('10:30:00'))
+    const shrunkRev2 = await sealDailyReview({
+      plan, previous: { ...rev1, backfills: undefined } as any, tradeDate: DAY, contextHash: rev1.contextHash, nowMs: at('10:35:00'),
+      restrictions: [{ symbol: '2303', maxWeight: 0, reason: 'veto' }],
+    }).catch(() => null)
+    // Construct a structurally valid rev2 checksum without backfills (tampered drop of rev1.backfills)
+    const rev2DropBody = {
+      schema: 'paper-daily-review-v1' as const,
+      tradeDate: DAY,
+      planId: plan.plan_id,
+      contextHash: rev1.contextHash,
+      finalizedAtMs: rev1.finalizedAtMs,
+      weights: { '2330': 0, '2303': 0, '2881': 0 },
+      reasons: rev1.reasons,
+      revision: rev1.revision + 1,
+      previousHash: rev1.checksum,
+    }
+    const enc = new TextEncoder()
+    const stableJson = (v: unknown): string => v === null || typeof v !== 'object' ? JSON.stringify(v)
+      : Array.isArray(v) ? '[' + v.map(stableJson).join(',') + ']'
+      : '{' + Object.keys(v as Record<string, unknown>).sort().map((k) => JSON.stringify(k) + ':' + stableJson((v as any)[k])).join(',') + '}'
+    const droppedHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(stableJson(rev2DropBody)))))
+      .map((b) => b.toString(16).padStart(2, '0')).join('')
+    await assert.rejects(
+      () => persistDailyReview(fDb.env.PAPER_DB, plan, { ...rev2DropBody, checksum: droppedHash }, at('10:35:00')),
+      /daily_plan_revision_conflict/,
+      'R10: persistDailyReview must reject revision that shrinks/drops backfills',
+    )
+    void shrunkRev2
+  }
+
+  // CR §3-2 & §3-3 pure helper tests
+  {
+    const cutoff = at('10:30:00')
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_waiting_first_signal', policy: SWING_POLICY_VERSION, atrOnce: { status: 'waiting', firstSignalMs: null } as any }, null), true)
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'or15_market_data_unavailable', policy: SWING_POLICY_VERSION }, 'kbar_http_500'), false, '§3-2: barError/missing atrOnce must NOT be donor')
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_unknown', policy: SWING_POLICY_VERSION, atrOnce: { status: 'unknown', firstSignalMs: at('09:20') } as any }, null), false, '§3-2: status=unknown must NOT be donor')
+    assert.equal(isEligibleBackfillDonor({ action: 'pass', reason: 'swing_or15_vwap_relative_strength', policy: SWING_POLICY_VERSION, atrOnce: { status: 'passed', firstSignalMs: at('09:25') } as any }, null), false, 'R7: passed target must NOT be donor')
+
+    assert.equal(isEligibleBackfillCandidate({ action: 'pass', reason: 'ok', policy: SWING_POLICY_VERSION, atrOnce: { status: 'passed', firstSignalMs: at('09:25') } as any }, null, cutoff), true)
+    assert.equal(isEligibleBackfillCandidate({ action: 'defer', reason: 'weak', policy: SWING_POLICY_VERSION, atrOnce: { status: 'weak_waiting', firstSignalMs: at('10:30') } as any }, null, cutoff), true)
+    assert.equal(isEligibleBackfillCandidate({ action: 'defer', reason: 'unk', policy: SWING_POLICY_VERSION, atrOnce: { status: 'unknown', firstSignalMs: at('09:20') } as any }, null, cutoff), false, '§3-3: unknown candidate rejected')
+    assert.equal(isEligibleBackfillCandidate({ action: 'pass', reason: 'late', policy: SWING_POLICY_VERSION, atrOnce: { status: 'passed', firstSignalMs: at('10:35') } as any }, null, cutoff), false, '§3-3: firstSignalMs > cutoffMs rejected')
+  }
+
+  // Shared bar fixtures for e2e tests (R7, R8, R18, §3-2, §3-3, §3-4)
+  const benchBars = makeBarsFromCloses(DAY, Array.from({ length: 19 }, () => ({ open: 100, high: 100, low: 100, close: 100 })))
+  const noSignalBars = makeBarsFromCloses(DAY, [
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    ...Array.from({ length: 16 }, () => ({ open: 99.6, high: 99.9, low: 99.4, close: 99.7 })),
+  ])
+  const strongBreakoutAt1030 = makeBarsFromCloses(DAY, [
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    ...Array.from({ length: 14 }, () => ({ open: 100, high: 100.4, low: 99.6, close: 100.0 })),
+    { open: 100.0, high: 102.0, low: 100.0, close: 102.0 }, // 10:25-10:29 strong breakout (delta=2.0 > 1.5*atr5) -> passed at 10:30!
+    { open: 101.8, high: 102.0, low: 101.5, close: 101.8 },
+  ])
+  const makeFreshBook = (sym: string, price: number, clockStr: string, odd = false) => ({
+    status: 'ok', symbol: sym, lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+    bid: price - 0.5, ask: price,
+    bid_prices: [price - 0.5, price - 1, price - 1.5, price - 2, price - 2.5], bid_volumes: [5000, 5000, 5000, 5000, 5000],
+    ask_prices: [price, price + 0.5, price + 1, price + 1.5, price + 2], ask_volumes: [5000, 5000, 5000, 5000, 5000],
+    bid_volume: 5000, ask_volume: 5000,
+    last: price, price, open: 100, high: Math.max(100, price), low: Math.min(100, price),
+    reference_price: 100, total_volume: 100000, quote_age_ms: 100, source_age_ms: 100,
+    source_time: `${DAY}T${clockStr}+08:00`, received_at: `${DAY}T${clockStr}+08:00`, confirmed_at: `${DAY}T${clockStr}+08:00`,
+  })
+  const makeBookHandler = (clockStr: string, priceBySym: Record<string, number>) => (url: string, init?: RequestInit) => {
+    const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+    const singleMatch = url.match(/\/orderbook\/([^?]+)/)
+    if (singleMatch) {
+      const sym = singleMatch[1]
+      return new Response(JSON.stringify({ status: 'ok', data: makeFreshBook(sym, priceBySym[sym] ?? 100.0, clockStr, odd) }), { status: 200 })
+    }
+    const parsed = init?.body ? JSON.parse(String(init.body)) : { symbols: Object.keys(priceBySym) }
+    const data: Record<string, any> = {}
+    for (const s of parsed.symbols ?? []) data[s] = makeFreshBook(s, priceBySym[s] ?? 100.0, clockStr, odd)
+    return new Response(JSON.stringify({ status: 'ok', data, errors: {} }), { status: 200 })
+  }
+
+  // R7 e2e: pending 2330 ALREADY has a first signal -> must NOT be treated as donor!
+  {
+    const fR7 = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeBookHandler('10:30:02', { '2330': 102.0, '2317': 102.0 }),
+      kbarsHandler: (sym) => (sym === '0050' ? benchBars : strongBreakoutAt1030),
+    })
+    await withPaperExecutionScope(fR7.ports, () => runIntradayCheck(fR7.env))
+    const planAfter = await withPaperExecutionScope(fR7.ports, () => readL4ExecutionPlan(fR7.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0, 'R7: signaled 2330 must NOT be backfilled out')
+    assert.equal(planAfter.result?.execution_review?.weights['2330'], 0.10)
+    assert.equal(planAfter.result?.execution_review?.weights['2317'], 0)
+  }
+
+  // §3-2 e2e: assessor error on 2330 (kbars HTTP 500) -> fail-closed, 2330 NOT treated as donor!
+  {
+    const fErr = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeBookHandler('10:30:02', { '2330': 100.0, '2317': 102.0 }),
+      kbarsHandler: (sym) => (sym === '2330' ? new Response('boom', { status: 500 }) : sym === '0050' ? benchBars : strongBreakoutAt1030),
+    })
+    await withPaperExecutionScope(fErr.ports, () => runIntradayCheck(fErr.env))
+    const planAfter = await withPaperExecutionScope(fErr.ports, () => readL4ExecutionPlan(fErr.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0, '§3-2: kbars 500 on 2330 must fail-closed (no backfill)')
+    assert.equal(planAfter.result?.execution_review?.weights['2330'], 0.10)
+  }
+
+  // §3-3 e2e: post-cutoff 5m boundary (10:35:05 > 10:30+60s, where 2330 has positive waiting evidence) must NOT re-evaluate backfill!
+  {
+    let backupOrderbookFetched = false
+    const fPost = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      clock: '10:35:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: (url, init) => {
+        if (url.includes('2317') || String(init?.body ?? '').includes('2317')) backupOrderbookFetched = true
+        return makeBookHandler('10:35:04', { '2330': 99.7, '2317': 102.0 })(url, init)
+      },
+      kbarsHandler: (sym) => (sym === '2317' ? strongBreakoutAt1030 : sym === '0050' ? benchBars : noSignalBars),
+    })
+    await withPaperExecutionScope(fPost.ports, () => runIntradayCheck(fPost.env))
+    const planAfter = await withPaperExecutionScope(fPost.ports, () => readL4ExecutionPlan(fPost.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0, '§3-3: post-cutoff minute must not trigger backfill')
+    assert.equal(backupOrderbookFetched, false, '§3-3/§3-4: post-cutoff minute must not poll backup quotes')
+  }
+
+  // R8 + R18 + §3-4 e2e: donor 2330 (waiting), winner backup 2317 (E=0.05, strong breakout), loser backup 2303 (E=0.03, strong breakout).
+  // Verify: (1) 2317 pushed into pendingBuys AND fills a real paper_order; (2) 2330 cancelled with 0 orders and no checked_waiting;
+  // (3) unselected loser 2303 writes 0 D1 latch rows (paper_or_range_v1 / paper_second_breakout_state_v2), while winner 2317 latches!
+  {
+    const fExec = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: {
+        '2317': { expected_return_gross: 0.05 },
+        '2303': { expected_return_gross: 0.03 },
+      },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeBookHandler('10:30:04', { '2330': 99.7, '2317': 102.0, '2303': 102.0 }),
+      kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : strongBreakoutAt1030),
+    })
+    // Ensure 2317 has enough budget (>= minPositionValue 30k) and valid 20d volume to fill cleanly
+    await withPaperExecutionScope(fExec.ports, () => runIntradayCheck(fExec.env))
+    const planAfter = await withPaperExecutionScope(fExec.ports, () => readL4ExecutionPlan(fExec.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 1)
+    assert.equal(planAfter.result?.execution_review?.weights['2330'], 0)
+    assert.equal(planAfter.result?.execution_review?.weights['2317'], 0.10)
+    assert.equal(planAfter.result?.execution_review?.weights['2303'], 0)
+
+    // R18: promoted backup 2317 MUST enter execution loop and fill a real BUY order!
+    const orders2317 = fExec.sqls.paper.prepare("SELECT symbol, side, shares FROM paper_orders WHERE symbol='2317' AND side='buy'").all() as any[]
+    assert.ok(orders2317.length > 0 && orders2317[0].shares > 0, `R18: promoted backup 2317 must execute BUY order, got ${JSON.stringify(orders2317)}`)
+    // R8: donor 2330 MUST place 0 orders AND must NOT record checked_waiting after being cancelled!
+    const orders2330 = fExec.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2330'").get() as any
+    assert.equal(orders2330.n, 0, 'R8: backfilled donor 2330 must place 0 orders')
+    const waiting2330 = fExec.sqls.paper.prepare("SELECT status, reason FROM paper_execution_events WHERE symbol='2330' AND event_type='pending_buy'").all() as any[]
+    assert.ok(!waiting2330.some((e) => e.status === 'checked_waiting'), `R8: backfilled donor 2330 must be skipped in buy loop (no checked_waiting), got ${JSON.stringify(waiting2330)}`)
+    assert.ok(waiting2330.some((e) => e.status === 'cancelled' && e.reason === 'l4_in_plan_backfilled'))
+
+    // §3-4: unselected backup 2303 MUST have 0 D1 latch rows; winning backup 2317 MUST have its latch rows!
+    const or2303 = fExec.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_or_range_v1 WHERE symbol='2303'").get() as any
+    const sec2303 = fExec.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_second_breakout_state_v2 WHERE symbol='2303'").get() as any
+    assert.equal(or2303.n, 0, '§3-4: unselected backup 2303 must NOT write paper_or_range_v1 latch')
+    assert.equal(sec2303.n, 0, '§3-4: unselected backup 2303 must NOT write paper_second_breakout_state_v2 latch')
+    const or2317 = fExec.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_or_range_v1 WHERE symbol='2317'").get() as any
+    assert.equal(or2317.n, 1, 'winning promoted backup 2317 must latch OR range')
+  }
+
+  // R18 persistence: when promoted backup is weak_waiting (does not fill immediately), it persists in pendingBuys for the next tick!
+  {
+    const weakBreakoutAt1030 = makeBarsFromCloses(DAY, [
+      { open: 100, high: 101.0, low: 99.0, close: 100 }, // wide OR [99.0, 101.0], TR=2.0
+      { open: 100, high: 101.0, low: 99.0, close: 100 },
+      { open: 100, high: 101.0, low: 99.0, close: 100 },
+      ...Array.from({ length: 14 }, () => ({ open: 100, high: 100.8, low: 99.2, close: 100.0 })),
+      { open: 100.0, high: 101.2, low: 100.0, close: 101.2 }, // touches ORH=101.0, weak delta=1.2 < 1.5*atr5 -> weak_waiting!
+      { open: 101.0, high: 101.1, low: 100.8, close: 101.0 },
+    ])
+    const fPersist = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeBookHandler('10:30:02', { '2330': 99.7, '2317': 101.2 }),
+      kbarsHandler: (sym) => (sym === '2317' ? weakBreakoutAt1030 : sym === '0050' ? benchBars : noSignalBars),
+    })
+    await withPaperExecutionScope(fPersist.ports, () => runIntradayCheck(fPersist.env))
+    const snap = await withPaperExecutionScope(fPersist.ports, () => loadPendingBuySnapshot(fPersist.env, DAY, { allowFallbackRecent: false }))
+    const activeSyms = snap.result.pendingBuys.map((b) => b.symbol)
+    assert.deepEqual(activeSyms, ['2317'], 'R18: promoted weak_waiting backup 2317 must persist in active pendingBuys (donor 2330 removed)')
   }
 })

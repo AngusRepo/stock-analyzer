@@ -3,20 +3,35 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import importlib.util
 from pathlib import Path
 import pytest
 
 from services.l4_policy_activation import (
     SWING_ENTRY_DEFAULTS,
     SWING_ENTRY_SCHEMA,
+    SWING_ENTRY_VALUE_SCHEMA,
     apply_swing_entry_fields,
+    apply_swing_entry_value_changes,
     expected_configuration,
     swing_entry_change_document,
+    swing_entry_value_change_document,
     validate_swing_entry_fields,
 )
-from services.l4_release_packet import POLICY_PACKET_SCHEMAS, prepare_policy_swing_entry_packet
+from services.l4_release_packet import (
+    POLICY_PACKET_SCHEMAS,
+    prepare_policy_swing_entry_packet,
+    prepare_policy_swing_entry_value_packet,
+)
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _load_activate_tool():
+    spec = importlib.util.spec_from_file_location('activate_l4_policy_tool', REPO / 'tools/activate_l4_policy.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _base_configs():
@@ -135,6 +150,106 @@ def test_swing_entry_link_rejects_already_present_keys_and_invalid_values():
         )
 
 
+def test_swing_entry_value_change_link_enforces_from_to_cross_field_and_rollback():
+    raw, merged, risk, receipt = _base_configs()
+    # Link 1 (12/23): add all 9 default fields via add-only link
+    p1 = prepare_policy_swing_entry_packet(
+        raw_config=raw,
+        merged_config=merged,
+        risk_config=risk,
+        swing_entry_fields=deepcopy(SWING_ENTRY_DEFAULTS),
+        engineering_receipt=receipt,
+        source_reference='board#249-add',
+    )
+    # Link 2 (12/24): enable Arm ① (backfillCutoff null -> "10:30") & Arm ② (rsBetaAdjusted false -> true)
+    changes = {
+        'backfillCutoff': {'from': None, 'to': '10:30'},
+        'rsBetaAdjusted': {'from': False, 'to': True},
+    }
+    p2 = prepare_policy_swing_entry_value_packet(
+        raw_config=p1['next_config'],
+        merged_config=p1['next_merged_config'],
+        risk_config=p1['next_risk_config'],
+        swing_entry_changes=changes,
+        engineering_receipt=receipt,
+        source_reference='board#249-enable-arms',
+    )
+    assert p2['schema_version'] == 'l4-policy-swing-entry-value-packet-v1'
+    assert p2['schema_version'] in POLICY_PACKET_SCHEMAS
+    assert p2['activation']['schema_version'] == SWING_ENTRY_VALUE_SCHEMA
+    assert p2['write_order'] == ['trading:config']
+    assert p2['rollback_order'] == ['trading:config']
+    assert p2['rollback_config'] == p1['next_config']
+    assert p2['next_config']['position']['swingEntry']['backfillCutoff'] == '10:30'
+    assert p2['next_config']['position']['swingEntry']['rsBetaAdjusted'] is True
+    assert p2['next_merged_config']['position']['swingEntry'] == p2['next_config']['position']['swingEntry']
+    assert p2['activation']['previous_policy_checksum'] == p2['activation']['next_policy_checksum']
+
+    # Full chain replay through expected_configuration
+    t1, r1 = expected_configuration({'trading_config': merged, 'risk_config': risk}, p1['activation'])
+    t2, r2 = expected_configuration({'trading_config': t1, 'risk_config': r1}, p2['activation'])
+    assert t2 == p2['next_merged_config']
+    assert r2 == risk
+
+    # Strict FROM:TO failure cases
+    populated = p1['next_merged_config']
+    with pytest.raises(ValueError, match='swing_entry_value_changes'):
+        apply_swing_entry_value_changes(populated, {})
+    with pytest.raises(ValueError, match='swing_entry_value_field_not_allowed:unknownKey'):
+        apply_swing_entry_value_changes(populated, {'unknownKey': {'from': 1, 'to': 2}})
+    with pytest.raises(ValueError, match='swing_entry_value_spec:rsBetaAdjusted'):
+        apply_swing_entry_value_changes(populated, {'rsBetaAdjusted': {'to': True}})
+    with pytest.raises(ValueError, match='swing_entry_value_from_mismatch:backfillCutoff'):
+        apply_swing_entry_value_changes(populated, {'backfillCutoff': {'from': '10:00', 'to': '10:30'}})
+    # Strict bool vs int equality: False != 0
+    with pytest.raises(ValueError, match='swing_entry_value_from_mismatch:rsBetaAdjusted'):
+        apply_swing_entry_value_changes(populated, {'rsBetaAdjusted': {'from': 0, 'to': True}})
+    with pytest.raises(ValueError, match='swing_entry_value_noop:rsBetaAdjusted'):
+        apply_swing_entry_value_changes(populated, {'rsBetaAdjusted': {'from': False, 'to': False}})
+    # Missing field on raw without swingEntry
+    with pytest.raises(ValueError, match='swing_entry_section_missing'):
+        apply_swing_entry_value_changes(raw, {'rsBetaAdjusted': {'from': False, 'to': True}})
+    partial = apply_swing_entry_fields(raw, {'orWindowMinutes': 15})
+    with pytest.raises(ValueError, match='swing_entry_value_field_missing:rsBetaAdjusted'):
+        apply_swing_entry_value_changes(partial, {'rsBetaAdjusted': {'from': False, 'to': True}})
+    # Invalid TO value
+    with pytest.raises(ValueError, match='swing_entry_rs_beta_adjusted'):
+        apply_swing_entry_value_changes(populated, {'rsBetaAdjusted': {'from': False, 'to': 'yes'}})
+    # Merged cross-field checks on value-change link
+    with pytest.raises(ValueError, match='swing_entry_backfill_cutoff'):
+        apply_swing_entry_value_changes(p2['next_merged_config'], {'firstSignalStart': {'from': '09:20', 'to': '10:35'}})
+    with pytest.raises(ValueError, match='swing_entry_first_signal_before_or_window'):
+        apply_swing_entry_value_changes(populated, {'orWindowMinutes': {'from': 15, 'to': 20}})
+    # Non-paper scope rejected
+    non_paper = deepcopy(populated)
+    non_paper['l4Distribution']['scope'] = 'private_research'
+    with pytest.raises(ValueError, match='swing_entry_value_change_source_policy'):
+        swing_entry_value_change_document(
+            non_paper,
+            swing_entry_changes=changes,
+            engineering_receipt_checksum='a' * 64,
+            source_reference='board#249',
+        )
+
+    # CLI parser handles JSON strings with colons ("10:30", "09:20"), null, bool, numbers, and rejects malformed/NaN
+    tool = _load_activate_tool()
+    assert tool.parse_swing_entry_change_arg('backfillCutoff=null:"10:30"') == (
+        'backfillCutoff', {'from': None, 'to': '10:30'},
+    )
+    assert tool.parse_swing_entry_change_arg('firstSignalStart="09:20":"09:25"') == (
+        'firstSignalStart', {'from': '09:20', 'to': '09:25'},
+    )
+    assert tool.parse_swing_entry_change_arg('rsBetaAdjusted=false:true') == (
+        'rsBetaAdjusted', {'from': False, 'to': True},
+    )
+    assert tool.parse_swing_entry_change_arg('rsThreshold=0:0.01') == (
+        'rsThreshold', {'from': 0, 'to': 0.01},
+    )
+    for bad in ('backfillCutoff=null', 'rsThreshold=NaN:0.01', 'rsBetaAdjusted=false:true:extra', 'noequals'):
+        with pytest.raises(SystemExit):
+            tool.parse_swing_entry_change_arg(bad)
+
+
 def test_kv_manifest_documents_position_swing_entry_with_matching_defaults():
     manifest = json.loads((REPO / 'config/kv/manifest.json').read_text(encoding='utf-8'))
     entry = manifest['keys']['trading:config']['fields']['position.swingEntry']
@@ -143,3 +258,4 @@ def test_kv_manifest_documents_position_swing_entry_with_matching_defaults():
     assert entry['optuna'] is False
     assert entry['default'] == SWING_ENTRY_DEFAULTS
     assert 'prepare-swing-entry' in entry['written_by']
+    assert 'prepare-swing-entry-value' in entry['written_by']

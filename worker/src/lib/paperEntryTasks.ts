@@ -383,6 +383,44 @@ export function isRetryableOrderbookDiagnostic(diagnostic: string | undefined): 
   return RETRYABLE_SIGNAL_RECHECK_STATUSES.has(orderbookDiagnosticFields(diagnostic).status)
 }
 
+/**
+ * board#249 Arm ①: positive evidence that a pending target has no first signal before cutoff.
+ * Fails closed on any assessor/data error, missing atrOnce, unknown status, or already-signaled state.
+ */
+export function isEligibleBackfillDonor(
+  decision: SwingEntryDecision | undefined,
+  barError: string | null | undefined,
+): boolean {
+  if (barError || !decision || decision.action !== 'defer') return false
+  if (
+    decision.reason === 'or15_market_data_unavailable'
+    || decision.reason === 'swing_entry_config_invalid'
+    || decision.reason === 'swing_opening_range_unverified'
+  ) {
+    return false
+  }
+  const atr = decision.atrOnce
+  return Boolean(atr && atr.status === 'waiting' && atr.firstSignalMs == null)
+}
+
+/**
+ * board#249 Arm ①: candidate eligibility matching replay249/replay.mts — requires positive
+ * passed or weak_waiting evidence with firstSignalMs <= cutoffMs (never status:'unknown').
+ */
+export function isEligibleBackfillCandidate(
+  decision: SwingEntryDecision | undefined,
+  barError: string | null | undefined,
+  cutoffMs: number,
+): boolean {
+  if (barError || !decision || !Number.isFinite(cutoffMs)) return false
+  const atr = decision.atrOnce
+  if (!atr) return false
+  if (atr.status !== 'passed' && atr.status !== 'weak_waiting') return false
+  return typeof atr.firstSignalMs === 'number' && Number.isFinite(atr.firstSignalMs) && atr.firstSignalMs <= cutoffMs
+}
+
+const BACKFILL_EVAL_CONCURRENCY = 4
+
 export interface SignalBoundaryRecheckResult {
   recovered: Map<string, IntradayOHLC>
   retriesExecuted: number
@@ -1034,7 +1072,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     throw new Error('l4_distribution_pending_plan_missing')
   }
   const blockedSymbols = await loadExecutionBlockedSymbols(env, today)
-  // board#249 Part B Arm ①: in-plan L4 backfill (default OFF: backfillCutoff === null).
+  // board#249 Part B Arm ①: one-shot in-plan L4 backfill at cutoff C (default OFF: backfillCutoff === null).
   // Rotation owner is strictly L4 DailyPlanReview (never fiveSlotCapitalAllocator.replaceSymbol).
   const backfilledTransfers: { fromSymbol: string; toSymbol: string; weight: number; cutoff: string }[] = []
   if (
@@ -1046,9 +1084,15 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   ) {
     const backfillCutoff = swingEntryResolution.values.backfillCutoff
     const cutoffMs = Date.parse(`${today}T${backfillCutoff}:00+08:00`)
-    if (Number.isFinite(cutoffMs) && paperExecutionNow() >= cutoffMs) {
+    const nowMs = paperExecutionNow()
+    // One-shot evaluation strictly inside cutoff minute C (matching replay249/replay.mts); never re-runs after C.
+    if (Number.isFinite(cutoffMs) && nowMs >= cutoffMs && nowMs < cutoffMs + 60_000) {
       const activePlan = await readL4PortfolioPlan(env).catch(() => null)
-      if (activePlan?.execution_review) {
+      const evalKey = activePlan ? `paper:l4-backfill-evaluated:${today}:${activePlan.plan_id}` : null
+      const alreadyEvaluated = evalKey
+        ? Boolean((activePlan?.execution_review?.backfills?.length ?? 0) > 0 || await env.KV.get(evalKey).catch(() => null))
+        : true
+      if (activePlan?.execution_review && !alreadyEvaluated) {
         const feeLegs = decisionFees(cfg.fees)
         const roundTripCost = feeLegs.buy_cost + feeLegs.sell_cost
         const heldSet = new Set<string>((positions ?? []).map((p: any) => String(p.symbol)))
@@ -1057,7 +1101,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           .filter((b) =>
             planIdFromWatchPoints(b.watch_points) === activePlan.plan_id
             && !heldSet.has(b.symbol)
-            && !Number.isFinite(swingSidecars.get(b.symbol)?.atrOnce?.firstSignalMs),
+            && isEligibleBackfillDonor(swingSidecars.get(b.symbol), or15BarErrors.get(b.symbol)),
           )
           .map((b) => b.symbol)
         const backupCandidates = Object.entries(activePlan.targets as Record<string, {
@@ -1089,35 +1133,53 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             quote: IntradayOHLC
             receipt: Awaited<ReturnType<typeof swingEntryAssessor>>
           }>()
-          await Promise.all(backupCandidates.map(async (sym) => {
-            const quote = backupQuotes.get(sym)
-            if (!quote || !(quote.last > 0)) return
-            const syntheticPending: PendingBuy = {
-              symbol: sym,
-              name: sym,
-              signal: 'BUY',
-              confidence: 0.8,
-              ml_entry_price: quote.last,
-              ml_stop_loss: null,
-              ml_target1: null,
-              ml_target2: null,
-              reason: 'l4_in_plan_backfill_candidate',
-              watch_points: [`l4_plan:${activePlan.plan_id}`],
-              debate_verdict: 'l4_distribution',
-              risk_pct: 0,
-              kelly_pct: null,
-            }
-            const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote)
-            evaluatedBackups.set(sym, { quote, receipt })
-            if (Number.isFinite(receipt.assessment.atrOnce?.firstSignalMs)) {
-              candidatesWithFirstSignal.add(sym)
-            }
-          }))
+          // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
+          for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
+            const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
+            await Promise.all(chunk.map(async (sym) => {
+              const quote = backupQuotes.get(sym)
+              if (!quote || !(quote.last > 0)) return
+              const syntheticPending: PendingBuy = {
+                symbol: sym,
+                name: sym,
+                signal: 'BUY',
+                confidence: 0.8,
+                ml_entry_price: quote.last,
+                ml_stop_loss: null,
+                ml_target1: null,
+                ml_target2: null,
+                reason: 'l4_in_plan_backfill_candidate',
+                watch_points: [`l4_plan:${activePlan.plan_id}`],
+                debate_verdict: 'l4_distribution',
+                risk_pct: 0,
+                kelly_pct: null,
+              }
+              const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
+              evaluatedBackups.set(sym, { quote, receipt })
+              if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
+                candidatesWithFirstSignal.add(sym)
+              }
+            }))
+          }
+          if (evalKey) {
+            await env.KV.put(
+              evalKey,
+              JSON.stringify({
+                tradeDate: today,
+                planId: activePlan.plan_id,
+                cutoff: backfillCutoff,
+                evaluatedAtMs: nowMs,
+                donors: donorSymbols,
+                eligibleCandidates: [...candidatesWithFirstSignal],
+              }),
+              { expirationTtl: 86400 },
+            ).catch(() => {})
+          }
           const transfers = selectL4InPlanBackfills({
             plan: activePlan,
             review: activePlan.execution_review,
             tradeDate: today,
-            nowMs: paperExecutionNow(),
+            nowMs,
             backfillCutoff,
             donorSymbolsWithoutFirstSignal: new Set(donorSymbols),
             candidatesWithFirstSignal,
@@ -1144,7 +1206,25 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             for (const transfer of transfers) {
               const evaluated = evaluatedBackups.get(transfer.toSymbol)
               if (!evaluated) continue
-              const { quote, receipt } = evaluated
+              const { quote } = evaluated
+              const promotedPending: PendingBuy = {
+                symbol: transfer.toSymbol,
+                name: nameMap.get(transfer.toSymbol) ?? transfer.toSymbol,
+                signal: 'BUY',
+                confidence: 0.8,
+                ml_entry_price: quote.last,
+                ml_stop_loss: null,
+                ml_target1: null,
+                ml_target2: null,
+                reason: `l4_in_plan_backfill_from:${transfer.fromSymbol}`,
+                watch_points: [`l4_plan:${activePlan.plan_id}`, `l4_backfill_from:${transfer.fromSymbol}`],
+                debate_verdict: 'l4_distribution',
+                risk_pct: 0,
+                kelly_pct: null,
+                source: 'l4_in_plan_backfill',
+              }
+              // Only selected promoted winners write D1 latches (unselected backups stayed noLatch=true).
+              const receipt = await swingEntryAssessor(promotedPending, quote.last, quote)
               const a = receipt.assessment
               ohlcMap.set(transfer.toSymbol, quote)
               priceMap.set(transfer.toSymbol, quote.last)
@@ -1160,22 +1240,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
               })
               or15BarSources.set(transfer.toSymbol, receipt.barSource)
               if (receipt.barError) or15BarErrors.set(transfer.toSymbol, receipt.barError)
-              pendingBuys.push({
-                symbol: transfer.toSymbol,
-                name: nameMap.get(transfer.toSymbol) ?? transfer.toSymbol,
-                signal: 'BUY',
-                confidence: 0.8,
-                ml_entry_price: quote.last,
-                ml_stop_loss: null,
-                ml_target1: null,
-                ml_target2: null,
-                reason: `l4_in_plan_backfill_from:${transfer.fromSymbol}`,
-                watch_points: [`l4_plan:${activePlan.plan_id}`, `l4_backfill_from:${transfer.fromSymbol}`],
-                debate_verdict: 'l4_distribution',
-                risk_pct: 0,
-                kelly_pct: null,
-                source: 'l4_in_plan_backfill',
-              })
+              pendingBuys.push(promotedPending)
               backfilledTransfers.push({
                 fromSymbol: transfer.fromSymbol,
                 toSymbol: transfer.toSymbol,

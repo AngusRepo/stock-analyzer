@@ -206,6 +206,31 @@ def parse_risk_change_arg(item):
     return path, {'from': frm, 'to': to}
 
 
+def parse_swing_entry_change_arg(item):
+    """Parse `--swing-entry-change KEY=FROM_JSON:TO_JSON` (handles JSON strings containing colons like \"10:30\")."""
+    key, eq, pair = item.partition('=')
+    if not eq or not key or not pair:
+        raise SystemExit('--swing-entry-change needs distinct KEY=FROM_JSON:TO_JSON items')
+
+    def constant(name):
+        raise SystemExit('non-finite number ' + name + ' in --swing-entry-change')
+
+    decoder = json.JSONDecoder(parse_constant=constant)
+    try:
+        frm, idx = decoder.raw_decode(pair, 0)
+    except json.JSONDecodeError as exc:
+        raise SystemExit('invalid FROM JSON in --swing-entry-change: ' + str(exc)) from exc
+    if idx >= len(pair) or pair[idx] != ':':
+        raise SystemExit('--swing-entry-change needs distinct KEY=FROM_JSON:TO_JSON items')
+    try:
+        to, end_idx = decoder.raw_decode(pair, idx + 1)
+    except json.JSONDecodeError as exc:
+        raise SystemExit('invalid TO JSON in --swing-entry-change: ' + str(exc)) from exc
+    if end_idx != len(pair):
+        raise SystemExit('--swing-entry-change trailing characters after TO JSON')
+    return key, {'from': frm, 'to': to}
+
+
 def sealed_plans(paper):
     # One plan per request: all payloads together (~128 MB on 2026-11-02) exceed a D1 response.
     ids = paper.query('SELECT plan_id FROM l4_portfolio_plans_v1 WHERE account_id=1 ORDER BY plan_id')
@@ -372,14 +397,15 @@ def pinned_before_write(expected, current=None, *, include_adaptive=False):
 
 
 LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
-                 'prepare-swing-entry', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
-                 'prepare-adaptive-meta', 'prepare-drawdown-halt')
+                 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales',
+                 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
-                                            'prepare-opb', 'prepare-fees', 'prepare-swing-entry', 'prepare-allocation',
+                                            'prepare-opb', 'prepare-fees', 'prepare-swing-entry',
+                                            'prepare-swing-entry-value', 'prepare-allocation',
                                             'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                                             'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
@@ -400,6 +426,8 @@ def main():
                         help='prepare-fees: an absent trading:config.fees field and its value')
     parser.add_argument('--swing-entry-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-swing-entry: an absent trading:config.position.swingEntry field and its JSON value')
+    parser.add_argument('--swing-entry-change', action='append', default=[], metavar='KEY=FROM_JSON:TO_JSON',
+                        help='prepare-swing-entry-value: an existing trading:config.position.swingEntry field change FROM:TO')
     parser.add_argument('--opb-file', type=Path, metavar='OPB_V3_JSON',
                         help='prepare-opb: the complete v3 opb block (approved_policy_identity is derived)')
     parser.add_argument('--to', help='source, or the 1-based grant index to step to')
@@ -415,6 +443,8 @@ def main():
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
     if bool(args.swing_entry_set) != (args.command == 'prepare-swing-entry'):
         raise SystemExit('--swing-entry-set goes with prepare-swing-entry, and prepare-swing-entry needs it')
+    if bool(args.swing_entry_change) != (args.command == 'prepare-swing-entry-value'):
+        raise SystemExit('--swing-entry-change goes with prepare-swing-entry-value, and prepare-swing-entry-value needs it')
     if bool(args.risk_change) != (args.command == 'prepare-risk-value'):
         raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
@@ -485,7 +515,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-swing-entry', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -545,6 +575,36 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'swing_entry_added_fields': fields, 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-swing-entry-value':
+        from services.l4_release_packet import prepare_policy_swing_entry_value_packet
+        changes = {}
+        for item in args.swing_entry_change:
+            key, spec = parse_swing_entry_change_arg(item)
+            if key in changes:
+                raise SystemExit('--swing-entry-change needs distinct KEY=FROM_JSON:TO_JSON items')
+            changes[key] = spec
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_swing_entry_value_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                swing_entry_changes=changes, engineering_receipt=load(args.engineering_receipt),
+                source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_swing_entry_value_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                swing_entry_changes=changes, engineering_receipt=load(args.engineering_receipt),
+                source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'swing_entry_changed_fields': changes, 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-risk':
         from services.l4_release_packet import prepare_policy_risk_packet

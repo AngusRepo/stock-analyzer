@@ -997,6 +997,33 @@ async function handleSchedulerCallback(c: any) {
         })
       }
     }
+    const forwardData = callbackMetadata?.forward_learning_data as Record<string, unknown> | undefined
+    if (
+      body.task === 'active8-oof-daily'
+      && verifiedNativeL4Closure === true
+      && body.status === 'success'
+      && callbackRunDate
+      && nativeClosure
+      && forwardData?.status === 'refreshed'
+    ) {
+      const closureFence = await import('../lib/active8DailyClosureFence')
+      await closureFence.recordActive8DailyClosureVerified(c.env, callbackRunDate, {
+        receipt: nativeClosure,
+        forwardData: {
+          status: 'refreshed',
+          latest_observed_signal_date: typeof forwardData.latest_observed_signal_date === 'string'
+            ? forwardData.latest_observed_signal_date : null,
+          latest_mature_evaluation_date: typeof forwardData.latest_mature_evaluation_date === 'string'
+            ? forwardData.latest_mature_evaluation_date : null,
+          latest_training_eligible_date: typeof forwardData.latest_training_eligible_date === 'string'
+            ? forwardData.latest_training_eligible_date : null,
+        },
+        runId: callbackRunId,
+        attemptId: callbackAttemptId,
+        ticketId: callbackSchedulerTicketId || undefined,
+        schedulerRunId: callbackSchedulerRunId || undefined,
+      }).catch(error => console.warn('[scheduler-callback] verified closure receipt write failed:', error))
+    }
     const lifecycleStatus = String(callbackMetadata?.lifecycle_status ?? '').toLowerCase()
     const expectedCohortId = String(callbackMetadata?.cohort_id ?? '').trim()
     let storedTicketFound = false

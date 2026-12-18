@@ -545,27 +545,61 @@ def _dependency_retry_reason(result: dict[str, Any]) -> str:
 def _opb_attention(replay: Any) -> str:
     """`attention=` token of the OPB arm replay (status classification unchanged), on the
     nightly OOF summary and the independent replay summary alike: terminal rejections,
-    the failed, missing-price and deferred days left for the next business date, and a
-    run that failed before any day (config, D1). Same token as the Worker's opbReplayAttention."""
+    the failed, missing-price and deferred days left for the next business date, a run
+    that failed before any day (config, D1), and warm-start outcomes (`opb_warm_*`).
+    Matches the Worker's `opbReplayAttention` token set verbatim."""
     replay = replay if isinstance(replay, dict) else {}
     keys = ("rejected", "failed", "missing_price", "deferred")
     parts = [f"opb_replay_{key}:{len(replay[key + '_dates'])}" for key in keys if replay.get(key + "_dates")]
     if replay.get("status") == "failed" and not replay.get("failed_dates"):
         parts.append("opb_replay_run_failed")      # setup failure (config, D1): no day was tried
+    warm = replay.get("warm_start")
+    if isinstance(warm, dict):
+        for key in ("rejected", "failed", "deferred"):
+            if warm.get(key + "_dates"):
+                parts.append(f"opb_warm_{key}:{len(warm[key + '_dates'])}")
+        if warm.get("status") == "failed":
+            parts.append("opb_warm_run_failed")
+        elif warm.get("status") == "running":
+            parts.append("opb_warm_unfinished")
     return "attention=" + ",".join(parts) if parts else ""
 
 
 def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
     if mode == "opb_arm_replay":
-        return " ".join(part for part in [
+        warm = result.get("warm_start") if isinstance(result.get("warm_start"), dict) else {}
+        live_failed = sorted(result.get("failed_dates") or [])
+        live_deferred = sorted(result.get("deferred_dates") or [])
+        live_rejected = sorted(result.get("rejected_dates") or [])
+        warm_failed = sorted(warm.get("failed_dates") or [])
+        warm_deferred = sorted(warm.get("deferred_dates") or [])
+        warm_rejected = sorted(warm.get("rejected_dates") or [])
+        parts = [
             f"run_id={run_id}",
             f"opb_replay={result.get('status', 'unknown')}",
-            f"failed={len(result.get('failed_dates') or [])}",
-            f"deferred={len(result.get('deferred_dates') or [])}",
-            f"rejected={len(result.get('rejected_dates') or [])}",
-            f"progress={int(result.get('progress') or 0)}",
-            _opb_attention(result),
-        ] if part)
+            f"failed={len(live_failed) + len(warm_failed)}",
+            *(["failed_dates=" + ",".join(live_failed)] if live_failed else []),
+            f"deferred={len(live_deferred) + len(warm_deferred)}",
+            *(["rejected_dates=" + ",".join(live_rejected)] if live_rejected else []),
+            f"rejected={len(live_rejected) + len(warm_rejected)}",
+            f"progress={int(result.get('progress') or 0) + int(warm.get('progress') or 0)}",
+        ]
+        if warm:
+            parts.extend([
+                f"warm_status={warm.get('status', 'unknown')}",
+                f"warm_failed={len(warm_failed)}",
+                f"warm_rejected={len(warm_rejected)}",
+                f"warm_deferred={len(warm_deferred)}",
+                f"warm_progress={int(warm.get('progress') or 0)}",
+            ])
+            if warm_failed:
+                parts.append("warm_failed_dates=" + ",".join(warm_failed))
+            if warm_rejected:
+                parts.append("warm_rejected_dates=" + ",".join(warm_rejected))
+        attention = _opb_attention(result)
+        if attention:
+            parts.append(attention)
+        return " ".join(parts)
     if mode == "allocator_snapshot":
         return " ".join([
             f"run_id={run_id}",

@@ -266,6 +266,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const schedulerTicketId = ticketAdmission.ticket.ticket_id
     schedulerContext.schedulerTicketId = schedulerTicketId
     schedulerContext.schedulerRunId = executionRunId
+    schedulerContext.isManualTrigger = !c.req.header('X-CloudScheduler-JobName') && !ticketAdmission.ticket.scheduler_job_id
     // L1 correlation id for this request: Worker logs, chain stage state, ml-controller header.
     setOpsRuntimeTicket({ task, ticketId: schedulerTicketId, rootTicketId: ticketAdmission.ticket.root_ticket_id,
       attempt: ticketAdmission.ticket.attempt_count, businessDate: ticketAdmission.ticket.business_date })

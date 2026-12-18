@@ -877,17 +877,23 @@ def test_deploy_controller_workflow_is_inert_and_pinned():
     assert 'tools/deploy_units.py gate --base' in text and "grep -qx 'identity=reuse'" in text
     assert "needs.plan.outputs.identity == 'reuse'" in text
     assert 'secrets.' not in text      # receipts only go to GCS (public repo)
-    # The one artifact is the gateway's confirmed-point marker, exactly one file: google-github-actions/auth writes
-    # gha-creds-*.json into the workspace, so a widened path (`.`, a glob) would publish credentials.
+    # The only artifacts are the gateway and shioaji confirmed-point markers, each exactly one file:
+    # google-github-actions/auth writes gha-creds-*.json into the workspace, so a widened path would publish credentials.
     import yaml
     jobs = yaml.safe_load(text)['jobs']
     uploads = [(job, step) for job, body in jobs.items() for step in body['steps']
                if 'upload-artifact' in str(step.get('uses', ''))]
-    assert [job for job, _ in uploads] == ['gateway'] and text.count('upload-artifact') == 1
-    step = uploads[0][1]
-    assert re.fullmatch(r'actions/upload-artifact@[0-9a-f]{40}', step['uses'])
-    assert step['with'] == {'name': 'gateway-confirmed', 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
-                            'retention-days': 90, 'if-no-files-found': 'error'}
+    assert [job for job, _ in uploads] == ['gateway', 'shioaji'] and text.count('upload-artifact') == 2
+    expected_uploads = {
+        'gateway': {'name': 'gateway-confirmed', 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
+                    'retention-days': 90, 'if-no-files-found': 'error'},
+        'shioaji': {'name': 'shioaji-${{ matrix.service }}-confirmed',
+                    'path': '${{ runner.temp }}/shioaji-${{ matrix.service }}-confirmed/sha.txt',
+                    'retention-days': 90, 'if-no-files-found': 'error'},
+    }
+    for job, step in uploads:
+        assert re.fullmatch(r'actions/upload-artifact@[0-9a-f]{40}', step['uses'])
+        assert step['with'] == expected_uploads[job]
     for line in text.splitlines():
         if 'uses:' in line:
             ref = line.split('@', 1)[1].split()[0]

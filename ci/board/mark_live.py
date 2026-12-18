@@ -40,7 +40,7 @@ BOARD_OWNER = "AngusRepo"
 BOARD_REPO = "stockvision-board"
 PROJECT_TITLE = "StockVision"
 STATE_TITLE = "deploy-state（CD 自動維護，勿手改）"
-UNITS = ("worker", "pages", "monitoring", "controller")
+UNITS = ("worker", "pages", "monitoring", "controller", "shioaji-proxy", "shioaji-research")
 SWEEP_STATUSES = {"Review", "Ready"}
 HOLD_LABELS = frozenset({"post-deploy", "hold-live", "no-auto-live"})
 PR_SCAN_LIMIT = 200
@@ -84,6 +84,7 @@ def is_ancestor(old: str, new: str) -> bool:
 
 def units_touched(files: list[str]) -> set[str]:
     """Deployable units a PR's files can change, using the deploy plans' own path rules."""
+    from deploy_shioaji import SERVICES as SHIOAJI_SERVICES, inputs as shioaji_inputs, touched as shioaji_touched
     from deploy_units import touched_units
     from release import controller_inputs_changed, modal_inputs
 
@@ -91,6 +92,10 @@ def units_touched(files: list[str]) -> set[str]:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     if controller_inputs_changed(files, dockerfile, modal_inputs()):
         hit.add("controller")
+    for spec in SHIOAJI_SERVICES.values():
+        svc_dockerfile = (ROOT / spec.dockerfile).read_text(encoding="utf-8")
+        if shioaji_touched(files, shioaji_inputs(spec, svc_dockerfile)):
+            hit.add(spec.service)
     return hit
 
 

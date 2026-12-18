@@ -35,12 +35,14 @@ from runtime_context import GC, PROJECT, kv_available
 BUILD_REGION = 'asia-east1'
 STAGING = f'gs://{PROJECT}-cb-staging-ae1/source'
 _BUILD_NAME_REGION = re.compile(r'^projects/[^/]+/locations/([^/]+)/builds/[^/]+$')
-# Pinned `gcr.io/cloud-builders/docker` digest (tag `20.10.24` / `latest`, linux/amd64,
-# manifest v2, uploaded 2026-12-17T14:01:29Z; verified live by #612 BuildKit release).
+# Pinned `gcr.io/cloud-builders/docker` digest (Docker 20.10.24, linux/amd64,
+# manifest v2, uploaded 2026-12-10T14:08:05Z; read back from Cloud Build
+# `results.buildStepImages` across 6 prod builds on 2026-12-17..2026-12-18,
+# including the 2026-12-18T09:50Z `8136599b` #612 BuildKit release build).
 # Update only after passing the #612 §1 measurement packet per
 # `docs/runbooks/controller-cloud-build-builder-digest.md`.
 CLOUD_BUILD_DOCKER_BUILDER = (
-    'gcr.io/cloud-builders/docker@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6'
+    'gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d'
 )
 TIMEOUT = '2400s'
 WAIT_POLLS, WAIT_SECONDS = 180, 15  # 45 min: queueing plus a from-scratch apt/pip/npm/tsc build

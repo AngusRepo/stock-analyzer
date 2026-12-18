@@ -29,7 +29,7 @@ DOCKERFILE = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
 MODAL = release.modal_inputs(ROOT)
 SHA = 'a' * 40
 PINNED_CLOUD_BUILD_DOCKER_BUILDER = (
-    'gcr.io/cloud-builders/docker@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6'
+    'gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d'
 )
 
 

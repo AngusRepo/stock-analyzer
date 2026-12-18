@@ -32,6 +32,9 @@ curl -sSL "https://gcr.io/v2/cloud-builders/docker/blobs/${CONFIG_DIGEST}" \
 
 （選用）可讀 `https://gcr.io/v2/cloud-builders/docker/tags/list` 對照該 digest 所掛的版本 tag 與 `timeUploadedMs`，記錄於更新 PR。
 
+- **實跑 digest 以 Cloud Build 讀回為準（重要）**：要確認線上 prod build 實際使用的 builder digest 時，**必須**從 Cloud Build `gcloud builds describe <id> --region=asia-east1 --format=json`（或 `gcloud builds list --region=asia-east1`）讀回 `results.buildStepImages`，不可僅憑 registry `latest` 推斷（Cloud Build worker 對浮動 tag 有快取延遲，registry `latest` 可能已超前 prod 實跑版本）。
+- **淘汰標記觸發輪替**：若在 `tags/list` 看到現行已 pin digest 被掛上 `deprecated-public-image-<digest>` 標記（Google 公開映像生命週期標籤），應主動依 §2 執行新候選 digest 驗證並輪替 pin，避免舊映像被下架。
+
 ## 2. 換 Pin 前驗證（`#612` §1 量測 Packet）
 
 **未通過本節全部門檻前，禁止更換 `CLOUD_BUILD_DOCKER_BUILDER`。**
@@ -80,6 +83,7 @@ curl -sSL "https://gcr.io/v2/cloud-builders/docker/blobs/${CONFIG_DIGEST}" \
    ```
 4. 確認 `release_admission.classify()` 對當前 live SHA 為 `mode='reuse'`、`reasons=[]`（更新 `tools/release/release_build.py` 會觸發 controller CD，但不得影響 native identity）。
 5. 確認 PR CI 全綠（含 `controller image / build`、`controller image / native-identity`、`ci / gate`）並通過 CR 後合併。
+6. 合併後首次 controller CD build 完成時，唯讀檢視 `gcloud builds describe <id> --region=asia-east1 --format=json` 的 `results.buildStepImages`，確認與 `CLOUD_BUILD_DOCKER_BUILDER` 一致，且 rollout 無 `pinned_build_steps_or_linux_probe_mismatch`。
 
 ## 4. 失敗處理
 

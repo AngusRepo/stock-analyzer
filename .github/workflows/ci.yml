@@ -47,14 +47,15 @@ jobs:
             head='${{ github.sha }}'; base='${{ github.sha }}'
           fi
           [ "${{ matrix.side }}" = head ] && echo "sha=$head" >> "$GITHUB_OUTPUT" || echo "sha=$base" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      # Controller tests read older committed sources (git show <sha>:path), so controller
-      # suites fetch full history without blobs; other suites keep the one-commit checkout.
+      # Controller tests read older committed sources (git show <sha>:path), and hygiene head
+      # computes merge-base against the PR base so only files changed by the PR are checked.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.ref.outputs.sha }}
-          fetch-depth: ${{ startsWith(matrix.suite, 'controller') && '0' || '1' }}
-          filter: ${{ startsWith(matrix.suite, 'controller') && 'blob:none' || '' }}
+          fetch-depth: ${{ (startsWith(matrix.suite, 'controller') || (matrix.suite == 'hygiene' && matrix.side == 'head')) && '0' || '1' }}
+          filter: ${{ (startsWith(matrix.suite, 'controller') || (matrix.suite == 'hygiene' && matrix.side == 'head')) && 'blob:none' || '' }}
 
       # The comparison tooling comes from github.sha: on pull_request that is the
       # base+head merge commit, so a branch older than ci/ still gets the tools and a
@@ -121,6 +122,8 @@ jobs:
       - name: Run suite
         if: steps.cached.outputs.hit != 'true'
         shell: bash
+        env:
+          HYGIENE_BASE_SHA: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && steps.ref.outputs.base || '' }}
         run: bash .ci-tools/ci/run_suite.sh "${{ matrix.suite }}" "$RUNNER_TEMP/failures.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

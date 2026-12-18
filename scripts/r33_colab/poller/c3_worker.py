@@ -34,7 +34,7 @@ from .c3_adapter import (
     path_matches_cohort,
     resolve_colab_bin,
 )
-from .keychain import KeychainReader, MacOSKeychainReader
+from .keychain import KeychainReader, MacOSKeychainReader, load_poller_secrets_config
 from .poller import compute_request_sha256
 from .redact import RedactingLogFilter, redact_sensitive_text
 
@@ -167,11 +167,13 @@ def execute_job_spec(
             handler.addFilter(redacting_filter)
 
     bucket_names: list[str] = []
+    extra_secret_values: list[str] = []
     status_path: Path | None = None
     session_id = ""
     run_key = ""
     cohort_id = ""
     request_kind = ""
+    mode = "run"
     reconnect_attempts = 0
     pid = os.getpid()
     pid_started_at = default_pid_start_time(pid)
@@ -204,7 +206,11 @@ def execute_job_spec(
             "reconnect_attempts": reconnect_attempts,
             "alerts": list(alerts_list),
             "cu_used": cu_used,
-            "detail": redact_sensitive_text(detail, bucket_names=bucket_names),
+            "detail": redact_sensitive_text(
+                detail,
+                extra_secrets=extra_secret_values,
+                bucket_names=bucket_names,
+            ),
             "updated_at": now_iso,
         }
 
@@ -334,14 +340,22 @@ def execute_job_spec(
             )
             hb_thread.start()
 
-        keychain_path_raw = spec.get("keychain_path")
-        keychain_reader = keychain or MacOSKeychainReader(
-            keychain_path=Path(keychain_path_raw) if keychain_path_raw else None
-        )
+        secrets_config_raw = spec.get("secrets_config_path")
         bucket_account = str(spec.get("bucket_keychain_account") or "").strip()
         keychain_service = str(spec.get("keychain_service") or "").strip()
         bucket_name = ""
-        if bucket_account and keychain_service:
+        if secrets_config_raw:
+            secrets_cfg = load_poller_secrets_config(Path(secrets_config_raw))
+            bucket_name = secrets_cfg.gcs_models_bucket
+            bucket_names.append(bucket_name)
+            extra_secret_values.append(secrets_cfg.discord_webhook_url)
+            redacting_filter.register_bucket(bucket_name)
+            redacting_filter.register_secret(secrets_cfg.discord_webhook_url)
+        elif bucket_account and keychain_service:
+            keychain_path_raw = spec.get("keychain_path")
+            keychain_reader = keychain or MacOSKeychainReader(
+                keychain_path=Path(keychain_path_raw) if keychain_path_raw else None
+            )
             bucket_name = keychain_reader.read_secret(
                 service=keychain_service,
                 account=bucket_account,
@@ -354,11 +368,20 @@ def execute_job_spec(
         runner_cls = getattr(runner_mod, "R33ColabRunner")
         transport_cls = getattr(runner_mod, "ColabTransport")
         heartbeat_writer_cls = getattr(runner_mod, "GcsHeartbeatWriter", None)
+        runner_busy_cls = getattr(runner_mod, "RunnerBusyError", None)
+        busy_exc_types: tuple[type[BaseException], ...] = (
+            (runner_busy_cls,)
+            if isinstance(runner_busy_cls, type) and issubclass(runner_busy_cls, BaseException)
+            else ()
+        )
 
         extra_cfg = dict(spec.get("extra_runner_config") or {})
         extra_redact = list(extra_cfg.get("extra_secrets_to_redact") or ())
         if bucket_name and bucket_name not in extra_redact:
             extra_redact.append(bucket_name)
+        for sec_val in extra_secret_values:
+            if sec_val and sec_val not in extra_redact:
+                extra_redact.append(sec_val)
 
         lock_receipt_raw = spec.get("lock_receipt_path")
         if not lock_receipt_raw:
@@ -434,34 +457,65 @@ def execute_job_spec(
             on_alert=_on_alert,
         )
 
-        if mode == "reconnect":
-            code_tar_sha256 = str(spec.get("code_tar_sha256") or "").strip()
-            if not code_tar_sha256:
-                raise ValueError("c3_reconnect_code_tar_sha256_required")
-            image_id_raw = spec.get("image_id")
-            image_id = str(image_id_raw).strip() if image_id_raw else None
-            result = runner.reconnect(
-                code_tar_sha256=code_tar_sha256,
-                image_id=image_id,
+        try:
+            if mode == "reconnect":
+                code_tar_sha256 = str(spec.get("code_tar_sha256") or "").strip()
+                if not code_tar_sha256:
+                    raise ValueError("c3_reconnect_code_tar_sha256_required")
+                image_id_raw = spec.get("image_id")
+                image_id = str(image_id_raw).strip() if image_id_raw else None
+                result = runner.reconnect(
+                    code_tar_sha256=code_tar_sha256,
+                    image_id=image_id,
+                )
+            else:
+                auth_grant_cls = getattr(runner_mod, "AuthGrant")
+                stage_item_cls = getattr(runner_mod, "StageItem")
+                grant_kwargs = dict(spec["c3_grant"])
+                c3_grant = auth_grant_cls(**grant_kwargs)
+                stage_items = _load_stage_items(
+                    spec.get("stage_items_manifest"),
+                    stage_item_cls,
+                    expected_cohort_id=cohort_id,
+                    expected_request_sha256=str(spec["request_sha256"]),
+                    expected_run_key=run_key,
+                    expected_request_path=str(spec.get("request_path") or ""),
+                )
+                result = runner.run(
+                    auth_grant=c3_grant,
+                    stage_items=stage_items,
+                    session_name=session_id,
+                )
+        except busy_exc_types as exc:
+            # F1 (CR r4): Explicit RunnerBusyError handling before generic Exception.
+            # NEVER mark terminal failed in either reconnect or run mode.
+            safe_msg = redact_sensitive_text(
+                str(exc),
+                extra_secrets=extra_secret_values,
+                bucket_names=bucket_names,
             )
-        else:
-            auth_grant_cls = getattr(runner_mod, "AuthGrant")
-            stage_item_cls = getattr(runner_mod, "StageItem")
-            grant_kwargs = dict(spec["c3_grant"])
-            c3_grant = auth_grant_cls(**grant_kwargs)
-            stage_items = _load_stage_items(
-                spec.get("stage_items_manifest"),
-                stage_item_cls,
-                expected_cohort_id=cohort_id,
-                expected_request_sha256=str(spec["request_sha256"]),
-                expected_run_key=run_key,
-                expected_request_path=str(spec.get("request_path") or ""),
+            logger.warning(
+                "Detached C3 worker deferred on RunnerBusyError (mode=%s): %s",
+                mode,
+                safe_msg,
             )
-            result = runner.run(
-                auth_grant=c3_grant,
-                stage_items=stage_items,
-                session_name=session_id,
+            if mode == "reconnect":
+                if "prior_reconnect_attempts" in spec and spec.get("prior_reconnect_attempts") is not None:
+                    reconnect_attempts = max(0, int(spec["prior_reconnect_attempts"]))
+                _write_terminal(
+                    status="running",
+                    c3_status="runner_busy",
+                    detail=f"runner_busy:{safe_msg}" if safe_msg else "runner_busy",
+                    cu_used=None,
+                )
+                return 0
+            _write_terminal(
+                status="interrupted",
+                c3_status="runner_busy",
+                detail="runner_busy_no_session_created",
+                cu_used=None,
             )
+            return 1
 
         for res_alert in getattr(result, "alerts", ()) or ():
             _record_alert(res_alert, persist_running=False)
@@ -483,7 +537,11 @@ def execute_job_spec(
         )
         return 0 if mapped_state == "completed" else 1
     except Exception as exc:
-        safe_msg = redact_sensitive_text(str(exc), bucket_names=bucket_names)
+        safe_msg = redact_sensitive_text(
+            str(exc),
+            extra_secrets=extra_secret_values,
+            bucket_names=bucket_names,
+        )
         logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
         # If reconnect discovered there is no active session recorded, treat as interrupted (ask Wei to resume).
         terminal_status = (

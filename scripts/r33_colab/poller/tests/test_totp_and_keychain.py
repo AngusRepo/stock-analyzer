@@ -1,6 +1,7 @@
 """Unit tests for RFC 6238 TOTP (stdlib-only) and macOS Keychain integration."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import pwd
@@ -299,3 +300,226 @@ def test_r4_f4_runtime_user_and_permission_isolation_validation(tmp_path: Path) 
     symlink_kc = tmp_path / "link.keychain-db"
     symlink_kc.symlink_to(kc_file)
     assert "keychain_file_is_symlink" in validate_keychain_file_isolation(symlink_kc, expected_uid=uid)
+
+
+def test_r5_f3_secrets_config_requires_exact_0600_owner_non_symlink_and_never_leaks_webhook(
+    tmp_path: Path,
+) -> None:
+    """Wei 12/17 AQ: 0600 secrets config fail-closed on non-0600, symlink, bad dir, invalid JSON; 0 webhook leaks."""
+    from scripts.r33_colab.poller.keychain import (
+        PollerSecretsConfigError,
+        load_poller_secrets_config,
+    )
+
+    cfg_dir = tmp_path / "poller_cfg"
+    cfg_dir.mkdir(mode=0o700)
+    os.chmod(cfg_dir, 0o700)
+    sec_path = cfg_dir / "r33_colab_poller_secrets.json"
+    fake_webhook = "https://discord.com/api/" + "webhooks/4242424242/" + "syntheticWeiAqToken_XYZ"
+    fake_bucket = "stockvision-r33-private-bucket-aq"
+
+    sec_path.write_text(
+        json.dumps({"discord_webhook_url": fake_webhook, "gcs_models_bucket": fake_bucket}),
+        encoding="utf-8",
+    )
+    os.chmod(sec_path, 0o600)
+
+    loaded = load_poller_secrets_config(sec_path)
+    assert loaded.discord_webhook_url == fake_webhook
+    assert loaded.gcs_models_bucket == fake_bucket
+    assert fake_webhook not in repr(loaded)
+    assert fake_webhook not in str(loaded)
+    assert fake_bucket not in repr(loaded)
+    assert fake_bucket not in str(loaded)
+
+    # Non-0600 modes MUST fail-closed (including 0644, 0640, 0660, 0400, 0700).
+    for bad_mode in (0o644, 0o640, 0o660, 0o400, 0o700):
+        os.chmod(sec_path, bad_mode)
+        with pytest.raises(PollerSecretsConfigError) as exc_info:
+            load_poller_secrets_config(sec_path)
+        assert "secrets_config_permissions_not_0600" in str(exc_info.value)
+        assert fake_webhook not in str(exc_info.value)
+    os.chmod(sec_path, 0o600)
+
+    # Symlink rejected.
+    sym = cfg_dir / "sym_secrets.json"
+    sym.symlink_to(sec_path)
+    with pytest.raises(PollerSecretsConfigError, match="secrets_config_is_symlink"):
+        load_poller_secrets_config(sym)
+
+    # Owner mismatch rejected.
+    with pytest.raises(PollerSecretsConfigError, match="secrets_config_owner_mismatch"):
+        load_poller_secrets_config(sec_path, expected_uid=os.geteuid() + 999)
+
+    # Group-writable parent dir rejected.
+    os.chmod(cfg_dir, 0o770)
+    try:
+        with pytest.raises(PollerSecretsConfigError, match="secrets_config_dir_writable_by_group_or_other"):
+            load_poller_secrets_config(sec_path)
+    finally:
+        os.chmod(cfg_dir, 0o700)
+
+    # Invalid JSON containing webhook URL MUST NOT leak the webhook URL in exception text.
+    sec_path.write_text(f"{{not-json {fake_webhook}", encoding="utf-8")
+    os.chmod(sec_path, 0o600)
+    with pytest.raises(PollerSecretsConfigError) as bad_json_exc:
+        load_poller_secrets_config(sec_path)
+    assert "secrets_config_invalid_json" in str(bad_json_exc.value)
+    assert fake_webhook not in str(bad_json_exc.value)
+
+    # Insecure http:// webhook rejected without leaking value.
+    insecure_hook = "http://discord.example/webhooks/999/secretPart"
+    sec_path.write_text(
+        json.dumps({"discord_webhook_url": insecure_hook, "gcs_models_bucket": fake_bucket}),
+        encoding="utf-8",
+    )
+    os.chmod(sec_path, 0o600)
+    with pytest.raises(PollerSecretsConfigError) as bad_scheme_exc:
+        load_poller_secrets_config(sec_path)
+    assert "secrets_config_discord_webhook_invalid_scheme" in str(bad_scheme_exc.value)
+    assert insecure_hook not in str(bad_scheme_exc.value)
+
+
+def test_r5_f3_validate_executable_isolation_rejects_main_user_and_group_writable_ancestors() -> None:
+    """CR r4 F3(a): Every layer of python, base_prefix, sys.path, gh, colab up to / must be root/poller owned and not g/o writable."""
+    import stat as stat_mod
+    from scripts.r33_colab.poller.keychain import validate_executable_isolation
+
+    poller_uid = 502
+    main_uid = 501
+
+    def _st(uid: int, mode: int, *, is_link: bool = False):
+        full_mode = (stat_mod.S_IFLNK if is_link else stat_mod.S_IFREG) | mode
+        return types.SimpleNamespace(st_uid=uid, st_mode=full_mode)
+
+    base_stats: dict[str, tuple[int, int]] = {
+        "/": (0, 0o755),
+        "/Library": (0, 0o755),
+        "/Library/Frameworks": (0, 0o755),
+        "/Library/Frameworks/Python.framework": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions/3.11": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions/3.11/lib": (0, 0o755),
+        "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11": (0, 0o755),
+        "/Users": (0, 0o755),
+        "/Users/r33poller": (poller_uid, 0o700),
+        "/Users/r33poller/.venv": (poller_uid, 0o700),
+        "/Users/r33poller/.venv/bin": (poller_uid, 0o700),
+        "/Users/r33poller/.venv/bin/python": (poller_uid, 0o700),
+        "/Users/r33poller/.local": (poller_uid, 0o700),
+        "/Users/r33poller/.local/bin": (poller_uid, 0o700),
+        "/Users/r33poller/.local/bin/gh": (poller_uid, 0o700),
+        "/Users/r33poller/.local/bin/colab": (poller_uid, 0o700),
+        "/opt": (0, 0o755),
+        "/opt/homebrew": (main_uid, 0o755),
+        "/opt/homebrew/bin": (main_uid, 0o775),
+        "/opt/homebrew/bin/gh": (main_uid, 0o755),
+    }
+
+    def _make_stat(overrides: dict[str, tuple[int, int]] | None = None):
+        table = {**base_stats, **(overrides or {})}
+
+        def _stat(p: Path):
+            key = str(p)
+            if key not in table:
+                raise FileNotFoundError(key)
+            u, m = table[key]
+            return _st(u, m)
+
+        return _stat
+
+    def _realpath(p: str | Path) -> str:
+        s = str(p)
+        if s == "/Users/r33poller/.venv/bin/python":
+            return "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11"
+        return s
+
+    # 1. Clean isolated setup (including nonexistent python311.zip under root-owned lib/) -> 0 errors.
+    clean_errs = validate_executable_isolation(
+        expected_uid=poller_uid,
+        python_executable="/Users/r33poller/.venv/bin/python",
+        base_prefix="/Library/Frameworks/Python.framework/Versions/3.11",
+        sys_paths=[
+            "/Library/Frameworks/Python.framework/Versions/3.11/lib/python311.zip",
+            "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11",
+        ],
+        gh_bin="gh",
+        colab_bin="colab",
+        which_fn=lambda name: f"/Users/r33poller/.local/bin/{name}",
+        stat_fn=_make_stat(),
+        lstat_fn=_make_stat(),
+        realpath_fn=_realpath,
+    )
+    assert clean_errs == []
+
+    # 2. gh resolved from main-user-owned /opt/homebrew/bin/gh -> rejected!
+    hb_errs = validate_executable_isolation(
+        expected_uid=poller_uid,
+        python_executable="/Users/r33poller/.venv/bin/python",
+        base_prefix="/Library/Frameworks/Python.framework/Versions/3.11",
+        sys_paths=["/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11"],
+        gh_bin="gh",
+        colab_bin="/Users/r33poller/.local/bin/colab",
+        which_fn=lambda name: "/opt/homebrew/bin/gh" if name == "gh" else None,
+        stat_fn=_make_stat(),
+        lstat_fn=_make_stat(),
+        realpath_fn=_realpath,
+    )
+    assert "exec_path_not_isolated:gh_bin" in hb_errs
+
+    # 3. Group-writable ancestor directory on Python framework -> rejected!
+    gw_errs = validate_executable_isolation(
+        expected_uid=poller_uid,
+        python_executable="/Users/r33poller/.venv/bin/python",
+        base_prefix="/Library/Frameworks/Python.framework/Versions/3.11",
+        sys_paths=["/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11"],
+        gh_bin="/Users/r33poller/.local/bin/gh",
+        colab_bin="/Users/r33poller/.local/bin/colab",
+        stat_fn=_make_stat({"/Library/Frameworks": (0, 0o775)}),
+        lstat_fn=_make_stat({"/Library/Frameworks": (0, 0o775)}),
+        realpath_fn=_realpath,
+    )
+    assert "exec_path_not_isolated:python_executable" in gw_errs
+    assert "exec_path_not_isolated:python_base_prefix" in gw_errs
+    assert "exec_path_not_isolated:sys_path[0]" in gw_errs
+
+    # 4. Main-user-owned sys.path entry (even nonexistent zip under main-user dir) & missing colab -> rejected!
+    sp_errs = validate_executable_isolation(
+        expected_uid=poller_uid,
+        python_executable="/Users/r33poller/.venv/bin/python",
+        base_prefix="/Library/Frameworks/Python.framework/Versions/3.11",
+        sys_paths=["/opt/homebrew/python311.zip"],
+        gh_bin="/Users/r33poller/.local/bin/gh",
+        colab_bin="colab",
+        which_fn=lambda _n: None,
+        home_dir=Path("/nonexistent-home"),
+        stat_fn=_make_stat(),
+        lstat_fn=_make_stat(),
+        realpath_fn=_realpath,
+    )
+    assert "exec_path_not_isolated:sys_path[0]" in sp_errs
+    assert "exec_path_not_isolated:colab_bin" in sp_errs
+
+
+def test_r5_s3_missing_repo_root_config_and_secrets_fail_closed_while_missing_runs_root_allowed(
+    tmp_path: Path,
+) -> None:
+    """CR r4 S3: missing repo_root/config_path/secrets_config_path fail-closed; missing runs_root allowed on first install."""
+    uid = os.geteuid()
+    pw_fn = lambda _u: types.SimpleNamespace(pw_name="r33poller", pw_gid=20)
+    errs = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        runs_root=tmp_path / "does_not_exist_runs",
+        repo_root=tmp_path / "does_not_exist_repo",
+        config_path=tmp_path / "does_not_exist_cfg.json",
+        secrets_config_path=tmp_path / "does_not_exist_secrets.json",
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=pw_fn,
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "runs_root_not_found" not in errs
+    assert "repo_root_not_found" in errs
+    assert "config_file_not_found" in errs
+    assert "secrets_config_not_found" in errs

@@ -1428,3 +1428,209 @@ def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_
     assert rep_ok.preflight_blocked == []
     assert rep_ok.sessions_started == [run_key_a]
     assert len(spawned) == 1
+
+
+def test_r5_f1_e2e_held_runner_lock_blocks_before_totp_and_run_busy_keeps_card_open(
+    tmp_path: Path,
+) -> None:
+    """CR r4 F1 E2E: Held runner lock blocks before TOTP (unconsumed, card open, S1 single notify),
+    and run-mode runner_busy_no_session_created transitions to interrupted (never terminal failed/Done).
+    """
+    import fcntl
+    import os
+    from scripts.r33_colab.poller.c3_adapter import (
+        C3AdapterConfig,
+        DetachedC3RunnerAdapter,
+        get_runner_lock_filename,
+    )
+
+    receipt = tmp_path / "lock_receipt.json"
+    receipt.write_text(json.dumps({"modal_image_id": "im-e2e-f1"}), encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_colab, 0o755)
+    runs_root = tmp_path / "runs_f1"
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    clock = _Clock(datetime(2026, 12, 18, 9, 0, 10, tzinfo=timezone.utc))
+
+    cohort = "active8-2026-12-f1-lock"
+    prep_prefix = f"universal/cohorts/{cohort}"
+    batch_path = f"{prep_prefix}/prep/batch_0.npz"
+    gcs.put_bytes(batch_path, b"batch-0")
+    gcs.put(
+        f"{prep_prefix}/prep/manifest.json",
+        {"status": "ready", "cohort_id": cohort, "output_checksums": {batch_path: "a" * 64}},
+    )
+    req_unsigned = {
+        "cohort_id": cohort,
+        "producer": "colab",
+        "models": FIFTEEN_MODELS,
+        "challenger_models": SEVEN_CHALLENGERS,
+        "prep_gcs_prefix": prep_prefix,
+        "producer_source_sha": "1" * 40,
+    }
+    req_sha = compute_request_sha256(req_unsigned)
+    req_doc = {**req_unsigned, "request_sha256": req_sha}
+    req_path = f"walk_forward/oof_cohorts/{cohort}/oof_request.json"
+    gcs.put(req_path, req_doc)
+    gcs.put(
+        f"walk_forward/oof_cohorts/{cohort}/dispatch.json",
+        {
+            "status": "external_requested",
+            "producer": "colab",
+            "request_path": req_path,
+            "request_sha256": req_sha,
+        },
+    )
+    run_key = derive_run_key(cohort, "oof", req_sha)
+
+    adapter = DetachedC3RunnerAdapter(
+        C3AdapterConfig(
+            runs_root=runs_root,
+            repo_root=tmp_path,
+            lock_receipt_path=receipt,
+            lock_sha256="a" * 64,
+            shim_sha256="b" * 64,
+            producer_source_sha="1" * 40,
+            colab_bin=str(fake_colab),
+        ),
+        gcs_store=gcs,
+        bucket_names=(FAKE_BUCKET_NAME,),
+        popen_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not spawn while lock held")),
+        pid_alive_fn=lambda _p: True,
+        now_fn=clock.now,
+    )
+    poller, _, state_path = _build_poller(
+        tmp_path / "f1_state", gcs=gcs, board=board, discord=discord, runner=adapter, clock=clock
+    )
+    poller.poll_once()
+    issue_num = next(iter(board.issues))
+
+    code = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    board.add_external_comment(
+        issue_num, _make_comment("c-f1-busy", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code}", clock.now())
+    )
+
+    # Hold C3 runner lock -> preflight returns runner_busy; TOTP NOT consumed; card stays OPEN; S1 notifies ONCE.
+    lock_path = runs_root / get_runner_lock_filename()
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rep1 = poller.poll_once()
+        assert len(rep1.preflight_blocked) == 1
+        assert "runner_busy" in rep1.preflight_blocked[0]["errors"]
+        assert rep1.sessions_started == []
+        assert board.done_issues == []
+        assert AuthStateStore(state_path)._state["used_totp_hashes"] == []
+        assert len(board.posted_comments) == 1
+
+        clock.advance(300)
+        rep2 = poller.poll_once()
+        assert len(rep2.preflight_blocked) == 1
+        assert len(board.posted_comments) == 1  # S1: notified only once
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    # Also test run-mode TOCTOU RunnerBusyError -> status="interrupted", detail="runner_busy_no_session_created"
+    # keeps card OPEN (NOT moved to Done / NOT failed).
+    fake_runner = _FakeRunner()
+    poller2, _, state_path2 = _build_poller(
+        tmp_path / "f1_toctou", gcs=gcs, board=_FakeBoardClient(), discord=_FakeDiscord(), runner=fake_runner, clock=clock
+    )
+    poller2.poll_once()
+    issue2 = next(iter(poller2._board.issues))
+    code2 = generate_totp(FAKE_TOTP_SECRET, timestamp=clock.now().timestamp())
+    poller2._board.add_external_comment(
+        issue2, _make_comment("c-toctou", AUTHORIZED_AUTHOR_LOGIN, f"go {run_key} {code2}", clock.now())
+    )
+    poller2.poll_once()  # starts session
+    fake_runner.session_states["colab-sess-1"] = RunnerStatus(
+        session_id="colab-sess-1",
+        status="interrupted",
+        detail="runner_busy_no_session_created",
+    )
+    clock.advance(60)
+    rep_int = poller2.poll_once()  # polls interrupted/runner_busy_no_session_created
+    assert rep_int.runs_interrupted == [run_key]
+    assert rep_int.runs_failed == []
+    assert poller2._board.done_issues == []
+    rec_after = AuthStateStore(state_path2).get_run(run_key)
+    assert rec_after is not None
+    assert rec_after.status == "interrupted"
+    assert rec_after.requires_resume is True
+    assert any("runner_busy_no_session_created" in c[1] for c in poller2._board.posted_comments)
+
+
+def test_r5_wei_aq_locked_keychain_alerts_discord_once_per_boot_and_marks_blocked(
+    tmp_path: Path,
+) -> None:
+    """Wei 2026-12-17 AQ: Locked keychain marks tick blocked_keychain_locked, pushes Discord ONCE per boot, and resets after unlock."""
+    from scripts.r33_colab.poller.keychain import KeychainError
+
+    gcs = _FakeGcsStore()
+    board = _FakeBoardClient()
+    discord = _FakeDiscord()
+    runner = _FakeRunner()
+    clock = _Clock(datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc))
+    state_path = tmp_path / "aq_state.json"
+
+    kc_state = {"locked": True}
+    boot_state = {"id": "darwin-boottime-1766000001"}
+
+    class _ToggleKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            if kc_state["locked"]:
+                raise KeychainError(f"keychain_lookup_failed:service={service}:account={account}:rc=36")
+            return FAKE_TOTP_SECRET
+
+    poller = ColabPoller(
+        gcs_store=gcs,
+        board_client=board,
+        discord_notifier=discord,
+        runner_client=runner,
+        auth_store=AuthStateStore(state_path),
+        keychain=_ToggleKeychain(),
+        cu_provider=_FakeCuProvider(),
+        bucket_names=(FAKE_BUCKET_NAME,),
+        expected_user="r33poller",
+        boot_id_fn=lambda: boot_state["id"],
+        now_fn=clock.now,
+    )
+
+    # Tick 1 (boot 1, locked): marks blocked_keychain_locked and sends 1 Discord alert.
+    rep1 = poller.poll_once()
+    assert rep1.status == "blocked_keychain_locked"
+    assert rep1.blocked_reason == "blocked_keychain_locked"
+    assert rep1.keychain_locked_alert_sent is True
+    assert len(discord.messages) == 1
+    assert "r33poller" in discord.messages[0]
+    assert "blocked_keychain_locked" in discord.messages[0]
+    assert FAKE_TOTP_SECRET not in discord.messages[0]
+
+    # Tick 2 (same boot 1, still locked): still blocked, MUST NOT spam Discord again!
+    clock.advance(300)
+    rep2 = poller.poll_once()
+    assert rep2.status == "blocked_keychain_locked"
+    assert rep2.keychain_locked_alert_sent is False
+    assert len(discord.messages) == 1
+
+    # Tick 3 (after reboot -> boot 2, locked again): pushes Discord ONCE for the new boot!
+    boot_state["id"] = "darwin-boottime-1766009999"
+    clock.advance(300)
+    rep3 = poller.poll_once()
+    assert rep3.status == "blocked_keychain_locked"
+    assert rep3.keychain_locked_alert_sent is True
+    assert len(discord.messages) == 2
+
+    # Tick 4 (Wei signs in as r33poller and unlocks Keychain): resumes ok & clears boot marker.
+    kc_state["locked"] = False
+    clock.advance(300)
+    rep4 = poller.poll_once()
+    assert rep4.status == "ok"
+    assert rep4.blocked_reason is None
+    assert AuthStateStore(state_path).get_keychain_locked_notified_boot_id() is None

@@ -492,19 +492,25 @@ def test_launchd_plist_template_is_valid_xml_with_300s_interval_and_zero_secrets
     argv = parsed["ProgramArguments"]
     assert "__PYTHON_BIN__" in argv
     assert "__CONFIG_PATH__" in argv
+    assert "--secrets-file" in argv
+    assert "__SECRETS_PATH__" in argv
     assert "__STATE_PATH__" in argv
     assert "--keychain-path" in argv
     assert "__KEYCHAIN_PATH__" in argv
     assert "--expected-user" in argv
     assert "__POLLER_USER__" in argv
     assert "--enforce-isolation" in argv
+    assert "--discord-account" not in argv
+    assert "--bucket-keychain-account" not in argv
     assert "__LOG_DIR__" in parsed["StandardOutPath"]
     assert "__LOG_DIR__" in parsed["StandardErrorPath"]
 
-    # F1 + F4: launchd HOME & PATH MUST point to dedicated poller user's home and .local/bin.
+    # F1 + F3(a) + F4: launchd HOME & PATH MUST point ONLY to dedicated poller user's .local/bin and system dirs (NO /opt/homebrew/bin).
     env_vars = parsed.get("EnvironmentVariables", {})
     assert env_vars.get("HOME") == "__POLLER_HOME__"
-    assert "__POLLER_HOME__/.local/bin" in env_vars.get("PATH", "").split(":")
+    path_parts = env_vars.get("PATH", "").split(":")
+    assert path_parts == ["__POLLER_HOME__/.local/bin", "/usr/bin", "/bin"]
+    assert "/opt/homebrew/bin" not in path_parts
 
     # Ensure zero secrets, tokens, webhooks, bucket URIs, or secret env vars in plist.
     for key in env_vars:
@@ -606,18 +612,23 @@ def test_r4_f4_main_fails_closed_on_isolation_violation_and_s2_stage_config_wire
 
 
 def test_r4_f4_install_runbook_covers_isolation_and_readback_with_zero_secrets() -> None:
-    """F4: INSTALL_RUNBOOK.md exists, documents Wei account setup, M1-c LaunchDaemon 644, and readback."""
+    """F3 + F4 + Wei 12/17 AQ: INSTALL_RUNBOOK.md documents Wei sudo boundary, plistlib renderer, 0600 secrets file, and 3.5 kickstart readback."""
     assert RUNBOOK_PATH.is_file()
     text = RUNBOOK_PATH.read_text(encoding="utf-8")
     assert "LaunchDaemons" in text
     assert "root:wheel" in text
     assert "0644" in text
-    assert "plutil -replace" in text
+    assert "render_launchd_plist.py" in text
     assert "plutil -lint" in text
+    assert "r33_colab_poller_secrets.json" in text
+    assert "blocked_keychain_locked" in text
+    assert "sudo -n true" in text
+    assert "launchctl kickstart" in text
     assert "security find-generic-password" in text
     assert "check_a_exit=44" in text
     assert "dseditgroup -o checkmember" in text
     assert "Wei" in text
+    assert '-w "$VAL"' not in text
     for forbidden_pattern in (
         r"gh[pousr]_",
         r"github_pat_",
@@ -628,3 +639,187 @@ def test_r4_f4_install_runbook_covers_isolation_and_readback_with_zero_secrets()
         r"PRIVATE KEY",
     ):
         assert re.search(forbidden_pattern, text) is None, f"Forbidden pattern in runbook: {forbidden_pattern}"
+
+
+def test_r5_f3_render_launchd_plist_produces_exact_argv_and_rejects_leftover_placeholders(
+    tmp_path: Path,
+) -> None:
+    """CR r4 F3(b): render_launchd_plist.py uses plistlib + plutil -lint and produces exact expected ProgramArguments."""
+    from scripts.r33_colab.poller.render_launchd_plist import (
+        build_default_replacements,
+        render_launchd_plist_file,
+        render_plist_dict,
+    )
+
+    out_plist = tmp_path / "com.stockvision.r33-colab-poller.plist"
+    replacements = build_default_replacements(
+        poller_user="r33poller",
+        poller_group="staff",
+        poller_home="/Users/r33poller",
+        python_bin="/Users/r33poller/.venv-r33-poller/bin/python",
+        repo_root="/Users/r33poller/stockvision-poller-wt",
+        config_path="/Users/r33poller/.config/stockvision/r33_colab_poller.json",
+        secrets_path="/Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json",
+        state_path="/Users/r33poller/.local/state/stockvision/r33_colab_poller_state.json",
+        log_dir="/Users/r33poller/.local/state/stockvision/logs",
+        keychain_path="/Users/r33poller/Library/Keychains/login.keychain-db",
+    )
+    run_lint = Path("/usr/bin/plutil").exists()
+    rendered = render_launchd_plist_file(
+        PLIST_TEMPLATE_PATH,
+        out_plist,
+        replacements,
+        run_plutil_lint=run_lint,
+    )
+    reloaded = plistlib.loads(out_plist.read_bytes())
+    expected_argv = [
+        "/Users/r33poller/.venv-r33-poller/bin/python",
+        "-m",
+        "scripts.r33_colab.poller",
+        "--once",
+        "--config-file",
+        "/Users/r33poller/.config/stockvision/r33_colab_poller.json",
+        "--secrets-file",
+        "/Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json",
+        "--state-path",
+        "/Users/r33poller/.local/state/stockvision/r33_colab_poller_state.json",
+        "--keychain-service",
+        "com.stockvision.r33-colab-poller",
+        "--totp-account",
+        "totp-secret",
+        "--keychain-path",
+        "/Users/r33poller/Library/Keychains/login.keychain-db",
+        "--expected-user",
+        "r33poller",
+        "--enforce-isolation",
+    ]
+    assert rendered["ProgramArguments"] == expected_argv
+    assert reloaded["ProgramArguments"] == expected_argv
+    assert reloaded["UserName"] == "r33poller"
+    assert reloaded["GroupName"] == "staff"
+    assert reloaded["EnvironmentVariables"]["PATH"] == "/Users/r33poller/.local/bin:/usr/bin:/bin"
+    assert "__" not in out_plist.read_text(encoding="utf-8")
+
+    # Missing placeholder MUST fail-closed with unresolved_plist_placeholders.
+    incomplete = dict(replacements)
+    del incomplete["__SECRETS_PATH__"]
+    with pytest.raises(ValueError, match="unresolved_plist_placeholders:.*__SECRETS_PATH__"):
+        render_plist_dict(plistlib.loads(PLIST_TEMPLATE_PATH.read_bytes()), incomplete)
+
+    # XML special characters (&, <) safely escaped by plistlib and pass plutil -lint.
+    special_out = tmp_path / "special.plist"
+    special_repl = {**replacements, "__REPO_ROOT__": "/Users/r33poller/repo&test<1>"}
+    special_rendered = render_launchd_plist_file(
+        PLIST_TEMPLATE_PATH,
+        special_out,
+        special_repl,
+        run_plutil_lint=run_lint,
+    )
+    assert special_rendered["WorkingDirectory"] == "/Users/r33poller/repo&test<1>"
+
+
+def test_r5_wei_aq_file_discord_notifier_and_main_secrets_file_fail_closed_and_redact_webhook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Wei 12/17 AQ: FileDiscordNotifier + poller_main enforce 0600, alert once on locked keychain, and never leak webhook."""
+    import os
+    from scripts.r33_colab.poller.keychain import KeychainError, PollerSecretsConfigError
+    from scripts.r33_colab.poller.poller import FileDiscordNotifier
+
+    sec_dir = tmp_path / "sec_cfg"
+    sec_dir.mkdir(mode=0o700)
+    os.chmod(sec_dir, 0o700)
+    sec_file = sec_dir / "r33_colab_poller_secrets.json"
+    fake_webhook = "https://discord.com/api/" + "webhooks/777888999/" + "syntheticAqHook_SECRET99"
+    fake_bucket = "secret-aq-models-bucket-99"
+    sec_file.write_text(
+        json.dumps({"discord_webhook_url": fake_webhook, "gcs_models_bucket": fake_bucket}),
+        encoding="utf-8",
+    )
+    os.chmod(sec_file, 0o600)
+
+    # 1. FileDiscordNotifier posts cleanly and redacts webhook in payload AND OSError exceptions.
+    sent: list[tuple[str, dict[str, str]]] = []
+    notifier = FileDiscordNotifier(
+        secrets_config_path=sec_file,
+        http_post=lambda url, body, headers, timeout_s: (sent.append((url, json.loads(body.decode("utf-8")))) or 204),
+    )
+    notifier.send_message(f"Alert with {fake_webhook} and gs://{fake_bucket}/x")
+    assert len(sent) == 1
+    assert sent[0][0] == fake_webhook
+    assert fake_webhook not in sent[0][1]["content"]
+    assert fake_bucket not in sent[0][1]["content"]
+
+    failing_notifier = FileDiscordNotifier(
+        secrets_config_path=sec_file,
+        http_post=lambda url, body, headers, timeout_s: (_ for _ in ()).throw(OSError(f"boom {url} {fake_bucket}")),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        failing_notifier.send_message("hi")
+    assert fake_webhook not in str(exc_info.value)
+    assert fake_bucket not in str(exc_info.value)
+
+    # 2. If permissions drift from 0600 -> FileDiscordNotifier AND poller_main fail-closed (exit 2) without leaking webhook.
+    os.chmod(sec_file, 0o644)
+    with pytest.raises(PollerSecretsConfigError, match="secrets_config_permissions_not_0600"):
+        notifier.send_message("hi")
+
+    caplog.set_level(logging.INFO)
+    rc_bad_perm = poller_main(
+        ["--once", "--secrets-file", str(sec_file), "--state-path", str(tmp_path / "st_bad.json")]
+    )
+    assert rc_bad_perm == 2
+    out_bad = "\n".join([capsys.readouterr().out, caplog.text])
+    assert "secrets_config_permissions_not_0600" in out_bad
+    assert fake_webhook not in out_bad
+    assert fake_bucket not in out_bad
+
+    # 3. Valid 0600 secrets file + locked Keychain -> poller_main pushes Discord alert once, exits 3, 0 webhook leaks!
+    os.chmod(sec_file, 0o600)
+    posted_alerts: list[str] = []
+
+    class _LockedKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            raise KeychainError(f"keychain_lookup_failed:service={service}:account={account}:rc=36")
+
+    class _EmptyBucket:
+        def list_blobs(self, prefix: str):
+            return []
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            assert name == fake_bucket
+            return _EmptyBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+    monkeypatch.setattr("scripts.r33_colab.poller.poller.MacOSKeychainReader", lambda **kw: _LockedKeychain())
+    monkeypatch.setattr(
+        "scripts.r33_colab.poller.poller._default_http_post",
+        lambda url, body, headers, timeout_s: (posted_alerts.append(json.loads(body.decode("utf-8"))["content"]) or 204),
+    )
+
+    state_locked = tmp_path / "st_locked.json"
+    rc_locked_1 = poller_main(["--once", "--secrets-file", str(sec_file), "--state-path", str(state_locked)])
+    assert rc_locked_1 == 3
+    assert len(posted_alerts) == 1
+    assert "blocked_keychain_locked" in posted_alerts[0]
+    assert fake_webhook not in posted_alerts[0]
+
+    # Second tick in same boot: still rc=3, does NOT push Discord again!
+    rc_locked_2 = poller_main(["--once", "--secrets-file", str(sec_file), "--state-path", str(state_locked)])
+    assert rc_locked_2 == 3
+    assert len(posted_alerts) == 1
+    combined_locked = "\n".join([capsys.readouterr().err, caplog.text])
+    assert fake_webhook not in combined_locked
+    assert fake_bucket not in combined_locked

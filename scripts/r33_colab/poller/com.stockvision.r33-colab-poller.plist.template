@@ -22,16 +22,14 @@
     <string>--once</string>
     <string>--config-file</string>
     <string>__CONFIG_PATH__</string>
+    <string>--secrets-file</string>
+    <string>__SECRETS_PATH__</string>
     <string>--state-path</string>
     <string>__STATE_PATH__</string>
     <string>--keychain-service</string>
     <string>com.stockvision.r33-colab-poller</string>
     <string>--totp-account</string>
     <string>totp-secret</string>
-    <string>--discord-account</string>
-    <string>discord-webhook-url</string>
-    <string>--bucket-keychain-account</string>
-    <string>gcs-models-bucket</string>
     <string>--keychain-path</string>
     <string>__KEYCHAIN_PATH__</string>
     <string>--expected-user</string>
@@ -59,7 +57,7 @@
     <key>HOME</key>
     <string>__POLLER_HOME__</string>
     <key>PATH</key>
-    <string>__POLLER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>__POLLER_HOME__/.local/bin:/usr/bin:/bin</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
   </dict>

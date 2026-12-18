@@ -366,6 +366,7 @@ def _empty_state() -> dict[str, Any]:
         "grants": {},
         "runs": {},
         "processed_comments": {},
+        "keychain_locked_notified_boot_id": None,
     }
 
 
@@ -421,6 +422,22 @@ class AuthStateStore:
         key = str(int(issue_number))
         seen = self._state.get("processed_comments", {}).get(key, [])
         return str(comment_id) in seen
+
+    def get_keychain_locked_notified_boot_id(self) -> str | None:
+        val = self._state.get("keychain_locked_notified_boot_id")
+        if val is None:
+            return None
+        cleaned = str(val).strip()
+        return cleaned or None
+
+    def set_keychain_locked_notified_boot_id(self, boot_id: str | None) -> None:
+        cleaned = str(boot_id).strip() if boot_id is not None else None
+        if not cleaned:
+            cleaned = None
+        if self._state.get("keychain_locked_notified_boot_id") == cleaned:
+            return
+        self._state["keychain_locked_notified_boot_id"] = cleaned
+        self._persist()
 
     def mark_comment_processed(self, issue_number: int, comment_id: str) -> None:
         key = str(int(issue_number))

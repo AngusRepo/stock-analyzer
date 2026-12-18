@@ -57,9 +57,15 @@ from .keychain import (
     DEFAULT_DISCORD_WEBHOOK_ACCOUNT,
     DEFAULT_KEYCHAIN_SERVICE,
     DEFAULT_TOTP_ACCOUNT,
+    KeychainError,
     KeychainReader,
     MacOSKeychainReader,
+    PollerSecretsConfig,
+    PollerSecretsConfigError,
+    get_system_boot_id,
+    load_poller_secrets_config,
     read_discord_webhook_url,
+    read_totp_secret,
     validate_runtime_user_isolation,
 )
 from .redact import RedactingLogFilter, redact_sensitive_text
@@ -162,6 +168,9 @@ class RunnerStatus:
 
 @dataclass
 class PollCycleReport:
+    status: str = "ok"
+    blocked_reason: str | None = None
+    keychain_locked_alert_sent: bool = False
     scanned_requests: int = 0
     cards_opened: list[str] = field(default_factory=list)
     sessions_started: list[str] = field(default_factory=list)
@@ -345,6 +354,62 @@ class KeychainDiscordNotifier:
             raise RuntimeError(f"discord_webhook_http_error:status={status}")
 
 
+class FileDiscordNotifier:
+    """Posts redacted notifications to a Discord webhook URL stored in a strict 0600 config file (Wei 12/17 AQ)."""
+
+    def __init__(
+        self,
+        *,
+        secrets_config_path: Path | None = None,
+        webhook_url: str | None = None,
+        bucket_names: Iterable[str] = (),
+        http_post: HttpPostFn | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        if secrets_config_path is None and not str(webhook_url or "").strip():
+            raise PollerSecretsConfigError("secrets_config_discord_webhook_missing")
+        self._secrets_config_path = Path(secrets_config_path) if secrets_config_path is not None else None
+        self._webhook_url = str(webhook_url or "").strip() or None
+        self._bucket_names = tuple(bucket_names)
+        self._http_post = http_post
+        self._timeout_seconds = timeout_seconds
+
+    def _resolve_webhook_and_buckets(self) -> tuple[str, tuple[str, ...]]:
+        if self._secrets_config_path is not None:
+            cfg = load_poller_secrets_config(self._secrets_config_path)
+            buckets = tuple(dict.fromkeys((*self._bucket_names, cfg.gcs_models_bucket)))
+            return cfg.discord_webhook_url, buckets
+        url = str(self._webhook_url or "").strip()
+        if not url.startswith("https://"):
+            raise PollerSecretsConfigError("secrets_config_discord_webhook_invalid_scheme")
+        return url, self._bucket_names
+
+    def send_message(self, content: str) -> None:
+        webhook_url, bucket_names = self._resolve_webhook_and_buckets()
+        safe_content = redact_sensitive_text(
+            content,
+            extra_secrets=(webhook_url,),
+            bucket_names=bucket_names,
+        )
+        payload = json.dumps({"content": safe_content[:1950]}).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "stockvision-r33-colab-poller/1.0",
+        }
+        post_fn = self._http_post or _default_http_post
+        try:
+            status = post_fn(webhook_url, payload, headers, self._timeout_seconds)
+        except Exception as exc:
+            safe_err = redact_sensitive_text(
+                str(exc),
+                extra_secrets=(webhook_url,),
+                bucket_names=bucket_names,
+            )
+            raise RuntimeError(f"discord_webhook_post_failed:{safe_err}") from None
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"discord_webhook_http_error:status={status}")
+
+
 class GcsClientRequestStore:
     """Thin GCS adapter backed by ``google.cloud.storage`` (no bucket name logged)."""
 
@@ -368,6 +433,14 @@ class GcsClientRequestStore:
         if not blob.exists():
             return None
         return bytes(blob.download_as_bytes())
+
+    def download_to_path(self, path: str, dest: Path) -> bool:
+        """Stream-download object directly to ``dest`` to avoid buffering GB-scale shards in RAM (S1)."""
+        blob = self._bucket.blob(path)
+        if not blob.exists():
+            return False
+        blob.download_to_filename(str(dest))
+        return True
 
     def exists(self, path: str) -> bool:
         return bool(self._bucket.blob(path).exists())
@@ -641,10 +714,13 @@ class ColabPoller:
         keychain_service: str = DEFAULT_KEYCHAIN_SERVICE,
         totp_account: str = DEFAULT_TOTP_ACCOUNT,
         bucket_names: Iterable[str] = (),
+        extra_secrets: Iterable[str] = (),
         card_labels: Sequence[str] = ("r33-colab-confirm",),
         max_comment_age_seconds: int = DEFAULT_MAX_COMMENT_AGE_SECONDS,
         max_failed_totp_attempts: int = DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
         dry_run: bool = False,
+        expected_user: str | None = None,
+        boot_id_fn: Callable[[], str] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -659,23 +735,30 @@ class ColabPoller:
         self._keychain_service = keychain_service
         self._totp_account = totp_account
         self._bucket_names = tuple(b for b in bucket_names if b)
+        self._extra_secrets = tuple(s for s in extra_secrets if s)
         self._card_labels = tuple(
             lbl.strip() for lbl in card_labels if isinstance(lbl, str) and lbl.strip()
         )
         self._max_comment_age_seconds = int(max_comment_age_seconds)
         self._max_failed_totp_attempts = max(1, int(max_failed_totp_attempts))
         self._dry_run = bool(dry_run)
+        self._expected_user = str(expected_user or "").strip() or "r33poller"
+        self._boot_id_fn = boot_id_fn or get_system_boot_id
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
         self._logger = logger or logging.getLogger("scripts.r33_colab.poller")
-        self._log_filter = RedactingLogFilter(bucket_names=self._bucket_names)
+        self._log_filter = RedactingLogFilter(
+            extra_secrets=self._extra_secrets,
+            bucket_names=self._bucket_names,
+        )
         if not any(isinstance(f, RedactingLogFilter) for f in self._logger.filters):
             self._logger.addFilter(self._log_filter)
 
     def _redact(self, text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+        combined_secrets = (*self._extra_secrets, *extra_secrets)
         return redact_sensitive_text(
             text,
-            extra_secrets=extra_secrets,
+            extra_secrets=combined_secrets,
             bucket_names=self._bucket_names,
         )
 
@@ -1434,11 +1517,19 @@ class ColabPoller:
                 cu_used=status_obj.cu_used,
                 detail=status_obj.detail or "session_interrupted",
             )
-            msg = (
-                f"[R33 Colab] Session 中斷（run_key=`{record.run_key}` / session=`{status_obj.session_id}`"
-                f"{cu_fragment}）{detail_fragment}。依 D5 不自動重試，請以新 TOTP 單行回覆 "
-                f"`<resume> <run_key> <TOTP>` 續跑。"
-            )
+            if "runner_busy_no_session_created" in str(status_obj.detail or ""):
+                msg = (
+                    f"[R33 Colab] 前一個 R33 Colab 執行尚持有鎖，本次尚未建立 VM"
+                    f"（run_key=`{record.run_key}` / detail=`runner_busy_no_session_created`）。"
+                    f"確認卡維持開啟，請待前一個 run 結束後以新 TOTP 單行回覆 "
+                    f"`resume {record.run_key} <TOTP>` 續跑。"
+                )
+            else:
+                msg = (
+                    f"[R33 Colab] Session 中斷（run_key=`{record.run_key}` / session=`{status_obj.session_id}`"
+                    f"{cu_fragment}）{detail_fragment}。依 D5 不自動重試，請以新 TOTP 單行回覆 "
+                    f"`<resume> <run_key> <TOTP>` 續跑。"
+                )
             self._safe_post_card_comment(record.issue_number, msg)
             self._safe_notify_discord(msg)
             return
@@ -1592,10 +1683,63 @@ class ColabPoller:
             return (0, earliest, record.run_key)
         return (1, "", record.run_key)
 
+    def _probe_totp_keychain_for_tick(self, report: PollCycleReport) -> bool:
+        """Probe TOTP Keychain on every tick (Wei 2026-12-17 AQ).
+
+        If Keychain is locked or unreadable, marks the tick ``blocked_keychain_locked`` and
+        sends a Discord alert AT MOST ONCE per OS boot so poller never fails silently until
+        the 36-hour Modal fallback.
+        """
+        try:
+            secret = read_totp_secret(
+                self._keychain,
+                service=self._keychain_service,
+                account=self._totp_account,
+            )
+            # Immediately discard secret reference; never log or persist.
+            del secret
+        except Exception as exc:
+            safe_err = self._redact(f"{type(exc).__name__}:{exc}")
+            report.status = "blocked_keychain_locked"
+            report.blocked_reason = "blocked_keychain_locked"
+            self._logger.error(
+                "Keychain TOTP read failed on tick (%s); marking tick blocked_keychain_locked.",
+                safe_err,
+            )
+            boot_id = str(self._boot_id_fn() or "boot-unknown").strip() or "boot-unknown"
+            already_notified_boot = self._auth_store.get_keychain_locked_notified_boot_id()
+            if already_notified_boot != boot_id:
+                alert_msg = (
+                    f"[R33 Colab] ⚠️ Keychain 已鎖定或無法讀取 TOTP（`blocked_keychain_locked`）："
+                    f"本次巡檢已中止，請以獨立使用者 `{self._expected_user}` 登入 Mac 一次"
+                    f"（Fast User Switching）以解鎖 `login.keychain-db`；未解鎖前無法驗證授權，"
+                    f"請勿等待 36 小時自動退回 Modal。"
+                )
+                if not self._dry_run:
+                    try:
+                        self._notify_discord(alert_msg)
+                        self._auth_store.set_keychain_locked_notified_boot_id(boot_id)
+                        report.keychain_locked_alert_sent = True
+                    except Exception as notify_exc:
+                        self._logger.warning(
+                            "Keychain locked Discord alert failed (%s): %s",
+                            type(notify_exc).__name__,
+                            self._redact(str(notify_exc)),
+                        )
+                else:
+                    self._logger.info("[dry-run] would alert Discord for blocked_keychain_locked")
+            return False
+
+        if self._auth_store.get_keychain_locked_notified_boot_id() is not None:
+            self._auth_store.set_keychain_locked_notified_boot_id(None)
+        return True
+
     def poll_once(self) -> PollCycleReport:
         """Execute a single 5-minute launchd polling cycle."""
         self._auth_store.reload()
         report = PollCycleReport()
+        if not self._probe_totp_keychain_for_tick(report):
+            return report
         pending_requests = self.scan_pending_requests(report=report)
         report.scanned_requests = len(pending_requests)
         requests_by_key = {req.run_key: req for req in pending_requests}
@@ -1744,6 +1888,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to non-secret JSON config file (GitHub Project IDs, C3 runner paths).",
     )
     parser.add_argument(
+        "--secrets-file",
+        type=Path,
+        default=None,
+        help="Path to dedicated r33poller 0600 JSON secrets config storing discord_webhook_url and gcs_models_bucket (Wei 12/17 AQ).",
+    )
+    parser.add_argument(
         "--state-path",
         type=Path,
         default=DEFAULT_STATE_PATH,
@@ -1876,6 +2026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             handler.addFilter(redacting_filter)
 
     bucket_names: list[str] = []
+    extra_secret_values: list[str] = []
 
     try:
         cfg = _load_non_secret_config(args.config_file)
@@ -1899,7 +2050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
 
-            # F4: Resolve dedicated-user isolation parameters and verify BEFORE reading Keychain/GCS.
+            # F4 / Wei 12/17 AQ: Resolve dedicated-user isolation & 0600 secrets config path BEFORE Keychain/GCS.
             keychain_path_raw = _resolve_opt(args.keychain_path, cfg, "keychain_path")
             keychain_path = Path(keychain_path_raw) if keychain_path_raw else None
             expected_user_raw = _resolve_opt(args.expected_user, cfg, "expected_user")
@@ -1921,12 +2072,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or keychain_path is not None
             )
 
+            secrets_file_raw = _resolve_opt(
+                args.secrets_file,
+                cfg,
+                "secrets_file",
+                cfg.get("secrets_config_path"),
+            )
+            if secrets_file_raw is not None:
+                secrets_config_path: Path | None = Path(secrets_file_raw)
+            elif (
+                args.config_file is not None
+                and ("discord_webhook_url" in cfg or "gcs_models_bucket" in cfg)
+            ):
+                secrets_config_path = Path(args.config_file)
+            else:
+                secrets_config_path = None
+
             explicit_runs_root = _resolve_opt(args.runs_root, cfg, "runs_root", None)
             if explicit_runs_root is None:
                 runs_root_raw = Path(args.state_path).parent / "r33_colab_runs"
             else:
                 runs_root_raw = explicit_runs_root
             repo_root_raw = _resolve_opt(args.repo_root, cfg, "repo_root", Path.cwd())
+            colab_bin_raw = str(_resolve_opt(args.colab_bin, cfg, "colab_bin", "colab")).strip() or "colab"
+            gh_bin_raw = str(_resolve_opt(None, cfg, "gh_bin", "gh")).strip() or "gh"
 
             if enforce_isolation:
                 isolation_errors = validate_runtime_user_isolation(
@@ -1938,11 +2107,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     runs_root=Path(runs_root_raw),
                     repo_root=Path(repo_root_raw),
                     config_path=Path(args.config_file) if args.config_file is not None else None,
+                    secrets_config_path=secrets_config_path,
+                    check_executables=True,
+                    python_executable=sys.executable,
+                    gh_bin=gh_bin_raw,
+                    colab_bin=colab_bin_raw,
                 )
+                if secrets_config_path is None:
+                    isolation_errors.append("secrets_config_path_required")
                 if isolation_errors:
                     logger.error(
-                        "F4 runtime user/permission isolation check failed (%s); refusing to start.",
-                        ",".join(isolation_errors),
+                        "F3/F4 runtime user/executable/permission isolation check failed (%s); refusing to start.",
+                        ",".join(dict.fromkeys(isolation_errors)),
                     )
                     return 2
 
@@ -1951,12 +2127,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if keychain_path is not None
                 else MacOSKeychainReader()
             )
-            bucket_name = keychain.read_secret(
-                service=args.keychain_service,
-                account=args.bucket_keychain_account,
-            )
-            bucket_names.append(bucket_name)
-            redacting_filter.register_bucket(bucket_name)
+            discord: DiscordNotifier
+            if secrets_config_path is not None:
+                try:
+                    secrets_cfg = load_poller_secrets_config(secrets_config_path)
+                except PollerSecretsConfigError as sec_exc:
+                    logger.error(
+                        "Poller 0600 secrets config validation failed (%s); refusing to start.",
+                        str(sec_exc),
+                    )
+                    return 2
+                bucket_name = secrets_cfg.gcs_models_bucket
+                bucket_names.append(bucket_name)
+                extra_secret_values.append(secrets_cfg.discord_webhook_url)
+                redacting_filter.register_bucket(bucket_name)
+                redacting_filter.register_secret(secrets_cfg.discord_webhook_url)
+                discord = FileDiscordNotifier(
+                    secrets_config_path=secrets_config_path,
+                    bucket_names=(bucket_name,),
+                )
+            else:
+                bucket_name = keychain.read_secret(
+                    service=args.keychain_service,
+                    account=args.bucket_keychain_account,
+                )
+                bucket_names.append(bucket_name)
+                redacting_filter.register_bucket(bucket_name)
+                discord = KeychainDiscordNotifier(
+                    keychain,
+                    service=args.keychain_service,
+                    account=args.discord_account,
+                    bucket_names=(bucket_name,),
+                )
 
             try:
                 from google.cloud import storage  # type: ignore[import-not-found]
@@ -2017,12 +2219,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 todo_status_option_id=todo_opt,
                 done_status_option_id=done_opt,
             )
-            discord = KeychainDiscordNotifier(
-                keychain,
-                service=args.keychain_service,
-                account=args.discord_account,
-                bucket_names=(bucket_name,),
-            )
             auth_store = AuthStateStore(args.state_path)
 
             if explicit_runs_root is None:
@@ -2035,7 +2231,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             lock_receipt_raw = _resolve_opt(args.lock_receipt_path, cfg, "lock_receipt_path")
             stage_oof_raw = str(_resolve_opt(args.stage_oof, cfg, "stage_oof", "monthly_oof")).strip() or "monthly_oof"
             stage_full_fit_raw = str(_resolve_opt(args.stage_full_fit, cfg, "stage_full_fit", "monthly_full_fit")).strip() or "monthly_full_fit"
-            colab_bin_raw = str(_resolve_opt(args.colab_bin, cfg, "colab_bin", "colab")).strip() or "colab"
             extra_runner_cfg = cfg.get("extra_runner_config") if isinstance(cfg.get("extra_runner_config"), dict) else {}
 
             adapter_cfg = C3AdapterConfig(
@@ -2050,11 +2245,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keychain_service=args.keychain_service,
                 bucket_keychain_account=args.bucket_keychain_account,
                 keychain_path=keychain_path,
+                secrets_config_path=secrets_config_path,
                 expected_user=expected_user,
                 forbidden_users=forbidden_users,
                 enforce_isolation=enforce_isolation,
                 state_path=Path(args.state_path),
                 config_path=Path(args.config_file) if args.config_file is not None else None,
+                gh_bin=gh_bin_raw,
                 colab_bin=colab_bin_raw,
                 extra_runner_config=extra_runner_cfg,
             )
@@ -2101,15 +2298,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keychain_service=args.keychain_service,
                 totp_account=args.totp_account,
                 bucket_names=(bucket_name,),
+                extra_secrets=tuple(extra_secret_values),
                 card_labels=card_labels,
                 max_comment_age_seconds=max_age_s,
                 max_failed_totp_attempts=max_failed,
                 dry_run=args.dry_run,
+                expected_user=expected_user,
                 logger=logger,
             )
             report = poller.poll_once()
             logger.info(
-                "Poll complete: scanned=%d opened=%d started=%d completed=%d interrupted=%d failed=%d locked=%d rejected=%d",
+                "Poll complete: status=%s scanned=%d opened=%d started=%d completed=%d interrupted=%d failed=%d locked=%d rejected=%d",
+                report.status,
                 report.scanned_requests,
                 len(report.cards_opened),
                 len(report.sessions_started),
@@ -2119,13 +2319,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 len(report.cards_locked),
                 len(report.rejected_authorizations),
             )
+            if report.status == "blocked_keychain_locked":
+                return 3
             return 0
         finally:
             process_lock.release()
     except Exception as exc:
-        # F3: Never let uncaught exceptions emit raw tracebacks (containing bucket names or SA emails)
+        # F3: Never let uncaught exceptions emit raw tracebacks (containing bucket names, webhook URLs, or SA emails)
         # to launchd stderr logs.
-        safe_err = redact_sensitive_text(str(exc), bucket_names=bucket_names)
+        safe_err = redact_sensitive_text(
+            str(exc),
+            extra_secrets=extra_secret_values,
+            bucket_names=bucket_names,
+        )
         logger.error("Poller failed (%s): %s", type(exc).__name__, safe_err)
         return 1
 

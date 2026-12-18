@@ -1585,3 +1585,821 @@ def test_r4_f2_worker_refuses_missing_empty_cross_cohort_or_tampered_stage_manif
 
     # runner.run() was NEVER invoked in any of the 4 cases!
     assert captured == []
+
+
+def _make_adapter_config(tmp_path: Path) -> C3AdapterConfig:
+    receipt = tmp_path / "lock_receipt.json"
+    if not receipt.exists():
+        receipt.write_text(json.dumps({"modal_image_id": "im-r5-test"}), encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    if not fake_colab.exists():
+        fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(fake_colab, 0o755)
+    return C3AdapterConfig(
+        runs_root=tmp_path / "runs",
+        repo_root=tmp_path,
+        lock_receipt_path=receipt,
+        lock_sha256="2" * 64,
+        shim_sha256="3" * 64,
+        producer_source_sha="1" * 40,
+        colab_bin=str(fake_colab),
+    )
+
+
+def test_r5_f1_preflight_detects_held_runner_lock_before_totp_and_matches_c3_lock_name(
+    tmp_path: Path,
+) -> None:
+    """CR r4 F1 (R4-C): preflight probes C3's exclusive runner flock BEFORE TOTP without consuming grant."""
+    import fcntl
+    from scripts.r33_colab.poller.c3_adapter import (
+        DEFAULT_RUNNER_LOCK_FILENAME,
+        get_runner_lock_filename,
+        is_runner_lock_held,
+    )
+
+    # Contract check: if C3 runner package is installed, lock filename MUST match C3's constant.
+    lock_name = get_runner_lock_filename()
+    assert lock_name == DEFAULT_RUNNER_LOCK_FILENAME
+    try:
+        from scripts.r33_colab import runner as real_c3_runner
+
+        assert lock_name == real_c3_runner.RUNNER_LOCK_FILENAME
+    except ImportError:
+        pass
+
+    cfg = _make_adapter_config(tmp_path)
+    cfg.runs_root.mkdir(parents=True, exist_ok=True)
+    req = _make_request()
+    gcs = _seed_valid_stage_store(req)
+    adapter = DetachedC3RunnerAdapter(cfg, gcs_store=gcs)
+
+    assert is_runner_lock_held(cfg.runs_root) is False
+    assert adapter.preflight_errors(req) == []
+
+    lock_path = cfg.runs_root / lock_name
+    holder_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert is_runner_lock_held(cfg.runs_root) is True
+        errs = adapter.preflight_errors(req)
+        assert "runner_busy" in errs
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+    # Once released, preflight immediately clears.
+    assert is_runner_lock_held(cfg.runs_root) is False
+    assert adapter.preflight_errors(req) == []
+
+
+def test_r5_f1_worker_and_adapter_handle_runner_busy_error_in_reconnect_and_run_modes(
+    tmp_path: Path,
+) -> None:
+    """CR r4 F1 (R4-A & R4-B): RunnerBusyError NEVER writes terminal failed; reconnect retries without burning attempts; run writes interrupted."""
+    import fcntl
+    from scripts.r33_colab.poller.c3_adapter import get_runner_lock_filename
+
+    req = _make_request()
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(parents=True, exist_ok=True)
+    receipt = tmp_path / "lock_receipt.json"
+    receipt.write_text(json.dumps({"modal_image_id": "im-r5-f1"}), encoding="utf-8")
+
+    class _FakeRunnerBusyError(RuntimeError):
+        pass
+
+    class _BusyRunner:
+        def __init__(self, *, config, transport, heartbeat_writer=None, on_alert=None):
+            self.config = config
+            self.on_alert = on_alert
+
+        def run(self, *, auth_grant, stage_items, session_name):
+            raise _FakeRunnerBusyError("runner_lock_held:operation=run")
+
+        def reconnect(self, *, code_tar_sha256, image_id=None):
+            raise _FakeRunnerBusyError("runner_lock_held:operation=reconnect")
+
+    class _DummyTransport:
+        def __init__(self, *, colab_bin, extra_secrets_to_redact=()):
+            pass
+
+    class _DummyRunnerConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _DummyAuthGrant:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _DummyStageItem:
+        def __init__(self, *, rel_path, local_path, sha256, category="input"):
+            self.rel_path = rel_path
+            self.local_path = local_path
+            self.sha256 = sha256
+            self.category = category
+
+    busy_mod = types.SimpleNamespace(
+        RunnerBusyError=_FakeRunnerBusyError,
+        R33ColabRunner=_BusyRunner,
+        RunnerConfig=_DummyRunnerConfig,
+        ColabTransport=_DummyTransport,
+        GcsHeartbeatWriter=None,
+        AuthGrant=_DummyAuthGrant,
+        StageItem=_DummyStageItem,
+    )
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return FAKE_BUCKET
+
+    # 1. Reconnect mode hitting RunnerBusyError -> status="running", c3_status="runner_busy", preserves prior_reconnect_attempts.
+    rec_status_path = runs_root / req.run_key / "poller_sessions" / "sess-busy-rec" / "status.json"
+    rec_status_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_spec_path = tmp_path / "busy_rec_spec.json"
+    atomic_write_json_0600(
+        rec_spec_path,
+        {
+            "mode": "reconnect",
+            "session_id": "sess-busy-rec",
+            "active_session_name": "sess-busy-rec",
+            "reconnect_attempts": 2,
+            "prior_reconnect_attempts": 1,
+            "run_key": req.run_key,
+            "cohort_id": req.cohort_id,
+            "request_kind": "oof",
+            "request_path": req.request_path,
+            "request_sha256": req.request_sha256,
+            "stage": "monthly_oof",
+            "producer_source_sha": "1" * 40,
+            "lock_sha256": "2" * 64,
+            "shim_sha256": "3" * 64,
+            "code_tar_sha256": "c" * 64,
+            "lock_receipt_path": str(receipt),
+            "repo_root": str(tmp_path),
+            "runs_root": str(runs_root),
+            "keychain_service": "com.stockvision.r33-colab-poller",
+            "bucket_keychain_account": "gcs-models-bucket",
+            "colab_bin": "/opt/fake/bin/colab",
+            "worker_heartbeat_interval_seconds": 0,
+            "status_path": str(rec_status_path),
+        },
+    )
+    rc_rec = execute_job_spec(
+        rec_spec_path,
+        runner_module_loader=lambda: busy_mod,
+        keychain=_FakeKeychain(),
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc_rec == 0
+    rec_st = json.loads(rec_status_path.read_text(encoding="utf-8"))
+    assert rec_st["status"] == "running"
+    assert rec_st["c3_status"] == "runner_busy"
+    assert rec_st["reconnect_attempts"] == 1  # NOT incremented!
+
+    # 2. Adapter polling a dead reconnect worker with c3_status="runner_busy":
+    #    even when reconnect_attempts == max_reconnect_attempts, NEVER marks interrupted!
+    run_dir = runs_root / req.run_key
+    (run_dir / "session_state.json").write_text(
+        json.dumps({"active_session": {"session_name": "sess-busy-rec"}, "cumulative_cu": 5.0}),
+        encoding="utf-8",
+    )
+    (run_dir / "run.json").write_text(
+        json.dumps({"code_tar_sha256": "c" * 64, "stage": "monthly_oof", "run_mode": "oof"}),
+        encoding="utf-8",
+    )
+    rec_st["reconnect_attempts"] = 5
+    atomic_write_json_0600(rec_status_path, rec_st)
+
+    spawned_retry: list[list[str]] = []
+
+    class _RetryProc:
+        pid = 99011
+
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_colab, 0o755)
+    adapter = DetachedC3RunnerAdapter(
+        C3AdapterConfig(
+            runs_root=runs_root,
+            repo_root=tmp_path,
+            lock_receipt_path=receipt,
+            lock_sha256="2" * 64,
+            shim_sha256="3" * 64,
+            producer_source_sha="1" * 40,
+            colab_bin=str(fake_colab),
+            max_reconnect_attempts=5,
+        ),
+        gcs_store=_seed_valid_stage_store(req),
+        popen_fn=lambda cmd, **kw: (spawned_retry.append(list(cmd)) or _RetryProc()),
+        pid_alive_fn=lambda _p: False,  # busy worker already exited
+    )
+
+    # While lock is held: stays running, does not spawn futile worker, does not count failure, does not interrupt.
+    lock_path = runs_root / get_runner_lock_filename()
+    holder_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        polled_while_locked = adapter.poll_session("sess-busy-rec", req)
+        assert polled_while_locked.status == "running"
+        assert "runner_busy" in polled_while_locked.detail
+        assert spawned_retry == []
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+    # After lock is released: spawns reconnect WITHOUT counting failure, even at reconnect_attempts == max (5).
+    polled_after_release = adapter.poll_session("sess-busy-rec", req)
+    assert polled_after_release.status == "running"
+    assert len(spawned_retry) == 1
+    after_st = json.loads(rec_status_path.read_text(encoding="utf-8"))
+    assert after_st["reconnect_attempts"] == 5
+
+    # 3. Run mode hitting RunnerBusyError (preflight/spawn TOCTOU race) -> status="interrupted", detail="runner_busy_no_session_created", NEVER "failed".
+    run_status_path = tmp_path / "busy_run_status.json"
+    stage_man_path = _write_valid_local_stage_manifest(tmp_path, req=req, name="busy_run_stage.json")
+    run_spec_path = tmp_path / "busy_run_spec.json"
+    atomic_write_json_0600(
+        run_spec_path,
+        {
+            "mode": "run",
+            "session_id": "sess-busy-run",
+            "run_key": req.run_key,
+            "cohort_id": req.cohort_id,
+            "request_kind": "oof",
+            "request_path": req.request_path,
+            "request_sha256": req.request_sha256,
+            "stage": "monthly_oof",
+            "producer_source_sha": "1" * 40,
+            "lock_sha256": "2" * 64,
+            "shim_sha256": "3" * 64,
+            "lock_receipt_path": str(receipt),
+            "stage_items_manifest": str(stage_man_path),
+            "repo_root": str(tmp_path),
+            "runs_root": str(runs_root),
+            "keychain_service": "com.stockvision.r33-colab-poller",
+            "bucket_keychain_account": "gcs-models-bucket",
+            "colab_bin": "/opt/fake/bin/colab",
+            "worker_heartbeat_interval_seconds": 0,
+            "c3_grant": map_poller_grant_to_c3_grant_dict(_make_grant(action="go", req=req)),
+            "status_path": str(run_status_path),
+        },
+    )
+    rc_run = execute_job_spec(
+        run_spec_path,
+        runner_module_loader=lambda: busy_mod,
+        keychain=_FakeKeychain(),
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc_run == 1
+    run_st = json.loads(run_status_path.read_text(encoding="utf-8"))
+    assert run_st["status"] == "interrupted"
+    assert run_st["c3_status"] == "runner_busy"
+    assert run_st["detail"] == "runner_busy_no_session_created"
+    assert run_st["status"] != "failed"
+
+
+def test_r5_f2_stage_plan_covers_1105_manifest_timexer_sources_captures_and_passes_real_c3_binding(
+    tmp_path: Path,
+) -> None:
+    """CR r4 F2 (R4-E): Stage list includes source_checksums, immutable_receipt, differing seq prefix, and *_capture parquets with prep_source/capture categories."""
+    prep_prefix = "universal/canonical_adjusted_v6/2026-11-05-r33w252"
+    source_prefix = "universal/oof_forward_prep_v2/2026-11-05-r33w252"
+    req_seq_prefix = "universal/sequence_long/runs/req-seq-20261105"
+    man_seq_prefix = "universal/sequence_long/runs/man-seq-20261105"
+    price_cap_root = "finlab/v4/backfill/finlab-v4-3y-r33full-20261105/raw/daily_price_full_vintage"
+    inst_cap_root = "finlab/v4/backfill/finlab-v4-3y-r33full-20261105/raw/chip_diversity_full_vintage"
+
+    req = _make_request(
+        payload={
+            "prep_gcs_prefix": prep_prefix,
+            "sequence_gcs_prefix": req_seq_prefix,
+            "batch_count": 2,
+            "sequence_batch_count": 1,
+        }
+    )
+    gcs = _InMemoryGcsStore()
+    gcs.put_json(req.request_path, req.payload)
+
+    def _put_blob(path: str, raw: bytes) -> str:
+        gcs.put_bytes(path, raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    # Canonical prep shards
+    canon_b0 = f"{prep_prefix}/prep/batch_0.npz"
+    canon_b1 = f"{prep_prefix}/prep/batch_1.npz"
+    canon_out = {
+        canon_b0: _put_blob(canon_b0, b"canon-0"),
+        canon_b1: _put_blob(canon_b1, b"canon-1"),
+    }
+
+    # TimeXer feature source shards + feature_names + immutable_receipt (with an extra batch_2!)
+    src_b0 = f"{source_prefix}/prep/batch_0.npz"
+    src_b1 = f"{source_prefix}/prep/batch_1.npz"
+    src_b2 = f"{source_prefix}/prep/batch_2.npz"
+    src_fnames = f"{source_prefix}/prep/feature_names.json"
+    src_checksums = {
+        src_b0: _put_blob(src_b0, b"src-0"),
+        src_b1: _put_blob(src_b1, b"src-1"),
+        src_fnames: _put_blob(src_fnames, b'["f1","f2"]'),
+    }
+    receipt_outs = {
+        **src_checksums,
+        src_b2: _put_blob(src_b2, b"src-2"),
+    }
+    receipt_path = f"{source_prefix}/prep/immutable_receipt.json"
+    gcs.put_json(
+        receipt_path,
+        {
+            "output_checksums": receipt_outs,
+            "feature_names_path": src_fnames,
+        },
+    )
+
+    # Request sequence prefix + differing manifest sequence prefix
+    req_seq_b0 = f"{req_seq_prefix}/prep/batch_0.npz"
+    gcs.put_json(
+        f"{req_seq_prefix}/prep/sequence_manifest.json",
+        {"status": "ready", "output_checksums": {req_seq_b0: _put_blob(req_seq_b0, b"rseq-0")}},
+    )
+    man_seq_b0 = f"{man_seq_prefix}/prep/batch_0.npz"
+    gcs.put_json(
+        f"{man_seq_prefix}/prep/sequence_manifest.json",
+        {"status": "ready", "output_checksums": {man_seq_b0: _put_blob(man_seq_b0, b"mseq-0")}},
+    )
+
+    # Price capture & institutional capture manifests + parquets
+    price_fields = ("open", "high", "low", "close", "volume", "value", "adj_close", "adj_open")
+    price_checksums = {
+        f: _put_blob(f"{price_cap_root}/{f}.parquet", f"pq-{f}".encode("utf-8"))
+        for f in price_fields
+    }
+    price_manifest_path = f"{price_cap_root}/manifest.json"
+    gcs.put_json(
+        price_manifest_path,
+        {"schema_version": "finlab-adjusted-price-single-capture-v1", "checksums": price_checksums},
+    )
+
+    inst_fields = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
+    inst_checksums = {
+        f: _put_blob(f"{inst_cap_root}/{f}.parquet", f"pq-{f}".encode("utf-8"))
+        for f in inst_fields
+    }
+    inst_manifest_path = f"{inst_cap_root}/manifest.json"
+    gcs.put_json(
+        inst_manifest_path,
+        {"schema_version": "finlab-institutional-single-capture-v1", "checksums": inst_checksums},
+    )
+
+    # Prep manifest modeled directly on 11/05 canonical_adjusted_v6/prep/manifest.json
+    gcs.put_json(
+        f"{prep_prefix}/prep/manifest.json",
+        {
+            "status": "ready",
+            "output_checksums": canon_out,
+            "source_gcs_prefix": source_prefix,
+            "source_checksums": src_checksums,
+            "sequence_gcs_prefix": man_seq_prefix,
+            "price_capture": {
+                "capture_manifest_path": price_manifest_path,
+                "checksums": price_checksums,
+            },
+            "institutional_capture": {
+                "capture_manifest_path": inst_manifest_path,
+                "checksums": inst_checksums,
+            },
+        },
+    )
+
+    planned, errs = plan_stage_objects_for_request(req, gcs)
+    assert errs == []
+    by_rel = {obj.rel_path: obj for obj in planned}
+
+    # Verify all TimeXer source shards, receipt, differing seq prefix, and capture files are present with safe categories!
+    for expected_src in (src_b0, src_b1, src_b2, src_fnames, receipt_path, man_seq_b0, f"{man_seq_prefix}/prep/sequence_manifest.json"):
+        assert expected_src in by_rel, f"missing expected prep_source: {expected_src}"
+        assert by_rel[expected_src].category == "prep_source"
+
+    for expected_cap in (
+        price_manifest_path,
+        inst_manifest_path,
+        f"{price_cap_root}/close.parquet",
+        f"{price_cap_root}/adj_close.parquet",
+        f"{inst_cap_root}/foreign_net.parquet",
+    ):
+        assert expected_cap in by_rel, f"missing expected capture: {expected_cap}"
+        assert by_rel[expected_cap].category == "capture"
+
+    # Verify fail-closed when a TimeXer source batch is missing from GCS
+    gcs_missing_src = _InMemoryGcsStore()
+    gcs_missing_src.objects = dict(gcs.objects)
+    del gcs_missing_src.objects[src_b1]
+    _, errs_missing_src = plan_stage_objects_for_request(req, gcs_missing_src)
+    assert "stage_items_gcs_missing" in errs_missing_src
+
+    # Verify fail-closed when a capture parquet is missing from GCS
+    gcs_missing_cap = _InMemoryGcsStore()
+    gcs_missing_cap.objects = dict(gcs.objects)
+    del gcs_missing_cap.objects[f"{price_cap_root}/close.parquet"]
+    _, errs_missing_cap = plan_stage_objects_for_request(req, gcs_missing_cap)
+    assert "stage_items_gcs_missing" in errs_missing_cap
+
+    # Verify cross-cohort source_checksums path is still rejected fail-closed!
+    gcs_cross = _InMemoryGcsStore()
+    gcs_cross.objects = dict(gcs.objects)
+    cross_path = "walk_forward/oof_cohorts/2026-10-other/prep/batch_0.npz"
+    gcs_cross.put_bytes(cross_path, b"cross")
+    bad_man = json.loads(gcs_cross.objects[f"{prep_prefix}/prep/manifest.json"].decode("utf-8"))
+    bad_man["source_checksums"][cross_path] = "0" * 64
+    gcs_cross.put_json(f"{prep_prefix}/prep/manifest.json", bad_man)
+    _, errs_cross = plan_stage_objects_for_request(req, gcs_cross)
+    assert "stage_items_cohort_mismatch" in errs_cross
+
+    # Materialize manifest and validate against REAL C3 `_validate_stage_binding` when C3 is installed!
+    cfg = _make_adapter_config(tmp_path)
+    adapter = DetachedC3RunnerAdapter(cfg, gcs_store=gcs)
+    man_path = adapter._materialize_stage_manifest(session_id="sess-r5-f2", request=req)
+    man_data = json.loads(man_path.read_text(encoding="utf-8"))
+    assert len(man_data["items"]) == len(planned)
+    try:
+        from scripts.r33_colab.runner import (
+            ColabTransport,
+            R33ColabRunner,
+            RunnerConfig,
+            StageItem,
+        )
+
+        stage_items = [
+            StageItem(
+                rel_path=row["rel_path"],
+                local_path=Path(row["local_path"]),
+                sha256=row["sha256"],
+                category=row["category"],
+            )
+            for row in man_data["items"]
+        ]
+        c3_cfg = RunnerConfig(
+            run_key=req.run_key,
+            cohort_id=req.cohort_id,
+            run_mode="oof",
+            stage="monthly_oof",
+            producer_source_sha="1" * 40,
+            request_sha256=req.request_sha256,
+            lock_sha256="2" * 64,
+            shim_sha256="3" * 64,
+            lock_receipt_path=cfg.lock_receipt_path,
+            repo_root=cfg.repo_root,
+            runs_root=cfg.runs_root,
+        )
+        c3_runner = R33ColabRunner(
+            config=c3_cfg,
+            transport=ColabTransport(colab_bin=cfg.colab_bin),
+        )
+        bound_rel, _bound_payload = c3_runner._validate_stage_binding(stage_items)
+        assert bound_rel == req.request_path
+    except ImportError:
+        pass
+
+
+def test_r5_f2_stage_plan_is_superset_of_walk_forward_prewarm_targets() -> None:
+    """F2 contract: plan_stage_objects_for_request MUST be a superset of every .npz target from
+    ``ml-service/modal_app.py:428-509`` (``_walk_forward_prewarm_targets``).
+    """
+    prep_prefix = "universal/canonical_adjusted_v6/contract-202612"
+    source_prefix = "universal/oof_forward_prep_v2/contract-202612"
+    req_seq_prefix = "universal/sequence_long/runs/req-contract-202612"
+    man_seq_prefix = "universal/sequence_long/runs/man-contract-202612"
+
+    req = _make_request(
+        payload={
+            "prep_gcs_prefix": prep_prefix,
+            "sequence_gcs_prefix": req_seq_prefix,
+            "batch_count": 3,
+            "sequence_batch_count": 2,
+        }
+    )
+    gcs = _InMemoryGcsStore()
+    gcs.put_json(req.request_path, req.payload)
+
+    def _put(path: str, data: bytes) -> str:
+        gcs.put_bytes(path, data)
+        return hashlib.sha256(data).hexdigest()
+
+    prep_outs = {f"{prep_prefix}/prep/batch_{i}.npz": _put(f"{prep_prefix}/prep/batch_{i}.npz", f"p{i}".encode()) for i in range(3)}
+    src_outs = {f"{source_prefix}/prep/batch_{i}.npz": _put(f"{source_prefix}/prep/batch_{i}.npz", f"s{i}".encode()) for i in range(2)}
+    extra_src = f"{source_prefix}/prep/batch_2.npz"
+    receipt_outs = {**src_outs, extra_src: _put(extra_src, b"s2")}
+    gcs.put_json(f"{source_prefix}/prep/immutable_receipt.json", {"output_checksums": receipt_outs})
+    gcs.put_json(
+        f"{prep_prefix}/prep/manifest.json",
+        {
+            "status": "ready",
+            "output_checksums": prep_outs,
+            "source_checksums": src_outs,
+            "source_gcs_prefix": source_prefix,
+            "sequence_gcs_prefix": man_seq_prefix,
+        },
+    )
+    for sp in (req_seq_prefix, man_seq_prefix):
+        s_outs = {f"{sp}/prep/batch_{i}.npz": _put(f"{sp}/prep/batch_{i}.npz", f"{sp}-{i}".encode()) for i in range(2)}
+        gcs.put_json(f"{sp}/prep/sequence_manifest.json", {"status": "ready", "output_checksums": s_outs})
+
+    # Reference algorithm mirroring ml-service/modal_app.py:428-509 (_walk_forward_prewarm_targets)
+    prewarm_npz: set[str] = set()
+    p_man = gcs.read_json(f"{prep_prefix}/prep/manifest.json") or {}
+    for k in (p_man.get("output_checksums") or {}):
+        if k.endswith(".npz"):
+            prewarm_npz.add(k)
+    for i in range(int(req.payload["batch_count"])):
+        prewarm_npz.add(f"{prep_prefix}/prep/batch_{i}.npz")
+    for k in (p_man.get("source_checksums") or {}):
+        if k.endswith(".npz"):
+            prewarm_npz.add(k)
+    rec = gcs.read_json(f"{p_man['source_gcs_prefix']}/prep/immutable_receipt.json") or {}
+    for k in (rec.get("output_checksums") or {}):
+        if k.endswith(".npz"):
+            prewarm_npz.add(k)
+    for sp in (req.payload["sequence_gcs_prefix"], p_man["sequence_gcs_prefix"]):
+        s_man = gcs.read_json(f"{sp}/prep/sequence_manifest.json") or {}
+        for k in (s_man.get("output_checksums") or {}):
+            if k.endswith(".npz"):
+                prewarm_npz.add(k)
+        for i in range(int(req.payload["sequence_batch_count"])):
+            prewarm_npz.add(f"{sp}/prep/batch_{i}.npz")
+
+    planned, errs = plan_stage_objects_for_request(req, gcs)
+    assert errs == []
+    planned_paths = {obj.rel_path for obj in planned}
+    assert prewarm_npz, "expected non-empty prewarm contract set"
+    assert prewarm_npz <= planned_paths
+
+
+def test_r5_s1_materialize_stage_manifest_streams_via_download_to_path_without_ram_cache(
+    tmp_path: Path,
+) -> None:
+    """CR r4 S1: _materialize_stage_manifest streams via download_to_path and copies aliases from disk."""
+    req = _make_request(request_kind="full_fit")
+    base_gcs = _seed_valid_stage_store(req)
+    streamed_downloads: list[str] = []
+
+    class _StreamingOnlyStore:
+        def exists(self, path: str) -> bool:
+            return base_gcs.exists(path)
+
+        def list_paths(self, prefix: str) -> list[str]:
+            return base_gcs.list_paths(prefix)
+
+        def read_json(self, path: str) -> dict[str, Any] | None:
+            return base_gcs.read_json(path)
+
+        def read_bytes(self, path: str) -> bytes | None:
+            raise AssertionError(f"read_bytes must not be called when download_to_path is available: {path}")
+
+        def download_to_path(self, path: str, dest: Path) -> bool:
+            raw = base_gcs.read_bytes(path)
+            if raw is None:
+                return False
+            streamed_downloads.append(path)
+            dest.write_bytes(raw)
+            return True
+
+    cfg = _make_adapter_config(tmp_path)
+    adapter = DetachedC3RunnerAdapter(cfg, gcs_store=_StreamingOnlyStore())
+    man_path = adapter._materialize_stage_manifest(session_id="sess-s1-stream", request=req)
+    man_data = json.loads(man_path.read_text(encoding="utf-8"))
+    assert len(man_data["items"]) >= 4
+    # Full-fit request is aliased to two rel_paths but downloaded from GCS only once!
+    assert streamed_downloads.count(req.request_path) == 1
+    for row in man_data["items"]:
+        lp = Path(row["local_path"])
+        assert lp.is_file()
+        assert stat.S_IMODE(lp.stat().st_mode) == 0o600
+        assert hashlib.sha256(lp.read_bytes()).hexdigest() == row["sha256"]
+
+
+def test_r5_s2_stage_items_entry_mismatched_cohort_id_without_cohort_segment_rejected() -> None:
+    """CR r4 S2 (F2d): stage_items entry with mismatched cohort_id and cohort-less path MUST be rejected."""
+    req = _make_request(
+        payload={
+            "stage_items": [
+                {
+                    "rel_path": "shared/extra/weights.json",
+                    "cohort_id": "2026-10-other-cohort",
+                }
+            ]
+        }
+    )
+    gcs = _InMemoryGcsStore()
+    gcs.put_json(req.request_path, req.payload)
+    gcs.put_json("shared/extra/weights.json", {"w": 1})
+    _, errs = plan_stage_objects_for_request(req, gcs)
+    assert "stage_items_cohort_mismatch" in errs
+
+
+def test_r5_f1_real_c3_runner_busy_error_e2e_when_installed(tmp_path: Path) -> None:
+    """CR r4 F1 (R4-A/B against real C3): Execute real C3 R33ColabRunner.run() & reconnect() while flock is held."""
+    import fcntl
+    from scripts.r33_colab.poller.c3_adapter import DEFAULT_RUNNER_LOCK_FILENAME
+
+    real_c3 = _try_import_real_c3_runner()
+    if real_c3 is None:
+        # Standalone C7 worktree fallback: verify lock-filename contract & RunnerBusyError class lookup.
+        class _FallbackBusyError(RuntimeError):
+            pass
+
+        class _FallbackBusyRunner:
+            def __init__(self, *, config, transport, heartbeat_writer=None, on_alert=None):
+                pass
+
+            def reconnect(self, *, code_tar_sha256, image_id=None):
+                raise _FallbackBusyError("runner_lock_held:operation=reconnect")
+
+            def run(self, *, auth_grant, stage_items, session_name):
+                raise _FallbackBusyError("runner_lock_held:operation=run")
+
+        real_c3 = types.SimpleNamespace(
+            RUNNER_LOCK_FILENAME=DEFAULT_RUNNER_LOCK_FILENAME,
+            RunnerBusyError=_FallbackBusyError,
+            R33ColabRunner=_FallbackBusyRunner,
+            RunnerConfig=lambda **kw: types.SimpleNamespace(**kw),
+            ColabTransport=lambda **kw: types.SimpleNamespace(**kw),
+            GcsHeartbeatWriter=None,
+            AuthGrant=lambda **kw: types.SimpleNamespace(**kw),
+            StageItem=lambda **kw: types.SimpleNamespace(**kw),
+        )
+
+    req = _make_request()
+    cfg = _make_adapter_config(tmp_path)
+    cfg.runs_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cfg.runs_root / real_c3.RUNNER_LOCK_FILENAME
+    stage_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="real_c3_busy_stage.json")
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return FAKE_BUCKET
+
+    holder_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Real C3 reconnect() hitting real RunnerBusyError -> status="running", c3_status="runner_busy"
+        rec_status = tmp_path / "real_rec_status.json"
+        rec_spec = tmp_path / "real_rec_spec.json"
+        atomic_write_json_0600(
+            rec_spec,
+            {
+                "mode": "reconnect",
+                "session_id": "sess-real-rec",
+                "active_session_name": "sess-real-rec",
+                "reconnect_attempts": 1,
+                "prior_reconnect_attempts": 0,
+                "run_key": req.run_key,
+                "cohort_id": req.cohort_id,
+                "request_kind": "oof",
+                "request_path": req.request_path,
+                "request_sha256": req.request_sha256,
+                "stage": "monthly_oof",
+                "producer_source_sha": "1" * 40,
+                "lock_sha256": "2" * 64,
+                "shim_sha256": "3" * 64,
+                "code_tar_sha256": "c" * 64,
+                "lock_receipt_path": str(cfg.lock_receipt_path),
+                "repo_root": str(cfg.repo_root),
+                "runs_root": str(cfg.runs_root),
+                "keychain_service": "com.stockvision.r33-colab-poller",
+                "bucket_keychain_account": "gcs-models-bucket",
+                "colab_bin": cfg.colab_bin,
+                "worker_heartbeat_interval_seconds": 0,
+                "status_path": str(rec_status),
+            },
+        )
+        rc_rec = execute_job_spec(
+            rec_spec,
+            runner_module_loader=lambda: real_c3,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: types.SimpleNamespace(name=name),
+        )
+        assert rc_rec == 0
+        rec_doc = json.loads(rec_status.read_text(encoding="utf-8"))
+        assert rec_doc["status"] == "running"
+        assert rec_doc["c3_status"] == "runner_busy"
+        assert rec_doc["reconnect_attempts"] == 0
+
+        # Real C3 run() hitting real RunnerBusyError -> status="interrupted", detail="runner_busy_no_session_created"
+        run_status = tmp_path / "real_run_status.json"
+        run_spec = tmp_path / "real_run_spec.json"
+        atomic_write_json_0600(
+            run_spec,
+            {
+                "mode": "run",
+                "session_id": "sess-real-run",
+                "run_key": req.run_key,
+                "cohort_id": req.cohort_id,
+                "request_kind": "oof",
+                "request_path": req.request_path,
+                "request_sha256": req.request_sha256,
+                "stage": "monthly_oof",
+                "producer_source_sha": "1" * 40,
+                "lock_sha256": "2" * 64,
+                "shim_sha256": "3" * 64,
+                "lock_receipt_path": str(cfg.lock_receipt_path),
+                "stage_items_manifest": str(stage_man),
+                "repo_root": str(cfg.repo_root),
+                "runs_root": str(cfg.runs_root),
+                "keychain_service": "com.stockvision.r33-colab-poller",
+                "bucket_keychain_account": "gcs-models-bucket",
+                "colab_bin": cfg.colab_bin,
+                "worker_heartbeat_interval_seconds": 0,
+                "c3_grant": map_poller_grant_to_c3_grant_dict(_make_grant(action="go", req=req)),
+                "status_path": str(run_status),
+            },
+        )
+        rc_run = execute_job_spec(
+            run_spec,
+            runner_module_loader=lambda: real_c3,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: types.SimpleNamespace(name=name),
+        )
+        assert rc_run == 1
+        run_doc = json.loads(run_status.read_text(encoding="utf-8"))
+        assert run_doc["status"] == "interrupted"
+        assert run_doc["c3_status"] == "runner_busy"
+        assert run_doc["detail"] == "runner_busy_no_session_created"
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+
+def test_r5_f3_c3_worker_loads_bucket_from_0600_secrets_file_and_redacts_webhook(
+    tmp_path: Path,
+) -> None:
+    """Wei 12/17 AQ: c3_worker reads gcs_models_bucket from 0600 secrets_config_path, fails closed on 0644, and redacts webhook."""
+    req = _make_request()
+    cfg = _make_adapter_config(tmp_path)
+    sec_dir = tmp_path / "worker_sec"
+    sec_dir.mkdir(mode=0o700)
+    os.chmod(sec_dir, 0o700)
+    sec_file = sec_dir / "r33_colab_poller_secrets.json"
+    fake_webhook = "https://discord.com/api/" + "webhooks/555666777/" + "workerSecretHook_AAA"
+    sec_file.write_text(
+        json.dumps({"discord_webhook_url": fake_webhook, "gcs_models_bucket": FAKE_BUCKET}),
+        encoding="utf-8",
+    )
+    os.chmod(sec_file, 0o600)
+
+    captured_buckets: list[str] = []
+    captured_calls: list[dict[str, Any]] = []
+    strict_mod = _make_strict_c3_contract_module(captured_calls=captured_calls)
+    stage_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="sec_worker_stage.json")
+
+    status_ok = tmp_path / "sec_worker_ok.json"
+    spec_ok = tmp_path / "sec_worker_spec.json"
+    atomic_write_json_0600(
+        spec_ok,
+        {
+            "mode": "run",
+            "session_id": "sess-sec-ok",
+            "run_key": req.run_key,
+            "cohort_id": req.cohort_id,
+            "request_kind": "oof",
+            "request_path": req.request_path,
+            "request_sha256": req.request_sha256,
+            "stage": "monthly_oof",
+            "producer_source_sha": "1" * 40,
+            "lock_sha256": "2" * 64,
+            "shim_sha256": "3" * 64,
+            "lock_receipt_path": str(cfg.lock_receipt_path),
+            "stage_items_manifest": str(stage_man),
+            "repo_root": str(cfg.repo_root),
+            "runs_root": str(cfg.runs_root),
+            "secrets_config_path": str(sec_file),
+            "colab_bin": cfg.colab_bin,
+            "worker_heartbeat_interval_seconds": 0,
+            "c3_grant": map_poller_grant_to_c3_grant_dict(_make_grant(action="go", req=req)),
+            "status_path": str(status_ok),
+        },
+    )
+    rc_ok = execute_job_spec(
+        spec_ok,
+        runner_module_loader=lambda: strict_mod,
+        gcs_bucket_loader=lambda name: (captured_buckets.append(name) or {"bucket": name}),
+    )
+    assert rc_ok == 0
+    assert captured_buckets == [FAKE_BUCKET]
+    assert fake_webhook not in status_ok.read_text(encoding="utf-8")
+
+    # Non-0600 secrets file -> worker fails closed before touching runner.run() and never leaks webhook!
+    os.chmod(sec_file, 0o644)
+    status_bad = tmp_path / "sec_worker_bad.json"
+    spec_bad = tmp_path / "sec_worker_bad_spec.json"
+    bad_payload = json.loads(spec_ok.read_text(encoding="utf-8"))
+    bad_payload["status_path"] = str(status_bad)
+    atomic_write_json_0600(spec_bad, bad_payload)
+    rc_bad = execute_job_spec(
+        spec_bad,
+        runner_module_loader=lambda: strict_mod,
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc_bad == 1
+    bad_text = status_bad.read_text(encoding="utf-8")
+    assert "secrets_config_permissions_not_0600" in bad_text
+    assert fake_webhook not in bad_text

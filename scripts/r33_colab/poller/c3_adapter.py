@@ -20,7 +20,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
+import fcntl
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -37,6 +40,7 @@ from .auth_store import AuthorizationGrant
 from .keychain import (
     DEFAULT_BUCKET_NAME_ACCOUNT,
     DEFAULT_KEYCHAIN_SERVICE,
+    validate_executable_isolation,
     validate_runtime_user_isolation,
 )
 from .redact import redact_sensitive_text
@@ -60,6 +64,58 @@ DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
 DEFAULT_TERMINATE_GRACE_SECONDS = 3.0
 DEFAULT_TERMINATE_POLL_INTERVAL_SECONDS = 0.1
 DEFAULT_TERMINATE_KILL_VERIFY_SECONDS = 1.0
+DEFAULT_RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
+_STAGE_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming download/hash chunks (S1)
+
+
+def get_runner_lock_filename() -> str:
+    """Import ``RUNNER_LOCK_FILENAME`` from C3 ``scripts.r33_colab.runner`` when installed (F1)."""
+    try:
+        runner_mod = importlib.import_module("scripts.r33_colab.runner")
+        lock_name = getattr(runner_mod, "RUNNER_LOCK_FILENAME", None)
+        if isinstance(lock_name, str) and lock_name.strip():
+            return lock_name.strip()
+    except Exception:
+        pass
+    return DEFAULT_RUNNER_LOCK_FILENAME
+
+
+def is_runner_lock_held(
+    runs_root: Path,
+    *,
+    lock_filename: str | None = None,
+) -> bool:
+    """Probe C3's exclusive ``fcntl.flock`` on ``<runs_root>/<RUNNER_LOCK_FILENAME>`` without blocking (F1).
+
+    Opens the lock file with ``O_CREAT|O_RDWR`` (0600), tests ``LOCK_EX|LOCK_NB``, and
+    immediately unlocks and closes if acquired. Returns True iff another process holds the lock.
+    """
+    lock_dir = Path(runs_root)
+    if not lock_dir.is_dir():
+        return False
+    lock_name = str(lock_filename or get_runner_lock_filename()).strip()
+    lock_path = lock_dir / lock_name
+    fd: int | None = None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
+                exc, BlockingIOError
+            ):
+                return True
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 C3_GRANT_KIND_MAP: dict[str, Literal["initial", "resume"]] = {
     "go": "initial",
@@ -108,16 +164,112 @@ def _normalize_rel_gcs_path(raw: str) -> str:
     return cleaned
 
 
+def _path_under_prefix(rel_path: str, prefix: str) -> bool:
+    norm_rel = str(rel_path or "").strip("/")
+    norm_prefix = str(prefix or "").strip("/")
+    if not norm_prefix:
+        return True
+    return norm_rel == norm_prefix or norm_rel.startswith(f"{norm_prefix}/")
+
+
+def _resolve_capture_parquet_path(
+    name_or_path: str,
+    capture_root: str,
+    gcs_store: Any,
+) -> str | None:
+    cleaned = str(name_or_path or "").strip().replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    if "/" in cleaned:
+        if cleaned.startswith("./") and capture_root:
+            cleaned = f"{capture_root}/{cleaned[2:]}"
+        if gcs_store.exists(cleaned):
+            return cleaned
+        if capture_root and not _path_under_prefix(cleaned, capture_root):
+            joined = f"{capture_root}/{cleaned}"
+            if gcs_store.exists(joined):
+                return joined
+        return cleaned
+    fname = cleaned if cleaned.endswith(".parquet") else f"{cleaned}.parquet"
+    return f"{capture_root}/{fname}" if capture_root else fname
+
+
+def _extract_capture_parquet_entries(
+    cap_manifest_doc: Mapping[str, Any] | None,
+    cap_entry: Mapping[str, Any] | None,
+    capture_root: str,
+    gcs_store: Any,
+) -> list[str]:
+    """Collect parquet paths referenced by a prep ``*_capture`` entry and its capture manifest (F2)."""
+    candidates: list[str] = []
+
+    def _add_candidate(raw: str) -> None:
+        resolved = _resolve_capture_parquet_path(raw, capture_root, gcs_store)
+        if resolved and resolved not in candidates:
+            candidates.append(resolved)
+
+    if isinstance(cap_entry, Mapping):
+        entry_checksums = cap_entry.get("checksums")
+        if isinstance(entry_checksums, Mapping):
+            for key in sorted(entry_checksums.keys()):
+                _add_candidate(str(key))
+
+    if isinstance(cap_manifest_doc, Mapping):
+        man_checksums = cap_manifest_doc.get("checksums")
+        if isinstance(man_checksums, Mapping):
+            for key in sorted(man_checksums.keys()):
+                _add_candidate(str(key))
+
+        man_fields = cap_manifest_doc.get("fields")
+        if isinstance(man_fields, Mapping):
+            for field_name in sorted(man_fields.keys()):
+                field_meta = man_fields[field_name]
+                if isinstance(field_meta, Mapping) and str(field_meta.get("path") or "").strip():
+                    _add_candidate(str(field_meta["path"]))
+                else:
+                    _add_candidate(str(field_name))
+
+        for list_key in ("files", "parquet_files", "outputs", "output_checksums"):
+            raw_section = cap_manifest_doc.get(list_key)
+            if isinstance(raw_section, Mapping):
+                for key in sorted(raw_section.keys()):
+                    val = raw_section[key]
+                    if isinstance(val, Mapping) and str(val.get("path") or "").strip():
+                        _add_candidate(str(val["path"]))
+                    elif str(key).endswith(".parquet") or "/" not in str(key):
+                        _add_candidate(str(key))
+            elif isinstance(raw_section, (list, tuple)):
+                for item in raw_section:
+                    if isinstance(item, str) and item.strip():
+                        _add_candidate(item)
+                    elif isinstance(item, Mapping):
+                        p = str(item.get("path") or item.get("gcs_path") or item.get("rel_path") or "").strip()
+                        if p:
+                            _add_candidate(p)
+
+    return candidates
+
+
 def plan_stage_objects_for_request(
     request: ExternalRequest,
     gcs_store: Any | None,
 ) -> tuple[list[PlannedStageObject], list[str]]:
     """Derive and validate the cohort-bound stage list directly from ``request`` + GCS (F2 SA ruling).
 
+    Covers (aligned with ``ml-service/modal_app.py:_walk_forward_prewarm_targets``,
+    ``timexer_job.py``, and ``alstm_training.py``):
+    - Request JSON (+ full-fit canonical alias)
+    - Canonical prep manifest, ``output_checksums``, ``prep/*`` objects, and ``batch_count`` shards
+    - TimeXer feature source: prep manifest ``source_checksums``, ``{source_gcs_prefix}/prep/immutable_receipt.json``,
+      its ``output_checksums`` and ``feature_names_path`` (category ``prep_source``, never ``prep``)
+    - Sequence manifests & shards from both request ``sequence_gcs_prefix`` (category ``sequence``)
+      and any differing prep-manifest ``sequence_gcs_prefix`` (category ``prep_source``)
+    - Every ``*_capture`` declaring ``capture_manifest_path`` plus its listed parquet files (category ``capture``)
+
     Fail-closed error codes (empty list means ready for TOTP / staging):
     - ``stage_items_manifest_missing`` / ``stage_gcs_store_missing``: no GCS store available
-    - ``stage_items_cohort_mismatch``: payload, prep/sequence prefix, manifest metadata, or any
-      item references a cohort_id different from ``request.cohort_id``
+    - ``stage_items_cohort_mismatch``: payload, prep/sequence/source/capture prefix, manifest metadata,
+      or any item references a cohort_id different from ``request.cohort_id``
     - ``stage_items_empty``: no prep/sequence/input stage items resolved for this request
     - ``stage_items_gcs_missing``: one or more planned objects do not exist in GCS
     """
@@ -141,6 +293,21 @@ def plan_stage_objects_for_request(
 
     if not path_matches_cohort(req_rel_path, expected_cohort):
         errors.append("stage_items_cohort_mismatch")
+
+    # Top-level prefixes recognized by C3 `_validate_stage_binding` rule 5:
+    # ONLY items under these prefixes may carry category="prep" or category="sequence".
+    top_prep_prefix = str(
+        payload.get("prep_gcs_prefix")
+        or (payload.get("gcs_prefix") if request.request_kind == "full_fit" else "")
+        or ""
+    ).strip().strip("/")
+    top_seq_prefix = str(payload.get("sequence_gcs_prefix") or "").strip().strip("/")
+
+    def _prep_category_for(path_str: str) -> str:
+        return "prep" if (not top_prep_prefix or _path_under_prefix(path_str, top_prep_prefix)) else "prep_source"
+
+    def _seq_category_for(path_str: str) -> str:
+        return "sequence" if (not top_seq_prefix or _path_under_prefix(path_str, top_seq_prefix)) else "prep_source"
 
     planned_by_rel: dict[str, PlannedStageObject] = {}
     has_non_request_data_item = False
@@ -175,6 +342,12 @@ def plan_stage_objects_for_request(
         if counts_as_data:
             has_non_request_data_item = True
 
+    def _check_manifest_cohorts(doc: Mapping[str, Any]) -> None:
+        for cid_key in ("cohort_id", "source_cohort_id"):
+            man_cid = str(doc.get(cid_key) or "").strip()
+            if man_cid and man_cid != expected_cohort:
+                errors.append("stage_items_cohort_mismatch")
+
     # 1. Request JSON itself (plus C2 canonical alias for full-fit if path is <cutoff>.<run_id>.request.json).
     _add_obj(req_rel_path, category="config", counts_as_data=False)
     if request.request_kind == "full_fit" and not req_rel_path.endswith("/full_fit_request.json"):
@@ -198,59 +371,147 @@ def plan_stage_objects_for_request(
                 if val and val not in prep_prefixes:
                     prep_prefixes.append(val)
 
-    for prep_prefix in prep_prefixes:
+    explicit_prep_manifest_path = str(payload.get("prep_manifest_path") or "").strip().lstrip("/")
+    prep_batch_count = max(0, int(payload.get("batch_count") or 0))
+    manifest_seq_prefixes: list[str] = []
+
+    for idx_prep, prep_prefix in enumerate(prep_prefixes):
         if not path_matches_cohort(prep_prefix, expected_cohort):
             errors.append("stage_items_cohort_mismatch")
-        manifest_path = f"{prep_prefix}/prep/manifest.json"
+        manifest_path = (
+            explicit_prep_manifest_path
+            if explicit_prep_manifest_path and idx_prep == 0
+            else f"{prep_prefix}/prep/manifest.json"
+        )
         if not gcs_store.exists(manifest_path):
             errors.append("stage_items_gcs_missing")
         else:
-            _add_obj(manifest_path, category="prep", counts_as_data=True)
+            _add_obj(manifest_path, category=_prep_category_for(manifest_path), counts_as_data=True)
             manifest_doc = gcs_store.read_json(manifest_path)
             if isinstance(manifest_doc, Mapping):
-                for cid_key in ("cohort_id", "source_cohort_id"):
-                    man_cid = str(manifest_doc.get(cid_key) or "").strip()
-                    if man_cid and man_cid != expected_cohort:
-                        errors.append("stage_items_cohort_mismatch")
+                _check_manifest_cohorts(manifest_doc)
+
+                # 2a. Canonical output_checksums
                 out_checksums = manifest_doc.get("output_checksums")
                 if isinstance(out_checksums, Mapping):
                     for rel_key in sorted(out_checksums.keys()):
-                        _add_obj(str(rel_key), category="prep", counts_as_data=True)
+                        rk = str(rel_key)
+                        _add_obj(rk, category=_prep_category_for(rk), counts_as_data=True)
+
+                # 2b. F2: TimeXer feature source `source_checksums` (category="prep_source", never "prep")
+                source_checksums = manifest_doc.get("source_checksums")
+                if isinstance(source_checksums, Mapping):
+                    for rel_key in sorted(source_checksums.keys()):
+                        _add_obj(str(rel_key), category="prep_source", counts_as_data=True)
+
+                # 2c. F2: `{source_gcs_prefix}/prep/immutable_receipt.json` + its `output_checksums`
+                source_prefix = str(manifest_doc.get("source_gcs_prefix") or "").strip().strip("/")
+                if source_prefix:
+                    if not path_matches_cohort(source_prefix, expected_cohort):
+                        errors.append("stage_items_cohort_mismatch")
+                    receipt_path = f"{source_prefix}/prep/immutable_receipt.json"
+                    _add_obj(receipt_path, category="prep_source", counts_as_data=True)
+                    if gcs_store.exists(receipt_path):
+                        receipt_doc = gcs_store.read_json(receipt_path)
+                        if isinstance(receipt_doc, Mapping):
+                            _check_manifest_cohorts(receipt_doc)
+                            rec_outs = receipt_doc.get("output_checksums")
+                            if isinstance(rec_outs, Mapping):
+                                for rel_key in sorted(rec_outs.keys()):
+                                    _add_obj(str(rel_key), category="prep_source", counts_as_data=True)
+                            fn_path = str(receipt_doc.get("feature_names_path") or "").strip()
+                            if fn_path:
+                                _add_obj(fn_path, category="prep_source", counts_as_data=True)
+
+                # 2d. F2: Prep manifest's own `sequence_gcs_prefix` (if different from request)
+                man_seq_prefix = str(manifest_doc.get("sequence_gcs_prefix") or "").strip().strip("/")
+                if man_seq_prefix and man_seq_prefix not in manifest_seq_prefixes:
+                    manifest_seq_prefixes.append(man_seq_prefix)
+
+                # 2e. F2: Every `*_capture` declaring `capture_manifest_path` + listed parquets (category="capture")
+                for cap_key in sorted(manifest_doc.keys()):
+                    if not isinstance(cap_key, str) or not cap_key.endswith("_capture"):
+                        continue
+                    cap_val = manifest_doc.get(cap_key)
+                    if not isinstance(cap_val, Mapping):
+                        continue
+                    cap_manifest_raw = str(cap_val.get("capture_manifest_path") or "").strip()
+                    if cap_manifest_raw:
+                        _add_obj(cap_manifest_raw, category="capture", counts_as_data=True)
+                        try:
+                            cap_norm = _normalize_rel_gcs_path(cap_manifest_raw)
+                        except ValueError:
+                            cap_norm = ""
+                        if cap_norm:
+                            cap_root = cap_norm.rsplit("/", 1)[0] if "/" in cap_norm else ""
+                            cap_doc: Mapping[str, Any] | None = None
+                            if gcs_store.exists(cap_norm):
+                                loaded_cap = gcs_store.read_json(cap_norm)
+                                if isinstance(loaded_cap, Mapping):
+                                    _check_manifest_cohorts(loaded_cap)
+                                    cap_doc = loaded_cap
+                            for pq_path in _extract_capture_parquet_entries(
+                                cap_doc, cap_val, cap_root, gcs_store
+                            ):
+                                _add_obj(pq_path, category="capture", counts_as_data=True)
+                    breadth_path = str(cap_val.get("breadth_manifest_path") or "").strip()
+                    if breadth_path and gcs_store.exists(breadth_path):
+                        _add_obj(breadth_path, category="capture", counts_as_data=True)
+
         for obj_path in gcs_store.list_paths(f"{prep_prefix}/prep/"):
             if obj_path.endswith("/"):
                 continue
-            _add_obj(obj_path, category="prep", counts_as_data=True)
+            _add_obj(obj_path, category=_prep_category_for(obj_path), counts_as_data=True)
+        if idx_prep == 0 and prep_batch_count > 0:
+            for b_idx in range(prep_batch_count):
+                b_path = f"{prep_prefix}/prep/batch_{b_idx}.npz"
+                _add_obj(b_path, category=_prep_category_for(b_path), counts_as_data=True)
 
-    # 3. Sequence prefixes from top-level request and per-window entries.
+    # 3. Sequence prefixes from top-level request, per-window entries, and prep manifest (F2).
     seq_prefixes: list[str] = []
-    top_seq = str(payload.get("sequence_gcs_prefix") or "").strip().strip("/")
-    if top_seq:
-        seq_prefixes.append(top_seq)
+    if top_seq_prefix:
+        seq_prefixes.append(top_seq_prefix)
     for win in payload.get("windows") or ():
         if isinstance(win, Mapping):
             for key in ("source_sequence_gcs_prefix", "sequence_gcs_prefix"):
                 val = str(win.get(key) or "").strip().strip("/")
                 if val and val not in seq_prefixes:
                     seq_prefixes.append(val)
+    for man_seq_prefix in manifest_seq_prefixes:
+        if man_seq_prefix not in seq_prefixes:
+            seq_prefixes.append(man_seq_prefix)
 
-    for seq_prefix in seq_prefixes:
+    explicit_seq_manifest_path = str(payload.get("sequence_manifest_path") or "").strip().lstrip("/")
+    seq_batch_count = max(0, int(payload.get("sequence_batch_count") or 0))
+
+    for idx_seq, seq_prefix in enumerate(seq_prefixes):
         if not path_matches_cohort(seq_prefix, expected_cohort):
             errors.append("stage_items_cohort_mismatch")
-        seq_manifest_path = f"{seq_prefix}/prep/sequence_manifest.json"
+        seq_manifest_path = (
+            explicit_seq_manifest_path
+            if explicit_seq_manifest_path and idx_seq == 0
+            else f"{seq_prefix}/prep/sequence_manifest.json"
+        )
         if not gcs_store.exists(seq_manifest_path):
             errors.append("stage_items_gcs_missing")
         else:
-            _add_obj(seq_manifest_path, category="sequence", counts_as_data=True)
+            _add_obj(seq_manifest_path, category=_seq_category_for(seq_manifest_path), counts_as_data=True)
             seq_doc = gcs_store.read_json(seq_manifest_path)
             if isinstance(seq_doc, Mapping):
-                for cid_key in ("cohort_id", "source_cohort_id"):
-                    seq_cid = str(seq_doc.get(cid_key) or "").strip()
-                    if seq_cid and seq_cid != expected_cohort:
-                        errors.append("stage_items_cohort_mismatch")
+                _check_manifest_cohorts(seq_doc)
+                seq_outs = seq_doc.get("output_checksums")
+                if isinstance(seq_outs, Mapping):
+                    for rel_key in sorted(seq_outs.keys()):
+                        rk = str(rel_key)
+                        _add_obj(rk, category=_seq_category_for(rk), counts_as_data=True)
         for obj_path in gcs_store.list_paths(f"{seq_prefix}/prep/"):
             if obj_path.endswith("/"):
                 continue
-            _add_obj(obj_path, category="sequence", counts_as_data=True)
+            _add_obj(obj_path, category=_seq_category_for(obj_path), counts_as_data=True)
+        if seq_batch_count > 0:
+            for b_idx in range(seq_batch_count):
+                b_path = f"{seq_prefix}/prep/batch_{b_idx}.npz"
+                _add_obj(b_path, category=_seq_category_for(b_path), counts_as_data=True)
 
     # 4. Optional explicit auxiliary paths in request payload.
     for opt_key, cat in (("feature_pool_path", "config"), ("resume_manifest_path", "resume")):
@@ -471,12 +732,14 @@ class C3AdapterConfig:
     keychain_service: str = DEFAULT_KEYCHAIN_SERVICE
     bucket_keychain_account: str = DEFAULT_BUCKET_NAME_ACCOUNT
     keychain_path: Path | None = None
+    secrets_config_path: Path | None = None
     expected_user: str | None = None
     forbidden_users: tuple[str, ...] = ()
     enforce_isolation: bool = False
     state_path: Path | None = None
     config_path: Path | None = None
     python_bin: str = sys.executable
+    gh_bin: str = "gh"
     colab_bin: str = "colab"
     worker_module: str = "scripts.r33_colab.poller.c3_worker"
     worker_stale_timeout_seconds: float = DEFAULT_WORKER_STALE_TIMEOUT_SECONDS
@@ -594,7 +857,7 @@ class DetachedC3RunnerAdapter:
         return resolved or self._config.colab_bin
 
     def preflight_errors(self, request: ExternalRequest | None = None) -> list[str]:
-        """Validate C3 config, colab CLI, F2 stage list, and F4 user isolation BEFORE TOTP."""
+        """Validate C3 config, colab CLI, F1 runner lock, F2 stage list, and F3/F4 isolation BEFORE TOTP."""
         req_sha = ""
         if request is not None and isinstance(request.payload, Mapping):
             req_sha = str(request.payload.get("producer_source_sha") or "").strip()
@@ -605,6 +868,9 @@ class DetachedC3RunnerAdapter:
             which_fn=self._which_fn,
             home_dir=self._home_dir,
         )
+        # F1: Probe C3's exclusive runner lock BEFORE verifying/consuming Wei's TOTP.
+        if is_runner_lock_held(self._config.runs_root):
+            errors.append("runner_busy")
         if request is not None:
             _, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
             errors.extend(stage_errs)
@@ -624,6 +890,13 @@ class DetachedC3RunnerAdapter:
                     runs_root=self._config.runs_root,
                     repo_root=self._config.repo_root,
                     config_path=self._config.config_path,
+                    secrets_config_path=self._config.secrets_config_path,
+                    check_executables=bool(self._config.enforce_isolation),
+                    python_executable=self._config.python_bin,
+                    gh_bin=self._config.gh_bin,
+                    colab_bin=self._config.colab_bin,
+                    home_dir=self._home_dir,
+                    which_fn=self._which_fn,
                 )
             )
         return list(dict.fromkeys(errors))
@@ -835,7 +1108,7 @@ class DetachedC3RunnerAdapter:
         session_id: str,
         request: ExternalRequest,
     ) -> Path:
-        """Download planned GCS inputs to FireCuda, compute Mac SHA-256, and write 0600 manifest (F2)."""
+        """Stream-download planned GCS inputs to FireCuda, compute SHA-256, and write 0600 manifest (F2/S1)."""
         planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
         if stage_errs:
             raise RuntimeError(f"stage_preflight_failed:{','.join(stage_errs)}")
@@ -847,14 +1120,10 @@ class DetachedC3RunnerAdapter:
         except OSError:
             pass
 
-        cached_bytes: dict[str, bytes] = {}
+        download_to_path_fn = getattr(self._gcs_store, "download_to_path", None)
+        staged_by_gcs: dict[str, tuple[Path, str]] = {}
         manifest_items: list[dict[str, Any]] = []
         for obj in planned:
-            if obj.gcs_path not in cached_bytes:
-                cached_bytes[obj.gcs_path] = self._read_gcs_object_bytes(obj.gcs_path)
-            raw_bytes = cached_bytes[obj.gcs_path]
-            digest = hashlib.sha256(raw_bytes).hexdigest()
-
             dest_path = (inputs_root / obj.rel_path).resolve()
             if not dest_path.is_relative_to(inputs_root):
                 raise ValueError(f"stage_path_traversal_rejected:{obj.rel_path}")
@@ -868,10 +1137,39 @@ class DetachedC3RunnerAdapter:
             tmp_path = Path(tmp_name)
             try:
                 os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                if obj.gcs_path in staged_by_gcs:
+                    src_path, digest = staged_by_gcs[obj.gcs_path]
+                    with os.fdopen(fd, "wb") as dst_handle, src_path.open("rb") as src_handle:
+                        while True:
+                            chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            dst_handle.write(chunk)
+                        dst_handle.flush()
+                        os.fsync(dst_handle.fileno())
+                elif callable(download_to_path_fn):
+                    os.close(fd)
+                    ok = bool(download_to_path_fn(obj.gcs_path, tmp_path))
+                    if not ok:
+                        raise FileNotFoundError(f"stage_gcs_object_missing:{obj.gcs_path}")
+                    os.chmod(tmp_path, 0o600)
+                    hasher = hashlib.sha256()
+                    with tmp_path.open("rb") as read_handle:
+                        while True:
+                            chunk = read_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                        os.fsync(read_handle.fileno())
+                    digest = hasher.hexdigest()
+                else:
+                    raw_bytes = self._read_gcs_object_bytes(obj.gcs_path)
+                    digest = hashlib.sha256(raw_bytes).hexdigest()
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(raw_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    del raw_bytes
                 os.replace(tmp_path, dest_path)
                 os.chmod(dest_path, 0o600)
             except Exception:
@@ -879,6 +1177,7 @@ class DetachedC3RunnerAdapter:
                     tmp_path.unlink(missing_ok=True)
                 raise
 
+            staged_by_gcs.setdefault(obj.gcs_path, (dest_path, digest))
             manifest_items.append(
                 {
                     "rel_path": obj.rel_path,
@@ -972,6 +1271,11 @@ class DetachedC3RunnerAdapter:
                 if self._config.keychain_path is not None
                 else None
             ),
+            "secrets_config_path": (
+                str(self._config.secrets_config_path)
+                if self._config.secrets_config_path is not None
+                else None
+            ),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),
             "c3_grant": c3_grant,
@@ -989,6 +1293,7 @@ class DetachedC3RunnerAdapter:
         request: ExternalRequest,
         run_json: Mapping[str, Any],
         reconnect_attempts: int = 1,
+        prior_reconnect_attempts: int | None = None,
     ) -> dict[str, Any]:
         """Build a grant-free reconnect job spec aligned with immutable C3 ``run.json`` (F2/S4)."""
         prior_spec = self._read_status_file(self._job_spec_path(request.run_key, session_id)) or {}
@@ -1022,12 +1327,18 @@ class DetachedC3RunnerAdapter:
         models_hint = prior_spec.get("request_models_hint")
         if not isinstance(models_hint, dict) or not models_hint:
             models_hint = _extract_request_models_hint(request)
+        eff_prior_attempts = (
+            int(prior_reconnect_attempts)
+            if prior_reconnect_attempts is not None
+            else max(0, int(reconnect_attempts) - 1)
+        )
         return {
             "schema_version": ADAPTER_JOB_SPEC_SCHEMA_VERSION,
             "mode": "reconnect",
             "session_id": session_id,
             "active_session_name": active_session_name,
             "reconnect_attempts": int(reconnect_attempts),
+            "prior_reconnect_attempts": eff_prior_attempts,
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
             "request_kind": str(run_json.get("run_mode") or request.request_kind),
@@ -1049,6 +1360,11 @@ class DetachedC3RunnerAdapter:
                 str(self._config.keychain_path)
                 if self._config.keychain_path is not None
                 else prior_spec.get("keychain_path")
+            ),
+            "secrets_config_path": (
+                str(self._config.secrets_config_path)
+                if self._config.secrets_config_path is not None
+                else prior_spec.get("secrets_config_path")
             ),
             "colab_bin": self._resolved_colab_bin(),
             "worker_heartbeat_interval_seconds": float(self._config.worker_heartbeat_interval_seconds),
@@ -1165,6 +1481,7 @@ class DetachedC3RunnerAdapter:
         current_status: Mapping[str, Any],
         alive_reason: str,
         cu_used: float | None,
+        count_attempt: bool = True,
     ) -> RunnerStatus | None:
         """Spawn a detached C3 ``reconnect()`` worker if C3 state holds a live ``active_session`` (F2)."""
         from .poller import RunnerStatus
@@ -1185,8 +1502,9 @@ class DetachedC3RunnerAdapter:
             return None
 
         prev_attempts = int(current_status.get("reconnect_attempts") or 0)
-        if prev_attempts >= int(self._config.max_reconnect_attempts):
+        if count_attempt and prev_attempts >= int(self._config.max_reconnect_attempts):
             return None
+        next_attempts = prev_attempts + 1 if count_attempt else prev_attempts
 
         session_dir = self._session_dir(request.run_key, session_id)
         session_dir.mkdir(parents=True, exist_ok=True)
@@ -1199,7 +1517,8 @@ class DetachedC3RunnerAdapter:
             active_session_name=active_session_name,
             request=request,
             run_json=c3_run_json,
-            reconnect_attempts=prev_attempts + 1,
+            reconnect_attempts=next_attempts,
+            prior_reconnect_attempts=prev_attempts,
         )
         atomic_write_json_0600(reconnect_spec_path, reconnect_spec)
 
@@ -1226,7 +1545,7 @@ class DetachedC3RunnerAdapter:
                 "pid": pid_int,
                 "pid_started_at": pid_started_at,
                 "worker_heartbeat_at": now_iso,
-                "reconnect_attempts": prev_attempts + 1,
+                "reconnect_attempts": next_attempts,
                 "alerts": list(current_status.get("alerts") or []),
                 "cu_used": cu_used,
                 "detail": detail,
@@ -1332,6 +1651,30 @@ class DetachedC3RunnerAdapter:
                     alerts=alerts,
                 )
             alive_reason = refreshed_reason
+
+        # F1 (CR r4): When a reconnect worker deferred because C3's exclusive runner lock was
+        # held (`c3_status == "runner_busy"`) and has already exited, do NOT count this as a
+        # reconnect failure and do NOT mark `interrupted`. Keep `running` while the lock is held,
+        # and retry reconnect once the lock is released without incrementing `reconnect_attempts`.
+        if str(data.get("c3_status") or "").strip().lower() == "runner_busy":
+            if is_runner_lock_held(self._config.runs_root):
+                return RunnerStatus(
+                    session_id=session_id,
+                    status="running",
+                    detail="runner_busy_waiting_for_lock",
+                    cu_used=cu_used,
+                    alerts=alerts,
+                )
+            reconnected_busy = self._try_spawn_reconnect_worker(
+                session_id=session_id,
+                request=request,
+                current_status=data,
+                alive_reason="runner_busy_retry",
+                cu_used=cu_used,
+                count_attempt=False,
+            )
+            if reconnected_busy is not None:
+                return reconnected_busy
 
         # F1 (CR r3): When the old worker PID is still alive with a stale heartbeat (>15m),
         # NEVER spawn a second parallel C3 monitor (or ask Wei for resume) before terminating

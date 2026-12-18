@@ -36,6 +36,7 @@ from .conftest import (
     build_full_fit_outbox_fixture,
     build_oof_outbox_fixture,
     make_exec_meta,
+    make_valid_extratrees_npz_bytes,
     make_valid_pt_bytes,
 )
 
@@ -731,3 +732,58 @@ def test_r5d_publisher_fails_closed_when_manifest_missing_or_invalid_producer(tm
         publish_verified_outbox(dataclasses.replace(verified, execution_receipt=stale_receipt), bucket=bucket, upload=True)
     assert exc_rcpt.value.code == "execution_receipt_manifest_checksum_mismatch"
     assert bucket.write_calls == []
+
+
+# N2 (CR r5) / M15: upload-time TOCTOU sha256 check rejects format-valid replacement after verification!
+def test_n2_publisher_rejects_upload_time_toctou_valid_npz_replacement_m15(tmp_path: Path):
+    fx = build_oof_outbox_fixture(tmp_path)
+    verified = _verify_oof(fx)
+
+    # Locate the very first file-backed item in upload order so failure occurs before ANY GCS write.
+    _, plan = build_publish_plan(verified)
+    first_file_item = next(item for item in plan if item.inline_bytes is None and item.local_path is not None)
+    assert first_file_item.rel_path.endswith(".npz")
+    assert first_file_item.local_path is not None
+
+    # Swap disk file AFTER verification with a completely format-valid .npz (passes M7 gate, different sha256).
+    swapped_npz = make_valid_extratrees_npz_bytes("TOCTOU_Swapped", "v2")
+    assert sha256_bytes(swapped_npz) != first_file_item.sha256
+    first_file_item.local_path.write_bytes(swapped_npz)
+
+    bucket = FakeGcsBucket()
+    with pytest.raises(VerificationError) as exc_info:
+        publish_verified_outbox(verified, bucket=bucket, upload=True)
+    assert exc_info.value.code == "publish_local_file_mutated"
+    assert exc_info.value.details["rel_path"] == first_file_item.rel_path
+    assert bucket.write_calls == []
+    assert bucket.store == {}
+
+
+# S8 (CR r5): contract test ensuring common.normalize_producer_runtime agrees with C6 _normalize_producer.
+def test_s8_normalize_producer_runtime_agrees_with_c6_monthly_lifecycle():
+    from services.r33_monthly_lifecycle import _normalize_producer
+
+    representative_tokens = [
+        None,
+        "",
+        "   ",
+        "colab",
+        "COLAB",
+        "colab-l4-py311",
+        "colab_a100",
+        "colab:t4",
+        "  CoLaB-T4  ",
+        "modal",
+        "MODAL",
+        "modal-l4-py311",
+        "modal_h100",
+        "modal:cpu",
+        "local",
+        "colab2",
+        "modal2",
+        "custom-runtime",
+        123,
+        ["colab"],
+    ]
+    for token in representative_tokens:
+        assert normalize_producer_runtime(token) == _normalize_producer(token), f"Mismatch on token={token!r}"

@@ -21,6 +21,7 @@ import io
 import json
 import os
 import pickle
+import struct
 import zipfile
 from pathlib import Path
 
@@ -29,7 +30,10 @@ import pytest
 
 from scripts.r33_colab.verify_publish import artifact_gate as artifact_gate_mod
 from scripts.r33_colab.verify_publish.artifact_gate import (
+    ALLOWED_NF_MODEL_CLASS_NAMES,
+    NF_SAFETENSORS_FORMAT_VERSION,
     _TORCH_EXACT_SAFE_GLOBALS,
+    _extract_eocd_cd_bounds,
     inspect_npz_headers,
     is_allowed_torch_global,
     load_oof_npz,
@@ -385,6 +389,278 @@ def test_m7_rejects_pickle_prefix_zip_polyglots_f3(tmp_path: Path):
     with pytest.raises(VerificationError) as exc_spoof:
         validate_pt_archive(spoofed_prefix_pt, label="spoofed_magic.pt")
     assert exc_spoof.value.code == "artifact_zip_prefixed_data"
+
+
+def _append_zip_entries_after_prefix(prefix: bytes, valid_zip_bytes: bytes) -> bytes:
+    """Append all entries from `valid_zip_bytes` after `prefix` using ZipFile(mode='a') (absolute offsets, EOCD gap=0)."""
+    buf = io.BytesIO(prefix)
+    buf.seek(0, io.SEEK_END)
+    with zipfile.ZipFile(io.BytesIO(valid_zip_bytes), "r") as src:
+        with zipfile.ZipFile(buf, "a", compression=zipfile.ZIP_DEFLATED) as dst:
+            for info in src.infolist():
+                dst.writestr(info.filename, src.read(info))
+    return buf.getvalue()
+
+
+def _build_m01_only_zip(valid_zip_bytes: bytes, *, bogus_member_name: str) -> bytes:
+    """Build a polyglot zip caught ONLY by F3 Layer 1 (offset-0 PK\\x03\\x04 magic check).
+
+    - Offset 0 holds a pickle payload (fails Layer 1).
+    - Real archive members are appended via ZipFile(mode='a') so EOCD gap == 0 (bypasses Layer 3).
+    - A bogus Central Directory entry with `header_offset == 0` makes `min(header_offset) == 0`
+      (bypasses Layer 2).
+    """
+    evil_prefix = pickle.dumps(_EvilPolyglotPayload(), protocol=4)
+    assert not evil_prefix.startswith(b"PK\x03\x04")
+    raw = _append_zip_entries_after_prefix(evil_prefix, valid_zip_bytes)
+
+    eocd_pos = raw.rfind(b"PK\x05\x06")
+    assert eocd_pos > 0
+    sig, disk_no, cd_disk, n_disk, n_total, cd_size, cd_offset, comment_len = struct.unpack_from(
+        "<4sHHHHIIH", raw, eocd_pos
+    )
+    assert cd_offset == eocd_pos - cd_size
+
+    bogus_name_bytes = bogus_member_name.encode("utf-8")
+    bogus_cd_entry = (
+        struct.pack(
+            "<4sHHHHHHIIIHHHHHII",
+            b"PK\x01\x02",
+            20,  # version_made_by
+            20,  # version_needed
+            0,   # flag_bits
+            0,   # compress_type (STORED)
+            0,   # mod_time
+            0,   # mod_date
+            0,   # crc32
+            0,   # compress_size
+            0,   # file_size
+            len(bogus_name_bytes),
+            0,   # extra_len
+            0,   # comment_len
+            0,   # disk_start
+            0,   # internal_attr
+            0,   # external_attr
+            0,   # local_header_offset == 0 -> bypasses Layer 2 min(header_offset) check
+        )
+        + bogus_name_bytes
+    )
+    new_eocd = (
+        struct.pack(
+            "<4sHHHHIIH",
+            sig,
+            disk_no,
+            cd_disk,
+            n_disk + 1,
+            n_total + 1,
+            cd_size + len(bogus_cd_entry),
+            cd_offset,
+            comment_len,
+        )
+        + raw[eocd_pos + 22 :]
+    )
+    return raw[:eocd_pos] + bogus_cd_entry + new_eocd
+
+
+def _build_m02_only_zip(valid_zip_bytes: bytes) -> bytes:
+    """Build a prefixed zip caught ONLY by F3 Layer 2 (`min(header_offset) == 0`).
+
+    - Offset 0 starts with spoofed `PK\\x03\\x04JUNK_PADDING` (16 bytes -> bypasses Layer 1).
+    - Real archive members are appended via ZipFile(mode='a') so EOCD gap == 0 (bypasses Layer 3),
+      while `min(header_offset) == 16 > 0` (triggers Layer 2).
+    """
+    fake_magic_prefix = b"PK\x03\x04JUNK_PADDING"
+    assert len(fake_magic_prefix) == 16
+    return _append_zip_entries_after_prefix(fake_magic_prefix, valid_zip_bytes)
+
+
+def _build_m03_only_zip(valid_zip_bytes: bytes, *, shift: int = 16) -> bytes:
+    """Build a tampered-EOCD zip caught ONLY by F3 Layer 3 (EOCD central directory gap check).
+
+    Uses a negative zipfile `concat = actual_cd_offset - declared_cd_offset = -shift` while
+    shifting every CD entry's `local_header_offset` by `+shift` so Python's `zipfile.ZipFile`
+    computes `info.header_offset = (real_offset + shift) - shift == real_offset`:
+    - Offset 0 is `PK\\x03\\x04` (bypasses Layer 1).
+    - `min(info.header_offset) == 0` and every member remains readable (bypasses Layer 2).
+    - EOCD `declared_cd_offset == actual_cd_offset + shift != actual_cd_offset` (triggers Layer 3).
+    """
+    raw = bytearray(valid_zip_bytes)
+    eocd_pos = raw.rfind(b"PK\x05\x06")
+    assert eocd_pos > 0
+    _, _, _, _, _, cd_size, cd_offset, _ = struct.unpack_from("<4sHHHHIIH", raw, eocd_pos)
+    assert cd_offset == eocd_pos - cd_size
+
+    pos = cd_offset
+    while pos < eocd_pos:
+        assert raw[pos : pos + 4] == b"PK\x01\x02"
+        fname_len, extra_len, cmt_len = struct.unpack_from("<HHH", raw, pos + 28)
+        (lh_off,) = struct.unpack_from("<I", raw, pos + 42)
+        struct.pack_into("<I", raw, pos + 42, lh_off + shift)
+        pos += 46 + fname_len + extra_len + cmt_len
+    assert pos == eocd_pos
+
+    struct.pack_into("<I", raw, eocd_pos + 16, cd_offset + shift)
+    return bytes(raw)
+
+
+def test_m7_f3_layer1_magic_isolation_m01():
+    """N1 / M01 isolation: only Layer 1 (`raw[:4] == PK\\x03\\x04`) rejects these .pt and NF .zip fixtures."""
+    pt_m01 = _build_m01_only_zip(make_valid_pt_bytes(protocol=2), bogus_member_name="archive/.data/bogus_entry")
+    nf_m01 = _build_m01_only_zip(
+        make_valid_nf_zip_safetensors_bytes("PatchTST", "v1"),
+        bogus_member_name="models/0/bogus.json",
+    )
+
+    for raw, validator, label in [
+        (pt_m01, validate_pt_archive, "m01_isolated.pt"),
+        (nf_m01, validate_nf_zip_archive, "m01_isolated_nf.zip"),
+    ]:
+        # Preconditions proving Layers 2 & 3 do NOT trigger on this fixture.
+        assert raw[:4] != b"PK\x03\x04"
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            assert min(info.header_offset for info in zf.infolist()) == 0
+            bounds = _extract_eocd_cd_bounds(raw)
+            assert bounds is not None
+            declared, actual, _ = bounds
+            assert declared == actual == zf.start_dir
+            assert raw[declared : declared + 4] == b"PK\x01\x02"
+
+        with pytest.raises(VerificationError) as exc_info:
+            validator(raw, label=label)
+        assert exc_info.value.code == "artifact_zip_prefixed_data"
+
+
+def test_m7_f3_layer2_min_header_offset_isolation_m02():
+    """N1 / M02 isolation: only Layer 2 (`min(header_offset) == 0`) rejects these .pt and NF .zip fixtures."""
+    pt_m02 = _build_m02_only_zip(make_valid_pt_bytes(protocol=2))
+    nf_m02 = _build_m02_only_zip(make_valid_nf_zip_safetensors_bytes("PatchTST", "v1"))
+
+    for raw, validator, label in [
+        (pt_m02, validate_pt_archive, "m02_isolated.pt"),
+        (nf_m02, validate_nf_zip_archive, "m02_isolated_nf.zip"),
+    ]:
+        # Preconditions proving Layers 1 & 3 do NOT trigger on this fixture.
+        assert raw[:4] == b"PK\x03\x04"
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            assert min(info.header_offset for info in zf.infolist()) == 16
+            bounds = _extract_eocd_cd_bounds(raw)
+            assert bounds is not None
+            declared, actual, _ = bounds
+            assert declared == actual == zf.start_dir
+            assert raw[declared : declared + 4] == b"PK\x01\x02"
+
+        with pytest.raises(VerificationError) as exc_info:
+            validator(raw, label=label)
+        assert exc_info.value.code == "artifact_zip_prefixed_data"
+
+
+def test_m7_f3_layer3_eocd_cd_gap_isolation_m03():
+    """N1 / M03 isolation: only Layer 3 (EOCD declared vs actual CD offset) rejects tampered-EOCD archives.
+
+    Standard prepended archives are also caught by Layers 1+2, whereas a tampered EOCD with
+    negative `concat` and compensated CD local header offsets passes Layers 1+2 while keeping
+    all members readable via `zipfile.ZipFile`—only Layer 3 blocks it.
+    """
+    shift = 16
+    pt_m03 = _build_m03_only_zip(make_valid_pt_bytes(protocol=2), shift=shift)
+    nf_m03 = _build_m03_only_zip(make_valid_nf_zip_safetensors_bytes("PatchTST", "v1"), shift=shift)
+
+    for raw, validator, label in [
+        (pt_m03, validate_pt_archive, "m03_isolated.pt"),
+        (nf_m03, validate_nf_zip_archive, "m03_isolated_nf.zip"),
+    ]:
+        # Preconditions proving Layers 1 & 2 do NOT trigger while _extract_eocd_cd_bounds reports mismatch.
+        assert raw[:4] == b"PK\x03\x04"
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            assert min(info.header_offset for info in zf.infolist()) == 0
+            bounds = _extract_eocd_cd_bounds(raw)
+            assert bounds is not None
+            declared, actual, cd_size = bounds
+            assert cd_size > 0
+            assert declared == actual + shift
+            assert declared != actual
+            assert zf.start_dir == actual
+
+        with pytest.raises(VerificationError) as exc_info:
+            validator(raw, label=label)
+        assert exc_info.value.code == "artifact_zip_prefixed_data"
+
+
+def test_m7_nf_zip_rejects_disallowed_model_class_s7_m05():
+    """S7 / M05: NF nf-safetensors-v1 archive with unsupported model_class in manifest is rejected."""
+    base_nf = make_valid_nf_zip_safetensors_bytes("PatchTST", "v1")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base_nf), "r") as src, zipfile.ZipFile(buf, "w") as dst:
+        for info in src.infolist():
+            if info.filename == "manifest.json":
+                manifest = json.loads(src.read(info).decode("utf-8"))
+                manifest["models"][0]["model_class"] = "nhits"
+                dst.writestr(info.filename, json.dumps(manifest, sort_keys=True))
+            else:
+                dst.writestr(info.filename, src.read(info))
+
+    with pytest.raises(VerificationError) as exc_info:
+        validate_nf_zip_archive(buf.getvalue(), label="nf_disallowed_model_class.zip")
+    assert exc_info.value.code == "artifact_nf_zip_unsupported_model_class"
+    assert exc_info.value.details["model_class"] == "nhits"
+
+
+@pytest.mark.parametrize(
+    "orphan_name,orphan_bytes",
+    [
+        ("models/99/orphan.json", json.dumps({"extra": True}).encode("utf-8")),
+        ("models/99/orphan.safetensors", make_valid_safetensors_bytes("orphan_weight")),
+    ],
+)
+def test_m7_nf_zip_rejects_orphan_json_and_safetensors_members_s7_m06(
+    orphan_name: str,
+    orphan_bytes: bytes,
+):
+    """S7 / M06: Undeclared orphan .json / .safetensors member inside NF nf-safetensors-v1 zip is rejected."""
+    base_nf = make_valid_nf_zip_safetensors_bytes("PatchTST", "v1")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base_nf), "r") as src, zipfile.ZipFile(buf, "w") as dst:
+        for info in src.infolist():
+            dst.writestr(info.filename, src.read(info))
+        dst.writestr(orphan_name, orphan_bytes)
+
+    with pytest.raises(VerificationError) as exc_info:
+        validate_nf_zip_archive(buf.getvalue(), label=f"nf_orphan_{Path(orphan_name).name}.zip")
+    assert exc_info.value.code == "artifact_nf_zip_disallowed_member"
+    assert orphan_name in exc_info.value.details["orphan_members"]
+
+
+def test_s8_allowed_nf_model_classes_match_canonical_nf_artifact_safe():
+    """S8 contract: artifact_gate NF model class whitelist & version stay aligned with ml-service/app/nf_artifact_safe.py."""
+    repo_root = Path(__file__).resolve().parents[4]
+    nf_safe_path = repo_root / "ml-service" / "app" / "nf_artifact_safe.py"
+    assert nf_safe_path.is_file()
+
+    # Load canonical pure-Python constants without requiring torch/neuralforecast (0 skips in controller venv).
+    spec = importlib.util.spec_from_file_location("_canonical_nf_artifact_safe", nf_safe_path)
+    assert spec is not None and spec.loader is not None
+    nf_safe_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nf_safe_mod)
+
+    assert ALLOWED_NF_MODEL_CLASS_NAMES == nf_safe_mod.ALLOWED_NF_MODEL_CLASS_NAMES
+    assert NF_SAFETENSORS_FORMAT_VERSION == nf_safe_mod.NF_SAFETENSORS_FORMAT_VERSION
+
+    # Also verify `_load_model_class_registry` dict keys statically (controller venv) and live (when neuralforecast is present).
+    tree = ast.parse(nf_safe_path.read_text(encoding="utf-8"))
+    registry_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_model_class_registry"
+    )
+    ret_node = next(node for node in registry_fn.body if isinstance(node, ast.Return))
+    assert isinstance(ret_node.value, ast.Dict)
+    static_registry_keys = frozenset(
+        key.value for key in ret_node.value.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    )
+    assert ALLOWED_NF_MODEL_CLASS_NAMES == static_registry_keys
+
+    if importlib.util.find_spec("neuralforecast") is not None:
+        assert ALLOWED_NF_MODEL_CLASS_NAMES == frozenset(nf_safe_mod._load_model_class_registry().keys())
 
 
 def test_m7_txt_gate_requires_tree_first_line_s5(tmp_path: Path):

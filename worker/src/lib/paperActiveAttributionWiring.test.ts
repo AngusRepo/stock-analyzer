@@ -71,7 +71,7 @@ const pendingBuy: PendingBuy = {
   assert(events.length === 1, 'one pending buy should produce one attribution event')
   assert(events[0].tradeDate === '2026-05-17', 'trade date should be preserved')
   assert(events[0].symbol === '2330', 'symbol should be preserved')
-  assert(events[0].decision === 'pending_buy:APPROVE', 'decision should preserve debate verdict')
+  assert(events[0].decision === 'pending_buy:BUY', 'decision should use signal without retired debate verdict')
   assert(events[0].paperLane === 'paper_active_baseline', 'baseline pending buys should not masquerade as challenger')
   assert(events[0].candidateSource === 'morning_setup_pending_buy', 'candidate source should be explicit')
   assert(events[0].baselineScore === 0.76, 'baseline score should use composite score first')

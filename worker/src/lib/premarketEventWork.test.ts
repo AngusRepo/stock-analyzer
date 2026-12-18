@@ -15,26 +15,25 @@ function fixture() {
     getTradingConfig:async()=>({l4Distribution:true} as any),
     readL4PortfolioPlan:async()=>plan as any,
     loadPendingBuySnapshot:async()=>state,
-    reconcilePendingBuyDebates:async()=>{calls.push('debate');state.pendingBuys.forEach((x:any)=>{x.debate_verdict='APPROVE';x.debate_status='done'});return 'status=success'},
     flushL4Replans:async()=>{calls.push('replan');if(switchPlan)plan={...plan,plan_id:newId};return delivered},
-    setupMorningPendingBuys:async()=>{calls.push('rebuild');state={meta:{status:'ready',run_id:2},pendingBuys:[{symbol:'3311',watch_points:[`l4_plan:${newId}`],debate_verdict:'PENDING',debate_status:'pending'}]}},
+    setupMorningPendingBuys:async()=>{calls.push('rebuild');state={meta:{status:'ready',run_id:2},pendingBuys:[{symbol:'3311',watch_points:[`l4_plan:${newId}`],debate_verdict:'SKIPPED',debate_status:'skipped'}]}},
   })
   return {work,calls,input:{context_hash:'frozen',signal_date:'2026-09-30'} as PremarketPayload,
     setDelivered:(v:boolean)=>{delivered=v},setSwitch:(v:boolean)=>{switchPlan=v},setState:(v:any)=>{state=v},setIdentity:(v:string)=>{identity=v},settled:()=>settled}
 }
 const guard=async()=>{}
-test('setup immediately hands off; replan new candidates are debated before final readiness',async()=>{
+test('setup immediately hands off; non-owner path completes setup -> replan:0 -> publish:0 in one pass without debate',async()=>{
  const f=fixture();let stage:PremarketStage|null='setup',input=f.input
  const ran:PremarketStage[]=[]
  while(stage){ran.push(stage);const result=await f.work(stage,input,guard);stage=result.next;input=result.receipt}
- assert.deepEqual(ran,['setup','debate:0','replan:0','publish:0','debate:1','replan:1','publish:1'])
- assert.deepEqual(f.calls,['warmup','setup','debate','replan','rebuild','debate','replan'])
+ assert.deepEqual(ran,['setup','replan:0','publish:0'])
+ assert.deepEqual(f.calls,['warmup','setup','replan','rebuild'])
  assert.equal(input.ready,true);assert.deepEqual(input.symbols,['3311']);assert.equal(input.plan_id,newId);assert.equal(f.settled(),1)
 })
 test('unchanged plan publishes without replacing the pending batch',async()=>{
  const f=fixture();f.setSwitch(false)
- const d=await f.work('debate:0',f.input,guard);await f.work('replan:0',d.receipt,guard)
- assert.equal((await f.work('publish:0',d.receipt,guard)).receipt.ready,true);assert.ok(!f.calls.includes('rebuild'))
+ const r=await f.work('replan:0',f.input,guard)
+ assert.equal((await f.work('publish:0',r.receipt,guard)).receipt.ready,true);assert.ok(!f.calls.includes('rebuild'))
 })
 test('undelivered L4 and changed evidence cannot publish readiness',async()=>{
  const f=fixture();f.setDelivered(false)
@@ -42,11 +41,12 @@ test('undelivered L4 and changed evidence cannot publish readiness',async()=>{
  f.setIdentity('different');await assert.rejects(f.work('setup',f.input,guard),/context_changed/)
  assert.deepEqual(f.calls,['replan'])
 })
-test('missing run is not ready; bounded review rejects endless new candidates',async()=>{
+test('missing run is not ready; legacy pending items never trigger review_rounds_exhausted',async()=>{
  const f=fixture();f.setState({meta:undefined,pendingBuys:[]})
  await assert.rejects(f.work('publish:0',{...f.input,debated_plan_id:oldId},guard),/pending_publication/)
- const g=fixture();await g.work('replan:2',g.input,guard)
- await assert.rejects(g.work('publish:2',g.input,guard),/review_rounds_exhausted/)
+ const g=fixture();const r=await g.work('replan:2',g.input,guard)
+ const published=await g.work('publish:2',r.receipt,guard)
+ assert.equal(published.next,null);assert.equal(published.receipt.ready,true)
 })
 test('explicit empty outcome is preserved for an unchanged plan',async()=>{
  const f=fixture();f.setState({meta:{status:'empty',run_id:1},pendingBuys:[]})
@@ -183,11 +183,9 @@ test('a failed odd-lot prewarm (503 or throw) never fails market-health and reco
  } finally {console.warn=originalWarn}
 })
 test('daily-plan owner publish ends without debate and absorbs in-flight debate stages',async()=>{
- let debateCalls=0
  const finalizeReceipt={context_hash:'frozen',signal_date:'2026-09-30',ready:true,pending_status:'ready',plan_id:newId,review_checksum:'sha256:test',pending_run_id:1,symbols:['2330']}
  const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
   finalizeSinglePlan:async()=>finalizeReceipt,
-  reconcilePendingBuyDebates:async()=>{debateCalls++;return 'status=success'},
  })
  const published=await work('publish:0',{context_hash:'frozen',signal_date:'2026-09-30'} as PremarketPayload,guard)
  assert.equal(published.next,null)
@@ -196,5 +194,4 @@ test('daily-plan owner publish ends without debate and absorbs in-flight debate 
  assert.equal(absorbed.next,null)
  assert.equal(absorbed.receipt.advisory_debate,'retired')
  assert.equal(absorbed.receipt.plan_id,newId)
- assert.equal(debateCalls,0)
 })

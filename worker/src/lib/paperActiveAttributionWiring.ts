@@ -47,21 +47,18 @@ export function buildPendingBuyPaperAttributionEvents(
 ): PaperDecisionAttributionInput[] {
   return pendingBuys
     .filter((item) => typeof item.symbol === 'string' && item.symbol.trim().length > 0)
-    .map((item) => {
-      const verdict = item.debate_verdict || item.signal || 'unknown'
-      return {
-        tradeDate: context.tradeDate,
-        symbol: item.symbol,
-        decision: `pending_buy:${verdict}`,
-        paperLane: context.paperLane ?? 'paper_active_baseline',
-        candidateSource: context.candidateSource ?? 'morning_setup_pending_buy',
-        baselineScore: firstFinite(item.score, item.confidence),
-        challengerScore: null,
-        featureSetVersion: context.featureSetVersion ?? null,
-        regimeVersion: context.regimeVersion ?? null,
-        evidenceSources: buildEvidenceSources(item, context),
-      }
-    })
+    .map((item) => ({
+      tradeDate: context.tradeDate,
+      symbol: item.symbol,
+      decision: `pending_buy:${item.signal || 'unknown'}`,
+      paperLane: context.paperLane ?? 'paper_active_baseline',
+      candidateSource: context.candidateSource ?? 'morning_setup_pending_buy',
+      baselineScore: firstFinite(item.score, item.confidence),
+      challengerScore: null,
+      featureSetVersion: context.featureSetVersion ?? null,
+      regimeVersion: context.regimeVersion ?? null,
+      evidenceSources: buildEvidenceSources(item, context),
+    }))
 }
 
 export async function recordPendingBuyPaperAttribution(

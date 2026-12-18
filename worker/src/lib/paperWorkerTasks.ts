@@ -10,7 +10,7 @@ import { sessionMarkDateIssues } from './paperValuationDate'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote } from './paperOrderAccounting'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { reconcilePendingBuyDebates, setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
 import { writeDailyExecutionPaperClosureArtifacts } from './dailyExecutionPaperLineage'
@@ -283,7 +283,6 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
 
 export async function runPaperAutoTrade(env: Bindings): Promise<void> {
   await setupMorningPendingBuys(env)
-  await reconcilePendingBuyDebates(env)
 }
 
 export interface RescoreSellParams {

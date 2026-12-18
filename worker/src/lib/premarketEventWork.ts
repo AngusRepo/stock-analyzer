@@ -9,7 +9,7 @@ import { getPrevTradingDay } from './paperMarketData'
 import { recoverPaperMorningSetup } from './paperMorningRecovery'
 import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
 import { readPremarketNoEntryDay } from './l1NoNewEntriesDay'
-import { reconcilePendingBuyDebates, setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
 import { getTradingConfig } from './tradingConfig'
@@ -25,8 +25,6 @@ async function contextIdentity(env: Bindings, date: string): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify({news:report.evidence_receipt,us}))
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(v=>v.toString(16).padStart(2,'0')).join('')
 }
-const pending = (rows: Awaited<ReturnType<typeof loadPendingBuySnapshot>>['pendingBuys']) => rows.some(item =>
-  (item.debate_verdict ?? 'PENDING') === 'PENDING' || (item.debate_status ?? 'pending') === 'pending')
 
 async function loadHeldSymbols(env: Bindings): Promise<string[]> {
   const { results } = await paperDomainDatabase(env).prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0')
@@ -43,7 +41,7 @@ const defaultDependencies = {
   readPremarketNoEntryDay,recordNoEntryPendingRun,
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
-  recoverPaperMorningSetup, loadPendingBuySnapshot, reconcilePendingBuyDebates,
+  recoverPaperMorningSetup, loadPendingBuySnapshot,
   setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
     const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
@@ -144,7 +142,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
         return {next:'allocate',followups:['market-health'],receipt:{...input,warmup}}
       }
       await deps.recoverPaperMorningSetup(env,date,deps.settle)
-      return {next:'debate:0',followups:['market-health'],receipt:{...input,warmup}}
+      return {next:'replan:0',followups:['market-health'],receipt:{...input,warmup}}
     }
     if(stage==='allocate') {
       if(!dailyPlanOwner(env))throw new Error('premarket_owner_mismatch')
@@ -163,12 +161,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       if (dailyPlanOwner(env)) {
         return {next:null,receipt:{...input,advisory_debate:'retired'}}
       }
-      const summary = await deps.reconcilePendingBuyDebates(env,date)
-      const state = await deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})
-      if (pending(state.pendingBuys) || /status=pending|debate_retry_pending=|failed=[1-9]/.test(summary))
-        throw new Error(`premarket_wait:debate:${summary}`)
-      await guard()
-      return {next:`replan:${round}`,receipt:{...input,debate_summary:summary,debated_plan_id:(await deps.readL4PortfolioPlan(env))?.plan_id ?? null}}
+      return {next:`replan:${round}`,receipt:{...input,advisory_debate:'retired'}}
     }
     if (stage.startsWith('replan:')) {
       if(dailyPlanOwner(env))return {next:'publish:0',receipt:input}
@@ -176,7 +169,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       if (cfg.l4Distribution && !await deps.flushL4Replans(env,String(input.signal_date)))
         throw new Error('premarket_l4_replan_delivery_failed')
       await guard()
-      return {next:`publish:${round}`,receipt:input}
+      return {next:`publish:${round}`,receipt:{...input,debated_plan_id:(await deps.readL4PortfolioPlan(env))?.plan_id ?? null}}
     }
     if(dailyPlanOwner(env)) {
       await guard()
@@ -199,10 +192,6 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
         await deps.setupMorningPendingBuys(env)
         state = await deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})
       }
-    }
-    if (pending(state.pendingBuys)) {
-      if (round >= 2) throw new Error('premarket_new_candidates_review_rounds_exhausted')
-      return {next:`debate:${round+1}`,receipt:input}
     }
     // Empty/halted are explicit outcomes; never mistake a missing/error snapshot for readiness.
     if (!['ready','empty','halted'].includes(String(state.meta?.status))) throw new Error('premarket_wait:pending_publication')

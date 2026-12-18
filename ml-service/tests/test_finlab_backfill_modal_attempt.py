@@ -122,3 +122,77 @@ def test_modal_backfill_forwards_canonical_keep_existing_when_null_flag(backfill
     assert '--canonical-keep-existing-when-null' in captured_argv
     idx = captured_argv.index('--canonical-keep-existing-when-null')
     assert captured_argv[idx + 1] == 'canonical_chip_daily'
+
+
+def test_f1_modal_backfill_forwards_stock_id_validation_alerts_in_http_callback_body(monkeypatch, tmp_path):
+    """CR r3 F1(b): real finlab_v4_backfill -> _post_worker_scheduler_callback HTTP POST includes stock_id_validation_alerts (kills R13)."""
+    import io
+    import urllib.request
+    import modal_app
+    from app import gcs_preflight
+    from google.cloud import storage
+    from tools import finlab_gcs_upload, finlab_v4_remote_backfill
+
+    posted_bodies: list[dict] = []
+
+    class _FakeResp(io.BytesIO):
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        posted_bodies.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp(b'{"status":"ok"}')
+
+    monkeypatch.setattr(modal_app, "_setup_env", lambda: None)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(storage, "Client", lambda: type("Client", (), {"bucket": lambda self, name: name})())
+    monkeypatch.setattr(gcs_preflight, "verify_gcs_object_lifecycle", lambda bucket, **kw: {"status": "pass"})
+    monkeypatch.setattr(finlab_gcs_upload, "verify_capture_upload", lambda bucket: {"status": "pass"})
+
+    expected_alerts = [
+        {
+            "lane": "chip_diversity",
+            "field": "security_lending_sell",
+            "isolated_count": 1,
+            "non_empty_col_count": 2235,
+            "ratio": 0.000447,
+            "max_isolated_ratio": 0.05,
+            "blocked": False,
+            "reason": "isolated_invalid_stock_id",
+            "samples": ["nan"],
+        }
+    ]
+
+    def fake_main():
+        argv = sys.argv
+        run_dir = Path(argv[argv.index("--output-dir") + 1]) / argv[argv.index("--run-id") + 1]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        print(json.dumps({
+            "run_id": run_dir.name,
+            "backfill_status": "ready",
+            "summary": {"finlab_rows": 100},
+            "stock_id_validation_alerts": expected_alerts,
+        }))
+        return 0
+
+    monkeypatch.setattr(finlab_v4_remote_backfill, "main", fake_main)
+    function = modal_app.finlab_v4_backfill
+    raw = function.get_raw_f() if hasattr(function, "get_raw_f") else function._raw_f_
+    res = raw({
+        "run_id": "finlab-v4-daily-20261012-1",
+        "run_date": "2026-10-12",
+        "gcs_bucket": "b",
+        "write_d1": False,
+        "output_dir": str(tmp_path),
+        "continue_evening_chain": False,
+        "callback_url": "https://worker.test/api/admin/scheduler-callback",
+        "callback_token": "test-callback-token",
+    })
+    assert res["status"] == "success"
+    terminal_posts = [b for b in posted_bodies if b.get("task") == "finlab-v4-backfill" and b.get("status") == "success"]
+    assert len(terminal_posts) == 1
+    assert terminal_posts[0]["result"]["stock_id_validation_alerts"] == expected_alerts
+    assert "stock_id_validation_alerts=1" in terminal_posts[0]["summary"]

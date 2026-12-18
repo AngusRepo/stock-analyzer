@@ -743,6 +743,208 @@ def market_d1_batch_execute(
     )
 
 
+STOCK_ID_VALIDATED_WIDE_LANES = frozenset(("chip_diversity",))
+
+
+def normalize_wide_stock_id_columns(
+    frame: pd.DataFrame,
+    *,
+    lane: str,
+    field: str,
+    max_isolated_ratio: float | None = None,
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Normalize and validate stock_id column headers on security-keyed FinLab wide frames.
+
+    Per Wei 2026-12-17 AQ:
+    - Strips trailing security names (`"00400A 主動國泰動能高息"`, `"6741 91APP*-KY"`, including full-width space/NBSP)
+      and merges non-conflicting duplicates.
+    - When `isolated_count / non_empty_col_count > max_isolated_ratio` (default 0.05 from
+      `data/finlab_source_contract.json` `stock_id_validation.max_isolated_non_empty_col_ratio`, overridable via
+      `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO`): fails closed (`CanonicalStockIdError`) + alerts so the lane is blocked.
+    - When `ratio <= max_isolated_ratio`: isolates invalid headers (drops them), emits alert, and returns them in
+      `isolated_invalid_cols` so `source_key_reports` and Modal callback alerts record them WITHOUT blocking the lane.
+    - Fails closed (raises `CanonicalStockIdError` + emits alert) on conflicting duplicate values for the same stock_id.
+    """
+    from services.finlab_canonical_materializer import (
+        CanonicalStockIdError,
+        _alert_invalid_stock_id,
+        parse_canonical_wide_stock_id,
+        stock_id_max_isolated_ratio,
+    )
+
+    if frame.empty or frame.shape[1] == 0:
+        return frame, [], []
+    allow_margin_total = lane == "chip_diversity"
+    active_col_set = {col for col in frame.columns if frame[col].notna().any()}
+    active_col_count = len(active_col_set)
+    threshold = stock_id_max_isolated_ratio() if max_isolated_ratio is None else float(max_isolated_ratio)
+
+    isolated_invalid_cols: list[str] = []
+    dropped_empty_invalid_cols: list[str] = []
+    stripped_cols: list[str] = []
+    target_groups: dict[str, list[Any]] = {}
+    empty_valid_cols: dict[str, Any] = {}
+
+    for col in frame.columns:
+        is_active = col in active_col_set
+        try:
+            clean_id, stripped = parse_canonical_wide_stock_id(
+                col,
+                field=field,
+                allow_margin_total_market_keys=allow_margin_total,
+            )
+        except CanonicalStockIdError:
+            if is_active:
+                isolated_invalid_cols.append(str(col))
+            else:
+                dropped_empty_invalid_cols.append(str(col))
+            continue
+        if is_active:
+            if stripped:
+                stripped_cols.append(str(col))
+            target_groups.setdefault(clean_id, []).append(col)
+        else:
+            if clean_id not in empty_valid_cols:
+                empty_valid_cols[clean_id] = col
+
+    if isolated_invalid_cols:
+        samples = sorted(isolated_invalid_cols)[:10]
+        isolated_count = len(isolated_invalid_cols)
+        ratio = isolated_count / active_col_count if active_col_count > 0 else 1.0
+        if ratio > threshold:
+            detail = (
+                f"finlab_canonical_invalid_stock_id_ratio_exceeded:lane={lane}:field={field}:"
+                f"isolated={isolated_count}/{active_col_count} ({ratio:.4f} > {threshold:.4f}):samples={samples}"
+            )
+            _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_ratio_exceeded", detail)
+            raise CanonicalStockIdError(
+                detail,
+                field=field,
+                invalid_samples=samples,
+                invalid_count=isolated_count,
+                non_empty_col_count=active_col_count,
+                isolated_ratio=ratio,
+                max_isolated_ratio=threshold,
+                reason="invalid_stock_id_isolation_ratio_exceeded",
+            )
+        detail = (
+            f"finlab_canonical_invalid_stock_id_isolated:lane={lane}:field={field}:"
+            f"count={isolated_count}/{active_col_count} ({ratio:.4f} <= {threshold:.4f}):samples={samples}"
+        )
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
+
+    if (
+        not isolated_invalid_cols
+        and not dropped_empty_invalid_cols
+        and not stripped_cols
+        and all(len(cols) == 1 and str(cols[0]) == clean for clean, cols in target_groups.items())
+        and all(str(col) == clean for clean, col in empty_valid_cols.items())
+    ):
+        return frame, [], []
+
+    merged_series: dict[str, pd.Series] = {}
+    for clean_id, cols in target_groups.items():
+        if len(cols) == 1:
+            merged_series[clean_id] = frame[cols[0]]
+            continue
+        combined = frame[cols[0]].copy()
+        for dup_col in cols[1:]:
+            other = frame[dup_col]
+            both_valid = combined.notna() & other.notna()
+            if both_valid.any():
+                lhs = pd.to_numeric(combined[both_valid], errors="coerce")
+                rhs = pd.to_numeric(other[both_valid], errors="coerce")
+                diff_mask = (lhs - rhs).abs() > 1e-9
+                if diff_mask.any() or (lhs.isna() != rhs.isna()).any():
+                    detail = f"finlab_canonical_duplicate_stock_id_conflict:lane={lane}:field={field}:stock_id={clean_id}:raw_cols={cols}"
+                    _alert_invalid_stock_id("finlab_canonical_duplicate_stock_id_conflict", detail)
+                    raise CanonicalStockIdError(detail, field=field, invalid_samples=[clean_id], invalid_count=1)
+            combined = combined.combine_first(other)
+        merged_series[clean_id] = combined
+
+    for clean_id, col in empty_valid_cols.items():
+        if clean_id not in merged_series:
+            merged_series[clean_id] = frame[col]
+
+    out = pd.DataFrame(merged_series, index=frame.index)
+    out.index.name = frame.index.name
+    out.attrs = dict(getattr(frame, "attrs", {}) or {})
+    out.attrs["_stock_id_validation_non_empty_col_count"] = active_col_count
+    return out, sorted(stripped_cols), sorted(isolated_invalid_cols)
+
+
+def collect_stock_id_validation_alerts(
+    source_key_reports: list[dict[str, Any]],
+    source_key_blockers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a deduplicated list of stock_id isolation/blocking alerts for the Modal->Worker callback (Board #746 F1)."""
+    from services.finlab_canonical_materializer import stock_id_max_isolated_ratio
+
+    max_ratio = stock_id_max_isolated_ratio()
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for report in source_key_reports or []:
+        if not isinstance(report, dict):
+            continue
+        meta_raw = report.get("metadata_json")
+        meta: dict[str, Any] = {}
+        if isinstance(meta_raw, dict):
+            meta = meta_raw
+        elif isinstance(meta_raw, str) and meta_raw.strip():
+            try:
+                parsed = json.loads(meta_raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except json.JSONDecodeError:
+                meta = {}
+        iso = meta.get("isolated_invalid_stock_id_headers")
+        if not isinstance(iso, dict):
+            continue
+        iso_count = int(iso.get("count") or 0)
+        if iso_count <= 0:
+            continue
+        lane = str(report.get("lane") or "unknown")
+        field = str(report.get("field") or "")
+        non_empty = int(iso.get("non_empty_col_count") or 0)
+        ratio = round(iso_count / non_empty, 6) if non_empty > 0 else None
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": iso_count,
+            "non_empty_col_count": non_empty,
+            "ratio": ratio,
+            "max_isolated_ratio": max_ratio,
+            "blocked": False,
+            "reason": "isolated_invalid_stock_id",
+            "samples": list(iso.get("samples") or [])[:10],
+        }
+
+    for blocker in source_key_blockers or []:
+        if not isinstance(blocker, dict):
+            continue
+        reason = str(blocker.get("reason") or "")
+        if not reason.startswith("invalid_stock_id"):
+            continue
+        lane = str(blocker.get("lane") or "unknown")
+        field = str(blocker.get("field") or "")
+        iso_count = int(blocker.get("invalid_count") or 0)
+        non_empty = int(blocker.get("non_empty_col_count") or 0)
+        ratio = blocker.get("isolated_ratio")
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": max(1, iso_count),
+            "non_empty_col_count": non_empty,
+            "ratio": round(float(ratio), 6) if ratio is not None else None,
+            "max_isolated_ratio": blocker.get("max_isolated_ratio", max_ratio),
+            "blocked": True,
+            "reason": reason,
+            "samples": list(blocker.get("invalid_samples") or [])[:10],
+        }
+
+    return [by_key[k] for k in sorted(by_key)]
+
+
 def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(df).copy()
     out.index = pd.to_datetime(out.index, errors="coerce")
@@ -794,13 +996,18 @@ def write_training_auxiliary_vintage(frames, *, lane, run_dir, years, end_date, 
         **sealed_raw_source_binding(run_dir)}
     if manifest["capture_id"]!=run_dir.name or manifest["end_date"]!=end_date:
         raise ValueError("training_auxiliary_capture_identity_mismatch")
+    normalized_aux: list[tuple[str, str, pd.DataFrame, str, bool]] = []
     for source,target in required.items():
         requested_start=start_date or start_date_for_years(years)
         persistent=target in {"eps","roe","revenue_growth_yoy","revenue","revenue_yoy","revenue_mom"}
         # The reader needs the last already-published value before its first session.
         # Keep observed availability dates; never manufacture a boundary observation.
         frame=filter_date_range(frames[source],start_date=None if persistent else requested_start,end_date=end_date)
+        if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+            frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=source)
         if frame.empty or not frame.notna().any().any():raise ValueError("training_auxiliary_empty:"+target)
+        normalized_aux.append((source, target, frame, requested_start, persistent))
+    for source, target, frame, requested_start, persistent in normalized_aux:
         output=root/(target+".parquet");write_parquet(output,frame)
         manifest["fields"][target]={"sha256":hashlib.sha256(output.read_bytes()).hexdigest(),
             "rows":len(frame),"columns":list(frame.columns),"start_date":str(frame.index.min())[:10],
@@ -1571,12 +1778,16 @@ def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Pat
     fields = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
     if not all(field in frames for field in fields):
         return
+    normalized_inst: dict[str, pd.DataFrame] = {}
+    for field in fields:
+        frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
+        frame, _, _ = normalize_wide_stock_id_columns(frame, lane="chip_diversity", field=field)
+        normalized_inst[field] = frame
     root = run_dir / "raw" / "chip_diversity_full_vintage"
     checksums = {}
     for field in fields:
-        frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
         path = root / f"{field}.parquet"
-        write_parquet(path, frame)
+        write_parquet(path, normalized_inst[field])
         checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
     write_json(root / "manifest.json", {
         "schema_version": "finlab-institutional-single-capture-v1", "capture_id": run_dir.name,
@@ -1601,8 +1812,10 @@ def write_chip_pit_window(frames: dict[str, pd.DataFrame], *, lane: str, run_dir
     from services.chip_pit import CAPTURE_WINDOW_SESSIONS
     for field in chip_pit_lane_fields(lane):
         if field in frames:
-            frame = filter_date_range(frames[field], end_date=end_date)
-            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame.tail(CAPTURE_WINDOW_SESSIONS))
+            frame = filter_date_range(frames[field], end_date=end_date).tail(CAPTURE_WINDOW_SESSIONS)
+            if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=field)
+            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame)
 
 
 def chip_pit_window_failed(errors: list[dict[str, Any]], *, lane: str, step: str, exc: Exception) -> None:
@@ -2870,8 +3083,33 @@ def materialize_specs(
                         start_date=start,
                         end_date=source_end_date,
                     )
+                    normalized_stock_id_headers: list[str] = []
+                    isolated_invalid_stock_id_headers: list[str] = []
+                    if spec.lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                        frame, normalized_stock_id_headers, isolated_invalid_stock_id_headers = normalize_wide_stock_id_columns(
+                            frame,
+                            lane=spec.lane,
+                            field=field,
+                        )
+                        if normalized_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING normalized {len(normalized_stock_id_headers)} stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={normalized_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if isolated_invalid_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING isolated {len(isolated_invalid_stock_id_headers)} invalid stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={isolated_invalid_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 except Exception as exc:
-                    status = source_key_status_for_exception(exc)
+                    from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                    is_invalid_stock_id = isinstance(exc, CanonicalStockIdError)
+                    status = "invalid_stock_id_format" if is_invalid_stock_id else source_key_status_for_exception(exc)
                     source_key_reports.append(source_key_report_row(
                         run_id=run_dir.name,
                         generated_at=generated_at,
@@ -2881,8 +3119,32 @@ def materialize_specs(
                         api_key=api_key_name,
                         status=status,
                         error=exc,
-                        metadata={"kind": spec.kind},
+                        metadata={
+                            "kind": spec.kind,
+                            **(
+                                {
+                                    "invalid_stock_id_count": exc.invalid_count,
+                                    "invalid_stock_id_samples": exc.invalid_samples[:10],
+                                }
+                                if is_invalid_stock_id
+                                else {}
+                            ),
+                        },
                     ))
+                    if is_invalid_stock_id:
+                        source_key_blockers.append({
+                            "lane": spec.lane,
+                            "field": field,
+                            "api_key": api_key_name,
+                            "kind": spec.kind,
+                            "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                            "error": str(exc),
+                            "invalid_count": exc.invalid_count,
+                            "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                            "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                            "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                            "invalid_samples": exc.invalid_samples[:10],
+                        })
                     if sealed_source is not None or status == "quota_blocked":
                         raise
                     continue
@@ -2915,6 +3177,30 @@ def materialize_specs(
                         "kind": spec.kind,
                         "shape": list(frame.shape),
                         "availability_proof": frame.attrs.get("financial_availability_proof"),
+                        **(
+                            {
+                                "normalized_stock_id_headers": {
+                                    "count": len(normalized_stock_id_headers),
+                                    "samples": normalized_stock_id_headers[:10],
+                                }
+                            }
+                            if normalized_stock_id_headers
+                            else {}
+                        ),
+                        **(
+                            {
+                                "isolated_invalid_stock_id_headers": {
+                                    "count": len(isolated_invalid_stock_id_headers),
+                                    "non_empty_col_count": int(
+                                        frame.attrs.get("_stock_id_validation_non_empty_col_count")
+                                        or (int(frame.notna().any(axis=0).sum()) + len(isolated_invalid_stock_id_headers))
+                                    ),
+                                    "samples": isolated_invalid_stock_id_headers[:10],
+                                }
+                            }
+                            if isolated_invalid_stock_id_headers
+                            else {}
+                        ),
                         "date_alignment": (
                             "deadline_and_vendor_disclosure_next_session"
                             if api_key_name.startswith(PIT_DEADLINE_NAMESPACES)
@@ -2955,17 +3241,53 @@ def materialize_specs(
                         from services.daily_history_capture import seal_daily_history
                         seal_daily_history(run_dir,updated_history)
             if spec.lane == "chip_diversity":
-                write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "institutional_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
             if chip_pit_fields:
                 write_chip_pit_window_soft(unsliced_frames, lane=spec.lane, fields=chip_pit_fields, run_dir=run_dir,
                                            end_date=source_end_date, errors=chip_pit_errors)
             if spec.lane in TRAINING_AUX_FIELDS:
-                write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
-                    years=years, end_date=source_end_date,
-                    start_date=training_capture_start_date if daily_refresh else start,
-                    # A reused artifact is the clipped daily-tail frame, never the full vendor window this
-                    # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
-                    requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
+                        years=years, end_date=source_end_date,
+                        start_date=training_capture_start_date if daily_refresh else start,
+                        # A reused artifact is the clipped daily-tail frame, never the full vendor window this
+                        # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
+                        requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "training_auxiliary_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
             field_errors = required_wide_field_errors(
                 spec.lane,
                 field_frames,
@@ -5282,6 +5604,10 @@ def main() -> int:
             from services.daily_inference_producer import publish_daily_inference_head
             publish_daily_inference_head(storage.Client().bucket(args.gcs_bucket), manifest["inference_composition"])
 
+    manifest["stock_id_validation_alerts"] = collect_stock_id_validation_alerts(
+        source_key_reports,
+        source_key_blockers,
+    )
     print(json.dumps({
         "run_id": run_id,
         "years": args.years,
@@ -5292,6 +5618,7 @@ def main() -> int:
         "inference_composition": manifest.get("inference_composition"),
         "source_key_report_writeback": manifest.get("source_key_report_writeback"),
         "source_key_blockers": manifest.get("source_key_blockers"),
+        "stock_id_validation_alerts": manifest.get("stock_id_validation_alerts"),
         "materialized_datasets": manifest.get("materialized_datasets"),
         "blocked_datasets": manifest.get("blocked_datasets"),
         "failed_datasets": manifest.get("failed_datasets"),

@@ -57,7 +57,7 @@ from .common import (
     verify_uniform_producer_runtime,
     write_execution_receipt,
 )
-from .oof_npz_safe import load_oof_npz
+from .artifact_gate import load_oof_npz
 
 _CANCEL_REASON_TOKENS = ("tail_cap", "cancel", "budget_exceeded", "timeout")
 

@@ -574,14 +574,9 @@ def test_m7_r1_r2_publisher_blocks_load_from_bytes_and_missing_outbox_dir(tmp_pa
 
 
 def _import_oof_legacy_resolver():
-    """Import canonical R5d resolver (prefers ml-controller/services/oof_npz_safe once #683 merges)."""
-    try:
-        from services.oof_npz_safe import is_colab_cohort_manifest, resolve_oof_legacy_mode
-    except ImportError:
-        from scripts.r33_colab.verify_publish.oof_npz_safe import (
-            is_colab_cohort_manifest,
-            resolve_oof_legacy_mode,
-        )
+    """Import canonical R5d resolver directly from `ml-controller/services/oof_npz_safe.py`."""
+    from services.oof_npz_safe import is_colab_cohort_manifest, resolve_oof_legacy_mode
+
     return is_colab_cohort_manifest, resolve_oof_legacy_mode
 
 

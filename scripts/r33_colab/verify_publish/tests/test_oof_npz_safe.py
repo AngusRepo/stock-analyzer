@@ -1,6 +1,7 @@
-"""Unit & M6 poison tests for B3 safe `.npz` reader (`oof_npz_safe.py`).
+"""Unit & M6 poison tests for B3 safe `.npz` wrapper delegating to canonical `services.oof_npz_safe`.
 
-Strictly pickle-free (`allow_pickle=False` only); verifies sentinel 0 executions under both
+Strictly pickle-free (`allow_pickle=False` only) with zero `pickle.Unpickler` under
+`scripts/r33_colab/verify_publish/`; verifies sentinel 0 executions under both
 `legacy=False` (strict) and `legacy=True` (restricted string-only unpickler).
 """
 from __future__ import annotations
@@ -15,8 +16,13 @@ import numpy as np
 import pytest
 from numpy.lib import format as npy_format
 
+from scripts.r33_colab.verify_publish.artifact_gate import (
+    inspect_npz_headers,
+    is_colab_cohort_manifest,
+    load_oof_npz,
+    resolve_oof_legacy_mode,
+)
 from scripts.r33_colab.verify_publish.common import VerificationError
-from scripts.r33_colab.verify_publish.oof_npz_safe import inspect_npz_headers, load_oof_npz
 
 _POISON_SENTINEL_HITS: list[str] = []
 
@@ -213,3 +219,23 @@ def test_npz_rejects_pickle_prefix_polyglot_f3():
         assert exc_load.value.code == "artifact_zip_prefixed_data"
 
     assert _POISON_SENTINEL_HITS == []
+
+
+def test_f2_no_third_oof_npz_safe_copy_and_canonical_r5d_alignment():
+    """CR r4 F2: Verify duplicate oof_npz_safe.py is deleted and verify_publish delegates to canonical services.oof_npz_safe."""
+    from services import oof_npz_safe as canonical_oof_npz_safe
+
+    verify_publish_dir = Path(__file__).resolve().parents[1]
+    assert not (verify_publish_dir / "oof_npz_safe.py").exists()
+
+    # Exact object identity with canonical services.oof_npz_safe (single source of truth).
+    assert is_colab_cohort_manifest is canonical_oof_npz_safe.is_colab_cohort_manifest
+    assert resolve_oof_legacy_mode is canonical_oof_npz_safe.resolve_oof_legacy_mode
+
+    # R5d top-level-only producer semantics (#683 r4 4f58e126): unsigned nested dispatch/orchestrator_result ignored.
+    assert is_colab_cohort_manifest({"producer": "colab"}) is True
+    assert is_colab_cohort_manifest({"producer": "modal"}) is False
+    assert is_colab_cohort_manifest({"dispatch": {"producer": "colab"}}) is None
+    assert is_colab_cohort_manifest({"orchestrator_result": {"producer": "colab"}}) is None
+    assert resolve_oof_legacy_mode({"producer": "colab"}, context="f2_test") is False
+    assert resolve_oof_legacy_mode({"dispatch": {"producer": "colab"}}, context="f2_test") is True

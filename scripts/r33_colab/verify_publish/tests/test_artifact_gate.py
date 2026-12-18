@@ -30,7 +30,9 @@ import pytest
 from scripts.r33_colab.verify_publish import artifact_gate as artifact_gate_mod
 from scripts.r33_colab.verify_publish.artifact_gate import (
     _TORCH_EXACT_SAFE_GLOBALS,
+    inspect_npz_headers,
     is_allowed_torch_global,
+    load_oof_npz,
     scan_pickle_globals,
     validate_artifact_extension,
     validate_artifact_file,
@@ -38,7 +40,6 @@ from scripts.r33_colab.verify_publish.artifact_gate import (
     validate_pt_archive,
 )
 from scripts.r33_colab.verify_publish.common import VerificationError, validate_outbox_upload_scope
-from scripts.r33_colab.verify_publish.oof_npz_safe import inspect_npz_headers, load_oof_npz
 
 from .conftest import (
     make_valid_extratrees_npz_bytes,

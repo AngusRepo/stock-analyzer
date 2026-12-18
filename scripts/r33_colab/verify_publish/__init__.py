@@ -2,8 +2,13 @@
 from .artifact_gate import (
     ALLOWED_ARTIFACT_EXTENSIONS,
     FORBIDDEN_ARTIFACT_EXTENSIONS,
+    LEGACY_ALLOWED_PICKLE_GLOBALS,
     NF_SAFETENSORS_FORMAT_VERSION,
+    inspect_npz_headers,
     is_allowed_torch_global,
+    is_colab_cohort_manifest,
+    load_oof_npz,
+    resolve_oof_legacy_mode,
     scan_pickle_globals,
     validate_artifact_extension,
     validate_artifact_file,
@@ -55,13 +60,6 @@ from .compare import (
     load_feature_list,
 )
 from .full_fit_verifier import VerifiedFullFitOutbox, verify_full_fit_outbox
-from .oof_npz_safe import (
-    LEGACY_ALLOWED_PICKLE_GLOBALS,
-    inspect_npz_headers,
-    is_colab_cohort_manifest,
-    load_oof_npz,
-    resolve_oof_legacy_mode,
-)
 from .oof_verifier import VerifiedOofOutbox, verify_oof_outbox
 from .publisher import (
     PublishConflictError,

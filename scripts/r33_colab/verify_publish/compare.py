@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from scipy.stats import rankdata, spearmanr
 
-from .oof_npz_safe import load_oof_npz
+from .artifact_gate import load_oof_npz
 
 GRADE_EXACT = "E"
 GRADE_NUMERIC = "N"

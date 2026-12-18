@@ -3,8 +3,9 @@
 Enforces:
 - Explicitly rejects `.joblib`, `.pkl`, `.pickle`, `.ckpt`, `.bin`
   (automatically blocking `hmm_detector.joblib` and legacy pickle model artifacts).
-- `.npz`: inspects EVERY `.npy` member header via `oof_npz_safe.inspect_npz_headers`
-  and rejects any `dtype.hasobject` member.
+- `.npz`: enforces F3 strict zip container check via `_open_strict_zip` and inspects
+  EVERY `.npy` member header via canonical `services.oof_npz_safe.inspect_npz_headers`,
+  rejecting any `dtype.hasobject` member.
 - `.pt`: statically scans zip `data.pkl` (and all `.pkl` members) with `pickletools.genops`
   WITHOUT importing `torch` or executing any code; allows ONLY the PyTorch tensor
   reconstruction whitelist (`weights_only` equivalent).
@@ -26,6 +27,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import pickle
 import pickletools
 import struct
 import zipfile
@@ -33,8 +36,18 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator
 
-from .common import VerificationError
-from .oof_npz_safe import inspect_npz_headers
+import numpy as np
+
+from .common import VerificationError, ensure_controller_on_sys_path
+
+ensure_controller_on_sys_path()
+from services.oof_npz_safe import (  # noqa: E402
+    LEGACY_ALLOWED_PICKLE_GLOBALS,
+    inspect_npz_headers as _canonical_inspect_npz_headers,
+    is_colab_cohort_manifest,
+    load_oof_npz as _canonical_load_oof_npz,
+    resolve_oof_legacy_mode,
+)
 
 FORBIDDEN_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset({
     ".joblib",
@@ -495,6 +508,141 @@ def _open_strict_zip(
         ) from exc
 
 
+def _read_npz_raw_bytes(
+    raw_or_path: bytes | bytearray | memoryview | os.PathLike[str] | str | io.IOBase,
+) -> bytes:
+    if isinstance(raw_or_path, (os.PathLike, str)):
+        return Path(raw_or_path).read_bytes()
+    if isinstance(raw_or_path, (bytes, bytearray, memoryview)):
+        return bytes(raw_or_path)
+    if hasattr(raw_or_path, "read"):
+        if hasattr(raw_or_path, "seek"):
+            raw_or_path.seek(0)
+        return bytes(raw_or_path.read())
+    raise VerificationError(
+        "npz_invalid_input",
+        f"Unsupported npz input type: {type(raw_or_path).__name__}",
+    )
+
+
+def _translate_canonical_oof_npz_error(
+    exc: Exception,
+    *,
+    raw: bytes,
+    label: str,
+) -> VerificationError:
+    """Translate canonical `services.oof_npz_safe` exceptions into stable `VerificationError` codes."""
+    if isinstance(exc, VerificationError):
+        return exc
+    if isinstance(exc, zipfile.BadZipFile):
+        return VerificationError(
+            "npz_invalid_zip",
+            f"Not a valid .npz zip archive ({label}): {exc}",
+            details={"label": label},
+        )
+    msg = str(exc)
+    if isinstance(exc, pickle.UnpicklingError):
+        if msg.startswith("forbidden_global:"):
+            return VerificationError("npz_legacy_forbidden_global", msg, details={"label": label})
+        if msg.startswith("forbidden_opcode:") or msg.startswith("forbidden_persistent_load:"):
+            return VerificationError("npz_legacy_forbidden_opcode", msg, details={"label": label})
+        if msg.startswith("malformed_global:"):
+            return VerificationError("npz_legacy_invalid_global", msg, details={"label": label})
+        if msg.startswith("unresolved_stack_global"):
+            return VerificationError("npz_legacy_unresolved_global", msg, details={"label": label})
+        if msg.startswith("trailing_pickle_bytes"):
+            return VerificationError("npz_legacy_trailing_pickle_bytes", msg, details={"label": label})
+        if msg.startswith("malformed_pickle:") or msg.startswith("missing_stop_opcode:"):
+            return VerificationError("npz_legacy_malformed_pickle", msg, details={"label": label})
+        return VerificationError("npz_legacy_unpickle_failed", msg, details={"label": label})
+    if isinstance(exc, ValueError):
+        if msg.startswith("npz_object_dtype_forbidden:"):
+            try:
+                hdrs = _canonical_inspect_npz_headers(raw, allow_object=True)
+                object_members = sorted(f"{k}.npy" for k, (_, _, dt) in hdrs.items() if dt.hasobject)
+            except Exception:
+                key = msg.split(":", 1)[1].strip()
+                object_members = [f"{key}.npy"] if key else []
+            return VerificationError(
+                "npz_object_dtype_forbidden",
+                f"NPZ archive {label!r} contains forbidden dtype=object member(s): {object_members}",
+                details={"label": label, "object_members": object_members},
+            )
+        if msg.startswith("oof_npz_invalid_input:"):
+            return VerificationError("npz_invalid_input", msg, details={"label": label})
+        if msg.startswith("oof_npz_invalid_zip:"):
+            return VerificationError("npz_invalid_zip", msg, details={"label": label})
+        if msg == "oof_npz_invalid_member:<empty>":
+            return VerificationError("npz_empty", msg, details={"label": label})
+        if msg.startswith("oof_npz_invalid_member:duplicate:"):
+            member = msg.split(":", 2)[2]
+            return VerificationError(
+                "npz_duplicate_member",
+                msg,
+                details={"label": label, "member": member},
+            )
+        if msg.startswith("oof_npz_invalid_member:"):
+            member = msg.split(":", 1)[1]
+            return VerificationError(
+                "npz_non_npy_member",
+                msg,
+                details={"label": label, "member": member},
+            )
+        if msg.startswith("oof_npz_invalid_npy_header:"):
+            return VerificationError("npz_invalid_npy_header", msg, details={"label": label})
+        if msg.startswith("oof_npz_legacy_header_mismatch:"):
+            return VerificationError("npz_legacy_header_mismatch", msg, details={"label": label})
+        if msg.startswith("oof_npz_legacy_not_ndarray:"):
+            return VerificationError("npz_legacy_not_ndarray", msg, details={"label": label})
+        if msg.startswith("oof_npz_legacy_shape_mismatch:"):
+            return VerificationError("npz_legacy_shape_mismatch", msg, details={"label": label})
+        if msg.startswith("oof_npz_legacy_non_str_element:"):
+            return VerificationError("npz_legacy_non_string_element", msg, details={"label": label})
+    return VerificationError("npz_read_array_failed", msg, details={"label": label})
+
+
+def inspect_npz_headers(
+    raw_or_path: bytes | bytearray | memoryview | os.PathLike[str] | str | io.IOBase,
+    *,
+    allow_object: bool = False,
+    label: str = "<npz>",
+) -> dict[str, tuple[tuple[int, ...], bool, np.dtype]]:
+    """Enforce F3 strict zip framing, then delegate to canonical `services.oof_npz_safe.inspect_npz_headers`."""
+    raw = _read_npz_raw_bytes(raw_or_path)
+    with _open_strict_zip(
+        raw,
+        label=label,
+        invalid_zip_error_code="npz_invalid_zip",
+        empty_error_code="npz_empty",
+    ):
+        pass
+    try:
+        return _canonical_inspect_npz_headers(raw, allow_object=allow_object)
+    except (ValueError, pickle.UnpicklingError, zipfile.BadZipFile) as exc:
+        raise _translate_canonical_oof_npz_error(exc, raw=raw, label=label) from exc
+
+
+def load_oof_npz(
+    raw_or_path: bytes | bytearray | memoryview | os.PathLike[str] | str | io.IOBase,
+    *,
+    legacy: bool = False,
+    label: str = "<npz>",
+) -> dict[str, np.ndarray]:
+    """Enforce F3 strict zip framing, then delegate to canonical `services.oof_npz_safe.load_oof_npz`."""
+    raw = _read_npz_raw_bytes(raw_or_path)
+    with _open_strict_zip(
+        raw,
+        label=label,
+        invalid_zip_error_code="npz_invalid_zip",
+        empty_error_code="npz_empty",
+    ):
+        pass
+    try:
+        return _canonical_load_oof_npz(raw, legacy=legacy)
+    except (ValueError, pickle.UnpicklingError, zipfile.BadZipFile) as exc:
+        raise _translate_canonical_oof_npz_error(exc, raw=raw, label=label) from exc
+
+
 def _strict_json_loads(raw: bytes, *, label: str, member: str) -> Any:
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"non-standard JSON constant {token!r}")
@@ -766,14 +914,7 @@ def validate_artifact_file(file_path: Path, rel_path: str) -> None:
         )
 
     if suffix == ".npz":
-        with _open_strict_zip(
-            path,
-            label=rel_path,
-            invalid_zip_error_code="npz_invalid_zip",
-            empty_error_code="npz_empty",
-        ):
-            pass
-        inspect_npz_headers(path, allow_object=False)
+        inspect_npz_headers(path, allow_object=False, label=rel_path)
     elif suffix == ".pt":
         validate_pt_archive(path, label=rel_path)
     elif suffix == ".zip":

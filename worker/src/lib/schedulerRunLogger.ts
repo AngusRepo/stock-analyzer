@@ -76,7 +76,7 @@ const TASK_NAMES: Record<string, string> = {
   'obsidian-sync': 'Obsidian Sync',
   'regime-compute': 'HMM Regime',
   'verify-v2': 'Verify (V2 LangGraph)',
-  'debate-memory-retention': 'Debate Memory Retention',
+  'twse-holiday-sync': 'TWSE Holiday Sync',
   'audit-json-retention': 'Audit JSON Retention',
   'retention-archive-only': 'Retention Archive Only',
   'retention-hot-window-drain': 'Retention Hot Window Drain Preflight',

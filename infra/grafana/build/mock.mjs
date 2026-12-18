@@ -1,7 +1,7 @@
 /** Authored responses for the fixture build where no Worker fixture exists (panel descriptions say 示範資料):
  * - Worker routes not deployed yet, in the shapes of worker/src/monitoring/{paperNav,modelRoster,opb,schedulerTickets}.ts
  *   (branch feat/monitoring-model-health-endpoints): /v1/paper/nav, /v1/models/roster, /v1/opb, /v1/chain/failure-classes, /v1/kv-drift;
- *   the v6 routes (modelOps.ts, d1OverloadReport): /v1/policy/seal, /v1/opb/ledger, /v1/models/serving, /v1/serving-guard, /v1/d1/overloaded.
+ *   the v6 routes (modelOps.ts, d1OverloadReport): /v1/policy/seal, /v1/opb/ledger, /v1/models/serving, /v1/models/signal-buckets, /v1/serving-guard, /v1/d1/overloaded.
  *   /v1/data-quality/sources (dataSources.ts, 11/29): the prod values of 11/27 (source_quality_metrics, concept_buzz, news, canonical tables).
  *   /v1/cicd/status (cicd.ts, 12/04): shaped after the real repo's runs that evening.
  * - mock:billing-* — rows as the BigQuery billing queries return them (build.mjs costPanels).
@@ -225,6 +225,70 @@ function v6Responses({ now, today, date, weekday, head }) {
     '/v1/models/serving': { ...head(900), today, since: date(-13), days: 14, models: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'], definitions: {},
       summary: { model_count: 4, trading_days: tradingDays.length, latest_finished_date: tradingDays.at(-2), missing_cells: 1, latest_missing_models: [] },
       rows: servingRows },
+    '/v1/models/signal-buckets': (() => {
+      // 17 R33 trading days modeled on prod 11/20..12/14 (SPEC §0: ~600 rows/day, ~88% k<=0, 21-31 BUY/day, 1 low-count day).
+      const r33Days = Array.from({ length: 25 }, (_, i) => date(i - 24)).filter(weekday).slice(-17)
+      const cost = 0.00585
+      const daily = r33Days.map((d, idx) => {
+        const lowDay = idx === r33Days.length - 2
+        const matured = idx < r33Days.length - 5
+        const sell = lowDay ? 186 : 540 + ((idx * 37) % 95)
+        const holdLow = lowDay ? 12 : 20 + ((idx * 7) % 10)
+        const holdHigh = lowDay ? 7 : 10 + ((idx * 5) % 10)
+        const buyLow = lowDay ? 6 : 10 + ((idx * 3) % 7)
+        const buyMid = lowDay ? 4 : 6 + ((idx * 5) % 8)
+        const buyHigh = lowDay ? 2 : 2 + (idx % 3)
+        const unscored = idx % 4 === 0 ? 2 : 0
+        const dayRows = sell + holdLow + holdHigh + buyLow + buyMid + buyHigh + unscored
+        return {
+          prediction_date: d, day_rows: dayRows, matured_rows: matured ? dayRows : 0, round_trip_cost: cost,
+          sell, hold_low: holdLow, hold_high: holdHigh, buy_low: buyLow, buy_mid: buyMid, buy_high: buyHigh, unscored,
+          counts: { 'k<=0': sell, '0-0.5': holdLow, '0.5-1': holdHigh, '1-1.5': buyLow, '1.5-2': buyMid, '>2': buyHigh, unscored },
+        }
+      })
+      const buckets = [
+        { bucket: 'k<=0', label: '≤0', group: 'sell', order: 0, meanK: -0.195, net: [-0.0042, 0.0018], ex: [-0.0011, 0.0005] },
+        { bucket: '0-0.5', label: '0–0.5', group: 'hold', order: 1, meanK: 0.26, net: [-0.0008, 0.0029], ex: [0.0023, 0.0019] },
+        { bucket: '0.5-1', label: '0.5–1', group: 'hold', order: 2, meanK: 0.74, net: [0.0026, 0.0038], ex: [0.0057, 0.0028] },
+        { bucket: '1-1.5', label: '1–1.5', group: 'buy', order: 3, meanK: 1.24, net: [0.0068, 0.0044], ex: [0.0099, 0.0036] },
+        { bucket: '1.5-2', label: '1.5–2', group: 'buy', order: 4, meanK: 1.73, net: [0.0112, 0.0056], ex: [0.0143, 0.0047] },
+        { bucket: '>2', label: '>2', group: 'buy', order: 5, meanK: 2.38, net: [0.0165, 0.0079], ex: [0.0196, 0.0068] },
+        { bucket: 'unscored', label: '無分數', group: 'unscored', order: 6, meanK: null, net: [null, null], ex: [null, null] },
+      ].map((b) => {
+        const key = b.bucket === 'k<=0' ? 'sell' : b.bucket === '0-0.5' ? 'hold_low' : b.bucket === '0.5-1' ? 'hold_high'
+          : b.bucket === '1-1.5' ? 'buy_low' : b.bucket === '1.5-2' ? 'buy_mid' : b.bucket === '>2' ? 'buy_high' : 'unscored'
+        const totalRows = daily.reduce((s, r) => s + r[key], 0)
+        const maturedRows = daily.filter((r) => r.matured_rows > 0).reduce((s, r) => s + r[key], 0)
+        const z = 1.6448536269514722
+        const mk = ([m, se]) => m == null ? { mean: null, se: null, ci90_low: null, ci90_high: null }
+          : { mean: m, se, ci90_low: Math.round((m - z * se) * 1e6) / 1e6, ci90_high: Math.round((m + z * se) * 1e6) / 1e6 }
+        const net = mk(b.net), ex = mk(b.ex)
+        return {
+          bucket: b.bucket, label: b.label, group: b.group, order: b.order,
+          days_present: daily.filter((r) => r[key] > 0).length,
+          matured_days: b.group === 'unscored' ? 0 : daily.filter((r) => r.matured_rows > 0 && r[key] > 0).length,
+          total_rows: totalRows, total_matured: b.group === 'unscored' ? 0 : maturedRows,
+          mean_ehat_over_cost: b.meanK, net_return: net, excess_return: ex,
+          buy_alert: b.group === 'buy' && ex.ci90_high != null && ex.ci90_high < 0,
+        }
+      })
+      return {
+        ...head(900), today, since: r33Days[0], bucket_scheme: 'ehat-over-cost-v1', max_trading_days: 120, hac_lag: 4, hac_level: 0.9,
+        definitions: {},
+        summary: {
+          trading_days: daily.length, matured_days: daily.filter((r) => r.matured_rows > 0).length,
+          latest_date: daily.at(-1)?.prediction_date ?? null, latest_day_rows: daily.at(-1)?.day_rows ?? 0,
+          latest_round_trip_cost: cost, any_buy_hac90_upper_below_zero: false,
+          monotonicity: {
+            buy_excess_mean: 0.0128, hold_excess_mean: 0.0036, sell_excess_mean: -0.0011,
+            buy_excess_ci90: [0.0067, 0.0189], hold_excess_ci90: [0.0001, 0.0071], sell_excess_ci90: [-0.0019, -0.0003],
+            group_monotone: true, all_buy_buckets_ge_hold_ge_sell: true,
+            ci90_overlaps: { buy_vs_hold: true, hold_vs_sell: false, buy_vs_sell: false, any_overlap: true },
+          },
+        },
+        buckets, rows: daily,
+      }
+    })(),
     '/v1/serving-guard': { ...head(900), thresholds: { degraded_streak_to_bypass: 3, pass_streak_to_recover: 3, min_evaluable_dates: 5 }, definitions: {},
       summary: { status: 'not_applicable', state: null, degraded_streak: null, recovery_streak: null, evaluable_date_count: null, last_prediction_date: null,
         model_version: null, reason: null, updated_at: null }, rows: [] },

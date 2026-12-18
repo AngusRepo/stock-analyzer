@@ -1,5 +1,9 @@
 import type { Bindings } from '../types'
-import { STRATEGY_FORMAL_LABELER_VERSION, STRATEGY_FORMAL_LABELER_LEGACY_VERSION } from './strategySpec'
+import {
+  STRATEGY_FORMAL_LABELER_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+  STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+} from './strategySpec'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import {
   verifyStrategyRouteRecoveryPacket,
@@ -9,7 +13,7 @@ import {
 export const HISTORICAL_SCREENER_ARTIFACT_SOURCE_LABELER = 'strategy-labeler-v1' as const
 
 const SOURCE_LABELERS = [HISTORICAL_SCREENER_ARTIFACT_SOURCE_LABELER,
-  STRATEGY_FORMAL_LABELER_LEGACY_VERSION, STRATEGY_FORMAL_LABELER_VERSION] as const
+  STRATEGY_FORMAL_LABELER_LEGACY_VERSION, STRATEGY_FORMAL_LABELER_PRIOR_VERSION, STRATEGY_FORMAL_LABELER_VERSION] as const
 
 export type HistoricalScreenerArtifactEvidence = {
   artifact_id: string

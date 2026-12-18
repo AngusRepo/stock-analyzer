@@ -59,7 +59,8 @@ RUN test -f /app/scripts/repair_active8_source_and_evaluation.py
 RUN python -c "from scripts.repair_native_prestart import run"
 # image.yml builds with NATIVE_IDENTITY_ASSERT=0 so a commit that awaits its re-pin still runs every
 # later step; the ci gate and the native-identity check report the mismatch instead. Cloud Build
-# passes no build args (tools/release/release_build.py), so every production image asserts.
+# passes only BUILDKIT_INLINE_CACHE=1, never NATIVE_IDENTITY_ASSERT (tools/release/release_build.py),
+# so every production image asserts.
 ARG NATIVE_IDENTITY_ASSERT=1
 RUN if [ "$NATIVE_IDENTITY_ASSERT" = 0 ]; then echo 'native identity assertion skipped (CI build)'; else python -c "import json; from pathlib import Path; from services.native_paper_sandbox import native_execution_identity; declared=json.loads(Path('/app/services/native_execution_behavior_release.json').read_text()); actual=native_execution_identity(); assert actual == declared['execution_owner_version'], 'native_release_owner_mismatch:' + actual"; fi
 RUN python -c "from scripts.l4_distribution_refresh_job import execute, training_recipe_signature; training_recipe_signature()"
@@ -82,6 +83,7 @@ COPY tools/finlab_alphabuilders_factor_backtest.py /app/tools/finlab_alphabuilde
 COPY tools/finlab_strategy_spec_backtest.py /app/tools/finlab_strategy_spec_backtest.py
 COPY tools/feature_strategy_overlap_numeric.py /app/tools/feature_strategy_overlap_numeric.py
 COPY tools/repair_finlab_taxonomy_owner.py /app/tools/repair_finlab_taxonomy_owner.py
+COPY tools/application_job_inventory.py /app/tools/application_job_inventory.py
 
 ENV PORT=8080
 EXPOSE 8080

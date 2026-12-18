@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { buildStockData, scoreMultiFactor } from './marketScreener'
 import { legacyChipRowsToFallbackChips, type CanonicalScreenerChip, type CanonicalScreenerPrice } from './screenerMarketData'
 
@@ -66,4 +68,28 @@ test('B5-4: institutional nets come from the English names; a legacy-filled day 
   const filled = legacyChipRowsToFallbackChips([legacyRow], new Set(), null)
   assert.deepEqual(filled.map((c) => [c.name, c.source]), [['foreign', 'legacy.chip_data'], ['trust', 'legacy.chip_data']])
   assert.deepEqual(net(buildStockData([], filled)), [500, 200])
+})
+
+test('T8 (#38): entire worker/src/**/*.ts (non-test) has zero CP950 mojibake, PUA, or replacement chars', () => {
+  const srcRoot = fileURLToPath(new URL('../', import.meta.url))
+  const mojibake = /[\u3400-\u9FFF\uE000-\uF8FF]\?|\?[\u3400-\u9FFF]|[\uE000-\uF8FF]|\uFFFD/
+  const violations: string[] = []
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry)
+      const st = statSync(full)
+      if (st.isDirectory()) {
+        walk(full)
+      } else if (entry.endsWith('.ts') && !entry.endsWith('.test.ts')) {
+        const lines = readFileSync(full, 'utf8').split('\n')
+        lines.forEach((line, idx) => {
+          if (mojibake.test(line)) {
+            violations.push(`${full.slice(srcRoot.length)}:${idx + 1}: ${line.trim().slice(0, 80)}`)
+          }
+        })
+      }
+    }
+  }
+  walk(srcRoot)
+  assert.deepEqual(violations, [], `Mojibake detected:\n${violations.join('\n')}`)
 })

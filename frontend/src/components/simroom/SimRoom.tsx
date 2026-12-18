@@ -348,7 +348,6 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef, health, healthState
         <li title={executionBadge.description}>執行狀態：{executionBadge.label}</li>
         {row.partial && <li>{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</li>}
         {row.riskSkip && <li className="warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</li>}
-        {row.debateLabel && <li title="辯論只做觀察，不影響進場">{row.debateLabel}</li>}
       </ul>
       {cells.length > 0 && <div className="vals">{cells.map((c) => <div key={c.k} className={`v ${c.tone ?? ''}`}><div className="k">{c.k}</div><div className="n">{c.v}</div></div>)}</div>}
       {emptyCells.length > 0 && <p className="pend">尚無數值：{emptyCells.join('、')}</p>}
@@ -560,7 +559,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                   <td data-label="預估股數">{row.refFlag ? <span className="text-warn">待確認</span> : formatShares(row.estimatedShares)}</td>
                   <td className="l wide" data-label="20 日 K 線"><CandleSpark bars={bars[row.symbol] ?? []} /></td>
                   <td className="l wide" data-label="20 日區間 · 距高點"><RangeCell values={(bars[row.symbol] ?? []).map((b) => b.close)} /></td>
-                  <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} groups={groups} /><BlockerCell row={row} premarket />{row.debateLabel && <div className="why">{row.debateLabel}</div>}</td>
+                  <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} groups={groups} /><BlockerCell row={row} premarket /></td>
                 </tr>
               ))}
             </tbody>

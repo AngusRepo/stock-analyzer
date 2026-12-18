@@ -299,6 +299,8 @@ def main():
             raise RuntimeError('policy_grant_packet_mismatch')
         for policy_grant in policy_grants:
             validate_runtime_approval(policy_grant, policy_grant['admission'])
+        from services.l4_policy_activation import require_distinct_grant_identities
+        require_distinct_grant_identities(grant, policy_grants)
         risk_before = kv_get('trading:risk_config')
     prior_before = kv_get(admission['prior_key'])
     if prior_before['http_status'] != 200 or prior_before['body']['approval_checksum'] != admission['prior_approval_checksum']:

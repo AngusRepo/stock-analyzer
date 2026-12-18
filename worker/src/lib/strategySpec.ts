@@ -12,12 +12,14 @@ export const STRATEGY_SEMANTIC_V2_ALPHA_IDS = new Set([
   'alpha223_0248',
   'alpha223_0283',
 ])
-export const STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v3-regime-veto-counterfactual-v1'
+export const STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v4-neutral-sentiment-v1'
+export const STRATEGY_FORMAL_LABELER_PRIOR_VERSION = 'strategy-labeler-v3-regime-veto-counterfactual-v1'
 export const STRATEGY_FORMAL_LABELER_LEGACY_VERSION = 'strategy-labeler-v2-revenue-pit-fuse-v1'
 export const STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION =
   'strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1'
 export const STRATEGY_FORMAL_LABELER_VERSIONS = [
   STRATEGY_FORMAL_LABELER_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
 ] as const
@@ -1012,18 +1014,18 @@ function usSentimentScoreFeatureRefValue(raw: StrategyRawSignals): unknown {
     const value = signalValue(raw, signal)
     if (finiteNumber(value) != null) return value
   }
+  // Board #232: neutral US sentiment ([0.45, 0.55]) omits rank in formal137;
+  // evaluate as rank midpoint (0.5 = unbiased) instead of marking the strategy unevaluable.
+  const rawSentiment = finiteNumber(
+    raw.factorSignals?.us_sentiment_score ?? raw.factorSignals?.usSentimentScore,
+  )
+  if (rawSentiment != null && rawSentiment >= 0.45 && rawSentiment <= 0.55) {
+    return 0.5
+  }
   return null
 }
 
-function missingFeatureRefReason(raw: StrategyRawSignals, featureRef: string): string {
-  if (featureRef === 'us_sentiment_score') {
-    const rawSentiment = finiteNumber(
-      raw.factorSignals?.us_sentiment_score ?? raw.factorSignals?.usSentimentScore,
-    )
-    if (rawSentiment != null && rawSentiment >= 0.45 && rawSentiment <= 0.55) {
-      return 'non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal'
-    }
-  }
+function missingFeatureRefReason(_raw: StrategyRawSignals, featureRef: string): string {
   return 'missing_feature_ref:' + featureRef
 }
 

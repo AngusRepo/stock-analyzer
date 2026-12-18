@@ -28,8 +28,6 @@ const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
   '30 4 * * 1-5': 'rescore-1230',
 }
 const RESCORE_CRONS = new Set(Object.keys(RESCORE_SLOT_TASK_BY_CRON))
-// debate-memory-retention is not here: a bounded indexed delete on paper needs no lease (it was skipped
-// behind audit-json 11 of 14 nights).
 const D1_HEAVY_MAINTENANCE_TASKS = new Set([
   'audit-json-retention', 'retention-archive-only', 'retention-hot-window-drain', 'artifact-reconcile',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration',
@@ -1003,18 +1001,9 @@ export function buildAdminWorkerDomainTaskMap(
       await ensurePremarketEventChain(c.env,twToday())
       return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
     }),
-    'debate-memory-retention': async () => {
-      const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
+    'twse-holiday-sync': async () => {
       const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
-      // The daily holiday:* KV sync rides this run: bounded, never throws, never fails the retention.
-      const holidaySync = runTwseHolidaySyncBounded(c.env)
-      try {
-        const retention = await deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
-        return `${retention} ${await holidaySync}`
-      } catch (error) {
-        console.warn(`[debate-memory-retention] ${await holidaySync}`)
-        throw error
-      }
+      return runTwseHolidaySyncBounded(c.env)
     },
     'audit-json-retention': async () => {
       const {
@@ -1392,6 +1381,26 @@ export function buildAdminWorkerDomainTaskMap(
       )
       return `canonical_selection_labels_rebuild as_of_date=${asOfDate} persisted=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows} idempotent=${labels.persisted_rows === 0}`
     },
+    'signal-strength-buckets': async () => {
+      const { backfillSignalStrengthBuckets, runSignalStrengthBucketsRefresh } = await import('./signalStrengthBuckets')
+      const startDate = c.req.query('start_date')?.trim() || ''
+      const endDate = c.req.query('end_date')?.trim() || ''
+      const dryRunParam = c.req.query('dry_run')?.trim().toLowerCase()
+      const dryRun = dryRunParam === '1' || dryRunParam === 'true'
+      if (startDate || endDate) {
+        const effectiveStart = startDate || endDate
+        const effectiveEnd = endDate || startDate
+        const res = await backfillSignalStrengthBuckets(c.env, {
+          startDate: effectiveStart,
+          endDate: effectiveEnd,
+          dryRun,
+        })
+        return res.summary
+      }
+      const runDate = requestedRunDate() || twToday()
+      const res = await runSignalStrengthBucketsRefresh(c.env, runDate, { dryRun })
+      return res.summary
+    },
     'strategy-evidence-metrics': async () => {
       const { materializeStrategyEvidenceMetrics } = await import('./strategyEvidenceMetrics')
       const outcomeAsOfDate = c.req.query('outcome_as_of_date') || twToday()
@@ -1595,20 +1604,30 @@ export function buildAdminWorkerDomainTaskMap(
     'kv-config-drift': async () => {
       const { runKvConfigDriftCheck } = await import('./kvConfigDigest')
       const { runStoredRiskV2DriftCheck } = await import('./marketRiskMaterialization')
-      const { getRiskConfig } = await import('./riskConfig')
+      const { getRiskConfig, riskConfigOwnershipAudit } = await import('./riskConfig')
       const { twDaysAgo } = await import('./dateUtils')
-      // Both checks always run; either drift fails the task so the scheduler alerts.
-      const [kvResult, storedV2] = await Promise.allSettled([
+      // All checks always run; any drift fails the task so the scheduler alerts. board#736 ③b: the risk_config
+      // ownership audit fails when the daily packet's config_fields_from_default is non-empty or a KV-owned
+      // field is missing / invalid (market risk then fails closed), so neither stays silent.
+      const [kvResult, storedV2, ownership] = await Promise.allSettled([
         runKvConfigDriftCheck(c.env.KV),
         getRiskConfig(c.env.KV).then(config => runStoredRiskV2DriftCheck(
           databaseForDataDomain(c.env, 'core'), config.portfolio, twDaysAgo(45))),
+        riskConfigOwnershipAudit(c.env.KV),
       ])
       const kvSummary = kvResult.status === 'fulfilled' ? kvResult.value : String((kvResult.reason as Error)?.message ?? kvResult.reason)
       const v2Summary = storedV2.status === 'fulfilled'
         ? storedV2.value.summary + (storedV2.value.ok ? '' : ' ' + JSON.stringify(storedV2.value.failures.slice(0, 10)))
         : 'stored_risk_v2_drift_error ' + String((storedV2.reason as Error)?.message ?? storedV2.reason)
-      const summary = kvSummary + ' | ' + v2Summary
-      if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
+      const ownershipSummary = ownership.status === 'fulfilled' ? ownership.value.summary
+        : 'risk_config_ownership_error ' + String((ownership.reason as Error)?.message ?? ownership.reason)
+      const summary = kvSummary + ' | ' + v2Summary + ' | ' + ownershipSummary
+      const failed = [
+        kvResult.status === 'rejected' && 'kv_config_drift',
+        (storedV2.status === 'rejected' || !storedV2.value.ok) && 'stored_risk_v2_drift',
+        (ownership.status === 'rejected' || !ownership.value.ok) && 'risk_config_ownership',
+      ].filter(Boolean)
+      if (failed.length) throw new Error(summary + ' | failed_checks=' + failed.join(','))
       return summary
     },
     'paper-or-range-audit': async () => {

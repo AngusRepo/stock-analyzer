@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -742,6 +743,208 @@ def market_d1_batch_execute(
     )
 
 
+STOCK_ID_VALIDATED_WIDE_LANES = frozenset(("chip_diversity",))
+
+
+def normalize_wide_stock_id_columns(
+    frame: pd.DataFrame,
+    *,
+    lane: str,
+    field: str,
+    max_isolated_ratio: float | None = None,
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Normalize and validate stock_id column headers on security-keyed FinLab wide frames.
+
+    Per Wei 2026-12-17 AQ:
+    - Strips trailing security names (`"00400A 主動國泰動能高息"`, `"6741 91APP*-KY"`, including full-width space/NBSP)
+      and merges non-conflicting duplicates.
+    - When `isolated_count / non_empty_col_count > max_isolated_ratio` (default 0.05 from
+      `data/finlab_source_contract.json` `stock_id_validation.max_isolated_non_empty_col_ratio`, overridable via
+      `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO`): fails closed (`CanonicalStockIdError`) + alerts so the lane is blocked.
+    - When `ratio <= max_isolated_ratio`: isolates invalid headers (drops them), emits alert, and returns them in
+      `isolated_invalid_cols` so `source_key_reports` and Modal callback alerts record them WITHOUT blocking the lane.
+    - Fails closed (raises `CanonicalStockIdError` + emits alert) on conflicting duplicate values for the same stock_id.
+    """
+    from services.finlab_canonical_materializer import (
+        CanonicalStockIdError,
+        _alert_invalid_stock_id,
+        parse_canonical_wide_stock_id,
+        stock_id_max_isolated_ratio,
+    )
+
+    if frame.empty or frame.shape[1] == 0:
+        return frame, [], []
+    allow_margin_total = lane == "chip_diversity"
+    active_col_set = {col for col in frame.columns if frame[col].notna().any()}
+    active_col_count = len(active_col_set)
+    threshold = stock_id_max_isolated_ratio() if max_isolated_ratio is None else float(max_isolated_ratio)
+
+    isolated_invalid_cols: list[str] = []
+    dropped_empty_invalid_cols: list[str] = []
+    stripped_cols: list[str] = []
+    target_groups: dict[str, list[Any]] = {}
+    empty_valid_cols: dict[str, Any] = {}
+
+    for col in frame.columns:
+        is_active = col in active_col_set
+        try:
+            clean_id, stripped = parse_canonical_wide_stock_id(
+                col,
+                field=field,
+                allow_margin_total_market_keys=allow_margin_total,
+            )
+        except CanonicalStockIdError:
+            if is_active:
+                isolated_invalid_cols.append(str(col))
+            else:
+                dropped_empty_invalid_cols.append(str(col))
+            continue
+        if is_active:
+            if stripped:
+                stripped_cols.append(str(col))
+            target_groups.setdefault(clean_id, []).append(col)
+        else:
+            if clean_id not in empty_valid_cols:
+                empty_valid_cols[clean_id] = col
+
+    if isolated_invalid_cols:
+        samples = sorted(isolated_invalid_cols)[:10]
+        isolated_count = len(isolated_invalid_cols)
+        ratio = isolated_count / active_col_count if active_col_count > 0 else 1.0
+        if ratio > threshold:
+            detail = (
+                f"finlab_canonical_invalid_stock_id_ratio_exceeded:lane={lane}:field={field}:"
+                f"isolated={isolated_count}/{active_col_count} ({ratio:.4f} > {threshold:.4f}):samples={samples}"
+            )
+            _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_ratio_exceeded", detail)
+            raise CanonicalStockIdError(
+                detail,
+                field=field,
+                invalid_samples=samples,
+                invalid_count=isolated_count,
+                non_empty_col_count=active_col_count,
+                isolated_ratio=ratio,
+                max_isolated_ratio=threshold,
+                reason="invalid_stock_id_isolation_ratio_exceeded",
+            )
+        detail = (
+            f"finlab_canonical_invalid_stock_id_isolated:lane={lane}:field={field}:"
+            f"count={isolated_count}/{active_col_count} ({ratio:.4f} <= {threshold:.4f}):samples={samples}"
+        )
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
+
+    if (
+        not isolated_invalid_cols
+        and not dropped_empty_invalid_cols
+        and not stripped_cols
+        and all(len(cols) == 1 and str(cols[0]) == clean for clean, cols in target_groups.items())
+        and all(str(col) == clean for clean, col in empty_valid_cols.items())
+    ):
+        return frame, [], []
+
+    merged_series: dict[str, pd.Series] = {}
+    for clean_id, cols in target_groups.items():
+        if len(cols) == 1:
+            merged_series[clean_id] = frame[cols[0]]
+            continue
+        combined = frame[cols[0]].copy()
+        for dup_col in cols[1:]:
+            other = frame[dup_col]
+            both_valid = combined.notna() & other.notna()
+            if both_valid.any():
+                lhs = pd.to_numeric(combined[both_valid], errors="coerce")
+                rhs = pd.to_numeric(other[both_valid], errors="coerce")
+                diff_mask = (lhs - rhs).abs() > 1e-9
+                if diff_mask.any() or (lhs.isna() != rhs.isna()).any():
+                    detail = f"finlab_canonical_duplicate_stock_id_conflict:lane={lane}:field={field}:stock_id={clean_id}:raw_cols={cols}"
+                    _alert_invalid_stock_id("finlab_canonical_duplicate_stock_id_conflict", detail)
+                    raise CanonicalStockIdError(detail, field=field, invalid_samples=[clean_id], invalid_count=1)
+            combined = combined.combine_first(other)
+        merged_series[clean_id] = combined
+
+    for clean_id, col in empty_valid_cols.items():
+        if clean_id not in merged_series:
+            merged_series[clean_id] = frame[col]
+
+    out = pd.DataFrame(merged_series, index=frame.index)
+    out.index.name = frame.index.name
+    out.attrs = dict(getattr(frame, "attrs", {}) or {})
+    out.attrs["_stock_id_validation_non_empty_col_count"] = active_col_count
+    return out, sorted(stripped_cols), sorted(isolated_invalid_cols)
+
+
+def collect_stock_id_validation_alerts(
+    source_key_reports: list[dict[str, Any]],
+    source_key_blockers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a deduplicated list of stock_id isolation/blocking alerts for the Modal->Worker callback (Board #746 F1)."""
+    from services.finlab_canonical_materializer import stock_id_max_isolated_ratio
+
+    max_ratio = stock_id_max_isolated_ratio()
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for report in source_key_reports or []:
+        if not isinstance(report, dict):
+            continue
+        meta_raw = report.get("metadata_json")
+        meta: dict[str, Any] = {}
+        if isinstance(meta_raw, dict):
+            meta = meta_raw
+        elif isinstance(meta_raw, str) and meta_raw.strip():
+            try:
+                parsed = json.loads(meta_raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except json.JSONDecodeError:
+                meta = {}
+        iso = meta.get("isolated_invalid_stock_id_headers")
+        if not isinstance(iso, dict):
+            continue
+        iso_count = int(iso.get("count") or 0)
+        if iso_count <= 0:
+            continue
+        lane = str(report.get("lane") or "unknown")
+        field = str(report.get("field") or "")
+        non_empty = int(iso.get("non_empty_col_count") or 0)
+        ratio = round(iso_count / non_empty, 6) if non_empty > 0 else None
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": iso_count,
+            "non_empty_col_count": non_empty,
+            "ratio": ratio,
+            "max_isolated_ratio": max_ratio,
+            "blocked": False,
+            "reason": "isolated_invalid_stock_id",
+            "samples": list(iso.get("samples") or [])[:10],
+        }
+
+    for blocker in source_key_blockers or []:
+        if not isinstance(blocker, dict):
+            continue
+        reason = str(blocker.get("reason") or "")
+        if not reason.startswith("invalid_stock_id"):
+            continue
+        lane = str(blocker.get("lane") or "unknown")
+        field = str(blocker.get("field") or "")
+        iso_count = int(blocker.get("invalid_count") or 0)
+        non_empty = int(blocker.get("non_empty_col_count") or 0)
+        ratio = blocker.get("isolated_ratio")
+        by_key[(lane, field)] = {
+            "lane": lane,
+            "field": field,
+            "isolated_count": max(1, iso_count),
+            "non_empty_col_count": non_empty,
+            "ratio": round(float(ratio), 6) if ratio is not None else None,
+            "max_isolated_ratio": blocker.get("max_isolated_ratio", max_ratio),
+            "blocked": True,
+            "reason": reason,
+            "samples": list(blocker.get("invalid_samples") or [])[:10],
+        }
+
+    return [by_key[k] for k in sorted(by_key)]
+
+
 def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(df).copy()
     out.index = pd.to_datetime(out.index, errors="coerce")
@@ -793,13 +996,18 @@ def write_training_auxiliary_vintage(frames, *, lane, run_dir, years, end_date, 
         **sealed_raw_source_binding(run_dir)}
     if manifest["capture_id"]!=run_dir.name or manifest["end_date"]!=end_date:
         raise ValueError("training_auxiliary_capture_identity_mismatch")
+    normalized_aux: list[tuple[str, str, pd.DataFrame, str, bool]] = []
     for source,target in required.items():
         requested_start=start_date or start_date_for_years(years)
         persistent=target in {"eps","roe","revenue_growth_yoy","revenue","revenue_yoy","revenue_mom"}
         # The reader needs the last already-published value before its first session.
         # Keep observed availability dates; never manufacture a boundary observation.
         frame=filter_date_range(frames[source],start_date=None if persistent else requested_start,end_date=end_date)
+        if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+            frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=source)
         if frame.empty or not frame.notna().any().any():raise ValueError("training_auxiliary_empty:"+target)
+        normalized_aux.append((source, target, frame, requested_start, persistent))
+    for source, target, frame, requested_start, persistent in normalized_aux:
         output=root/(target+".parquet");write_parquet(output,frame)
         manifest["fields"][target]={"sha256":hashlib.sha256(output.read_bytes()).hexdigest(),
             "rows":len(frame),"columns":list(frame.columns),"start_date":str(frame.index.min())[:10],
@@ -1567,19 +1775,108 @@ def write_training_breadth_capture(*,run_dir: Path, allow_historical_fetch: bool
 
 def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Path,
                                 years: int, end_date: str | None, start_date: str | None = None) -> None:
+    # Per-stock institutional share layer (Card #38 / L3 owner). Market-level
+    # foreign flow MUST NOT be derived by summing these per-stock shares; use
+    # `institutional_amount_summary_full_vintage` (#747 / #753) instead.
     fields = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
     if not all(field in frames for field in fields):
         return
+    normalized_inst: dict[str, pd.DataFrame] = {}
+    for field in fields:
+        frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
+        frame, _, _ = normalize_wide_stock_id_columns(frame, lane="chip_diversity", field=field)
+        normalized_inst[field] = frame
     root = run_dir / "raw" / "chip_diversity_full_vintage"
     checksums = {}
     for field in fields:
-        frame = filter_date_range(frames[field], start_date=start_date or start_date_for_years(years), end_date=end_date)
         path = root / f"{field}.parquet"
-        write_parquet(path, frame)
+        write_parquet(path, normalized_inst[field])
         checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
     write_json(root / "manifest.json", {
         "schema_version": "finlab-institutional-single-capture-v1", "capture_id": run_dir.name,
         "end_date": end_date, "checksums": checksums,
+        **sealed_raw_source_binding(run_dir),
+    })
+
+
+# Market-level official foreign institutional amount vintage (Card #747 / #753).
+# Single-owner SPEC:
+# - Market-level foreign flow MUST come from official TWSE BFI82U + TPEx summary
+#   amounts (excluding foreign dealers and excluding TPEx bond ETFs 00xxxB).
+# - Market-level foreign values MUST NOT be derived by summing per-stock shares
+#   (`#38` owns the per-stock share layer in L3 `chip_diversity_full_vintage`;
+#   `#747`/`#753` owns the market-level official amount layer sealed here).
+INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_SCHEMA = "finlab-institutional-amount-summary-single-capture-v1"
+INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS = ("buy_amount", "sell_amount", "net_amount")
+OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS = (
+    "上市外資及陸資(不含外資自營商)",  # TWSE BFI82U foreign & Mainland investors excl. foreign dealers (TWD)
+    "上櫃外資及陸資(不含自營商)",      # TPEx insti/summary foreign & Mainland investors excl. foreign dealers & TPEx bond ETFs 00xxxB (TWD)
+)
+EXCLUDED_MARKET_FOREIGN_AMOUNT_COLUMNS = (
+    "上市外資自營商",
+    "上櫃外資自營商",
+    "上櫃外資及陸資合計",
+    "上市外資",
+)
+
+
+def select_official_market_foreign_amount_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Slice FinLab all-market institutional summary to the exact official ex-dealer foreign columns.
+
+    Preserves verbatim vendor values (including NaNs) without imputation. Fails closed
+    if either canonical TWSE/TPEx ex-dealer foreign column is missing, and excludes
+    foreign_dealer columns, OTC subtotals that include foreign_dealer, and legacy aliases.
+    TPEx bond ETFs (00xxxB) are already excluded upstream by TPEx insti/summary.
+    """
+    missing = [col for col in OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS if col not in frame.columns]
+    if missing:
+        raise ValueError("institutional_amount_summary_official_foreign_columns_missing:" + ",".join(missing))
+    out = frame.loc[:, list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS)].copy()
+    for col in OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out
+
+
+def write_institutional_amount_summary_vintage(
+    frames: dict[str, pd.DataFrame],
+    *,
+    run_dir: Path,
+    years: int,
+    end_date: str | None,
+    start_date: str | None = None,
+) -> None:
+    """Seal official market-level foreign institutional amounts (TWSE BFI82U + TPEx summary).
+
+    Market-level foreign values MUST NOT be derived by summing per-stock shares
+    (Card #38 owns per-stock shares in L3; Card #747/#753 owns official market amounts).
+    """
+    if not all(field in frames for field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS):
+        return
+    root = run_dir / "raw" / "institutional_amount_summary_full_vintage"
+    requested_start = start_date or start_date_for_years(years)
+    checksums: dict[str, str] = {}
+    selected_frames: dict[str, pd.DataFrame] = {}
+    for field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS:
+        filtered = filter_date_range(frames[field], start_date=requested_start, end_date=end_date)
+        frame = select_official_market_foreign_amount_columns(filtered)
+        if frame.empty or not frame.notna().any().any():
+            raise ValueError("institutional_amount_summary_vintage_empty:" + field)
+        path = root / f"{field}.parquet"
+        write_parquet(path, frame)
+        checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
+        selected_frames[field] = frame
+    net_frame = selected_frames["net_amount"]
+    write_json(root / "manifest.json", {
+        "schema_version": INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_SCHEMA,
+        "capture_id": run_dir.name,
+        "start_date": str(net_frame.index.min())[:10],
+        "end_date": end_date,
+        "unit": "TWD",
+        "owner_contract": "official_market_amount_twse_bfi82u_plus_tpex_summary_excl_foreign_dealer_excl_tpex_bond_etf",
+        "owner_rule": "market_level_foreign_must_not_be_summed_from_per_stock_shares",
+        "columns": list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS),
+        "excluded_columns": list(EXCLUDED_MARKET_FOREIGN_AMOUNT_COLUMNS),
+        "checksums": checksums,
         **sealed_raw_source_binding(run_dir),
     })
 
@@ -1600,8 +1897,10 @@ def write_chip_pit_window(frames: dict[str, pd.DataFrame], *, lane: str, run_dir
     from services.chip_pit import CAPTURE_WINDOW_SESSIONS
     for field in chip_pit_lane_fields(lane):
         if field in frames:
-            frame = filter_date_range(frames[field], end_date=end_date)
-            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame.tail(CAPTURE_WINDOW_SESSIONS))
+            frame = filter_date_range(frames[field], end_date=end_date).tail(CAPTURE_WINDOW_SESSIONS)
+            if lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                frame, _, _ = normalize_wide_stock_id_columns(frame, lane=lane, field=field)
+            write_parquet(run_dir / "raw" / "chip_pit_window" / f"{field}.parquet", frame)
 
 
 def chip_pit_window_failed(errors: list[dict[str, Any]], *, lane: str, step: str, exc: Exception) -> None:
@@ -2861,6 +3160,7 @@ def materialize_specs(
                     if spec.lane == "daily_price" and field in {"adj_close", "adj_open", "open", "high", "low", "close", "volume", "value", "market_value"}:
                         unsliced_frames[field] = source_frame
                     if ((spec.lane == "chip_diversity" and field in {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"})
+                            or (spec.lane == "institutional_amount_summary" and field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS)
                             or field in TRAINING_AUX_FIELDS.get(spec.lane, {})
                             or field in chip_pit_fields):
                         unsliced_frames[field] = source_frame
@@ -2869,8 +3169,33 @@ def materialize_specs(
                         start_date=start,
                         end_date=source_end_date,
                     )
+                    normalized_stock_id_headers: list[str] = []
+                    isolated_invalid_stock_id_headers: list[str] = []
+                    if spec.lane in STOCK_ID_VALIDATED_WIDE_LANES:
+                        frame, normalized_stock_id_headers, isolated_invalid_stock_id_headers = normalize_wide_stock_id_columns(
+                            frame,
+                            lane=spec.lane,
+                            field=field,
+                        )
+                        if normalized_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING normalized {len(normalized_stock_id_headers)} stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={normalized_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if isolated_invalid_stock_id_headers:
+                            print(
+                                f"[finlab-backfill] WARNING isolated {len(isolated_invalid_stock_id_headers)} invalid stock_id headers "
+                                f"in lane={spec.lane} field={field} samples={isolated_invalid_stock_id_headers[:5]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 except Exception as exc:
-                    status = source_key_status_for_exception(exc)
+                    from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                    is_invalid_stock_id = isinstance(exc, CanonicalStockIdError)
+                    status = "invalid_stock_id_format" if is_invalid_stock_id else source_key_status_for_exception(exc)
                     source_key_reports.append(source_key_report_row(
                         run_id=run_dir.name,
                         generated_at=generated_at,
@@ -2880,8 +3205,32 @@ def materialize_specs(
                         api_key=api_key_name,
                         status=status,
                         error=exc,
-                        metadata={"kind": spec.kind},
+                        metadata={
+                            "kind": spec.kind,
+                            **(
+                                {
+                                    "invalid_stock_id_count": exc.invalid_count,
+                                    "invalid_stock_id_samples": exc.invalid_samples[:10],
+                                }
+                                if is_invalid_stock_id
+                                else {}
+                            ),
+                        },
                     ))
+                    if is_invalid_stock_id:
+                        source_key_blockers.append({
+                            "lane": spec.lane,
+                            "field": field,
+                            "api_key": api_key_name,
+                            "kind": spec.kind,
+                            "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                            "error": str(exc),
+                            "invalid_count": exc.invalid_count,
+                            "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                            "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                            "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                            "invalid_samples": exc.invalid_samples[:10],
+                        })
                     if sealed_source is not None or status == "quota_blocked":
                         raise
                     continue
@@ -2914,6 +3263,30 @@ def materialize_specs(
                         "kind": spec.kind,
                         "shape": list(frame.shape),
                         "availability_proof": frame.attrs.get("financial_availability_proof"),
+                        **(
+                            {
+                                "normalized_stock_id_headers": {
+                                    "count": len(normalized_stock_id_headers),
+                                    "samples": normalized_stock_id_headers[:10],
+                                }
+                            }
+                            if normalized_stock_id_headers
+                            else {}
+                        ),
+                        **(
+                            {
+                                "isolated_invalid_stock_id_headers": {
+                                    "count": len(isolated_invalid_stock_id_headers),
+                                    "non_empty_col_count": int(
+                                        frame.attrs.get("_stock_id_validation_non_empty_col_count")
+                                        or (int(frame.notna().any(axis=0).sum()) + len(isolated_invalid_stock_id_headers))
+                                    ),
+                                    "samples": isolated_invalid_stock_id_headers[:10],
+                                }
+                            }
+                            if isolated_invalid_stock_id_headers
+                            else {}
+                        ),
                         "date_alignment": (
                             "deadline_and_vendor_disclosure_next_session"
                             if api_key_name.startswith(PIT_DEADLINE_NAMESPACES)
@@ -2954,17 +3327,55 @@ def materialize_specs(
                         from services.daily_history_capture import seal_daily_history
                         seal_daily_history(run_dir,updated_history)
             if spec.lane == "chip_diversity":
-                write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_institutional_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "institutional_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
+            if spec.lane == "institutional_amount_summary":
+                write_institutional_amount_summary_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
             if chip_pit_fields:
                 write_chip_pit_window_soft(unsliced_frames, lane=spec.lane, fields=chip_pit_fields, run_dir=run_dir,
                                            end_date=source_end_date, errors=chip_pit_errors)
             if spec.lane in TRAINING_AUX_FIELDS:
-                write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
-                    years=years, end_date=source_end_date,
-                    start_date=training_capture_start_date if daily_refresh else start,
-                    # A reused artifact is the clipped daily-tail frame, never the full vendor window this
-                    # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
-                    requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                from services.finlab_canonical_materializer import CanonicalStockIdError
+
+                try:
+                    write_training_auxiliary_vintage(unsliced_frames, lane=spec.lane, run_dir=run_dir,
+                        years=years, end_date=source_end_date,
+                        start_date=training_capture_start_date if daily_refresh else start,
+                        # A reused artifact is the clipped daily-tail frame, never the full vendor window this
+                        # vintage preserves; it was sealed by the capture that fetched it, so it is not requested here.
+                        requested_fields=(set(spec_keys)&set(TRAINING_AUX_FIELDS[spec.lane])) - reused_fields)
+                except CanonicalStockIdError as exc:
+                    blocker_field = str(getattr(exc, "field", "") or "training_auxiliary_vintage")
+                    source_key_blockers.append({
+                        "lane": spec.lane,
+                        "field": blocker_field,
+                        "api_key": spec_keys.get(blocker_field, ""),
+                        "kind": spec.kind,
+                        "reason": getattr(exc, "reason", "invalid_stock_id_format"),
+                        "error": str(exc),
+                        "invalid_count": exc.invalid_count,
+                        "non_empty_col_count": getattr(exc, "non_empty_col_count", 0),
+                        "isolated_ratio": getattr(exc, "isolated_ratio", None),
+                        "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
+                        "invalid_samples": exc.invalid_samples[:10],
+                    })
             field_errors = required_wide_field_errors(
                 spec.lane,
                 field_frames,
@@ -4247,15 +4658,54 @@ def _unverified_rebase(status: str, stage: str, exc: Exception | None = None, **
     return out
 
 
-# One vendor correction touches a few stocks (~2.5k statements each over 5 years). A rebase past
-# this size is a vendor-wide recalculation: it is reported and left to tools/canonical_adj_repair.py
-# instead of riding the daily batch.
+# Daily adjusted-price rebase repair budget (Wei 12/14: keep 50k/day). Events larger than
+# this cap are repaired across consecutive daily runs in whole-stock batches, pinned via
+# canonical_adjusted_rebase_repairs_v1 until the remaining count reaches zero.
 ADJUSTED_REBASE_MAX_STATEMENTS = 50_000
 CORE_IDENTITY_CHUNK = 90  # D1 binds at most 100 parameters per query
 # Each daily run rewrites its own window from its capture, and the window moves one trading date per run.
 # After n runs in a row skip or fail the check, the stale history still shows on the n-th trading date
 # before today's window, so comparing the last N dates finds it while fewer than N runs in a row missed.
 ADJUSTED_REBASE_ANCHOR_DATES = 20
+# Calendar lookback before window_start for pre-repair k-break detection: covers priceHorizonProjection
+# DEFAULT_LOOKBACK_DAYS (120) + h10 (~14 calendar days) + buffer (contract-tested against TS constant).
+ADJUSTED_REBASE_KBREAK_LOOKBACK_DAYS = 150
+ADJUSTED_REBASE_PROJECTED_RUNS_ERROR_THRESHOLD = 20
+
+
+def load_open_rebase_events(query: Any) -> list[dict[str, Any]]:
+    """Return open multi-day rebase events from ops ledger, keeping each event's initial anchor_dates."""
+    try:
+        rows = query(
+            "SELECT run_id, event_id, anchor_dates_json, remaining_count "
+            "FROM canonical_adjusted_rebase_repairs_v1 "
+            "WHERE event_closed_at IS NULL AND remaining_count > 0 "
+            "ORDER BY created_at ASC",
+            [],
+            domain="ops",
+        )
+    except Exception as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    by_event: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        event_id = str(row.get("event_id") or "").strip()
+        if not event_id or event_id in by_event:
+            continue
+        try:
+            anchors = json.loads(str(row.get("anchor_dates_json") or "[]"))
+            if not isinstance(anchors, list):
+                anchors = []
+        except Exception:
+            anchors = []
+        by_event[event_id] = {
+            "run_id": str(row.get("run_id") or ""),
+            "event_id": event_id,
+            "anchor_dates": sorted({str(d) for d in anchors if str(d)}),
+            "remaining_count": int(row.get("remaining_count") or 0),
+        }
+    return list(by_event.values())
 
 
 def plan_adjusted_rebase_repair(
@@ -4269,17 +4719,23 @@ def plan_adjusted_rebase_repair(
 
     The window [start_date, end_date] is rewritten from this capture whatever the
     check decides, and consecutive daily windows overlap, so the anchors are the
-    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window: a run that
-    skipped or failed the check leaves its pre-window history stale, and the next
-    sealed runs still find it there while fewer than that many runs in a row
-    missed (each miss is warned in system_logs). A stock with any moved anchor is
-    rewritten in the legacy stock_prices mirror (which only ever copies the
-    current date) and then in canonical_market_daily, date ascending, so a write
-    that stops part way leaves the stock's latest anchor stale. Never raises: a
-    failed read or plan returns an unverified status and no statements, and the
-    day's prices are written as usual.
+    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window (unioned
+    with any open multi-day event's initial pinned anchors from ops ledger).
+    A stock with any moved anchor is rewritten in the legacy stock_prices mirror
+    and then in canonical_market_daily, date ascending, so a write that stops
+    part way leaves the stock's latest anchor stale. When total statements exceed
+    ADJUSTED_REBASE_MAX_STATEMENTS, whole stocks are batched in ascending stock_id
+    order up to the cap (`checked_partial`) and the remainder continues on later
+    runs via pinned anchors. Never raises: a failed read or plan returns an
+    unverified status and no statements, and the day's prices are written as usual.
     """
-    from services.finlab_canonical_materializer import build_adjusted_rebase_repair, load_adjusted_price_vintage
+    import polars as pl
+    from services.finlab_canonical_materializer import (
+        adjusted_vintage_rows,
+        build_adjusted_rebase_repair,
+        compute_adjusted_rebase_kbreaks,
+        load_adjusted_price_vintage,
+    )
 
     query = query or d1_query
     if not end_date:
@@ -4294,12 +4750,6 @@ def plan_adjusted_rebase_repair(
     try:
         latest = query("SELECT MAX(date) AS max_date FROM canonical_market_daily "
                        "WHERE source='finlab.price' AND adj_close IS NOT NULL", [], domain="market")
-        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
-        anchor_dates = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
-        anchor = query(
-            "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
-            f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(anchor_dates))})",
-            anchor_dates, domain="market") if anchor_dates else []
     except Exception as exc:
         return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
     stored_through = str((latest or [{}])[0].get("max_date") or "")
@@ -4307,7 +4757,80 @@ def plan_adjusted_rebase_repair(
         # A replayed older capture would put newer, already repaired history back on its old basis.
         return {"status": "skipped_not_latest", "stored_through": stored_through}, []
     try:
-        repair = build_adjusted_rebase_repair(vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start)
+        open_events = load_open_rebase_events(query)
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "ops_open_events", exc), []
+    try:
+        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
+        today_anchors = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
+        pinned_anchors = {
+            d for event in open_events for d in event.get("anchor_dates") or []
+            if d < window_start
+        }
+        anchor_dates = sorted(set(today_anchors) | pinned_anchors)
+        anchor: list[dict[str, Any]] = []
+        for i in range(0, len(anchor_dates), CORE_IDENTITY_CHUNK):
+            chunk = anchor_dates[i:i + CORE_IDENTITY_CHUNK]
+            anchor.extend(query(
+                "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
+                f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(chunk))})",
+                chunk, domain="market"))
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
+    try:
+        scan = build_adjusted_rebase_repair(
+            vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start, symbols=[])
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "plan", exc), []
+    scan.pop("statements", None)
+    scan.pop("repair_rows", None)
+    scan["window_start"] = window_start
+    scan["canonical_rows"] = 0
+    scan["legacy_mirror_rows"] = 0
+    if (anchor and not scan["checked"]) or (not anchor and stored_through):
+        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
+        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **scan), []
+    all_symbols = [item["stock_id"] for item in scan["rebased"]]
+    if not all_symbols:
+        receipt: dict[str, Any] = {
+            "status": "checked",
+            **scan,
+            "rebased_total": 0,
+            "repaired_symbols": [],
+            "remaining_count": 0,
+            "remaining_statements_estimate": 0,
+            "kbreak_dates": [],
+        }
+        if open_events:
+            receipt["events_to_close"] = [event["event_id"] for event in open_events]
+        return receipt, []
+    try:
+        v_rows = adjusted_vintage_rows(vintage).filter(pl.col("stock_id").is_in(all_symbols))
+        mirror_counts = {str(s): int(n) for s, n in v_rows.group_by("stock_id").len().iter_rows()}
+        canon_counts = {
+            str(s): int(n)
+            for s, n in v_rows.filter(pl.col("date") < window_start).group_by("stock_id").len().iter_rows()
+        }
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "plan", exc), []
+    selected_symbols: list[str] = []
+    selected_cost = 0
+    remaining_symbols: list[str] = []
+    remaining_cost = 0
+    for sym in all_symbols:
+        sym_cost = canon_counts.get(sym, 0) + mirror_counts.get(sym, 0)
+        if not remaining_symbols and selected_cost + sym_cost <= ADJUSTED_REBASE_MAX_STATEMENTS:
+            selected_symbols.append(sym)
+            selected_cost += sym_cost
+        else:
+            remaining_symbols.append(sym)
+            remaining_cost += sym_cost
+    if not selected_symbols:
+        scan["canonical_rows"] = sum(canon_counts.values())
+        return _unverified_rebase("unverified_rebase_too_large", "plan", **scan), []
+    try:
+        repair = build_adjusted_rebase_repair(
+            vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start, symbols=selected_symbols)
     except Exception as exc:
         return _unverified_rebase("unverified_plan_failed", "plan", exc), []
     canonical = list(repair.pop("statements"))
@@ -4315,18 +4838,26 @@ def plan_adjusted_rebase_repair(
     repair["window_start"] = window_start
     repair["canonical_rows"] = len(canonical)
     repair["legacy_mirror_rows"] = 0
-    if (anchor and not repair["checked"]) or (not anchor and stored_through):
-        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
-        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **repair), []
-    symbols = [item["stock_id"] for item in repair["rebased"]]
-    if not symbols:
-        return {"status": "checked", **repair}, []
-    if len(canonical) + rows.height > ADJUSTED_REBASE_MAX_STATEMENTS:
-        return _unverified_rebase("unverified_rebase_too_large", "plan", **repair), []
+    # Compute k-breaks from pre-repair stored adj_close across [window_start - 150d, end_date]
+    # so both historical vendor corrections and any seam landing at/inside the daily window are captured.
+    kbreak_start = (date.fromisoformat(window_start) - timedelta(days=ADJUSTED_REBASE_KBREAK_LOOKBACK_DAYS)).isoformat()
+    kbreak_end = (date.fromisoformat(end_date) + timedelta(days=1)).isoformat()
+    kbreak_stored: list[dict[str, Any]] = []
+    try:
+        for i in range(0, len(selected_symbols), CORE_IDENTITY_CHUNK):
+            chunk = selected_symbols[i:i + CORE_IDENTITY_CHUNK]
+            kbreak_stored.extend(query(
+                "SELECT stock_id, date, adj_close FROM canonical_market_daily "
+                f"WHERE source='finlab.price' AND stock_id IN ({','.join('?' * len(chunk))}) "
+                "AND date>=? AND date<?",
+                [*chunk, kbreak_start, kbreak_end], domain="market"))
+        kbreak_dates = compute_adjusted_rebase_kbreaks(vintage, kbreak_stored, symbols=selected_symbols)
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "market_kbreak", exc), []
     ids: dict[str, Any] = {}
     try:
-        for i in range(0, len(symbols), CORE_IDENTITY_CHUNK):
-            chunk = symbols[i:i + CORE_IDENTITY_CHUNK]
+        for i in range(0, len(selected_symbols), CORE_IDENTITY_CHUNK):
+            chunk = selected_symbols[i:i + CORE_IDENTITY_CHUNK]
             identities = query(f"SELECT id, symbol FROM stocks WHERE symbol IN ({','.join('?' * len(chunk))})",
                                chunk, domain="core")
             ids.update({str(item["symbol"]): item["id"] for item in identities})
@@ -4336,7 +4867,17 @@ def plan_adjusted_rebase_repair(
                [row["adj_close"], ids[row["stock_id"]], row["date"]])
               for row in rows.iter_rows(named=True) if row["stock_id"] in ids]
     repair["legacy_mirror_rows"] = len(mirror)
-    repair["legacy_mirror_unmapped"] = sorted(set(symbols) - set(ids))
+    repair["legacy_mirror_unmapped"] = sorted(set(selected_symbols) - set(ids))
+    repair["event_id"] = open_events[0]["event_id"] if open_events else str(manifest["run_id"])
+    repair["continued_open_event"] = bool(open_events)
+    repair["rebased_total"] = len(all_symbols)
+    repair["repaired_symbols"] = selected_symbols
+    repair["remaining_count"] = len(remaining_symbols)
+    repair["remaining_statements_estimate"] = remaining_cost
+    repair["kbreak_dates"] = kbreak_dates
+    if remaining_symbols:
+        repair["projected_runs"] = math.ceil(remaining_cost / ADJUSTED_REBASE_MAX_STATEMENTS)
+        return {"status": "checked_partial", **repair}, mirror + canonical
     return {"status": "checked", **repair}, mirror + canonical
 
 
@@ -4346,9 +4887,50 @@ UNVERIFIED_ADJUSTED_REBASE_REASONS = {
     "unverified_plan_failed": "could not plan the repair",
     "unverified_anchor_not_in_capture": "has no capture rows for the stored anchor",
     "unverified_rebase_too_large": "found a rebase too large for the daily batch (use tools/canonical_adj_repair.py)",
+    "ledger_write_failed": "could not record the repair ledger before writing",
     "repair_write_failed": "could not write the repair",
     "skipped_not_latest": "is older than the stored history (a replayed capture)",
 }
+
+
+def report_partial_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any]) -> str:
+    """Record a multi-day partial adjusted-price rebase progress log in ops system_logs; never raises."""
+    repaired_count = len(rebase.get("repaired_symbols") or [])
+    rebased_total = int(rebase.get("rebased_total") or repaired_count)
+    remaining_count = int(rebase.get("remaining_count") or 0)
+    projected_runs = int(rebase.get("projected_runs") or 0)
+    level = "error" if projected_runs > ADJUSTED_REBASE_PROJECTED_RUNS_ERROR_THRESHOLD else "warn"
+    message = (
+        f"finlab adjusted rebase partial for {end_date}: run {run_id} "
+        f"repaired {repaired_count}/{rebased_total} stocks, {remaining_count} remaining "
+        f"(~{projected_runs} runs)"
+    )
+    print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
+    meta = {
+        "run_id": run_id,
+        "event_id": rebase.get("event_id"),
+        "end_date": end_date,
+        "status": rebase.get("status"),
+        "blocking": False,
+        "repaired_count": repaired_count,
+        "rebased_total": rebased_total,
+        "remaining_count": remaining_count,
+        "remaining_statements_estimate": int(rebase.get("remaining_statements_estimate") or 0),
+        "projected_runs": projected_runs,
+        "kbreak_dates": rebase.get("kbreak_dates") or [],
+    }
+    try:
+        result = ops_d1_batch_execute([(
+            "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, datetime('now'))",
+            [level, "finlab-adjusted-rebase", message, json.dumps(meta, sort_keys=True)],
+        )], timeout=60.0)
+        if int((result or {}).get("error_count") or 0):
+            print("[finlab-adjusted-rebase] partial_alert_failed system_logs write errors", file=sys.stderr)
+            return "failed"
+        return "system_logs"
+    except Exception as exc:
+        print(f"[finlab-adjusted-rebase] partial_alert_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+        return "failed"
 
 
 def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any] | None = None) -> str:
@@ -4422,6 +5004,7 @@ def materialize_canonical_to_d1(
     dry_run: bool = False,
     canonical_outputs: Any | None = None,
     rebase_query: Any = None,
+    keep_existing_when_null_tables: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     from services.finlab_canonical_materializer import (
         REGIME_CONTEXT_BI_FLOOR_DATASET,
@@ -4461,7 +5044,11 @@ def materialize_canonical_to_d1(
             tw_business_indicators_floor=regime_context_floors.get(REGIME_CONTEXT_BI_FLOOR_DATASET),
         )
     lineage_storage = canonical_lineage_storage(datasets, dry_run=dry_run)
-    all_statements = build_d1_upsert_statements(outputs, lineage_refs=lineage_storage.startswith("ref"))
+    all_statements = build_d1_upsert_statements(
+        outputs,
+        lineage_refs=lineage_storage.startswith("ref"),
+        keep_when_null_tables=keep_existing_when_null_tables,
+    )
     statements, ops_statements, routed_market_statements = partition_finlab_canonical_statements(all_statements)
     core_statements = [s for s in statements if re.match(r'INSERT INTO stocks\b', s[0], re.I)]
     statements = [s for s in statements if not re.match(r'INSERT INTO stocks\b', s[0], re.I)]
@@ -4532,17 +5119,101 @@ def materialize_canonical_to_d1(
         report_taxonomy_prune_skips(outputs.generated_at)
         if not dry_run and outputs.finlab_taxonomy_tags else []
     )
-    # The repair rides its own batch after today's rows: a failed repair never costs the day's prices or
-    # receipts, and its anchor rows, written last, stay stale for the next sealed run to find.
-    if not dry_run and rebase_statements:
+    # Close any open multi-day rebase events once pinned-anchor verification observes 0 remaining stocks.
+    if not dry_run and adjusted_rebase.get("events_to_close"):
+        close_stmts = [
+            (
+                "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                "SET event_closed_at=CURRENT_TIMESTAMP "
+                "WHERE event_id=? AND event_closed_at IS NULL",
+                [event_id],
+            )
+            for event_id in adjusted_rebase["events_to_close"]
+        ]
         try:
-            repair_result = market_batch(rebase_statements)
-            require_finlab_write_ack(repair_result, len(rebase_statements), phase="rebase_repair")
-            adjusted_rebase["apply_result"] = repair_result
+            close_result = ops_d1_batch_execute(close_stmts, timeout=60.0)
+            require_finlab_write_ack(close_result, len(close_stmts), phase="rebase_event_close")
+            adjusted_rebase["events_closed"] = list(adjusted_rebase["events_to_close"])
         except Exception as exc:
-            adjusted_rebase.update(_unverified_rebase("repair_write_failed", "write", exc, checked_status=adjusted_rebase["status"]))
+            print(f"[finlab-adjusted-rebase] event_close_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+    # The repair rides its own batch after today's rows: first write ops ledger status='planned'
+    # (fail-safe: if ledger write fails, skip market repair so stale anchors retry next run),
+    # then apply market repair and update ledger status to 'applied' or 'write_failed'.
+    if not dry_run and rebase_statements:
+        ledger_planned = False
+        try:
+            plan_stmt = [(
+                "INSERT INTO canonical_adjusted_rebase_repairs_v1 ("
+                "run_id, event_id, business_date, window_start, status, "
+                "rebased_total, repaired_count, remaining_count, "
+                "repair_statements, remaining_statements_estimate, "
+                "anchor_dates_json, kbreak_dates_json, repaired_symbols_json"
+                ") VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET "
+                "event_id=excluded.event_id, business_date=excluded.business_date, "
+                "window_start=excluded.window_start, status='planned', "
+                "rebased_total=excluded.rebased_total, repaired_count=excluded.repaired_count, "
+                "remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, "
+                "remaining_statements_estimate=excluded.remaining_statements_estimate, "
+                "anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, "
+                "repaired_symbols_json=excluded.repaired_symbols_json, "
+                "applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL",
+                [
+                    manifest["run_id"],
+                    adjusted_rebase.get("event_id") or manifest["run_id"],
+                    str(end_date),
+                    str(adjusted_rebase.get("window_start") or end_date),
+                    int(adjusted_rebase.get("rebased_total") or 0),
+                    len(adjusted_rebase.get("repaired_symbols") or []),
+                    int(adjusted_rebase.get("remaining_count") or 0),
+                    len(rebase_statements),
+                    int(adjusted_rebase.get("remaining_statements_estimate") or 0),
+                    json.dumps(adjusted_rebase.get("anchor_dates") or []),
+                    json.dumps(adjusted_rebase.get("kbreak_dates") or []),
+                    json.dumps(adjusted_rebase.get("repaired_symbols") or []),
+                ],
+            )]
+            plan_result = ops_d1_batch_execute(plan_stmt, timeout=60.0)
+            require_finlab_write_ack(plan_result, 1, phase="rebase_ledger_plan")
+            ledger_planned = True
+        except Exception as exc:
+            adjusted_rebase.update(_unverified_rebase(
+                "ledger_write_failed", "ops_ledger", exc, checked_status=adjusted_rebase["status"]))
+        if ledger_planned:
+            try:
+                repair_result = market_batch(rebase_statements)
+                require_finlab_write_ack(repair_result, len(rebase_statements), phase="rebase_repair")
+                adjusted_rebase["apply_result"] = repair_result
+                close_immediately = (
+                    int(adjusted_rebase.get("remaining_count") or 0) == 0
+                    and not adjusted_rebase.get("continued_open_event")
+                )
+                applied_sql = (
+                    "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                    "SET status='applied', applied_at=CURRENT_TIMESTAMP, event_closed_at=CURRENT_TIMESTAMP "
+                    "WHERE run_id=?"
+                    if close_immediately else
+                    "UPDATE canonical_adjusted_rebase_repairs_v1 "
+                    "SET status='applied', applied_at=CURRENT_TIMESTAMP "
+                    "WHERE run_id=?"
+                )
+                try:
+                    ops_d1_batch_execute([(applied_sql, [manifest["run_id"]])], timeout=60.0)
+                except Exception as ledger_exc:
+                    print(f"[finlab-adjusted-rebase] ledger_applied_update_failed {type(ledger_exc).__name__}: {ledger_exc}", file=sys.stderr)
+            except Exception as exc:
+                try:
+                    ops_d1_batch_execute([(
+                        "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='write_failed' WHERE run_id=?",
+                        [manifest["run_id"]],
+                    )], timeout=60.0)
+                except Exception as ledger_exc:
+                    print(f"[finlab-adjusted-rebase] ledger_fail_update_failed {type(ledger_exc).__name__}: {ledger_exc}", file=sys.stderr)
+                adjusted_rebase.update(_unverified_rebase("repair_write_failed", "write", exc, checked_status=adjusted_rebase["status"]))
     if not dry_run and adjusted_rebase.get("status") in UNVERIFIED_ADJUSTED_REBASE_REASONS:
         adjusted_rebase["alert"] = report_unverified_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
+    elif not dry_run and adjusted_rebase.get("status") == "checked_partial":
+        adjusted_rebase["alert"] = report_partial_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
     # Publish metadata only after all data-domain writes have succeeded.
     if not dry_run and ops_statements:
         require_finlab_write_ack(apply_result, len(statements) + len(core_statements) + len(market_statements), phase="data")
@@ -4591,6 +5262,7 @@ def materialize_canonical_plan_to_d1(
     limit_per_dataset: int | None = None,
     chunk_size: int = 250,
     dry_run: bool = False,
+    keep_existing_when_null_tables: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     requested = list(dict.fromkeys(datasets))
     blocked = canonical_datasets_for_source_key_blockers(source_key_blockers or [])
@@ -4638,6 +5310,7 @@ def materialize_canonical_plan_to_d1(
                 limit_per_dataset=limit_per_dataset,
                 chunk_size=effective_chunk_size,
                 dry_run=dry_run,
+                keep_existing_when_null_tables=keep_existing_when_null_tables,
             )
             validate_canonical_apply_result(result, dry_run=dry_run)
             apply_result = result.get("apply_result") if isinstance(result.get("apply_result"), dict) else {}
@@ -4745,6 +5418,11 @@ def main() -> int:
     parser.add_argument("--canonical-datasets", default=",".join(DEFAULT_CANONICAL_DATASETS), help="Comma-separated canonical output datasets.")
     parser.add_argument("--canonical-limit-per-dataset", type=int, default=0)
     parser.add_argument("--canonical-d1-chunk-size", type=int, default=250)
+    parser.add_argument(
+        "--canonical-keep-existing-when-null",
+        default="",
+        help="Comma-separated canonical tables whose upsert preserves existing non-null columns when incoming values are NULL.",
+    )
     parser.add_argument("--canonical-dry-run", action="store_true")
     parser.add_argument("--lanes", default="", help="Comma-separated FinLab source lanes to materialize. Empty means all CORE_SPECS lanes.")
     parser.add_argument("--key-scope-json", default="", help="JSON object/list limiting data.get calls to lane fields.")
@@ -4963,6 +5641,9 @@ def main() -> int:
         )
         canonical_datasets = parse_canonical_datasets(args.canonical_datasets)
         print("[finlab-backfill] canonical_d1_apply start", file=sys.stderr, flush=True)
+        keep_existing_when_null_tables = frozenset(
+            t.strip() for t in str(args.canonical_keep_existing_when_null or "").split(",") if t.strip()
+        )
         manifest["canonical_d1_apply"] = materialize_canonical_plan_to_d1(
             manifest,
             start_date=args.canonical_start_date or default_start,
@@ -4972,6 +5653,7 @@ def main() -> int:
             limit_per_dataset=args.canonical_limit_per_dataset or None,
             chunk_size=args.canonical_d1_chunk_size,
             dry_run=args.canonical_dry_run,
+            keep_existing_when_null_tables=keep_existing_when_null_tables or None,
         )
         if manifest["canonical_d1_apply"].get("status") == "ready":
             validate_canonical_apply_result(manifest.get("canonical_d1_apply"), dry_run=args.canonical_dry_run)
@@ -5010,6 +5692,10 @@ def main() -> int:
             from services.daily_inference_producer import publish_daily_inference_head
             publish_daily_inference_head(storage.Client().bucket(args.gcs_bucket), manifest["inference_composition"])
 
+    manifest["stock_id_validation_alerts"] = collect_stock_id_validation_alerts(
+        source_key_reports,
+        source_key_blockers,
+    )
     print(json.dumps({
         "run_id": run_id,
         "years": args.years,
@@ -5020,6 +5706,7 @@ def main() -> int:
         "inference_composition": manifest.get("inference_composition"),
         "source_key_report_writeback": manifest.get("source_key_report_writeback"),
         "source_key_blockers": manifest.get("source_key_blockers"),
+        "stock_id_validation_alerts": manifest.get("stock_id_validation_alerts"),
         "materialized_datasets": manifest.get("materialized_datasets"),
         "blocked_datasets": manifest.get("blocked_datasets"),
         "failed_datasets": manifest.get("failed_datasets"),

@@ -147,12 +147,9 @@ export const WEEKLY_RESEARCH_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = 
   { stageId: 'model-ic-full-check', label: 'Model IC full', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '20:00') },
   { stageId: 'weekly-backtest', label: 'Validation / MC', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(2, '07:00') },
   { stageId: 'alpha-quality', label: 'Alpha quality', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(2, '06:30') },
-  { stageId: 'active8-oof-weekly', label: 'Active-8 weekly cohort / validation-release', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(2, '09:00') },
   { stageId: 'weekly-optuna', label: 'Drift research', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'sector-leaders', label: 'Sector leaders', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
-  { stageId: 'adaptive-meta-policy-replay', label: 'Meta replay', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 's12-smcvwap-calibration', label: 'S12 calibration', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
-  { stageId: 'linucb-multiplier-replay', label: 'LinUCB replay', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'weekly-cleanup', label: 'Weekly cleanup', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(2, '04:30') },
   // orchestrator root (Sunday 12:00 Asia/Taipei terminal closure)
   { stageId: 'weekly-readiness', label: 'Weekly root', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(2, '12:30') },

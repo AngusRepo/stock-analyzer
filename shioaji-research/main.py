@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 
@@ -18,7 +18,11 @@ API_KEY = os.environ.get("SHIOAJI_API_KEY", "")
 SECRET_KEY = os.environ.get("SHIOAJI_SECRET_KEY", "")
 SERVICE_TOKEN = os.environ.get("PROXY_SERVICE_TOKEN", "")
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
-IS_CLOUD_RUNTIME = bool(os.environ.get("K_SERVICE") or os.environ.get("K_REVISION"))
+IS_CLOUD_RUNTIME = bool(
+    os.environ.get("K_SERVICE")
+    or os.environ.get("K_REVISION")
+    or os.environ.get("CLOUD_RUN_JOB")
+)
 TW_TZ = timezone(timedelta(hours=8))
 
 api = None
@@ -212,10 +216,28 @@ def query_timeout_seconds() -> float:
 def verify_token(authorization: str | None) -> None:
     if not SERVICE_TOKEN:
         raise HTTPException(503, "Service authentication is not configured")
-    if not authorization or not authorization.startswith("Bearer "):
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Unauthorized")
-    if not hmac.compare_digest(authorization[7:].strip(), SERVICE_TOKEN):
+    if not hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    ):
         raise HTTPException(401, "Invalid token")
+
+
+def require_service_token(authorization: str | None = Header(default=None)) -> None:
+    verify_token(authorization)
+
+
+def _is_authorized_health_request(authorization: str | None) -> bool:
+    if not SERVICE_TOKEN:
+        return ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    )
 
 
 def init_shioaji() -> None:
@@ -517,14 +539,24 @@ app = FastAPI(
 )
 
 
+protected_router = APIRouter(dependencies=[Depends(require_service_token)])
+
+
 @app.get("/health")
-def health():
+def health(authorization: str | None = Header(default=None)):
+    if not _is_authorized_health_request(authorization):
+        return {
+            "status": "ok" if connected else "disconnected",
+            "service": "shioaji-research",
+            "connected": connected,
+        }
     try:
         usage = _usage_status()
     except Exception:
         usage = None
     return {
         "status": "degraded" if _bandwidth_exhausted(usage) else "ok" if connected else "disconnected",
+        "service": "shioaji-research",
         "connected": connected,
         "owner": "historical_market_research",
         "market_data_available": connected and not _bandwidth_exhausted(usage),
@@ -533,10 +565,15 @@ def health():
         "reconnect_cooldown_seconds": _effective_reconnect_cooldown(),
         "logout_failures": _logout_failures,
         "last_logout_failure": _last_logout_failure,
+        # Baked in at build time (shioaji-research/Dockerfile); exposed only on authenticated /health.
+        "provenance": {
+            "sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", ""),
+            "schema": "v1",
+        },
     }
 
 
-@app.get("/usage")
+@protected_router.get("/usage")
 def usage_endpoint(authorization: str | None = Header(default=None)):
     verify_token(authorization)
     # The manual research-recovery task probes /usage first, so it must heal a dead session too.
@@ -554,7 +591,7 @@ class KbarsBatchRequest(BaseModel):
     limit: int = Field(default=5000, ge=1, le=5000)
 
 
-@app.get("/kbars/{symbol}")
+@protected_router.get("/kbars/{symbol}")
 def kbars_endpoint(
     symbol: str,
     start: str,
@@ -584,7 +621,7 @@ def kbars_endpoint(
     }
 
 
-@app.get("/atr-warmup/{symbol}")
+@protected_router.get("/atr-warmup/{symbol}")
 def atr_warmup_endpoint(symbol: str, date: str, authorization: str | None = Header(default=None)):
     verify_token(authorization)
     normalized_symbol = symbol.upper().strip()
@@ -601,7 +638,7 @@ def atr_warmup_endpoint(symbol: str, date: str, authorization: str | None = Head
             "source": "shioaji_ticks_atr_warmup_v1", "completed_only": True, "count": len(rows), "data": rows}
 
 
-@app.post("/kbars/batch")
+@protected_router.post("/kbars/batch")
 def kbars_batch_endpoint(
     request: KbarsBatchRequest,
     authorization: str | None = Header(default=None),
@@ -664,6 +701,9 @@ def kbars_batch_endpoint(
         "failed": len(symbols) - success_count,
         "results": results,
     }
+
+
+app.include_router(protected_router)
 
 
 if __name__ == "__main__":

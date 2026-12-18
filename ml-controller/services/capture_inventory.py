@@ -15,6 +15,40 @@ from services.training_source_preflight import _sealed_manifest
 # Same breadth threshold the official training calendar uses for a price session.
 HISTORY_MIN_SYMBOLS = 100
 
+# Market-level official foreign institutional amount contract (#747 / #753):
+# Official TWSE BFI82U + TPEx summary amounts (excluding foreign dealers and
+# excluding TPEx bond ETFs 00xxxB). Market-level foreign values MUST NOT be
+# derived by summing per-stock shares (#38 owns per-stock shares in L3
+# `chip_diversity_full_vintage`; #747/#753 owns official market amounts here).
+INSTITUTIONAL_AMOUNT_SUMMARY_SCHEMA = "finlab-institutional-amount-summary-single-capture-v1"
+INSTITUTIONAL_AMOUNT_SUMMARY_FIELDS = ("buy_amount", "sell_amount", "net_amount")
+OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS = (
+    "上市外資及陸資(不含外資自營商)",
+    "上櫃外資及陸資(不含自營商)",
+)
+
+
+def first_market_amount_covered_date(raw: bytes) -> tuple[str | None, list[str]]:
+    """Market-level official foreign amount parquet: first date where both TWSE & TPEx ex-dealer columns are finite.
+
+    Returns (first_date, actual_non_date_columns) so callers fail closed if columns deviate
+    from OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS (e.g. re-introducing foreign_dealer or OTC subtotal).
+    """
+    import io
+    import polars as pl
+    frame = pl.read_parquet(io.BytesIO(raw))
+    if "date" not in frame.columns:
+        return None, [c for c in frame.columns if c != "date"]
+    value_cols = [c for c in frame.columns if c != "date"]
+    if value_cols != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+        return None, value_cols
+    listed = pl.col(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS[0]).cast(pl.Float64, strict=False)
+    otc = pl.col(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS[1]).cast(pl.Float64, strict=False)
+    days = (frame.select(pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"),
+                         (listed.is_finite() & otc.is_finite()).fill_null(False).alias("ok"))
+            .filter(pl.col("ok"))["date"])
+    return (days.min() if len(days) else None), value_cols
+
 
 def first_covered_date(raw: bytes, *, positive: bool) -> str | None:
     """First date on which at least HISTORY_MIN_SYMBOLS symbols carry a usable value."""
@@ -171,6 +205,33 @@ def inspect_capture_inventory(bucket, *, sequence_gcs_prefix: str, run_date: str
                     issue("r33_source_history_starts_after_price:" + source_name, path, source=source_name,
                           source_start=source_start, price_start=vintage_start)
 
+    def check_institutional_amount_summary(*, check_history: bool) -> None:
+        amount_folder = "institutional_amount_summary_full_vintage"
+        amount_manifest = manifest(amount_folder, "manifest.json", INSTITUTIONAL_AMOUNT_SUMMARY_SCHEMA)
+        if amount_manifest and amount_manifest.get("columns") != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+            issue("official_foreign_columns_mismatch", f"{raw_root}/{amount_folder}/manifest.json",
+                  expected=list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS), actual=amount_manifest.get("columns"))
+        for field in INSTITUTIONAL_AMOUNT_SUMMARY_FIELDS:
+            path = f"{raw_root}/{amount_folder}/{field}.parquet"
+            require_file(path)
+            sha_required(amount_manifest.get("checksums", {}).get(field), path, field)
+        if check_history and aligned_price_start:
+            net_path = f"{raw_root}/{amount_folder}/net_amount.parquet"
+            expected_sha = amount_manifest.get("checksums", {}).get("net_amount")
+            if net_path in present and isinstance(expected_sha, str):
+                raw = bucket.blob(net_path).download_as_bytes()
+                if hashlib.sha256(raw).hexdigest() != expected_sha:
+                    issue("field_content_checksum_mismatch", net_path)
+                else:
+                    source_start, actual_cols = first_market_amount_covered_date(raw)
+                    if actual_cols != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+                        issue("official_foreign_columns_mismatch", net_path,
+                              expected=list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS), actual=actual_cols)
+                    elif source_start is None or source_start > aligned_price_start:
+                        issue("r33_source_history_starts_after_price:institutional_amount_summary", net_path,
+                              source="institutional_amount_summary", source_start=source_start,
+                              price_start=aligned_price_start)
+
     composition = None
     if inference_only:
         from services.daily_inference_composition import load_composition, read_frame
@@ -179,6 +240,11 @@ def inspect_capture_inventory(bucket, *, sequence_gcs_prefix: str, run_date: str
             "capture_manifest_path":price_root+"/manifest.json",
             "capture_manifest_sha256":manifests.get(price_root+"/manifest.json")},run_date=run_date)
     if composition is not None:
+        # When a post-PR-1 daily capture seals institutional_amount_summary_full_vintage,
+        # validate its manifest, checksums, and official ex-dealer columns immediately;
+        # pre-PR-2 inference remains unblocked on legacy captures that predate PR-1.
+        if f"{raw_root}/institutional_amount_summary_full_vintage/manifest.json" in present:
+            check_institutional_amount_summary(check_history=False)
         for group in ("auxiliary", "long"):
             for field, item in composition[group].items():
                 try:
@@ -194,6 +260,8 @@ def inspect_capture_inventory(bucket, *, sequence_gcs_prefix: str, run_date: str
                 "manifest_sha256":manifests,"issues":issues,
                 "inference_composition_sha256":composition["manifest_sha256"],
                 "value_validation_complete":False,"model_admitted":False}
+
+    check_institutional_amount_summary(check_history=require_aligned_history)
 
     folder = "training_auxiliary_full_vintage"
     field_captures = None

@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import math
+from pathlib import Path
 from typing import Any
 
 OWNER = "r33_monthly_candidate"
@@ -37,6 +38,15 @@ CALIBRATION_COST_OWNER = ("trading:config.fees(2*commission*discount_factor+tax)
                           "discount_factor=services.strategy_ab.FEE_TERMS")
 OOF_COLUMNS = ("prediction_date", "symbol", "market_segment", "model_name", "raw_score",
                "target_return", "label_known_date", "fold_id")
+CROSS_ENV_BLOCKED_REASON = "r33_cross_env_full_fit_blocked"
+OOF_EXECUTION_RECEIPT_FILENAME = "execution_receipt.json"
+EXECUTION_RECEIPT_REQUIRED_FIELDS = ("producer_runtime", "lock_sha256")
+# Table model keys MUST be alpha_model_roster canonical names (e.g. "LightGBM",
+# "ExtraTrees_MKT9", "LightGBM_NOETF"), never lowercase slot aliases (e.g. "et_mkt9", "lgbm_noetf").
+COLAB_EQUIVALENCE_TABLE_PATH = Path(__file__).with_name("r33_colab_equivalence_v1.json")
+EQUIVALENCE_METADATA_KEYS = frozenset({"evidence"})
+EQUIVALENCE_VALID_GRADES = frozenset({"E", "N", "D"})
+EQUIVALENCE_ALLOWED_GRADES = frozenset({"E", "N"})
 
 
 def gate_round_trip_cost() -> dict:
@@ -424,7 +434,9 @@ def fold_receipts(manifest: dict, bucket) -> list[dict]:
 
     A fold with any unattested model is left out, so the leakage check fails it.
     """
-    import numpy as np
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
+
+    use_legacy = resolve_oof_legacy_mode(manifest, context="r33_monthly_lifecycle.fold_receipts")
     receipts = []
     for window in manifest.get("windows") or []:
         per_model = {}
@@ -433,7 +445,7 @@ def fold_receipts(manifest: dict, bucket) -> list[dict]:
             raw = bucket.blob(str(metric.get("oof_artifact") or "")).download_as_bytes()
             if hashlib.sha256(raw).hexdigest() != str(metric.get("artifact_checksum") or ""):
                 raise ValueError(f"r33_fold_artifact_checksum_mismatch:w{window['window_id']}:{name}")
-            metadata = json.loads(str(np.load(io.BytesIO(raw), allow_pickle=True)["metadata"].item()))
+            metadata = json.loads(str(load_oof_npz(raw, legacy=use_legacy)["metadata"].item()))
             per_model[name] = _artifact_train_label_known_max(metadata)
         if all(per_model.values()):
             receipts.append({"fold_id": f"w{window['window_id']}",
@@ -525,9 +537,333 @@ def _coverage(index: dict, manifest: dict) -> dict:
             "declared_end_matches_physical": index["max_date"] == manifest.get("end_date")}
 
 
+def oof_execution_receipt_path(cohort_id: str) -> str:
+    """Canonical GCS path for a cohort's OOF execution receipt (shared contract with C5/C4)."""
+    cid = str(cohort_id or "").strip()
+    if not cid:
+        raise ValueError("cohort_id is required")
+    return f"walk_forward/oof_cohorts/{cid}/{OOF_EXECUTION_RECEIPT_FILENAME}"
+
+
+def full_fit_execution_receipt_path(cohort_id: str, knowledge_cutoff_date: str, run_id: str) -> str:
+    """Canonical GCS path for a full-fit execution receipt (shared contract with C4)."""
+    cid = str(cohort_id or "").strip()
+    cutoff = str(knowledge_cutoff_date or "").strip()
+    rid = str(run_id or "").strip()
+    if not cid or not cutoff or not rid:
+        raise ValueError("cohort_id, knowledge_cutoff_date, and run_id are required")
+    return f"walk_forward/oof_cohorts/{cid}/full_fit/{cutoff}.{rid}.{OOF_EXECUTION_RECEIPT_FILENAME}"
+
+
+def _cohort_sidecar_path(manifest_path: str, filename: str) -> str:
+    text = str(manifest_path or "").strip()
+    prefix = text.rsplit("/", 1)[0] if "/" in text else ""
+    return f"{prefix}/{filename}" if prefix else filename
+
+
+def _normalize_producer(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return ""
+    token = value.strip().lower()
+    if not token:
+        return ""
+    if token == "colab" or token.startswith(("colab_", "colab-", "colab:")):
+        return "colab"
+    if token == "modal" or token.startswith(("modal_", "modal-", "modal:")):
+        return "modal"
+    return token
+
+
+def _extract_named_producer(mapping: dict, *, keys: tuple[str, ...], error_prefix: str,
+                            required: bool) -> tuple[str | None, str | None]:
+    found: dict[str, str] = {}
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            normalized = _normalize_producer(mapping[key])
+            if not normalized:
+                return None, f"{error_prefix}_{key}_invalid"
+            found[key] = normalized
+    if not found:
+        return (None, f"{error_prefix}_producer_missing") if required else (None, None)
+    unique = set(found.values())
+    if len(unique) > 1:
+        return None, f"{error_prefix}_producer_conflict"
+    return next(iter(unique)), None
+
+
+def _extract_receipt_lock_sha256(receipt: dict | None) -> tuple[str | None, str | None]:
+    if not isinstance(receipt, dict):
+        return None, "execution_receipt_missing"
+    found: dict[str, str] = {}
+    for key in ("lock_sha256", "lock_sha"):
+        if key in receipt and receipt[key] is not None:
+            raw = receipt[key]
+            if not isinstance(raw, str) or not raw.strip() or raw.strip() != raw:
+                return None, f"execution_receipt_{key}_invalid"
+            found[key] = raw
+    if not found:
+        return None, "lock_sha256_missing"
+    unique = set(found.values())
+    if len(unique) > 1:
+        return None, "lock_sha256_conflict"
+    return next(iter(unique)), None
+
+
+def load_colab_equivalence_table(path: Path | str | None = None) -> tuple[dict[str, dict[str, str]] | None, str | None]:
+    """Load and strictly validate r33_colab_equivalence_v1.json.
+
+    Schema: { "<lock_sha256>": { "<canonical_model_name>": "E"|"N"|"D", "evidence": "<audit path>" } }
+    Model keys MUST be alpha_model_roster canonical names (e.g., "LightGBM", "ExtraTrees_MKT9",
+    "LightGBM_NOETF"), never lowercase slot aliases.
+    Fail-closed on unreadable, non-JSON, non-object, invalid metadata, or invalid grade values.
+    """
+    target = Path(path) if path is not None else COLAB_EQUIVALENCE_TABLE_PATH
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return None, "equivalence_table_unreadable"
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None, "equivalence_table_invalid_json"
+    if not isinstance(parsed, dict):
+        return None, "equivalence_table_not_an_object"
+    for lock_key, entry in parsed.items():
+        if not isinstance(lock_key, str) or not lock_key.strip() or lock_key.strip() != lock_key:
+            return None, "equivalence_table_lock_key_invalid"
+        if not isinstance(entry, dict):
+            return None, f"equivalence_table_entry_invalid:{lock_key}"
+        for key, val in entry.items():
+            if key in EQUIVALENCE_METADATA_KEYS:
+                if not isinstance(val, str) or not val.strip():
+                    return None, f"equivalence_table_evidence_invalid:{lock_key}"
+                continue
+            if not isinstance(key, str) or not key.strip():
+                return None, f"equivalence_table_model_key_invalid:{lock_key}"
+            if not isinstance(val, str) or val not in EQUIVALENCE_VALID_GRADES:
+                return None, f"equivalence_table_grade_invalid:{lock_key}:{key}"
+    return parsed, None
+
+
+def _read_cohort_producer_artifacts(bucket, manifest_path: str) -> dict[str, Any]:
+    """Read optional cohort execution_receipt.json and dispatch.json producer metadata."""
+    receipt_path = _cohort_sidecar_path(manifest_path, OOF_EXECUTION_RECEIPT_FILENAME)
+    dispatch_path = _cohort_sidecar_path(manifest_path, "dispatch.json")
+    out: dict[str, Any] = {
+        "execution_receipt_path": receipt_path,
+        "execution_receipt": None,
+        "execution_receipt_sha256": None,
+        "execution_receipt_error": None,
+        "dispatch_producer": None,
+        "dispatch_error": None,
+    }
+    receipt_blob = bucket.blob(receipt_path)
+    if receipt_blob.exists():
+        try:
+            receipt, receipt_sha = _read(receipt_blob)
+        except (ValueError, TypeError, UnicodeDecodeError):
+            out["execution_receipt_error"] = "execution_receipt_invalid_json"
+        else:
+            if not isinstance(receipt, dict):
+                out["execution_receipt_error"] = "execution_receipt_not_an_object"
+            else:
+                out["execution_receipt"] = receipt
+                out["execution_receipt_sha256"] = receipt_sha
+    dispatch_blob = bucket.blob(dispatch_path)
+    if dispatch_blob.exists():
+        try:
+            dispatch, _ = _read(dispatch_blob)
+        except (ValueError, TypeError, UnicodeDecodeError):
+            out["dispatch_error"] = "dispatch_receipt_invalid_json"
+        else:
+            if not isinstance(dispatch, dict):
+                out["dispatch_error"] = "dispatch_receipt_not_an_object"
+            else:
+                producer, err = _extract_named_producer(
+                    dispatch, keys=("producer", "producer_runtime"), error_prefix="dispatch", required=False)
+                if err:
+                    out["dispatch_error"] = err
+                else:
+                    out["dispatch_producer"] = producer
+    return out
+
+
+def evaluate_cross_env_full_fit_guard(
+    *,
+    roster,
+    execution_receipt: dict[str, Any] | None = None,
+    execution_receipt_path: str | None = None,
+    execution_receipt_sha256: str | None = None,
+    execution_receipt_error: str | None = None,
+    dispatch_producer: str | None = None,
+    dispatch_error: str | None = None,
+    manifest: dict[str, Any] | None = None,
+    oof_producer: str | None = None,
+    full_fit_producer: str | None = None,
+    equivalence_table_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed Colab / cross-env equivalence guard before dispatching full-fit (board#700 / Wei D6).
+
+    Triggered whenever:
+    - cohort execution_receipt (or dispatch/manifest/arg) indicates Colab / non-Modal OOF producer, OR
+    - full_fit_producer differs from oof_producer (cross-env mismatch in either direction).
+
+    Legacy Modal cohorts (no execution_receipt and both producers Modal) pass through untouched.
+    """
+    def _blocked(detail: str, *, oof_prod=None, ff_prod=None, lock_sha256=None,
+                 blocked_models=None, grades=None, evidence=None, triggers=None) -> dict[str, Any]:
+        return {
+            "triggered": True,
+            "allowed": False,
+            "reason": CROSS_ENV_BLOCKED_REASON,
+            "detail": detail,
+            "triggers": list(triggers or ()),
+            "oof_producer": oof_prod,
+            "full_fit_producer": ff_prod,
+            "lock_sha256": lock_sha256,
+            "execution_receipt_path": execution_receipt_path,
+            "execution_receipt_sha256": execution_receipt_sha256,
+            "blocked_models": dict(blocked_models or {}),
+            "grades": dict(grades or {}),
+            "evidence": evidence,
+        }
+
+    if execution_receipt_error:
+        return _blocked(execution_receipt_error, triggers=["execution_receipt_error"])
+    if dispatch_error:
+        return _blocked(dispatch_error, triggers=["dispatch_error"])
+
+    if full_fit_producer is None:
+        ff_prod = "modal"
+    else:
+        ff_prod = _normalize_producer(full_fit_producer)
+        if not ff_prod:
+            return _blocked("full_fit_producer_invalid", ff_prod=full_fit_producer, triggers=["producer_invalid"])
+
+    oof_signals: dict[str, str] = {}
+    if execution_receipt is not None:
+        if not isinstance(execution_receipt, dict):
+            return _blocked("execution_receipt_not_an_object", ff_prod=ff_prod, triggers=["execution_receipt_error"])
+        receipt_prod, receipt_err = _extract_named_producer(
+            execution_receipt, keys=("producer_runtime", "producer", "runtime"),
+            error_prefix="execution_receipt", required=True)
+        if receipt_err:
+            return _blocked(receipt_err, ff_prod=ff_prod, triggers=["execution_receipt_error"])
+        oof_signals["execution_receipt"] = receipt_prod
+    if dispatch_producer is not None:
+        dp = _normalize_producer(dispatch_producer)
+        if not dp:
+            return _blocked("dispatch_producer_invalid", ff_prod=ff_prod, triggers=["dispatch_error"])
+        oof_signals["dispatch"] = dp
+    if isinstance(manifest, dict):
+        manifest_prod, manifest_err = _extract_named_producer(
+            manifest, keys=("producer", "producer_runtime"), error_prefix="manifest", required=False)
+        if manifest_err:
+            return _blocked(manifest_err, ff_prod=ff_prod, triggers=["manifest_error"])
+        if manifest_prod is not None:
+            oof_signals["manifest"] = manifest_prod
+    if oof_producer is not None:
+        ap = _normalize_producer(oof_producer)
+        if not ap:
+            return _blocked("oof_producer_invalid", ff_prod=ff_prod, triggers=["producer_invalid"])
+        oof_signals["oof_producer_arg"] = ap
+
+    if len(set(oof_signals.values())) > 1:
+        return _blocked("oof_producer_conflict", oof_prod=oof_signals, ff_prod=ff_prod,
+                        triggers=["oof_producer_conflict"])
+    eff_oof_prod = next(iter(oof_signals.values())) if oof_signals else "modal"
+
+    triggers: list[str] = []
+    if eff_oof_prod == "colab":
+        triggers.append("oof_producer_colab")
+    elif eff_oof_prod != "modal":
+        triggers.append(f"oof_producer_non_modal:{eff_oof_prod}")
+    if ff_prod != eff_oof_prod:
+        triggers.append(f"cross_env_producer_mismatch:{eff_oof_prod}->{ff_prod}")
+    elif ff_prod != "modal" and not triggers:
+        triggers.append(f"full_fit_producer_non_modal:{ff_prod}")
+
+    if not triggers:
+        return {
+            "triggered": False,
+            "allowed": True,
+            "reason": None,
+            "detail": None,
+            "triggers": [],
+            "oof_producer": eff_oof_prod,
+            "full_fit_producer": ff_prod,
+            "lock_sha256": None,
+            "execution_receipt_path": execution_receipt_path if execution_receipt is not None else None,
+            "execution_receipt_sha256": execution_receipt_sha256,
+            "blocked_models": {},
+            "grades": {},
+            "evidence": None,
+        }
+
+    lock_sha256, lock_err = _extract_receipt_lock_sha256(execution_receipt)
+    if lock_err:
+        return _blocked(lock_err, oof_prod=eff_oof_prod, ff_prod=ff_prod, triggers=triggers)
+
+    table, table_err = load_colab_equivalence_table(equivalence_table_path)
+    if table_err or table is None:
+        return _blocked(table_err or "equivalence_table_unreadable", oof_prod=eff_oof_prod, ff_prod=ff_prod,
+                        lock_sha256=lock_sha256, triggers=triggers)
+
+    entry = table.get(lock_sha256)
+    if entry is None:
+        return _blocked("lock_sha256_not_in_table", oof_prod=eff_oof_prod, ff_prod=ff_prod,
+                        lock_sha256=lock_sha256, triggers=triggers)
+
+    evidence = entry.get("evidence")
+    roster_items = list(roster or ())
+    if not roster_items:
+        return _blocked("empty_roster", oof_prod=eff_oof_prod, ff_prod=ff_prod,
+                        lock_sha256=lock_sha256, evidence=evidence, triggers=triggers)
+
+    blocked_models: dict[str, str] = {}
+    grades: dict[str, str] = {}
+    for model in roster_items:
+        if not isinstance(model, str) or not model or model in EQUIVALENCE_METADATA_KEYS:
+            blocked_models[str(model)] = "invalid_model_name"
+            continue
+        grade = entry.get(model)
+        if grade is None:
+            blocked_models[model] = "missing_from_table"
+        else:
+            grades[model] = grade
+            if grade not in EQUIVALENCE_ALLOWED_GRADES:
+                blocked_models[model] = f"grade_{grade}"
+
+    if blocked_models:
+        return _blocked("models_not_equivalent", oof_prod=eff_oof_prod, ff_prod=ff_prod,
+                        lock_sha256=lock_sha256, blocked_models=blocked_models, grades=grades,
+                        evidence=evidence, triggers=triggers)
+
+    return {
+        "triggered": True,
+        "allowed": True,
+        "reason": None,
+        "detail": None,
+        "triggers": triggers,
+        "oof_producer": eff_oof_prod,
+        "full_fit_producer": ff_prod,
+        "lock_sha256": lock_sha256,
+        "execution_receipt_path": execution_receipt_path,
+        "execution_receipt_sha256": execution_receipt_sha256,
+        "blocked_models": {},
+        "grades": grades,
+        "evidence": evidence,
+    }
+
+
 async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of: str, cadence: str,
                                     calendar: dict | None, dry_run: bool, poll_only: bool, bucket, client,
-                                    ops_query=None, learning_client=None) -> dict:
+                                    ops_query=None, learning_client=None,
+                                    oof_producer: str | None = None,
+                                    full_fit_producer: str | None = None,
+                                    equivalence_table_path: Path | str | None = None) -> dict:
     base = {"materialization_owner": OWNER, "cadence": cadence, "cohort_id": cohort_id,
             "knowledge_cutoff_date": as_of, "calendar": calendar or {}, "promoted": False,
             "promotion_allowed": False, "serving_pointer_changed": False}
@@ -768,6 +1104,28 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                     "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
                     "training_dispatched": False}
 
+        producer_artifacts = _read_cohort_producer_artifacts(bucket, manifest_path)
+        guard = evaluate_cross_env_full_fit_guard(
+            roster=roster,
+            execution_receipt=producer_artifacts["execution_receipt"],
+            execution_receipt_path=producer_artifacts["execution_receipt_path"],
+            execution_receipt_sha256=producer_artifacts["execution_receipt_sha256"],
+            execution_receipt_error=producer_artifacts["execution_receipt_error"],
+            dispatch_producer=producer_artifacts["dispatch_producer"],
+            dispatch_error=producer_artifacts["dispatch_error"],
+            manifest=manifest,
+            oof_producer=oof_producer,
+            full_fit_producer=full_fit_producer,
+            equivalence_table_path=equivalence_table_path,
+        )
+        if not guard["allowed"]:
+            return {**base, "status": "failed", "reason": CROSS_ENV_BLOCKED_REASON, "r33_oof_checks": checks,
+                    "cross_env_guard": guard,
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": CROSS_ENV_BLOCKED_REASON},
+                    "training_dispatched": False}
+        if guard["triggered"]:
+            base["cross_env_guard"] = guard
+
         state.update(
             roster=roster,
             pit=pit,
@@ -775,6 +1133,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             checks=checks,
             checks_checksum=checks_checksum,
             signal_date_max=signal_date_max,
+            full_fit_producer=guard["full_fit_producer"],
             selection_stamp=r33_roster_selection.selection_stamp(
                 cohort_id=cohort_id, manifest_checksum=manifest["manifest_checksum"], receipt_checksum=selection_checksum),
         )
@@ -784,11 +1143,24 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     if early is not None:
         return early
 
-    full_fit = await dispatch_oof_full_fit_training(
-        manifest=state["manifest"], knowledge_cutoff_date=as_of, bucket=bucket, lifecycle_cadence=cadence,
-        allow_new_dispatch=not poll_only, signal_date_max=state["signal_date_max"], candidate_only=True,
-        pit_certification=state["pit_certification"], release_models=state["roster"],
-        selection_stamp=state["selection_stamp"])
+    dispatch_kwargs: dict[str, Any] = {
+        "manifest": state["manifest"],
+        "knowledge_cutoff_date": as_of,
+        "bucket": bucket,
+        "lifecycle_cadence": cadence,
+        "allow_new_dispatch": not poll_only,
+        "signal_date_max": state["signal_date_max"],
+        "candidate_only": True,
+        "pit_certification": state["pit_certification"],
+        "release_models": state["roster"],
+        "selection_stamp": state["selection_stamp"],
+    }
+    # Single source of truth: guard["full_fit_producer"] (stored in state["full_fit_producer"]).
+    # Legacy modal cohorts keep the pre-C4 dispatch kwargs untouched; non-modal full-fit producers
+    # are forwarded unconditionally so an incompatible downstream fails closed with TypeError.
+    if state["full_fit_producer"] != "modal":
+        dispatch_kwargs["full_fit_producer"] = state["full_fit_producer"]
+    full_fit = await dispatch_oof_full_fit_training(**dispatch_kwargs)
 
     def _phase3_finalize_bundle() -> dict:
         manifest = state["manifest"]

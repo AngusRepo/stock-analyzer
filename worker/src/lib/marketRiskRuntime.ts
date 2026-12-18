@@ -3,11 +3,11 @@ import { HMM_MAX_AGE_MS } from './hmmLifecycle'
 import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionNow } from './paperExecutionScope'
 import type { RiskConfig } from './riskConfig'
-import { riskScoringPolicy } from './riskConfig'
+import { REGIME_CONFIRMATION_LOOKBACK_SESSIONS, riskScoringPolicy, validSlotFloorCapByLevel } from './riskConfig'
 import type { MarketRegimeState } from './marketRegimeState'
 import { hmmProvenanceShapeValid, readHmmRegimeFamiliesBefore, readMarketRegimeStateForDate, readMarketRegimeStateHistory } from './marketRegimeState'
 import type { MarketRegimeFactorPacket } from './marketRegimeFactorPacket'
-import { loadMarketRegimeFactorPacket } from './marketRegimeFactorPacket'
+import { loadMarketRegimeFactorPacket, validFactorPacketPolicy } from './marketRegimeFactorPacket'
 import type { StoredRiskV2Result } from './marketRiskStressV2'
 import { marketRiskLevelPolicy, storedRiskV2FromQuality } from './marketRiskStressV2'
 
@@ -198,7 +198,7 @@ export function combineMarketRiskLevel(input: {
 }
 
 export const MARKET_RISK_POLICY_VERSION = 'market-direction-stress-v4'
-export const REGIME_CONFIRMATION_LOOKBACK_SESSIONS = 10
+export { REGIME_CONFIRMATION_LOOKBACK_SESSIONS }
 export const HMM_INPUT_CONTRACT = '8b6542b50ea5c57c768e76bd517712e42579141cc1533169f2046cffce1a5e5f'
 
 function constructiveVolatile(input: CanonicalMarketRiskInputs, shock: CanonicalMarketRiskLevel | null,
@@ -300,10 +300,10 @@ export function buildCanonicalMarketRiskContext(rawInput: CanonicalMarketRiskInp
   if (!Number.isSafeInteger(confirmSessions) || confirmSessions < 1 || confirmSessions > REGIME_CONFIRMATION_LOOKBACK_SESSIONS) blockers.push('regime_confirmation_policy_invalid')
   const caps = ['black','red','orange','yellow','green'].map(level => targetExposureCap(level as CanonicalMarketRiskLevel,input.policy))
   if (caps.some((value,index) => !Number.isFinite(value) || value < 0 || value > 1 || index > 0 && value < caps[index-1])) blockers.push('risk_exposure_policy_invalid')
-  const floorCaps = (['black','red','orange','yellow','green'] as const).map(level => (input.policy.slotFloorCapByLevel as any)?.[level])
-  if (floorCaps.some((value,index) => typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1 || index > 0 && value < floorCaps[index-1]))
-    blockers.push('slot_floor_policy_invalid')
+  if (!validSlotFloorCapByLevel(input.policy.slotFloorCapByLevel)) blockers.push('slot_floor_policy_invalid')
   if (typeof input.policy.blackHaltsNewBuys !== 'boolean') blockers.push('black_halt_policy_invalid')
+  // board#736: a malformed KV factorPacketPolicy blocks new buys the same day, like the other KV-owned portfolio fields.
+  if (!validFactorPacketPolicy(input.policy.factorPacketPolicy)) blockers.push('factor_packet_policy_invalid')
   const regimeFamilyRaw = input.regimeState?.family ?? null
   const regimeFamily = confirmRegimeFamily([...(input.regimeHistory ?? []).map(row => row.family), regimeFamilyRaw], confirmSessions)
   // Relief needs today's raw state to be the constructive volatile state, and volatile to be the confirmed family.

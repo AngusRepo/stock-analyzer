@@ -1,0 +1,49 @@
+{
+  "schema_version": "stockvision-cloudsql-s1-exclusions-v1",
+  "spec_ref": "output/cloudsql-s1-stage0-20261214/SPEC.md",
+  "origin_main_sha": "c655b4b6",
+  "excluded_tables": [
+    {
+      "domain": "core",
+      "table": "stock_analysis_reports",
+      "reason": "Excluded from S1 Cloud SQL migration per Card #646 (report artifact retired/moved out of core D1)",
+      "ref": "board#646"
+    }
+  ],
+  "excluded_indexes": [
+    {
+      "domain": "learning",
+      "table": "strategy_decision_log",
+      "index": "idx_strategy_decision_log_ref_v2_pending",
+      "reason": "ref_v2_move drain index is not migrated to Cloud SQL; replaced by monthly partitioning (B5 / A10)",
+      "ref": "migration-guardrails.md#A10"
+    }
+  ],
+  "allowed_system_tables": [
+    "d1_migrations",
+    "sqlite_sequence",
+    "sqlite_stat1",
+    "sqlite_stat4"
+  ],
+  "allowed_system_table_prefixes": [
+    "_cf_",
+    "sqlite_"
+  ],
+  "allowed_system_index_prefixes": [
+    "sqlite_autoindex_"
+  ],
+  "pg_expected_additions": {
+    "legacy_rowid": {
+      "column_name": "legacy_rowid",
+      "pg_type": "BIGINT",
+      "notnull": true,
+      "applies_to": "tables without single-column INTEGER PRIMARY KEY rowid alias and without WITHOUT ROWID",
+      "reason": "Preserves SQLite implicit rowid ordering and append-only catch-up watermark (A10)"
+    },
+    "nan_check": {
+      "expression_template": "{col} <> 'NaN'::float8",
+      "applies_to": "DOUBLE PRECISION columns",
+      "reason": "SQLite coerces NaN to NULL whereas PostgreSQL stores NaN with distinct sort order (A8 / SPEC §5 #5)"
+    }
+  }
+}

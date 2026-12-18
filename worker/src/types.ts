@@ -337,6 +337,7 @@ export interface UpdateQueueMsg {
     | 's12_intraday_setup_watch_complete'
     | 'news_batch'
     | 'source_readiness_retry'
+    | 'chip_reconcile_retry'
     | 'finlab_backfill_complete'
     | 'finlab_sequence_refresh'
     | 'strategy_learning_materialize'
@@ -352,6 +353,7 @@ export interface UpdateQueueMsg {
     | 'scheduled_admin_task'
     | 'data_domain_shadow_backfill'
     | 'strategy_evidence_rebuild'
+    | 'strategy_neutral_relabel'
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
     | 'active8_callback_settlement'
@@ -372,6 +374,7 @@ export interface UpdateQueueMsg {
   shardIndex?: number // 多 shard 平行更新時的 shard index
   shardCount?: number // 多 shard 平行更新時的總 shard 數
   attempt?: number    // finalize watchdog retry count
+  reconcileReason?: 'canonical_mismatch' | 'official_unavailable' // #38 background chip reconcile retry reason
   continuationAttempt?: number // durable finalizer continuation retry count
   finalizeStage?: string // indicator finalizer hop: the stage this delivery runs (indicatorFinalizeStages)
   finalizeLeaseOwner?: string // indicator finalizer hop: lease owner that handed this stage off
@@ -404,9 +407,14 @@ export interface UpdateQueueMsg {
   scheduledTask?: 'external-evidence' | 'weekly-cleanup'
   force?: boolean
   strategyEvidenceMaxDates?: number
+  neutralRelabelMode?: 'relabel' | 'restore'
+  neutralRelabelRestoreR2Key?: string
   oofCadence?: 'daily' | 'weekly' | 'monthly'
   oofExpectedCohortId?: string
   oofContinuationAttempt?: number
+  oofProducer?: 'modal' | 'colab'
+  fullFitProducer?: 'modal' | 'colab'
+  oofAuthorizedAt?: string
   active8SnapshotId?: string
   active8PipelineWaitAttempt?: number // defer NAV census until the same-day pipeline has published its allocation context
   active8CallbackSettlement?: Active8CallbackSettlement // terminal Active-8 callback settlement handed to the queue

@@ -8,6 +8,9 @@ export interface SchedulerCallbackContext {
   schedulerTicketId?: string
   schedulerRunId?: string
   policyReason?: string
+  oofProducer?: 'modal' | 'colab'
+  fullFitProducer?: 'modal' | 'colab'
+  isManualTrigger?: boolean
 }
 
 export interface TriggerDeps {

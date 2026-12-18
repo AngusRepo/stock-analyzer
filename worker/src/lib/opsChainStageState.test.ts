@@ -694,7 +694,7 @@ test('catalog: each new chain is exactly one ExecutionChainPanel scope (+ orches
       assert.deepEqual(entry.sources, ['scheduler_run_log'], entry.stageId)
     }
   }
-  assert.deepEqual([INTRADAY_GUARD_STAGE_CATALOG.length, WEEKLY_RESEARCH_STAGE_CATALOG.length, MONTHLY_ARTIFACT_STAGE_CATALOG.length], [8, 13, 4])
+  assert.deepEqual([INTRADAY_GUARD_STAGE_CATALOG.length, WEEKLY_RESEARCH_STAGE_CATALOG.length, MONTHLY_ARTIFACT_STAGE_CATALOG.length], [8, 10, 4])
   // The daily orchestrator (evening-chain) is not a stage; weekly/monthly roots are.
   assert.deepEqual(scopeIds('daily_readiness', 'intraday').filter(id => id !== 'evening-chain'),
     DAILY_READINESS_STAGE_CATALOG.map(entry => entry.stageId).sort())
@@ -866,7 +866,7 @@ test('weekly / monthly: period rows created on the first write, on a weekend, ke
   assert.equal(byId.get('weekly-readiness').status, 'error')
   assert.equal(byId.get('alpha-quality').status, 'pending')
   assert.equal(byId.get('weekly-cleanup').expected_by, '2026-11-21T20:30:00.000Z')
-  assert.equal(byId.get('active8-oof-weekly').expected_by, null, 'PAUSED in infra/gcp-scheduler-jobs.json: never overdue')
+  assert.equal(byId.has('active8-oof-weekly'), false, 'retired from weekly chain catalog (board#742)')
   assert.equal(byId.get('sector-leaders').expected_by, null)
   assert.equal(f.sql.prepare(`SELECT COUNT(*) n FROM ops_chain_stage_state_v1 WHERE business_date IN (?, ?, ?)`).get('2026-11-21', SUNDAY, MONDAY)!.n, 0)
   // Same-millisecond writes (real clock): compare the set of changes, not their order.
@@ -930,7 +930,7 @@ test('one weekly period and one monthly period stay within their write budgets',
     }
   })
   const written = f.written() - start
-  // 13 + 4 rows created, then per stage pending>running and running>success (state + transition each).
-  assert.equal(written, 17 + 17 * 4)
+  // 10 + 4 rows created, then per stage pending>running and running>success (state + transition each).
+  assert.equal(written, 14 + 14 * 4)
   console.log(`[budget] one weekly + one monthly period: ${written} rows written`)
 })

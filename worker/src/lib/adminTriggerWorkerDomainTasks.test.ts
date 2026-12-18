@@ -532,3 +532,28 @@ test('manual strategy-learning-finalize keeps deterministic errors on terminal p
     f.ops.close()
   }
 })
+
+// board#736 ③b: the nightly kv-config-drift task fails (the scheduler alerts) when trading:risk_config has a field
+// the daily packet would report in config_fields_from_default, or a KV-owned field is missing (fails closed).
+test('kv-config-drift fails on risk_config fields from default or a missing KV-owned field', async () => {
+  const { RISK_CONFIG_FIXTURE } = await import('./riskConfig.testSupport')
+  const run = async (portfolio: Record<string, unknown>) => {
+    const raw = JSON.stringify({ ...RISK_CONFIG_FIXTURE, portfolio })
+    const kv = { get: async (key: string, type?: string) => key === 'trading:risk_config' ? (type === 'json' ? JSON.parse(raw) : raw) : null }
+    const c = { env: { KV: kv }, req: { query: () => undefined, header: () => undefined } }
+    try { return await buildAdminWorkerDomainTaskMap(c, {} as any)['kv-config-drift']() } catch (error) { return String((error as Error).message) }
+  }
+  const { slotFloorCapByLevel: _cap, ...withoutCap } = RISK_CONFIG_FIXTURE.portfolio
+  // The task throws (scheduler alert) naming the failed checks; the digest check also fails here (no digest key).
+  const missingOwned = String(await run(withoutCap))
+  assert.match(missingOwned, /risk_config_ownership failed/)
+  assert.match(missingOwned, /missing_portfolio\.slotFloorCapByLevel/)
+  assert.match(missingOwned, /failed_checks=[a-z0-9_,]*risk_config_ownership/)
+  const { marketShockOrangePct: _shock, ...withoutShock } = RISK_CONFIG_FIXTURE.portfolio
+  const defaulted = String(await run(withoutShock))
+  assert.match(defaulted, /risk_config_ownership failed config_fields_from_default=\["portfolio\.marketShockOrangePct"\]/)
+  assert.match(defaulted, /failed_checks=[a-z0-9_,]*risk_config_ownership/)
+  const complete = String(await run(RISK_CONFIG_FIXTURE.portfolio))
+  assert.match(complete, /risk_config_ownership ok/)
+  assert.doesNotMatch(complete, /failed_checks=[a-z0-9_,]*risk_config_ownership/)
+})

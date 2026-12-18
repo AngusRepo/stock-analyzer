@@ -99,16 +99,19 @@ def prepare_packet(*,current_config,candidate,acceptance,source_evidence,l3_iden
         'deployment_requires_separate_authorization':True,'source_evidence_checksum':digest(source_evidence)}
 
 
+# S（v1）凍結的窗；只給 v1→v2 歷史 packet 用（board#134 ③，env fallback 已移除）。
+S_ALLOCATOR_RETURN_HISTORY_LOOKBACK = 252
+
+
 def prepare_policy_v2_packet(*,raw_config,merged_config,risk_config,risk_defaults,lookback,cost_objective,engineering_receipt,source_reference):
     """Reviewable v1 -> v2 owner move. Never writes cloud configuration.
 
     `merged_config` is the Worker-merged view the runtime approval pins; the
     raw KV gets the same owner moves so the merged readback equals the grant.
     """
-    from services.active_model_policy import gnn_return_history_lookback
     from services.l4_policy_activation import activation_document,next_trading_config
     from services.paired_nav_journal import digest as approval_digest
-    if lookback!=gnn_return_history_lookback():
+    if lookback!=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK:
         raise ValueError('l4_policy_v2_lookback_changes_allocator_history')
     if approval_digest(raw_config.get('l4Distribution'))!=approval_digest(merged_config.get('l4Distribution')):
         raise ValueError('l4_policy_v2_merged_policy_not_raw')
@@ -150,6 +153,29 @@ def prepare_policy_risk_packet(*,raw_config,merged_config,risk_config,risk_field
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def prepare_policy_risk_value_packet(*,raw_config,merged_config,risk_config,risk_changes,engineering_receipt,source_reference):
+    """A risk value-change link (board#669 / #229): update existing whitelisted trading:risk_config fields;
+    trading:config is not written.
+
+    The first link reads the live raw/merged trading:config and raw trading:risk_config; a later
+    link passes the previous packet's next_config / next_merged_config / next_risk_config."""
+    from services.l4_policy_activation import risk_value_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    activation,next_risk=risk_value_change_document(merged_config,risk_config,risk_changes=risk_changes,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_risk_value_raw_policy_not_merged_policy')
+    return {'schema_version':'l4-policy-risk-value-packet-v1','activation':activation,
+        'next_config':deepcopy(raw_config),'next_merged_config':deepcopy(merged_config),'next_risk_config':next_risk,
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(raw_config),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(next_risk),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:risk_config'],'rollback_order':['trading:risk_config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
 def prepare_policy_fees_packet(*,raw_config,merged_config,risk_config,fees_fields,engineering_receipt,source_reference):
     """A fees link: add absent trading:config.fees fields (Wei 12/2: commissionDiscountFactor, the L4
     decision commission net of the month-end rebate). Only trading:config is written; the policy and
@@ -180,9 +206,37 @@ def prepare_policy_fees_packet(*,raw_config,merged_config,risk_config,fees_field
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def prepare_policy_position_packet(*,raw_config,merged_config,risk_config,position_fields,engineering_receipt,source_reference):
+    """A position link: add absent trading:config.position switches (board#644: l4SecondWaitingDeadlineFill,
+    absent means off). Only trading:config is written; the policy and risk_config stay. First link: the live
+    raw/merged trading:config and raw risk_config; a later link passes the previous packet's next_config /
+    next_merged_config / next_risk_config."""
+    from services.l4_policy_activation import apply_position_fields, position_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    activation,next_merged=position_change_document(merged_config,position_fields=position_fields,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_position_raw_policy_not_merged_policy')
+    next_raw=apply_position_fields(raw_config,position_fields)
+    # The Worker merges position as {...defaults, ...raw.position}: every added switch must read back merged.
+    if any(next_merged['position'].get(k)!=v or next_raw['position'].get(k)!=v for k,v in position_fields.items()):
+        raise ValueError('l4_policy_position_raw_not_merged_position')
+    return {'schema_version':'l4-policy-position-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
 POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4-policy-risk-packet-v1',
-    'l4-policy-opb-packet-v1','l4-policy-fees-packet-v1','l4-policy-allocation-packet-v1',
-    'l4-policy-circuit-scales-packet-v1','l4-policy-drawdown-halt-packet-v1')
+    'l4-policy-risk-value-packet-v1','l4-policy-opb-packet-v1','l4-policy-fees-packet-v1',
+    'l4-policy-allocation-packet-v1','l4-policy-circuit-scales-packet-v1',
+    'l4-policy-circuit-dead-fields-packet-v1','l4-policy-adaptive-meta-packet-v1',
+    'l4-policy-drawdown-halt-packet-v1','l4-policy-position-packet-v1')
 
 
 def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_reference):
@@ -325,5 +379,73 @@ def prepare_policy_drawdown_halt_packet(*,raw_config,merged_config,risk_config,e
         'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(next_risk),
         'approved_policy_identity':activation['next_policy_identity'],
         'write_order':['trading:risk_config','trading:config'],'rollback_order':['trading:config','trading:risk_config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_circuit_dead_fields_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):
+    """A link that removes retired circuit.highVolReducedPosPct and optional positionScales.lossStreak (board#134 ②)."""
+    from services.l4_policy_activation import circuit_dead_fields_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_circuit_dead_fields_raw_policy_not_merged_policy')
+    activation,next_merged=circuit_dead_fields_change_document(merged_config,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw=deepcopy(raw_config)
+    raw_circuit=next_raw.get('circuit')
+    if not isinstance(raw_circuit,dict):
+        raise ValueError('l4_policy_circuit_dead_fields_raw_circuit_missing')
+    for path in activation['removed_circuit_paths']:
+        if path=='highVolReducedPosPct':
+            if 'highVolReducedPosPct' not in raw_circuit:
+                raise ValueError('l4_policy_circuit_dead_fields_raw_missing:highVolReducedPosPct')
+            del raw_circuit['highVolReducedPosPct']
+        elif path=='positionScales.lossStreak':
+            raw_scales=raw_circuit.get('positionScales')
+            if not isinstance(raw_scales,dict) or 'lossStreak' not in raw_scales:
+                raise ValueError('l4_policy_circuit_dead_fields_raw_missing:positionScales.lossStreak')
+            del raw_scales['lossStreak']
+    return {'schema_version':'l4-policy-circuit-dead-fields-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_adaptive_meta_packet(*,raw_config,merged_config,risk_config,adaptive_params,engineering_receipt,source_reference):
+    """A link that updates ml:adaptive_params.meta_layer.immutable_risk_boundaries to canonical code (board#134 ①/#676)."""
+    from services.adaptive import CANONICAL_IMMUTABLE_RISK_BOUNDARIES
+    from services.l4_policy_activation import ADAPTIVE_META_ALLOWED_PATH,adaptive_meta_change_document
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    from services.paired_nav_journal import digest as approval_digest
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_adaptive_meta_raw_policy_not_merged_policy')
+    current_boundaries=((adaptive_params or {}).get('meta_layer') or {}).get('immutable_risk_boundaries')
+    adaptive_meta_changes={
+        ADAPTIVE_META_ALLOWED_PATH:{
+            'from':deepcopy(current_boundaries),
+            'to':list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES),
+        }
+    }
+    activation,next_adaptive=adaptive_meta_change_document(merged_config,adaptive_params,
+        adaptive_meta_changes=adaptive_meta_changes,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_adaptive_identity=project_adaptive_params_policy_identity(next_adaptive)
+    return {'schema_version':'l4-policy-adaptive-meta-packet-v1','activation':activation,
+        'next_config':deepcopy(raw_config),'next_merged_config':deepcopy(merged_config),
+        'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'next_adaptive_params':next_adaptive,'rollback_adaptive_params':deepcopy(adaptive_params),
+        'next_adaptive_identity':next_adaptive_identity,
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(raw_config),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'previous_adaptive_params_checksum':activation['previous_adaptive_params_checksum'],
+        'next_adaptive_params_checksum':activation['next_adaptive_params_checksum'],
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['ml:adaptive_params'],'rollback_order':['ml:adaptive_params'],
         'engineering_receipt':deepcopy(engineering_receipt),
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}

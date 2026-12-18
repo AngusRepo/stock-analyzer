@@ -12,7 +12,7 @@ deploy_when_build_passes.py (Cloud Build dd946430 PASS, 8m20s):
 Dropped (E-2 plan): the frozen offline acceptance envelope (test-wheels / node_modules copied from
 old audits) and its regression step. The same-SHA ci gate plus image.yml replace it; the build has
 two steps (docker build, probe).
-Submit uses --gcs-source-staging-dir (the deploy SA has no project-level storage.buckets.list),
+Submit uses --gcs-source-staging-dir in BUILD_REGION (the deploy SA has no project-level storage.buckets.list),
 --async, then `builds describe` polling (no log streaming: no logging.viewer).
 """
 from __future__ import annotations
@@ -32,8 +32,9 @@ import time
 from release_admission import MANIFEST_PATHS, MANIFESTS, git, native_pipeline_members, runtime_baseline, save, sha
 from runtime_context import GC, PROJECT, kv_available
 
-BUILD_REGION = 'asia-east2'
-STAGING = f'gs://{PROJECT}_cloudbuild/source'
+BUILD_REGION = 'asia-east1'
+STAGING = f'gs://{PROJECT}-cb-staging-ae1/source'
+_BUILD_NAME_REGION = re.compile(r'^projects/[^/]+/locations/([^/]+)/builds/[^/]+$')
 TIMEOUT = '2400s'
 WAIT_POLLS, WAIT_SECONDS = 180, 15  # 45 min: queueing plus a from-scratch apt/pip/npm/tsc build
 PIPELINE_ENTRY = ('graphs.daily_pipeline_v2',)
@@ -440,13 +441,28 @@ def import_modules(native_source: str, changed_paths: list[str]) -> list[str]:
     return sorted(names)
 
 
-def cloudbuild_config(image: str, commit: str, tree: str, context_sha: str) -> dict:
+def live_cache_source(base_image: str, image: str) -> str:
+    """Validate that the BuildKit cache source is the live controller image digest in this project's AR repo."""
+    from verify_prebuilt_release import controller_image_prefix
+
+    if not isinstance(base_image, str) or not isinstance(image, str):
+        raise RuntimeError('cache_source_not_live_digest')
+    prefix = controller_image_prefix(PROJECT)
+    if (not re.fullmatch(re.escape(prefix) + r'[0-9a-f]{64}', base_image)
+            or base_image.split('@', 1)[0] != image.rsplit(':', 1)[0]):
+        raise RuntimeError('cache_source_not_live_digest')
+    return base_image
+
+
+def cloudbuild_config(image: str, commit: str, tree: str, context_sha: str, cache_from: str) -> dict:
     return dict(images=[image], timeout=TIMEOUT,
         serviceAccount=f'projects/{PROJECT}/serviceAccounts/stockvision-cloudrun-builder@{PROJECT}.iam.gserviceaccount.com',
         options=dict(logging='CLOUD_LOGGING_ONLY', machineType='E2_HIGHCPU_8', diskSizeGb=100),
         substitutions={'_SOURCE_SHA': commit, '_SOURCE_TREE_SHA': tree, '_SOURCE_CONTEXT_SHA256': context_sha}, steps=[
-            dict(name='gcr.io/cloud-builders/docker', args=['build', '--pull', '--label', 'stockvision.source=$_SOURCE_SHA',
-                 '--label', 'stockvision.tree=$_SOURCE_TREE_SHA', '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256', '-t', image, 'context']),
+            dict(name='gcr.io/cloud-builders/docker', env=['DOCKER_BUILDKIT=1'],
+                 args=['build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
+                       '--label', 'stockvision.source=$_SOURCE_SHA', '--label', 'stockvision.tree=$_SOURCE_TREE_SHA',
+                       '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256', '-t', image, 'context']),
             dict(name='gcr.io/cloud-builders/docker', args=['run', '--rm', '--network', 'none', '--read-only',
                  '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
                  '--tmpfs', '/tmp:rw,size=512m', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/tmp',
@@ -609,11 +625,12 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
     context_sha = sha(json.dumps(dict(build_mode='full', files=files, recipe=dockerfile.decode('utf-8'),
                                       probe=PROBE, plan=plan, grant_sha256=grant_sha), sort_keys=True).encode())
     image = baseline['image'].split('@', 1)[0] + ':' + commit
-    save(out / 'cloudbuild.json', cloudbuild_config(image, commit, tree, context_sha))
+    cache_from = live_cache_source(baseline['image'], image)
+    save(out / 'cloudbuild.json', cloudbuild_config(image, commit, tree, context_sha, cache_from))
     (out / '.gcloudignore').write_text('.gcloudignore\n', encoding='utf-8', newline='\n')
     # base_image / base_source_sha name the live deployment being replaced (drift, rollback, resume).
     packet = dict(build_mode='full', admission_mode=mode, source_sha=commit, tree=tree, branch=branch, image=image,
-        base_image=baseline['image'], base_source_sha=live, controller_source_sha=commit,
+        base_image=baseline['image'], cache_from=cache_from, base_source_sha=live, controller_source_sha=commit,
         context_files=files, dockerfile_sha256=sha(dockerfile), dockerignore_sha256=sha(dockerignore),
         changed_controller_files_not_probed=changed_not_probed, context_sha256=context_sha,
         scheduler_sha256=sha(git(source, 'show', f'{commit}:infra/gcp-scheduler-jobs.json', raw=True)),
@@ -683,11 +700,20 @@ def submit(out: Path) -> dict:
     return {'status': build['status'], 'id': build['id'], 'source': config['substitutions']['_SOURCE_SHA']}
 
 
+def build_region(build: dict) -> str:
+    """Region from a Cloud Build resource name (projects/*/locations/<region>/builds/*), else BUILD_REGION."""
+    name = build.get('name') if isinstance(build, dict) else None
+    match = _BUILD_NAME_REGION.match(name) if isinstance(name, str) else None
+    return match.group(1) if match else BUILD_REGION
+
+
 def wait(out: Path, describe=None, sleep=time.sleep) -> dict:
     """Poll `builds describe` until SUCCESS; any other terminal status or the 45 min limit fails."""
     from runtime_context import gc
-    build_id = json.loads((out / 'build-start.json').read_bytes())['id']
-    describe = describe or (lambda: json.loads(gc('builds', 'describe', build_id, '--region=' + BUILD_REGION, '--format=json')))
+    started = json.loads((out / 'build-start.json').read_bytes())
+    build_id = started['id']
+    region = build_region(started)
+    describe = describe or (lambda: json.loads(gc('builds', 'describe', build_id, '--region=' + region, '--format=json')))
     previous = None
     for _ in range(WAIT_POLLS):
         value = describe()

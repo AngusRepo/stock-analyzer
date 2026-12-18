@@ -45,6 +45,10 @@ const rules = [
   // No rows and query errors both mean the monitoring Worker did not answer: that is the alert.
   { ...rule('sv-monitoring-silent', '監控端點拿不到資料', q('/v1/trading-day', { root: `{ 'n': rows ? 0 : 1 }`, columns: [N('n', 'n')] }),
     { severity: 'critical', summary: '監控 Worker 沒有回應或回應格式不對；其他規則此時無法判斷。', noData: 'Alerting', forDuration: '5m' }), execErrState: 'Alerting' },
+  // Board #217 (OBS-DEPLOY): Cloud Run jobs / Modal version differs from controller for >30m (avoids mid-Rollout noise).
+  rule('sv-deploy-split', '部署一致性：job／Modal 與 controller 不同版',
+    q('/v1/cicd/status', { root: `{ 'n': $exists(summary.units_split) ? summary.units_split : 0 }`, columns: [N('n', 'n')] }),
+    { severity: 'warning', summary: 'Cloud Run jobs 或 Modal 的線上版本與 controller 不一致，持續超過 30 分鐘。看「健康」頁的各單位線上版本表。', forDuration: '30m' }),
 ]
 
 const out = join(dirname(fileURLToPath(import.meta.url)), '..', 'alerts')

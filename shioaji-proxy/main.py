@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 import sys
 from pydantic import BaseModel
 
@@ -40,6 +40,11 @@ PERSON_ID  = os.environ.get("SHIOAJI_PERSON_ID", "")
 ACCOUNT_ID = os.environ.get("SHIOAJI_ACCOUNT_ID", "")
 SERVICE_TOKEN = os.environ.get("PROXY_SERVICE_TOKEN", "")  # Worker 驗證用
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
+IS_CLOUD_RUNTIME = bool(
+    os.environ.get("K_SERVICE")
+    or os.environ.get("K_REVISION")
+    or os.environ.get("CLOUD_RUN_JOB")
+)
 STOP_BREACH_WEBHOOK_URL = os.environ.get("STOP_BREACH_WEBHOOK_URL", "").strip()
 STOP_BREACH_WEBHOOK_TOKEN = os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", SERVICE_TOKEN).strip()
 
@@ -67,6 +72,12 @@ last_trade_ticks: dict[str, dict] = {}
 simtrade_ticks_excluded: dict[str, int] = {}
 last_bidasks: dict[str, dict] = {}
 last_odd_bidasks: dict[str, dict] = {}
+# BIDASK-SIMTRADE-1215 (board#648): liveness stores keep every BidAsk callback (including
+# simtrade) for heartbeat, watchdog, subscription confirmation and /health; last_bidasks and
+# last_odd_bidasks keep non-simtrade BidAsk only for price and orderbook readers.
+bidask_events: dict[str, dict] = {}
+odd_bidask_events: dict[str, dict] = {}
+simtrade_bidasks_excluded: dict[str, int] = {}
 minute_bars: dict[str, deque] = defaultdict(lambda: deque(maxlen=360))
 bidask_stats: dict[str, dict] = {}
 odd_bidask_stats: dict[str, dict] = {}
@@ -243,7 +254,13 @@ def quote_stream_heartbeat_age_ms() -> int | None:
     """Age of the newest actual market callback, excluding subscription ACKs."""
     now = get_tw_now()
     with _state_lock:
-        events = [*last_ticks.values(), *last_bidasks.values(), *last_odd_bidasks.values()]
+        events = [
+            *last_ticks.values(),
+            *bidask_events.values(),
+            *odd_bidask_events.values(),
+            *last_bidasks.values(),
+            *last_odd_bidasks.values(),
+        ]
         times = [(parse_quote_time(item.get("updated_at")), parse_quote_time(item.get("timestamp")))
                  for item in events if item.get("session_epoch") == _session_epoch]
     ages = [(now - received).total_seconds() * 1000 for received, source in times
@@ -454,10 +471,26 @@ def _aware_iso(value) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
+def record_stock_bidask(symbol: str, depth: dict, lot_type: str = "board_lot") -> None:
+    """Caller holds _state_lock.
+    bidask_events / odd_bidask_events keep every BidAsk callback (including simtrade) for stream
+    liveness only (quote_stream_heartbeat_age_ms, _last_symbol_callback, _watchdog_once,
+    _market_subscription_block_reason, orderbook_health_summary).
+    last_bidasks / last_odd_bidasks keep non-simtrade BidAsk only and feed every price and
+    orderbook reader (_orderbook_payload, /orderbooks, _wait_for_fresh_orderbook)."""
+    normalized_lot_type = normalize_lot_type(lot_type)
+    _bidask_liveness_store(normalized_lot_type)[symbol] = depth
+    if depth.get("simtrade"):
+        key = f"{normalized_lot_type}:{symbol}"
+        simtrade_bidasks_excluded[key] = simtrade_bidasks_excluded.get(key, 0) + 1
+        return
+    _depth_store(normalized_lot_type)[symbol] = depth
+
+
 def _last_symbol_callback(symbol: str) -> tuple[datetime | None, int | None]:
     """Latest Tick or board-lot BidAsk receive time for the symbol and its epoch (caller holds _state_lock)."""
     best: tuple[datetime | None, int | None] = (None, None)
-    for entry in (last_ticks.get(symbol), last_bidasks.get(symbol)):
+    for entry in (last_ticks.get(symbol), bidask_events.get(symbol), last_bidasks.get(symbol)):
         if not entry:
             continue
         received = parse_quote_time(entry.get("updated_at"))
@@ -1130,6 +1163,60 @@ def _depth_store(lot_type: str) -> dict[str, dict]:
     return last_odd_bidasks if normalize_lot_type(lot_type) == "odd_lot" else last_bidasks
 
 
+def _bidask_liveness_store(lot_type: str) -> dict[str, dict]:
+    return odd_bidask_events if normalize_lot_type(lot_type) == "odd_lot" else bidask_events
+
+
+def _liveness_bidask_entry(symbol: str, lot_type: str = "board_lot") -> dict | None:
+    normalized_lot_type = normalize_lot_type(lot_type)
+    return _bidask_liveness_store(normalized_lot_type).get(symbol) or _depth_store(normalized_lot_type).get(symbol)
+
+
+def simtrade_bidask_excluded_count(symbol: str, lot_type: str = "board_lot") -> int:
+    key = f"{normalize_lot_type(lot_type)}:{symbol.upper().strip()}"
+    return int(simtrade_bidasks_excluded.get(key, 0))
+
+
+def simtrade_active(symbol: str, lot_type: str = "board_lot") -> bool:
+    """True when the latest BidAsk event for this symbol/lot in the current epoch is simtrade."""
+    normalized_symbol = symbol.upper().strip()
+    entry = _bidask_liveness_store(lot_type).get(normalized_symbol)
+    return bool(entry and entry.get("simtrade") and entry.get("session_epoch") == _session_epoch)
+
+
+def simtrade_only(symbol: str, lot_type: str = "board_lot") -> bool:
+    """True when this symbol/lot has liveness BidAsk event(s) in this epoch but no non-simtrade depth."""
+    normalized_symbol = symbol.upper().strip()
+    liveness = _bidask_liveness_store(lot_type).get(normalized_symbol)
+    price_depth = _depth_store(lot_type).get(normalized_symbol)
+    return bool(
+        liveness
+        and liveness.get("session_epoch") == _session_epoch
+        and (not price_depth or price_depth.get("session_epoch") != _session_epoch)
+    )
+
+
+def simtrade_bidask_health_fields() -> dict:
+    with _state_lock:
+        board_total = sum(v for k, v in simtrade_bidasks_excluded.items() if k.startswith("board_lot:"))
+        odd_total = sum(v for k, v in simtrade_bidasks_excluded.items() if k.startswith("odd_lot:"))
+        excluded_symbols = {
+            k.split(":", 1)[1]
+            for k, v in simtrade_bidasks_excluded.items()
+            if v > 0 and ":" in k
+        }
+        active_symbols: set[str] = set()
+        for store in (bidask_events, odd_bidask_events):
+            for sym, entry in store.items():
+                if entry.get("simtrade") and entry.get("session_epoch") == _session_epoch:
+                    active_symbols.add(sym)
+    return {
+        "simtrade_bidasks_excluded_total": {"board_lot": board_total, "odd_lot": odd_total},
+        "simtrade_bidask_symbols": len(excluded_symbols),
+        "simtrade_active_symbols": len(active_symbols),
+    }
+
+
 def _stats_store(lot_type: str) -> dict[str, dict]:
     return odd_bidask_stats if normalize_lot_type(lot_type) == "odd_lot" else bidask_stats
 
@@ -1282,7 +1369,6 @@ def latest_bidask_event_age_seconds(symbols: list[str]) -> float | None:
 def orderbook_health_summary(symbols: list[str] | None = None, lot_type: str = "board_lot") -> dict:
     lot_type = normalize_lot_type(lot_type)
     target_symbols = symbols if symbols is not None else active_orderbook_watch_symbols(lot_type)
-    depth_store = _depth_store(lot_type)
     stats_store = _stats_store(lot_type)
     fresh = 0
     stale = 0
@@ -1291,7 +1377,7 @@ def orderbook_health_summary(symbols: list[str] | None = None, lot_type: str = "
     market_hours = is_market_hours()
     with _state_lock:
         for symbol in target_symbols:
-            depth = depth_store.get(symbol)
+            depth = _liveness_bidask_entry(symbol, lot_type)
             stat = stats_store.get(symbol) or {}
             if depth and orderbook_is_fresh(depth, symbol, lot_type):
                 fresh += 1
@@ -1560,9 +1646,8 @@ def _market_subscription_block_reason() -> str | None:
             if bool(state.get("inflight")) or now < float(state.get("next_attempt_at") or 0.0):
                 return f"orderbook_recovery_pending:{recovery_key}"
         for lot_type in ("board_lot", "odd_lot"):
-            depth_store = _depth_store(lot_type)
             for symbol in active_orderbook_watch_symbols(lot_type):
-                depth = depth_store.get(symbol) or {}
+                depth = _liveness_bidask_entry(symbol, lot_type) or {}
                 if not (depth.get("bid_prices") and depth.get("ask_prices")
                         and depth.get("session_epoch") == _session_epoch):
                     return f"orderbook_unconfirmed:{lot_type}:{symbol}"
@@ -1923,10 +2008,12 @@ def init_shioaji():
 
         @api.on_bidask_stk_v1()
         def on_bidask(exchange, bidask):
+            """Record BidAsk into liveness store (all callbacks) and price store (non-simtrade only).
+            bidask_events / odd_bidask_events feed liveness readers (heartbeat, watchdog, health);
+            last_bidasks / last_odd_bidasks feed price and orderbook readers."""
             symbol = bidask.code
             intraday_odd = bool(getattr(bidask, "intraday_odd", False))
             lot_type = "odd_lot" if intraday_odd else "board_lot"
-            depth_store = _depth_store(lot_type)
             stats_store = _stats_store(lot_type)
 
             def to_float_list(values):
@@ -1947,7 +2034,7 @@ def init_shioaji():
             with _state_lock:
                 if callback_epoch != _session_epoch or _process_poisoned:
                     return
-                depth_store[symbol] = {
+                entry = {
                     "symbol": symbol,
                     "bid_prices": bid_prices,
                     "bid_volumes": bid_volumes,
@@ -1962,13 +2049,14 @@ def init_shioaji():
                     "lot_type": lot_type,
                     "session_epoch": callback_epoch,
                 }
+                record_stock_bidask(symbol, entry, lot_type)
                 stat = stats_store.setdefault(symbol, {"event_count": 0})
                 stat["event_count"] = int(stat.get("event_count") or 0) + 1
                 stat["last_event_at"] = received_at
-                stat["last_source_time"] = depth_store[symbol]["timestamp"]
+                stat["last_source_time"] = entry["timestamp"]
                 stat["bid_levels"] = len(bid_prices)
                 stat["ask_levels"] = len(ask_prices)
-                _confirm_orderbook_recovery(symbol, depth_store[symbol], lot_type)
+                _confirm_orderbook_recovery(symbol, entry, lot_type)
 
         register_market_callbacks(api, callback_epoch)
 
@@ -2159,6 +2247,8 @@ def reset_shioaji_connection(reason: str) -> bool:
         last_trade_ticks.clear()
         last_bidasks.clear()
         last_odd_bidasks.clear()
+        bidask_events.clear()
+        odd_bidask_events.clear()
         bidask_stats.clear()
         odd_bidask_stats.clear()
         subscription_recovery.clear()
@@ -2258,9 +2348,8 @@ def _watchdog_once() -> None:
         return
 
     for lot_type, target_symbols in (("board_lot", board_symbols), ("odd_lot", odd_symbols)):
-        depth_store = _depth_store(lot_type)
         for symbol in target_symbols:
-            depth = depth_store.get(symbol)
+            depth = _liveness_bidask_entry(symbol, lot_type)
             bid_prices = list((depth or {}).get("bid_prices") or [])
             ask_prices = list((depth or {}).get("ask_prices") or [])
             if (
@@ -2373,19 +2462,48 @@ async def lifespan(app: FastAPI):
     log_phase("shutdown_done")
 
 
-app = FastAPI(title="Shioaji Quote Proxy", version="1.0.0", lifespan=lifespan)
+_EXPOSE_API_DOCS = ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
+app = FastAPI(
+    title="Shioaji Quote Proxy",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _EXPOSE_API_DOCS else None,
+    redoc_url="/redoc" if _EXPOSE_API_DOCS else None,
+    openapi_url="/openapi.json" if _EXPOSE_API_DOCS else None,
+)
 
 
 # ── Auth Middleware ──────────────────────────────────────────────────────────
 def verify_token(authorization: str | None):
     if not SERVICE_TOKEN:
-        if ENVIRONMENT == "production":
+        if ENVIRONMENT == "production" or IS_CLOUD_RUNTIME:
             raise HTTPException(500, "PROXY_SERVICE_TOKEN not configured")
         return  # 未設定 token → 不驗證（開發模式）
-    if not authorization or not authorization.startswith("Bearer "):
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Unauthorized")
-    if not hmac.compare_digest(authorization[7:].encode("utf-8"), SERVICE_TOKEN.encode("utf-8")):
+    if not hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    ):
         raise HTTPException(401, "Invalid token")
+
+
+def require_service_token(authorization: str | None = Header(default=None)) -> None:
+    verify_token(authorization)
+
+
+def _is_authorized_health_request(authorization: str | None) -> bool:
+    if not SERVICE_TOKEN:
+        return ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(
+        authorization[7:].strip().encode("utf-8"),
+        SERVICE_TOKEN.encode("utf-8"),
+    )
+
+
+protected_router = APIRouter(dependencies=[Depends(require_service_token)])
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
@@ -2416,7 +2534,19 @@ def orderbook_recovery_health_summary() -> dict:
 
 
 @app.get("/health")
-def health():
+def health(authorization: str | None = Header(default=None)):
+    status_value = (
+        "poisoned" if _process_poisoned
+        else "disconnected" if not connected
+        else "reconnecting" if not _quote_session_up
+        else "ok"
+    )
+    if not _is_authorized_health_request(authorization):
+        return {
+            "status": status_value,
+            "service": "shioaji-proxy",
+            "ok": status_value == "ok",
+        }
     orderbook_health = orderbook_health_summary()
     market_hours = is_market_hours()
     watchdog_alive = bool(_watchdog_thread and _watchdog_thread.is_alive())
@@ -2439,12 +2569,9 @@ def health():
         )
     )
     return {
-        "status": (
-            "poisoned" if _process_poisoned
-            else "disconnected" if not connected
-            else "reconnecting" if not _quote_session_up
-            else "ok"
-        ),
+        "status": status_value,
+        "service": "shioaji-proxy",
+        "ok": status_value == "ok",
         "connected": connected,
         "quote_session_up": _quote_session_up,
         "quote_session_event_code": _quote_session_event_code,
@@ -2465,6 +2592,7 @@ def health():
         "cached_ticks": len(last_ticks),
         "cached_bidasks": len(last_bidasks),
         "bidask_event_symbols": len(bidask_stats),
+        **simtrade_bidask_health_fields(),
         "auth_configured": bool(SERVICE_TOKEN),
         "market_hours": market_hours,
         "watchdog_enabled": watchdog_enabled(),
@@ -2478,6 +2606,11 @@ def health():
         "last_reconnect_at": _last_reconnect_at,
         "last_reconnect_reason": _last_reconnect_reason,
         "tw_time": get_tw_now().isoformat(),
+        # Baked in at build time (shioaji-proxy/Dockerfile); exposed only on authenticated /health.
+        "provenance": {
+            "sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", ""),
+            "schema": "v1",
+        },
     }
 
 
@@ -2495,7 +2628,7 @@ def _quote_miss_diagnostics(symbol: str) -> dict:
     }
 
 
-@app.get("/quote/{symbol}")
+@protected_router.get("/quote/{symbol}")
 def quote(symbol: str, authorization: str | None = Header(default=None)):
     """單支 execution 報價；只讀 streaming tick cache。"""
     verify_token(authorization)
@@ -2538,7 +2671,7 @@ class StopBreachRequest(BaseModel):
 
 
 
-@app.post("/quotes")
+@protected_router.post("/quotes")
 def batch_quotes(req: BatchRequest, authorization: str | None = Header(default=None)):
     """批次 execution 報價；只讀 streaming tick cache。"""
     verify_token(authorization)
@@ -2566,7 +2699,7 @@ def batch_quotes(req: BatchRequest, authorization: str | None = Header(default=N
     }
 
 
-@app.post("/display-quotes")
+@protected_router.post("/display-quotes")
 def display_quotes(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Display only: no SDK calls, subscriptions, recovery or executable order book."""
     verify_token(authorization)
@@ -2594,12 +2727,12 @@ def display_quotes(req: BatchRequest, authorization: str | None = Header(default
     }
 
 
-@app.post("/snapshots")
+@protected_router.post("/snapshots")
 def batch_snapshots(req: BatchRequest, authorization: str | None = Header(default=None)):
     """相容 alias；execution snapshot 同樣只讀 streaming tick cache。"""
     return batch_quotes(req, authorization)
 
-@app.post("/execution/stop-watches")
+@protected_router.post("/execution/stop-watches")
 def register_stop_watches(req: StopWatchRequest, authorization: str | None = Header(default=None)):
     """Register position stops evaluated synchronously inside the Tick callback.
 
@@ -2641,7 +2774,7 @@ def register_stop_watches(req: StopWatchRequest, authorization: str | None = Hea
     }
 
 
-@app.post("/execution/stop-breaches")
+@protected_router.post("/execution/stop-breaches")
 def read_stop_breaches(req: StopBreachRequest, authorization: str | None = Header(default=None)):
     """Return latched breaches without consuming them; Worker D1 is the durable owner."""
     verify_token(authorization)
@@ -2662,7 +2795,7 @@ def read_stop_breaches(req: StopBreachRequest, authorization: str | None = Heade
 
 
 
-@app.get("/snapshot/{symbol}")
+@protected_router.get("/snapshot/{symbol}")
 def snapshot_endpoint(symbol: str, authorization: str | None = Header(default=None)):
     """強制用 snapshot API 取最新值（繞過 tick cache）"""
     verify_token(authorization)
@@ -2673,7 +2806,7 @@ def snapshot_endpoint(symbol: str, authorization: str | None = Header(default=No
     raise HTTPException(404, f"No snapshot for {symbol}")
 
 
-@app.get("/kbars/{symbol}")
+@protected_router.get("/kbars/{symbol}")
 def kbars_endpoint(
     symbol: str,
     start: str | None = None,
@@ -2719,7 +2852,7 @@ def kbars_endpoint(
 
 
 # ── F4: Trend endpoint（買入二次確認用）────────────────────────────────────
-@app.get("/trend/{symbol}")
+@protected_router.get("/trend/{symbol}")
 def trend(symbol: str, minutes: int = 5, authorization: str | None = Header(default=None)):
     """回傳近 N 分鐘價格趨勢（slope + prices），用於買入二次確認。"""
     verify_token(authorization)
@@ -2752,7 +2885,7 @@ def trend(symbol: str, minutes: int = 5, authorization: str | None = Header(defa
 _market_risk_cache: dict = {}
 _market_risk_ts: float = 0
 
-@app.get("/market-risk")
+@protected_router.get("/market-risk")
 def market_risk(authorization: str | None = Header(default=None)):
     """
     Execution-safe market risk. Reads a subscribed ETF proxy tick only and
@@ -2819,8 +2952,10 @@ def _orderbook_diagnostic(
     lot_type = normalize_lot_type(lot_type)
     stat = _stats_store(lot_type).get(symbol, {})
     subscription_store = odd_bidask_subscribed if lot_type == "odd_lot" else bidask_subscribed
+    liveness = _bidask_liveness_store(lot_type).get(symbol)
     source_time = orderbook_source_time(depth)
     confirmation_time, confirmation_mode = orderbook_effective_confirmation(depth, symbol, lot_type)
+    liveness_updated_at = liveness.get("updated_at") if liveness else None
     return {
         "status": status,
         "symbol": symbol,
@@ -2828,7 +2963,8 @@ def _orderbook_diagnostic(
         "depth_available": False,
         "message": message,
         "source_time": source_time.isoformat() if source_time else None,
-        "received_at": depth.get("updated_at") if depth else None,
+        "received_at": depth.get("updated_at") if depth else liveness_updated_at,
+        "liveness_updated_at": liveness_updated_at,
         "confirmed_at": confirmation_time.isoformat() if confirmation_time else None,
         "symbol_confirmed_at": (depth or {}).get("confirmed_at") or (depth or {}).get("updated_at"),
         "confirmation_mode": confirmation_mode,
@@ -2846,6 +2982,9 @@ def _orderbook_diagnostic(
         "bidask_event_count": int(stat.get("event_count") or 0),
         "last_bidask_event_at": stat.get("last_event_at"),
         "last_bidask_source_time": stat.get("last_source_time"),
+        "simtrade_active": simtrade_active(symbol, lot_type),
+        "simtrade_only": simtrade_only(symbol, lot_type),
+        "simtrade_bidasks_excluded": simtrade_bidask_excluded_count(symbol, lot_type),
         "session_epoch": _session_epoch,
         "process_poisoned": _process_poisoned,
     }
@@ -2856,6 +2995,8 @@ def _wait_for_fresh_orderbook(symbol: str, lot_type: str) -> dict | None:
     depth_store = _depth_store(lot_type)
     while time.monotonic() < deadline:
         with _state_lock:
+            if simtrade_active(symbol, lot_type) or simtrade_only(symbol, lot_type):
+                return None
             depth = dict(depth_store.get(symbol) or {})
         if depth and orderbook_is_fresh(depth, symbol, lot_type):
             return depth
@@ -2887,6 +3028,23 @@ def _orderbook_payload(
                 message=f"Orderbook watch capacity is {orderbook_watch_capacity(lot_type)}",
                 lot_type=lot_type,
             )
+        is_simtrade_only = simtrade_only(symbol, lot_type)
+        if is_simtrade_only:
+            return 503, _orderbook_diagnostic(
+                symbol,
+                "simtrade_only",
+                depth=None,
+                message="Only simtrade BidAsk callbacks have arrived in this session",
+                lot_type=lot_type,
+            )
+        if simtrade_active(symbol, lot_type):
+            return 503, _orderbook_diagnostic(
+                symbol,
+                "simtrade_active",
+                depth=None,
+                message="Latest BidAsk callback is simtrade (auction/stabilization)",
+                lot_type=lot_type,
+            )
         depth = depth_store.get(symbol)
         complete_session_book = bool(depth and depth.get("bid_prices") and depth.get("ask_prices")
                                      and depth.get("session_epoch") == _session_epoch)
@@ -2897,6 +3055,22 @@ def _orderbook_payload(
                 lot_type,
             )
             depth = _wait_for_fresh_orderbook(symbol, lot_type)
+            if simtrade_only(symbol, lot_type):
+                return 503, _orderbook_diagnostic(
+                    symbol,
+                    "simtrade_only",
+                    depth=None,
+                    message="Only simtrade BidAsk callbacks have arrived in this session",
+                    lot_type=lot_type,
+                )
+            if simtrade_active(symbol, lot_type):
+                return 503, _orderbook_diagnostic(
+                    symbol,
+                    "simtrade_active",
+                    depth=None,
+                    message="Latest BidAsk callback is simtrade (auction/stabilization)",
+                    lot_type=lot_type,
+                )
 
         if not depth:
             return 503, _orderbook_diagnostic(
@@ -2986,6 +3160,7 @@ def _orderbook_payload(
             "updated_at": depth.get("updated_at"),
             "bidask_event_count": int(stat.get("event_count") or 0),
             "last_bidask_event_at": stat.get("last_event_at"),
+            "simtrade_bidasks_excluded": simtrade_bidask_excluded_count(symbol, lot_type),
         }
 
     except Exception as e:
@@ -2993,7 +3168,7 @@ def _orderbook_payload(
         return 500, _orderbook_diagnostic(symbol, "error", message=str(e), lot_type=lot_type)
 
 
-@app.get("/orderbook/{symbol}")
+@protected_router.get("/orderbook/{symbol}")
 def orderbook(symbol: str, lot_type: str = "board_lot", authorization: str | None = Header(default=None)):
     """Return latest streaming BidAsk L5 depth and derived orderbook features."""
     verify_token(authorization)
@@ -3003,7 +3178,7 @@ def orderbook(symbol: str, lot_type: str = "board_lot", authorization: str | Non
     return payload
 
 
-@app.post("/orderbooks")
+@protected_router.post("/orderbooks")
 def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Batch orderbook endpoint used by Worker execution and S12 realtime checks."""
     verify_token(authorization)
@@ -3029,6 +3204,8 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
     refresh_symbols: list[str] = []
     with _state_lock:
         for symbol in accepted_symbols:
+            if simtrade_active(symbol, lot_type) or simtrade_only(symbol, lot_type):
+                continue
             depth = dict(depth_store.get(symbol) or {})
             if not depth or not orderbook_is_fresh(depth, symbol, lot_type):
                 if not (depth.get("bid_prices") and depth.get("ask_prices")
@@ -3080,7 +3257,7 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
 
 # ── TWSE/TPEX Chips Proxy（CF Workers IP 被擋，透過 GCP proxy）────────────────
 
-@app.post("/orderbook/watchlist")
+@protected_router.post("/orderbook/watchlist")
 def orderbook_watchlist(req: BatchRequest, authorization: str | None = Header(default=None)):
     """Prewarm BidAsk subscriptions for symbols that may need executable quotes."""
     verify_token(authorization)
@@ -3119,7 +3296,7 @@ def _validated_chips_date(value: str) -> str:
     return value
 
 
-@app.post("/twse-chips")
+@protected_router.post("/twse-chips")
 async def twse_chips(req: ChipsRequest, authorization: str | None = Header(default=None)):
     """Proxy TWSE institutional trading data (T86) for CF Workers"""
     verify_token(authorization)
@@ -3176,7 +3353,7 @@ async def twse_chips(req: ChipsRequest, authorization: str | None = Header(defau
     return {"chips": chips, "margins": margins, "date": req.date}
 
 
-@app.post("/tpex-chips")
+@protected_router.post("/tpex-chips")
 async def tpex_chips(req: ChipsRequest, authorization: str | None = Header(default=None)):
     """Proxy TPEX institutional trading data for CF Workers (TPEX blocks CF IPs)"""
     verify_token(authorization)
@@ -3237,6 +3414,9 @@ async def tpex_chips(req: ChipsRequest, authorization: str | None = Header(defau
         print(f"[TPEX-Chips] margin failed: {e}")
 
     return {"chips": chips, "margins": margins, "date": req.date}
+
+
+app.include_router(protected_router)
 
 
 # ── Entry Point ─────────────────────────────────────────────────────────────

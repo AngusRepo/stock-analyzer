@@ -322,8 +322,7 @@ def test_live_step_match_ignores_only_the_source_only_fields():
 
 def old_chain():
     """The live release's chain: P1 = v1 -> v2 owner move, P2 = a constraints change."""
-    from services.active_model_policy import gnn_return_history_lookback
-    from services.l4_release_packet import prepare_policy_change_packet, prepare_policy_v2_packet
+    from services.l4_release_packet import S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, prepare_policy_change_packet, prepare_policy_v2_packet
     from test_strategy_nav_runtime_approval import RISK_DEFAULTS, V1_POLICY
     raw = {'l4Distribution': deepcopy(V1_POLICY), 'position': {'maxPctOfPortfolio': .25, 'maxPositions': 5},
            'circuit': {'maxPositionPct': .08, 'highVolReducedPosPct': .04}, 'fees': {'commission': .001425}}
@@ -331,7 +330,7 @@ def old_chain():
             'position': {'maxSingleNamePct': .25, 'maxPerSector': 2, 'correlationThreshold': .65,
                          'correlationWindow': 60}, 'order': {}}
     first = prepare_policy_v2_packet(raw_config=raw, merged_config=deepcopy(raw), risk_config=risk,
-        risk_defaults=RISK_DEFAULTS, lookback=gnn_return_history_lookback(), cost_objective='single_side_v1',
+        risk_defaults=RISK_DEFAULTS, lookback=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, cost_objective='single_side_v1',
         engineering_receipt={'receipt': 'p1'}, source_reference='test-only r31 P1')
     second = prepare_policy_change_packet(first, changes={'cost_objective': 'entry_round_trip_v1'},
         engineering_receipt={'receipt': 'p2'}, source_reference='test-only r31 P2')
@@ -406,7 +405,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales / prepare-drawdown-halt only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-value / prepare-opb / prepare-fees / prepare-position / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 
@@ -731,3 +730,112 @@ def test_admission_binds_a_drawdown_halt_first_packet_to_the_live_step(tmp_path,
     receipt = release.run(policy_chain=tmp_path / 'policy-chain.json')
     assert receipt['live_step'] == 2 and receipt['policy_keys'] == [NEW_KEY + '-p1']
     assert release.manifests()[1]['policy_activations'] == [synthetic['activation']]
+
+
+def test_prepare_risk_value_cli_continues_and_appends_chains(tmp_path, monkeypatch):
+    from services.l4_policy_activation import RISK_VALUE_SCHEMA, chain_states
+    lights = {
+        'greenTargetExposure': 0.95,
+        'yellowTargetExposure': 0.68,
+        'orangeTargetExposure': 0.45,
+        'redTargetExposure': 0.20,
+        'blackTargetExposure': 0.0,
+    }
+    chain = old_chain()
+    for pkt in chain:
+        for risk_key in ('next_risk_config', 'rollback_risk_config'):
+            pkt[risk_key].setdefault('portfolio', {}).update(lights)
+    (tmp_path / 'r31-chain.json').write_text(json.dumps(chain), encoding='utf-8')
+    out = tmp_path / 'risk-value'
+    activate(
+        monkeypatch, tmp_path, 'prepare-risk-value',
+        '--out', str(out),
+        '--continue-from', str(tmp_path / 'r31-chain.json'),
+        '--step', '2',
+        '--risk-change', 'portfolio.orangeTargetExposure=0.45:0.68',
+    )
+    (packet,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['schema_version'] == 'l4-policy-risk-value-packet-v1'
+    assert packet['activation']['schema_version'] == RISK_VALUE_SCHEMA
+    assert packet['activation']['risk_config_changed_fields'] == {
+        'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68},
+    }
+    assert packet['write_order'] == packet['rollback_order'] == ['trading:risk_config']
+    assert packet['rollback_risk_config']['portfolio']['orangeTargetExposure'] == 0.45
+    assert packet['next_risk_config']['portfolio']['orangeTargetExposure'] == 0.68
+    assert chain_states([packet])[0] == chain_states(chain)[2]
+
+    # Append a second link (prepare-risk-value on top of existing chain in --out: red 0.20 -> 0.25)
+    activate(
+        monkeypatch, tmp_path, 'prepare-risk-value',
+        '--out', str(out),
+        '--risk-change', 'portfolio.redTargetExposure=0.20:0.25',
+    )
+    two_links = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert len(two_links) == 2
+    assert two_links[1]['rollback_risk_config']['portfolio']['orangeTargetExposure'] == 0.68
+    assert two_links[1]['next_risk_config']['portfolio']['redTargetExposure'] == 0.25
+    assert len(chain_states(two_links)) == 3
+
+    # CLI argument guardrails: --risk-change only with prepare-risk-value, rejects duplicates & NaN
+    with pytest.raises(SystemExit, match='--risk-change goes with prepare-risk-value'):
+        activate(monkeypatch, tmp_path, 'prepare-risk-value', '--out', str(tmp_path / 'bad1'))
+    with pytest.raises(SystemExit, match='--risk-change goes with prepare-risk-value'):
+        activate(monkeypatch, tmp_path, 'prepare-change', '--out', str(out),
+                 '--risk-change', 'portfolio.orangeTargetExposure=0.45:0.68')
+    with pytest.raises(SystemExit, match='non-finite number'):
+        activate(monkeypatch, tmp_path, 'prepare-risk-value', '--out', str(out),
+                 '--risk-change', 'portfolio.orangeTargetExposure=0.45:NaN')
+
+
+def test_admission_binds_risk_value_change_first_packet_and_checks_rollback_risk_config(tmp_path, monkeypatch):
+    from services.l4_policy_activation import RISK_VALUE_SCHEMA
+    lights = {
+        'greenTargetExposure': 0.95,
+        'yellowTargetExposure': 0.68,
+        'orangeTargetExposure': 0.45,
+        'redTargetExposure': 0.20,
+        'blackTargetExposure': 0.0,
+    }
+    release = Release(tmp_path, monkeypatch).at('P2')
+    for grant in release.grants:
+        grant['configuration']['risk_config']['portfolio'] = dict(lights)
+        seal(grant)
+    release.current['risk_config']['portfolio'] = dict(lights)
+    next_risk = deepcopy(release.current['risk_config'])
+    next_risk['portfolio']['orangeTargetExposure'] = 0.68
+    synthetic = {
+        'schema_version': 'l4-policy-risk-value-packet-v1',
+        'activation': {
+            'schema_version': RISK_VALUE_SCHEMA,
+            'previous_policy_checksum': digest({'policy': 'P2'}),
+            'next_policy_checksum': digest({'policy': 'P2'}),
+            'risk_config_changed_fields': {'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}},
+            'previous_risk_config_checksum': digest(release.current['risk_config']),
+            'next_risk_config_checksum': digest(next_risk),
+        },
+        'rollback_risk_config': deepcopy(release.current['risk_config']),
+        'next_risk_config': next_risk,
+        'continued_from': {'step': 2, 'activation_checksum': digest(LIVE_ACTIVATIONS[1])},
+    }
+    chain_path = tmp_path / 'policy-chain.json'
+    chain_path.write_text(json.dumps([synthetic]), encoding='utf-8')
+    receipt = release.run(policy_chain=chain_path)
+    assert receipt['live_step'] == 2 and receipt['policy_keys'] == [NEW_KEY + '-p1']
+    assert release.manifests()[1]['policy_activations'] == [synthetic['activation']]
+
+    # Mismatched rollback_risk_config (e.g. stale orange=0.40 instead of live 0.45) must fail closed
+    mismatch_dir = tmp_path / 'mismatch'
+    mismatch_dir.mkdir()
+    release2 = Release(mismatch_dir, monkeypatch).at('P2')
+    for grant in release2.grants:
+        grant['configuration']['risk_config']['portfolio'] = dict(lights)
+        seal(grant)
+    release2.current['risk_config']['portfolio'] = dict(lights)
+    stale = deepcopy(synthetic)
+    stale['rollback_risk_config']['portfolio']['orangeTargetExposure'] = 0.40
+    bad_chain = tmp_path / 'bad-policy-chain.json'
+    bad_chain.write_text(json.dumps([stale]), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='^policy_chain_does_not_start_at_live_step$'):
+        release2.run(policy_chain=bad_chain)
+    assert not release2.out.exists()

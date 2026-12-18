@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { CI_GATE_STEP, CICD_REPO, cicdReport, classifyRun, DEPLOY_WORKFLOWS, isMainMovedNoop, limiter, MANUAL_RELEASE_STEP, STALE_LIVE_NOTE, TIP_STEP } from './cicd'
+import { CI_GATE_STEP, CICD_REPO, cicdReport, classifyRun, CONTROLLER_CONSISTENCY_URL, DEPLOY_WORKFLOWS, isMainMovedNoop, limiter, MANUAL_RELEASE_STEP, MODAL_SPLIT_NOTE, STALE_LIVE_NOTE, TIP_STEP } from './cicd'
 import type { Memo, MonitoringEnv } from './env'
 import { CICD_ROUTES, createMonitoringHandler, TIMELINE_TTL_S } from './index'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
@@ -9,7 +9,9 @@ import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './mo
 // 2026-12-04 (Fri) 19:00 TW.
 const NOW = Date.parse('2026-12-04T11:00:00Z')
 const GH_TOKEN = 'ghp-test-token-never-in-output'
+const CONSISTENCY_TOKEN = 'mon-ctrl-read-token-never-in-output'
 const sha = (c: string) => c.repeat(40)
+const digest = (c: string) => c.repeat(64)
 const MAIN = sha('a')
 const API = `https://api.github.com/repos/${CICD_REPO}`
 const [CLOUDFLARE, CONTROLLER] = DEPLOY_WORKFLOWS
@@ -102,10 +104,19 @@ test('classifyRun: a job waiting for approval counts while the run is in progres
 })
 
 type Stub = Record<string, unknown>
-function stubFetch(routes: Stub, calls: string[] = [], status: Record<string, number> = {}): typeof fetch {
-  return (async (input: RequestInfo | URL) => {
+type CapturedCall = { url: string; headers: Record<string, string> }
+function stubFetch(routes: Stub, calls: string[] = [], status: Record<string, number> = {}, captured?: CapturedCall[]): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     calls.push(url)
+    if (captured) {
+      const hdrs: Record<string, string> = {}
+      const raw = init?.headers
+      if (raw && !(raw instanceof Headers) && !Array.isArray(raw)) {
+        for (const [k, v] of Object.entries(raw)) hdrs[k.toLowerCase()] = String(v)
+      }
+      captured.push({ url, headers: hdrs })
+    }
     if (status[url]) return new Response('{}', { status: status[url] })
     const body = routes[url]
     if (body === undefined) return new Response('{}', { status: 404 })
@@ -117,6 +128,26 @@ function stubFetch(routes: Stub, calls: string[] = [], status: Record<string, nu
 const WORKER_HEALTH = 'https://stockvision-worker.angus-solo-dev.workers.dev/api/health'
 const PAGES = 'https://stockvision-frontend.pages.dev/production-provenance.json'
 const CONTROLLER_HEALTH = 'https://ml-controller-530028717113.asia-east1.run.app/health'
+const consistencyBody = (
+  controllerSha: string,
+  overrides: {
+    jobs?: Array<Record<string, unknown>>
+    modal?: Array<Record<string, unknown>>
+    aligned?: boolean | null
+  } = {},
+) => ({
+  read_at: '2026-12-04T10:59:00Z',
+  controller: { source_sha: controllerSha },
+  jobs: overrides.jobs ?? [
+    { name: 'stockvision-evening-chain', source_sha_env: controllerSha, source_sha_label: controllerSha, image_digest: digest('1'), generation: 4, updated_at: '2026-12-04T09:15:00Z', latest_execution: null, read: 'ok', error: null },
+    { name: 'l4-distribution-refresh', source_sha_env: controllerSha, source_sha_label: controllerSha, image_digest: digest('1'), generation: 4, updated_at: '2026-12-04T09:16:00Z', latest_execution: null, read: 'ok', error: null },
+  ],
+  modal: overrides.modal ?? [
+    { app: 'stockvision-ml', source_sha: controllerSha, tree_sha: sha('e'), read: 'ok', error: null },
+    { app: 'stockvision-strategy-mining', source_sha: controllerSha, tree_sha: sha('f'), read: 'ok', error: null },
+  ],
+  aligned: overrides.aligned !== undefined ? overrides.aligned : true,
+})
 const lives: Stub = {
   [WORKER_HEALTH]: { provenance: { sourceSha: MAIN, deployedAt: '2026-12-04T06:48:04Z' } },
   [PAGES]: { sourceSha: sha('9') },
@@ -157,6 +188,9 @@ test('cicdReport: each unit against main by the tip push run, approvals waiting,
     ['監控 Worker', 'no_change', 5, '7777777'],
     ['Pages', 'no_change', 3, '9999999'],
     ['Controller', 'waiting', 12, '8888888'],
+    ['Cloud Run jobs（10）', 'unreported', null, null],
+    ['Modal ML', 'unreported', null, null],
+    ['Modal 策略挖掘', 'unreported', null, null],
     ['Gateway', 'unreported', null, null],
   ])
   assert.equal(body.units[0].deployed_at, '2026-12-04T06:48:04Z')
@@ -167,10 +201,10 @@ test('cicdReport: each unit against main by the tip push run, approvals waiting,
   ])
   assert.deepEqual(body.waiting.map((r: any) => [r.run_id, r.waited_min]), [[21, 60]])
   assert.deepEqual([body.gate.latest, body.gate.red, body.gate.rows.length], ['failure', 1, 2])
-  assert.deepEqual(body.summary, { units_behind: 0, waiting: 1, max_wait_min: 60, gate_latest: 'failure', gate_red: 1, failures: 1, gate_blocked: 0, noop: 0, manual: 0 })
+  assert.deepEqual(body.summary, { units_behind: 0, units_split: 0, waiting: 1, max_wait_min: 60, gate_latest: 'failure', gate_red: 1, failures: 1, gate_blocked: 0, noop: 0, manual: 0 })
   assert.equal(body.runs_complete, true)
   assert.ok(!JSON.stringify(body).includes(GH_TOKEN))
-  assert.ok(calls.every((url) => !url.includes(GH_TOKEN)))
+  assert.ok(calls.every((url) => !url.includes(GH_TOKEN) && url !== CONTROLLER_CONSISTENCY_URL))
 })
 
 test('cicdReport: an expired token reads 讀不到 GitHub for every unit, never 一致 or 落後', async () => {
@@ -179,7 +213,10 @@ test('cicdReport: an expired token reads 讀不到 GitHub for every unit, never 
   const body = await cicdReport(token, NOW, { fetch: stubFetch({ ...lives, ...gh }, [], status) }) as any
   assert.equal(body.status, 'partial')
   assert.ok(body.errors.includes('GitHub 401（/branches/main）'))
-  assert.deepEqual(unitStates(body), [['Worker', 'github_error'], ['監控 Worker', 'github_error'], ['Pages', 'github_error'], ['Controller', 'github_error'], ['Gateway', 'unreported']])
+  assert.deepEqual(unitStates(body), [
+    ['Worker', 'github_error'], ['監控 Worker', 'github_error'], ['Pages', 'github_error'], ['Controller', 'github_error'],
+    ['Cloud Run jobs（10）', 'unreported'], ['Modal ML', 'unreported'], ['Modal 策略挖掘', 'unreported'], ['Gateway', 'unreported'],
+  ])
   assert.equal(body.gate.latest, 'unreadable')
 })
 
@@ -284,16 +321,228 @@ test('cicdReport: no token = unconfigured, live SHAs still read, GitHub never ca
   assert.equal(body.status, 'unconfigured')
   assert.ok(calls.every((url) => new URL(url).host !== 'api.github.com'))
   assert.deepEqual(body.units.map((u: any) => [u.unit, u.state, u.live_sha]), [
-    ['Worker', 'unknown', 'aaaaaaa'], ['監控 Worker', 'unreadable', null], ['Pages', 'unknown', '9999999'], ['Controller', 'unknown', '8888888'], ['Gateway', 'unreported', null],
+    ['Worker', 'unknown', 'aaaaaaa'], ['監控 Worker', 'unreadable', null], ['Pages', 'unknown', '9999999'], ['Controller', 'unknown', '8888888'],
+    ['Cloud Run jobs（10）', 'unreported', null], ['Modal ML', 'unreported', null], ['Modal 策略挖掘', 'unreported', null], ['Gateway', 'unreported', null],
   ])
+})
+
+test('cicdReport: jobs/Modal via /deploy/consistency — single fetch, aligned/no_change/behind/split/unreadable/stale/401/503, controller guard, and zero token leak', async () => {
+  const withCtrlToken = { ...token, MONITORING_CONTROLLER_READ_TOKEN: CONSISTENCY_TOKEN } as MonitoringEnv
+  const byName = (body: any, name: string) => body.units.find((u: any) => u.unit === name)
+
+  // 1. All 3 aligned at MAIN — fetched ONCE with X-Monitoring-Read-Token ONLY on /deploy/consistency
+  const calls: string[] = []
+  const captured: CapturedCall[] = []
+  const alignedBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN),
+    }, calls, {}, captured),
+  }) as any
+  assert.equal(calls.filter((u) => u === CONTROLLER_CONSISTENCY_URL).length, 1, 'consistency endpoint fetched exactly once for all 3 units')
+  const consistencyReq = captured.find((c) => c.url === CONTROLLER_CONSISTENCY_URL)!
+  assert.equal(consistencyReq.headers['x-monitoring-read-token'], CONSISTENCY_TOKEN)
+  assert.ok(captured.filter((c) => c.url !== CONTROLLER_CONSISTENCY_URL).every((c) => !c.headers['x-monitoring-read-token']))
+  assert.deepEqual(
+    ['Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => [byName(alignedBody, n).state, byName(alignedBody, n).live_sha]),
+    [['current', 'aaaaaaa'], ['current', 'aaaaaaa'], ['current', 'aaaaaaa']],
+  )
+  assert.equal(byName(alignedBody, 'Cloud Run jobs（10）').deployed_at, '2026-12-04T09:16:00Z')
+  assert.equal(alignedBody.summary.units_split, 0)
+  assert.equal(alignedBody.summary.units_behind, 0)
+  const serialized = JSON.stringify(alignedBody)
+  assert.ok(!serialized.includes(GH_TOKEN))
+  assert.ok(!serialized.includes(CONSISTENCY_TOKEN))
+  assert.ok(!serialized.includes('X-Monitoring-Read-Token'))
+
+  // 2. no_change when controller + jobs + Modal are all on sha('8') and deploy-controller.yml skipped rollout
+  const ghNoChange = github()
+  ghNoChange[RUNS('deploy-controller.yml')] = { workflow_runs: [run(26, MAIN, 'completed', 'success', '2026-12-04T09:00:00Z')] }
+  ghNoChange[JOBS(26)] = { jobs: [plan, job('controller', 'completed', 'skipped', [], null, null)] }
+  const noChangeBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...ghNoChange,
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(sha('8')),
+    }),
+  }) as any
+  assert.deepEqual(
+    ['Controller', 'Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => byName(noChangeBody, n).state),
+    ['no_change', 'no_change', 'no_change', 'no_change'],
+  )
+  assert.equal(noChangeBody.summary.units_split, 0)
+  assert.equal(noChangeBody.summary.units_behind, 0)
+
+  // 3. behind when Rollout step failed and all 4 stay on sha('8')
+  const ghBehind = github()
+  ghBehind[RUNS('deploy-controller.yml')] = { workflow_runs: [run(27, MAIN, 'completed', 'failure', '2026-12-04T09:00:00Z')] }
+  ghBehind[JOBS(27)] = { jobs: [plan, controllerJob('failure')] }
+  const behindBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...ghBehind,
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(sha('8')),
+    }),
+  }) as any
+  assert.deepEqual(
+    ['Controller', 'Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => byName(behindBody, n).state),
+    ['behind', 'behind', 'behind', 'behind'],
+  )
+  assert.equal(behindBody.summary.units_behind, 4)
+  assert.equal(behindBody.summary.units_split, 0)
+
+  // 4. split: job SHA mismatch + modal mismatch -> both split with exact notes and units_split=2
+  const splitBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        jobs: [
+          { name: 'stockvision-evening-chain', source_sha_env: MAIN, source_sha_label: MAIN, image_digest: digest('1'), read: 'ok', error: null },
+          { name: 'l4-distribution-refresh', source_sha_env: sha('8'), source_sha_label: MAIN, image_digest: digest('1'), read: 'ok', error: null },
+        ],
+        modal: [
+          { app: 'stockvision-ml', source_sha: sha('8'), tree_sha: sha('e'), read: 'ok', error: null },
+          { app: 'stockvision-strategy-mining', source_sha: MAIN, tree_sha: sha('f'), read: 'ok', error: null },
+        ],
+        aligned: false,
+      }),
+    }),
+  }) as any
+  assert.deepEqual([byName(splitBody, 'Cloud Run jobs（10）').state, byName(splitBody, 'Cloud Run jobs（10）').note], ['split', 'l4-distribution-refresh'])
+  assert.deepEqual([byName(splitBody, 'Modal ML').state, byName(splitBody, 'Modal ML').note, byName(splitBody, 'Modal ML').live_sha], ['split', MODAL_SPLIT_NOTE, '8888888'])
+  assert.equal(byName(splitBody, 'Modal 策略挖掘').state, 'current')
+  assert.equal(splitBody.summary.units_split, 2)
+
+  // 5. split: job image_digest mismatch even when env & label SHAs match controller
+  const digestSplitBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        jobs: [
+          { name: 'job-a', source_sha_env: MAIN, source_sha_label: MAIN, image_digest: digest('1'), read: 'ok', error: null },
+          { name: 'job-b', source_sha_env: MAIN, source_sha_label: MAIN, image_digest: digest('1'), read: 'ok', error: null },
+          { name: 'job-c', source_sha_env: MAIN, source_sha_label: MAIN, image_digest: digest('2'), read: 'ok', error: null },
+        ],
+        aligned: false,
+      }),
+    }),
+  }) as any
+  assert.deepEqual([byName(digestSplitBody, 'Cloud Run jobs（10）').state, byName(digestSplitBody, 'Cloud Run jobs（10）').note], ['split', 'job-c'])
+  assert.equal(digestSplitBody.summary.units_split, 1)
+
+  // 6. unreadable single job (e.g. PermissionDenied on l4-distribution-refresh) -> jobs unreadable with job name, not split
+  const permDeniedBody = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        jobs: [
+          { name: 'stockvision-evening-chain', source_sha_env: MAIN, source_sha_label: MAIN, image_digest: digest('1'), read: 'ok', error: null },
+          { name: 'l4-distribution-refresh', source_sha_env: null, source_sha_label: null, image_digest: null, read: 'unreadable', error: 'PermissionDenied' },
+        ],
+        aligned: null,
+      }),
+    }),
+  }) as any
+  assert.deepEqual([byName(permDeniedBody, 'Cloud Run jobs（10）').state, byName(permDeniedBody, 'Cloud Run jobs（10）').note], ['unreadable', 'l4-distribution-refresh'])
+  assert.equal(permDeniedBody.summary.units_split, 0)
+
+  // 7. HTTP 503 -> unreported; HTTP 401 -> unreadable (never masked by stale memo!)
+  const store = new Map<string, unknown>()
+  const memo: Memo = { get: async <T>(key: string) => (store.get(key) as T) ?? null, put: async (key, value) => { store.set(key, value) } }
+  await cicdReport({ ...withCtrlToken, MEMO: memo }, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN),
+    }),
+  })
+  const unconfigured503 = await cicdReport({ ...withCtrlToken, MEMO: memo }, NOW, {
+    fetch: stubFetch({ ...lives, ...github() }, [], { [CONTROLLER_CONSISTENCY_URL]: 503 }),
+  }) as any
+  assert.deepEqual(
+    ['Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => byName(unconfigured503, n).state),
+    ['unreported', 'unreported', 'unreported'],
+  )
+  const unauth401 = await cicdReport({ ...withCtrlToken, MEMO: memo }, NOW, {
+    fetch: stubFetch({ ...lives, ...github() }, [], { [CONTROLLER_CONSISTENCY_URL]: 401 }),
+  }) as any
+  assert.deepEqual(
+    ['Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => byName(unauth401, n).state),
+    ['unreadable', 'unreadable', 'unreadable'],
+  )
+
+  // 8. Timeout on /deploy/consistency reuses 6h memo as stale (not behind/split)
+  const timedOut = await cicdReport({ ...withCtrlToken, MEMO: memo }, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: new Error('timeout'),
+    }),
+  }) as any
+  assert.deepEqual(
+    ['Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => [byName(timedOut, n).state, byName(timedOut, n).note]),
+    [['stale', STALE_LIVE_NOTE], ['stale', STALE_LIVE_NOTE], ['stale', STALE_LIVE_NOTE]],
+  )
+  assert.equal(timedOut.summary.units_split, 0)
+
+  // 9. Controller /health unreadable -> 3 units MUST NOT be split or current even if consistency returned 200!
+  const ctrlDown = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: new Error('timeout'),
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        modal: [
+          { app: 'stockvision-ml', source_sha: sha('8'), tree_sha: sha('e'), read: 'ok', error: null },
+          { app: 'stockvision-strategy-mining', source_sha: MAIN, tree_sha: sha('f'), read: 'ok', error: null },
+        ],
+      }),
+    }),
+  }) as any
+  assert.equal(byName(ctrlDown, 'Controller').state, 'unreadable')
+  assert.deepEqual(
+    ['Cloud Run jobs（10）', 'Modal ML', 'Modal 策略挖掘'].map((n) => byName(ctrlDown, n).state),
+    ['unreadable', 'unreadable', 'unreadable'],
+  )
+  assert.equal(ctrlDown.summary.units_split, 0)
+
+  // 10. Modal provenance TimeoutError -> Modal units report unreadable (amber), NEVER current or split, while jobs stay current (board#706)
+  const modalTimeout = await cicdReport(withCtrlToken, NOW, {
+    fetch: stubFetch({
+      ...lives,
+      ...github(),
+      [CONTROLLER_HEALTH]: { provenance: { sourceSha: MAIN } },
+      [CONTROLLER_CONSISTENCY_URL]: consistencyBody(MAIN, {
+        aligned: null,
+        modal: [
+          { app: 'stockvision-ml', source_sha: null, tree_sha: null, read: 'unreadable', error: 'TimeoutError' },
+          { app: 'stockvision-strategy-mining', source_sha: null, tree_sha: null, read: 'unreadable', error: 'TimeoutError' },
+        ],
+      }),
+    }),
+  }) as any
+  assert.equal(byName(modalTimeout, 'Cloud Run jobs（10）').state, 'current')
+  assert.equal(byName(modalTimeout, 'Modal ML').state, 'unreadable')
+  assert.equal(byName(modalTimeout, 'Modal 策略挖掘').state, 'unreadable')
+  assert.equal(modalTimeout.summary.units_split, 0)
 })
 
 test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in the response', async () => {
   const keys = await accessKeys()
-  const routes = { ...lives, ...github() }
+  const routes = { ...lives, ...github(), [CONTROLLER_CONSISTENCY_URL]: consistencyBody(sha('8')) }
   const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => new URL(String(input)).host === TEST_TEAM
     ? keys.fetcher(input, init) : stubFetch(routes)(input, init)) as typeof fetch
-  const env = { ...token, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN } as unknown as MonitoringEnv
+  const env = { ...token, MONITORING_CONTROLLER_READ_TOKEN: CONSISTENCY_TOKEN, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN } as unknown as MonitoringEnv
   const handler = createMonitoringHandler({ now: () => NOW, fetch: fetcher, cache: null })
   const denied = await handler(new Request('https://monitoring.test/v1/cicd/status'), env)
   assert.equal(denied.status, 403)
@@ -301,8 +550,11 @@ test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in t
   assert.equal(response.status, 200)
   const text = await response.text()
   assert.ok(!text.includes(GH_TOKEN))
+  assert.ok(!text.includes(CONSISTENCY_TOKEN))
+  assert.ok(!text.includes('X-Monitoring-Read-Token'))
   const body = JSON.parse(text)
   assert.equal(body.cache_ttl_s, TIMELINE_TTL_S)
   assert.equal(body.status, 'ok')
+  assert.equal(body.units.length, 8)
   assert.deepEqual(Object.keys(CICD_ROUTES), ['/v1/cicd/status'])
 })

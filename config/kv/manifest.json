@@ -3,7 +3,7 @@
   "store": "gs://stockvision-config-private/kv-config/",
   "keys": {
     "trading:config": {
-      "digest": "cdcebe3578edd73fc5a71655bb027b2214e59322538412eb30c20518a13c7e6d",
+      "digest": "1aacf4c95baa97b148676205220ba90957930c44cedb3c4aa63d9c45a882e383",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
         "alphaFramework.allocation.opbArmPrior"
@@ -48,6 +48,16 @@
           "value_guard": "ml-controller/services/strategy_ab.py:FEE_TERMS.discount_factor (the fees link refuses any other value on prepare, grant validation and activation)",
           "optuna": false,
           "note": "Decision commission factor: the share of fees.commission the broker keeps after the month-end rebate (2.5 discount = 0.25; Wei 12/2 option 2). L4 decides on the economic cost: account fees buy_cost = commission x factor, sell_cost = buy_cost + tax (worker tradingConfig.decisionFees -> l4AccountContext), and the same round trip (r33_ensemble.round_trip_cost, 2 x 0.1425% x 0.25 + 0.3% = 0.37125%) is R33 serving's E-hat BUY threshold and the cost the E* gate is measured at and compared with. No code default: absent is the full commission (0.585%), so the merged config (Paper grant identity) only changes through the fees link, which the release binds as a policy activation. Fills and the Paper ledger still charge the full commission at execution (calcCommission, minimum 20 / odd lot 1); the monthly rebate credit is a separate change (FEE-REBATE). The monthly OOF gate (gate_round_trip_cost), the monthly calibration cost (#390) and the A/B fee terms read FEE_TERMS, hence the value guard. The E* gate records the round trip it was measured at; serving at another round trip treats the gate as round_trip_cost_changed and skips every extreme-vol name until r33_crossfit_serving --out rebuilds the table after the fees link. Not in any Optuna search space. Changed by the fees link only."
+        },
+        "position.l4SecondWaitingDeadlineFill": {
+          "owner": "trading:config",
+          "type": "boolean",
+          "optional": true,
+          "absent_means": false,
+          "value": true,
+          "written_by": "tools/activate_l4_policy.py prepare-position --position-set l4SecondWaitingDeadlineFill=true (policy chain l4-policy-position-change-v1, add-only; rollback removes the field)",
+          "optuna": false,
+          "note": "board#644 (#603 Phase 1-B): the Worker places the 13:20 second_waiting limit fill only when this is true (worker/src/lib/tradingConfig.ts l4SecondWaitingDeadlineFillEnabled; a non-boolean fails validation). No code default and not in DEFAULT_TRADING_CONFIG, so the merged config (Paper grant identity) only changes through the position link, which the release binds as a policy activation. Not in any Optuna search space."
         },
         "l4Distribution.opb.market_proxy": {
           "owner": "trading:config",
@@ -318,7 +328,7 @@
       }
     },
     "trading:risk_config": {
-      "digest": "b1f9c64776dd812431ed935af7aae4a3070a8238fbfade134da2a8dd8d937dd0",
+      "digest": "3500d592023acef1706c78c00f839c56e8b6b4df07b907d26b80a9bdfc7313e6",
       "runtime_owned": [],
       "fields": {
         "portfolio.drawdownHalt": {
@@ -335,9 +345,8 @@
           "owner": "trading:risk_config",
           "type": "integer",
           "range": "[1, 10]",
-          "default": 2,
-          "optional": true,
-          "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.regimeConfirmSessions",
+          "optional": false,
+          "no_default": true,
           "optuna": false,
           "note": "Wei 2026-11-24 (board#416 RISK-BLACK-VTURN with R33-NEW-36/H1, AskUserQuestion): the HMM family maps to a risk level only after it repeats on 2 consecutive sessions (marketRiskRuntime.ts confirmRegimeFamily over the prior REGIME_CONFIRMATION_LOOKBACK_SESSIONS = 10 sessions; a session without a verified HMM family neither confirms nor resets the run; a value outside [1, 10] adds the blocker regime_confirmation_policy_invalid). Why 2: without confirmation the HMM family changed 26 times in 64 sessions (41%). In the 11/24 replay (0050 proxy, 2026-03-23..11-20, n=161) adding only the 2-session confirmation was the single change whose bootstrap 90% CI excluded zero (+0.71%, CI [+0.09%, +1.47%]; +11.26% / MDD -10.26% vs current +10.48% / -10.46%); with the calibrated de-duplication it replayed +10.89% / MDD -10.02% (PR #256 commit 4054f434 records +10.80% / -10.02%). The confirmation alone also cut level changes from 57 to 51; under a 5-day block bootstrap the calibrated version's return is indistinguishable from current (+0.44pp, CI [-4.61, +6.12]). Wei 2026-12-03 (board#423 REGIME-STRATEGY, R2-1): keep 2 here and 1 for trading:config regimePolicy.l1VetoConfirmSessions, two concepts with separate owners. Not in any Optuna or GA search space (no ml-controller / ml-service reference); changed by hand only."
         },

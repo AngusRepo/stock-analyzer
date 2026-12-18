@@ -315,7 +315,8 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       ['daily_recommendations', 'skipped', 'target_gate_off'],
     ])
 
-    // 5. All 10 new scheduler jobs in infra/gcp-scheduler-jobs.json are PAUSED.
+    // 5. The 10 PR-1 scheduler jobs were created PAUSED. The two MK-6a drains below were enabled on
+    //    2026-12-13 after the gate change and pilot (Wei go, board#631); every other PR-1 job stays PAUSED.
     const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
     const pr1Jobs = [
       'audit-json-retention-paper-pending', 'audit-json-retention-core',
@@ -324,10 +325,15 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       'retention-hot-window-drain-market-short', 'retention-hot-window-drain-price-horizon-v2',
       'retention-hot-window-drain-pit-shadow', 'retention-hot-window-drain-learning-hot',
     ]
+    const enabledAfterPilot = new Set(['retention-hot-window-drain-market-broker-rank', 'retention-hot-window-drain-market-theme'])
     for (const id of pr1Jobs) {
       const job = manifest.jobs.find((j: any) => j.id === id)
       assert.ok(job, `missing scheduler job ${id}`)
-      assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
+      if (enabledAfterPilot.has(id)) {
+        assert.equal(job.desiredState, undefined, `${id} was enabled after its pilot and must not be PAUSED`)
+      } else {
+        assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
+      }
     }
   } finally {
     ops.close(); paper.close(); market.close(); core.close(); learning.close()
@@ -396,6 +402,7 @@ test('1.B EXPLAIN QUERY PLAN: 0 large-table SCAN across all PR-1 candidate, prob
     const p1Items = buildAuditJsonCandidateQuery('pending_buy_items', '2026-11-01', 250, 1024, null)
     const p1ItemsPlan = explain(dbs.paper, p1Items.sql, p1Items.binds)
     assert.ok(p1ItemsPlan.some((l) => l.includes('idx_pending_buy_items_json_pending')), p1ItemsPlan.join('\n'))
+    assert.ok(!p1ItemsPlan.some((l) => l.includes('SCAN pending_buy_items')), p1ItemsPlan.join('\n'))
     assertNoLargeTableScan(p1ItemsPlan)
 
     const p1Audit = buildAuditJsonCandidateQuery('pending_buy_filter_audit', '2026-11-01', 250, 1024, null)
@@ -495,6 +502,37 @@ test('1.C.4 C-1 simulation: rewrite-move scrubs all 6 W-6 cols, advances sqlite_
     assert.equal(Number(nextRow.id), seqAfter + 1)
   } finally {
     ops.close(); core.close(); learning.close()
+  }
+})
+
+test('PR-A P-1 candidate query selects debate_status=pending rows older than cutoff using partial index without SCAN', () => {
+  const paper = loadDomainDb('paper')
+  try {
+    const bigTurns = JSON.stringify([{ role: 'bull', text: 'x'.repeat(1500) }])
+    paper.exec(`
+      INSERT INTO pending_buy_runs(id, trade_date, status) VALUES
+        (1, '2026-10-01', 'ready'),
+        (2, '2026-11-15', 'ready');
+    `)
+    paper.prepare(`
+      INSERT INTO pending_buy_items(id, run_id, symbol, name, debate_status, watch_points_json, debate_turns_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(101, 1, '2330', 'TSMC', 'pending', '["support"]', bigTurns, '2026-10-01 00:30:00')
+    paper.prepare(`
+      INSERT INTO pending_buy_items(id, run_id, symbol, name, debate_status, watch_points_json, debate_turns_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(102, 2, '2317', 'HonHai', 'pending', '["support"]', bigTurns, '2026-11-15 00:30:00')
+
+    const q = buildAuditJsonCandidateQuery('pending_buy_items', '2026-11-01', 250, 1024, null)
+    const plan = explain(paper, q.sql, q.binds)
+    assert.ok(plan.some((l) => l.includes('idx_pending_buy_items_json_pending')), plan.join('\n'))
+    assert.ok(!plan.some((l) => l.includes('SCAN pending_buy_items')), plan.join('\n'))
+    assertNoLargeTableScan(plan)
+
+    const rows = paper.prepare(q.sql).all(...(q.binds as Array<string | number | null>)) as Array<{ id: number; debate_status: string }>
+    assert.deepEqual(rows.map((r) => [r.id, r.debate_status]), [[101, 'pending']])
+  } finally {
+    paper.close()
   }
 })
 

@@ -4,7 +4,7 @@
  * 指標來源：
  *   VIX          → Yahoo Finance ^VIX（免費）
  *   TWII 歷史    → 單一 FinLab TAIEX／完整 TWSE 官方窗口（交易日驗證）
- *   外資籌碼     → D1 chip_data SUM（TWSE T86 每日寫入）
+ *   外資籌碼     → D1 canonical_institutional_amount_daily 官方全市場金額（TWSE BFI82U + TPEx 彙總表，不含外資自營商與上櫃債券 ETF；見 #747/#753）
  *   融資使用率   → TWSE MI_MARGN ALL（上市逐檔、同單位餘額／限額）
  *   ADL 騰落線  → D1 market_breadth（Wave2 每日寫入）
  *   多空排列    → D1 stock_prices MA5/MA20/MA60 計算
@@ -17,7 +17,6 @@
  *   black  86+   → 極端風險，保留現金
  */
 
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import { parseTwseOfficialDate, parseTwseOfficialNumber } from './twseOfficialParse'
 import { scoreToRiskLevel, validRiskLevelThresholds } from './marketRiskStressV2'
 
@@ -171,7 +170,7 @@ async function fetchTWIIHistory(db: D1Database, runDate: string): Promise<TwiiHi
   } catch { return [] }
 }
 
-// ── 3. 外資整體買賣超（D1 chip_data SUM，TWSE T86 已每日寫入）──────────────────
+// ── 3. 外資整體買賣超（D1 canonical_institutional_amount_daily 官方全市場金額：TWSE BFI82U + TPEx 彙總表，不含外資自營商與上櫃債券 ETF；市場層不得由個股股數加總代替，見 #747/#753）──
 async function fetchMarketForeignChip(db: D1Database, runDate: string): Promise<{
   net5d: number | null
   consecutiveSell: number
@@ -399,11 +398,11 @@ export function calcRiskScore(data: Omit<MarketRiskResult, 'riskScore' | 'riskLe
 // ── 主函式：計算今日大盤風險 ──────────────────────────────────────────────────
 export async function calcMarketRisk(
   db: D1Database,
-  controllerUrl?: string,
-  controllerSecret?: string,
-  runDate?: string,
-  // v1 cuts come from trading:risk_config.portfolio.riskLevelThresholds.storedV1 (single owner).
-  levelThresholds: readonly number[] = DEFAULT_RISK_CONFIG.portfolio.riskLevelThresholds.storedV1,
+  controllerUrl: string | undefined,
+  controllerSecret: string | undefined,
+  runDate: string | undefined,
+  // v1 cuts come from trading:risk_config.portfolio.riskLevelThresholds.storedV1 (single owner, no program default).
+  levelThresholds: readonly number[],
 ): Promise<MarketRiskResult> {
   if (!validRiskLevelThresholds(levelThresholds)) throw new Error('market_risk_level_thresholds_invalid')
   const today = runDate || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)

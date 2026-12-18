@@ -3,8 +3,10 @@
 import ast
 import hashlib
 import json
+import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,9 +14,177 @@ from typing import Any, Iterable
 
 import polars as pl
 
+logger = logging.getLogger(__name__)
+
 
 SCHEMA_VERSION = "finlab-canonical-materializer-v1"
 _SOURCE_CONTRACT = "finlab_source_contract.json"
+CANONICAL_STOCK_ID_RE = re.compile(r"^[0-9]{4,6}(?:[A-Z][A-Z0-9]?)?$")
+# Name token after whitespace must be non-empty and contain at least one non-digit/non-decimal char
+# (accepts e.g. "6741 91APP*-KY", "00400A 主動國泰動能高息", full-width space / NBSP; rejects "2330 2317", "2330 123.45").
+CANONICAL_STOCK_ID_WITH_NAME_RE = re.compile(r"^([0-9]{4,6}(?:[A-Z][A-Z0-9]?)?)\s+(?=\S*[^\d\s.,])\S.*$")
+MARGIN_BALANCE_TOTAL_FIELDS = frozenset((
+    "margin_balance_total_buy",
+    "margin_balance_total_sell",
+    "margin_balance_total_repayment",
+    "margin_balance_total_balance",
+))
+MARGIN_BALANCE_TOTAL_MARKET_KEYS = frozenset((
+    "上市融券交易張數",
+    "上市融資交易張數",
+    "上市融資交易金額",
+    "上櫃融券交易張數",
+    "上櫃融資交易張數",
+    "上櫃融資交易金額",
+))
+
+
+class CanonicalStockIdError(ValueError):
+    """Fail-closed error raised when a canonical wide/chip stock_id fails format validation or conflicts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str = "",
+        invalid_samples: list[str] | None = None,
+        invalid_count: int = 0,
+        non_empty_col_count: int = 0,
+        isolated_ratio: float | None = None,
+        max_isolated_ratio: float | None = None,
+        reason: str = "invalid_stock_id_format",
+    ) -> None:
+        super().__init__(message)
+        self.field = field
+        self.invalid_samples = list(invalid_samples or [])
+        self.invalid_count = int(invalid_count)
+        self.non_empty_col_count = int(non_empty_col_count)
+        self.isolated_ratio = isolated_ratio
+        self.max_isolated_ratio = max_isolated_ratio
+        self.reason = reason
+
+
+def stock_id_max_isolated_ratio() -> float:
+    """Resolve max allowed isolated-to-non-empty column ratio from env override or data/finlab_source_contract.json.
+
+    Wei 2026-12-17 AQ: threshold must NOT be hardcoded; single production owner is
+    `data/finlab_source_contract.json` (`stock_id_validation.max_isolated_non_empty_col_ratio`, default 0.05),
+    with optional local env override `FINLAB_STOCK_ID_MAX_ISOLATED_RATIO` (not forwarded to Modal containers
+    and not read by Worker). Fails closed if missing or outside (0, 1].
+    """
+    env_override = str(os.environ.get("FINLAB_STOCK_ID_MAX_ISOLATED_RATIO") or "").strip()
+    if env_override:
+        try:
+            ratio = float(env_override)
+        except ValueError as exc:
+            raise ValueError(f"invalid_finlab_stock_id_max_isolated_ratio_env:{env_override!r}") from exc
+        if not math.isfinite(ratio) or ratio <= 0.0 or ratio > 1.0:
+            raise ValueError(f"out_of_range_finlab_stock_id_max_isolated_ratio_env:{ratio}")
+        return ratio
+    here = Path(__file__).resolve()
+    for path in (here.parents[1] / "data" / _SOURCE_CONTRACT, here.parents[2] / "data" / _SOURCE_CONTRACT):
+        if path.is_file():
+            contract = json.loads(path.read_text(encoding="utf-8"))
+            raw = (contract.get("stock_id_validation") or {}).get("max_isolated_non_empty_col_ratio")
+            if raw is None:
+                raise RuntimeError("finlab_source_contract_missing_stock_id_max_isolated_ratio")
+            ratio = float(raw)
+            if not math.isfinite(ratio) or ratio <= 0.0 or ratio > 1.0:
+                raise ValueError(f"out_of_range_finlab_stock_id_max_isolated_ratio:{ratio}")
+            return ratio
+    raise RuntimeError("finlab_source_contract_missing")
+
+
+def is_valid_canonical_stock_id(value: Any) -> bool:
+    """True iff `value` is a strict Taiwan security code (4-6 digits with optional 1-2 alnum suffix, total len <= 6)."""
+    if value is None:
+        return False
+    text = str(value).strip()
+    return len(text) <= 6 and bool(CANONICAL_STOCK_ID_RE.fullmatch(text))
+
+
+def parse_canonical_wide_stock_id(
+    value: Any,
+    *,
+    field: str,
+    allow_margin_total_market_keys: bool = False,
+) -> tuple[str, bool]:
+    """Parse one wide-frame column header into a canonical stock_id.
+
+    Returns `(clean_stock_id, stripped_name)`:
+    - Exact valid security codes (e.g. `2330`, `00400A`, `2887Z1`) pass unchanged (`stripped_name=False`).
+    - Code + whitespace + non-digit name (e.g. `00400A 主動國泰動能高息` from FinLab 12/11 SBL) extracts the
+      leading security code (`stripped_name=True`).
+    - The 6 known Chinese market-total keys are allowed ONLY on `margin_balance_total_*` fields when
+      `allow_margin_total_market_keys=True`.
+    - Everything else fails closed with `CanonicalStockIdError`.
+    """
+    text = str(value or "").strip()
+    if not text:
+        raise CanonicalStockIdError(
+            f"finlab_canonical_invalid_stock_id:field={field}:empty",
+            field=field,
+            invalid_samples=[""],
+            invalid_count=1,
+        )
+    if (
+        allow_margin_total_market_keys
+        and field in MARGIN_BALANCE_TOTAL_FIELDS
+        and text in MARGIN_BALANCE_TOTAL_MARKET_KEYS
+    ):
+        return text, False
+    if is_valid_canonical_stock_id(text):
+        return text, False
+    match = CANONICAL_STOCK_ID_WITH_NAME_RE.fullmatch(text)
+    if match and len(match.group(1)) <= 6:
+        return match.group(1), True
+    raise CanonicalStockIdError(
+        f"finlab_canonical_invalid_stock_id:field={field}:raw={text!r}",
+        field=field,
+        invalid_samples=[text],
+        invalid_count=1,
+    )
+
+
+def _alert_invalid_stock_id(context: str, detail: str) -> None:
+    """Emit structured log error + best-effort Discord alert on stock_id validation failure (never suppresses raise)."""
+    logger.error("[finlab-canonical] ALERT %s: %s", context, detail)
+    try:
+        from services import discord_alert
+        discord_alert.alert_error(context, detail)
+    except Exception:
+        logger.debug("[finlab-canonical] discord alert skipped for %s", context, exc_info=True)
+
+
+def validate_canonical_chip_rows(rows: Iterable[dict[str, Any]], *, context: str = "canonical_chip_daily") -> None:
+    """Final fail-closed format gate before writing `canonical_chip_daily` rows to D1."""
+    invalid: list[str] = []
+    for row in rows:
+        sid = row.get("stock_id")
+        if is_valid_canonical_stock_id(sid):
+            continue
+        text = str(sid or "").strip()
+        if text in MARGIN_BALANCE_TOTAL_MARKET_KEYS:
+            has_security_field = any(
+                row.get(k) is not None
+                for k in (
+                    "foreign_net", "foreign_buy", "foreign_sell", "trust_net", "trust_buy", "trust_sell",
+                    "dealer_buy", "dealer_sell", "dealer_self_buy", "dealer_self_sell",
+                    "dealer_hedge_buy", "dealer_hedge_sell", "margin_balance", "short_balance",
+                    "security_lending_prev_balance", "security_lending_borrow", "security_lending_return",
+                    "security_lending_delta", "security_lending_balance", "security_lending_sell",
+                    "security_lending_sell_return", "security_lending_sell_balance", "security_lending_sell_limit",
+                    "broker_top15_buy", "broker_top15_sell",
+                )
+            ) or (row.get("dealer_net") not in (None, 0, 0.0))
+            if not has_security_field:
+                continue
+        invalid.append(text)
+    if invalid:
+        samples = sorted(set(invalid))[:10]
+        detail = f"finlab_canonical_invalid_stock_id:{context}:count={len(invalid)}:samples={samples}"
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id", detail)
+        raise CanonicalStockIdError(detail, field=context, invalid_samples=samples, invalid_count=len(invalid))
 
 
 def regime_context_d1_category_scope() -> dict[str, tuple[str, ...]]:
@@ -148,7 +318,15 @@ def build_source_sessions(root: Path, *, run_id: str, observed_at: str, end_date
             for row in frame.sort("session_date").to_dicts()]
 
 
-def _wide_field_to_long(path: Path, field: str, *, start_date: str | None, end_date: str | None) -> pl.DataFrame:
+def _wide_field_to_long(
+    path: Path,
+    field: str,
+    *,
+    start_date: str | None,
+    end_date: str | None,
+    validate_stock_ids: bool = False,
+    allow_margin_total_market_keys: bool = False,
+) -> pl.DataFrame:
     df = _read_parquet(path)
     if df.is_empty() or "date" not in df.columns:
         return pl.DataFrame({"date": [], "stock_id": [], field: []})
@@ -156,7 +334,7 @@ def _wide_field_to_long(path: Path, field: str, *, start_date: str | None, end_d
     value_columns = [col for col in df.columns if col != "date"]
     if not value_columns:
         return pl.DataFrame({"date": [], "stock_id": [], field: []})
-    return (
+    long_df = (
         df.unpivot(index="date", on=value_columns, variable_name="stock_id", value_name=field)
         .filter(pl.col(field).is_not_null())
         .with_columns(
@@ -165,6 +343,82 @@ def _wide_field_to_long(path: Path, field: str, *, start_date: str | None, end_d
             pl.col(field).cast(pl.Float64, strict=False),
         )
     )
+    if long_df.is_empty() or not validate_stock_ids:
+        return long_df
+    raw_ids = [str(v) for v in long_df["stock_id"].unique().to_list()]
+    mapping: dict[str, str] = {}
+    invalid_samples: list[str] = []
+    stripped_samples: list[str] = []
+    for raw_id in raw_ids:
+        try:
+            clean_id, stripped = parse_canonical_wide_stock_id(
+                raw_id,
+                field=field,
+                allow_margin_total_market_keys=allow_margin_total_market_keys,
+            )
+        except CanonicalStockIdError:
+            invalid_samples.append(raw_id)
+            continue
+        if clean_id != raw_id:
+            mapping[raw_id] = clean_id
+        if stripped:
+            stripped_samples.append(raw_id)
+    if invalid_samples:
+        samples = sorted(invalid_samples)[:10]
+        non_empty_count = len(raw_ids)
+        isolated_count = len(invalid_samples)
+        ratio = isolated_count / non_empty_count if non_empty_count > 0 else 1.0
+        max_ratio = stock_id_max_isolated_ratio()
+        if ratio > max_ratio:
+            detail = (
+                f"finlab_canonical_invalid_stock_id_ratio_exceeded:field={field}:"
+                f"isolated={isolated_count}/{non_empty_count} ({ratio:.4f} > {max_ratio:.4f}):samples={samples}"
+            )
+            _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_ratio_exceeded", detail)
+            raise CanonicalStockIdError(
+                detail,
+                field=field,
+                invalid_samples=samples,
+                invalid_count=isolated_count,
+                non_empty_col_count=non_empty_count,
+                isolated_ratio=ratio,
+                max_isolated_ratio=max_ratio,
+                reason="invalid_stock_id_isolation_ratio_exceeded",
+            )
+        detail = (
+            f"finlab_canonical_invalid_stock_id_isolated:field={field}:"
+            f"count={isolated_count}/{non_empty_count} ({ratio:.4f} <= {max_ratio:.4f}):samples={samples}"
+        )
+        _alert_invalid_stock_id("finlab_canonical_invalid_stock_id_isolated", detail)
+        # Wei 2026-12-17 AQ: isolate invalid columns when ratio <= threshold without blocking the lane;
+        # ratio > threshold or duplicate value conflicts on the same stock_id fail closed.
+        long_df = long_df.filter(~pl.col("stock_id").is_in(invalid_samples))
+        if long_df.is_empty():
+            return long_df
+    if not mapping:
+        return long_df
+    if stripped_samples:
+        logger.warning(
+            "[finlab-canonical] normalized %d stock_id headers containing names in field=%s samples=%s",
+            len(stripped_samples),
+            field,
+            sorted(stripped_samples)[:5],
+        )
+    normalized = long_df.with_columns(pl.col("stock_id").replace(mapping).alias("stock_id"))
+    if normalized.height == normalized.select(["date", "stock_id"]).unique().height:
+        return normalized
+    grouped = normalized.group_by(["date", "stock_id"], maintain_order=True).agg(
+        pl.col(field).min().alias("_min"),
+        pl.col(field).max().alias("_max"),
+        pl.col(field).first().alias(field),
+    )
+    conflicts = grouped.filter((pl.col("_max") - pl.col("_min")).abs() > 1e-9)
+    if not conflicts.is_empty():
+        sample_pairs = [f"{r['date']}:{r['stock_id']}" for r in conflicts.head(10).to_dicts()]
+        detail = f"finlab_canonical_duplicate_stock_id_conflict:field={field}:count={conflicts.height}:samples={sample_pairs}"
+        _alert_invalid_stock_id("finlab_canonical_duplicate_stock_id_conflict", detail)
+        raise CanonicalStockIdError(detail, field=field, invalid_samples=sample_pairs, invalid_count=conflicts.height)
+    return grouped.select(["date", "stock_id", field])
 
 
 def _join_wide_fields(
@@ -173,10 +427,19 @@ def _join_wide_fields(
     *,
     start_date: str | None,
     end_date: str | None,
+    validate_stock_ids: bool = False,
+    allow_margin_total_market_keys: bool = False,
 ) -> pl.DataFrame:
     joined: pl.DataFrame | None = None
     for field in fields:
-        frame = _wide_field_to_long(lane_dir / f"{field}.parquet", field, start_date=start_date, end_date=end_date)
+        frame = _wide_field_to_long(
+            lane_dir / f"{field}.parquet",
+            field,
+            start_date=start_date,
+            end_date=end_date,
+            validate_stock_ids=validate_stock_ids,
+            allow_margin_total_market_keys=allow_margin_total_market_keys,
+        )
         if frame.is_empty():
             continue
         joined = frame if joined is None else joined.join(frame, on=["date", "stock_id"], how="full", coalesce=True)
@@ -438,7 +701,14 @@ def build_chip_rows(
         "broker_buy_sell_ratio",
         "broker_balance_index",
     ]
-    df = _join_wide_fields(artifact_root / "raw" / "chip_diversity", fields, start_date=start_date, end_date=end_date)
+    df = _join_wide_fields(
+        artifact_root / "raw" / "chip_diversity",
+        fields,
+        start_date=start_date,
+        end_date=end_date,
+        validate_stock_ids=True,
+        allow_margin_total_market_keys=True,
+    )
     if df.is_empty():
         return []
     missing_fields = [field for field in fields if field not in df.columns]
@@ -515,7 +785,9 @@ def build_chip_rows(
         "lineage_json",
         "as_of_date",
     ])
-    return _rows(df, limit)
+    rows = _rows(df, limit)
+    validate_canonical_chip_rows(rows, context="build_chip_rows")
+    return rows
 
 
 def _institutional_market_segment(category: Any) -> str:
@@ -2863,6 +3135,7 @@ def build_d1_upsert_statements(
     outputs: FinLabCanonicalOutputs,
     *,
     lineage_refs: bool = False,
+    keep_when_null_tables: set[str] | frozenset[str] | None = None,
 ) -> list[tuple[str, list[Any]]]:
     """Build D1 upsert statements for row-level FinLab canonical materialization.
 
@@ -2959,6 +3232,65 @@ def build_d1_upsert_statements(
         # keep the stored values rather than erase correct history inside the upsert window.
         keep_when_null=("adj_open", "adj_high", "adj_low", "adj_close"),
     ))
+    validate_canonical_chip_rows(outputs.canonical_chip_daily, context="build_d1_upsert_statements:canonical_chip_daily")
+    _chip_update_columns = [
+        "market_segment",
+        "foreign_buy",
+        "foreign_sell",
+        "foreign_net",
+        "foreign_dealer_buy",
+        "foreign_dealer_sell",
+        "foreign_dealer_net",
+        "trust_buy",
+        "trust_sell",
+        "trust_net",
+        "dealer_buy",
+        "dealer_sell",
+        "dealer_net",
+        "dealer_self_buy",
+        "dealer_self_sell",
+        "dealer_hedge_buy",
+        "dealer_hedge_sell",
+        "margin_buy",
+        "margin_sell",
+        "margin_cash_repayment",
+        "margin_prev_balance",
+        "margin_balance",
+        "margin_limit",
+        "short_buy",
+        "short_sell",
+        "short_stock_repayment",
+        "short_prev_balance",
+        "short_balance",
+        "short_limit",
+        "margin_short_offset",
+        "margin_usage_ratio",
+        "short_usage_ratio",
+        "margin_balance_total_buy",
+        "margin_balance_total_sell",
+        "margin_balance_total_repayment",
+        "margin_balance_total_balance",
+        "security_lending_prev_balance",
+        "security_lending_borrow",
+        "security_lending_return",
+        "security_lending_delta",
+        "security_lending_balance",
+        "security_lending_sell",
+        "security_lending_sell_return",
+        "security_lending_sell_balance",
+        "security_lending_sell_limit",
+        "broker_top15_buy",
+        "broker_top15_sell",
+        "broker_buy_sell_ratio",
+        "broker_balance_index",
+        "lineage_json",
+        "as_of_date",
+    ]
+    _chip_keep_when_null = (
+        tuple(c for c in _chip_update_columns if c not in ("lineage_json", "as_of_date"))
+        if keep_when_null_tables and "canonical_chip_daily" in keep_when_null_tables
+        else ()
+    )
     statements.extend(_canonical_row_statements(
         "canonical_chip_daily",
         outputs.canonical_chip_daily,
@@ -3019,59 +3351,8 @@ def build_d1_upsert_statements(
             "as_of_date",
         ],
         ["stock_id", "date", "source"],
-        [
-            "market_segment",
-            "foreign_buy",
-            "foreign_sell",
-            "foreign_net",
-            "foreign_dealer_buy",
-            "foreign_dealer_sell",
-            "foreign_dealer_net",
-            "trust_buy",
-            "trust_sell",
-            "trust_net",
-            "dealer_buy",
-            "dealer_sell",
-            "dealer_net",
-            "dealer_self_buy",
-            "dealer_self_sell",
-            "dealer_hedge_buy",
-            "dealer_hedge_sell",
-            "margin_buy",
-            "margin_sell",
-            "margin_cash_repayment",
-            "margin_prev_balance",
-            "margin_balance",
-            "margin_limit",
-            "short_buy",
-            "short_sell",
-            "short_stock_repayment",
-            "short_prev_balance",
-            "short_balance",
-            "short_limit",
-            "margin_short_offset",
-            "margin_usage_ratio",
-            "short_usage_ratio",
-            "margin_balance_total_buy",
-            "margin_balance_total_sell",
-            "margin_balance_total_repayment",
-            "margin_balance_total_balance",
-            "security_lending_prev_balance",
-            "security_lending_borrow",
-            "security_lending_return",
-            "security_lending_delta",
-            "security_lending_balance",
-            "security_lending_sell",
-            "security_lending_sell_return",
-            "security_lending_sell_balance",
-            "security_lending_sell_limit",
-            "broker_top15_buy",
-            "broker_top15_sell",
-            "broker_buy_sell_ratio",
-            "broker_balance_index",
-            "lineage_json",
-            "as_of_date",
-        ],
+        _chip_update_columns,
+        keep_when_null=_chip_keep_when_null,
     ))
     statements.extend(_row_statements(
         "canonical_institutional_amount_daily",
@@ -3507,6 +3788,58 @@ def adjusted_vintage_rows(vintage: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def compute_adjusted_rebase_kbreaks(
+    vintage: pl.DataFrame,
+    stored_rows: list[dict[str, Any]],
+    *,
+    symbols: Iterable[str] | None = None,
+    tolerance: float = ADJUSTED_REBASE_TOLERANCE,
+) -> list[str]:
+    """Return sorted trading dates where k(d) = vintage_adj(d) / stored_adj(d) jumps for any symbol.
+
+    A new-basis seam date (where stored_adj already equals vintage_adj -> k=1 while the previous
+    trading date was on the old basis -> k!=1) automatically produces a k-break on the seam date.
+    """
+    rows = adjusted_vintage_rows(vintage)
+    if rows.is_empty() or not stored_rows:
+        return []
+    target_symbols = {str(s) for s in symbols} if symbols is not None else None
+    filtered_vintage = rows if target_symbols is None else rows.filter(pl.col("stock_id").is_in(sorted(target_symbols)))
+    vintage_map = {
+        (str(r["stock_id"]), str(r["date"])): float(r["adj_close"])
+        for r in filtered_vintage.select("stock_id", "date", "adj_close").iter_rows(named=True)
+    }
+    by_symbol: dict[str, list[tuple[str, float]]] = {}
+    for row in stored_rows:
+        sym = str(row.get("stock_id") or "")
+        if not sym or (target_symbols is not None and sym not in target_symbols):
+            continue
+        dt = str(row.get("date") or "")
+        stored_val = row.get("adj_close")
+        v_val = vintage_map.get((sym, dt))
+        if v_val is None or stored_val is None:
+            continue
+        try:
+            s_float = float(stored_val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(s_float) or s_float <= 0:
+            continue
+        k = v_val / s_float
+        if not math.isfinite(k):
+            continue
+        by_symbol.setdefault(sym, []).append((dt, k))
+    breaks: set[str] = set()
+    for series in by_symbol.values():
+        series.sort(key=lambda item: item[0])
+        for idx in range(1, len(series)):
+            _, prev_k = series[idx - 1]
+            cur_date, cur_k = series[idx]
+            if abs(cur_k - prev_k) > tolerance:
+                breaks.add(cur_date)
+    return sorted(breaks)
+
+
 def build_adjusted_rebase_repair(
     vintage: pl.DataFrame,
     anchor_rows: list[dict[str, Any]],
@@ -3514,6 +3847,7 @@ def build_adjusted_rebase_repair(
     run_id: str,
     source: str = "finlab.price",
     canonical_before: str | None = None,
+    symbols: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Rewrite the stored adjusted prices of every stock whose anchor disagrees with this capture.
 
@@ -3524,6 +3858,8 @@ def build_adjusted_rebase_repair(
     the capture are out of reach); as_of_date is left untouched. Rows on or after
     canonical_before are left to the run's own upsert window. Rows are ordered by
     date per stock, so a stock's latest anchor row is its last canonical write.
+    When `symbols` is provided, `repair_rows` and `statements` are emitted only
+    for the selected subset while `rebased` still reports all detected symbols.
     """
     rows = adjusted_vintage_rows(vintage)
     anchor_dates = sorted({str(r["date"]) for r in anchor_rows})
@@ -3547,8 +3883,9 @@ def build_adjusted_rebase_repair(
             if stock_id not in moved or str(row["date"]) > moved[stock_id][0]:
                 moved[stock_id] = (str(row["date"]), k)
     rebased = [{"stock_id": stock_id, "k": k} for stock_id, (_date, k) in moved.items()]
-    symbols = sorted(moved)
-    repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
+    all_symbols = sorted(moved)
+    selected_symbols = sorted(set(all_symbols) & {str(s) for s in symbols}) if symbols is not None else all_symbols
+    repair_rows = rows.filter(pl.col("stock_id").is_in(selected_symbols)).sort(["stock_id", "date"])
     canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
     lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase",
                      "anchor_first": anchor_dates[0] if anchor_dates else None,

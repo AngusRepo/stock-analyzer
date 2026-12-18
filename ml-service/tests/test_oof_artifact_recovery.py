@@ -94,8 +94,8 @@ def _fixture() -> tuple[_Bucket, list[str], str, str]:
             rank_scores=np.asarray([0.1, 0.8, 0.4]),
             targets=np.asarray([-0.1, 0.2, 0.1]),
             dates=dates,
-            symbols=np.asarray(["1101", "1102", "1103"], dtype=object),
-            markets=np.asarray(["LISTED", "LISTED", "OTC"], dtype=object),
+            symbols=np.asarray(["1101", "1102", "1103"], dtype=str),
+            markets=np.asarray(["LISTED", "LISTED", "OTC"], dtype=str),
             label_known_dates=known,
         )
         objects[f"{prefix}/oof/{cohort}/w0/{slug}.npz"] = buf.getvalue()

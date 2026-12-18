@@ -8,13 +8,14 @@ import {
   storedRiskV2FromQuality,
   validStoredRiskV2Policy,
 } from './marketRiskStressV2'
-import { DEFAULT_RISK_CONFIG, getRiskConfig } from './riskConfig'
+import { getRiskConfig } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { REGIME_CONFIRMATION_LOOKBACK_SESSIONS, combineMarketRiskLevel, confirmRegimeFamily } from './marketRiskRuntime'
 import { fiveSlotSlotFloorRatio, inferFiveSlotTargetExposureFromContext } from './fiveSlotCapitalAllocator'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 
-const portfolio = DEFAULT_RISK_CONFIG.portfolio
+const portfolio = RISK_CONFIG_FIXTURE.portfolio
 const levels = marketRiskLevelPolicy(portfolio)!
 const benign = { vix: 12, twiiVol20: 10, twiiBias: 1, foreignConsecutiveSell: 0, foreignNet5d: 1, marginRatio: 1,
   adlTrend: 'up', bullAlignmentPct: 60 }
@@ -119,58 +120,60 @@ assert.equal(inferFiveSlotTargetExposureFromContext({ marketRiskLevel: 'black', 
 // Blocked runtime (no cap): black stays 0 even when KV admits black exposure.
 assert.equal(inferFiveSlotTargetExposureFromContext({ marketRiskLevel: 'black', riskScore: 95, blackTargetExposure: 0.2, targetExposureCap: null }), 0)
 const topCandidate: any = { symbol: '2330', buySignal: true, l5Pass: true, s12Ready: true, rank: 95, confidence: 0.9 }
-// Slot floor caps come from KV slotFloorCapByLevel; defaults equal the previous hardcoded caps.
+// Slot floor caps come from KV slotFloorCapByLevel only (board#736); the KV values equal the previous hardcoded caps.
 assert.deepEqual(portfolio.slotFloorCapByLevel, { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45, black: 0 })
 assert.equal(portfolio.blackHaltsNewBuys, true)
-assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'black').ratio, 0)
-assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'red').ratio, 0.45)
-assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'green').ratio, 0.75)
+assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'black', portfolio.slotFloorCapByLevel).ratio, 0)
+assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'red', portfolio.slotFloorCapByLevel).ratio, 0.45)
+assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'green', portfolio.slotFloorCapByLevel).ratio, 0.75)
+// Without KV caps nothing is floored (fail closed), never a program default.
+assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'green').ratio, 0)
 assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'black', { ...portfolio.slotFloorCapByLevel, black: 0.3 }).ratio, 0.3)
 assert.equal(fiveSlotSlotFloorRatio(topCandidate, 'red', { ...portfolio.slotFloorCapByLevel, red: Number.NaN }).ratio, 0)
 
 // P3: black halts new buys exactly when the runtime says so (KV blackHaltsNewBuys); a non-halting black sizes like red.
 const p3Deps: any = { defaults: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 }, effectiveBuy: 0.6, effectiveSell: 0.65 }
+const p3Config = { ...DEFAULT_TRADING_CONFIG, circuit: { ...DEFAULT_TRADING_CONFIG.circuit, positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } } } }
 const p3Context: any = { status: 'ready', level: 'black', score: 90, date: '2026-11-20', reasons: ['x'], blockers: [], targetExposureCap: 0, deRiskExistingPositions: true }
 void (async () => {
-  const halted: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: true }, DEFAULT_TRADING_CONFIG, p3Deps)
+  const halted: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: true }, p3Config, p3Deps)
   assert.equal(halted.halt, true); assert.equal(halted.maxPositionPct, 0)
-  const open: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: false }, DEFAULT_TRADING_CONFIG, p3Deps)
-  const red: any = await checkP3MarketRisk({ ...p3Context, level: 'red', haltNewBuys: false }, DEFAULT_TRADING_CONFIG, p3Deps)
+  const open: any = await checkP3MarketRisk({ ...p3Context, haltNewBuys: false }, p3Config, p3Deps)
+  const red: any = await checkP3MarketRisk({ ...p3Context, level: 'red', haltNewBuys: false }, p3Config, p3Deps)
   assert.notEqual(open.halt, true); assert.equal(open.maxPositionPct, red.maxPositionPct)
 })().catch(error => { console.error(error); process.exit(1) })
 
-// KV deep merge: a partial nested object keeps the remaining defaults.
+// KV owns each policy object whole (board#736): a nested object is never merged with or filled from a program value.
 void (async () => {
-  const kv = { get: async () => ({ portfolio: { riskLevelThresholds: { storedV2: [30, 50, 70, 90] }, storedRiskV2: { groupCaps: { leverage: 5 } } } }) } as any
-  const cfg = await getRiskConfig(kv)
-  assert.deepEqual(cfg.portfolio.riskLevelThresholds.storedV1, [25, 45, 65, 85])
+  const kvWith = (portfolio: Record<string, unknown>) => ({ get: async () => JSON.parse(JSON.stringify({ ...RISK_CONFIG_FIXTURE,
+    portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, ...portfolio } })) }) as any
+  const cfg = await getRiskConfig(kvWith({ riskLevelThresholds: { ...RISK_CONFIG_FIXTURE.portfolio.riskLevelThresholds, storedV2: [30, 50, 70, 90] } }))
   assert.deepEqual(cfg.portfolio.riskLevelThresholds.storedV2, [30, 50, 70, 90])
-  assert.equal(cfg.portfolio.storedRiskV2.groupCaps.leverage, 5)
-  assert.equal(cfg.portfolio.storedRiskV2.groupCaps.volatility, 35)
-  assert.equal(cfg.portfolio.storedRiskV2.foreignNet5dTrigger, 'net_sell')
   assert.equal(cfg.portfolio.regimeConfirmSessions, 2)
   assert.ok(marketRiskLevelPolicy(cfg.portfolio))
+  const partial = await getRiskConfig(kvWith({ riskLevelThresholds: { storedV2: [30, 50, 70, 90] }, storedRiskV2: { groupCaps: { leverage: 5 } } }))
+  assert.equal(partial.portfolio.riskLevelThresholds.storedV1, undefined)
+  assert.equal(partial.portfolio.storedRiskV2.groupCaps.volatility, undefined)
+  assert.equal(marketRiskLevelPolicy(partial.portfolio), null)
   // A nested field with the wrong container type is kept, so the level policy blocks instead of defaulting.
   for (const portfolio of [{ riskLevelThresholds: [1, 2, 3, 4] }, { storedRiskV2: 'garbage' }, { storedRiskV2: { groupCaps: [35] } },
     { storedBlackRequiresFastConfirmation: 'false' }]) {
-    const bad = await getRiskConfig({ get: async () => ({ portfolio }) } as any)
+    const bad = await getRiskConfig(kvWith(portfolio))
     assert.equal(marketRiskLevelPolicy(bad.portfolio), null, JSON.stringify(portfolio))
   }
-  // Mutating the returned config must not leak into the program defaults.
-  cfg.portfolio.storedRiskV2.groupCaps.trend = 99
-  assert.equal(DEFAULT_RISK_CONFIG.portfolio.storedRiskV2.groupCaps.trend, 15)
   console.log('marketRiskStressV2 tests passed')
 })().catch(error => { console.error(error); process.exit(1) })
 
-// Manifest contract (board#534): portfolio.regimeConfirmSessions is trading:risk_config-owned, hand-changed,
-// default & range match code, and rationale cites board#416 and board#423.
+// Manifest contract (board#534, board#736): portfolio.regimeConfirmSessions is trading:risk_config-owned, hand-changed,
+// KV-only (no program default), range matches code, and rationale cites board#416 and board#423.
 {
   const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
   const field = manifest.keys['trading:risk_config'].fields['portfolio.regimeConfirmSessions']
   assert.equal(field.owner, 'trading:risk_config')
   assert.equal(field.optuna, false)
-  assert.equal(field.optional, true)
-  assert.equal(field.default, DEFAULT_RISK_CONFIG.portfolio.regimeConfirmSessions)
+  assert.equal(field.optional, false)
+  assert.equal(field.no_default, true)
+  assert.ok(!('default' in field) && !('default_owner' in field))
   assert.equal(field.range, `[1, ${REGIME_CONFIRMATION_LOOKBACK_SESSIONS}]`)
   assert.match(field.note, /board#416/)
   assert.match(field.note, /board#423/)

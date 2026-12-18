@@ -146,6 +146,7 @@ class FinLabBackfillRunRequest(BaseModel):
     lanes: str | None = None
     key_scope_json: str | None = None
     reuse_successful_artifacts: bool = False
+    canonical_keep_existing_when_null: str | None = None
     skip_diff_counts: bool = False
     # M6: false skips the daily macro-context and external-evidence writebacks (taxonomy-only refresh).
     post_writebacks: bool = True

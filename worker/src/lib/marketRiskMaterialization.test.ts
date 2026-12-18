@@ -3,11 +3,11 @@ import fs from 'node:fs'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { recomputeDailyMarketRisk } from './marketRiskMaterialization'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 const frozen=JSON.parse(fs.readFileSync(new URL('../../test-fixtures/daily-market-risk/readonly-sources.json', import.meta.url),'utf8'))
 const f=l4NativeFixture(),nativeMarket=f.env.MARKET_DB,nativeCore=f.env.CORE_DB
 // Materialization needs a readable trading:risk_config (it fails closed without one).
-f.kvs.set('trading:risk_config',JSON.stringify(DEFAULT_RISK_CONFIG))
+f.kvs.set('trading:risk_config',JSON.stringify(RISK_CONFIG_FIXTURE))
 const realFetch=globalThis.fetch;let fault=false
 globalThis.fetch=(async(input:unknown)=>{
  const url=String(input)
@@ -42,7 +42,7 @@ async function main(){try{
  assert.deepEqual([count(f.sqls.core,'market_risk'),count(f.sqls.core,'market_risk_quality_v1'),count(f.sqls.core,'market_risk_stress_v2')],[1,1,0])
  const outagePacket:any=f.sqls.market.prepare('SELECT lineage_json FROM market_regime_factor_packets WHERE date=?').get(frozen.date)
  assert.equal(JSON.parse(outagePacket.lineage_json).risk_config,'unavailable_builtin_defaults')
- f.kvs.set('trading:risk_config',JSON.stringify(DEFAULT_RISK_CONFIG))
+ f.kvs.set('trading:risk_config',JSON.stringify(RISK_CONFIG_FIXTURE))
  const result=await recomputeDailyMarketRisk(f.env,frozen.date)
  assert.equal(count(f.sqls.core,'market_risk_stress_v2'),1)
  const packet:any=f.sqls.market.prepare('SELECT lineage_json FROM market_regime_factor_packets WHERE date=?').get(frozen.date)

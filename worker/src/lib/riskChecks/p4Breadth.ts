@@ -5,6 +5,7 @@ import type { TradingConfig } from '../tradingConfig'
 import type { LegacyLayerDeps, LegacyLayerResult } from '../riskTypes'
 import type { CanonicalMarketRiskContext } from '../marketRiskRuntime'
 import { circuitPositionScales } from '../circuitPositionScales'
+import { failClosedRiskCheck } from './failClosed'
 
 export async function checkP4Breadth(
   marketRisk: CanonicalMarketRiskContext,
@@ -36,14 +37,13 @@ export async function checkP4Breadth(
   const bullAlignmentTriggered = bullAlignment != null && bullAlignment < bullAlignmentThreshold
   if (!marketRisk.breadthLevel && !bullAlignmentTriggered) return null
 
+  if (!scales) return failClosedRiskCheck('P4', new Error('circuit_position_scales_missing'), deps)
   const severe = marketRisk.breadthLevel === 'red' || marketRisk.breadthLevel === 'black'
   return {
     ...defaults,
     maxPositionPct: Math.min(
       defaults.maxPositionPct,
-      scales
-        ? defaults.maxPositionPct * scales.highVol * (severe ? scales.severeHighVol : 1)
-        : severe ? cc.highVolReducedPosPct * 0.5 : cc.highVolReducedPosPct,
+      defaults.maxPositionPct * scales.highVol * (severe ? scales.severeHighVol : 1),
     ),
     targetExposurePct: marketRisk.targetExposureCap,
     deRiskExistingPositions: marketRisk.deRiskExistingPositions,

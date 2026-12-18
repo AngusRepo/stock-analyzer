@@ -331,3 +331,309 @@ export async function servingGuardReport(env: MonitoringEnv, nowMs: number) {
     rows: evaluations.sort((a, b) => a.prediction_date.localeCompare(b.prediction_date)),
   }
 }
+
+/* ---- /v1/models/signal-buckets (board#221 OBS-SIGBUCKET) ---- */
+
+/** Mirror of signalStrengthBuckets.ts constants (kept out of monitoring bundle imports;
+ * monitoringV6Endpoints.test.ts asserts exact equality). */
+export const SIGNAL_BUCKETS_SCHEME = 'ehat-over-cost-v1'
+export const SIGNAL_BUCKETS_MAX_TRADING_DAYS = 120
+export const SIGNAL_BUCKETS_HAC_LAG = 4
+export const SIGNAL_BUCKETS_HAC_LEVEL = 0.90
+/** Two-sided 90% normal quantile Φ⁻¹(0.95), matching statsmodels conf_int(alpha=0.10, use_t=False). */
+export const Z_90_TWO_SIDED = 1.6448536269514722
+
+const SIGNAL_BUCKETS_LOOKBACK_CALENDAR_DAYS = 190
+const SIGNAL_BUCKETS_DISPLAY_ORDER = ['k<=0', '0-0.5', '0.5-1', '1-1.5', '1.5-2', '>2', 'unscored'] as const
+type SignalBucketId = (typeof SIGNAL_BUCKETS_DISPLAY_ORDER)[number]
+
+const SIGNAL_BUCKET_META: Record<SignalBucketId, { label: string; group: 'sell' | 'hold' | 'buy' | 'unscored'; fieldKey: string }> = {
+  'k<=0': { label: '≤0', group: 'sell', fieldKey: 'sell' },
+  '0-0.5': { label: '0–0.5', group: 'hold', fieldKey: 'hold_low' },
+  '0.5-1': { label: '0.5–1', group: 'hold', fieldKey: 'hold_high' },
+  '1-1.5': { label: '1–1.5', group: 'buy', fieldKey: 'buy_low' },
+  '1.5-2': { label: '1.5–2', group: 'buy', fieldKey: 'buy_mid' },
+  '>2': { label: '>2', group: 'buy', fieldKey: 'buy_high' },
+  unscored: { label: '無分數', group: 'unscored', fieldKey: 'unscored' },
+}
+
+// Primary key is (prediction_date, bucket_scheme, bucket): seek prediction_date >= ? with 0 SCAN and 0 temp B-tree (sort in JS).
+export const SIGNAL_BUCKETS_SQL = `SELECT prediction_date, bucket_scheme, bucket, n_rows, n_matured,
+  sum_ehat_over_cost, sum_net_return, sum_net_return_sq, sum_excess_return, sum_excess_return_sq,
+  day_rows, round_trip_cost, label_schema_version, computed_at
+  FROM signal_strength_bucket_daily_v1
+  WHERE bucket_scheme = ? AND prediction_date >= ?`
+
+export interface WeightedHacPoint {
+  date: string
+  mean: number
+  weight: number
+}
+
+export interface WeightedHac90Estimate {
+  mean: number | null
+  se: number | null
+  ci90_low: number | null
+  ci90_high: number | null
+  matured_days: number
+  total_matured: number
+}
+
+/**
+ * Weighted Newey-West HAC90 confidence interval (Bartlett kernel, maxlags = min(lag, T - 1),
+ * small-sample df correction T / (T - 1), two-sided 90% normal CI).
+ * Algebraically identical to Python statsmodels:
+ *   sm.WLS(y, np.ones(T), weights=w).fit(cov_type='HAC', cov_kwds={'maxlags': lag})
+ *   res.conf_int(alpha=0.10)
+ */
+export function weightedNeweyWestHac90(
+  points: readonly WeightedHacPoint[],
+  lag: number = SIGNAL_BUCKETS_HAC_LAG,
+): WeightedHac90Estimate {
+  const valid = points.filter((p) => Number.isFinite(p.mean) && Number.isFinite(p.weight) && p.weight > 0)
+  const T = valid.length
+  if (T === 0) {
+    return { mean: null, se: null, ci90_low: null, ci90_high: null, matured_days: 0, total_matured: 0 }
+  }
+  const totalWeight = valid.reduce((sum, p) => sum + p.weight, 0)
+  const mean = valid.reduce((sum, p) => sum + p.weight * p.mean, 0) / totalWeight
+  if (T === 1) {
+    return { mean, se: null, ci90_low: null, ci90_high: null, matured_days: 1, total_matured: totalWeight }
+  }
+  const scores = valid.map((p) => (p.weight / totalWeight) * (p.mean - mean))
+  let rawVar = 0
+  for (let t = 0; t < T; t += 1) rawVar += scores[t] * scores[t]
+  const effectiveLag = Math.min(Math.max(0, Math.floor(lag)), T - 1)
+  for (let k = 1; k <= effectiveLag; k += 1) {
+    const bartlett = 1 - k / (effectiveLag + 1)
+    let gammaK = 0
+    for (let t = k; t < T; t += 1) gammaK += scores[t] * scores[t - k]
+    rawVar += 2 * bartlett * gammaK
+  }
+  const variance = Math.max(0, rawVar) * (T / (T - 1))
+  const se = Math.sqrt(variance)
+  const half = Z_90_TWO_SIDED * se
+  return {
+    mean,
+    se,
+    ci90_low: mean - half,
+    ci90_high: mean + half,
+    matured_days: T,
+    total_matured: totalWeight,
+  }
+}
+
+function ciOverlaps(a: WeightedHac90Estimate, b: WeightedHac90Estimate): boolean | null {
+  if (a.ci90_low == null || a.ci90_high == null || b.ci90_low == null || b.ci90_high == null) return null
+  return a.ci90_low <= b.ci90_high && b.ci90_low <= a.ci90_high
+}
+
+type SignalBucketDbRow = {
+  prediction_date: string
+  bucket_scheme: string
+  bucket: string
+  n_rows: number
+  n_matured: number
+  sum_ehat_over_cost: number | null
+  sum_net_return: number | null
+  sum_net_return_sq: number | null
+  sum_excess_return: number | null
+  sum_excess_return_sq: number | null
+  day_rows: number
+  round_trip_cost: number | null
+  label_schema_version: string | null
+  computed_at: string
+}
+
+export async function signalBucketsReport(env: MonitoringEnv, nowMs: number) {
+  const today = twDate(nowMs)
+  const querySince = addDays(today, -SIGNAL_BUCKETS_LOOKBACK_CALENDAR_DAYS)
+  const res = await env.LEARNING_DB
+    .prepare(SIGNAL_BUCKETS_SQL)
+    .bind(SIGNAL_BUCKETS_SCHEME, querySince)
+    .all<SignalBucketDbRow>()
+  const rawRows = res.results ?? []
+
+  // Group by prediction_date, sort ascending, and cap to the latest 120 trading days (<= 840 bucket rows).
+  const byDate = new Map<string, SignalBucketDbRow[]>()
+  for (const row of rawRows) {
+    const list = byDate.get(row.prediction_date) ?? []
+    list.push(row)
+    byDate.set(row.prediction_date, list)
+  }
+  const allDates = [...byDate.keys()].sort()
+  const dates = allDates.slice(-SIGNAL_BUCKETS_MAX_TRADING_DAYS)
+
+  const dailyRows = dates.map((predictionDate) => {
+    const dayBucketRows = byDate.get(predictionDate) ?? []
+    const counts: Record<string, number> = {
+      sell: 0, hold_low: 0, hold_high: 0, buy_low: 0, buy_mid: 0, buy_high: 0, unscored: 0,
+    }
+    const rawCounts: Record<string, number> = {
+      'k<=0': 0, '0-0.5': 0, '0.5-1': 0, '1-1.5': 0, '1.5-2': 0, '>2': 0, unscored: 0,
+    }
+    let dayRows = 0
+    let maturedRows = 0
+    let roundTripCost: number | null = null
+    for (const r of dayBucketRows) {
+      dayRows = Math.max(dayRows, Number(r.day_rows ?? 0))
+      maturedRows += Number(r.n_matured ?? 0)
+      if (r.round_trip_cost != null && Number.isFinite(Number(r.round_trip_cost))) {
+        roundTripCost = Number(r.round_trip_cost)
+      }
+      if (r.bucket in SIGNAL_BUCKET_META) {
+        const meta = SIGNAL_BUCKET_META[r.bucket as SignalBucketId]
+        counts[meta.fieldKey] = Number(r.n_rows ?? 0)
+        rawCounts[r.bucket] = Number(r.n_rows ?? 0)
+      }
+    }
+    return {
+      prediction_date: predictionDate,
+      day_rows: dayRows,
+      matured_rows: maturedRows,
+      round_trip_cost: roundTripCost,
+      ...counts,
+      counts: rawCounts,
+    }
+  })
+
+  // Build per-bucket pooled net & excess returns with Newey-West lag-4 HAC90.
+  const bucketSummaries = SIGNAL_BUCKETS_DISPLAY_ORDER.map((bucketId, order) => {
+    const meta = SIGNAL_BUCKET_META[bucketId]
+    let daysPresent = 0
+    let totalRows = 0
+    let totalScored = 0
+    let sumK = 0
+    const netPoints: WeightedHacPoint[] = []
+    const excessPoints: WeightedHacPoint[] = []
+
+    for (const date of dates) {
+      const row = (byDate.get(date) ?? []).find((r) => r.bucket === bucketId)
+      if (!row) continue
+      const nRows = Number(row.n_rows ?? 0)
+      const nMatured = Number(row.n_matured ?? 0)
+      if (nRows > 0) daysPresent += 1
+      totalRows += nRows
+      if (bucketId !== 'unscored' && nRows > 0 && row.sum_ehat_over_cost != null && Number.isFinite(Number(row.sum_ehat_over_cost))) {
+        totalScored += nRows
+        sumK += Number(row.sum_ehat_over_cost)
+      }
+      if (nMatured > 0 && row.sum_net_return != null && row.sum_excess_return != null) {
+        netPoints.push({ date, mean: Number(row.sum_net_return) / nMatured, weight: nMatured })
+        excessPoints.push({ date, mean: Number(row.sum_excess_return) / nMatured, weight: nMatured })
+      }
+    }
+
+    const netHac = weightedNeweyWestHac90(netPoints, SIGNAL_BUCKETS_HAC_LAG)
+    const excessHac = weightedNeweyWestHac90(excessPoints, SIGNAL_BUCKETS_HAC_LAG)
+    const buyAlert = meta.group === 'buy' && excessHac.ci90_high != null && excessHac.ci90_high < 0
+
+    return {
+      bucket: bucketId,
+      label: meta.label,
+      group: meta.group,
+      order,
+      days_present: daysPresent,
+      matured_days: netHac.matured_days,
+      total_rows: totalRows,
+      total_matured: netHac.total_matured,
+      mean_ehat_over_cost: totalScored > 0 ? sumK / totalScored : null,
+      net_return: {
+        mean: netHac.mean,
+        se: netHac.se,
+        ci90_low: netHac.ci90_low,
+        ci90_high: netHac.ci90_high,
+      },
+      excess_return: {
+        mean: excessHac.mean,
+        se: excessHac.se,
+        ci90_low: excessHac.ci90_low,
+        ci90_high: excessHac.ci90_high,
+      },
+      buy_alert: buyAlert,
+    }
+  })
+
+  // Group-level pooled excess return for monotonicity (BUY vs HOLD vs SELL).
+  const groupHac = (group: 'sell' | 'hold' | 'buy'): WeightedHac90Estimate => {
+    const pts: WeightedHacPoint[] = []
+    for (const date of dates) {
+      let n = 0
+      let sumEx = 0
+      for (const r of byDate.get(date) ?? []) {
+        const meta = SIGNAL_BUCKET_META[r.bucket as SignalBucketId]
+        if (!meta || meta.group !== group) continue
+        const m = Number(r.n_matured ?? 0)
+        if (m > 0 && r.sum_excess_return != null) {
+          n += m
+          sumEx += Number(r.sum_excess_return)
+        }
+      }
+      if (n > 0) pts.push({ date, mean: sumEx / n, weight: n })
+    }
+    return weightedNeweyWestHac90(pts, SIGNAL_BUCKETS_HAC_LAG)
+  }
+
+  const buyGroup = groupHac('buy')
+  const holdGroup = groupHac('hold')
+  const sellGroup = groupHac('sell')
+  const groupMonotone = buyGroup.mean != null && holdGroup.mean != null && sellGroup.mean != null
+    ? buyGroup.mean >= holdGroup.mean && holdGroup.mean >= sellGroup.mean
+    : null
+  const buyBuckets = bucketSummaries.filter((b) => b.group === 'buy' && b.excess_return.mean != null)
+  const allBuyBucketsGeHoldGeSell = buyBuckets.length > 0 && holdGroup.mean != null && sellGroup.mean != null
+    ? buyBuckets.every((b) => (b.excess_return.mean as number) >= (holdGroup.mean as number))
+      && (holdGroup.mean as number) >= (sellGroup.mean as number)
+    : null
+  const buyVsHoldOverlap = ciOverlaps(buyGroup, holdGroup)
+  const holdVsSellOverlap = ciOverlaps(holdGroup, sellGroup)
+  const buyVsSellOverlap = ciOverlaps(buyGroup, sellGroup)
+  const anyOverlap = buyVsHoldOverlap == null && holdVsSellOverlap == null && buyVsSellOverlap == null
+    ? null
+    : Boolean(buyVsHoldOverlap || holdVsSellOverlap || buyVsSellOverlap)
+
+  const latestRow = dailyRows.at(-1) ?? null
+  const maturedTradingDays = dailyRows.filter((d) => d.matured_rows > 0).length
+  const anyBuyAlert = bucketSummaries.some((b) => b.buy_alert)
+
+  return {
+    today,
+    since: dates[0] ?? querySince,
+    bucket_scheme: SIGNAL_BUCKETS_SCHEME,
+    max_trading_days: SIGNAL_BUCKETS_MAX_TRADING_DAYS,
+    hac_lag: SIGNAL_BUCKETS_HAC_LAG,
+    hac_level: SIGNAL_BUCKETS_HAC_LEVEL,
+    definitions: {
+      bucket_scheme: 'k = ensemble_v2.forecast_return_5bar / signal_policy.round_trip_cost; left-open right-closed (k<=0 SELL, 0<k<=1 HOLD, k>1 BUY)',
+      net_return: 'pooled actual_return_pct (canonical close-net-v4, after round-trip cost)',
+      excess_return: 'pooled (actual_return_pct - same-day mean actual_return_pct over all matured R33 rows)',
+      hac90: 'Newey-West Bartlett HAC lag 4 on daily n-weighted bucket means, two-sided 90% CI (z=1.6449, df correction T/(T-1))',
+    },
+    summary: {
+      trading_days: dates.length,
+      matured_days: maturedTradingDays,
+      latest_date: latestRow?.prediction_date ?? null,
+      latest_day_rows: latestRow?.day_rows ?? 0,
+      latest_round_trip_cost: latestRow?.round_trip_cost ?? null,
+      any_buy_hac90_upper_below_zero: anyBuyAlert,
+      monotonicity: {
+        buy_excess_mean: buyGroup.mean,
+        hold_excess_mean: holdGroup.mean,
+        sell_excess_mean: sellGroup.mean,
+        buy_excess_ci90: buyGroup.ci90_low != null && buyGroup.ci90_high != null ? [buyGroup.ci90_low, buyGroup.ci90_high] : null,
+        hold_excess_ci90: holdGroup.ci90_low != null && holdGroup.ci90_high != null ? [holdGroup.ci90_low, holdGroup.ci90_high] : null,
+        sell_excess_ci90: sellGroup.ci90_low != null && sellGroup.ci90_high != null ? [sellGroup.ci90_low, sellGroup.ci90_high] : null,
+        group_monotone: groupMonotone,
+        all_buy_buckets_ge_hold_ge_sell: allBuyBucketsGeHoldGeSell,
+        ci90_overlaps: {
+          buy_vs_hold: buyVsHoldOverlap,
+          hold_vs_sell: holdVsSellOverlap,
+          buy_vs_sell: buyVsSellOverlap,
+          any_overlap: anyOverlap,
+        },
+      },
+    },
+    buckets: bucketSummaries,
+    rows: dailyRows,
+  }
+}

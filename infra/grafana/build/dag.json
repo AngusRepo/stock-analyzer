@@ -558,11 +558,10 @@
     {
      "id": "validation",
      "title": "驗證與研究",
-     "caption": "週日清晨：Validation／MC、alpha quality、Active-8 weekly；drift research 與 sector leaders 為選配",
+     "caption": "週日清晨：Validation／MC、alpha quality；drift research 與 sector leaders 為選配",
      "main": [
       "weekly-backtest",
-      "alpha-quality",
-      "active8-oof-weekly"
+      "alpha-quality"
      ],
      "side": [
       "weekly-optuna",
@@ -571,16 +570,14 @@
     },
     {
      "id": "closure",
-     "title": "回放與收尾",
-     "caption": "replay／calibration 為選配；weekly cleanup → 週日 12:00 weekly root 收尾",
+     "title": "校正與收尾",
+     "caption": "calibration 為選配；weekly cleanup → 週日 12:00 weekly root 收尾",
      "main": [
       "weekly-cleanup",
       "weekly-readiness"
      ],
      "side": [
-      "adaptive-meta-policy-replay",
-      "s12-smcvwap-calibration",
-      "linucb-multiplier-replay"
+      "s12-smcvwap-calibration"
      ]
     }
    ],
@@ -606,10 +603,6 @@
      "label": "Alpha quality"
     },
     {
-     "id": "active8-oof-weekly",
-     "label": "Active-8 weekly cohort / validation-release"
-    },
-    {
      "id": "weekly-optuna",
      "label": "Drift research"
     },
@@ -618,16 +611,8 @@
      "label": "Sector leaders"
     },
     {
-     "id": "adaptive-meta-policy-replay",
-     "label": "Meta replay"
-    },
-    {
      "id": "s12-smcvwap-calibration",
      "label": "S12 calibration"
-    },
-    {
-     "id": "linucb-multiplier-replay",
-     "label": "LinUCB replay"
     },
     {
      "id": "weekly-cleanup",
@@ -669,12 +654,6 @@
      "optional": false,
      "depends_on": null
     },
-    "active8-oof-weekly": {
-     "label": "Active-8 weekly cohort / validation-release",
-     "parent": null,
-     "optional": false,
-     "depends_on": null
-    },
     "weekly-optuna": {
      "label": "Drift research",
      "parent": null,
@@ -687,20 +666,8 @@
      "optional": true,
      "depends_on": null
     },
-    "adaptive-meta-policy-replay": {
-     "label": "Meta replay",
-     "parent": null,
-     "optional": true,
-     "depends_on": null
-    },
     "s12-smcvwap-calibration": {
      "label": "S12 calibration",
-     "parent": null,
-     "optional": true,
-     "depends_on": null
-    },
-    "linucb-multiplier-replay": {
-     "label": "LinUCB replay",
      "parent": null,
      "optional": true,
      "depends_on": null

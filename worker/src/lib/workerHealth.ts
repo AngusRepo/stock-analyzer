@@ -1,0 +1,16 @@
+import { riskConfigNeedsRepair } from './riskConfig'
+import { buildWorkerHealthPayload, type WorkerVersionMetadata } from './runtimeVersion'
+
+// board#736 ③a: GET /api/health also answers whether trading:risk_config needs repair under this Worker, so the
+// Cloudflare CD can gate a Worker-only release without a service token. A boolean only: no value, no reason.
+// One KV get per call, uncached: the callers are deploy / verify tools and the monitoring Worker's memoized live
+// read, never a scheduler, and an uncached read keeps the CD from ever seeing a stale verdict.
+export async function buildWorkerHealthResponse(env: { CF_VERSION_METADATA?: WorkerVersionMetadata; KV?: KVNamespace }) {
+  let needsRepair = true
+  try {
+    needsRepair = await riskConfigNeedsRepair(env.KV)
+  } catch {
+    needsRepair = true
+  }
+  return { ...buildWorkerHealthPayload(env.CF_VERSION_METADATA), riskConfigNeedsRepair: needsRepair }
+}

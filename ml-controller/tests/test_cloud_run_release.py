@@ -1,3 +1,6 @@
+import os
+import json
+
 import pytest
 from tools.verify_cloud_run_release import release_tag_url, verify_health, verify_traffic, verify_paper_runtime
 
@@ -145,3 +148,93 @@ def test_paper_read_stays_fail_closed_on_a_persistent_or_real_verdict():
     # Under a live-authority override the unread FAIL is the admitted answer: returned, not re-read.
     fetch, calls = scripted_paper([PAPER_UNREAD, PAPER_PASS])
     assert read_paper_runtime(fetch, retry_unread=False, sleep=no_retry) == PAPER_UNREAD and len(calls) == 1
+
+
+def test_release_verify_requires_risk_config_without_repair():
+    """board#736 ③a: a KV-owned trading:risk_config field missing or invalid (needsRepair) fails release verify."""
+    import inspect
+    import ast
+    import textwrap
+    import sys
+    from pathlib import Path
+    from tools.verify_cloud_run_release import verify_risk_config
+    ok = {'key': 'trading:risk_config', 'exists': True, 'source': 'kv', 'complete': True, 'needsRepair': False, 'repairReasons': []}
+    verify_risk_config(ok)
+    for change in ({'needsRepair': True, 'repairReasons': ['missing_portfolio.slotFloorCapByLevel']},
+                   {'repairReasons': ['invalid_portfolio.regimeConfirmSessions']}, {'source': 'missing', 'exists': False},
+                   {'source': 'error'}, {'needsRepair': None}):
+        with pytest.raises(ValueError, match='risk_config_needs_repair'):
+            verify_risk_config({**ok, **change})
+    with pytest.raises(ValueError, match=r'risk_config_needs_repair:\["missing_portfolio.storedRiskV2"\]'):
+        verify_risk_config({**ok, 'needsRepair': True, 'repairReasons': ['missing_portfolio.storedRiskV2']})
+    with pytest.raises(ValueError, match='risk_config_needs_repair:null'):
+        verify_risk_config('not json')
+    # verify_release calls the gate exactly once, at the top level of the function: no try can swallow it
+    # (review F2; the behavior test is test_release_tools.test_verify_release_stops_at_a_risk_config_that_needs_repair).
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / 'tools' / 'release'))
+    import release
+    tree = ast.parse(textwrap.dedent(inspect.getsource(release.verify_release)))
+    function = tree.body[0]
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == 'verify_risk_config']
+    assert len(calls) == 1
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    node, chain = calls[0], []
+    while node in parents:
+        node = parents[node]
+        chain.append(node)
+    assert not any(isinstance(node, (ast.Try, ast.ExceptHandler, ast.With, ast.If, ast.For, ast.While, ast.Lambda,
+                                     ast.FunctionDef)) for node in chain[:-2]), [type(n).__name__ for n in chain]
+    assert isinstance(chain[0], ast.Expr) and chain[0] in function.body and chain[-2] is function
+    assert "worker('/api/admin/risk-config', timeout=timeout)" in ast.unparse(calls[0])
+
+
+def test_worker_only_release_runs_the_risk_config_gate():
+    """board#736 ③a (review F4, Wei 12/17): deploy-cloudflare.yml reads the public /api/health boolean
+    riskConfigNeedsRepair right after the live Worker reports this commit, on the Worker condition alone, so a
+    release with no controller rollout still passes through the gate. No token, no KV read in that job."""
+    from pathlib import Path
+    import subprocess
+    import yaml
+    root = Path(__file__).resolve().parents[2]
+    workflow = yaml.safe_load((root / '.github/workflows/deploy-cloudflare.yml').read_text(encoding='utf-8'))
+    job = workflow['jobs']['cloudflare']
+    # The job runs for a Worker-only plan; nothing in it waits on the controller workflow.
+    assert job['needs'] == 'plan' and "needs.plan.outputs.worker == 'true'" in job['if']
+    steps = job['steps']
+    names = [step.get('name') for step in steps]
+    gate = names.index('Verify Worker risk config')
+    assert gate == names.index('Verify Worker') + 1
+    assert gate < min(names.index(name) for name in ('Deploy monitoring Worker', 'Deploy Pages', 'Move board cards to Live'))
+    step = steps[gate]
+    assert step['if'] == steps[names.index('Verify Worker')]['if'] == "steps.tip.outputs.current == 'true' && env.WORKER == 'true'"
+    assert 'continue-on-error' not in step and 'env' not in step and 'controller' not in json.dumps(step)
+    run = step['run']
+    assert 'for attempt in $(seq 1 6)' in run and '/api/health?t=${GITHUB_RUN_ID}' in run
+    assert '[ "$flag" = false ] && {' in run and run.rstrip().endswith('exit 1')
+    assert 'kv key get' not in json.dumps(workflow) and not (root / 'tools/verify_worker_risk_config.ts').exists()
+    # The jq filter passes only false from a Worker that reports this commit (jq ships on the runners).
+    import shutil
+    jq = run.split("jq -r '")[1].split("'")[0]
+    if shutil.which('jq') is None:
+        # CI runners ship jq; a missing jq there must fail loudly, not skip the filter check.
+        assert not os.environ.get('CI'), 'jq missing on CI: the risk-config jq filter went unchecked'
+        pytest.skip('jq not installed locally')
+    # Only the JSON boolean false passes: the string "false", null, a missing field or a stale SHA must not.
+    for body, expected in ((dict(riskConfigNeedsRepair=False), 'false'), (dict(riskConfigNeedsRepair=True), 'true'),
+                           (dict(riskConfigNeedsRepair='false'), '"false"'), ({}, 'null'),
+                           (dict(riskConfigNeedsRepair=False, sha='old'), 'stale')):
+        payload = {'provenance': {'sourceSha': body.pop('sha', 'abc')}, **body}
+        result = subprocess.run([shutil.which('jq'), '-r', jq], input=json.dumps(payload), capture_output=True, text=True,
+                                env={'GITHUB_SHA': 'abc'}, check=True)
+        assert result.stdout.strip() == expected, (payload, result.stdout)
+    # The controller side: Verify keeps the gate, and its rollout refuses to start ahead of the Worker.
+    controller = yaml.safe_load((root / '.github/workflows/deploy-controller.yml').read_text(encoding='utf-8'))
+    verify = next(s for s in controller['jobs']['controller']['steps'] if s.get('name') == 'Verify')
+    assert 'release.py verify' in verify['run']
+    import inspect
+    import sys
+    sys.path.insert(0, str(root / 'tools' / 'release'))
+    import release_rollout
+    assert 'require_worker_not_behind(' in inspect.getsource(release_rollout.rollout)

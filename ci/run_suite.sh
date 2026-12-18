@@ -56,23 +56,37 @@ case "$suite" in
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" >> "$out" || fail "controller-$shard: pytest produced no report"
     # Worker tests that drive controller Python skip in the worker suite (no pip deps there).
     # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus standalone
-    # scripts/r33_colab/*/tests suites that import real controller validators.
+    # scripts/r33_colab/verify_publish/tests (imports real controller validators) and Cloud SQL offline tests.
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
-    mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab -path '*/tests/test_*.py' -type f 2>/dev/null | sort || true)
-    if [ "${#r33_colab_tests[@]}" -gt 0 ]; then
-      echo "== controller shard $shard/$shards: ${#r33_colab_tests[@]} r33_colab test files"
-      rm -f "$RUNNER_TEMP/junit-r33-colab.xml"
-      (
-        cd ..
-        PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_colab_tests[@]}" -q -p no:cacheprovider \
-          --timeout=300 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml"
-      ) || true
-      if [ -f "$RUNNER_TEMP/junit-r33-colab.xml" ]; then
-        r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml")" \
-          || { fail "controller-$shard: r33_colab pytest produced no report"; r33_ids=""; }
-        [ -n "$r33_ids" ] && printf '%s\n' "$r33_ids" >> "$out" || true
-      else
-        fail "controller-$shard: r33_colab pytest produced no report"
+    if [ -d ../scripts/r33_colab/verify_publish/tests ]; then
+      mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab/verify_publish/tests -name 'test_*.py' -type f 2>/dev/null | sort || true)
+      if [ "${#r33_colab_tests[@]}" -gt 0 ]; then
+        echo "== controller shard $shard/$shards: ${#r33_colab_tests[@]} r33_colab verify_publish test files"
+        rm -f "$RUNNER_TEMP/junit-r33-colab.xml"
+        (
+          cd ..
+          PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_colab_tests[@]}" -q -p no:cacheprovider \
+            --timeout=300 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml"
+        ) || true
+        if [ -f "$RUNNER_TEMP/junit-r33-colab.xml" ]; then
+          r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml")" \
+            || { fail "controller-$shard: r33_colab pytest produced no report"; r33_ids=""; }
+          [ -n "$r33_ids" ] && printf '%s\n' "$r33_ids" >> "$out" || true
+        else
+          fail "controller-$shard: r33_colab pytest produced no report"
+        fi
+      fi
+    fi
+    # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
+    if [ -d ../scripts/cloudsql/tests ]; then
+      mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
+      if [ "${#cs_files[@]}" -gt 0 ]; then
+        echo "== controller shard 1 cloudsql offline tests: ${#cs_files[@]} files"
+        PYTHONPATH="$(cd .. && pwd):$PWD" python -m pytest "${cs_files[@]}" \
+          -m "not live_pg and not local_wrangler" -q -p no:cacheprovider \
+          --timeout=120 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-cloudsql.xml" || true
+        python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-cloudsql.xml" cloudsql >> "$out" \
+          || fail "controller-1: cloudsql pytest produced no report"
       fi
     fi
     cd ../worker

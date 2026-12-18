@@ -22,6 +22,7 @@ import release_build as build  # noqa: E402
 import release_receipts as receipts  # noqa: E402
 import release_rollout as rollout  # noqa: E402
 import runtime_context  # noqa: E402
+from verify_prebuilt_release import controller_image_prefix  # noqa: E402
 
 TW = timezone(timedelta(hours=8))
 DOCKERFILE = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
@@ -206,23 +207,128 @@ def test_import_list_is_generated_from_source():
         build.native_pipeline_members('def native_execution_identity():\n    return 1\n')
 
 
-def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging():
-    config = build.cloudbuild_config('img:sha', SHA, 'b' * 40, 'c' * 64)
+def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(tmp_path):
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    repo_ref = prefix.split('@', 1)[0]
+    cache_from = prefix + 'd' * 64
+    image = f'{repo_ref}:{SHA}'
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
     assert len(config['steps']) == 2 and config['timeout'] == '2400s'
-    assert config['steps'][0]['args'][-1] == 'context' and config['steps'][1]['args'][-1] == '/audit/probe.py'
+    assert config['images'] == [image]
+    assert config['steps'][0] == {
+        'name': 'gcr.io/cloud-builders/docker',
+        'env': ['DOCKER_BUILDKIT=1'],
+        'args': [
+            'build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
+            '--label', 'stockvision.source=$_SOURCE_SHA',
+            '--label', 'stockvision.tree=$_SOURCE_TREE_SHA',
+            '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256',
+            '-t', image, 'context',
+        ],
+    }
+    assert config['steps'][1] == {
+        'name': 'gcr.io/cloud-builders/docker',
+        'args': [
+            'run', '--rm', '--network', 'none', '--read-only',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
+            '--tmpfs', '/tmp:rw,size=512m', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/tmp',
+            '-v', '/workspace:/audit:ro', '--entrypoint', 'python', image, '/audit/probe.py',
+        ],
+    }
     assert config['serviceAccount'].endswith('/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com')
     args = build.submit_args()
-    assert '--async' in args and '--gcs-source-staging-dir=gs://gen-lang-client-0602998820_cloudbuild/source' in args
-    assert '--region=asia-east2' in args
+    assert '--async' in args and f'--gcs-source-staging-dir=gs://{runtime_context.PROJECT}-cb-staging-ae1/source' in args
+    assert '--region=asia-east1' in args
+
+
+def test_build_submit_shape_guard_validates_cloudbuild_config(tmp_path, monkeypatch):
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'd' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+
+    ok_dir = tmp_path / 'ok_submit'
+    ok_dir.mkdir()
+    (ok_dir / 'cloudbuild.json').write_text(json.dumps(config), encoding='utf-8')
+    (ok_dir / 'deployment-build-packet.json').write_text(json.dumps({'build_mode': 'full'}), encoding='utf-8')
+    (ok_dir / 'upload-coverage.json').write_text(json.dumps({'status': 'PASS'}), encoding='utf-8')
+    monkeypatch.setattr(
+        build.subprocess,
+        'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps({'id': 'b-1', 'status': 'QUEUED'}), stderr=''),
+    )
+    res = build.submit(ok_dir)
+    assert res == {'status': 'QUEUED', 'id': 'b-1', 'source': SHA}
+
+    # Adding a 3rd step (e.g. legacy docker pull) must fail submit()'s shape guard before gcloud runs.
+    bad_dir = tmp_path / 'bad_submit'
+    bad_dir.mkdir()
+    bad_cfg = {**config, 'steps': [{'name': 'gcr.io/cloud-builders/docker', 'args': ['pull', cache_from]}, *config['steps']]}
+    (bad_dir / 'cloudbuild.json').write_text(json.dumps(bad_cfg), encoding='utf-8')
+    (bad_dir / 'deployment-build-packet.json').write_text(json.dumps({'build_mode': 'full'}), encoding='utf-8')
+    (bad_dir / 'upload-coverage.json').write_text(json.dumps({'status': 'PASS'}), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='build_packet_shape_unexpected'):
+        build.submit(bad_dir)
+
+
+def test_build_config_pins_machine_spec_and_probe_resources():
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'e' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+    assert config['options'] == {'logging': 'CLOUD_LOGGING_ONLY', 'machineType': 'E2_HIGHCPU_8', 'diskSizeGb': 100}
+    assert config['timeout'] == '2400s'
+    assert build.TIMEOUT == '2400s'
+    probe_args = config['steps'][1]['args']
+    assert probe_args[probe_args.index('--cpus') + 1] == '4'
+    assert probe_args[probe_args.index('--memory') + 1] == '4g'
+    assert probe_args[probe_args.index('--network') + 1] == 'none'
+    assert '--read-only' in probe_args
+
+
+def test_live_cache_source_accepts_only_live_controller_digest():
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    assert prefix == f'asia-east1-docker.pkg.dev/{runtime_context.PROJECT}/cloud-run-source-deploy/ml-controller@sha256:'
+    repo_ref = prefix.split('@', 1)[0]
+    valid = prefix + 'a' * 64
+    image = f'{repo_ref}:{SHA}'
+    assert build.live_cache_source(valid, image) == valid
+
+    gateway_repo = f'asia-east1-docker.pkg.dev/{runtime_context.PROJECT}/cloud-run-source-deploy/execution-gateway'
+    other_project_repo = 'asia-east1-docker.pkg.dev/other-project/cloud-run-source-deploy/ml-controller'
+    bad_sources = [
+        f'{repo_ref}:latest',
+        prefix + 'a' * 63,
+        prefix + 'A' * 64,
+        f'{gateway_repo}@sha256:' + 'a' * 64,
+        f'{other_project_repo}@sha256:' + 'a' * 64,
+        'docker.io/library/python@sha256:' + 'a' * 64,
+        f'{repo_ref}:latest@sha256:' + 'a' * 64,
+        '',
+    ]
+    for bad in bad_sources:
+        with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+            build.live_cache_source(bad, image)
+    with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+        build.live_cache_source(valid, f'{gateway_repo}:{SHA}')
 
 
 def test_production_build_keeps_the_native_identity_assertion():
-    # image.yml turns the assertion off with a build arg; Cloud Build must never pass one.
+    # image.yml turns the assertion off with a build arg; Cloud Build passes only BUILDKIT_INLINE_CACHE=1.
     assert re.search(r'^ARG NATIVE_IDENTITY_ASSERT=1$', DOCKERFILE, re.M)
     run = next(line for line in DOCKERFILE.splitlines() if 'native_release_owner_mismatch' in line)
     assert run.startswith('RUN if [ "$NATIVE_IDENTITY_ASSERT" = 0 ]; then ') and 'assert actual ==' in run
-    config = build.cloudbuild_config('img:sha', SHA, 'b' * 40, 'c' * 64)
-    assert not any('build-arg' in arg or 'NATIVE_IDENTITY_ASSERT' in arg for step in config['steps'] for arg in step['args'])
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'f' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+    assert not any('NATIVE_IDENTITY_ASSERT' in arg for step in config['steps'] for arg in step['args'])
+    step0_args = config['steps'][0]['args']
+    build_arg_positions = [i for i, arg in enumerate(step0_args) if 'build-arg' in arg]
+    assert len(build_arg_positions) == 1
+    idx = build_arg_positions[0]
+    assert step0_args[idx] == '--build-arg' and step0_args[idx + 1] == 'BUILDKIT_INLINE_CACHE=1'
+    assert not any('build-arg' in arg for arg in config['steps'][1]['args'])
 
 
 def test_build_wait_polls_describe_until_a_terminal_status(tmp_path):
@@ -235,6 +341,70 @@ def test_build_wait_polls_describe_until_a_terminal_status(tmp_path):
         build.wait(tmp_path, describe=lambda: {'status': 'FAILURE'}, sleep=lambda s: None)
     with pytest.raises(RuntimeError, match='build_wait_limit'):
         build.wait(tmp_path, describe=lambda: {'status': 'WORKING'}, sleep=lambda s: None)
+
+
+def test_build_region_parses_resource_name_and_falls_back_to_build_region(tmp_path, monkeypatch):
+    """In-flight builds started in another region still describe after BUILD_REGION changes."""
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.build_region({'id': 'b1', 'name': 'projects/test-proj/locations/asia-east2/builds/b1'}) == 'asia-east2'
+    assert build.build_region({'id': 'b2', 'name': 'projects/test-proj/locations/asia-east1/builds/b2'}) == 'asia-east1'
+    for fallback in ({'id': 'b3'}, {'id': 'b4', 'name': ''}, {'id': 'b5', 'name': 'projects/p/builds/b5'}, {'id': 'b6', 'name': None}):
+        assert build.build_region(fallback) == 'asia-east1'
+
+    calls = []
+
+    def fake_gc(*argv):
+        calls.append(argv)
+        return json.dumps({'status': 'SUCCESS'})
+
+    monkeypatch.setattr(runtime_context, 'gc', fake_gc)
+    hk_start = tmp_path / 'build-start.json'
+    hk_start.write_text(json.dumps({'id': 'hk-1', 'name': 'projects/test-proj/locations/asia-east2/builds/hk-1'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, hk_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+
+    fallback_start = tmp_path / 'build-start-fallback.json'
+    fallback_start.write_text(json.dumps({'id': 'tw-1', 'name': 'unparseable'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, fallback_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'tw-1', '--region=asia-east1', '--format=json')
+    hk_start.write_text(json.dumps({'id': 'tw-2'}), encoding='utf-8')
+    (tmp_path / 'build-result.json').unlink()
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'tw-2', '--region=asia-east1', '--format=json')
+
+    import inspect
+    rollout_src = inspect.getsource(rollout.rollout)
+    assert 'describe_pinned_build(gc, build_start)' in rollout_src
+    assert "'builds', 'describe'" not in rollout_src
+
+
+def test_build_region_and_staging_have_a_single_owner():
+    """BUILD_REGION and STAGING are owned solely by tools/release/release_build.py."""
+    import deploy_gateway as dg
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.STAGING == f'gs://{runtime_context.PROJECT}-cb-staging-ae1/source'
+    assert dg.BUILD_REGION == build.BUILD_REGION and dg.STAGING == build.STAGING
+
+    scoped = sorted((ROOT / 'tools' / 'release').glob('*.py')) + [ROOT / 'tools' / 'deploy_gateway.py']
+    region_defs, staging_defs, staging_uses = [], [], []
+    for path in scoped:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding='utf-8')
+        assert 'asia-east2' not in text, f'stale build region literal in {rel}'
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r'^\s*BUILD_REGION\s*=', line):
+                region_defs.append((rel, lineno, line.strip()))
+            if re.match(r'^\s*STAGING\s*=', line):
+                staging_defs.append((rel, lineno, line.strip()))
+            if 'builds' in line and re.search(r'--region=asia-east\d', line):
+                raise AssertionError(f'hardcoded Cloud Build region in {rel}:{lineno}: {line.strip()}')
+            if 'STAGING' in line:
+                staging_uses.append((rel, lineno))
+    assert [(rel, src) for rel, _, src in region_defs] == [('tools/release/release_build.py', "BUILD_REGION = 'asia-east1'")]
+    assert len(staging_defs) == 1 and staging_defs[0][0] == 'tools/release/release_build.py'
+    assert {rel for rel, _ in staging_uses} == {'tools/release/release_build.py', 'tools/deploy_gateway.py'}
 
 
 def git(repo, *args):
@@ -566,6 +736,54 @@ def test_verify_refuses_a_rolled_back_or_incomplete_rollout(tmp_path):
         release.verify_release(tmp_path, publish=False, sha='b' * 40)
 
 
+def test_verify_release_stops_at_a_risk_config_that_needs_repair(tmp_path, monkeypatch):
+    """board#736 ③a (review F2): verify_release raises at the risk-config gate and goes no further: no Modal
+    provenance read, no verify.json. The ok control shows the same stubs reach the step after the gate."""
+    import types
+    import runtime_context
+    import verify_cloud_run_release as vcr
+    release_sha = 'c' * 40
+    for name, value in (('admission/admission-receipt.json', {'mode': 'reuse'}),
+                        ('build/deployment-build-packet.json', {'source_sha': release_sha, 'tree': 't', 'scheduler_sha256': 's'}),
+                        ('rollout/controller-release.json', {'status': 'verified', 'source_sha': release_sha, 'revision': 'r', 'image': 'i'}),
+                        ('rollout/modal-release.json', {'provenance': {'source_sha': release_sha}}),
+                        ('rollout/bootstrap-verification.json', {'status': 'PASS'})):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(json.dumps(value))
+    service = {'spec': {'template': {'spec': {'containers': [{'image': 'i'}]}}}, 'status': {'url': 'https://ctl'}}
+    steps = []
+    monkeypatch.setenv('ML_CONTROLLER_SECRET', 'x')
+    monkeypatch.setattr(runtime_context, 'load_environment', lambda: {'url': 'https://ctl'})
+    monkeypatch.setattr(runtime_context, 'gc', lambda *args: json.dumps(service))
+    monkeypatch.setattr(runtime_context, 'request', lambda url, **_: {'http_status': 200, 'body': {}})
+    for name in ('verify_traffic', 'verify_health', 'verify_paper_runtime'):
+        monkeypatch.setattr(vcr, name, lambda *args, _n=name: steps.append(_n))
+    risk_config = {}
+    def worker(path, **_):
+        steps.append(path)
+        return {'http_status': 200, 'body': risk_config}
+    monkeypatch.setattr(runtime_context, 'worker', worker)
+    def remote():
+        steps.append('modal_provenance')
+        return {'source_sha': 'other'}
+    fake_modal = types.SimpleNamespace(Function=types.SimpleNamespace(
+        from_name=lambda *args: types.SimpleNamespace(remote=remote)))
+    monkeypatch.setitem(sys.modules, 'modal', fake_modal)
+    ok = {'key': 'trading:risk_config', 'exists': True, 'source': 'kv', 'complete': True, 'needsRepair': False, 'repairReasons': []}
+    for payload in ({**ok, 'needsRepair': True, 'repairReasons': ['missing_portfolio.factorPacketPolicy']},
+                    {**ok, 'source': 'error', 'exists': False}):
+        risk_config.clear(); risk_config.update(payload); steps.clear()
+        with pytest.raises(ValueError, match='risk_config_needs_repair'):
+            release.verify_release(tmp_path, publish=False)
+        assert steps == ['verify_traffic', 'verify_health', 'verify_paper_runtime', '/api/admin/risk-config'], steps
+        assert not (tmp_path / 'verify/verify.json').exists()
+    # Control: a clean risk config continues to the Modal provenance read (and fails there on the stub).
+    risk_config.clear(); risk_config.update(ok); steps.clear()
+    with pytest.raises(RuntimeError, match='modal_source_mismatch'):
+        release.verify_release(tmp_path, publish=False)
+    assert steps[-2:] == ['/api/admin/risk-config', 'modal_provenance']
+
+
 def test_receipts_are_rehashed_against_the_current_json_digests(monkeypatch):
     modal_release = json.dumps({'status': 'verified'}).encode()
     files = {'rollout/modal-release.json': hashlib.sha256(modal_release).hexdigest()}
@@ -765,17 +983,23 @@ def test_deploy_controller_workflow_is_inert_and_pinned():
     assert 'tools/deploy_units.py gate --base' in text and "grep -qx 'identity=reuse'" in text
     assert "needs.plan.outputs.identity == 'reuse'" in text
     assert 'secrets.' not in text      # receipts only go to GCS (public repo)
-    # The one artifact is the gateway's confirmed-point marker, exactly one file: google-github-actions/auth writes
-    # gha-creds-*.json into the workspace, so a widened path (`.`, a glob) would publish credentials.
+    # The only artifacts are the gateway and shioaji confirmed-point markers, each exactly one file:
+    # google-github-actions/auth writes gha-creds-*.json into the workspace, so a widened path would publish credentials.
     import yaml
     jobs = yaml.safe_load(text)['jobs']
     uploads = [(job, step) for job, body in jobs.items() for step in body['steps']
                if 'upload-artifact' in str(step.get('uses', ''))]
-    assert [job for job, _ in uploads] == ['gateway'] and text.count('upload-artifact') == 1
-    step = uploads[0][1]
-    assert re.fullmatch(r'actions/upload-artifact@[0-9a-f]{40}', step['uses'])
-    assert step['with'] == {'name': 'gateway-confirmed', 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
-                            'retention-days': 90, 'if-no-files-found': 'error'}
+    assert [job for job, _ in uploads] == ['gateway', 'shioaji'] and text.count('upload-artifact') == 2
+    expected_uploads = {
+        'gateway': {'name': 'gateway-confirmed', 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
+                    'retention-days': 90, 'if-no-files-found': 'error'},
+        'shioaji': {'name': 'shioaji-${{ matrix.service }}-confirmed',
+                    'path': '${{ runner.temp }}/shioaji-${{ matrix.service }}-confirmed/sha.txt',
+                    'retention-days': 90, 'if-no-files-found': 'error'},
+    }
+    for job, step in uploads:
+        assert re.fullmatch(r'actions/upload-artifact@[0-9a-f]{40}', step['uses'])
+        assert step['with'] == expected_uploads[job]
     for line in text.splitlines():
         if 'uses:' in line:
             ref = line.split('@', 1)[1].split()[0]
@@ -1496,7 +1720,7 @@ def test_every_release_health_read_goes_through_the_bounded_retry():
     rollout_tree, rollout_parents, rollout_calls = check_health_calls(rollout.rollout, {'read_health'})
     assert rollout_calls == 5
     _, _, verify_calls = check_health_calls(release.verify_release, {'require_200'})
-    assert verify_calls == 1
+    assert verify_calls == 2    # controller /health + Worker /api/admin/risk-config (board#736)
 
     # read_health saves health-reads.json in a finally block so transport errors still leave records.
     read_health_fn = next(n for n in ast.walk(rollout_tree) if isinstance(n, ast.FunctionDef) and n.name == 'read_health')
@@ -1598,17 +1822,37 @@ def _dep_manifest(live_req: bytes, live_con: bytes, commit_req: bytes, commit_co
     return json.dumps(payload, indent=2).encode('utf-8')
 
 
-def test_committed_initial_dependency_release_manifest_is_inert():
+def test_committed_dependency_release_manifest_is_valid_and_inert_without_changes():
     manifest_path = ROOT / build.DEPENDENCY_MANIFEST_PATH
-    data = json.loads(manifest_path.read_text(encoding='utf-8'))
-    assert data == {
-        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
-        'authorization': None,
-        'base': {'requirements_sha256': None, 'constraints_sha256': None},
-        'target': {'requirements_sha256': None, 'constraints_sha256': None},
-        'changes': {},
-        'advisories': [],
-    }
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    assert data.get('schema_version') == build.DEPENDENCY_MANIFEST_SCHEMA
+    assert isinstance(data.get('base'), dict) and set(data['base']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('target'), dict) and set(data['target']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('changes'), dict)
+    assert isinstance(data.get('advisories'), list)
+
+    commit_req = (ROOT / 'ml-controller/requirements.txt').read_bytes()
+    commit_con = (ROOT / 'ml-controller/constraints.txt').read_bytes()
+    digest = 'sha256:' + '9' * 64
+    today = '2026-12-14'
+    # Rule 2: regardless of authorization state, unchanged live==commit stays inert (returns None).
+    assert build.dependency_release_check(commit_req, commit_con, commit_req, commit_con, raw, digest, today) is None
+
+    auth = data.get('authorization')
+    if auth is not None:
+        assert isinstance(auth, str) and build.DEPENDENCY_AUTH_RE.fullmatch(auth)
+        assert data['target'] == {
+            'requirements_sha256': build.sha(commit_req),
+            'constraints_sha256': build.sha(commit_con),
+        }
+        req_pins = build.parse_pinned_packages(commit_req, strict=False)
+        con_pins = build.parse_pinned_packages(commit_con, strict=True)
+        for pkg, ver in req_pins.items():
+            assert con_pins.get(pkg) == ver
+        # An authorized manifest bound to a specific base rejects any different live base.
+        with pytest.raises(RuntimeError, match='dependency_release_base_is_not_live'):
+            build.dependency_release_check(b'fastapi==0.0.1\n', b'fastapi==0.0.1\n', commit_req, commit_con, raw, digest, today)
 
 
 def test_dependency_release_check_matrix():
@@ -1746,7 +1990,7 @@ def test_prepare_dependency_release_integration(tmp_path, monkeypatch):
     live_sha = git(repo, 'rev-parse', 'HEAD')
     git(repo, 'push', '-q', 'origin', 'main')
 
-    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    image_ref = controller_image_prefix(runtime_context.PROJECT) + '1' * 64
     baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
 
     def make_admission(ad_dir: Path, head_sha: str):
@@ -1945,7 +2189,7 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     legacy_blob = git(repo, 'rev-parse', f'{live_sha}:ml-controller/services/legacy_helper.py')
     git(repo, 'push', '-q', 'origin', 'main')
 
-    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    image_ref = controller_image_prefix(runtime_context.PROJECT) + '1' * 64
     baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
 
     def make_admission(ad_dir: Path, head_sha: str):
@@ -2019,5 +2263,36 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     }
     assert receipt['source_deletion'] == expected_del
     assert packet['source_deletion'] == expected_del
+    assert packet['cache_from'] == packet['base_image'] == image_ref
+    cb = json.loads((out_ok / 'cloudbuild.json').read_bytes())
+    assert cb['steps'][0]['env'] == ['DOCKER_BUILDKIT=1']
+    assert cb['steps'][0]['args'][cb['steps'][0]['args'].index('--cache-from') + 1] == image_ref
+
+    # 5) Different cache_from digests produce identical context_sha256 (cache_from excluded from context_sha)
+    image_ref_alt = controller_image_prefix(runtime_context.PROJECT) + '2' * 64
+    baseline_alt = {**baseline, 'image': image_ref_alt}
+    adm_alt = tmp_path / 'adm_alt'
+    adm_alt.mkdir(parents=True, exist_ok=True)
+    (adm_alt / 'baseline.json').write_text(json.dumps(baseline_alt), encoding='utf-8')
+    (adm_alt / 'admission-receipt.json').write_bytes((tmp_path / 'adm_ok' / 'admission-receipt.json').read_bytes())
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline_alt)
+    out_alt = tmp_path / 'out_alt'
+    build.prepare(repo, adm_alt, out_alt, live_sha)
+    packet_alt = json.loads((out_alt / 'deployment-build-packet.json').read_bytes())
+    assert packet_alt['cache_from'] == image_ref_alt and packet_alt['cache_from'] != packet['cache_from']
+    assert packet_alt['context_sha256'] == packet['context_sha256']
+
+    # 6) prepare() fails closed when baseline['image'] is a tag instead of a live digest (no cloudbuild.json written)
+    bad_tag_ref = controller_image_prefix(runtime_context.PROJECT).split('@', 1)[0] + ':latest'
+    baseline_tag = {**baseline, 'image': bad_tag_ref}
+    adm_tag = tmp_path / 'adm_tag'
+    adm_tag.mkdir(parents=True, exist_ok=True)
+    (adm_tag / 'baseline.json').write_text(json.dumps(baseline_tag), encoding='utf-8')
+    (adm_tag / 'admission-receipt.json').write_bytes((tmp_path / 'adm_ok' / 'admission-receipt.json').read_bytes())
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline_tag)
+    out_tag = tmp_path / 'out_tag'
+    with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+        build.prepare(repo, adm_tag, out_tag, live_sha)
+    assert not (out_tag / 'cloudbuild.json').exists()
 
 

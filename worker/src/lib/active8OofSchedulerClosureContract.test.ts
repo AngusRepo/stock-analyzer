@@ -27,7 +27,7 @@ const watchdog = manifest.jobs.find((job: any) => job.id === 'active8-oof-daily-
 const weekly = manifest.jobs.find((job: any) => job.id === 'active8-oof-weekly')
 assert(daily?.task === 'active8-oof-daily' && daily?.schedule === '55 17 * * *', 'daily must materialize ready OOF cohorts after native lifecycle closure')
 assert(watchdog?.task === 'active8-oof-daily' && watchdog?.schedule === '25,55 18-23 * * *', 'watchdog must retry the same idempotent daily lifecycle until the immutable-prep freshness watermark closes')
-assert(weekly?.task === 'active8-oof-weekly' && weekly?.schedule === '5 23 * * 6', 'weekly must own deterministic purged OOF cohort generation')
+assert(!weekly && manifest.deleteJobIds.includes('active8-oof-weekly'), 'weekly scheduler root is retired (board#742, R33 monthly cadence); manual trigger route stays intact')
 assert(!manifest.jobs.some((job: any) => ['l4-alpha-ev-refresh', 'allocator-ev-fusion-refresh', 'monthly-l4-alpha-ev-refresh', 'monthly-allocator-ev-fusion-refresh', 'opb-arm-prior-refresh', 'monthly-opb-arm-prior-refresh'].includes(job.id)), 'legacy independent EV/OPB refresh jobs must not race the canonical OOF lifecycle')
 assert(!['l4-alpha-ev-refresh', 'allocator-ev-fusion-refresh', 'monthly-l4-alpha-ev-refresh', 'monthly-allocator-ev-fusion-refresh', 'opb-arm-prior-refresh', 'monthly-opb-arm-prior-refresh'].some((task) => scheduleReadRoutes.includes(`task: '${task}'`)), 'schedule UI must not advertise legacy independent EV/OPB jobs removed from the canonical manifest')
 

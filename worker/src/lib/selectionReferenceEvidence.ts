@@ -1,5 +1,6 @@
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_LABELER_VERSIONS,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
@@ -26,6 +27,7 @@ export const SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY = [
     referenceContractVersion: SELECTION_REFERENCE_CONTRACT_VERSION,
     labelerVersions: [
       STRATEGY_FORMAL_LABELER_VERSION,
+      STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
     ],
   },
@@ -1403,6 +1405,502 @@ export async function persistSelectionEvidenceV4(
       throw new Error(`selection_evidence_atomic_cutover_readback_mismatch:${input.producerRunId}`)
     }
     return { referenceRows, matrixRows }
+  } catch (error) {
+    await db.prepare(`
+      UPDATE selection_evidence_staging_runs_v1
+         SET status='failed', error_code=?, updated_at=CURRENT_TIMESTAMP
+       WHERE producer_run_id=? AND attempt_id=? AND status IN ('writing', 'validated')
+    `).bind(
+      error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
+      input.producerRunId,
+      attemptId,
+    ).run().catch(() => {})
+    throw error
+  }
+}
+
+/**
+ * Atomic replacement of an existing ready run's strategy_label_matrix_v4 cells,
+ * selection_reference_snapshots_v1.strategy_labeler_version, and
+ * strategy_label_matrix_runs_v4 header (including summary_* refresh and strict
+ * updated_at advancement) for governed historical relabeling and rollback restore.
+ * Preserves all historical observed/reconciled columns on selection_reference_snapshots_v1.
+ */
+export async function replaceSelectionEvidenceV4ForRelabel(
+  db: D1Database,
+  input: {
+    signalDate: string
+    producerRunId: string
+    expectedCurrentLabelerVersion: string
+    expectedReferenceSymbols: string[]
+    strategyCount: number
+    strategyRegistryChecksum: string
+    labelerVersion: string
+    referenceContractVersion?: string
+    evidenceArtifactId: string
+    challengerAffinityVersion?: string | null
+    matrix: StrategyLabelMatrixRowV4[]
+  },
+): Promise<{
+  referenceRows: number
+  matrixRows: number
+  payloadChecksum: string
+  previousUpdatedAt: string | null
+  updatedAt: string | null
+  idempotentNoop: boolean
+}> {
+  const referenceContractVersion = clean(input.referenceContractVersion) || SELECTION_REFERENCE_CONTRACT_VERSION
+  const expectedSymbols = [...new Set(input.expectedReferenceSymbols.map(clean).filter(Boolean))].sort()
+  const expectedCells = expectedSymbols.length * input.strategyCount
+  if (!expectedSymbols.length || input.strategyCount <= 0 || input.matrix.length !== expectedCells) {
+    throw new Error(`strategy_relabel_expected_cells_mismatch:${input.matrix.length}/${expectedCells}`)
+  }
+  if (!STRATEGY_FORMAL_LABELER_VERSIONS.some((version) => version === input.labelerVersion)) {
+    throw new Error(`strategy_relabel_nonformal_labeler:${input.labelerVersion || 'missing'}`)
+  }
+  if (!isStrategyFormalMatureEvidencePair(referenceContractVersion, input.labelerVersion)) {
+    throw new Error(`strategy_relabel_incompatible_contract_pair:${referenceContractVersion}:${input.labelerVersion}`)
+  }
+  if (!clean(input.evidenceArtifactId)) {
+    throw new Error('strategy_relabel_evidence_artifact_missing')
+  }
+
+  const symbolSet = new Set(expectedSymbols)
+  const strategyKeys = new Set<string>()
+  const matrixKeys = new Set<string>()
+  for (const row of input.matrix) {
+    const symbol = clean(row.symbol)
+    const strategyKey = `${row.strategy_id}|${row.strategy_version}`
+    const matrixKey = `${row.signal_date}|${symbol}|${row.producer_run_id}|${strategyKey}`
+    if (
+      !symbolSet.has(symbol)
+      || row.signal_date !== input.signalDate
+      || row.producer_run_id !== input.producerRunId
+      || row.labeler_version !== input.labelerVersion
+      || row.strategy_registry_checksum !== input.strategyRegistryChecksum
+      || matrixKeys.has(matrixKey)
+    ) {
+      throw new Error(`strategy_relabel_matrix_row_contract_mismatch:${matrixKey}`)
+    }
+    strategyKeys.add(strategyKey)
+    matrixKeys.add(matrixKey)
+  }
+  if (strategyKeys.size !== input.strategyCount) {
+    throw new Error(`strategy_relabel_strategy_count_mismatch:${strategyKeys.size}/${input.strategyCount}`)
+  }
+
+  const matrixPayload = [...input.matrix]
+    .sort((left, right) => (
+      `${left.signal_date}|${clean(left.symbol)}|${left.strategy_id}|${left.strategy_version}`
+        .localeCompare(`${right.signal_date}|${clean(right.symbol)}|${right.strategy_id}|${right.strategy_version}`)
+    ))
+    .map((row) => [
+      row.signal_date, clean(row.symbol), row.producer_run_id, row.strategy_id, row.strategy_version,
+      row.strategy_status, row.alpha_bucket, row.family_id, row.production_owner, row.strategy_hit,
+      row.pre_regime_setup_hit, row.regime_eligible, row.formal_veto_reason ?? null,
+      row.counterfactual_affinity, row.counterfactual_production_effect,
+      row.weak_label, row.affinity, row.affinity_version ?? null, row.match_strength, row.threshold_margin,
+      row.affinity_evidence_count, row.position_weight, row.challenger_affinity,
+      row.challenger_affinity_version ?? null, row.challenger_position_weight, row.overlap,
+      row.evaluable, row.evaluability_status, row.unavailable_reason ?? null,
+      row.labeler_version, row.strategy_registry_checksum,
+    ])
+  const payloadChecksum = await sha256Text(JSON.stringify({
+    schema: 'selection-evidence-relabel-payload-v1',
+    signalDate: input.signalDate,
+    producerRunId: input.producerRunId,
+    referenceCount: expectedSymbols.length,
+    strategyCount: input.strategyCount,
+    strategyRegistryChecksum: input.strategyRegistryChecksum,
+    labelerVersion: input.labelerVersion,
+    referenceContractVersion,
+    matrixVersion: STRATEGY_LABEL_MATRIX_VERSION,
+    evidenceArtifactId: input.evidenceArtifactId,
+    matrix: matrixPayload,
+  }))
+
+  type ExistingRun = {
+    status: string
+    signal_date: string
+    reference_candidate_count: number | string
+    strategy_count: number | string
+    expected_cell_count: number | string
+    persisted_cell_count: number | string
+    strategy_registry_checksum: string
+    labeler_version: string
+    reference_contract_version: string
+    evidence_artifact_id: string | null
+    payload_checksum: string | null
+    promotion_attempt_id: string | null
+    updated_at: string | null
+  }
+  const readRun = () => db.prepare(`
+    SELECT status, signal_date, reference_candidate_count, strategy_count, expected_cell_count,
+           persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version,
+           evidence_artifact_id, payload_checksum, promotion_attempt_id, updated_at
+      FROM strategy_label_matrix_runs_v4
+     WHERE producer_run_id = ?
+  `).bind(input.producerRunId).first<ExistingRun>()
+
+  const existing = await readRun()
+  if (
+    !existing
+    || existing.status !== 'ready'
+    || clean(existing.signal_date) !== input.signalDate
+    || Number(existing.reference_candidate_count) !== expectedSymbols.length
+    || Number(existing.strategy_count) !== input.strategyCount
+    || Number(existing.expected_cell_count) !== expectedCells
+    || Number(existing.persisted_cell_count) !== expectedCells
+    || clean(existing.strategy_registry_checksum) !== input.strategyRegistryChecksum
+    || clean(existing.reference_contract_version) !== referenceContractVersion
+    || clean(existing.evidence_artifact_id) !== input.evidenceArtifactId
+  ) {
+    throw new Error(`strategy_relabel_ready_run_mismatch:${input.signalDate}:${input.producerRunId}`)
+  }
+  const previousUpdatedAt = existing.updated_at ?? null
+  if (clean(existing.labeler_version) === input.labelerVersion && clean(existing.payload_checksum) === payloadChecksum) {
+    return {
+      referenceRows: expectedSymbols.length,
+      matrixRows: expectedCells,
+      payloadChecksum,
+      previousUpdatedAt,
+      updatedAt: previousUpdatedAt,
+      idempotentNoop: true,
+    }
+  }
+  if (clean(existing.labeler_version) !== input.expectedCurrentLabelerVersion) {
+    throw new Error(
+      `strategy_relabel_labeler_conflict:${input.signalDate}:expected=${input.expectedCurrentLabelerVersion}:actual=${clean(existing.labeler_version)}`,
+    )
+  }
+
+  const attemptId = paperExecutionUUID()
+  const acquisition = await db.prepare(`
+    INSERT INTO selection_evidence_staging_runs_v1 (
+      producer_run_id, attempt_id, signal_date, status,
+      expected_reference_count, expected_strategy_count, expected_cell_count,
+      staged_reference_count, staged_cell_count, strategy_registry_checksum,
+      labeler_version, reference_contract_version, evidence_artifact_id, payload_checksum
+    )
+    SELECT ?, ?, ?, 'writing', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
+     WHERE EXISTS (
+       SELECT 1 FROM strategy_label_matrix_runs_v4 ready
+        WHERE ready.producer_run_id=? AND ready.signal_date=?
+          AND ready.status='ready' AND ready.labeler_version=?
+     )
+    ON CONFLICT(producer_run_id) DO UPDATE SET
+      attempt_id=excluded.attempt_id,
+      signal_date=excluded.signal_date,
+      status='writing',
+      expected_reference_count=excluded.expected_reference_count,
+      expected_strategy_count=excluded.expected_strategy_count,
+      expected_cell_count=excluded.expected_cell_count,
+      staged_reference_count=excluded.staged_reference_count,
+      staged_cell_count=0,
+      strategy_registry_checksum=excluded.strategy_registry_checksum,
+      labeler_version=excluded.labeler_version,
+      reference_contract_version=excluded.reference_contract_version,
+      evidence_artifact_id=excluded.evidence_artifact_id,
+      payload_checksum=excluded.payload_checksum,
+      error_code=NULL,
+      created_at=CURRENT_TIMESTAMP,
+      updated_at=CURRENT_TIMESTAMP
+    WHERE EXISTS (
+      SELECT 1 FROM strategy_label_matrix_runs_v4 ready
+       WHERE ready.producer_run_id=excluded.producer_run_id
+         AND ready.signal_date=excluded.signal_date
+         AND ready.status='ready'
+         AND ready.labeler_version=?
+    ) AND (
+      selection_evidence_staging_runs_v1.status IN ('failed', 'promoted')
+      OR (
+        selection_evidence_staging_runs_v1.status IN ('writing', 'validated')
+        AND selection_evidence_staging_runs_v1.updated_at < datetime('now', '-30 minutes')
+      )
+    )
+  `).bind(
+    input.producerRunId,
+    attemptId,
+    input.signalDate,
+    expectedSymbols.length,
+    input.strategyCount,
+    expectedCells,
+    expectedSymbols.length,
+    input.strategyRegistryChecksum,
+    input.labelerVersion,
+    referenceContractVersion,
+    input.evidenceArtifactId,
+    payloadChecksum,
+    input.producerRunId,
+    input.signalDate,
+    input.expectedCurrentLabelerVersion,
+    input.expectedCurrentLabelerVersion,
+  ).run()
+  if (Number(acquisition.meta?.changes ?? 0) !== 1) {
+    throw new Error(`strategy_relabel_writer_busy:${input.producerRunId}`)
+  }
+
+  await db.prepare(`
+    DELETE FROM strategy_label_matrix_staging_v4
+     WHERE producer_run_id=? AND attempt_id<>?
+       AND EXISTS (
+         SELECT 1 FROM selection_evidence_staging_runs_v1 owner
+          WHERE owner.producer_run_id=? AND owner.attempt_id=? AND owner.status='writing'
+       )
+  `).bind(input.producerRunId, attemptId, input.producerRunId, attemptId).run()
+
+  const heartbeatWriter = async (): Promise<void> => {
+    const heartbeat = await db.prepare(`
+      UPDATE selection_evidence_staging_runs_v1
+         SET updated_at=CURRENT_TIMESTAMP
+       WHERE producer_run_id=? AND attempt_id=? AND status='writing'
+    `).bind(input.producerRunId, attemptId).run()
+    if (Number(heartbeat.meta?.changes ?? 0) !== 1) {
+      throw new Error(`strategy_relabel_writer_fenced:${input.producerRunId}:${attemptId}`)
+    }
+  }
+
+  try {
+    const matrixJsonChunkSize = 1000
+    for (let offset = 0; offset < input.matrix.length; offset += matrixJsonChunkSize) {
+      const payload = JSON.stringify(input.matrix.slice(offset, offset + matrixJsonChunkSize))
+      await db.prepare(`
+        INSERT INTO strategy_label_matrix_staging_v4 (
+          attempt_id, signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+          strategy_status, alpha_bucket, family_id, production_owner,
+          strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+          counterfactual_affinity, counterfactual_production_effect,
+          weak_label, affinity, affinity_version, match_strength,
+          threshold_margin, affinity_evidence_count, position_weight,
+          challenger_affinity, challenger_affinity_version, challenger_position_weight, overlap,
+          evaluable, evaluability_status, unavailable_reason, label_reason, labeler_version,
+          strategy_registry_checksum, reference_contract_version
+        )
+        SELECT
+          ?, json_extract(value, '$.signal_date'), json_extract(value, '$.symbol'),
+          json_extract(value, '$.producer_run_id'), json_extract(value, '$.strategy_id'),
+          json_extract(value, '$.strategy_version'), json_extract(value, '$.strategy_status'),
+          json_extract(value, '$.alpha_bucket'), json_extract(value, '$.family_id'),
+          json_extract(value, '$.production_owner'), json_extract(value, '$.strategy_hit'),
+          json_extract(value, '$.pre_regime_setup_hit'), json_extract(value, '$.regime_eligible'),
+          json_extract(value, '$.formal_veto_reason'), json_extract(value, '$.counterfactual_affinity'),
+          json_extract(value, '$.counterfactual_production_effect'),
+          json_extract(value, '$.weak_label'), json_extract(value, '$.affinity'),
+          json_extract(value, '$.affinity_version'), json_extract(value, '$.match_strength'),
+          json_extract(value, '$.threshold_margin'), json_extract(value, '$.affinity_evidence_count'),
+          json_extract(value, '$.position_weight'), json_extract(value, '$.challenger_affinity'),
+          json_extract(value, '$.challenger_affinity_version'), json_extract(value, '$.challenger_position_weight'),
+          json_extract(value, '$.overlap'), json_extract(value, '$.evaluable'),
+          json_extract(value, '$.evaluability_status'), json_extract(value, '$.unavailable_reason'),
+          NULL, json_extract(value, '$.labeler_version'),
+          json_extract(value, '$.strategy_registry_checksum'), ?
+          FROM json_each(?)
+      `).bind(attemptId, referenceContractVersion, payload).run()
+      await heartbeatWriter()
+    }
+
+    const staged = await db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4
+          WHERE attempt_id=?) matrix_rows,
+        (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4
+          WHERE attempt_id=? AND signal_date=? AND producer_run_id=?
+            AND labeler_version=? AND strategy_registry_checksum=?
+            AND reference_contract_version=?) matrix_contract_rows
+    `).bind(
+      attemptId,
+      attemptId, input.signalDate, input.producerRunId, input.labelerVersion,
+      input.strategyRegistryChecksum, referenceContractVersion,
+    ).first<{ matrix_rows: number | string; matrix_contract_rows: number | string }>()
+    const matrixRows = Number(staged?.matrix_rows ?? 0)
+    const matrixContractRows = Number(staged?.matrix_contract_rows ?? 0)
+    if (matrixRows !== expectedCells || matrixContractRows !== expectedCells) {
+      throw new Error(
+        `strategy_relabel_staging_coverage_mismatch:matrix=${matrixRows}/${expectedCells}:contract=${matrixContractRows}/${expectedCells}`,
+      )
+    }
+
+    await db.prepare(`
+      UPDATE selection_evidence_staging_runs_v1
+         SET status='validated', staged_reference_count=?, staged_cell_count=?,
+             error_code=NULL, updated_at=CURRENT_TIMESTAMP
+       WHERE producer_run_id=? AND attempt_id=? AND status='writing' AND payload_checksum=?
+    `).bind(expectedSymbols.length, matrixRows, input.producerRunId, attemptId, payloadChecksum).run()
+
+    const validatedAttempt = `
+      SELECT 1
+        FROM selection_evidence_staging_runs_v1 s
+       WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated'
+         AND s.payload_checksum=?
+         AND s.staged_reference_count=s.expected_reference_count
+         AND s.staged_cell_count=s.expected_cell_count
+         AND EXISTS (
+           SELECT 1 FROM strategy_label_matrix_runs_v4 ready
+            WHERE ready.producer_run_id=s.producer_run_id
+              AND ready.signal_date=s.signal_date
+              AND ready.status='ready'
+              AND ready.labeler_version=?
+         )
+    `
+    const challengerAffinityVersion = clean(input.challengerAffinityVersion) || null
+    await db.batch([
+      db.prepare(`
+        DELETE FROM strategy_label_matrix_v4
+         WHERE signal_date=? AND producer_run_id=? AND EXISTS (${validatedAttempt})
+      `).bind(
+        input.signalDate, input.producerRunId,
+        input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
+      ),
+      db.prepare(`
+        INSERT INTO strategy_label_matrix_v4 (
+          signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+          strategy_status, alpha_bucket, family_id, production_owner,
+          strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+          counterfactual_affinity, counterfactual_production_effect,
+          weak_label, affinity, affinity_version, match_strength,
+          threshold_margin, affinity_evidence_count, position_weight,
+          challenger_affinity, challenger_affinity_version, challenger_position_weight, overlap,
+          evaluable, evaluability_status, unavailable_reason, label_reason, labeler_version,
+          strategy_registry_checksum, reference_contract_version
+        )
+        SELECT
+          st.signal_date, st.symbol, st.producer_run_id, st.strategy_id, st.strategy_version,
+          st.strategy_status, st.alpha_bucket, st.family_id, st.production_owner,
+          st.strategy_hit, st.pre_regime_setup_hit, st.regime_eligible, st.formal_veto_reason,
+          st.counterfactual_affinity, st.counterfactual_production_effect,
+          st.weak_label, st.affinity, st.affinity_version, st.match_strength,
+          st.threshold_margin, st.affinity_evidence_count, st.position_weight,
+          st.challenger_affinity, st.challenger_affinity_version, st.challenger_position_weight, st.overlap,
+          st.evaluable, st.evaluability_status, st.unavailable_reason, st.label_reason, st.labeler_version,
+          st.strategy_registry_checksum, st.reference_contract_version
+          FROM strategy_label_matrix_staging_v4 st
+          JOIN selection_evidence_staging_runs_v1 s
+            ON s.producer_run_id=st.producer_run_id AND s.attempt_id=st.attempt_id
+         WHERE st.attempt_id=? AND s.status='validated' AND s.payload_checksum=?
+           AND s.staged_reference_count=s.expected_reference_count
+           AND s.staged_cell_count=s.expected_cell_count
+           AND EXISTS (
+             SELECT 1 FROM strategy_label_matrix_runs_v4 ready
+              WHERE ready.producer_run_id=s.producer_run_id
+                AND ready.signal_date=s.signal_date
+                AND ready.status='ready'
+                AND ready.labeler_version=?
+           )
+      `).bind(attemptId, payloadChecksum, input.expectedCurrentLabelerVersion),
+      db.prepare(`
+        UPDATE selection_reference_snapshots_v1
+           SET strategy_labeler_version=?,
+               strategy_challenger_affinity_version=COALESCE(?, strategy_challenger_affinity_version)
+         WHERE signal_date=? AND producer_run_id=? AND EXISTS (${validatedAttempt})
+      `).bind(
+        input.labelerVersion, challengerAffinityVersion,
+        input.signalDate, input.producerRunId,
+        input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
+      ),
+      db.prepare(`
+        UPDATE strategy_label_matrix_runs_v4
+           SET labeler_version=?,
+               payload_checksum=?,
+               promotion_attempt_id=?,
+               error_code=NULL,
+               updated_at=CASE
+                 WHEN julianday(CURRENT_TIMESTAMP) > julianday(updated_at) THEN CURRENT_TIMESTAMP
+                 ELSE datetime(updated_at, '+1 second')
+               END
+         WHERE producer_run_id=? AND signal_date=? AND status='ready'
+           AND labeler_version=?
+           AND EXISTS (${validatedAttempt})
+      `).bind(
+        input.labelerVersion, payloadChecksum, attemptId,
+        input.producerRunId, input.signalDate, input.expectedCurrentLabelerVersion,
+        input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
+      ),
+      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      ),
+      db.prepare(`
+        UPDATE selection_evidence_staging_runs_v1 AS s
+           SET status='promoted', updated_at=CURRENT_TIMESTAMP
+         WHERE producer_run_id=? AND attempt_id=? AND status='validated' AND payload_checksum=?
+           AND EXISTS (
+             SELECT 1 FROM strategy_label_matrix_runs_v4 ready
+              WHERE ready.producer_run_id=s.producer_run_id AND ready.status='ready'
+                AND ready.promotion_attempt_id=? AND ready.payload_checksum=?
+                AND ready.labeler_version=?
+           )
+      `).bind(input.producerRunId, attemptId, payloadChecksum, attemptId, payloadChecksum, input.labelerVersion),
+      db.prepare(`
+        DELETE FROM strategy_label_matrix_staging_v4
+         WHERE attempt_id=? AND EXISTS (
+           SELECT 1 FROM selection_evidence_staging_runs_v1 owner
+            WHERE owner.producer_run_id=? AND owner.attempt_id=? AND owner.status='promoted'
+         )
+      `).bind(attemptId, input.producerRunId, attemptId),
+    ])
+
+    const cutoverReceipt = await db.prepare(`
+      SELECT status, payload_checksum
+        FROM selection_evidence_staging_runs_v1
+       WHERE producer_run_id=? AND attempt_id=?
+    `).bind(input.producerRunId, attemptId).first<{ status: string; payload_checksum: string | null }>()
+    if (cutoverReceipt?.status !== 'promoted' || clean(cutoverReceipt.payload_checksum) !== payloadChecksum) {
+      throw new Error(`strategy_relabel_writer_fenced:${input.producerRunId}:${attemptId}`)
+    }
+
+    const expectedStrategies = JSON.stringify([...new Map(input.matrix.map((row) => [
+      `${row.strategy_id}|${row.strategy_version}`,
+      { strategy_id: row.strategy_id, strategy_version: row.strategy_version },
+    ])).values()])
+    const [afterRun, matrixCoverage, refCount] = await Promise.all([
+      readRun(),
+      db.prepare(STRATEGY_READY_MATRIX_COVERAGE_SQL).bind(
+        JSON.stringify(expectedSymbols),
+        expectedStrategies,
+        input.signalDate,
+        input.labelerVersion,
+        input.strategyRegistryChecksum,
+        referenceContractVersion,
+        input.signalDate,
+        input.producerRunId,
+      ).first<{
+        row_count: number
+        reference_identity_count: number
+        strategy_identity_count: number
+        contract_count: number
+      }>(),
+      db.prepare(`
+        SELECT COUNT(*) AS contract_count
+          FROM selection_reference_snapshots_v1
+         WHERE signal_date=? AND producer_run_id=? AND hard_gate_passed=1
+           AND strategy_labeler_version=? AND strategy_registry_checksum=?
+           AND feature_contract_version=?
+      `).bind(
+        input.signalDate, input.producerRunId, input.labelerVersion,
+        input.strategyRegistryChecksum, referenceContractVersion,
+      ).first<{ contract_count: number }>(),
+    ])
+    if (
+      afterRun?.status !== 'ready'
+      || clean(afterRun.labeler_version) !== input.labelerVersion
+      || clean(afterRun.payload_checksum) !== payloadChecksum
+      || Number(matrixCoverage?.row_count ?? 0) !== expectedCells
+      || Number(matrixCoverage?.reference_identity_count ?? 0) !== expectedCells
+      || Number(matrixCoverage?.strategy_identity_count ?? 0) !== expectedCells
+      || Number(matrixCoverage?.contract_count ?? 0) !== expectedCells
+      || Number(refCount?.contract_count ?? 0) !== expectedSymbols.length
+    ) {
+      throw new Error(
+        `strategy_relabel_readback_mismatch:${input.signalDate}:${matrixCoverage?.contract_count ?? 0}/${expectedCells}:refs=${refCount?.contract_count ?? 0}/${expectedSymbols.length}`,
+      )
+    }
+    return {
+      referenceRows: expectedSymbols.length,
+      matrixRows: expectedCells,
+      payloadChecksum,
+      previousUpdatedAt,
+      updatedAt: afterRun.updated_at ?? null,
+      idempotentNoop: false,
+    }
   } catch (error) {
     await db.prepare(`
       UPDATE selection_evidence_staging_runs_v1

@@ -386,14 +386,14 @@ test('marked inspections pause adaptively; a full rescan keeps the 10 s pause', 
 
 test('finalize progress records each stage start and finish beside the unchanged done strings', () => {
   const progress = emptyIndicatorFinalizeProgress('2026-12-04T14:00:00.000Z')
-  markIndicatorFinalizeStageStarted(progress, 'marginal_edge', '2026-12-04T14:10:00.000Z')
-  assert.deepEqual(progress.current, { stage: 'marginal_edge', started_at: '2026-12-04T14:10:00.000Z' })
+  markIndicatorFinalizeStageStarted(progress, 'reward_ledger', '2026-12-04T14:10:00.000Z')
+  assert.deepEqual(progress.current, { stage: 'reward_ledger', started_at: '2026-12-04T14:10:00.000Z' })
   assert.equal(progress.mature_started_at, '2026-12-04T14:10:00.000Z')
-  assert.deepEqual(progress.stage_times?.marginal_edge, { started_at: '2026-12-04T14:10:00.000Z', finished_at: null })
-  markIndicatorFinalizeStageFinished(progress, 'marginal_edge', 'edge=shadow:eligible=3:dates=85', '2026-12-04T14:14:00.000Z')
-  assert.equal(progress.done.marginal_edge, 'edge=shadow:eligible=3:dates=85', 'done stays a plain summary string')
+  assert.deepEqual(progress.stage_times?.reward_ledger, { started_at: '2026-12-04T14:10:00.000Z', finished_at: null })
+  markIndicatorFinalizeStageFinished(progress, 'reward_ledger', 'reward_source=100 reward_rows=100', '2026-12-04T14:14:00.000Z')
+  assert.equal(progress.done.reward_ledger, 'reward_source=100 reward_rows=100', 'done stays a plain summary string')
   assert.equal(progress.current, null)
-  assert.deepEqual(progress.stage_times?.marginal_edge,
+  assert.deepEqual(progress.stage_times?.reward_ledger,
     { started_at: '2026-12-04T14:10:00.000Z', finished_at: '2026-12-04T14:14:00.000Z' })
 
   // Round trip through KV JSON; malformed entries are dropped.
@@ -410,22 +410,22 @@ test('finalize progress records each stage start and finish beside the unchanged
   // Merge keeps the later run of a stage, and the finished entry of the same run.
   const stored = { ...emptyIndicatorFinalizeProgress('a'), stage_times: {
     pre: { started_at: '2026-12-04T14:00:00.000Z', finished_at: '2026-12-04T14:05:00.000Z' },
-    marginal_edge: { started_at: '2026-12-04T14:10:00.000Z', finished_at: null },
+    canonical_selection_labels: { started_at: '2026-12-04T14:10:00.000Z', finished_at: null },
   } }
   const carried = { ...emptyIndicatorFinalizeProgress('b'), stage_times: {
     pre: { started_at: '2026-12-04T14:00:00.000Z', finished_at: null },
-    marginal_edge: { started_at: '2026-12-04T14:10:00.000Z', finished_at: '2026-12-04T14:14:00.000Z' },
+    canonical_selection_labels: { started_at: '2026-12-04T14:10:00.000Z', finished_at: '2026-12-04T14:14:00.000Z' },
     reward_ledger: { started_at: '2026-12-04T14:15:00.000Z', finished_at: null },
   } }
   assert.deepEqual(mergeIndicatorFinalizeProgress(stored, carried).stage_times, {
     pre: { started_at: '2026-12-04T14:00:00.000Z', finished_at: '2026-12-04T14:05:00.000Z' },
-    marginal_edge: { started_at: '2026-12-04T14:10:00.000Z', finished_at: '2026-12-04T14:14:00.000Z' },
+    canonical_selection_labels: { started_at: '2026-12-04T14:10:00.000Z', finished_at: '2026-12-04T14:14:00.000Z' },
     reward_ledger: { started_at: '2026-12-04T14:15:00.000Z', finished_at: null },
   })
   const retried = { ...emptyIndicatorFinalizeProgress('c'), stage_times: {
-    marginal_edge: { started_at: '2026-12-04T14:30:00.000Z', finished_at: null },
+    canonical_selection_labels: { started_at: '2026-12-04T14:30:00.000Z', finished_at: null },
   } }
-  assert.deepEqual(mergeIndicatorFinalizeProgress(stored, retried).stage_times?.marginal_edge,
+  assert.deepEqual(mergeIndicatorFinalizeProgress(stored, retried).stage_times?.canonical_selection_labels,
     { started_at: '2026-12-04T14:30:00.000Z', finished_at: null }, 'a retry is the latest run')
 })
 

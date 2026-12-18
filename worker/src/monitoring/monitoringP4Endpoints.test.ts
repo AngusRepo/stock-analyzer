@@ -6,7 +6,7 @@ import { MONTHLY_JOB_ID, nextFirstWeekdayRun, rosterSelection, selectionCandidat
 import selectionFixture from './r33RosterSelection.fixture.json'
 import schedulerManifest from '../../../infra/gcp-scheduler-jobs.json'
 import { latestArmStatistics } from './opb'
-import { parseKvDriftSummary } from './schedulerTickets'
+import { kvDriftReport, parseKvDriftSummary } from './schedulerTickets'
 import type { ExecutedQuery } from './readOnlyD1'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
 
@@ -450,7 +450,31 @@ test('/v1/kv-drift: latest ticket per date, digest prefixes dropped', async () =
 
 test('parseKvDriftSummary: a failed manifest fetch has no key verdicts', () => {
   assert.deepEqual(parseKvDriftSummary('kv_config_manifest_unavailable:503').keys, [])
+  // board#736 ③b: the risk_config ownership segment.
+  const own = 'kv_config_drift trading:config=match:0bf52c5366e7 trading:risk_config=match:b1f9c64776dd | stored_risk_v2_drift since=2026-10-11 checked=1 skipped_pre_v2=29 failed=0 policy_changed=0'
+  assert.equal(parseKvDriftSummary(own).risk_config_ownership, null)
+  assert.equal(parseKvDriftSummary(own + ' | risk_config_ownership ok').risk_config_ownership, 'ok')
+  assert.equal(parseKvDriftSummary('Error: ' + own + ' | risk_config_ownership failed config_fields_from_default=[] repair_reasons=["missing_portfolio.storedRiskV2"] | failed_checks=risk_config_ownership').risk_config_ownership, 'failed')
   assert.equal(parseKvDriftSummary('x | stored_risk_v2_drift_error boom').stored_risk_v2, 'error')
+})
+
+test('kvDriftReport: a failed or errored risk_config ownership audit is drift even when every key matches', async () => {
+  // board#736 ③b (review M5): the drift flag of /v1/kv-drift covers the ownership segment.
+  const kvPart = 'kv_config_drift trading:config=match:0bf52c5366e7 trading:risk_config=match:b1f9c64776dd | stored_risk_v2_drift since=2026-10-11 checked=1 skipped_pre_v2=29 failed=0 policy_changed=0'
+  const tickets = [
+    { business_date: '2026-12-16', status: 'success', last_summary: kvPart + ' | risk_config_ownership ok', last_error: null },
+    { business_date: '2026-12-15', status: 'error', last_summary: null,
+      last_error: 'Error: ' + kvPart + ' | risk_config_ownership failed config_fields_from_default=[] repair_reasons=["missing_portfolio.storedRiskV2"] | failed_checks=risk_config_ownership' },
+    { business_date: '2026-12-14', status: 'error', last_summary: null,
+      last_error: 'Error: ' + kvPart + ' | risk_config_ownership_error boom | failed_checks=risk_config_ownership' },
+  ].map((row, index) => ({ ticket_id: `t${index}`, completed_at: null, updated_at: `${row.business_date}T14:00:00Z`, ...row }))
+  const env: any = { OPS_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: tickets }) }) }) } }
+  const report = await kvDriftReport(env, Date.parse('2026-12-16T06:00:00Z'))
+  assert.deepEqual(report.rows.map((row: any) => [row.business_date, row.drifted_keys, row.stored_risk_v2, row.risk_config_ownership, row.drift]), [
+    ['2026-12-16', '', 'match', 'ok', false],
+    ['2026-12-15', '', 'match', 'failed', true],
+    ['2026-12-14', '', 'match', 'failed', true],
+  ])
 })
 
 test('every p4 query is read-only and EXPLAINs without a table SCAN or temp B-tree', async () => {

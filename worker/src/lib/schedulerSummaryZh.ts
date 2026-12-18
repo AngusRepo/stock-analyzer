@@ -587,7 +587,7 @@ const FORMATTERS: Record<string, Formatter> = {
     let storedBad = Boolean(stored?.[1])
     if (stored?.[1]) storedPart = '已存風控 v2 漂移檢查失敗'
     else if (stored) {
-      const s = parse(stored[2])
+      const s = parse(stored[2].split(' | ')[0])
       // failed>0 時 task 會 throw 記成 error（adminTriggerWorkerDomainTasks），標題不能講完成
       storedBad = Number(s.map.get('failed') ?? 0) > 0
       storedPart = clause(
@@ -597,7 +597,11 @@ const FORMATTERS: Record<string, Formatter> = {
         s.map.has('skipped_pre_v2') && `略過 v2 前 ${n(s.map.get('skipped_pre_v2'))} 筆`,
       )
     }
-    return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
+    // board#736 ③b: risk_config 欄位歸屬檢查（packet config_fields_from_default 非空、KV-owned 欄位缺或無效）
+    const ownership = /risk_config_ownership(_error| failed| ok)/.exec(p.raw)
+    const ownershipBad = Boolean(ownership && ownership[1] !== ' ok')
+    const ownershipPart = ownership ? ownershipBad ? '風控設定欄位歸屬檢查失敗（有欄位取自程式預設或 KV 缺欄位）' : '風控設定欄位皆由 KV 提供' : undefined
+    return join(bad.length ? 'KV 設定比對發現漂移' : storedBad || ownershipBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart, ownershipPart)
   },
 
   'paper-or-range-audit': (p) => {
@@ -663,22 +667,20 @@ const FORMATTERS: Record<string, Formatter> = {
     )
   },
 
-  'debate-memory-retention': (p) => {
-    if (!p.map.has('deleted') || !p.map.has('rows_read')) return undefined
-    const retention = `辯論記憶保留期清理：讀取 ${n(p.map.get('rows_read'))} 筆、刪除 ${n(p.map.get('deleted'))} 筆`
+  'twse-holiday-sync': (p) => {
     const sync = p.map.get('holiday_sync')
-    if (!sync) return retention
+    if (!sync) return undefined
     const status: Record<string, string> = { ok: '正常', invalid: '驗證失敗', unavailable: '未取得', error: '錯誤' }
+    const whole: Record<string, string> = { timeout: '逾時', error: '錯誤', 'skipped:no_kv': '略過（無 KV）' }
     const years = sync.split(',').map((part) => {
       const m = /^(\d{4}):(\w+)(?:\+(\d+))?$/.exec(part)
-      const whole: Record<string, string> = { timeout: '逾時', error: '錯誤', 'skipped:no_kv': '略過（無 KV）' }
       return m ? `${m[1]} ${status[m[2]] ?? m[2]}${m[3] && m[3] !== '0' ? `（新增 ${m[3]} 個）` : ''}` : whole[part] ?? part
     })
-    return join(retention, clause(
+    return clause(
       `假日 KV 同步：${years.join('、')}`,
       p.map.has('holiday_sync_dropped') && `TWSE 移除 ${p.map.get('holiday_sync_dropped')}（已告警，key 保留）`,
       p.map.has('holiday_sync_write_failed') && `寫入失敗 ${n(p.map.get('holiday_sync_write_failed'))} 個`,
-    ))
+    )
   },
 
   'artifact-reconcile': (p) => {
@@ -1047,7 +1049,7 @@ function jsonTail<T = Record<string, any>>(raw: string, prefix: RegExp): T | und
 const TASK_ZH: Record<string, string> = {
   'audit-json-retention': '稽核 JSON 清理', 'artifact-reconcile': 'Artifact 對帳', 's12-replay-lifecycle': 'S12 重播生命週期',
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
-  'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'debate-memory-retention': '辯論記憶保留期清理',
+  'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
@@ -1058,7 +1060,7 @@ const TASK_ZH: Record<string, string> = {
   'pit-residual-funnel-enrichment': 'PIT 殘差漏斗補充', 'pit-residual-funnel-recovery': 'PIT 殘差漏斗補救', 'verify-v2': '預測驗證',
   'strategy-learning': '策略學習', 'linucb-reward-ledger': 'LinUCB 回饋帳本', adapt: '自適應參數更新', 'daily-report': '每日報告',
   'paper-active-postmarket': '模擬盤盤後評估', 'obsidian-sync': 'Obsidian 同步', 'meta-learning-shadow': '元學習影子',
-  'paper-intraday-cache-clear': '盤中價格快取清除', 'model-ic-rolling': '滾動 IC', 'price-horizon-projection': '價格期間標籤',
+  'paper-intraday-cache-clear': '盤中價格快取清除', 'model-ic-rolling': '滾動 IC', 'signal-strength-buckets': '訊號強度分段', 'price-horizon-projection': '價格期間標籤',
   'strategy-multi-horizon-outcomes': '策略多期間結果', 'strategy-evidence-current': '策略現行證據',
 }
 const taskZh = (id: string | undefined) => (id ? TASK_ZH[id] : undefined) ?? '其他工作'

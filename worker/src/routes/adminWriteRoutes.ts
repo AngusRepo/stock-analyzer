@@ -1327,3 +1327,316 @@ adminWriteRoutes.post('/api/admin/entry-model-v2/replay', async (c) => {
       : 'Entry Model V2 replay report persisted; promotion gate remains evidence-only until explicit production approval.',
   })
 })
+
+adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  type Body = {
+    signal_dates?: unknown
+    signal_date?: unknown
+    dry_run?: boolean
+    mode?: 'relabel' | 'restore'
+    restore_payload?: import('../lib/strategyNeutralRelabel').NeutralRelabelRestorePayload
+    restore_r2_key?: string
+  }
+  const body = await c.req.json<Body>().catch(() => ({} as Body))
+  const mode = body.mode ?? 'relabel'
+  if (mode !== 'relabel' && mode !== 'restore') {
+    return c.json({ success: false, error: `invalid mode: ${String(mode)}; expected 'relabel' or 'restore'` }, 400)
+  }
+
+  const rawDates = Array.isArray(body.signal_dates)
+    ? body.signal_dates
+    : typeof body.signal_date === 'string' && body.signal_date.trim()
+      ? [body.signal_date]
+      : []
+  const signalDates = [...new Set(rawDates.map((item) => String(item ?? '').trim()).filter(Boolean))]
+  if (!signalDates.length) {
+    return c.json({ success: false, error: 'signal_dates must be a non-empty array of YYYY-MM-DD dates (max 5)' }, 400)
+  }
+  if (signalDates.length > 5) {
+    return c.json({
+      success: false,
+      error: `signal_dates exceeds max 5 per request (received ${signalDates.length})`,
+    }, 400)
+  }
+  if (signalDates.some((date) => !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
+    return c.json({ success: false, error: 'every entry in signal_dates must match YYYY-MM-DD' }, 400)
+  }
+  if (mode === 'restore' && signalDates.length !== 1) {
+    return c.json({ success: false, error: 'restore mode accepts exactly 1 signal_date per request' }, 400)
+  }
+
+  const dryRun = body.dry_run !== false
+  if (!dryRun && c.req.header('X-Confirm-Strategy-Learning') !== 'true') {
+    return c.json({
+      error: 'Strategy neutral-sentiment relabel/restore requires header X-Confirm-Strategy-Learning: true',
+      hint: 'Run dry_run first. Non-dry-run mutates learning strategy_label_matrix_v4, selection_reference_snapshots_v1 labeler, and 0193 strategy_decision_log.',
+    }, 400)
+  }
+
+  const {
+    isLearningWriteFreezeWindowTw,
+    isNeutralRelabelBelowFloorReport,
+    runStrategyNeutralRelabelForDate,
+    runStrategyNeutralRestoreForDate,
+  } = await import('../lib/strategyNeutralRelabel')
+
+  if (!dryRun) {
+    const testNowMs = Number((c.env as unknown as Record<string, unknown>).__TEST_NOW_MS)
+    const now = Number.isFinite(testNowMs) ? new Date(testNowMs) : new Date()
+    const freeze = isLearningWriteFreezeWindowTw(now)
+    if (freeze.frozen) {
+      return c.json({
+        success: false,
+        error: 'learning_write_freeze_window',
+        tw_time: freeze.twTime,
+        window: 'TW 01:00-07:00',
+        hint: 'Non-dry-run neutral-sentiment relabel/restore is blocked during TW 01:00-07:00 to avoid colliding with scheduled learning batch writes (v5 rebuild / retention drain).',
+      }, 409)
+    }
+  }
+
+  if (mode === 'restore') {
+    const signalDate = signalDates[0]
+    if (dryRun) {
+      const report = await runStrategyNeutralRestoreForDate(c.env, {
+        signalDate,
+        dryRun: true,
+        restorePayload: body.restore_payload,
+        restoreR2Key: body.restore_r2_key,
+      })
+      return c.json({
+        success: report.ok,
+        mode: 'dry_run',
+        operation: 'restore',
+        signal_dates: signalDates,
+        day: report,
+        note: 'Preview only; no strategy evidence was mutated.',
+      }, report.ok ? 200 : 400)
+    }
+    const runId = `strategy-neutral-restore-${signalDate}-${Date.now().toString(36)}`
+    if (!body.restore_payload && typeof body.restore_r2_key === 'string' && body.restore_r2_key.trim()) {
+      await c.env.UPDATE_QUEUE.sendBatch([{
+        body: {
+          type: 'strategy_neutral_relabel' as const,
+          cursor: 0,
+          triggerTime: signalDate,
+          runId: `${runId}:${signalDate}`,
+          neutralRelabelMode: 'restore' as const,
+          neutralRelabelRestoreR2Key: body.restore_r2_key.trim(),
+        },
+      }])
+      return c.json({
+        success: true,
+        mode: 'queued',
+        operation: 'restore',
+        run_id: runId,
+        queued_dates: signalDates,
+        note: 'Restore job queued on durable owner (1 message = 1 day).',
+      }, 202)
+    }
+    const report = await runStrategyNeutralRestoreForDate(c.env, {
+      signalDate,
+      dryRun: false,
+      runId,
+      restorePayload: body.restore_payload,
+      restoreR2Key: body.restore_r2_key,
+    })
+    return c.json({
+      success: report.ok,
+      mode: 'restored',
+      operation: 'restore',
+      run_id: runId,
+      day: report,
+    }, report.ok ? 200 : 400)
+  }
+
+  if (dryRun) {
+    const days = []
+    for (const signalDate of signalDates) {
+      days.push(await runStrategyNeutralRelabelForDate(c.env, { signalDate, dryRun: true }))
+    }
+    const belowFloorDates = days
+      .filter((day) => isNeutralRelabelBelowFloorReport(day))
+      .map((day) => day.signal_date)
+    const totals = {
+      days: days.length,
+      ok_days: days.filter((day) => day.ok && !day.aborted).length,
+      below_floor_days: belowFloorDates.length,
+      aborted_days: days.filter((day) => (day.aborted || !day.ok) && !isNeutralRelabelBelowFloorReport(day)).length,
+      chunk_count: days.reduce((sum, day) => sum + day.chunk_count, 0),
+      r2_read_bytes: days.reduce((sum, day) => sum + day.r2_read_bytes, 0),
+      recomputed_cells: days.reduce((sum, day) => sum + day.recomputed_cells, 0),
+      s0193_newly_evaluable: days.reduce((sum, day) => sum + day.s0193_newly_evaluable, 0),
+      s0193_new_hits: days.reduce((sum, day) => sum + day.s0193_new_hits, 0),
+      other_strategy_diffs: days.reduce((sum, day) => sum + day.other_strategy_diffs, 0),
+      selected_symbols_changed: days.reduce((sum, day) => sum + day.selection_delta.selected_symbols_changed, 0),
+      estimated_write_rows: days.reduce((sum, day) => sum + day.estimated_write_rows.total, 0),
+    }
+    return c.json({
+      success: days.length > 0 && totals.aborted_days === 0 && totals.ok_days > 0,
+      mode: 'dry_run',
+      operation: 'relabel',
+      signal_dates: signalDates,
+      below_floor_dates: belowFloorDates,
+      totals,
+      days,
+      note: 'Preview only; no strategy evidence or evening-chain status was mutated.',
+    })
+  }
+
+  const runId = `strategy-neutral-relabel-${signalDates[0]}-${Date.now().toString(36)}`
+  await c.env.UPDATE_QUEUE.sendBatch(signalDates.map((signalDate) => ({
+    body: {
+      type: 'strategy_neutral_relabel' as const,
+      cursor: 0,
+      triggerTime: signalDate,
+      runId: `${runId}:${signalDate}`,
+      neutralRelabelMode: 'relabel' as const,
+    },
+  })))
+  return c.json({
+    success: true,
+    mode: 'queued',
+    operation: 'relabel',
+    run_id: runId,
+    queued_dates: signalDates,
+    note: 'Each signal_date was queued on the durable owner (1 message = 1 day); max 7 relabeled dates per night to stay within V5 drain budget.',
+  }, 202)
+})
+
+const ARTIFACT_DIGEST_PATH_RE = /^walk_forward\/w\d+\/hmm_detector\.joblib$/
+const ARTIFACT_DIGEST_GENERATION_RE = /^[0-9]+$/
+const ARTIFACT_DIGEST_SHA256_RE = /^[0-9a-f]{64}$/
+const ARTIFACT_DIGEST_ALLOWED_KINDS = new Set(['walk_forward_hmm'])
+const ARTIFACT_DIGEST_ALLOWED_REGISTERED_BY = new Set(['modal', 'controller', 'm1c'])
+
+adminWriteRoutes.get('/api/admin/artifact-digests', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  const artifactPath = String(c.req.query('path') ?? '').trim()
+  const generation = String(c.req.query('generation') ?? '').trim()
+  if (!ARTIFACT_DIGEST_PATH_RE.test(artifactPath) || !ARTIFACT_DIGEST_GENERATION_RE.test(generation)) {
+    return c.json({ error: 'invalid_artifact_digest_query' }, 400)
+  }
+
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  const row = await opsDb.prepare(
+    `SELECT sha256, artifact_kind, source_ref, registered_by, created_at
+     FROM artifact_expected_digests_v1
+     WHERE artifact_path = ? AND generation = ?`,
+  ).bind(artifactPath, generation).first<{
+    sha256: string
+    artifact_kind: string
+    source_ref: string
+    registered_by: string
+    created_at: string
+  }>()
+
+  if (!row) {
+    return c.json({ error: 'artifact_digest_not_found' }, 404)
+  }
+  return c.json({
+    sha256: row.sha256,
+    artifact_kind: row.artifact_kind,
+    source_ref: row.source_ref,
+    registered_by: row.registered_by,
+    created_at: row.created_at,
+  }, 200)
+})
+
+adminWriteRoutes.post('/api/admin/artifact-digests', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  let rawBody: unknown
+  try {
+    rawBody = await c.req.json()
+  } catch {
+    return c.json({ error: 'invalid_json_body' }, 400)
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return c.json({ error: 'invalid_request_body' }, 400)
+  }
+  const body = rawBody as Record<string, unknown>
+
+  const artifactPath = typeof body.artifact_path === 'string' ? body.artifact_path.trim() : ''
+  const generation = typeof body.generation === 'string' ? body.generation.trim() : ''
+  const sha256 = typeof body.sha256 === 'string' ? body.sha256.trim() : ''
+  const artifactKind = typeof body.artifact_kind === 'string' ? body.artifact_kind.trim() : ''
+  const sourceRef = typeof body.source_ref === 'string' ? body.source_ref.trim() : ''
+  const registeredBy = typeof body.registered_by === 'string' ? body.registered_by.trim() : ''
+
+  if (!ARTIFACT_DIGEST_PATH_RE.test(artifactPath)) {
+    return c.json({ error: 'invalid_artifact_path' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_GENERATION_RE.test(generation)) {
+    return c.json({ error: 'invalid_generation' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_SHA256_RE.test(sha256)) {
+    return c.json({ error: 'invalid_sha256' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_ALLOWED_KINDS.has(artifactKind)) {
+    return c.json({ error: 'invalid_artifact_kind' }, 400)
+  }
+  if (!sourceRef || sourceRef.length > 256) {
+    return c.json({ error: 'invalid_source_ref' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_ALLOWED_REGISTERED_BY.has(registeredBy)) {
+    return c.json({ error: 'invalid_registered_by' }, 400)
+  }
+
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  const inserted = await opsDb.prepare(
+    `INSERT OR IGNORE INTO artifact_expected_digests_v1
+       (artifact_path, generation, sha256, artifact_kind, source_ref, registered_by)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).bind(artifactPath, generation, sha256, artifactKind, sourceRef, registeredBy).run()
+
+  if (Number(inserted.meta?.changes ?? 0) > 0) {
+    return c.json({
+      status: 'created',
+      artifact_path: artifactPath,
+      generation,
+      sha256,
+      artifact_kind: artifactKind,
+      source_ref: sourceRef,
+      registered_by: registeredBy,
+    }, 201)
+  }
+
+  const existing = await opsDb.prepare(
+    `SELECT sha256, artifact_kind, source_ref, registered_by, created_at
+     FROM artifact_expected_digests_v1
+     WHERE artifact_path = ? AND generation = ?`,
+  ).bind(artifactPath, generation).first<{
+    sha256: string
+    artifact_kind: string
+    source_ref: string
+    registered_by: string
+    created_at: string
+  }>()
+
+  if (!existing) {
+    return c.json({ error: 'artifact_digest_persist_failed' }, 500)
+  }
+  if (existing.sha256 === sha256) {
+    return c.json({
+      status: 'exists',
+      artifact_path: artifactPath,
+      generation,
+      sha256: existing.sha256,
+      artifact_kind: existing.artifact_kind,
+      source_ref: existing.source_ref,
+      registered_by: existing.registered_by,
+    }, 200)
+  }
+  return c.json({
+    error: 'artifact_digest_conflict',
+    artifact_path: artifactPath,
+    generation,
+  }, 409)
+})

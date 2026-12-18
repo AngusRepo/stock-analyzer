@@ -421,6 +421,7 @@ def test_formal_happy_path_reads_manifest_auth_and_stages_policy_grants(tmp_path
     chain_file.write_text('[{"activation": {}}]\n', encoding='utf-8')
     formal_out = tmp_path / 'formal-out'
 
+    monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
     rc = repin_release.main(
         [
             'formal',
@@ -443,12 +444,14 @@ def test_formal_happy_path_reads_manifest_auth_and_stages_policy_grants(tmp_path
     # Auth passed to admission came verbatim from committed HEAD behavior manifest using --authorization=...
     assert f'--authorization={AUTH_TEXT}' in h.admission_argvs[0]
 
-    # Policy grant tool invoked from --source with NATIVE_PAPER_RUNNER pointing to admission bundle
+    # Policy grant tool invoked from --source with --admission-dir (no hand-set NATIVE_PAPER_RUNNER)
     assert len(h.policy_grant_calls) == 1
     grant_argv, grant_env = h.policy_grant_calls[0]
     assert grant_argv[1] == str((h.repo / 'tools' / 'activate_l4_policy.py').resolve())
     assert 'grant' in grant_argv
-    assert grant_env['NATIVE_PAPER_RUNNER'] == str((formal_out / 'admission' / 'native-paper.cjs').resolve())
+    idx = grant_argv.index('--admission-dir')
+    assert grant_argv[idx + 1] == str((formal_out / 'admission').resolve())
+    assert 'NATIVE_PAPER_RUNNER' not in grant_env
     staged_grants = json.loads((formal_out / 'admission' / 'policy-grants.json').read_text(encoding='utf-8'))
     assert len(staged_grants) == 1
     assert (formal_out / 'logs' / 'admission.log').is_file()

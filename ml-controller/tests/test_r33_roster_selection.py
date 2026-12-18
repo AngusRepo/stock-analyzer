@@ -15,7 +15,9 @@ from services.alpha_model_roster import R33_CANDIDATE_MODELS, R33_CHALLENGER_BAS
 FOLDS, DAYS_PER_FOLD, SYMBOLS = 4, 20, 40
 ROW_KEYS = {"model_name", "family", "is_challenger", "market_block", "passed_all_gates", "in_roster",
             "first_failed_gate", "failed_gates", "block_precheck",
-            "leakage", "signal", "tail_guard", "stepwise_removed"}
+            "leakage", "signal", "tail_guard", "stepwise_removed",
+            "family_pick", "family_pick_reason",
+            "dedup_kept", "dedup_reason", "dedup_max_rho", "dedup_matched_model"}
 SIGNAL_KEYS = {"passed", "reason", "mean_ic", "rw_p_adj", "rw_p_adj_threshold", "hac90_lower", "hac90_upper",
                "hac90_lower_threshold", "hac_t", "signal_days", "own_signal_days", "in_rw_family", "rw_family_size"}
 TAIL_KEYS = {"passed", "reason", "hac90_upper", "threshold", "days", "min_days", "folds"}

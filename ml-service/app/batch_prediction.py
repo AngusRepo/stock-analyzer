@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import os
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -848,10 +848,39 @@ def _apply_market_challenger_predictions(
                 _record_feature_error(ctx, f"{alias}: batch_contract_failed:{type(exc).__name__}: {exc}")
 
 
+_EXPECTED_UNIVERSE_SYMBOLS: ContextVar[tuple[str, ...] | None] = ContextVar(
+    "batch_prediction_expected_universe_symbols", default=None
+)
+
+
+def _resolve_variant_expected_universe(
+    views: dict | None,
+    pit_version: str | None,
+    explicit_expected: Sequence[str] | None,
+) -> list[str]:
+    """Resolve full-day universe strictly from external truth (sealed prep view / caller), never contexts."""
+    ext: set[str] = set()
+    if isinstance(views, dict) and views:
+        view = views.get(pit_version) if pit_version in views else views.get(None)
+        if not isinstance(view, dict):
+            view = next((v for v in views.values() if isinstance(v, dict)), None)
+        if isinstance(view, dict):
+            if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
+                ext.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
+            elif isinstance(view.get("rows"), dict):
+                ext.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
+    caller = explicit_expected if explicit_expected is not None else _EXPECTED_UNIVERSE_SYMBOLS.get()
+    if caller is not None:
+        ext.update(str(s).strip() for s in caller if str(s).strip())
+    return sorted(ext)
+
+
 def _apply_variant_challenger_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict | None,
     model_status: dict[str, str],
+    *,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> None:
     """Wei 12/06 & Card #713-D4: score each tabular data-variant challenger (app.variant_challengers)
     the published roster holds.
@@ -947,6 +976,11 @@ def _apply_variant_challenger_predictions(
             if not rows_ctx or base_names is None:
                 continue
             symbols = [str(getattr(c.req, "symbol", "")) for c in rows_ctx]
+            ext_universe = _resolve_variant_expected_universe(
+                views,
+                _artifact_pit_version(meta),
+                expected_universe_symbols,
+            )
             X_batch, _out_names, _rec = variants.serving_transform_batch(
                 alias,
                 np.vstack(rows_x),
@@ -955,8 +989,8 @@ def _apply_variant_challenger_predictions(
                 symbols=symbols,
                 meta=meta,
                 conditioner=conditioner,
-                min_universe_size=len(contexts),
-                expected_universe_symbols=[str(getattr(c.req, "symbol", "")) for c in contexts],
+                min_universe_size=len(ext_universe) if ext_universe else None,
+                expected_universe_symbols=ext_universe or None,
             )
             preds = np.asarray(model_obj.predict(X_batch)).reshape(-1)
             for ctx, pred in zip(rows_ctx, preds):
@@ -1698,6 +1732,7 @@ def predict_stock_v2_chunked_with_metrics(
     chunk_size: int,
     batch_contract: dict | None = None,
     pool_snapshot: dict | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict:
     """Freeze one governed pool snapshot across every chunk in a Modal bundle."""
     chunk_size = max(1, int(chunk_size))
@@ -1715,6 +1750,16 @@ def predict_stock_v2_chunked_with_metrics(
     from .r33_prep_rows import require_bound
     require_bound(resolved_pool)  # a stage-level failure, not one error row per chunk
 
+    full_expected = (
+        tuple(str(s).strip() for s in expected_universe_symbols if str(s).strip())
+        if expected_universe_symbols is not None
+        else tuple(
+            str(p.get("symbol") or p.get("stock_id") or "").strip()
+            for p in payloads
+            if isinstance(p, dict) and (p.get("symbol") or p.get("stock_id"))
+        )
+    )
+
     def chunk_error_rows(chunk: list[dict], reason: str) -> list[dict]:
         return [
             {
@@ -1728,24 +1773,28 @@ def predict_stock_v2_chunked_with_metrics(
             for item in chunk
         ]
 
-    for chunk in chunks:
-        try:
-            batch = predict_stock_v2_batch_with_metrics(
-                chunk,
-                pool_snapshot=resolved_pool,
-            )
-            batch_responses.append(batch)
-            chunk_results = batch.get("results") if isinstance(batch, dict) else None
-            if isinstance(chunk_results, list) and len(chunk_results) == len(chunk):
-                results.extend(chunk_results)
-            else:
-                results.extend(chunk_error_rows(
+    universe_token = _EXPECTED_UNIVERSE_SYMBOLS.set(full_expected or None)
+    try:
+        for chunk in chunks:
+            try:
+                batch = predict_stock_v2_batch_with_metrics(
                     chunk,
-                    "predict_batch_v2 returned invalid payload",
-                ))
-        except Exception as exc:  # noqa: BLE001
-            reason = f"predict_batch_v2 chunk error: {type(exc).__name__}: {exc}"
-            results.extend(chunk_error_rows(chunk, reason))
+                    pool_snapshot=resolved_pool,
+                )
+                batch_responses.append(batch)
+                chunk_results = batch.get("results") if isinstance(batch, dict) else None
+                if isinstance(chunk_results, list) and len(chunk_results) == len(chunk):
+                    results.extend(chunk_results)
+                else:
+                    results.extend(chunk_error_rows(
+                        chunk,
+                        "predict_batch_v2 returned invalid payload",
+                    ))
+            except Exception as exc:  # noqa: BLE001
+                reason = f"predict_batch_v2 chunk error: {type(exc).__name__}: {exc}"
+                results.extend(chunk_error_rows(chunk, reason))
+    finally:
+        _EXPECTED_UNIVERSE_SYMBOLS.reset(universe_token)
 
     return {
         "results": results,

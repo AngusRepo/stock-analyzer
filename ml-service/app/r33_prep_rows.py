@@ -42,6 +42,7 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
     names = [str(name) for name in json.loads(names_raw)]
     wanted = {str(symbol) for symbol in symbols}
     rows: dict[str, np.ndarray] = {}
+    day_universe: set[str] = set()
     for index in range(receipt["batch_count"]):
         path = f"{prefix}/prep/batch_{index}.npz"
         raw = bucket.blob(path).download_as_bytes()
@@ -53,12 +54,16 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
             matrix = shard["X"]
         if matrix.ndim != 2 or matrix.shape[1] != len(names):
             raise ValueError("r33_prep_width_invalid")
-        for position in np.flatnonzero((dates == signal_date) & np.isin(shard_symbols, list(wanted))):
+        day_mask = dates == signal_date
+        if day_mask.any():
+            day_universe.update(shard_symbols[day_mask].tolist())
+        for position in np.flatnonzero(day_mask & np.isin(shard_symbols, list(wanted))):
             symbol = shard_symbols[position]
             if symbol in rows:
                 raise ValueError("r33_prep_duplicate_row:" + symbol)
             rows[symbol] = np.asarray(matrix[position], dtype=np.float64).reshape(1, -1)
     return {"schema_version": SCHEMA, "names": names, "rows": rows,
+            "day_universe_symbols": sorted(day_universe),
             "receipt_checksum": receipt["receipt_checksum"], "signal_date": signal_date,
             "pit_contract_version": receipt.get("pit_contract_version"),
             # N13: the sealed captures this prep was built from; a market-conditioner challenger's

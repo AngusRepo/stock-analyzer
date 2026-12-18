@@ -114,6 +114,13 @@ def test_modernnca_and_master_metadata_contracts_and_serving_resolver_guards():
     assert modernnca_metadata_blocker(_modernnca_meta()) is None
     assert modernnca_metadata_blocker(_modernnca_meta(bank_sha256="short")) == "bank_binding"
     assert modernnca_metadata_blocker(_modernnca_meta(transform_config={})) == "transform_config"
+    # Kills mutation C3: pool_contract_sha256 length != 64 MUST fail closed
+    assert modernnca_metadata_blocker(
+        _modernnca_meta(transform_config={"use_rg": True, "pool_contract_sha256": "short"})
+    ) == "transform_config"
+    assert modernnca_metadata_blocker(
+        _modernnca_meta(transform_config={"use_rg": True, "pool_contract_sha256": ""})
+    ) == "transform_config"
 
     assert master_metadata_blocker(_master_meta()) is None
     assert master_metadata_blocker(_master_meta(channels=["c0"] * 27)) == "channel_contract"
@@ -199,3 +206,110 @@ def test_oof_challenger_env_controls_disable_new_config_slots(monkeypatch):
     monkeypatch.delenv("R33_OOF_CHALLENGER_MODELS", raising=False)
     assert wf._r33_challengers_disabled() is True
     assert wf._r33_challenger_models() == []
+
+
+def test_controller_and_ml_service_variant_transform_tables_match():
+    """CR r1 Must-Fix 4 (kills mutation C8): lock VARIANT_DATA_TRANSFORMS == VARIANT_TRANSFORMS."""
+    from app import variant_challengers as svc_variants
+
+    assert profiles_owner.VARIANT_DATA_TRANSFORMS == svc_variants.VARIANT_TRANSFORMS
+
+
+def test_paired_nav_atomic_dispatch_rejects_tampered_modernnca_master_outputs(monkeypatch):
+    """CR r1 Suggestion 1 (kills mutation C7): formal result immutability covers modernnca/master/master_resid3."""
+    import asyncio
+    from services import paired_nav_atomic_dispatch as pad
+    from services.paired_nav_journal import digest
+
+    syms = ["2330", "2317"]
+    payloads = [{"symbol": s, "stock_id": i + 1} for i, s in enumerate(syms)]
+    formal_inputs = {"symbols": syms, "payloads": payloads, "sequence_series": []}
+    formal_key = digest(formal_inputs)
+    packet = {
+        "schema_version": "paired-nav-atomic-slates-v2",
+        "source_checksum": "s" * 64,
+        "contrasts": [],
+        "holding_evaluations": [],
+        "slates": {formal_key: {"ref": "formal"}},
+    }
+    packet["packet_checksum"] = digest(packet)
+    dispatch = {
+        "schema_version": "paired-nav-atomic-dispatch-v1",
+        "signal_date": "2026-10-01",
+        "serving_manifest_digest": "m" * 64,
+        "request": packet,
+        "unavailable": {},
+    }
+    dispatch["dispatch_checksum"] = digest(dispatch)
+    monkeypatch.setattr(pad, "read_frozen_sequence_inputs", lambda *a, **k: ([], {}))
+    monkeypatch.setattr(pad, "prepare_atomic_request", lambda *a, **k: dispatch)
+    monkeypatch.setattr(pad, "load_inputs", lambda ref, scope: copy.deepcopy(formal_inputs))
+
+    base_bundle = {
+        "run_id": "run-1",
+        "run_date": "2026-10-01",
+        "state_gcs_uri": "gs://b/state.json",
+        "n_input": len(syms),
+        "predict_batch_v2_results": [{"symbol": s, "rank_scores": {"LightGBM": 0.5}} for s in syms],
+        "gnn_graphsage_raw": None,
+        "dlinear_raw": None,
+        "patchtst_raw": None,
+        "itransformer_raw": None,
+        "alstm_raw": None,
+        "modernnca_raw": {"results": [{"symbol": s, "raw_score": 0.1} for s in syms]},
+        "master_raw": {"results": [{"symbol": s, "raw_score": 0.2} for s in syms]},
+        "master_resid3_raw": {"results": [{"symbol": s, "raw_score": 0.3} for s in syms]},
+        "active8_sequence_shadow_raw": None,
+    }
+
+    async def _noop_merge(child):
+        return {"predictions": {s: {} for s in syms}}
+
+    # Unmodified formal bundle succeeds
+    def _run_with(tampered_field: str | None):
+        parent = copy.deepcopy(base_bundle)
+        child_bundle = copy.deepcopy(base_bundle)
+        if tampered_field is not None:
+            child_bundle[tampered_field] = {"results": [{"symbol": s, "raw_score": 9.9} for s in syms]}
+        parent["paired_nav_atomic_inference"] = {
+            "schema_version": "paired-nav-atomic-inference-v2",
+            "request_checksum": packet["packet_checksum"],
+            "source_checksum": packet["source_checksum"],
+            "contrasts": [],
+            "holding_evaluations": [],
+            "production_effect": False,
+            "promotion_allowed": False,
+            "nav_maturity_credit": 0,
+            "status": "complete",
+            "slates": {
+                formal_key: {
+                    "status": "complete",
+                    "symbols": list(syms),
+                    "result": child_bundle,
+                }
+            },
+        }
+        st = {
+            "run_date": "2026-10-01",
+            "producer_run_id": "run-1",
+            "payloads": copy.deepcopy(payloads),
+            "pipeline_sequence_observations": {},
+            "pipeline_modal_serving_context": {"serving_manifest_digest": "m" * 64},
+            "pipeline_modal_sequence_input_contract": {"by_model": {}, "shadow_by_model": {}},
+            "paired_nav_atomic_dispatch": dispatch,
+            "modal_prediction_bundle": parent,
+        }
+        return asyncio.run(
+            pad.consume_atomic_results(
+                st,
+                {"predictions": {s: {} for s in syms}},
+                validate=lambda c, b: None,
+                merge=_noop_merge,
+            )
+        )
+
+    assert _run_with(None)["slates"][formal_key]["status"] == "ready"
+    for field_name in ("modernnca_raw", "master_raw", "master_resid3_raw"):
+        slate_out = _run_with(field_name)["slates"][formal_key]
+        assert slate_out["status"] != "ready", f"{field_name} tamper was not rejected: {slate_out}"
+        assert "paired_nav_atomic_callback_formal_result_changed" in str(slate_out)

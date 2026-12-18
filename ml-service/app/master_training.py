@@ -11,7 +11,7 @@ import json
 import math
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.stats import rankdata
@@ -469,6 +469,7 @@ def master_batch_predict(
     source: dict[str, Any] | None = None,
     bucket=None,
     views: dict | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Daily full-universe 20-session serving stage for MASTER / MASTER_RESID3."""
     from . import market_conditioner_release as release
@@ -482,20 +483,37 @@ def master_batch_predict(
     symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 
     active_views = views if views is not None else PREP_VIEWS.get()
-    resolved_source = source
-    if resolved_source is None and active_views is not None:
-        view = active_views.get(None) or next(iter(active_views.values()))
-        resolved_source = view.get("source")
-    if not isinstance(resolved_source, dict):
+    if not isinstance(source, dict):
         raise ValueError("master_feature_history_incomplete:source_missing")
+
+    # Resolve full-day expected universe strictly from external truth (sealed prep view / caller), never payloads.
+    ext_set: set[str] = set()
+    if isinstance(active_views, dict) and active_views:
+        view = active_views.get(None) if None in active_views else next(iter(active_views.values()))
+        if isinstance(view, dict):
+            if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
+                ext_set.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
+            elif isinstance(view.get("rows"), dict):
+                ext_set.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
+    if expected_universe_symbols is not None:
+        ext_set.update(str(s).strip() for s in expected_universe_symbols if str(s).strip())
+    ext_universe = sorted(ext_set)
+
+    if ext_universe:
+        missing_in_payload = sorted(set(ext_universe) - set(symbols))
+        if missing_in_payload:
+            raise ValueError(
+                f"master_feature_history_incomplete:payload_universe_missing={len(missing_in_payload)}:"
+                f"{','.join(missing_in_payload[:5])}"
+            )
 
     serving_window = fam.read_serving_feature_history(
         bucket,
-        resolved_source,
+        source,
         signal_date=sig_day,
         target_symbols=symbols,
-        min_universe_size=len(symbols),
-        expected_universe_symbols=symbols,
+        min_universe_size=len(ext_universe) if ext_universe else None,
+        expected_universe_symbols=ext_universe or None,
     )
     blocks = None
     if bundle.get("gate_mode") == "mkt16":

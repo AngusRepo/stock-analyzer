@@ -2424,9 +2424,21 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             f"(required={contract.get('seq_len') or 'unknown'} usable=0)"
         )
 
+    expected_symbols = [
+        str(row.get("symbol") or row.get("stock_id") or "").strip()
+        for row in payloads
+        if isinstance(row, dict)
+    ]
+    expected_symbols = [symbol for symbol in expected_symbols if symbol]
+    if (
+        not expected_symbols
+        or len(set(expected_symbols)) != len(expected_symbols)
+    ):
+        raise ValueError("pipeline_modal_expected_symbol_contract_invalid")
+
     from app.r33_prep_rows import stage_runner
     from app.model_store import _get_bucket
-    # R33-NEW-11: the feature and GNN stages read the sealed prep rows, loaded once.
+    # R33-NEW-11: the feature, GNN, ModernNCA and MASTER stages read the sealed prep rows, loaded once.
     _with_r33_prep = stage_runner(frozen_pool, payload, payloads, bucket_factory=_get_bucket)
 
     def _feature() -> list[dict]:
@@ -2444,6 +2456,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             chunk_size=chunk_size,
             batch_contract=payload.get("predict_batch_v2_contract") or {},
             pool_snapshot=frozen_pool,
+            expected_universe_symbols=expected_symbols,
         )
 
     def _gnn() -> dict:
@@ -2534,7 +2547,14 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         identity = _artifact_identity("ModernNCA")
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
             raise ValueError("pipeline_modal_modernnca_pool_identity_mismatch")
-        return modernnca_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
+        return _with_r33_prep(
+            lambda: modernnca_batch_predict(
+                payloads,
+                signal_date=str(payload["run_date"]),
+                entry=entry,
+                expected_universe_symbols=expected_symbols,
+            )
+        )
 
     def _master(alias: str = "MASTER") -> dict:
         if not _is_active(alias):
@@ -2544,7 +2564,17 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         identity = _artifact_identity(alias)
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
             raise ValueError(f"pipeline_modal_{alias.lower()}_pool_identity_mismatch")
-        return master_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
+        prep_sources = payload.get("r33_feature_prep_sources")
+        prep_source = prep_sources.get("base") if isinstance(prep_sources, dict) else None
+        return _with_r33_prep(
+            lambda: master_batch_predict(
+                payloads,
+                signal_date=str(payload["run_date"]),
+                entry=entry,
+                source=prep_source,
+                expected_universe_symbols=expected_symbols,
+            )
+        )
 
     def _active8_sequence_shadows() -> dict:
         return _run_active8_sequence_shadow_candidates(
@@ -2618,18 +2648,6 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             else _run_stage(name, fn, required_alpha))
         outputs[stage_name] = result
         timings[stage_name] = timing
-
-    expected_symbols = [
-        str(row.get("symbol") or row.get("stock_id") or "").strip()
-        for row in payloads
-        if isinstance(row, dict)
-    ]
-    expected_symbols = [symbol for symbol in expected_symbols if symbol]
-    if (
-        not expected_symbols
-        or len(set(expected_symbols)) != len(expected_symbols)
-    ):
-        raise ValueError("pipeline_modal_expected_symbol_contract_invalid")
 
     feature_output = outputs.get("predict_batch_v2")
     feature_rows = (

@@ -11,7 +11,7 @@ import json
 import math
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.stats import rankdata
@@ -97,10 +97,12 @@ def load_prep_matrix(
 def _default_incumbent_transforms() -> tuple[str, str, bool, tuple[str, ...]]:
     from .variant_transforms import load_pool_contract
     contract = load_pool_contract()
-    inc = (contract.get("family_candidates") or {}).get("ModernNCA", {}).get("incumbent") or {}
-    pool_name = str(inc.get("pool") or "chipfund21")
-    market_arm = str(inc.get("market") or "mkt16")
-    use_rg = bool(inc.get("use_rg", True))
+    inc = (contract.get("family_candidates") or {}).get("ModernNCA", {}).get("incumbent")
+    if not isinstance(inc, dict) or not inc.get("pool") or not isinstance(inc.get("use_rg"), bool):
+        raise ValueError("modernnca_pool_contract_incumbent_missing")
+    pool_name = str(inc["pool"])
+    market_arm = str(inc.get("market") or "none")
+    use_rg = bool(inc["use_rg"])
     steps = tuple(str(s) for s in (inc.get("transforms") or ()))
     if not steps:
         seq = []
@@ -448,6 +450,18 @@ def _attach_rank_scores(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return results
 
 
+def _resolve_external_universe(view: dict[str, Any], expected_universe_symbols: Sequence[str] | None) -> list[str]:
+    """Collect expected full-day universe strictly from external truth (sealed prep view / caller), never payloads."""
+    ext: set[str] = set()
+    if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
+        ext.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
+    elif isinstance(view.get("rows"), dict):
+        ext.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
+    if expected_universe_symbols is not None:
+        ext.update(str(s).strip() for s in expected_universe_symbols if str(s).strip())
+    return sorted(ext)
+
+
 def modernnca_batch_predict(
     payloads: list[dict],
     *,
@@ -455,9 +469,9 @@ def modernnca_batch_predict(
     entry: dict,
     bucket=None,
     views: dict | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Daily full-universe serving stage for ModernNCA."""
-    from .formal_feature_contract import FEATURES131
     from . import market_conditioner_release as release
     from .r33_prep_rows import PREP_VIEWS
     from .variant_transforms import select_feature_pool
@@ -471,16 +485,20 @@ def modernnca_batch_predict(
     symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 
     active_views = views if views is not None else PREP_VIEWS.get()
-    if active_views is None:
+    if not isinstance(active_views, dict) or not active_views:
         raise ValueError("modernnca_serving_requires_r33_prep_views")
-    view = active_views.get(None) or next(iter(active_views.values()))
-    by_sym = view.get("rows_by_symbol") or {}
-    raw_names = list(view.get("feature_names") or FEATURES131)
+    view = active_views.get(None) if None in active_views else next(iter(active_views.values()))
+    if not isinstance(view, dict):
+        raise ValueError(f"modernnca_serving_prep_view_failed:{view}")
+    by_sym = view.get("rows")
+    raw_names = view.get("names")
+    if not isinstance(by_sym, dict) or not isinstance(raw_names, list) or not raw_names:
+        raise ValueError("modernnca_serving_prep_view_schema_invalid")
     missing_syms = [s for s in symbols if s not in by_sym]
     if missing_syms:
         raise ValueError(f"variant_rg_universe_incomplete:missing_prep_rows={len(missing_syms)}:{','.join(missing_syms[:5])}")
-    X_day = np.vstack([np.asarray(by_sym[s], dtype=np.float32) for s in symbols])
-    names_cur = list(raw_names)
+    X_day = np.vstack([np.asarray(by_sym[s], dtype=np.float32).reshape(1, -1) for s in symbols])
+    names_cur = [str(n) for n in raw_names]
 
     market_arm = tcfg.get("market_arm")
     if market_arm and str(market_arm) != "none":
@@ -496,14 +514,15 @@ def modernnca_batch_predict(
     if pool_name:
         X_day, names_cur, _ = select_feature_pool(X_day, names_cur, str(pool_name))
 
+    ext_universe = _resolve_external_universe(view, expected_universe_symbols)
     results, receipt = fam.predict_serving_universe(
         bundle,
         X_day,
         signal_date=sig_day,
         symbols=symbols,
         feature_names=names_cur,
-        min_universe_size=len(symbols),
-        expected_universe_symbols=symbols,
+        min_universe_size=len(ext_universe) if ext_universe else None,
+        expected_universe_symbols=ext_universe or None,
     )
     results = _attach_rank_scores(results)
     return {

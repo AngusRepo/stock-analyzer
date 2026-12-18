@@ -359,6 +359,12 @@ test('Part B-2: narrowed fail-closed scope — core 4 fields fail closed; auxili
       verify: (v) => { assert.equal(v.backfillCutoff, null); assert.equal(v.firstSignalStart, '09:20') },
     },
     {
+      label: 'non-5m backfillCutoff -> null',
+      raw: { backfillCutoff: '10:32' },
+      expectedField: 'position.swingEntry.backfillCutoff',
+      verify: (v) => { assert.equal(v.backfillCutoff, null) },
+    },
+    {
       label: 'negative signalRecheckMaxRetries -> 0',
       raw: { signalRecheckMaxRetries: -1 },
       expectedField: 'position.swingEntry.signalRecheckMaxRetries',
@@ -1406,11 +1412,19 @@ test('Part B-8 (Arm ① CR r2 mutation killers R3-R10, R17, R18 + §3-2/§3-3/§
     void shrunkRev2
   }
 
-  // CR §3-2 & §3-3 pure helper tests
+  // CR §3-2 & §3-3 pure helper tests (isolated guards killing N3, N4, N12)
   {
     const cutoff = at('10:30:00')
-    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_waiting_first_signal', policy: SWING_POLICY_VERSION, atrOnce: { status: 'waiting', firstSignalMs: null } as any }, null), true)
-    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'or15_market_data_unavailable', policy: SWING_POLICY_VERSION }, 'kbar_http_500'), false, '§3-2: barError/missing atrOnce must NOT be donor')
+    const waitingAtr = { status: 'waiting', firstSignalMs: null } as any
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_waiting_first_signal', policy: SWING_POLICY_VERSION, atrOnce: waitingAtr }, null), true)
+    // N3 isolated: valid decision + waitingAtr, ONLY barError non-null
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_waiting_first_signal', policy: SWING_POLICY_VERSION, atrOnce: waitingAtr }, 'kbar_http_500'), false, 'N3: barError alone must fail-close donor')
+    // N4 isolated: barError null + waitingAtr, ONLY reason = or15_market_data_unavailable / config_invalid / opening_range_unverified
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'or15_market_data_unavailable', policy: SWING_POLICY_VERSION, atrOnce: waitingAtr }, null), false, 'N4: or15_market_data_unavailable alone must fail-close donor')
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_entry_config_invalid', policy: SWING_POLICY_VERSION, atrOnce: waitingAtr }, null), false, '§3-2: swing_entry_config_invalid must fail-close donor')
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_opening_range_unverified', policy: SWING_POLICY_VERSION, atrOnce: waitingAtr }, null), false, '§3-2: swing_opening_range_unverified must fail-close donor')
+    // N12 isolated: barError null + normal waiting reason, ONLY atrOnce undefined
+    assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_waiting_first_signal', policy: SWING_POLICY_VERSION }, null), false, 'N12: missing atrOnce alone must fail-close donor')
     assert.equal(isEligibleBackfillDonor({ action: 'defer', reason: 'swing_atr_unknown', policy: SWING_POLICY_VERSION, atrOnce: { status: 'unknown', firstSignalMs: at('09:20') } as any }, null), false, '§3-2: status=unknown must NOT be donor')
     assert.equal(isEligibleBackfillDonor({ action: 'pass', reason: 'swing_or15_vwap_relative_strength', policy: SWING_POLICY_VERSION, atrOnce: { status: 'passed', firstSignalMs: at('09:25') } as any }, null), false, 'R7: passed target must NOT be donor')
 

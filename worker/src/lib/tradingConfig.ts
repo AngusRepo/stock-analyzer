@@ -2116,16 +2116,16 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     values.rsBetaAdjusted = obj.rsBetaAdjusted
   }
 
-  // 7. backfillCutoff (Arm ①, default-off null -> invalid degrades to null + warning)
+  // 7. backfillCutoff (Arm ①, default-off null -> invalid degrades to null + warning; must be 5m boundary)
   if (obj.backfillCutoff === undefined) {
     missingFields.push('backfillCutoff')
   } else if (obj.backfillCutoff === null) {
     values.backfillCutoff = null
   } else {
     const cutoffOffset = parseTwSessionOffsetMinutes(obj.backfillCutoff)
-    if (cutoffOffset == null) {
+    if (cutoffOffset == null || cutoffOffset % 5 !== 0) {
       values.backfillCutoff = null
-      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: 'must be null or HH:MM Taiwan time in (09:00, 13:20]; degraded to null' })
+      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: 'must be null or HH:MM Taiwan time on a 5-minute boundary in (09:00, 13:20]; degraded to null' })
     } else if (cutoffOffset < values.firstSignalOffsetMinutes) {
       values.backfillCutoff = null
       warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: `must be at or after firstSignalStart (${values.firstSignalStart}); degraded to null` })

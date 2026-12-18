@@ -539,13 +539,15 @@ def validate_swing_entry_fields(fields, existing=None):
             raise _fail('swing_entry_rs_beta_adjusted')
     if 'backfillCutoff' in fields:
         v = fields['backfillCutoff']
-        if v is not None and _parse_tw_session_offset_minutes(v) is None:
-            raise _fail('swing_entry_backfill_cutoff')
+        if v is not None:
+            raw_cutoff_offset = _parse_tw_session_offset_minutes(v)
+            if raw_cutoff_offset is None or raw_cutoff_offset % 5 != 0:
+                raise _fail('swing_entry_backfill_cutoff')
     # Cross-field check on merged config on EVERY link (prevents split-link bypass where link 1 sets
-    # backfillCutoff and link 2 later moves firstSignalStart past it).
+    # backfillCutoff and link 2 later moves firstSignalStart past it, and enforces 5m bar boundary).
     if merged['backfillCutoff'] is not None:
         cutoff_offset = _parse_tw_session_offset_minutes(merged['backfillCutoff'])
-        if cutoff_offset is None or cutoff_offset < first_offset:
+        if cutoff_offset is None or cutoff_offset % 5 != 0 or cutoff_offset < first_offset:
             raise _fail('swing_entry_backfill_cutoff')
     if 'signalRecheckMaxRetries' in fields:
         v = fields['signalRecheckMaxRetries']

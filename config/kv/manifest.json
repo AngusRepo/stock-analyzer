@@ -300,7 +300,7 @@
         "position.swingEntry": {
           "owner": "trading:config",
           "type": "object{orWindowMinutes?:int, rsThreshold?:number, atrMultiplier?:number, firstSignalStart?:HH:MM, orTouchToleranceTicks?:int, rsBetaAdjusted?:boolean, backfillCutoff?:HH:MM|null, signalRecheckMaxRetries?:int, signalRecheckMaxWaitMs?:int}",
-          "range": "orWindowMinutes 5..60 step 5; rsThreshold [-0.10,0.10]; atrMultiplier [0.1,5.0]; firstSignalStart (09:00,13:20] 5m boundary >= open+orWindowMinutes+5m; orTouchToleranceTicks [0,5]; rsBetaAdjusted boolean; backfillCutoff null or [firstSignalStart,13:20]; signalRecheckMaxRetries [0,5]; signalRecheckMaxWaitMs [0,10000]",
+          "range": "orWindowMinutes 5..60 step 5; rsThreshold [-0.10,0.10]; atrMultiplier [0.1,5.0]; firstSignalStart (09:00,13:20] 5m boundary >= open+orWindowMinutes+5m; orTouchToleranceTicks [0,5]; rsBetaAdjusted boolean; backfillCutoff null or 5m boundary in [firstSignalStart,13:20]; signalRecheckMaxRetries [0,5]; signalRecheckMaxWaitMs [0,10000]",
           "default": {
             "orWindowMinutes": 15,
             "rsThreshold": 0,

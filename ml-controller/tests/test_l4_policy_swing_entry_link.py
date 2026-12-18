@@ -118,6 +118,7 @@ def test_swing_entry_link_rejects_already_present_keys_and_invalid_values():
         ({'rsBetaAdjusted': 1}, 'swing_entry_rs_beta_adjusted'),
         ({'rsBetaAdjusted': 'false'}, 'swing_entry_rs_beta_adjusted'),
         ({'backfillCutoff': 1030}, 'swing_entry_backfill_cutoff'),
+        ({'backfillCutoff': '10:32'}, 'swing_entry_backfill_cutoff'),
         ({'firstSignalStart': '09:20', 'backfillCutoff': '09:15'}, 'swing_entry_backfill_cutoff'),
         ({'signalRecheckMaxRetries': 9}, 'swing_entry_signal_recheck_max_retries'),
         ({'signalRecheckMaxWaitMs': -1}, 'swing_entry_signal_recheck_max_wait_ms'),
@@ -191,6 +192,16 @@ def test_swing_entry_value_change_link_enforces_from_to_cross_field_and_rollback
     assert t2 == p2['next_merged_config']
     assert r2 == risk
 
+    # L4: tampered next_position_checksum rejected on both add-only and FROM:TO links
+    tampered_p1 = deepcopy(p1['activation'])
+    tampered_p1['next_position_checksum'] = '0' * 64
+    with pytest.raises(ValueError, match='swing_entry_change'):
+        expected_configuration({'trading_config': merged, 'risk_config': risk}, tampered_p1)
+    tampered_p2 = deepcopy(p2['activation'])
+    tampered_p2['next_position_checksum'] = '0' * 64
+    with pytest.raises(ValueError, match='swing_entry_value_change'):
+        expected_configuration({'trading_config': t1, 'risk_config': r1}, tampered_p2)
+
     # Strict FROM:TO failure cases
     populated = p1['next_merged_config']
     with pytest.raises(ValueError, match='swing_entry_value_changes'):
@@ -212,9 +223,11 @@ def test_swing_entry_value_change_link_enforces_from_to_cross_field_and_rollback
     partial = apply_swing_entry_fields(raw, {'orWindowMinutes': 15})
     with pytest.raises(ValueError, match='swing_entry_value_field_missing:rsBetaAdjusted'):
         apply_swing_entry_value_changes(partial, {'rsBetaAdjusted': {'from': False, 'to': True}})
-    # Invalid TO value
+    # Invalid TO value (including non-5m backfillCutoff)
     with pytest.raises(ValueError, match='swing_entry_rs_beta_adjusted'):
         apply_swing_entry_value_changes(populated, {'rsBetaAdjusted': {'from': False, 'to': 'yes'}})
+    with pytest.raises(ValueError, match='swing_entry_backfill_cutoff'):
+        apply_swing_entry_value_changes(populated, {'backfillCutoff': {'from': None, 'to': '10:32'}})
     # Merged cross-field checks on value-change link
     with pytest.raises(ValueError, match='swing_entry_backfill_cutoff'):
         apply_swing_entry_value_changes(p2['next_merged_config'], {'firstSignalStart': {'from': '09:20', 'to': '10:35'}})

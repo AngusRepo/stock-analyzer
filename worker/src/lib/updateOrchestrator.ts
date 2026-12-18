@@ -1296,6 +1296,146 @@ async function scheduleSourceReadinessRetry(
   }, { delaySeconds: SOURCE_READINESS_RETRY_DELAY_SECONDS } as any)
 }
 
+// #38 PR-A r4 N1: Explicit empty array for chip_diversity instructs FinLab remote backfill
+// (`spec_keys_for_scope`) to refetch ALL chip_diversity fields (preserving margin/short/lending/
+// buy/sell/broker columns in canonical_chip_daily instead of overwriting them with NULL), while
+// preventing fallback to env FINLAB_DAILY_*_KEY_SCOPE_JSON and skipping all other lanes.
+const CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON = JSON.stringify({
+  chip_diversity: [],
+})
+
+/**
+ * #38 PR-A F1 + r4 N1: Refetch the full `chip_diversity` lane via `runFinLabV4Backfill`
+ * with `reuseSuccessfulArtifacts: false` and `continueEveningChain: false`.
+ * Note (S-d): `dailySourceRefresh: true` with `continueEveningChain: false` runs Modal in non-daily
+ * mode (does not touch composition or chip_pit). Never calls `runDailyUpdate`, never touches
+ * `finlab_market` stage (`rearmFinLabMarketCompletion`), and never triggers `runQueueUpdate`.
+ */
+export async function dispatchChipReconcileFinLabRefetch(
+  env: Bindings,
+  twDate: string,
+): Promise<string> {
+  const runId = `chip-reconcile-${twDate}-${Date.now()}`
+  return String(await runFinLabV4Backfill(env, twDate, true, {
+    continueEveningChain: false,
+    dailySourceRefresh: true,
+    lanes: 'chip_diversity',
+    canonicalDatasets: 'canonical_chip_daily',
+    keyScopeJson: CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON,
+    reuseSuccessfulArtifacts: false,
+    canonicalKeepExistingWhenNull: 'canonical_chip_daily',
+    postWritebacks: false,
+    runId,
+  }))
+}
+
+export interface ChipReconcileRetryHandlerDeps {
+  refetchFinLab?: (env: Bindings, date: string) => Promise<string>
+  syncCanonical?: (env: Bindings, date: string) => Promise<unknown>
+  reconcile?: (
+    env: Bindings,
+    date: string,
+    deps: { isBackgroundRetry: true; retryAttempt: number },
+  ) => Promise<{ status: string; summary: string }>
+}
+
+/**
+ * #38 Wei AQ Q1(b) + CR r2 F1/S3 + r3 N2: Background 10/20/40m institutional chip reconcile retry.
+ * Because Modal FinLab backfill is asynchronous, each retry first syncs canonical -> reconciles
+ * (verifying any refetch dispatched on the previous retry), and ONLY dispatches a new chip-lane
+ * FinLab refetch when the outcome is still `retrying` (a subsequent retry will verify it; final
+ * attempt never dispatches an unverified refetch). Never throws into Queue redelivery.
+ */
+export async function handleChipReconcileRetryMessage(
+  env: Bindings,
+  msg: Pick<UpdateQueueMsg, 'triggerTime' | 'attempt' | 'reconcileReason'>,
+  deps: ChipReconcileRetryHandlerDeps = {},
+): Promise<{ status: string; summary: string; refetched: boolean }> {
+  const triggerTime = String(msg.triggerTime ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
+    console.warn(`[Queue] Invalid chip_reconcile_retry date ${triggerTime}, skipping.`)
+    return { status: 'skipped_invalid_date', summary: `invalid_date:${triggerTime}`, refetched: false }
+  }
+  const attempt = Math.max(1, Math.floor(Number(msg.attempt) || 1))
+  const reason = msg.reconcileReason === 'official_unavailable' ? 'official_unavailable' : 'canonical_mismatch'
+  const refetchFinLab = deps.refetchFinLab ?? dispatchChipReconcileFinLabRefetch
+  const syncCanonical = deps.syncCanonical ?? ((e, d) => syncLegacyMarketDataFromFinLabCanonical(e, d))
+  let refetched = false
+
+  if (reason === 'canonical_mismatch') {
+    try {
+      await syncCanonical(env, triggerTime)
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.warn(`[Queue] chip_reconcile_retry canonical mirror sync skipped for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
+    }
+  }
+
+  const runReconcile = deps.reconcile ?? (async (e, d, opts) => {
+    const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+    return reconcileDailyInstitutionalChips(e, d, opts)
+  })
+  try {
+    const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
+    // N2: dispatch async chip-lane FinLab refetch ONLY when still `retrying` (next retry verifies it;
+    // final attempt transitions to `ok` or `partial_excluded` and must NOT dispatch an unverified refetch).
+    if (reason === 'canonical_mismatch' && outcome.status === 'retrying') {
+      try {
+        const refetchSummary = await refetchFinLab(env, triggerTime)
+        refetched = String(refetchSummary ?? '').startsWith('triggered')
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        console.warn(`[Queue] chip_reconcile_retry chip-lane FinLab refetch failed for ${triggerTime} (attempt=${attempt}; next retry will verify): ${errMsg}`)
+      }
+    }
+    return { status: outcome.status, summary: outcome.summary, refetched }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err)
+    console.warn(`[Queue] chip_reconcile_retry reconcile failed for ${triggerTime} (attempt=${attempt}); acknowledged without redelivery:`, errMsg)
+    try {
+      const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+      await recordChipReconcileUnhandledFailure(env, triggerTime, `bg_retry_attempt_${attempt}:${errMsg}`, {
+        isBackgroundRetry: true,
+        retryAttempt: attempt,
+      })
+    } catch (recErr) {
+      console.warn(`[Queue] chip_reconcile_retry failed to record unhandled failure:`, recErr)
+    }
+    return { status: 'unreconciled', summary: `chip_reconcile=bg_retry_error err=${errMsg}`, refetched }
+  }
+}
+
+export async function runChipReconcileIsolatedForBulkFetch(
+  env: Bindings,
+  twDate: string,
+  deps: {
+    reconcile?: (env: Bindings, date: string) => Promise<{ proceed: boolean; summary: string }>
+    recordFailure?: (env: Bindings, date: string, message: string) => Promise<void>
+  } = {},
+): Promise<{ proceed: boolean; summary: string }> {
+  try {
+    const reconcileFn = deps.reconcile ?? (async (e, d) => {
+      const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+      return reconcileDailyInstitutionalChips(e, d)
+    })
+    const reconcile = await reconcileFn(env, twDate)
+    return { proceed: reconcile.proceed, summary: reconcile.summary }
+  } catch (reconcileErr) {
+    const reconcileMessage = reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+    console.warn(`[Cron] chip reconcile failed for ${twDate}; marking unreconciled and proceeding:`, reconcileMessage)
+    try {
+      const recordFailure = deps.recordFailure ?? (async (e, d, msg) => {
+        const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+        await recordChipReconcileUnhandledFailure(e, d, msg)
+      })
+      await recordFailure(env, twDate, reconcileMessage)
+    } catch (recordErr) {
+      console.warn(`[Cron] failed to persist chip reconcile error for ${twDate}:`, recordErr)
+    }
+    return { proceed: true, summary: `chip_reconcile=unreconciled_error err=${reconcileMessage}` }
+  }
+}
+
 type ProcessUpdateBatchDeps = {
   runMarketScreener: (env: Bindings, runDate?: string) => Promise<any>
   runMarketScreenerAsync?: (
@@ -1731,8 +1871,14 @@ export async function runBulkFetch(env: Bindings, force = false, runDate?: strin
     finlabMirrorSummary = mirror.summary
     if (supplementalMode !== 'always') {
       const ready = await assertMarketDataReady(env, twDate, { requireIndicators: false, requireMargin: true })
+      // N3: isolate institutional chip reconcile in its own try/catch so a reconcile error NEVER falls
+      // into the TWSE/TPEX supplemental fetch fallback below.
+      const reconcile = await runChipReconcileIsolatedForBulkFetch(env, twDate)
+      if (!reconcile.proceed) {
+        return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
+      }
       await env.KV.put(lockKey, '1', { expirationTtl: 86400 })
-      return `${ready.summary}; ${mirror.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
+      return `${ready.summary}; ${mirror.summary}; ${reconcile.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
@@ -2905,6 +3051,9 @@ async function continueAfterFinLabBackfillWork(
     const message = e instanceof Error ? e.message : String(e)
     return waitForOfficialSourceOrCutoff(env, twDate, message,
       `source waiting; queued same-day market data retry for ${twDate}; ${message}`)
+  }
+  if (bulkSummary.startsWith('source waiting;')) {
+    return bulkSummary
   }
   const readiness = await checkEveningChainSourceReadiness(env, twDate)
   if (!readiness.ok) {
@@ -5673,6 +5822,15 @@ export async function processUpdateBatch(
         return
       }
       const bulkSummary = await runBulkFetch(env, false, triggerTime)
+      if (bulkSummary.startsWith('source waiting;')) {
+        await logSchedulerResult(env.KV, 'evening-chain', {
+          status: 'running',
+          summary: `source retry still waiting for ${triggerTime}; ${bulkSummary}`,
+          duration_ms: 0,
+          run_date: triggerTime,
+        })
+        return
+      }
       await runQueueUpdate(env, triggerTime, false)
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'running',
@@ -5690,6 +5848,11 @@ export async function processUpdateBatch(
       }
       await scheduleSourceReadinessRetry(env, triggerTime, attempt, message)
     }
+    return
+  }
+
+  if (msg.type === 'chip_reconcile_retry') {
+    await handleChipReconcileRetryMessage(env, msg)
     return
   }
 

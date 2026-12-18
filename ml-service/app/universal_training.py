@@ -32,7 +32,11 @@ from .artifact_contract import (
     now_utc_iso,
     validate_model_artifact_metadata,
 )
-from .artifact_runtime_versions import load_joblib_with_artifact_health, sklearn_version_report
+from .artifact_runtime_versions import (
+    load_joblib_with_artifact_health,
+    load_tree_artifact_with_health,
+    sklearn_version_report,
+)
 from .model_store import _get_bucket, save_model
 from .model_validation_policy import resolve_model_validation_policy
 from .prep_lineage import (
@@ -613,7 +617,11 @@ def _load_active_model_pool_joblib(bucket, model_name: str) -> tuple[object, dic
     buf = io.BytesIO()
     blob.download_to_file(buf)
     buf.seek(0)
-    artifact, artifact_health = load_joblib_with_artifact_health(buf, artifact_name=path)
+    artifact, artifact_health = load_tree_artifact_with_health(
+        buf,
+        artifact_name=path,
+        joblib_loader=load_joblib_with_artifact_health,
+    )
 
     metadata: dict = {}
     version = get_active_version(model_name, pool=pool)
@@ -666,19 +674,21 @@ def _save_oos_rank_artifact(
         for name in model_names
     ])
 
+    from .oof_npz_safe import as_unicode_array
+
     buf = io.BytesIO()
     np.savez_compressed(
         buf,
-        group=np.array(group),
-        version=np.array(req.output_model_version),
-        model_names=np.asarray(model_names, dtype=object),
+        group=np.asarray(str(group), dtype=str),
+        version=np.asarray(str(req.output_model_version), dtype=str),
+        model_names=as_unicode_array(model_names),
         pred_matrix=pred_matrix,
         y_test=np.asarray(y_test, dtype=float).reshape(-1),
-        dates_test=np.asarray(dates_test).reshape(-1),
-        symbols_test=np.asarray(symbols_test).reshape(-1),
-        markets_test=np.asarray(markets_test).reshape(-1),
-        label_known_dates_test=np.asarray(label_known_dates_test).reshape(-1),
-        feature_names=np.asarray(feature_names, dtype=object),
+        dates_test=as_unicode_array(dates_test),
+        symbols_test=as_unicode_array(symbols_test),
+        markets_test=as_unicode_array(markets_test),
+        label_known_dates_test=as_unicode_array(label_known_dates_test),
+        feature_names=as_unicode_array(feature_names),
     )
     buf.seek(0)
     bucket.blob(path).upload_from_file(buf, content_type="application/octet-stream")

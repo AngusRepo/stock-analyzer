@@ -235,20 +235,3 @@ export function mapScreenerBreeze2Candidates(candidates: Array<Breeze2CandidateS
     rank: index + 1,
   }))
 }
-
-export async function enrichMorningDebateCandidatesWithBreeze2<T extends Breeze2CandidateShape>(
-  env: Bindings,
-  candidates: T[],
-  options: { runDate?: string; executeModal?: boolean } = {},
-): Promise<Map<string, Breeze2Report>> {
-  const pairs = await Promise.all(candidates.map(async (candidate, index) => {
-    const request = buildBreeze2FactCheckRequest(candidate, 'morning_debate', {
-      executeModal: options.executeModal ?? true,
-      runDate: options.runDate,
-      rank: index + 1,
-    })
-    const report = await requestBreeze2FactCheck(env, request)
-    return [String(candidate.symbol ?? '').trim(), report] as const
-  }))
-  return new Map(pairs.filter((pair): pair is readonly [string, Breeze2Report] => Boolean(pair[0] && pair[1])))
-}

@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from .artifact_contract import ArtifactValidationError, verify_artifact_bytes
-
+from . import torch_safe_load
 from .tabm_output_contract import MEMBER_CONTRACT, member_rank_prediction, validate_output_contract
 
 MODEL_NAME = "TabM"
@@ -123,8 +123,6 @@ def load_tabm_artifact(pool: dict | None = None, model_name: str = MODEL_NAME) -
     if not blob.exists():
         raise RuntimeError(f"TabM artifact missing in GCS: {artifact_path}")
 
-    import torch
-
     buf = io.BytesIO()
     blob.download_to_file(buf)
     raw = buf.getvalue()
@@ -173,7 +171,7 @@ def load_tabm_artifact(pool: dict | None = None, model_name: str = MODEL_NAME) -
         "checksum": expected_checksum or metadata_checksum,
     }
     buf.seek(0)
-    payload = torch.load(buf, map_location="cpu", weights_only=False)
+    payload = torch_safe_load.load_torch_checkpoint_safe(buf, map_location="cpu")
     if not isinstance(payload, dict):
         raise RuntimeError("TabM artifact payload must be a dict")
 

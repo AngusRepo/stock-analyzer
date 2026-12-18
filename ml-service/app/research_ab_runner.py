@@ -417,10 +417,12 @@ def _count(receipts: list[dict]) -> dict:
 
 # ------------------------------------------------------------------------------------------------ report
 def load_oof(bucket, path: str, checksum: str | None) -> dict:
+    from .oof_npz_safe import load_oof_npz
+
     raw = bucket.blob(path).download_as_bytes()
     if checksum and hashlib.sha256(raw).hexdigest() != str(checksum).removeprefix("sha256:"):
         raise ValueError(f"research_oof_checksum_mismatch:{path}")
-    data = np.load(io.BytesIO(raw), allow_pickle=True)
+    data = load_oof_npz(raw, legacy=True)
     return {"dates": [str(d)[:10] for d in np.asarray(data["dates"]).reshape(-1)],
             "symbols": [str(s) for s in np.asarray(data["symbols"]).reshape(-1)],
             "scores": np.asarray(data["raw_scores"], dtype=float).reshape(-1),

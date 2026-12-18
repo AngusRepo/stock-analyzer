@@ -1078,13 +1078,16 @@ def test_load_portfolio_risk_events_and_warm_start_v3_and_source_identity():
                 arm_digest=a['definition_digest'], arm_id=a['id'],
                 offset=off, exit_window=3, row_kind=ROW_CUTOVER_WARM_START,
             )])
-    p_conn.execute('CREATE TABLE l4_portfolio_plans_v1 (account_id INT, signal_date TEXT, activated INT, payload_json TEXT)')
     p_conn.execute(
-        "INSERT INTO l4_portfolio_plans_v1 VALUES (1,'2026-11-01',1,?)",
+        'CREATE TABLE l4_portfolio_plans_v1 '
+        '(plan_id TEXT, account_id INT, signal_date TEXT, activated INT, allocation_snapshot_id TEXT, payload_json TEXT, created_at TEXT)'
+    )
+    p_conn.execute(
+        "INSERT INTO l4_portfolio_plans_v1 VALUES ('p1',1,'2026-11-01',1,'s1',?,'2026-11-01 23:00:00')",
         (json.dumps({'l3_identity': {'artifact_id': 'old'}}),),
     )
     p_conn.execute(
-        "INSERT INTO l4_portfolio_plans_v1 VALUES (1,'2026-12-01',1,?)",
+        "INSERT INTO l4_portfolio_plans_v1 VALUES ('p2',1,'2026-12-01',1,'s2',?,'2026-12-01 23:00:00')",
         (json.dumps({'l3_identity': pol['artifact']['l3_identity']}),),
     )
     warm_res = auto_warm_start(

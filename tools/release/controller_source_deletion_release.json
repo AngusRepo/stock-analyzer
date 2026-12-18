@@ -1,11 +1,16 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": "wei-go-20261214-delete-dated-formal-publication",
+  "authorization": "wei-go-20261217-delete-llm-debate-contracts",
   "deletions": [
     {
-      "path": "ml-controller/services/dated_formal_publication.py",
-      "live_blob": "2edb5a5c9b215329964d67d8211769d5167a1689",
-      "card": "board#664"
+      "path": "ml-controller/services/decision_engine_contract.py",
+      "live_blob": "2603b920b717cf1c66d2d1e4de3d5daa9cc1b20d",
+      "card": "board#754"
+    },
+    {
+      "path": "ml-controller/services/langgraph_debate_contract.py",
+      "live_blob": "17b72215a8ab6d4b59cdce5a11af68e17a571338",
+      "card": "board#754"
     }
   ]
 }

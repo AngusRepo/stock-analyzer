@@ -24,9 +24,6 @@ from services.active_model_policy import daily_price_history_limit, daily_price_
 from services.market_regime_state import resolve_market_regime_contract
 from services.market_segment_policy import is_explicitly_enabled, policy_for_segment
 from services.model_serving_resolver import load_d1_champion_pool
-# A TW date takes US values at most this many calendar days old. The sealed training capture owns the
-# bound: it is the train/serve date contract, not a tunable trading parameter.
-from services.training_us_capture import US_QUOTE_MAX_STALE_DAYS as US_SESSION_MAX_STALE_DAYS
 
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
@@ -96,15 +93,10 @@ def load_effective_adaptive_params(run_date: str | None = None) -> dict:
 
 @dataclass
 class MarketEnv:
-    """?梁 market environment ??撠? worker line 1124-1147"""
-    risk_score: float = 50.0
-    risk_level: str = "medium"
-    twii_return_1d: Optional[float] = None
-    twii_return_5d: Optional[float] = None
-    twii_bias_20d: Optional[float] = None
-    market_proxy_symbol: Optional[str] = None
-    market_proxy_source: Optional[str] = None
-    market_proxy_latest_date: Optional[str] = None
+    """Shared market environment scalar snapshot; history is populated by sealed capture callers."""
+    risk_score: Optional[float] = None
+    risk_level: Optional[str] = None
+    risk_as_of_date: Optional[str] = None
     history: dict = field(default_factory=dict)
     us_sox_return: Optional[float] = None
     us_gspc_return: Optional[float] = None
@@ -120,7 +112,6 @@ class MarketEnv:
     short_ratio: Optional[float] = None
     margin_change_5d: Optional[float] = None
     retail_pct: Optional[float] = None
-
 
 @dataclass
 class PredictPayload:
@@ -157,442 +148,33 @@ class PredictPayload:
 # Shared market env loader (one-shot, all stocks share)
 # ?????????????????????????????????????????????????????????????????????????????
 
-# Frozen v1 stored-risk level cuts. Owner: trading:risk_config.portfolio.riskLevelThresholds.storedV1
-# (Worker riskConfig.ts default); this fallback reconstruction only mirrors it.
-STORED_RISK_V1_LEVEL_CUTS_DEFAULT = (25.0, 45.0, 65.0, 85.0)
-
-
-def _stored_risk_v1_level_cuts() -> tuple[float, ...]:
-    try:
-        cfg = kv_client.get_json("trading:risk_config", default=None) or {}
-        cuts = ((cfg.get("portfolio") or {}).get("riskLevelThresholds") or {}).get("storedV1")
-    except Exception:  # noqa: BLE001 - KV unavailable keeps the frozen v1 default
-        cuts = None
-    if (isinstance(cuts, list) and len(cuts) == 4
-            and all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and 0 <= c <= 100 for c in cuts)
-            and all(cuts[i] < cuts[i + 1] for i in range(3))):
-        return tuple(float(c) for c in cuts)
-    if cuts is not None:
-        # The Worker blocks on the same invalid value; this fallback history keeps the frozen v1 cuts but says so.
-        logger.error("[payload_builder] trading:risk_config storedV1 invalid, using frozen v1 cuts: %r", cuts)
-    return STORED_RISK_V1_LEVEL_CUTS_DEFAULT
-
-
-def _stored_risk_v1_level(score: float, cuts: tuple[float, ...]) -> str:
-    for cut, name in zip(cuts, ("green", "yellow", "orange", "red")):
-        if score <= cut:
-            return name
-    return "black"
-
-
-def _load_market_symbol_price_rows(
-    symbols: list[str],
-    run_date: str,
-    *,
-    limit: int,
-) -> list[dict]:
-    """Resolve Core identities, then read PIT prices from Market without a cross-D1 JOIN."""
-    clean_symbols = _dedupe_preserve_order(
-        [str(symbol).strip() for symbol in symbols if str(symbol).strip()]
-    )
-    if not clean_symbols:
-        return []
-    placeholders = ",".join("?" * len(clean_symbols))
-    identities = CORE_D1_CLIENT.query(
-        f"SELECT id, symbol FROM stocks WHERE symbol IN ({placeholders})",
-        clean_symbols,
-    )
-    symbol_by_id = {
-        int(row["id"]): str(row["symbol"])
-        for row in identities
-        if row.get("id") is not None and row.get("symbol")
-    }
-    if not symbol_by_id:
-        return []
-    stock_ids = list(symbol_by_id)
-    id_placeholders = ",".join("?" * len(stock_ids))
-    rows = MARKET_D1_CLIENT.query(
-        f"SELECT stock_id, date, close, adj_close FROM stock_prices "
-        f"WHERE stock_id IN ({id_placeholders}) AND date <= ? "
-        f"ORDER BY date DESC, stock_id ASC LIMIT ?",
-        [*stock_ids, run_date, max(1, int(limit))],
-    )
-    resolved = [
-        {**row, "symbol": symbol_by_id.get(int(row["stock_id"]))}
-        for row in rows
-        if row.get("stock_id") is not None and int(row["stock_id"]) in symbol_by_id
-    ]
-    return sorted(
-        resolved,
-        key=lambda row: (str(row.get("date") or ""), str(row.get("symbol") or "") == "TAIEX"),
-        reverse=True,
-    )
-
-
-def _etf_adjusted_closes(rows: list[dict]) -> list[float | None]:
-    """0050 adj_close per row, positional; NULL or non-positive stays None (no raw-close fallback)."""
-    values: list[float | None] = []
-    for row in rows:
-        try:
-            number = float(row["adj_close"]) if row.get("adj_close") is not None else None
-        except (TypeError, ValueError):
-            number = None
-        values.append(number if number is not None and math.isfinite(number) and number > 0 else None)
-    return values
-
-
-def _window_return(
-    values: list[float | None], i: int, lag: int, *, short_history: float | None = None
-) -> float | None:
-    """(v[i] - v[i-lag]) / v[i-lag]; None when either end is None; short_history when i < lag."""
-    if i < 0 or values[i] is None:
-        return None
-    if i < lag:
-        return short_history
-    prev = values[i - lag]
-    return None if not prev else (values[i] - prev) / prev
-
-
-def _window_bias_20d(
-    values: list[float | None], i: int, *, min_index: int, short_history: float | None = None
-) -> float | None:
-    """(v[i] - MA20) / MA20 over v[i-19..i]; None when any value in it is None; short_history when i < min_index."""
-    if i < 0 or values[i] is None:
-        return None
-    if i < min_index:
-        return short_history
-    window = values[i - 19:i + 1]
-    if any(value is None for value in window):
-        return None
-    ma20 = sum(window) / 20
-    return (values[i] - ma20) / ma20 if ma20 else None
-
-
-class UsSessionAsOf:
-    """us_market_signals rows read as of a TW business date D.
-
-    A row is visible to D when it holds a US session strictly before D (us_session_date < D) and
-    was captured for a TW date no later than D (date <= D; the backfilled US-keyed rows always
-    satisfy this). D takes the latest visible session. Several rows can hold one ^GSPC session
-    (weekend and US-holiday TW keys, a stale vendor bar): the latest capture visible to D wins.
-    A capture keyed after D is never used for D even when its ^GSPC bar is old, because its
-    ^VIX, DXY and HY may already carry a later session (2026-08-31 DXY was US 08-28).
-    """
-
-    def __init__(self, rows: list[dict]):
-        by_session: dict[str, list[dict]] = {}
-        for row in rows:
-            session = str(row.get("us_session_date") or "")
-            if not session:
-                continue
-            date.fromisoformat(session)
-            by_session.setdefault(session, []).append(row)
-        for captures in by_session.values():
-            captures.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("available_at") or "")))
-        self.sessions = sorted(by_session)
-        self._rows = by_session
-
-    def _lookup(self, tw_date: str) -> tuple[str, dict] | None:
-        import bisect
-        day = date.fromisoformat(tw_date)
-        for i in range(bisect.bisect_left(self.sessions, tw_date) - 1, -1, -1):
-            session = self.sessions[i]
-            if (day - date.fromisoformat(session)).days > US_SESSION_MAX_STALE_DAYS:
-                return None
-            visible = [r for r in self._rows[session] if str(r.get("date") or "") <= tw_date]
-            if visible:
-                return session, visible[-1]
-        return None
-
-    def session_for(self, tw_date: str) -> str | None:
-        found = self._lookup(tw_date)
-        return None if found is None else found[0]
-
-    def at(self, tw_date: str) -> dict | None:
-        found = self._lookup(tw_date)
-        return None if found is None else found[1]
-
-
 def load_market_env(
     run_date: str, *, include_pipeline_context: bool = True
 ) -> tuple[MarketEnv, dict, dict, dict[str, float], dict]:
     """
-    Load shared market data + adaptive_params + barrier_params + lifecycle_weights + trading_config.
+    Load shared market scalar snapshot + adaptive_params + barrier_params + lifecycle_weights + trading_config.
 
     Returns:
         (market_env, adaptive_params, barrier_params, lifecycle_weights, trading_config)
 
-    HMM callers can omit pipeline-only configuration and model serving context.
-    Maps to worker/src/index.ts:1013-1075.
+    History is never assembled here; downstream callers bind sealed global market history
+    captures (daily_pipeline_v2.py / retrain_trigger.py). Worker market_risk is the sole
+    owner of market risk_score and risk_level; missing or stale dates stay None.
     """
-    # ?? 1. Latest market_risk row ???????????????????????????????????????????
+    # 1. Exact-date market_risk row (never silently reuse a stale prior date)
     risk_rows = CORE_D1_CLIENT.query(
         "SELECT date, risk_level, risk_score, risk_summary "
-        "FROM market_risk WHERE date <= ? ORDER BY date DESC LIMIT 1",
+        "FROM market_risk WHERE date = ? LIMIT 1",
         [run_date],
     )
     risk_row = risk_rows[0] if risk_rows else {}
+    if str(risk_row.get("date") or "") != run_date:
+        risk_row = {}
 
-    # ?? 2. TAIEX 25 days for twii returns ???????????????????????????????????
-    # Resolve one point-in-time market proxy. TAIEX is canonical when it is
-    # sufficiently populated and as fresh as 0050; otherwise use 0050 explicitly.
-    raw_twii_rows = _load_market_symbol_price_rows(
-        ["TAIEX", "^TWII"],
-        run_date,
-        limit=520,
-    )
-    twii_by_date: dict[str, dict] = {}
-    for row in raw_twii_rows or []:
-        date_key = str(row.get("date") or "")
-        if not date_key:
-            continue
-        existing = twii_by_date.get(date_key)
-        if existing is None or str(row.get("symbol") or "") == "TAIEX":
-            twii_by_date[date_key] = row
-    twii_rows = [twii_by_date[key] for key in sorted(twii_by_date)][-260:]
-
-    raw_etf_rows = _load_market_symbol_price_rows(
-        ["0050"],
-        run_date,
-        limit=800,
-    )
-    etf_rows = list(reversed(raw_etf_rows or []))
-
-    latest_twii_date = str(twii_rows[-1].get("date") or "") if twii_rows else ""
-    latest_etf_date = str(etf_rows[-1].get("date") or "") if etf_rows else ""
-    use_twii = len(twii_rows) >= 20 and latest_twii_date >= latest_etf_date
-    market_proxy_rows = twii_rows if use_twii else etf_rows
-    market_proxy_symbol = (
-        str(market_proxy_rows[-1].get("symbol") or ("TAIEX" if use_twii else "0050"))
-        if market_proxy_rows else None
-    )
-    market_proxy_source = "stock_prices_twii" if use_twii else "stock_prices_0050_fallback"
-    market_proxy_latest_date = str(market_proxy_rows[-1].get("date") or "") if market_proxy_rows else None
-    # 0050 is read on its adjusted series: its raw close has the 2025-06 4:1 split and cash
-    # dividends. A NULL adj_close leaves the metrics it feeds None; it never falls back to close.
-    market_proxy_closes = (
-        [float(row["close"]) for row in market_proxy_rows if row.get("close") is not None]
-        if use_twii else _etf_adjusted_closes(market_proxy_rows)
-    )
-    latest_proxy_index = len(market_proxy_closes) - 1
-    twii_1d = _window_return(market_proxy_closes, latest_proxy_index, 1)
-    twii_5d = _window_return(market_proxy_closes, latest_proxy_index, 5)
-    twii_bias_20d = _window_bias_20d(market_proxy_closes, latest_proxy_index, min_index=19)
-    history_map: dict[str, dict] = {}
-
-    # 3a. market_risk ?潘????交??券?
-    history_rows = CORE_D1_CLIENT.query(
-        "SELECT * FROM ("
-        "  SELECT date, risk_score, risk_level, twii_bias AS market_bias_20d, twii_close, "
-        "         foreign_consecutive_sell, foreign_net_5d, limit_down_count, limit_down_pct, "
-        "         adl_value, adl_trend "
-        "  FROM market_risk WHERE date <= ? ORDER BY date DESC LIMIT 500"
-        ") ORDER BY date ASC",
-        [run_date],
-    )
-    adl_trend_map = {"up": 1.0, "flat": 0.0, "down": -1.0}
-    valid_twii_closes: list[float] = []
-    for row in history_rows:
-        try:
-            close = float(row.get("twii_close"))
-        except (TypeError, ValueError):
-            continue
-        prev1 = valid_twii_closes[-1] if valid_twii_closes else None
-        prev5 = valid_twii_closes[-5] if len(valid_twii_closes) >= 5 else None
-        history_map[row["date"]] = {
-            "market_proxy_symbol": "TAIEX",
-            "market_proxy_source": "market_risk_twii_close",
-            "risk_score": row.get("risk_score"),
-            "risk_level": row.get("risk_level"),
-            "market_bias_20d": row.get("market_bias_20d"),
-            "market_return_1d": (close - prev1) / prev1 if prev1 else 0.0,
-            "market_return_5d": (close - prev5) / prev5 if prev5 else 0.0,
-            "foreign_consecutive_sell": row.get("foreign_consecutive_sell", 0),
-            "foreign_net_5d_market": row.get("foreign_net_5d", 0),
-            # NULL stays None so the breadth fallback below can fill it; 0 is a real value.
-            "limit_down_count": row.get("limit_down_count"),
-            "limit_down_pct": row.get("limit_down_pct"),
-            "adl_value": row.get("adl_value"),
-            "adl_trend_numeric": adl_trend_map.get(str(row.get("adl_trend") or "")),
-        }
-        valid_twii_closes.append(close)
-    # US-DATE-ALIGN: us_market_signals.date is the US trading date up to 2026-03-26 and the TW
-    # pre-open date from 2026-03-28, so a same-date merge shifted the old history by one session.
-    # Join as of the recorded US session instead: TW date D sees the last session strictly before D
-    # (the rule of training_us_capture.read_us_quote_history), from captures keyed no later than D.
-    # Rows without us_session_date are not yet backfilled and are left out rather than guessed.
-    us_rows = MARKET_D1_CLIENT.query(
-        "SELECT date, us_session_date, available_at, vix_close, hy_spread, hy_spread_chg, "
-        "sox_return, gspc_return, dxy_return, sentiment "
-        "FROM us_market_signals WHERE us_session_date < ? AND date <= ? "
-        "ORDER BY us_session_date ASC, available_at ASC",
-        [run_date, run_date],
-    )
-    us_asof = UsSessionAsOf(us_rows or [])
-
-    # 3b. 0050 ETF fallback + ADL from full market prices
-    # 3c. ADL (Advance/Decline Line) ??瘥銝撞摰嗆 - 銝?摰嗆?敞蝛?
-    # 敺撣 stock_prices 蝞?銝?鞈?market_risk 銵?
-    adl_rows = MARKET_D1_CLIENT.query(
-        "SELECT date, advance_count AS advances, decline_count AS declines, bull_alignment_pct "
-        "FROM market_breadth WHERE date <= ? ORDER BY date ASC",
-        [run_date],
-    )
-    # ADL in the unit market_risk.adl_value stores (Worker marketRisk.ts fetchADL): net advances
-    # summed over the last 5 market_breadth sessions; trend = S5 - S1 beyond +/-50.
-    # Under 5 sessions or a NULL count in the window leaves the date absent, never 0.
-    adl_by_date: dict[str, tuple[float, float]] = {}  # {date: (adl_value, adl_trend_numeric)}
-    advance_ratio_by_date: dict[str, float] = {}  # {date: advance_ratio}
-    bull_by_date: dict[str, float] = {}  # {date: market_breadth.bull_alignment_pct (%)}
-    if adl_rows:
-        net_history: list[float | None] = []
-        for row in adl_rows:
-            advances = row.get("advances") or 0
-            declines = row.get("declines") or 0
-            known = row.get("advances") is not None and row.get("declines") is not None
-            net_history.append(float(advances - declines) if known else None)
-            window = net_history[-5:]
-            if len(window) == 5 and None not in window:
-                adl_value = sum(window)
-                diff = adl_value - window[0]
-                trend = 1.0 if diff > 50 else (-1.0 if diff < -50 else 0.0)
-                adl_by_date[row["date"]] = (adl_value, trend)
-            if row.get("bull_alignment_pct") is not None:
-                bull_by_date[row["date"]] = float(row["bull_alignment_pct"])
-            # advance_ratio for Wave 2 time-series
-            total = advances + declines
-            advance_ratio_by_date[row["date"]] = round(advances / total, 4) if total > 0 else 0.5
-        logger.info(f"[payload_builder] ADL computed for {len(adl_by_date)} dates from stock_prices")
-
-    # 3d. Limit down from market_breadth; a NULL count or sample size stays None.
-    breadth_rows = MARKET_D1_CLIENT.query(
-        "SELECT date, "
-        "  COALESCE(sample_size, advance_count + decline_count + unchanged_count) AS total, "
-        "  limit_down_count "
-        "FROM market_breadth WHERE date >= '2023-01-01' AND date <= ? ORDER BY date ASC",
-        [run_date],
-    )
-    breadth_by_date: dict[str, tuple[float, float]] = {}  # {date: (limit_down_count, limit_down_pct)}
-    if breadth_rows:
-        for row in breadth_rows:
-            total = row.get("total")
-            ld_count = row.get("limit_down_count")
-            ld_pct = round(ld_count / total, 4) if ld_count is not None and total else None
-            breadth_by_date[row["date"]] = (ld_count, ld_pct)
-        logger.info(f"[payload_builder] Breadth computed for {len(breadth_by_date)} dates")
-
-    if etf_rows:
-        v1_level_cuts: tuple[float, ...] | None = None  # read lazily, once, only when a fallback row is built
-        etf_adjusted = _etf_adjusted_closes(etf_rows)
-        skipped_null_adj = 0
-        for i, row in enumerate(etf_rows):
-            date_str = row["date"]
-            # Fail closed per date: a NULL adj_close on this row or inside its 1d/5d/MA20 window
-            # leaves the date without a 0050 fallback (like ADL above); raw close is never used.
-            market_return_1d = _window_return(etf_adjusted, i, 1, short_history=0.0)
-            market_return_5d = _window_return(etf_adjusted, i, 5, short_history=0.0)
-            bias_20d = _window_bias_20d(etf_adjusted, i, min_index=20, short_history=0.0)
-            adl_val, adl_trend = adl_by_date.get(date_str, (None, None))
-            ld_count, ld_pct = breadth_by_date.get(date_str, (None, None))
-
-            if date_str in history_map:
-                existing = history_map[date_str]
-                if existing.get("market_bias_20d") is None and bias_20d is not None:
-                    existing["market_bias_20d"] = round(bias_20d, 6)
-                if existing.get("market_return_1d") is None and market_return_1d is not None:
-                    existing["market_return_1d"] = round(market_return_1d, 6)
-                if existing.get("market_return_5d") is None and market_return_5d is not None:
-                    existing["market_return_5d"] = round(market_return_5d, 6)
-                if existing.get("adl_value") is None:
-                    existing["adl_value"] = adl_val
-                    existing["adl_trend_numeric"] = adl_trend
-                if existing.get("limit_down_count") is None:
-                    existing["limit_down_count"] = ld_count
-                    existing["limit_down_pct"] = ld_pct
-                existing.setdefault("bull_alignment_pct", bull_by_date.get(date_str))
-                continue
-            if market_return_1d is None or market_return_5d is None or bias_20d is None:
-                skipped_null_adj += 1
-                continue
-
-            risk_score = 0
-            vix = (us_asof.at(date_str) or {}).get("vix_close")
-            if vix is not None:
-                if vix >= 40: risk_score += 35
-                elif vix >= 30: risk_score += 25
-                elif vix >= 20: risk_score += 15
-                elif vix >= 15: risk_score += 5
-            absolute_bias_pct = abs(bias_20d * 100) if bias_20d else 0
-            if absolute_bias_pct >= 10: risk_score += 15
-            elif absolute_bias_pct >= 6: risk_score += 8
-            elif absolute_bias_pct >= 3: risk_score += 3
-            # Worker calcRiskScore: ADL down +8; bull alignment (%) <20 +8, <30 +4; missing adds nothing.
-            if adl_trend is not None and adl_trend < 0: risk_score += 8
-            bull_alignment = bull_by_date.get(date_str)
-            if bull_alignment is not None and bull_alignment < 20: risk_score += 8
-            elif bull_alignment is not None and bull_alignment < 30: risk_score += 4
-            risk_score = min(100, risk_score)
-            if v1_level_cuts is None:
-                v1_level_cuts = _stored_risk_v1_level_cuts()
-            risk_level = _stored_risk_v1_level(risk_score, v1_level_cuts)
-
-            history_map[date_str] = {
-                "market_proxy_symbol": "0050",
-                "market_proxy_source": "stock_prices_0050_fallback",
-                "risk_score": risk_score,
-                "risk_level": risk_level,
-                "market_bias_20d": round(bias_20d, 6),
-                "market_return_1d": round(market_return_1d, 6),
-                "market_return_5d": round(market_return_5d, 6),
-                "foreign_consecutive_sell": 0,
-                "foreign_net_5d_market": 0,
-                "limit_down_count": ld_count,
-                "limit_down_pct": ld_pct,
-                "adl_value": adl_val,
-                "adl_trend_numeric": adl_trend,
-                "bull_alignment_pct": bull_by_date.get(date_str),
-            }
-        if skipped_null_adj:
-            logger.warning(
-                "[payload_builder] 0050 fallback skipped %s dates with NULL adj_close in window",
-                skipped_null_adj,
-            )
-        logger.info(
-            "[payload_builder] Market history: %s valid TAIEX rows + %s 0050 rows = %s total dates",
-            len(valid_twii_closes),
-            len(etf_rows),
-            len(history_map),
-        )
-    # ?? 3e. Merge US signals + advance_ratio into history_map (Wave 2 time-series) ??
-    us_sent_map = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0}
-    merged_us = 0
-    for date_str in history_map:
-        us_data = us_asof.at(date_str)
-        if us_data is None:
-            continue
-        history_map[date_str]["us_sox_return"] = us_data.get("sox_return") or 0.0
-        history_map[date_str]["us_gspc_return"] = us_data.get("gspc_return") or 0.0
-        history_map[date_str]["us_dxy_return"] = us_data.get("dxy_return") or 0.0
-        history_map[date_str]["us_hy_spread"] = us_data.get("hy_spread") or 3.5
-        history_map[date_str]["us_hy_spread_chg"] = us_data.get("hy_spread_chg") or 0.0
-        history_map[date_str]["us_vix"] = us_data.get("vix_close") or 20.0
-        history_map[date_str]["us_sentiment_score"] = us_sent_map.get(
-            str(us_data.get("sentiment") or "neutral"), 0.0
-        )
-        merged_us += 1
-    # advance_ratio from ADL computation
-    for date_str, ar_val in advance_ratio_by_date.items():
-        if date_str in history_map:
-            history_map[date_str]["advance_ratio"] = ar_val
-    if merged_us:
-        logger.info(f"[payload_builder] Merged {merged_us} US signal dates + {len(advance_ratio_by_date)} advance_ratio dates into history_map")
-    logger.info("[payload_builder] US as-of join: sessions=%s latest_session=%s tw_dates_with_us=%s",
-                len(us_asof.sessions), us_asof.sessions[-1] if us_asof.sessions else None, merged_us)
-
-    # ?? 4. US leading signals (KV us:leading:{date}) ????????????????????????
+    # 2. US leading signals (KV us:leading:{date})
     us_signal = kv_client.get_json(f"us:leading:{run_date}", default={}) or {}
 
-    # ?? 5. Latest market_breadth ????????????????????????????????????????????
+    # 3. Latest market_breadth
     try:
         breadth_rows = MARKET_D1_CLIENT.query(
             "SELECT date, advance_ratio, bull_alignment_pct "
@@ -604,11 +186,10 @@ def load_market_env(
         breadth_rows = []
     latest_breadth = breadth_rows[0] if breadth_rows else {}
 
-    # ?? 6. Adaptive params from KV ??????????????????????????????????????????
+    # 4. Adaptive params / trading_config / lifecycle_weights
     if include_pipeline_context:
         adaptive_params = load_effective_adaptive_params(run_date=run_date)
 
-        # ?? 7. Trading config ??barrier_params ??????????????????????????????????
         from services.trading_config_loader import load_merged_trading_config_with_contract
         cfg_result = load_merged_trading_config_with_contract()
         trading_cfg = cfg_result.config
@@ -623,7 +204,7 @@ def load_market_env(
             "max_days": barrier_cfg.get("maxDays"),
         }
 
-        # 8. Champion eligibility from the exact D1 serving registry.
+        # Champion eligibility from the exact D1 serving registry.
         lifecycle_weights = _load_lifecycle_weights_from_registry()
     else:
         adaptive_params = {}
@@ -631,17 +212,11 @@ def load_market_env(
         lifecycle_weights = {}
         trading_cfg = {}
 
-    # ?? Build MarketEnv ?????????????????????????????????????????????????????
     market_env = MarketEnv(
-        risk_score=50 if risk_row.get("risk_score") is None else risk_row["risk_score"],
-        risk_level=risk_row.get("risk_level") or "medium",
-        twii_return_1d=twii_1d,
-        twii_return_5d=twii_5d,
-        twii_bias_20d=twii_bias_20d,
-        market_proxy_symbol=market_proxy_symbol,
-        market_proxy_source=market_proxy_source,
-        market_proxy_latest_date=market_proxy_latest_date,
-        history=history_map,
+        risk_score=risk_row.get("risk_score"),
+        risk_level=risk_row.get("risk_level"),
+        risk_as_of_date=run_date if risk_row else None,
+        history={},
         us_sox_return=us_signal.get("sox_return"),
         us_gspc_return=us_signal.get("gspc_return"),
         us_dxy_return=us_signal.get("dxy_return"),

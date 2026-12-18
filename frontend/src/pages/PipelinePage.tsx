@@ -69,12 +69,6 @@ const EXECUTION_STATUS: Record<string, { label: string; tone: StatusTone }> = {
   rejected: { label: '已拒絕', tone: 'fail' },
 }
 
-const VERDICT: Record<string, { label: string; tone: StatusTone }> = {
-  APPROVE: { label: '通過', tone: 'ok' },
-  DOWNGRADE: { label: '降級通過', tone: 'warn' },
-  REJECT: { label: '否決', tone: 'fail' },
-}
-
 // ml-controller l4_opb_selection（opb.status / arm_id）。
 const OPB_STATUS_LABELS: Record<string, string> = {
   fixed_policy: '固定配置（未啟用學習）',
@@ -202,8 +196,6 @@ type BuyRow = {
 function rowStatus(row: BuyRow, batchGap: string | null): { label: string; tone: StatusTone } {
   if (row.item) {
     const status = String(row.item.execution_status ?? 'pending').toLowerCase()
-    const verdict = String(row.item.debate_verdict ?? '').toUpperCase()
-    if (status === 'pending' && verdict === 'REJECT') return { label: '辯論否決', tone: 'fail' }
     return EXECUTION_STATUS[status] ?? { label: '狀態未知', tone: 'na' }
   }
   if (row.target?.locked) return { label: '持倉鎖定', tone: 'na' }
@@ -218,16 +210,6 @@ function riskTone(entries: any[], loaded: boolean): StatusTone {
   if (entries.some((e) => RISK_STAGE[String(e.stage ?? '')]?.tone === 'fail')) return 'fail'
   if (entries.length) return 'warn'
   return 'ok'
-}
-
-function verdictOf(item: any | null): { label: string; tone: StatusTone } {
-  if (!item) return { label: '—', tone: 'na' }
-  return VERDICT[String(item.debate_verdict ?? '').toUpperCase()] ?? { label: '待裁決', tone: 'na' }
-}
-
-function debateRounds(item: any | null): boolean[] {
-  const turns = Array.isArray(item?.debate_turns) ? item.debate_turns : []
-  return [1, 2].map((round) => turns.some((turn: any) => Number(turn?.round) === round && typeof turn?.summary === 'string' && turn.summary.trim()))
 }
 
 function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, riskLoaded, batchGap }: {
@@ -249,14 +231,12 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
         <thead>
           <tr className="whitespace-nowrap border-b border-white/10 text-left text-xs text-[#7f8da3]">
             <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th>
-            <th className="text-right">五日 EV</th><th>辯論 2 輪</th><th>風控</th><th>狀態</th><th className="text-right">快覽</th>
+            <th className="text-right">五日 EV</th><th>風控</th><th>狀態</th><th className="text-right">快覽</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => {
             const status = rowStatus(row, batchGap)
-            const verdict = verdictOf(row.item)
-            const rounds = debateRounds(row.item)
             const l3 = l3FamilyScore(row.item)
             const weight = row.target?.weight ?? 0
             const ev = row.target?.expected_return_gross
@@ -274,12 +254,6 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
                     : <span className="text-[#5b6272]">0</span>}
                 </td>
                 <td className={`sv-num whitespace-nowrap text-right ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</td>
-                <td className="whitespace-nowrap">
-                  <span className="mr-1.5 inline-flex gap-[3px] align-middle" title="方塊＝該輪有保存發言">
-                    {rounds.map((has, k) => <i key={k} className={`block h-2.5 w-2.5 rounded-sm ${has ? 'bg-slate-300/70' : 'border border-white/15'}`} />)}
-                  </span>
-                  <StatusIcon tone={verdict.tone} size={10} /> <span className="text-xs">{verdict.label}</span>
-                </td>
                 <td><StatusIcon tone={riskTone(row.risk, riskLoaded)} size={11} /></td>
                 <td className="whitespace-nowrap"><StatusIcon tone={status.tone} size={10} /> {status.label}</td>
                 <td className="whitespace-nowrap text-right">
@@ -321,7 +295,6 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
                 <button type="button" onClick={() => onSelect(row.symbol)} className="mt-0.5 flex w-full flex-wrap gap-x-3 text-left text-xs text-[#9aa4b7]">
                   <span>L3 {l3FamilyScore(row.item)?.toFixed(2) ?? '—'}</span>
                   <span>五日 EV {signedPctText(row.target?.expected_return_gross, 2)}</span>
-                  <span>辯論 {verdictOf(row.item).label}</span>
                   <span><StatusIcon tone={status.tone} size={9} /> {status.label}</span>
                 </button>
               </div>
@@ -334,51 +307,16 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
 }
 
 // ─── 右側明細 ───────────────────────────────────────────────────────────────
-function DebateTurnsList({ turns, verdict, status }: { turns: any[]; verdict: string; status: string }) {
-  const cleanTurns = Array.isArray(turns)
-    ? turns.filter((turn) => turn && typeof turn === 'object' && typeof turn.summary === 'string' && turn.summary.trim())
-    : []
-  const verdictLabel = VERDICT[verdict]?.label ?? '待裁決'
-  const judge = cleanTurns.find((turn) => ['judge', 'fulcrum'].includes(String(turn.agent).toLowerCase()))
-  if (!cleanTurns.length) {
-    return (
-      <p className="text-xs leading-5 text-[#9aa4b7]">
-        {status === 'completed' ? '這次裁決沒有保存兩輪發言原文，無法還原；裁決結果仍保留。' : '辯論尚未完成，暫無逐輪發言。'}
-      </p>
-    )
-  }
-  return (
-    <div className="space-y-1.5 text-xs leading-5">
-      {[1, 2].map((round) => {
-        const roundTurns = cleanTurns.filter((turn) => Number(turn.round) === round && ['bull', 'zealot', 'bear', 'reaper'].includes(String(turn.agent).toLowerCase()))
-        return (
-          <div key={round}>
-            <p className="font-semibold text-[#d7deea]">第 {round} 輪</p>
-            {roundTurns.length ? roundTurns.map((turn, index) => (
-              <p key={`${round}-${turn.agent}-${index}`} className="whitespace-pre-wrap break-words text-[#9aa4b7]">
-                <span className="text-[#d7deea]">{['bull', 'zealot'].includes(String(turn.agent).toLowerCase()) ? '多方' : '空方'}：</span>{turn.summary}
-              </p>
-            )) : <p className="text-[#7f8da3]">本輪原文未保存。</p>}
-          </div>
-        )
-      })}
-      <p className="whitespace-pre-wrap break-words text-[#9aa4b7]"><span className="font-semibold text-[#d7deea]">裁決 · {verdictLabel}：</span>{judge?.summary || '裁決理由原文未保存。'}</p>
-    </div>
-  )
-}
-
 /** 各層經過點：只畫這檔真的有資料的層；沒資料＝空心圓「未知」，不當成被擋。 */
 function passTrail(row: BuyRow, riskLoaded: boolean, batchGap: string | null): Array<{ label: string; tone: StatusTone; note: string }> {
   const signal = String(row.item?.signal ?? '').toUpperCase()
   const weight = row.target?.weight
-  const verdict = verdictOf(row.item)
   const status = String(row.item?.execution_status ?? '').toLowerCase()
   const risk = riskTone(row.risk, riskLoaded)
   return [
     { label: 'L0–L3', tone: row.inL4Pool ? 'ok' : 'na', note: row.inL4Pool ? '在 L4 完整候選池內（已通過 L0–L3）' : '未知（無資料）' },
     { label: '訊號', tone: !row.item ? 'na' : ['BUY', 'STRONG_BUY'].includes(signal) ? 'ok' : signal ? 'warn' : 'na', note: row.item ? (signal || '未知（無資料）') : '未知（無資料）' },
     { label: 'L4', tone: weight == null ? 'na' : weight > 0 ? 'ok' : 'fail', note: weight == null ? '未知（無資料）' : weight > 0 ? `目標 ${pctText(weight)}` : '權重 0' },
-    { label: '辯論', tone: verdict.tone, note: verdict.label === '—' ? (batchGap ?? '未進待買批次') : verdict.label },
     { label: '風控', tone: risk, note: !riskLoaded ? '未知（風控紀錄讀不到）' : row.risk.length ? `${row.risk.length} 筆紀錄` : '無紀錄' },
     { label: '執行', tone: EXECUTION_STATUS[status]?.tone ?? 'na', note: EXECUTION_STATUS[status]?.label ?? (batchGap ?? '未進待買批次') },
   ]
@@ -395,12 +333,6 @@ function BuyDetail({ row, riskLoaded, batchGap }: { row: BuyRow | null; riskLoad
         <span className="sv-num">{row.symbol}</span> {row.name ?? ''}
         <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)} · 五日 EV <span className={`sv-num ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</span></span>
       </p>
-      <div>
-        <p className="mb-1 text-xs text-[#7f8da3]">辯論</p>
-        {item
-          ? <DebateTurnsList turns={item.debate_turns ?? item.debateTurns ?? []} verdict={String(item.debate_verdict ?? 'PENDING').toUpperCase()} status={String(item.debate_status ?? 'pending').toLowerCase()} />
-          : <p className="text-[#7f8da3]">{batchGap ? `${batchGap}，尚無辯論。` : '未進待買批次，沒有辯論。'}</p>}
-      </div>
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">風控</p>
         {!riskLoaded ? <p className="text-[#7f8da3]">晨間風控紀錄讀不到（未知）</p>
@@ -465,7 +397,6 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
   const [drawerContext, setDrawerContext] = useState<StockQuickDrawerContext | null>(null)
   const openBuyQuickView = (row: BuyRow) => {
     const status = rowStatus(row, batchGap)
-    const verdict = verdictOf(row.item)
     const l3 = l3FamilyScore(row.item)
     const ev = row.target?.expected_return_gross
     setDrawerContext({
@@ -474,7 +405,6 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
       subtitle: `流程與策略 · 明日要買快覽${pbDate ? ` · 掛單日 ${formatDateShort(pbDate)}` : ''}`,
       badges: [
         { label: `狀態：${status.label}`, tone: status.tone },
-        { label: `辯論：${verdict.label}`, tone: verdict.tone },
       ],
       metrics: [
         { label: 'L3 分數', value: l3 == null ? '—' : l3.toFixed(2) },
@@ -502,7 +432,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     retry: 1,
   })
 
-  // 明日待買批次（含辯論）。
+  // 明日待買批次。
   const {
     data: pbData,
     isLoading: pbLoading,

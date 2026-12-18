@@ -652,11 +652,19 @@ def _load_prediction_artifact(
     expected_feature_semantic: str | None = None,
     expected_imputation_semantic: str | None = None,
     expected_producer_source_sha: str | None = None,
+    legacy: bool | None = None,
 ) -> list[dict[str, Any]]:
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
+
     raw = bucket.blob(path).download_as_bytes()
     if hashlib.sha256(raw).hexdigest() != expected_checksum:
         raise ValueError(f"active8_oof_artifact_checksum_mismatch:{expected_model}:{expected_artifact_fold}")
-    data = np.load(io.BytesIO(raw), allow_pickle=True)
+    use_legacy = (
+        bool(legacy)
+        if legacy is not None
+        else resolve_oof_legacy_mode(None, context="active8_oof_cohort_materializer._load_prediction_artifact")
+    )
+    data = load_oof_npz(raw, legacy=use_legacy)
     metadata = json.loads(str(data["metadata"].item()))
     expected = {
         "schema_version": expected_prediction_schema,
@@ -724,6 +732,12 @@ def load_oof_prediction_rows(
     formal_lineage = manifest.get("schema_version") == "active8-oof-cohort-manifest-v5"
     prep_lineage = manifest.get("prep_manifest") or {}
     from services.oof_fold_lineage import verified_fold_producer_sha
+    from services.oof_npz_safe import resolve_oof_legacy_mode
+
+    use_legacy = resolve_oof_legacy_mode(
+        manifest,
+        context="active8_oof_cohort_materializer.load_oof_prediction_rows",
+    )
     fold_source_cache: dict = {}
     rows: list[dict[str, Any]] = []
     for window in manifest.get("windows") or []:
@@ -766,6 +780,7 @@ def load_oof_prediction_rows(
                 expected_producer_source_sha=(
                     fold_source_sha
                 ),
+                legacy=use_legacy,
             ))
     return rows
 
@@ -853,6 +868,12 @@ def load_oof_forward_prediction_rows(
         "test_start": str(extension_range[0]),
         "test_end": str(extension_range[1]),
     }
+    from services.oof_npz_safe import resolve_oof_legacy_mode
+
+    use_legacy = resolve_oof_legacy_mode(
+        manifest,
+        context="active8_oof_cohort_materializer.load_oof_forward_prediction_rows",
+    )
     rows: list[dict[str, Any]] = []
     for model_name, artifact in sorted(dict(manifest.get("model_artifacts") or {}).items()):
         if model_name not in SUPPORTED_MODELS:
@@ -872,6 +893,7 @@ def load_oof_forward_prediction_rows(
             expected_feature_semantic=manifest["feature_semantic_version"],
             expected_imputation_semantic=FEATURE_IMPUTATION_SEMANTIC_VERSION,
             expected_producer_source_sha=str(manifest.get("producer_source_sha") or ""),
+            legacy=use_legacy,
         ))
     observed = sorted({str(row["prediction_date"])[:10] for row in rows})
     if observed != sorted(str(value)[:10] for value in (manifest.get("dates") or [])):

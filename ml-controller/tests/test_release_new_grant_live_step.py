@@ -405,7 +405,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-value / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-risk-value / prepare-opb / prepare-fees / prepare-position / prepare-allocation / prepare-circuit-scales / prepare-circuit-dead-fields / prepare-adaptive-meta / prepare-drawdown-halt only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 

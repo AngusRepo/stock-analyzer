@@ -243,7 +243,7 @@ const READINESS_STAGES: Array<{
     id: 'screener',
     label: '候選池',
     owner: 'screener',
-    detail: 'L0-L2 篩選產生可辯論候選，不在 OBS 手動跳關。',
+    detail: 'L0-L2 篩選產生候選池，不在 OBS 手動跳關。',
     jobIds: ['screener'],
     nextAction: '確認候選數與 hard gate reason 分布。',
   },

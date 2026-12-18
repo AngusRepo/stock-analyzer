@@ -85,3 +85,66 @@ def load_joblib_with_artifact_health(buffer: Any, *, artifact_name: str) -> tupl
 def load_joblib_with_version_warnings(buffer: Any, *, artifact_name: str):
     model, _health = load_joblib_with_artifact_health(buffer, artifact_name=artifact_name)
     return model
+
+
+def _read_buffer_bytes(buffer: Any) -> bytes:
+    if isinstance(buffer, (bytes, bytearray, memoryview)):
+        return bytes(buffer)
+    if hasattr(buffer, "seek"):
+        buffer.seek(0)
+    return bytes(buffer.read())
+
+
+def load_tree_artifact_with_health(
+    buffer: Any,
+    *,
+    artifact_name: str,
+    joblib_loader: Any = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Dispatch tree artifact loading by extension: `.txt` (LightGBM), `.npz` (ExtraTrees), `.joblib` (legacy)."""
+    lower_name = str(artifact_name or "").strip().lower()
+    if lower_name.endswith(".txt"):
+        health: dict[str, Any] = {
+            "status": "ok",
+            "format": "lightgbm_text",
+            "artifact_name": artifact_name,
+            "warnings": [],
+            "runtime_versions": runtime_library_versions(),
+        }
+        try:
+            import lightgbm as lgb
+
+            raw = _read_buffer_bytes(buffer)
+            if b"\x00" in raw:
+                raise ValueError("lightgbm_text_contains_nul_byte")
+            text = raw.decode("utf-8")
+            model = lgb.Booster(model_str=text)
+            return model, health
+        except Exception as exc:
+            health["status"] = "failed"
+            health["error"] = f"{type(exc).__name__}:{exc}"
+            logger.warning("[ArtifactVersion] LightGBM text load failed for %s: %s", artifact_name, exc)
+            return None, health
+
+    if lower_name.endswith(".npz"):
+        health = {
+            "status": "ok",
+            "format": "extratrees_npz",
+            "artifact_name": artifact_name,
+            "warnings": [],
+            "runtime_versions": runtime_library_versions(),
+        }
+        try:
+            from .extratrees_npz import load_extratrees_npz
+
+            raw = _read_buffer_bytes(buffer)
+            model = load_extratrees_npz(raw)
+            return model, health
+        except Exception as exc:
+            health["status"] = "failed"
+            health["error"] = f"{type(exc).__name__}:{exc}"
+            logger.warning("[ArtifactVersion] ExtraTrees npz load failed for %s: %s", artifact_name, exc)
+            return None, health
+
+    loader = joblib_loader or load_joblib_with_artifact_health
+    return loader(buffer, artifact_name=artifact_name)

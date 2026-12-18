@@ -1,0 +1,456 @@
+"""Unit & contract tests for #663-C1 (`scripts/r33_colab/env/`)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from scripts.r33_colab.env import build_lock, probe
+from scripts.r33_colab.runner import (
+    EMPTY_ENV_TREE_SHA256,
+    compute_env_tree_sha256,
+    load_lock_receipt_image_id,
+    verify_image_id_matches_lock,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+MODAL_APP_PATH = REPO_ROOT / "ml-service" / "modal_app.py"
+LOCK_DIR = build_lock.DEFAULT_LOCK_DIR
+LOCK_FILE = build_lock.DEFAULT_LOCK_FILE
+LOCK_SHA_FILE = build_lock.DEFAULT_LOCK_SHA256_FILE
+LOCK_RECEIPT_FILE = build_lock.DEFAULT_LOCK_RECEIPT_FILE
+
+
+def _make_valid_probe(
+    lock_packages: dict[str, str],
+    *,
+    session_name: str = "r33-c1-test-s1",
+    python_version: str = "3.12.10",
+    python_minor: str = "3.12",
+    torch_version: str = "2.14.0+cu130",
+    torch_cuda: str = "13.0",
+    cudnn_int: int = 92400,
+    gpu_name: str = "NVIDIA L4",
+    cuda_available: bool = True,
+    env_vars: dict[str, str | None] | None = None,
+    freeze_overrides: dict[str, str | None] | None = None,
+) -> dict:
+    pkgs = dict(lock_packages)
+    if freeze_overrides:
+        for k, v in freeze_overrides.items():
+            ck = build_lock.canonicalize_pkg_name(k)
+            if v is None:
+                pkgs.pop(ck, None)
+            else:
+                pkgs[ck] = v
+    freeze = sorted(f"{k}=={v}" for k, v in pkgs.items())
+    return {
+        "schema_version": "r33-colab-c1-env-probe-v1",
+        "probed_at_utc": "2026-12-18T13:20:00Z",
+        "session_name": session_name,
+        "python": {
+            "version": python_version,
+            "major_minor": python_minor,
+            "full": f"{python_version} (main)",
+            "executable": "/content/r33_colab/venv/bin/python",
+        },
+        "torch": {
+            "available": True,
+            "version": torch_version,
+            "cuda": torch_cuda,
+            "cuda_available": cuda_available,
+            "device_count": 1 if cuda_available else 0,
+            "device_name": gpu_name if cuda_available else None,
+        },
+        "cudnn": {
+            "version_int": cudnn_int,
+            "version": "9.24.0",
+        },
+        "gpu": {
+            "available": cuda_available,
+            "name": gpu_name,
+            "vram_mb": 23034,
+            "count": 1 if cuda_available else 0,
+            "driver_version": "570.124.06",
+        },
+        "host": {
+            "vcpu": 12,
+            "ram_mb": 54242,
+            "platform": "Linux-x86_64",
+            "machine": "x86_64",
+        },
+        "env_vars": dict(build_lock.REQUIRED_MODAL_ENV_VARS) if env_vars is None else dict(env_vars),
+        "pip_freeze": freeze,
+        "pip_freeze_count": len(freeze),
+    }
+
+
+def test_committed_lock_artifacts_match_modal_app_and_c3_runner_contract() -> None:
+    pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    assert len(pkgs) == 188
+    assert pkgs["torch"] == "2.14.0"
+    assert pkgs["numpy"] == "1.26.4"
+    # Wei 2026-12-18 AQ: aligned to Modal image actual versions, not drifted requirements.txt
+    assert pkgs["aiohttp"] == "3.13.5"
+    assert pkgs["mako"] == "1.3.11"
+    nvidia_pkgs = [k for k in pkgs if k.startswith("nvidia-")]
+    assert len(nvidia_pkgs) == 15
+
+    res = build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, MODAL_APP_PATH)
+    assert res["ok"] is True
+    assert res["image_id"] == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert res["lock_sha256"] == "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
+
+    # C3 runner direct contract verification
+    assert load_lock_receipt_image_id(LOCK_RECEIPT_FILE) == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert verify_image_id_matches_lock(MODAL_APP_PATH.read_text(encoding="utf-8"), LOCK_RECEIPT_FILE) == "im-TzzLE4tqxokGP5VGtiiDC8"
+    env_sha = compute_env_tree_sha256(REPO_ROOT / "scripts" / "r33_colab" / "env")
+    assert len(env_sha) == 64
+    assert env_sha != EMPTY_ENV_TREE_SHA256
+
+
+def test_parse_lock_text_rejects_malformed_duplicate_and_empty() -> None:
+    with pytest.raises(build_lock.LockError, match="empty_lock_file"):
+        build_lock.parse_lock_text("# comment only\n\n")
+    with pytest.raises(build_lock.LockError, match="malformed_lock_line"):
+        build_lock.parse_lock_text("numpy>=1.26.4\n")
+    with pytest.raises(build_lock.LockError, match="malformed_lock_line"):
+        build_lock.parse_lock_text("torch @ https://example.com/torch.whl\n")
+    with pytest.raises(build_lock.LockError, match="duplicate_lock_package"):
+        build_lock.parse_lock_text("PyYAML==6.0.3\npyyaml==6.0.2\n")
+
+
+def test_lock_sha256_verify_fails_closed_on_mutation_or_wrong_target(tmp_path: Path) -> None:
+    lf = tmp_path / "modal_lock.txt"
+    lf.write_text("numpy==1.26.4\n", encoding="utf-8")
+    sf = tmp_path / "lock.sha256"
+    digest = build_lock.write_lock_sha256(lf, sf)
+    assert build_lock.verify_lock_sha256(lf, sf, expected_sha256=digest) == digest
+
+    # Mutate lock file -> mismatch
+    lf.write_text("numpy==2.0.0\n", encoding="utf-8")
+    with pytest.raises(build_lock.LockError, match="lock_sha256_mismatch"):
+        build_lock.verify_lock_sha256(lf, sf)
+
+    # Restore and mutate target name in sha file
+    lf.write_text("numpy==1.26.4\n", encoding="utf-8")
+    sf.write_text(f"{digest}  other_lock.txt\n", encoding="utf-8")
+    with pytest.raises(build_lock.LockError, match="lock_sha256_target_mismatch"):
+        build_lock.verify_lock_sha256(lf, sf)
+
+
+def test_extract_modal_image_id_and_receipt_drift_fail_closed(tmp_path: Path) -> None:
+    img_id, expr = build_lock.extract_modal_app_image_from_id(MODAL_APP_PATH.read_text(encoding="utf-8"))
+    assert img_id == "im-TzzLE4tqxokGP5VGtiiDC8"
+    assert expr == 'modal.Image.from_id("im-TzzLE4tqxokGP5VGtiiDC8")'
+
+    with pytest.raises(build_lock.LockError, match="modal_app_image_from_id_not_found"):
+        build_lock.extract_modal_app_image_from_id("x = 1\n")
+    with pytest.raises(build_lock.LockError, match="modal_app_image_from_id_non_literal"):
+        build_lock.extract_modal_app_image_from_id("img = modal.Image.from_id(IMG_VAR)\n")
+    with pytest.raises(build_lock.LockError, match="modal_app_image_from_id_ambiguous"):
+        build_lock.extract_modal_app_image_from_id(
+            'a = modal.Image.from_id("im-AAA")\nb = modal.Image.from_id("im-BBB")\n'
+        )
+
+    # Mutated modal_app.py Image.from_id fails receipt check
+    bad_modal = tmp_path / "modal_app.py"
+    bad_modal.write_text('dependency_image = modal.Image.from_id("im-NEWRELEASE999")\n', encoding="utf-8")
+    with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
+        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, bad_modal)
+
+
+def test_non_runtime_whitelist_is_strictly_hardcoded_packaging_only() -> None:
+    assert build_lock.NON_RUNTIME_PACKAGE_WHITELIST == frozenset({"pip", "setuptools", "wheel", "uv"})
+
+
+def test_compare_freeze_allows_only_whitelisted_and_rejects_runtime_diffs() -> None:
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    base_freeze = sorted(f"{k}=={v}" for k, v in lock_pkgs.items())
+
+    exact = probe.compare_freeze_against_lock(base_freeze, lock_pkgs)
+    assert exact["ok"] is True
+    assert exact["whitelisted_diffs"] == []
+
+    # Whitelisted packaging tool version change -> allowed & transparently recorded
+    wl_pkgs = dict(lock_pkgs)
+    wl_pkgs["pip"] = "25.9.9"
+    wl_pkgs.pop("uv")
+    wl_res = probe.compare_freeze_against_lock(
+        sorted(f"{k}=={v}" for k, v in wl_pkgs.items()),
+        lock_pkgs,
+    )
+    assert wl_res["ok"] is True
+    assert {d["package"] for d in wl_res["whitelisted_diffs"]} == {"pip", "uv"}
+
+    # Runtime package version mismatch -> FAIL
+    bad_ver = dict(lock_pkgs)
+    bad_ver["numpy"] = "2.1.0"
+    res_ver = probe.compare_freeze_against_lock(
+        sorted(f"{k}=={v}" for k, v in bad_ver.items()),
+        lock_pkgs,
+    )
+    assert res_ver["ok"] is False
+    assert res_ver["version_mismatch"] == [{"package": "numpy", "expected": "1.26.4", "actual": "2.1.0"}]
+
+    # Missing runtime package -> FAIL
+    bad_miss = dict(lock_pkgs)
+    bad_miss.pop("nvidia-cudnn-cu13")
+    res_miss = probe.compare_freeze_against_lock(
+        sorted(f"{k}=={v}" for k, v in bad_miss.items()),
+        lock_pkgs,
+    )
+    assert res_miss["ok"] is False
+    assert res_miss["missing"] == [{"package": "nvidia-cudnn-cu13", "expected": "9.24.0.43"}]
+
+    # Extra runtime package -> FAIL
+    bad_extra = dict(lock_pkgs)
+    bad_extra["rogue-pkg"] = "0.0.1"
+    res_extra = probe.compare_freeze_against_lock(
+        sorted(f"{k}=={v}" for k, v in bad_extra.items()),
+        lock_pkgs,
+    )
+    assert res_extra["ok"] is False
+    assert res_extra["extra"] == [{"package": "rogue-pkg", "actual": "0.0.1"}]
+
+
+def test_run_probe_and_validate_checks_gpu_python_torch_env_and_image_id(tmp_path: Path) -> None:
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    good_probe = _make_valid_probe(lock_pkgs)
+
+    ok_res = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=good_probe,
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        lock_sha256_path=LOCK_SHA_FILE,
+        modal_app_path=MODAL_APP_PATH,
+        require_gpu=True,
+        require_env_vars=True,
+    )
+    assert ok_res.ok is True
+    assert ok_res.errors == ()
+
+    # C3 bare invocation (no env vars set, require_env_vars=False) -> PASS
+    bare_probe = _make_valid_probe(lock_pkgs, env_vars={k: None for k in build_lock.REQUIRED_MODAL_ENV_VARS})
+    assert probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=bare_probe, require_gpu=True, require_env_vars=False
+    ).ok is True
+
+    # Missing env vars with require_env_vars=True -> FAIL
+    res_env_miss = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=bare_probe, require_gpu=True, require_env_vars=True
+    )
+    assert res_env_miss.ok is False
+    assert any("env_var_missing:PYTHONHASHSEED" in e for e in res_env_miss.errors)
+
+    # Wrong env var value ALWAYS fails even with require_env_vars=False
+    wrong_env = _make_valid_probe(
+        lock_pkgs,
+        env_vars={**build_lock.REQUIRED_MODAL_ENV_VARS, "PYTHONHASHSEED": "0"},
+    )
+    res_env_bad = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=wrong_env, require_gpu=True, require_env_vars=False
+    )
+    assert res_env_bad.ok is False
+    assert any("env_var_mismatch:PYTHONHASHSEED" in e for e in res_env_bad.errors)
+
+    # Wrong GPU (Tesla T4 instead of NVIDIA L4) -> FAIL
+    t4_probe = _make_valid_probe(lock_pkgs, gpu_name="Tesla T4")
+    res_gpu = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=t4_probe, lock_receipt_path=LOCK_RECEIPT_FILE, require_gpu=True
+    )
+    assert res_gpu.ok is False
+    assert any("gpu_name_mismatch" in e for e in res_gpu.errors)
+
+    # Wrong Python minor (Colab default 3.13) -> FAIL
+    py313_probe = _make_valid_probe(lock_pkgs, python_version="3.13.18", python_minor="3.13")
+    res_py = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=py313_probe, lock_receipt_path=LOCK_RECEIPT_FILE, require_gpu=True
+    )
+    assert res_py.ok is False
+    assert any("python_minor_mismatch" in e for e in res_py.errors)
+
+    # Wrong torch/CUDA/cuDNN -> FAIL
+    bad_torch = _make_valid_probe(lock_pkgs, torch_version="2.14.1+cu130", torch_cuda="12.4", cudnn_int=90000)
+    res_torch = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE, probe_data=bad_torch, lock_receipt_path=LOCK_RECEIPT_FILE, require_gpu=True
+    )
+    assert res_torch.ok is False
+    assert any("torch_version_mismatch" in e for e in res_torch.errors)
+    assert any("torch_cuda_mismatch" in e for e in res_torch.errors)
+    assert any("cudnn_version_mismatch" in e for e in res_torch.errors)
+
+    # Drifted modal_app.py Image.from_id -> FAIL
+    drifted_modal = tmp_path / "modal_app.py"
+    drifted_modal.write_text('x = modal.Image.from_id("im-DRIFTED")\n', encoding="utf-8")
+    res_img = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=good_probe,
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        modal_app_path=drifted_modal,
+    )
+    assert res_img.ok is False
+    assert any("modal_image_id_mismatch" in e for e in res_img.errors)
+
+
+def test_probe_cli_exits_nonzero_and_lists_diffs_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    bad_probe = _make_valid_probe(
+        lock_pkgs,
+        freeze_overrides={"torch": "2.14.1", "polars": None, "unexpected-pkg": "9.9.9"},
+    )
+    monkeypatch.setattr(probe, "collect_env_probe", lambda **kwargs: bad_probe)
+
+    out_json = tmp_path / "probe_out.json"
+    rc = probe.main(["--lock", str(LOCK_FILE), "--output", str(out_json)])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "MISSING: polars==1.44.2" in captured.err
+    assert "EXTRA: unexpected-pkg==9.9.9" in captured.err
+    assert "MISMATCH: torch actual=2.14.1 expected=2.14.0" in captured.err
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+
+
+def test_build_colab_venv_invokes_two_stage_uv_and_writes_env_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    venv_dir = tmp_path / "venv"
+
+    recorded: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], *, capture_output: bool, text: bool, env: dict | None = None):
+        recorded.append((list(cmd), dict(env or {})))
+        if cmd[1] == "venv":
+            py_bin = venv_dir / "bin" / "python"
+            py_bin.parent.mkdir(parents=True, exist_ok=True)
+            py_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            py_bin.chmod(0o755)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(build_lock.subprocess, "run", fake_run)
+
+    res = build_lock.build_colab_venv(
+        venv_dir=venv_dir,
+        lock_path=LOCK_FILE,
+        lock_sha256_path=LOCK_SHA_FILE,
+        uv_bin=str(fake_uv),
+    )
+    assert res["ok"] is True
+    assert res["package_count"] == 188
+    assert len(recorded) == 4
+    # Step 1: uv venv --python 3.12.10 --seed --clear
+    assert recorded[0][0][:6] == [str(fake_uv), "venv", "--python", "3.12.10", "--seed", "--clear"]
+    # Step 2: bootstrap (--no-deps)
+    assert "--no-deps" in recorded[1][0]
+    # Step 3: scikit-learn-extra (--no-build-isolation --no-deps)
+    assert "--no-build-isolation" in recorded[2][0]
+    assert "--no-deps" in recorded[2][0]
+    # Step 4: remaining (--no-deps)
+    assert "--no-deps" in recorded[3][0]
+    # Modal env vars exported during build & written to env script
+    for k, v in build_lock.REQUIRED_MODAL_ENV_VARS.items():
+        assert recorded[0][1][k] == v
+    env_sh = Path(res["env_script"]).read_text(encoding="utf-8")
+    assert 'export PYTHONHASHSEED="42"' in env_sh
+    assert 'export CUBLAS_WORKSPACE_CONFIG=":4096:8"' in env_sh
+    assert 'export TORCH_FLOAT32_MATMUL_PRECISION="high"' in env_sh
+
+    # Fail-closed before running uv when expected_lock_sha256 mismatches
+    recorded.clear()
+    with pytest.raises(build_lock.LockError, match="lock_sha256_mismatch"):
+        build_lock.build_colab_venv(
+            venv_dir=venv_dir,
+            lock_path=LOCK_FILE,
+            expected_lock_sha256="0" * 64,
+            uv_bin=str(fake_uv),
+        )
+    assert recorded == []
+
+
+def test_compare_two_session_probes_enforces_independence_and_parity() -> None:
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    r1 = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s1"),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    r2 = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s2"),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    cmp_ok = probe.compare_two_session_probes(r1, r2)
+    assert cmp_ok["ok"] is True
+
+    # Same session name -> FAIL (not two independent sessions)
+    cmp_same = probe.compare_two_session_probes(r1, r1)
+    assert cmp_same["ok"] is False
+    assert any("sessions_not_independent" in e for e in cmp_same["errors"])
+
+    # Drift between sessions -> FAIL
+    r2_drift = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s2", freeze_overrides={"pip": "25.9.9"}),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    cmp_drift = probe.compare_two_session_probes(r1, r2_drift)
+    assert cmp_drift["ok"] is False
+    assert any("cross_session_mismatch:pip_freeze" in e for e in cmp_drift["errors"])
+
+
+def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> None:
+    receipt = json.loads(LOCK_RECEIPT_FILE.read_text(encoding="utf-8"))
+    ver = receipt["colab_probe_verification"]
+    assert ver["sessions_verified"] == 2
+    assert ver["cu_ledger"]["total_cu_spent"] <= 8.0
+    assert ver["cu_ledger"]["active_assignments_after"] == 0
+
+    p1_path = LOCK_DIR / ver["session_1"]["probe_file"]
+    p2_path = LOCK_DIR / ver["session_2"]["probe_file"]
+    assert build_lock.compute_lock_sha256(p1_path) == ver["session_1"]["probe_sha256"]
+    assert build_lock.compute_lock_sha256(p2_path) == ver["session_2"]["probe_sha256"]
+
+    p1 = json.loads(p1_path.read_text(encoding="utf-8"))
+    p2 = json.loads(p2_path.read_text(encoding="utf-8"))
+
+    # Re-validate BOTH real Colab L4 probe payloads against committed lock + receipt + modal_app.py
+    for rep in (p1, p2):
+        reval = probe.run_probe_and_validate(
+            lock_path=LOCK_FILE,
+            probe_data=rep["probe"],
+            lock_receipt_path=LOCK_RECEIPT_FILE,
+            lock_sha256_path=LOCK_SHA_FILE,
+            modal_app_path=MODAL_APP_PATH,
+            require_gpu=True,
+            require_env_vars=True,
+        )
+        assert reval.ok is True, f"revalidation_failed:{reval.errors}"
+        assert reval.report["lock_diff"]["whitelisted_diffs"] == []
+        assert reval.report["probe"]["gpu"]["name"] == "NVIDIA L4"
+        assert reval.report["probe"]["python"]["version"] == "3.12.10"
+        assert reval.report["probe"]["torch"]["version"] == "2.14.0+cu130"
+        assert reval.report["probe"]["torch"]["cuda"] == "13.0"
+        assert reval.report["probe"]["cudnn"]["version_int"] == 92400
+
+    cmp = probe.compare_two_session_probes(p1, p2)
+    assert cmp["ok"] is True
+    assert cmp["session_1"] != cmp["session_2"]
+    assert cmp["package_count"] == 188
+    assert cmp["session_1_whitelisted_diffs"] == 0
+    assert cmp["session_2_whitelisted_diffs"] == 0
+

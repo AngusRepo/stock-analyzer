@@ -123,7 +123,18 @@ assert(cronGcpDomainTasks.includes("runWithLog('model-ic-full-check'") && !cronG
 
 // S12 calibration retired on 2026-12-02: both S12 roots are deletion targets and nothing schedules the task.
 assert(!manifest.jobs.some((job: any) => job.task === 's12-smcvwap-calibration'), 'retired S12 calibration must not be scheduled')
-for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay', 'monthly-s12-smcvwap-calibration', 'weekly-s12-smcvwap-calibration', 'monthly-retrain']) {
+for (const retired of [
+  'legacy-evidence-migration',
+  'd1-evidence-scrub',
+  'cleanup-dlq-replay',
+  'monthly-s12-smcvwap-calibration',
+  'weekly-s12-smcvwap-calibration',
+  'monthly-retrain',
+  'retention-hot-window-drain-decision-log-backlog',
+  'active8-oof-weekly',
+  'adaptive-meta-policy-replay',
+  'linucb-multiplier-replay',
+]) {
   assert(manifest.deleteJobIds?.includes(retired), `${retired} must be explicitly allowlisted for deletion`)
 }
 const externalEvidence = manifest.jobs.find((job: any) => job.id === 'external-evidence')
@@ -134,16 +145,10 @@ assert(schedulerRunLogger.includes("'s12-smcvwap-calibration': 'S12 SMC/VWAP Cal
 assert(schedulerRunLogger.includes("'weekly-readiness': 'Weekly Readiness'") && schedulerRunLogger.includes("'monthly-readiness': 'Monthly Readiness'"), 'cadence roots must survive canonical log registry filtering')
 assert(schedulerRunLogger.includes("'data-domain-shadow-backfill-next': 'Multi-D1 Sequential Backfill'"), 'backfill coordinator terminal receipt must survive canonical log registry filtering')
 
-for (const replay of [
-  ['adaptive-meta-policy-replay', '40 22 * * 6'],
-  ['linucb-multiplier-replay', '50 22 * * 6'],
-]) {
-  const [task, schedule] = replay
-  const job = manifest.jobs.find((j: any) => j.id === task)
-  assert(job?.task === task, `${task} must be a first-class GCP Scheduler job, not a manual-only task`)
-  assert(job?.schedule === schedule, `${task} must run in the Sunday TW weekly evidence window`)
-  assert(job?.query === 'sync=1&persist=1', `${task} scheduler must run synchronously and persist evidence`)
-  assert(job?.headers?.['X-Confirm-Meta-Learning'] === 'true', `${task} scheduler must pass the explicit meta-learning evidence confirm header`)
+// Retired 2026-12-17 (board#742): adaptive-meta-policy-replay and linucb-multiplier-replay have 0 consumers.
+for (const retiredReplay of ['adaptive-meta-policy-replay', 'linucb-multiplier-replay']) {
+  assert(!manifest.jobs.some((j: any) => j.id === retiredReplay || j.task === retiredReplay), `${retiredReplay} must not be scheduled`)
+  assert(manifest.deleteJobIds?.includes(retiredReplay), `${retiredReplay} must be an explicit deletion target`)
 }
 
 for (const chained of ['ml-warmup', 'adapt', 'daily-report', 'obsidian-sync', 'regime-compute', 'verify-v2']) {
@@ -162,8 +167,6 @@ for (const critical of [
   'sector-leaders',
   'weekly-backtest',
   'weekly-optuna',
-  'adaptive-meta-policy-replay',
-  'linucb-multiplier-replay',
   'monthly-optuna',
   'monthly-strategy-mining',
   'active8-oof-monthly',

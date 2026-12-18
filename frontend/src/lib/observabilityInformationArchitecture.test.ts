@@ -78,7 +78,7 @@ assert(chainCss.includes('.obs-chain__topology.is-daily_readiness .obs-chain__br
 assert(chain.includes('function isExpectedEvidenceNoop') && chain.includes('Checked · awaiting maturity') && chain.includes('Checked · not applicable'), 'executed evidence no-ops must not render as unexplained skips')
 assert(!chain.includes("['weekly-drift-retrain']") && !chain.includes("['storage-capacity-report']"), 'weekly/monthly DAG must not include nonexistent or daily-only jobs')
 assert(chain.includes('duplicateScopeJobIds') && chain.includes('DUPLICATE_SCOPE_JOB_IDS'), 'one scheduler job must have exactly one cadence scope owner')
-assert(chain.includes('Active-8 daily evidence') && chain.includes('Active-8 weekly cohort / validation-release') && chain.includes('Active-8 monthly release / validation'), 'Active-8 cadence roles must be visually distinct without claiming monthly-only promotion')
+assert(chain.includes('Active-8 daily evidence') && chain.includes('Active-8 monthly release / validation') && !chain.includes("'active8-oof-weekly':"), 'Active-8 cadence roles must be visually distinct and omit retired active8-oof-weekly (board#742)')
 assert(!chain.includes("dependsOn: 'monthly-retrain'"), 'Active-8 monthly release must not depend on the retired universal retrain scheduler')
 assert(api.includes("statusScope?: 'today' | 'historical_replay' | 'schedule'"), 'scheduler API must expose historical replay scope')
 assert(api.includes('statusRunDate?: string | null'), 'scheduler API must expose the effective replay date')

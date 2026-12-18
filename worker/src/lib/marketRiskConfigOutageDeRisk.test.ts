@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { buildCanonicalMarketRiskContext } from './marketRiskRuntime'
-import { DEFAULT_RISK_CONFIG, getRiskConfig, riskScoringPolicy } from './riskConfig'
+import { KV_OWNED_PORTFOLIO_FIELDS, getRiskConfig, riskScoringPolicy } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { factorPacketBandScore, validFactorPacketPolicy } from './marketRegimeFactorPacket'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
@@ -9,7 +11,7 @@ import { fixtureQuality, fixtureProvenance, fixtureStoredRiskV2 } from './riskPr
 
 // trading:risk_config unavailable must never be less safe than main: anything adding risk is blocked, while
 // de-risking existing positions still runs on the built-in defaults at the most conservative level.
-const P = DEFAULT_RISK_CONFIG.portfolio
+const P = RISK_CONFIG_FIXTURE.portfolio
 const date = '2026-10-06'
 const base: any = {
   marketRiskRows: [{ date, twii_close: 30000, risk_score: 0, risk_level: 'green' }, { date: '2026-10-05', twii_close: 29900, risk_score: 0, risk_level: 'green' }],
@@ -33,6 +35,12 @@ void (async () => {
     ['missing', { get: async () => null }], ['throws', { get: async () => { throw new Error('kv_down') } }],
     ['array', { get: async () => [] }], ['string', { get: async () => 'x' }],
     ['portfolio string', { get: async () => ({ portfolio: 'x' }) }], ['no portfolio', { get: async () => ({ system: { killSwitch: false } }) }],
+    // board#736: each KV-owned portfolio field missing (absent or null) from an otherwise complete KV value.
+    ...KV_OWNED_PORTFOLIO_FIELDS.flatMap(key => [null, undefined].map(value => [`${key}=${value}`, { get: async () => {
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+      if (value === null) raw.portfolio[key] = null; else delete raw.portfolio[key]
+      return raw
+    } }] as [string, any])),
   ]
   for (const [name, kv] of kvs) {
     const cfg = await getRiskConfig(kv)
@@ -88,4 +96,75 @@ void (async () => {
     assert.equal(factorPacketBandScore(outagePolicy.factorPacketPolicy.chips, v), Math.max(mainChips(v), signChips(v)), String(v))
   }
   console.log('risk config outage: new risk blocked, de-risk on built-in defaults PASS')
+})().catch(error => { console.error(error); process.exit(1) })
+
+// Contract (CR board#736): OUTAGE_SCORING_PORTFOLIO is the outage-only de-risk policy, not a KV-owned copy.
+void (async () => {
+  const outageOnly = riskScoringPolicy({ ...P, configUnavailable: true })
+  // (1) Reachable only through configUnavailable === true: never exported, read only by riskScoringPolicy and
+  // FAIL_CLOSED_RISK_CONFIG, and riskScoringPolicy hands back any other policy unchanged.
+  const source = readFileSync(new URL('./riskConfig.ts', import.meta.url), 'utf8')
+  assert.equal((source.match(/\bOUTAGE_SCORING_PORTFOLIO\b/g) ?? []).length - (source.match(/\(OUTAGE_SCORING_PORTFOLIO\)/g) ?? []).length, 3,
+    'declaration + FAIL_CLOSED_RISK_CONFIG + riskScoringPolicy only (comment mentions in parentheses excluded)')
+  assert.ok(!/export\s+const\s+OUTAGE_SCORING_PORTFOLIO|export\s*\{[^}]*OUTAGE_SCORING_PORTFOLIO/.test(source), 'never exported')
+  assert.match(source, /return policy\.configUnavailable === true \? OUTAGE_SCORING_PORTFOLIO : policy/)
+  for (const flag of [undefined, false, 'true', 1]) {
+    const policy: any = { ...P, configUnavailable: flag }
+    assert.equal(riskScoringPolicy(policy), policy, `configUnavailable=${String(flag)} keeps the given policy`)
+  }
+  assert.notDeepEqual(outageOnly.factorPacketPolicy.chips, P.factorPacketPolicy.chips, 'the outage chips differ, so a leak is visible')
+
+  // (2) On the outage path new buys stay blocked: blocker risk_config_unavailable, haltNewBuys, P3 restriction halts.
+  const missing = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); delete missing.portfolio.factorPacketPolicy
+  for (const kv of [{ get: async () => null }, { get: async () => missing }]) {
+    const cfg = await getRiskConfig(kv as any)
+    for (const input of [base, orange]) {
+      const ctx = buildCanonicalMarketRiskContext({ ...input, policy: cfg.portfolio })
+      assert.ok(ctx.blockers.includes('risk_config_unavailable')); assert.equal(ctx.status, 'blocked'); assert.equal(ctx.haltNewBuys, true)
+      const restriction = await checkCanonicalMarketRestriction(ctx, DEFAULT_TRADING_CONFIG, deps)
+      assert.equal(restriction?.halt, true); assert.equal(restriction?.maxPositionPct, 0)
+    }
+  }
+
+  // (3) Normal path (all KV-owned fields in KV): the KV policy scores, the outage values are never read.
+  const normal = await getRiskConfig({ get: async () => JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)) } as any)
+  assert.equal(normal.portfolio.configUnavailable, undefined)
+  assert.equal(riskScoringPolicy(normal.portfolio), normal.portfolio)
+  assert.deepEqual(riskScoringPolicy(normal.portfolio).factorPacketPolicy.chips, RISK_CONFIG_FIXTURE.portfolio.factorPacketPolicy.chips)
+  const ready = buildCanonicalMarketRiskContext({ ...orange, policy: normal.portfolio })
+  assert.equal(ready.status, 'ready'); assert.ok(!ready.blockers.includes('risk_config_unavailable'))
+  assert.ok(!ready.reasons.some((reason: string) => reason.startsWith('risk_config_degraded')), JSON.stringify(ready.reasons))
+  console.log('outage-only de-risk policy contract PASS')
+})().catch(error => { console.error(error); process.exit(1) })
+
+// board#736 F1: a KV-owned portfolio field of the wrong type blocks new buys on the runtime blocker path, the same
+// path the six other fields already used (the KV value is present, so it is not the outage path).
+void (async () => {
+  const blockerFor: Record<string, string> = {
+    slotFloorCapByLevel: 'slot_floor_policy_invalid', blackHaltsNewBuys: 'black_halt_policy_invalid',
+    factorPacketPolicy: 'factor_packet_policy_invalid', riskLevelThresholds: 'risk_level_policy_invalid',
+    storedRiskV2: 'risk_level_policy_invalid', regimeConfirmSessions: 'regime_confirmation_policy_invalid',
+    storedBlackRequiresFastConfirmation: 'risk_level_policy_invalid',
+  }
+  assert.deepEqual(Object.keys(blockerFor).sort(), [...KV_OWNED_PORTFOLIO_FIELDS].sort())
+  let cases = 0
+  for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
+    // 5 is a valid type for regimeConfirmSessions, so it gets a numeric string instead.
+    const wrong: unknown[] = ['x', key === 'regimeConfirmSessions' ? '2' : 5, [], {}]
+    for (const value of wrong) {
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); raw.portfolio[key] = value
+      const cfg = await getRiskConfig({ get: async () => raw } as any)
+      const name = `${key}=${JSON.stringify(value)}`
+      for (const input of [base, orange]) {
+        const ctx = buildCanonicalMarketRiskContext({ ...input, policy: cfg.portfolio })
+        assert.equal(ctx.haltNewBuys, true, name); assert.equal(ctx.status, 'blocked', name)
+        assert.ok(ctx.blockers.includes(blockerFor[key]), `${name}: ${ctx.blockers}`)
+        const restriction = await checkCanonicalMarketRestriction(ctx, DEFAULT_TRADING_CONFIG, deps)
+        assert.equal(restriction?.halt, true, name)
+      }
+      cases++
+    }
+  }
+  assert.equal(cases, KV_OWNED_PORTFOLIO_FIELDS.length * 4)
+  console.log('wrong-typed KV-owned portfolio field blocks new buys PASS')
 })().catch(error => { console.error(error); process.exit(1) })

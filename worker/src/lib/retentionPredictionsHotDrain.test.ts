@@ -242,7 +242,6 @@ test('the predictions drain job is pinned to predictions; the all-policy preflig
     'retention-hot-window-drain',
     'retention-hot-window-drain-predictions',
     'retention-hot-window-drain-decision-log',
-    'retention-hot-window-drain-decision-log-backlog',
     'retention-hot-window-drain-paper',
     'retention-hot-window-drain-ops-funnel',
     'retention-hot-window-drain-market-broker-rank',
@@ -252,6 +251,7 @@ test('the predictions drain job is pinned to predictions; the all-policy preflig
     'retention-hot-window-drain-pit-shadow',
     'retention-hot-window-drain-learning-hot',
   ])
+  assert.ok(scheduler.deleteJobIds.includes('retention-hot-window-drain-decision-log-backlog'))
   assert.equal(new URLSearchParams(drains[0].query).get('confirm_drain'), null)
   const job = drains[1]
   const query = new URLSearchParams(job.query)
@@ -317,7 +317,7 @@ test('L-3a decision_log drain jobs: paused, pinned to strategy_decision_log, cle
   }
   const forbidden = [['01:00', '07:00'], ['14:15', '15:40'], ['21:40', '23:30']].map(([a, b]) => [at(a), at(b)])
   const predictions = twMinutes(byId('retention-hot-window-drain-predictions').schedule)
-  for (const id of ['retention-hot-window-drain-decision-log', 'retention-hot-window-drain-decision-log-backlog']) {
+  for (const id of ['retention-hot-window-drain-decision-log']) {
     const job = byId(id)
     const query = new URLSearchParams(job.query)
     assert.equal(job.desiredState, 'PAUSED', id)
@@ -340,11 +340,7 @@ test('L-3a decision_log drain jobs: paused, pinned to strategy_decision_log, cle
   assert.equal(nightly.length, 8)
   assert.ok(nightly.every((start) => start >= at('15:45') && start + 5 <= at('18:05')))
   assert.ok(nightly.length * roundsCap * 250 > 3 * 22_204)
-  // Backlog: date-pinned weekend windows (2026-12-13 Sun, 12-19 Sat, 12-20 Sun), TW 08:00-13:55.
-  const backlog = byId('retention-hot-window-drain-decision-log-backlog').schedule.split(' ')
-  assert.deepEqual(backlog.slice(2), ['13,19,20', '12', '*'])
-  for (const day of [13, 19, 20]) assert.ok([0, 6].includes(new Date(Date.UTC(2026, 11, day)).getUTCDay()), `2026-12-${day} must be a weekend`)
-  const backlogPasses = twMinutes(backlog.join(' '))
-  assert.equal(backlogPasses.length, 72)
-  assert.ok(backlogPasses.every((start) => start >= at('08:00') && start + 5 <= at('14:00')))
+  // Backlog job retired (board#742) after 2026-12-16 backlog reached 0 rows.
+  assert.equal(byId('retention-hot-window-drain-decision-log-backlog'), undefined)
+  assert.ok(scheduler.deleteJobIds.includes('retention-hot-window-drain-decision-log-backlog'))
 })

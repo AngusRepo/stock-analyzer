@@ -410,6 +410,9 @@ export interface UpdateQueueMsg {
   oofCadence?: 'daily' | 'weekly' | 'monthly'
   oofExpectedCohortId?: string
   oofContinuationAttempt?: number
+  oofProducer?: 'modal' | 'colab'
+  fullFitProducer?: 'modal' | 'colab'
+  oofAuthorizedAt?: string
   active8SnapshotId?: string
   active8PipelineWaitAttempt?: number // defer NAV census until the same-day pipeline has published its allocation context
   active8CallbackSettlement?: Active8CallbackSettlement // terminal Active-8 callback settlement handed to the queue

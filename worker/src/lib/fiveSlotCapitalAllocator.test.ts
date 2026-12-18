@@ -6,6 +6,10 @@ import {
   inferFiveSlotTargetExposure,
   inferFiveSlotTargetExposureFromContext,
 } from './fiveSlotCapitalAllocator'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
+
+// Slot floor caps are KV-owned (board#736): pass the KV value explicitly.
+const CAPS = RISK_CONFIG_FIXTURE.portfolio.slotFloorCapByLevel
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -95,37 +99,37 @@ const baseConfig = {
 {
   const lowRiskL5 = fiveSlotSlotFloorRatio(
     { symbol: 'L5', confidence: 0.76, score: 70, riskPct: 0.01, buySignal: true, l5Pass: true },
-    'low',
+    'low', CAPS,
   )
   assert(lowRiskL5.ratio >= 0.55, 'low-risk BUY with L5 pass should receive at least 55% NAV slot floor')
 
   const advisory = fiveSlotSlotFloorRatio(
     { symbol: 'ADV', confidence: 0.78, score: 72, riskPct: 0.01, buySignal: true, s12Advisory: true },
-    'low',
+    'low', CAPS,
   )
   assert(advisory.ratio >= 0.45 && advisory.ratio <= 0.60, 'S12 waiting/advisory should stay in the 45-60% slot-floor band')
 
   const topRankAdvisory = fiveSlotSlotFloorRatio(
     { symbol: 'TOPADV', confidence: 0.90, score: 90, riskPct: 0.02, buySignal: true, s12Advisory: true, l5Pass: true },
-    'low',
+    'low', CAPS,
   )
   assert(topRankAdvisory.ratio <= 0.60, 'top-rank evidence must not lift S12 advisory above its 60% ceiling')
 
   const topRankNoS12 = fiveSlotSlotFloorRatio(
     { symbol: 'TOP', confidence: 0.90, score: 90, riskPct: 0.02, buySignal: true, l5Pass: true },
-    'low',
+    'low', CAPS,
   )
   assert(topRankNoS12.ratio >= 0.65 && topRankNoS12.ratio <= 0.70, 'top-rank non-advisory evidence should receive a 65-70% slot floor')
 
   const readyFast = fiveSlotSlotFloorRatio(
     { symbol: 'FAST', confidence: 0.84, score: 82, riskPct: 0.015, buySignal: true, s12Ready: true, s12VwapFastAcceptance: true, l5Pass: true },
-    'low',
+    'low', CAPS,
   )
   assert(readyFast.ratio >= 0.75, 'top-rank S12 ready + VWAP fast acceptance should receive the upper 75% slot floor')
 
   const veto = fiveSlotSlotFloorRatio(
     { symbol: 'VETO', confidence: 0.90, score: 90, riskPct: 0.02, buySignal: true, s12HardVeto: true, l5Pass: true },
-    'low',
+    'low', CAPS,
   )
   assert(veto.ratio === 0, 'S12 hard veto should produce a zero slot floor')
 }
@@ -134,6 +138,7 @@ const baseConfig = {
   const plan = buildFiveSlotCapitalPlan({
     account: { cash: 700_000, totalPortfolio: 1_000_000, dailyRemaining: 800_000 },
     marketRiskLevel: 'low',
+    marketContext: { slotFloorCapByLevel: CAPS },
     config: baseConfig,
     holdings: [],
     candidates: [{ symbol: 'S12READY', confidence: 0.84, score: 82, riskPct: 0.015, buySignal: true, s12Ready: true, s12VwapFastAcceptance: true, l5Pass: true }],

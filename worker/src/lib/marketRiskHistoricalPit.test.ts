@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { calcMarketRisk } from './marketRisk'
 const target='2026-08-20',cutoff=Date.parse(target+'T00:00:00Z')/1000
 const days=Array.from({length:25},(_,i)=>new Date(Date.parse(target+'T00:00:00Z')-(24-i)*86400000).toISOString().slice(0,10))
@@ -20,7 +21,7 @@ const db={prepare(sql:string){return{params:[] as unknown[],bind(...params:unkno
  throw new Error(sql)
 }}}} as unknown as D1Database
 async function main(){try{
- const risk=await calcMarketRisk(db,'https://dated.invalid',undefined,target)
+ const risk=await calcMarketRisk(db,'https://dated.invalid',undefined,target,RISK_CONFIG_FIXTURE.portfolio.riskLevelThresholds.storedV1)
  assert.equal(risk.vix,17,'future VIX excluded for all runs')
  assert.equal(risk.marginRatio,null,'different-day margin rejected')
  assert.equal(risk.quality.status,'bounded');assert.deepEqual(risk.quality.missing,['margin_ratio'])

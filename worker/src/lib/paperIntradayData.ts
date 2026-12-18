@@ -230,6 +230,8 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
   const status = String(payload?.status ?? 'ok').trim().toLowerCase()
   if (
     status.startsWith('stale') ||
+    status === 'simtrade_active' ||
+    status === 'simtrade_only' ||
     status === 'no_depth' ||
     status === 'empty_depth' ||
     status === 'waiting_callback' ||

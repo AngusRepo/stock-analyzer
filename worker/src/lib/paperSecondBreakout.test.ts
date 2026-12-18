@@ -193,7 +193,7 @@ test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal 
  assert.ok(src.indexOf("if(savedSecond?.status==='passed' && !lateAuthorization)")>late)
  // E1: the bar-minute bypass covers the original 30-minute recovery only.
  assert.ok(src.indexOf('const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)')>late)
- assert.ok(src.indexOf('if(!lateBypass && (sinceOpen<20*60000')>late)
+ assert.ok(src.indexOf('if(!lateBypass && (sinceOpen<firstSignalOffsetMs')>late)
  const write=src.indexOf('atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs,execution.entryDeadlineMs)')
  assert.ok(write>src.indexOf('let atr=useSecond?savedSecond:'))
  assert.ok(src.slice(write-120,write).includes('if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY)'))

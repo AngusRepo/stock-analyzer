@@ -163,7 +163,7 @@ function seriesBySymbol(prices: PriceRow[]) {
   return map
 }
 
-function adjustedReturns(rows: PriceRow[]): Map<string, number> {
+export function adjustedReturns(rows: PriceRow[]): Map<string, number> {
   const out = new Map<string, number>()
   for (let i = 1; i < rows.length; i++) {
     const prev = finitePositive(rows[i - 1].adj_close), cur = finitePositive(rows[i].adj_close)

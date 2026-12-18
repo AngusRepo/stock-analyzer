@@ -717,6 +717,8 @@ def test_cloudbuild_recipes_and_dockerfiles_bake_commit(spec):
     tag = f'{spec.repo}:${{_SOURCE_SHA}}'
     assert config['images'] == [tag]
     require, build_step = config['steps']
+    assert re.fullmatch(r'gcr\.io/cloud-builders/docker@sha256:[0-9a-f]{64}', require['name'])
+    assert build_step['name'] == require['name']
     assert require['id'] == 'require-commit' and '^[0-9a-f]{40}$$' in require['args'][1]
     args = build_step['args']
     assert args[args.index('--tag') + 1] == tag

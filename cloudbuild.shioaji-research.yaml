@@ -11,15 +11,19 @@ substitutions:
 serviceAccount: projects/gen-lang-client-0602998820/serviceAccounts/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com
 timeout: 1200s
 
+# Pinned `gcr.io/cloud-builders/docker` digest (linux/amd64, manifest v2, uploaded 2026-12-10T14:08:05Z).
+# Verified from live prod Cloud Build `results.buildStepImages`:
+#   - shioaji-research asia-east1 build 8808bc29-f95d-4283-9e61-f9c9187f707f (2026-12-17T11:06:01Z, SUCCESS; docker build)
+#   - execution-gateway asia-east1 build ddb27a1c-79cb-4e47-ab51-8750a47e40b8 (2026-12-16T08:11:38Z, SUCCESS; require-commit bash + build)
 steps:
   - id: require-commit
-    name: gcr.io/cloud-builders/docker
+    name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     entrypoint: bash
     args:
       - -c
       - '[[ "${_SOURCE_SHA}" =~ ^[0-9a-f]{40}$$ ]] || { echo "_SOURCE_SHA must be the 40-hex commit being built"; exit 1; }'
   - id: build
-    name: gcr.io/cloud-builders/docker
+    name: gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d
     args:
       - build
       - --pull

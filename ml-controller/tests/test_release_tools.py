@@ -2305,29 +2305,29 @@ def test_find_deleted_source_references_excludes_equivalence_cert_and_bounds_fil
     git(repo, 'config', 'core.autocrlf', 'false')
 
     write(repo, 'ml-controller/services/native_execution_equivalence.json', json.dumps({
-        'pipeline': {'debate_service.py': '0' * 64, 'native_paper_debate.py': '1' * 64},
+        'pipeline': {'retired_foo_service.py': '0' * 64, 'native_paper_foo.py': '1' * 64},
     }))
-    write(repo, 'ml-controller/services/other_note.py', '# historical ref: native_paper_debate.py\n')
+    write(repo, 'ml-controller/services/other_note.py', '# historical ref: native_paper_foo.py\n')
     git(repo, 'add', '-A')
     git(repo, 'commit', '-qm', 'base')
     sha1 = git(repo, 'rev-parse', 'HEAD')
 
     # Only mentioned inside immutable native_execution_equivalence.json -> not a residual reference.
-    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/debate_service.py']) == {}
-    # Filename boundary prevents routers/debate.py from substring-matching native_paper_debate.py.
-    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/routers/debate.py']) == {}
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/retired_foo_service.py']) == {}
+    # Filename boundary prevents routers/foo.py from substring-matching native_paper_foo.py.
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/routers/foo.py']) == {}
     # Real reference in another ml-controller/*.py is still caught (while equivalence cert is excluded).
-    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/native_paper_debate.py']) == {
-        'ml-controller/services/native_paper_debate.py': ['ml-controller/services/other_note.py'],
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/native_paper_foo.py']) == {
+        'ml-controller/services/native_paper_foo.py': ['ml-controller/services/other_note.py'],
     }
 
     # Same filename appearing in another ml-controller/*.py is still reported as a residual reference.
-    write(repo, 'ml-controller/services/consumer.py', 'TARGET = "debate_service.py"\n')
+    write(repo, 'ml-controller/services/consumer.py', 'TARGET = "retired_foo_service.py"\n')
     git(repo, 'add', '-A')
     git(repo, 'commit', '-qm', 'add real ref')
     sha2 = git(repo, 'rev-parse', 'HEAD')
-    assert build.find_deleted_source_references(repo, sha2, ['ml-controller/services/debate_service.py']) == {
-        'ml-controller/services/debate_service.py': ['ml-controller/services/consumer.py'],
+    assert build.find_deleted_source_references(repo, sha2, ['ml-controller/services/retired_foo_service.py']) == {
+        'ml-controller/services/retired_foo_service.py': ['ml-controller/services/consumer.py'],
     }
 
 

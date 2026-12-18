@@ -26,7 +26,7 @@ test('AUD-5/AUD-24 wiring: one relock to the sized lot book, fills annotated as 
   assert.ok(relock.includes('finLabL5Quality = relock.quality') && relock.includes('authoritativeSnapshot = relock.snapshot'), 'relock replaces the decision inputs')
   assert.ok(!relock.includes('isOddLot ='), 'relock never flips the lot type')
   const board = entry.slice(entry.indexOf('const fetchBoardLotL5 = async () => {'), entry.indexOf('let oddLotBookChecked'))
-  assert.ok(board.includes("marketDataLotType: 'board_lot'") && board.includes('quoteQualityFromL5(l5, l5Thresholds)'), 'board relock is quality-gated like odd')
+  assert.ok(board.includes("marketDataLotType: 'board_lot'") && board.includes('quoteQualityFromL5(l5, l5Thresholds'), 'board relock is quality-gated like odd')
   assert.ok(entry.indexOf('if (authoritativeSnapshot.lotType !== lotType) {') < entry.indexOf('const twExecutionGate = resolveTwEquityExecutionGate({'), 'relock precedes the odd-lot book gate')
   assert.ok(entry.includes("fill_model: 'authoritative_depth_vwap'") && !/\bslippage_ticks:/.test(entry), 'entry fill annotation')
   assert.equal(exit.split("fill_model: 'authoritative_depth_vwap'").length - 1, 3, 'exit depth fills (detail and both sell notes) are annotated')
@@ -56,7 +56,7 @@ function relockInput(lotType: 'odd_lot' | 'board_lot', fetched: { book?: Intrada
     input: {
       lotType, previousLotType: lotType === 'odd_lot' ? 'board_lot' : 'odd_lot', currentOhlc: book(lotType === 'odd_lot' ? 'board_lot' : 'odd_lot', 20),
       price: 20, limitPrice: 20.5, authorizedShares: lotType === 'odd_lot' ? 999 : 2000, budget: 15_000, slippageTicks: 1,
-      maxAgeMs: 1500, maxDisagreementTicks: 1,
+      maxAgeMs: 1500, sourceMaxAgeMs: { boardLot: 3_000, oddLot: 10_000 }, maxDisagreementTicks: 1,
       fetchBook: async (lot: 'odd_lot' | 'board_lot') => { calls.push(lot); return { book: fetched.book, l5: null, quality: fetched.quality } },
       ...over,
     } as any,

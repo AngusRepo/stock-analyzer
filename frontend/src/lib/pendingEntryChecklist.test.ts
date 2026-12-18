@@ -65,6 +65,13 @@ test('normal waiting preserves a timestamped historical L5 blocker without grant
  assert.match(lastEntryBlocker(preview)??'',/歷史紀錄/)
  assert.equal(checklistEvidence(preview).conditions.window,false)
  assert.equal(lastEntryBlocker(null),null)
+ // #710 F3: split execution-book reasons render Chinese labels instead of raw English codes.
+ const staleBook:any={last_blocker:{reason:'l4_hard_risk_veto',
+   detail:'l5_status=blocked;l5_reasons=execution_book_stale_or_incomplete|execution_book_unavailable|non_shioaji_source|normalize_failed',
+   checked_at:'2026-10-08 02:15:23'}}
+ const text=lastEntryBlocker(staleBook)??''
+ assert.match(text,/五檔報價過期或資料不完整、無法取得即時五檔委託簿、非券商即時五檔來源、五檔報價格式異常/)
+ assert.doesNotMatch(text,/execution_book_stale_or_incomplete|execution_book_unavailable|non_shioaji_source|normalize_failed/)
 })
 
 

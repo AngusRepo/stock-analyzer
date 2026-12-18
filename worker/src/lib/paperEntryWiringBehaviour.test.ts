@@ -24,13 +24,21 @@ import { storeL4PortfolioPlan } from './l4PortfolioPlan'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { readSecondBreakout } from './paperSecondBreakoutState'
 import { SECOND_BREAKOUT_POLICY } from './paperSecondBreakout'
-import { executionQuoteMaxAgeMs, l4EntryDeadlineMs } from './tradingConfig'
+import {
+  executionQuoteMaxAgeMs,
+  l4EntryDeadlineMs,
+  type ExecutionQuoteMaxAgeMs,
+  type L5MinDepthLevels,
+} from './tradingConfig'
 import { P7_ARTIFACT_A, seedP7Streak } from './p7R33Fixture.testSupport'
 
 const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 type Options = {
   signalDate?: string; tradeDate?: string; cash?: number
-  boardAsk?: number; oddAsk?: number; oddBookDown?: boolean
+  boardAsk?: number; oddAsk?: number; oddBookDown?: boolean; oddBookStaleMs?: number
+  oddBookSymbolEventSourceAgeMs?: number; oddBookDepthLevels?: number
+  boardBookSymbolEventSourceAgeMs?: number; boardBookDepthLevels?: number
+  executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs; l5MinDepthLevels?: L5MinDepthLevels
   // OR15 owner: the last trade price, and a minute ('HH:MM') whose bar re-crosses the opening range, after a dip in the minute before;
   // the opening range then reaches down to 19, so the structural stop leaves a net reward-risk the OR15 plan accepts.
   last?: number; recrossAt?: string
@@ -75,13 +83,62 @@ async function nativeEntry(opts: Options = {}) {
     const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
     if (!odd && opts.boardAsk != null) Object.assign(quote, { ask: opts.boardAsk,
       ask_prices: [0, 1, 2, 3, 4].map(i => Math.round((opts.boardAsk! + i * .05) * 100) / 100) })
+    if (!odd && url.includes('orderbook') && opts.boardBookSymbolEventSourceAgeMs != null) {
+      const srcIso = new Date(f.ports.nowMs - opts.boardBookSymbolEventSourceAgeMs).toISOString()
+      const recvIso = new Date(f.ports.nowMs - 100).toISOString()
+      Object.assign(quote, {
+        confirmation_mode: 'symbol_event',
+        session_epoch: 1,
+        source_time: srcIso,
+        received_at: recvIso,
+        confirmed_at: recvIso,
+        quote_age_ms: 100,
+        source_age_ms: opts.boardBookSymbolEventSourceAgeMs,
+      })
+    }
+    if (!odd && opts.boardBookDepthLevels != null) {
+      const k = opts.boardBookDepthLevels
+      Object.assign(quote, {
+        bid_prices: quote.bid_prices.slice(0, k),
+        ask_prices: quote.ask_prices.slice(0, k),
+        bid_volumes: quote.bid_volumes.slice(0, k),
+        ask_volumes: quote.ask_volumes.slice(0, k),
+      })
+    }
     if (odd) {
       if (opts.oddBookDown && url.includes('orderbook')) return new Response('odd lot unavailable', { status: 503 })
       Object.assign(quote, { lot_type: 'odd_lot', volume_unit: 'shares', bid_volume: 10000, ask_volume: 31,
         bid_volumes: [10000, 10000, 10000, 10000, 10000], ask_volumes: [31, 0, 0, 0, 0] })
+      if (opts.oddBookStaleMs != null) {
+        const staleIso = new Date(f.ports.nowMs - opts.oddBookStaleMs).toISOString()
+        Object.assign(quote, { source_time: staleIso, received_at: staleIso, confirmed_at: staleIso,
+          quote_age_ms: opts.oddBookStaleMs, source_age_ms: opts.oddBookStaleMs })
+      }
+      if (opts.oddBookSymbolEventSourceAgeMs != null) {
+        const srcIso = new Date(f.ports.nowMs - opts.oddBookSymbolEventSourceAgeMs).toISOString()
+        const recvIso = new Date(f.ports.nowMs - 100).toISOString()
+        Object.assign(quote, {
+          confirmation_mode: 'symbol_event',
+          session_epoch: 1,
+          source_time: srcIso,
+          received_at: recvIso,
+          confirmed_at: recvIso,
+          quote_age_ms: 100,
+          source_age_ms: opts.oddBookSymbolEventSourceAgeMs,
+        })
+      }
       if (opts.oddAsk != null) Object.assign(quote, { ask: opts.oddAsk, bid: opts.oddAsk - .05,
         ask_prices: [0, 1, 2, 3, 4].map(i => Math.round((opts.oddAsk! + i * .05) * 100) / 100),
         bid_prices: [1, 2, 3, 4, 5].map(i => Math.round((opts.oddAsk! - i * .05) * 100) / 100) })
+      if (opts.oddBookDepthLevels != null) {
+        const n = opts.oddBookDepthLevels
+        Object.assign(quote, {
+          bid_prices: quote.bid_prices.slice(0, n),
+          ask_prices: quote.ask_prices.slice(0, n),
+          bid_volumes: quote.bid_volumes.slice(0, n),
+          ask_volumes: quote.ask_volumes.slice(0, n),
+        })
+      }
     }
     if (url.includes('orderbooks') || url.includes('snapshots') || url.includes('/quotes')) {
       const data: Record<string, any> = { '2330': quote }
@@ -115,6 +172,8 @@ async function nativeEntry(opts: Options = {}) {
     f.cfg.position.minPositionValue = 1000
   }
   if (opts.minPositionValue != null) f.cfg.position.minPositionValue = opts.minPositionValue
+  if (opts.executionQuoteMaxAgeMs != null) f.cfg.position.executionQuoteMaxAgeMs = opts.executionQuoteMaxAgeMs
+  if (opts.l5MinDepthLevels != null) f.cfg.position.l5MinDepthLevels = opts.l5MinDepthLevels
   f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   f.kvs.set('ml:adaptive_params', JSON.stringify({ ...DEFAULT_ADAPTIVE_PARAMS, recent_accuracy_30d: .6,
     computed_at: S + 'T14:40:00+08:00', provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false } }))
@@ -223,8 +282,114 @@ test('AUD-5 relock counter: an unavailable odd-lot book blocks the entry, never 
     assert.ok(!x.events().some(e => e.status === 'entry_lot_relocked'))
     const blocked = x.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
     assert.equal(blocked.length, 1, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    assert.deepEqual(JSON.parse(JSON.parse(blocked[0].detail_json).detail).reasons, ['missing_l5_quote'])
     assert.equal(x.f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_positions').get()?.n, 0)
   } finally { x.f.close() }
+})
+
+test('#710 T2 replay: stale odd-lot book logs execution_book_stale_or_incomplete instead of missing_l5_quote', { skip }, async () => {
+  const x = await nativeEntry({ ...RELOCK, oddBookStaleMs: 5_000 })
+  try {
+    x.at('09:25:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [])
+    const blocked = x.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
+    assert.equal(blocked.length, 1, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    const quality = JSON.parse(JSON.parse(blocked[0].detail_json).detail)
+    assert.equal(quality.status, 'blocked')
+    assert.deepEqual(quality.reasons, ['execution_book_stale_or_incomplete'])
+  } finally { x.f.close() }
+})
+
+test('#710 T1 entry wiring (mC): KV executionQuoteMaxAgeMs.l5OddLot=5000 rejects 7000ms odd-lot symbol_event; default 10000ms fills', { skip }, async () => {
+  const tight = await nativeEntry({
+    ...RELOCK,
+    executionQuoteMaxAgeMs: { book: 1500, l5Board: 3000, l5OddLot: 5000, signal: 90_000 },
+    oddBookSymbolEventSourceAgeMs: 7_000,
+  })
+  try {
+    tight.at('09:25:00')
+    await tight.run()
+    assert.deepEqual(tight.buys(), [])
+    const blocked = tight.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
+    assert.equal(blocked.length, 1, JSON.stringify(tight.events().map(e => [e.status, e.reason])))
+    const quality = JSON.parse(JSON.parse(blocked[0].detail_json).detail)
+    assert.equal(quality.status, 'blocked')
+    assert.deepEqual(quality.reasons, ['execution_book_stale_or_incomplete'])
+  } finally { tight.f.close() }
+
+  const baseline = await nativeEntry({ ...RELOCK, oddBookSymbolEventSourceAgeMs: 7_000 })
+  try {
+    baseline.at('09:25:00')
+    await baseline.run()
+    assert.equal(baseline.buys().length, 1, 'default l5OddLot=10000 must accept 7000ms odd-lot symbol_event')
+  } finally { baseline.f.close() }
+})
+
+test('#710 T3 entry wiring (mA): KV l5MinDepthLevels.oddLot=3 passes 3-level odd-lot book; default {5,5} marks degraded', { skip }, async () => {
+  const relaxed = await nativeEntry({
+    ...RELOCK,
+    l5MinDepthLevels: { boardLot: 5, oddLot: 3 },
+    oddBookDepthLevels: 3,
+  })
+  try {
+    relaxed.at('09:25:00')
+    await relaxed.run()
+    assert.equal(relaxed.buys().length, 1, 'KV oddLot=3 must pass a 3-level odd-lot book with complete L1')
+    assert.equal(relaxed.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready').length, 0)
+  } finally { relaxed.f.close() }
+
+  const baseline = await nativeEntry({ ...RELOCK, oddBookDepthLevels: 3 })
+  try {
+    baseline.at('09:25:00')
+    await baseline.run()
+    assert.deepEqual(baseline.buys(), [])
+    const blocked = baseline.events().filter(e => e.reason === 'l4_odd_lot_book_not_ready' && e.status === 'quote_unavailable')
+    assert.equal(blocked.length, 1, JSON.stringify(baseline.events().map(e => [e.status, e.reason])))
+    const quality = JSON.parse(JSON.parse(blocked[0].detail_json).detail)
+    assert.equal(quality.status, 'degraded')
+    assert.deepEqual(quality.reasons, ['l5_depth_incomplete'])
+  } finally { baseline.f.close() }
+})
+
+test('#710 F2 board-lot entry wiring (xF): KV executionQuoteMaxAgeMs.l5Board=1500 rejects 2500ms board-lot symbol_event; default 3000ms fills', { skip }, async () => {
+  const tight = await nativeEntry({
+    executionQuoteMaxAgeMs: { book: 1500, l5Board: 1500, l5OddLot: 10000, signal: 90_000 },
+    boardBookSymbolEventSourceAgeMs: 2_500,
+  })
+  try {
+    tight.at('09:25:10')
+    await tight.run()
+    assert.deepEqual(tight.buys(), [], 'KV l5Board=1500 must reject 2500ms board-lot symbol_event')
+  } finally { tight.f.close() }
+
+  const baseline = await nativeEntry({ boardBookSymbolEventSourceAgeMs: 2_500 })
+  try {
+    baseline.at('09:25:10')
+    await baseline.run()
+    assert.equal(baseline.buys().length, 1, 'default l5Board=3000 must accept 2500ms board-lot symbol_event')
+  } finally { baseline.f.close() }
+})
+
+test('#710 F2 board-lot depth wiring (xI): KV l5MinDepthLevels.boardLot=3 passes 3-level board-lot book; default {5,5} marks degraded', { skip }, async () => {
+  const relaxed = await nativeEntry({
+    l5MinDepthLevels: { boardLot: 3, oddLot: 5 },
+    boardBookDepthLevels: 3,
+  })
+  try {
+    relaxed.at('09:25:00')
+    await relaxed.run()
+    assert.equal(relaxed.buys().length, 1, 'KV boardLot=3 must pass a 3-level board-lot book with complete L1')
+  } finally { relaxed.f.close() }
+
+  const baseline = await nativeEntry({ boardBookDepthLevels: 3 })
+  try {
+    baseline.at('09:25:00')
+    await baseline.run()
+    assert.deepEqual(baseline.buys(), [], 'default {5,5} must reject 3-level board-lot book as degraded')
+    const l5Event = baseline.events().find(e => String(e.detail_json ?? '').includes('l5_depth_incomplete'))
+    assert.ok(l5Event, `expected l5_depth_incomplete event, got ${JSON.stringify(baseline.events().map(e => [e.status, e.reason]))}`)
+  } finally { baseline.f.close() }
 })
 
 test('intraday_nav_marks_missing: a holding with no live quote and no previous-session close blocks the new buy', { skip }, async () => {

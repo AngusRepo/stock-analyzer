@@ -6,8 +6,19 @@ import { secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { swingExecutionAuthorization } from './paperSwingExecution'
 import type { SwingEntryInput } from './paperSwingPolicy'
 import { quoteQualityFromL5, type FinLabL5Quote } from './finlabL5MarketData'
-import { DEFAULT_TRADING_CONFIG, EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT, executionQuoteMaxAgeMs, l4EntryDeadlineMs,
-  validateTradingConfig, type TradingConfig } from './tradingConfig'
+import { validatedBookL5 } from './paperExecutionBook'
+import { resolveExitExecutionQuoteMaxAgeMs } from './paperExitTasks'
+import type { IntradayOHLC } from './paperIntradayData'
+import {
+  DEFAULT_TRADING_CONFIG,
+  EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
+  executionQuoteMaxAgeMs,
+  L5_MIN_DEPTH_LEVELS_DEFAULT,
+  l4EntryDeadlineMs,
+  l5MinDepthLevels,
+  validateTradingConfig,
+  type TradingConfig,
+} from './tradingConfig'
 
 // PAPER-EXEC-FILL-GAP (Wei 11/30): execution decides how to buy; it may defer or drop one order, never resize it.
 const MIN=60_000,date='2026-10-15',open=Date.parse(date+'T09:00:00+08:00'),at=(hhmm:string)=>Date.parse(`${date}T${hhmm}:00+08:00`)
@@ -178,4 +189,100 @@ test('E5(b): a first entry is sized at its limit price, so G5 (checked at the li
   assert.equal(await g5(atLimit.shares),false)
   const entry=readFileSync(new URL('./paperEntryTasks.ts',import.meta.url),'utf8')
   assert.ok(entry.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, limitPrice, null)'))
+})
+
+test('#710 T1: exit quote-age fallback returns full default bundle (book/l5Board/l5OddLot/signal) on invalid cfg', () => {
+  const valid = { book: 2000, l5Board: 4000, l5OddLot: 5000, signal: 60_000 }
+  assert.deepEqual(resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: valid })), valid)
+  const fallback = resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: { book: 100 } as any }))
+  assert.deepEqual(fallback, EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT)
+  assert.deepEqual({ boardLot: fallback.l5Board, oddLot: fallback.l5OddLot }, { boardLot: 3000, oddLot: 10_000 })
+})
+
+test('#710 T2: validatedBookL5 splits failure reasons and quoteQualityFromL5 keeps missing_l5_quote only for no_book', () => {
+  const nowMs = Date.parse('2026-12-16T10:00:00.000+08:00')
+  const originalNow = Date.now
+  Date.now = () => nowMs
+  const sourceMaxAgeMs = { boardLot: 3_000, oddLot: 10_000 }
+  const freshBook: IntradayOHLC = {
+    source: 'shioaji', lotType: 'odd_lot', last: 100, low: 99, high: 101,
+    bid: 100, ask: 100.5, bidVolume: 500, askVolume: 500,
+    bidPrices: [100, 99.9, 99.8, 99.7, 99.6], askPrices: [100.5, 100.6, 100.7, 100.8, 100.9],
+    bidVolumes: [500, 500, 500, 500, 500], askVolumes: [500, 500, 500, 500, 500],
+    volumeUnit: 'shares', quoteAgeMs: 200,
+    quoteTime: new Date(nowMs - 200).toISOString(),
+    confirmationTime: new Date(nowMs - 100).toISOString(),
+  }
+  try {
+    const noBook = validatedBookL5('2330', undefined, 1500, sourceMaxAgeMs)
+    assert.deepEqual(noBook, { quote: null, reason: 'no_book' })
+    assert.deepEqual(quoteQualityFromL5(noBook.quote, thresholds, noBook.reason).reasons, ['missing_l5_quote'])
+    assert.deepEqual(quoteQualityFromL5(null, thresholds, 'normalize_failed').reasons, ['normalize_failed'])
+    assert.deepEqual(quoteQualityFromL5(null, thresholds, 'execution_book_unavailable').reasons, ['execution_book_unavailable'])
+
+    const nonShioaji = validatedBookL5('2330', { ...freshBook, source: 'yahoo' as any }, 1500, sourceMaxAgeMs)
+    assert.deepEqual(nonShioaji, { quote: null, reason: 'non_shioaji_source' })
+    assert.deepEqual(quoteQualityFromL5(nonShioaji.quote, thresholds, nonShioaji.reason).reasons, ['non_shioaji_source'])
+
+    const stale = validatedBookL5('2330', {
+      ...freshBook, quoteAgeMs: 2500,
+      quoteTime: new Date(nowMs - 2500).toISOString(),
+      confirmationTime: new Date(nowMs - 2500).toISOString(),
+    }, 1500, sourceMaxAgeMs)
+    assert.deepEqual(stale, { quote: null, reason: 'execution_book_stale_or_incomplete' })
+    assert.deepEqual(quoteQualityFromL5(stale.quote, thresholds, stale.reason).reasons, ['execution_book_stale_or_incomplete'])
+
+    const staleSource = validatedBookL5('2330', {
+      ...freshBook, confirmationMode: 'symbol_event', sessionEpoch: 1,
+      quoteAgeMs: 100, quoteTime: new Date(nowMs - 7_000).toISOString(),
+      confirmationTime: new Date(nowMs - 100).toISOString(),
+    }, 1500, { boardLot: 3_000, oddLot: 5_000 })
+    assert.deepEqual(staleSource, { quote: null, reason: 'execution_book_stale_or_incomplete' })
+    assert.deepEqual(quoteQualityFromL5(staleSource.quote, thresholds, staleSource.reason).reasons, ['execution_book_stale_or_incomplete'])
+
+    const ok = validatedBookL5('2330', freshBook, 1500, sourceMaxAgeMs)
+    assert.equal(ok.reason, 'ok')
+    assert.ok(ok.quote != null)
+    assert.equal(quoteQualityFromL5(ok.quote, { ...thresholds, maxOddLotSpreadPct: null }).status, 'pass')
+  } finally {
+    Date.now = originalNow
+  }
+})
+
+test('#710 T3: position.l5MinDepthLevels has one KV owner, stays out of DEFAULT_TRADING_CONFIG, and gates odd-lot depth', () => {
+  assert.equal((DEFAULT_TRADING_CONFIG.position as any).l5MinDepthLevels, undefined)
+  assert.deepEqual(l5MinDepthLevels(DEFAULT_TRADING_CONFIG), L5_MIN_DEPTH_LEVELS_DEFAULT)
+  assert.deepEqual(L5_MIN_DEPTH_LEVELS_DEFAULT, { boardLot: 5, oddLot: 5 })
+  assert.deepEqual(l5MinDepthLevels(cfg({ l5MinDepthLevels: { boardLot: 5, oddLot: 3 } })), { boardLot: 5, oddLot: 3 })
+
+  for (const bad of [
+    { boardLot: 0, oddLot: 5 },
+    { boardLot: 5, oddLot: 6 },
+    { boardLot: 3.5, oddLot: 3 },
+    { boardLot: 5 },
+    { boardLot: 5, oddLot: 3, extra: 1 },
+  ]) {
+    assert.throws(() => l5MinDepthLevels(cfg({ l5MinDepthLevels: bad as any })), /l5_min_depth_levels_invalid/)
+    assert.ok(validateTradingConfig(cfg({ l5MinDepthLevels: bad as any })).some(e => e.includes('l5MinDepthLevels')))
+  }
+  assert.ok(!validateTradingConfig(cfg({ l5MinDepthLevels: { boardLot: 5, oddLot: 3 } })).some(e => e.includes('l5MinDepthLevels')))
+
+  const odd3Levels: FinLabL5Quote = {
+    ...l5('odd_lot', 0.002),
+    bidPrices: [100, 99.9, 99.8], askPrices: [100.2, 100.3, 100.4],
+    bidVolumes: [500, 500, 500], askVolumes: [500, 500, 500],
+  }
+  const board3Levels: FinLabL5Quote = { ...odd3Levels, lotType: 'board_lot' }
+  const defaultDepthThresholds = { ...thresholds, minDepthLevels: 5, minOddLotDepthLevels: 5 }
+  assert.equal(quoteQualityFromL5(odd3Levels, defaultDepthThresholds).status, 'degraded')
+  assert.deepEqual(quoteQualityFromL5(odd3Levels, defaultDepthThresholds).reasons, ['l5_depth_incomplete'])
+
+  const odd3Thresholds = { ...thresholds, minDepthLevels: 5, minOddLotDepthLevels: 3 }
+  assert.equal(quoteQualityFromL5(odd3Levels, odd3Thresholds).status, 'pass')
+  assert.deepEqual(quoteQualityFromL5(odd3Levels, odd3Thresholds).reasons, [])
+  assert.equal(quoteQualityFromL5(board3Levels, odd3Thresholds).status, 'degraded', 'board-lot keeps boardLot=5')
+
+  const entry = readFileSync(new URL('./paperEntryTasks.ts', import.meta.url), 'utf8')
+  assert.ok(entry.includes('l5MinDepthLevels(cfg)'))
+  assert.ok(!entry.includes('FINLAB_L5_MIN_DEPTH_LEVELS'), 'env FINLAB_L5_MIN_DEPTH_LEVELS must be removed')
 })

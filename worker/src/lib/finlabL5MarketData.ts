@@ -28,6 +28,7 @@ export interface L5QuoteQualityThresholds {
    */
   maxOddLotSpreadPct?: number | null
   minDepthLevels: number
+  minOddLotDepthLevels?: number
   minTopAskVolume: number
   minOrderBookImbalance: number
 }
@@ -223,11 +224,13 @@ export function normalizeFinLabL5Quote(
 export function quoteQualityFromL5(
   quote: FinLabL5Quote | null,
   thresholds: L5QuoteQualityThresholds,
+  missingReason?: string | null,
 ): L5QuoteQuality {
   if (!quote) {
+    const reason = !missingReason || missingReason === 'no_book' ? 'missing_l5_quote' : missingReason
     return {
       status: 'blocked',
-      reasons: ['missing_l5_quote'],
+      reasons: [reason],
       metrics: { depthLevels: 0 },
     }
   }
@@ -235,7 +238,10 @@ export function quoteQualityFromL5(
   const reasons: string[] = []
   const degraded: string[] = []
   const depthLevels = Math.min(quote.bidPrices.length, quote.askPrices.length)
-  if (depthLevels < thresholds.minDepthLevels) degraded.push('l5_depth_incomplete')
+  const minDepthLevels = quote.lotType === 'odd_lot'
+    ? thresholds.minOddLotDepthLevels ?? thresholds.minDepthLevels
+    : thresholds.minDepthLevels
+  if (depthLevels < minDepthLevels) degraded.push('l5_depth_incomplete')
   const maxQuoteAgeMs = quote.lotType === 'odd_lot'
     ? thresholds.maxOddLotQuoteAgeMs ?? thresholds.maxQuoteAgeMs
     : thresholds.maxQuoteAgeMs

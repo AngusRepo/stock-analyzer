@@ -1658,6 +1658,11 @@ async function handleSchedulerCallback(c: any) {
     await notifySequenceAdjOpenNullIfNeeded(c.env, body.sequence_adj_open_null, callbackRunDate)
   }
   if (body.task === 'finlab-v4-backfill' && ['success', 'error', 'skipped'].includes(String(body.status)) && callbackRunDate) {
+    const stockIdAlerts = body.result?.stock_id_validation_alerts ?? body.stock_id_validation_alerts
+    if (Array.isArray(stockIdAlerts) && stockIdAlerts.length > 0) {
+      const { notifyFinLabStockIdValidationIfNeeded } = await import('../lib/finLabStockIdValidationAlert')
+      await notifyFinLabStockIdValidationIfNeeded(c.env, stockIdAlerts, callbackRunDate, callbackRunId)
+    }
     const dispatchAttempt = Number(
       body.dispatch_attempt
       ?? body.result?.dispatch_attempt

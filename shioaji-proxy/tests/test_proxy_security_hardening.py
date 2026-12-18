@@ -175,6 +175,35 @@ def test_health_hardening_anonymous_vs_authenticated(monkeypatch: pytest.MonkeyP
     assert no_tok_resp.json() == {"status": "ok", "service": "shioaji-proxy", "ok": True}
 
 
+def test_health_provenance_exposed_only_when_authenticated(monkeypatch: pytest.MonkeyPatch) -> None:
+    sha = "a" * 40
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_health_prov",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN="unit-proxy-token",
+        STOCKVISION_SOURCE_SHA=sha,
+    )
+    proxy.connected = True
+    proxy._quote_session_up = True
+    proxy._process_poisoned = False
+    client = TestClient(proxy.app, raise_server_exceptions=False)
+
+    anon = client.get("/health")
+    assert anon.status_code == 200
+    assert "provenance" not in anon.json()
+    assert sha not in anon.text
+
+    authed = client.get("/health", headers={"Authorization": "Bearer unit-proxy-token"})
+    assert authed.status_code == 200
+    assert authed.json()["provenance"] == {"sourceSha": sha, "schema": "v1"}
+
+    monkeypatch.delenv("STOCKVISION_SOURCE_SHA", raising=False)
+    authed_empty = client.get("/health", headers={"Authorization": "Bearer unit-proxy-token"})
+    assert authed_empty.status_code == 200
+    assert authed_empty.json()["provenance"] == {"sourceSha": "", "schema": "v1"}
+
+
 def test_structural_router_auth_guard_covers_every_route_except_health(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

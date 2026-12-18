@@ -19,7 +19,11 @@ from .artifact_contract import (
     verify_artifact_bytes,
     validate_model_artifact_metadata,
 )
-from .artifact_runtime_versions import load_joblib_with_artifact_health, sklearn_version_report
+from .artifact_runtime_versions import (
+    load_joblib_with_artifact_health,
+    load_tree_artifact_with_health,
+    sklearn_version_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -409,7 +413,11 @@ def load_model(
 
         # Governed artifacts are verified before any deserialization occurs.
         buf.seek(0)
-        model, artifact_health = load_joblib_with_artifact_health(buf, artifact_name=blob_path)
+        model, artifact_health = load_tree_artifact_with_health(
+            buf,
+            artifact_name=blob_path,
+            joblib_loader=load_joblib_with_artifact_health,
+        )
         if metadata:
             metadata["artifact_health_report"] = artifact_health
 

@@ -200,9 +200,33 @@ def test_r4_f4_keychain_reader_passes_explicit_keychain_path_when_configured(tmp
     ]
 
 
+def _ci_tmp_ancestor_safe_stat(tmp_root: Path):
+    """Wrap os.stat/os.lstat so Linux CI's sticky 1777 /tmp ancestor does not mask tests inside tmp_root."""
+    import stat as stat_mod
+
+    root_resolved = tmp_root.resolve()
+    system_parents = set(root_resolved.parents) | set(tmp_root.parents)
+
+    def _wrap(orig_fn):
+        def _fn(p: Path):
+            st = orig_fn(p)
+            if p in system_parents and (stat_mod.S_IMODE(st.st_mode) & 0o022) and (st.st_mode & stat_mod.S_ISVTX):
+                return types.SimpleNamespace(
+                    st_uid=0,
+                    st_gid=0,
+                    st_mode=stat_mod.S_IFDIR | 0o755,
+                )
+            return st
+
+        return _fn
+
+    return _wrap(os.stat), _wrap(os.lstat)
+
+
 def test_r4_f4_runtime_user_and_permission_isolation_validation(tmp_path: Path) -> None:
     """F4: Reject root, admin/wheel users, forbidden main user, wrong user, and open permissions."""
     uid = os.geteuid()
+    safe_stat, safe_lstat = _ci_tmp_ancestor_safe_stat(tmp_path)
     kc_dir = tmp_path / "Keychains"
     kc_dir.mkdir(mode=0o700)
     os.chmod(kc_dir, 0o700)
@@ -242,6 +266,8 @@ def test_r4_f4_runtime_user_and_permission_isolation_validation(tmp_path: Path) 
         runs_root=runs_root,
         repo_root=repo_root,
         config_path=cfg_file,
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
         geteuid_fn=lambda: uid,
         getpwuid_fn=_pw("r33poller"),
         get_user_groups_fn=lambda _u, _g: {"staff"},
@@ -288,6 +314,8 @@ def test_r4_f4_runtime_user_and_permission_isolation_validation(tmp_path: Path) 
         keychain_path=kc_file,
         runs_root=runs_root,
         repo_root=repo_root,
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
         geteuid_fn=lambda: uid,
         getpwuid_fn=_pw("r33poller"),
         get_user_groups_fn=lambda _u, _g: {"staff"},
@@ -508,6 +536,7 @@ def test_r5_s3_missing_repo_root_config_and_secrets_fail_closed_while_missing_ru
 ) -> None:
     """CR r4 S3: missing repo_root/config_path/secrets_config_path fail-closed; missing runs_root allowed on first install."""
     uid = os.geteuid()
+    safe_stat, safe_lstat = _ci_tmp_ancestor_safe_stat(tmp_path)
     pw_fn = lambda _u: types.SimpleNamespace(pw_name="r33poller", pw_gid=20)
     errs = validate_runtime_user_isolation(
         expected_user="r33poller",
@@ -515,11 +544,138 @@ def test_r5_s3_missing_repo_root_config_and_secrets_fail_closed_while_missing_ru
         repo_root=tmp_path / "does_not_exist_repo",
         config_path=tmp_path / "does_not_exist_cfg.json",
         secrets_config_path=tmp_path / "does_not_exist_secrets.json",
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
         geteuid_fn=lambda: uid,
         getpwuid_fn=pw_fn,
         get_user_groups_fn=lambda _u, _g: {"staff"},
     )
     assert "runs_root_not_found" not in errs
+    assert "runs_root_ancestor_not_isolated" not in errs
     assert "repo_root_not_found" in errs
     assert "config_file_not_found" in errs
     assert "secrets_config_not_found" in errs
+
+
+def test_r6_f1_ancestor_chain_isolation_blocks_r5a_r5b_and_all_six_paths(tmp_path: Path) -> None:
+    """CR r5 F1 (R5-A, R5-B): Full ancestor chain check up to / for runs_root, state, secrets, config, keychain, repo."""
+    import stat as stat_mod
+
+    uid = os.geteuid()
+    safe_stat, safe_lstat = _ci_tmp_ancestor_safe_stat(tmp_path)
+    pw_fn = lambda _u: types.SimpleNamespace(pw_name="r33poller", pw_gid=20)
+
+    # R5-A: Parent dir is 0775 (group-writable), runs_root exists with 0700 -> MUST reject!
+    parent_0775 = tmp_path / "shared_0775"
+    parent_0775.mkdir(mode=0o775)
+    os.chmod(parent_0775, 0o775)
+    runs_a = parent_0775 / "runs"
+    runs_a.mkdir(mode=0o700)
+    os.chmod(runs_a, 0o700)
+    errs_r5a = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        runs_root=runs_a,
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=pw_fn,
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "runs_root_ancestor_not_isolated" in errs_r5a
+
+    # R5-B: Parent dir is 0777 (world-writable) and runs_root does NOT exist yet -> MUST reject!
+    parent_0777 = tmp_path / "world_0777"
+    parent_0777.mkdir(mode=0o777)
+    os.chmod(parent_0777, 0o777)
+    runs_b = parent_0777 / "nested" / "runs"
+    errs_r5b = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        runs_root=runs_b,
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=pw_fn,
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "runs_root_ancestor_not_isolated" in errs_r5b
+
+    # All 6 paths under a group-writable (0775) ancestor -> every path reports <label>_ancestor_not_isolated.
+    bad_parent = tmp_path / "all_six_0775"
+    bad_parent.mkdir(mode=0o775)
+    os.chmod(bad_parent, 0o775)
+    inner = bad_parent / "poller_dir"
+    inner.mkdir(mode=0o700)
+    os.chmod(inner, 0o700)
+
+    kc_file = inner / "login.keychain-db"
+    kc_file.write_text("kc", encoding="utf-8")
+    os.chmod(kc_file, 0o600)
+    state_file = inner / "state.json"
+    state_file.write_text("{}", encoding="utf-8")
+    os.chmod(state_file, 0o600)
+    runs_dir = inner / "runs"
+    runs_dir.mkdir(mode=0o700)
+    os.chmod(runs_dir, 0o700)
+    repo_dir = inner / "repo"
+    repo_dir.mkdir(mode=0o700)
+    os.chmod(repo_dir, 0o700)
+    cfg_file = inner / "cfg.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    os.chmod(cfg_file, 0o600)
+    sec_file = inner / "secrets.json"
+    sec_file.write_text("{}", encoding="utf-8")
+    os.chmod(sec_file, 0o600)
+
+    errs_all = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        keychain_path=kc_file,
+        state_path=state_file,
+        runs_root=runs_dir,
+        repo_root=repo_dir,
+        config_path=cfg_file,
+        secrets_config_path=sec_file,
+        stat_fn=safe_stat,
+        lstat_fn=safe_lstat,
+        geteuid_fn=lambda: uid,
+        getpwuid_fn=pw_fn,
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    for expected_code in (
+        "keychain_file_ancestor_not_isolated",
+        "state_file_ancestor_not_isolated",
+        "runs_root_ancestor_not_isolated",
+        "repo_root_ancestor_not_isolated",
+        "config_file_ancestor_not_isolated",
+        "secrets_config_ancestor_not_isolated",
+    ):
+        assert expected_code in errs_all
+
+    # Simulated FireCuda scenario: /Volumes/FireCuda owned by main user (uid=501) while poller is uid=502.
+    poller_uid = 502
+    main_uid = 501
+    table = {
+        "/": (0, 0o755),
+        "/Volumes": (0, 0o755),
+        "/Volumes/FireCuda": (main_uid, 0o755),
+        "/Volumes/FireCuda/r33-colab-poller": (poller_uid, 0o700),
+        "/Volumes/FireCuda/r33-colab-poller/runs": (poller_uid, 0o700),
+    }
+
+    def _sim_stat(p: Path):
+        key = str(p)
+        if key not in table:
+            raise FileNotFoundError(key)
+        u, m = table[key]
+        return types.SimpleNamespace(st_uid=u, st_mode=stat_mod.S_IFDIR | m)
+
+    errs_firecuda = validate_runtime_user_isolation(
+        expected_user="r33poller",
+        runs_root=Path("/Volumes/FireCuda/r33-colab-poller/runs"),
+        stat_fn=_sim_stat,
+        lstat_fn=_sim_stat,
+        realpath_fn=lambda p: str(p),
+        geteuid_fn=lambda: poller_uid,
+        getpwuid_fn=pw_fn,
+        get_user_groups_fn=lambda _u, _g: {"staff"},
+    )
+    assert "runs_root_ancestor_not_isolated" in errs_firecuda

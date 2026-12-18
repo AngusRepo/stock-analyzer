@@ -151,38 +151,38 @@ def _write_valid_local_stage_manifest(
     req_local = tmp_path / "staged_oof_request.json"
     req_bytes = json.dumps(req.payload, sort_keys=True).encode("utf-8")
     req_local.write_bytes(req_bytes)
+    os.chmod(req_local, 0o600)
     prep_local = tmp_path / "staged_prep_batch_0.npz"
     prep_bytes = b"synthetic-staged-prep-bytes"
     prep_local.write_bytes(prep_bytes)
+    os.chmod(prep_local, 0o600)
     manifest_path = tmp_path / name
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
-                "cohort_id": req.cohort_id,
-                "run_key": req.run_key,
-                "request_kind": req.request_kind,
-                "request_path": req.request_path,
-                "request_sha256": req.request_sha256,
-                "items": [
-                    {
-                        "rel_path": req.request_path,
-                        "local_path": str(req_local),
-                        "sha256": hashlib.sha256(req_bytes).hexdigest(),
-                        "category": "config",
-                        "cohort_id": req.cohort_id,
-                    },
-                    {
-                        "rel_path": f"universal/cohorts/{req.cohort_id}/prep/batch_0.npz",
-                        "local_path": str(prep_local),
-                        "sha256": hashlib.sha256(prep_bytes).hexdigest(),
-                        "category": "prep",
-                        "cohort_id": req.cohort_id,
-                    },
-                ],
-            }
-        ),
-        encoding="utf-8",
+    atomic_write_json_0600(
+        manifest_path,
+        {
+            "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
+            "cohort_id": req.cohort_id,
+            "run_key": req.run_key,
+            "request_kind": req.request_kind,
+            "request_path": req.request_path,
+            "request_sha256": req.request_sha256,
+            "items": [
+                {
+                    "rel_path": req.request_path,
+                    "local_path": str(req_local),
+                    "sha256": hashlib.sha256(req_bytes).hexdigest(),
+                    "category": "config",
+                    "cohort_id": req.cohort_id,
+                },
+                {
+                    "rel_path": f"universal/cohorts/{req.cohort_id}/prep/batch_0.npz",
+                    "local_path": str(prep_local),
+                    "sha256": hashlib.sha256(prep_bytes).hexdigest(),
+                    "category": "prep",
+                    "cohort_id": req.cohort_id,
+                },
+            ],
+        },
     )
     return manifest_path
 
@@ -1563,7 +1563,7 @@ def test_r4_f2_worker_refuses_missing_empty_cross_cohort_or_tampered_stage_manif
 
     # 2. Empty items list
     empty_man = tmp_path / "empty_man.json"
-    empty_man.write_text(json.dumps({"cohort_id": COHORT_ID, "items": []}), encoding="utf-8")
+    atomic_write_json_0600(empty_man, {"cohort_id": COHORT_ID, "items": []})
     st_empty = _run_spec(str(empty_man), "empty")
     assert "stage_items_manifest_empty" in st_empty["detail"]
 
@@ -1571,7 +1571,7 @@ def test_r4_f2_worker_refuses_missing_empty_cross_cohort_or_tampered_stage_manif
     other_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="cross_man.json")
     cross_data = json.loads(other_man.read_text(encoding="utf-8"))
     cross_data["cohort_id"] = "other-cohort-2025-11"
-    other_man.write_text(json.dumps(cross_data), encoding="utf-8")
+    atomic_write_json_0600(other_man, cross_data)
     st_cross = _run_spec(str(other_man), "cross")
     assert "stage_items_cohort_mismatch" in st_cross["detail"]
 
@@ -1579,7 +1579,7 @@ def test_r4_f2_worker_refuses_missing_empty_cross_cohort_or_tampered_stage_manif
     tampered_man = _write_valid_local_stage_manifest(tmp_path, req=req, name="tampered_man.json")
     t_data = json.loads(tampered_man.read_text(encoding="utf-8"))
     req_file = Path(t_data["items"][0]["local_path"])
-    req_file.write_text(json.dumps({"cohort_id": COHORT_ID, "tampered": True}), encoding="utf-8")
+    atomic_write_json_0600(req_file, {"cohort_id": COHORT_ID, "tampered": True})
     st_tampered = _run_spec(str(tampered_man), "tampered")
     assert "stage_items_request_digest_mismatch" in st_tampered["detail"]
 
@@ -2403,3 +2403,269 @@ def test_r5_f3_c3_worker_loads_bucket_from_0600_secrets_file_and_redacts_webhook
     bad_text = status_bad.read_text(encoding="utf-8")
     assert "secrets_config_permissions_not_0600" in bad_text
     assert fake_webhook not in bad_text
+
+
+def test_r6_f1_worker_and_adapter_reject_non_0600_wrong_owner_or_symlink_spec_manifest_stage_and_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CR r5 F1: Worker & adapter MUST open job_spec/manifest/stage_items/status via O_NOFOLLOW + fstat(euid, 0600)."""
+    from scripts.r33_colab.poller.keychain import PrivateFileIsolationError
+
+    req = _make_request()
+    cfg = _make_adapter_config(tmp_path)
+    captured: list[dict[str, Any]] = []
+    strict_mod = _make_strict_c3_contract_module(captured_calls=captured)
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return FAKE_BUCKET
+
+    def _make_spec(tag: str, *, manifest_path: Path) -> tuple[Path, Path]:
+        st_path = tmp_path / f"f1_st_{tag}.json"
+        sp_path = tmp_path / f"f1_spec_{tag}.json"
+        atomic_write_json_0600(
+            sp_path,
+            {
+                "mode": "run",
+                "session_id": f"sess-f1-{tag}",
+                "run_key": req.run_key,
+                "cohort_id": req.cohort_id,
+                "request_kind": "oof",
+                "request_path": req.request_path,
+                "request_sha256": req.request_sha256,
+                "stage": "monthly_oof",
+                "producer_source_sha": "1" * 40,
+                "lock_sha256": "2" * 64,
+                "shim_sha256": "3" * 64,
+                "lock_receipt_path": str(cfg.lock_receipt_path),
+                "stage_items_manifest": str(manifest_path),
+                "repo_root": str(cfg.repo_root),
+                "runs_root": str(cfg.runs_root),
+                "keychain_service": "com.stockvision.r33-colab-poller",
+                "bucket_keychain_account": "gcs-models-bucket",
+                "colab_bin": cfg.colab_bin,
+                "worker_heartbeat_interval_seconds": 0,
+                "c3_grant": map_poller_grant_to_c3_grant_dict(_make_grant(action="go", req=req)),
+                "status_path": str(st_path),
+            },
+        )
+        return sp_path, st_path
+
+    # 1. Non-0600 job_spec.json (0644) -> worker refuses BEFORE reading spec / invoking runner or colab_bin!
+    man_ok = _write_valid_local_stage_manifest(tmp_path, req=req, name="f1_man_ok.json")
+    spec_0644, _ = _make_spec("0644", manifest_path=man_ok)
+    os.chmod(spec_0644, 0o644)
+    caplog.clear()
+    with caplog.at_level("ERROR"):
+        rc_0644 = execute_job_spec(
+            spec_0644,
+            runner_module_loader=lambda: strict_mod,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: {"bucket": name},
+        )
+    assert rc_0644 == 1
+    assert captured == []
+    assert "job_spec_permissions_not_0600" in caplog.text
+
+    # 2. Symlink job_spec.json pointing to valid 0600 spec -> worker refuses (O_NOFOLLOW)!
+    spec_real, _ = _make_spec("real", manifest_path=man_ok)
+    spec_sym = tmp_path / "f1_spec_sym.json"
+    spec_sym.symlink_to(spec_real)
+    caplog.clear()
+    with caplog.at_level("ERROR"):
+        rc_sym = execute_job_spec(
+            spec_sym,
+            runner_module_loader=lambda: strict_mod,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: {"bucket": name},
+        )
+    assert rc_sym == 1
+    assert captured == []
+    assert "job_spec_is_symlink" in caplog.text
+
+    # 3. Wrong owner on job_spec.json (simulated via os.fstat) -> worker refuses!
+    orig_fstat = os.fstat
+
+    def _wrong_owner_fstat(fd: int):
+        st = orig_fstat(fd)
+        return types.SimpleNamespace(
+            st_mode=st.st_mode,
+            st_uid=os.geteuid() + 999,
+            st_gid=st.st_gid,
+        )
+
+    monkeypatch.setattr(os, "fstat", _wrong_owner_fstat)
+    caplog.clear()
+    with caplog.at_level("ERROR"):
+        rc_owner = execute_job_spec(
+            spec_real,
+            runner_module_loader=lambda: strict_mod,
+            keychain=_FakeKeychain(),
+            gcs_bucket_loader=lambda name: {"bucket": name},
+        )
+    monkeypatch.setattr(os, "fstat", orig_fstat)
+    assert rc_owner == 1
+    assert captured == []
+    assert "job_spec_owner_mismatch" in caplog.text
+
+    # 4. Non-0600 stage_items_manifest.json -> worker refuses BEFORE runner.run()!
+    man_0644 = _write_valid_local_stage_manifest(tmp_path, req=req, name="f1_man_0644.json")
+    os.chmod(man_0644, 0o644)
+    spec_bad_man, st_bad_man = _make_spec("badman", manifest_path=man_0644)
+    rc_bad_man = execute_job_spec(
+        spec_bad_man,
+        runner_module_loader=lambda: strict_mod,
+        keychain=_FakeKeychain(),
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc_bad_man == 1
+    assert captured == []
+    assert "stage_items_manifest_permissions_not_0600" in st_bad_man.read_text(encoding="utf-8")
+
+    # 5. Non-0600 stage_items local file -> worker refuses BEFORE runner.run()!
+    man_bad_item = _write_valid_local_stage_manifest(tmp_path, req=req, name="f1_man_bad_item.json")
+    man_doc = json.loads(man_bad_item.read_text(encoding="utf-8"))
+    prep_item_path = Path(man_doc["items"][1]["local_path"])
+    os.chmod(prep_item_path, 0o644)
+    spec_bad_item, st_bad_item = _make_spec("baditem", manifest_path=man_bad_item)
+    rc_bad_item = execute_job_spec(
+        spec_bad_item,
+        runner_module_loader=lambda: strict_mod,
+        keychain=_FakeKeychain(),
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc_bad_item == 1
+    assert captured == []
+    assert "stage_item_file_permissions_not_0600" in st_bad_item.read_text(encoding="utf-8")
+    os.chmod(prep_item_path, 0o600)
+
+    # 6. Adapter poll_session reading non-0600 or symlink status.json -> fail-closed PrivateFileIsolationError!
+    adapter = DetachedC3RunnerAdapter(cfg, gcs_store=_seed_valid_stage_store(req))
+    sid = "sess-f1-adapter"
+    st_path = adapter._status_path(req.run_key, sid)
+    atomic_write_json_0600(st_path, {"status": "running", "pid": 999999})
+    os.chmod(st_path, 0o644)
+    with pytest.raises(PrivateFileIsolationError, match="adapter_status_file_permissions_not_0600"):
+        adapter.poll_session(sid, req)
+
+    real_st = tmp_path / "real_status_0600.json"
+    atomic_write_json_0600(real_st, {"status": "completed"})
+    st_path.unlink()
+    st_path.symlink_to(real_st)
+    with pytest.raises(PrivateFileIsolationError, match="adapter_status_file_is_symlink"):
+        adapter.poll_session(sid, req)
+
+
+def test_r6_f1_stage_inputs_cleaned_up_on_run_completion_while_preserving_audit_files(
+    tmp_path: Path,
+) -> None:
+    """Wei 12/18 AQ: completed/failed runs clean up large stage/inputs while preserving status/manifest/run.json."""
+    req = _make_request()
+    cfg = _make_adapter_config(tmp_path)
+    gcs_store = _seed_valid_stage_store(req)
+    spawn_specs: list[Path] = []
+
+    class _FakeProc:
+        pid = 77701
+
+    def _fake_popen(cmd, **kwargs):
+        spawn_specs.append(Path(cmd[-1]))
+        return _FakeProc()
+
+    adapter = DetachedC3RunnerAdapter(
+        cfg,
+        gcs_store=gcs_store,
+        popen_fn=_fake_popen,
+        pid_alive_fn=lambda _p: False,
+    )
+    grant = _make_grant(action="go", req=req)
+    res = adapter.start_session(req, grant)
+
+    inputs_dir = cfg.runs_root / req.run_key / "stage" / "inputs"
+    assert inputs_dir.is_dir()
+    assert any(inputs_dir.rglob("*"))
+
+    run_json = cfg.runs_root / req.run_key / "run.json"
+    atomic_write_json_0600(run_json, {"run_key": req.run_key, "stage": "monthly_oof"})
+
+    captured: list[dict[str, Any]] = []
+    strict_mod = _make_strict_c3_contract_module(captured_calls=captured)
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return FAKE_BUCKET
+
+    rc = execute_job_spec(
+        spawn_specs[0],
+        runner_module_loader=lambda: strict_mod,
+        keychain=_FakeKeychain(),
+        gcs_bucket_loader=lambda name: {"bucket": name},
+    )
+    assert rc == 0
+    assert not inputs_dir.exists()
+    # Audit files remain intact.
+    assert adapter._status_path(req.run_key, res.session_id).is_file()
+    assert (adapter._session_dir(req.run_key, res.session_id) / "stage_items_manifest.json").is_file()
+    assert adapter._job_spec_path(req.run_key, res.session_id).is_file()
+    assert run_json.is_file()
+
+
+def test_r6_s1_is_runner_lock_held_and_preflight_fail_closed_on_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r5 S1: is_runner_lock_held OSError MUST fail-closed (RunnerLockProbeError / runner_lock_probe_failed)."""
+    import errno as errno_mod
+    from scripts.r33_colab.poller.c3_adapter import (
+        DEFAULT_RUNNER_LOCK_FILENAME,
+        RunnerLockProbeError,
+        is_runner_lock_held,
+    )
+
+    cfg = _make_adapter_config(tmp_path)
+    cfg.runs_root.mkdir(parents=True, exist_ok=True)
+    req = _make_request()
+    adapter = DetachedC3RunnerAdapter(cfg, gcs_store=_seed_valid_stage_store(req))
+
+    # 1. Symlink planted at lock file -> O_NOFOLLOW raises ELOOP -> RunnerLockProbeError & preflight fails closed!
+    target = tmp_path / "other.lock"
+    target.write_text("", encoding="utf-8")
+    lock_sym = cfg.runs_root / DEFAULT_RUNNER_LOCK_FILENAME
+    lock_sym.symlink_to(target)
+    with pytest.raises(RunnerLockProbeError, match="runner_lock_probe_failed"):
+        is_runner_lock_held(cfg.runs_root)
+    errs_sym = adapter.preflight_errors(req)
+    assert "runner_lock_probe_failed" in errs_sym
+    lock_sym.unlink()
+
+    # 2. EACCES on os.open -> RunnerLockProbeError & preflight fails closed without consuming TOTP!
+    orig_open = os.open
+
+    def _deny_lock_open(path_str, flags, mode=0o777):
+        if str(path_str).endswith(DEFAULT_RUNNER_LOCK_FILENAME):
+            raise OSError(errno_mod.EACCES, "Permission denied")
+        return orig_open(path_str, flags, mode)
+
+    monkeypatch.setattr(os, "open", _deny_lock_open)
+    with pytest.raises(RunnerLockProbeError, match="runner_lock_probe_failed"):
+        is_runner_lock_held(cfg.runs_root)
+    errs_eacces = adapter.preflight_errors(req)
+    assert "runner_lock_probe_failed" in errs_eacces
+
+    # 3. poll_session in runner_busy mode keeps running with runner_lock_probe_failed (never spawns blind reconnect).
+    sid = "sess-s1-probe"
+    atomic_write_json_0600(
+        adapter._status_path(req.run_key, sid),
+        {
+            "status": "running",
+            "c3_status": "runner_busy",
+            "pid": 999999,
+            "pid_started_at": "gone",
+            "detail": "runner_busy",
+        },
+    )
+    st = adapter.poll_session(sid, req)
+    assert st.status == "running"
+    assert st.detail == "runner_lock_probe_failed"

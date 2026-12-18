@@ -40,6 +40,9 @@ from .auth_store import AuthorizationGrant
 from .keychain import (
     DEFAULT_BUCKET_NAME_ACCOUNT,
     DEFAULT_KEYCHAIN_SERVICE,
+    PrivateFileIsolationError,
+    open_verified_private_file_fd,
+    read_verified_private_json,
     validate_executable_isolation,
     validate_runtime_user_isolation,
 )
@@ -80,24 +83,54 @@ def get_runner_lock_filename() -> str:
     return DEFAULT_RUNNER_LOCK_FILENAME
 
 
+class RunnerLockProbeError(RuntimeError):
+    """Fail-closed error raised when probing C3's exclusive runner lock fails (e.g. EACCES/ELOOP)."""
+
+
+def cleanup_run_stage_inputs(runs_root: Path, run_key: str) -> bool:
+    """Best-effort cleanup of large ``<runs_root>/<run_key>/stage/inputs`` cache after run settlement.
+
+    Preserves ``status.json``, ``stage_items_manifest.json``, ``job_spec.json``, ``run.json``,
+    ``session_state.json``, and audit receipts under ``<runs_root>/<run_key>/`` (Wei 2026-12-18 AQ).
+    Returns True if the ``stage/inputs`` directory existed and was removed.
+    """
+    clean_key = str(run_key or "").strip()
+    if not clean_key or "/" in clean_key or "\\" in clean_key or clean_key in {".", ".."}:
+        return False
+    root_resolved = Path(runs_root).resolve()
+    inputs_dir = root_resolved / clean_key / "stage" / "inputs"
+    try:
+        if not inputs_dir.resolve().is_relative_to(root_resolved):
+            return False
+    except OSError:
+        return False
+    if inputs_dir.is_symlink() or not inputs_dir.is_dir():
+        return False
+    shutil.rmtree(inputs_dir, ignore_errors=True)
+    return not inputs_dir.exists()
+
+
 def is_runner_lock_held(
     runs_root: Path,
     *,
     lock_filename: str | None = None,
 ) -> bool:
-    """Probe C3's exclusive ``fcntl.flock`` on ``<runs_root>/<RUNNER_LOCK_FILENAME>`` without blocking (F1).
+    """Probe C3's exclusive ``fcntl.flock`` on ``<runs_root>/<RUNNER_LOCK_FILENAME>`` without blocking (F1/S1).
 
-    Opens the lock file with ``O_CREAT|O_RDWR`` (0600), tests ``LOCK_EX|LOCK_NB``, and
+    Opens the lock file with ``O_CREAT|O_RDWR|O_NOFOLLOW`` (0600), tests ``LOCK_EX|LOCK_NB``, and
     immediately unlocks and closes if acquired. Returns True iff another process holds the lock.
+    Raises ``RunnerLockProbeError`` (fail-closed) on unexpected ``OSError`` (e.g. EACCES/ELOOP)
+    so preflight never silently proceeds and consumes Wei's TOTP.
     """
     lock_dir = Path(runs_root)
     if not lock_dir.is_dir():
         return False
     lock_name = str(lock_filename or get_runner_lock_filename()).strip()
     lock_path = lock_dir / lock_name
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd: int | None = None
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(lock_path), open_flags, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -105,14 +138,16 @@ def is_runner_lock_held(
                 exc, BlockingIOError
             ):
                 return True
-            raise
+            raise RunnerLockProbeError(f"runner_lock_probe_failed:errno={exc.errno}") from exc
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
         return False
-    except OSError:
-        return False
+    except RunnerLockProbeError:
+        raise
+    except OSError as exc:
+        raise RunnerLockProbeError(f"runner_lock_probe_failed:errno={exc.errno}") from exc
     finally:
         if fd is not None:
             os.close(fd)
@@ -868,9 +903,12 @@ class DetachedC3RunnerAdapter:
             which_fn=self._which_fn,
             home_dir=self._home_dir,
         )
-        # F1: Probe C3's exclusive runner lock BEFORE verifying/consuming Wei's TOTP.
-        if is_runner_lock_held(self._config.runs_root):
-            errors.append("runner_busy")
+        # F1/S1: Probe C3's exclusive runner lock BEFORE verifying/consuming Wei's TOTP.
+        try:
+            if is_runner_lock_held(self._config.runs_root):
+                errors.append("runner_busy")
+        except RunnerLockProbeError:
+            errors.append("runner_lock_probe_failed")
         if request is not None:
             _, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
             errors.extend(stage_errs)
@@ -918,20 +956,34 @@ class DetachedC3RunnerAdapter:
 
     def _read_c3_session_state(self, run_key: str) -> dict[str, Any] | None:
         state_path = Path(self._config.runs_root) / run_key / "session_state.json"
-        if not state_path.exists():
-            return None
         try:
-            data = json.loads(state_path.read_text(encoding="utf-8"))
+            data = read_verified_private_json(
+                state_path,
+                expected_mode=None,
+                forbid_group_other_write=True,
+                label="c3_session_state",
+            )
+        except FileNotFoundError:
+            return None
+        except PrivateFileIsolationError:
+            raise
         except Exception:
             return None
         return data if isinstance(data, dict) else None
 
     def _read_c3_run_json(self, run_key: str) -> dict[str, Any] | None:
         run_json_path = Path(self._config.runs_root) / run_key / "run.json"
-        if not run_json_path.exists():
-            return None
         try:
-            data = json.loads(run_json_path.read_text(encoding="utf-8"))
+            data = read_verified_private_json(
+                run_json_path,
+                expected_mode=None,
+                forbid_group_other_write=True,
+                label="c3_run_json",
+            )
+        except FileNotFoundError:
+            return None
+        except PrivateFileIsolationError:
+            raise
         except Exception:
             return None
         return data if isinstance(data, dict) else None
@@ -1139,7 +1191,12 @@ class DetachedC3RunnerAdapter:
                 os.fchmod(fd, 0o600)
                 if obj.gcs_path in staged_by_gcs:
                     src_path, digest = staged_by_gcs[obj.gcs_path]
-                    with os.fdopen(fd, "wb") as dst_handle, src_path.open("rb") as src_handle:
+                    src_fd = open_verified_private_file_fd(
+                        src_path,
+                        expected_mode=0o600,
+                        label="stage_item_file",
+                    )
+                    with os.fdopen(fd, "wb") as dst_handle, os.fdopen(src_fd, "rb") as src_handle:
                         while True:
                             chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
                             if not chunk:
@@ -1465,10 +1522,16 @@ class DetachedC3RunnerAdapter:
         )
 
     def _read_status_file(self, status_path: Path) -> dict[str, Any] | None:
-        if not status_path.exists():
-            return None
         try:
-            data = json.loads(status_path.read_text(encoding="utf-8"))
+            data = read_verified_private_json(
+                status_path,
+                expected_mode=0o600,
+                label="adapter_status_file",
+            )
+        except FileNotFoundError:
+            return None
+        except PrivateFileIsolationError:
+            raise
         except Exception:
             return None
         return data if isinstance(data, dict) else None
@@ -1594,6 +1657,8 @@ class DetachedC3RunnerAdapter:
         alerts = self._parse_alerts(data)
 
         if state in {"completed", "interrupted", "failed"}:
+            if state in {"completed", "failed"}:
+                cleanup_run_stage_inputs(self._config.runs_root, request.run_key)
             return RunnerStatus(
                 session_id=session_id,
                 status=state,  # type: ignore[arg-type]
@@ -1617,6 +1682,8 @@ class DetachedC3RunnerAdapter:
         if refreshed is not None:
             refreshed_state = str(refreshed.get("status") or "").strip().lower()
             if refreshed_state in {"completed", "interrupted", "failed"}:
+                if refreshed_state in {"completed", "failed"}:
+                    cleanup_run_stage_inputs(self._config.runs_root, request.run_key)
                 ref_cu = refreshed.get("cu_used")
                 try:
                     ref_cu_val = (
@@ -1657,7 +1724,17 @@ class DetachedC3RunnerAdapter:
         # reconnect failure and do NOT mark `interrupted`. Keep `running` while the lock is held,
         # and retry reconnect once the lock is released without incrementing `reconnect_attempts`.
         if str(data.get("c3_status") or "").strip().lower() == "runner_busy":
-            if is_runner_lock_held(self._config.runs_root):
+            try:
+                lock_held = is_runner_lock_held(self._config.runs_root)
+            except RunnerLockProbeError:
+                return RunnerStatus(
+                    session_id=session_id,
+                    status="running",
+                    detail="runner_lock_probe_failed",
+                    cu_used=cu_used,
+                    alerts=alerts,
+                )
+            if lock_held:
                 return RunnerStatus(
                     session_id=session_id,
                     status="running",
@@ -1777,6 +1854,7 @@ class DetachedC3RunnerAdapter:
                 atomic_write_json_0600(status_path, stopped_status)
             except OSError:
                 pass
+        cleanup_run_stage_inputs(self._config.runs_root, request.run_key)
 
 
 class ColabCliCuBalanceProvider:

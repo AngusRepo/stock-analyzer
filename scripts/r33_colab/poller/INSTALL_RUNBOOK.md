@@ -1,11 +1,12 @@
-# R33 Colab Mac Poller 獨立使用者安裝與隔離驗收 Runbook（F3 / F4 / Wei 2026-12-16 & 12-17 AQ）
+# R33 Colab Mac Poller 獨立使用者安裝與隔離驗收 Runbook（F3 / F4 / Wei 2026-12-16、12-17 & 12-18 AQ）
 
 > **安全邊界與責任分工**
-> - 本 Runbook 落實 Wei 2026-12-16 AQ（F4）與 2026-12-17 AQ 決策：
+> - 本 Runbook 落實 Wei 2026-12-16 AQ（F4）、2026-12-17 AQ 與 2026-12-18 AQ 決策：
 >   1. **獨立非 admin 使用者**：poller 改於專用的非 admin macOS 使用者（以下以 `r33poller` 為例）下執行，且 Python 3.11+、`gh`、`colab` 皆安裝於主帳號不可寫之路徑（嚴禁使用 `/opt/homebrew` 底下由主帳號擁有的 binary/stdlib）。
 >   2. **Keychain 與 `0600` 設定檔分層（Wei 12/17 AQ）**：`r33poller` 的 macOS Keychain **僅存 `totp-secret`**；Discord webhook URL 與 GCS models bucket 名稱改放於 `r33poller` 家目錄底下的專屬 `0600` 設定檔（`r33_colab_poller_secrets.json`）。重開機後若 Keychain 鎖住，poller 每次 tick 探測 TOTP 失敗時立即透過該 `0600` 設定檔發送 Discord 告警（同一次開機只推一次）並將該 tick 標記為 `blocked_keychain_locked`，絕不默默等 36 小時才退回 Modal。
->   3. **權限與 `sudo` 邊界**：**建立使用者、設定密碼、寫入 Keychain / `0600` 機密設定檔、外部 CLI 登入，以及所有 `sudo` / `install` / `launchctl` 指令一律由 Wei 本人在自己的 Terminal 輸入密碼執行**。任何 AI agent / M1-c **沒有、亦絕對不可擁有免密碼 `sudo`**；M1-c 僅負責準備非機密設定範本、以 `render_launchd_plist.py` 產生並驗證 plist（含 `plutil -lint`）及提供執行指令。
-> - **時程防線**：須於 12/22 G-B5 前完成獨立使用者安裝與讀回驗收；若未完成，12/22 G-B5 降級僅執行 `--dry-run`（0 CU）。
+>   3. **`RUNS_ROOT` 隔離與暫存清理（Wei 12/18 AQ）**：因 `/Volumes/FireCuda` 根目錄為 `angus:staff drwxrwxr-x`，主帳號可 rename 子目錄並替換 `runs_root`，故 **`RUNS_ROOT` 改放於 `r33poller` 家目錄系統碟下（`/Users/r33poller/.local/state/stockvision/runs`）**。此為「大型暫存寫 FireCuda」規則的安全性例外；每次 run 結束（`completed` / `failed` / 外部中止）後，worker 與 poller 會自動清理該 run 的 `stage/inputs/`（約 3–5 GB），僅保留 `status.json`、`stage_items_manifest.json`、`run.json`、receipt 等稽核小檔。
+>   4. **權限、信任來源與 `sudo` 邊界（CR r5 F2）**：**建立使用者、設定密碼、寫入 Keychain / `0600` 機密設定檔、外部 CLI 登入、從 GitHub 官方 HTTPS 來源 clone 程式碼樹、以 `r33poller` 自身 clone 產出 plist，以及所有 `sudo` / `install` / `launchctl` 指令一律由 Wei 本人在自己的 Terminal 輸入密碼執行**。任何 AI agent / M1-c **沒有、亦絕對不可擁有免密碼 `sudo`**，且 **plist 絕不由 M1-c 在 `/tmp` 產出**；M1-c 僅提供參數與指令範本。
+> - **時程防線**：須於 12/22 G-B5 前完成獨立使用者安裝與讀回驗收；若未完成，12/22 G-B5 降級僅執行 `--dry-run`（0 CU）。真正啟用 TOTP 與 daemon（C9 12/24）前，須完成完整父目錄鏈讀回驗收（§3.2）。
 
 ---
 
@@ -13,25 +14,27 @@
 
 | 項目 | 建議路徑 | 擁有者 | 權限 | 說明 |
 |---|---|---|---|---|
-| LaunchDaemon plist | `/Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist` | `root:wheel` | `0644` | 含 `UserName=r33poller`、`Umask=63`（`0077`）；`PATH` 僅限 `/Users/r33poller/.local/bin:/usr/bin:/bin` |
-| 隔離 Python 3.11+ 基底 | `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`（python.org pkg）或 `/Users/r33poller/.local/python3.11/` | `root:wheel` 或 `r33poller:staff` | `0755` / `0700` | 必須主帳號不可寫；**嚴禁使用 `/opt/homebrew` Python**（runtime `validate_executable_isolation` 會以 exit 2 拒絕） |
+| LaunchDaemon plist | `/Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist` | `root:wheel` | `0644` | 含 `UserName=r33poller`、`Umask=63`（`0077`）；`PATH` 僅限 `/Users/r33poller/.local/bin:/usr/bin:/bin`；由 Wei 以 `sudo -u r33poller` 產出並直接安裝，不經 `/tmp` |
+| 隔離 Python 3.11+ 基底 | `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`（python.org pkg，安裝後須確認無 group/other 寫權）或 `/Users/r33poller/.local/python3.11/` | `root:wheel` 或 `r33poller:staff` | `0755` / `0700` | 必須主帳號不可寫；**嚴禁使用 `/opt/homebrew` Python**（runtime `validate_executable_isolation` 會以 exit 2 拒絕） |
 | 隔離外部 CLI | `/Users/r33poller/.local/bin/gh`、`/Users/r33poller/.local/bin/colab` | `r33poller:staff` | `0700` | 安裝於 `r33poller` 家目錄，**嚴禁使用 `/opt/homebrew/bin/gh`** |
 | 虛擬環境（venv） | `/Users/r33poller/.venv-r33-poller` | `r33poller:staff` | `0700` | 以上述隔離 Python 3.11+ 建立，僅供 poller / C3 worker 執行 |
-| Poller 專用程式碼樹 | `/Users/r33poller/stockvision-poller-wt` | `r33poller:staff` | `0700` | 專用 detached checkout，固定於 `origin/main`（禁止指向主 checkout） |
+| Poller 專用程式碼樹 | `/Users/r33poller/stockvision-poller-wt` | `r33poller:staff` | `0700` | 專用 detached checkout，固定從 `https://github.com/AngusRepo/stock-analyzer.git` 以 `/usr/bin/git` 同步 `origin/main`（禁止指向主帳號本機 checkout） |
 | 非機密設定檔 | `/Users/r33poller/.config/stockvision/r33_colab_poller.json` | `r33poller:staff` | `0600` | 含 `expected_user`、`forbidden_users`、`runs_root`、`repo_root` 等（**0 secret**） |
 | 專屬機密設定檔（Wei 12/17 AQ） | `/Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json` | `r33poller:staff` | **`0600`**（精確） | 僅存 `discord_webhook_url` 與 `gcs_models_bucket`；非 `0600` 一律 fail-closed（exit 2）；主帳號不可讀寫 |
 | 授權狀態檔目錄 | `/Users/r33poller/.local/state/stockvision/` | `r33poller:staff` | `0700` | `r33_colab_poller_state.json` 及 `.lock` 為 `0600` |
 | Log 目錄 | `/Users/r33poller/.local/state/stockvision/logs/` | `r33poller:staff` | `0700` | LaunchDaemon stdout/stderr（全經紅acted filter，0 webhook / 0 bucket / 0 TOTP） |
-| FireCuda runs 目錄 | `/Volumes/FireCuda/r33-colab-poller/runs` | `r33poller:staff` | `0700` | 存放 C3 stage inputs / outbox / `session_state.json` / `.r33_colab_runner.lock`，主帳號不可讀寫 |
+| 專屬 runs 目錄（Wei 12/18 AQ） | `/Users/r33poller/.local/state/stockvision/runs` | `r33poller:staff` | `0700` | 系統碟安全性例外（主帳號不可 rename/替換任何父層）；存放 C3 stage inputs / outbox / `session_state.json` / `.r33_colab_runner.lock`，run 結束自動清掉 `stage/inputs/` |
 | 專屬 Keychain | `/Users/r33poller/Library/Keychains/login.keychain-db` | `r33poller:staff` | `0600` | **僅存 `totp-secret`**（不再存放 Discord webhook 或 bucket 名稱） |
-
-> **FireCuda 權限提示**：請確認卷宗所有權已啟用（`diskutil info /Volumes/FireCuda | grep -i owner` 顯示 `Owners: Enabled`），以確保主帳號無法讀寫 `runs_root`。
 
 ---
 
 ## Phase 1：由 Wei 親自執行（帳號、密碼、Keychain、`0600` 機密設定、隔離執行檔與外部 CLI 登入）
 
 > **注意：此階段完全由 Wei 本人在本機 GUI／終端機操作，任何 agent / M1-c 不得代執行。**
+> **環境淨化（S2）**：在 `r33poller` 開啟終端機後，因 `/etc/paths.d/homebrew` 可能會將 `/opt/homebrew/bin` 帶入 `PATH`，**操作前請先執行**：
+> ```bash
+> export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+> ```
 
 ### 1.1 建立專用非 admin macOS 使用者（Standard 帳號）
 1. 開啟 **System Settings → Users & Groups → Add User...**。
@@ -47,9 +50,10 @@
 
 ### 1.2 切換至 `r33poller` 並寫入專屬 Keychain（僅存 `totp-secret`，互動式 `-w` 不進 argv）
 1. 透過 macOS Fast User Switching 登入 `r33poller` 一次，讓系統建立 `/Users/r33poller/Library/Keychains/login.keychain-db`（權限 `0600`，父目錄 `0700`）。
-2. 在 `r33poller` 的終端機寫入 **`totp-secret`（僅此一項）**。**務必將 `-w` 放在指令最後且不帶任何後續值**，由 `/usr/bin/security` 互動式詢問（避免密碼出現在 argv 而被 `ps -axww` 窺視）：
+2. 在 `r33poller` 的終端機先淨化 `PATH`，再寫入 **`totp-secret`（僅此一項）**。**務必將 `-w` 放在指令最後且不帶任何後續值**，由 `/usr/bin/security` 互動式詢問（避免密碼出現在 argv 而被 `ps -axww` 窺視）：
    ```bash
-   # 在 r33poller 帳號下執行：先確認預設 keychain 即 r33poller 的 login.keychain-db
+   # 在 r33poller 帳號下執行：先鎖定乾淨 PATH，並確認預設 keychain 即 r33poller 的 login.keychain-db
+   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
    /usr/bin/security default-keychain
    # 預期輸出："/Users/r33poller/Library/Keychains/login.keychain-db"
 
@@ -67,12 +71,15 @@
    chmod 700 /Users/r33poller/Library/Keychains
    chmod 600 "$KC"
    ```
-   > **重開機後處理（Wei 12/17 AQ）**：macOS 重開機後，在 `r33poller` 尚未 GUI 登入前 `login.keychain-db` 會處於鎖定狀態。poller 下一個 5 分鐘 tick 探測 TOTP 失敗時，會立即透過 `0600` 設定檔推播 **1 次** Discord 告警（`blocked_keychain_locked`，同一次開機不重複洗版）。請 Wei 以 Fast User Switching 登入 `r33poller` 一次解鎖 Keychain，再依 **Phase 3.5** 確認恢復 `last exit code = 0`。
+   > **重開機後處理與切換注意（Wei 12/17 AQ / S2）**：
+   > - macOS 重開機後，在 `r33poller` 尚未 GUI 登入前 `login.keychain-db` 會處於鎖定狀態。poller 下一個 5 分鐘 tick 探測 TOTP 失敗時，會立即透過 `0600` 設定檔推播 **1 次** Discord 告警（`blocked_keychain_locked`，同一次開機不重複洗版）。
+   > - 請 Wei 以 Fast User Switching 登入 `r33poller` 一次解鎖 Keychain；**解鎖後請直接切回主帳號，絕對不要登出（Log Out）`r33poller`**（登出會讓 `login.keychain-db` 立即重新上鎖），再依 **Phase 3.5** 確認恢復 `last exit code = 0`。
 
 ### 1.3 建立 `r33poller` 專屬 `0600` 機密設定檔（Discord webhook URL + GCS models bucket）
 在 `r33poller` 的終端機內以 `umask 077` 建立 `/Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json`（權限必須精確為 `0600`，否則 poller 以 exit 2 拒絕啟動）：
 ```bash
 # 在 r33poller 帳號下執行
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
 mkdir -p /Users/r33poller/.config/stockvision
 chmod 700 /Users/r33poller/.config/stockvision
@@ -99,15 +106,37 @@ stat -f '%Su:%Sg %Mp%Lp %N' /Users/r33poller/.config/stockvision/r33_colab_polle
 > - macOS 內建 `/usr/bin/python3` 為 3.9.6，不支援 Python 3.10+ 語法。
 > - `/opt/homebrew` 由主帳號（`angus:admin`）擁有且 group 可寫；若 poller 執行主帳號可寫的 Python、`gh` 或 `colab`，主帳號可替換檔案取得 `r33poller` 身分。poller 啟動時的 `validate_executable_isolation` 會從目標往上逐層檢查至 `/`，凡非 `root` 或 `r33poller` 擁有、或 group/other 可寫，一律拒絕啟動（exit 2，`exec_path_not_isolated:<label>`）。
 
-1. **安裝隔離 Python 3.11+**：
-   - 由 Wei 安裝官方 [python.org Python 3.11+ macOS installer pkg](https://www.python.org/downloads/macos/)（安裝於 `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`，由 `root:wheel` 擁有且非 g/o 可寫），**或**由 `r33poller` 在 `/Users/r33poller/.local` 自行建置 Python 3.11+。
+1. **安裝隔離 Python 3.11+ 並讀回鎖緊 Framework 權限（CR r5 F2c）**：
+   - 由 Wei 安裝官方 [python.org Python 3.11+ macOS installer pkg](https://www.python.org/downloads/macos/)（安裝於 `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`），**或**由 `r33poller` 在 `/Users/r33poller/.local/python3.11` 自行建置獨立 Python 3.11+。
+   - **必做讀回（python.org pkg 預設常為 `root:admin drwxrwxr-x` 導致主帳號可寫）**：在 Wei 的管理員 Terminal 檢查並鎖緊權限：
+     ```bash
+     stat -f '%Su:%Sg %Sp %N' \
+       /Library/Frameworks/Python.framework \
+       /Library/Frameworks/Python.framework/Versions \
+       /Library/Frameworks/Python.framework/Versions/3.11 \
+       /Library/Frameworks/Python.framework/Versions/3.11/bin \
+       /Library/Frameworks/Python.framework/Versions/3.11/lib \
+       /Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11
+
+     # 若任一層顯示 admin group 可寫（g+w / o+w），由 Wei 執行以下指令鎖緊：
+     sudo chgrp -R wheel /Library/Frameworks/Python.framework/Versions/3.11
+     sudo chmod -R go-w /Library/Frameworks/Python.framework
+
+     # 再次 stat 讀回：每一層皆須為 root:wheel（或 root:staff）且無 g+w / o+w（drwxr-xr-x）
+     stat -f '%Su:%Sg %Sp %N' \
+       /Library/Frameworks/Python.framework \
+       /Library/Frameworks/Python.framework/Versions/3.11 \
+       /Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11
+     ```
    - 在 `r33poller` 帳號下建立專用 venv：
      ```bash
+     export PATH=/usr/bin:/bin:/usr/sbin:/sbin
      /Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11 -m venv /Users/r33poller/.venv-r33-poller
      /Users/r33poller/.venv-r33-poller/bin/pip install --upgrade pip google-cloud-storage
      ```
 2. **將 `gh` 與 `colab` 安裝於 `/Users/r33poller/.local/bin`**（在 `r33poller` 帳號下執行）：
    ```bash
+   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
    mkdir -p /Users/r33poller/.local/bin
    chmod 700 /Users/r33poller/.local/bin
 
@@ -115,13 +144,13 @@ stat -f '%Su:%Sg %Mp%Lp %N' /Users/r33poller/.config/stockvision/r33_colab_polle
    #    從 GitHub CLI official release 下載 macOS arm64 tarball 並複製 bin/gh 至 /Users/r33poller/.local/bin/gh
    chmod 700 /Users/r33poller/.local/bin/gh
 
-   # 2. 安裝官方 colab CLI 至 /Users/r33poller/.local/bin/colab（使用 r33poller 隔離 venv / uv tool）
+   # 2. 安裝官方 colab CLI 至 /Users/r33poller/.local/bin/colab（使用 r33poller 隔離 venv）
    /Users/r33poller/.venv-r33-poller/bin/pip install colab-cli   # 或依 C3 鎖定版本
    ln -sf /Users/r33poller/.venv-r33-poller/bin/colab /Users/r33poller/.local/bin/colab
    ```
 3. **在 `r33poller` 帳號下完成獨立外部工具登入**（不與主帳號共用憑證）：
    ```bash
-   export PATH="/Users/r33poller/.local/bin:/usr/bin:/bin"
+   export PATH="/Users/r33poller/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
    # Google Cloud ADC（供 google-cloud-storage 讀 request / prep 與寫 external_heartbeat.json）
    gcloud auth application-default login
@@ -134,55 +163,42 @@ stat -f '%Su:%Sg %Mp%Lp %N' /Users/r33poller/.config/stockvision/r33_colab_polle
    /Users/r33poller/.local/bin/colab login
    /Users/r33poller/.local/bin/colab usage
    ```
+4. 完成 Phase 1 後，**直接透過 Fast User Switching 切回主帳號（不要登出 `r33poller`）**。
 
 ---
 
-## Phase 2：M1-c 準備檔案與指令，由 Wei 在自己的 Terminal 輸入密碼執行 `sudo` 安裝
+## Phase 2：由 Wei 在自己的管理員 Terminal 輸入密碼執行安裝（零主帳號信任來源）
 
-> **重要責任分工（CR r4 F3b / F3c）**：
+> **重要責任分工（CR r4 F3b / F3c + CR r5 F2）**：
 > - **agent / M1-c 嚴禁執行 `sudo`**（且 agent 帳號不得有任何免密碼 `sudo` 權限）。
-> - **M1-c 只負責**：(1) 整理非機密設定檔內容（`r33_colab_poller.json`）；(2) 使用 repo 內 `render_launchd_plist.py`（基於 Python `plistlib` + `plutil -lint`，**禁止使用 `sed` 或會插入陣列的 `plutil -replace ProgramArguments.N`**）產生並驗證 plist；(3) 把確認無誤的安裝指令交給 Wei。
-> - **Wei 在自己的管理員 Terminal 輸入密碼執行**下列 `sudo` 指令。
+> - **M1-c 僅提供非機密設定參數與執行指令**；**絕不由 M1-c 在 `/tmp` 產出 plist，亦絕不從主帳號本機路徑 clone repo**。
+> - **Wei 在自己的管理員 Terminal 輸入密碼執行**下列所有步驟：以 `/usr/bin/git` 直接從 GitHub HTTPS 官方 URL clone 至 `r33poller` 家目錄、讀回比對 `git ls-remote`、再以 `sudo -u r33poller` 呼叫 `r33poller` 自身 clone 內的 `render_launchd_plist.py` 產出 plist 並由 root 直接安裝。
 
-### 2.1 M1-c 準備階段（免 `sudo`，產出並驗證 plist）
-```bash
-# M1-c 在 repo 內產生已驗證的 plist（內建殘留 placeholder fail-closed 與 plutil -lint）
-python3 scripts/r33_colab/poller/render_launchd_plist.py \
-  --output /tmp/com.stockvision.r33-colab-poller.plist \
-  --poller-user r33poller \
-  --poller-group staff \
-  --poller-home /Users/r33poller \
-  --python-bin /Users/r33poller/.venv-r33-poller/bin/python \
-  --repo-root /Users/r33poller/stockvision-poller-wt \
-  --config-path /Users/r33poller/.config/stockvision/r33_colab_poller.json \
-  --secrets-path /Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json \
-  --state-path /Users/r33poller/.local/state/stockvision/r33_colab_poller_state.json \
-  --log-dir /Users/r33poller/.local/state/stockvision/logs \
-  --keychain-path /Users/r33poller/Library/Keychains/login.keychain-db
-
-# M1-c 檢視產出內容（0 secret、無 __PLACEHOLDER__、PATH 不含 /opt/homebrew）
-cat /tmp/com.stockvision.r33-colab-poller.plist
-```
-
-### 2.2 Wei 在自己的 Terminal 執行：建立專用程式碼樹、獨佔目錄與非機密設定檔
+### 2.1 Wei 執行：從官方 GitHub HTTPS 建立專用程式碼樹、獨佔目錄與非機密設定檔
 ```bash
 POLLER_USER="r33poller"
 POLLER_GROUP="staff"
 POLLER_HOME="/Users/${POLLER_USER}"
-REPO_URL="<origin repo path or remote URL>"
+REPO_URL="https://github.com/AngusRepo/stock-analyzer.git"
 POLLER_REPO="${POLLER_HOME}/stockvision-poller-wt"
-RUNS_ROOT="/Volumes/FireCuda/r33-colab-poller/runs"
 CFG_DIR="${POLLER_HOME}/.config/stockvision"
 STATE_DIR="${POLLER_HOME}/.local/state/stockvision"
+RUNS_ROOT="${STATE_DIR}/runs"
 LOG_DIR="${STATE_DIR}/logs"
 
-# 1. 建立固定於 origin/main 的獨立 detached checkout（禁止指向主工作區）
-sudo -u "$POLLER_USER" git clone --no-checkout "$REPO_URL" "$POLLER_REPO"
-sudo -u "$POLLER_USER" git -C "$POLLER_REPO" checkout --detach origin/main
+# 1. 以系統 /usr/bin/git 從官方 GitHub HTTPS URL 建立固定於 origin/main 的獨立 detached checkout（嚴禁使用主帳號本機路徑）
+sudo -u "$POLLER_USER" /usr/bin/git clone --no-checkout "$REPO_URL" "$POLLER_REPO"
+sudo -u "$POLLER_USER" /usr/bin/git -C "$POLLER_REPO" checkout --detach origin/main
 
-# 2. 建立 poller 獨佔資料目錄（全部 0700，歸 r33poller 所有）
+# 讀回驗證：本機 HEAD 必須嚴格等於 GitHub 官方 origin/main（CR r5 F2b）
+LOCAL_HEAD="$(sudo -u "$POLLER_USER" /usr/bin/git -C "$POLLER_REPO" rev-parse HEAD)"
+REMOTE_HEAD="$(sudo -u "$POLLER_USER" /usr/bin/git ls-remote "$REPO_URL" refs/heads/main | awk '{print $1}')"
+echo "local_head=${LOCAL_HEAD} remote_head=${REMOTE_HEAD}"
+[ -n "$LOCAL_HEAD" ] && [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ] && echo "HEAD_MATCH_OK" || echo "HEAD_MISMATCH_ABORT"
+
+# 2. 建立 poller 獨佔資料目錄（全部 0700，歸 r33poller 所有；RUNS_ROOT 位於 r33poller 家目錄系統碟，Wei 12/18 AQ）
 sudo install -d -o "$POLLER_USER" -g "$POLLER_GROUP" -m 0700 \
-  "$CFG_DIR" "$STATE_DIR" "$LOG_DIR" "$RUNS_ROOT"
+  "$CFG_DIR" "$STATE_DIR" "$RUNS_ROOT" "$LOG_DIR"
 sudo chown -R "${POLLER_USER}:${POLLER_GROUP}" "$POLLER_REPO"
 sudo chmod 0700 "$POLLER_REPO"
 ```
@@ -197,7 +213,7 @@ sudo chmod 0700 "$POLLER_REPO"
   "status_field_id": "<STATUS_FIELD_ID>",
   "todo_status_option_id": "<TODO_OPTION_ID>",
   "done_status_option_id": "<DONE_OPTION_ID>",
-  "runs_root": "/Volumes/FireCuda/r33-colab-poller/runs",
+  "runs_root": "/Users/r33poller/.local/state/stockvision/runs",
   "repo_root": "/Users/r33poller/stockvision-poller-wt",
   "lock_receipt_path": "/Users/r33poller/stockvision-poller-wt/<LOCK_RECEIPT_REL_PATH>",
   "lock_sha256": "<LOCK_SHA256>",
@@ -220,15 +236,37 @@ sudo chown "${POLLER_USER}:${POLLER_GROUP}" "${CFG_DIR}/r33_colab_poller.json"
 sudo chmod 0600 "${CFG_DIR}/r33_colab_poller.json"
 ```
 
-### 2.3 Wei 在自己的 Terminal 執行：安裝 LaunchDaemon plist（`root:wheel 0644`）並載入
+### 2.2 Wei 執行：以 `r33poller` 自身 clone 產出 plist（不經 `/tmp`）並以 root 安裝載入（CR r5 F2a）
 ```bash
-TMP_PLIST="/tmp/com.stockvision.r33-colab-poller.plist"
+RENDERED_PLIST="/Users/r33poller/.local/state/stockvision/com.stockvision.r33-colab-poller.plist"
 DST_PLIST="/Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist"
 
-plutil -lint "$TMP_PLIST"
-sudo install -o root -g wheel -m 0644 "$TMP_PLIST" "$DST_PLIST"
-rm -f "$TMP_PLIST"
+# 1. 由 Wei 以 sudo -u r33poller 使用 r33poller 自己的 venv 與 clone 產出 plist（基於 plistlib + plutil -lint，不經 /tmp）
+sudo -u r33poller env HOME=/Users/r33poller \
+  PATH="/Users/r33poller/.local/bin:/usr/bin:/bin" \
+  /Users/r33poller/.venv-r33-poller/bin/python \
+  /Users/r33poller/stockvision-poller-wt/scripts/r33_colab/poller/render_launchd_plist.py \
+  --output "$RENDERED_PLIST" \
+  --poller-user r33poller \
+  --poller-group staff \
+  --poller-home /Users/r33poller \
+  --python-bin /Users/r33poller/.venv-r33-poller/bin/python \
+  --repo-root /Users/r33poller/stockvision-poller-wt \
+  --config-path /Users/r33poller/.config/stockvision/r33_colab_poller.json \
+  --secrets-path /Users/r33poller/.config/stockvision/r33_colab_poller_secrets.json \
+  --state-path /Users/r33poller/.local/state/stockvision/r33_colab_poller_state.json \
+  --log-dir /Users/r33poller/.local/state/stockvision/logs \
+  --keychain-path /Users/r33poller/Library/Keychains/login.keychain-db
 
+# 2. Wei 檢視並驗證（0 secret、無 __PLACEHOLDER__、PATH 僅含 /Users/r33poller/.local/bin:/usr/bin:/bin）
+sudo /usr/bin/plutil -lint "$RENDERED_PLIST"
+sudo cat "$RENDERED_PLIST"
+
+# 3. 直接從 r33poller 獨佔路徑安裝至 /Library/LaunchDaemons（root:wheel 0644），並清除暫存產出檔
+sudo install -o root -g wheel -m 0644 "$RENDERED_PLIST" "$DST_PLIST"
+sudo rm -f "$RENDERED_PLIST"
+
+# 4. 載入 LaunchDaemon
 sudo launchctl bootout system/com.stockvision.r33-colab-poller 2>/dev/null || true
 sudo launchctl bootstrap system "$DST_PLIST"
 sudo launchctl print system/com.stockvision.r33-colab-poller | head -n 40
@@ -272,7 +310,7 @@ echo "check_d_sudo_kc_exit=$?"
 # 預期：兩者 exit 皆非 0（通常 exit=1），且 stdout 完全為空
 ```
 
-### 3.2 帳號權限、plist、隔離執行檔與目錄讀回
+### 3.2 帳號權限、plist、目錄讀回與 `RUNS_ROOT` 完整父目錄鏈 `stat`（CR r5 F1 / Wei 12/18 AQ）
 ```bash
 # 1. 確認 r33poller 非 admin
 dseditgroup -o checkmember -m r33poller admin
@@ -282,14 +320,32 @@ dseditgroup -o checkmember -m r33poller admin
 stat -f '%Su:%Sg %Mp%Lp %N' /Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist
 # 預期：root:wheel 0644 /Library/LaunchDaemons/com.stockvision.r33-colab-poller.plist
 
-# 3. 確認主帳號無法寫入（亦無法列出）poller 程式碼與資料目錄
+# 3. 確認主帳號無法寫入（亦無法列出）poller 程式碼與資料目錄（於主帳號下執行）
 touch /Users/r33poller/stockvision-poller-wt/.probe 2>&1; echo "repo_write_exit=$?"
 touch /Users/r33poller/.local/state/stockvision/.probe 2>&1; echo "state_write_exit=$?"
-touch /Volumes/FireCuda/r33-colab-poller/runs/.probe 2>&1; echo "runs_write_exit=$?"
+touch /Users/r33poller/.local/state/stockvision/runs/.probe 2>&1; echo "runs_write_exit=$?"
 # 預期：全部 Permission denied，exit != 0
+
+# 4. 逐層 stat 讀回（由 Wei 在管理員 Terminal 執行）：
+#    從 RUNS_ROOT 一路往上到 /，每一層 owner 必為 root 或 r33poller，且 group/other 不可寫（無 g+w / o+w）
+p="/Users/r33poller/.local/state/stockvision/runs"
+while :; do
+  sudo stat -f '%Su:%Sg %Sp %Mp%Lp %N' "$p"
+  [ "$p" = "/" ] && break
+  p="$(dirname "$p")"
+done
+# 預期範例：
+#   r33poller:staff drwx------ 0700 /Users/r33poller/.local/state/stockvision/runs
+#   r33poller:staff drwx------ 0700 /Users/r33poller/.local/state/stockvision
+#   r33poller:staff drwx------ 0700 /Users/r33poller/.local/state
+#   r33poller:staff drwx------ 0700 /Users/r33poller/.local
+#   r33poller:staff drwxr-xr-x 0755 /Users/r33poller   (或 0700)
+#   root:admin      drwxr-xr-x 0755 /Users
+#   root:wheel      drwxr-xr-x 0755 /
+#   → 每一層皆由 root 或 r33poller 擁有且 g/o 不可寫
 ```
 
-### 3.3 `r33poller` 自身 dry-run 與完整 runtime + executable isolation check（0 CU，由 Wei 執行）
+### 3.3 `r33poller` 自身 dry-run 與完整 runtime + executable + ancestor isolation check（0 CU，由 Wei 執行）
 ```bash
 sudo -u r33poller env HOME=/Users/r33poller \
   PATH="/Users/r33poller/.local/bin:/usr/bin:/bin" \
@@ -317,29 +373,58 @@ echo "main_user_launch_exit=$?"
 # 預期：main_user_launch_exit=2（poller_user_mismatch，未觸碰 Keychain / GCS）
 ```
 
-### 3.5 LaunchDaemon 實境讀回（CR r4 F3d — 必驗，且每次重開機後重驗）
-在 **Wei 的管理員 Terminal** 直接透過 `launchctl kickstart` 驗證真正的 LaunchDaemon 執行環境（非互動 shell）可正常通過隔離檢查並讀取 `r33poller` 的 Keychain：
+### 3.5 LaunchDaemon 實境讀回（CR r4 F3d / CR r5 S4 — 必驗，且每次重開機後重驗）
+在 **Wei 的管理員 Terminal** 直接透過 `launchctl kickstart` 驗證真正的 LaunchDaemon 執行環境（非互動 shell）可正常通過隔離檢查並讀取 `r33poller` 的 Keychain，並**輪詢至 `state = not running` 且 `runs` 遞增後再判讀 `last exit code`**（避免 `sleep` 讀到前一次的舊結果）：
 ```bash
+BEFORE_RUNS="$(sudo launchctl print system/com.stockvision.r33-colab-poller | awk '/runs =/ {print $3; exit}')"
+BEFORE_RUNS="${BEFORE_RUNS:-0}"
+
 sudo launchctl kickstart -k system/com.stockvision.r33-colab-poller
-sleep 5
-sudo launchctl print system/com.stockvision.r33-colab-poller | grep -E "state =|last exit code ="
-# 預期：last exit code = 0
+
+# 輪詢直到 state = not running 且 runs > BEFORE_RUNS（最多等 60 秒）
+DEADLINE=$(( $(date +%s) + 60 ))
+while :; do
+  INFO="$(sudo launchctl print system/com.stockvision.r33-colab-poller)"
+  CUR_STATE="$(printf '%s\n' "$INFO" | awk -F'= ' '/state =/ {print $2; exit}')"
+  CUR_RUNS="$(printf '%s\n' "$INFO" | awk '/runs =/ {print $3; exit}')"
+  CUR_RUNS="${CUR_RUNS:-0}"
+  if [ "$CUR_STATE" = "not running" ] && [ "$CUR_RUNS" -gt "$BEFORE_RUNS" ]; then
+    printf '%s\n' "$INFO" | grep -E "state =|runs =|last exit code ="
+    break
+  fi
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "TIMEOUT waiting for launchd run completion (before_runs=${BEFORE_RUNS} cur_runs=${CUR_RUNS} state=${CUR_STATE})"
+    printf '%s\n' "$INFO" | grep -E "state =|runs =|last exit code ="
+    break
+  fi
+  sleep 1
+done
+# 預期：state = not running、runs > BEFORE_RUNS、last exit code = 0
 
 sudo -u r33poller tail -n 50 /Users/r33poller/.local/state/stockvision/logs/r33-colab-poller.err.log
 # 預期：
 # - 顯示 Poll complete: status=ok
-# - 絕無 keychain_lookup_failed、blocked_keychain_locked、exec_path_not_isolated
+# - 絕無 keychain_lookup_failed、blocked_keychain_locked、exec_path_not_isolated、ancestor_not_isolated
 # - 絕無 TOTP、Discord webhook URL 或 GCS bucket 名稱
 ```
-> **重開機後必重驗**：若 Mac 重開機，`r33poller` 的 `login.keychain-db` 會自動重新上鎖。poller 會在第一個 tick 透過 `0600` 設定檔送出一次 Discord 告警（`blocked_keychain_locked`）並回傳非 0 exit code（`3`）。Wei 以 Fast User Switching 登入 `r33poller` 一次解鎖後，**必須重新執行本節 3.5 讀回**確認恢復 `last exit code = 0`。
+> **重開機後必重驗（S2）**：若 Mac 重開機，`r33poller` 的 `login.keychain-db` 會自動重新上鎖。poller 會在第一個 tick 透過 `0600` 設定檔送出一次 Discord 告警（`blocked_keychain_locked`）並回傳非 0 exit code（`3`）。Wei 以 Fast User Switching 登入 `r33poller` 一次解鎖後，**不要登出 `r33poller`，直接切回主帳號**，並**重新執行本節 3.5 讀回**確認恢復 `last exit code = 0`。
+> **Dry-run 模式提醒**：`--dry-run` 模式下 Keychain 鎖住僅記 log 不推 Discord；12/22 G-B5 dry-run 期間若 Mac 重開機，請人工確認 Keychain 解鎖狀態。
 
 ---
 
 ## 日常維運與更新（由 Wei 執行）
-- **更新程式碼**（限更新至已 merge 的 `origin/main`）：
+- **更新程式碼**（限以 `/usr/bin/git` 從官方 GitHub HTTPS URL 更新至已 merge 的 `origin/main` 並讀回比對 `git ls-remote`，CR r5 F2b）：
   ```bash
-  sudo -u r33poller git -C /Users/r33poller/stockvision-poller-wt fetch origin main
-  sudo -u r33poller git -C /Users/r33poller/stockvision-poller-wt checkout --detach origin/main
+  REPO_URL="https://github.com/AngusRepo/stock-analyzer.git"
+  POLLER_REPO="/Users/r33poller/stockvision-poller-wt"
+
+  sudo -u r33poller /usr/bin/git -C "$POLLER_REPO" fetch "$REPO_URL" main
+  sudo -u r33poller /usr/bin/git -C "$POLLER_REPO" checkout --detach FETCH_HEAD
+
+  LOCAL_HEAD="$(sudo -u r33poller /usr/bin/git -C "$POLLER_REPO" rev-parse HEAD)"
+  REMOTE_HEAD="$(sudo -u r33poller /usr/bin/git ls-remote "$REPO_URL" refs/heads/main | awk '{print $1}')"
+  echo "local_head=${LOCAL_HEAD} remote_head=${REMOTE_HEAD}"
+  [ -n "$LOCAL_HEAD" ] && [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ] && echo "HEAD_MATCH_OK" || echo "HEAD_MISMATCH_ABORT"
   ```
 - **人工解鎖鎖卡（S4）**：
   ```bash

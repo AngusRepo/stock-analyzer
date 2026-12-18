@@ -1968,7 +1968,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--runs-root",
         type=Path,
         default=None,
-        help="Local FireCuda directory root for C3 runner state and outboxes.",
+        help="Dedicated poller-owned directory root for C3 runner state and temporary stage inputs (default under state dir; Wei 12/18 AQ).",
     )
     parser.add_argument(
         "--repo-root",
@@ -2012,9 +2012,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logger = logging.getLogger("scripts.r33_colab.poller")
 
-    redacting_filter = RedactingLogFilter()
-    if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
+    existing_filter = next(
+        (f for f in logger.filters if isinstance(f, RedactingLogFilter)),
+        None,
+    )
+    if existing_filter is None:
+        redacting_filter = RedactingLogFilter()
         logger.addFilter(redacting_filter)
+    else:
+        redacting_filter = existing_filter
     for handler in logging.getLogger().handlers:
         if not any(isinstance(f, RedactingLogFilter) for f in handler.filters):
             handler.addFilter(redacting_filter)
@@ -2216,9 +2222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             auth_store = AuthStateStore(args.state_path)
 
             if explicit_runs_root is None:
-                # S1: Warn loudly when runs_root falls back to system disk instead of FireCuda.
                 logger.warning(
-                    "runs_root not explicitly configured; falling back to %s (configure FireCuda runs_root in config file for GB-scale outboxes).",
+                    "runs_root not explicitly configured; falling back to %s (configure dedicated poller-owned runs_root in config file).",
                     runs_root_raw,
                 )
 

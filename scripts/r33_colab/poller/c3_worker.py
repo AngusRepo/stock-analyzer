@@ -29,12 +29,20 @@ from .c3_adapter import (
     ADAPTER_STATUS_SCHEMA_VERSION,
     DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     atomic_write_json_0600,
+    cleanup_run_stage_inputs,
     default_pid_start_time,
     map_c3_status_to_poller_state,
     path_matches_cohort,
     resolve_colab_bin,
 )
-from .keychain import KeychainReader, MacOSKeychainReader, load_poller_secrets_config
+from .keychain import (
+    KeychainReader,
+    MacOSKeychainReader,
+    PrivateFileIsolationError,
+    load_poller_secrets_config,
+    read_verified_private_json,
+    verify_private_file_fstat,
+)
 from .poller import compute_request_sha256
 from .redact import RedactingLogFilter, redact_sensitive_text
 
@@ -60,9 +68,14 @@ def _load_stage_items(
     if not manifest_path:
         raise ValueError("stage_items_manifest_missing")
     path = Path(manifest_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"stage_items_manifest_missing:{path}")
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = read_verified_private_json(
+            path,
+            expected_mode=0o600,
+            label="stage_items_manifest",
+        )
+    except FileNotFoundError:
+        raise FileNotFoundError(f"stage_items_manifest_missing:{path}") from None
     if isinstance(raw, dict):
         man_cohort = str(raw.get("cohort_id") or "").strip()
         if man_cohort and man_cohort != expected_cohort_id:
@@ -94,14 +107,28 @@ def _load_stage_items(
         if not path_matches_cohort(rel_path, expected_cohort_id):
             raise ValueError("stage_items_cohort_mismatch")
         local_path = Path(local_raw)
-        if not local_path.is_file():
-            raise FileNotFoundError(f"stage_item_local_file_missing:{rel_path}")
-        if (
+        is_request_item = (
             (expected_request_path and rel_path == expected_request_path)
             or rel_path.endswith("/oof_request.json")
             or rel_path.endswith("/full_fit_request.json")
-        ):
-            req_doc = json.loads(local_path.read_text(encoding="utf-8"))
+        )
+        try:
+            if is_request_item:
+                req_doc = read_verified_private_json(
+                    local_path,
+                    expected_mode=0o600,
+                    label="stage_item_file",
+                )
+            else:
+                verify_private_file_fstat(
+                    local_path,
+                    expected_mode=0o600,
+                    label="stage_item_file",
+                )
+                req_doc = None
+        except FileNotFoundError:
+            raise FileNotFoundError(f"stage_item_local_file_missing:{rel_path}") from None
+        if is_request_item:
             if not isinstance(req_doc, dict):
                 raise ValueError("stage_items_request_doc_invalid")
             if compute_request_sha256(req_doc).lower() != expected_request_sha256.lower():
@@ -141,10 +168,18 @@ def _build_filtered_runner_config(
 
 
 def _load_existing_status(status_path: Path | None) -> dict[str, Any]:
-    if status_path is None or not status_path.exists():
+    if status_path is None:
         return {}
     try:
-        raw = json.loads(status_path.read_text(encoding="utf-8"))
+        raw = read_verified_private_json(
+            status_path,
+            expected_mode=0o600,
+            label="worker_status",
+        )
+    except FileNotFoundError:
+        return {}
+    except PrivateFileIsolationError:
+        raise
     except Exception:
         return {}
     return raw if isinstance(raw, dict) else {}
@@ -281,7 +316,11 @@ def execute_job_spec(
 
     hb_thread: threading.Thread | None = None
     try:
-        spec = json.loads(Path(job_spec_path).read_text(encoding="utf-8"))
+        spec = read_verified_private_json(
+            Path(job_spec_path),
+            expected_mode=0o600,
+            label="job_spec",
+        )
         if not isinstance(spec, dict):
             raise ValueError("c3_job_spec_not_object")
         mode = str(spec.get("mode") or "run").strip().lower()
@@ -535,6 +574,11 @@ def execute_job_spec(
             detail=detail,
             cu_used=cu_used,
         )
+        if mapped_state in {"completed", "failed"}:
+            try:
+                cleanup_run_stage_inputs(Path(spec["runs_root"]), run_key)
+            except Exception:
+                pass
         return 0 if mapped_state == "completed" else 1
     except Exception as exc:
         safe_msg = redact_sensitive_text(

@@ -14,6 +14,7 @@ Per Wei 2026-12-16 (F4) & 2026-12-17 AQ:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import grp
 import json
 import os
@@ -48,6 +49,119 @@ class KeychainNotFoundError(KeychainError):
 
 class PollerSecretsConfigError(RuntimeError):
     """Fail-closed error for the 0600 poller secrets config file (never includes secret values)."""
+
+
+class PrivateFileIsolationError(PermissionError):
+    """Fail-closed error when a private poller/worker file fails O_NOFOLLOW + fstat verification."""
+
+
+def open_verified_private_file_fd(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_mode: int | None = 0o600,
+    forbid_group_other_write: bool = True,
+    label: str = "private_file",
+) -> int:
+    """Open an existing regular file with ``O_RDONLY|O_NOFOLLOW`` and verify ``fstat`` owner & mode.
+
+    Fail-closed on symlink (``ELOOP``), non-regular file (FIFO/dir/device), owner != euid,
+    or mode mismatch (exact ``0o600`` by default). Never embeds file contents in error messages.
+    """
+    uid = os.geteuid() if expected_uid is None else int(expected_uid)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PrivateFileIsolationError(f"{label}_is_symlink") from None
+        raise PrivateFileIsolationError(f"{label}_open_failed:errno={exc.errno}") from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PrivateFileIsolationError(f"{label}_not_regular_file")
+        if st.st_uid != uid:
+            raise PrivateFileIsolationError(f"{label}_owner_mismatch")
+        mode = stat.S_IMODE(st.st_mode)
+        if expected_mode is not None:
+            if mode != expected_mode:
+                raise PrivateFileIsolationError(
+                    f"{label}_permissions_not_{expected_mode:04o}:mode={oct(mode)}"
+                )
+        elif forbid_group_other_write and (mode & 0o022):
+            raise PrivateFileIsolationError(
+                f"{label}_writable_by_group_or_other:mode={oct(mode)}"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_verified_private_text(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_mode: int | None = 0o600,
+    forbid_group_other_write: bool = True,
+    label: str = "private_file",
+) -> str:
+    """Read UTF-8 text from an ``O_NOFOLLOW`` + ``fstat``-verified regular file."""
+    fd = open_verified_private_file_fd(
+        path,
+        expected_uid=expected_uid,
+        expected_mode=expected_mode,
+        forbid_group_other_write=forbid_group_other_write,
+        label=label,
+    )
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def read_verified_private_json(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_mode: int | None = 0o600,
+    forbid_group_other_write: bool = True,
+    label: str = "private_file",
+) -> object:
+    """Read and parse JSON from an ``O_NOFOLLOW`` + ``fstat``-verified regular file."""
+    raw = read_verified_private_text(
+        path,
+        expected_uid=expected_uid,
+        expected_mode=expected_mode,
+        forbid_group_other_write=forbid_group_other_write,
+        label=label,
+    )
+    return json.loads(raw)
+
+
+def verify_private_file_fstat(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_mode: int | None = 0o600,
+    forbid_group_other_write: bool = True,
+    label: str = "private_file",
+) -> os.stat_result:
+    """Verify an existing regular file with ``O_NOFOLLOW`` + ``fstat`` without reading its body."""
+    fd = open_verified_private_file_fd(
+        path,
+        expected_uid=expected_uid,
+        expected_mode=expected_mode,
+        forbid_group_other_write=forbid_group_other_write,
+        label=label,
+    )
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -246,29 +360,44 @@ def load_poller_secrets_config(
     target = Path(path)
     if target.is_symlink():
         raise PollerSecretsConfigError("secrets_config_is_symlink")
-    if not target.is_file():
-        raise PollerSecretsConfigError("secrets_config_not_found")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
-        st = target.stat()
+        fd = os.open(str(target), flags)
+    except FileNotFoundError:
+        raise PollerSecretsConfigError("secrets_config_not_found") from None
     except OSError as exc:
-        raise PollerSecretsConfigError("secrets_config_unreadable") from exc
-
-    uid = os.geteuid() if expected_uid is None else int(expected_uid)
-    if require_owner_uid and st.st_uid != uid:
-        raise PollerSecretsConfigError("secrets_config_owner_mismatch")
-    mode = stat.S_IMODE(st.st_mode)
-    if mode != 0o600:
-        raise PollerSecretsConfigError(f"secrets_config_permissions_not_0600:mode={oct(mode)}")
+        if exc.errno == errno.ELOOP:
+            raise PollerSecretsConfigError("secrets_config_is_symlink") from None
+        raise PollerSecretsConfigError("secrets_config_unreadable") from None
 
     try:
-        parent_st = target.parent.stat()
-    except OSError as exc:
-        raise PollerSecretsConfigError("secrets_config_dir_unreadable") from exc
-    if stat.S_IMODE(parent_st.st_mode) & 0o022:
-        raise PollerSecretsConfigError("secrets_config_dir_writable_by_group_or_other")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PollerSecretsConfigError("secrets_config_not_found")
+
+        uid = os.geteuid() if expected_uid is None else int(expected_uid)
+        if require_owner_uid and st.st_uid != uid:
+            raise PollerSecretsConfigError("secrets_config_owner_mismatch")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode != 0o600:
+            raise PollerSecretsConfigError(f"secrets_config_permissions_not_0600:mode={oct(mode)}")
+
+        try:
+            parent_st = target.parent.stat()
+        except OSError as exc:
+            raise PollerSecretsConfigError("secrets_config_dir_unreadable") from exc
+        if stat.S_IMODE(parent_st.st_mode) & 0o022:
+            raise PollerSecretsConfigError("secrets_config_dir_writable_by_group_or_other")
+    except Exception:
+        os.close(fd)
+        raise
 
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            raw_text = handle.read()
         doc = json.loads(raw_text)
     except Exception:
         raise PollerSecretsConfigError("secrets_config_invalid_json") from None
@@ -389,6 +518,13 @@ def _is_ancestor_chain_isolated(
             if current in visited:
                 break
             visited.add(current)
+            if check_leaf_lstat:
+                try:
+                    lst = lstat_fn(current)
+                except OSError:
+                    return False
+                if lst.st_uid not in allowed_uids:
+                    return False
             try:
                 st = stat_fn(current)
             except OSError:
@@ -581,8 +717,20 @@ def validate_runtime_user_isolation(
     if current_user and current_user in clean_forbidden:
         errors.append("poller_running_as_forbidden_user")
 
+    allowed_uids = {0, euid}
+
     if keychain_path is not None:
-        errors.extend(validate_keychain_file_isolation(keychain_path, expected_uid=euid))
+        kc_path = Path(keychain_path)
+        errors.extend(validate_keychain_file_isolation(kc_path, expected_uid=euid))
+        if not _is_ancestor_chain_isolated(
+            kc_path,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("keychain_file_ancestor_not_isolated")
 
     if state_path is not None:
         sp = Path(state_path)
@@ -592,44 +740,84 @@ def validate_runtime_user_isolation(
         errors.extend(
             validate_path_isolation(sp, expected_uid=euid, require_owner_only=True, label="state_file")
         )
+        if not _is_ancestor_chain_isolated(
+            sp,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("state_file_ancestor_not_isolated")
 
     if runs_root is not None:
+        rr = Path(runs_root)
         errors.extend(
             validate_path_isolation(
-                Path(runs_root),
+                rr,
                 expected_uid=euid,
                 require_owner_only=True,
                 require_exists=False,
                 label="runs_root",
             )
         )
+        if not _is_ancestor_chain_isolated(
+            rr,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("runs_root_ancestor_not_isolated")
 
     if repo_root is not None:
+        rp = Path(repo_root)
         errors.extend(
             validate_path_isolation(
-                Path(repo_root),
+                rp,
                 expected_uid=euid,
                 require_owner_only=False,
                 require_exists=True,
                 label="repo_root",
             )
         )
+        if not _is_ancestor_chain_isolated(
+            rp,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("repo_root_ancestor_not_isolated")
 
     if config_path is not None:
+        cp = Path(config_path)
         errors.extend(
             validate_path_isolation(
-                Path(config_path),
+                cp,
                 expected_uid=euid,
                 require_owner_only=False,
                 require_exists=True,
                 label="config_file",
             )
         )
+        if not _is_ancestor_chain_isolated(
+            cp,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("config_file_ancestor_not_isolated")
 
     if secrets_config_path is not None:
+        scp = Path(secrets_config_path)
         errors.extend(
             validate_path_isolation(
-                Path(secrets_config_path),
+                scp,
                 expected_uid=euid,
                 require_owner_only=True,
                 require_exact_0600=True,
@@ -637,6 +825,15 @@ def validate_runtime_user_isolation(
                 label="secrets_config",
             )
         )
+        if not _is_ancestor_chain_isolated(
+            scp,
+            allowed_uids=allowed_uids,
+            stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
+            realpath_fn=realpath_fn,
+            allow_missing_leaf=True,
+        ):
+            errors.append("secrets_config_ancestor_not_isolated")
 
     if check_executables:
         errors.extend(

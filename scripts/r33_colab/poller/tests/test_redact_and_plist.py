@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -629,6 +630,23 @@ def test_r4_f4_install_runbook_covers_isolation_and_readback_with_zero_secrets()
     assert "dseditgroup -o checkmember" in text
     assert "Wei" in text
     assert '-w "$VAL"' not in text
+    # CR r5 F1 + Wei 12/18 AQ: runs_root under r33poller home (not FireCuda), cleanup stage/inputs, ancestor stat readback.
+    assert "/Users/r33poller/.local/state/stockvision/runs" in text
+    assert "/Volumes/FireCuda/r33-colab-poller/runs" not in text
+    assert "stage/inputs" in text
+    assert "dirname" in text and "stat -f" in text
+    # CR r5 F2(a)-(c): plist rendered directly by r33poller (no /tmp), hardcoded HTTPS repo + /usr/bin/git + ls-remote, python.org chmod go-w.
+    assert "/tmp/com.stockvision.r33-colab-poller.plist" not in text
+    assert "https://github.com/AngusRepo/stock-analyzer.git" in text
+    assert "/usr/bin/git" in text
+    assert "ls-remote" in text
+    assert "sudo chgrp -R wheel" in text
+    assert "sudo chmod -R go-w" in text
+    # CR r5 S2 + S4: clean PATH at Phase 1, do not log out r33poller after Fast User Switching, poll launchctl runs/state.
+    assert "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" in text
+    assert "不要登出" in text
+    assert "state = not running" in text
+    assert "BEFORE_RUNS" in text
     for forbidden_pattern in (
         r"gh[pousr]_",
         r"github_pat_",
@@ -823,3 +841,209 @@ def test_r5_wei_aq_file_discord_notifier_and_main_secrets_file_fail_closed_and_r
     combined_locked = "\n".join([capsys.readouterr().err, caplog.text])
     assert fake_webhook not in combined_locked
     assert fake_bucket not in combined_locked
+
+
+def test_r6_f3_main_enforce_isolation_checks_executables_and_requires_secrets_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CR r5 F3: Kills R3h (check_executables=False) and R3j (dropping secrets_config_path_required) via main()."""
+    from scripts.r33_colab.poller import keychain as keychain_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    os.chmod(state_dir, 0o700)
+    state_path = state_dir / "poller_state.json"
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(mode=0o700)
+    os.chmod(runs_root, 0o700)
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(mode=0o700)
+    os.chmod(repo_root, 0o700)
+
+    kc_dir = tmp_path / "Keychains"
+    kc_dir.mkdir(mode=0o700)
+    os.chmod(kc_dir, 0o700)
+    kc_file = kc_dir / "login.keychain-db"
+    kc_file.write_text("kc", encoding="utf-8")
+    os.chmod(kc_file, 0o600)
+
+    sec_dir = tmp_path / "cfg"
+    sec_dir.mkdir(mode=0o700)
+    os.chmod(sec_dir, 0o700)
+    sec_file = sec_dir / "secrets.json"
+    sec_file.write_text(
+        json.dumps(
+            {
+                "discord_webhook_url": "https://discord.com/api/" + "webhooks/777/" + "synthetic-f3-token",
+                "gcs_models_bucket": "stockvision-r33-f3-bucket",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(sec_file, 0o600)
+
+    # Plant a group-writable directory (0775) hosting gh binary -> MUST trigger exec_path_not_isolated:gh_bin!
+    bad_bin_dir = tmp_path / "writable_bin"
+    bad_bin_dir.mkdir(mode=0o775)
+    os.chmod(bad_bin_dir, 0o775)
+    bad_gh = bad_bin_dir / "gh"
+    bad_gh.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(bad_gh, 0o755)
+
+    cfg_with_bad_gh = sec_dir / "poller_cfg.json"
+    cfg_with_bad_gh.write_text(json.dumps({"gh_bin": str(bad_gh)}), encoding="utf-8")
+    os.chmod(cfg_with_bad_gh, 0o600)
+
+    monkeypatch.setattr(
+        keychain_mod.pwd,
+        "getpwuid",
+        lambda _u: types.SimpleNamespace(pw_name="r33poller", pw_gid=20),
+    )
+    monkeypatch.setattr(keychain_mod, "_default_user_groups", lambda _u, _g: {"staff"})
+
+    # 1. R3h killer: --enforce-isolation with g/o-writable gh_bin -> exit 2 AND log exec_path_not_isolated!
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        rc_exec = poller_main(
+            [
+                "--once",
+                "--dry-run",
+                "--config-file",
+                str(cfg_with_bad_gh),
+                "--secrets-file",
+                str(sec_file),
+                "--state-path",
+                str(state_path),
+                "--runs-root",
+                str(runs_root),
+                "--repo-root",
+                str(repo_root),
+                "--keychain-path",
+                str(kc_file),
+                "--expected-user",
+                "r33poller",
+                "--enforce-isolation",
+            ]
+        )
+    assert rc_exec == 2
+    assert "exec_path_not_isolated:gh_bin" in caplog.text
+
+    # 2. R3j killer: --enforce-isolation WITHOUT --secrets-file -> exit 2 AND log secrets_config_path_required!
+    cfg_no_sec = sec_dir / "poller_cfg_nosec.json"
+    cfg_no_sec.write_text(json.dumps({}), encoding="utf-8")
+    os.chmod(cfg_no_sec, 0o600)
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        rc_nosec = poller_main(
+            [
+                "--once",
+                "--dry-run",
+                "--config-file",
+                str(cfg_no_sec),
+                "--state-path",
+                str(state_path),
+                "--runs-root",
+                str(runs_root),
+                "--repo-root",
+                str(repo_root),
+                "--keychain-path",
+                str(kc_file),
+                "--expected-user",
+                "r33poller",
+                "--enforce-isolation",
+            ]
+        )
+    assert rc_nosec == 2
+    assert "secrets_config_path_required" in caplog.text
+
+
+def test_r6_s3_main_registers_webhook_secret_in_log_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r5 S3: Kills R3d — after main() loads 0600 secrets, ANY logger emission containing webhook is redacted."""
+    from scripts.r33_colab.poller import poller as poller_mod
+    from scripts.r33_colab.poller.redact import REDACTED_SECRET
+
+    # Use a non-Discord HTTPS URL so regex fallback does NOT mask it; ONLY register_secret() masks it!
+    canary_webhook = "https://hooks.internal.example/notify/canary-r3d-secret-998877"
+    canary_bucket = "stockvision-r33-s3-bucket"
+
+    sec_dir = tmp_path / "sec_s3"
+    sec_dir.mkdir(mode=0o700)
+    os.chmod(sec_dir, 0o700)
+    sec_file = sec_dir / "secrets.json"
+    sec_file.write_text(
+        json.dumps(
+            {
+                "discord_webhook_url": canary_webhook,
+                "gcs_models_bucket": canary_bucket,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(sec_file, 0o600)
+
+    class _FakeKeychain:
+        def read_secret(self, service: str, account: str) -> str:
+            return "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+    class _EmptyBucket:
+        def list_blobs(self, prefix: str):
+            return []
+
+    class _FakeStorageClient:
+        def bucket(self, name: str):
+            return _EmptyBucket()
+
+    fake_google = types.ModuleType("google")
+    fake_cloud = types.ModuleType("google.cloud")
+    fake_storage = types.ModuleType("google.cloud.storage")
+    fake_storage.Client = _FakeStorageClient  # type: ignore[attr-defined]
+    fake_cloud.storage = fake_storage  # type: ignore[attr-defined]
+    fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", fake_storage)
+    monkeypatch.setattr(poller_mod, "MacOSKeychainReader", lambda **kw: _FakeKeychain())
+
+    poller_logger = logging.getLogger("scripts.r33_colab.poller")
+    captured_messages: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_messages.append(record.getMessage())
+
+    handler = _ListHandler()
+    poller_logger.addHandler(handler)
+    orig_poll_once = poller_mod.ColabPoller.poll_once
+
+    def _emit_leaky_log_then_poll(self):
+        logging.getLogger("scripts.r33_colab.poller").warning("canary diagnostic hook=%s", canary_webhook)
+        return orig_poll_once(self)
+
+    monkeypatch.setattr(poller_mod.ColabPoller, "poll_once", _emit_leaky_log_then_poll)
+    try:
+        rc = poller_main(
+            [
+                "--once",
+                "--dry-run",
+                "--secrets-file",
+                str(sec_file),
+                "--state-path",
+                str(tmp_path / "st_s3.json"),
+            ]
+        )
+    finally:
+        poller_logger.removeHandler(handler)
+
+    assert rc == 0
+    joined = "\n".join(captured_messages)
+    assert "canary diagnostic hook=" in joined
+    assert canary_webhook not in joined
+    assert REDACTED_SECRET in joined

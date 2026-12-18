@@ -287,10 +287,14 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         raw = result.x[:n].copy()
         candidate = refine(result.x[:n], q=q, objective=model['objective'][:4*n+1], current=current,
                            matrix=linear_matrix, lhs=linear_lhs, rhs=linear_rhs,
-                           bounds=linear_bounds, deadline=deadline)
+                           bounds=linear_bounds, deadline=deadline, minima=minima)
+        active = candidate > WEIGHT_SUPPORT
+        floor_clip = active & (candidate < minima) & (candidate >= minima - tolerance) & (minima <= upper)
+        if floor_clip.any():
+            candidate = candidate.copy()
+            candidate[floor_clip] = minima[floor_clip]
         positive, negative = np.maximum(candidate-current, 0), np.maximum(current-candidate, 0)
         value = float(candidate @ q @ candidate - mu @ candidate + entry_costs@positive + reduce_costs@negative+uncertainty@(positive+negative))
-        active = candidate > WEIGHT_SUPPORT
         valid = (candidate.min() >= -tolerance and (candidate <= upper+tolerance).all()
                  and (candidate >= lower-tolerance).all() and active.sum() <= count_cap
                  and (candidate[active] >= minima[active]-tolerance).all()

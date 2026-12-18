@@ -3654,6 +3654,24 @@ CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_price_horizon_v2
       WHERE dataset_id='price_horizon_labels_v2:released_floor' AND artifact_id>=NEW.artifact_id))
   BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
 
+CREATE TABLE IF NOT EXISTS signal_strength_bucket_daily_v1 (
+  prediction_date TEXT NOT NULL,
+  bucket_scheme   TEXT NOT NULL,
+  bucket          TEXT NOT NULL,
+  n_rows          INTEGER NOT NULL,
+  n_matured       INTEGER NOT NULL,
+  sum_ehat_over_cost REAL,
+  sum_net_return  REAL,
+  sum_net_return_sq REAL,
+  sum_excess_return REAL,
+  sum_excess_return_sq REAL,
+  day_rows        INTEGER NOT NULL,
+  round_trip_cost REAL,
+  label_schema_version TEXT,
+  computed_at     TEXT NOT NULL,
+  PRIMARY KEY (prediction_date, bucket_scheme, bucket)
+);
+
 CREATE TRIGGER IF NOT EXISTS trg_model_artifact_registry_revision_insert
       AFTER INSERT ON "model_artifact_registry"
       BEGIN

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import APIRoute
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "main.py"
@@ -60,6 +61,18 @@ class FakeApi:
         })()
 
 
+def _iter_api_routes(routes):
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+        else:
+            orig_router = getattr(route, "original_router", None)
+            if orig_router is not None:
+                yield from _iter_api_routes(orig_router.routes)
+            elif hasattr(route, "routes"):
+                yield from _iter_api_routes(route.routes)
+
+
 def test_kbars_are_normalized_without_execution_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(research, "api", FakeApi())
     monkeypatch.setattr(research, "connected", True)
@@ -72,7 +85,7 @@ def test_kbars_are_normalized_without_execution_routes(monkeypatch: pytest.Monke
         "close": 144.5,
         "volume": 1000.0,
     }]
-    paths = {route.path for route in research.app.routes}
+    paths = {route.path for route in _iter_api_routes(research.app.routes)}
     assert "/kbars/{symbol}" in paths
     assert not paths.intersection({"/quote/{symbol}", "/orders", "/market-risk"})
     assert "/kbars/batch" in paths

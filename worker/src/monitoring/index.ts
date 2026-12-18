@@ -15,7 +15,7 @@ import { evidenceClocksReport } from './evidenceClocks'
 import { ReadLedger, type ExecutedQuery } from './readOnlyD1'
 import { kvCache } from './kvCache'
 import { modelRosterReport } from './modelRoster'
-import { modelServingReport, opbLedgerReport, policySealReport, servingGuardReport } from './modelOps'
+import { modelServingReport, opbLedgerReport, policySealReport, servingGuardReport, signalBucketsReport } from './modelOps'
 import { opbReport } from './opb'
 import { paperNavReport } from './paperNav'
 import { d1OverloadReport, failureClassesReport, kvDriftReport } from './schedulerTickets'
@@ -112,6 +112,7 @@ const V6_SOURCES: Record<string, Route> = {
   '/v1/policy/seal': { ttl: SLOW_TTL_S, params: [], page: '④ 今日正式政策是否封存（盤前 cutoff 前）、14 天封存紀錄', run: (env, nowMs) => policySealReport(env, nowMs) },
   '/v1/opb/ledger': { ttl: OPB_TTL_S, params: [], page: '④ OPB reward 帳本（arm replay）落後交易日數', run: (env, nowMs) => opbLedgerReport(env, nowMs) },
   '/v1/models/serving': { ttl: OPB_TTL_S, params: [], page: '④ 模型服務狀態 14 日（每模型每交易日）', run: (env, nowMs) => modelServingReport(env, nowMs) },
+  '/v1/models/signal-buckets': { ttl: OPB_TTL_S, params: [], page: '④ 訊號強度分段每日檔數與 T+5 實現報酬（Ê/cost，HAC90）', run: (env, nowMs) => signalBucketsReport(env, nowMs) },
   '/v1/serving-guard': { ttl: OPB_TTL_S, params: [], page: '④ ① serving guard（T+5 連續惡化／恢復日數）', run: (env, nowMs) => servingGuardReport(env, nowMs) },
   '/v1/data-quality/sources': { ttl: OPB_TTL_S, params: [], page: '② 頁底資料來源品質、FinLab 落地（FinLab、PTT、新聞、RSS、GDELT；取代 OBS FinLab Dagster 面板）',
     run: (env, nowMs) => dataSourcesReport(env, nowMs) },

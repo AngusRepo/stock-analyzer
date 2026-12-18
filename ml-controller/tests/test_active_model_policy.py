@@ -13,12 +13,11 @@ def test_active_model_policy_defaults_match_core_windows(monkeypatch):
     monkeypatch.delenv("STOCKVISION_DAILY_PRICE_LOOKBACK_YEARS", raising=False)
     monkeypatch.delenv("STOCKVISION_DAILY_PRICE_HISTORY_LIMIT", raising=False)
     monkeypatch.delenv("STOCKVISION_DAILY_SEQUENCE_TARGET_POINTS", raising=False)
-    monkeypatch.delenv("STOCKVISION_GNN_RETURN_HISTORY_LOOKBACK", raising=False)
 
     assert active_model_policy.daily_price_lookback_years() == 5
     assert active_model_policy.daily_price_history_limit() == 1280
     assert active_model_policy.daily_sequence_target_points() == 1024
-    assert active_model_policy.gnn_return_history_lookback() == 252
+    assert not hasattr(active_model_policy, "gnn_return_history_lookback")
     assert len(active_model_policy.ACTIVE_ALPHA_MODELS) == 8
     assert "TimesFM" not in active_model_policy.ACTIVE_ALPHA_MODELS
     assert "TimesFM" in active_model_policy.MODEL_POOL_REQUIRED_MODELS

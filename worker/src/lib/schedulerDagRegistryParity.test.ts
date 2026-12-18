@@ -20,7 +20,7 @@ assert.doesNotMatch(source, /\['weekly-drift-retrain'\]/)
 assert.doesNotMatch(source, /\['storage-capacity-report'\]/)
 assert.match(source, /duplicateScopeJobIds/)
 assert.match(source, /Active-8 daily evidence/)
-assert.match(source, /Active-8 weekly cohort/)
+assert.doesNotMatch(source, /'active8-oof-weekly':/)
 assert.match(source, /Active-8 monthly release/)
 
 console.log(`scheduler DAG registry parity passed physical_roots=${manifest.jobs.length} registry_jobs=${registryIds.size}`)

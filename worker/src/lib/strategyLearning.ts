@@ -6,6 +6,7 @@ import { buildStrategyReadinessWeights, strategyWeightEvidenceReady,
 import {
   DEFAULT_STRATEGY_SPECS,
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_LABELER_VERSIONS,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
@@ -1253,28 +1254,10 @@ export async function retireGeneratedDiscoveryStrategySpecs(
 
 export const demoteStaleActiveDiscoveryStrategySpecs = retireGeneratedDiscoveryStrategySpecs
 
-export async function listStrategySpecsForLearning(
-  db: D1Database,
-  options: { asOfDate?: string; includeRetired?: boolean } = {},
-): Promise<{ specs: StrategySpec[]; source: 'registry'; registryRowCount: number; activeCount: number }> {
-  assertOwnerCanOwn('strategy', 'strategy_spec')
-  await ensureStrategyLearningTables(db)
-  const { results } = await db.prepare(`
-    SELECT strategy_id, version, name, status, owner, alpha_bucket,
-           family_id, variant_id, owner_type, promotion_status,
-           supported_regimes_json, thesis, thresholds_json, candidate_policy_json, risk_notes_json,
-           source_refs_json, created_by, created_at, updated_at
-      FROM strategy_spec_registry
-     WHERE status IN ('research','shadow','candidate','active','retired')
-     ORDER BY CASE status
-        WHEN 'active' THEN 0
-        WHEN 'candidate' THEN 1
-        WHEN 'shadow' THEN 2
-        WHEN 'research' THEN 3
-        ELSE 4
-      END, strategy_id ASC
-  `).all<StrategySpecRegistryRow>()
-  const registryRows = results ?? []
+export function validateAndMapStrategySpecRegistryRows(
+  registryRows: StrategySpecRegistryRow[],
+  options: { includeRetired?: boolean } = {},
+): { specs: StrategySpec[]; source: 'registry'; registryRowCount: number; activeCount: number } {
   const staleTechnicalAdmissionRows = registryRows.filter((row) =>
     row.status !== 'retired'
     && row.version === 'strategy-spec-v1'
@@ -1322,6 +1305,30 @@ export async function listStrategySpecsForLearning(
     registryRowCount: registrySpecs.length,
     activeCount: specs.filter((spec) => spec.status === 'active').length,
   }
+}
+
+export async function listStrategySpecsForLearning(
+  db: D1Database,
+  options: { asOfDate?: string; includeRetired?: boolean } = {},
+): Promise<{ specs: StrategySpec[]; source: 'registry'; registryRowCount: number; activeCount: number }> {
+  assertOwnerCanOwn('strategy', 'strategy_spec')
+  await ensureStrategyLearningTables(db)
+  const { results } = await db.prepare(`
+    SELECT strategy_id, version, name, status, owner, alpha_bucket,
+           family_id, variant_id, owner_type, promotion_status,
+           supported_regimes_json, thesis, thresholds_json, candidate_policy_json, risk_notes_json,
+           source_refs_json, created_by, created_at, updated_at
+      FROM strategy_spec_registry
+     WHERE status IN ('research','shadow','candidate','active','retired')
+     ORDER BY CASE status
+        WHEN 'active' THEN 0
+        WHEN 'candidate' THEN 1
+        WHEN 'shadow' THEN 2
+        WHEN 'research' THEN 3
+        ELSE 4
+      END, strategy_id ASC
+  `).all<StrategySpecRegistryRow>()
+  return validateAndMapStrategySpecRegistryRows(results ?? [], options)
 }
 
 function matchScore(candidate: StrategyCandidateInput, matched: boolean, evidenceMode: StrategyEvidenceMode): number | null {
@@ -4656,6 +4663,7 @@ export async function listHistoricalStrategyEvidenceV5Dates(
        WHEN NOT (
            mr.labeler_version IN (
              '${STRATEGY_FORMAL_LABELER_VERSION}',
+             '${STRATEGY_FORMAL_LABELER_PRIOR_VERSION}',
              '${STRATEGY_FORMAL_LABELER_LEGACY_VERSION}',
              '${STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION}'
            )

@@ -421,8 +421,8 @@ def fetch_attempt(sha: str, attempt: str | None, out: Path) -> tuple[str, dict]:
 
 def verify_release(out: Path, *, publish: bool, sha: str | None = None) -> dict:
     """Read the live release back against its receipts; with publish, write <sha>/current.json."""
-    from runtime_context import HEALTH_RETRY_LIMIT, HealthReads, gc, load_environment, request
-    from verify_cloud_run_release import verify_health, verify_paper_runtime, verify_traffic
+    from runtime_context import HEALTH_RETRY_LIMIT, HealthReads, gc, load_environment, request, worker
+    from verify_cloud_run_release import verify_health, verify_paper_runtime, verify_risk_config, verify_traffic
     from application_job_inventory import read_live_inventory, verify_inventory
     import modal
     release = json.loads((out / 'rollout/controller-release.json').read_bytes())
@@ -450,6 +450,9 @@ def verify_release(out: Path, *, publish: bool, sha: str | None = None) -> dict:
     if paper['http_status'] != 200:
         raise RuntimeError('paper_bundle_http_failure')
     verify_paper_runtime(paper['body'])
+    # board#736 ③a: trading:risk_config as the live Worker reads it needs no repair (KV-owned fields present).
+    verify_risk_config(HealthReads(HEALTH_RETRY_LIMIT).require_200(
+        lambda timeout: worker('/api/admin/risk-config', timeout=timeout), 'worker_risk_config_unavailable:verify'))
     provenance = modal.Function.from_name('stockvision-ml', 'deployment_provenance').remote()
     modal_release = json.loads((out / 'rollout/modal-release.json').read_bytes())
     if provenance.get('source_sha') != packet['source_sha'] or provenance != modal_release.get('provenance'):

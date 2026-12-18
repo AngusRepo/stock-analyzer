@@ -38,6 +38,15 @@
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
 
+grant and activate validate grants against the release's native Paper bundle: --admission-dir
+(the new-grant admission output of tools/release/release.py) sets NATIVE_PAPER_RUNNER to its
+native-paper.cjs after checking it against the admission receipt (CD-NEW-07; if a caller has
+already set NATIVE_PAPER_RUNNER to a different path, it fails closed). The admission must also
+be the one this run works on, checked from local files before any credential or cloud read:
+the controller's release manifests are the ones the admission wrote (runtime_admission == the
+receipt's new_key), --out's policy-chain.json is the chain it admitted, and --source-grant (grant)
+or every local P grant (activate) comes from its S grant. Another release's admission stops there.
+
 Ports audits/risk-review-20261014/activate_policy.py. Optimistic rechecks
 before every write and readback after it; KV has no CAS. Never rewrites a
 sealed plan, dispatches a job, stages or deletes a grant, or enables Live.
@@ -66,12 +75,94 @@ for (const value of JSON.parse(require('node:fs').readFileSync(0,'utf8')))
 '''
 
 
+def chain_label(start, target):
+    return ('source' if start == 0 else 'P' + str(start)) + '->' + ('source' if target == 0 else 'P' + str(target))
+
+
+def refuse_incomplete_risk_writes(pending, context):
+    """board#736: a trading:risk_config value missing a KV-owned field is never written, forward or rollback
+    (every packet kind of l4_release_packet / l4_policy_activation reaches KV only through this step)."""
+    if str(REPO / 'tools') not in sys.path:
+        sys.path.insert(0, str(REPO / 'tools'))
+    from risk_config_owned_fields import require_complete_risk_config
+    for key, _, to in pending:
+        if key == 'trading:risk_config':
+            require_complete_risk_config(to, context)
+
+
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def save(out, name, value):
     (out / name).write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+
+
+def use_admission_bundle(admission: Path) -> Path:
+    """Point NATIVE_PAPER_RUNNER at the admission's native bundle, proven by its receipt checksum."""
+    receipt = load(admission / 'admission-receipt.json')
+    bundle = (admission / 'native-paper.cjs').resolve()
+    if receipt.get('mode') != 'new-grant' or not receipt.get('native_bundle_sha256'):
+        raise SystemExit('--admission-dir must be a new-grant admission with a native bundle')
+    if not bundle.is_file() or hashlib.sha256(bundle.read_bytes()).hexdigest() != receipt['native_bundle_sha256']:
+        raise RuntimeError('admission_native_bundle_checksum_mismatch')
+    existing = os.environ.get('NATIVE_PAPER_RUNNER', '').strip()
+    if existing and Path(existing).resolve() != bundle:
+        raise RuntimeError('native_paper_runner_differs_from_admission')
+    os.environ['NATIVE_PAPER_RUNNER'] = str(bundle)
+    return bundle
+
+
+# policy_grants() changes only these fields of the S grant (and configuration's two KV values)
+POLICY_GRANT_FIELDS = ('configuration', 'approved_l4_execution_policy_change', 'approval_checksum')
+POLICY_CONFIG_FIELDS = ('trading_config', 'risk_config')
+ADMITTED_MANIFESTS = ('native_execution_behavior_release.json', 'strategy_nav_source_release.json')
+
+
+def bind_admission(admission: Path, command: str, *, source_grant: Path | None, controller: Path, out: Path):
+    """Fail closed unless --admission-dir belongs to the grants this run validates or activates.
+
+    Local files only: it runs before load_environment(), so a wrong directory never reaches a
+    credential, KV or Cloud Run read. Both commands: the controller's release manifests are the
+    bytes the admission wrote (runtime_admission == the receipt's new_key) and --out's policy chain
+    is the one it admitted. grant: --source-grant is the admission's S grant. activate: every local
+    P grant is derived from that S grant.
+    """
+    sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    receipt = load(admission / 'admission-receipt.json')
+    s_path = admission / 'source-grant.json'
+    s_grant = load(s_path) if s_path.is_file() else None
+    if not receipt.get('new_key') or s_grant is None or s_grant.get('approval_checksum') != receipt.get('approval_checksum'):
+        raise RuntimeError('admission_source_grant_not_bound_to_receipt')
+    behavior = load(controller / 'services' / ADMITTED_MANIFESTS[0])
+    recorded = receipt.get('manifest_sha256') or {}
+    if behavior.get('runtime_admission') != receipt['new_key'] or any(
+            sha(controller / 'services' / name) != recorded.get(name) for name in ADMITTED_MANIFESTS):
+        raise RuntimeError('admission_not_for_this_release:' + str(behavior.get('runtime_admission')))
+    chain_sha = receipt.get('policy_chain_sha256')
+    if chain_sha is None:
+        raise RuntimeError('admission_has_no_policy_chain')
+    chain_path = out / 'policy-chain.json'
+    if not chain_sha or not chain_path.is_file() or sha(chain_path) != chain_sha:
+        raise RuntimeError('admission_not_for_this_policy_chain')
+    if command == 'grant':
+        if source_grant is None:
+            raise SystemExit('grant needs --source-grant')
+        if load(source_grant).get('approval_checksum') != receipt['approval_checksum']:
+            raise RuntimeError('admission_not_for_source_grant')
+        return receipt
+    grants_path = out / 'policy-grants.json'
+    if not grants_path.is_file():
+        raise SystemExit('activate needs ' + str(grants_path) + ' (run grant first)')
+
+    def shared(grant):
+        rest = {k: v for k, v in grant.items() if k not in POLICY_GRANT_FIELDS}
+        rest['configuration'] = {k: v for k, v in grant.get('configuration', {}).items() if k not in POLICY_CONFIG_FIELDS}
+        return rest
+    for index, grant in enumerate(load(grants_path), 1):
+        if shared(grant) != shared(s_grant):
+            raise RuntimeError('policy_grant_not_derived_from_admission:P' + str(index))
+    return receipt
 
 
 def load_explicit_json(path):
@@ -257,7 +348,7 @@ def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
 STEP_WRITTEN = ('trading_config', 'risk_config')
 
 
-def pinned_before_write(expected, current=None):
+def pinned_before_write(expected, current=None, *, include_adaptive=False):
     """Fail before any KV write unless the live configuration already equals `expected` outside the
     fields this step writes."""
     from services.active8_paper_admission import runtime_configuration_identity
@@ -265,27 +356,37 @@ def pinned_before_write(expected, current=None):
     if current is None:
         from services.active8_nav_adoption import current_execution_configuration
         current = current_execution_configuration()
-    live, pinned = ({k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
-                    for config in (current, expected))
+    def _project(config):
+        projected = {k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
+        if include_adaptive:
+            frozen = (projected.get('native_execution_policy') or {}).get('frozen_kv')
+            if isinstance(frozen, dict):
+                frozen.pop('ml:adaptive_params', None)
+        return projected
+    live, pinned = _project(current), _project(expected)
     if digest(live) != digest(pinned):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
 LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
-                 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt')
+                 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                 'prepare-adaptive-meta', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-risk-value',
                                             'prepare-opb', 'prepare-fees', 'prepare-allocation',
-                                            'prepare-circuit-scales', 'prepare-drawdown-halt', 'grant', 'activate'))
+                                            'prepare-circuit-scales', 'prepare-circuit-dead-fields',
+                                            'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
     parser.add_argument('--engineering-receipt', type=Path)
     parser.add_argument('--source-reference')
     parser.add_argument('--source-grant', type=Path)
+    parser.add_argument('--admission-dir', type=Path,
+                        help='grant/activate: new-grant admission dir; its native-paper.cjs becomes NATIVE_PAPER_RUNNER')
     parser.add_argument('--cost-objective', choices=('single_side_v1', 'entry_round_trip_v1'))
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
@@ -311,6 +412,12 @@ def main():
         raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
+    if args.command in ('grant', 'activate'):
+        if not args.admission_dir:
+            raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
+        use_admission_bundle(args.admission_dir)
+        bind_admission(args.admission_dir, args.command, source_grant=args.source_grant,
+                       controller=args.controller, out=args.out.resolve())
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     sys.path[:0] = [str(args.workspace_root / 'audits/pipeline-nightly-20261013'), str(args.controller)]
@@ -338,24 +445,14 @@ def main():
             raise SystemExit('prepare needs --cost-objective (no default: it is a policy decision)')
         if (out / 'policy-chain.json').exists():
             raise SystemExit('policy-chain.json exists; start a new --out for a new chain')
-        service = json.loads(gc('run', 'services', 'describe', 'ml-controller', '--region=' + REGION, '--format=json'))
-        env = {r['name']: r for r in service['spec']['template']['spec']['containers'][0]['env']}
-        # The packet pins the controller's own allocator window, not this host's.
-        name = 'STOCKVISION_GNN_RETURN_HISTORY_LOOKBACK'
-        if name in env and 'value' not in env[name]:
-            raise RuntimeError('lookback_env_not_literal')
-        os.environ.pop(name, None)
-        if name in env:
-            os.environ[name] = env[name]['value']
-        from services.active_model_policy import gnn_return_history_lookback
-        from services.l4_release_packet import prepare_policy_v2_packet
+        from services.l4_release_packet import S_ALLOCATOR_RETURN_HISTORY_LOOKBACK, prepare_policy_v2_packet
         from services.worker_config_client import load_active_trading_config
         raw, risk = read('trading:config'), read('trading:risk_config')
         merged = load_active_trading_config()
         # Worker `effective` = DEFAULT_RISK_CONFIG merged under raw; absent raw keys carry the defaults.
         effective = read_worker_risk_view(risk_view)
         packet = prepare_policy_v2_packet(raw_config=raw, merged_config=merged, risk_config=risk,
-            risk_defaults=effective, lookback=gnn_return_history_lookback(),
+            risk_defaults=effective, lookback=S_ALLOCATOR_RETURN_HISTORY_LOOKBACK,
             cost_objective=args.cost_objective,
             engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
         if read('trading:config') != raw or read('trading:risk_config') != risk:
@@ -381,7 +478,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -541,6 +638,61 @@ def main():
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
+    if args.command == 'prepare-circuit-dead-fields':
+        from services.l4_release_packet import prepare_policy_circuit_dead_fields_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_circuit_dead_fields_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_circuit_dead_fields_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-adaptive-meta':
+        from services.l4_release_packet import prepare_policy_adaptive_meta_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk, adaptive = read('trading:config'), read('trading:risk_config'), read('ml:adaptive_params')
+            merged = load_active_trading_config()
+            packet = prepare_policy_adaptive_meta_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                adaptive_params=adaptive,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if (read('trading:config') != raw or read('trading:risk_config') != risk
+                    or read('ml:adaptive_params') != adaptive):
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            prior_adaptive = next((p['next_adaptive_params'] for p in reversed(chain) if 'next_adaptive_params' in p), None)
+            if prior_adaptive is None and previous and 'next_adaptive_params' in previous:
+                prior_adaptive = previous['next_adaptive_params']
+            live_adaptive = read('ml:adaptive_params') if prior_adaptive is None else prior_adaptive
+            packet = prepare_policy_adaptive_meta_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                adaptive_params=live_adaptive,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if prior_adaptive is None and read('ml:adaptive_params') != live_adaptive:
+                raise RuntimeError('configuration_changed_during_prepare')
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'adaptive_meta_changed_fields': packet['activation']['adaptive_meta_changed_fields'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
     if args.command == 'prepare-drawdown-halt':
         from services.l4_release_packet import prepare_policy_drawdown_halt_packet
         if previous is None:
@@ -586,7 +738,7 @@ def main():
         return
 
     from services.active8_paper_admission import validate_runtime_approval
-    from services.l4_policy_activation import policy_keys, step_writes
+    from services.l4_policy_activation import chain_states, policy_keys, step_writes
     if args.command == 'grant':
         from services.l4_policy_activation import policy_grants
         source = load(args.source_grant)
@@ -604,9 +756,17 @@ def main():
     keys = policy_keys(behavior)
     if len(grants) != len(chain) or len(keys) != len(grants):
         raise RuntimeError('grants_not_bound_to_release_chain')
+    from services.paired_nav_execution_environment import project_adaptive_params_policy_identity
+    expected_adaptive_identity = None
     for count, (grant, packet) in enumerate(zip(grants, chain), 1):
+        if 'next_adaptive_identity' in packet:
+            expected_adaptive_identity = packet['next_adaptive_identity']
+        elif 'next_adaptive_params' in packet:
+            expected_adaptive_identity = project_adaptive_params_policy_identity(packet['next_adaptive_params'])
+        grant_adaptive = ((grant['configuration'].get('native_execution_policy') or {}).get('frozen_kv') or {}).get('ml:adaptive_params')
         if (grant['configuration']['trading_config'] != packet['next_merged_config']
                 or grant['configuration']['risk_config'] != packet['next_risk_config']
+                or (expected_adaptive_identity is not None and grant_adaptive != expected_adaptive_identity)
                 or grant.get('approved_l4_execution_policy_change')
                 != {'activation_checksums': [digest(p['activation']) for p in chain[:count]]}):
             raise RuntimeError('grant_not_bound_to_packet:' + str(count))
@@ -617,6 +777,8 @@ def main():
             raise RuntimeError('staged_policy_grant_differs:' + key)
         validate_runtime_approval(grant, grant['admission'])
     source_grant = read(behavior['runtime_admission'])
+    from services.l4_policy_activation import require_distinct_grant_identities
+    require_distinct_grant_identities(source_grant, grants)
     source_config = source_grant['configuration']
     if source_config['risk_config'] != chain[0]['rollback_risk_config']:
         raise RuntimeError('source_grant_not_bound_to_rollback_risk_config')
@@ -635,18 +797,23 @@ def main():
     if running:
         raise RuntimeError('wait_for_inflight_jobs:' + ','.join(running))
 
-    current = {key: read(key) for key in ('trading:config', 'trading:risk_config')}
+    active_keys = tuple(chain_states(chain)[0].keys())
+    current = {key: read(key) for key in active_keys}
     # One adjacent step; a run resumes only after its own first write landed. Anything else is drift.
     start, pending = step_writes(chain, current, target)
+    refuse_incomplete_risk_writes(pending, chain_label(start, target))
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
     from services.d1_domain_client import client_for_domain
     paper = client_for_domain('paper')
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
-    # A step writes only trading/risk config; everything else the target grant pins (sources, native
+    # A step writes only trading/risk config (or ml:adaptive_params for adaptive-meta links); everything else the target grant pins (sources, native
     # owner, Worker variables) must already be live, or the KV writes below land and the readback
     # check fails after them (e.g. a Worker variable the release retires is still deployed).
-    pinned_before_write(grants[target - 1]['configuration'] if target else source_config)
+    pinned_before_write(
+        grants[target - 1]['configuration'] if target else source_config,
+        include_adaptive=('ml:adaptive_params' in active_keys),
+    )
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'from': label(start), 'to': label(target),
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],

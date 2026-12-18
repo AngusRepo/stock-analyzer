@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { buildMarketRiskQuality, fetchBullAlignmentCount } from './marketRisk'
 import { buildCanonicalMarketRiskContext, HMM_INPUT_CONTRACT } from './marketRiskRuntime'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { fixtureQuality, fixtureProvenance, fixtureStoredRiskV2 } from './riskProtocol.testSupport'
 const data:any={date:'2026-10-06',vix:12,twiiClose:30000,twiiMa20:29900,twiiBias:1,twiiVol20:10,
  foreignConsecutiveSell:0,foreignNet5d:1,marginRatio:20,adlTrend:'up',bullAlignmentPct:60}
@@ -16,9 +16,9 @@ const base:any={marketRiskRows:[{date,twii_close:30000,risk_score:0,risk_level:'
  regimeState:{source:'hmm',family:'volatile',run_date:date,regime_evidence:{hmm_provenance:fixtureProvenance(date,fixtureQuality(date,0).checksum),evidence:{
  price_trend:{status:'available',stance:'bullish',metrics:{twii_bias_20d:.01,twii_return_5d:.04}},
  global_risk:{status:'available',stance:'bullish'},atr_vturn:{metrics:{realized_vol_10d:.005}}}}},
- quality:fixtureQuality(date,0),storedRiskV2:fixtureStoredRiskV2(date,0,'green'),policy:DEFAULT_RISK_CONFIG.portfolio,expectedSession:date}
+ quality:fixtureQuality(date,0),storedRiskV2:fixtureStoredRiskV2(date,0,'green'),policy:RISK_CONFIG_FIXTURE.portfolio,expectedSession:date}
 const healthy=buildCanonicalMarketRiskContext(base)
-assert.equal(healthy.status,'ready');assert.equal(healthy.targetExposureCap,DEFAULT_RISK_CONFIG.portfolio.greenTargetExposure)
+assert.equal(healthy.status,'ready');assert.equal(healthy.targetExposureCap,RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure)
 for(const patch of [{quality:null},{storedRiskV2:null},{storedRiskV2:fixtureStoredRiskV2('2026-10-05',0,'green')},{breadth:{...base.breadth,bull_alignment_pct:null}},{regimeState:{...base.regimeState,regime_evidence:{}}},
  {quality:{...base.quality,status:'blocked'}},{quality:{...base.quality,upper_score:99}}]){
  const result=buildCanonicalMarketRiskContext({...base,...patch})

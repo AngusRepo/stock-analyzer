@@ -1,7 +1,7 @@
 import { verifiedFixture } from './riskProtocol.testSupport'
 const buildCanonicalMarketRiskContext=(input:any)=>originalBuild(verifiedFixture(input))
 import assert from 'node:assert/strict'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { buildCanonicalMarketRiskContext as originalBuild } from './marketRiskRuntime'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { checkP4Breadth } from './riskChecks/p4Breadth'
@@ -51,13 +51,13 @@ const severeDrop = buildCanonicalMarketRiskContext({
   factorPacket: packet,
   breadth: { date: '2026-07-17', advance_ratio: 0.24, bull_alignment_pct: 35 },
   regimeState: regime,
-  policy: DEFAULT_RISK_CONFIG.portfolio,
+  policy: RISK_CONFIG_FIXTURE.portfolio,
 })
 
 assert.equal(severeDrop.status, 'ready')
 assert.equal(severeDrop.shockLevel, 'red', 'a -5% or worse TWII day must bypass weighted dilution and reach red')
 assert.equal(severeDrop.level, 'red')
-assert.equal(severeDrop.targetExposureCap, DEFAULT_RISK_CONFIG.portfolio.redTargetExposure)
+assert.equal(severeDrop.targetExposureCap, RISK_CONFIG_FIXTURE.portfolio.redTargetExposure)
 assert.equal(severeDrop.deRiskExistingPositions, true)
 
 const mismatched = buildCanonicalMarketRiskContext({
@@ -68,7 +68,7 @@ const mismatched = buildCanonicalMarketRiskContext({
   factorPacket: { ...packet, date: '2026-07-16' },
   breadth: { date: '2026-07-17', advance_ratio: 0.24, bull_alignment_pct: 35 },
   regimeState: regime,
-  policy: DEFAULT_RISK_CONFIG.portfolio,
+  policy: RISK_CONFIG_FIXTURE.portfolio,
 })
 assert.equal(mismatched.status, 'blocked')
 assert.equal(mismatched.haltNewBuys, true)
@@ -93,7 +93,7 @@ async function run(): Promise<void> {
     shockLevel: null,
     breadthLevel: null,
     deRiskExistingPositions: false,
-    targetExposureCap: DEFAULT_RISK_CONFIG.portfolio.yellowTargetExposure,
+    targetExposureCap: RISK_CONFIG_FIXTURE.portfolio.yellowTargetExposure,
   }, DEFAULT_TRADING_CONFIG, deps)
   assert.equal(healthyP3, null, 'green/yellow market risk must not be reported as a triggered P3 layer')
 

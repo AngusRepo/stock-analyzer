@@ -721,8 +721,9 @@ export async function loadStrategyProductionPolicyForHistoricalReconstructionBef
   db: D1Database,
   knowledgeCutoffDate: string,
   expectedStrategyIds: readonly string[],
+  options: { skipEnsure?: boolean } = {},
 ): Promise<LoadedHistoricalStrategyProductionPolicy | null> {
-  await ensureStrategyProductionPolicyHistoryTable(db)
+  if (!options.skipEnsure) await ensureStrategyProductionPolicyHistoryTable(db)
   const row = await db.prepare(STRATEGY_PRODUCTION_POLICY_POINT_IN_TIME_SQL)
     .bind(STRATEGY_PRODUCTION_FIREWALL_POLICY_ID, knowledgeCutoffDate)
     .first<StrategyProductionPolicyHistoryRow>()
@@ -770,8 +771,9 @@ export async function loadLegacyStrategyProductionWeightsBefore(
   db: D1Database,
   knowledgeCutoffDate: string,
   expectedStrategyIds: readonly string[],
+  options: { skipEnsure?: boolean } = {},
 ): Promise<LoadedLegacyStrategyProductionWeights | null> {
-  await ensureStrategyProductionPolicyHistoryTable(db)
+  if (!options.skipEnsure) await ensureStrategyProductionPolicyHistoryTable(db)
   const row = await db.prepare(STRATEGY_PRODUCTION_POLICY_POINT_IN_TIME_SQL)
     .bind(LEGACY_STRATEGY_PRODUCTION_FIREWALL_POLICY_ID, knowledgeCutoffDate)
     .first<StrategyProductionPolicyHistoryRow>()

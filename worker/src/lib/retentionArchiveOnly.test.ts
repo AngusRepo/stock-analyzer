@@ -6,6 +6,7 @@ import {
   isRetryableRetentionArchiveD1Error,
   retentionArchiveOnlyBinds,
   retentionArchiveOnlyPolicyConfig,
+  retentionR2PolicyConfig,
 } from './retentionArchiveOnly'
 
 assert.equal(RETENTION_ARCHIVE_ONLY_POLICY_IDS.length, 12)
@@ -70,4 +71,21 @@ for (const sourceId of ['stock_prices', 'chip_data', 'margin_data', 'technical_i
   assert.match(sql, new RegExp(`${sourceId}\\.date < min\\(\\?, \\(`))
   assert.deepEqual(retentionArchiveOnlyBinds(marketSource, '2025-07-01', cursor, 50), ['2025-07-01', '2025-04-01', '2025-04-01', '9', 50])
   assert.deepEqual(retentionArchiveOnlyBinds(marketSource, '2025-07-01', null, 50), ['2025-07-01', 50])
+}
+
+// Card #655 HC-15: research_runs_v1 keeps strategy_mining_runs archive-only (4 child FK tables deferred to #581)
+// while the other 5 research sources keep their deleteTable/deleteKeyColumn intact.
+{
+  const research = retentionR2PolicyConfig('research_runs_v1')
+  assert(research)
+  const mining = research.sources.find((s) => s.datasetId === 'strategy_mining_runs')
+  assert(mining, 'research_runs_v1 must include strategy_mining_runs')
+  assert.equal(mining.deleteTable, undefined, 'strategy_mining_runs must be archive-only (deleteTable undefined)')
+  assert.equal(mining.deleteKeyColumn, undefined, 'strategy_mining_runs must be archive-only (deleteKeyColumn undefined)')
+  const otherSources = research.sources.filter((s) => s.datasetId !== 'strategy_mining_runs')
+  assert.equal(otherSources.length, 5)
+  for (const s of otherSources) {
+    assert.equal(s.deleteTable, s.datasetId, `${s.datasetId} must retain deleteTable`)
+    assert.ok(s.deleteKeyColumn, `${s.datasetId} must retain deleteKeyColumn`)
+  }
 }

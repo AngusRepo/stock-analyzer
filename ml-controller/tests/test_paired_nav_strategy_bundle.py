@@ -139,23 +139,40 @@ def test_full_l3_to_three_heads_to_original_allocation_pair(prepared,monkeypatch
     identity={'schema_version':'paired-nav-formal-ml-baseline-v1',
         'artifact_id':selection['candidates'][0]['registry']['artifact_id'],
         **{k:artifact[k] for k in ('cohort_id','payload_checksum','base_artifact_set_checksum')}}
-    cfg={'fees':FEES,'position':{'maxPositions':5,'maxPctOfPortfolio':.25},
-        'ranking':{'enabled':True}}
+    from services.l4_opb_selection import POLICY_SCHEMA as POLICY_V2, OPB_SCHEMA as OPB_V2
+    baseline_id = baseline_model_identity(manifest)
     rows,policy,history=fixture()
-    model=deepcopy(policy['artifact']);model.pop('release');model['l3_identity']=identity
-    acceptance={'schema_version':'l4-paper-acceptance-v1','model_checksum':model['model_checksum'],
-        'l3_identity_checksum':digest(identity),'feature_schema':model['feature_schema'],
-        'checks':dict.fromkeys(ACCEPTANCE_CHECKS,True),'source_evidence_checksum':'c'*64,
-        'acceptance_mode':'paper_experiment','efficacy_status':'unproven',
-        'experiment_authorization':{'scope':'paper','approved':True,'source_reference':'synthetic-test-only',
-            'model_checksum':model['model_checksum']}}
-    policy={'scope':'paper','artifact':prepare_paper_release(model,acceptance,signal_date=day),
-        'constraints':initial_paper_constraints(cfg)}
-    policy['opb']=native_opb_policy(policy['constraints'])
-    policy['opb']['approved_policy_identity']=distribution_policy_identity(policy,identity)
+    v2_constraints = {
+        'risk_aversion': 2.0,
+        'alpha_strength': 1.0,
+        'turnover_penalty': 0.0,
+        'l2_penalty': 0.0,
+        'return_history_lookback_sessions': 252,
+        'cost_objective': 'entry_round_trip_v1',
+    }
+    def _v2_policy_for(l3_id):
+        m = deepcopy(policy['artifact']); m.pop('release'); m['l3_identity'] = deepcopy(l3_id)
+        acc = {'schema_version':'l4-paper-acceptance-v1','model_checksum':m['model_checksum'],
+            'l3_identity_checksum':digest(l3_id),'feature_schema':m['feature_schema'],
+            'checks':dict.fromkeys(ACCEPTANCE_CHECKS,True),'source_evidence_checksum':'c'*64,
+            'acceptance_mode':'paper_experiment','efficacy_status':'unproven',
+            'experiment_authorization':{'scope':'paper','approved':True,'source_reference':'synthetic-test-only',
+                'model_checksum':m['model_checksum']}}
+        p = {'policy_schema':POLICY_V2,'scope':'paper',
+            'artifact':prepare_paper_release(m,acc,signal_date=day),
+            'constraints':deepcopy(v2_constraints),
+            'opb':{'schema_version':OPB_V2,'enabled':False,'reward_window_observations':60,
+                'reward_half_life_observations':20,'arms':[{'id':'base'}]}}
+        p['opb']['approved_policy_identity']=distribution_policy_identity(p,l3_id)
+        return p
+    baseline_policy = _v2_policy_for(baseline_id)
+    candidate_policy = _v2_policy_for(identity)
+    cfg={'fees':FEES,'position':{'maxPositions':5},
+        'circuit':{'positionScales':{'highVol':.5,'severeHighVol':.5,'momentumZone':{'RED':.3,'YELLOW':.7}}},
+        'ranking':{'enabled':True},'l4Distribution':baseline_policy}
     bundle={'schema_version':SCHEMA,'comparison_unit':'complete_l3_l4_strategy','declared_signal_date':day,
-        'baseline_l3_identity':baseline_model_identity(manifest),'candidate_l3_identity':identity,
-        'baseline_trading_config':deepcopy(cfg),'candidate_trading_config':{**deepcopy(cfg),'l4Distribution':policy},
+        'baseline_l3_identity':baseline_id,'candidate_l3_identity':identity,
+        'baseline_trading_config':deepcopy(cfg),'candidate_trading_config':{**deepcopy(cfg),'l4Distribution':candidate_policy},
         'source_evidence_checksum':'c'*64,'production_effect':False}
     reseal(bundle)
     selection['candidates'][0]['strategy_bundle']=bundle
@@ -220,7 +237,7 @@ def test_full_l3_to_three_heads_to_original_allocation_pair(prepared,monkeypatch
             store=PrivatePaperStore(**state,inputs={})
             try:
                 config=json.loads(store.db.execute("SELECT value FROM _native_private_kv WHERE key='trading:config'").fetchone()[0])
-                assert ('l4Distribution' in config)==(arm=='candidate')
+                assert config['l4Distribution']['artifact']['l3_identity']==(identity if arm=='candidate' else baseline_id)
                 assert store.db.execute('SELECT cash FROM paper_accounts WHERE id=1').fetchone()[0]==1000000
                 if arm=='candidate':
                     frozen=json.loads(store.db.execute("SELECT value FROM _native_private_kv WHERE key='l4:private_allocation_inputs'").fetchone()[0])

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fixtureQuality, fixtureStoredRiskV2, verifiedFixture } from './riskProtocol.testSupport'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { buildCanonicalMarketRiskContext } from './marketRiskRuntime'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
@@ -27,7 +27,7 @@ const context = (extra: Record<string, unknown> = {}) => buildCanonicalMarketRis
   factorPacket: packet,
   breadth: { date: '2026-11-20', advance_ratio: 0.05, bull_alignment_pct: 20 },
   regimeState: regime,
-  policy: DEFAULT_RISK_CONFIG.portfolio,
+  policy: RISK_CONFIG_FIXTURE.portfolio,
   ...extra,
 }))
 const deps = { defaults: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 }, effectiveBuy: 0.6, effectiveSell: 0.65 }

@@ -59,6 +59,11 @@ def test_adaptive_params_expose_p8_governance_metadata():
         assert component in meta["adaptive_components"]
     assert "risk_config.position.maxSingleNamePct" in meta["immutable_risk_boundaries"]
     assert "position.maxPctOfPortfolio" not in meta["immutable_risk_boundaries"]
+    # board#676: these two named no KV path and no code.
+    assert not {"riskOverlay.hardGates", "paperExecution.impossibleFillGuard"} & set(meta["immutable_risk_boundaries"])
+    # S1 (PR #679 CR): lock CANONICAL_IMMUTABLE_RISK_BOUNDARIES to compute_adaptive_params literal list.
+    from services.adaptive import CANONICAL_IMMUTABLE_RISK_BOUNDARIES
+    assert list(CANONICAL_IMMUTABLE_RISK_BOUNDARIES) == list(meta["immutable_risk_boundaries"])
     assert "circuit" not in params
     assert "alphaFramework" not in params
     assert not {"position", "risk_config", "maxSingleNamePct", "maxPctOfPortfolio"} & set(params)

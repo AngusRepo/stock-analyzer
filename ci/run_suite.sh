@@ -57,6 +57,18 @@ case "$suite" in
     # Worker tests that drive controller Python skip in the worker suite (no pip deps there).
     # Shard 1 runs the ones pytest does not already spawn with its own fixture.
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
+    # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
+    if [ -d ../scripts/cloudsql/tests ]; then
+      mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
+      if [ "${#cs_files[@]}" -gt 0 ]; then
+        echo "== controller shard 1 cloudsql offline tests: ${#cs_files[@]} files"
+        PYTHONPATH="$(cd .. && pwd):$PWD" python -m pytest "${cs_files[@]}" \
+          -m "not live_pg and not local_wrangler" -q -p no:cacheprovider \
+          --timeout=120 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-cloudsql.xml" || true
+        python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-cloudsql.xml" cloudsql >> "$out" \
+          || fail "controller-1: cloudsql pytest produced no report"
+      fi
+    fi
     cd ../worker
     mapfile -t pyfiles < <(for f in $(grep -l 'NAV_TEST_PYTHON' src/lib/*.test.ts | sort); do
       grep -rqF "$(basename "$f")" ../ml-controller/tests || echo "$f"; done)

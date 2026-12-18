@@ -77,7 +77,7 @@ def test_canonical_owner_read_repairs_mirror_and_next_read_picks_up_backfill():
     risk=load_canonical_risk_payloads(payloads=original,held_payloads=[],signal_date=DAY,lookback=60,query=query)
     assert risk[0]['prices'][10]['adj_close']==before[0]['prices'][10]['adj_close']
     assert risk[0]['prices'][20]['adj_close'] is None
-    frozen=capture_allocator_return_history(payloads=original,held_payloads=[],canonical_risk_payloads=risk,signal_date=DAY)
+    frozen=capture_allocator_return_history(payloads=original,held_payloads=[],canonical_risk_payloads=risk,signal_date=DAY,lookback=252)
     assert replay_allocator_return_history(frozen,payloads=original,signal_date=DAY)==frozen['return_history']
     ready=True
     repaired=load_canonical_risk_payloads(payloads=original,held_payloads=[],signal_date=DAY,lookback=60,query=query)
@@ -85,7 +85,7 @@ def test_canonical_owner_read_repairs_mirror_and_next_read_picks_up_backfill():
     assert frozen['canonical_risk_payloads'][0]['prices'][20]['adj_close'] is None
     assert original[0]['prices'][10]['adj_close']==9999
     # A later backfill changes only the next decision, never sealed history.
-    after=capture_allocator_return_history(payloads=original,held_payloads=[],canonical_risk_payloads=repaired,signal_date=DAY)
+    after=capture_allocator_return_history(payloads=original,held_payloads=[],canonical_risk_payloads=repaired,signal_date=DAY,lookback=252)
     assert after['content_checksum']!=frozen['content_checksum']
 
 def test_unsupported_observed_pair_gets_conservative_loading():

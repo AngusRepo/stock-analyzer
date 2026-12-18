@@ -212,8 +212,8 @@ def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(
     assert config['steps'][0]['args'][-1] == 'context' and config['steps'][1]['args'][-1] == '/audit/probe.py'
     assert config['serviceAccount'].endswith('/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com')
     args = build.submit_args()
-    assert '--async' in args and '--gcs-source-staging-dir=gs://gen-lang-client-0602998820_cloudbuild/source' in args
-    assert '--region=asia-east2' in args
+    assert '--async' in args and f'--gcs-source-staging-dir=gs://{runtime_context.PROJECT}-cb-staging-ae1/source' in args
+    assert '--region=asia-east1' in args
 
 
 def test_production_build_keeps_the_native_identity_assertion():
@@ -235,6 +235,70 @@ def test_build_wait_polls_describe_until_a_terminal_status(tmp_path):
         build.wait(tmp_path, describe=lambda: {'status': 'FAILURE'}, sleep=lambda s: None)
     with pytest.raises(RuntimeError, match='build_wait_limit'):
         build.wait(tmp_path, describe=lambda: {'status': 'WORKING'}, sleep=lambda s: None)
+
+
+def test_build_region_parses_resource_name_and_falls_back_to_build_region(tmp_path, monkeypatch):
+    """In-flight builds started in another region still describe after BUILD_REGION changes."""
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.build_region({'id': 'b1', 'name': 'projects/test-proj/locations/asia-east2/builds/b1'}) == 'asia-east2'
+    assert build.build_region({'id': 'b2', 'name': 'projects/test-proj/locations/asia-east1/builds/b2'}) == 'asia-east1'
+    for fallback in ({'id': 'b3'}, {'id': 'b4', 'name': ''}, {'id': 'b5', 'name': 'projects/p/builds/b5'}, {'id': 'b6', 'name': None}):
+        assert build.build_region(fallback) == 'asia-east1'
+
+    calls = []
+
+    def fake_gc(*argv):
+        calls.append(argv)
+        return json.dumps({'status': 'SUCCESS'})
+
+    monkeypatch.setattr(runtime_context, 'gc', fake_gc)
+    hk_start = tmp_path / 'build-start.json'
+    hk_start.write_text(json.dumps({'id': 'hk-1', 'name': 'projects/test-proj/locations/asia-east2/builds/hk-1'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, hk_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'hk-1', '--region=asia-east2', '--format=json')
+
+    fallback_start = tmp_path / 'build-start-fallback.json'
+    fallback_start.write_text(json.dumps({'id': 'tw-1', 'name': 'unparseable'}), encoding='utf-8')
+    assert rollout.describe_pinned_build(fake_gc, fallback_start) == {'status': 'SUCCESS'}
+    assert calls[-1] == ('builds', 'describe', 'tw-1', '--region=asia-east1', '--format=json')
+    hk_start.write_text(json.dumps({'id': 'tw-2'}), encoding='utf-8')
+    (tmp_path / 'build-result.json').unlink()
+    assert build.wait(tmp_path, sleep=lambda s: None)['status'] == 'SUCCESS'
+    assert calls[-1] == ('builds', 'describe', 'tw-2', '--region=asia-east1', '--format=json')
+
+    import inspect
+    rollout_src = inspect.getsource(rollout.rollout)
+    assert 'describe_pinned_build(gc, build_start)' in rollout_src
+    assert "'builds', 'describe'" not in rollout_src
+
+
+def test_build_region_and_staging_have_a_single_owner():
+    """BUILD_REGION and STAGING are owned solely by tools/release/release_build.py."""
+    import deploy_gateway as dg
+    assert build.BUILD_REGION == 'asia-east1'
+    assert build.STAGING == f'gs://{runtime_context.PROJECT}-cb-staging-ae1/source'
+    assert dg.BUILD_REGION == build.BUILD_REGION and dg.STAGING == build.STAGING
+
+    scoped = sorted((ROOT / 'tools' / 'release').glob('*.py')) + [ROOT / 'tools' / 'deploy_gateway.py']
+    region_defs, staging_defs, staging_uses = [], [], []
+    for path in scoped:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding='utf-8')
+        assert 'asia-east2' not in text, f'stale build region literal in {rel}'
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r'^\s*BUILD_REGION\s*=', line):
+                region_defs.append((rel, lineno, line.strip()))
+            if re.match(r'^\s*STAGING\s*=', line):
+                staging_defs.append((rel, lineno, line.strip()))
+            if 'builds' in line and re.search(r'--region=asia-east\d', line):
+                raise AssertionError(f'hardcoded Cloud Build region in {rel}:{lineno}: {line.strip()}')
+            if 'STAGING' in line:
+                staging_uses.append((rel, lineno))
+    assert [(rel, src) for rel, _, src in region_defs] == [('tools/release/release_build.py', "BUILD_REGION = 'asia-east1'")]
+    assert len(staging_defs) == 1 and staging_defs[0][0] == 'tools/release/release_build.py'
+    assert {rel for rel, _ in staging_uses} == {'tools/release/release_build.py', 'tools/deploy_gateway.py'}
 
 
 def git(repo, *args):
@@ -564,6 +628,54 @@ def test_verify_refuses_a_rolled_back_or_incomplete_rollout(tmp_path):
         release.verify_release(tmp_path, publish=False)
     with pytest.raises(RuntimeError, match='receipt_sha_mismatch'):
         release.verify_release(tmp_path, publish=False, sha='b' * 40)
+
+
+def test_verify_release_stops_at_a_risk_config_that_needs_repair(tmp_path, monkeypatch):
+    """board#736 ③a (review F2): verify_release raises at the risk-config gate and goes no further: no Modal
+    provenance read, no verify.json. The ok control shows the same stubs reach the step after the gate."""
+    import types
+    import runtime_context
+    import verify_cloud_run_release as vcr
+    release_sha = 'c' * 40
+    for name, value in (('admission/admission-receipt.json', {'mode': 'reuse'}),
+                        ('build/deployment-build-packet.json', {'source_sha': release_sha, 'tree': 't', 'scheduler_sha256': 's'}),
+                        ('rollout/controller-release.json', {'status': 'verified', 'source_sha': release_sha, 'revision': 'r', 'image': 'i'}),
+                        ('rollout/modal-release.json', {'provenance': {'source_sha': release_sha}}),
+                        ('rollout/bootstrap-verification.json', {'status': 'PASS'})):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(json.dumps(value))
+    service = {'spec': {'template': {'spec': {'containers': [{'image': 'i'}]}}}, 'status': {'url': 'https://ctl'}}
+    steps = []
+    monkeypatch.setenv('ML_CONTROLLER_SECRET', 'x')
+    monkeypatch.setattr(runtime_context, 'load_environment', lambda: {'url': 'https://ctl'})
+    monkeypatch.setattr(runtime_context, 'gc', lambda *args: json.dumps(service))
+    monkeypatch.setattr(runtime_context, 'request', lambda url, **_: {'http_status': 200, 'body': {}})
+    for name in ('verify_traffic', 'verify_health', 'verify_paper_runtime'):
+        monkeypatch.setattr(vcr, name, lambda *args, _n=name: steps.append(_n))
+    risk_config = {}
+    def worker(path, **_):
+        steps.append(path)
+        return {'http_status': 200, 'body': risk_config}
+    monkeypatch.setattr(runtime_context, 'worker', worker)
+    def remote():
+        steps.append('modal_provenance')
+        return {'source_sha': 'other'}
+    fake_modal = types.SimpleNamespace(Function=types.SimpleNamespace(
+        from_name=lambda *args: types.SimpleNamespace(remote=remote)))
+    monkeypatch.setitem(sys.modules, 'modal', fake_modal)
+    ok = {'key': 'trading:risk_config', 'exists': True, 'source': 'kv', 'complete': True, 'needsRepair': False, 'repairReasons': []}
+    for payload in ({**ok, 'needsRepair': True, 'repairReasons': ['missing_portfolio.factorPacketPolicy']},
+                    {**ok, 'source': 'error', 'exists': False}):
+        risk_config.clear(); risk_config.update(payload); steps.clear()
+        with pytest.raises(ValueError, match='risk_config_needs_repair'):
+            release.verify_release(tmp_path, publish=False)
+        assert steps == ['verify_traffic', 'verify_health', 'verify_paper_runtime', '/api/admin/risk-config'], steps
+        assert not (tmp_path / 'verify/verify.json').exists()
+    # Control: a clean risk config continues to the Modal provenance read (and fails there on the stub).
+    risk_config.clear(); risk_config.update(ok); steps.clear()
+    with pytest.raises(RuntimeError, match='modal_source_mismatch'):
+        release.verify_release(tmp_path, publish=False)
+    assert steps[-2:] == ['/api/admin/risk-config', 'modal_provenance']
 
 
 def test_receipts_are_rehashed_against_the_current_json_digests(monkeypatch):
@@ -1496,7 +1608,7 @@ def test_every_release_health_read_goes_through_the_bounded_retry():
     rollout_tree, rollout_parents, rollout_calls = check_health_calls(rollout.rollout, {'read_health'})
     assert rollout_calls == 5
     _, _, verify_calls = check_health_calls(release.verify_release, {'require_200'})
-    assert verify_calls == 1
+    assert verify_calls == 2    # controller /health + Worker /api/admin/risk-config (board#736)
 
     # read_health saves health-reads.json in a finally block so transport errors still leave records.
     read_health_fn = next(n for n in ast.walk(rollout_tree) if isinstance(n, ast.FunctionDef) and n.name == 'read_health')
@@ -1598,17 +1710,37 @@ def _dep_manifest(live_req: bytes, live_con: bytes, commit_req: bytes, commit_co
     return json.dumps(payload, indent=2).encode('utf-8')
 
 
-def test_committed_initial_dependency_release_manifest_is_inert():
+def test_committed_dependency_release_manifest_is_valid_and_inert_without_changes():
     manifest_path = ROOT / build.DEPENDENCY_MANIFEST_PATH
-    data = json.loads(manifest_path.read_text(encoding='utf-8'))
-    assert data == {
-        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
-        'authorization': None,
-        'base': {'requirements_sha256': None, 'constraints_sha256': None},
-        'target': {'requirements_sha256': None, 'constraints_sha256': None},
-        'changes': {},
-        'advisories': [],
-    }
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    assert data.get('schema_version') == build.DEPENDENCY_MANIFEST_SCHEMA
+    assert isinstance(data.get('base'), dict) and set(data['base']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('target'), dict) and set(data['target']) == {'requirements_sha256', 'constraints_sha256'}
+    assert isinstance(data.get('changes'), dict)
+    assert isinstance(data.get('advisories'), list)
+
+    commit_req = (ROOT / 'ml-controller/requirements.txt').read_bytes()
+    commit_con = (ROOT / 'ml-controller/constraints.txt').read_bytes()
+    digest = 'sha256:' + '9' * 64
+    today = '2026-12-14'
+    # Rule 2: regardless of authorization state, unchanged live==commit stays inert (returns None).
+    assert build.dependency_release_check(commit_req, commit_con, commit_req, commit_con, raw, digest, today) is None
+
+    auth = data.get('authorization')
+    if auth is not None:
+        assert isinstance(auth, str) and build.DEPENDENCY_AUTH_RE.fullmatch(auth)
+        assert data['target'] == {
+            'requirements_sha256': build.sha(commit_req),
+            'constraints_sha256': build.sha(commit_con),
+        }
+        req_pins = build.parse_pinned_packages(commit_req, strict=False)
+        con_pins = build.parse_pinned_packages(commit_con, strict=True)
+        for pkg, ver in req_pins.items():
+            assert con_pins.get(pkg) == ver
+        # An authorized manifest bound to a specific base rejects any different live base.
+        with pytest.raises(RuntimeError, match='dependency_release_base_is_not_live'):
+            build.dependency_release_check(b'fastapi==0.0.1\n', b'fastapi==0.0.1\n', commit_req, commit_con, raw, digest, today)
 
 
 def test_dependency_release_check_matrix():

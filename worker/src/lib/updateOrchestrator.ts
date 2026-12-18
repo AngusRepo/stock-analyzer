@@ -11,6 +11,7 @@ import {
   markIndicatorFinalizeStageStarted,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
+  normalizeIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
   readIndicatorFinalizeProgress,
   stageAfter,
@@ -24,7 +25,24 @@ import { indicatorQueueDurationMs } from './indicatorQueueTiming'
 import { prepareIndicatorRegime } from './indicatorRegimePrerequisite'
 import { materializeIndicatorSessions } from './indicatorSessionPrerequisite'
 import { brokerDailyReadiness } from './finLabBrokerReadiness'
-import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, active8OofContinuationDelay } from './active8OofContinuationPolicy'
+import {
+  ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
+  active8OofColabContinuationDelay,
+  active8OofContinuationDelay,
+} from './active8OofContinuationPolicy'
+import {
+  ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
+  evaluateColabContinuationBudget,
+  formatColabPreAuthReminderMessage,
+  formatColabPreAuthTimeoutMessage,
+  isActive8OofColabFailClosedError,
+  isColabProducerSelection,
+  latestAuthorizedAtWithNow,
+  parseAuthorizedAtIsoUtc,
+  parseOptionalActive8OofProducer,
+  parseTicketProducerMetadata,
+  type Active8OofProducer,
+} from './active8OofProducerPolicy'
 import type { Bindings, UpdateQueueMsg } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadActiveCoreStockIdentities, loadCoreStockIdentitiesBySymbols } from './stockIdentityMarketBridge'
@@ -65,6 +83,7 @@ import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCo
 import { writeSystemLog } from './notify'
 import {
   claimOperatorAlertKeys,
+  operatorAlertDelivered,
   recordOperatorAlertNotSent,
   recordOperatorAlertResult,
   sendOperatorAlertBestEffort,
@@ -146,6 +165,34 @@ export function planActive8OofContinuationCollisionRetry(
   return {
     attempt: currentAttempt + 1,
     delaySeconds: active8OofContinuationDelay(currentAttempt + 1),
+  }
+}
+
+export function planActive8OofColabContinuationCollisionRetry(
+  summary: string,
+  currentAttempt: number,
+  authorizedAt: string | null | undefined,
+  nowMs?: number,
+  acceptedAt?: string | null | undefined,
+): { attempt: number; delaySeconds: number } | null {
+  const normalized = String(summary ?? '').trim()
+  if (
+    !normalized.includes('active8_oof_lifecycle status=pending')
+    || !normalized.includes('reason=materialization_job_active')
+  ) {
+    return null
+  }
+  if (!Number.isInteger(currentAttempt) || currentAttempt < 1) {
+    throw new Error(`active8_oof_colab_attempt_invalid:${currentAttempt}`)
+  }
+  const nextAttempt = currentAttempt + 1
+  const budget = evaluateColabContinuationBudget({ authorizedAt, acceptedAt, nowMs, attempt: nextAttempt })
+  if (!budget.allowed) {
+    throw new Error(budget.reason)
+  }
+  return {
+    attempt: nextAttempt,
+    delaySeconds: active8OofColabContinuationDelay(nextAttempt),
   }
 }
 
@@ -1249,6 +1296,146 @@ async function scheduleSourceReadinessRetry(
   }, { delaySeconds: SOURCE_READINESS_RETRY_DELAY_SECONDS } as any)
 }
 
+// #38 PR-A r4 N1: Explicit empty array for chip_diversity instructs FinLab remote backfill
+// (`spec_keys_for_scope`) to refetch ALL chip_diversity fields (preserving margin/short/lending/
+// buy/sell/broker columns in canonical_chip_daily instead of overwriting them with NULL), while
+// preventing fallback to env FINLAB_DAILY_*_KEY_SCOPE_JSON and skipping all other lanes.
+const CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON = JSON.stringify({
+  chip_diversity: [],
+})
+
+/**
+ * #38 PR-A F1 + r4 N1: Refetch the full `chip_diversity` lane via `runFinLabV4Backfill`
+ * with `reuseSuccessfulArtifacts: false` and `continueEveningChain: false`.
+ * Note (S-d): `dailySourceRefresh: true` with `continueEveningChain: false` runs Modal in non-daily
+ * mode (does not touch composition or chip_pit). Never calls `runDailyUpdate`, never touches
+ * `finlab_market` stage (`rearmFinLabMarketCompletion`), and never triggers `runQueueUpdate`.
+ */
+export async function dispatchChipReconcileFinLabRefetch(
+  env: Bindings,
+  twDate: string,
+): Promise<string> {
+  const runId = `chip-reconcile-${twDate}-${Date.now()}`
+  return String(await runFinLabV4Backfill(env, twDate, true, {
+    continueEveningChain: false,
+    dailySourceRefresh: true,
+    lanes: 'chip_diversity',
+    canonicalDatasets: 'canonical_chip_daily',
+    keyScopeJson: CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON,
+    reuseSuccessfulArtifacts: false,
+    canonicalKeepExistingWhenNull: 'canonical_chip_daily',
+    postWritebacks: false,
+    runId,
+  }))
+}
+
+export interface ChipReconcileRetryHandlerDeps {
+  refetchFinLab?: (env: Bindings, date: string) => Promise<string>
+  syncCanonical?: (env: Bindings, date: string) => Promise<unknown>
+  reconcile?: (
+    env: Bindings,
+    date: string,
+    deps: { isBackgroundRetry: true; retryAttempt: number },
+  ) => Promise<{ status: string; summary: string }>
+}
+
+/**
+ * #38 Wei AQ Q1(b) + CR r2 F1/S3 + r3 N2: Background 10/20/40m institutional chip reconcile retry.
+ * Because Modal FinLab backfill is asynchronous, each retry first syncs canonical -> reconciles
+ * (verifying any refetch dispatched on the previous retry), and ONLY dispatches a new chip-lane
+ * FinLab refetch when the outcome is still `retrying` (a subsequent retry will verify it; final
+ * attempt never dispatches an unverified refetch). Never throws into Queue redelivery.
+ */
+export async function handleChipReconcileRetryMessage(
+  env: Bindings,
+  msg: Pick<UpdateQueueMsg, 'triggerTime' | 'attempt' | 'reconcileReason'>,
+  deps: ChipReconcileRetryHandlerDeps = {},
+): Promise<{ status: string; summary: string; refetched: boolean }> {
+  const triggerTime = String(msg.triggerTime ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
+    console.warn(`[Queue] Invalid chip_reconcile_retry date ${triggerTime}, skipping.`)
+    return { status: 'skipped_invalid_date', summary: `invalid_date:${triggerTime}`, refetched: false }
+  }
+  const attempt = Math.max(1, Math.floor(Number(msg.attempt) || 1))
+  const reason = msg.reconcileReason === 'official_unavailable' ? 'official_unavailable' : 'canonical_mismatch'
+  const refetchFinLab = deps.refetchFinLab ?? dispatchChipReconcileFinLabRefetch
+  const syncCanonical = deps.syncCanonical ?? ((e, d) => syncLegacyMarketDataFromFinLabCanonical(e, d))
+  let refetched = false
+
+  if (reason === 'canonical_mismatch') {
+    try {
+      await syncCanonical(env, triggerTime)
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      console.warn(`[Queue] chip_reconcile_retry canonical mirror sync skipped for ${triggerTime} (attempt=${attempt}): ${errMsg}`)
+    }
+  }
+
+  const runReconcile = deps.reconcile ?? (async (e, d, opts) => {
+    const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+    return reconcileDailyInstitutionalChips(e, d, opts)
+  })
+  try {
+    const outcome = await runReconcile(env, triggerTime, { isBackgroundRetry: true, retryAttempt: attempt })
+    // N2: dispatch async chip-lane FinLab refetch ONLY when still `retrying` (next retry verifies it;
+    // final attempt transitions to `ok` or `partial_excluded` and must NOT dispatch an unverified refetch).
+    if (reason === 'canonical_mismatch' && outcome.status === 'retrying') {
+      try {
+        const refetchSummary = await refetchFinLab(env, triggerTime)
+        refetched = String(refetchSummary ?? '').startsWith('triggered')
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        console.warn(`[Queue] chip_reconcile_retry chip-lane FinLab refetch failed for ${triggerTime} (attempt=${attempt}; next retry will verify): ${errMsg}`)
+      }
+    }
+    return { status: outcome.status, summary: outcome.summary, refetched }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err)
+    console.warn(`[Queue] chip_reconcile_retry reconcile failed for ${triggerTime} (attempt=${attempt}); acknowledged without redelivery:`, errMsg)
+    try {
+      const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+      await recordChipReconcileUnhandledFailure(env, triggerTime, `bg_retry_attempt_${attempt}:${errMsg}`, {
+        isBackgroundRetry: true,
+        retryAttempt: attempt,
+      })
+    } catch (recErr) {
+      console.warn(`[Queue] chip_reconcile_retry failed to record unhandled failure:`, recErr)
+    }
+    return { status: 'unreconciled', summary: `chip_reconcile=bg_retry_error err=${errMsg}`, refetched }
+  }
+}
+
+export async function runChipReconcileIsolatedForBulkFetch(
+  env: Bindings,
+  twDate: string,
+  deps: {
+    reconcile?: (env: Bindings, date: string) => Promise<{ proceed: boolean; summary: string }>
+    recordFailure?: (env: Bindings, date: string, message: string) => Promise<void>
+  } = {},
+): Promise<{ proceed: boolean; summary: string }> {
+  try {
+    const reconcileFn = deps.reconcile ?? (async (e, d) => {
+      const { reconcileDailyInstitutionalChips } = await import('./chipInstitutionalReconcile')
+      return reconcileDailyInstitutionalChips(e, d)
+    })
+    const reconcile = await reconcileFn(env, twDate)
+    return { proceed: reconcile.proceed, summary: reconcile.summary }
+  } catch (reconcileErr) {
+    const reconcileMessage = reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+    console.warn(`[Cron] chip reconcile failed for ${twDate}; marking unreconciled and proceeding:`, reconcileMessage)
+    try {
+      const recordFailure = deps.recordFailure ?? (async (e, d, msg) => {
+        const { recordChipReconcileUnhandledFailure } = await import('./chipInstitutionalReconcile')
+        await recordChipReconcileUnhandledFailure(e, d, msg)
+      })
+      await recordFailure(env, twDate, reconcileMessage)
+    } catch (recordErr) {
+      console.warn(`[Cron] failed to persist chip reconcile error for ${twDate}:`, recordErr)
+    }
+    return { proceed: true, summary: `chip_reconcile=unreconciled_error err=${reconcileMessage}` }
+  }
+}
+
 type ProcessUpdateBatchDeps = {
   runMarketScreener: (env: Bindings, runDate?: string) => Promise<any>
   runMarketScreenerAsync?: (
@@ -1684,8 +1871,14 @@ export async function runBulkFetch(env: Bindings, force = false, runDate?: strin
     finlabMirrorSummary = mirror.summary
     if (supplementalMode !== 'always') {
       const ready = await assertMarketDataReady(env, twDate, { requireIndicators: false, requireMargin: true })
+      // N3: isolate institutional chip reconcile in its own try/catch so a reconcile error NEVER falls
+      // into the TWSE/TPEX supplemental fetch fallback below.
+      const reconcile = await runChipReconcileIsolatedForBulkFetch(env, twDate)
+      if (!reconcile.proceed) {
+        return `source waiting; ${reconcile.summary}; ${ready.summary}; ${mirror.summary}`
+      }
       await env.KV.put(lockKey, '1', { expirationTtl: 86400 })
-      return `${ready.summary}; ${mirror.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
+      return `${ready.summary}; ${mirror.summary}; ${reconcile.summary}; TWSE/TPEX supplemental bulk fetch skipped; source_role=${mirror.sourceRole}; supplemental_mode=${supplementalMode}`
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
@@ -2000,7 +2193,7 @@ export type MatureEvidenceRefreshOptions = {
   phaseTimes?: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>
 }
 
-/** One success-entry detail per phase, e.g. `phase=marginal_edge started_at=… finished_at=… wall_ms=…`. */
+/** One success-entry detail per phase, e.g. `phase=reward_ledger started_at=… finished_at=… wall_ms=…`. */
 export function matureEvidencePhaseTimeDetails(
   phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>,
 ): string[] {
@@ -2060,11 +2253,6 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         const canonicalRunIds = await runIds()
         const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
         finished[next] = `labels=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows}`
-      } else if (next === 'marginal_edge') {
-        const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
-        const canonicalRunIds = await runIds()
-        const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
-        finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
       } else {
         const { refreshStrategyRewardLedger, STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE } = await import('./strategyLearning')
         const canonicalRunIds = await runIds()
@@ -2863,6 +3051,9 @@ async function continueAfterFinLabBackfillWork(
     const message = e instanceof Error ? e.message : String(e)
     return waitForOfficialSourceOrCutoff(env, twDate, message,
       `source waiting; queued same-day market data retry for ${twDate}; ${message}`)
+  }
+  if (bulkSummary.startsWith('source waiting;')) {
+    return bulkSummary
   }
   const readiness = await checkEveningChainSourceReadiness(env, twDate)
   if (!readiness.ok) {
@@ -4063,26 +4254,161 @@ export async function processUpdateBatch(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
       throw new Error(`active8_oof_continuation_date_invalid:${runDate}`)
     }
-    if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {
-      throw new Error(`active8_oof_continuation_exhausted:${cadence}:${runDate}:${attempt}`)
-    }
     const schedulerTicketId = String(msg.schedulerTicketId ?? '').trim()
     const schedulerRunId = String(msg.schedulerRunId ?? '').trim()
     if (Boolean(schedulerTicketId) !== Boolean(schedulerRunId)) {
       throw new Error('active8_oof_continuation_scheduler_identity_incomplete')
     }
+    const settleColabTerminalError = async (reason: string): Promise<void> => {
+      if (!schedulerTicketId) throw new Error(reason)
+      const { updateSchedulerExecutionTicket } = await import('./schedulerExecutionTickets')
+      await updateSchedulerExecutionTicket(databaseForDataDomain(env, 'ops'), {
+        ticketId: schedulerTicketId,
+        runId: schedulerRunId,
+        status: 'error',
+        authority: 'durable_queue',
+        summary: reason,
+        error: reason,
+      })
+      await logSchedulerResult(env.KV, `active8-oof-${cadence}`, {
+        status: 'error', summary: reason, error: reason, duration_ms: 0,
+        run_id: schedulerRunId, run_date: runDate,
+      })
+    }
+    let owner: { ticket_id: string; status: string; metadata_json?: string | null; accepted_at?: string | null } | null = null
     if (schedulerTicketId) {
       // Validate ownership before creating external work. Settlement after
       // dispatch is too late, and pending/spawned results do not settle here.
-      const owner = await databaseForDataDomain(env, 'ops').prepare(`
-        SELECT ticket_id, status FROM scheduler_execution_tickets_v1
+      owner = await databaseForDataDomain(env, 'ops').prepare(`
+        SELECT ticket_id, status, metadata_json, accepted_at FROM scheduler_execution_tickets_v1
          WHERE ticket_id=? AND run_id=? AND business_date=? AND task=?
          LIMIT 1
-      `).bind(schedulerTicketId, schedulerRunId, runDate, `active8-oof-${cadence}`).first<{ ticket_id: string; status: string }>()
+      `).bind(schedulerTicketId, schedulerRunId, runDate, `active8-oof-${cadence}`)
+        .first<{ ticket_id: string; status: string; metadata_json?: string | null; accepted_at?: string | null }>()
       if (!owner) throw new Error('active8_oof_continuation_scheduler_identity_mismatch')
       // Delayed collision retries may arrive after this exact job callback finished.
       // A completed ticket must never dispatch the same durable work again.
       if (['success', 'error', 'blocked', 'skipped'].includes(owner.status)) return
+    }
+    let effectiveOofProducer: Active8OofProducer | undefined
+    let effectiveFullFitProducer: Active8OofProducer | undefined
+    let effectiveAuthorizedAt: string | null = null
+    let ticketLastAuthReminderAt: string | null = null
+    let isColabCohort = false
+    const nowMs = Date.now()
+    try {
+      const ticketMeta = parseTicketProducerMetadata(owner?.metadata_json, { nowMs })
+      ticketLastAuthReminderAt = ticketMeta.lastAuthReminderAt
+      const msgOofProducer = parseOptionalActive8OofProducer(msg.oofProducer, 'oofProducer')
+      const msgFullFitProducer = parseOptionalActive8OofProducer(msg.fullFitProducer, 'fullFitProducer')
+      const msgAuthorizedAt = parseAuthorizedAtIsoUtc(msg.oofAuthorizedAt, 'oofAuthorizedAt', { nowMs })
+      const ticketIsColab = isColabProducerSelection(ticketMeta)
+      const msgIsColab = isColabProducerSelection({
+        oofProducer: msgOofProducer,
+        fullFitProducer: msgFullFitProducer,
+      })
+      const hasAuthSignal = Boolean(ticketMeta.authorizedAt || msgAuthorizedAt)
+      isColabCohort = ticketIsColab || msgIsColab || hasAuthSignal
+      if (isColabCohort && cadence !== 'monthly') {
+        throw new Error(`active8_oof_producer_colab_requires_monthly:${cadence}`)
+      }
+      if (ticketMeta.oofProducer && msgOofProducer && ticketMeta.oofProducer !== msgOofProducer) {
+        throw new Error(`active8_oof_producer_mismatch:oof_producer:expected=${ticketMeta.oofProducer}:actual=${msgOofProducer}`)
+      }
+      if (ticketMeta.fullFitProducer && msgFullFitProducer && ticketMeta.fullFitProducer !== msgFullFitProducer) {
+        throw new Error(`active8_oof_producer_mismatch:full_fit_producer:expected=${ticketMeta.fullFitProducer}:actual=${msgFullFitProducer}`)
+      }
+      if (ticketIsColab) {
+        if (ticketMeta.oofProducer === 'colab' && msgOofProducer === undefined) {
+          throw new Error('active8_oof_producer_missing:queue_oof_producer')
+        }
+        if (ticketMeta.fullFitProducer === 'colab' && msgFullFitProducer === undefined) {
+          throw new Error('active8_oof_producer_missing:queue_full_fit_producer')
+        }
+      }
+      if (owner && !ticketIsColab && msgIsColab && !ticketMeta.oofProducer && !ticketMeta.fullFitProducer) {
+        throw new Error('active8_oof_producer_mismatch:ticket_expected=modal:actual=colab')
+      }
+      if (hasAuthSignal && !ticketIsColab && !msgIsColab) {
+        throw new Error('active8_oof_producer_missing:colab_continuation')
+      }
+      effectiveOofProducer = msgOofProducer ?? ticketMeta.oofProducer
+      effectiveFullFitProducer = msgFullFitProducer ?? ticketMeta.fullFitProducer
+      effectiveAuthorizedAt = latestAuthorizedAtWithNow(
+        [ticketMeta.authorizedAt, msgAuthorizedAt],
+        nowMs,
+      )
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (!isActive8OofColabFailClosedError(reason)) throw error
+      await settleColabTerminalError(reason)
+      return
+    }
+    if (isColabCohort) {
+      const colabBudget = evaluateColabContinuationBudget({
+        authorizedAt: effectiveAuthorizedAt,
+        acceptedAt: owner?.accepted_at,
+        lastAuthReminderAt: ticketLastAuthReminderAt,
+        nowMs,
+        attempt,
+      })
+      if (!colabBudget.allowed) {
+        await settleColabTerminalError(colabBudget.reason)
+        if (colabBudget.preAuthTimedOut && colabBudget.acceptedAt && colabBudget.elapsedMs !== null) {
+          await sendOperatorAlertBestEffort(
+            env,
+            'active8-colab-auth-timeout',
+            formatColabPreAuthTimeoutMessage({
+              cohortId: expectedCohortId,
+              ticketId: schedulerTicketId,
+              runDate,
+              acceptedAt: colabBudget.acceptedAt,
+              elapsedMs: colabBudget.elapsedMs,
+            }),
+          )
+        }
+        return
+      }
+      if (
+        colabBudget.preAuthReminderDue
+        && colabBudget.acceptedAt
+        && colabBudget.elapsedMs !== null
+        && colabBudget.remainingMs !== null
+      ) {
+        const reminderResult = await sendOperatorAlertBestEffort(
+          env,
+          'active8-colab-auth-reminder',
+          formatColabPreAuthReminderMessage({
+            cohortId: expectedCohortId,
+            ticketId: schedulerTicketId,
+            runDate,
+            acceptedAt: colabBudget.acceptedAt,
+            elapsedMs: colabBudget.elapsedMs,
+            remainingMs: colabBudget.remainingMs,
+          }),
+        )
+        if (
+          (operatorAlertDelivered(reminderResult) || reminderResult === 'not_sent:no_channel_configured')
+          && schedulerTicketId
+          && schedulerRunId
+        ) {
+          try {
+            await databaseForDataDomain(env, 'ops').prepare(`
+              UPDATE scheduler_execution_tickets_v1
+                 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)
+               WHERE ticket_id=? AND run_id=?
+            `).bind(new Date(nowMs).toISOString(), schedulerTicketId, schedulerRunId).run()
+          } catch (reminderPersistError) {
+            console.warn('[active8-colab] failed to persist last_auth_reminder_at in queue consumer (best-effort, continuing)', {
+              ticketId: schedulerTicketId,
+              runId: schedulerRunId,
+              error: reminderPersistError instanceof Error ? reminderPersistError.message : String(reminderPersistError),
+            })
+          }
+        }
+      }
+    } else if (!Number.isInteger(attempt) || attempt < 1 || attempt > ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS) {
+      throw new Error(`active8_oof_continuation_exhausted:${cadence}:${runDate}:${attempt}`)
     }
     const { runActive8OofLifecycle } = await import('./controllerWorkflows')
     let summary: string
@@ -4093,9 +4419,16 @@ export async function processUpdateBatch(
         continuationOnly: Boolean(expectedCohortId),
         schedulerTicketId: msg.schedulerTicketId,
         schedulerRunId: msg.schedulerRunId,
+        ...(effectiveOofProducer ? { oofProducer: effectiveOofProducer } : {}),
+        ...(effectiveFullFitProducer ? { fullFitProducer: effectiveFullFitProducer } : {}),
+        ...(effectiveAuthorizedAt ? { externalAuthorizedAt: effectiveAuthorizedAt } : {}),
       })
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
+      if (isActive8OofColabFailClosedError(reason)) {
+        await settleColabTerminalError(reason)
+        return
+      }
       if (!schedulerTicketId || !reason.startsWith('active8_daily_blocked:')) throw error
       // Missing premarket evidence is terminal for this delivery. Settle the
       // exact owner before acknowledging; infrastructure failures still retry.
@@ -4125,7 +4458,38 @@ export async function processUpdateBatch(
         summary,
       })
     }
-    const collisionRetry = planActive8OofContinuationCollisionRetry(summary, attempt)
+    let collisionRetry: { attempt: number; delaySeconds: number } | null
+    if (isColabCohort) {
+      try {
+        collisionRetry = planActive8OofColabContinuationCollisionRetry(
+          summary,
+          attempt,
+          effectiveAuthorizedAt,
+          Date.now(),
+          owner?.accepted_at,
+        )
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        if (!isActive8OofColabFailClosedError(reason)) throw error
+        await settleColabTerminalError(reason)
+        if (reason.startsWith('active8_oof_colab_pre_auth_timeout_7d:') && owner?.accepted_at) {
+          await sendOperatorAlertBestEffort(
+            env,
+            'active8-colab-auth-timeout',
+            formatColabPreAuthTimeoutMessage({
+              cohortId: expectedCohortId,
+              ticketId: schedulerTicketId,
+              runDate,
+              acceptedAt: owner.accepted_at,
+              elapsedMs: ACTIVE8_OOF_COLAB_PRE_AUTH_CAP_MS,
+            }),
+          )
+        }
+        return
+      }
+    } else {
+      collisionRetry = planActive8OofContinuationCollisionRetry(summary, attempt)
+    }
     if (collisionRetry) {
       await env.UPDATE_QUEUE.send({
         ...msg,
@@ -4133,14 +4497,21 @@ export async function processUpdateBatch(
         oofCadence: cadence,
         oofExpectedCohortId: expectedCohortId,
         oofContinuationAttempt: collisionRetry.attempt,
+        ...(effectiveOofProducer ? { oofProducer: effectiveOofProducer } : {}),
+        ...(effectiveFullFitProducer ? { fullFitProducer: effectiveFullFitProducer } : {}),
+        ...(effectiveAuthorizedAt ? { oofAuthorizedAt: effectiveAuthorizedAt } : {}),
       }, { delaySeconds: collisionRetry.delaySeconds })
       await logSchedulerResult(env.KV, `active8-oof-${cadence}`, {
         status: 'running',
         summary: [
           'active8_oof_continuation_dispatch_collision',
           `cohort=${expectedCohortId}`,
-          `attempt=${collisionRetry.attempt}/${ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS}`,
+          isColabCohort
+            ? `attempt=${collisionRetry.attempt}/colab-36h-post-auth`
+            : `attempt=${collisionRetry.attempt}/${ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS}`,
           `delay_seconds=${collisionRetry.delaySeconds}`,
+          ...(effectiveOofProducer ? [`oof_producer=${effectiveOofProducer}`] : []),
+          ...(effectiveFullFitProducer ? [`full_fit_producer=${effectiveFullFitProducer}`] : []),
         ].join(' '),
         duration_ms: 0,
         run_id: msg.runId,
@@ -4199,6 +4570,46 @@ export async function processUpdateBatch(
     })
     if (report.successfulDates !== 1 || report.blockedDates !== 0) {
       throw new Error(`strategy_evidence_rebuild_incomplete:${signalDate}:${JSON.stringify(report)}`)
+    }
+    return
+  }
+
+  if (msg.type === 'strategy_neutral_relabel') {
+    const signalDate = String(msg.triggerTime ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) {
+      throw new Error(`strategy_neutral_relabel_date_invalid:${signalDate}`)
+    }
+    const mode = msg.neutralRelabelMode === 'restore' ? 'restore' : 'relabel'
+    const {
+      isDeterministicNeutralRelabelAbort,
+      runStrategyNeutralRelabelForDate,
+      runStrategyNeutralRestoreForDate,
+    } = await import('./strategyNeutralRelabel')
+    const report = mode === 'restore'
+      ? await runStrategyNeutralRestoreForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+          restoreR2Key: msg.neutralRelabelRestoreR2Key,
+        })
+      : await runStrategyNeutralRelabelForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+        })
+    if (!report.ok || report.aborted) {
+      if (isDeterministicNeutralRelabelAbort(report.abort_reason)) {
+        console.error(JSON.stringify({
+          event: 'strategy_neutral_relabel_deterministic_abort',
+          mode,
+          signal_date: signalDate,
+          run_id: msg.runId ?? null,
+          abort_reason: report.abort_reason,
+          aborted: report.aborted,
+        }))
+        return
+      }
+      throw new Error(`strategy_neutral_relabel_failed:${mode}:${signalDate}:${report.abort_reason ?? 'unknown'}`)
     }
     return
   }
@@ -5411,6 +5822,15 @@ export async function processUpdateBatch(
         return
       }
       const bulkSummary = await runBulkFetch(env, false, triggerTime)
+      if (bulkSummary.startsWith('source waiting;')) {
+        await logSchedulerResult(env.KV, 'evening-chain', {
+          status: 'running',
+          summary: `source retry still waiting for ${triggerTime}; ${bulkSummary}`,
+          duration_ms: 0,
+          run_date: triggerTime,
+        })
+        return
+      }
       await runQueueUpdate(env, triggerTime, false)
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'running',
@@ -5428,6 +5848,11 @@ export async function processUpdateBatch(
       }
       await scheduleSourceReadinessRetry(env, triggerTime, attempt, message)
     }
+    return
+  }
+
+  if (msg.type === 'chip_reconcile_retry') {
+    await handleChipReconcileRetryMessage(env, msg)
     return
   }
 
@@ -5464,8 +5889,9 @@ export async function processUpdateBatch(
 
     if (doneCount >= shardCount) {
       const carried = parseIndicatorFinalizeProgress(msg.finalizeProgress)
-      const hop = isIndicatorFinalizeStage(msg.finalizeStage) && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
-        ? { stage: msg.finalizeStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
+      const hopStage = normalizeIndicatorFinalizeStage(msg.finalizeStage)
+      const hop = hopStage && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
+        ? { stage: hopStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
         : null
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt, hop, carried)
       return

@@ -113,6 +113,9 @@ test('verifier 回報的變體：盤勢未切換不誤報、dry run 出錯標題
   const storage = schedulerSummaryZh('storage-capacity-report', fixture.jobs.find((job) => job.id === 'storage-capacity-report')!.summary)!
   assert.ok(storage.includes('market 71.9% 已超過 65% 警戒線'), storage)
   assert.equal(schedulerSummaryZh('strategy-learning-mature-evidence', 'mature_recovery=mature_signal_date=none inspected_dates=0 gaps_before=0 targeted=none projection_runs=0 labels_persisted=0 gaps_after=0 blocked=none labels=0 pending=0 unavailable=0')!.includes('尚無成熟訊號日'), true)
+  const matureThreePhase = schedulerSummaryZh('strategy-learning-mature-evidence', 'mature_recovery=mature_signal_date=2026-12-05 inspected_dates=90 gaps_before=10 targeted=none projection_runs=0 labels_persisted=0 gaps_after=10 blocked=2026-07-14,2026-08-06 labels=0 pending=0 unavailable=0 reward_source=120 reward_rows=120')!
+  assertHuman('strategy-learning-mature-evidence (3-phase)', matureThreePhase)
+  assert.ok(matureThreePhase.includes('成熟訊號日 2026-12-05') && matureThreePhase.includes('策略回饋紀錄 120 筆') && !matureThreePhase.includes('邊際效果'))
 })
 
 // ── 第二批：非 key=value 摘要、pipeline 執行中、排程框架句 ─────────────────
@@ -229,6 +232,11 @@ test('第二批錯誤／略過變體不會講成成功，認不得的格式回 u
   const kv = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=1 policy_changed=0')!
   assert.match(kv, /發現問題/)
   assert.doesNotMatch(kv, /比對完成/)
+  // board#736 ③b: the risk_config ownership audit is the third segment of the same summary.
+  const ownBad = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=0 policy_changed=0 | risk_config_ownership failed config_fields_from_default=["portfolio.marketShockOrangePct"] repair_reasons=[]')!
+  assert.match(ownBad, /發現問題/); assert.match(ownBad, /歸屬檢查失敗/); assert.match(ownBad, /2 筆/)
+  const ownOk = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=0 policy_changed=0 | risk_config_ownership ok')!
+  assert.match(ownOk, /比對完成/); assert.match(ownOk, /皆由 KV 提供/)
   assert.doesNotMatch(schedulerSummaryZh('sector-flow-pre-screener', 'sector_flow date=2026-11-20 status=brand_new rebuild_run_id=x')!, /狀態狀態/)
 })
 

@@ -456,6 +456,58 @@ def test_gcs_serving_feature_history_reader_with_mock_bucket():
     assert win["receipt_checksum"] == receipt_checksum
     assert set(win["market_capture"]) == {"price_capture", "institutional_capture", "global_capture"}
 
+    # M1 poison test: a prep shard containing a pickled object payload MUST raise and NEVER execute __reduce__
+    class _PoisonPayload:
+        def __reduce__(self):
+            return (eval, ("1 + 1",))
+
+    poison_buf = io.BytesIO()
+    poison_arr = np.empty(1, dtype=object)
+    poison_arr[0] = _PoisonPayload()
+    np.savez(
+        poison_buf,
+        X=X131[:1],
+        dates=poison_arr,
+        symbols=np.asarray(["2330"], dtype=str),
+    )
+    poison_bytes = poison_buf.getvalue()
+    poison_receipt = {
+        **receipt,
+        "output_checksums": {
+            **receipt["output_checksums"],
+            shard_path: hashlib.sha256(poison_bytes).hexdigest(),
+        },
+    }
+    del poison_receipt["receipt_checksum"]
+    poison_receipt["receipt_checksum"] = hashlib.sha256(
+        json.dumps(poison_receipt, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    poison_blobs = {
+        f"{prefix}/prep/immutable_receipt.json": json.dumps(poison_receipt).encode("utf-8"),
+        names_path: names_bytes,
+        shard_path: poison_bytes,
+    }
+
+    class _PoisonBucket:
+        def blob(self, path: str):
+            return _Blob(poison_blobs[path])
+
+    import pickle
+    poison_source = {**source, "source_receipt_checksum": poison_receipt["receipt_checksum"]}
+    with pytest.raises((ValueError, pickle.UnpicklingError)):
+        fam.read_serving_feature_history(
+            _PoisonBucket(), poison_source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
+        )
+
+
+def test_daily_rg_28_rejects_wrong_channel_order():
+    # Kills mutation C1 (r2 suggestion 1): mismatched channel order MUST fail closed
+    data = _synthetic_panel_data(n_days=5, n_syms=6)
+    ch = list(fam.master_channels())
+    swapped = [ch[1], ch[0], *ch[2:]]
+    with pytest.raises(ValueError, match="master_channel_order_contract_mismatch"):
+        fam.daily_rg_28(data["X_raw"][:, :28], data["row_dates"], channels=swapped)
+
 
 def test_c5_format_gate_and_single_owner_source_check():
     src = inspect.getsource(fam)

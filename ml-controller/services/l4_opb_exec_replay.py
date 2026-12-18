@@ -51,12 +51,18 @@ EXEC_RETRY_MAX_NIGHTS = 3
 GCS_BARS_PREFIX = 'opb-exec-bars/v1'
 ESTIMATED_BYTES_PER_SYMBOL_SESSION = 15_000
 RESEARCH_BATCH_CHUNK_SIZE = 64
+PAPER_OR_RANGE_LAUNCH_DATE = '2026-12-04'
+OR_LOW_SOURCE_TABLE = 'paper_or_range_v1'
+OR_LOW_SOURCE_RESEARCH_KBAR = 'research_kbar_or15'
+INCUMBENT_ORDERS_LIMIT = 64
+_CORPORATE_ACTION_RATIO_TOL = 1e-4
 
 EXECUTION_LIMITS = (
     'no_odd_lot_partial_fill',
     'no_orderbook_depth',
     'no_intraday_data_outage_sim',
     'no_cross_tranche_cash_competition',
+    'incumbent_s_day_pending_exit_not_reconstructed',
 )
 
 COLUMNS_V3 = (
@@ -341,6 +347,47 @@ def _tw_date_of_utc_timestamp(ts: Any) -> str:
     return (dt + timedelta(hours=8)).date().isoformat()
 
 
+def _summarize_or_low_source(sources: dict[str, str]) -> str:
+    if not sources:
+        return 'none'
+    unique = sorted(set(sources.values()))
+    return unique[0] if len(unique) == 1 else '+'.join(unique)
+
+
+def _execution_limits_for_sources(sources: dict[str, str]) -> list[str]:
+    limits = list(EXECUTION_LIMITS)
+    if OR_LOW_SOURCE_RESEARCH_KBAR in sources.values():
+        limits.append('incumbent_pre_1204_or_low_from_research_kbar_or15')
+    return limits
+
+
+def _apply_session_corporate_action(
+    pos: dict[str, Any],
+    *,
+    prev_adj_factor: float,
+    cur_adj_factor: float,
+    trade_day: str,
+) -> None:
+    """Apply corporate-action price-coordinate adjustment between `prev_day` and `trade_day`
+    matching prod `adjustCanonicalCorporatePriceBasis` (price basis only, never shares)."""
+    if not (math.isfinite(prev_adj_factor) and prev_adj_factor > 0 and math.isfinite(cur_adj_factor) and cur_adj_factor > 0):
+        return
+    step_f = float(prev_adj_factor) / float(cur_adj_factor)
+    if abs(step_f - 1.0) <= _CORPORATE_ACTION_RATIO_TOL:
+        return
+    adj_entry = {'effectiveDate': trade_day, 'factor': step_f}
+    pos['entryPrice'] = float(pos['entryPrice']) * step_f
+    if pos.get('entryOrLow') is not None:
+        pos['entryOrLow'] = float(pos['entryOrLow']) * step_f
+    pos['priceAdjustments'] = [*(pos.get('priceAdjustments') or []), adj_entry]
+    if isinstance(pos.get('swingState'), dict):
+        sw = pos['swingState']
+        sw['entryPrice'] = float(sw['entryPrice']) * step_f
+        if sw.get('entryOrLow') is not None:
+            sw['entryOrLow'] = float(sw['entryOrLow']) * step_f
+        sw['priceAdjustments'] = [*(sw.get('priceAdjustments') or []), adj_entry]
+
+
 def load_incumbent_pit_states(
     paper: Any,
     market: Any,
@@ -348,9 +395,22 @@ def load_incumbent_pit_states(
     signal_date: str,
     symbols: list[str],
     proxy: str,
+    or15_bar_loader: Callable[[str, str], list[dict[str, Any]]] | None = None,
+    cli_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    raw_trading_config: dict[str, Any] | None = None,
+    raw_risk_config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Reconstruct prod PIT swing state as of end-of-day `signal_date` for incumbent holdings
-    (Wei 12/18 AQ Q1(a): never reset incumbent entryDate/entryPrice/entryOrLow at open1).
+    (Wei 12/18 AQ Q1(a) & Q2(b), CR r2 必修-9 & 必修-10):
+      - Swing overwrite rule (`paperEntryTasks.ts:2472-2487,2531-2538`): same-day continuation
+        fills preserve first fill price & date; cross-day adds (or distinct authorization)
+        overwrite entryDate/entryPrice with that day's first fill.
+      - Corporate actions (`canonicalTradeLifecycle.ts:169-170`): reconstruct `priceAdjustments`
+        from `canonical_market_daily` `adj_close/close` ratio steps in `(entryDate, signal_date]`.
+      - `entryOrLow`: read `paper_or_range_v1` (PK); for `entryDate < 2026-12-04` when absent,
+        recompute OR15 low via TS CLI `mode='or15'` (same SPEC §2.1 owner) and mark
+        `orLowSource='research_kbar_or15'`; `entryDate >= 2026-12-04` always requires
+        `paper_or_range_v1` (fail closed otherwise).
 
     Queries used (all indexed, zero SCAN):
       - `paper_orders`: `idx_paper_orders_symbol(symbol, created_at DESC)`
@@ -369,56 +429,80 @@ def load_incumbent_pit_states(
     for sym in ordered_syms:
         order_rows = paper.query(
             'SELECT side, shares, price, created_at, note FROM paper_orders '
-            'WHERE symbol=? AND created_at<=? AND account_id=1 ORDER BY created_at DESC LIMIT 64',
+            f'WHERE symbol=? AND created_at<=? AND account_id=1 ORDER BY created_at DESC LIMIT {INCUMBENT_ORDERS_LIMIT}',
             [sym, end_utc],
         )
         ordered_orders = list(reversed(order_rows or []))
         qty = 0.0
         lot_entry_date: str | None = None
-        lot_buy_shares = 0.0
-        lot_buy_cost = 0.0
-        lot_entry_note: dict[str, Any] = {}
-        for row in ordered_orders:
+        lot_entry_price: float | None = None
+        lot_entry_auth_id: str | None = None
+        lot_entry_idx = -1
+        saw_full_reset = False
+
+        for i, row in enumerate(ordered_orders):
             side = str(row.get('side') or '').lower()
             sh = float(row.get('shares') or 0.0)
             px = float(row.get('price') or 0.0)
             if sh <= 0 or not (math.isfinite(px) and px > 0):
                 continue
             if side == 'buy':
-                if qty <= 1e-9:
-                    lot_entry_date = _tw_date_of_utc_timestamp(row['created_at'])
-                    lot_buy_shares = sh
-                    lot_buy_cost = sh * px
-                    note_raw = row.get('note')
-                    lot_entry_note = {}
-                    if isinstance(note_raw, str) and note_raw.startswith('{'):
-                        try:
-                            parsed = json.loads(note_raw)
-                            if isinstance(parsed, dict):
-                                lot_entry_note = parsed
-                        except Exception:
-                            lot_entry_note = {}
-                else:
-                    lot_buy_shares += sh
-                    lot_buy_cost += sh * px
+                order_date = _tw_date_of_utc_timestamp(row['created_at'])
+                note_raw = row.get('note')
+                order_auth_id: str | None = None
+                if isinstance(note_raw, str) and note_raw.startswith('{'):
+                    try:
+                        parsed = json.loads(note_raw)
+                        if isinstance(parsed, dict) and isinstance(parsed.get('entry_authorization'), dict):
+                            raw_id = parsed['entry_authorization'].get('id')
+                            if isinstance(raw_id, str) and raw_id.strip():
+                                order_auth_id = raw_id.strip()
+                    except Exception:
+                        order_auth_id = None
+                # Prod paperEntryTasks.ts:2487,2531-2538:
+                # Same-day continuation preserves first fill's entryDate/entryPrice;
+                # fresh open, cross-day add, or distinct same-day authorization overwrites state.
+                is_continuation = (
+                    qty > 1e-9
+                    and lot_entry_date == order_date
+                    and (not order_auth_id or not lot_entry_auth_id or order_auth_id == lot_entry_auth_id)
+                )
+                if not is_continuation:
+                    lot_entry_date = order_date
+                    lot_entry_price = px
+                    lot_entry_auth_id = order_auth_id
+                    lot_entry_idx = i
                 qty += sh
             elif side == 'sell':
                 qty = max(0.0, qty - sh)
                 if qty <= 1e-9:
                     qty = 0.0
                     lot_entry_date = None
-                    lot_buy_shares = 0.0
-                    lot_buy_cost = 0.0
-                    lot_entry_note = {}
+                    lot_entry_price = None
+                    lot_entry_auth_id = None
+                    lot_entry_idx = -1
+                    saw_full_reset = True
 
-        if lot_entry_date is None or qty <= 1e-9 or lot_buy_shares <= 0 or lot_entry_date > signal_date:
+        # CR r2 建議-1: fail closed if LIMIT 64 truncated history right at the current lot start.
+        if len(ordered_orders) >= INCUMBENT_ORDERS_LIMIT and not saw_full_reset and lot_entry_idx == 0:
+            raise ExecUnavailableError(f'incumbent_pit_orders_truncated:{sym}:{signal_date}')
+
+        if (
+            lot_entry_date is None
+            or lot_entry_price is None
+            or qty <= 1e-9
+            or lot_entry_date > signal_date
+        ):
             raise ExecUnavailableError(f'incumbent_pit_orders_missing:{sym}:{signal_date}')
-        entry_price = lot_buy_cost / lot_buy_shares
-        if not (math.isfinite(entry_price) and entry_price > 0):
+        if not (math.isfinite(lot_entry_price) and lot_entry_price > 0):
             raise ExecUnavailableError(f'incumbent_pit_entry_price_invalid:{sym}:{signal_date}')
 
-        # Lookup entryOrLow from paper_or_range_v1 (PK lookup), fallback to entry order note JSON.
+        # Lookup entryOrLow:
+        # 1) Always check paper_or_range_v1 (PK lookup) first.
+        # 2) Pre-2026-12-04 only (Wei AQ Q2(b)): recompute via TS CLI mode='or15' (SPEC §2.1 single owner).
+        # 3) From 2026-12-04 onward: paper_or_range_v1 is mandatory (fail closed on miss).
         entry_or_low: float | None = None
+        or_low_source: str | None = None
         try:
             or_rows = paper.query(
                 'SELECT or_low FROM paper_or_range_v1 WHERE account_id=1 AND trade_date=? AND symbol=?',
@@ -428,40 +512,72 @@ def load_incumbent_pit_states(
                 val = float(or_rows[0]['or_low'])
                 if math.isfinite(val) and val > 0:
                     entry_or_low = val
+                    or_low_source = OR_LOW_SOURCE_TABLE
         except Exception as exc:
             if 'no such table' not in str(exc).lower():
                 raise
-        if entry_or_low is None:
-            for cand in (
-                lot_entry_note.get('entry_or_low'),
-                (lot_entry_note.get('swing_state') or {}).get('entryOrLow') if isinstance(lot_entry_note.get('swing_state'), dict) else None,
-                (lot_entry_note.get('entry_authorization') or {}).get('orLow') if isinstance(lot_entry_note.get('entry_authorization'), dict) else None,
-            ):
-                if cand is not None and not isinstance(cand, bool):
-                    val = float(cand)
-                    if math.isfinite(val) and val > 0:
-                        entry_or_low = val
-                        break
-        if entry_or_low is None:
-            raise ExecUnavailableError(f'incumbent_pit_or_low_missing:{sym}:{lot_entry_date}')
 
+        if entry_or_low is None:
+            if lot_entry_date < PAPER_OR_RANGE_LAUNCH_DATE:
+                if or15_bar_loader is None or cli_runner is None:
+                    raise ExecUnavailableError(f'incumbent_pit_or_low_kbar_missing:{sym}:{lot_entry_date}')
+                entry_kbars = or15_bar_loader(sym, lot_entry_date)
+                if not entry_kbars:
+                    raise ExecUnavailableError(f'incumbent_pit_or_low_kbar_missing:{sym}:{lot_entry_date}')
+                or_resp = cli_runner({
+                    'mode': 'or15',
+                    'tradeDate': lot_entry_date,
+                    'rawTradingConfig': raw_trading_config or {},
+                    'rawRiskConfig': raw_risk_config,
+                    'targets': [{'symbol': sym, 'rawKbars': list(entry_kbars)}],
+                })
+                or_res = (or_resp.get('results') or {}).get(sym) if isinstance(or_resp, dict) else None
+                if not isinstance(or_res, dict) or or_res.get('orLow') is None:
+                    raise ExecUnavailableError(f'incumbent_pit_or_low_kbar_missing:{sym}:{lot_entry_date}')
+                val = float(or_res['orLow'])
+                if not (math.isfinite(val) and val > 0):
+                    raise ExecUnavailableError(f'incumbent_pit_or_low_kbar_missing:{sym}:{lot_entry_date}')
+                entry_or_low = val
+                or_low_source = OR_LOW_SOURCE_RESEARCH_KBAR
+            else:
+                raise ExecUnavailableError(f'incumbent_pit_or_low_missing:{sym}:{lot_entry_date}')
+
+        # CR r2 必修-10: reconstruct corporate action priceAdjustments from canonical_market_daily
+        # `adj_close / close` ratio transitions across (entryDate, signal_date].
         close_rows = market.query(
-            "SELECT date, close FROM canonical_market_daily "
+            "SELECT date, close, adj_close FROM canonical_market_daily "
             "WHERE stock_id=? AND source='finlab.price' AND date>=? AND date<=? ORDER BY date",
             [sym, lot_entry_date, signal_date],
         )
-        prior_closes = [
-            {'date': str(r['date'])[:10], 'close': float(r['close'])}
-            for r in (close_rows or [])
-            if r.get('close') is not None and math.isfinite(float(r['close'])) and float(r['close']) > 0
-        ]
+        prior_closes: list[dict[str, Any]] = []
+        adj_ratios: list[float] = []
+        for r in (close_rows or []):
+            raw_c = r.get('close')
+            adj_c = r.get('adj_close')
+            if raw_c is None or adj_c is None:
+                continue
+            c_val = float(raw_c)
+            ac_val = float(adj_c)
+            if math.isfinite(c_val) and c_val > 0 and math.isfinite(ac_val) and ac_val > 0:
+                prior_closes.append({'date': str(r['date'])[:10], 'close': c_val})
+                adj_ratios.append(ac_val / c_val)
         if not prior_closes:
             raise ExecUnavailableError(f'incumbent_pit_prior_closes_missing:{sym}:{lot_entry_date}')
 
+        price_adjustments: list[dict[str, Any]] = []
+        cum_factor = 1.0
+        for i in range(1, len(adj_ratios)):
+            step_f = adj_ratios[i - 1] / adj_ratios[i]
+            if abs(step_f - 1.0) > _CORPORATE_ACTION_RATIO_TOL:
+                price_adjustments.append({'effectiveDate': prior_closes[i]['date'], 'factor': float(step_f)})
+                cum_factor *= float(step_f)
+
         states[sym] = {
             'entryDate': lot_entry_date,
-            'entryPrice': float(entry_price),
-            'entryOrLow': float(entry_or_low),
+            'entryPrice': float(lot_entry_price * cum_factor),
+            'entryOrLow': float(entry_or_low * cum_factor),
+            'orLowSource': str(or_low_source),
+            'priceAdjustments': price_adjustments,
             'priorCloses': prior_closes,
         }
         if earliest_entry is None or lot_entry_date < earliest_entry:
@@ -1196,6 +1312,7 @@ def replay_day_exec_v3(
     tranche_nav = 1_000_000.0
     stored_tranche_fees: dict[str, float] | None = None
     stored_prior_calendar: list[str] = []
+    stored_or_low_sources: dict[str, str] = {}
     for _, arm_digest in arms:
         r = stored_by_arm.get(arm_digest)
         if r is not None:
@@ -1222,6 +1339,10 @@ def replay_day_exec_v3(
                     }
                 if not stored_prior_calendar and isinstance(exec_data['tranche_state'].get('prior_calendar'), list):
                     stored_prior_calendar = [str(d) for d in exec_data['tranche_state']['prior_calendar']]
+                if not stored_or_low_sources and isinstance(exec_data['tranche_state'].get('or_low_sources'), dict):
+                    stored_or_low_sources = {
+                        str(k): str(v) for k, v in exec_data['tranche_state']['or_low_sources'].items()
+                    }
 
     # CR r1 必修-5: Single-owner PIT fee extraction (zero hardcoded defaults; persisted in tranche_state).
     pit_fees = stored_tranche_fees if stored_tranche_fees is not None else _fees_from_pit_meta(entry_pit['meta'])
@@ -1568,6 +1689,58 @@ def replay_day_exec_v3(
             })
             return resp.get('results') or {}
 
+        # CR r2 建議-2: load & cache prod PIT incumbent states ONCE per signal_date (shared across all arms).
+        inc_pit_states_cache: dict[str, dict[str, Any]] = {}
+        if is_entry:
+            all_inc_syms = sorted({
+                sym
+                for _, ad in needed_arms
+                if not arm_states[ad]['failed']
+                for sym, cw in targets[ad]['current'].items()
+                if float(cw) > WEIGHT_SUPPORT
+            })
+            if all_inc_syms:
+                def _load_or15_entry_kbars(sym: str, entry_d: str) -> list[dict[str, Any]]:
+                    km, _ = fetch_bars_cached(
+                        {(sym, entry_d)},
+                        bucket=bucket,
+                        research_fetch=research_fetch,
+                        usage_fetch=usage_fetch,
+                        session_counter=counter,
+                    )
+                    return list(km.get((sym, entry_d), []))
+
+                try:
+                    inc_pit_states_cache, inc_prior_cal = load_incumbent_pit_states(
+                        paper,
+                        market,
+                        signal_date=signal_date,
+                        symbols=all_inc_syms,
+                        proxy=proxy,
+                        or15_bar_loader=_load_or15_entry_kbars,
+                        cli_runner=runner,
+                        raw_trading_config=day_pit['raw_trading_config'],
+                        raw_risk_config=day_pit['raw_risk_config'],
+                    )
+                except ExecQuotaExceeded as exc:
+                    if records:
+                        _insert_v3(learning, records)
+                    return {
+                        'status': 'failed',
+                        'reason': str(exc),
+                        'quota_stopped': True,
+                        'rows': len(records),
+                        'research_bytes': counter['research_bytes'],
+                    }
+                except Exception as exc:
+                    base_exec_failed_reason = f'incumbent_pit_failed:{str(exc)[:160]}'
+                    break
+                if inc_prior_cal:
+                    stored_prior_calendar = sorted(set(stored_prior_calendar) | set(inc_prior_cal))
+                stored_or_low_sources = {
+                    sym: str(st_i['orLowSource']) for sym, st_i in sorted(inc_pit_states_cache.items())
+                }
+
         # Per-arm session execution (entry + intraday exit + piece).
         session_arm_pieces: dict[str, float] = {}
         session_arm_exec_json: dict[str, dict[str, Any]] = {}
@@ -1585,7 +1758,9 @@ def replay_day_exec_v3(
                     'entries': {},
                     'exits': [],
                     'resolve_plan_digest': digest({}),
-                    'limits': list(EXECUTION_LIMITS),
+                    'or_low_source': _summarize_or_low_source(stored_or_low_sources),
+                    'incumbent_or_low_sources': dict(stored_or_low_sources),
+                    'limits': _execution_limits_for_sources(stored_or_low_sources),
                     'error': arm_exec_failures.get(arm_digest, st['failed_status']),
                 }
                 continue
@@ -1639,24 +1814,19 @@ def replay_day_exec_v3(
                                 'grossValue': float(q_buy) * fill_px,
                                 'maxPrice': fill_px,
                             })
-                    # Initialize incumbent start lots at open1_adj using prod PIT swing state as of S
-                    # (CR r1 必修-1 + Wei 12/18 AQ Q1(a): fail closed if PIT state missing, never reset to open1).
+                    # Initialize incumbent start lots at open1_adj using cached prod PIT swing state as of S
+                    # (CR r1 必修-1 + Wei Q1(a)/Q2(b) + CR r2 必修-9/10 & 建議-2).
                     inc_syms = sorted(sym for sym, cw in t['current'].items() if cw > WEIGHT_SUPPORT)
-                    inc_pit_states, inc_prior_cal = load_incumbent_pit_states(
-                        paper, market, signal_date=signal_date, symbols=inc_syms, proxy=proxy,
-                    )
-                    if inc_prior_cal:
-                        stored_prior_calendar = sorted(set(stored_prior_calendar) | set(inc_prior_cal))
                     inc_positions: dict[str, dict[str, Any]] = {}
                     for sym in inc_syms:
                         cw = float(t['current'][sym])
                         dp = daily_prices.get((sym, trade_day))
                         if dp is None or dp['adj_open'] is None or dp['open'] is None or dp['adj_close'] is None:
                             raise ExecUnavailableError(f'incumbent_price_missing:{sym}:{trade_day}')
-                        pit_st = inc_pit_states[sym]
+                        pit_st = inc_pit_states_cache[sym]
                         q_inc = max(1, int(round((cw * tranche_nav) / float(dp['open']))))
                         lots_start[sym] = {'shares': float(q_inc), 'ref_price_adj': float(dp['adj_open'])}
-                        inc_positions[sym] = {
+                        inc_pos: dict[str, Any] = {
                             'symbol': sym,
                             'shares': q_inc,
                             'originalShares': q_inc,
@@ -1665,21 +1835,43 @@ def replay_day_exec_v3(
                             'entryOrLow': pit_st['entryOrLow'],
                             'entryFillMs': None,
                             'swingState': None,
-                            'priorCloses': pit_st['priorCloses'],
+                            'priceAdjustments': deepcopy(pit_st.get('priceAdjustments') or []),
+                            'priorCloses': deepcopy(pit_st['priorCloses']),
                         }
+                        dp_sig = daily_prices.get((sym, signal_date))
+                        if dp_sig is not None:
+                            _apply_session_corporate_action(
+                                inc_pos,
+                                prev_adj_factor=float(dp_sig['adj_factor']),
+                                cur_adj_factor=float(dp['adj_factor']),
+                                trade_day=trade_day,
+                            )
+                        inc_positions[sym] = inc_pos
                     # Add filled new buys / adds to active positions for E4 intraday stop check.
                     active_positions = deepcopy(inc_positions)
                     for sym, fill_info in entry_fills_for_piece.items():
                         gr = gate_res[sym]
                         raw_fill_px = float(gr['fillPrice'])
                         q_buy_int = int(round(fill_info['shares']))
+                        or_low = gr.get('orLow')
+                        if or_low is None or not (math.isfinite(float(or_low)) and float(or_low) > 0):
+                            raise ExecUnavailableError(f'entry_or_low_missing:{sym}:{trade_day}')
                         if sym in active_positions:
-                            active_positions[sym]['shares'] = int(round(active_positions[sym]['shares'])) + q_buy_int
-                            active_positions[sym]['originalShares'] = int(round(active_positions[sym]['originalShares'])) + q_buy_int
+                            # Prod paperEntryTasks.ts:2472-2487,2531-2538: cross-day add overwrites swing state.
+                            prev_pos = active_positions[sym]
+                            active_positions[sym] = {
+                                'symbol': sym,
+                                'shares': int(round(prev_pos['shares'])) + q_buy_int,
+                                'originalShares': int(round(prev_pos['originalShares'])),
+                                'entryDate': trade_day,
+                                'entryPrice': raw_fill_px,
+                                'entryOrLow': float(or_low),
+                                'entryFillMs': gr.get('fillMs'),
+                                'swingState': None,
+                                'priceAdjustments': [],
+                                'priorCloses': [],
+                            }
                         else:
-                            or_low = gr.get('orLow')
-                            if or_low is None or not (math.isfinite(float(or_low)) and float(or_low) > 0):
-                                raise ExecUnavailableError(f'entry_or_low_missing:{sym}:{trade_day}')
                             active_positions[sym] = {
                                 'symbol': sym,
                                 'shares': q_buy_int,
@@ -1689,6 +1881,7 @@ def replay_day_exec_v3(
                                 'entryOrLow': float(or_low),
                                 'entryFillMs': gr.get('fillMs'),
                                 'swingState': None,
+                                'priceAdjustments': [],
                                 'priorCloses': [],
                             }
                     st['entries'] = arm_entry_results
@@ -1703,6 +1896,12 @@ def replay_day_exec_v3(
                         lots_start[sym] = {'shares': float(pos['shares']), 'ref_price_adj': float(dp_prev['adj_close'])}
                         pos['entryFillMs'] = None  # held prior to trade_day
                         pos['priorCloses'] = [{'date': prev_day, 'close': float(dp_prev['close'])}]
+                        _apply_session_corporate_action(
+                            pos,
+                            prev_adj_factor=float(dp_prev['adj_factor']),
+                            cur_adj_factor=float(dp_cur['adj_factor']),
+                            trade_day=trade_day,
+                        )
 
                     # Run entry gate for E2 replacement credits (not added to tranche holdings!).
                     rep_map = replacement_buy_symbols.get(arm_digest, {})
@@ -1741,6 +1940,7 @@ def replay_day_exec_v3(
                             'entryOrLow': pos.get('entryOrLow'),
                             'entryFillMs': pos.get('entryFillMs'),
                             'swingState': pos.get('swingState'),
+                            'priceAdjustments': pos.get('priceAdjustments') or [],
                             'priorCloses': pos.get('priorCloses') or [],
                             'rawKbars': list(kbars_map.get((sym, trade_day), [])),
                             'adjFactor': float(dp['adj_factor']),
@@ -1853,11 +2053,14 @@ def replay_day_exec_v3(
                     'entries': arm_entry_results if is_entry else {},
                     'exits': recorded_exits,
                     'resolve_plan_digest': plan_digest,
-                    'limits': list(EXECUTION_LIMITS),
+                    'or_low_source': _summarize_or_low_source(stored_or_low_sources),
+                    'incumbent_or_low_sources': dict(stored_or_low_sources),
+                    'limits': _execution_limits_for_sources(stored_or_low_sources),
                     'tranche_state': {
                         'nav': tranche_nav,
                         'fees': {'buy_cost': buy_cost, 'sell_cost': sell_cost},
                         'prior_calendar': stored_prior_calendar,
+                        'or_low_sources': dict(stored_or_low_sources),
                         'positions': next_positions,
                         'entries': st['entries'],
                         'cumulative_exits': st['cumulative_exits'],
@@ -1877,7 +2080,9 @@ def replay_day_exec_v3(
                     'entries': {},
                     'exits': [],
                     'resolve_plan_digest': plan_digest,
-                    'limits': list(EXECUTION_LIMITS),
+                    'or_low_source': _summarize_or_low_source(stored_or_low_sources),
+                    'incumbent_or_low_sources': dict(stored_or_low_sources),
+                    'limits': _execution_limits_for_sources(stored_or_low_sources),
                     'error': arm_exec_failures[arm_digest],
                 }
 

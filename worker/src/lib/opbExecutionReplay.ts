@@ -86,6 +86,81 @@ export function sessionBars(
   return { bars: out, flat, unpatched }
 }
 
+export interface ComputedOpeningRange {
+  orHigh: number
+  orLow: number
+  barCount: number
+  flatOpenMinutes: number
+  unpatchedMinutes: number
+}
+
+/**
+ * Single owner for SPEC §2.1 opening-range computation from 1-minute session bars
+ * (`[09:00, 09:00 + orWindowMinutes)` Taiwan time). Shared by `replayEntrySession`
+ * and `mode='or15'` pre-12/04 incumbent OR15 reconstruction (Wei 12/18 AQ Q2(b)).
+ */
+export function computeOpeningRangeFromSessionBars(
+  todayBars: IntradayRollingBar[],
+  tradeDate: string,
+  orWindowMinutes: number,
+  flatOpenMinutes = 0,
+  unpatchedMinutes = 0,
+): ComputedOpeningRange | null {
+  const open = Date.parse(`${tradeDate}T09:00:00+08:00`)
+  if (!Number.isFinite(open) || !Number.isFinite(orWindowMinutes) || orWindowMinutes <= 0) {
+    return null
+  }
+  const orBars = todayBars.filter((b) => b.startMs >= open && b.startMs < open + orWindowMinutes * MIN)
+  if (orBars.length === 0) return null
+  const orHigh = Math.max(...orBars.map((b) => b.high))
+  const orLow = Math.min(...orBars.map((b) => b.low))
+  if (!Number.isFinite(orHigh) || !Number.isFinite(orLow) || orHigh <= 0 || orLow <= 0) {
+    return null
+  }
+  return { orHigh, orLow, barCount: orBars.length, flatOpenMinutes, unpatchedMinutes }
+}
+
+export interface OpeningRangeRequest {
+  mode?: 'or15'
+  tradeDate: string
+  rawTradingConfig: Record<string, unknown>
+  rawRiskConfig?: Record<string, unknown> | null
+  targets: Array<{ symbol: string; rawKbars: S12KbarRow[] }>
+  flatOpen?: boolean
+}
+
+export interface OpeningRangeResponse {
+  meta: ParsedExecutionParamsMeta
+  results: Record<string, ComputedOpeningRange | null>
+}
+
+export async function computeOpeningRangeBatch(req: OpeningRangeRequest): Promise<OpeningRangeResponse> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(req.tradeDate)) {
+    throw new Error('opb_exec_or15_trade_date_invalid')
+  }
+  if (!Array.isArray(req.targets)) {
+    throw new Error('opb_exec_or15_targets_invalid')
+  }
+  const meta = await parseExecutionParams(req.rawTradingConfig, req.rawRiskConfig)
+  const flatOpen = req.flatOpen !== false
+  const results: Record<string, ComputedOpeningRange | null> = {}
+  for (const target of req.targets) {
+    const sym = String(target.symbol)
+    const parsed = (target.rawKbars ?? [])
+      .map(s12ResearchKbarRowToBar)
+      .filter((b): b is IntradayRollingBar => b != null)
+    const today = sessionBars(parsed, req.tradeDate, { flatOpen })
+    results[sym] = computeOpeningRangeFromSessionBars(
+      today.bars,
+      req.tradeDate,
+      meta.gateParams.orWindowMinutes,
+      today.flat,
+      today.unpatched,
+    )
+  }
+  return { meta, results }
+}
+
 function scaleBenchmarkBars(bars: IntradayRollingBar[], prevClose: number, beta: number): IntradayRollingBar[] {
   const scale = (p: number) => prevClose * (1 + beta * (p / prevClose - 1))
   return bars.map((b) => {
@@ -246,8 +321,14 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
       continue
     }
 
-    const orBars = today.bars.filter((b) => b.startMs >= open && b.startMs < open + gateParams.orWindowMinutes * MIN)
-    if (!target.orRange && orBars.length === 0) {
+    const computedOr = computeOpeningRangeFromSessionBars(
+      today.bars,
+      req.tradeDate,
+      gateParams.orWindowMinutes,
+      today.flat,
+      today.unpatched,
+    )
+    if (!target.orRange && !computedOr) {
       results[sym] = {
         symbol: sym,
         status: 'execution_unknown',
@@ -268,8 +349,8 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
       continue
     }
 
-    const orHigh = target.orRange?.high ?? Math.max(...orBars.map((b) => b.high))
-    const orLow = target.orRange?.low ?? Math.min(...orBars.map((b) => b.low))
+    const orHigh = target.orRange?.high ?? computedOr!.orHigh
+    const orLow = target.orRange?.low ?? computedOr!.orLow
     let orRange: { high: number; low: number } | undefined = target.orRange
       ? { high: target.orRange.high, low: target.orRange.low }
       : undefined
@@ -475,6 +556,7 @@ export interface ExitReplayPositionInput {
   entryOrLow: number
   entryFillMs?: number | null
   swingState?: SwingPositionState | null
+  priceAdjustments?: Array<{ effectiveDate: string; factor: number }>
   priorCloses?: Array<{ date: string; close: number }>
   rawKbars: S12KbarRow[]
   adjFactor?: number
@@ -616,6 +698,19 @@ export async function replayExitSession(req: ExitReplayRequest): Promise<ExitRep
           entryDate: pos.entryDate,
           entryPrice: pos.entryPrice,
           entryOrLow: pos.entryOrLow,
+          ...(Array.isArray(pos.priceAdjustments) && pos.priceAdjustments.length > 0
+            ? {
+                priceAdjustments: pos.priceAdjustments.map((adj) => {
+                  if (
+                    !adj || typeof adj.effectiveDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(adj.effectiveDate)
+                    || typeof adj.factor !== 'number' || !Number.isFinite(adj.factor) || adj.factor <= 0
+                  ) {
+                    throw new Error(`opb_exec_price_adjustment_invalid:${sym}`)
+                  }
+                  return { effectiveDate: adj.effectiveDate, factor: adj.factor }
+                }),
+              }
+            : {}),
         }
     const parsed = (pos.rawKbars ?? [])
       .map(s12ResearchKbarRowToBar)

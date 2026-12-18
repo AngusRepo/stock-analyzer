@@ -1502,13 +1502,27 @@ def test_incumbent_missing_pit_state_fails_closed():
     with pytest.raises(ExecUnavailableError, match='incumbent_pit_orders_missing'):
         load_incumbent_pit_states(paper, market, signal_date='2026-12-01', symbols=['2330'], proxy='0050')
 
-    # 2) Has buy order, but missing paper_or_range_v1 row (and no orLow in note) -> fail closed
+    # 2) Pre-2026-12-04 buy missing paper_or_range_v1 and missing kbar loader -> fail closed (kbar_missing)
     paper_conn.execute(
         "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
         "VALUES (1,'2330','TSMC','buy',1000,100.0,142,0,100142,'{}','2026-12-01 01:20:00')"
     )
-    with pytest.raises(ExecUnavailableError, match='incumbent_pit_or_low_missing'):
+    with pytest.raises(ExecUnavailableError, match='incumbent_pit_or_low_kbar_missing'):
         load_incumbent_pit_states(paper, market, signal_date='2026-12-01', symbols=['2330'], proxy='0050')
+
+    # 3) Post-2026-12-04 buy missing paper_or_range_v1 -> ALWAYS fail closed (never falls back to kbars or note)
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,100,100)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-04','finlab.price',195,195,195,195)")
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',1000,105.0,150,0,105150,'{\"entry_authorization\":{\"orLow\":99.0}}','2026-12-04 01:20:00')"
+    )
+    with pytest.raises(ExecUnavailableError, match='incumbent_pit_or_low_missing'):
+        load_incumbent_pit_states(
+            paper, market, signal_date='2026-12-04', symbols=['2330'], proxy='0050',
+            or15_bar_loader=lambda s, d: _synth_kbars_for_date(d, 105.0),
+            cli_runner=lambda payload: {'ok': True, 'results': {'2330': {'orLow': 104.0, 'orHigh': 106.0}}},
+        )
 
 
 def test_refresh_before_plan_skips_exec_aware_with_zero_io():
@@ -1606,4 +1620,291 @@ def test_resolve_tranche_arm_unique_holding_does_not_borrow_other_sector():
     ctx_src = (REPO_ROOT / 'ml-controller/services/l4_distribution_context.py').read_text(encoding='utf-8')
     v3_section = ctx_src.split('FROM l4_opb_arm_replay_v3')[0].split('is_exec_aware_reward(frozen)')[-1]
     assert 'weights_json' not in v3_section and 'current_json' not in v3_section
+
+
+def test_incumbent_same_day_split_fills_uses_first_fill_price_not_vwap():
+    """CR r2 必修-9 (case 1): same-day continuation split fills keep first fill price (NOT VWAP), matching prod paperEntryTasks.ts:2487."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    auth_note = json.dumps({'entry_authorization': {'id': 'plan1:rev1:2026-12-04:2330'}})
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) VALUES "
+        "(1,'2330','TSMC','buy',1000,100.0,142,0,100142,?,'2026-12-04 01:20:00'),"
+        "(1,'2330','TSMC','buy',1000,102.0,145,0,102145,?,'2026-12-04 01:21:00'),"
+        "(1,'2330','TSMC','buy',1000,104.0,148,0,104148,?,'2026-12-04 01:22:00')",
+        (auth_note, auth_note, auth_note),
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-12-04','2330',101.0,98.5,'shioaji',1764810900000)"
+    )
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,103,100,103)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-04','finlab.price',195,196,195,196)")
+
+    states, _ = load_incumbent_pit_states(
+        SQLiteProxy(paper_conn), SQLiteProxy(market_conn),
+        signal_date='2026-12-04', symbols=['2330'], proxy='0050',
+    )
+    assert states['2330']['entryDate'] == '2026-12-04'
+    assert states['2330']['entryPrice'] == pytest.approx(100.0)  # first fill, NOT VWAP 102.0
+    assert states['2330']['entryOrLow'] == pytest.approx(98.5)
+    assert states['2330']['orLowSource'] == 'paper_or_range_v1'
+
+
+def test_incumbent_cross_day_add_overwrites_entry_date_and_price():
+    """CR r2 必修-9 (case 2): cross-day non-continuation add overwrites entryDate/entryPrice/entryOrLow to the add day's first fill."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) VALUES "
+        "(1,'2330','TSMC','buy',1000,100.0,142,0,100142,'{}','2026-12-04 01:20:00'),"
+        "(1,'2330','TSMC','buy',1000,110.0,156,0,110156,'{}','2026-12-08 01:25:00'),"
+        "(1,'2330','TSMC','buy',500,112.0,79,0,56079,'{}','2026-12-08 01:26:00')"
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) VALUES "
+        "(1,'2026-12-04','2330',101.0,98.0,'shioaji',1764810900000),"
+        "(1,'2026-12-08','2330',111.0,107.5,'shioaji',1765156500000)"
+    )
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    for d, px in [('2026-12-04', 100.0), ('2026-12-07', 105.0), ('2026-12-08', 111.0)]:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330',?,'finlab.price',?,?,?,?)", (d, px, px, px, px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+
+    states, cal = load_incumbent_pit_states(
+        SQLiteProxy(paper_conn), SQLiteProxy(market_conn),
+        signal_date='2026-12-08', symbols=['2330'], proxy='0050',
+    )
+    assert states['2330']['entryDate'] == '2026-12-08'
+    assert states['2330']['entryPrice'] == pytest.approx(110.0)  # add day's first fill (not 100.0, not VWAP)
+    assert states['2330']['entryOrLow'] == pytest.approx(107.5)
+    assert cal == ['2026-12-08']
+
+
+def test_incumbent_corporate_action_reconstructs_price_adjustments_and_real_cli_no_false_stop(compiled_exec_cli):
+    """CR r2 必修-10: reconstruct corporate action priceAdjustments from canonical_market_daily adj_close/close,
+    verify real compiled Node CLI does not false-trigger hard_stop/ORL post-split and triggers real stop at -10%."""
+    from services.l4_opb_exec_replay import invoke_exec_cli, load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',1000,100.0,142,0,100142,'{}','2026-12-04 01:20:00')"
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-12-04','2330',101.0,98.0,'shioaji',1764810900000)"
+    )
+    # 2-for-1 split effective 2026-12-07: raw close 100 -> 50, adj_close stays 50 -> ratio jumps 0.5 -> 1.0 (factor=0.5).
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,50,50)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-07','finlab.price',50,50,50,50)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-04','finlab.price',195,195,195,195)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-07','finlab.price',195,195,195,195)")
+
+    states, prior_cal = load_incumbent_pit_states(
+        SQLiteProxy(paper_conn), SQLiteProxy(market_conn),
+        signal_date='2026-12-07', symbols=['2330'], proxy='0050',
+    )
+    st = states['2330']
+    assert st['entryPrice'] == pytest.approx(50.0)
+    assert st['entryOrLow'] == pytest.approx(49.0)
+    assert st['priceAdjustments'] == [{'effectiveDate': '2026-12-07', 'factor': pytest.approx(0.5)}]
+
+    raw_cfg = {
+        'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
+        'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+        'l4Distribution': {**_exec_policy(), 'operating_mode': 'r33_roster_isotonic_v1'},
+        'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+    }
+    # At post-split price 48.0 (> 50*0.90=45.0): real Node CLI must HOLD (0 false exits).
+    hold_resp = invoke_exec_cli({
+        'mode': 'exit',
+        'tradeDate': '2026-12-08',
+        'signalDate': '2026-12-07',
+        'calendar': [*prior_cal, '2026-12-08'],
+        'rawTradingConfig': raw_cfg,
+        'trancheNav': 1_000_000.0,
+        'plan': None,
+        'positions': [{
+            'symbol': '2330', 'shares': 1000, 'originalShares': 1000,
+            'entryDate': st['entryDate'], 'entryPrice': st['entryPrice'], 'entryOrLow': st['entryOrLow'],
+            'entryFillMs': None, 'swingState': None, 'priceAdjustments': st['priceAdjustments'],
+            'priorCloses': st['priorCloses'], 'rawKbars': _synth_kbars_for_date('2026-12-08', 48.0),
+            'adjFactor': 1.0, 'weakness': 0.0,
+        }],
+    }, cli_path=compiled_exec_cli)
+    assert hold_resp['ok'] is True
+    assert hold_resp['events'] == []
+
+    # At post-split price 44.5 (<= 50*0.90=45.0): real Node CLI triggers hard_stop cleanly.
+    stop_resp = invoke_exec_cli({
+        'mode': 'exit',
+        'tradeDate': '2026-12-08',
+        'signalDate': '2026-12-07',
+        'calendar': [*prior_cal, '2026-12-08'],
+        'rawTradingConfig': raw_cfg,
+        'trancheNav': 1_000_000.0,
+        'plan': None,
+        'positions': [{
+            'symbol': '2330', 'shares': 1000, 'originalShares': 1000,
+            'entryDate': st['entryDate'], 'entryPrice': st['entryPrice'], 'entryOrLow': st['entryOrLow'],
+            'entryFillMs': None, 'swingState': None, 'priceAdjustments': st['priceAdjustments'],
+            'priorCloses': st['priorCloses'], 'rawKbars': _synth_kbars_for_date('2026-12-08', 44.5),
+            'adjFactor': 1.0, 'weakness': 0.0,
+        }],
+    }, cli_path=compiled_exec_cli)
+    assert stop_resp['ok'] is True
+    assert len(stop_resp['events']) == 1
+    assert stop_resp['events'][0]['reason'] == 'hard_stop'
+
+
+def test_incumbent_pre_1204_or15_from_research_kbars_and_per_day_cache(compiled_exec_cli, monkeypatch):
+    """Wei 12/18 AQ Q2(b) + CR r2 建議-2:
+    - Pre-2026-12-04 incumbent missing paper_or_range_v1 recomputes OR15 via real TS CLI mode='or15'
+      and tags execution_json with or_low_source='research_kbar_or15' + limits entry.
+    - Same-day cross-source OR15 parity on real b0_entry_parity.json.gz (2026-12-04:2412) via real Node CLI.
+    - Per-signal-day incumbent cache queries paper_orders ONCE across 3 arms (not 3x)."""
+    import gzip
+    import services.l4_opb_arm_replay as arm_replay_mod
+    from services.l4_opb_exec_replay import invoke_exec_cli
+
+    real_cli = lambda payload: invoke_exec_cli(payload, cli_path=compiled_exec_cli)
+    raw_cfg = {
+        'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
+        'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+        'l4Distribution': {**_exec_policy(), 'operating_mode': 'r33_roster_isotonic_v1'},
+        'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+    }
+
+    # 1) Cross-source same-day OR15 parity via real compiled Node CLI on real 2026-12-04:2412 fixture.
+    b0 = json.loads(gzip.decompress((REPO_ROOT / 'worker/src/lib/fixtures/opbExecReplay/b0_entry_parity.json.gz').read_bytes()))
+    latch_2412 = b0['orLatch']['2026-12-04:2412']
+    cli_or = real_cli({
+        'mode': 'or15',
+        'tradeDate': '2026-12-04',
+        'rawTradingConfig': raw_cfg,
+        'targets': [{'symbol': '2412', 'rawKbars': b0['kbars']['2412_2026-12-04']}],
+    })
+    assert cli_or['ok'] is True
+    assert cli_or['results']['2412']['orLow'] == pytest.approx(float(latch_2412['low']))
+    assert cli_or['results']['2412']['orHigh'] == pytest.approx(float(latch_2412['high']))
+
+    # 2) Full replay_day_exec_v3 with 3 arms & pre-12/04 incumbent (2026-12-02) missing paper_or_range_v1.
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'c1', 'risk_aversion': 3.5}, {'id': 'c2', 'risk_aversion': 5.0}])
+    arms = arm_replay_mod._arms(policy)
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    for d in ('2026-12-02', '2026-12-03', '2026-12-04', '2026-12-07'):
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330',?,'finlab.price',100,100,100,100)", (d,))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    # Buy on 2026-12-02 (< 2026-12-04), NO row in paper_or_range_v1!
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',2000,100.0,285,0,200285,'{}','2026-12-02 01:20:00')"
+    )
+    paper_conn.execute(
+        'INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json,created_at) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        ('p-q2', 1, '2026-12-03', 'b' * 64, 1, 'snap-q2', json.dumps({'execution_scope': 'paper', 'opb': {'arm_id': 'base'}}), '2026-12-03 23:00:00'),
+    )
+    order_query_count = {'n': 0}
+    base_paper = SQLiteProxy(paper_conn)
+
+    class CountingPaperProxy:
+        def query(self, sql, params=()):
+            if 'FROM paper_orders' in sql and 'WHERE symbol=?' in sql:
+                order_query_count['n'] += 1
+            return base_paper.query(sql, params)
+        def batch_execute(self, stmts):
+            return base_paper.batch_execute(stmts)
+
+    def make_plan():
+        return {
+            'schema_version': 'l4-portfolio-plan-v1', 'owner': 'l4_distribution', 'account_id': 1,
+            'signal_date': '2026-12-03', 'parent_plan_id': None, 'plan_id': 'a' * 64,
+            'policy_identity': 'b' * 64, 'model_checksum': 'c' * 64, 'nav_at_decision': 1_000_000.0,
+            'execution_scope': 'paper',
+            'account_anchor': {'order_watermark': 1, 'cash': 800_000.0, 'positions': [{'symbol': '2330', 'shares': 2000}], 'settlement': {'unsettledBuyAmount': 0, 'unsettledSellAmount': 0}},
+            'weights': {'2330': 0.20}, 'targets': {'2330': {'weight': 0.20, 'current_weight': 0.20, 'locked': False, 'expected_return_gross': 0.02}},
+            'constraints': {'exposure_cap': 0.45, 'name_cap': 0.25, 'min_weight': 0.03, 'max_positions': 5},
+            'proof': {'within_tolerance': True, 'absolute_objective_gap': 0, 'tolerance': 1e-8, 'evaluated_candidate_count': 1, 'preselection': False},
+            'opb': {'enabled': True, 'status': 'learned_policy', 'arm_id': 'base'},
+            'sealed_execution': {'schema_version': 'l4-sealed-execution-v1', 'rotation_mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal', 'exit_rules': {}},
+            'r33_projection': {},
+        }
+
+    fake_solved = {
+        'snapshot_id': 'snap-q2', 'plan_id': 'p-q2',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425}, 'nav': 1_000_000.0,
+        'solve_failed': {}, 'consistency': 'verified', 'row_kind': ROW_LIVE,
+        'targets': {
+            ad: {'weights': {'2330': 0.20}, 'current': {'2330': 0.20}, 'replay_plan_id': f'rp-{aid}', 'effective_digest': f'{i}' * 64, 'inert': False}
+            for i, (aid, ad) in enumerate(arms, 1)
+        },
+        'plans': {ad: make_plan() for _, ad in arms},
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    res = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-03', business_date='2026-12-07',
+        paper=CountingPaperProxy(), learning=learning, market=market,
+        raw_config=raw_cfg, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 100.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=real_cli,
+    )
+    assert res['status'] == 'materialized', res
+    assert res['rows'] == 3  # 3 arms x offset 1
+    # 建議-2: paper_orders queried ONCE for 2330 across all 3 arms!
+    assert order_query_count['n'] == 1
+    rows = learning.query('SELECT execution_json FROM l4_opb_arm_replay_v3')
+    assert len(rows) == 3
+    for r in rows:
+        ej = json.loads(r['execution_json'])
+        assert ej['or_low_source'] == 'research_kbar_or15'
+        assert ej['incumbent_or_low_sources'] == {'2330': 'research_kbar_or15'}
+        assert 'incumbent_pre_1204_or_low_from_research_kbar_or15' in ej['limits']
+        assert 'incumbent_s_day_pending_exit_not_reconstructed' in ej['limits']
+
+
+def test_incumbent_orders_limit_64_truncation_fails_closed():
+    """CR r2 建議-1: hitting LIMIT 64 without an earlier full reset fails closed (incumbent_pit_orders_truncated)."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    for i in range(64):
+        hh = 1 + (i // 60)
+        mm = i % 60
+        paper_conn.execute(
+            "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+            "VALUES (1,'2330','TSMC','buy',10,100.0,1,0,1001,'{}',?)",
+            (f'2026-12-04 {hh:02d}:{mm:02d}:00',),
+        )
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,100,100)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-04','finlab.price',195,195,195,195)")
+
+    with pytest.raises(ExecUnavailableError, match='incumbent_pit_orders_truncated'):
+        load_incumbent_pit_states(
+            SQLiteProxy(paper_conn), SQLiteProxy(market_conn),
+            signal_date='2026-12-04', symbols=['2330'], proxy='0050',
+        )
+
 

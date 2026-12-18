@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
 import { validateL4PortfolioPlan } from './l4PortfolioPlan'
 import {
@@ -29,10 +29,9 @@ import {
 } from './paperExecutionParamsDaily'
 import { s12KbarRowToBar, s12ResearchKbarRowToBar, type S12KbarRow } from './s12ResearchKbarParser'
 
-const REPLAY249_DIR = '/Volumes/FireCuda/CloudCode/.claude-scratch/m1c/why-1218/replay249'
-const OPB_EXEC_DIR = '/Volumes/FireCuda/CloudCode/.claude-scratch/m1c/opb-exec-1218'
-const HAS_EXTERNAL_FIXTURES = existsSync(resolve(REPLAY249_DIR, 'universe.json'))
-  && existsSync(resolve(OPB_EXEC_DIR, 'raw/exit_rules.json'))
+const B0_FIXTURE_URL = new URL('./fixtures/opbExecReplay/b0_entry_parity.json.gz', import.meta.url)
+const EXIT_FIXTURE_URL = new URL('./fixtures/opbExecReplay/prod_exit_parity.json.gz', import.meta.url)
+const readGzipJson = <T = any>(url: URL): T => JSON.parse(gunzipSync(readFileSync(url)).toString('utf8')) as T
 
 const MIN = 60_000
 const hex = (ch: string) => ch.repeat(64).slice(0, 64)
@@ -184,40 +183,28 @@ function sqliteD1(db: DatabaseSync): D1Database {
 
 // ─── 1. B0 32/32 Entry Parity + M1 + M5 + M8 ─────────────────────────────────
 
-test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 chase, M8 research -60s)', async (t) => {
-  if (!HAS_EXTERNAL_FIXTURES) {
-    t.skip('External scratch fixtures not present in this environment')
-    return
+test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 chase, M8 research -60s)', async () => {
+  const fixture = readGzipJson<{
+    prevSession: Record<string, string>
+    closes: Record<string, number>
+    prodPreviousClose: Record<string, number>
+    orLatch: Record<string, { high: number; low: number }>
+    kbars: Record<string, S12KbarRow[]>
+    expectedB0: any[]
+  }>(B0_FIXTURE_URL)
+
+  const PREV = fixture.prevSession
+  const expectedB0 = fixture.expectedB0
+  const rawTradingConfig = baseTradingConfig({ chase: 0.018, minPositionValue: 30_000, swingHardStopPct: -0.10, swingMaxHoldSessions: 10 })
+  const rawRiskConfig = { order: { maxDailyBuyOrders: 5 }, position: { maxPerSector: 2 } }
+  const closeMap = new Map<string, number>(Object.entries(fixture.closes))
+  const prodPcMap = new Map<string, number>(Object.entries(fixture.prodPreviousClose))
+  const latchMap = new Map<string, { high: number; low: number }>(Object.entries(fixture.orLatch))
+  const loadKbars = (sym: string, td: string): S12KbarRow[] => {
+    const rows = fixture.kbars[`${sym}_${td}`]
+    assert.ok(Array.isArray(rows) && rows.length > 0, `missing fixture kbars for ${sym}_${td}`)
+    return rows
   }
-
-  const PREV: Record<string, string> = {
-    '2026-12-02': '2026-12-01',
-    '2026-12-03': '2026-12-02',
-    '2026-12-04': '2026-12-03',
-    '2026-12-07': '2026-12-04',
-    '2026-12-08': '2026-12-07',
-    '2026-12-09': '2026-12-08',
-    '2026-12-10': '2026-12-09',
-    '2026-12-11': '2026-12-10',
-    '2026-12-14': '2026-12-11',
-    '2026-12-15': '2026-12-14',
-    '2026-12-16': '2026-12-15',
-    '2026-12-17': '2026-12-16',
-  }
-
-  const universe = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'universe.json'), 'utf8'))
-  const expectedB0 = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'replay_rows_flatopen.json'), 'utf8')).arms.B0 as any[]
-  const rawTradingConfig = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/kv_trading_config.json'), 'utf8'))
-  const rawRiskConfig = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/kv_trading_risk_config.json'), 'utf8'))
-  const dailyRows = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/daily.json'), 'utf8'))[0].results as Array<{ s: string; d: string; c: number }>
-  const prodItd = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/prod_itd.json'), 'utf8'))[0].results as Array<{ d: string; s: string; pc: number }>
-  const orLatchRows = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/or_latch.json'), 'utf8'))[0].results as Array<{ d: string; s: string; h: number; l: number }>
-
-  const closeMap = new Map<string, number>(dailyRows.map((r) => [`${r.s}:${r.d}`, r.c]))
-  const prodPcMap = new Map<string, number>(prodItd.map((r) => [`${r.d}:${r.s}`, r.pc]))
-  const latchMap = new Map<string, { high: number; low: number }>(orLatchRows.map((r) => [`${r.d}:${r.s}`, { high: r.h, low: r.l }]))
-  const loadKbars = (sym: string, td: string): S12KbarRow[] =>
-    JSON.parse(readFileSync(resolve(REPLAY249_DIR, `raw/kbars/${sym}_${td}.json`), 'utf8')).data ?? []
 
   assert.equal(expectedB0.length, 32, 'B0 fixture must contain 32 target-day rows')
 
@@ -234,7 +221,6 @@ test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 
     const prev = PREV[td]
     const benchPrev = closeMap.get(`0050:${prev}`)!
     const benchKbars = loadKbars('0050', td)
-    const dayInfo = universe.days[td]
 
     const targets = rows.map((r) => {
       const rawPrev = closeMap.get(`${r.target}:${prev}`)!
@@ -257,7 +243,7 @@ test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 
       previousSession: prev,
       rawTradingConfig,
       rawRiskConfig,
-      nav: Math.max(Number(dayInfo.nav), 1_000_000), // ensure minPositionValue doesn't mask B0 pure-gate comparison
+      nav: 1_000_000, // ensure minPositionValue doesn't mask B0 pure-gate comparison
       benchmark: { symbol: '0050', previousClose: benchPrev, rawKbars: benchKbars },
       targets,
     })
@@ -291,7 +277,7 @@ test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 
       previousSession: prev,
       rawTradingConfig: tightCfg,
       rawRiskConfig,
-      nav: Math.max(Number(dayInfo.nav), 1_000_000),
+      nav: 1_000_000,
       benchmark: { symbol: '0050', previousClose: benchPrev, rawKbars: benchKbars },
       targets,
     })
@@ -346,36 +332,35 @@ test('B0 32/32 entry parity vs replay_rows_flatopen.json (plus M1 flat-open, M5 
 
 // ─── 2. 7/7 Prod Exit Parity + M9 + M10 + M13 ────────────────────────────────
 
-test('7/7 prod exit parity vs opb-exec-1218 fixtures (exact date, reason, shares, price within +-0.5%, plus M9/M10/M13)', async (t) => {
-  if (!HAS_EXTERNAL_FIXTURES) {
-    t.skip('External scratch fixtures not present in this environment')
-    return
+test('7/7 prod exit parity vs opb-exec-1218 fixtures (exact date, reason, shares, price within +-0.5%, plus M9/M10/M13)', async () => {
+  const exitFixture = readGzipJson<{
+    plans: Record<string, {
+      signal_date: string
+      trade_date: string
+      targets: L4PortfolioPlan['targets']
+      anchor_positions: Array<{ symbol: string; shares: number }>
+      constraints: L4PortfolioPlan['constraints']
+      exit_rules: NonNullable<L4PortfolioPlan['sealed_execution']>['exit_rules']
+    }>
+    kbars: Record<string, S12KbarRow[]>
+    prodSells: Array<{ d: string; symbol: string; shares: number; price: number }>
+    ev4763WaitingCount: number
+  }>(EXIT_FIXTURE_URL)
+
+  const rawTradingConfig = baseTradingConfig({ chase: 0.018, minPositionValue: 30_000, swingHardStopPct: -0.10, swingMaxHoldSessions: 10 })
+  const rawRiskConfig = { order: { maxDailyBuyOrders: 5 }, position: { maxPerSector: 2 } }
+  const sellsRows = exitFixture.prodSells
+
+  const loadExitKbars = (sym: string, td: string): S12KbarRow[] => {
+    const rows = exitFixture.kbars[`${sym}_${td}`]
+    assert.ok(Array.isArray(rows) && rows.length > 0, `missing exit fixture kbars for ${sym}_${td}`)
+    return rows
   }
-
-  const rawTradingConfig = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/kv_trading_config.json'), 'utf8'))
-  const rawRiskConfig = JSON.parse(readFileSync(resolve(REPLAY249_DIR, 'raw/kv_trading_risk_config.json'), 'utf8'))
-  const exitRulesRows = JSON.parse(readFileSync(resolve(OPB_EXEC_DIR, 'raw/exit_rules.json'), 'utf8'))[0].results as Array<{ signal_date: string; plan_id: string; er: string }>
-  const sellsRows = JSON.parse(readFileSync(resolve(OPB_EXEC_DIR, 'raw/sells_since1022.json'), 'utf8'))[0].results as Array<{ d: string; symbol: string; shares: number; price: number; r: string }>
-  const ev4763Rows = JSON.parse(readFileSync(resolve(OPB_EXEC_DIR, 'raw/ev4763.json'), 'utf8'))[0].results as Array<{ symbol: string; reason: string; d: string }>
-
-  const exitRulesByDate = new Map(exitRulesRows.map((r) => [r.signal_date, JSON.parse(r.er)]))
-  const loadExitKbars = (sym: string, td: string): S12KbarRow[] =>
-    JSON.parse(readFileSync(resolve(OPB_EXEC_DIR, `raw/kbars/${sym}_${td}.json`), 'utf8')).data ?? []
   const loadProdPlan = async (signalDate: string, tradeDate: string) => {
-    const row = JSON.parse(readFileSync(resolve(REPLAY249_DIR, `raw/plan_${signalDate}.json`), 'utf8'))[0].results[0]
-    const rawTargets = JSON.parse(row.t) as Record<string, any>
-    const anchor = JSON.parse(row.aa)
-    const constraints = JSON.parse(row.c)
-    const exitRules = exitRulesByDate.get(signalDate) ?? {}
-    const targets: L4PortfolioPlan['targets'] = {}
+    const spec = exitFixture.plans[signalDate]
+    assert.ok(spec, `missing exit fixture plan for ${signalDate}`)
     const weights: Record<string, number> = {}
-    for (const [sym, val] of Object.entries(rawTargets)) {
-      targets[sym] = {
-        weight: val.weight,
-        current_weight: val.current_weight,
-        locked: Boolean(val.locked),
-        expected_return_gross: val.expected_return_gross ?? null,
-      }
+    for (const [sym, val] of Object.entries(spec.targets)) {
       weights[sym] = val.weight
     }
     const plan: L4PortfolioPlan & { r33_projection?: Record<string, unknown> } = {
@@ -384,20 +369,25 @@ test('7/7 prod exit parity vs opb-exec-1218 fixtures (exact date, reason, shares
       account_id: 1,
       signal_date: signalDate,
       parent_plan_id: null,
-      plan_id: row.plan_id,
+      plan_id: hex('a'),
       policy_identity: hex('b'),
       model_checksum: hex('c'),
-      nav_at_decision: Number(row.nav),
+      nav_at_decision: 1_000_000,
       execution_scope: 'paper',
-      account_anchor: anchor,
+      account_anchor: {
+        order_watermark: 1,
+        cash: 500_000,
+        positions: spec.anchor_positions,
+        settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+      },
       weights,
-      targets,
-      constraints,
+      targets: spec.targets,
+      constraints: spec.constraints,
       proof: {
         within_tolerance: true,
         absolute_objective_gap: 0,
         tolerance: 1e-8,
-        evaluated_candidate_count: Object.keys(targets).length,
+        evaluated_candidate_count: Object.keys(spec.targets).length,
         preselection: false,
       },
       opb: { enabled: true, status: 'learned_policy', arm_id: 'base' },
@@ -405,7 +395,7 @@ test('7/7 prod exit parity vs opb-exec-1218 fixtures (exact date, reason, shares
         schema_version: 'l4-sealed-execution-v1',
         rotation_mode: 'selected_ready_or_filled',
         expiry: 'retain_until_next_seal',
-        exit_rules: exitRules,
+        exit_rules: spec.exit_rules,
       },
       r33_projection: {},
     }
@@ -541,11 +531,10 @@ test('7/7 prod exit parity vs opb-exec-1218 fixtures (exact date, reason, shares
   assert.ok(Math.abs(res2412Day2.events[0].rawPrice / prodVwap('2026-12-10', '2412').vwap - 1) <= 0.005)
 
   // Cases 5, 6, 7: 2376 (157 sh E1), 4763 (0 sh conditional hold, 8932 unfilled), 2412 (0 sh below minTradeValue) on 2026-12-17
-  assert.ok(ev4763Rows.length >= 20 && ev4763Rows.every((r) => r.symbol === '4763' && r.reason === 'l4_rotation_waiting_selected_leg'))
+  assert.ok(exitFixture.ev4763WaitingCount >= 20)
   const plan1216 = await loadProdPlan('2026-12-16', '2026-12-17')
-  const kbars24121217 = existsSync(resolve(OPB_EXEC_DIR, 'raw/kbars/2412_2026-12-17.json'))
-    ? loadExitKbars('2412', '2026-12-17')
-    : makeSyntheticKbars('2026-12-17', () => ({ open: 173.5, high: 174.0, low: 173.0, close: 173.5 }))
+  const kbars24121217 = exitFixture.kbars['2412_2026-12-17']
+    ?? makeSyntheticKbars('2026-12-17', () => ({ open: 173.5, high: 174.0, low: 173.0, close: 173.5 }))
 
   const res1217 = await replayExitSession({
     tradeDate: '2026-12-17',
@@ -878,6 +867,20 @@ test('paper_execution_params_daily_v1: insert-or-verify, immutability, M6 digest
     }
     const recomputed = await computeExecutionParamsPayloadChecksum(stored)
     assert.equal(recomputed, stored.payload_checksum)
+
+    // CR r1 必修-2: non-default risk config round-trip (Worker nested storage -> CLI re-parse produces identical digests).
+    const nonDefaultRisk = { order: { maxDailyBuyOrders: 3 }, position: { maxPerSector: 3 } }
+    const writtenNonDefault = await recordDailyExecutionParams(env, '2026-12-19', cfg, nonDefaultRisk)
+    assert.equal(writtenNonDefault.status, 'inserted')
+    const storedNonDefault = (await readDailyExecutionParams(d1, '2026-12-19'))!
+    const reparsed = await parseExecutionParams(
+      JSON.parse(storedNonDefault.raw_config_json),
+      JSON.parse(storedNonDefault.risk_params_json),
+    )
+    assert.equal(reparsed.exitParams.maxDailyBuyOrders, 3)
+    assert.equal(reparsed.exitParams.maxPerSector, 3)
+    assert.equal(reparsed.gateParamsDigest, storedNonDefault.gate_params_digest)
+    assert.equal(reparsed.exitParamsDigest, storedNonDefault.exit_params_digest)
 
     // Invalid exit config & invalid swingEntry fail closed.
     await assert.rejects(parseExecutionParams({ position: cfg.position, fees: cfg.fees, exit: {} }), /swing_exit_rules_invalid/)

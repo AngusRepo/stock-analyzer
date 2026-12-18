@@ -184,6 +184,77 @@ def _is_image_from_id_call(node: ast.Call) -> bool:
     return False
 
 
+def _is_chained_on_image_from_id(node: ast.AST) -> bool:
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Call):
+        if _is_image_from_id_call(cur):
+            return True
+        if isinstance(cur.func, ast.Attribute):
+            cur = cur.func.value
+        else:
+            break
+    return False
+
+
+def extract_modal_app_env(modal_app_source: str) -> dict[str, str]:
+    """AST-extract the `.env({...})` dict literal chained after `Image.from_id(...)` (fail-closed).
+
+    Skips `**` dict splats (e.g. `**_RELEASE_PROVENANCE_ENV`). Fails closed on any
+    non-literal key or value, duplicate key, missing/empty `.env({...})`, or
+    conflicting `.env({...})` calls chained on `Image.from_id(...)`.
+    """
+    try:
+        tree = ast.parse(modal_app_source)
+    except SyntaxError as exc:
+        raise LockError(f"modal_app_syntax_error:{exc}") from exc
+
+    found: list[dict[str, str]] = []
+    for node in ast.walk(tree):
+        if (
+            not isinstance(node, ast.Call)
+            or not isinstance(node.func, ast.Attribute)
+            or node.func.attr != "env"
+            or not _is_chained_on_image_from_id(node.func.value)
+        ):
+            continue
+
+        dict_node: ast.AST | None = None
+        if len(node.args) == 1 and not node.keywords:
+            dict_node = node.args[0]
+        elif not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "vars":
+            dict_node = node.keywords[0].value
+        else:
+            raise LockError("modal_app_env_invalid_signature")
+
+        if not isinstance(dict_node, ast.Dict):
+            raise LockError("modal_app_env_non_dict_literal")
+
+        env_map: dict[str, str] = {}
+        for key_node, val_node in zip(dict_node.keys, dict_node.values):
+            if key_node is None:
+                continue
+            if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+                raise LockError("modal_app_env_non_literal_key")
+            if not (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)):
+                raise LockError(f"modal_app_env_non_literal_value:{key_node.value}")
+            if key_node.value in env_map:
+                raise LockError(f"modal_app_env_duplicate_key:{key_node.value}")
+            env_map[key_node.value] = val_node.value
+        found.append(env_map)
+
+    if not found:
+        raise LockError("modal_app_env_not_found")
+
+    unique_items = {tuple(sorted(d.items())) for d in found}
+    if len(unique_items) > 1:
+        raise LockError(f"modal_app_env_ambiguous:{found!r}")
+
+    result = found[0]
+    if not result:
+        raise LockError("modal_app_env_empty")
+    return result
+
+
 def extract_modal_app_image_from_id(modal_app_source: str) -> tuple[str, str]:
     """AST-extract `(image_id, canonical_from_id_expr)` from `ml-service/modal_app.py` (fail-closed)."""
     try:
@@ -256,12 +327,16 @@ def generate_lock_artifacts(
             f"c0_lock_sha_mismatch_with_receipt:actual={c0_lock_sha}:receipt={c0_declared_sha}"
         )
 
-    modal_image_id, modal_from_id_expr = extract_modal_app_image_from_id(
-        modal_app.read_text(encoding="utf-8")
-    )
+    modal_app_src = modal_app.read_text(encoding="utf-8")
+    modal_image_id, modal_from_id_expr = extract_modal_app_image_from_id(modal_app_src)
     if modal_image_id != c0_image_id:
         raise LockError(
             f"modal_image_id_mismatch:modal_app={modal_image_id}:c0_receipt={c0_image_id}"
+        )
+    modal_env = extract_modal_app_env(modal_app_src)
+    if modal_env != REQUIRED_MODAL_ENV_VARS:
+        raise LockError(
+            f"modal_env_vars_mismatch:modal_app={modal_env!r}:code={REQUIRED_MODAL_ENV_VARS!r}"
         )
 
     py_info = c0_doc.get("python") or {}
@@ -366,13 +441,18 @@ def verify_lock_receipt_against_modal_app(
             f"lock_receipt_image_from_id_string_mismatch:{receipt.get('image_from_id_string')!r}"
         )
 
+    receipt_env = receipt.get("required_env_vars")
+    if not isinstance(receipt_env, dict) or receipt_env != REQUIRED_MODAL_ENV_VARS:
+        raise LockError(
+            f"lock_receipt_env_vars_mismatch:receipt={receipt_env!r}:code={REQUIRED_MODAL_ENV_VARS!r}"
+        )
+
     if modal_app_path is not None:
         mpath = Path(modal_app_path)
         if not mpath.is_file():
             raise LockError(f"modal_app_missing:{mpath}")
-        modal_image_id, modal_expr = extract_modal_app_image_from_id(
-            mpath.read_text(encoding="utf-8")
-        )
+        modal_app_src = mpath.read_text(encoding="utf-8")
+        modal_image_id, modal_expr = extract_modal_app_image_from_id(modal_app_src)
         if modal_image_id != receipt_image_id:
             raise LockError(
                 f"modal_image_id_mismatch:modal_app={modal_image_id}:lock_receipt={receipt_image_id}"
@@ -381,6 +461,15 @@ def verify_lock_receipt_against_modal_app(
             raise LockError(
                 f"modal_from_id_expr_mismatch:modal_app={modal_expr}:lock_receipt={expected_from_id}"
             )
+        modal_env = extract_modal_app_env(modal_app_src)
+        if modal_env != REQUIRED_MODAL_ENV_VARS:
+            raise LockError(
+                f"modal_env_vars_mismatch:modal_app={modal_env!r}:code={REQUIRED_MODAL_ENV_VARS!r}"
+            )
+        if modal_env != receipt_env:
+            raise LockError(
+                f"modal_env_vars_mismatch:modal_app={modal_env!r}:lock_receipt={receipt_env!r}"
+            )
 
     return {
         "ok": True,
@@ -388,6 +477,7 @@ def verify_lock_receipt_against_modal_app(
         "image_from_id_string": expected_from_id,
         "lock_sha256": actual_sha,
         "package_count": len(packages),
+        "required_env_vars": dict(REQUIRED_MODAL_ENV_VARS),
     }
 
 

@@ -31,6 +31,7 @@ from scripts.r33_colab.env.build_lock import (
     LockError,
     canonicalize_pkg_name,
     compute_lock_sha256,
+    extract_modal_app_env,
     extract_modal_app_image_from_id,
     parse_lock_file,
     parse_lock_text,
@@ -65,21 +66,35 @@ def _collect_pip_freeze(python_exe: str | None = None) -> list[str]:
 
 
 def _collect_nvidia_smi() -> dict[str, Any]:
-    """Query GPU name, VRAM (MiB), count, and driver version via `nvidia-smi`."""
+    """Query GPU name, VRAM (MiB), count, driver version, and UUID via `nvidia-smi`."""
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return {"available": False, "name": None, "vram_mb": None, "count": 0, "driver_version": None}
+        return {
+            "available": False,
+            "name": None,
+            "vram_mb": None,
+            "count": 0,
+            "driver_version": None,
+            "uuid": None,
+        }
     proc = subprocess.run(
         [
             smi,
-            "--query-gpu=name,memory.total,driver_version",
+            "--query-gpu=name,memory.total,driver_version,uuid",
             "--format=csv,noheader,nounits",
         ],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
-        return {"available": False, "name": None, "vram_mb": None, "count": 0, "driver_version": None}
+        return {
+            "available": False,
+            "name": None,
+            "vram_mb": None,
+            "count": 0,
+            "driver_version": None,
+            "uuid": None,
+        }
     rows = [r.strip() for r in proc.stdout.splitlines() if r.strip()]
     first_parts = [p.strip() for p in rows[0].split(",")]
     name = first_parts[0] if len(first_parts) >= 1 else None
@@ -89,13 +104,15 @@ def _collect_nvidia_smi() -> dict[str, Any]:
             vram_mb = int(float(first_parts[1]))
         except ValueError:
             vram_mb = None
-    driver = first_parts[2] if len(first_parts) >= 3 else None
+    driver = first_parts[2] if len(first_parts) >= 3 and first_parts[2] else None
+    gpu_uuid = first_parts[3] if len(first_parts) >= 4 and first_parts[3] else None
     return {
         "available": True,
         "name": name,
         "vram_mb": vram_mb,
         "count": len(rows),
         "driver_version": driver,
+        "uuid": gpu_uuid,
     }
 
 
@@ -162,6 +179,18 @@ def _collect_ram_mb() -> int | None:
     return None
 
 
+def _collect_boot_id() -> str | None:
+    """Read Linux `/proc/sys/kernel/random/boot_id` (`None` on non-Linux hosts)."""
+    boot_id_path = Path("/proc/sys/kernel/random/boot_id")
+    if boot_id_path.is_file():
+        try:
+            val = boot_id_path.read_text(encoding="utf-8").strip()
+            return val or None
+        except OSError:
+            return None
+    return None
+
+
 def collect_env_probe(
     *,
     session_name: str | None = None,
@@ -192,6 +221,7 @@ def collect_env_probe(
             "ram_mb": _collect_ram_mb(),
             "platform": platform.platform(),
             "machine": platform.machine(),
+            "boot_id": _collect_boot_id(),
         },
         "env_vars": env_snapshot,
         "pip_freeze": freeze_lines,
@@ -312,17 +342,39 @@ def run_probe_and_validate(
             expected_cudnn_int = int(receipt["cudnn_int"])
         if receipt.get("required_gpu_name"):
             expected_gpu_name = str(receipt["required_gpu_name"]).strip()
-        if modal_app_path is not None:
-            mpath = Path(modal_app_path)
-            if not mpath.is_file():
-                errors.append(f"modal_app_missing:{mpath}")
+
+    if modal_app_path is not None:
+        mpath = Path(modal_app_path)
+        if not mpath.is_file():
+            errors.append(f"modal_app_missing:{mpath}")
+        else:
+            modal_app_src = mpath.read_text(encoding="utf-8")
+            if receipt is not None:
+                try:
+                    modal_id, _ = extract_modal_app_image_from_id(modal_app_src)
+                except LockError as exc:
+                    errors.append(f"modal_image_id_error:{exc}")
+                else:
+                    receipt_id = str(receipt.get("image_id") or "").strip()
+                    if modal_id != receipt_id:
+                        errors.append(
+                            f"modal_image_id_mismatch:modal_app={modal_id}:lock_receipt={receipt_id}"
+                        )
+            try:
+                modal_env = extract_modal_app_env(modal_app_src)
+            except LockError as exc:
+                errors.append(f"modal_env_vars_mismatch:{exc}")
             else:
-                modal_id, _ = extract_modal_app_image_from_id(mpath.read_text(encoding="utf-8"))
-                receipt_id = str(receipt.get("image_id") or "").strip()
-                if modal_id != receipt_id:
+                if modal_env != REQUIRED_MODAL_ENV_VARS:
                     errors.append(
-                        f"modal_image_id_mismatch:modal_app={modal_id}:lock_receipt={receipt_id}"
+                        f"modal_env_vars_mismatch:modal_app={modal_env!r}:code={REQUIRED_MODAL_ENV_VARS!r}"
                     )
+                if receipt is not None:
+                    receipt_env = receipt.get("required_env_vars")
+                    if not isinstance(receipt_env, dict) or modal_env != receipt_env:
+                        errors.append(
+                            f"modal_env_vars_mismatch:modal_app={modal_env!r}:lock_receipt={receipt_env!r}"
+                        )
 
     # 2. Python minor version match (never Colab Py 3.13)
     py_info = probe.get("python") or {}
@@ -435,6 +487,16 @@ def compare_two_session_probes(
     elif sa == sb:
         errors.append(f"sessions_not_independent:same_session_name={sa!r}")
 
+    gpu_uuid_a = str((pa.get("gpu") or {}).get("uuid") or "").strip() or None
+    gpu_uuid_b = str((pb.get("gpu") or {}).get("uuid") or "").strip() or None
+    if gpu_uuid_a and gpu_uuid_b and gpu_uuid_a == gpu_uuid_b:
+        errors.append(f"sessions_not_independent:same_gpu_uuid={gpu_uuid_a!r}")
+
+    boot_id_a = str((pa.get("host") or {}).get("boot_id") or "").strip() or None
+    boot_id_b = str((pb.get("host") or {}).get("boot_id") or "").strip() or None
+    if boot_id_a and boot_id_b and boot_id_a == boot_id_b:
+        errors.append(f"sessions_not_independent:same_boot_id={boot_id_a!r}")
+
     la_sha = (report_a.get("lock") or {}).get("sha256")
     lb_sha = (report_b.get("lock") or {}).get("sha256")
     if not la_sha or la_sha != lb_sha:
@@ -466,6 +528,8 @@ def compare_two_session_probes(
         "package_count": (report_a.get("lock") or {}).get("package_count"),
         "session_1_whitelisted_diffs": len(((report_a.get("lock_diff") or {}).get("whitelisted_diffs") or [])),
         "session_2_whitelisted_diffs": len(((report_b.get("lock_diff") or {}).get("whitelisted_diffs") or [])),
+        "gpu_uuid_distinct": (gpu_uuid_a != gpu_uuid_b) if (gpu_uuid_a and gpu_uuid_b) else None,
+        "boot_id_distinct": (boot_id_a != boot_id_b) if (boot_id_a and boot_id_b) else None,
     }
 
 

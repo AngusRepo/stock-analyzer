@@ -21,12 +21,28 @@
       "active_assignments_after": 0,
       "balance_after_c1": 2366.24,
       "balance_before_c1": 2367.38,
+      "colab_usage_after_readback": "Balance: 2366.24 CU | Usage rate: 0.00/hr | Active assignments: 0",
+      "colab_usage_before_readback": "Balance: 2367.38 CU | Usage rate: 0.00/hr | Active assignments: 0",
       "modal_cost_usd": 0.0,
+      "sessions_window_utc": {
+        "session_1": {
+          "created_at_utc": "2026-12-18T13:30:48Z",
+          "probed_at_utc": "2026-12-18T13:48:50Z",
+          "stopped_at_utc": "2026-12-18T13:50:00Z"
+        },
+        "session_2": {
+          "created_at_utc": "2026-12-18T13:50:15Z",
+          "probed_at_utc": "2026-12-18T13:54:25Z",
+          "stopped_at_utc": "2026-12-18T13:56:50Z"
+        }
+      },
       "stage_cu_cap": 8.0,
-      "total_cu_spent": 1.14
+      "total_cu_spent": 1.14,
+      "usage_rate_after_per_hr": 0.0
     },
     "session_1": {
       "build_s": 81.05,
+      "created_at_utc": "2026-12-18T13:30:48Z",
       "driver_version": "580.82.07",
       "gpu_name": "NVIDIA L4",
       "probe_c3_bare_rc": 0,
@@ -36,11 +52,13 @@
       "probed_at_utc": "2026-12-18T13:48:50Z",
       "ram_mb": 54229,
       "session_name": "r33-c1-2130-s1",
+      "stopped_at_utc": "2026-12-18T13:50:00Z",
       "vcpu": 12,
       "vram_mb": 23034
     },
     "session_2": {
       "build_s": 83.3,
+      "created_at_utc": "2026-12-18T13:50:15Z",
       "driver_version": "580.82.07",
       "gpu_name": "NVIDIA L4",
       "probe_c3_bare_rc": 0,
@@ -50,6 +68,7 @@
       "probed_at_utc": "2026-12-18T13:54:25Z",
       "ram_mb": 54229,
       "session_name": "r33-c1-2147-s2",
+      "stopped_at_utc": "2026-12-18T13:56:50Z",
       "vcpu": 12,
       "vram_mb": 23034
     },

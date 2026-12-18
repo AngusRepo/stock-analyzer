@@ -34,6 +34,9 @@ def _make_valid_probe(
     torch_cuda: str = "13.0",
     cudnn_int: int = 92400,
     gpu_name: str = "NVIDIA L4",
+    gpu_available: bool | None = None,
+    gpu_uuid: str | None = None,
+    boot_id: str | None = None,
     cuda_available: bool = True,
     env_vars: dict[str, str | None] | None = None,
     freeze_overrides: dict[str, str | None] | None = None,
@@ -47,6 +50,7 @@ def _make_valid_probe(
             else:
                 pkgs[ck] = v
     freeze = sorted(f"{k}=={v}" for k, v in pkgs.items())
+    smi_ok = cuda_available if gpu_available is None else gpu_available
     return {
         "schema_version": "r33-colab-c1-env-probe-v1",
         "probed_at_utc": "2026-12-18T13:20:00Z",
@@ -70,17 +74,19 @@ def _make_valid_probe(
             "version": "9.24.0",
         },
         "gpu": {
-            "available": cuda_available,
+            "available": smi_ok,
             "name": gpu_name,
             "vram_mb": 23034,
-            "count": 1 if cuda_available else 0,
+            "count": 1 if smi_ok else 0,
             "driver_version": "570.124.06",
+            "uuid": gpu_uuid,
         },
         "host": {
             "vcpu": 12,
             "ram_mb": 54242,
             "platform": "Linux-x86_64",
             "machine": "x86_64",
+            "boot_id": boot_id,
         },
         "env_vars": dict(build_lock.REQUIRED_MODAL_ENV_VARS) if env_vars is None else dict(env_vars),
         "pip_freeze": freeze,
@@ -419,6 +425,10 @@ def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> N
     assert ver["sessions_verified"] == 2
     assert ver["cu_ledger"]["total_cu_spent"] <= 8.0
     assert ver["cu_ledger"]["active_assignments_after"] == 0
+    assert "2367.38" in ver["cu_ledger"]["colab_usage_before_readback"]
+    assert "2366.24" in ver["cu_ledger"]["colab_usage_after_readback"]
+    assert ver["session_1"]["created_at_utc"] < ver["session_1"]["stopped_at_utc"]
+    assert ver["session_2"]["created_at_utc"] < ver["session_2"]["stopped_at_utc"]
 
     p1_path = LOCK_DIR / ver["session_1"]["probe_file"]
     p2_path = LOCK_DIR / ver["session_2"]["probe_file"]
@@ -453,4 +463,162 @@ def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> N
     assert cmp["package_count"] == 188
     assert cmp["session_1_whitelisted_diffs"] == 0
     assert cmp["session_2_whitelisted_diffs"] == 0
+
+
+def test_nvidia_l4_present_but_torch_cuda_unavailable_fails_closed() -> None:
+    """N1: kills surviving mutation at probe.py `if not torch_info.get('cuda_available')`."""
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    broken_cuda_probe = _make_valid_probe(
+        lock_pkgs,
+        gpu_name="NVIDIA L4",
+        gpu_available=True,
+        cuda_available=False,
+    )
+    assert broken_cuda_probe["gpu"]["name"] == "NVIDIA L4"
+    assert broken_cuda_probe["torch"]["cuda_available"] is False
+
+    res = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=broken_cuda_probe,
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        lock_sha256_path=LOCK_SHA_FILE,
+        modal_app_path=MODAL_APP_PATH,
+        require_gpu=True,
+        require_env_vars=True,
+    )
+    assert res.ok is False
+    assert "torch_cuda_not_available" in res.errors
+    assert not any("gpu_name_mismatch" in e for e in res.errors)
+
+
+def test_extract_modal_app_env_parses_and_fails_closed() -> None:
+    live_env = build_lock.extract_modal_app_env(MODAL_APP_PATH.read_text(encoding="utf-8"))
+    assert live_env == build_lock.REQUIRED_MODAL_ENV_VARS
+
+    # Accepts ** splat and ignores unrelated .env() not chained on Image.from_id
+    src_with_unrelated = (
+        'dep = modal.Image.from_id("im-AAA").env({"A": "1", **_EXTRA})\n'
+        'other = dep.pip_install("uv").env({"OTHER": "2"})\n'
+    )
+    assert build_lock.extract_modal_app_env(src_with_unrelated) == {"A": "1"}
+
+    # Fail-closed cases
+    with pytest.raises(build_lock.LockError, match="modal_app_env_not_found"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA")\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_empty"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA").env({**_EXTRA})\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_non_dict_literal"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA").env(ENV_DICT)\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_non_literal_key"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA").env({K: "1"})\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_non_literal_value"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA").env({"A": VAL})\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_duplicate_key"):
+        build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA").env({"A": "1", "A": "2"})\n')
+    with pytest.raises(build_lock.LockError, match="modal_app_env_ambiguous"):
+        build_lock.extract_modal_app_env(
+            'a = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'b = modal.Image.from_id("im-AAA").env({"A": "2"})\n'
+        )
+
+
+def test_vm_independence_telemetry_gpu_uuid_and_boot_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """N2: _collect_nvidia_smi records gpu.uuid, _collect_boot_id reads boot_id, and cross-session rejects duplicates."""
+    # 1. _collect_nvidia_smi parses 4th CSV column (uuid)
+    monkeypatch.setattr(probe.shutil, "which", lambda cmd: "/usr/bin/nvidia-smi" if cmd == "nvidia-smi" else None)
+
+    def fake_run(cmd: list[str], *, capture_output: bool, text: bool):
+        assert "--query-gpu=name,memory.total,driver_version,uuid" in cmd
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="NVIDIA L4, 23034, 580.82.07, GPU-11111111-2222-3333-4444-555555555555\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    smi = probe._collect_nvidia_smi()
+    assert smi["available"] is True
+    assert smi["name"] == "NVIDIA L4"
+    assert smi["vram_mb"] == 23034
+    assert smi["driver_version"] == "580.82.07"
+    assert smi["uuid"] == "GPU-11111111-2222-3333-4444-555555555555"
+
+    # 1b. _collect_boot_id returns trimmed boot_id when Linux proc file exists, None otherwise
+    fake_boot = tmp_path / "boot_id"
+    fake_boot.write_text("9a8b7c6d-1111-2222-3333-444455556666\n", encoding="utf-8")
+    real_path = probe.Path
+    monkeypatch.setattr(probe, "Path", lambda p: fake_boot if str(p) == "/proc/sys/kernel/random/boot_id" else real_path(p))
+    assert probe._collect_boot_id() == "9a8b7c6d-1111-2222-3333-444455556666"
+    fake_boot.unlink()
+    assert probe._collect_boot_id() is None
+    monkeypatch.setattr(probe, "Path", real_path)
+
+    # 2. compare_two_session_probes enforces distinct gpu.uuid and host.boot_id when present
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    s1 = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s1",
+            gpu_uuid="GPU-aaaa",
+            boot_id="boot-1111",
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    s2_distinct = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="GPU-bbbb",
+            boot_id="boot-2222",
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    ok_cmp = probe.compare_two_session_probes(s1, s2_distinct)
+    assert ok_cmp["ok"] is True
+    assert ok_cmp["gpu_uuid_distinct"] is True
+    assert ok_cmp["boot_id_distinct"] is True
+
+    # Same gpu.uuid -> FAIL
+    s2_same_gpu = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="GPU-aaaa",
+            boot_id="boot-2222",
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    bad_gpu_cmp = probe.compare_two_session_probes(s1, s2_same_gpu)
+    assert bad_gpu_cmp["ok"] is False
+    assert any("same_gpu_uuid" in e for e in bad_gpu_cmp["errors"])
+
+    # Same host.boot_id -> FAIL
+    s2_same_boot = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="GPU-bbbb",
+            boot_id="boot-1111",
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    bad_boot_cmp = probe.compare_two_session_probes(s1, s2_same_boot)
+    assert bad_boot_cmp["ok"] is False
+    assert any("same_boot_id" in e for e in bad_boot_cmp["errors"])
+
 

@@ -20,6 +20,7 @@ _BUILD_LOCK_EXPORTS = frozenset({
     "build_colab_venv",
     "canonicalize_pkg_name",
     "compute_lock_sha256",
+    "extract_modal_app_env",
     "extract_modal_app_image_from_id",
     "generate_lock_artifacts",
     "parse_lock_file",

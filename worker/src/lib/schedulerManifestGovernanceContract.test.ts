@@ -132,7 +132,7 @@ assert(schedulerJobAccounting('post-pipeline-chain', 13).accountingClass === 'in
 assert(schedulerJobAccounting('intraday-check').accountingClass === 'unmapped_dependency', 'unreviewed task must fail visible as unmapped')
 for (const task of [
   'us-leading', 'news-analyst', 'morning-setup', 'daily-snapshot',
-  'daily-execution-paper-lineage', 'external-evidence', 'debate-memory-retention', 'artifact-reconcile',
+  'daily-execution-paper-lineage', 'external-evidence', 'twse-holiday-sync', 'artifact-reconcile',
   'retention-archive-only', 'retention-hot-window-drain', 'data-domain-shadow-backfill-next',
   'legacy-strategy-evidence-migration', 'legacy-hot-data-retirement', 'r2-retention-sweep',
   'orphan-reachability-gc', 'storage-health-check', 'learning-retention-readiness',
@@ -162,5 +162,14 @@ for (const field of ['retryCount', 'minBackoffDuration', 'maxBackoffDuration', '
 }
 assert(!/\$job\.(maxRetryAttempts|minBackoff|maxBackoff|maxRetryDuration|maxDoublings)\b/.test(dryRunSync), 'dry-run sync must not read retry fields the manifest does not have')
 assert(dryRunSync.includes('state=$desiredState'), 'dry-run output must expose desired state')
+
+// PR-A (#754): debate-memory-retention retired into deleteJobIds; twse-holiday-sync owns daily TW 03:00 holiday sync.
+assert(Array.isArray(manifest.deleteJobIds) && manifest.deleteJobIds.includes('debate-memory-retention'), 'deleteJobIds must include retired debate-memory-retention')
+assert(!manifest.jobs.some((job: any) => job.id === 'debate-memory-retention'), 'manifest jobs must not contain retired debate-memory-retention')
+const holidaySyncJob = manifest.jobs.find((job: any) => job.id === 'twse-holiday-sync')
+assert(holidaySyncJob && holidaySyncJob.schedule === '0 19 * * *' && holidaySyncJob.task === 'twse-holiday-sync', 'manifest jobs must include independent twse-holiday-sync at 0 19 * * *')
+const rotateScript = fs.readFileSync('../scripts/rotate_stockvision_auth_token.ps1', 'utf8')
+const expectedCountMatch = /\[int\]\$ExpectedSchedulerCount\s*=\s*(\d+)/.exec(rotateScript)
+assert(expectedCountMatch && Number(expectedCountMatch[1]) === manifest.jobs.length, `ExpectedSchedulerCount (${expectedCountMatch?.[1]}) must match manifest.jobs.length (${manifest.jobs.length})`)
 
 console.log('schedulerManifestGovernanceContract.test.ts: all assertions passed')

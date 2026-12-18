@@ -4,6 +4,7 @@ import test, { afterEach } from 'node:test'
 import { isTwHoliday, nextTwTradingDate, parseTwseHolidayDates, twseHolidayScheduleUnavailableKey } from './schedulerPolicy'
 import { TWSE_HEADERS } from './twseApi'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
+import { buildAdminWorkerDomainTaskMap } from './adminTriggerWorkerDomainTasks'
 import {
   formatTwseHolidaySync,
   isTwseClosureRow,
@@ -288,10 +289,39 @@ test('schedule reader treats a cached empty date list as a miss', async () => {
   assert.ok(JSON.parse(store.get(twseHolidayScheduleCacheKey(2026))!).dates.includes('2026-12-25'))
 })
 
-test('debate-memory-retention summary shows the holiday sync', () => {
-  const text = schedulerSummaryZh('debate-memory-retention', 'deleted=0 rows_read=12 holiday_sync=2026:ok+0,2027:ok+3 holiday_sync_dropped=2027-09-28')!
+test('twse-holiday-sync summary shows the holiday sync', () => {
+  const text = schedulerSummaryZh('twse-holiday-sync', 'holiday_sync=2026:ok+0,2027:ok+3 holiday_sync_dropped=2027-09-28')!
   assert.match(text, /假日 KV 同步：2026 正常、2027 正常（新增 3 個）/)
   assert.match(text, /TWSE 移除 2027-09-28/)
-  assert.equal(schedulerSummaryZh('debate-memory-retention', 'deleted=1 rows_read=2'), '辯論記憶保留期清理：讀取 2 筆、刪除 1 筆')
-  assert.match(schedulerSummaryZh('debate-memory-retention', 'deleted=1 rows_read=2 holiday_sync=timeout')!, /假日 KV 同步：逾時/)
+  assert.equal(schedulerSummaryZh('twse-holiday-sync', 'holiday_sync=skipped:no_kv'), '假日 KV 同步：略過（無 KV）')
+  assert.match(schedulerSummaryZh('twse-holiday-sync', 'holiday_sync=timeout')!, /假日 KV 同步：逾時/)
+})
+
+test('twse-holiday-sync admin task invokes runTwseHolidaySyncBounded and debate-memory-retention task is removed', async () => {
+  const tasks = buildAdminWorkerDomainTaskMap({
+    env: {} as any,
+    req: { query: () => undefined, queries: () => undefined },
+  }, {} as any)
+  assert.equal('debate-memory-retention' in tasks, false)
+  assert.equal(typeof tasks['twse-holiday-sync'], 'function')
+  const noKvSummary = await tasks['twse-holiday-sync']()
+  assert.equal(noKvSummary, 'holiday_sync=skipped:no_kv')
+
+  const { kv, store, puts } = fakeKv()
+  stubFetch({ openapi: [], rwd: { 2026: EMPTY(2026), 2027: RWD_2027 } })
+  const tasksWithKv = buildAdminWorkerDomainTaskMap({
+    env: { KV: kv } as any,
+    req: { query: () => undefined, queries: () => undefined },
+  }, {} as any)
+  const realDateNow = Date.now
+  Date.now = () => DEC_05
+  try {
+    const summary = await tasksWithKv['twse-holiday-sync']()
+    assert.equal(summary, 'holiday_sync=2026:unavailable,2027:ok+26')
+    const writtenHolidayPuts = puts.filter((key) => key.startsWith('holiday:2027-'))
+    assert.equal(writtenHolidayPuts.length, 26)
+    assert.equal(holidayKeys(store, 2027).length, 26)
+  } finally {
+    Date.now = realDateNow
+  }
 })

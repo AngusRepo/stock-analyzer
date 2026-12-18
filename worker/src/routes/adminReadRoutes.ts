@@ -9,36 +9,6 @@ import type { Bindings, Variables } from '../types'
 export const adminReadRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 const STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS = 600
 
-adminReadRoutes.get('/api/admin/debate-ab/stats', async (c) => {
-  const authError = await requireAdminOrServiceToken(c)
-  if (authError) return authError
-
-  const researchDb = databaseForDataDomain(c.env, 'research')
-  const { results: byModel } = await researchDb.prepare(
-    `SELECT model_assigned,
-            COUNT(*) AS calls,
-            AVG(conviction_score) AS avg_conviction,
-            AVG(summary_len) AS avg_summary_len,
-            AVG(debate_rounds) AS avg_rounds,
-            SUM(CASE WHEN verdict='APPROVE'   THEN 1 ELSE 0 END) AS approves,
-            SUM(CASE WHEN verdict='DOWNGRADE' THEN 1 ELSE 0 END) AS downgrades,
-            SUM(CASE WHEN verdict='REJECT'    THEN 1 ELSE 0 END) AS rejects
-     FROM debate_ab_log
-     WHERE date >= date('now', '-30 days')
-     GROUP BY model_assigned`
-  ).all<any>()
-
-  const { results: byDay } = await researchDb.prepare(
-    `SELECT date, model_assigned, COUNT(*) AS calls, AVG(conviction_score) AS avg_conviction
-     FROM debate_ab_log
-     WHERE date >= date('now', '-30 days')
-     GROUP BY date, model_assigned
-     ORDER BY date DESC`
-  ).all<any>()
-
-  return c.json({ by_model: byModel ?? [], by_day: byDay ?? [] })
-})
-
 adminReadRoutes.get('/api/scheduler/status', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError

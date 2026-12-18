@@ -8,7 +8,6 @@ import { checklistBullet, checklistEvidence, checklistNumbers, checklistUnknownR
 import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pendingBuyTradePreview'
 import { currentDisplayPrice } from './pendingBuyDisplay'
 import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
-import { debateObservationLabel } from './paperDecisionUi'
 import { humanEntryReason } from './orderReason'
 
 // ─── 時段 ────────────────────────────────────────────────────────────────────
@@ -210,7 +209,6 @@ export interface SimRow {
   finalizedAt: string | null
   fill: { shares: number; avgPrice: number | null; at: string | null } | null
   checkedAt: string | null
-  debateLabel: string | null
   /** 已結束的待買紀錄（只有終態，沒有價格與條件證據）。 */
   completed: boolean
 }
@@ -378,7 +376,6 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     finalizedAt: plan?.finalized_at ?? null,
     fill: fills?.shares > 0 ? { shares: Number(fills.shares), avgPrice: pos(fills.average_price), at: fills.last_fill_at ?? null } : null,
     checkedAt: trade.checkedAt,
-    debateLabel: item?.debate_status != null || item?.debate_verdict != null ? debateObservationLabel(item) : null,
     completed: false,
   }
 }

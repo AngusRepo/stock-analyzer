@@ -253,12 +253,38 @@ def prepare_policy_swing_entry_value_packet(*,raw_config,merged_config,risk_conf
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def prepare_policy_position_packet(*,raw_config,merged_config,risk_config,position_fields,engineering_receipt,source_reference):
+    """A position link: add absent trading:config.position switches (board#644: l4SecondWaitingDeadlineFill,
+    absent means off). Only trading:config is written; the policy and risk_config stay. First link: the live
+    raw/merged trading:config and raw risk_config; a later link passes the previous packet's next_config /
+    next_merged_config / next_risk_config."""
+    from services.l4_policy_activation import apply_position_fields, position_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    activation,next_merged=position_change_document(merged_config,position_fields=position_fields,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_position_raw_policy_not_merged_policy')
+    next_raw=apply_position_fields(raw_config,position_fields)
+    # The Worker merges position as {...defaults, ...raw.position}: every added switch must read back merged.
+    if any(next_merged['position'].get(k)!=v or next_raw['position'].get(k)!=v for k,v in position_fields.items()):
+        raise ValueError('l4_policy_position_raw_not_merged_position')
+    return {'schema_version':'l4-policy-position-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
 POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4-policy-risk-packet-v1',
     'l4-policy-risk-value-packet-v1','l4-policy-opb-packet-v1','l4-policy-fees-packet-v1',
     'l4-policy-allocation-packet-v1','l4-policy-circuit-scales-packet-v1',
     'l4-policy-circuit-dead-fields-packet-v1','l4-policy-adaptive-meta-packet-v1',
-    'l4-policy-drawdown-halt-packet-v1','l4-policy-swing-entry-packet-v1',
-    'l4-policy-swing-entry-value-packet-v1')
+    'l4-policy-drawdown-halt-packet-v1','l4-policy-position-packet-v1',
+    'l4-policy-swing-entry-packet-v1','l4-policy-swing-entry-value-packet-v1')
 
 
 def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_reference):

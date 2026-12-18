@@ -182,3 +182,19 @@ test('a failed odd-lot prewarm (503 or throw) never fails market-health and reco
   assert.equal(resThrow.receipt.odd_lot_stream_prewarm,'failed odd_lot_proxy_timeout')
  } finally {console.warn=originalWarn}
 })
+test('daily-plan owner publish ends without debate and absorbs in-flight debate stages',async()=>{
+ let debateCalls=0
+ const finalizeReceipt={context_hash:'frozen',signal_date:'2026-09-30',ready:true,pending_status:'ready',plan_id:newId,review_checksum:'sha256:test',pending_run_id:1,symbols:['2330']}
+ const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+  finalizeSinglePlan:async()=>finalizeReceipt,
+  reconcilePendingBuyDebates:async()=>{debateCalls++;return 'status=success'},
+ })
+ const published=await work('publish:0',{context_hash:'frozen',signal_date:'2026-09-30'} as PremarketPayload,guard)
+ assert.equal(published.next,null)
+ assert.deepEqual(published.receipt,finalizeReceipt)
+ const absorbed=await work('debate:0',{context_hash:'frozen',signal_date:'2026-09-30',plan_id:newId} as PremarketPayload,guard)
+ assert.equal(absorbed.next,null)
+ assert.equal(absorbed.receipt.advisory_debate,'retired')
+ assert.equal(absorbed.receipt.plan_id,newId)
+ assert.equal(debateCalls,0)
+})

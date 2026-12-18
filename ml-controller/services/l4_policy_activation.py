@@ -15,7 +15,9 @@ risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on t
 of the month-end rebate). `l4-policy-circuit-scales-change-v1` removes the retired
 `trading:config.circuit.positionScales.lossStreak` once `circuit.lossGuard.scale` is the sole P5
 owner and both values match (policy and risk_config unchanged).
-`l4-policy-drawdown-halt-owner-move-v1` moves `trading:config.circuit.drawdownHalt` into
+`l4-policy-position-change-v1` adds named absent `trading:config.position` switches (add-only, boolean,
+policy and risk_config unchanged), e.g. l4SecondWaitingDeadlineFill (board#644: the 13:20 second_waiting
+limit fill; absent means off). `l4-policy-drawdown-halt-owner-move-v1` moves `trading:config.circuit.drawdownHalt` into
 `trading:risk_config.portfolio.drawdownHalt` in one reviewed step (risk_config written first,
 then trading:config; policy unchanged). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
@@ -32,6 +34,7 @@ RISK_SCHEMA = 'l4-policy-risk-change-v1'
 RISK_VALUE_SCHEMA = 'l4-policy-risk-value-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
+POSITION_SCHEMA = 'l4-policy-position-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
@@ -41,7 +44,8 @@ SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
 SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
-           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
+           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, POSITION_SCHEMA,
+           SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
 # Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
@@ -79,6 +83,9 @@ SWING_ENTRY_DEFAULTS = {
     'signalRecheckMaxRetries': 1,
     'signalRecheckMaxWaitMs': 2000,
 }
+# trading:config.position switches a position link may add. Each is optional in the Worker, absent means
+# off (tradingConfig.ts l4SecondWaitingDeadlineFillEnabled), and only a real boolean passes its validator.
+POSITION_FIELDS = frozenset({'l4SecondWaitingDeadlineFill'})
 # alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
 # (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
 V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
@@ -656,6 +663,47 @@ def swing_entry_value_change_document(trading_config, *, swing_entry_changes, en
     return activation, config
 
 
+def validate_position_fields(fields):
+    """{key: value} a position link adds: whitelisted switches only, each a real bool (1, 0, "true" fail)."""
+    if not isinstance(fields, dict) or not fields or set(fields) - POSITION_FIELDS:
+        raise _fail('position_fields')
+    if any(type(value) is not bool for value in fields.values()):
+        raise _fail('position_field_not_bool')
+    return fields
+
+
+def apply_position_fields(config, fields):
+    """Add absent trading:config.position switches to the raw KV or the merged view; a present value never moves."""
+    validate_position_fields(fields)
+    result = deepcopy(config)
+    position = result.setdefault('position', {})
+    if not isinstance(position, dict):
+        raise _fail('position_section')
+    for key, value in fields.items():
+        if key in position:
+            raise _fail('position_field_present:' + key)
+        position[key] = value
+    return result
+
+
+def position_change_document(trading_config, *, position_fields, engineering_receipt_checksum, source_reference):
+    """Position link: add absent trading:config.position switches; the policy and risk_config stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('position_change_source_policy')
+    config = apply_position_fields(trading_config, position_fields)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': POSITION_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'position_added_fields': deepcopy(position_fields),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_position_checksum': digest(trading_config.get('position')),
+        'next_position_checksum': digest(config['position']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
 def next_circuit_scales_config(trading_config):
     """Remove retired circuit.positionScales.lossStreak once circuit.lossGuard.scale owns P5."""
     l4 = trading_config.get('l4Distribution')
@@ -1008,6 +1056,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_position_checksum') != digest(config['position'])
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('swing_entry_value_change')
+        next_risk = deepcopy(risk)
+    elif activation.get('schema_version') == POSITION_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('position_change_source_policy')
+        config = apply_position_fields(trading, activation.get('position_added_fields'))
+        if (activation.get('previous_position_checksum') != digest(trading.get('position'))
+                or activation.get('next_position_checksum') != digest(config['position'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('position_change')
         next_risk = deepcopy(risk)
     elif activation.get('schema_version') == CIRCUIT_SCALES_SCHEMA:
         config = next_circuit_scales_config(trading)

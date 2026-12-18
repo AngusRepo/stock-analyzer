@@ -3757,11 +3757,12 @@ def _oof_manifest_observed_core_dates(bucket: object, manifest: dict) -> tuple[l
     """Verify physical core-model dates instead of trusting declared test_end."""
 
     import hashlib
-    import io
 
     import numpy as np
     from services.active8_oof_stacker import CORE_CROSS_SECTIONAL_MODELS
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
 
+    use_legacy = resolve_oof_legacy_mode(manifest, context="walk_forward._oof_manifest_observed_core_dates")
     observed: set[str] = set()
     fold_evidence: list[dict[str, object]] = []
     for window in manifest.get("windows") or []:
@@ -3776,8 +3777,8 @@ def _oof_manifest_observed_core_dates(bucket: object, manifest: dict) -> tuple[l
             raw = bucket.blob(path).download_as_bytes()
             if hashlib.sha256(raw).hexdigest() != checksum:
                 raise ValueError(f"oof_physical_coverage_checksum_mismatch:{model_name}")
-            artifact = np.load(io.BytesIO(raw), allow_pickle=True)
-            if "dates" not in artifact.files:
+            artifact = load_oof_npz(raw, legacy=use_legacy)
+            if "dates" not in artifact:
                 raise ValueError(f"oof_physical_coverage_dates_missing:{model_name}")
             by_model[model_name] = {
                 str(value)[:10] for value in np.asarray(artifact["dates"]).astype(str)

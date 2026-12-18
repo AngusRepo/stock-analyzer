@@ -12,6 +12,7 @@ import numpy as np
 from scipy.stats import spearmanr
 
 from .features import FEATURE_IMPUTATION_SEMANTIC_VERSION, FEATURE_SEMANTIC_VERSION
+from .oof_npz_safe import load_oof_npz
 from .sequence_training import SEQUENCE_RETURN_SEMANTIC_VERSION
 
 OOF_PREDICTION_SCHEMA_VERSION = "active8-oof-predictions-v2"
@@ -39,10 +40,12 @@ def _clean_text_array(values: np.ndarray, *, name: str, expected: int) -> np.nda
     array = np.asarray(values, dtype=object).reshape(-1)
     if len(array) != expected:
         raise ValueError(f"oof_{name}_length_mismatch")
-    cleaned = np.asarray([str(value or "").strip() for value in array], dtype=object)
-    if any(value in {"", "None", "nan", "NaT", "unknown", "model@unknown"} for value in cleaned):
+    cleaned_list = [str(value or "").strip() for value in array]
+    if any(value in {"", "None", "nan", "NaT", "unknown", "model@unknown"} for value in cleaned_list):
         raise ValueError(f"oof_{name}_missing")
-    return cleaned
+    if not cleaned_list:
+        return np.asarray([], dtype="<U1")
+    return np.asarray(cleaned_list, dtype=str)
 
 
 def percentile_rank_by_date_market(
@@ -159,7 +162,7 @@ def _date_market_rank_ic_from_rank_scores(
 
 def oof_date_cluster_rank_ic_from_bytes(payload: bytes, *, min_cohort_rows: int = 10) -> dict[str, Any]:
     """Build canonical trading-date clusters from an immutable OOF artifact."""
-    artifact = np.load(io.BytesIO(payload), allow_pickle=True)
+    artifact = load_oof_npz(payload, legacy=True)
     rank_scores = np.asarray(artifact["rank_scores"], dtype=float).reshape(-1)
     targets = np.asarray(artifact["targets"], dtype=float).reshape(-1)
     dates = np.asarray(artifact["dates"], dtype=object).reshape(-1)
@@ -186,7 +189,7 @@ def _verify_existing_oof_payload(
     label_known_dates: np.ndarray,
 ) -> None:
     try:
-        artifact = np.load(io.BytesIO(payload), allow_pickle=True)
+        artifact = load_oof_npz(payload, legacy=False)
         existing_metadata = json.loads(str(artifact["metadata"].item()))
         if existing_metadata != expected_metadata:
             raise ValueError("metadata")
@@ -200,7 +203,7 @@ def _verify_existing_oof_payload(
             "label_known_dates": label_known_dates,
         }
         for name, expected in expected_arrays.items():
-            if name not in artifact.files:
+            if name not in artifact:
                 raise ValueError(name)
             observed_array = np.asarray(artifact[name])
             expected_array = np.asarray(expected)
@@ -249,7 +252,7 @@ def save_oof_prediction_artifact(
     market_values = np.asarray([
         canonical_market_segment(value)
         for value in _clean_text_array(markets, name="markets", expected=len(raw))
-    ], dtype=object)
+    ], dtype=str)
     if any(value in {"", "TW", "TW_LISTED_OTC"} for value in market_values):
         raise ValueError("oof_market_segment_ambiguous")
     known_values = _clean_text_array(
@@ -288,19 +291,24 @@ def save_oof_prediction_artifact(
     metadata_bytes = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
     metadata["contract_checksum"] = hashlib.sha256(metadata_bytes).hexdigest()
 
+    metadata_array = np.asarray(json.dumps(metadata, sort_keys=True), dtype=str)
+    artifact_arrays = {
+        "metadata": metadata_array,
+        "raw_scores": raw,
+        "rank_scores": rank,
+        "targets": target,
+        "dates": date_values,
+        "symbols": symbol_values,
+        "markets": market_values,
+        "label_known_dates": known_values,
+    }
+    for array_name, arr in artifact_arrays.items():
+        if arr.dtype.hasobject:
+            raise ValueError(f"oof_artifact_object_dtype_forbidden:{array_name}")
     buffer = io.BytesIO()
-    np.savez_compressed(
-        buffer,
-        metadata=np.asarray(json.dumps(metadata, sort_keys=True)),
-        raw_scores=raw,
-        rank_scores=rank,
-        targets=target,
-        dates=date_values,
-        symbols=symbol_values,
-        markets=market_values,
-        label_known_dates=known_values,
-    )
+    np.savez_compressed(buffer, **artifact_arrays)
     payload = buffer.getvalue()
+    load_oof_npz(payload, legacy=False)
     path = (
         f"{gcs_prefix.rstrip('/')}/oof/{cohort_id}/{fold_id}/"
         f"{model_name.lower()}.npz"

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { visiblePendingBuys, debateObservationLabel, positionL4View } from './paperDecisionUi'
+import { visiblePendingBuys, positionL4View } from './paperDecisionUi'
 import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan } from './pendingBuyExecutionUi'
 
 const rows = [
@@ -13,9 +13,6 @@ assert.equal(visiblePendingBuys({ pendingBuys: rows }).length, 4)
 assert.equal(visiblePendingBuys({ pendingBuys: [{ debate_status: 'completed', debate_verdict: 'REJECT' }] }).length, 1)
 assert.deepEqual(visiblePendingBuys(null), [])
 assert.deepEqual(visiblePendingBuys({ pendingBuys: { holdings: ['6994'] } }), [])
-assert.equal(debateObservationLabel(rows[0]), '辯論觀察：保守')
-assert.equal(debateObservationLabel(rows[2]), '辯論觀察待完成')
-assert.equal(debateObservationLabel({ debate_status: 'completed', debate_verdict: 'REJECT' }), '辯論觀察：反對')
 assert.equal(positionL4View(null).label, '暫無判斷')
 const held = positionL4View({ status: 'ready', action: 'hold', trade_date: '2026-10-06',
   held_at_decision: true, decision_weight: .03307791968314604, target_weight: .03307791968314604 })

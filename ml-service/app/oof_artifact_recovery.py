@@ -221,14 +221,16 @@ def _recover_model_metric(
 ) -> tuple[dict[str, Any], dict[str, Any], str, str, str]:
     version = f"{cohort_id}-{fold_id}"
     oof_path = f"{prep_prefix}/oof/{cohort_id}/{fold_id}/{ALL_SLUGS[model_name]}.npz"
+    from .oof_npz_safe import load_oof_npz
+
     raw = _load_bytes(bucket, oof_path)
     artifact_checksum = _sha256(raw)
-    artifact = np.load(io.BytesIO(raw), allow_pickle=True)
+    artifact = load_oof_npz(raw, legacy=True)
     required = {
         "metadata", "rank_scores", "targets", "dates", "symbols", "markets",
         "label_known_dates",
     }
-    missing = sorted(required - set(artifact.files))
+    missing = sorted(required - set(artifact))
     if missing:
         raise ValueError(
             f"oof_artifact_recovery_arrays_missing:{fold_id}:{model_name}:{','.join(missing)}"

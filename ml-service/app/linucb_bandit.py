@@ -313,7 +313,7 @@ def _load_bandit_gcs() -> LinUCBBandit | None:
         buf = io.BytesIO()
         blob.download_to_file(buf)
         buf.seek(0)
-        data = np.load(buf)
+        data = np.load(buf, allow_pickle=False)
         bandit = LinUCBBandit(alpha=float(data["alpha"][0]))
         bandit.A         = data["A"].copy()
         bandit.b         = data["b"].copy()

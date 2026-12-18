@@ -181,7 +181,7 @@ assert(!recommendationCard.includes('<AlphaContextBlock'), 'AlphaContextBlock sh
 // compute pending-buy scores from stripped fields; the L3 column reads the R33 core family score instead.
 assert(!pipelinePage.includes('buildScoreBreakdownViewModel'), 'pipeline page must not rebuild scores from stripped pending-buy fields')
 assert(pipelinePage.includes('summary?.coreFamilyEvidence?.family_score'), 'pipeline L3 score must come from the R33 core family evidence')
-for (const text of ['function passTrail', "label: 'L0–L3'", "label: '訊號'", "label: 'L4'", "label: '辯論'", "label: '風控'"]) {
+for (const text of ['function passTrail', "label: 'L0–L3'", "label: '訊號'", "label: 'L4'", "label: '風控'"]) {
   assert(pipelinePage.includes(text), `pipeline page should render the per-stock pass trail: ${text}`)
 }
 assert(

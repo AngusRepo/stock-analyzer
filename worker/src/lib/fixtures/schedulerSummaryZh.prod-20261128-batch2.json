@@ -233,7 +233,7 @@
    "summary": "r2_retention_sweep candidates=100 deleted=70 skipped=0 backlog_remaining=true budget_exhausted=true"
   },
   {
-   "id": "debate-memory-retention",
+   "id": "twse-holiday-sync",
    "lastStatus": "skipped",
    "summary": "maintenance_lease_busy:audit-json-retention:2026-11-19 19:05:02"
   },

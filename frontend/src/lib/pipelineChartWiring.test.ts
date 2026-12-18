@@ -18,7 +18,7 @@ assert(!page.includes('CandidateSourceMixChart'), 'PipelinePage must not render 
 assert(!page.includes('SingleStockTrace'), 'PipelinePage must not bring back the duplicate single-stock trace panel')
 // 2026-12-01 v3 (Wei-approved mock): the sector/theme cards were Worker placeholder text and are removed.
 assert(!page.includes('buildScreenerSectorSummary('), 'PipelinePage must not bring back the placeholder sector/theme cards')
-assert(page.includes('DebateTurnsList'), 'PipelinePage should keep debate turns attached to each T2 pending buy row')
+assert(!page.includes('DebateTurnsList'), 'PipelinePage must not render retired debate turns')
 // 0b2df83f removed the RecommendationSummaryColumn (also pinned absent by pipelineMaturityWiring);
 // d54f39df replaced the single recommendation error banner with per-column PipelineColumnError.
 // 2026-12-01 合併頁（Wei 核准 flow-strategy mock，① 採 A 逐層橫條）：KPI → ① FunnelBars → ② 明日要買｜明細 → ③ 策略。

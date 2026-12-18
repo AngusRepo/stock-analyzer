@@ -136,15 +136,52 @@ def test_family_feature_pools_contract_integrity_and_d0_backfill():
     assert contract["pools"]["chipfund21"]["feature_count"] == 21
     assert set(contract["pools"]["chipfund21"]["columns"]) < set(contract["pools"]["notech38"]["columns"])
     assert set(contract["pools"]["notech38"]["columns"]) < set(FEATURES131)
-    assert contract["d0_decision"]["mode_selected"] == "b"
-    assert contract["d0_decision"]["selection_mode"] == "dedup"
+    assert "mode_selected" not in contract["d0_decision"]
+    assert "selection_mode" not in contract["d0_decision"]
     assert contract["d0_decision"]["legacy_variant_slots_retired"] is False
     p2 = contract["d0_decision"]["p2_market_block"]
     assert len(p2) == 6 and all(item["use_mkt16"] is True for item in p2.values())
+    # Family candidates explicitly declare pool, RG, and include_market settings.
+    lgbm_new = contract["family_candidates"]["LightGBM"]["mode_b_new_variants"]
+    assert {v["alias"]: (v["pool"], v["include_market"], v["use_rg"]) for v in lgbm_new} == {
+        "LightGBM_NOTECH": ("notech38", True, True),
+        "LightGBM_CHIPFUND": ("chipfund21", True, True),
+    }
+    nca_inc = contract["family_candidates"]["ModernNCA"]["incumbent"]
+    assert (nca_inc["pool"], nca_inc["include_market"], nca_inc["use_rg"]) == ("chipfund21", True, True)
     # Exact wave1_mac_fast.py:183-213 chipfund21 & notech38 sets (no market cols).
     mkt_base = {"us_sentiment_score", "advance_ratio"}
     assert not (set(contract["pools"]["notech38"]["columns"]) & mkt_base)
     assert not (set(contract["pools"]["chipfund21"]["columns"]) & mkt_base)
+
+
+def test_load_pool_contract_fails_closed_on_tampered_checksum_or_invalid_schema(tmp_path, monkeypatch):
+    valid = vt.load_pool_contract()
+    tmp_contract = tmp_path / vt.CONTRACT_NAME
+
+    # Tamper a pool member without updating contract_sha256 -> fail closed.
+    tampered = json.loads(json.dumps(valid))
+    tampered["pools"]["chipfund21"]["columns"][0] = "tampered_col"
+    tmp_contract.write_text(json.dumps(tampered), encoding="utf-8")
+    monkeypatch.setattr(vt, "_contract_paths", lambda: [tmp_contract])
+    vt.load_pool_contract.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="family_feature_pools_contract_checksum_invalid"):
+            vt.load_pool_contract()
+
+        # Invalid schema_version -> fail closed even if checksum were recomputed.
+        bad_schema = json.loads(json.dumps(valid))
+        bad_schema["schema_version"] = "family-feature-pools-contract-v999"
+        unsigned = {k: v for k, v in bad_schema.items() if k != "contract_sha256"}
+        bad_schema["contract_sha256"] = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        tmp_contract.write_text(json.dumps(bad_schema), encoding="utf-8")
+        vt.load_pool_contract.cache_clear()
+        with pytest.raises(ValueError, match="family_feature_pools_contract_schema_invalid"):
+            vt.load_pool_contract()
+    finally:
+        vt.load_pool_contract.cache_clear()
 
 
 # ── Daily Rank-Gauss acceptance tests ───────────────────────────────────────────────────────────

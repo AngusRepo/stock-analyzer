@@ -12,8 +12,6 @@
   ],
   "d0_decision": {
     "source": "board#716 R0 CR APPROVE (2026-12-18); Wei 2026-12-17 AQ-1",
-    "mode_selected": "b",
-    "selection_mode": "dedup",
     "legacy_variant_slots_retired": false,
     "p2_market_block": {
       "LightGBM_NOTECH": {
@@ -165,7 +163,8 @@
         "min_pair_rho": 0.739513,
         "passes_080_report_only": false
       }
-    }
+    },
+    "selection_mode_owner": "ml-controller/services/r33_roster_selection.py:SELECTION_MODE (single owner; omitted here per SPEC §3.3 & §3.5)"
   },
   "market": {
     "with_market": {
@@ -659,7 +658,8 @@
         "pool": "all131",
         "market": "incumbent_mkt2",
         "use_rg": false,
-        "label_transform": null
+        "label_transform": null,
+        "include_market": true
       },
       "mode_b_new_variants": [
         {
@@ -674,7 +674,8 @@
             "daily_rank_gauss"
           ],
           "p3_r0_use_rg": false,
-          "spec_ref": "SPEC §3.5"
+          "spec_ref": "SPEC §3.5",
+          "include_market": true
         },
         {
           "alias": "LightGBM_CHIPFUND",
@@ -688,7 +689,8 @@
             "daily_rank_gauss"
           ],
           "p3_r0_use_rg": true,
-          "spec_ref": "SPEC §3.5"
+          "spec_ref": "SPEC §3.5",
+          "include_market": true
         }
       ],
       "mode_c_pools": [
@@ -718,7 +720,8 @@
             "daily_rank_gauss"
           ],
           "p3_r0_use_rg": false,
-          "spec_ref": "SPEC §3.5"
+          "spec_ref": "SPEC §3.5",
+          "include_market": true
         }
       ]
     },
@@ -728,7 +731,8 @@
         "pool": "all131",
         "market": "incumbent_mkt2",
         "use_rg": false,
-        "label_transform": null
+        "label_transform": null,
+        "include_market": true
       },
       "mode_b_new_variants": [],
       "mode_c_pools": [
@@ -747,7 +751,8 @@
         "pool": "all131",
         "market": "incumbent_mkt2",
         "use_rg": false,
-        "label_transform": null
+        "label_transform": null,
+        "include_market": true
       },
       "mode_b_new_variants": [],
       "mode_c_pools": [
@@ -772,7 +777,8 @@
           "feature_pool:chipfund21",
           "daily_rank_gauss"
         ],
-        "p3_r0_use_rg": true
+        "p3_r0_use_rg": true,
+        "include_market": true
       },
       "mode_c_pools": [
         "all131",
@@ -856,7 +862,8 @@
       "incumbent": {
         "alias": "ALSTM",
         "input": "alpha360",
-        "market": "none"
+        "market": "none",
+        "include_market": false
       },
       "mode_c_markets": [
         "none",
@@ -867,7 +874,8 @@
       "incumbent": {
         "alias": "GNN",
         "pool": "all131",
-        "market": "incumbent_mkt2"
+        "market": "incumbent_mkt2",
+        "include_market": true
       },
       "pool_ablation_supported": false,
       "reason": "graph architecture fixed to formal node features"
@@ -897,5 +905,5 @@
       "reason": "multivariate close sequence architecture"
     }
   },
-  "contract_sha256": "927bb97814b20b3c485fe6935ae96512dd58378de65127e588ec08747f9d3486"
+  "contract_sha256": "399bbc83956cc46b698fb1baf082223ae58a33c14dc572e38eb997e5490e4efa"
 }

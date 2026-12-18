@@ -118,6 +118,43 @@ const diagnostic=assessSwingEntry(base)
 assert.equal(diagnostic.stockReturn,.010000000000000009)
 assert.equal(diagnostic.benchmarkReturn,0)
 assert.equal(diagnostic.stockReturn!-diagnostic.benchmarkReturn!,diagnostic.relativeReturn)
+
+// #729 T8 & T11: proven leading no-trade minutes allow assessSwingEntry; unproven missing minutes still defer.
+{
+  const proven2 = [open, open + minute]
+  const delayedBars = bars.slice(2).map((b, i) =>
+    // Put a higher price in the partial first block (09:02-09:04) so VWAP differs cleanly from full 20-bar VWAP.
+    i < 3 ? { ...b, open: 100.5, high: 100.8, low: 100.2, close: 100.5, volume: 50 } : b,
+  )
+  // T11: without provenNoTradeMinutes (or with 09:01 unproven), still returns swing_minutes_missing.
+  assert.equal(assessSwingEntry({ ...base, bars: delayedBars }).reason, 'swing_minutes_missing')
+  assert.equal(assessSwingEntry({ ...base, bars: delayedBars, provenNoTradeMinutes: [open] }).reason, 'swing_minutes_missing')
+
+  // T8: with provenNoTradeMinutes=[09:00, 09:01], passes and computes VWAP over present bars only (five_minute_typical).
+  const passed = assessSwingEntry({ ...base, bars: delayedBars, provenNoTradeMinutes: proven2 })
+  assert.equal(passed.action, 'pass')
+  assert.equal(passed.conditions?.bars, true)
+  const expectedTypicalVwap = (
+    ((100.8 + 100.2 + 100.5) / 3) * (3 * 50)
+    + ((101 + 99 + 100) / 3) * (10 * 100)
+    + ((101 + 99 + 101) / 3) * (5 * 100)
+  ) / (3 * 50 + 15 * 100)
+  assert.ok(Math.abs(passed.vwap! - expectedTypicalVwap) < 1e-10, `expected ${expectedTypicalVwap}, got ${passed.vwap}`)
+  assert.equal(passed.orHigh, 101)
+  assert.equal(passed.orLow, 99)
+
+  // T8 exact amount VWAP mode also uses present bars only.
+  const exactBars = delayedBars.map((b) => ({ ...b, amount: b.close * b.volume }))
+  const passedExact = assessSwingEntry({ ...base, bars: exactBars, provenNoTradeMinutes: proven2 })
+  assert.equal(passedExact.action, 'pass')
+  assert.equal(passedExact.vwapBasis, 'amount_volume')
+  const expectedExactVwap = exactBars.reduce((s, b) => s + b.amount!, 0) / exactBars.reduce((s, b) => s + b.volume, 0)
+  assert.ok(Math.abs(passedExact.vwap! - expectedExactVwap) < 1e-10)
+
+  // Signal block (last 5 minutes) must always have all 5 minutes present even if marked proven.
+  const missingSignalMin = bars.filter((b) => b.startMs !== open + 19 * minute)
+  assert.equal(assessSwingEntry({ ...base, bars: missingSignalMin, provenNoTradeMinutes: [open + 19 * minute] }).reason, 'swing_minutes_missing')
+}
 assert.equal(diagnostic.benchmarkClose,100)
 assert.equal(diagnostic.benchmarkPreviousClose,100)
 assert.equal(diagnostic.quoteObservedAtMs,base.quote.observedAtMs)

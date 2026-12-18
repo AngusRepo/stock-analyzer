@@ -173,6 +173,39 @@ test('R14: a passed signal latched without authorization (plan arrived late) is 
   assert.ok((await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline-1,null)).authorization)
  } finally {f.close()}
 })
+test('#729 T9/T10/T11 SecondBreakout: timestamp priorHigh, partial/skipped leading blocks, and short-warmup guard', () => {
+  // T9: 09:00 and 09:01 proven trade-free; 09:15 (first minute of first signal block) spikes to 104.
+  // Second signal at 09:25 closes 103 (strong momentum, but <= priorHigh 104 -> must NOT trigger).
+  // Third signal at 09:30 closes 105 (> priorHigh 104 -> triggers at 09:30 with priorHigh=104).
+  const full = input([100, 100, 100, 101, 103, 105])
+  const delayedBars = full.bars.filter((b) => b.startMs >= open + 2 * MIN).map((b) => {
+    if (b.startMs === open + 15 * MIN) return { ...b, high: 104 }
+    return b
+  })
+  const proven2 = [open, open + MIN]
+  const t9 = assessSecondBreakout({ ...full, bars: delayedBars, provenNoTradeMinutes: proven2 }, 0)
+  assert.equal(t9.firstSignalMs, open + 20 * MIN)
+  const at0925 = t9.signals.find((s) => s.signalMs === open + 25 * MIN)!
+  assert.equal(at0925.priorHigh, 104, 'priorHigh must use timestamp window [09:15, 09:20), not slice index')
+  assert.equal(at0925.newHigh, false)
+  assert.equal(at0925.sWouldTrigger, false)
+  assert.equal(t9.status, 'passed')
+  assert.equal(t9.triggerKind, 'second')
+  assert.equal(t9.triggerMs, open + 30 * MIN)
+  assert.equal(t9.priorHigh, 104)
+
+  // T11: unproven missing 09:00-09:01 fails closed.
+  assert.equal(assessSecondBreakout({ ...full, bars: delayedBars }, 0).reason, 'swing_atr_first_signal_evidence_missing')
+
+  // T10: 09:00-09:04 all proven trade-free, first signal at 09:20 -> unknown / swing_atr_warmup_missing, not weak_waiting.
+  const proven5 = Array.from({ length: 5 }, (_, i) => open + i * MIN)
+  const delayed5 = input([100, 100, 100, 101]).bars.filter((b) => b.startMs >= open + 5 * MIN)
+  const t10 = assessSecondBreakout({ ...input([100, 100, 100, 101]), bars: delayed5, provenNoTradeMinutes: proven5 }, 0)
+  assert.equal(t10.status, 'unknown')
+  assert.equal(t10.reason, 'swing_atr_warmup_missing')
+  assert.equal(t10.delta, undefined)
+})
+
 test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal off the bar minute until its deadline',()=>{
  const triggerMs=open+20*MIN
  const saved={...assessSecondBreakout(input([100,100,100,101]),0),triggerMs}

@@ -44,6 +44,8 @@ type Options = {
   p7Streak?: boolean
   // trading:config position.minPositionValue, set after `cash` (which lowers it to 1000).
   minPositionValue?: number
+  // #729 D5 wiring: omit the first N opening minutes of 2330 with valid stream continuity proof (delayed open).
+  delayedOpenLeadMinutes?: number
 }
 
 async function nativeEntry(opts: Options = {}) {
@@ -103,9 +105,29 @@ async function nativeEntry(opts: Options = {}) {
       const open = Date.parse(T + 'T09:00:00+08:00')
       const recross = opts.recrossAt ? (Date.parse(`${T}T${opts.recrossAt}:00+08:00`) - open) / 60000 : null
       const close = (i: number) => px + (px === 20 ? (i === (recross ?? 0) - 1 ? -.01 : i >= 20 ? .1 : i >= 15 ? -.01 : 0) : 0)
-      return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true, subscribed_at: `${T}T${opts.subscribedAt ?? '08:55'}:00.000+08:00`,
-        data: Array.from({ length: recross != null && px === 20 ? recross + 1 : 25 }, (_, i) => ({ ts: new Date(open + i * 60000).toISOString(),
-          open: close(i), high: close(i), low: recross != null && px === 20 && i < 15 ? 19 : close(i), close: close(i), volume: 100 })) })
+      const leadSkip = px === 20 ? (opts.delayedOpenLeadMinutes ?? 0) : 0
+      const subscribedAt = `${T}T${opts.subscribedAt ?? '08:55'}:00.000+08:00`
+      const rows = Array.from({ length: recross != null && px === 20 ? recross + 1 : 25 }, (_, i) => ({
+        i,
+        ts: new Date(open + i * 60000).toISOString(),
+        open: close(i),
+        high: leadSkip > 0 && i === 5 ? 20.4 : close(i),
+        low: recross != null && px === 20 && i < 15 ? 19 : (leadSkip > 0 && i === leadSkip ? 19.6 : close(i)),
+        close: close(i),
+        volume: 100,
+        ...(leadSkip > 0 ? { session_epoch: 1 } : {}),
+      })).filter(r => r.i >= leadSkip).map(({ i: _i, ...r }) => r)
+      const tickContinuity = leadSkip > 0 ? {
+        subscribed_at: subscribedAt, subscription_epoch: 1, subscription_generation: 'p1:1:1',
+        session_epoch: 1, process_instance: 'p1', stream_live: true,
+        last_tick_total_volume: rows.reduce((s, r) => s + r.volume, 0),
+        last_tick_ts: `${T}T09:24:50+08:00`, last_tick_epoch: 1,
+        last_callback_at: `${T}T09:24:50.000+08:00`, last_callback_epoch: 1,
+        pending_volume: 0, pending_bars: 0, truncated_bars: 0,
+        snapshot_at: `${T}T09:25:00.000+08:00`, completed_before: `${T}T09:25:00+08:00`, restored: null,
+      } : undefined
+      return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true, subscribed_at: subscribedAt,
+        ...(tickContinuity ? { tick_continuity: tickContinuity } : {}), data: rows })
     }
     if (url.includes('taifex')) return new Response('', { status: 503 })
     throw new Error('unseeded_native_source:' + url)
@@ -279,9 +301,29 @@ test('bar_diagnostics: absent off the bar minute, present with the streaming che
     assert.deepEqual({ ...detail.bar_diagnostics, subscribed_at: undefined }, { used: 'streaming', stream_fetch: 'ok', unusable: null,
       research_fallback: null, stream_n: 25, stream_first: '09:00', stream_last: '09:24', subscribed_at: undefined,
       complete_until: '09:25', missing_n: 0, missing: [], missing_last: null, research_n: null, research_last: null,
-      filled_no_trade_minutes: 0, fill_rejected_reason: null, restored_until: null, partial_minutes: [], research_whole_day_reason: null,
+      filled_no_trade_minutes: 0, no_trade_leading_n: 0, fill_rejected_reason: null, restored_until: null, partial_minutes: [], research_whole_day_reason: null,
       patched_minutes_research: [], patched_n: 0, unpatched_n: 0, patch_error: null })
     assert.ok(new TextEncoder().encode(JSON.stringify(detail.bar_diagnostics)).length < 1100)
+  } finally { x.f.close() }
+})
+
+// #729 D5 wiring (X3): paperSwingAssessment must forward provenNoTradeMinutes into swingInput so delayed-open
+// stocks evaluate normally instead of deferring all day as swing_minutes_missing.
+test('#729 D5 wiring: delayed open (09:02) with proven leading gaps evaluates bars=true and latches stream OR', { skip }, async () => {
+  const x = await nativeEntry({ delayedOpenLeadMinutes: 2 })
+  try {
+    x.at('09:25:00')
+    await x.run()
+    const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    assert.ok(decision, 'expected swing assessment decision event')
+    assert.notEqual(decision.reason, 'swing_minutes_missing', 'D5 must forward provenNoTradeMinutes into assessSwingEntry')
+    const detail = JSON.parse(decision.detail_json)
+    assert.equal(detail.signal?.conditions?.bars, true)
+    assert.equal(detail.bar_diagnostics?.no_trade_leading_n, 2)
+    assert.equal(detail.bar_diagnostics?.research_n, null)
+    assert.equal(detail.bar_diagnostics?.fill_rejected_reason, null)
+    const latch = x.f.sqls.paper.prepare('SELECT or_high, or_low, source FROM paper_or_range_v1 WHERE account_id=1 AND trade_date=? AND symbol=?').get(x.T, '2330') as any
+    assert.deepEqual({ ...latch }, { or_high: 20.4, or_low: 19.6, source: 'streaming_start_label' })
   } finally { x.f.close() }
 })
 

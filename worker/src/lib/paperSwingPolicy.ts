@@ -1,5 +1,6 @@
 /** Pure candidate policy. Activation requires the versioned account/runtime adapter. */
 import type { Or15Bar } from './or15VwapEntry'
+import { openingRangeFromBars } from './paperOrRangeState'
 import { R33_ROSTER_ISOTONIC } from './paperStrategyMode'
 export const SWING_POLICY_VERSION = 'or15-5m-orl8-20-v1' as const
 export const SWING_LAST_ENTRY_MINUTE_FROM_OPEN = 260 // 13:20; final signal starts 13:15.
@@ -15,8 +16,57 @@ export type SwingEntryInput = {
   boughtToday: boolean; alreadyHeld: boolean; planReady: boolean; candidateAllowed: boolean;
   /** Latched opening range (paper_or_range_v1); used instead of the range recomputed from bars. */
   orRange?: { high: number; low: number };
+  /** Proven trade-free leading minute start-labels (ms) from loadSwingMinuteBars; empty = strict all-minutes. */
+  provenNoTradeMinutes?: number[];
   /** PAPER-EXEC-FILL-GAP E3: executionQuoteMaxAgeMs(cfg).signal. E1: l4EntryDeadlineMs(cfg), the authorization deadline. */
   quoteMaxAgeMs: number; entryDeadlineMs: number | null;
+}
+
+export type SessionFiveMinuteBlock = {
+  startMs: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  bars: SwingMinute[]
+}
+
+/**
+ * Group start-labelled bars over [open, endMs) into 5-minute blocks.
+ * Minutes absent from `bars` are allowed only when listed in `provenNoTradeMinutes`; all other absent
+ * minutes are returned in `missing`. A 5-minute block whose minutes are all proven trade-free emits no block.
+ */
+export function sessionFiveMinuteBlocks(
+  bars: Map<number, SwingMinute> | SwingMinute[],
+  provenNoTradeMinutes: Iterable<number>,
+  open: number,
+  endMs: number,
+): { missing: number[]; blocks: SessionFiveMinuteBlock[] } {
+  const byStart = bars instanceof Map ? bars : new Map(bars.map(b => [b.startMs, b]))
+  const proven = new Set(provenNoTradeMinutes)
+  const missing: number[] = []
+  const blocks: SessionFiveMinuteBlock[] = []
+  for (let blockStart = open; blockStart < endMs; blockStart += 5 * MIN) {
+    const present: SwingMinute[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const t = blockStart + i * MIN
+      if (t >= endMs) break
+      const bar = byStart.get(t)
+      if (bar) present.push(bar)
+      else if (!proven.has(t)) missing.push(t)
+    }
+    if (present.length > 0) {
+      blocks.push({
+        startMs: blockStart,
+        high: Math.max(...present.map(b => b.high)),
+        low: Math.min(...present.map(b => b.low)),
+        close: present[present.length - 1].close,
+        volume: present.reduce((sum, b) => sum + b.volume, 0),
+        bars: present,
+      })
+    }
+  }
+  return { missing, blocks }
 }
 export type SwingEntryDecision = {
   atrOnce?: import('./paperAtrOnce').AtrOnceEvidence | import('./paperSecondBreakout').SecondBreakoutEvidence;
@@ -86,25 +136,31 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   let bars:Map<number,SwingMinute>, benchmark:Map<number,SwingMinute>
   try { bars=normalize(input.bars,input.label,open,signalMs); benchmark=normalize(input.benchmarkBars,input.label,open,signalMs) }
   catch(error) { return wait(`swing_${(error as Error).message}`) }
-  const minutes=Array.from({length:n*5},(_,i)=>bars.get(open+i*MIN))
-  conditions.bars = !minutes.some(b=>!b)
-  if (minutes.some(b=>!b)) return wait('swing_minutes_missing',{signalMs})
-  const completed=minutes as SwingMinute[]
+  const proven = input.provenNoTradeMinutes ?? []
+  const { missing, blocks } = sessionFiveMinuteBlocks(bars, proven, open, signalMs)
+  const lastBlock = blocks.at(-1)
+  const signalBlockComplete = lastBlock != null && lastBlock.startMs === signalStart && lastBlock.bars.length === 5
+  conditions.bars = missing.length === 0 && signalBlockComplete
+  if (!conditions.bars) return wait('swing_minutes_missing', { signalMs })
+  const completed = blocks.flatMap(b => b.bars)
   const benchmarkClose=benchmark.get(signalMs-MIN)?.close
   if (!positive(benchmarkClose ?? 0)) return wait('swing_benchmark_timestamp_missing',{signalMs})
   // A latched range (only ever widened) replaces the per-round recomputation, so a lagging or
   // switched bar source cannot move the breakout level or the chase limit within a session.
-  const orHigh=input.orRange?.high ?? Math.max(...completed.slice(0,15).map(b=>b.high))
-  const orLow=input.orRange?.low ?? Math.min(...completed.slice(0,15).map(b=>b.low))
-  const last=completed.slice(-5), close=last[4].close
+  const orRange = input.orRange ?? openingRangeFromBars(completed, input.tradeDate, proven)
+  if (!orRange) {
+    conditions.bars = false
+    return wait('swing_minutes_missing', { signalMs })
+  }
+  const orHigh = orRange.high, orLow = orRange.low
+  const last = lastBlock!.bars, close = lastBlock!.close
   const volume=completed.reduce((sum,b)=>sum+b.volume,0)
   if (volume<=0) return wait('swing_volume_missing',{orHigh,orLow,signalMs})
   const exact=completed.every(b=>b.amount!=null)
   let turnover=0
   if (exact) turnover=completed.reduce((s,b)=>s+b.amount!,0)
-  else for(let i=0;i<completed.length;i+=5) {
-    const block=completed.slice(i,i+5), qty=block.reduce((s,b)=>s+b.volume,0)
-    turnover+=(Math.max(...block.map(b=>b.high))+Math.min(...block.map(b=>b.low))+block[4].close)/3*qty
+  else for (const block of blocks) {
+    turnover += (block.high + block.low + block.close) / 3 * block.volume
   }
   const vwap=turnover/volume
   if (!positive(vwap) || vwap<Math.min(...completed.map(b=>b.low))-1e-8 || vwap>Math.max(...completed.map(b=>b.high))+1e-8)

@@ -3,25 +3,27 @@
 Ported from colab_wave2_train.py:183-222,300-360 and R0 colab_r0_train.py:1007-1240 so
 walk-forward folds, deployment full-fit, and daily serving execute the exact same code path:
 
-- Input: 28 channels (12 chip + 16 price/volume from FEATURES131) x T=20 trading sessions,
-  after daily cross-sectional Rank-Gauss (delegated to app.variant_transforms.daily_rank_gauss
-  when merged, with a bit-identical fallback for standalone testing).
+- Input: 28 channels loaded strictly from D1 single-owner `family_feature_pools_v1.json`
+  (`load_pool_contract()["family_candidates"]["MASTER"]["channels"]["columns"]`) x T=20
+  trading sessions, transformed via D1 single-owner `app.variant_transforms.daily_rank_gauss`.
 - Market gate:
   - "mkt16" (default): official 16-dim mkt16 vector (FEATURES131 us_sentiment_score, advance_ratio
     + 14 columns from market_conditioner.conditioner_for_arm("mkt16")), fail-closed if any date
     is uncovered or any block checksum fails.
   - "none": no-gate config with channel gate fixed strictly to 1.0.
-- Targets: "5d" (5-day global rank) and "resid3" (D1 label_resid3 OLS residualized 5d rank).
+- Targets: "5d" (5-day global rank) and "resid3" (delegated strictly to D1
+  `app.variant_transforms.resid3_targets`, respecting its returned `keep` mask).
 - Network: MASTERNet (d_model=64, nhead=4, 1-layer temporal Transformer + temporal attention
   pooling + 1-layer spatial cross-sectional Transformer across all stocks on day t, dropout=0.2).
 - Training: 1 trading day = 1 batch, AdamW (lr=4e-4, wd=1e-4), loss = (1 - corr) + 0.25 * MSE,
-  purged inner valid (last 20% train days, inner_lkd < valid_start) early stopping on daily IC.
+  purged inner valid (last 20% train days, inner_lkd < valid_start) early stopping on daily IC
+  (max_epochs=25, patience=5, aligned with R0 preregistration `r33_decouple_713_r0_matrix.json`).
 - Ensemble: 3 seeds (42 + window_id + 1000 * k, k=0,1,2) averaged.
 - Full-fit: fixed epochs = median of 7-fold early-stop epochs (Wei 2026-12-15 22:xx).
-- Artifact: pure `.pt` loaded strictly via `torch.load(..., map_location="cpu", weights_only=True)`
-  (NO joblib/pickle, NO numpy scalars/ndarrays).
+- Artifact: pure `.pt` loaded strictly via `torch.load(..., map_location="cpu", weights_only=True)`.
 - Serving: 20-session feature history reader over sealed oof_forward_prep_v2 shards + official
-  mkt16 captures; fails closed with `master_feature_history_incomplete` if history is incomplete.
+  mkt16 captures; requires explicit universe lower bound and fails closed with
+  `master_feature_history_incomplete` if history or universe is incomplete.
 """
 from __future__ import annotations
 
@@ -33,6 +35,8 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from .variant_transforms import daily_rank_gauss, load_pool_contract, resid3_targets
+
 MODEL_NAME = "MASTER"
 ARTIFACT_SCHEMA = "torch_master_v1"
 INPUT_CONTRACT_VERSION = "master-panel28-t20-v1"
@@ -42,43 +46,18 @@ MKT16_DIM = 16
 FOLD_VALID_FRACTION = 0.2
 DEFAULT_SEEDS_PER_FOLD = 3
 
-CHIP_12_CHANNELS: tuple[str, ...] = (
-    "institutional_net",
-    "foreign_5d",
-    "l1_foreignTrustNet5d",
-    "l1_dealerNet5d",
-    "dealer_ratio_5d",
-    "chip_5d",
-    "l1_brokerConcentration",
-    "l1_brokerNetAmount5d",
-    "margin_balance",
-    "margin_change_5d_ts",
-    "margin_ratio",
-    "short_squeeze_proxy",
-)
 
-MASTER_PV_16_CHANNELS: tuple[str, ...] = (
-    "return_3d",
-    "return_5d",
-    "l1_return20d",
-    "volatility_5d",
-    "volatility_20d",
-    "vol_ratio_20d",
-    "tech_volume_ratio_5",
-    "vwap_bias",
-    "KMID",
-    "KLEN",
-    "KUP",
-    "KLOW",
-    "ma10_bias",
-    "ma60_bias",
-    "liq_amihud_21d",
-    "vol_share_turnover_21d",
-)
+def master_channels() -> tuple[str, ...]:
+    """Single-owner 28 MASTER channels read from D1 `family_feature_pools_v1.json`."""
+    contract = load_pool_contract()
+    cols = tuple(str(c) for c in contract["family_candidates"]["MASTER"]["channels"]["columns"])
+    if len(cols) != N_CHANNELS:
+        raise ValueError(f"master_contract_channel_count_invalid:{len(cols)}")
+    return cols
 
-MASTER_28_CHANNELS: tuple[str, ...] = CHIP_12_CHANNELS + MASTER_PV_16_CHANNELS
+
+MASTER_28_CHANNELS: tuple[str, ...] = master_channels()
 MKT16_BASE_MARKET_COLS: tuple[str, ...] = ("us_sentiment_score", "advance_ratio")
-RESID3_FACTORS: tuple[str, ...] = ("return_5d", "l1_return20d", "BETA_60")
 
 # Explicit GCS read path inventory for #663 C2 shim stage list (Card #721 requirement).
 SERVING_GCS_READ_PATHS: tuple[str, ...] = (
@@ -92,6 +71,7 @@ SERVING_GCS_READ_PATHS: tuple[str, ...] = (
     "universal/master/metadata_{version}.json",
 )
 
+# Aligned with registrations/r33_decouple_713_r0_matrix.json hyperparams.MASTER
 DEFAULT_CONFIG: dict[str, Any] = {
     "c_in": N_CHANNELS,
     "m_dim": MKT16_DIM,
@@ -106,8 +86,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mse_weight": 0.25,
     "grad_clip": 2.0,
     "mkt_clip": 8.0,
-    "max_epochs": 20,
-    "early_stop": 4,
+    "max_epochs": 25,
+    "early_stop": 5,
     "early_stop_min_delta": 1e-4,
     "min_stocks_per_day": 20,
     "n_seeds": DEFAULT_SEEDS_PER_FOLD,
@@ -127,7 +107,11 @@ def seed_for(window_id: int, seed_k: int) -> int:
 
 
 def median_full_fit_epochs(fold_early_stop_epochs: Sequence[int]) -> int:
-    """Wei 2026-12-15 22:xx rule: deployment full-fit epochs = median of fold early-stop epochs."""
+    """Wei 2026-12-15 22:xx rule: deployment full-fit epochs = median of fold early-stop epochs.
+
+    Uses Python's round-half-to-even (`round()`) when the median of an even-length sequence lands
+    on `.5`; for 7 folds, the median is exact.
+    """
     vals = [int(v) for v in fold_early_stop_epochs]
     if not vals or any(v < 1 for v in vals):
         raise ValueError("master_full_fit_epochs_invalid")
@@ -167,82 +151,21 @@ def _validate_target_mode(target: str) -> str:
     return t
 
 
-# ---------------------------------------------------------------- transforms (delegating to D1)
-
-
-def _fallback_daily_rank_gauss(
-    X: np.ndarray,
-    dates: np.ndarray,
-    feature_names: Sequence[str],
-    *,
-    passthrough: Sequence[str] | None = None,
-    min_universe_size: int | None = None,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    from scipy.special import ndtri
-    from scipy.stats import rankdata
-
-    arr = np.asarray(X, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError("variant_rg_matrix_not_2d")
-    names = [str(n) for n in feature_names]
-    if arr.shape[1] != len(names):
-        raise ValueError("variant_rg_feature_names_mismatch")
-    day_keys = np.asarray([str(d)[:10] for d in np.asarray(dates).reshape(-1)])
-    if len(day_keys) != arr.shape[0]:
-        raise ValueError("variant_rg_dates_length_mismatch")
-
-    pt_set = {"us_sentiment_score", "advance_ratio"} if passthrough is None else {str(c) for c in passthrough}
-    pt_mask = np.asarray([n in pt_set for n in names], dtype=bool)
-    out = np.zeros_like(arr, dtype=np.float32)
-    out[:, pt_mask] = arr[:, pt_mask]
-
-    order = np.argsort(day_keys, kind="mergesort")
-    sd = day_keys[order]
-    splits = np.flatnonzero(sd[1:] != sd[:-1]) + 1
-    starts = np.concatenate([[0], splits]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-    ends = np.concatenate([splits, [len(day_keys)]]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-
-    constant_day_cells = 0
-    rg_cols = np.flatnonzero(~pt_mask)
-    for s, e in zip(starts, ends):
-        idx = order[s:e]
-        n_day = int(len(idx))
-        if min_universe_size is not None and n_day < int(min_universe_size):
-            raise ValueError(f"variant_rg_universe_incomplete:day={day_keys[idx[0]]}:rows={n_day}<{int(min_universe_size)}")
-        block = arr[idx]
-        for j in rg_cols:
-            col = block[:, j]
-            fin = np.isfinite(col)
-            cnt = int(fin.sum())
-            if cnt < 5:
-                continue
-            vals = col[fin]
-            if float(vals.min()) == float(vals.max()):
-                out[idx[fin], j] = vals
-                constant_day_cells += 1
-                continue
-            ranks = rankdata(vals, method="average")
-            u = np.clip((ranks - 0.5) / float(cnt), 1e-4, 1.0 - 1e-4)
-            out[idx[fin], j] = ndtri(u).astype(np.float32)
-    return out, {"rows": int(arr.shape[0]), "cols": int(arr.shape[1]), "days": int(len(starts)),
-                 "constant_day_cells": int(constant_day_cells)}
+# ---------------------------------------------------------------- transforms (single owner: D1)
 
 
 def daily_rg_28(
     X_28: np.ndarray,
     dates: np.ndarray,
     *,
-    channels: Sequence[str] = MASTER_28_CHANNELS,
+    channels: Sequence[str] | None = None,
     min_universe_size: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Run daily cross-sectional Rank-Gauss on the 28 MASTER channels (D1 when merged)."""
-    names = [str(c) for c in channels]
-    if len(names) != N_CHANNELS:
-        raise ValueError(f"master_channel_count_invalid:{len(names)}")
-    try:
-        from .variant_transforms import daily_rank_gauss
-    except ImportError:
-        daily_rank_gauss = _fallback_daily_rank_gauss
+    """Run D1 single-owner `daily_rank_gauss` on the 28 MASTER channels."""
+    expected = master_channels()
+    names = [str(c) for c in (expected if channels is None else channels)]
+    if tuple(names) != expected:
+        raise ValueError("master_channel_order_contract_mismatch")
     out, receipt = daily_rank_gauss(
         X_28,
         dates,
@@ -254,68 +177,38 @@ def daily_rg_28(
 
 
 def compute_target(
-    y5: np.ndarray,
+    target_returns: np.ndarray,
     dates: np.ndarray,
     markets: np.ndarray,
     *,
     target: str = "5d",
     X_base: np.ndarray | None = None,
     feature_names: Sequence[str] | None = None,
-) -> np.ndarray:
-    """Return 5d target or D1 OLS-residualized Resid3 target."""
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Compute 5d or D1 `resid3_targets` target.
+
+    Returns `(y_full, keep_mask, receipt)`: rows with `~keep_mask` carry `NaN` in `y_full` and
+    MUST be excluded from training (enforced automatically by `train_fold` / `train_full`).
+    """
     mode = _validate_target_mode(target)
-    y_arr = np.asarray(y5, dtype=np.float32).reshape(-1)
+    y_raw = np.asarray(target_returns, dtype=np.float64).reshape(-1)
     if mode == "5d":
-        return y_arr
+        keep = np.isfinite(y_raw)
+        y_full = y_raw.astype(np.float32)
+        return y_full, keep, {"target": "5d", "rows_in": int(len(y_raw)), "rows_out": int(keep.sum()), "rows_dropped": int((~keep).sum())}
     if X_base is None or feature_names is None:
         raise ValueError("master_resid3_requires_base_features")
-    try:
-        from .variant_transforms import label_resid3
-        res, _ = label_resid3(y_arr, X_base, dates, markets, list(feature_names))
-        return np.asarray(res, dtype=np.float32)
-    except ImportError:
-        pass
 
-    # Fallback bit-identical to D1 label_resid3 (OLS on return_5d, l1_return20d, BETA_60 + market|date rank)
-    from .target_rank_scope import recompute_global_cross_sectional_rank
-
-    names = [str(c) for c in feature_names]
-    idx_map = {n: i for i, n in enumerate(names)}
-    missing = [f for f in RESID3_FACTORS if f not in idx_map]
-    if missing:
-        raise ValueError("master_resid3_factors_missing:" + ",".join(missing))
-    F_mat = np.asarray(X_base, dtype=np.float64)[:, [idx_map[f] for f in RESID3_FACTORS]]
-    day_keys = np.asarray([str(d)[:10] for d in np.asarray(dates).reshape(-1)])
-    mkt_keys = np.asarray([str(m) for m in np.asarray(markets).reshape(-1)])
-    resid = np.full(len(y_arr), np.nan, dtype=np.float64)
-
-    order = np.argsort(day_keys, kind="mergesort")
-    sd = day_keys[order]
-    splits = np.flatnonzero(sd[1:] != sd[:-1]) + 1
-    starts = np.concatenate([[0], splits]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-    ends = np.concatenate([splits, [len(day_keys)]]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-
-    for s, e in zip(starts, ends):
-        idx = order[s:e]
-        yb = y_arr[idx].astype(np.float64)
-        fb = F_mat[idx]
-        ok = np.isfinite(yb)
-        if int(ok.sum()) < 20:
-            resid[idx[ok]] = yb[ok]
-            continue
-        f_ok = fb[ok].copy()
-        for c in range(f_ok.shape[1]):
-            col = f_ok[:, c]
-            fin = np.isfinite(col)
-            med = float(np.median(col[fin])) if fin.any() else 0.0
-            col[~fin] = med
-            f_ok[:, c] = col
-        X_ols = np.column_stack([np.ones(int(ok.sum()), dtype=np.float64), f_ok])
-        beta, *_ = np.linalg.lstsq(X_ols, yb[ok], rcond=None)
-        resid[idx[ok]] = yb[ok] - X_ols @ beta
-
-    ranked = recompute_global_cross_sectional_rank(resid, day_keys, mkt_keys)
-    return np.asarray(ranked, dtype=np.float32)
+    y_kept, keep, receipt = resid3_targets(
+        y_raw,
+        X_base,
+        dates,
+        markets,
+        list(feature_names),
+    )
+    y_full = np.full(len(keep), np.nan, dtype=np.float32)
+    y_full[keep] = np.asarray(y_kept, dtype=np.float32)
+    return y_full, np.asarray(keep, dtype=bool), receipt
 
 
 # ---------------------------------------------------------------- official mkt16 gate
@@ -515,20 +408,18 @@ def build_model(config: dict[str, Any] | None = None):
             )
 
         def forward(self, x_seq, m_vec=None):
-            # x_seq: (N_stocks, T, C)
             if self.use_gate:
                 if m_vec is None:
                     raise ValueError("master_mkt16_vector_required_for_gated_model")
-                gate = 2.0 * torch.sigmoid(self.market_gate(m_vec))  # (C,) centered around 1.0
+                gate = 2.0 * torch.sigmoid(self.market_gate(m_vec))  # (C,) centered at 1.0
                 x_in = x_seq * gate.view(1, 1, -1)
             else:
-                # "none" config: channel gate fixed strictly to 1.0
                 x_in = x_seq
             h = self.in_proj(x_in) + self.pos_emb
-            h = self.t_enc(h)  # (N, T, D)
-            w = F.softmax(self.t_attn(h), dim=1)  # (N, T, 1)
-            h_stock = (h * w).sum(dim=1)  # (N, D)
-            h_cross = self.s_enc(h_stock.unsqueeze(0)).squeeze(0)  # (N, D)
+            h = self.t_enc(h)
+            w = F.softmax(self.t_attn(h), dim=1)
+            h_stock = (h * w).sum(dim=1)
+            h_cross = self.s_enc(h_stock.unsqueeze(0)).squeeze(0)
             return self.head(h_cross).squeeze(-1)
 
     return MASTERNet(
@@ -817,6 +708,7 @@ def _build_day_cache(
     *,
     min_stocks_per_day: int,
     device,
+    keep_mask: np.ndarray | None = None,
 ) -> dict[int, tuple[np.ndarray, Any, Any]]:
     torch = _torch()
     cache: dict[int, tuple[np.ndarray, Any, Any]] = {}
@@ -826,6 +718,8 @@ def _build_day_cache(
             continue
         yy = y_all[ridx]
         ok = np.isfinite(yy)
+        if keep_mask is not None:
+            ok = ok & keep_mask[ridx]
         if int(ok.sum()) < int(min_stocks_per_day):
             continue
         ridx_ok = ridx[ok]
@@ -846,6 +740,7 @@ def train_fold(
     label_known: np.ndarray,
     train_idx: np.ndarray,
     *,
+    keep_mask: np.ndarray | None = None,
     mkt16_by_day: np.ndarray | None = None,
     window_id: int = 0,
     config: dict[str, Any] | None = None,
@@ -860,8 +755,12 @@ def train_fold(
     use_gate = gate_mode == "mkt16"
 
     y_arr = np.asarray(y_all, dtype=np.float32).reshape(-1)
+    km = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
     tr_idx = np.sort(np.asarray(train_idx, dtype=np.int64))
-    tr_idx = tr_idx[np.isfinite(y_arr[tr_idx])]
+    tr_ok = np.isfinite(y_arr[tr_idx])
+    if km is not None:
+        tr_ok = tr_ok & km[tr_idx]
+    tr_idx = tr_idx[tr_ok]
     in_days, va_days, iv_meta = fold_inner_valid_days(
         dates_vocab, row_day_idx, label_known, tr_idx, valid_fraction=float(cfg["inner_valid_fraction"])
     )
@@ -885,6 +784,7 @@ def train_fold(
         y_arr,
         min_stocks_per_day=int(cfg["min_stocks_per_day"]),
         device=dev,
+        keep_mask=km,
     )
     in_days_ok = [d for d in in_days if d in day_cache]
     va_days_ok = [d for d in va_days if d in day_cache]
@@ -919,6 +819,7 @@ def train_fold(
         seed_reports.append(rep)
 
     best_epochs_trained = [int(r["best_epochs_trained"]) for r in seed_reports]
+    contract_sha = str(load_pool_contract()["contract_sha256"])
     fit_report = {
         "mode": "fold",
         "window_id": int(window_id),
@@ -929,12 +830,14 @@ def train_fold(
         "best_epochs_trained_per_seed": best_epochs_trained,
         "median_best_epochs_trained": median_full_fit_epochs(best_epochs_trained),
         "early_stop_split": iv_meta,
+        "pool_contract_sha256": contract_sha,
     }
     bundle = {
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
-        "channels": list(MASTER_28_CHANNELS),
+        "channels": list(master_channels()),
+        "pool_contract_sha256": contract_sha,
         "gate_mode": gate_mode,
         "target": target_mode,
         "mkt16_columns": mkt16_feature_names() if use_gate else [],
@@ -953,6 +856,7 @@ def train_full(
     dates_vocab: Sequence[str],
     train_idx: np.ndarray,
     *,
+    keep_mask: np.ndarray | None = None,
     mkt16_by_day: np.ndarray | None = None,
     full_fit_epochs: int | None = None,
     fold_early_stop_epochs: Sequence[int] | None = None,
@@ -974,8 +878,12 @@ def train_full(
     )
 
     y_arr = np.asarray(y_all, dtype=np.float32).reshape(-1)
+    km = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
     tr_idx = np.sort(np.asarray(train_idx, dtype=np.int64))
-    tr_idx = tr_idx[np.isfinite(y_arr[tr_idx])]
+    tr_ok = np.isfinite(y_arr[tr_idx])
+    if km is not None:
+        tr_ok = tr_ok & km[tr_idx]
+    tr_idx = tr_idx[tr_ok]
     tr_days = sorted({int(d) for d in np.asarray(row_day_idx)[tr_idx].tolist()})
     if not tr_days:
         raise ValueError("master_full_fit_days_empty")
@@ -998,6 +906,7 @@ def train_full(
         y_arr,
         min_stocks_per_day=int(cfg["min_stocks_per_day"]),
         device=dev,
+        keep_mask=km,
     )
     tr_days_ok = [d for d in tr_days if d in day_cache]
     if not tr_days_ok:
@@ -1028,6 +937,7 @@ def train_full(
         seeds_payload.append(sp)
         seed_reports.append(rep)
 
+    contract_sha = str(load_pool_contract()["contract_sha256"])
     fit_report = {
         "mode": "full_fit",
         "window_id": int(window_id),
@@ -1038,12 +948,14 @@ def train_full(
         "fold_early_stop_epochs": [int(v) for v in fold_early_stop_epochs] if fold_early_stop_epochs is not None else None,
         "stop_reason": "fixed_epochs",
         "seed_reports": seed_reports,
+        "pool_contract_sha256": contract_sha,
     }
     bundle = {
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
-        "channels": list(MASTER_28_CHANNELS),
+        "channels": list(master_channels()),
+        "pool_contract_sha256": contract_sha,
         "gate_mode": gate_mode,
         "target": target_mode,
         "mkt16_columns": mkt16_feature_names() if use_gate else [],
@@ -1082,11 +994,15 @@ def serialize_artifact(bundle: dict[str, Any], metadata: dict[str, Any] | None =
     seeds = bundle.get("seeds") or []
     if not seeds:
         raise ValueError("master_artifact_seeds_empty")
+    channels = list(bundle["channels"])
+    if tuple(channels) != master_channels():
+        raise ValueError("master_artifact_channels_invalid")
     payload = _sanitize_weights_only({
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
-        "channels": list(bundle["channels"]),
+        "channels": channels,
+        "pool_contract_sha256": str(bundle.get("pool_contract_sha256") or load_pool_contract()["contract_sha256"]),
         "gate_mode": str(bundle["gate_mode"]),
         "target": str(bundle["target"]),
         "mkt16_columns": list(bundle.get("mkt16_columns") or []),
@@ -1115,7 +1031,7 @@ def load_artifact_bytes(raw: bytes, *, expected_checksum: str | None = None) -> 
     blob = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     if not isinstance(blob, dict) or blob.get("schema_version") != ARTIFACT_SCHEMA:
         raise ValueError("master_artifact_schema_invalid")
-    if list(blob.get("channels") or []) != list(MASTER_28_CHANNELS):
+    if tuple(blob.get("channels") or ()) != master_channels():
         raise ValueError("master_artifact_channels_invalid")
     gate_mode = _validate_gate_mode(blob.get("gate_mode", ""))
     if gate_mode == "mkt16" and not isinstance(blob.get("mkt_scaler"), dict):
@@ -1232,23 +1148,37 @@ def build_serving_window_from_rows(
     target_symbols: Sequence[str] | None = None,
     seq_len: int = SEQ_LEN,
     min_universe_size: int | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build serving (N_signal, seq_len=20, 28) window strictly from historical feature rows.
 
-    Fails closed raising `ValueError("master_feature_history_incomplete:...")` whenever:
+    Requires an explicit universe lower bound (`min_universe_size` or `expected_universe_symbols`)
+    and fails closed raising `ValueError("master_feature_history_incomplete:...")` whenever:
+    - no universe lower bound is provided,
     - signal_date is absent from row_dates,
     - fewer than `seq_len` (20) distinct trading sessions <= signal_date exist,
-    - any of MASTER_28_CHANNELS (or base market columns) is missing,
-    - any session has fewer than `min_universe_size` rows (or 0 rows),
+    - any of the 28 contract channels is missing,
+    - any session has fewer than `min_universe_size` rows,
     - duplicate (date, symbol) rows exist within the 20-session window,
-    - any requested target_symbol is absent on signal_date.
+    - any requested target_symbol / expected_universe_symbol is absent on signal_date.
     """
     sig_day = str(signal_date)[:10]
+    channels = master_channels()
     names = [str(n) for n in feature_names]
     idx_map = {n: i for i, n in enumerate(names)}
-    missing_ch = [c for c in MASTER_28_CHANNELS if c not in idx_map]
+    missing_ch = [c for c in channels if c not in idx_map]
     if missing_ch:
         raise ValueError("master_feature_history_incomplete:channels_missing:" + ",".join(missing_ch[:8]))
+
+    expected_set = {str(s) for s in expected_universe_symbols} if expected_universe_symbols is not None else None
+    if min_universe_size is None:
+        if expected_set:
+            min_universe_size = len(expected_set)
+        else:
+            raise ValueError("master_feature_history_incomplete:min_universe_size_required")
+    min_req = int(min_universe_size)
+    if min_req < 1:
+        raise ValueError("master_feature_history_incomplete:min_universe_size_invalid")
 
     arr = np.asarray(X_rows, dtype=np.float32)
     dates_arr = np.asarray([str(d)[:10] for d in row_dates])
@@ -1270,7 +1200,6 @@ def build_serving_window_from_rows(
     win_syms = syms_arr[win_mask]
     win_X = arr[win_mask]
 
-    # Per-session completeness and duplicate check
     day_to_i = {d: i for i, d in enumerate(window_days)}
     seen_pairs: set[tuple[str, str]] = set()
     per_day_counts: dict[str, int] = {d: 0 for d in window_days}
@@ -1281,15 +1210,13 @@ def build_serving_window_from_rows(
         seen_pairs.add(pair)
         per_day_counts[d] += 1
 
-    min_req = int(min_universe_size) if min_universe_size is not None else 1
     for d in window_days:
         if per_day_counts[d] < min_req:
             raise ValueError(f"master_feature_history_incomplete:session_rows={per_day_counts[d]}<{min_req}:day={d}")
 
-    ch_idx = [idx_map[c] for c in MASTER_28_CHANNELS]
-    X_28_rg, rg_receipt = daily_rg_28(win_X[:, ch_idx], win_dates, min_universe_size=min_universe_size)
+    ch_idx = [idx_map[c] for c in channels]
+    X_28_rg, rg_receipt = daily_rg_28(win_X[:, ch_idx], win_dates, channels=channels, min_universe_size=min_req)
 
-    # Extract signal-day base market cols (us_sentiment_score, advance_ratio) if present
     base_mkt2 = None
     if all(c in idx_map for c in MKT16_BASE_MARKET_COLS):
         sig_mask = win_dates == sig_day
@@ -1307,9 +1234,17 @@ def build_serving_window_from_rows(
     panel = build_panel(X_28_rg, r_di, r_si, n_days=int(seq_len), n_syms=len(all_syms))
 
     sig_present = sorted(set(win_syms[win_dates == sig_day].tolist()))
+    sig_present_set = set(sig_present)
+    if expected_set is not None:
+        missing_exp = sorted(expected_set - sig_present_set)
+        if missing_exp:
+            raise ValueError(
+                f"master_feature_history_incomplete:expected_universe_missing:{len(missing_exp)}:{','.join(missing_exp[:5])}"
+            )
+
     if target_symbols is not None:
         ordered_syms = [str(s) for s in target_symbols]
-        missing_syms = [s for s in ordered_syms if s not in set(sig_present)]
+        missing_syms = [s for s in ordered_syms if s not in sig_present_set]
         if missing_syms:
             raise ValueError(
                 f"master_feature_history_incomplete:signal_symbols_missing:{len(missing_syms)}:{','.join(missing_syms[:5])}"
@@ -1318,7 +1253,6 @@ def build_serving_window_from_rows(
         ordered_syms = sig_present
 
     sym_indices = np.asarray([sym_to_i[s] for s in ordered_syms], dtype=np.int64)
-    # panel is [seq_len, n_syms, 28] -> x_seq is [N_signal, seq_len, 28]
     x_seq = np.ascontiguousarray(panel[:, sym_indices, :].transpose(1, 0, 2), dtype=np.float32)
     return {
         "signal_date": sig_day,
@@ -1332,6 +1266,7 @@ def build_serving_window_from_rows(
             "window_start": window_days[0],
             "window_end": window_days[-1],
             "signal_universe": int(len(ordered_syms)),
+            "min_universe_size": int(min_req),
             "min_session_rows": int(min(per_day_counts.values())),
             "rg_receipt": rg_receipt,
         },
@@ -1346,6 +1281,7 @@ def read_serving_feature_history(
     target_symbols: Sequence[str] | None = None,
     seq_len: int = SEQ_LEN,
     min_universe_size: int | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Read the last `seq_len` (20) sessions from sealed oof_forward_prep_v2 shards in GCS.
 
@@ -1355,7 +1291,11 @@ def read_serving_feature_history(
     from .formal_feature_contract import LEGACY_SEMANTIC
     from .timexer_inference import feature_receipt
 
+    if min_universe_size is None and not expected_universe_symbols:
+        raise ValueError("master_feature_history_incomplete:min_universe_size_required")
+
     sig_day = str(signal_date)[:10]
+    channels = master_channels()
     receipt = feature_receipt(
         bucket,
         source,
@@ -1369,13 +1309,12 @@ def read_serving_feature_history(
         raise ValueError("master_feature_history_incomplete:feature_names_checksum_mismatch")
     names = [str(n) for n in json.loads(names_raw)]
     idx_map = {n: i for i, n in enumerate(names)}
-    needed_cols = list(MASTER_28_CHANNELS) + [c for c in MKT16_BASE_MARKET_COLS if c in idx_map]
-    missing_ch = [c for c in MASTER_28_CHANNELS if c not in idx_map]
+    needed_cols = list(channels) + [c for c in MKT16_BASE_MARKET_COLS if c in idx_map]
+    missing_ch = [c for c in channels if c not in idx_map]
     if missing_ch:
         raise ValueError("master_feature_history_incomplete:channels_missing:" + ",".join(missing_ch[:8]))
     keep_idx = [idx_map[c] for c in needed_cols]
 
-    # Single streaming pass keeping only rows in the trailing `seq_len` sessions <= sig_day
     all_dates_seen: set[str] = set()
     kept_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     for i in range(int(receipt["batch_count"])):
@@ -1413,6 +1352,7 @@ def read_serving_feature_history(
         target_symbols=target_symbols,
         seq_len=seq_len,
         min_universe_size=min_universe_size,
+        expected_universe_symbols=expected_universe_symbols,
     )
     window["receipt_checksum"] = receipt["receipt_checksum"]
     window["market_capture"] = {k: receipt.get(k) for k in ("price_capture", "institutional_capture", "global_capture")}

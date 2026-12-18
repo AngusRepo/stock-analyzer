@@ -721,7 +721,7 @@ const MONTH_KEYS = periodKeys('monthly_artifact', '2026-11-07', 3) // 11/07, 10/
 const keyedMax = (rows: number, seeks: number) => rows + 2 * seeks
 /** 14 days ending at X: 10 weekdays, X−1..X live. */
 const INTRADAY_HISTORY_DATES = weekdays(X, 10)
-const PAUSED = new Set(['active8-oof-weekly', 'monthly-optuna', 'active8-oof-monthly'])
+const PAUSED = new Set(['monthly-optuna', 'active8-oof-monthly'])
 // 14:00 TW on X: intraday deadlines up to post-close-price-refresh (13:50) have passed, daily-snapshot's (14:40) not.
 const INTRADAY_NOW = Date.parse('2026-11-24T06:00:00Z')
 const twAt = (date: string, hhmm: string, days = 0) => new Date(Date.parse(`${date}T${hhmm}:00+08:00`) + days * 86_400_000).toISOString()
@@ -746,8 +746,6 @@ const WEEKLY_CURRENT: Record<string, Record<string, unknown>> = {
   // Optional: a failure only.
   's12-smcvwap-calibration': { status: 'error', error: 'calibration diverged', started_at: twAt('2026-11-20', '05:00', 2), completed_at: twAt('2026-11-20', '05:10', 2) },
   'weekly-optuna': { status: 'pending' },
-  // PAUSED in the scheduler manifest: no deadline, never overdue.
-  'active8-oof-weekly': { status: 'pending' },
   'weekly-readiness': { status: 'pending' },
 }
 
@@ -911,7 +909,6 @@ test('/v1/chain/state?chain=weekly_research: the period over the weekend, an err
   const shown = (stage: string, date = '2026-11-20') => { const row = body.rows.find((item: any) => item.business_date === date && item.stage_id === stage); return [row.status, row.alerts, row.display_status] }
   assert.deepEqual(shown('weekly-backtest'), ['error', ['failed'], 'failed'], 'error past its deadline: failed only')
   assert.deepEqual(shown('s12-smcvwap-calibration'), ['error', ['failed'], 'failed'], 'optional: failure only')
-  assert.deepEqual(shown('active8-oof-weekly'), ['pending', [], 'not_started'], 'PAUSED: expected_by NULL, never overdue')
   assert.deepEqual(shown('weekly-optuna'), ['pending', [], 'not_started'])
   assert.deepEqual(shown('weekly-readiness'), ['pending', ['overdue'], 'overdue'])
   // The ended previous period is shown, never judged.
@@ -920,7 +917,7 @@ test('/v1/chain/state?chain=weekly_research: the period over the weekend, an err
     [['weekly-audit', 'audit'], ['storage-integrity-audit', 'audit'], ['model-ic-full-check', 'audit'], ['weekly-backtest', 'validation']])
   assert.equal(body.rows.find((row: any) => row.stage_id === 'weekly-readiness').position, WEEKLY.length - 1, 'the root closes the period')
   const [current, previous] = body.current
-  assert.deepEqual([current.business_date, current.active, current.trading_day, current.required_total, current.failed], ['2026-11-20', true, null, 8, 2])
+  assert.deepEqual([current.business_date, current.active, current.trading_day, current.required_total, current.failed], ['2026-11-20', true, null, 7, 2])
   assert.deepEqual([previous.business_date, previous.active, previous.failed], ['2026-11-13', false, 2])
   // Holidays do not matter: the period key itself closed (a typhoon Friday) still judges the period.
   await fx.kv.put('holiday:2026-11-20', JSON.stringify({ source: 'twse_adhoc', title: '颱風停止上班上課', feed: 'twse.openapi.newsList' }))

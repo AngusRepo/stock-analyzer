@@ -8,6 +8,7 @@ import type { SchedulerCallbackContext, TaskHandler } from '../lib/adminTriggerT
 import { resolveNextTwSessionClosure, shouldRunScheduledTask } from '../lib/schedulerPolicy'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { setOpsRuntimeTicket } from '../lib/opsRuntimeScope'
+import { parseActive8TriggerProducers } from '../lib/active8OofProducerPolicy'
 import {
   admitSchedulerExecutionTicket,
   failAcceptedSchedulerTicket,
@@ -191,6 +192,51 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const fn = taskMap[task]
     if (!fn) return c.json({ error: `Unknown task: ${task}`, available: Object.keys(taskMap) }, 400)
 
+    if (['active8-oof-monthly', 'active8-oof-weekly', 'active8-oof-daily', 'active8-oof-lifecycle'].includes(task)) {
+      const rawCadence = c.req.query('cadence')
+      const active8Cadence: 'daily' | 'weekly' | 'monthly' = task === 'active8-oof-monthly'
+        ? 'monthly'
+        : task === 'active8-oof-weekly'
+          ? 'weekly'
+          : task === 'active8-oof-daily'
+            ? 'daily'
+            : rawCadence === 'monthly'
+              ? 'monthly'
+              : rawCadence === 'weekly'
+                ? 'weekly'
+                : 'daily'
+      let triggerBody: Record<string, unknown> | null = null
+      const rawBodyText = await c.req.text().catch(() => '')
+      if (rawBodyText.trim().length > 0) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(rawBodyText)
+        } catch {
+          return c.json({ success: false, error: 'active8_oof_trigger_body_invalid:malformed_json' }, 400)
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ success: false, error: 'active8_oof_trigger_body_invalid:expected_object' }, 400)
+        }
+        triggerBody = parsed as Record<string, unknown>
+      }
+      try {
+        const producers = parseActive8TriggerProducers({
+          cadence: active8Cadence,
+          query: {
+            producer: c.req.query('producer'),
+            oof_producer: c.req.query('oof_producer'),
+            full_fit_producer: c.req.query('full_fit_producer'),
+          },
+          body: triggerBody,
+        })
+        if (producers.oofProducer) schedulerContext.oofProducer = producers.oofProducer
+        if (producers.fullFitProducer) schedulerContext.fullFitProducer = producers.fullFitProducer
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return c.json({ success: false, error: message }, 400)
+      }
+    }
+
     const ticketDb = databaseForDataDomain(c.env, 'ops')
     let ticketAdmission: SchedulerTicketAdmission
     try {
@@ -202,7 +248,11 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         task,
         requestedRunDate,
         proposedRunId: buildRunId(task),
-        metadata: { requested_task: requestedTask },
+        metadata: {
+          requested_task: requestedTask,
+          ...(schedulerContext.oofProducer ? { oof_producer: schedulerContext.oofProducer } : {}),
+          ...(schedulerContext.fullFitProducer ? { full_fit_producer: schedulerContext.fullFitProducer } : {}),
+        },
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

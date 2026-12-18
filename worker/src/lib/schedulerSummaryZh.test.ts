@@ -232,6 +232,11 @@ test('第二批錯誤／略過變體不會講成成功，認不得的格式回 u
   const kv = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=1 policy_changed=0')!
   assert.match(kv, /發現問題/)
   assert.doesNotMatch(kv, /比對完成/)
+  // board#736 ③b: the risk_config ownership audit is the third segment of the same summary.
+  const ownBad = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=0 policy_changed=0 | risk_config_ownership failed config_fields_from_default=["portfolio.marketShockOrangePct"] repair_reasons=[]')!
+  assert.match(ownBad, /發現問題/); assert.match(ownBad, /歸屬檢查失敗/); assert.match(ownBad, /2 筆/)
+  const ownOk = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=0 policy_changed=0 | risk_config_ownership ok')!
+  assert.match(ownOk, /比對完成/); assert.match(ownOk, /皆由 KV 提供/)
   assert.doesNotMatch(schedulerSummaryZh('sector-flow-pre-screener', 'sector_flow date=2026-11-20 status=brand_new rebuild_run_id=x')!, /狀態狀態/)
 })
 

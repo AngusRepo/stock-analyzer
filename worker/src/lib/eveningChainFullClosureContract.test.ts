@@ -136,8 +136,9 @@ const weekly = weeklyDag.slice(
   weeklyDag.indexOf("id: 'weekly'"),
   weeklyDag.indexOf("id: 'monthly'"),
 )
-assert.match(weekly, /\['weekly-backtest', 'alpha-quality', 'active8-oof-weekly'\]/)
+assert.match(weekly, /\['weekly-backtest', 'alpha-quality'\]/)
 assert.match(weekly, /\['weekly-optuna', 'sector-leaders'\]/)
-assert.match(weekly, /\['adaptive-meta-policy-replay', 's12-smcvwap-calibration', 'linucb-multiplier-replay'\]/)
+assert.match(weekly, /\['s12-smcvwap-calibration'\]/)
 assert.match(weekly, /\['weekly-cleanup'\]/)
 assert.doesNotMatch(weekly, /\['weekly-drift-retrain'\]/)
+assert.doesNotMatch(weekly, /active8-oof-weekly|adaptive-meta-policy-replay|linucb-multiplier-replay/)

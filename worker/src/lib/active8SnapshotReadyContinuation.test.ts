@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import type { Bindings, UpdateQueueMsg } from '../types'
 import { resumeActive8PremarketTickets } from './active8PremarketWait'
 import { deferActive8UntilPipelinePublished, enqueueActive8AfterDatasetSnapshot } from './active8SnapshotReadyContinuation'
@@ -19,10 +19,7 @@ async function applySql(db: D1Database, sql: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS', 'LEARNING'],
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'LEARNING'],
   })
   try {
     const opsDb = await mf.getD1Database('OPS')

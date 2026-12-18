@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { FINLAB_DAILY_VALUATION_FIELDS, dailyKeyScopeJsonForLanes, runFinLabV4Backfill } from './controllerResearchWorkflows'
 import { finLabRetryScopeForReadiness } from './updateOrchestrator'
 import type { Bindings } from '../types'
@@ -72,7 +72,7 @@ test('contract: primary daily backfill and readiness-retry share FINLAB_DAILY_VA
   const primaryFields = (JSON.parse(primaryRaw) as Array<{ lane: string; fields: string[] }>)
     .find((entry) => entry.lane === 'fundamental_factor_diversity')?.fields
 
-  const mf = new Miniflare({ modules: true, script: 'export default {fetch(){return new Response("ok")}}', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   t.after(() => mf.dispose())
   const ops = await mf.getD1Database('OPS')
   await ops.batch([

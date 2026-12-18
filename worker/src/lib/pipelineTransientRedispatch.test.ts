@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import type { Bindings } from '../types'
 import {
   enqueuePostScreenerPipelineRecovery,
@@ -52,7 +52,7 @@ test('FG-05 redispatches only transient errors, before 05:45 TW', () => {
 })
 
 async function withOps(run: (db: D1Database, env: Bindings, sent: unknown[]) => Promise<void>, extra: Record<string, unknown> = {}) {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
     const db = await mf.getD1Database('OPS')
     await db.prepare(`CREATE TABLE pipeline_stage_runs (

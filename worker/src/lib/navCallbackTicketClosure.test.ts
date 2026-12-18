@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import worker from '../index'
 import { processUpdateBatch } from './updateOrchestrator'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
@@ -13,9 +13,7 @@ import { admitSchedulerExecutionTicket, admitSchedulerChildTicket, schedulerDeli
 // callback handling, CAS settlement, root closure and KV logging are original.
 // No NAV verdict, model promotion, production I/O or return claim is involved.
 async function fixture(run: (value: any) => Promise<void>) {
-  const mf = new Miniflare({ modules: true,
-    script: 'export default { fetch() { return new Response("isolated") } }',
-    d1Databases: ['OPS', 'LEARNING'], kvNamespaces: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'LEARNING'], kvNamespaces: ['NAV'] })
   try {
     const ops = await mf.getD1Database('OPS')
     const learning = await mf.getD1Database('LEARNING')

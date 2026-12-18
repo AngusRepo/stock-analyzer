@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import {
   acquireS12ResearchLeaseDetailed,
   assertS12ResearchLeaseRenewed,
@@ -9,10 +9,7 @@ import {
 } from './s12ResearchLease'
 
 test('serializes replay/calibration owners with 1800s expiry takeover and exact release', async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
   })
   try {
     const db = await mf.getD1Database('OPS')

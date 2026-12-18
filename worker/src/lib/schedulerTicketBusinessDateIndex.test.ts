@@ -42,7 +42,11 @@ async function ticketDb(withIndex: boolean) {
   const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS_DB'] })
   try {
     const db = await mf.getD1Database('OPS_DB')
-    for (const statement of opsSchema(withIndex)) await db.prepare(statement).run()
+    const ddl = opsSchema(withIndex)
+      .map((stmt) => stmt.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').trim().replace(/;$/, ''))
+      .filter(Boolean)
+      .join(';\n')
+    if (ddl) await db.exec(`${ddl};`)
     await db.prepare(FIXTURE_ROWS).bind(DAYS, PER_DAY, day(0)).run()
     return { mf, db }
   } catch (error) {

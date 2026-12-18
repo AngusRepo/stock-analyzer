@@ -19,6 +19,7 @@ import { loadMarketPriceHistoryBySymbols, loadPreviousMarketCloseBySymbols } fro
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 import { SWING_ENTRY_CONFIG_DEFAULTS, type SwingEntryConfigResolution } from './tradingConfig'
+import { adjustedReturns, BETA_BENCHMARK_SYMBOL, betaOf, PORTFOLIO_PRICE_SQL, type PriceRow } from './paperPortfolioRisk'
 
 export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null
   /** KBAR-DIAG-1208: set only on rounds that read the symbol's minute bars. */
@@ -31,11 +32,42 @@ type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan
 // PAPER-EXEC-FILL-GAP: execution.entryDeadlineMs = l4EntryDeadlineMs(cfg) (E1), execution.quoteMaxAgeMs =
 // executionQuoteMaxAgeMs(cfg).signal (E3); both read once from trading:config by the caller.
 export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
-  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number; secondWaitingDeadlineFill?: boolean; swingEntry?: SwingEntryConfigResolution },
+  execution: {
+    entryDeadlineMs: number
+    quoteMaxAgeMs: number
+    secondWaitingDeadlineFill?: boolean
+    swingEntry?: SwingEntryConfigResolution
+    /** board#249 Arm ②: trading:risk_config.position.{correlationWindow,minCorrelationOverlap} for betaOf when rsBetaAdjusted=true. */
+    betaRiskLimits?: { correlationWindow?: number; minCorrelationOverlap?: number }
+  },
   continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
+  let benchmarkBetaReturns: Promise<Map<string, number>> | undefined
   const swingEntryConfig = execution.swingEntry
   const entryValues = swingEntryConfig?.values ?? SWING_ENTRY_CONFIG_DEFAULTS
+  async function loadSymbolBeta(symbol: string, previousSession: string): Promise<number | null> {
+    const window = execution.betaRiskLimits?.correlationWindow
+    const minOverlap = execution.betaRiskLimits?.minCorrelationOverlap
+    if (!Number.isSafeInteger(window) || (window as number) <= 0 || !Number.isSafeInteger(minOverlap) || (minOverlap as number) <= 0) {
+      return null
+    }
+    const marketDb = databaseForDataDomain(env, 'market')
+    const limit = (window as number) + 1
+    benchmarkBetaReturns ??= marketDb.prepare(PORTFOLIO_PRICE_SQL)
+      .bind(JSON.stringify([BETA_BENCHMARK_SYMBOL]), previousSession, limit)
+      .all<PriceRow>()
+      .then((res) => adjustedReturns(res.results ?? []))
+      .catch(() => new Map<string, number>())
+    const [benchRet, symRes] = await Promise.all([
+      benchmarkBetaReturns,
+      marketDb.prepare(PORTFOLIO_PRICE_SQL)
+        .bind(JSON.stringify([symbol]), previousSession, limit)
+        .all<PriceRow>()
+        .catch(() => ({ results: [] as PriceRow[] })),
+    ])
+    if (benchRet.size === 0) return null
+    return betaOf(adjustedReturns(symRes.results ?? []), benchRet, window as number, minOverlap as number).beta
+  }
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
     let barError: string | null = null
     const barDiagnostics: { current: SwingBarDiagnostics | null } = { current: null }
@@ -137,6 +169,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
         const activePlan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
         const pendingPlanId=planIdFromWatchPoints(pending.watch_points)
+        const symbolBeta = entryValues.rsBetaAdjusted ? await loadSymbolBeta(pending.symbol, previousSession) : undefined
         const swingInput={tradeDate:today,nowMs:paperExecutionNow(),label:'start' as const,bars:minute.bars,
           benchmarkBars:benchmark.bars.bars,previousClose:reference,
           benchmarkPreviousClose:Number(benchmark.closes.find(r=>r.date===previousSession)?.close),
@@ -147,7 +180,8 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           candidateAllowed:Boolean(pendingPlanId),
           orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined,
           quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs,
-          entryConfig:entryValues}
+          entryConfig:entryValues,
+          ...(entryValues.rsBetaAdjusted ? { beta: symbolBeta } : {})}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {

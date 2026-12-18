@@ -44,9 +44,10 @@ def test_swing_entry_packet_is_add_only_and_roundtrips_through_expected_configur
         'atrMultiplier': 1.5,
         'firstSignalStart': '09:20',
         'orTouchToleranceTicks': 0,
+        'rsBetaAdjusted': False,
         'backfillCutoff': None,
-        'signalRecheckMaxRetries': 2,
-        'signalRecheckMaxWaitMs': 3000,
+        'signalRecheckMaxRetries': 1,
+        'signalRecheckMaxWaitMs': 2000,
     }
     packet = prepare_policy_swing_entry_packet(
         raw_config=raw,
@@ -99,6 +100,8 @@ def test_swing_entry_link_rejects_already_present_keys_and_invalid_values():
         ({'orWindowMinutes': 15, 'firstSignalStart': '09:15'}, 'swing_entry_first_signal_before_or_window'),
         ({'orTouchToleranceTicks': 1.5}, 'swing_entry_or_touch_tolerance_ticks'),
         ({'orTouchToleranceTicks': -1}, 'swing_entry_or_touch_tolerance_ticks'),
+        ({'rsBetaAdjusted': 1}, 'swing_entry_rs_beta_adjusted'),
+        ({'rsBetaAdjusted': 'false'}, 'swing_entry_rs_beta_adjusted'),
         ({'backfillCutoff': 1030}, 'swing_entry_backfill_cutoff'),
         ({'firstSignalStart': '09:20', 'backfillCutoff': '09:15'}, 'swing_entry_backfill_cutoff'),
         ({'signalRecheckMaxRetries': 9}, 'swing_entry_signal_recheck_max_retries'),
@@ -107,6 +110,18 @@ def test_swing_entry_link_rejects_already_present_keys_and_invalid_values():
     for payload, err in invalid_payloads:
         with pytest.raises(ValueError, match=err):
             validate_swing_entry_fields(payload)
+
+    # Fix 4: Split-link cross-field validation — link 1 adds backfillCutoff='09:25',
+    # link 2 attempts to add firstSignalStart='09:30' (past existing backfillCutoff) -> MUST fail!
+    raw_link1 = apply_swing_entry_fields(raw, {'backfillCutoff': '09:25'})
+    with pytest.raises(ValueError, match='swing_entry_backfill_cutoff'):
+        apply_swing_entry_fields(raw_link1, {'firstSignalStart': '09:30'})
+    # Valid split-link: link 2 adds firstSignalStart='09:25' (<= existing backfillCutoff='09:25') -> succeeds!
+    raw_link2 = apply_swing_entry_fields(raw_link1, {'firstSignalStart': '09:25'})
+    assert raw_link2['position']['swingEntry'] == {'backfillCutoff': '09:25', 'firstSignalStart': '09:25'}
+    # Split-link orWindowMinutes > existing firstSignalStart - 5 -> MUST fail!
+    with pytest.raises(ValueError, match='swing_entry_first_signal_before_or_window'):
+        apply_swing_entry_fields(raw_link2, {'orWindowMinutes': 25})
 
     # Non-paper scope rejected
     non_paper = deepcopy(merged)

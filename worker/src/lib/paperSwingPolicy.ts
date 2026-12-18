@@ -20,7 +20,9 @@ export type SwingEntryInput = {
   /** PAPER-EXEC-FILL-GAP E3: executionQuoteMaxAgeMs(cfg).signal. E1: l4EntryDeadlineMs(cfg), the authorization deadline. */
   quoteMaxAgeMs: number; entryDeadlineMs: number | null;
   /** board#249 Part B: KV-driven swing entry structural parameters; defaults to SWING_ENTRY_CONFIG_DEFAULTS. */
-  entryConfig?: Partial<Pick<ResolvedSwingEntryConfig, 'orWindowMinutes' | 'rsThreshold' | 'atrMultiplier' | 'firstSignalStart' | 'firstSignalOffsetMinutes' | 'orTouchToleranceTicks' | 'backfillCutoff'>>;
+  entryConfig?: Partial<Pick<ResolvedSwingEntryConfig, 'orWindowMinutes' | 'rsThreshold' | 'atrMultiplier' | 'firstSignalStart' | 'firstSignalOffsetMinutes' | 'orTouchToleranceTicks' | 'rsBetaAdjusted' | 'backfillCutoff'>>;
+  /** board#249 Arm ②: OLS β from paperPortfolioRisk.ts:betaOf; used only when entryConfig.rsBetaAdjusted === true. */
+  beta?: number | null;
 }
 export type SwingEntryDecision = {
   atrOnce?: import('./paperAtrOnce').AtrOnceEvidence | import('./paperSecondBreakout').SecondBreakoutEvidence;
@@ -65,6 +67,7 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   const rsThreshold = input.entryConfig?.rsThreshold ?? SWING_ENTRY_CONFIG_DEFAULTS.rsThreshold
   const firstSignalOffsetMinutes = input.entryConfig?.firstSignalOffsetMinutes ?? SWING_ENTRY_CONFIG_DEFAULTS.firstSignalOffsetMinutes
   const orTouchToleranceTicks = input.entryConfig?.orTouchToleranceTicks ?? SWING_ENTRY_CONFIG_DEFAULTS.orTouchToleranceTicks
+  const rsBetaAdjusted = input.entryConfig?.rsBetaAdjusted === true
   const n = Math.floor((input.nowMs-open)/(5*MIN))
   const signalMs = open+n*5*MIN
   const signalStart = signalMs-5*MIN
@@ -118,20 +121,27 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   const vwap=turnover/volume
   if (!positive(vwap) || vwap<Math.min(...completed.map(b=>b.low))-1e-8 || vwap>Math.max(...completed.map(b=>b.high))+1e-8)
     return wait('swing_turnover_volume_units_invalid',{signalMs})
-  const relativeReturn=close/input.previousClose-benchmarkClose!/input.benchmarkPreviousClose
+  const stockReturn = close / input.previousClose - 1
+  const benchmarkReturn = benchmarkClose! / input.benchmarkPreviousClose - 1
+  const betaMissing = rsBetaAdjusted && (typeof input.beta !== 'number' || !Number.isFinite(input.beta))
+  const relativeReturn = rsBetaAdjusted
+    ? (betaMissing ? NaN : stockReturn - (input.beta as number) * benchmarkReturn)
+    : close / input.previousClose - benchmarkClose! / input.benchmarkPreviousClose
   const signalHigh=Math.max(...last.map(b=>b.high))
   const orTouchThreshold = orTouchToleranceTicks > 0 ? stepDownTwPriceTicks(orHigh, orTouchToleranceTicks) : orHigh
   const orTouchMet = orTouchToleranceTicks > 0 ? signalHigh >= orTouchThreshold - 1e-12 : signalHigh >= orHigh
-  Object.assign(conditions, { or_touch: orTouchMet, vwap: close>=vwap, relative_strength: relativeReturn>=rsThreshold-1e-12, opening_limit: orHigh<input.limitUp,
+  const rsMet = !betaMissing && relativeReturn >= rsThreshold - 1e-12
+  Object.assign(conditions, { or_touch: orTouchMet, vwap: close>=vwap, relative_strength: rsMet, opening_limit: orHigh<input.limitUp,
     quote: positive(input.quote.price) && Number.isFinite(input.quote.observedAtMs) && input.quote.observedAtMs<=input.nowMs && input.quote.observedAtMs>=signalMs && input.nowMs-input.quote.observedAtMs<=input.quoteMaxAgeMs,
     buy_limit: positive(input.quote.price) ? input.quote.price<input.limitUp : null, chase: positive(input.quote.price) ? input.quote.price<=input.maxBuyPrice : null })
-  const detail={stockReturn:close/input.previousClose-1,benchmarkReturn:benchmarkClose!/input.benchmarkPreviousClose-1,
+  const detail={stockReturn,benchmarkReturn,
     previousClose:input.previousClose,benchmarkClose:benchmarkClose!,benchmarkPreviousClose:input.benchmarkPreviousClose,
     quoteObservedAtMs:input.quote.observedAtMs,assessedAtMs:input.nowMs,limitUp:input.limitUp,
     signalMs,orHigh,orLow,vwap,relativeReturn,ma60,signalHigh,signalClose:close,maxBuyPrice:input.maxBuyPrice,quotePrice:input.quote.price,vwapBasis:exact?'amount_volume' as const:'five_minute_typical' as const}
   if (orHigh>=input.limitUp) return wait('swing_opening_range_at_limit',detail)
   if (!orTouchMet) return wait('swing_waiting_or_touch',detail)
   if (close<vwap) return wait('swing_waiting_vwap',detail)
+  if (betaMissing) return wait('swing_beta_unavailable',detail)
   if (relativeReturn < rsThreshold - 1e-12) return wait('swing_waiting_relative_strength',detail)
   if (!positive(input.quote.price) || !Number.isFinite(input.quote.observedAtMs) || input.quote.observedAtMs>input.nowMs
     || input.quote.observedAtMs<signalMs || input.nowMs-input.quote.observedAtMs>input.quoteMaxAgeMs) return wait('swing_fresh_execution_quote_missing',detail)

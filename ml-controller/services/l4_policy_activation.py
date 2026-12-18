@@ -62,6 +62,7 @@ SWING_ENTRY_FIELDS = frozenset({
     'atrMultiplier',
     'firstSignalStart',
     'orTouchToleranceTicks',
+    'rsBetaAdjusted',
     'backfillCutoff',
     'signalRecheckMaxRetries',
     'signalRecheckMaxWaitMs',
@@ -72,9 +73,10 @@ SWING_ENTRY_DEFAULTS = {
     'atrMultiplier': 1.5,
     'firstSignalStart': '09:20',
     'orTouchToleranceTicks': 0,
+    'rsBetaAdjusted': False,
     'backfillCutoff': None,
-    'signalRecheckMaxRetries': 2,
-    'signalRecheckMaxWaitMs': 3000,
+    'signalRecheckMaxRetries': 1,
+    'signalRecheckMaxWaitMs': 2000,
 }
 # alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
 # (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
@@ -530,12 +532,20 @@ def validate_swing_entry_fields(fields, existing=None):
         v = fields['orTouchToleranceTicks']
         if type(v) is not int or not (0 <= v <= 5):
             raise _fail('swing_entry_or_touch_tolerance_ticks')
+    if 'rsBetaAdjusted' in fields:
+        v = fields['rsBetaAdjusted']
+        if type(v) is not bool:
+            raise _fail('swing_entry_rs_beta_adjusted')
     if 'backfillCutoff' in fields:
         v = fields['backfillCutoff']
-        if v is not None:
-            cutoff_offset = _parse_tw_session_offset_minutes(v)
-            if cutoff_offset is None or cutoff_offset < first_offset:
-                raise _fail('swing_entry_backfill_cutoff')
+        if v is not None and _parse_tw_session_offset_minutes(v) is None:
+            raise _fail('swing_entry_backfill_cutoff')
+    # Cross-field check on merged config on EVERY link (prevents split-link bypass where link 1 sets
+    # backfillCutoff and link 2 later moves firstSignalStart past it).
+    if merged['backfillCutoff'] is not None:
+        cutoff_offset = _parse_tw_session_offset_minutes(merged['backfillCutoff'])
+        if cutoff_offset is None or cutoff_offset < first_offset:
+            raise _fail('swing_entry_backfill_cutoff')
     if 'signalRecheckMaxRetries' in fields:
         v = fields['signalRecheckMaxRetries']
         if type(v) is not int or not (0 <= v <= 5):

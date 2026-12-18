@@ -299,23 +299,24 @@
         },
         "position.swingEntry": {
           "owner": "trading:config",
-          "type": "object{orWindowMinutes?:int, rsThreshold?:number, atrMultiplier?:number, firstSignalStart?:HH:MM, orTouchToleranceTicks?:int, backfillCutoff?:HH:MM|null, signalRecheckMaxRetries?:int, signalRecheckMaxWaitMs?:int}",
-          "range": "orWindowMinutes 5..60 step 5; rsThreshold [-0.10,0.10]; atrMultiplier [0.1,5.0]; firstSignalStart (09:00,13:20] 5m boundary >= open+orWindowMinutes+5m; orTouchToleranceTicks [0,5]; backfillCutoff null or [firstSignalStart,13:20]; signalRecheckMaxRetries [0,5]; signalRecheckMaxWaitMs [0,10000]",
+          "type": "object{orWindowMinutes?:int, rsThreshold?:number, atrMultiplier?:number, firstSignalStart?:HH:MM, orTouchToleranceTicks?:int, rsBetaAdjusted?:boolean, backfillCutoff?:HH:MM|null, signalRecheckMaxRetries?:int, signalRecheckMaxWaitMs?:int}",
+          "range": "orWindowMinutes 5..60 step 5; rsThreshold [-0.10,0.10]; atrMultiplier [0.1,5.0]; firstSignalStart (09:00,13:20] 5m boundary >= open+orWindowMinutes+5m; orTouchToleranceTicks [0,5]; rsBetaAdjusted boolean; backfillCutoff null or [firstSignalStart,13:20]; signalRecheckMaxRetries [0,5]; signalRecheckMaxWaitMs [0,10000]",
           "default": {
             "orWindowMinutes": 15,
             "rsThreshold": 0,
             "atrMultiplier": 1.5,
             "firstSignalStart": "09:20",
             "orTouchToleranceTicks": 0,
+            "rsBetaAdjusted": false,
             "backfillCutoff": null,
-            "signalRecheckMaxRetries": 2,
-            "signalRecheckMaxWaitMs": 3000
+            "signalRecheckMaxRetries": 1,
+            "signalRecheckMaxWaitMs": 2000
           },
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:SWING_ENTRY_CONFIG_DEFAULTS",
           "written_by": "tools/activate_l4_policy.py prepare-swing-entry --swing-entry-set KEY=JSON (policy chain l4-policy-swing-entry-change-v1, add-only; rollback removes the added fields)",
           "optuna": false,
-          "note": "board#249 Part B/C: single owner for Paper swing first-signal structural constants (OR window 15m, RS threshold 0, ATR multiplier 1.5, first signal start 09:20, OR touch tolerance 0 ticks, backfill cutoff null/disabled) and signal-boundary quote recheck retry bounds (maxRetries 2, maxWaitMs 3000). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section leaves the merged config digest (Paper grant identity) unchanged. Validated per-field by resolveSwingEntryConfig: absent fields fall back to SWING_ENTRY_CONFIG_DEFAULTS with a once-daily alert; wrong types/ranges fail closed on swing entry only without failing validateTradingConfig or blocking unrelated exits/trading. Not in any Optuna search space."
+          "note": "board#249 Part B/C: single owner for Paper swing first-signal structural constants (OR window 15m, RS threshold 0, ATR multiplier 1.5, first signal start 09:20, OR touch tolerance 0 ticks, beta-adjusted RS false, L4 in-plan backfill cutoff null/disabled) and signal-boundary quote recheck retry bounds (Wei 12/18 AQ: maxRetries 1, maxWaitMs 2000). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section leaves the merged config digest (Paper grant identity) unchanged. Validated per-field by resolveSwingEntryConfig: absent fields fall back to SWING_ENTRY_CONFIG_DEFAULTS with a once-daily alert; invalid core 4 fields (orWindowMinutes, rsThreshold, atrMultiplier, firstSignalStart) fail closed on swing entry only without failing validateTradingConfig; invalid auxiliary/default-off fields (orTouchToleranceTicks, rsBetaAdjusted, backfillCutoff, signalRecheckMaxRetries, signalRecheckMaxWaitMs) and unknown keys degrade only that field to its safest value with a once-daily warning alert without blocking swing entry. Not in any Optuna search space."
         },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",

@@ -2,7 +2,7 @@ import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 import { readL4PortfolioPlan } from './l4PortfolioPlan'
-import { verifyDailyReview, sealDailyReview, persistDailyReview, type DailyPlanReview, type RiskRestriction } from './paperDailyPlan'
+import { verifyDailyReview, sealDailyReview, applyBackfillsToDailyReview, persistDailyReview, type DailyPlanReview, type PlanBackfillTransfer, type RiskRestriction } from './paperDailyPlan'
 export const dailyPlanOwner = (env:Bindings) => env.PAPER_DAILY_PLAN_OWNER === 'premarket_once_v1'
 const today = () => new Date(paperExecutionNow()+8*3600_000).toISOString().slice(0,10)
 
@@ -25,5 +25,12 @@ export async function restrictDailyExecutionPlan(env:Bindings,planId:string,rest
   if(!plan?.execution_review) throw new Error('daily_plan_not_finalized')
   const next=await sealDailyReview({plan,previous:plan.execution_review,tradeDate:today(),
     contextHash:plan.execution_review.contextHash,nowMs:paperExecutionNow(),restrictions})
+  return persistDailyReview(paperDomainDatabase(env),plan,next)
+}
+export async function applyBackfillsToDailyExecutionPlan(env:Bindings,planId:string,transfers:PlanBackfillTransfer[],tradeDate=today()) {
+  const plan=await readL4ExecutionPlan(env,planId,tradeDate)
+  if(!plan?.execution_review) throw new Error('daily_plan_not_finalized')
+  const next=await applyBackfillsToDailyReview({plan,previous:plan.execution_review,tradeDate,
+    nowMs:paperExecutionNow(),transfers})
   return persistDailyReview(paperDomainDatabase(env),plan,next)
 }

@@ -84,7 +84,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   // one shared second-breakout authorization, so a different cap here would set that day's maxBuyPrice for both.
   const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg),swingEntry=resolveSwingEntryConfig(cfg)
   const assessor=createSwingEntryAssessor(env,date,cfg.position.strongBreakoutMaxEntryChasePct,
-    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,swingEntry},async pending=>continuationDeadlines.get(pending.symbol)??null)
+    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,swingEntry,
+      betaRiskLimits:{correlationWindow:riskCfg.position.correlationWindow,minCorrelationOverlap:riskCfg.position.minCorrelationOverlap}},
+    async pending=>continuationDeadlines.get(pending.symbol)??null)
   const after=input.positions.map(p=>({...p,shares:Number(p.shares)-(p.symbol===symbol?input.reduceShares:0)})).filter(p=>p.shares>0)
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)

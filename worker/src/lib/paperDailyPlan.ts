@@ -2,11 +2,24 @@ import { paperExecutionNow } from './paperExecutionScope'
 import { premarketPublicationCutoff } from './premarketPublicationWindow'
 /** A sealed daily execution view; never forges the original optimizer proof. */
 import { validateL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { WEIGHT_SUPPORT } from './l4NumericContract'
+
+export interface PlanBackfillTransfer {
+  fromSymbol: string
+  toSymbol: string
+  weight: number
+  cutoff: string
+  atMs: number
+  expectedReturnGross: number
+  roundTripCost: number
+}
 
 export interface DailyPlanReview {
   schema: 'paper-daily-review-v1'; tradeDate: string; planId: string; contextHash: string;
   finalizedAtMs: number; weights: Record<string, number>; reasons: Record<string, string[]>;
   revision: number; previousHash: string | null; checksum: string;
+  /** board#249 Arm ①: opt-in in-plan backfill transfers (absent when backfillCutoff is null/unused). */
+  backfills?: PlanBackfillTransfer[];
 }
 export type RiskRestriction = { symbol: string; maxWeight: number; reason: string }
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -30,12 +43,68 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
     || review.finalizedAtMs >= premarketPublicationCutoff(review.tradeDate)
     || !review.weights || !review.reasons || Object.keys(review.weights).length !== Object.keys(plan.weights).length)
     throw new Error('daily_plan_review_invalid')
+  const backfilledCapBySymbol = new Map<string, number>()
+  if (review.backfills !== undefined) {
+    if (!Array.isArray(review.backfills) || review.backfills.length === 0) throw new Error('daily_plan_backfill_invalid')
+    const seenFrom = new Set<string>()
+    const seenTo = new Set<string>()
+    for (const b of review.backfills) {
+      if (!b || typeof b !== 'object' || typeof b.fromSymbol !== 'string' || typeof b.toSymbol !== 'string'
+        || b.fromSymbol === b.toSymbol || seenFrom.has(b.fromSymbol) || seenTo.has(b.toSymbol)
+        || !finite(b.weight) || b.weight <= WEIGHT_SUPPORT || typeof b.cutoff !== 'string' || !/^\d{2}:\d{2}$/.test(b.cutoff)
+        || !finite(b.atMs) || !finite(b.expectedReturnGross) || !finite(b.roundTripCost) || b.roundTripCost < 0
+        || b.expectedReturnGross <= b.roundTripCost)
+        throw new Error('daily_plan_backfill_invalid')
+      const fromTarget = plan.targets[b.fromSymbol]
+      const toTarget = plan.targets[b.toSymbol]
+      const cutoffMs = Date.parse(`${review.tradeDate}T${b.cutoff}:00+08:00`)
+      if (!fromTarget || !toTarget || fromTarget.locked || toTarget.locked
+        || fromTarget.current_weight > 0 || toTarget.current_weight > 0
+        || fromTarget.weight <= WEIGHT_SUPPORT || toTarget.weight > WEIGHT_SUPPORT
+        || !Number.isFinite(cutoffMs) || b.atMs < cutoffMs
+        || b.weight > fromTarget.weight + 1e-8 || review.weights[b.fromSymbol] !== 0)
+        throw new Error('daily_plan_backfill_invalid')
+      seenFrom.add(b.fromSymbol)
+      seenTo.add(b.toSymbol)
+      backfilledCapBySymbol.set(b.toSymbol, b.weight)
+    }
+  }
   for (const [symbol, weight] of Object.entries(review.weights)) {
     const target=plan.targets[symbol]
-    if (!target || !finite(weight) || weight<0 || weight>target.weight
+    const maxAllowed = backfilledCapBySymbol.has(symbol) ? backfilledCapBySymbol.get(symbol)! : target?.weight
+    if (!target || !finite(weight) || weight<0 || weight > maxAllowed + 1e-8
       || (target.locked && weight !== target.weight)
       || !Array.isArray(review.reasons[symbol]) || review.reasons[symbol].some(r=>typeof r!=='string' || !r.trim()))
       throw new Error('daily_plan_review_expands_or_unlocks')
+  }
+  if (review.backfills !== undefined) {
+    const c = plan.constraints
+    let sum = 0
+    let count = 0
+    const lockedExposure = Object.values(plan.targets).reduce((acc, t) => acc + (t.locked ? t.current_weight : 0), 0)
+    for (const [symbol, weight] of Object.entries(review.weights)) {
+      const target = plan.targets[symbol]
+      const cap = Math.min(c.name_cap, c.name_caps?.[symbol] ?? 1)
+      if (!target.locked && weight > cap + 1e-8) throw new Error('daily_plan_backfill_constraint_violation')
+      if (backfilledCapBySymbol.has(symbol) && weight > WEIGHT_SUPPORT && weight < c.min_weight - 1e-8)
+        throw new Error('daily_plan_backfill_constraint_violation')
+      sum += weight
+      if (weight > WEIGHT_SUPPORT) count += 1
+    }
+    if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
+      throw new Error('daily_plan_backfill_constraint_violation')
+    for (const group of Object.values(c.exposure_groups ?? {})) {
+      const exposure = group.symbols.reduce((acc, s) => acc + (review.weights[s] ?? 0), 0)
+      if (exposure > group.effective_cap + 1e-8) throw new Error('daily_plan_backfill_constraint_violation')
+    }
+    for (const group of Object.values(c.membership_groups ?? {})) {
+      const active = group.symbols.filter((s) => (review.weights[s] ?? 0) > WEIGHT_SUPPORT).length
+      if (active > group.effective_count) throw new Error('daily_plan_backfill_constraint_violation')
+    }
+    for (const pair of c.excluded_pairs ?? []) {
+      if (pair.length === 2 && (review.weights[pair[0]] ?? 0) > WEIGHT_SUPPORT && (review.weights[pair[1]] ?? 0) > WEIGHT_SUPPORT)
+        throw new Error('daily_plan_backfill_constraint_violation')
+    }
   }
   return review
 }
@@ -70,9 +139,177 @@ export async function sealDailyReview(input:{plan:L4PortfolioPlan;tradeDate:stri
   if(previous && stable(weights)===stable(previous.weights) && stable(reasons)===stable(previous.reasons)) return previous
   const body={schema:'paper-daily-review-v1' as const,tradeDate:input.tradeDate,planId:p.plan_id,contextHash:input.contextHash,
     finalizedAtMs:previous?.finalizedAtMs ?? input.nowMs,weights,reasons,
-    revision:previous ? previous.revision+1 : 0,previousHash:previous?.checksum ?? null}
+    revision:previous ? previous.revision+1 : 0,previousHash:previous?.checksum ?? null,
+    ...(previous?.backfills?.length ? { backfills: previous.backfills } : {})}
   const review={...body,checksum:await digest(body)}
   return validateDailyReview(p,review)
+}
+
+/**
+ * board#249 Arm ①: pure L4 plan in-plan backfill selector (owned exclusively by L4 plan / DailyPlanReview;
+ * never calls fiveSlotCapitalAllocator.replaceSymbol). When backfillCutoff is null or nowMs < cutoffMs,
+ * returns [] (no behavior change). Otherwise transfers unused weight from targets without a first signal
+ * to ranked backup candidates in the same plan that already have a first signal, E-hat > roundTripCost,
+ * and pass all L4 constraints (name_cap / min_weight / exposure_cap / exposure_groups / membership_groups /
+ * excluded_pairs / max_positions).
+ */
+export function selectL4InPlanBackfills(input: {
+  plan: L4PortfolioPlan
+  review: DailyPlanReview
+  tradeDate: string
+  nowMs: number
+  backfillCutoff: string | null
+  roundTripCost: number
+  donorSymbolsWithoutFirstSignal: ReadonlySet<string>
+  candidatesWithFirstSignal: ReadonlySet<string>
+  activePositionSymbols?: ReadonlySet<string>
+  blockedSymbols?: ReadonlySet<string>
+  maxPositions?: number
+}): PlanBackfillTransfer[] {
+  if (!input.backfillCutoff) return []
+  const cutoffMs = Date.parse(`${input.tradeDate}T${input.backfillCutoff}:00+08:00`)
+  if (!Number.isFinite(cutoffMs) || !Number.isFinite(input.nowMs) || input.nowMs < cutoffMs) return []
+  if (!finite(input.roundTripCost) || input.roundTripCost < 0) return []
+
+  const plan = validateL4PortfolioPlan(input.plan)
+  const review = validateDailyReview(plan, input.review)
+  const alreadyFrom = new Set((review.backfills ?? []).map((b) => b.fromSymbol))
+  const alreadyTo = new Set((review.backfills ?? []).map((b) => b.toSymbol))
+  const held = input.activePositionSymbols ?? new Set<string>()
+  const blocked = input.blockedSymbols ?? new Set<string>()
+  const workingWeights: Record<string, number> = { ...review.weights }
+
+  const donors = [...input.donorSymbolsWithoutFirstSignal]
+    .filter((sym) => {
+      const target = plan.targets[sym]
+      const w = workingWeights[sym] ?? 0
+      return Boolean(target && !target.locked && target.current_weight === 0 && w > WEIGHT_SUPPORT && !held.has(sym) && !alreadyFrom.has(sym))
+    })
+    .sort((a, b) => (workingWeights[b] - workingWeights[a]) || a.localeCompare(b))
+  if (donors.length === 0) return []
+
+  const backups = Object.entries(plan.targets)
+    .filter(([sym, t]) =>
+      !t.locked
+      && t.current_weight === 0
+      && t.weight <= WEIGHT_SUPPORT
+      && (workingWeights[sym] ?? 0) <= WEIGHT_SUPPORT
+      && !held.has(sym)
+      && !blocked.has(sym)
+      && !alreadyTo.has(sym)
+      && input.candidatesWithFirstSignal.has(sym)
+      && finite(t.expected_return_gross)
+      && (t.expected_return_gross as number) > input.roundTripCost,
+    )
+    .sort((a, b) => ((b[1].expected_return_gross as number) - (a[1].expected_return_gross as number)) || a[0].localeCompare(b[0]))
+  if (backups.length === 0) return []
+
+  const c = plan.constraints
+  const lockedExposure = Object.values(plan.targets).reduce((acc, t) => acc + (t.locked ? t.current_weight : 0), 0)
+  const maxAllowedPositions = Math.min(c.max_positions ?? Infinity, input.maxPositions ?? Infinity)
+  const usedBackups = new Set<string>()
+  const transfers: PlanBackfillTransfer[] = []
+
+  for (const donor of donors) {
+    const donorWeight = workingWeights[donor]
+    for (const [cand, candTarget] of backups) {
+      if (usedBackups.has(cand)) continue
+      const nameCap = Math.min(c.name_cap, c.name_caps?.[cand] ?? 1)
+      const transferWeight = Math.min(donorWeight, nameCap)
+      if (transferWeight <= WEIGHT_SUPPORT || transferWeight < c.min_weight - 1e-8) continue
+
+      const candidateWeights = { ...workingWeights, [donor]: 0, [cand]: transferWeight }
+      const totalExposure = Object.values(candidateWeights).reduce((acc, w) => acc + w, 0)
+      if (totalExposure > Math.max(c.exposure_cap, lockedExposure) + 1e-8) continue
+
+      const activeNames = new Set<string>([
+        ...held,
+        ...Object.entries(candidateWeights).filter(([, w]) => w > WEIGHT_SUPPORT).map(([s]) => s),
+      ])
+      if (activeNames.size > maxAllowedPositions) continue
+
+      const exposureGroupFail = Object.values(c.exposure_groups ?? {}).some((group) =>
+        group.symbols.includes(cand)
+        && group.symbols.reduce((acc, s) => acc + (candidateWeights[s] ?? 0), 0) > group.effective_cap + 1e-8,
+      )
+      if (exposureGroupFail) continue
+
+      const membershipGroupFail = Object.values(c.membership_groups ?? {}).some((group) =>
+        group.symbols.includes(cand)
+        && group.symbols.filter((s) => (candidateWeights[s] ?? 0) > WEIGHT_SUPPORT || held.has(s)).length > group.effective_count,
+      )
+      if (membershipGroupFail) continue
+
+      const excludedPairFail = (c.excluded_pairs ?? []).some((pair) => {
+        if (pair.length !== 2 || !pair.includes(cand)) return false
+        const other = pair[0] === cand ? pair[1] : pair[0]
+        return (candidateWeights[other] ?? 0) > WEIGHT_SUPPORT || held.has(other)
+      })
+      if (excludedPairFail) continue
+
+      workingWeights[donor] = 0
+      workingWeights[cand] = transferWeight
+      usedBackups.add(cand)
+      transfers.push({
+        fromSymbol: donor,
+        toSymbol: cand,
+        weight: transferWeight,
+        cutoff: input.backfillCutoff,
+        atMs: input.nowMs,
+        expectedReturnGross: candTarget.expected_return_gross as number,
+        roundTripCost: input.roundTripCost,
+      })
+      break
+    }
+  }
+  return transfers
+}
+
+/** Seal a new DailyPlanReview revision applying validated L4 in-plan backfill transfers. */
+export async function applyBackfillsToDailyReview(input: {
+  plan: L4PortfolioPlan
+  previous: DailyPlanReview
+  tradeDate: string
+  nowMs: number
+  transfers: PlanBackfillTransfer[]
+}): Promise<DailyPlanReview> {
+  const p = validateL4PortfolioPlan(input.plan)
+  const previous = await verifyDailyReview(p, input.previous)
+  if (input.transfers.length === 0) return previous
+  if (previous.tradeDate !== input.tradeDate) throw new Error('daily_plan_identity_changed')
+  if (!finite(input.nowMs) || input.nowMs < previous.finalizedAtMs || input.nowMs >= Date.parse(input.tradeDate + 'T24:00:00+08:00'))
+    throw new Error('daily_plan_revision_time_invalid')
+
+  const weights = { ...previous.weights }
+  const reasons: Record<string, string[]> = Object.fromEntries(
+    Object.keys(weights).map((s) => [s, [...(previous.reasons[s] ?? [])]]),
+  )
+  for (const t of input.transfers) {
+    if (weights[t.fromSymbol] <= WEIGHT_SUPPORT || weights[t.toSymbol] > WEIGHT_SUPPORT || t.weight > weights[t.fromSymbol] + 1e-8)
+      throw new Error('daily_plan_backfill_invalid')
+    weights[t.fromSymbol] = 0
+    weights[t.toSymbol] = t.weight
+    const outReason = `in_plan_backfill_out:${t.toSymbol}`
+    const inReason = `in_plan_backfill_in:${t.fromSymbol}`
+    if (!reasons[t.fromSymbol].includes(outReason)) reasons[t.fromSymbol].push(outReason)
+    if (!reasons[t.toSymbol].includes(inReason)) reasons[t.toSymbol].push(inReason)
+  }
+  for (const list of Object.values(reasons)) list.sort()
+  const backfills = [...(previous.backfills ?? []), ...input.transfers]
+  const body = {
+    schema: 'paper-daily-review-v1' as const,
+    tradeDate: previous.tradeDate,
+    planId: p.plan_id,
+    contextHash: previous.contextHash,
+    finalizedAtMs: previous.finalizedAtMs,
+    weights,
+    reasons,
+    revision: previous.revision + 1,
+    previousHash: previous.checksum,
+    backfills,
+  }
+  const review = { ...body, checksum: await digest(body) }
+  return validateDailyReview(p, review)
 }
 
 /** Raw optimizer plan is retained; consumers use this target only for execution. */
@@ -107,8 +344,19 @@ export async function persistDailyReview(db:D1Database,plan:L4PortfolioPlan,revi
     if(!parent) throw new Error('daily_plan_parent_missing')
     const old=await verifyDailyReview(plan,JSON.parse(parent.payload_json))
     if(old.checksum===review.checksum) return review
+    const oldBackfills = old.backfills ?? []
+    const newBackfills = review.backfills ?? []
+    if (newBackfills.length < oldBackfills.length || oldBackfills.some((b, idx) => stable(b) !== stable(newBackfills[idx])))
+      throw new Error('daily_plan_revision_conflict')
+    const newlyBackfilledWeight = new Map<string, number>()
+    for (const b of newBackfills.slice(oldBackfills.length)) {
+      if ((old.weights[b.fromSymbol] ?? 0) <= WEIGHT_SUPPORT || review.weights[b.fromSymbol] !== 0 || b.weight > old.weights[b.fromSymbol] + 1e-8)
+        throw new Error('daily_plan_revision_conflict')
+      newlyBackfilledWeight.set(b.toSymbol, b.weight)
+    }
     if(old.checksum!==review.previousHash || review.revision!==old.revision+1 || old.contextHash!==review.contextHash
-      || old.finalizedAtMs!==review.finalizedAtMs || Object.keys(old.weights).some(s=>review.weights[s]>old.weights[s]
+      || old.finalizedAtMs!==review.finalizedAtMs
+      || Object.keys(old.weights).some(s=>review.weights[s]>(newlyBackfilledWeight.has(s) ? newlyBackfilledWeight.get(s)! : old.weights[s]) + 1e-8
         || old.reasons[s].some(reason=>!review.reasons[s].includes(reason)))) throw new Error('daily_plan_revision_conflict')
     await db.batch([
       db.prepare(`INSERT INTO paper_daily_plan_reviews_v1(account_id,trade_date,checksum,plan_id,previous_hash,revision,payload_json)

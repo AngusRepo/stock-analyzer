@@ -17,7 +17,7 @@ export function assessAtrOnce(input:SwingEntryInput, priorLastTR?:number):AtrOnc
     const signal=assessSwingEntry({...input,nowMs:ms,quote:{price:input.previousClose,observedAtMs:ms}})
     const c=signal.conditions??{}
     // ma60 is evidence only (R2b); it neither waits nor marks the first signal unknown.
-    if(c.plan===false || c.position===false || c.opening_limit===false)
+    if(c.plan===false || c.position===false || c.opening_limit===false || signal.reason==='swing_beta_unavailable')
       return {...base,status:'waiting',reason:signal.reason}
     if(['bars','or_touch','vwap','relative_strength','opening_limit'].some(k=>typeof c[k]!=='boolean'))
       return {...base,status:'unknown',reason:'swing_atr_first_signal_evidence_missing'}

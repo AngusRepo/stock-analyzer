@@ -1895,6 +1895,7 @@ export interface SwingEntryConfig {
   atrMultiplier?: number
   firstSignalStart?: string
   orTouchToleranceTicks?: number
+  rsBetaAdjusted?: boolean
   backfillCutoff?: string | null
   signalRecheckMaxRetries?: number
   signalRecheckMaxWaitMs?: number
@@ -1907,6 +1908,7 @@ export interface ResolvedSwingEntryConfig {
   firstSignalStart: string
   firstSignalOffsetMinutes: number
   orTouchToleranceTicks: number
+  rsBetaAdjusted: boolean
   backfillCutoff: string | null
   signalRecheckMaxRetries: number
   signalRecheckMaxWaitMs: number
@@ -1920,7 +1922,10 @@ export interface SwingEntryFieldError {
 export interface SwingEntryConfigResolution {
   values: ResolvedSwingEntryConfig
   missingFields: string[]
+  /** Core signal field errors (orWindowMinutes / rsThreshold / atrMultiplier / firstSignalStart / non-object section): fail closed on swing entry. */
   errors: SwingEntryFieldError[]
+  /** Auxiliary/default-off field fallbacks and unknown keys: emit alert without blocking swing entry. */
+  warnings: SwingEntryFieldError[]
   ok: boolean
 }
 
@@ -1931,9 +1936,10 @@ export const SWING_ENTRY_CONFIG_DEFAULTS: Readonly<ResolvedSwingEntryConfig> = O
   firstSignalStart: '09:20',
   firstSignalOffsetMinutes: 20,
   orTouchToleranceTicks: 0,
+  rsBetaAdjusted: false,
   backfillCutoff: null,
-  signalRecheckMaxRetries: 2,
-  signalRecheckMaxWaitMs: 3000,
+  signalRecheckMaxRetries: 1,
+  signalRecheckMaxWaitMs: 2000,
 })
 
 export const SWING_ENTRY_CONFIG_BOUNDS = Object.freeze({
@@ -1951,6 +1957,7 @@ const SWING_ENTRY_CONFIG_KEYS = new Set<string>([
   'atrMultiplier',
   'firstSignalStart',
   'orTouchToleranceTicks',
+  'rsBetaAdjusted',
   'backfillCutoff',
   'signalRecheckMaxRetries',
   'signalRecheckMaxWaitMs',
@@ -1962,6 +1969,7 @@ const SWING_ENTRY_DEFAULT_FIELD_LIST = [
   'atrMultiplier',
   'firstSignalStart',
   'orTouchToleranceTicks',
+  'rsBetaAdjusted',
   'backfillCutoff',
   'signalRecheckMaxRetries',
   'signalRecheckMaxWaitMs',
@@ -1983,7 +1991,9 @@ function parseTwSessionOffsetMinutes(hhmm: unknown): number | null {
 /**
  * board#249 Part B/C: per-field validation and resolution of trading:config.position.swingEntry.
  * - Absent section or absent field -> falls back to SWING_ENTRY_CONFIG_DEFAULTS and records field in missingFields (caller alerts).
- * - Wrong type / out-of-range / cross-field violation / unknown key -> records per-field errors and sets ok=false (caller fails closed on swing entry without blocking unrelated config/exits).
+ * - Core signal fields (orWindowMinutes / rsThreshold / atrMultiplier / firstSignalStart) invalid -> recorded in errors, ok=false (caller fails closed on swing entry without blocking unrelated config/exits).
+ * - Default-off / auxiliary fields invalid -> ONLY that field falls back to its safest/conservative value (orTouchToleranceTicks->0, rsBetaAdjusted->false, backfillCutoff->null, signalRecheckMaxRetries->0, signalRecheckMaxWaitMs->0) and is recorded in warnings (alert only, does not block swing entry).
+ * - Unknown keys -> recorded in warnings (alert only, forward-compatible with add-only links deployed before Worker).
  */
 export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'> | null): SwingEntryConfigResolution {
   const raw = config?.position?.swingEntry as unknown
@@ -1992,6 +2002,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
       values: { ...SWING_ENTRY_CONFIG_DEFAULTS },
       missingFields: [...SWING_ENTRY_DEFAULT_FIELD_LIST],
       errors: [],
+      warnings: [],
       ok: true,
     }
   }
@@ -2000,6 +2011,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
       values: { ...SWING_ENTRY_CONFIG_DEFAULTS },
       missingFields: [],
       errors: [{ field: 'position.swingEntry', reason: 'must be a plain object' }],
+      warnings: [],
       ok: false,
     }
   }
@@ -2007,14 +2019,15 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
   const values: ResolvedSwingEntryConfig = { ...SWING_ENTRY_CONFIG_DEFAULTS }
   const missingFields: string[] = []
   const errors: SwingEntryFieldError[] = []
+  const warnings: SwingEntryFieldError[] = []
 
   for (const key of Object.keys(obj)) {
     if (!SWING_ENTRY_CONFIG_KEYS.has(key)) {
-      errors.push({ field: `position.swingEntry.${key}`, reason: 'unknown field' })
+      warnings.push({ field: `position.swingEntry.${key}`, reason: 'unknown field (ignored)' })
     }
   }
 
-  // 1. orWindowMinutes
+  // 1. orWindowMinutes (core)
   if (obj.orWindowMinutes === undefined) {
     missingFields.push('orWindowMinutes')
   } else if (
@@ -2029,7 +2042,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     values.orWindowMinutes = obj.orWindowMinutes
   }
 
-  // 2. rsThreshold
+  // 2. rsThreshold (core)
   if (obj.rsThreshold === undefined) {
     missingFields.push('rsThreshold')
   } else if (
@@ -2043,7 +2056,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     values.rsThreshold = obj.rsThreshold
   }
 
-  // 3. atrMultiplier
+  // 3. atrMultiplier (core)
   if (obj.atrMultiplier === undefined) {
     missingFields.push('atrMultiplier')
   } else if (
@@ -2057,7 +2070,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     values.atrMultiplier = obj.atrMultiplier
   }
 
-  // 4. firstSignalStart
+  // 4. firstSignalStart (core)
   let firstSignalStartValid = true
   if (obj.firstSignalStart === undefined) {
     missingFields.push('firstSignalStart')
@@ -2078,7 +2091,7 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     })
   }
 
-  // 5. orTouchToleranceTicks
+  // 5. orTouchToleranceTicks (default-off / auxiliary -> invalid degrades to 0 + warning)
   if (obj.orTouchToleranceTicks === undefined) {
     missingFields.push('orTouchToleranceTicks')
   } else if (
@@ -2087,12 +2100,23 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     || obj.orTouchToleranceTicks < SWING_ENTRY_CONFIG_BOUNDS.orTouchToleranceTicks[0]
     || obj.orTouchToleranceTicks > SWING_ENTRY_CONFIG_BOUNDS.orTouchToleranceTicks[1]
   ) {
-    errors.push({ field: 'position.swingEntry.orTouchToleranceTicks', reason: 'must be an integer in [0, 5]' })
+    values.orTouchToleranceTicks = 0
+    warnings.push({ field: 'position.swingEntry.orTouchToleranceTicks', reason: 'must be an integer in [0, 5]; degraded to 0' })
   } else {
     values.orTouchToleranceTicks = obj.orTouchToleranceTicks
   }
 
-  // 6. backfillCutoff (null = disabled, or HH:MM TW time in [firstSignalStart, 13:20])
+  // 6. rsBetaAdjusted (Arm ②, default-off -> invalid degrades to false + warning)
+  if (obj.rsBetaAdjusted === undefined) {
+    missingFields.push('rsBetaAdjusted')
+  } else if (typeof obj.rsBetaAdjusted !== 'boolean') {
+    values.rsBetaAdjusted = false
+    warnings.push({ field: 'position.swingEntry.rsBetaAdjusted', reason: 'must be boolean; degraded to false' })
+  } else {
+    values.rsBetaAdjusted = obj.rsBetaAdjusted
+  }
+
+  // 7. backfillCutoff (Arm ①, default-off null -> invalid degrades to null + warning)
   if (obj.backfillCutoff === undefined) {
     missingFields.push('backfillCutoff')
   } else if (obj.backfillCutoff === null) {
@@ -2100,15 +2124,17 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
   } else {
     const cutoffOffset = parseTwSessionOffsetMinutes(obj.backfillCutoff)
     if (cutoffOffset == null) {
-      errors.push({ field: 'position.swingEntry.backfillCutoff', reason: 'must be null or HH:MM Taiwan time in (09:00, 13:20]' })
+      values.backfillCutoff = null
+      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: 'must be null or HH:MM Taiwan time in (09:00, 13:20]; degraded to null' })
     } else if (cutoffOffset < values.firstSignalOffsetMinutes) {
-      errors.push({ field: 'position.swingEntry.backfillCutoff', reason: `must be at or after firstSignalStart (${values.firstSignalStart})` })
+      values.backfillCutoff = null
+      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: `must be at or after firstSignalStart (${values.firstSignalStart}); degraded to null` })
     } else {
       values.backfillCutoff = obj.backfillCutoff as string
     }
   }
 
-  // 7. signalRecheckMaxRetries (Part C(b))
+  // 8. signalRecheckMaxRetries (Part C(b) auxiliary -> invalid degrades to 0 + warning)
   if (obj.signalRecheckMaxRetries === undefined) {
     missingFields.push('signalRecheckMaxRetries')
   } else if (
@@ -2117,12 +2143,13 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     || obj.signalRecheckMaxRetries < SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxRetries[0]
     || obj.signalRecheckMaxRetries > SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxRetries[1]
   ) {
-    errors.push({ field: 'position.swingEntry.signalRecheckMaxRetries', reason: 'must be an integer in [0, 5]' })
+    values.signalRecheckMaxRetries = 0
+    warnings.push({ field: 'position.swingEntry.signalRecheckMaxRetries', reason: 'must be an integer in [0, 5]; degraded to 0' })
   } else {
     values.signalRecheckMaxRetries = obj.signalRecheckMaxRetries
   }
 
-  // 8. signalRecheckMaxWaitMs (Part C(b))
+  // 9. signalRecheckMaxWaitMs (Part C(b) auxiliary -> invalid degrades to 0 + warning)
   if (obj.signalRecheckMaxWaitMs === undefined) {
     missingFields.push('signalRecheckMaxWaitMs')
   } else if (
@@ -2131,12 +2158,13 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
     || obj.signalRecheckMaxWaitMs < SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxWaitMs[0]
     || obj.signalRecheckMaxWaitMs > SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxWaitMs[1]
   ) {
-    errors.push({ field: 'position.swingEntry.signalRecheckMaxWaitMs', reason: 'must be an integer in [0, 10000]' })
+    values.signalRecheckMaxWaitMs = 0
+    warnings.push({ field: 'position.swingEntry.signalRecheckMaxWaitMs', reason: 'must be an integer in [0, 10000]; degraded to 0' })
   } else {
     values.signalRecheckMaxWaitMs = obj.signalRecheckMaxWaitMs
   }
 
-  return { values, missingFields, errors, ok: errors.length === 0 }
+  return { values, missingFields, errors, warnings, ok: errors.length === 0 }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

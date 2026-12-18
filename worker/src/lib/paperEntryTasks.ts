@@ -5,14 +5,15 @@ import { SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OPEN, swingExitRules
 import { executeContinuousPaperBatch } from './paperContinuousExecution'
 import { writeSwingState, readSwingFillExit } from './paperSwingLifecycle'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
-import { dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
+import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
+import { selectL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
 import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDecision } from './l4PortfolioPlan'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
+import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -541,7 +542,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   let pendingBuys: PendingBuy[] = pendingSnapshot.pendingBuys
   if (pendingBuys.length === 0) return holdingPoll
   const pendingRunId = pendingRunIdFromMeta(pendingSnapshot.meta)
-  const pendingSymbols = pendingBuys.map((b) => b.symbol)
+  let pendingSymbols = pendingBuys.map((b) => b.symbol)
   const quoteDiagnostics = new Map<string, string>()
   const onOrderbookDiagnostic = (symbol: string, diagnostic: string) => quoteDiagnostics.set(symbol, diagnostic)
   // Display quotes are observation data. Keep them fresh even when today's
@@ -578,26 +579,53 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     console.error(
       `[Intraday] swingEntry config invalid (fail-closed): ${swingEntryResolution.errors.map((e) => `${e.field}:${e.reason}`).join('; ')}`,
     )
-  } else if (paperSwingOwner && swingEntryResolution.missingFields.length > 0) {
-    const alertKey = `paper:alert:swing-entry-kv-defaults:${today}`
-    console.warn(`[Intraday] swingEntry KV fields absent, using defaults: ${swingEntryResolution.missingFields.join(',')}`)
-    const alreadyAlerted = await env.KV.get(alertKey).catch(() => null)
-    if (!alreadyAlerted) {
-      await env.KV.put(
-        alertKey,
-        JSON.stringify({
-          tradeDate: today,
-          missingFields: swingEntryResolution.missingFields,
-          defaults: swingEntryResolution.values,
-          recordedAt: paperExecutionDate().toISOString(),
-        }),
-        { expirationTtl: 86400 },
-      ).catch(() => {})
-      if ((env as any).DISCORD_WEBHOOK_URL) {
-        void sendDiscordNotification(
-          (env as any).DISCORD_WEBHOOK_URL,
-          `⚠️ **trading:config position.swingEntry 缺值告警**（${today}）：以下欄位未寫入 KV，暫以程式預設值執行：${swingEntryResolution.missingFields.join(', ')}`,
-        )
+  } else if (paperSwingOwner) {
+    if (swingEntryResolution.warnings.length > 0) {
+      const warnKey = `paper:alert:swing-entry-kv-warnings:${today}`
+      console.warn(
+        `[Intraday] swingEntry auxiliary/unknown KV fields degraded: ${swingEntryResolution.warnings.map((w) => `${w.field}:${w.reason}`).join('; ')}`,
+      )
+      const alreadyWarned = await env.KV.get(warnKey).catch(() => null)
+      if (!alreadyWarned) {
+        await env.KV.put(
+          warnKey,
+          JSON.stringify({
+            tradeDate: today,
+            warnings: swingEntryResolution.warnings,
+            values: swingEntryResolution.values,
+            recordedAt: paperExecutionDate().toISOString(),
+          }),
+          { expirationTtl: 86400 },
+        ).catch(() => {})
+        if ((env as any).DISCORD_WEBHOOK_URL) {
+          void sendDiscordNotification(
+            (env as any).DISCORD_WEBHOOK_URL,
+            `⚠️ **trading:config position.swingEntry 欄位降級告警**（${today}）：以下輔助／未知欄位已降級為安全值，未阻斷核心進場：${swingEntryResolution.warnings.map((w) => `${w.field}(${w.reason})`).join(', ')}`,
+          )
+        }
+      }
+    }
+    if (swingEntryResolution.missingFields.length > 0) {
+      const alertKey = `paper:alert:swing-entry-kv-defaults:${today}`
+      console.warn(`[Intraday] swingEntry KV fields absent, using defaults: ${swingEntryResolution.missingFields.join(',')}`)
+      const alreadyAlerted = await env.KV.get(alertKey).catch(() => null)
+      if (!alreadyAlerted) {
+        await env.KV.put(
+          alertKey,
+          JSON.stringify({
+            tradeDate: today,
+            missingFields: swingEntryResolution.missingFields,
+            defaults: swingEntryResolution.values,
+            recordedAt: paperExecutionDate().toISOString(),
+          }),
+          { expirationTtl: 86400 },
+        ).catch(() => {})
+        if ((env as any).DISCORD_WEBHOOK_URL) {
+          void sendDiscordNotification(
+            (env as any).DISCORD_WEBHOOK_URL,
+            `⚠️ **trading:config position.swingEntry 缺值告警**（${today}）：以下欄位未寫入 KV，暫以程式預設值執行：${swingEntryResolution.missingFields.join(', ')}`,
+          )
+        }
       }
     }
   }
@@ -659,16 +687,32 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
-  if (paperSwingOwner) {
+  const swingEntryAssessor = paperSwingOwner
+    ? createSwingEntryAssessor(
+      env,
+      today,
+      cfg.position.strongBreakoutMaxEntryChasePct,
+      {
+        entryDeadlineMs,
+        quoteMaxAgeMs: quoteMaxAgeMs.signal,
+        secondWaitingDeadlineFill,
+        swingEntry: swingEntryResolution,
+        betaRiskLimits: {
+          correlationWindow: riskCfg.position.correlationWindow,
+          minCorrelationOverlap: riskCfg.position.minCorrelationOverlap,
+        },
+      },
+      async (pending, plan) => {
+        if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
+        const continuation = await readL4EntryContinuation(env, today, pending.symbol, plan.plan_id, plan.execution_review.checksum)
+        return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
+      },
+    )
+    : null
+  if (swingEntryAssessor) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
-    const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,
-      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,secondWaitingDeadlineFill,swingEntry:swingEntryResolution},async (pending,plan) => {
-      if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
-      const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
-      return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
-    })
     await Promise.all(pendingBuys.map(async pending => {
-      const receipt = await assess(pending,priceMap.get(pending.symbol) ?? NaN,ohlcMap.get(pending.symbol))
+      const receipt = await swingEntryAssessor(pending,priceMap.get(pending.symbol) ?? NaN,ohlcMap.get(pending.symbol))
       const a = receipt.assessment
       swingSidecars.set(pending.symbol,a)
       or15Sidecars.set(pending.symbol,{action:a.action,reason:a.reason,signalMs:a.signalMs??null,
@@ -989,6 +1033,202 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (distributionEnabled && pendingBuys.some(item => !planIdFromWatchPoints(item.watch_points))) {
     throw new Error('l4_distribution_pending_plan_missing')
   }
+  const blockedSymbols = await loadExecutionBlockedSymbols(env, today)
+  // board#249 Part B Arm ①: in-plan L4 backfill (default OFF: backfillCutoff === null).
+  // Rotation owner is strictly L4 DailyPlanReview (never fiveSlotCapitalAllocator.replaceSymbol).
+  const backfilledTransfers: { fromSymbol: string; toSymbol: string; weight: number; cutoff: string }[] = []
+  if (
+    paperSwingOwner
+    && distributionEnabled
+    && swingEntryAssessor
+    && swingEntryResolution.ok
+    && swingEntryResolution.values.backfillCutoff !== null
+  ) {
+    const backfillCutoff = swingEntryResolution.values.backfillCutoff
+    const cutoffMs = Date.parse(`${today}T${backfillCutoff}:00+08:00`)
+    if (Number.isFinite(cutoffMs) && paperExecutionNow() >= cutoffMs) {
+      const activePlan = await readL4PortfolioPlan(env).catch(() => null)
+      if (activePlan?.execution_review) {
+        const feeLegs = decisionFees(cfg.fees)
+        const roundTripCost = feeLegs.buy_cost + feeLegs.sell_cost
+        const heldSet = new Set<string>((positions ?? []).map((p: any) => String(p.symbol)))
+        const pendingSet = new Set(pendingBuys.map((b) => b.symbol))
+        const donorSymbols = pendingBuys
+          .filter((b) =>
+            planIdFromWatchPoints(b.watch_points) === activePlan.plan_id
+            && !heldSet.has(b.symbol)
+            && !Number.isFinite(swingSidecars.get(b.symbol)?.atrOnce?.firstSignalMs),
+          )
+          .map((b) => b.symbol)
+        const backupCandidates = Object.entries(activePlan.targets as Record<string, {
+          locked?: boolean
+          current_weight: number
+          weight: number
+          expected_return_gross?: number | null
+        }>)
+          .filter(([sym, target]) =>
+            !target.locked
+            && target.current_weight === 0
+            && target.weight <= 1e-8
+            && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
+            && !heldSet.has(sym)
+            && !blockedSymbols.has(sym)
+            && !pendingSet.has(sym)
+            && Number.isFinite(target.expected_return_gross)
+            && (target.expected_return_gross as number) > roundTripCost,
+          )
+          .map(([sym]) => sym)
+        if (donorSymbols.length > 0 && backupCandidates.length > 0) {
+          const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
+            SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+            PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+            requireBrokerQuote: true,
+          })
+          const candidatesWithFirstSignal = new Set<string>()
+          const evaluatedBackups = new Map<string, {
+            quote: IntradayOHLC
+            receipt: Awaited<ReturnType<typeof swingEntryAssessor>>
+          }>()
+          await Promise.all(backupCandidates.map(async (sym) => {
+            const quote = backupQuotes.get(sym)
+            if (!quote || !(quote.last > 0)) return
+            const syntheticPending: PendingBuy = {
+              symbol: sym,
+              name: sym,
+              signal: 'BUY',
+              confidence: 0.8,
+              ml_entry_price: quote.last,
+              ml_stop_loss: null,
+              ml_target1: null,
+              ml_target2: null,
+              reason: 'l4_in_plan_backfill_candidate',
+              watch_points: [`l4_plan:${activePlan.plan_id}`],
+              debate_verdict: 'l4_distribution',
+              risk_pct: 0,
+              kelly_pct: null,
+            }
+            const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote)
+            evaluatedBackups.set(sym, { quote, receipt })
+            if (Number.isFinite(receipt.assessment.atrOnce?.firstSignalMs)) {
+              candidatesWithFirstSignal.add(sym)
+            }
+          }))
+          const transfers = selectL4InPlanBackfills({
+            plan: activePlan,
+            review: activePlan.execution_review,
+            tradeDate: today,
+            nowMs: paperExecutionNow(),
+            backfillCutoff,
+            donorSymbolsWithoutFirstSignal: new Set(donorSymbols),
+            candidatesWithFirstSignal,
+            roundTripCost,
+            maxPositions: maxPos,
+            activePositionSymbols: heldSet,
+            blockedSymbols,
+          })
+          if (transfers.length > 0) {
+            await applyBackfillsToDailyExecutionPlan(env, activePlan.plan_id, transfers, today)
+            const promotedSymbols = transfers.map((t) => t.toSymbol)
+            const nameMap = new Map<string, string>()
+            if (promotedSymbols.length > 0) {
+              const placeholders = promotedSymbols.map(() => '?').join(',')
+              const { results: nameRows } = await databaseForDataDomain(env, 'core')
+                .prepare(`SELECT symbol, name FROM stocks WHERE symbol IN (${placeholders})`)
+                .bind(...promotedSymbols)
+                .all<{ symbol: string; name: string | null }>()
+                .catch(() => ({ results: [] as { symbol: string; name: string | null }[] }))
+              for (const row of nameRows ?? []) {
+                if (row.name) nameMap.set(String(row.symbol), String(row.name))
+              }
+            }
+            for (const transfer of transfers) {
+              const evaluated = evaluatedBackups.get(transfer.toSymbol)
+              if (!evaluated) continue
+              const { quote, receipt } = evaluated
+              const a = receipt.assessment
+              ohlcMap.set(transfer.toSymbol, quote)
+              priceMap.set(transfer.toSymbol, quote.last)
+              swingSidecars.set(transfer.toSymbol, a)
+              or15Sidecars.set(transfer.toSymbol, {
+                action: a.action,
+                reason: a.reason,
+                signalMs: a.signalMs ?? null,
+                orHigh: a.orHigh ?? null,
+                orLow: a.orLow ?? null,
+                vwap: a.vwap ?? null,
+                latestBarMs: a.signalMs ?? null,
+              })
+              or15BarSources.set(transfer.toSymbol, receipt.barSource)
+              if (receipt.barError) or15BarErrors.set(transfer.toSymbol, receipt.barError)
+              pendingBuys.push({
+                symbol: transfer.toSymbol,
+                name: nameMap.get(transfer.toSymbol) ?? transfer.toSymbol,
+                signal: 'BUY',
+                confidence: 0.8,
+                ml_entry_price: quote.last,
+                ml_stop_loss: null,
+                ml_target1: null,
+                ml_target2: null,
+                reason: `l4_in_plan_backfill_from:${transfer.fromSymbol}`,
+                watch_points: [`l4_plan:${activePlan.plan_id}`, `l4_backfill_from:${transfer.fromSymbol}`],
+                debate_verdict: 'l4_distribution',
+                risk_pct: 0,
+                kelly_pct: null,
+                source: 'l4_in_plan_backfill',
+              })
+              backfilledTransfers.push({
+                fromSymbol: transfer.fromSymbol,
+                toSymbol: transfer.toSymbol,
+                weight: transfer.weight,
+                cutoff: transfer.cutoff,
+              })
+              await recordPaperExecutionEvent(env, {
+                tradeDate: today,
+                symbol: transfer.toSymbol,
+                side: 'buy',
+                eventType: 'pending_buy',
+                status: 'backfilled',
+                reason: 'l4_in_plan_first_signal_backfill',
+                detail: {
+                  from_symbol: transfer.fromSymbol,
+                  to_symbol: transfer.toSymbol,
+                  weight: transfer.weight,
+                  cutoff: transfer.cutoff,
+                  expected_return_gross: transfer.expectedReturnGross,
+                  round_trip_cost: transfer.roundTripCost,
+                  plan_id: activePlan.plan_id,
+                },
+                pendingRunId,
+                source: SWING_POLICY_VERSION,
+              })
+              await recordPaperExecutionEvent(env, {
+                tradeDate: today,
+                symbol: transfer.toSymbol,
+                side: 'buy',
+                eventType: 'intraday_technical_decision',
+                status: a.action,
+                reason: a.reason,
+                detail: {
+                  owner: SWING_POLICY_VERSION,
+                  signal: a,
+                  bar_source: receipt.barSource,
+                  bar_error: receipt.barError,
+                  ...(receipt.barDiagnostics ? { bar_diagnostics: receipt.barDiagnostics } : {}),
+                  deadline_fill: receipt.deadlineFill ?? { eligible: false, reason: secondWaitingDeadlineFill ? 'not_evaluated' : 'deadline_fill_disabled' },
+                  s12_role: 'not_in_entry_path',
+                  paper_only: true,
+                  l4_backfill_from: transfer.fromSymbol,
+                },
+                pendingRunId,
+                source: SWING_POLICY_VERSION,
+              })
+            }
+            pendingSymbols = pendingBuys.map((b) => b.symbol)
+          }
+        }
+      }
+    }
+  }
   // Wei 2026-11-30: the legacy auto-swap (sell the weakest holding to make room) is removed. Without an
   // L4 distribution plan a full book is never rotated and no sell is issued here. A pending buy for a
   // name not yet held is recorded as skipped once per trade date (the position cap below keeps it from
@@ -1080,8 +1320,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const prevCloseMap = new Map([...previousMarketClose].map(([symbol, row]) => [symbol, row.close]))
   const lookback = Math.max(1, Math.floor(Number(cfg.momentum?.avgVolumeLookbackDays ?? 20)))
   const avgVolume20dMap = await loadAverageMarketVolumeBySymbols(env, pendingSymbols, today, lookback)
-
-  const blockedSymbols = await loadExecutionBlockedSymbols(env, today)
 
   const toCapitalHolding = (pos: any): FiveSlotHolding => {
     const symbol = String(pos.symbol)
@@ -1239,7 +1477,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     `slot=${Math.round(capitalPlanPreview.targetSlotValue)} holdings=${capitalHoldings.length}/${maxPos}`,
   )
 
-  let stateChanged = false
+  let stateChanged = backfilledTransfers.length > 0
   const l4HardVetoes = new Set<string>()
   const executionEvents: PendingBuyExecutionEvent[] = []
   const cappedL4Completions: { symbol: string; detail: string }[] = []
@@ -1252,6 +1490,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   ) => {
     executionEvents.push({ symbol, status, reason, detail: detail ?? null })
     executionAuditEvents.push({ symbol, status, reason, detail: detail ?? null })
+  }
+  for (const transfer of backfilledTransfers) {
+    recordExecutionEvent(
+      transfer.fromSymbol,
+      'cancelled',
+      'l4_in_plan_backfilled',
+      `to=${transfer.toSymbol};weight=${transfer.weight};cutoff=${transfer.cutoff}`,
+    )
   }
   const recordExecutionNote = (symbol: string, status: string, reason: string, detail?: string | null) => {
     executionAuditEvents.push({ symbol, status, reason, detail: detail ?? null })
@@ -1346,7 +1592,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       }
     }
   }
+  const backfilledFromSet = new Set(backfilledTransfers.map((t) => t.fromSymbol))
   for (const pending of orderPendingBuysForExecution(pendingBuys, weightOf)) {
+    if (backfilledFromSet.has(pending.symbol)) continue
     const price = priceMap.get(pending.symbol)
     if (!price) {
       // Swing signal evidence was already recorded independently of the executable book.

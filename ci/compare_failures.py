@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji')
+SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji', 'r33_colab')
 KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+(\S.*)$')
 REMOVE_AFTER_RE = re.compile(r'\bremove after(?:\s+([^\s;,)]+))?', re.IGNORECASE)
 ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -112,9 +112,9 @@ def find_expired_entries(known_entries, today):
 
 def in_p9_scope(suite, failure, p9_modules):
     """Controller ids outside the P9 file list keep the head-vs-base rule, and so do service
-    (ml-service) and shioaji (shioaji-proxy/research) tests, which P9 does not run; an id without
-    a test module (dependency install, missing report) is in scope."""
-    if suite not in ('controller', 'service', 'shioaji') or not failure.startswith(f'{suite}: '):
+    (ml-service), shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab) tests,
+    which P9 does not run; an id without a test module (dependency install, missing report) is in scope."""
+    if suite not in ('controller', 'service', 'shioaji', 'r33_colab') or not failure.startswith(f'{suite}: '):
         return True
     module = re.search(r'\btest_\w+', failure)
     return module is None or (suite == 'controller' and module.group(0) in p9_modules)

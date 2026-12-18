@@ -35,6 +35,13 @@ from runtime_context import GC, PROJECT, kv_available
 BUILD_REGION = 'asia-east1'
 STAGING = f'gs://{PROJECT}-cb-staging-ae1/source'
 _BUILD_NAME_REGION = re.compile(r'^projects/[^/]+/locations/([^/]+)/builds/[^/]+$')
+# Pinned `gcr.io/cloud-builders/docker` digest (tag `20.10.24` / `latest`, linux/amd64,
+# manifest v2, uploaded 2026-12-17T14:01:29Z; verified live by #612 BuildKit release).
+# Update only after passing the #612 §1 measurement packet per
+# `docs/runbooks/controller-cloud-build-builder-digest.md`.
+CLOUD_BUILD_DOCKER_BUILDER = (
+    'gcr.io/cloud-builders/docker@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6'
+)
 TIMEOUT = '2400s'
 WAIT_POLLS, WAIT_SECONDS = 180, 15  # 45 min: queueing plus a from-scratch apt/pip/npm/tsc build
 PIPELINE_ENTRY = ('graphs.daily_pipeline_v2',)
@@ -459,11 +466,11 @@ def cloudbuild_config(image: str, commit: str, tree: str, context_sha: str, cach
         serviceAccount=f'projects/{PROJECT}/serviceAccounts/stockvision-cloudrun-builder@{PROJECT}.iam.gserviceaccount.com',
         options=dict(logging='CLOUD_LOGGING_ONLY', machineType='E2_HIGHCPU_8', diskSizeGb=100),
         substitutions={'_SOURCE_SHA': commit, '_SOURCE_TREE_SHA': tree, '_SOURCE_CONTEXT_SHA256': context_sha}, steps=[
-            dict(name='gcr.io/cloud-builders/docker', env=['DOCKER_BUILDKIT=1'],
+            dict(name=CLOUD_BUILD_DOCKER_BUILDER, env=['DOCKER_BUILDKIT=1'],
                  args=['build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
                        '--label', 'stockvision.source=$_SOURCE_SHA', '--label', 'stockvision.tree=$_SOURCE_TREE_SHA',
                        '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256', '-t', image, 'context']),
-            dict(name='gcr.io/cloud-builders/docker', args=['run', '--rm', '--network', 'none', '--read-only',
+            dict(name=CLOUD_BUILD_DOCKER_BUILDER, args=['run', '--rm', '--network', 'none', '--read-only',
                  '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
                  '--tmpfs', '/tmp:rw,size=512m', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/tmp',
                  '-v', '/workspace:/audit:ro', '--entrypoint', 'python', image, '/audit/probe.py'])])

@@ -319,3 +319,73 @@ def test_incumbents_only_matches_v2_stepwise_in_both_modes():
         assert rec["passed_per_model"] == passed_v2
         assert rec["stepwise"]["final"] == stepwise_v2["final"]
         assert rec["selected"] == stepwise_v2["final"]
+
+
+def test_pairwise_pool_spearman_filters_to_pool_and_excludes_entry_limit_up():
+    """Locks SPEC §3.5 rho scope (kills mutations D8 & D13):
+    only in-pool, non-entry_limit_up rows enter pairwise Spearman rho and dedup."""
+    rng = np.random.default_rng(314)
+    days = _calendar(5)
+    pool_syms = [f"P{i:02d}" for i in range(12)]
+    limit_up_syms = [f"L{i:02d}" for i in range(40)]   # inside pool but entry_limit_up=True
+    outside_syms = [f"O{i:02d}" for i in range(40)]    # outside pool_by_date, entry_limit_up=False
+    pool_by_date = {d: set(pool_syms) | set(limit_up_syms) for d in days}
+
+    rows = []
+    for d in days:
+        # In-pool non-limit-up: independent scores (rho ~ 0, well below 0.90).
+        a_pool = rng.normal(0.0, 1.0, len(pool_syms))
+        b_pool = rng.normal(0.0, 1.0, len(pool_syms))
+        # Entry limit-up rows (inside pool): identical huge-range scores -> would drag rho > 0.92 if included!
+        lu_shared = np.linspace(-50.0, 50.0, len(limit_up_syms))
+        # Out-of-pool non-limit-up rows: identical huge-range scores -> would drag rho > 0.92 if included!
+        out_shared = np.linspace(-50.0, 50.0, len(outside_syms))
+
+        for sym, sa, sb in zip(pool_syms, a_pool, b_pool):
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="LightGBM", raw_score=float(sa), fold_id="w0", entry_limit_up=False))
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="ExtraTrees", raw_score=float(sb), fold_id="w0", entry_limit_up=False))
+        for sym, sv in zip(limit_up_syms, lu_shared):
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="LightGBM", raw_score=float(sv), fold_id="w0", entry_limit_up=True))
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="ExtraTrees", raw_score=float(sv), fold_id="w0", entry_limit_up=True))
+        for sym, sv in zip(outside_syms, out_shared):
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="LightGBM", raw_score=float(sv), fold_id="w0", entry_limit_up=False))
+            rows.append(dict(prediction_date=d, symbol=sym, model_name="ExtraTrees", raw_score=float(sv), fold_id="w0", entry_limit_up=False))
+
+    oof = pl.DataFrame(rows)
+    gate_models = {
+        "LightGBM": _gate_row("LightGBM", family="LightGBM", is_challenger=False, mean_ic=0.14, hac90_lower=0.05),
+        "ExtraTrees": _gate_row("ExtraTrees", family="ExtraTrees", is_challenger=False, mean_ic=0.12, hac90_lower=0.04),
+    }
+
+    # With exact pool filter & ~entry_limit_up: rho is small (< 0.50) and dedup keeps BOTH models.
+    pairs = sel.pairwise_pool_spearman(oof, pool_by_date, ["LightGBM", "ExtraTrees"], folds=["w0"])
+    rho_clean = pairs[("LightGBM", "ExtraTrees")]["mean_rho"]
+    assert rho_clean is not None and abs(rho_clean) < 0.50
+
+    kept, report = sel.dedup_select(
+        oof=oof, pool_by_date=pool_by_date, passers=["LightGBM", "ExtraTrees"],
+        gate_models=gate_models, folds=["w0"],
+    )
+    assert kept == ["LightGBM", "ExtraTrees"] and report["dropped"] == []
+
+    # Counterfactual check: without pool_by_date filter (mutation D8), rho jumps > 0.90!
+    pairs_no_pool = sel.pairwise_pool_spearman(oof, None, ["LightGBM", "ExtraTrees"], folds=["w0"])
+    assert pairs_no_pool[("LightGBM", "ExtraTrees")]["mean_rho"] > 0.90
+
+    # Counterfactual check: if entry_limit_up rows were NOT excluded (mutation D13), rho jumps > 0.90!
+    oof_no_lu_flag = oof.with_columns(pl.lit(False).alias("entry_limit_up"))
+    pairs_with_lu = sel.pairwise_pool_spearman(oof_no_lu_flag, pool_by_date, ["LightGBM", "ExtraTrees"], folds=["w0"])
+    assert pairs_with_lu[("LightGBM", "ExtraTrees")]["mean_rho"] > 0.90
+
+
+def test_dedup_strict_greater_than_threshold_keeps_exact_090():
+    """Locks SPEC §3.5 strict inequality (`rho > 0.90` drops; `rho == 0.90` is kept, kills mutation D1)."""
+    slot_idx = sel._slot_index_map(["LightGBM", "ExtraTrees", "TabM"])
+    pairwise = {
+        ("LightGBM", "ExtraTrees"): {"mean_rho": 0.90, "days": 10},
+        ("LightGBM", "TabM"): {"mean_rho": 0.900001, "days": 10},
+    }
+    res = sel._greedy_dedup(["LightGBM", "ExtraTrees", "TabM"], pairwise, 0.90, slot_idx)
+    assert res["kept"] == ["LightGBM", "ExtraTrees"]
+    assert [d["model"] for d in res["dropped"]] == ["TabM"]
+

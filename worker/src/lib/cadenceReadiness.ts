@@ -13,7 +13,6 @@ const REQUIRED_TASKS: Record<CadenceReadiness, string[]> = {
     'weekly-cleanup',
     'weekly-backtest',
     'alpha-quality',
-    'active8-oof-weekly',
   ],
   monthly: [
     'storage-capacity-report',
@@ -27,8 +26,6 @@ const OBSERVED_OPTIONAL_TASKS: Record<CadenceReadiness, string[]> = {
   weekly: [
     'weekly-optuna',
     'sector-leaders',
-    'adaptive-meta-policy-replay',
-    'linucb-multiplier-replay',
   ],
   monthly: [],
 }

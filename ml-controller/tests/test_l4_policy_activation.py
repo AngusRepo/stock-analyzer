@@ -99,7 +99,19 @@ def _risk_world():
               'opb': {'enabled': True, 'approved_policy_identity': 'b' * 64}}
     raw = {'l4Distribution': policy, 'exit': {'hardStopPct': -.1}}
     merged = {**raw, 'fees': {'commission': .001425, 'tax': .003}}
-    return raw, merged, {'position': {'maxSingleNamePct': .25, 'maxPerSector': 2, 'correlationThreshold': .65, 'correlationWindow': 60}}
+    # board#736: every KV-owned portfolio field present (activation refuses a risk_config without one).
+    return raw, merged, {'position': {'maxSingleNamePct': .25, 'maxPerSector': 2, 'correlationThreshold': .65, 'correlationWindow': 60},
+                         'portfolio': _owned_portfolio()}
+
+
+def _owned_portfolio():
+    import sys
+    from pathlib import Path
+    tools = str(Path(__file__).resolve().parents[2] / 'tools')
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from risk_config_owned_fields import kv_owned_fields
+    return {path.split('.')[1]: 1 for path in kv_owned_fields() if path.startswith('portfolio.')}
 
 
 def test_risk_packet_writes_only_risk_config_and_links_into_the_chain():
@@ -110,7 +122,7 @@ def test_risk_packet_writes_only_risk_config_and_links_into_the_chain():
         risk_fields={'position.minCorrelationOverlap': 20}, engineering_receipt={'r': 1}, source_reference='test')
     assert packet['write_order'] == packet['rollback_order'] == ['trading:risk_config']
     assert packet['next_config'] == packet['rollback_config'] == raw
-    assert packet['next_risk_config'] == {'position': {**risk['position'], 'minCorrelationOverlap': 20}}
+    assert packet['next_risk_config'] == {**risk, 'position': {**risk['position'], 'minCorrelationOverlap': 20}}
     states = chain_states([packet])
     assert states[0][T] == states[1][T] == raw and states[1][R] == packet['next_risk_config']
     assert step_writes([packet], {T: raw, R: risk}, 1) == (0, [(R, risk, packet['next_risk_config'])])
@@ -298,13 +310,17 @@ class _ActivateWorld:
               'approved_l4_execution_policy_change': {'activation_checksums': [digest(packet['activation'])]}}
         self.grants = [source, p1]
         self.kv = {'grant:s': source, 'grant:p1': p1, **json.loads(json.dumps(self.states[at]))}
-        self.out, controller = tmp_path / 'out', tmp_path / 'controller'
-        (controller / 'services').mkdir(parents=True)
-        (controller / 'services/native_execution_behavior_release.json').write_text(
+        self.out, self.controller = tmp_path / 'out', tmp_path / 'controller'
+        self.admission = tmp_path / 'admission'
+        (self.controller / 'services').mkdir(parents=True)
+        (self.controller / 'services/native_execution_behavior_release.json').write_text(
             json.dumps({'runtime_admission': 'grant:s', 'policy_runtime_admissions': ['grant:p1']}), encoding='utf-8')
+        (self.controller / 'services/strategy_nav_source_release.json').write_text(
+            json.dumps({'source': 'test'}), encoding='utf-8')
         self.out.mkdir()
         (self.out / 'policy-chain.json').write_text(json.dumps(self.chain), encoding='utf-8')
         (self.out / 'policy-grants.json').write_text(json.dumps([p1]), encoding='utf-8')
+        self.sync_admission()
         self.script, self.worker_timeouts, self.expectations = [], [], []
 
         def kv_get(key):
@@ -350,9 +366,32 @@ class _ActivateWorld:
         def spy(chain, start, target):
             self.expectations.append((start, target))
             return expectation(chain, start, target)
+        monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
         monkeypatch.setattr(self.tool, 'risk_view_expectation', spy)
         monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'activate', '--workspace-root', str(tmp_path),
-                                          '--out', str(self.out), '--controller', str(controller)])
+                                          '--out', str(self.out), '--controller', str(self.controller),
+                                          '--admission-dir', str(self.admission)])
+
+    def sync_admission(self):
+        """Bind self.admission to the current controller manifests, policy-chain.json, and S grant."""
+        import hashlib
+        import json
+        sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        self.admission.mkdir(exist_ok=True)
+        bundle = self.admission / 'native-paper.cjs'
+        bundle.write_bytes(b'test-bundle')
+        s_grant = self.grants[0]
+        (self.admission / 'source-grant.json').write_text(json.dumps(s_grant), encoding='utf-8')
+        receipt = {
+            'mode': 'new-grant',
+            'native_bundle_sha256': sha(bundle),
+            'new_key': 'grant:s',
+            'approval_checksum': s_grant['approval_checksum'],
+            'manifest_sha256': {name: sha(self.controller / 'services' / name)
+                                for name in self.tool.ADMITTED_MANIFESTS},
+            'policy_chain_sha256': sha(self.out / 'policy-chain.json'),
+        }
+        (self.admission / 'admission-receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
 
     def view(self, state=None):
         """The Worker effective view of a raw risk_config: the KV-owned overlap fails closed to 0."""
@@ -364,6 +403,7 @@ class _ActivateWorld:
 
     def activate(self, to, *, execute=True):
         import sys
+        self.sync_admission()
         sys.argv += ['--to', to] + (['--execute'] if execute else [])
         self.tool.main()
 
@@ -374,7 +414,6 @@ class _ActivateWorld:
 
 @pytest.mark.parametrize('at,to,step,receipt', [
     (0, '1', (0, 1), 'activation-source-P1-receipt.json'),        # forward S -> P1
-    (1, 'source', (1, 0), 'activation-P1-source-receipt.json'),   # rollback P1 -> S
     (1, '1', (1, 1), 'activation-P1-P1-receipt.json')])           # resumed: every write landed
 def test_activate_checks_the_worker_view_of_exactly_this_step(tmp_path, monkeypatch, at, to, step, receipt):
     world = _ActivateWorld(tmp_path, monkeypatch, at=at)
@@ -384,6 +423,18 @@ def test_activate_checks_the_worker_view_of_exactly_this_step(tmp_path, monkeypa
     assert world.kv['trading:risk_config'] == world.states[step[1]]['trading:risk_config']
     assert world.receipt(receipt)['status'] == 'config_written_readback_verified'
     assert world.worker_timeouts and all(0 < t <= 15.0 for t in world.worker_timeouts)
+
+
+def test_activate_rollback_refuses_a_risk_config_missing_a_kv_owned_field(tmp_path, monkeypatch):
+    """board#736 write guard (Wei 12/17): this link adds the KV-owned position.minCorrelationOverlap, so its rollback
+    value lacks it; activate refuses before any write or receipt, and KV keeps P1."""
+    import json
+    world = _ActivateWorld(tmp_path, monkeypatch, at=1)
+    before = json.loads(json.dumps(world.kv))
+    with pytest.raises(RuntimeError, match=r'^risk_config_write_refused_missing_kv_owned:P1->source:\["position.minCorrelationOverlap"\]$'):
+        world.activate('source')
+    assert world.kv == before and world.expectations == []
+    assert not (world.out / 'activation-P1-source-receipt.json').exists()
 
 
 def test_activate_forward_refuses_a_worker_view_other_than_the_declared_value(tmp_path, monkeypatch):

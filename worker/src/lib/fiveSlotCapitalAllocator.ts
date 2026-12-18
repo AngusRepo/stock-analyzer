@@ -28,15 +28,16 @@ export interface FiveSlotMarketContext {
   // trading:config.regimePolicy.exposureAdjustment; program defaults (regimePolicyConfig.ts) apply when omitted.
   regimeExposureAdjustment?: Partial<Record<string, number>> | null
   targetExposureCap?: number | null
-  // trading:risk_config.portfolio.{blackTargetExposure, slotFloorCapByLevel}; program defaults apply when omitted.
+  // trading:risk_config.portfolio.{blackTargetExposure, slotFloorCapByLevel}. blackTargetExposure falls back to its
+  // program default; slotFloorCapByLevel is KV-owned (board#736): omitted or unusable floors nothing (fail closed).
   blackTargetExposure?: number | null
   slotFloorCapByLevel?: Partial<Record<'green' | 'yellow' | 'orange' | 'red' | 'black', number>> | null
 }
 
 function slotFloorCap(level: string | null, caps: FiveSlotMarketContext['slotFloorCapByLevel']): number {
-  const key = (['green', 'yellow', 'orange', 'red', 'black'].includes(level ?? '') ? level : 'green') as keyof typeof DEFAULT_RISK_CONFIG.portfolio.slotFloorCapByLevel
-  const configured = caps == null ? DEFAULT_RISK_CONFIG.portfolio.slotFloorCapByLevel[key] : caps[key]
-  // A configured but unusable cap floors nothing (fail closed).
+  const key = (['green', 'yellow', 'orange', 'red', 'black'].includes(level ?? '') ? level : 'green') as 'green' | 'yellow' | 'orange' | 'red' | 'black'
+  const configured = caps?.[key]
+  // A missing or unusable cap floors nothing (fail closed).
   return typeof configured === 'number' && Number.isFinite(configured) ? clamp(configured, 0, 1) : 0
 }
 

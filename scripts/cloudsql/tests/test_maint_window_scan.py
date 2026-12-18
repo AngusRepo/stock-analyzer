@@ -37,8 +37,21 @@ class TestMaintWindowScan(unittest.TestCase):
         self.assertIn("monthly-strategy-mining", uncovered_ids)
 
         # Suggestion #5: PAUSED jobs that would overlap maintenance window are surfaced as warnings (non-blocking)
-        paused_warn_ids = {item["job_id"] for item in report["paused_collision_warnings"]}
-        self.assertIn("retention-hot-window-drain-decision-log-backlog", paused_warn_ids)
+        with_paused = copy.deepcopy(data)
+        with_paused["jobs"].append(
+            {
+                "id": "synthetic-paused-sat-1130-tw",
+                "schedule": "30 11 * * 6",
+                "timeZone": "Asia/Taipei",
+                "desiredState": "PAUSED",
+                "task": "synthetic-paused-test",
+                "description": "Synthetic PAUSED Saturday 11:30 TW job overlapping maintenance window",
+            }
+        )
+        report_paused = mws.scan_scheduler_jobs(with_paused)
+        self.assertTrue(report_paused["passed"])
+        paused_warn_ids = {item["job_id"] for item in report_paused["paused_collision_warnings"]}
+        self.assertIn("synthetic-paused-sat-1130-tw", paused_warn_ids)
 
     def test_synthetic_saturday_1130_tw_job_triggers_collision_failure(self) -> None:
         base = json.loads(mws.DEFAULT_SCHEDULER_JSON.read_text(encoding="utf-8"))

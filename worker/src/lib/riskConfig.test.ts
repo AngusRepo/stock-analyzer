@@ -1,10 +1,16 @@
 import {
   DEFAULT_RISK_CONFIG,
+  KV_OWNED_PORTFOLIO_FIELDS,
+  KV_OWNED_POSITION_FIELDS,
   RISK_CONFIG_KV_KEY,
   buildRiskConfigRepairPlan,
   getRiskConfig,
   isKillSwitchActive,
+  normalizeRiskConfig,
   riskConfigFieldsFromDefault,
+  riskConfigOwnershipAudit,
+  riskConfigUnavailable,
+  missingKvOwnedFields,
   seedRiskConfigDefaults,
 } from './riskConfig'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -69,17 +75,21 @@ async function run(): Promise<void> {
     assert(plan.runtimeKillSwitchActive === true, 'missing risk config must remain runtime fail-closed')
     assert(plan.seedConfig.system.killSwitch === false, 'repair seed should use explicit default killSwitch=false')
 
-    const written = await seedRiskConfigDefaults(kv)
-    assert(written.written === true, 'missing risk config should be written by explicit seed path')
-    assert(kv.store.has(RISK_CONFIG_KV_KEY), 'seed path must write trading:risk_config')
-    assert(await isKillSwitchActive(kv) === false, 'seeded default config should disable S1 kill switch')
-    const stored = JSON.parse(kv.store.get(RISK_CONFIG_KV_KEY))
+    // board#736 write guard: the seed never invents a KV-owned field, so seeding an empty key is refused.
+    const stored = plan.seedConfig as any
     assert(!('maxSingleNamePct' in stored.position), 'seed path must never invent the KV-owned single-name cap')
-    const afterSeed = await buildRiskConfigRepairPlan(kv)
-    assert(afterSeed.complete === false, 'risk config without the single-name cap stays incomplete')
-    assert(afterSeed.repairReasons.join() === 'missing_position.maxSingleNamePct,missing_position.minCorrelationOverlap',
-      'only the KV-owned position fields are left to repair')
     assert(!('minCorrelationOverlap' in stored.position), 'seed path must never invent the KV-owned correlation overlap')
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) assert(!(key in stored.portfolio), `seed path must never invent portfolio.${key}`)
+    assert(missingKvOwnedFields(stored).join() === ['position.maxSingleNamePct', 'position.minCorrelationOverlap',
+      ...KV_OWNED_PORTFOLIO_FIELDS.map(key => `portfolio.${key}`)].join(), 'the seed lacks exactly the KV-owned fields')
+    let refused = ''
+    try { await seedRiskConfigDefaults(kv) } catch (error: any) { refused = error.message }
+    assert(refused.startsWith('risk_config_write_refused_missing_kv_owned:'), `empty seed must be refused: ${refused}`)
+    assert(!kv.store.has(RISK_CONFIG_KV_KEY), 'a refused seed writes nothing')
+    assert(riskConfigUnavailable(await getRiskConfig(kv)), 'market risk stays unavailable until KV-owned fields are restored')
+    assert(missingKvOwnedFields(RISK_CONFIG_FIXTURE).length === 0 && missingKvOwnedFields(null).length === 9, 'complete / null')
+    const nulled: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); nulled.portfolio.storedRiskV2 = null; nulled.position = 'x'
+    assert(missingKvOwnedFields(nulled).join() === 'position.maxSingleNamePct,position.minCorrelationOverlap,portfolio.storedRiskV2', 'null / non-object section')
   }
 
   {
@@ -127,7 +137,8 @@ async function run(): Promise<void> {
 
   {
     const kv = new MapKV() as any
-    await kv.put(RISK_CONFIG_KV_KEY, JSON.stringify({ system: { killSwitch: true } }))
+    const partial: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); partial.system = { killSwitch: true }; delete partial.order
+    await kv.put(RISK_CONFIG_KV_KEY, JSON.stringify(partial))
     const written = await seedRiskConfigDefaults(kv)
     const stored = JSON.parse(kv.store.get(RISK_CONFIG_KV_KEY))
     assert(written.written === true, 'partial risk config should be normalized by seed path')
@@ -140,6 +151,75 @@ async function run(): Promise<void> {
     await kv.put(RISK_CONFIG_KV_KEY, JSON.stringify(RISK_CONFIG_FIXTURE))
     const written = await seedRiskConfigDefaults(kv)
     assert(written.written === false, 'complete risk config should be no-op')
+  }
+
+  {
+    // board#736 ③c contract: DEFAULT_RISK_CONFIG holds no copy of any KV-owned field, at any depth.
+    assert(JSON.stringify(KV_OWNED_PORTFOLIO_FIELDS) === JSON.stringify(['slotFloorCapByLevel', 'blackHaltsNewBuys', 'factorPacketPolicy',
+      'riskLevelThresholds', 'storedRiskV2', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation']), 'the #256 KV-owned portfolio fields')
+    assert(JSON.stringify(KV_OWNED_POSITION_FIELDS) === JSON.stringify(['maxSingleNamePct', 'minCorrelationOverlap']), 'the K16a/C28-01 KV-owned position fields')
+    const owned = new Set<string>([...KV_OWNED_POSITION_FIELDS, ...KV_OWNED_PORTFOLIO_FIELDS])
+    const copies: string[] = []
+    const scan = (value: unknown, path: string) => {
+      if (!value || typeof value !== 'object') return
+      for (const [key, child] of Object.entries(value)) {
+        if (owned.has(key)) copies.push(`${path}.${key}`)
+        scan(child, `${path}.${key}`)
+      }
+    }
+    scan(DEFAULT_RISK_CONFIG, 'DEFAULT_RISK_CONFIG')
+    assert(copies.length === 0, `DEFAULT_RISK_CONFIG must not copy KV-owned fields: ${copies.join(', ')}`)
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) assert(key in RISK_CONFIG_FIXTURE.portfolio, `the complete fixture carries portfolio.${key}`)
+  }
+
+  {
+    // board#736 ②: a KV-owned portfolio field missing (absent or null) fails closed: market risk unavailable, named for
+    // repair, never reported as filled from a default; an invalid one is named for repair. Complete KV passes.
+    const complete = { get: async () => JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)) } as any
+    assert(!riskConfigUnavailable(await getRiskConfig(complete)), 'complete KV keeps market risk available')
+    const completePlan = await buildRiskConfigRepairPlan(complete)
+    assert(completePlan.needsRepair === false && completePlan.repairReasons.length === 0, `complete KV needs no repair: ${completePlan.repairReasons}`)
+    assert((await riskConfigOwnershipAudit(complete)).ok === true, 'complete KV passes the nightly ownership audit')
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
+      for (const absent of [true, false]) {
+        const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+        if (absent) delete raw.portfolio[key]; else raw.portfolio[key] = null
+        const kv = { get: async () => raw } as any
+        const cfg = await getRiskConfig(kv)
+        assert(riskConfigUnavailable(cfg), `missing portfolio.${key} must make market risk unavailable`)
+        assert(cfg.portfolio[key] == null, `missing portfolio.${key} must not be filled from a program value`)
+        assert(normalizeRiskConfig(raw).portfolio.configUnavailable === true, `admin view: missing portfolio.${key} is unavailable`)
+        const plan = await buildRiskConfigRepairPlan(kv)
+        assert(plan.needsRepair === true, `missing portfolio.${key} needs repair`)
+        assert(plan.repairReasons.includes(`missing_portfolio.${key}`), `repair plan must name portfolio.${key}: ${plan.repairReasons}`)
+        assert(plan.effective.portfolio.configUnavailable === true, `repair plan effective view: portfolio.${key} unavailable`)
+        assert(!(await riskConfigFieldsFromDefault(kv)).includes(`portfolio.${key}`), `portfolio.${key} never comes from a program default`)
+        const audit = await riskConfigOwnershipAudit(kv)
+        assert(audit.ok === false && audit.summary.includes(key), `nightly audit must fail on missing portfolio.${key}`)
+      }
+    }
+    const invalid: Record<string, unknown> = { slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45 },
+      blackHaltsNewBuys: 'true', factorPacketPolicy: { weights: {} }, riskLevelThresholds: { storedV1: [25, 45, 65, 85] },
+      storedRiskV2: { groupCaps: [35] }, regimeConfirmSessions: 11, storedBlackRequiresFastConfirmation: 1 }
+    for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+      raw.portfolio[key] = invalid[key]
+      const plan = await buildRiskConfigRepairPlan({ get: async () => raw } as any)
+      assert(plan.needsRepair === true && plan.repairReasons.includes(`invalid_portfolio.${key}`), `invalid portfolio.${key} must be reported: ${plan.repairReasons}`)
+    }
+  }
+
+  {
+    // board#736 ③b: the nightly audit fails when the packet's config_fields_from_default is non-empty.
+    const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+    delete raw.portfolio.marketShockOrangePct
+    const kv = { get: async () => raw } as any
+    assert(JSON.stringify(await riskConfigFieldsFromDefault(kv)) === JSON.stringify(['portfolio.marketShockOrangePct']), 'a defaulted field is reported')
+    const audit = await riskConfigOwnershipAudit(kv)
+    assert(audit.ok === false && JSON.stringify(audit.fieldsFromDefault) === JSON.stringify(['portfolio.marketShockOrangePct']),
+      `nightly audit must fail on a defaulted field: ${audit.summary}`)
+    assert(!riskConfigUnavailable(await getRiskConfig(kv)), 'a defaulted non-owned field does not fail market risk closed')
+    assert((await riskConfigOwnershipAudit({ get: async () => null } as any)).ok === false, 'missing KV fails the audit')
   }
 }
 

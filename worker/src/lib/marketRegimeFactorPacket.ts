@@ -1,5 +1,4 @@
 import { paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
-import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import type { FactorPacketPolicy, FactorPacketRule, FactorPacketBandOp } from './riskConfig'
 import { scoreToRiskLevel, validRiskLevelThresholds } from './marketRiskStressV2'
 export interface MarketRegimeFactorTile {
@@ -392,10 +391,10 @@ export async function buildMarketRegimeFactorPacket(
   db: D1Database,
   marketRiskRow: Record<string, any>,
   regimeState: any,
-  // Packet cuts come from trading:risk_config.portfolio.riskLevelThresholds.factorPacket (single owner).
-  levelThresholds: readonly number[] = DEFAULT_RISK_CONFIG.portfolio.riskLevelThresholds.factorPacket,
-  // Tile bands, weights and warn cuts: trading:risk_config.portfolio.factorPacketPolicy (single owner).
-  policy: unknown = DEFAULT_RISK_CONFIG.portfolio.factorPacketPolicy,
+  // Packet cuts come from trading:risk_config.portfolio.riskLevelThresholds.factorPacket (single owner, no program default).
+  levelThresholds: readonly number[],
+  // Tile bands, weights and warn cuts: trading:risk_config.portfolio.factorPacketPolicy (single owner, no program default).
+  policy: unknown,
 ): Promise<MarketRegimeFactorPacket> {
   if (!validRiskLevelThresholds(levelThresholds)) throw new Error('factor_packet_level_thresholds_invalid')
   if (!validFactorPacketPolicy(policy)) throw new Error('factor_packet_policy_invalid')

@@ -66,6 +66,7 @@ def test_default_config_locked_to_r0_prereg_matrix():
     assert fam.DEFAULT_CONFIG["early_stop"] == 4
     assert fam.DEFAULT_CONFIG["n_seeds"] == 3
     assert fam.DEFAULT_CONFIG["inner_valid_fraction"] == pytest.approx(0.2)
+    assert fam.DEFAULT_CONFIG["use_bf16"] is False
 
 
 def test_seed_schedule_and_median_full_fit_epochs():
@@ -300,6 +301,31 @@ def test_artifact_security_and_tamper_guards():
     torch.save(tampered, buf)
     with pytest.raises(ValueError, match="modernnca_artifact_bank_sha_mismatch"):
         fam.load_artifact_bytes(buf.getvalue())
+
+    # Kills mutation R3: artifact missing transform_config MUST fail closed on load and serving
+    missing_tcfg = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
+    del missing_tcfg["transform_config"]
+    buf_missing = io.BytesIO()
+    torch.save(missing_tcfg, buf_missing)
+    with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
+        fam.load_artifact_bytes(buf_missing.getvalue())
+
+    with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
+        fam._normalize_transform_config(None)
+
+    bundle_no_tcfg = {k: v for k, v in bundle.items() if k != "transform_config"}
+    with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
+        fam.serialize_artifact(bundle_no_tcfg)
+    with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
+        fam.predict_serving_universe(
+            bundle_no_tcfg,
+            X[:10],
+            signal_date=str(dates[0]),
+            symbols=[f"{2000 + i}" for i in range(10)],
+            feature_names=names,
+            min_universe_size=10,
+            device="cpu",
+        )
 
 
 def test_full_fit_uses_median_of_fold_early_stop_epochs_and_8192_bank_cap():

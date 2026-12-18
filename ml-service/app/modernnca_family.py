@@ -35,7 +35,10 @@ INPUT_CONTRACT_VERSION = "modernnca-tabular-bank-v1"
 FOLD_VALID_FRACTION = 0.2
 DEFAULT_SEEDS_PER_FOLD = 3
 
-# Aligned with registrations/r33_decouple_713_r0_matrix.json hyperparams.ModernNCA
+# Aligned with registrations/r33_decouple_713_r0_matrix.json hyperparams.ModernNCA.
+# `use_bf16=False` matches sealed R0 OOF (run on Tesla T4, capability 7.5, where
+# colab_r0_train.py disables bf16; note R0 auto-enabled bf16 only on capability >= 8 GPUs,
+# whereas production stays FP32 by default for deterministic cross-GPU numerics).
 DEFAULT_CONFIG: dict[str, Any] = {
     "d_embed": 128,
     "d_hidden": 256,
@@ -136,8 +139,8 @@ def build_transform_config(
 
 def _normalize_transform_config(transform_config: dict[str, Any] | None) -> dict[str, Any]:
     if transform_config is None:
-        return build_transform_config(use_rg=True)
-    if not isinstance(transform_config, dict) or "use_rg" not in transform_config:
+        raise ValueError("modernnca_artifact_transform_config_missing")
+    if not isinstance(transform_config, dict) or not isinstance(transform_config.get("use_rg"), bool):
         raise ValueError("modernnca_transform_config_invalid")
     return build_transform_config(
         use_rg=bool(transform_config["use_rg"]),
@@ -657,7 +660,11 @@ def train_fold(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Train a 3-seed early-stopped fold bundle on already-prepared pool matrix X."""
     cfg = {**DEFAULT_CONFIG, **(config or {})}
-    tcfg = _normalize_transform_config(transform_config)
+    tcfg = (
+        build_transform_config(use_rg=True)
+        if transform_config is None
+        else _normalize_transform_config(transform_config)
+    )
     names = [str(n) for n in feature_names]
     arr = np.asarray(X, dtype=np.float32)
     y_arr = np.asarray(y, dtype=np.float32).reshape(-1)
@@ -759,7 +766,11 @@ def train_full(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Deployment full-fit: fixed epochs = median of 7-fold early-stop epochs, 3 seeds averaged."""
     cfg = {**DEFAULT_CONFIG, **(config or {})}
-    tcfg = _normalize_transform_config(transform_config)
+    tcfg = (
+        build_transform_config(use_rg=True)
+        if transform_config is None
+        else _normalize_transform_config(transform_config)
+    )
     epochs = _resolve_full_fit_epochs(
         full_fit_epochs=full_fit_epochs,
         fold_early_stop_epochs=fold_early_stop_epochs,
@@ -1038,6 +1049,7 @@ def predict_serving_universe(
             scored += 1
         else:
             results.append({"symbol": sym, "error": "modernnca_non_finite_score", "available": False})
+    current_contract_sha = str(load_pool_contract()["contract_sha256"])
     receipt = {
         "schema_version": ARTIFACT_SCHEMA,
         "signal_date": str(signal_date)[:10],
@@ -1046,6 +1058,7 @@ def predict_serving_universe(
         "n_seeds": int(len(bundle["seeds"])),
         "bank_sha256": str(bundle["bank_sha256"]),
         "transform_config": recorded,
+        "pool_contract_sha256_matches_current": recorded.get("pool_contract_sha256") == current_contract_sha,
         "prep_receipt": prep_receipt,
     }
     return results, receipt

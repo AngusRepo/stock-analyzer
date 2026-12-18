@@ -373,10 +373,20 @@ def main() -> int:
     ok_y = np.isfinite(y_te)
     own_ic = _daily_spearman_summary(te_dates[ok_y], fold_preds[ok_y], y_te[ok_y])["daily_spearman_mean"]
 
+    import torch
+    gpu_name = torch.cuda.get_device_name(0) if args.device.startswith("cuda") and torch.cuda.is_available() else args.device
+    gpu_cap = list(torch.cuda.get_device_capability(0)) if args.device.startswith("cuda") and torch.cuda.is_available() else None
     report = {
         "mode": args.mode,
         "window_id": 6,
         "device": args.device,
+        "gpu_device": gpu_name,
+        "gpu_capability": gpu_cap,
+        "torch_version": torch.__version__,
+        "cuda_version": getattr(torch.version, "cuda", None),
+        "use_bf16": bool(cfg.get("use_bf16", False)),
+        "early_stop_patience": int(cfg["early_stop"]),
+        "max_epochs": int(cfg["max_epochs"]),
         "n_features": len(col_names),
         "matched_rows": matched_rows,
         "artifact_bytes": int(len(raw_pt)),
@@ -393,6 +403,18 @@ def main() -> int:
             "median_best_epochs_trained": fit_report["median_best_epochs_trained"],
             "bank_rows_per_seed": fit_report["bank_rows_per_seed"],
         },
+        "seed_receipts": [
+            {
+                "seed_k": int(sr["seed_k"]),
+                "seed": int(sr["seed"]),
+                "best_epoch": int(sr["best_epoch"]),
+                "best_epochs_trained": int(sr["best_epochs_trained"]),
+                "best_valid_daily_ic": round(float(sr["best_valid_metric"]), 5),
+                "epochs_run": int(sr["epochs_run"]),
+                "stop_reason": str(sr["stop_reason"]),
+            }
+            for sr in fit_report["seed_reports"]
+        ],
         "rg_constant_day_cells": rg_receipt.get("constant_day_cells"),
         "elapsed_s": round(time.time() - t0, 1),
     }

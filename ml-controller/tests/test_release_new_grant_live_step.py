@@ -877,7 +877,7 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
     assert 'constructiveVolatile' in new_chain[0]['next_risk_config']['portfolio']
     assert len(chain_states(new_chain)) == 2
 
-    # CLI guardrails: missing flags, misplaced flags, duplicate keys
+    # CLI guardrails: missing flags, misplaced flags, duplicate keys, empty --risk-nested-file (M25)
     with pytest.raises(SystemExit, match='--risk-nested-set / --risk-nested-file'):
         activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad1'))
     with pytest.raises(SystemExit, match='--risk-nested-set / --risk-nested-file'):
@@ -888,3 +888,9 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
                  '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
                  '--risk-nested-file', str(nested_file),
                  '--risk-nested-set', 'portfolio.regimeFamilyLevels={}')
+    empty_file = tmp_path / 'empty_nested.json'
+    empty_file.write_text('{}', encoding='utf-8')
+    with pytest.raises(SystemExit, match='--risk-nested-file must be a non-empty JSON object'):
+        activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad4'),
+                 '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
+                 '--risk-nested-file', str(empty_file))

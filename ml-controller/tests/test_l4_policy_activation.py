@@ -1854,6 +1854,7 @@ def test_nested_add_link_chain_guards_and_readback():
         POLICY_PACKET_SCHEMAS,
         prepare_policy_risk_nested_add_packet,
     )
+    from services.paired_nav_journal import digest
     tool = _tools()
 
     assert RISK_NESTED_ADD_SCHEMA in SCHEMAS
@@ -1954,13 +1955,103 @@ def test_nested_add_link_chain_guards_and_readback():
     validate_activation_chain(before, after, [p1['activation']])
     assert after['risk_config'] == before['risk_config']
 
-    # Tampered activation checksum or non-paper scope fails closed.
+    # Tampered activation checksum, out-of-range FormalPosition, non-paper scope, and raw!=merged policy fail closed.
     with pytest.raises(ValueError, match='risk_nested_add'):
         expected_configuration({'trading_config': merged, 'risk_config': risk0},
                                {**p1['activation'], 'next_risk_config_checksum': 'f' * 64})
+    # M10: expected_configuration enforces FormalPositionRiskParams ranges on added position fields.
+    risk_no_mco = {**deepcopy(risk0), 'position': {k: v for k, v in risk0['position'].items() if k != 'minCorrelationOverlap'}}
+    bad_next_risk = apply_risk_nested_fields(risk_no_mco, {'position.minCorrelationOverlap': 1})
+    forged_range_act = {
+        **p1['activation'],
+        'risk_config_added_fields': {'position.minCorrelationOverlap': 1},
+        'previous_risk_config_checksum': digest(risk_no_mco),
+        'next_risk_config_checksum': digest(bad_next_risk),
+    }
+    with pytest.raises(ValueError, match='risk_position_range'):
+        expected_configuration({'trading_config': merged, 'risk_config': risk_no_mco}, forged_range_act)
+    # M11: expected_configuration refuses non-paper l4Distribution even when checksums are self-consistent.
     with pytest.raises(ValueError, match='risk_nested_add_source_policy'):
         risk_nested_add_document({'l4Distribution': {'scope': 'live'}}, risk0, risk_fields=step1_fields,
                                  engineering_receipt_checksum='e' * 64, source_reference='t')
+    live_l4 = {**deepcopy(merged['l4Distribution']), 'scope': 'live'}
+    live_trading = {**deepcopy(merged), 'l4Distribution': live_l4}
+    live_act = {
+        **p1['activation'],
+        'previous_policy_checksum': digest(live_l4),
+        'next_policy_checksum': digest(live_l4),
+    }
+    with pytest.raises(ValueError, match='risk_nested_add_source_policy'):
+        expected_configuration({'trading_config': live_trading, 'risk_config': risk0}, live_act)
+    # M14: packet preparation refuses raw_config.l4Distribution != merged_config.l4Distribution.
+    raw_mismatch = {**deepcopy(raw), 'l4Distribution': {**deepcopy(raw['l4Distribution']), 'scope': 'live'}}
+    with pytest.raises(ValueError, match='l4_policy_risk_nested_add_raw_policy_not_merged_policy'):
+        prepare_policy_risk_nested_add_packet(
+            raw_config=raw_mismatch, merged_config=merged, risk_config=risk0,
+            risk_fields=step1_fields, engineering_receipt={'card': 750, 'step': 1}, source_reference='board#750-step1',
+        )
+    # M23 & M16: resumed step (start==target) expects nested added fields in risk_view_expectation
+    # and verify_risk_step_readbacks rejects wrong Worker nested leaf values.
+    assert tool.risk_view_expectation(chain, 1, 1) == (step1_fields, (), True)
+    assert tool.risk_view_expectation(chain, 0, 0) == ({}, tuple(step1_fields), True)
+    bad_worker_view = deepcopy(risk1)
+    bad_worker_view['portfolio']['storedRiskV2']['memberRules']['vix']['otherwise'] = 0.99
+    with pytest.raises(RuntimeError, match='worker_nested_add_readback_mismatch:portfolio.storedRiskV2.memberRules'):
+        tool.verify_risk_step_readbacks(chain, 1, 1, raw_after=deepcopy(risk1), worker_after=bad_worker_view)
+
+
+def test_prepare_risk_nested_add_first_link_toctou_reread(tmp_path, monkeypatch):
+    """M19: first-link prepare-risk-nested-add re-reads KV and fails closed on concurrent mutation."""
+    import json
+    import sys
+    from copy import deepcopy
+    from services import worker_config_client
+
+    raw, merged, risk0, step1_fields = _card750_step1_world()
+    nested_file = tmp_path / 'step1_nested.json'
+    nested_file.write_text(json.dumps(step1_fields), encoding='utf-8')
+
+    # 1. Happy path first-link (previous is None): succeeds with 0 cloud writes and records file sha256.
+    ok_dir = tmp_path / 'ok'
+    ok_dir.mkdir()
+    tool, _clock, out_ok, _calls = _prepare(ok_dir, monkeypatch, [{'http_status': 200, 'body': {}}])
+    kv_ok = {'trading:config': deepcopy(raw), 'trading:risk_config': deepcopy(risk0)}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': deepcopy(kv_ok[key])}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: deepcopy(merged))
+    base_ok = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+    monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-risk-nested-add', *base_ok,
+                                      '--risk-nested-file', str(nested_file)])
+    tool.main()
+    (packet,) = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['activation']['risk_config_added_fields'] == step1_fields
+    assert 'risk_nested_file_sha256' in packet
+
+    # 2. TOCTOU on trading:risk_config or trading:config between first and second read fails closed.
+    for mutated_key in ('trading:risk_config', 'trading:config'):
+        sub = tmp_path / ('toctou_' + mutated_key.replace(':', '_'))
+        sub.mkdir()
+        tool, _clock, out_bad, _calls = _prepare(sub, monkeypatch, [{'http_status': 200, 'body': {}}])
+        kv_live = {'trading:config': deepcopy(raw), 'trading:risk_config': deepcopy(risk0)}
+        reads = {'trading:config': 0, 'trading:risk_config': 0}
+
+        def _kv_get(key, _kv=kv_live, _reads=reads, _target=mutated_key):
+            _reads[key] += 1
+            body = deepcopy(_kv[key])
+            if key == _target and _reads[key] >= 2:
+                if key == 'trading:risk_config':
+                    body['portfolio']['dailyPnlLossLimitPct'] = -0.04
+                else:
+                    body['exit'] = {**(body.get('exit') or {}), 'hardStopPct': -0.12}
+            return {'http_status': 200, 'body': body}
+
+        sys.modules['runtime_context'].kv_get = _kv_get
+        monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: deepcopy(merged))
+        base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+        monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-risk-nested-add', *base,
+                                          '--risk-nested-file', str(nested_file)])
+        with pytest.raises(RuntimeError, match='configuration_changed_during_prepare'):
+            tool.main()
+        assert not (out_bad / 'policy-chain.json').exists()
 
 
 def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monkeypatch):
@@ -2021,3 +2112,24 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
         _run_world('s1_needs_repair', at=0, to='1', worker_replies=[
             {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(risk0)}},
         ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(p1['next_risk_config'])}}] * 30)
+
+    # 4. E2E resume (at=1, to='1'): succeeds when Worker reports needsRepair=false and matching nested values.
+    w_resume = _run_world('s1_resume_ok', at=1, to='1', worker_replies=[
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+        {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+    ])
+    assert w_resume.receipt('activation-P1-P1-receipt.json')['status'] == 'config_written_readback_verified'
+
+    # 5. M18: E2E resume (at=1, to='1') fails closed when Worker continuously returns needsRepair=true.
+    with pytest.raises(RuntimeError, match='worker_risk_config_unavailable'):
+        _run_world('s1_resume_needs_repair', at=1, to='1', worker_replies=[
+            {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(p1['next_risk_config'])}},
+        ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': True, 'effective': deepcopy(p1['next_risk_config'])}}] * 30)
+
+    # 6. M23 + M16: E2E resume (at=1, to='1') fails closed when Worker view has wrong memberRules value.
+    wrong_worker_risk = deepcopy(p1['next_risk_config'])
+    wrong_worker_risk['portfolio']['storedRiskV2']['memberRules']['vix']['otherwise'] = 0.99
+    with pytest.raises(RuntimeError, match='worker_effective_risk_config_changed'):
+        _run_world('s1_resume_wrong_member_rules', at=1, to='1', worker_replies=[
+            {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}},
+        ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}}] * 30)

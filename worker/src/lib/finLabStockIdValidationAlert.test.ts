@@ -174,6 +174,33 @@ test('adminControlRoutes finlab-v4-backfill terminal callback routes alerts to D
     assert.equal(res2.status, 200)
     assert.equal(discordPosts.length, 1, 'duplicate callback must NOT send duplicate Discord alert')
 
+    // 2b (S6, kills R26): same items on NEXT trading day MUST NOT be suppressed by prior day's 14d marker!
+    const resNextDay = await post({
+      ...isolatedBody,
+      run_date: '2026-10-13',
+      run_id: 'finlab-v4-daily-20261013-1',
+    })
+    assert.equal(resNextDay.status, 200)
+    assert.equal(discordPosts.length, 2, 'S6 (kills R26): next-day alert with same items must send a new Discord alert')
+
+    // 2c (S6, kills R27): same date/lane/field/count upgraded from isolated -> blocked MUST NOT be suppressed!
+    const resUpgradedBlocked = await post({
+      ...isolatedBody,
+      status: 'error',
+      result: {
+        ...isolatedBody.result,
+        stock_id_validation_alerts: [
+          {
+            ...isolatedBody.result.stock_id_validation_alerts[0],
+            blocked: true,
+            reason: 'invalid_stock_id_format',
+          },
+        ],
+      },
+    })
+    assert.equal(resUpgradedBlocked.status, 200)
+    assert.equal(discordPosts.length, 3, 'S6 (kills R27): blocked upgrade on same date/field/count must send a new Discord alert')
+
     // 3rd POST: blocked (>5%) terminal error callback delivers blocking alert
     const blockedBody = {
       task: 'finlab-v4-backfill',
@@ -202,9 +229,9 @@ test('adminControlRoutes finlab-v4-backfill terminal callback routes alerts to D
     }
     const res3 = await post(blockedBody)
     assert.equal(res3.status, 200)
-    assert.equal(discordPosts.length, 2)
-    assert.ok(discordPosts[1].includes('驗證阻擋告警'))
-    assert.ok(discordPosts[1].includes('BLOCKED 2259/2259'))
+    assert.equal(discordPosts.length, 4)
+    assert.ok(discordPosts[3].includes('驗證阻擋告警'))
+    assert.ok(discordPosts[3].includes('BLOCKED 2259/2259'))
   } finally {
     globalThis.fetch = originalFetch
     f.close()

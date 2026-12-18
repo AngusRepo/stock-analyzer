@@ -609,6 +609,88 @@ def test_f3_vintage_writers_convert_over_5pct_and_conflict_to_lane_blockers_with
     assert not (run_conf / "raw" / "chip_diversity_full_vintage" / "manifest.json").exists()
 
 
+def test_f4_vintage_only_historical_over_5pct_records_blocker_and_writes_no_vintage_files(tmp_path: Path, monkeypatch):
+    """CR r4 F4 + S5 (kills R19, R21, R22): main loop window (2026-12-11) is clean while historical vintage
+    window (2026-06-01) has >5% junk columns. Vintage except branches MUST record lane blockers and leave
+    zero files in the vintage directory (never silently swallow)."""
+    tool = _load_backfill_tool()
+    monkeypatch.setattr(discord_alert, "alert_error", lambda ctx, err: True)
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+
+    idx = pd.to_datetime(["2026-06-01", "2026-12-11"])
+    clean_cols = {str(code): [100.0, 100.0] for code in range(1101, 1120)}
+    clean_frame = pd.DataFrame(clean_cols, index=idx)
+    # Historical-only junk columns: non-null on 2026-06-01 (2/21 = 9.52% > 5%), NaN on 2026-12-11 (0% on daily slice!)
+    hist_junk_frame = pd.DataFrame(
+        {**clean_cols, "BAD_HIST_1": [1.0, float("nan")], "BAD_HIST_2": [2.0, float("nan")]},
+        index=idx,
+    )
+
+    # Case 1 (R19 + R22): institutional vintage-only — fail on 2nd field (trust_net) so 1st field (foreign_net)
+    # would be partially written if writer didn't normalize all fields before writing!
+    class SourceInstVintageOnly:
+        def get(self, key: str):
+            return hist_junk_frame.copy() if "投信買賣超股數" in key else clean_frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceInstVintageOnly(), login=lambda *a, **kw: None))
+    run_inst = tmp_path / "run-inst-vintage-only"
+    _, _, rep_inst, blk_inst = tool.materialize_specs(
+        years=1,
+        run_dir=run_inst,
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        count_stockvision=False,
+    )
+    # Main loop MUST NOT have seen invalid_stock_id_format on trust_net -> proves blocker came strictly from vintage except!
+    assert not any(r["field"] == "trust_net" and r["status"] == "invalid_stock_id_format" for r in rep_inst)
+    assert any(
+        b["field"] == "trust_net"
+        and b["reason"] == "invalid_stock_id_isolation_ratio_exceeded"
+        and b["invalid_count"] == 2
+        and b["non_empty_col_count"] == 21
+        for b in blk_inst
+    )
+    alerts_inst = tool.collect_stock_id_validation_alerts(rep_inst, blk_inst)
+    assert any(a["field"] == "trust_net" and a["blocked"] is True and a["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for a in alerts_inst)
+    inst_dir = run_inst / "raw" / "chip_diversity_full_vintage"
+    assert not inst_dir.exists() or list(inst_dir.rglob("*")) == [], "no partial institutional vintage files may be written"
+
+    # Case 2 (R21): training auxiliary vintage-only (daily_refresh=True + training_capture_start_date)
+    class SourceAuxVintageOnly:
+        def get(self, key: str):
+            return hist_junk_frame.copy() if "融資今日餘額" in key else clean_frame.copy()
+
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SourceAuxVintageOnly(), login=lambda *a, **kw: None))
+    run_aux = tmp_path / "run-aux-vintage-only"
+    _, _, rep_aux, blk_aux = tool.materialize_specs(
+        years=1,
+        run_dir=run_aux,
+        lanes=["chip_diversity"],
+        key_scope={"chip_diversity": {"margin_balance", "short_balance"}},
+        source_start_date="2026-12-11",
+        source_end_date="2026-12-11",
+        daily_refresh=True,
+        training_capture_start_date="2026-06-01",
+        count_stockvision=False,
+    )
+    assert not any(r["field"] == "margin_balance" and r["status"] == "invalid_stock_id_format" for r in rep_aux)
+    assert any(
+        b["field"] == "margin_balance"
+        and b["reason"] == "invalid_stock_id_isolation_ratio_exceeded"
+        and b["invalid_count"] == 2
+        and b["non_empty_col_count"] == 21
+        for b in blk_aux
+    )
+    alerts_aux = tool.collect_stock_id_validation_alerts(rep_aux, blk_aux)
+    assert any(a["field"] == "margin_balance" and a["blocked"] is True and a["reason"] == "invalid_stock_id_isolation_ratio_exceeded" for a in alerts_aux)
+    aux_dir = run_aux / "raw" / "training_auxiliary_full_vintage"
+    assert not aux_dir.exists() or list(aux_dir.rglob("*")) == [], "no partial auxiliary vintage files may be written"
+
+
 def test_s1_isolated_metadata_denominator_matches_pre_normalization_active_col_count(tmp_path: Path, monkeypatch):
     """CR r3 S1: isolated metadata non_empty_col_count uses the exact pre-normalization denominator as the 5% gate."""
     tool = _load_backfill_tool()

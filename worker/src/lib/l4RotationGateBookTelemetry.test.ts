@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
-import { withPaperExecutionScope } from './paperExecutionScope'
+import { advancePaperExecutionClock, paperExecutionNow, withPaperExecutionScope } from './paperExecutionScope'
 import { checkL4RotationGate, summarizeRotationGateBookTelemetry } from './l4RotationGate'
 import { evaluateL4ExitDecision } from './paperExitTasks'
 import { runIntradayCheck } from './paperEntryTasks'
@@ -36,6 +36,8 @@ type TelemetryScenario = {
   oddMissingTimestamps?: boolean
   boardPrice?: number
   oddPrice?: number
+  boardFreshPriceOnCall?: { call: number; price: number }
+  boardFreshZeroAskVolOnCall?: number
   oddLot503?: boolean
   boardLot503?: boolean
   oddMislabeled?: boolean
@@ -45,6 +47,19 @@ type TelemetryScenario = {
   latchAuthorization?: boolean
   unconditional?: boolean
   skipPendingCandidate?: boolean
+  nowClock?: string
+  continuationUntilClock?: string
+  authDeadlineClock?: string
+  advanceClockOnOrderbookFetchTo?: string
+  riskHalt?: boolean
+  entryOwner?: string
+  killSwitch?: boolean
+  maxDailyBuyOrders?: number
+  maxPerSector?: number
+  targetSector?: string
+  extraUnfilledTarget?: { symbol: string; creditEnd: number }
+  extraHeldPositions?: Array<{ symbol: string; shares: number; price: number; sector?: string }>
+  seedPrices?: Array<{ symbol: string; id: number; sector?: string; closes: number[]; volume: number }>
 }
 
 async function runRotationTelemetryScenario(opts: TelemetryScenario) {
@@ -52,24 +67,59 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
   const day = '2026-10-16'
   const at = (clock: string) => Date.parse(`${day}T${clock.length === 5 ? clock + ':00' : clock}+08:00`)
   const id = 'a'.repeat(64)
-  const until = at('13:20')
+  const until = at(opts.continuationUntilClock ?? '13:20')
   const boardPx = opts.boardPrice ?? 101
   const oddPx = opts.oddPrice ?? 101
   const boardAge = opts.boardAgeMs === undefined ? 240 : opts.boardAgeMs
   const oddAge = opts.oddAgeMs === undefined ? 510 : opts.oddAgeMs
+  let boardOrderbookCalls = 0
   let oddOrderbookCalls = 0
   f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
-  f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+  f.env.PAPER_INTRADAY_ENTRY_OWNER = opts.entryOwner ?? SWING_POLICY_VERSION
   f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
-  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  f.kvs.set('trading:risk_config', JSON.stringify({
+    ...RISK_CONFIG_FIXTURE,
+    system: { ...RISK_CONFIG_FIXTURE.system, killSwitch: opts.killSwitch ?? RISK_CONFIG_FIXTURE.system.killSwitch },
+    order: { ...RISK_CONFIG_FIXTURE.order, maxDailyBuyOrders: opts.maxDailyBuyOrders ?? RISK_CONFIG_FIXTURE.order.maxDailyBuyOrders },
+    position: { ...RISK_CONFIG_FIXTURE.position, maxPerSector: opts.maxPerSector ?? RISK_CONFIG_FIXTURE.position.maxPerSector },
+  }))
+  if (opts.seedPrices?.length) {
+    for (const s of opts.seedPrices) {
+      f.sqls.core.prepare('INSERT OR REPLACE INTO stocks(id,symbol,name,market,sector) VALUES(?,?,?,?,?)')
+        .run(s.id, s.symbol, 'fixture', 'TWSE', s.sector ?? 'TECH')
+      s.closes.forEach((close, idx) => {
+        const d = new Date(Date.UTC(2026, 8, 1 + idx)).toISOString().slice(0, 10)
+        f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?)')
+          .run(s.id, d, close, close, close, close, close, s.volume)
+      })
+    }
+  } else if (opts.targetSector || opts.extraHeldPositions?.some(p => p.sector)) {
+    let nextId = 100
+    if (opts.targetSector) {
+      f.sqls.core.prepare('INSERT OR REPLACE INTO stocks(id,symbol,name,market,sector) VALUES(?,?,?,?,?)')
+        .run(nextId++, '2327', 'fixture', 'TWSE', opts.targetSector)
+    }
+    for (const p of opts.extraHeldPositions ?? []) {
+      if (p.sector) {
+        f.sqls.core.prepare('INSERT OR REPLACE INTO stocks(id,symbol,name,market,sector) VALUES(?,?,?,?,?)')
+          .run(nextId++, p.symbol, 'fixture', 'TWSE', p.sector)
+      }
+    }
+  }
   f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
 
   f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
-    const nowIso = new Date(f.ports.nowMs).toISOString()
     const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
     const isOrderbookUrl = url.endsWith('/orderbooks') || url.includes('/orderbook/')
+    if (isOrderbookUrl && opts.advanceClockOnOrderbookFetchTo) {
+      const targetNow = at(opts.advanceClockOnOrderbookFetchTo)
+      if (paperExecutionNow() < targetNow) advancePaperExecutionClock(targetNow)
+    }
+    const effectiveNow = paperExecutionNow()
+    const nowIso = new Date(effectiveNow).toISOString()
     if (odd && isOrderbookUrl) oddOrderbookCalls += 1
+    if (!odd && isOrderbookUrl) boardOrderbookCalls += 1
     const monitoring = {
       symbol: '2327', last: boardPx, price: boardPx, open: 100, high: boardPx, low: 100,
       reference_price: 100, total_volume: 100000, bid: boardPx - 0.5, ask: boardPx, ts: nowIso,
@@ -94,22 +144,25 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       opts.oddMislabeled === true
       || (opts.oddFreshMislabeledOnCall != null && oddOrderbookCalls === opts.oddFreshMislabeledOnCall)
     )
-    const px = odd ? oddPx : boardPx
+    const px = !odd && isOrderbookUrl && opts.boardFreshPriceOnCall && boardOrderbookCalls === opts.boardFreshPriceOnCall.call
+      ? opts.boardFreshPriceOnCall.price
+      : (odd ? oddPx : boardPx)
     const age = mislabelThisOddCall && opts.oddFreshMislabeledAgeMs !== undefined
       ? opts.oddFreshMislabeledAgeMs
       : (odd ? oddAge : boardAge)
     const missingTs = odd ? opts.oddMissingTimestamps : opts.boardMissingTimestamps
-    const tsIso = missingTs ? null : (age != null ? new Date(f.ports.nowMs - age).toISOString() : nowIso)
+    const tsIso = missingTs ? null : (age != null ? new Date(effectiveNow - age).toISOString() : nowIso)
     const lotType = odd && !mislabelThisOddCall ? 'odd_lot' : 'board_lot'
+    const zeroFreshAskVol = !odd && isOrderbookUrl && opts.boardFreshZeroAskVolOnCall != null && boardOrderbookCalls === opts.boardFreshZeroAskVolOnCall
     const book = {
       symbol: '2327', status: 'ok',
       source_time: tsIso, received_at: tsIso, confirmed_at: tsIso,
       quote_age_ms: age, source_age_ms: age,
       lot_type: lotType, volume_unit: lotType === 'odd_lot' ? 'shares' : 'lots',
-      last: px, price: px,
+      last: px, price: px, bid: px - 0.5, ask: px,
       bid_prices: [px - 0.5, px - 1, px - 1.5, px - 2, px - 2.5],
       ask_prices: [px, px + 0.5, px + 1, px + 1.5, px + 2],
-      bid_volumes: Array(5).fill(10000), ask_volumes: Array(5).fill(10000),
+      bid_volumes: Array(5).fill(10000), ask_volumes: zeroFreshAskVol ? Array(5).fill(0) : Array(5).fill(10000),
     }
     if (url.endsWith('/snapshots') || url.endsWith('/quotes')) return Response.json({ data: { '2327': monitoring } })
     if (url.endsWith('/orderbooks')) return Response.json({ data: { '2327': book } })
@@ -124,13 +177,14 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
     signal_date: '2026-10-15', plan_id: id, parent_plan_id: null, policy_identity: 'b'.repeat(64), model_checksum: 'c'.repeat(64),
     nav_at_decision: opts.nav,
     account_anchor: { order_watermark: 0, cash: opts.nav, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
-    weights: { '3374': 0, '2327': .125 },
+    weights: { '3374': 0, '2327': .125, ...(opts.extraUnfilledTarget ? { [opts.extraUnfilledTarget.symbol]: .125 } : {}) },
     targets: {
       '3374': { weight: 0, current_weight: .05, locked: false, expected_return_gross: .01 },
       '2327': { weight: .125, current_weight: 0, locked: false, expected_return_gross: .03 },
+      ...(opts.extraUnfilledTarget ? { [opts.extraUnfilledTarget.symbol]: { weight: .125, current_weight: 0, locked: false, expected_return_gross: .02 } } : {}),
     },
     constraints: { exposure_cap: .45, name_cap: .125, min_weight: .03, max_positions: 5 },
-    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 2, preselection: false },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: opts.extraUnfilledTarget ? 3 : 2, preselection: false },
     opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
   }
   const review = await sealDailyReview({ plan: base, tradeDate: day, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
@@ -150,6 +204,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       previousClose: 100, benchmarkPreviousClose: 100, previousSession: '2026-10-15',
       benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
       quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103,
+      ...(opts.authDeadlineClock ? { entryDeadlineMs: at(opts.authDeadlineClock) } : {}),
       boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     }
     const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
@@ -182,7 +237,10 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       mode: 'selected_ready_or_filled',
       reason: 'synthetic_sealed_rotation',
       expiry: 'retain_until_next_seal',
-      credits: [{ symbol: '2327', credit_start: 0, credit_end: opts.creditEnd }],
+      credits: [
+        { symbol: '2327', credit_start: 0, credit_end: opts.creditEnd },
+        ...(opts.extraUnfilledTarget ? [{ symbol: opts.extraUnfilledTarget.symbol, credit_start: 0, credit_end: opts.extraUnfilledTarget.creditEnd }] : []),
+      ],
     }
   const plan = {
     ...base,
@@ -195,14 +253,19 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
     },
   }
 
-  f.ports.nowMs = filled > 0 ? at('10:00') : at('09:31')
+  f.ports.nowMs = opts.nowClock ? at(opts.nowClock) : (filled > 0 ? at('10:00') : at('09:31'))
   const positions = [
     { symbol: '3374', shares: 2000, entry_date: '2026-10-15' },
     ...(filled > 0 ? [{ symbol: '2327', shares: filled, entry_date: day }] : []),
+    ...(opts.extraHeldPositions ?? []).map(p => ({ symbol: p.symbol, shares: p.shares, entry_date: '2026-10-15' })),
   ]
-  const prices = new Map<string, number>([['3374', 20], ['2327', boardPx]])
+  const prices = new Map<string, number>([
+    ['3374', 20],
+    ['2327', boardPx],
+    ...(opts.extraHeldPositions ?? []).map((p): [string, number] => [p.symbol, p.price]),
+  ])
   const risk = {
-    halt: false, maxPositionPct: f.cfg.circuit.maxPositionPct,
+    halt: opts.riskHalt ?? false, maxPositionPct: f.cfg.circuit.maxPositionPct,
     buyConfThreshold: .6, sellConfThreshold: .65, targetExposurePct: .8,
   } as any
 
@@ -211,6 +274,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       plan, symbol: '3374', reduceShares: 2000, nav: opts.nav, cfg: f.cfg, positions, prices, risk,
     }))).result
 
+    boardOrderbookCalls = 0
     oddOrderbookCalls = 0
     const exitDecision = (await withPaperExecutionScope(f.ports, () => evaluateL4ExitDecision(f.env, {
       tradeDate: day, symbol: '3374', shares: 2000, originalShares: 2000, currentPrice: 20,
@@ -468,7 +532,8 @@ test('CARD-761 (odd_lot missing & mislabeled): missing/503/mislabeled odd-lot bo
   assert.strictEqual(oddMissingAge.events[0].detail.quote_age_ms, null)
   assert.equal(oddMissingAge.events[0].detail.skip_stage, 'odd_lot_snapshot_not_ready')
 
-  // (d) Both board-lot and odd-lot books 503 -> fallback attempts odd_lot and records signal_book_source=null, book_source='odd_lot', quote_age_ms=null.
+  // (d) Both board-lot and odd-lot books 503 -> fallback signalBook has no ask (:241).
+  // Must distinguish from oddLotOnly odd-lot 503 (`cont503`) by recording skip_stage='board_book_unavailable_odd_lot_fallback_failed'.
   const both503 = await runRotationTelemetryScenario({
     nav: 600_000, creditEnd: 50_000, boardLot503: true, oddLot503: true,
   })
@@ -477,12 +542,26 @@ test('CARD-761 (odd_lot missing & mislabeled): missing/503/mislabeled odd-lot bo
   assert.equal(both503.gate.evidence!['2327'].book_source, 'odd_lot')
   assert.strictEqual(both503.gate.evidence!['2327'].signal_book_source, null)
   assert.strictEqual(both503.gate.evidence!['2327'].quote_age_ms, null)
-  assert.equal(both503.gate.evidence!['2327'].skip_stage, 'odd_lot_book_unavailable')
+  assert.equal(both503.gate.evidence!['2327'].skip_stage, 'board_book_unavailable_odd_lot_fallback_failed')
   assert.equal(both503.events.length, 1)
   assert.equal(both503.events[0].detail.book_source, 'odd_lot')
   assert.strictEqual(both503.events[0].detail.signal_book_source, null)
   assert.strictEqual(both503.events[0].detail.quote_age_ms, null)
-  assert.equal(both503.events[0].detail.skip_stage, 'odd_lot_book_unavailable')
+  assert.equal(both503.events[0].detail.skip_stage, 'board_book_unavailable_odd_lot_fallback_failed')
+
+  // (d2) Board 503 -> fallback odd-lot signalBook succeeds, then odd-lot exec book returns 503 (:244).
+  // Also records skip_stage='board_book_unavailable_odd_lot_fallback_failed' so BOTH fallback exits are distinct from oddLotOnly.
+  const board503OddExec503 = await runRotationTelemetryScenario({
+    nav: 600_000, creditEnd: 50_000, boardLot503: true, oddFresh503OnCall: 2,
+  })
+  assert.equal(board503OddExec503.gate.satisfied, false)
+  assert.equal(board503OddExec503.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(board503OddExec503.gate.evidence!['2327'].book_source, 'odd_lot')
+  assert.equal(board503OddExec503.gate.evidence!['2327'].signal_book_source, 'odd_lot')
+  assert.strictEqual(board503OddExec503.gate.evidence!['2327'].quote_age_ms, null)
+  assert.equal(board503OddExec503.gate.evidence!['2327'].skip_stage, 'board_book_unavailable_odd_lot_fallback_failed')
+  assert.equal(board503OddExec503.events.length, 1)
+  assert.equal(board503OddExec503.events[0].detail.skip_stage, 'board_book_unavailable_odd_lot_fallback_failed')
 
   // (e) M8 part (i): fresh < 1,000-share leg switches to odd_lot, proxy returns mislabeled lot_type='board_lot' with valid age=190ms.
   // Must reject mislabeled book -> book_source='odd_lot', quote_age_ms=null, skip_stage='odd_lot_book_unavailable', preparedGross=0.
@@ -568,6 +647,102 @@ test('CARD-761 (skip_stage coverage): non-odd-lot skip branches record exact ski
   assert.equal(noPending.events[0].detail.skip_stage, 'no_pending_candidate')
   assert.strictEqual(noPending.events[0].detail.book_source, null)
   assert.strictEqual(noPending.events[0].detail.signal_book_source, null)
+
+  // N6: latched authorization valid until 13:20 while continuation expires at 09:50 mid-round -> auth non-null, clock >= continuationUntilMs -> skip_stage='authorization_expired'.
+  const expiredAuth = await runRotationTelemetryScenario({
+    nav: 4e6, requestedShares: 3000, filledShares: 1000, creditEnd: 303_000, boardAgeMs: 260,
+    authDeadlineClock: '13:20', continuationUntilClock: '09:50',
+    nowClock: '09:49:59', advanceClockOnOrderbookFetchTo: '09:50:01',
+  })
+  assert.equal(expiredAuth.gate.satisfied, false)
+  assert.equal(expiredAuth.gate.evidence!['2327'].book_source, 'board')
+  assert.equal(expiredAuth.gate.evidence!['2327'].signal_book_source, 'board')
+  assert.equal(expiredAuth.gate.evidence!['2327'].skip_stage, 'authorization_expired')
+  assert.equal(expiredAuth.events[0].detail.skip_stage, 'authorization_expired')
+
+  // N11 part (i): daily buy order cap hit -> skip_stage='position_or_order_cap'.
+  const orderCap = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, maxDailyBuyOrders: 0,
+  })
+  assert.equal(orderCap.gate.satisfied, false)
+  assert.equal(orderCap.gate.evidence!['2327'].skip_stage, 'position_or_order_cap')
+  assert.equal(orderCap.events[0].detail.skip_stage, 'position_or_order_cap')
+
+  // N11 part (ii): sector cap hit -> skip_stage='sector_cap'.
+  const sectorCap = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, maxPerSector: 1, targetSector: 'Semiconductor',
+    extraHeldPositions: [{ symbol: '2330', shares: 100, price: 100, sector: 'Semiconductor' }],
+  })
+  assert.equal(sectorCap.gate.satisfied, false)
+  assert.equal(sectorCap.gate.evidence!['2327'].skip_stage, 'sector_cap')
+  assert.equal(sectorCap.events[0].detail.skip_stage, 'sector_cap')
+
+  // N7 + N18: risk.halt marks unfilled target ('2330') with 'replacement_entry_not_allowed' and leaves already-filled target ('2327') null.
+  const halted = await runRotationTelemetryScenario({
+    nav: 4e6, requestedShares: 1000, filledShares: 1000, creditEnd: 101_000,
+    extraUnfilledTarget: { symbol: '2330', creditEnd: 50_000 }, riskHalt: true,
+  })
+  assert.equal(halted.gate.satisfied, false)
+  assert.equal(halted.gate.reason, 'replacement_entry_not_allowed')
+  assert.strictEqual(halted.gate.evidence!['2327'].skip_stage, null)
+  assert.equal(halted.gate.evidence!['2330'].skip_stage, 'replacement_entry_not_allowed')
+  assert.equal(halted.events[0].detail.skip_stage, 'replacement_entry_not_allowed')
+
+  // N7b + N18: killSwitch marks unfilled target ('2330') with 'kill_switch' and leaves already-filled target ('2327') null.
+  const killed = await runRotationTelemetryScenario({
+    nav: 4e6, requestedShares: 1000, filledShares: 1000, creditEnd: 101_000,
+    extraUnfilledTarget: { symbol: '2330', creditEnd: 50_000 }, killSwitch: true,
+  })
+  assert.equal(killed.gate.satisfied, false)
+  assert.equal(killed.gate.reason, 'kill_switch')
+  assert.strictEqual(killed.gate.evidence!['2327'].skip_stage, null)
+  assert.equal(killed.gate.evidence!['2330'].skip_stage, 'kill_switch')
+  assert.equal(killed.events[0].detail.skip_stage, 'kill_switch')
+
+  // N15: high correlation with held peer ('2330' in a different sector) -> skip_stage='correlation_blocked'.
+  const corrSeries = Array.from({ length: 25 }, (_, i) => 100 + (i % 5) * 3 + Math.floor(i / 5))
+  const corrBlocked = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, boardAgeMs: 210,
+    extraHeldPositions: [{ symbol: '2330', shares: 100, price: 100, sector: 'Foundry' }],
+    seedPrices: [
+      { symbol: '2327', id: 101, sector: 'Passive', closes: corrSeries, volume: 10_000_000 },
+      { symbol: '2330', id: 102, sector: 'Foundry', closes: corrSeries, volume: 10_000_000 },
+    ],
+  })
+  assert.equal(corrBlocked.gate.satisfied, false)
+  assert.equal(corrBlocked.gate.evidence!['2327'].skip_stage, 'correlation_blocked')
+  assert.equal(corrBlocked.events[0].detail.skip_stage, 'correlation_blocked')
+
+  // N16: G14 20d avg volume leaves zero participation capacity -> validateOrder rejects -> skip_stage='order_validation_rejected'.
+  const orderRejected = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, boardAgeMs: 210,
+    seedPrices: [
+      { symbol: '2327', id: 101, sector: 'Passive', closes: Array(25).fill(100), volume: 5 },
+    ],
+  })
+  assert.equal(orderRejected.gate.satisfied, false)
+  assert.equal(orderRejected.gate.evidence!['2327'].skip_stage, 'order_validation_rejected')
+  assert.equal(orderRejected.events[0].detail.skip_stage, 'order_validation_rejected')
+
+  // Fresh board book ask moves above limitPrice (101 -> 102) -> snapshot blocked -> skip_stage='board_fresh_snapshot_not_ready'.
+  const freshNotReady = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, boardPrice: 101, boardAgeMs: 210,
+    boardFreshPriceOnCall: { call: 3, price: 102 },
+  })
+  assert.equal(freshNotReady.gate.satisfied, false)
+  assert.equal(freshNotReady.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(freshNotReady.gate.evidence!['2327'].skip_stage, 'board_fresh_snapshot_not_ready')
+  assert.equal(freshNotReady.events[0].detail.skip_stage, 'board_fresh_snapshot_not_ready')
+
+  // N5: fresh board book stays ready (ask=101 <= limitPrice=101) with zero visible ask depth -> skip_stage='no_matchable_depth'.
+  const noDepth = await runRotationTelemetryScenario({
+    nav: 1.5e6, creditEnd: 101_000, boardPrice: 101, boardAgeMs: 210,
+    boardFreshZeroAskVolOnCall: 3,
+  })
+  assert.equal(noDepth.gate.satisfied, false)
+  assert.equal(noDepth.gate.evidence!['2327'].preparedGross, 0)
+  assert.equal(noDepth.gate.evidence!['2327'].skip_stage, 'no_matchable_depth')
+  assert.equal(noDepth.events[0].detail.skip_stage, 'no_matchable_depth')
 })
 
 test('CARD-761 (entry authorization events): intraday_technical_decision and paper_order_created record book_source and quote_age_ms', async () => {

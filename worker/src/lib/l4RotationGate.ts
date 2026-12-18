@@ -32,6 +32,7 @@ export type RotationSkipStage =
   | 'position_or_order_cap'
   | 'sector_cap'
   | 'board_book_unavailable'
+  | 'board_book_unavailable_odd_lot_fallback_failed'
   | 'odd_lot_book_unavailable'
   | 'no_entry_authorization'
   | 'authorization_expired'
@@ -237,18 +238,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       lotType='odd_lot'
       signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
       recordSignalBookSource(signalBook)
-      if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);recordSkip('odd_lot_book_unavailable');continue}
+      if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       book=await readExecBook('odd_lot')
       recordBookEvidence('odd_lot',book)
-      if(!book){recordSkip('odd_lot_book_unavailable');continue}
+      if(!book){recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       const probe=rawSharesForBook(book)
       if((!held && probe.budget<cfg.position.minPositionValue) || probe.quantity<1 || probe.quantity>=1000){
         recordSkip(!held && probe.budget<cfg.position.minPositionValue?'below_min_position_value':probe.quantity<1?'zero_target_shares':'board_book_unavailable')
         continue
       }
     }
+    // Only oddLotOnly can reach here without a book; !oddLotOnly && !book always entered the fallback above.
     if(!signalBook || signalBook.ask==null || signalBook.last<=0 || !book){
-      recordSkip(lotType==='odd_lot'?'odd_lot_book_unavailable':'board_book_unavailable')
+      recordSkip('odd_lot_book_unavailable')
       continue
     }
     const assessment=(await assessor(candidate,signalBook.last,signalBook)).assessment,auth=swingExecutionAuthorization(assessment)

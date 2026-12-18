@@ -679,31 +679,48 @@ def business_date_after(cutover_signal_date):
     return (date.fromisoformat(cutover_signal_date) + timedelta(days=1)).isoformat()
 
 
-def hold_status(market_query, live, day, business_date):
-    """None when the day's five-session hold closed before `business_date`, else its receipt.
+def hold_status(market_query, live, day, business_date, *, horizon=None):
+    """None when the day's hold closed before `business_date`, else its receipt.
 
-    `immature`: the hold's five sessions are not all in the calendar yet (retry later);
+    `immature`: the hold's sessions are not all in the calendar yet (retry later);
     `skipped hold_not_closed_before_cutover`: the hold runs past the cutover (final).
     One indexed calendar read (canonical_market_daily PK prefix of the market proxy)."""
     from services.l4_opb_selection import HORIZON_SESSIONS, market_proxy
+    span = HORIZON_SESSIONS if horizon is None else int(horizon)
     sessions = [str(r['date'])[:10] for r in market_query(
         "SELECT date FROM canonical_market_daily WHERE stock_id=? AND source='finlab.price' "
-        "AND date>? ORDER BY date LIMIT ?", [market_proxy(live), day, HORIZON_SESSIONS])]
-    if len(sessions) < HORIZON_SESSIONS:
+        "AND date>? ORDER BY date LIMIT ?", [market_proxy(live), day, span])]
+    if len(sessions) < span:
         return {'status': 'immature', 'sessions': len(sessions)}
     if sessions[-1] >= business_date:
         # After cutover the nightly job never continues an old-L3 day, so only
-        # holds that closed before the cutover are booked (complete, five pieces).
+        # holds that closed before the cutover are booked (complete pieces).
         return {'status': 'skipped', 'reason': 'hold_not_closed_before_cutover'}
     return None
 
 
+def _exec_horizon(live, raw_config=None, exit_window=None):
+    from services.l4_opb_selection import HORIZON_SESSIONS, MAX_EXIT_WINDOW, is_exec_aware_reward
+    if not is_exec_aware_reward(live):
+        return HORIZON_SESSIONS
+    if exit_window is not None:
+        return int(exit_window)
+    raw_hold = ((raw_config or {}).get('exit') or {}).get('swingMaxHoldSessions')
+    if type(raw_hold) is int and 0 <= raw_hold <= MAX_EXIT_WINDOW - 1:
+        return raw_hold + 1
+    return MAX_EXIT_WINDOW
+
+
 def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, ensemble, clients, pool=None,
-                    load_pool=None, load_latest=None, run=None, alpha_policy=None, round_trip_cost=None):
+                    load_pool=None, load_latest=None, run=None, alpha_policy=None, round_trip_cost=None,
+                    raw_config=None, raw_risk_config=None, bucket=None, research_fetch=None, usage_fetch=None,
+                    cli_runner=None, session_counter=None, exit_window=None, snapshot_loader=None):
     """One pre-cutover day under the new context (row_kind cutover_warm_start); see hold_status."""
     from services.l4_opb_arm_replay import replay_day_v3
-    from services.l4_opb_selection import ROW_CUTOVER_WARM_START, market_proxy
-    held = hold_status(clients['market'].query, live, day, cutover_business_date)
+    from services.l4_opb_selection import ROW_CUTOVER_WARM_START, is_exec_aware_reward, market_proxy
+    exec_aware = is_exec_aware_reward(live)
+    horizon = _exec_horizon(live, raw_config=raw_config, exit_window=exit_window)
+    held = hold_status(clients['market'].query, live, day, cutover_business_date, horizon=horizon)
     if held is not None:
         return held
     identity = live['artifact']['l3_identity']
@@ -731,11 +748,55 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
     ]
     if attested_fold_dates:
         label_known_max = max(label_known_max, max(attested_fold_dates))
+    warm_art = warm_artifact(live['artifact'], day=day, label_known_max=label_known_max)
     try:
-        out = replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
-                            learning=clients['learning'], market=clients['market'], run=run,
-                            row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
-                            artifact=warm_artifact(live['artifact'], day=day, label_known_max=label_known_max))
+        if exec_aware:
+            from services.l4_opb_exec_replay import replay_day_exec_v3
+            from services.r33_rank_pool import load_serving_pool
+
+            def resolve_override_factory(prev_day):
+                prev_scores = fold_scores(oof_rows, prev_day, windows, models)
+                prev_fids = sorted({r['fold_id'] for r in oof_rows if r['prediction_date'] == prev_day
+                                    and r['model_name'] in models})
+                fold_trained_before(windows, prev_fids, prev_day, table)
+                prev_curve, prev_receipt = past_only_curve(table, prev_day)
+                prev_known = prev_receipt['label_known_date']
+                prev_attested = [
+                    windows[f]['train_label_known_max'] for f in prev_fids
+                    if (windows[f].get('label_known_attested') is True
+                        or windows[f].get('purge_method') == 'actual_label_known_date')
+                    and _is_iso_date(windows[f].get('train_label_known_max'))
+                ]
+                if prev_attested:
+                    prev_known = max(prev_known, max(prev_attested))
+                ops_client = clients.get('ops')
+                lp = (lambda run_id, d=prev_day: load_serving_pool(ops_client.query, signal_date=d, screener_run_id=run_id)) if ops_client is not None else load_pool
+                ll = (lambda d=prev_day: load_latest_pool(ops_client.query, d)) if ops_client is not None else load_latest
+                ov = frozen_override(day=prev_day, scores=prev_scores, pool=pool if ops_client is None else None,
+                                     load_pool=lp if ops_client is not None or pool is None else None,
+                                     load_latest=ll if ops_client is not None or pool is None else None,
+                                     ensemble=ensemble, l3_identity=identity, curve=prev_curve, ehat_receipt=prev_receipt,
+                                     alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
+                                     market_query=clients['market'].query,
+                                     risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
+                                     market_proxy=market_proxy(live))
+                return ov, warm_artifact(live['artifact'], day=prev_day, label_known_max=prev_known)
+
+            out = replay_day_exec_v3(
+                live=live, signal_date=day, business_date=cutover_business_date,
+                paper=clients['paper'], learning=clients['learning'], market=clients['market'],
+                raw_config=raw_config, raw_risk_config=raw_risk_config, run=run,
+                row_kind=ROW_CUTOVER_WARM_START, frozen_override=override,
+                resolve_override_factory=resolve_override_factory, score_source='fold_oof',
+                artifact=warm_art, bucket=bucket, research_fetch=research_fetch,
+                usage_fetch=usage_fetch, cli_runner=cli_runner, session_counter=session_counter,
+                snapshot_loader=snapshot_loader,
+            )
+        else:
+            out = replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
+                                learning=clients['learning'], market=clients['market'], run=run,
+                                row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
+                                artifact=warm_art)
     except Exception as exc:
         if override.risk_evidence_checksum is not None and not getattr(exc, 'warm_risk_evidence_checksum', None):
             setattr(exc, 'warm_risk_evidence_checksum', override.risk_evidence_checksum)
@@ -801,11 +862,11 @@ def load_warm_inputs(bundle, *, bucket, ops_query):
             'oof_days': sorted({r['prediction_date'] for r in oof_rows})}
 
 
-def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, admission):
+def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, admission, **exec_kwargs):
     """One candidate day, the same way from either path (so both write the same rows).
 
     `cutover_signal_date` is the signal date of the first plan under the new L3: only holds
-    whose five sessions closed on or before it are warmed. The frozen plan's L2 run is read
+    whose sessions closed on or before it are warmed. The frozen plan's L2 run is read
     from its snapshot inside the replay (one snapshot read per day, none for a booked day)."""
     from services.r33_rank_pool import load_serving_pool
     if day not in set(inputs['oof_days']):
@@ -815,7 +876,7 @@ def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, 
                            load_pool=lambda run_id: load_serving_pool(clients['ops'].query, signal_date=day,
                                                                       screener_run_id=run_id),
                            load_latest=lambda: load_latest_pool(clients['ops'].query, day),
-                           **admission)
+                           **admission, **exec_kwargs)
 
 
 # --- Nightly owner: warm start without a switch packet (l4_opb_replay_dispatch.independent_replay) ---
@@ -1149,7 +1210,7 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     import time
     from datetime import datetime, timezone
     from services.l4_opb_arm_replay import _arms
-    from services.l4_opb_selection import HORIZON_SESSIONS, ROW_CUTOVER_WARM_START, context_identity, is_v3
+    from services.l4_opb_selection import HORIZON_SESSIONS, ROW_CUTOVER_WARM_START, context_identity, is_exec_aware_reward, is_v3
     clock = time.monotonic if clock is None else clock
     started = clock() if started is None else started
     live = config.get('l4Distribution')
@@ -1163,7 +1224,9 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     l3 = live['artifact']['l3_identity']
     context = context_identity(live, l3)
     digests = {d for _, d in _arms(live)}
-    cover_days = live['opb']['reward_window_observations'] + HORIZON_SESSIONS
+    exec_aware = is_exec_aware_reward(live)
+    horizon = _exec_horizon(live, raw_config=raw_config if raw_config is not None else config)
+    cover_days = live['opb']['reward_window_observations'] + horizon
     cutover, old_days, provisional, plan_digests, plan_ids = _cutover_plan_with_digests(
         clients['paper'].query, l3, through=through,
         scan_days=cover_days + WARM_CANDIDATE_FACTOR * wanted,
@@ -1184,15 +1247,28 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
     # arm of the CURRENT policy has all its sessions as warm rows (a removed arm's rows do
     # not count; an added arm makes the day due once, for that arm only).
     sessions, owned = {}, set()
-    for row in learning.query('SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n FROM l4_opb_arm_replay_v2 '
-                              'WHERE context_identity=? AND signal_date>=? AND signal_date<=? '
-                              'GROUP BY signal_date,row_kind,arm_digest', [context, candidates[-1], candidates[0]]):
-        day = str(row['signal_date'])
-        if row['row_kind'] != ROW_CUTOVER_WARM_START:
-            owned.add(day)                  # booked by the live replay: never warmed
-        else:
-            sessions.setdefault(day, {})[row['arm_digest']] = int(row['n'])
-    complete = {d for d, by_arm in sessions.items() if all(by_arm.get(a) == HORIZON_SESSIONS for a in digests)}
+    if exec_aware:
+        for row in learning.query('SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n,MAX(exit_window) AS ew '
+                                  'FROM l4_opb_arm_replay_v3 '
+                                  'WHERE context_identity=? AND signal_date>=? AND signal_date<=? '
+                                  'GROUP BY signal_date,row_kind,arm_digest', [context, candidates[-1], candidates[0]]):
+            day = str(row['signal_date'])
+            if row['row_kind'] != ROW_CUTOVER_WARM_START:
+                owned.add(day)
+            else:
+                sessions.setdefault(day, {})[row['arm_digest']] = (int(row['n']), int(row['ew']))
+        complete = {d for d, by_arm in sessions.items()
+                    if all(a in by_arm and by_arm[a][1] > 0 and by_arm[a][0] == by_arm[a][1] for a in digests)}
+    else:
+        for row in learning.query('SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n FROM l4_opb_arm_replay_v2 '
+                                  'WHERE context_identity=? AND signal_date>=? AND signal_date<=? '
+                                  'GROUP BY signal_date,row_kind,arm_digest', [context, candidates[-1], candidates[0]]):
+            day = str(row['signal_date'])
+            if row['row_kind'] != ROW_CUTOVER_WARM_START:
+                owned.add(day)                  # booked by the live replay: never warmed
+            else:
+                sessions.setdefault(day, {})[row['arm_digest']] = int(row['n'])
+        complete = {d for d, by_arm in sessions.items() if all(by_arm.get(a) == HORIZON_SESSIONS for a in digests)}
     queue = {str(r['signal_date']): r for r in learning.query(
         'SELECT signal_date,reason,detail_json,attempts FROM l4_opb_arm_replay_retry_v1 WHERE context_identity=?', [key])}
     queue_details = {d: _parse_queue_detail(r) for d, r in queue.items()}
@@ -1251,7 +1327,7 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
             continue
         # One calendar read first: a hold not closed yet (or past the cutover) is decided
         # before the bundle inputs (GCS OOF, prices, manifest, ~0.57M-row L2 pool) are loaded.
-        result = hold_status(clients['market'].query, live, day, business)
+        result = hold_status(clients['market'].query, live, day, business, horizon=horizon)
         attempts = None                 # set when this run recorded an attempt for the day
         same_fp_prior = False
         day_fold_known = None
@@ -1341,9 +1417,12 @@ def auto_warm_start(config, through, *, clients, started=None, raw_config=None, 
                 continue
             spent += 1
             try:
+                extra_exec = (dict(raw_config=raw_config if raw_config is not None else config,
+                                   bucket=bucket, exit_window=horizon)
+                              if exec_aware and book_day is book_warm_day else {})
                 result = book_day(live=live, day=day, cutover_signal_date=cutover, inputs=inputs['inputs'],
                                   ensemble=inputs['ensemble'], clients=inputs['clients'],
-                                  admission=inputs['admission'])
+                                  admission=inputs['admission'], **extra_exec)
                 outcome, final = _classify(result, provisional=provisional)
                 actual_risk_cs = str(
                     result.get('risk_evidence_checksum')

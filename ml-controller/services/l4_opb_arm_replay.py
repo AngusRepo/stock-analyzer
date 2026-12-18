@@ -20,14 +20,18 @@ import logging
 import math
 
 from services.l4_distribution import digest
-from services.l4_opb_selection import (HORIZON_SESSIONS, LEDGER_SCHEMA, LEDGER_SCHEMA_V2, canonical_policy, market_proxy,
-    REWARD_EXPOSURE_NORMALIZED, ROW_COUNTERFACTUAL_INERT, ROW_CUTOVER_WARM_START, ROW_LIVE, arm_definition,
-    context_identity, decision_inputs_digest, is_v2, is_v3, policy_arm_definition, validate_constraints)
+from services.l4_opb_selection import (HORIZON_SESSIONS, LEDGER_SCHEMA, LEDGER_SCHEMA_V2, MAX_EXIT_WINDOW,
+    canonical_policy, market_proxy, REWARD_EXPOSURE_NORMALIZED, ROW_COUNTERFACTUAL_INERT, ROW_CUTOVER_WARM_START,
+    ROW_LIVE, arm_definition, context_identity, decision_inputs_digest, is_exec_aware_reward, is_v2, is_v3,
+    policy_arm_definition, validate_constraints)
 
 logger = logging.getLogger(__name__)
 
 # Engineering budget per nightly run (snapshot reads + solves), not a trading decision.
 BACKFILL_DATES_PER_RUN = 10
+# Execution-aware v3 (O4): each signal day re-solves up to 6*(H-1)=60 plans (SPEC §5.3),
+# so cap each execution at 8 days to stay comfortably inside the 3,600 s job timeout.
+BACKFILL_DATES_PER_RUN_V3 = 8
 # The allocator's two certification failures (l4_portfolio.allocate): a challenger arm that
 # raises one is booked STATUS_SOLVE_FAILED for the day instead of failing every arm.
 ARM_SOLVE_FAILURES = frozenset({'l4_portfolio_optimality_not_certified', 'l4_portfolio_invalid_bound'})
@@ -322,7 +326,7 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
         policy['artifact'] = deepcopy(artifact)
     chosen = (stored.get('opb') or {}).get('arm_id')
     # Every arm is solved: the chosen arm's solve is what verifies tonight's verdict.
-    solved, failed = {}, {}
+    solved, failed, plans_by_digest = {}, {}, {}
     for arm_id, arm_digest in arms:
         try:
             output = run(deepcopy(recommendations), deepcopy(policy), return_history=history, forced_arm=arm_id)
@@ -338,6 +342,7 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
             failed[arm_digest] = str(exc)
             continue
         plan = output[0]['_l4_portfolio_plan']
+        plans_by_digest[arm_digest] = plan
         solved[arm_digest] = {'weights': {s: w for s, w in plan['weights'].items() if w > WEIGHT_SUPPORT},
             'current': {s: t['current_weight'] for s, t in plan['targets'].items() if t['current_weight'] > WEIGHT_SUPPORT},
             'replay_plan_id': plan['plan_id'], 'effective_digest': plan['opb']['effective_digest'],
@@ -372,7 +377,9 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
     else:
         consistency = 'verified'
     return {'snapshot_id': row['allocation_snapshot_id'], 'plan_id': row['plan_id'],
-            'fees': runtime['account']['fees'], 'row_kind': kind, 'consistency': consistency, 'targets': solved,
+            'fees': runtime['account']['fees'],
+            **({'nav': float(runtime['account']['nav'])} if 'nav' in runtime['account'] else {}),
+            'plans': plans_by_digest, 'row_kind': kind, 'consistency': consistency, 'targets': solved,
             'solve_failed': {arm_id: failed[d] for arm_id, d in arms if d in failed}}
 
 
@@ -603,7 +610,8 @@ def run_progress(results):
 
 
 def attach_daily_replay(config, business_date, *, clients=None, budget=None, dates_limit=None, deadline_seconds=None,
-                        solve=True):
+                        solve=True, bucket=None, research_fetch=None, usage_fetch=None, cli_runner=None,
+                        raw_risk_config=None):
     """Independent nightly task; it never changes OOF/account closure status.
 
     Catch-up is built in: every run scans the newest `dates_limit` formal-plan days
@@ -624,13 +632,29 @@ def attach_daily_replay(config, business_date, *, clients=None, budget=None, dat
             from services.d1_domain_client import client_proxy_for_domain
             clients = {name: client_proxy_for_domain(name) for name in ('paper', 'learning', 'market')}
         paper, learning, market = clients['paper'], clients['learning'], clients['market']
-        limit = live['opb']['reward_window_observations'] + HORIZON_SESSIONS if dates_limit is None else dates_limit
-        if is_v3(live):
+        exec_aware = is_exec_aware_reward(live)
+        session_counter = {'count': 0, 'research_bytes': 0} if exec_aware else None
+        if exec_aware:
+            from services.l4_opb_exec_replay import replay_day_exec_v3
+            limit = live['opb']['reward_window_observations'] + MAX_EXIT_WINDOW if dates_limit is None else dates_limit
+            budget = BACKFILL_DATES_PER_RUN_V3 if budget is None else budget
+
+            def replay(**kwargs):
+                return replay_day_exec_v3(
+                    **kwargs, raw_config=config, raw_risk_config=raw_risk_config, solve=solve,
+                    bucket=bucket, research_fetch=research_fetch, usage_fetch=usage_fetch,
+                    cli_runner=cli_runner, session_counter=session_counter,
+                )
+        elif is_v3(live):
+            limit = live['opb']['reward_window_observations'] + HORIZON_SESSIONS if dates_limit is None else dates_limit
+            budget = BACKFILL_DATES_PER_RUN if budget is None else budget
+
             def replay(**kwargs):
                 return replay_day_v3(**kwargs, solve=solve)
         else:
+            limit = live['opb']['reward_window_observations'] + HORIZON_SESSIONS if dates_limit is None else dates_limit
+            budget = BACKFILL_DATES_PER_RUN if budget is None else budget
             replay = replay_day
-        budget = BACKFILL_DATES_PER_RUN if budget is None else budget
         dates = [str(r['signal_date']) for r in paper.query(
             'SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
             'AND signal_date<? ORDER BY signal_date DESC LIMIT ?', [business_date, limit])]
@@ -647,8 +671,11 @@ def attach_daily_replay(config, business_date, *, clients=None, budget=None, dat
         if queue:
             dates = [d for d in dates if d not in queue] + sorted((d for d in dates if d in queue),
                                                                   key=lambda d: (queue[d], d))
-        results, computed = {}, 0
+        results, computed, quota_stopped = {}, 0, False
         for day in dates:
+            if quota_stopped:
+                results[day] = {'status': 'deferred_quota'}
+                continue
             if computed >= budget:
                 results[day] = {'status': 'deferred_budget'}
                 continue
@@ -662,6 +689,8 @@ def attach_daily_replay(config, business_date, *, clients=None, budget=None, dat
                 logger.exception('[L4 OPB replay] %s failed', day)
                 results[day] = {'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)[:200],
                                 'transient': _transient_error(exc)}
+            if results[day].get('quota_stopped'):
+                quota_stopped = True
             # A cached v3 verdict is one primary-key read (v1 never has one).
             if results[day]['status'] not in CHEAP_STATUSES and results[day].get('verdict') != 'cached':
                 computed += 1
@@ -676,9 +705,13 @@ def attach_daily_replay(config, business_date, *, clients=None, budget=None, dat
             except Exception:
                 # Ordering only: tonight's rows and verdicts are already written.
                 logger.exception('[L4 OPB replay] retry queue write failed')
-        return {'status': 'failed' if failed else 'ok', 'failed_dates': failed, 'deferred_dates': deferred,
-                'rejected_dates': rejected, 'missing_price_dates': missing, 'progress': run_progress(results),
-                'transient_failures': sum(1 for r in results.values() if _transient(r)), 'dates': results}
+        receipt = {'status': 'failed' if failed else 'ok', 'failed_dates': failed, 'deferred_dates': deferred,
+                   'rejected_dates': rejected, 'missing_price_dates': missing, 'progress': run_progress(results),
+                   'transient_failures': sum(1 for r in results.values() if _transient(r)), 'dates': results}
+        if exec_aware and session_counter is not None:
+            receipt['research_bytes'] = session_counter['research_bytes']
+            receipt['prod_exec_mismatches'] = sum(int(r.get('prod_exec_mismatches') or 0) for r in results.values())
+        return receipt
     except Exception as exc:
         logger.exception('[L4 OPB replay] setup failed')
         return {'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)[:200],
@@ -779,6 +812,14 @@ def refresh_before_plan(config, signal_date, *, clients=None, deadline_seconds=P
     if not is_v3(live) or not (live.get('opb') or {}).get('enabled'):
         return {'status': 'skipped', 'reason': 'policy_not_v3_enabled'}
     business_date = (date.fromisoformat(signal_date) + timedelta(days=1)).isoformat()
+    if is_exec_aware_reward(live):
+        raw_hold = (config.get('exit') or {}).get('swingMaxHoldSessions')
+        if type(raw_hold) is int and 0 <= raw_hold <= MAX_EXIT_WINDOW - 1:
+            window_days = raw_hold + 1
+        else:
+            window_days = MAX_EXIT_WINDOW
+        return attach_daily_replay(config, business_date, clients=clients, budget=window_days,
+                                   dates_limit=window_days + 1, deadline_seconds=deadline_seconds, solve=False)
     # S itself (immature) plus the HORIZON_SESSIONS plan days whose hold covers S.
     return attach_daily_replay(config, business_date, clients=clients, budget=HORIZON_SESSIONS,
                                dates_limit=HORIZON_SESSIONS + 1, deadline_seconds=deadline_seconds, solve=False)

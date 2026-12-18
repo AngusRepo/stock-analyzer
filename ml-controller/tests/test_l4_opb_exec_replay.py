@@ -1,0 +1,1267 @@
+"""Comprehensive tests for Card #765: Execution-Aware OPB v3 Reward (O4) & O5(a) Arm."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import sqlite3
+import sys
+
+import numpy as np
+import pytest
+
+from services.l4_distribution import digest
+from services.l4_opb_arm_replay import (
+    BACKFILL_DATES_PER_RUN,
+    BACKFILL_DATES_PER_RUN_V3,
+    attach_daily_replay,
+    session_pieces,
+)
+from services.l4_opb_cutover_warm_start import auto_warm_start, hold_status
+from services.l4_opb_exec_replay import (
+    COLUMNS_V3,
+    ESTIMATED_BYTES_PER_SYMBOL_SESSION,
+    EXEC_RETRY_MAX_NIGHTS,
+    GCS_BARS_PREFIX,
+    MAX_SYMBOL_SESSIONS_PER_EXECUTION,
+    RESEARCH_QUOTA_SAFETY_BUFFER_BYTES,
+    STATUS_EXEC_UNAVAILABLE,
+    ExecQuotaExceeded,
+    _build_v3_record,
+    _insert_v3,
+    compute_exec_session_piece,
+    execution_path_signature,
+    fetch_bars_cached,
+    is_exec_path_identical,
+    load_pit_execution_params,
+    load_portfolio_risk_events,
+    replay_day_exec_v3,
+    resolve_tranche_next_plan,
+)
+from services.l4_opb_selection import (
+    HORIZON_SESSIONS,
+    LEDGER_SCHEMA_V3,
+    MAX_EXIT_WINDOW,
+    OPB_SCHEMA_V3,
+    POLICY_SCHEMA,
+    REWARD_EXECUTION_AWARE,
+    REWARD_EXPOSURE_NORMALIZED,
+    ROW_CUTOVER_WARM_START,
+    ROW_LIVE,
+    _decay_shares,
+    _intercept_statistics,
+    _same_book,
+    _v3_series,
+    arm_policies,
+    context_identity,
+    critical_value,
+    is_exec_aware_reward,
+    risk_envelope,
+    select_arm,
+    validate_arms,
+    validate_v3_config,
+)
+from services.paired_nav_collection import allocator_runtime_source_identity
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MIGRATION_V2 = REPO_ROOT / 'worker/domain-migrations/learning/0075_l4_opb_arm_replay_v2.sql'
+MIGRATION_V3 = REPO_ROOT / 'worker/domain-migrations/learning/0085_l4_opb_arm_replay_v3.sql'
+PAPER_SCHEMA = REPO_ROOT / 'worker/domain-schemas/paper.sql'
+SCRATCH_CACHE = Path('/Volumes/FireCuda/CloudCode/.claude-scratch/m1c/why-1218/opb/cache')
+SCRATCH_EXIT_RULES = Path('/Volumes/FireCuda/CloudCode/.claude-scratch/m1c/opb-exec-1218/raw/exit_rules.json')
+
+
+class SQLiteProxy:
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def query(self, sql: str, params=()):
+        cur = self.conn.execute(sql, list(params))
+        cols = [d[0] for d in cur.description] if cur.description else []
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def batch_execute(self, statements):
+        for sql, params in statements:
+            self.conn.execute(sql, list(params))
+        self.conn.commit()
+
+
+class FakeBlob:
+    def __init__(self, store: dict[str, bytes], path: str):
+        self._store = store
+        self._path = path
+
+    def exists(self) -> bool:
+        return self._path in self._store
+
+    def download_as_bytes(self) -> bytes:
+        if self._path not in self._store:
+            raise FileNotFoundError(self._path)
+        return self._store[self._path]
+
+    def upload_from_string(self, data: bytes | str, content_type: str = 'application/json') -> None:
+        self._store[self._path] = data.encode('utf-8') if isinstance(data, str) else bytes(data)
+
+
+class FakeBucket:
+    def __init__(self):
+        self.store: dict[str, bytes] = {}
+
+    def blob(self, path: str) -> FakeBlob:
+        return FakeBlob(self.store, path)
+
+
+def _exec_policy(*, arms=None, reward=REWARD_EXECUTION_AWARE, hac_lag=10, e_ref=0.45):
+    l3_id = {'artifact_id': 'r33-test', 'cohort_id': 'c1', 'payload_checksum': 'a' * 64,
+             'base_artifact_set_checksum': 'b' * 64}
+    policy = {
+        'policy_schema': POLICY_SCHEMA,
+        'scope': 'paper',
+        'artifact': {'model_checksum': 'c' * 64, 'l3_identity': l3_id},
+        'constraints': {
+            'alpha_strength': 1.0,
+            'risk_aversion': 2.0,
+            'turnover_penalty': 0.1,
+            'l2_penalty': 0.01,
+            'max_cluster_weight': 0.6,
+            'cluster_edge_threshold': 0.6,
+            'cluster_threshold_quantile': 0.75,
+            'sector_concentration_cap': 0.5,
+            'covariance_horizon_sessions': 5,
+            'return_history_lookback_sessions': 60,
+            'cost_objective': 'entry_round_trip_v1',
+        },
+        'opb': {
+            'schema_version': OPB_SCHEMA_V3,
+            'enabled': True,
+            'reward': reward,
+            'reward_window_observations': 60,
+            'reward_half_life_observations': 20,
+            'family_error_rate': 0.10,
+            'hac_lag_sessions': hac_lag,
+            'critical_value_simulations': 2000,
+            'min_exposure_ratio': 0.5,
+            'inert_counterfactual': {'enabled': False, 'reference_exposure_cap': None, 'reference_name_cap': None},
+            'cutover_warm_start': {'enabled': False, 'max_observations': 0},
+            'arms': arms if arms is not None else [
+                {'id': 'base'},
+                {'id': 'ra_3p5', 'risk_aversion': 3.5},
+                {'id': 'ra2_eref', 'risk_aversion': 2.0},
+            ],
+            'approved_policy_identity': 'approved-id',
+        },
+    }
+    if e_ref is not None:
+        policy['opb']['arm_reference_exposure_cap'] = e_ref
+    return policy
+
+
+def _make_learning_db() -> SQLiteProxy:
+    conn = sqlite3.connect(':memory:')
+    conn.executescript(MIGRATION_V2.read_text(encoding='utf-8'))
+    conn.executescript(MIGRATION_V3.read_text(encoding='utf-8'))
+    return SQLiteProxy(conn)
+
+
+def _sample_v3_row(*, ctx='a' * 64, signal_date='2026-12-01', known_date='2026-12-02',
+                   arm_digest='b' * 64, arm_id='ra2_eref', offset=1, exit_window=11,
+                   exec_identical=0, delta=0.01, arm_piece=0.02, base_piece=0.01,
+                   market_piece=0.005, arm_exposure=0.45, base_exposure=0.45,
+                   arm_exec_exposure=0.30, base_exec_exposure=0.45,
+                   status='complete', row_kind=ROW_LIVE, params_source='worker_daily_snapshot'):
+    body = {
+        'context_identity': ctx,
+        'signal_date': signal_date,
+        'arm_digest': arm_digest,
+        'session_offset': offset,
+        'arm_id': arm_id,
+        'schema_version': LEDGER_SCHEMA_V3,
+        'reward_semantic': REWARD_EXECUTION_AWARE,
+        'row_kind': row_kind,
+        'status': status,
+        'known_date': known_date,
+        'arm_piece': arm_piece,
+        'base_piece': base_piece,
+        'market_piece': market_piece,
+        'arm_exposure': arm_exposure,
+        'base_exposure': base_exposure,
+        'arm_exec_exposure': arm_exec_exposure,
+        'base_exec_exposure': base_exec_exposure,
+        'exit_window': exit_window,
+        'exec_identical': exec_identical,
+        'delta': delta,
+        'effective_digest': 'e' * 64,
+        'weights_json': '{"2330":0.45}',
+        'current_json': '{}',
+        'execution_json': '{"entries":{},"exits":[],"limits":[],"resolve_plan_digest":"' + 'f' * 64 + '"}',
+        'bars_digest': '1' * 64,
+        'gate_params_digest': '2' * 64,
+        'gate_source_digest': '3' * 64,
+        'exit_params_digest': '4' * 64,
+        'exit_source_digest': '5' * 64,
+        'params_source': params_source,
+        'score_source': 'serving',
+        'snapshot_id': 'snap-1',
+        'plan_id': 'plan-1',
+        'replay_plan_id': 'rplan-1',
+        'consistency': 'verified',
+    }
+    return _build_v3_record(body, '2026-12-03T01:55:00+00:00')
+
+
+# ===========================================================================
+# 1. CR Mandatory Fix (§0): H-lag Bartlett HAC + H-period MA(H-1) Null Sim
+# ===========================================================================
+
+def _simulate_false_exit_rate(*, H: int, lag: int, crit: float, observations: int = 60,
+                              arms: int = 5, half_life: float = 20.0, trials: int = 3000,
+                              seed: int = 20261218) -> float:
+    """Independent out-of-sample Monte Carlo under MA(H-1) zero-edge null."""
+    rng = np.random.Generator(np.random.PCG64(seed))
+    shares = _decay_shares(observations, half_life)
+    span = observations + H - 1
+    scale = 1.0 / math.sqrt(H)
+    innov = rng.standard_normal((trials, arms, span))
+    cs = np.concatenate([np.zeros((trials, arms, 1)), np.cumsum(innov, axis=-1)], axis=-1)
+    series = (cs[..., H:] - cs[..., :-H]) * scale
+    market = rng.standard_normal((trials, 1, observations))
+    alpha, _, error = _intercept_statistics(series, market, shares, lag)
+    max_t = (alpha / error).max(axis=1)
+    return float((max_t > crit).mean())
+
+
+def test_cr_mandatory_h_lag_hac_and_overlap_null_controls_fwer():
+    """SPEC §0 CR mandatory acceptance test: H=11 and H=5 false-exit rate <= alpha (0.10),
+    and prove old lag=2, overlap=1 inflates false-exit rate on H=11 overlapping null."""
+    obs, arms, alpha, window, half_life, sims = 60, 5, 0.10, 60, 20, 10000
+
+    # H=11 calibrated (lag=10, overlap=11)
+    c_h11 = critical_value(obs, arms, alpha, window, half_life, 10, sims, overlap_sessions=11)
+    assert c_h11 is not None
+    rate_h11 = _simulate_false_exit_rate(H=11, lag=10, crit=c_h11, observations=obs, arms=arms,
+                                         half_life=half_life, trials=3000, seed=20261218)
+
+    # H=5 calibrated comparison (lag=4, overlap=5)
+    c_h5 = critical_value(obs, arms, alpha, window, half_life, 4, sims, overlap_sessions=5)
+    assert c_h5 is not None
+    rate_h5 = _simulate_false_exit_rate(H=5, lag=4, crit=c_h5, observations=obs, arms=arms,
+                                        half_life=half_life, trials=3000, seed=20261219)
+
+    # Old miscalibrated v2 setting (lag=2, overlap=1) evaluated on H=11 overlapping null
+    c_old = critical_value(obs, arms, alpha, window, half_life, 2, sims)
+    assert c_old is not None
+    rate_old_on_h11 = _simulate_false_exit_rate(H=11, lag=2, crit=c_old, observations=obs, arms=arms,
+                                                half_life=half_life, trials=3000, seed=20261218)
+
+    print(f'\n[CR §0 FWER] H=11(lag=10,c={c_h11:.4f})={rate_h11:.4f} | '
+          f'H=5(lag=4,c={c_h5:.4f})={rate_h5:.4f} | '
+          f'OLD(lag=2,c={c_old:.4f}) on H=11={rate_old_on_h11:.4f}')
+
+    # Monte Carlo 3-SE band around 0.10 on 3000 trials is ~0.016 (SE=0.0055).
+    assert rate_h11 <= 0.115, f'H=11 false-exit rate {rate_h11:.4f} exceeded FWER bound'
+    assert rate_h5 <= 0.115, f'H=5 false-exit rate {rate_h5:.4f} exceeded FWER bound'
+    assert c_h11 > c_old
+    assert rate_old_on_h11 > 0.25, f'Expected old lag=2 on H=11 to inflate FWER, got {rate_old_on_h11:.4f}'
+
+
+def test_select_arm_exec_aware_derives_hac_lag_and_overlap_from_pit_exit_window():
+    policy = _exec_policy(hac_lag=2)  # Intentionally low KV lag; PIT H=11 must override to lag=10!
+    validate_v3_config(policy['opb'])
+    assert is_exec_aware_reward(policy)
+
+    envelope = {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+                'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+    arms = arm_policies(policy, envelope)
+    ctx = context_identity(policy, policy['artifact']['l3_identity'])
+    by_id = {a['id']: a['definition_digest'] for a in arms}
+
+    # Build 20 distinct sessions with PIT exit_window=11.
+    ledger = []
+    for day_idx in range(1, 21):
+        sig = f'2026-10-{day_idx:02d}'
+        known = f'2026-11-{day_idx:02d}'
+        for aid, dig in by_id.items():
+            ledger.append(_sample_v3_row(
+                ctx=ctx, signal_date=sig, known_date=known, arm_digest=dig, arm_id=aid,
+                offset=1, exit_window=11, exec_identical=1 if aid == 'base' else 0,
+                delta=0.0 if aid == 'base' else (0.001 if day_idx % 2 == 0 else -0.0005),
+                market_piece=0.002 * ((day_idx % 5) - 2),
+            ))
+
+    _, ev = select_arm(
+        policy, arms, ledger, identity='approved-id', context=ctx,
+        signal_date='2026-12-01', envelope=envelope,
+    )
+    assert ev['exit_window'] == 11
+    assert ev['overlap_sessions'] == 11
+    assert ev['hac_lag'] == 10
+    assert ev['hac_lag_sessions'] == 10
+    assert ev['rows_counted']['max_exit_window'] == 11
+    expected_c = critical_value(20, 2, 0.10, 60, 20, 10, 2000, overlap_sessions=11)
+    assert ev['arm_statistics']['ra_3p5']['critical_value'] == expected_c
+
+
+def test_validate_v3_config_lag_bounds_by_reward_semantic():
+    p_exec = _exec_policy(reward=REWARD_EXECUTION_AWARE, hac_lag=19)
+    validate_v3_config(p_exec['opb'])
+    p_exec_bad = _exec_policy(reward=REWARD_EXECUTION_AWARE, hac_lag=20)
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_hac_lag_invalid'):
+        validate_v3_config(p_exec_bad['opb'])
+
+    p_v2 = _exec_policy(reward=REWARD_EXPOSURE_NORMALIZED, hac_lag=10)
+    validate_v3_config(p_v2['opb'])
+    p_v2_bad = _exec_policy(reward=REWARD_EXPOSURE_NORMALIZED, hac_lag=11)
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_hac_lag_invalid'):
+        validate_v3_config(p_v2_bad['opb'])
+
+
+# ===========================================================================
+# 2. O5(a) Arm (`ra2_eref`) + D1b Symmetric Scaling (M7) + Bifurcation (M14)
+# ===========================================================================
+
+def test_o5a_arm_distinct_digest_and_d1b_symmetric_scaling_m7():
+    policy = _exec_policy(e_ref=0.45)
+    validated = validate_arms(policy)
+    digests = {aid: dig for aid, _, dig in validated}
+    assert digests['ra2_eref'] != digests['base']
+
+    for exposure, expected_ra in [(0.14, 2.0 * 0.45 / 0.14), (0.20, 4.5), (0.45, 2.0), (0.70, 2.0 * 0.45 / 0.70)]:
+        env = {'exposure_cap': exposure, 'name_cap': min(0.20, exposure), 'max_positions': 5,
+               'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+        resolved = {a['id']: a for a in arm_policies(policy, env)}
+        # M7: base MUST stay raw 2.0 regardless of exposure cap!
+        assert resolved['base']['constraints']['risk_aversion'] == pytest.approx(2.0)
+        assert resolved['ra2_eref']['constraints']['risk_aversion'] == pytest.approx(expected_ra)
+
+
+def test_exec_identical_bifurcation_preserved_in_v3_series_m14():
+    """M14: S-day books identical (E=0.45), offset 2 re-solve diverges -> exec_identical=0 -> delta NOT zeroed."""
+    policy = _exec_policy(e_ref=0.45)
+    env = {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+           'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+    arms = arm_policies(policy, env)
+    ctx = context_identity(policy, policy['artifact']['l3_identity'])
+    by_id = {a['id']: a['definition_digest'] for a in arms}
+
+    # Verify helper detects bifurcation even when S-day books are identical.
+    s_book = ({'2330': 0.45}, {})
+    assert _same_book(s_book, s_book)
+    sig_o1 = execution_path_signature({'2330': {'dw': 0.45, 'filled': True, 'fill_ms': 1000, 'fill_price': 100.0, 'reason': 'ok'}}, [])
+    sig_o2_base = execution_path_signature(
+        {'2330': {'dw': 0.45, 'filled': True, 'fill_ms': 1000, 'fill_price': 100.0, 'reason': 'ok'}},
+        [{'offset': 2, 'symbol': '2330', 'minute': '09:00', 'shares': 100, 'price': 102.0, 'reason': 'l4_unconditional'}],
+    )
+    sig_o2_arm = execution_path_signature(
+        {'2330': {'dw': 0.45, 'filled': True, 'fill_ms': 1000, 'fill_price': 100.0, 'reason': 'ok'}},
+        [],  # ra2_eref held on offset 2 because E changed!
+    )
+    assert is_exec_path_identical(s_book, s_book, sig_o1, sig_o1) is True
+    assert is_exec_path_identical(s_book, s_book, sig_o2_arm, sig_o2_base) is False
+
+    # Same weights_json/current_json as base on BOTH offsets, but exec_identical=0 on offset 2.
+    ledger = [
+        _sample_v3_row(ctx=ctx, signal_date='2026-12-01', known_date='2026-12-02', arm_digest=by_id['base'],
+                       arm_id='base', offset=1, exit_window=11, exec_identical=1, delta=0.0),
+        _sample_v3_row(ctx=ctx, signal_date='2026-12-01', known_date='2026-12-02', arm_digest=by_id['ra2_eref'],
+                       arm_id='ra2_eref', offset=1, exit_window=11, exec_identical=1, delta=0.015),
+        _sample_v3_row(ctx=ctx, signal_date='2026-12-01', known_date='2026-12-03', arm_digest=by_id['base'],
+                       arm_id='base', offset=2, exit_window=11, exec_identical=1, delta=0.0),
+        _sample_v3_row(ctx=ctx, signal_date='2026-12-01', known_date='2026-12-03', arm_digest=by_id['ra2_eref'],
+                       arm_id='ra2_eref', offset=2, exit_window=11, exec_identical=0, delta=0.025),
+    ]
+    series, any_rows, _ = _v3_series(policy['opb'], arms, ledger, context=ctx, signal_date='2026-12-10')
+    assert any_rows is True
+    deltas, _, dates, flags = series['ra2_eref']
+    assert dates == ['2026-12-02', '2026-12-03']
+    assert deltas[0] == 0.0 and flags[0] is True
+    assert deltas[1] == pytest.approx(0.025) and flags[1] is False
+
+    # Missing exec_identical MUST fail closed (never fall back to _same_book!).
+    bad_row = dict(ledger[3])
+    del bad_row['exec_identical']
+    with pytest.raises(ValueError, match='l4_distribution_opb_reward_contract_invalid'):
+        _v3_series(policy['opb'], arms, [ledger[0], ledger[1], ledger[2], bad_row], context=ctx, signal_date='2026-12-10')
+
+
+# ===========================================================================
+# 3. Piece Formula, Unfilled Cash Drag, Exposure Normalization, Terminal Mark
+#    (M3, M4, M12)
+# ===========================================================================
+
+def test_unfilled_buy_zero_return_and_zero_cost_m3():
+    """M3: Unfilled buy is cash (0 return, 0 cost), strictly differing from v2 open-fill."""
+    nav = 1_000_000.0
+    buy_cost, sell_cost = 0.001425, 0.004425
+    # Stock A planned weight 0.20, open=100, close=90 (-10%), but entry gate UNFILLED.
+    v2_pieces = session_pieces(
+        {'A': 0.20}, {}, sessions=['2026-12-02'], prices={('A', '2026-12-02'): (100.0, 90.0)},
+        buy_cost=buy_cost, sell_cost=sell_cost,
+    )
+    exec_piece, closing = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={}, entry_fills={}, exit_events=[],
+        session_close_adj={'A': 90.0}, is_terminal_session=False,
+    )
+    assert exec_piece == 0.0
+    assert closing == {}
+    assert exec_piece != v2_pieces[0]
+    assert v2_pieces[0] == pytest.approx(0.20 * (-0.10) - 0.20 * buy_cost)
+
+
+def test_planned_exposure_normalization_preserves_cash_drag_m4():
+    """M4: Normalizing by S-day planned exposure preserves cash drag; exec_exposure would erase it."""
+    arm_exposure = 0.40
+    base_exposure = 0.40
+    arm_exec_exposure = 0.20  # Half of arm's buys went unfilled (50% cash drag)
+    # Filled half gained +4% -> arm_piece = +0.008; base fully filled gained +4% -> base_piece = +0.016.
+    arm_piece = 0.008
+    base_piece = 0.016
+    delta_planned = arm_piece * base_exposure / arm_exposure - base_piece
+    delta_wrong_exec = arm_piece * base_exposure / arm_exec_exposure - base_piece
+    assert delta_planned == pytest.approx(-0.008)  # Cash drag preserved!
+    assert delta_wrong_exec == pytest.approx(0.0)  # Buggy normalization would erase cash drag!
+
+
+def test_replay_day_exec_v3_m3_unfilled_and_m4_planned_exposure_normalization(monkeypatch):
+    """End-to-end replay_day_exec_v3 test killing real-code M3 (unfilled=cash) and M4 (planned exposure norm)."""
+    import services.l4_opb_arm_replay as arm_replay_mod
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'chal', 'risk_aversion': 3.5}])
+    arms = arm_replay_mod._arms(policy)
+    base_d = dict(arms)['base']
+    chal_d = dict(arms)['chal']
+
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute(
+        'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+    )
+    for sym, rows_px in [
+        ('0050', [('2026-12-01', 100, 100, 100, 100), ('2026-12-02', 100, 100, 100, 100)]),
+        ('2330', [('2026-12-01', 100, 100, 100, 100), ('2026-12-02', 100, 104, 100, 104)]),
+        ('2412', [('2026-12-01', 100, 100, 100, 100), ('2026-12-02', 100, 90, 100, 90)]),
+    ]:
+        for d, o, c, ao, ac in rows_px:
+            market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?)", (sym, d, o, c, ao, ac))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.execute('CREATE TABLE l4_portfolio_plans_v1 (account_id INT, signal_date TEXT, activated INT, plan_id TEXT, allocation_snapshot_id TEXT, created_at TEXT, payload_json TEXT)')
+    paper_conn.execute('CREATE TABLE paper_orders (account_id INT, side TEXT, created_at TEXT, symbol TEXT, shares INT, price REAL, note TEXT)')
+    paper_conn.execute('CREATE TABLE paper_execution_events (account_id INT, event_type TEXT, trade_date TEXT, symbol TEXT, side TEXT, status TEXT, reason TEXT)')
+    paper_conn.execute(
+        'INSERT INTO l4_portfolio_plans_v1 VALUES (?,?,?,?,?,?,?)',
+        (1, '2026-12-01', 1, 'p1', 'snap-m34', '2026-12-01 23:00:00', json.dumps({'execution_scope': 'paper', 'opb': {'arm_id': 'base'}})),
+    )
+    paper = SQLiteProxy(paper_conn)
+
+    fake_solved = {
+        'snapshot_id': 'snap-m34',
+        'plan_id': 'p1',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0,
+        'solve_failed': {},
+        'consistency': 'verified',
+        'row_kind': ROW_LIVE,
+        'targets': {
+            # Base buys 2330 (0.40) -> FILLED; Chal plans 2330 (0.20 FILLED) + 2412 (0.20 UNFILLED)
+            base_d: {'weights': {'2330': 0.40}, 'current': {}, 'replay_plan_id': 'rp-b', 'effective_digest': 'a' * 64, 'inert': False},
+            chal_d: {'weights': {'2330': 0.20, '2412': 0.20}, 'current': {}, 'replay_plan_id': 'rp-c', 'effective_digest': 'b' * 64, 'inert': False},
+        },
+        'plans': {
+            base_d: {'signal_date': '2026-12-01', 'weights': {'2330': 0.40}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+            chal_d: {'signal_date': '2026-12-01', 'weights': {'2330': 0.20, '2412': 0.20}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+        },
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    def cli_m34(payload):
+        meta = {'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+                'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+                'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003}}
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        if payload['mode'] == 'entry':
+            res = {}
+            for tgt in payload['targets']:
+                sym = tgt['symbol']
+                if sym == '2330':
+                    res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
+                                'fillMinute': '09:10', 'fillPrice': 100.0, 'reason': 'second_breakout', 'flatOpenMinutes': 0}
+                else:
+                    res[sym] = {'symbol': sym, 'status': 'unfilled', 'filled': False, 'fillMs': None,
+                                'fillMinute': None, 'fillPrice': None, 'reason': 'no_breakout', 'flatOpenMinutes': 0}
+            return {'ok': True, 'meta': meta, 'results': res}
+        return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+
+    fake_fetch = lambda syms, s, e: ({sym: [{'ts': f'{s} 09:01:00', 'open': 100, 'high': 104, 'low': 90, 'close': 100, 'volume': 1}] for sym in syms}, len(syms) * 1000)
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+
+    res = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-03',
+        paper=paper, learning=learning, market=market, raw_config={'l4Distribution': policy},
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_m34,
+    )
+    assert res['status'] == 'materialized'
+    rows = {r['arm_id']: r for r in learning.query('SELECT * FROM l4_opb_arm_replay_v3')}
+    # Base: 0.40 * (+0.04) - 0.40 * 0.001425 = 0.01543
+    expected_base = 0.40 * 0.04 - 0.40 * 0.001425
+    # Chal: only 2330 (0.20) filled; 2412 (0.20) UNFILLED = 0 return, 0 cost -> half of base
+    expected_chal = 0.20 * 0.04 - 0.20 * 0.001425
+    assert rows['base']['arm_piece'] == pytest.approx(expected_base)
+    assert rows['chal']['arm_piece'] == pytest.approx(expected_chal)
+    assert rows['chal']['arm_exposure'] == pytest.approx(0.40)
+    assert rows['chal']['arm_exec_exposure'] == pytest.approx(0.20)
+    # M4: delta uses planned exposure (0.40/0.40=1.0), NOT exec_exposure (0.40/0.20=2.0 -> 0.0)!
+    assert rows['chal']['delta'] == pytest.approx(expected_chal - expected_base)
+    assert rows['chal']['delta'] < -0.005
+
+
+def test_terminal_mark_deducts_sell_cost_symmetrically_m12():
+    """M12: Holding to s_H pays the exact same sell_cost as exiting intraday at the same price."""
+    nav = 1_000_000.0
+    buy_cost, sell_cost = 0.001425, 0.004425
+    shares = 2000.0  # bought at 100 -> 200k = 20% NAV
+
+    # Path A: Enter on s1 at 100, close s1=105, exit intraday on s2 at 110.
+    p1_a, end1_a = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={}, entry_fills={'A': {'shares': shares, 'fill_price_adj': 100.0}},
+        exit_events=[], session_close_adj={'A': 105.0}, is_terminal_session=False,
+    )
+    p2_a, end2_a = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={'A': {'shares': end1_a['A'], 'ref_price_adj': 105.0}},
+        entry_fills={}, exit_events=[{'symbol': 'A', 'shares': shares, 'adj_price': 110.0}],
+        session_close_adj={'A': 110.0}, is_terminal_session=True,
+    )
+    assert end2_a == {}
+
+    # Path B: Enter on s1 at 100, close s1=105, NO intraday exit on s2 (terminal mark at close=110).
+    p1_b, end1_b = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={}, entry_fills={'A': {'shares': shares, 'fill_price_adj': 100.0}},
+        exit_events=[], session_close_adj={'A': 105.0}, is_terminal_session=False,
+    )
+    p2_b, end2_b = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={'A': {'shares': end1_b['A'], 'ref_price_adj': 105.0}},
+        entry_fills={}, exit_events=[], session_close_adj={'A': 110.0},
+        is_terminal_session=True,
+    )
+    # Without terminal mark sell_cost (mutation M12), Path B would overstate return by sell_cost * 220k / 1M.
+    p2_b_no_term, _ = compute_exec_session_piece(
+        nav=nav, buy_cost=buy_cost, sell_cost=sell_cost,
+        lots_start={'A': {'shares': end1_b['A'], 'ref_price_adj': 105.0}},
+        entry_fills={}, exit_events=[], session_close_adj={'A': 110.0},
+        is_terminal_session=False,
+    )
+
+    expected_total = (shares * (110.0 - 100.0) - buy_cost * shares * 100.0 - sell_cost * shares * 110.0) / nav
+    assert (p1_a + p2_a) == pytest.approx(expected_total)
+    assert (p1_b + p2_b) == pytest.approx(expected_total)
+    assert (p1_b + p2_b_no_term) - (p1_b + p2_b) == pytest.approx(sell_cost * shares * 110.0 / nav)
+
+
+# ===========================================================================
+# 4. Digest & Insert-or-Verify Integrity (M6) & Immutability Trigger
+# ===========================================================================
+
+@pytest.mark.parametrize('field,tampered_value', [
+    ('bars_digest', '9' * 64),
+    ('gate_params_digest', '9' * 64),
+    ('gate_source_digest', '9' * 64),
+    ('exit_params_digest', '9' * 64),
+    ('exit_source_digest', '9' * 64),
+    ('params_source', 'booking_time_kv'),
+    ('exit_window', 10),
+    ('exec_identical', 1),
+    ('arm_exec_exposure', 0.15),
+    ('base_exec_exposure', 0.25),
+])
+def test_insert_v3_detects_any_digest_or_metadata_tampering_m6(field, tampered_value):
+    db = _make_learning_db()
+    row = _sample_v3_row()
+    _insert_v3(db, [row])
+    # Exact rerun passes insert-or-verify.
+    _insert_v3(db, [row])
+
+    # Tampering with any digest/metadata field changes payload_checksum -> conflict!
+    body = {k: v for k, v in row.items() if k not in ('payload_checksum', 'materialized_at')}
+    body[field] = tampered_value
+    tampered = _build_v3_record(body, row['materialized_at'])
+    assert tampered['payload_checksum'] != row['payload_checksum']
+    with pytest.raises(ValueError, match='l4_opb_arm_replay_conflict'):
+        _insert_v3(db, [tampered])
+
+
+def test_v3_table_no_update_trigger_and_pit_params_loader():
+    db = _make_learning_db()
+    row = _sample_v3_row()
+    _insert_v3(db, [row])
+    with pytest.raises(sqlite3.IntegrityError, match='l4_opb_arm_replay_v3_immutable'):
+        db.conn.execute("UPDATE l4_opb_arm_replay_v3 SET delta=0.99 WHERE signal_date='2026-12-01'")
+
+    # PIT params snapshot loader: worker_daily_snapshot vs booking_time_kv + digest check.
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.execute('''
+        CREATE TABLE paper_execution_params_daily_v1 (
+            trade_date TEXT PRIMARY KEY,
+            raw_config_json TEXT NOT NULL,
+            risk_params_json TEXT,
+            gate_params_digest TEXT NOT NULL,
+            gate_source_digest TEXT NOT NULL,
+            exit_params_digest TEXT NOT NULL,
+            exit_source_digest TEXT NOT NULL,
+            payload_checksum TEXT NOT NULL
+        )
+    ''')
+    paper = SQLiteProxy(paper_conn)
+
+    def fake_cli(payload):
+        assert payload['mode'] == 'params'
+        ew = int(payload['rawTradingConfig']['exit']['swingMaxHoldSessions']) + 1
+        return {
+            'ok': True,
+            'meta': {
+                'gateParamsDigest': 'g' * 64,
+                'gateSourceDigest': 's' * 64,
+                'exitParamsDigest': 'e' * 64,
+                'exitSourceDigest': 'x' * 64,
+                'exitWindow': ew,
+                'exitParams': {'commission': 0.001425, 'tax': 0.003},
+            },
+        }
+
+    # Missing row -> booking_time_kv, derives exit_window dynamically from CLI meta (NOT hardcoded 11).
+    fallback = load_pit_execution_params(
+        paper, '2026-12-10',
+        raw_trading_config={'exit': {'swingMaxHoldSessions': 7}},
+        cli_runner=fake_cli,
+    )
+    assert fallback['params_source'] == 'booking_time_kv'
+    assert fallback['exit_window'] == 8
+
+    # Present row with matching digests -> worker_daily_snapshot.
+    paper_conn.execute(
+        'INSERT INTO paper_execution_params_daily_v1 VALUES (?,?,?,?,?,?,?,?)',
+        ('2026-12-11', json.dumps({'exit': {'swingMaxHoldSessions': 10}}), None,
+         'g' * 64, 's' * 64, 'e' * 64, 'x' * 64, 'p' * 64),
+    )
+    snap = load_pit_execution_params(
+        paper, '2026-12-11',
+        raw_trading_config={'exit': {'swingMaxHoldSessions': 5}},
+        cli_runner=fake_cli,
+    )
+    assert snap['params_source'] == 'worker_daily_snapshot'
+    assert snap['exit_window'] == 11
+
+    # Digest mismatch -> fail closed!
+    paper_conn.execute(
+        'INSERT INTO paper_execution_params_daily_v1 VALUES (?,?,?,?,?,?,?,?)',
+        ('2026-12-12', json.dumps({'exit': {'swingMaxHoldSessions': 10}}), None,
+         'bad' + '0' * 61, 's' * 64, 'e' * 64, 'x' * 64, 'p' * 64),
+    )
+    with pytest.raises(ValueError, match='opb_exec_pit_params_digest_mismatch'):
+        load_pit_execution_params(
+            paper, '2026-12-12',
+            raw_trading_config={'exit': {'swingMaxHoldSessions': 10}},
+            cli_runner=fake_cli,
+        )
+
+
+# ===========================================================================
+# 5. Quota Safety Buffer, 600 Symbol-Session Cap, GCS Cache, 3-Night Retry
+# ===========================================================================
+
+def test_fetch_bars_cached_quota_buffer_cap_and_gcs_hit():
+    bucket = FakeBucket()
+    calls = []
+
+    def fake_fetch(syms, start, end):
+        calls.append((list(syms), start, end))
+        return ({s: [{'ts': f'{start} 09:01:00', 'open': 100, 'high': 101, 'low': 99, 'close': 100.5, 'volume': 10}]
+                 for s in syms}, len(syms) * 14_200)
+
+    # 1) Low quota -> stops BEFORE fetching!
+    low_usage = lambda: {'remaining_bytes': RESEARCH_QUOTA_SAFETY_BUFFER_BYTES + 1000}
+    counter = {'count': 0, 'research_bytes': 0}
+    with pytest.raises(ExecQuotaExceeded, match='opb_exec_research_quota_low'):
+        fetch_bars_cached(
+            [('2330', '2026-12-16'), ('2412', '2026-12-16')],
+            bucket=bucket, research_fetch=fake_fetch, usage_fetch=low_usage, session_counter=counter,
+        )
+    assert calls == []
+    assert counter == {'count': 0, 'research_bytes': 0}
+
+    # 2) Healthy quota -> fetches, caches to GCS, updates research_bytes.
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+    bars, d1 = fetch_bars_cached(
+        [('2330', '2026-12-16'), ('2412', '2026-12-16')],
+        bucket=bucket, research_fetch=fake_fetch, usage_fetch=ok_usage, session_counter=counter,
+    )
+    assert len(calls) == 1
+    assert counter['count'] == 2
+    assert counter['research_bytes'] == 28_400
+    assert f'{GCS_BARS_PREFIX}/2026-12-16/2330.json' in bucket.store
+
+    # 3) Second call hits GCS cache -> zero research calls, identical digest!
+    bars2, d2 = fetch_bars_cached(
+        [('2330', '2026-12-16'), ('2412', '2026-12-16')],
+        bucket=bucket, research_fetch=fake_fetch, usage_fetch=low_usage, session_counter=counter,
+    )
+    assert len(calls) == 1
+    assert d1 == d2
+    assert bars2 == bars
+
+    # 4) Exceeding MAX_SYMBOL_SESSIONS_PER_EXECUTION (600) -> stops BEFORE fetching!
+    counter_near_cap = {'count': MAX_SYMBOL_SESSIONS_PER_EXECUTION - 1, 'research_bytes': 0}
+    with pytest.raises(ExecQuotaExceeded, match='opb_exec_symbol_session_cap'):
+        fetch_bars_cached(
+            [('2317', '2026-12-17'), ('2454', '2026-12-17')],
+            bucket=bucket, research_fetch=fake_fetch, usage_fetch=ok_usage, session_counter=counter_near_cap,
+        )
+    assert len(calls) == 1
+
+
+def test_backfill_budget_v3_and_three_night_retry_terminal_booking(monkeypatch):
+    """SPEC §3.3, §4.3, §5.3: BACKFILL_DATES_PER_RUN_V3==8, research_bytes in receipt,
+    and 3-night retry books terminal exec_unavailable for challenger or verdict for base."""
+    assert BACKFILL_DATES_PER_RUN == 10
+    assert BACKFILL_DATES_PER_RUN_V3 == 8
+    assert EXEC_RETRY_MAX_NIGHTS == 3
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'challenger', 'risk_aversion': 3.5}])
+    ctx = context_identity(policy, policy['artifact']['l3_identity'])
+    arms_list = [(a['id'], a['definition_digest']) for a in arm_policies(
+        policy, {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+                 'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+    )]
+    base_d = dict(arms_list)['base']
+    chal_d = dict(arms_list)['challenger']
+
+    # Setup in-memory learning, paper, market DBs.
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('''
+        CREATE TABLE canonical_market_daily (
+            stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL
+        )
+    ''')
+    for sym, px in [('0050', 195.0), ('2330', 1000.0), ('2412', 120.0)]:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-01','finlab.price',?,?,?,?)", (sym, px, px, px, px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-02','finlab.price',?,?,?,?)", (sym, px, px * 1.02, px, px * 1.02))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.execute('CREATE TABLE l4_portfolio_plans_v1 (account_id INT, signal_date TEXT, activated INT, plan_id TEXT, allocation_snapshot_id TEXT, created_at TEXT, payload_json TEXT)')
+    paper_conn.execute('CREATE TABLE paper_orders (account_id INT, side TEXT, created_at TEXT, symbol TEXT, shares INT, price REAL, note TEXT)')
+    paper_conn.execute("INSERT INTO l4_portfolio_plans_v1 VALUES (1,'2026-12-01',1,'p1','s1','2026-12-01T16:00:00Z','{}')")
+    paper = SQLiteProxy(paper_conn)
+
+    # Stub _solve_arms so replay_day_exec_v3 focuses cleanly on execution + retry semantics.
+    import services.l4_opb_arm_replay as arm_replay_mod
+    fake_solved = {
+        'snapshot_id': 's1', 'plan_id': 'p1', 'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0, 'row_kind': ROW_LIVE, 'consistency': 'verified', 'solve_failed': {},
+        'targets': {
+            base_d: {'weights': {'2330': 0.45}, 'current': {}, 'replay_plan_id': 'rp-base',
+                     'effective_digest': '1' * 64, 'inert': False},
+            chal_d: {'weights': {'2412': 0.45}, 'current': {}, 'replay_plan_id': 'rp-chal',
+                     'effective_digest': '2' * 64, 'inert': False},
+        },
+        'plans': {
+            base_d: {'signal_date': '2026-12-01', 'weights': {'2330': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+            chal_d: {'signal_date': '2026-12-01', 'weights': {'2412': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+        },
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    def cli_chal_fails(payload):
+        meta = {'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+                'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+                'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003}}
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        if payload['mode'] == 'entry':
+            res = {}
+            for tgt in payload['targets']:
+                sym = tgt['symbol']
+                if sym == '2412':
+                    res[sym] = {'symbol': sym, 'status': 'execution_unknown', 'filled': False}
+                else:
+                    res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
+                                'fillMinute': '09:10', 'fillPrice': 1000.0, 'reason': 'second_breakout',
+                                'flatOpenMinutes': 0}
+            return {'ok': True, 'meta': meta, 'results': res}
+        return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+
+    fake_fetch = lambda syms, s, e: ({sym: [{'ts': f'{s} 09:01:00', 'open': 100, 'high': 101, 'low': 99, 'close': 100, 'volume': 1}] for sym in syms}, len(syms) * 1000)
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+
+    # Night 1 & Night 2 via attach_daily_replay: challenger fails -> retry queued, NOT booked terminal yet.
+    cfg = {'l4Distribution': policy}
+    r1 = attach_daily_replay(cfg, '2026-12-03', clients={'paper': paper, 'learning': learning, 'market': market},
+                             research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_chal_fails)
+    assert r1['status'] == 'failed'
+    assert r1['research_bytes'] > 0
+    assert learning.query('SELECT * FROM l4_opb_arm_replay_v3') == []
+    assert learning.query('SELECT attempts FROM l4_opb_arm_replay_retry_v1')[0]['attempts'] == 1
+
+    r2 = attach_daily_replay(cfg, '2026-12-03', clients={'paper': paper, 'learning': learning, 'market': market},
+                             research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_chal_fails)
+    assert r2['status'] == 'failed'
+    assert learning.query('SELECT * FROM l4_opb_arm_replay_v3') == []
+    assert learning.query('SELECT attempts FROM l4_opb_arm_replay_retry_v1')[0]['attempts'] == 2
+
+    # Night 3: challenger books terminal exec_unavailable, base books complete!
+    r3 = attach_daily_replay(cfg, '2026-12-03', clients={'paper': paper, 'learning': learning, 'market': market},
+                             research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_chal_fails)
+    assert r3['status'] == 'ok'
+    rows = {r['arm_id']: r for r in learning.query('SELECT arm_id,status,delta,exec_identical FROM l4_opb_arm_replay_v3')}
+    assert rows['base']['status'] == 'complete'
+    assert rows['challenger']['status'] == STATUS_EXEC_UNAVAILABLE
+    assert rows['challenger']['delta'] == 0.0
+
+    # Now verify Night 3 when BASE fails -> terminal verdict not_applicable:exec_unavailable!
+    learning2 = _make_learning_db()
+    learning2.batch_execute([(
+        'INSERT INTO l4_opb_arm_replay_retry_v1 VALUES (?,?,?,?,?,?)',
+        [ctx, '2026-12-01', 'failed', '{}', 2, '2026-12-02T00:00:00+00:00'],
+    )])
+
+    def cli_base_fails(payload):
+        meta = {'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+                'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+                'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003}}
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        return {'ok': True, 'meta': meta, 'results': {t['symbol']: {'symbol': t['symbol'], 'status': 'execution_unknown', 'filled': False} for t in payload['targets']}}
+
+    res_base = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-03',
+        paper=paper, learning=learning2, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_base_fails,
+    )
+    assert res_base['status'] == 'not_applicable'
+    assert res_base['reason'] == 'exec_unavailable'
+    verdicts = learning2.query('SELECT status,reason FROM l4_opb_arm_replay_verdicts_v1')
+    assert verdicts == [{'status': 'not_applicable', 'reason': 'exec_unavailable'}]
+
+
+# ===========================================================================
+# 6. Own-Book Tranche Re-Solve (M11) & Seal Parity (SPEC §6.2)
+# ===========================================================================
+
+def test_own_book_resolve_handles_arm_unique_and_missing_history_m11():
+    """M11: Own-book tranche re-solve passes tranche holdings (not prod holdings) to run(),
+    and gracefully reserves arm-unique holdings that dropped out of return_history."""
+    captured = {}
+
+    def fake_run(recs, pol, *, return_history, forced_arm):
+        captured['holdings'] = deepcopy(pol['runtime']['account']['holdings'])
+        captured['available_cash'] = pol['runtime']['account']['available_cash']
+        captured['risk_limits'] = deepcopy(pol['runtime']['account']['risk_limits'])
+        captured['forced_arm'] = forced_arm
+        return [{'_l4_portfolio_plan': {
+            'plan_id': 'resolved-plan',
+            'weights': {h['symbol']: h['market_value'] / pol['runtime']['account']['nav'] for h in captured['holdings']},
+            'targets': {h['symbol']: {'expected_return_gross': 0.01} for h in captured['holdings']},
+            'sealed_execution': {'exit_rules': {}},
+        }}]
+
+    policy = _exec_policy()
+    snapshot_content = {
+        'inputs': {
+            'recommendations': [{'symbol': '2330'}, {'symbol': '4958'}],
+            'return_history': {
+                '2330': [0.01] * 60,
+                '4958': [0.01] * 60,
+                # '9999' intentionally absent (arm-unique holding dropped out of pool)
+            },
+            'alpha_policy': {
+                'l4Distribution': {
+                    'runtime': {
+                        'signal_date': '2026-12-16',
+                        'l3_identity': policy['artifact']['l3_identity'],
+                        'account': {
+                            'nav': 1_000_000.0,
+                            'available_cash': 800_000.0,
+                            'holdings': [{'symbol': '2330', 'shares': 200, 'price': 1000.0, 'market_value': 200_000.0}],
+                            'risk_limits': {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5, 'buys_halted': False},
+                            'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    plan = resolve_tranche_next_plan(
+        snapshot_content=snapshot_content,
+        live_policy=policy,
+        arm_id='ra_3p5',
+        tranche_holdings={
+            '4958': {'shares': 500, 'price': 100.0, 'market_value': 50_000.0},
+            '9999': {'shares': 1000, 'price': 100.0, 'market_value': 100_000.0},
+        },
+        tranche_nav=1_000_000.0,
+        run=fake_run,
+    )
+    assert captured['forced_arm'] == 'ra_3p5'
+    # Own-book replaced prod holding '2330' with arm-unique '4958'!
+    assert [h['symbol'] for h in captured['holdings']] == ['4958']
+    # '9999' (absent from return_history) had its 100k cash & 1 slot & 0.10 exposure reserved cleanly!
+    assert captured['available_cash'] == pytest.approx(850_000.0)
+    assert captured['risk_limits']['exposure_cap'] == pytest.approx(0.35)
+    assert captured['risk_limits']['max_positions'] == 4
+    # '9999' is absent from plan['targets'] -> TS swingDecayEvidence returns ehat_target_missing (skip).
+    assert '9999' not in plan['targets']
+
+
+@pytest.mark.skipif(
+    not (SCRATCH_CACHE.is_dir() and SCRATCH_EXIT_RULES.is_file()),
+    reason='Local frozen snapshots from m1c scratch not present',
+)
+def test_seal_parity_2_of_2_post_1212_and_documented_pre_1212_diffs(monkeypatch):
+    """SPEC §6.2: Re-running l4_distribution_runtime.run on 2026-12-15 & 2026-12-16
+    reproduces prod sealed exit_rules 2/2 EQUAL; pre-12/12 diffs are documented upgrade diffs (49dc95403)."""
+    import os
+    prior_bucket = os.environ.get('GCS_BUCKET_NAME')
+    tools_dir = str(REPO_ROOT / 'tools')
+    monkeypatch.syspath_prepend(tools_dir)
+    try:
+        import opb_v3_offline_replay as R
+    finally:
+        if prior_bucket is None:
+            os.environ.pop('GCS_BUCKET_NAME', None)
+        else:
+            os.environ['GCS_BUCKET_NAME'] = prior_bucket
+    from services.l4_distribution_runtime import run
+
+    recs = {r['signal_date']: r for r in R.load_records(str(SCRATCH_CACHE))}
+    refs = R.reference_policies(list(recs.values()))
+    prod_raw = json.loads(SCRATCH_EXIT_RULES.read_text(encoding='utf-8'))[0]['results']
+    prod = {x['signal_date']: json.loads(x['er'] or '{}') for x in prod_raw}
+
+    def _project_rules(rules: dict) -> dict:
+        return {
+            sym: {
+                'mode': rule.get('mode'),
+                'reason': rule.get('reason'),
+                'forced_weight': rule.get('forced_weight'),
+                'credits': [c['symbol'] for c in (rule.get('credits') or [])],
+            }
+            for sym, rule in (rules or {}).items()
+        }
+
+    # Post-12/12 (current seal code 49dc95403): MUST be 2/2 EQUAL!
+    for day in ('2026-12-15', '2026-12-16'):
+        rec = recs[day]
+        key = json.dumps(rec['inputs']['l4Distribution']['runtime']['l3_identity'], sort_keys=True)
+        policy, _, _ = R.emulated_policy(refs[key], rec['inputs']['l4Distribution']['runtime'], {'id': 'base'})
+        out = run(deepcopy(rec['inputs']['recommendations']), policy, return_history=rec['inputs']['return_history'])
+        se = out[0]['_l4_portfolio_plan'].get('sealed_execution') or {}
+        assert _project_rules(se.get('exit_rules') or {}) == _project_rules(prod[day]), f'Seal parity failed on {day}'
+
+    # Pre-12/12: explicitly document expected diffs from commit 49dc95403 (cash_or_risk_preferred -> per-name reasons).
+    for day in ('2026-12-03', '2026-12-04', '2026-12-08', '2026-12-09'):
+        rec = recs[day]
+        key = json.dumps(rec['inputs']['l4Distribution']['runtime']['l3_identity'], sort_keys=True)
+        policy, _, _ = R.emulated_policy(refs[key], rec['inputs']['l4Distribution']['runtime'], {'id': 'base'})
+        out = run(deepcopy(rec['inputs']['recommendations']), policy, return_history=rec['inputs']['return_history'])
+        se = out[0]['_l4_portfolio_plan'].get('sealed_execution') or {}
+        mine = _project_rules(se.get('exit_rules') or {})
+        theirs = _project_rules(prod[day])
+        assert mine != theirs
+        assert all(v['reason'] == 'cash_or_risk_preferred' for v in theirs.values())
+
+    # M11 real snapshot check on 2026-12-16 with arm-unique holding 4958:
+    rec16 = deepcopy(recs['2026-12-16'])
+    rt16 = rec16['inputs']['l4Distribution']['runtime']
+    key16 = json.dumps(rt16['l3_identity'], sort_keys=True)
+    ref16 = refs[key16]
+    pol16_base, _, _ = R.emulated_policy(ref16, rt16, {'id': 'ra_3p5', 'constraints': {'risk_aversion': 3.5}})
+    px_4958 = next(float(r['current_price']) for r in rec16['inputs']['recommendations']
+                   if str(r.get('symbol') or r.get('stock_id')) == '4958')
+    nav16 = float(rt16['account']['nav'])
+    prod_holdings = {str(h['symbol']): {'shares': float(h['shares']), 'price': float(h['price']),
+                                        'market_value': float(h['market_value'])}
+                     for h in rt16['account']['holdings']}
+    own_holdings = dict(prod_holdings)
+    q4958 = int(0.0346 * nav16 / px_4958)
+    own_holdings['4958'] = {'shares': q4958, 'price': px_4958, 'market_value': q4958 * px_4958}
+
+    # Build a v3 policy wrapper matching resolve_tranche_next_plan's live_policy contract.
+    live16 = deepcopy(pol16_base)
+    live16.pop('runtime', None)
+    live16['opb']['arms'] = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    from services.l4_distribution_runtime import distribution_policy_identity
+    live16['opb']['approved_policy_identity'] = distribution_policy_identity(live16, rt16['l3_identity'])
+
+    snap16_content = {
+        'inputs': {
+            'recommendations': rec16['inputs']['recommendations'],
+            'return_history': rec16['inputs']['return_history'],
+            'alpha_policy': {'l4Distribution': rec16['inputs']['l4Distribution']},
+        }
+    }
+    plan_prod = resolve_tranche_next_plan(
+        snapshot_content=snap16_content, live_policy=live16, arm_id='ra_3p5',
+        tranche_holdings=prod_holdings, tranche_nav=nav16,
+    )
+    plan_own = resolve_tranche_next_plan(
+        snapshot_content=snap16_content, live_policy=live16, arm_id='ra_3p5',
+        tranche_holdings=own_holdings, tranche_nav=nav16,
+    )
+    assert plan_own['targets']['4958']['current_weight'] > 0
+    assert plan_prod['targets']['4958']['current_weight'] == 0
+    assert plan_own['weights'] != plan_prod['weights']
+
+
+# ===========================================================================
+# 7. E7 Prod Events, Warm Start v3 Table Switch, Allocator Source Identity
+# ===========================================================================
+
+def test_load_portfolio_risk_events_and_warm_start_v3_and_source_identity():
+    # Allocator source identity includes l4_opb_exec_replay.py.
+    assert 'l4_opb_exec_replay.py' in allocator_runtime_source_identity()
+
+    # E7 PortfolioRisk event parsing.
+    p_conn = sqlite3.connect(':memory:')
+    p_conn.executescript('''
+        CREATE TABLE paper_orders (
+            account_id INTEGER, side TEXT, created_at TEXT, symbol TEXT, shares INTEGER, price REAL, note TEXT
+        );
+        CREATE INDEX idx_paper_orders_account_side_created ON paper_orders(account_id, side, created_at DESC);
+    ''')
+    p_conn.execute(
+        "INSERT INTO paper_orders VALUES (1,'sell','2026-12-09 01:20:15','2330',100,1000.0,?)",
+        (json.dumps({'reason': '[PortfolioRisk] market_risk_red', 'targetExposure': 0.20}),),
+    )
+    p_conn.execute(
+        "INSERT INTO paper_orders VALUES (1,'sell','2026-12-09 01:02:00','2412',347,164.5,?)",
+        (json.dumps({'reason': '[intraday] [L4Target] plan=abc'}),),
+    )
+    events = load_portfolio_risk_events(SQLiteProxy(p_conn), '2026-12-09')
+    assert len(events) == 1
+    assert events[0]['minute'] == '09:20'
+    assert events[0]['targetExposure'] == pytest.approx(0.20)
+    assert '[PortfolioRisk]' in events[0]['reason']
+
+    # Warm start hold_status respects PIT horizon=11 (not hardcoded 5).
+    m_conn = sqlite3.connect(':memory:')
+    m_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT)')
+    for d in range(2, 13):
+        m_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050', ?, 'finlab.price')", (f'2026-11-{d:02d}',))
+    m_proxy = SQLiteProxy(m_conn)
+    pol = _exec_policy()
+    # 11 sessions (Nov 2..Nov 12): business_date=Nov 13 closes the 11-session hold; Nov 10 does not.
+    assert hold_status(m_proxy.query, pol, '2026-11-01', '2026-11-13', horizon=11) is None
+    assert hold_status(m_proxy.query, pol, '2026-11-01', '2026-11-10', horizon=11) == {
+        'status': 'skipped', 'reason': 'hold_not_closed_before_cutover'
+    }
+
+    # auto_warm_start reads l4_opb_arm_replay_v3 and verifies COUNT(*) == MAX(exit_window).
+    learning = _make_learning_db()
+    pol['opb']['cutover_warm_start'] = {'enabled': True, 'max_observations': 1}
+    ctx = context_identity(pol, pol['artifact']['l3_identity'])
+    arms = arm_policies(pol, {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+                              'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425})
+    for a in arms:
+        for off in range(1, 4):
+            _insert_v3(learning, [_sample_v3_row(
+                ctx=ctx, signal_date='2026-11-01', known_date=f'2026-11-{off + 1:02d}',
+                arm_digest=a['definition_digest'], arm_id=a['id'],
+                offset=off, exit_window=3, row_kind=ROW_CUTOVER_WARM_START,
+            )])
+    p_conn.execute(
+        'CREATE TABLE l4_portfolio_plans_v1 '
+        '(plan_id TEXT, account_id INT, signal_date TEXT, activated INT, allocation_snapshot_id TEXT, payload_json TEXT, created_at TEXT)'
+    )
+    p_conn.execute(
+        "INSERT INTO l4_portfolio_plans_v1 VALUES ('p1',1,'2026-11-01',1,'s1',?,'2026-11-01 23:00:00')",
+        (json.dumps({'l3_identity': {'artifact_id': 'old'}}),),
+    )
+    p_conn.execute(
+        "INSERT INTO l4_portfolio_plans_v1 VALUES ('p2',1,'2026-12-01',1,'s2',?,'2026-12-01 23:00:00')",
+        (json.dumps({'l3_identity': pol['artifact']['l3_identity']}),),
+    )
+    warm_res = auto_warm_start(
+        {'l4Distribution': pol, 'exit': {'swingMaxHoldSessions': 2}},
+        '2026-12-01',
+        clients={'paper': SQLiteProxy(p_conn), 'learning': learning, 'market': m_proxy},
+    )
+    assert warm_res['status'] == 'ok'
+    assert warm_res['booked_days'] == 1
+
+
+# ===========================================================================
+# 8. Local SQLite EXPLAIN QUERY PLAN (SPEC §6.4 — ZERO SCAN)
+# ===========================================================================
+
+def test_sqlite_explain_query_plan_zero_scan():
+    """SPEC §6.4: Every v3 ledger, context, warm-start, PIT params, and E7 query uses SEARCH (zero SCAN)."""
+    conn = sqlite3.connect(':memory:')
+    conn.executescript(MIGRATION_V3.read_text(encoding='utf-8'))
+    conn.executescript(PAPER_SCHEMA.read_text(encoding='utf-8'))
+    # Ensure paper_execution_params_daily_v1 exists even before TS migration is merged into paper.sql.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS paper_execution_params_daily_v1 (
+            trade_date TEXT PRIMARY KEY,
+            raw_config_json TEXT NOT NULL,
+            risk_params_json TEXT,
+            gate_params_digest TEXT NOT NULL,
+            gate_source_digest TEXT NOT NULL,
+            exit_params_digest TEXT NOT NULL,
+            exit_source_digest TEXT NOT NULL,
+            payload_checksum TEXT NOT NULL
+        )
+    ''')
+
+    queries = [
+        (
+            'v3_write_read',
+            'SELECT arm_digest,session_offset,payload_checksum FROM l4_opb_arm_replay_v3 '
+            'WHERE context_identity=? AND signal_date=?',
+            ['a' * 64, '2026-12-16'],
+        ),
+        (
+            'plan_context_read',
+            'SELECT context_identity,signal_date,arm_digest,session_offset,exit_window,exec_identical '
+            'FROM l4_opb_arm_replay_v3 WHERE context_identity=? AND known_date<=? '
+            'ORDER BY known_date DESC,signal_date DESC,arm_digest,session_offset LIMIT ?',
+            ['a' * 64, '2026-12-17', 5000],
+        ),
+        (
+            'warm_start_count',
+            'SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n,MAX(exit_window) AS ew '
+            'FROM l4_opb_arm_replay_v3 WHERE context_identity=? AND signal_date>=? AND signal_date<=? '
+            'GROUP BY signal_date,row_kind,arm_digest',
+            ['a' * 64, '2026-11-01', '2026-12-01'],
+        ),
+        (
+            'e7_prod_orders_read',
+            "SELECT created_at, symbol, shares, price, note FROM paper_orders "
+            "WHERE account_id=1 AND side='sell' AND created_at>=? AND created_at<? ORDER BY created_at",
+            ['2026-12-09', '2026-12-10'],
+        ),
+        (
+            'pit_params_pk_read',
+            'SELECT raw_config_json,risk_params_json,gate_params_digest,exit_params_digest '
+            'FROM paper_execution_params_daily_v1 WHERE trade_date=?',
+            ['2026-12-16'],
+        ),
+    ]
+
+    for label, sql, params in queries:
+        plan_rows = [row[3] for row in conn.execute(f'EXPLAIN QUERY PLAN {sql}', params).fetchall()]
+        joined = ' | '.join(plan_rows)
+        print(f'[EXPLAIN {label}] {joined}')
+        assert any('SEARCH' in line for line in plan_rows), f'{label} missing SEARCH: {joined}'
+        assert not any(line.startswith('SCAN') or ' SCAN ' in line for line in plan_rows), f'{label} has SCAN: {joined}'
+
+
+def test_self_check_prod_execution_and_explain():
+    """SPEC §6.2: nightly self-check compares chosen arm entries/exits vs prod paper_orders & events (SEARCH only)."""
+    from services.l4_opb_exec_replay import self_check_prod_execution
+
+    conn = sqlite3.connect(':memory:')
+    conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+
+    for label, sql, params in [
+        (
+            'self_check_orders_buy',
+            "SELECT symbol, shares, price, created_at, note FROM paper_orders "
+            "WHERE account_id=1 AND side='buy' AND created_at>=? AND created_at<=? ORDER BY created_at",
+            ['2026-12-17 00:00:00', '2026-12-17 23:59:59'],
+        ),
+        (
+            'self_check_events',
+            "SELECT symbol, side, status, reason FROM paper_execution_events "
+            "WHERE account_id=1 AND event_type='intraday_technical_decision' AND trade_date=?",
+            ['2026-12-17'],
+        ),
+    ]:
+        plan_rows = [row[3] for row in conn.execute(f'EXPLAIN QUERY PLAN {sql}', params).fetchall()]
+        joined = ' | '.join(plan_rows)
+        assert any('SEARCH' in line for line in plan_rows), f'{label} missing SEARCH: {joined}'
+        assert not any(line.startswith('SCAN') or ' SCAN ' in line for line in plan_rows), f'{label} has SCAN: {joined}'
+
+    class FakePaper:
+        def __init__(self, buys, sells, events):
+            self._buys, self._sells, self._events = buys, sells, events
+
+        def query(self, sql, params):
+            if "side='buy'" in sql:
+                return self._buys
+            if "side='sell'" in sql:
+                return self._sells
+            if 'paper_execution_events' in sql:
+                return self._events
+            return []
+
+    rec = {
+        'row_kind': ROW_LIVE,
+        'status': 'complete',
+        'known_date': '2026-12-17',
+        'session_offset': 1,
+        'weights_json': json.dumps({'2376': 0.2}),
+        'current_json': json.dumps({'9958': 0.1}),
+        'execution_json': json.dumps({
+            'entries': {'2376': {'dw': 0.2, 'filled': True, 'fill_price': 230.0}},
+            'exits': [{'symbol': '9958', 'minute': '09:00', 'shares': 1000, 'price': 59.9, 'reason': 'l4_unconditional'}],
+        }),
+    }
+    matched = self_check_prod_execution(
+        FakePaper(
+            buys=[{'symbol': '2376', 'shares': 500, 'price': 230.0, 'created_at': '2026-12-17 09:25:00', 'note': json.dumps({'l4_plan_id': 'p1'})}],
+            sells=[{'symbol': '9958', 'shares': 1000, 'price': 59.8, 'created_at': '2026-12-17 09:02:00', 'note': '{}'}],
+            events=[{'symbol': '2376', 'side': 'buy', 'status': 'pass', 'reason': 'second_breakout'}],
+        ),
+        plan_id='p1', chosen_arm_id='base', chosen_records=[rec],
+    )
+    assert matched['mismatches'] == 0 and matched['checked_sessions'] == 1
+
+    mismatched = self_check_prod_execution(
+        FakePaper(buys=[], sells=[], events=[{'symbol': '2376', 'side': 'buy', 'status': 'wait', 'reason': 'waiting'}]),
+        plan_id='p1', chosen_arm_id='base', chosen_records=[rec],
+    )
+    assert mismatched['mismatches'] == 2
+    assert {d['kind'] for d in mismatched['details']} == {'entry', 'exit'}
+
+
+def test_real_node_cli_params_entry_exit_roundtrip():
+    """End-to-end Python -> real compiled Node CLI (opbExecutionReplayCli.js) contract test."""
+    import os
+    from services.l4_opb_exec_replay import invoke_exec_cli
+
+    cli_env = os.environ.get('OPB_EXEC_REPLAY_CLI')
+    cli_path = Path(cli_env) if cli_env else Path('/app/worker-dist/src/lib/opbExecutionReplayCli.js')
+    if not cli_path.exists():
+        pytest.skip(f'compiled CLI not present at {cli_path}')
+
+    raw_cfg = {
+        'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
+        'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+        'l4Distribution': {'operating_mode': 'r33_roster_isotonic_v1'},
+        'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+    }
+    resp = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg}, cli_path=cli_path)
+    assert resp['ok'] is True
+    assert resp['meta']['exitWindow'] == 11
+    assert len(resp['meta']['gateParamsDigest']) == 64
+    assert len(resp['meta']['exitParamsDigest']) == 64
+
+    # Dynamic H: swingMaxHoldSessions=7 -> exitWindow=8 (not hardcoded 11)
+    raw_cfg_7 = {**raw_cfg, 'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 7}}
+    resp7 = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg_7}, cli_path=cli_path)
+    assert resp7['meta']['exitWindow'] == 8
+
+    # Fail-closed on invalid exit config
+    bad_cfg = {**raw_cfg, 'exit': {'swingHardStopPct': 0.5, 'swingMaxHoldSessions': 10}}
+    with pytest.raises(RuntimeError):
+        invoke_exec_cli({'mode': 'params', 'rawTradingConfig': bad_cfg}, cli_path=cli_path)
+

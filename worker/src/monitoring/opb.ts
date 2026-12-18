@@ -8,6 +8,7 @@
  *   dates. effective_groups and arm_count are served per date for the 1 − groups ÷ arms reading.
  * - reward receipts: receipts with known_date in the window, and how many are complete (learnable); account receipts
  *   are audit-only for v2/v3 — v2 learns from l4_opb_arm_replay_v1 and v3 learns from l4_opb_arm_replay_v2. */
+import { L4_OPB_V3_REWARD_EXEC_AWARE } from '../lib/l4PolicySchema'
 import { addDays, twDate, type MonitoringEnv } from './env'
 import { PAPER_ACCOUNT_ID } from './paperNav'
 
@@ -17,6 +18,7 @@ const PLANS_SQL = `SELECT plan_id, signal_date, activated, created_at,
        json_array_length(payload_json, '$.opb.effective_groups') AS effective_groups,
        json_extract(payload_json, '$.opb.context_identity') AS context_identity,
        json_extract(payload_json, '$.opb.schema_version') AS schema_version,
+       json_extract(payload_json, '$.opb.reward') AS reward,
        payload_json -> '$.opb.arm_statistics' AS arm_statistics_json
   FROM l4_portfolio_plans_v1 WHERE account_id = ? AND signal_date >= ?`
 // known_date has no index (WHERE known_date >= ? is a SCAN): read the rowid tail instead. One receipt per trading
@@ -48,19 +50,27 @@ export const REPLAY_V2_LATEST_CONTEXT_SQL = `SELECT r.signal_date, r.session_off
  )
    AND r.signal_date >= ?
  ORDER BY r.signal_date, r.arm_digest, r.session_offset`
+export const REPLAY_V3_SQL = `SELECT signal_date, session_offset, known_date, arm_id, row_kind, status, arm_piece, base_piece, market_piece, delta,
+       arm_exec_exposure, base_exec_exposure, exit_window, exec_identical
+  FROM l4_opb_arm_replay_v3 WHERE context_identity = ? AND signal_date >= ?`
 const LEDGER_SQL = `SELECT arm_id, context_hash, samples, reward_sum, reward_mean, last_reward_at, updated_at
   FROM meta_reward_ledger WHERE policy_id = 'LinUCB'`
 
-export function replayTableForSchema(schemaVersion: string | null | undefined): 'v1' | 'v2' {
+export function replayTableForSchema(
+  schemaVersion: string | null | undefined,
+  reward?: string | null,
+): 'v1' | 'v2' | 'v3' {
   if (!schemaVersion) return 'v1'
   const match = /^l4-opb-selection-arms-v(\d+)$/.exec(schemaVersion)
-  if (match && Number(match[1]) >= 3) return 'v2'
+  if (match && Number(match[1]) >= 3) {
+    return reward === L4_OPB_V3_REWARD_EXEC_AWARE ? 'v3' : 'v2'
+  }
   return 'v1'
 }
 
 type PlanRow = { plan_id: string; signal_date: string; activated: number; created_at: string; enabled: number | null
   arm_id: string | null; status: string | null; arm_inert: number | null; effective_groups: number | null
-  context_identity: string | null; schema_version: string | null; arm_statistics_json: string | null }
+  context_identity: string | null; schema_version: string | null; reward: string | null; arm_statistics_json: string | null }
 type ArmStatistics = Record<string, { samples?: number; effective_samples?: number; mean?: number | null; lower_bound?: number | null }>
 type LedgerRow = { arm_id: string; context_hash: string; samples: number; reward_sum: number; reward_mean: number | null
   last_reward_at: string | null; updated_at: string }
@@ -95,8 +105,8 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
   }
   const daily = [...byDate.values()].sort((a, b) => a.signal_date.localeCompare(b.signal_date))
   const latest = daily.at(-1)
-  const replayTable = replayTableForSchema(latest?.schema_version)
-  const replaySql = replayTable === 'v2' ? REPLAY_V2_SQL : REPLAY_V1_SQL
+  const replayTable = replayTableForSchema(latest?.schema_version, latest?.reward)
+  const replaySql = replayTable === 'v3' ? REPLAY_V3_SQL : replayTable === 'v2' ? REPLAY_V2_SQL : REPLAY_V1_SQL
   const replay = latest?.context_identity
     ? (await env.LEARNING_DB.prepare(replaySql).bind(latest.context_identity, since).all<Record<string, unknown>>()).results ?? []
     : []
@@ -148,7 +158,7 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
     definitions: {
       arm_share: 'signal dates on the arm / signal dates with a plan',
       clip_rate: 'signal dates with $.opb.arm_inert = 1 / signal dates with a plan',
-      reward_receipts: 'account receipts with known_date in the window (audit only for v2/v3; complete = learnable); v2 learns from l4_opb_arm_replay_v1 and v3 learns from l4_opb_arm_replay_v2 (see replay_table)',
+      reward_receipts: 'account receipts with known_date in the window (audit only for v2/v3; complete = learnable); v2 learns from l4_opb_arm_replay_v1, v3 learns from l4_opb_arm_replay_v2, and v3 execution-aware learns from l4_opb_arm_replay_v3 (see replay_table)',
       replay_signal_days_current_context: 'distinct signal_date count in the replay ledger for the current context across all row_kind and status values (ledger coverage only, not admitted selection samples; track selection evidence via latest_arm_samples_total and replay_complete_signal_days_current_context)',
     },
     summary: {

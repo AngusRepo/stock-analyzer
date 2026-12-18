@@ -1996,6 +1996,64 @@ export async function recheckL4RotationBeforeSell(
   return { proceed: true, notAfterMs: recheckGate.validUntilMs }
 }
 
+export interface L4ExitSharesGate {
+  satisfied: boolean
+  coverage: number
+  validUntilMs?: number
+}
+
+export interface L4ExitSharesResult {
+  requested: number
+  reduce: number
+  forced: number
+  decision: ExitDecision | null
+}
+
+/** Pure L4 target exit share computation shared by prod evaluateL4ExitDecision and OPB execution replay. */
+export function l4ExitShares(input: {
+  plan: L4PortfolioPlan
+  symbol: string
+  shares: number
+  originalShares: number
+  price: number
+  nav: number
+  minTradeValue: number
+  gate: L4ExitSharesGate
+}): L4ExitSharesResult {
+  const targetInput = {
+    plan: input.plan,
+    symbol: input.symbol,
+    shares: input.shares,
+    originalShares: input.originalShares,
+    price: input.price,
+    nav: input.nav,
+    minTradeValue: input.minTradeValue,
+  }
+  const fullGate = input.gate.satisfied && input.gate.coverage >= 1 - 1e-9
+  const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
+  const exitRule = input.plan.sealed_execution?.exit_rules[input.symbol]
+  const reduce = fullGate
+    ? requested
+    : l4TargetExitShares({
+        ...targetInput,
+        rotationSatisfied: input.gate.satisfied,
+        rotationCoverage: input.gate.coverage,
+      })
+  const forced = exitRule?.release === 'proportional_v1'
+    ? l4TargetExitShares({ ...targetInput, rotationSatisfied: false, rotationCoverage: 0 })
+    : 0
+  const decision: ExitDecision | null = reduce <= 0
+    ? null
+    : {
+        action: reduce === input.shares ? 'full_sell' : 'partial_sell',
+        sellShares: reduce,
+        exitIntentKind: 'model_exit',
+        authorizationExpiresAtMs: input.gate.validUntilMs,
+        reason: `[L4Target] plan=${input.plan.plan_id};target=${input.plan.execution_review?.weights[input.symbol] ?? input.plan.weights[input.symbol]}`,
+      }
+  return { requested, reduce, forced, decision }
+}
+
 export async function evaluateL4ExitDecision(
   env: Bindings,
   args: {
@@ -2022,12 +2080,12 @@ export async function evaluateL4ExitDecision(
     return null
   }
   const { applicableL4Plan, l4CurrentNav } = args
-  const targetInput = {
+  const minTradeValue = args.cfg.position.minPositionValue ?? 30_000
+  const requested = l4TargetExitShares({
     plan: applicableL4Plan, symbol: args.symbol,
     shares: args.shares, originalShares: args.originalShares, price: args.currentPrice, nav: l4CurrentNav,
-    minTradeValue: args.cfg.position.minPositionValue ?? 30_000,
-  }
-  const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
+    minTradeValue, rotationSatisfied: true, rotationCoverage: 1,
+  })
   const exitRule = applicableL4Plan.sealed_execution?.exit_rules[args.symbol]
   const runGate = args.checkGate ?? checkL4RotationGate
   const forbiddenBuys = requested > 0 && exitRule
@@ -2043,10 +2101,16 @@ export async function evaluateL4ExitDecision(
         return { satisfied: false, coverage: 0, reason: 'readiness_unavailable', validUntilMs: undefined }
       })
     : { satisfied: true, coverage: 1, reason: 'legacy_unconditional', validUntilMs: undefined }
-  const reduceShares = l4TargetExitShares({ ...targetInput, rotationSatisfied: gate.satisfied, rotationCoverage: gate.coverage })
-  const forcedShares = exitRule?.release === 'proportional_v1'
-    ? l4TargetExitShares({ ...targetInput, rotationSatisfied: false, rotationCoverage: 0 })
-    : 0
+  const { reduce: reduceShares, forced: forcedShares, decision } = l4ExitShares({
+    plan: applicableL4Plan,
+    symbol: args.symbol,
+    shares: args.shares,
+    originalShares: args.originalShares,
+    price: args.currentPrice,
+    nav: l4CurrentNav,
+    minTradeValue,
+    gate,
+  })
   if (requested > 0 && exitRule && (!gate.satisfied || exitRule.mode === 'selected_ready_or_filled')) {
     const emitEvent = args.recordEvent ?? recordPaperExecutionEvent
     const bookTelemetry = summarizeRotationGateBookTelemetry('evidence' in gate ? gate.evidence : undefined)
@@ -2068,11 +2132,5 @@ export async function evaluateL4ExitDecision(
       },
     }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
   }
-  if (reduceShares <= 0) return null
-  return {
-    action: reduceShares === args.shares ? 'full_sell' : 'partial_sell',
-    sellShares: reduceShares, exitIntentKind: 'model_exit',
-    authorizationExpiresAtMs: gate.validUntilMs,
-    reason: `[L4Target] plan=${applicableL4Plan.plan_id};target=${applicableL4Plan.execution_review?.weights[args.symbol] ?? applicableL4Plan.weights[args.symbol]}`,
-  }
+  return decision
 }

@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import { applySwingDecay, assessSwingExit, closeSwingSession, swingDecayEvidence, swingDecayExitOpenMs, swingExitRules, SWING_DECAY_EXIT_POLICY,
-  type SwingDecayEvidence, type SwingExitRules } from './paperSwingPolicy'
+  type SwingDecayEvidence, type SwingExitRules, type SwingPositionState } from './paperSwingPolicy'
 import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -8,6 +8,99 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import type { ExitDecision } from './paperExitPolicy'
+
+export interface StepSwingExitInput {
+  closes: Array<{ date: string; close: number }>
+  calendar: string[]
+  decayEvidence?: SwingDecayEvidence | null
+  signalDate?: string | null
+  date: string
+  nowMs: number
+  price: number
+}
+
+export interface StepSwingExitResult {
+  state: SwingPositionState
+  decision: ExitDecision
+  changed: boolean
+  hardStopTriggered: boolean
+  decayApplied: boolean
+}
+
+/** Pure D1-free swing exit state machine shared by prod swingExitEvaluator and OPB execution replay. */
+export function stepSwingExit(
+  initialState: SwingPositionState,
+  input: StepSwingExitInput,
+  rules: SwingExitRules,
+): StepSwingExitResult {
+  const before = JSON.stringify(initialState)
+  let state: SwingPositionState = initialState
+  const { date, nowMs, price, calendar } = input
+  // Price protection and already-durable exits survive missing daily data.
+  if (state.pendingExit && nowMs >= state.pendingExit.notBeforeMs) {
+    const decision = assessSwingExit(state, { date, nowMs, price, calendar: [] }, rules)
+    return { state, decision, changed: false, hardStopTriggered: false, decayApplied: false }
+  }
+  if (price <= state.entryPrice * rules.hardStopMultiplier) {
+    state = { ...state, pendingExit: { reason: 'swing_hard_stop_8', notBeforeMs: nowMs } }
+    const decision = assessSwingExit(state, { date, nowMs, price, calendar: [] }, rules)
+    return {
+      state,
+      decision,
+      changed: JSON.stringify(state) !== before,
+      hardStopTriggered: true,
+      decayApplied: false,
+    }
+  }
+  const closes = input.closes
+    .filter((r) => r.date >= state.entryDate && (!state.lastEvaluatedCloseDate || r.date > state.lastEvaluatedCloseDate))
+    .sort((a, b) => a.date.localeCompare(b.date))
+  for (const row of closes) {
+    const nextSession = calendar[calendar.indexOf(row.date) + 1]
+    if (!nextSession) throw new Error('swing_next_session_evidence_missing')
+    const factor = (state.priceAdjustments ?? [])
+      .filter((a) => a.effectiveDate > row.date)
+      .reduce((v, a) => v * a.factor, 1)
+    state = closeSwingSession(
+      state,
+      {
+        date: row.date,
+        close: Number(row.close) * factor,
+        observedAtMs: Date.parse(row.date + 'T13:30:00+08:00'),
+        nextSession,
+        calendar,
+      },
+      rules,
+    )
+    state = { ...state, lastEvaluatedCloseDate: row.date }
+    if (state.pendingExit) break
+  }
+  let decayApplied = false
+  const signalDate = input.signalDate ?? calendar[calendar.indexOf(date) - 1]
+  if (
+    rules.decay
+    && !state.pendingExit
+    && signalDate
+    && signalDate >= state.entryDate
+    && state.decayCheckedSignalDate !== signalDate
+    && input.decayEvidence != null
+  ) {
+    state = applySwingDecay(state, input.decayEvidence, { signalDate, openMs: swingDecayExitOpenMs(date) })
+    decayApplied = true
+  }
+  const decision = assessSwingExit(state, { date, nowMs, price, calendar }, rules)
+  // Save an unfilled day-20 exit before fetching depth; retries cannot lose it.
+  if (decision.reason === 'swing_20_sessions' && !state.pendingExit) {
+    state = { ...state, pendingExit: { reason: 'swing_20_sessions', notBeforeMs: nowMs } }
+  }
+  return {
+    state,
+    decision,
+    changed: JSON.stringify(state) !== before,
+    hardStopTriggered: false,
+    decayApplied,
+  }
+}
 
 /** The activated plan for one signal date, read once per evaluator. None yet means wait. */
 export async function activatedPlan(env:Bindings,signalDate:string) {
@@ -29,7 +122,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
   let evidence: ReturnType<typeof loadMarketPriceHistoryBySymbols> | undefined
   const plans=new Map<string,ReturnType<typeof activatedPlan>>()
   return async (pos:{symbol:string;trade_lifecycle_json?:unknown}, price:number):Promise<ExitDecision|null> => {
-    let state=readSwingState(pos.trade_lifecycle_json)
+    const state=readSwingState(pos.trade_lifecycle_json)
     if(!state) return null
     let rules:SwingExitRules
     try { rules=swingExitRules(cfg) } catch(error) {
@@ -46,16 +139,18 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
     }
     const nowMs=paperExecutionNow()
     // Price protection and already-durable exits survive missing daily data.
-    if(state.pendingExit && nowMs>=state.pendingExit.notBeforeMs)
-      return assessSwingExit(state,{date,nowMs,price,calendar:[]},rules)
-    if(price<=state.entryPrice*rules.hardStopMultiplier) {
-      const json=writeSwingState(pos.trade_lifecycle_json,{...state,pendingExit:{reason:'swing_hard_stop_8',notBeforeMs:nowMs}},rules)
-      const result=await paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
-        WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
-        .bind(json,paperAccountId(),pos.symbol,pos.trade_lifecycle_json).run()
-      if(!result.success||result.meta.changes!==1) return {action:'hold',reason:'swing_exit_state_conflict'}
-      pos.trade_lifecycle_json=json
-      return assessSwingExit(readSwingState(json)!,{date,nowMs,price,calendar:[]},rules)
+    if((state.pendingExit && nowMs>=state.pendingExit.notBeforeMs) || price<=state.entryPrice*rules.hardStopMultiplier) {
+      const fast=stepSwingExit(state,{closes:[],calendar:[],date,nowMs,price},rules)
+      if(fast.hardStopTriggered) {
+        const json=writeSwingState(pos.trade_lifecycle_json,fast.state,rules)
+        const result=await paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
+          WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
+          .bind(json,paperAccountId(),pos.symbol,pos.trade_lifecycle_json).run()
+        if(!result.success||result.meta.changes!==1) return {action:'hold',reason:'swing_exit_state_conflict'}
+        pos.trade_lifecycle_json=json
+        return assessSwingExit(readSwingState(json)!,{date,nowMs,price,calendar:[]},rules)
+      }
+      return fast.decision
     }
     try {
       evidence ??= loadMarketPriceHistoryBySymbols(env,['0050',...positions.filter(p=>readSwingState(p.trade_lifecycle_json)).map(p=>p.symbol)],
@@ -69,52 +164,41 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
         if(![0,6].includes(d.getUTCDay()) && !calendar.includes(day) && !await env.KV.get('holiday:'+day))
           throw new Error('swing_calendar_session_missing:'+day)
       }
-      const before=JSON.stringify(state)
-      const closes=rows.filter(r=>r.symbol===pos.symbol && r.date>=state!.entryDate && (!state!.lastEvaluatedCloseDate || r.date>state!.lastEvaluatedCloseDate)).sort((a,b)=>a.date.localeCompare(b.date))
-      for(const row of closes) {
-        const nextSession=calendar[calendar.indexOf(row.date)+1]
-        if(!nextSession) throw new Error('swing_next_session_evidence_missing')
-        const factor=(state.priceAdjustments??[]).filter(a=>a.effectiveDate>row.date).reduce((v,a)=>v*a.factor,1)
-        state=closeSwingSession(state,{date:row.date,close:Number(row.close)*factor,
-          observedAtMs:Date.parse(row.date+'T13:30:00+08:00'),nextSession,calendar},rules)
-        state={...state,lastEvaluatedCloseDate:row.date}
-        if(state.pendingExit) break
-      }
+      const closes=rows.filter(r=>r.symbol===pos.symbol).map(r=>({date:r.date,close:Number(r.close)}))
       // R33 decay exit: the plan for the previous session carries this name's E-hat. It is
       // checked once per signal date; until that plan is activated the check waits.
-      let shadow:{signalDate:string;evidence:SwingDecayEvidence;orl:Record<string,unknown>}|null=null
+      let decayEvidence:SwingDecayEvidence|null=null
       const signalDate=calendar[calendar.indexOf(date)-1]
       if(rules.decay && !state.pendingExit && signalDate && signalDate>=state.entryDate && state.decayCheckedSignalDate!==signalDate) {
         if(!plans.has(signalDate)) plans.set(signalDate,activatedPlan(env,signalDate))
         const found=await plans.get(signalDate)!
         // A plan still missing after today's close is recorded as a skip rather than waited on forever.
         if(found || nowMs>=Date.parse(date+'T13:30:00+08:00')) {
-          const decay=!found ? {skip:'ehat_plan_missing'} : ('ambiguous' in found) ? {skip:'ehat_plan_ambiguous'}
+          decayEvidence=!found ? {skip:'ehat_plan_missing'} : ('ambiguous' in found) ? {skip:'ehat_plan_ambiguous'}
             : swingDecayEvidence(found.plan,pos.symbol,signalDate)
-          state=applySwingDecay(state,decay,{signalDate,openMs:swingDecayExitOpenMs(date)})
-          // The retired ORL rule is still computed every day as the comparison arm.
-          const bar=rows.find(r=>r.symbol===pos.symbol && r.date===signalDate)
-          const factor=(state.priceAdjustments??[]).filter(a=>a.effectiveDate>signalDate).reduce((v,a)=>v*a.factor,1)
-          const close=bar ? Number(bar.close)*factor : null
-          shadow={signalDate,evidence:decay,orl:{rule:'swing_daily_orl',close_date:signalDate,close,entry_or_low:state.entryOrLow,
-            would_exit:close===null ? null : close<state.entryOrLow}}
         }
       }
-      const decision=assessSwingExit(state,{date,nowMs,price,calendar},rules)
-      // Save an unfilled day-20 exit before fetching depth; retries cannot lose it.
-      if(decision.reason==='swing_20_sessions' && !state.pendingExit)
-        state={...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:nowMs}}
-      if(JSON.stringify(state)!==before) {
+      const step=stepSwingExit(state,{closes,calendar,decayEvidence,signalDate,date,nowMs,price},rules)
+      let shadow:{signalDate:string;evidence:SwingDecayEvidence;orl:Record<string,unknown>}|null=null
+      if(step.decayApplied && signalDate && decayEvidence) {
+        // The retired ORL rule is still computed every day as the comparison arm.
+        const bar=rows.find(r=>r.symbol===pos.symbol && r.date===signalDate)
+        const factor=(step.state.priceAdjustments??[]).filter(a=>a.effectiveDate>signalDate).reduce((v,a)=>v*a.factor,1)
+        const close=bar ? Number(bar.close)*factor : null
+        shadow={signalDate,evidence:decayEvidence,orl:{rule:'swing_daily_orl',close_date:signalDate,close,entry_or_low:step.state.entryOrLow,
+          would_exit:close===null ? null : close<step.state.entryOrLow}}
+      }
+      if(step.changed) {
         const previous=pos.trade_lifecycle_json
-        const json=writeSwingState(previous,state,rules)
+        const json=writeSwingState(previous,step.state,rules)
         const result=await paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
           WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
           .bind(json,paperAccountId(),pos.symbol,previous).run()
         if(!result.success || result.meta.changes!==1) throw new Error('swing_exit_state_conflict')
         pos.trade_lifecycle_json=json
-        if(shadow) await logDecayCheck(env,pos.symbol,date,state,shadow)
+        if(shadow) await logDecayCheck(env,pos.symbol,date,step.state,shadow)
       }
-      return decision
+      return step.decision
     } catch(error) {
       // No fall-through to legacy TP/ML exits on a missing calendar or daily bar.
       return {action:'hold',reason:'swing_daily_evidence_wait:'+String(error)}

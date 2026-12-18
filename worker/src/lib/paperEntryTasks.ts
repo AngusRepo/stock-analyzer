@@ -23,6 +23,7 @@ import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarke
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
+import { recordDailyExecutionParams } from './paperExecutionParamsDaily'
 import {
   loadPendingBuySnapshot,
   markPendingBuyExecutionEvents,
@@ -493,6 +494,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  // Best-effort PIT daily execution params snapshot for OPB v3 replay (memoized per tradeDate; never blocks trading).
+  try {
+    await recordDailyExecutionParams(env, today, cfg, riskCfg)
+  } catch (snapshotErr) {
+    console.warn('[Intraday] daily execution params snapshot skipped:', snapshotErr instanceof Error ? snapshotErr.message : String(snapshotErr))
+  }
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
   }

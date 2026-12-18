@@ -5720,6 +5720,8 @@ def finlab_v4_backfill(payload: dict) -> dict:
         argv.extend(["--key-scope-json", str(payload["key_scope_json"])])
     if payload.get("reuse_successful_artifacts"):
         argv.append("--reuse-successful-artifacts")
+    if payload.get("canonical_keep_existing_when_null"):
+        argv.extend(["--canonical-keep-existing-when-null", str(payload["canonical_keep_existing_when_null"])])
     if payload.get("canonical_dry_run"):
         argv.append("--canonical-dry-run")
 

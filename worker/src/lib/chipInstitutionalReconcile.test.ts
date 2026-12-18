@@ -615,6 +615,16 @@ async function runTests(): Promise<void> {
           { chip_diversity: [] },
           'N1: key_scope_json MUST be {"chip_diversity":[]} (full chip_diversity lane so non-institutional columns are never NULLed)',
         )
+        assert.equal(
+          reqBody.canonical_keep_existing_when_null,
+          'canonical_chip_daily',
+          'N1b: chip reconcile refetch MUST pass canonical_keep_existing_when_null=canonical_chip_daily so failed non-institutional fields never NULL existing columns',
+        )
+        assert.equal(
+          reqBody.post_writebacks,
+          false,
+          'S-2: chip reconcile refetch must skip macro/external-evidence post_writebacks',
+        )
 
         // (b) Final retry returning partial_excluded: MUST NOT dispatch a dangling unverified FinLab refetch!
         const rFinal = await handleChipReconcileRetryMessage(
@@ -940,6 +950,19 @@ async function runTests(): Promise<void> {
       })
       assert.equal(outExhaust.status, 'partial_excluded', 'N3: exhausted official outage after retrying must finalize partial_excluded')
       assert.deepEqual(outExhaust.excludedSymbols, ['9999'])
+
+      // S-1 (kills M7): recordChipReconcileUnhandledFailure when prior receipt is `retrying` MUST preserve
+      // status=retrying, excluded=['9999'], and schedule next retry with reason='canonical_mismatch'!
+      const scheduledUnhandled: Array<{ attempt: number; reason: ChipReconcileRetryReason }> = []
+      await recordChipReconcileUnhandledFailure(envN3, '2026-11-20', 'bg_retry_attempt_1:d1_boom', {
+        isBackgroundRetry: true,
+        retryAttempt: 1,
+        scheduleBackgroundRetry: async (_e, _d, attempt, _delay, reason) => { scheduledUnhandled.push({ attempt, reason }) },
+        sendAlert: async () => {},
+      })
+      assert.equal(persistedN3.at(-1)?.status, 'retrying', 'S-1 (kills M7): unhandled failure during retrying must keep status=retrying')
+      assert.deepEqual(persistedN3.at(-1)?.excluded, ['9999'], 'S-1 (kills M7): unhandled failure during retrying must preserve excludedSymbols')
+      assert.deepEqual(scheduledUnhandled, [{ attempt: 2, reason: 'canonical_mismatch' }], 'S-1: unhandled failure during retrying must keep canonical_mismatch reason')
 
       // Reader defense-in-depth: `unreconciled` on top of `retrying` (without `ok`) still excludes 9999 in screener!
       const { env: unrecOnRetryingEnv } = makeIntegrationEnv([

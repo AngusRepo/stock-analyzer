@@ -1277,6 +1277,8 @@ export async function dispatchChipReconcileFinLabRefetch(
     canonicalDatasets: 'canonical_chip_daily',
     keyScopeJson: CHIP_RECONCILE_FINLAB_KEY_SCOPE_JSON,
     reuseSuccessfulArtifacts: false,
+    canonicalKeepExistingWhenNull: 'canonical_chip_daily',
+    postWritebacks: false,
     runId,
   }))
 }

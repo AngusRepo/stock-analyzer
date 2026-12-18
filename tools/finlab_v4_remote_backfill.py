@@ -4594,6 +4594,7 @@ def materialize_canonical_to_d1(
     dry_run: bool = False,
     canonical_outputs: Any | None = None,
     rebase_query: Any = None,
+    keep_existing_when_null_tables: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     from services.finlab_canonical_materializer import (
         REGIME_CONTEXT_BI_FLOOR_DATASET,
@@ -4633,7 +4634,11 @@ def materialize_canonical_to_d1(
             tw_business_indicators_floor=regime_context_floors.get(REGIME_CONTEXT_BI_FLOOR_DATASET),
         )
     lineage_storage = canonical_lineage_storage(datasets, dry_run=dry_run)
-    all_statements = build_d1_upsert_statements(outputs, lineage_refs=lineage_storage.startswith("ref"))
+    all_statements = build_d1_upsert_statements(
+        outputs,
+        lineage_refs=lineage_storage.startswith("ref"),
+        keep_when_null_tables=keep_existing_when_null_tables,
+    )
     statements, ops_statements, routed_market_statements = partition_finlab_canonical_statements(all_statements)
     core_statements = [s for s in statements if re.match(r'INSERT INTO stocks\b', s[0], re.I)]
     statements = [s for s in statements if not re.match(r'INSERT INTO stocks\b', s[0], re.I)]
@@ -4847,6 +4852,7 @@ def materialize_canonical_plan_to_d1(
     limit_per_dataset: int | None = None,
     chunk_size: int = 250,
     dry_run: bool = False,
+    keep_existing_when_null_tables: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     requested = list(dict.fromkeys(datasets))
     blocked = canonical_datasets_for_source_key_blockers(source_key_blockers or [])
@@ -4894,6 +4900,7 @@ def materialize_canonical_plan_to_d1(
                 limit_per_dataset=limit_per_dataset,
                 chunk_size=effective_chunk_size,
                 dry_run=dry_run,
+                keep_existing_when_null_tables=keep_existing_when_null_tables,
             )
             validate_canonical_apply_result(result, dry_run=dry_run)
             apply_result = result.get("apply_result") if isinstance(result.get("apply_result"), dict) else {}
@@ -5001,6 +5008,11 @@ def main() -> int:
     parser.add_argument("--canonical-datasets", default=",".join(DEFAULT_CANONICAL_DATASETS), help="Comma-separated canonical output datasets.")
     parser.add_argument("--canonical-limit-per-dataset", type=int, default=0)
     parser.add_argument("--canonical-d1-chunk-size", type=int, default=250)
+    parser.add_argument(
+        "--canonical-keep-existing-when-null",
+        default="",
+        help="Comma-separated canonical tables whose upsert preserves existing non-null columns when incoming values are NULL.",
+    )
     parser.add_argument("--canonical-dry-run", action="store_true")
     parser.add_argument("--lanes", default="", help="Comma-separated FinLab source lanes to materialize. Empty means all CORE_SPECS lanes.")
     parser.add_argument("--key-scope-json", default="", help="JSON object/list limiting data.get calls to lane fields.")
@@ -5219,6 +5231,9 @@ def main() -> int:
         )
         canonical_datasets = parse_canonical_datasets(args.canonical_datasets)
         print("[finlab-backfill] canonical_d1_apply start", file=sys.stderr, flush=True)
+        keep_existing_when_null_tables = frozenset(
+            t.strip() for t in str(args.canonical_keep_existing_when_null or "").split(",") if t.strip()
+        )
         manifest["canonical_d1_apply"] = materialize_canonical_plan_to_d1(
             manifest,
             start_date=args.canonical_start_date or default_start,
@@ -5228,6 +5243,7 @@ def main() -> int:
             limit_per_dataset=args.canonical_limit_per_dataset or None,
             chunk_size=args.canonical_d1_chunk_size,
             dry_run=args.canonical_dry_run,
+            keep_existing_when_null_tables=keep_existing_when_null_tables or None,
         )
         if manifest["canonical_d1_apply"].get("status") == "ready":
             validate_canonical_apply_result(manifest.get("canonical_d1_apply"), dry_run=args.canonical_dry_run)

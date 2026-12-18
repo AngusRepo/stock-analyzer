@@ -186,7 +186,10 @@ def test_chip_reconcile_full_lane_key_scope_preserves_margin_and_non_institution
     for sql, params in stmts:
         conn.execute(sql, params)
 
-    # Full-lane refetch updates foreign_net=2000 while keeping margin_balance/short_balance/foreign_buy intact!
+    # N1b: simulate margin_balance & short_balance failing to fetch during chip-reconcile refetch!
+    # Delete their parquets before refetching foreign_net=2000.
+    (raw_dir / "margin_balance.parquet").unlink()
+    (raw_dir / "short_balance.parquet").unlink()
     pd.DataFrame({"2330": [2000.0]}, index=idx).to_parquet(raw_dir / "foreign_net.parquet")
     rows2 = build_chip_rows(
         run_dir,
@@ -195,11 +198,83 @@ def test_chip_reconcile_full_lane_key_scope_preserves_margin_and_non_institution
         start_date="2026-12-16",
         end_date="2026-12-16",
     )
-    for sql, params in build_d1_upsert_statements(_outputs(rows2)):
-        if "INSERT INTO canonical_chip_daily" in sql:
-            conn.execute(sql, params)
 
-    got = conn.execute(
+    # With keep_when_null_tables={"canonical_chip_daily"} (chip-reconcile refetch path):
+    # foreign_net updates to 2000 while existing margin_balance / short_balance / foreign_buy are preserved!
+    keep_stmts = [
+        s
+        for s in build_d1_upsert_statements(
+            _outputs(rows2),
+            keep_when_null_tables=frozenset({"canonical_chip_daily"}),
+        )
+        if "INSERT INTO canonical_chip_daily" in s[0]
+    ]
+    assert keep_stmts and "COALESCE(excluded.margin_balance, canonical_chip_daily.margin_balance)" in keep_stmts[0][0]
+    for sql, params in keep_stmts:
+        conn.execute(sql, params)
+    got_kept = conn.execute(
         "SELECT foreign_net, foreign_buy, margin_balance, short_balance FROM canonical_chip_daily WHERE stock_id='2330'"
     ).fetchone()
-    assert got == (2000.0, 9.0, 55555.0, 777.0)
+    assert got_kept == (2000.0, 9.0, 55555.0, 777.0)
+
+    # Contrast: default evening-chain upsert (keep_when_null_tables=None) keeps existing overwrite semantics untouched!
+    default_stmts = [
+        s
+        for s in build_d1_upsert_statements(_outputs(rows2))
+        if "INSERT INTO canonical_chip_daily" in s[0]
+    ]
+    assert default_stmts and "COALESCE(excluded.margin_balance" not in default_stmts[0][0]
+    for sql, params in default_stmts:
+        conn.execute(sql, params)
+    got_default = conn.execute(
+        "SELECT foreign_net, foreign_buy, margin_balance, short_balance FROM canonical_chip_daily WHERE stock_id='2330'"
+    ).fetchone()
+    assert got_default == (2000.0, 9.0, None, None)
+
+    # Verify controller router + backfill tool forwarding for canonical_keep_existing_when_null
+    from routers.finlab import FinLabBackfillRunRequest, build_finlab_backfill_modal_payload
+
+    modal_payload = build_finlab_backfill_modal_payload(
+        FinLabBackfillRunRequest(
+            years=3,
+            run_id="chip-reconcile-2026-12-16",
+            run_date="2026-12-16",
+            lanes="chip_diversity",
+            canonical_datasets="canonical_chip_daily",
+            key_scope_json='{"chip_diversity":[]}',
+            reuse_successful_artifacts=False,
+            canonical_keep_existing_when_null="canonical_chip_daily",
+            post_writebacks=False,
+        )
+    )
+    assert modal_payload["canonical_keep_existing_when_null"] == "canonical_chip_daily"
+    assert modal_payload["post_writebacks"] is False
+
+    # Verify materialize_canonical_plan_to_d1 passes keep_existing_when_null_tables into build_d1_upsert_statements
+    captured_kwn: list[object] = []
+    import services.finlab_canonical_materializer as mat_mod
+
+    orig_build = mat_mod.build_d1_upsert_statements
+
+    def _spy_build(outputs, *, lineage_refs=False, keep_when_null_tables=None):
+        captured_kwn.append(keep_when_null_tables)
+        return orig_build(outputs, lineage_refs=lineage_refs, keep_when_null_tables=keep_when_null_tables)
+
+    mat_mod.build_d1_upsert_statements = _spy_build
+    try:
+        backfill.materialize_canonical_plan_to_d1(
+            {
+                "run_id": "r2",
+                "generated_at": "2026-12-16T09:10:00Z",
+                "artifact_root": str(run_dir),
+                "datasets": [{"lane": "chip_diversity"}],
+            },
+            start_date="2026-12-16",
+            end_date="2026-12-16",
+            datasets=["canonical_chip_daily"],
+            dry_run=True,
+            keep_existing_when_null_tables=frozenset({"canonical_chip_daily"}),
+        )
+    finally:
+        mat_mod.build_d1_upsert_statements = orig_build
+    assert captured_kwn == [frozenset({"canonical_chip_daily"})]

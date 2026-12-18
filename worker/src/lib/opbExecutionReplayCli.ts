@@ -1,9 +1,11 @@
 import { parseExecutionParams } from './paperExecutionParamsDaily'
 import {
+  computeOpeningRangeBatch,
   replayEntrySession,
   replayExitSession,
   type EntryReplayRequest,
   type ExitReplayRequest,
+  type OpeningRangeRequest,
 } from './opbExecutionReplay'
 
 export async function handleOpbExecutionReplayRequest(raw: unknown): Promise<Record<string, unknown>> {
@@ -15,6 +17,10 @@ export async function handleOpbExecutionReplayRequest(raw: unknown): Promise<Rec
   if (mode === 'params') {
     const meta = await parseExecutionParams(req.rawTradingConfig, req.rawRiskConfig)
     return { ok: true, meta }
+  }
+  if (mode === 'or15') {
+    const res = await computeOpeningRangeBatch(req as unknown as OpeningRangeRequest)
+    return { ok: true, ...res }
   }
   if (mode === 'entry') {
     const res = await replayEntrySession(req as unknown as EntryReplayRequest)

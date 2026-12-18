@@ -13,6 +13,7 @@ import {
   l4OpbV3Error,
 } from './l4PolicySchema'
 import {
+  computeOpeningRangeBatch,
   replayEntrySession,
   replayExitSession,
   sessionBars,
@@ -991,10 +992,117 @@ test('opbExecutionReplayCli stdio protocol: params, entry, exit, and fail-closed
   assert.equal(xOut.events[0].reason, 'hard_stop')
   assert.equal(xOut.events[0].minute, '09:10')
 
-  // 4) fail-closed error
+  // 4) or15 mode (Wei 12/18 AQ Q2(b) single-owner OR15)
+  const orReq = runCli({
+    mode: 'or15',
+    tradeDate: '2026-12-03',
+    rawTradingConfig: baseTradingConfig(),
+    targets: [{
+      symbol: '2330',
+      rawKbars: makeSyntheticKbars('2026-12-03', (m) => ({
+        open: 100, high: m < 15 ? 103.5 : 110, low: m === 5 ? 97.5 : (m < 15 ? 99 : 90), close: 100,
+      })),
+    }],
+  })
+  assert.equal(orReq.status, 0, orReq.stderr)
+  const orOut = JSON.parse(orReq.stdout)
+  assert.equal(orOut.ok, true)
+  assert.equal(orOut.results['2330'].orHigh, 103.5)
+  assert.equal(orOut.results['2330'].orLow, 97.5)
+
+  // 5) fail-closed error
   const bad = runCli({ mode: 'params', rawTradingConfig: { exit: {} } })
   assert.notEqual(bad.status, 0)
   const badOut = JSON.parse(bad.stdout)
   assert.equal(badOut.ok, false)
   assert.match(badOut.error, /swing_exit_rules_invalid/)
+})
+
+test('Wei AQ Q2(b) OR15 cross-source parity (paper_or_range_v1 vs research kbars) & CR r2 必修-10 corporate action priceAdjustments', async () => {
+  const b0 = readGzipJson(B0_FIXTURE_URL)
+  const rawTradingConfig = baseTradingConfig()
+
+  // 1) Compare prod paper_or_range_v1 (orLatch) against computeOpeningRangeBatch (SPEC §2.1 single owner)
+  // across every real trading day in b0_entry_parity.json.gz (0 skips on CI).
+  const byDate = new Map<string, Array<{ symbol: string; latchLow: number; latchHigh: number; rawKbars: S12KbarRow[] }>>()
+  for (const [key, latch] of Object.entries<any>(b0.orLatch)) {
+    const [tradeDate, symbol] = key.split(':')
+    const rawKbars = b0.kbars[`${symbol}_${tradeDate}`]
+    if (!rawKbars) continue
+    const arr = byDate.get(tradeDate) ?? []
+    arr.push({ symbol, latchLow: Number(latch.low), latchHigh: Number(latch.high), rawKbars })
+    byDate.set(tradeDate, arr)
+  }
+  let exactLowMatches = 0
+  const documentedDelayedDiffs: string[] = []
+  for (const [tradeDate, items] of [...byDate.entries()].sort()) {
+    const res = await computeOpeningRangeBatch({
+      tradeDate,
+      rawTradingConfig,
+      targets: items.map((x) => ({ symbol: x.symbol, rawKbars: x.rawKbars })),
+    })
+    for (const item of items) {
+      const calc = res.results[item.symbol]
+      assert.ok(calc, `missing computed OR15 for ${tradeDate}:${item.symbol}`)
+      if (Math.abs(calc.orLow - item.latchLow) < 1e-6) {
+        exactLowMatches += 1
+      } else {
+        documentedDelayedDiffs.push(`${tradeDate}:${item.symbol}`)
+      }
+    }
+  }
+  // 25/26 exact match across 2026-12-04..2026-12-16; only known delayed-open #729 case (2026-12-08:3211) differs.
+  assert.equal(exactLowMatches, 25)
+  assert.deepEqual(documentedDelayedDiffs, ['2026-12-08:3211'])
+
+  // 2) Corporate action (2-for-1 split effective 2026-12-02, factor=0.5):
+  // Raw entry=100, raw OR low=98, raw priorClose(12-01)=100 -> scaled entryPrice=50, entryOrLow=49.
+  // With priceAdjustments, 12-01 close*0.5 = 50 > 49 (no ORL) and intraday 48 > 45 (no hard stop).
+  const caHold = await replayExitSession({
+    tradeDate: '2026-12-03',
+    signalDate: '2026-12-02',
+    calendar: ['2026-12-01', '2026-12-02', '2026-12-03'],
+    rawTradingConfig,
+    trancheNav: 1_000_000,
+    plan: null,
+    positions: [{
+      symbol: '2330',
+      shares: 1000,
+      originalShares: 1000,
+      entryDate: '2026-12-01',
+      entryPrice: 50,
+      entryOrLow: 49,
+      priceAdjustments: [{ effectiveDate: '2026-12-02', factor: 0.5 }],
+      priorCloses: [{ date: '2026-12-01', close: 100 }, { date: '2026-12-02', close: 50 }],
+      rawKbars: makeSyntheticKbars('2026-12-03', () => ({ open: 48, high: 48.5, low: 47.5, close: 48 })),
+    }],
+  })
+  assert.equal(caHold.events.length, 0)
+  assert.deepEqual(caHold.closingPositions['2330'].swingState.priceAdjustments, [{ effectiveDate: '2026-12-02', factor: 0.5 }])
+
+  // Intraday drop to 44.9 (<= 50 * 0.90 = 45.0) triggers hard_stop cleanly.
+  const caStop = await replayExitSession({
+    tradeDate: '2026-12-03',
+    signalDate: '2026-12-02',
+    calendar: ['2026-12-01', '2026-12-02', '2026-12-03'],
+    rawTradingConfig,
+    trancheNav: 1_000_000,
+    plan: null,
+    positions: [{
+      symbol: '2330',
+      shares: 1000,
+      originalShares: 1000,
+      entryDate: '2026-12-01',
+      entryPrice: 50,
+      entryOrLow: 49,
+      priceAdjustments: [{ effectiveDate: '2026-12-02', factor: 0.5 }],
+      priorCloses: [{ date: '2026-12-01', close: 100 }, { date: '2026-12-02', close: 50 }],
+      rawKbars: makeSyntheticKbars('2026-12-03', (m) => ({
+        open: 48, high: 48, low: m === 20 ? 44.9 : 47.5, close: m === 20 ? 44.9 : 48,
+      })),
+    }],
+  })
+  assert.equal(caStop.events.length, 1)
+  assert.equal(caStop.events[0].reason, 'hard_stop')
+  assert.equal(caStop.events[0].minute, '09:20')
 })

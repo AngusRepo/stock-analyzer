@@ -90,6 +90,28 @@ def test_trading_hours_guard_blocks_both_services_0830_to_1331(at, blocked, serv
         ds.guard_window(spec, tw(at))
 
 
+@pytest.mark.parametrize('at_utc, blocked', [
+    (datetime(2026, 12, 7, 0, 29, 59, tzinfo=timezone.utc), False),  # Mon 08:29:59 TW
+    (datetime(2026, 12, 7, 0, 30, 0, tzinfo=timezone.utc), True),    # Mon 08:30:00 TW
+    (datetime(2026, 12, 7, 5, 30, 59, tzinfo=timezone.utc), True),   # Mon 13:30:59 TW
+    (datetime(2026, 12, 7, 5, 31, 0, tzinfo=timezone.utc), False),   # Mon 13:31:00 TW
+    (datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc), False),    # Mon 17:00:00 TW
+    (datetime(2026, 12, 6, 16, 30, 0, tzinfo=timezone.utc), False),  # Sun UTC -> Mon 00:30 TW (cross-day)
+    (datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc), False),    # Sat 09:00:00 TW
+])
+@pytest.mark.parametrize('service_key', ['proxy', 'research'])
+def test_trading_hours_guard_converts_utc_to_taiwan(at_utc, blocked, service_key, monkeypatch):
+    """#661 CR r2 必修 1 (kills MT): prod passes UTC timestamps; guard MUST convert to TW before comparing."""
+    monkeypatch.delenv(ds.OVERRIDE_ENV, raising=False)
+    spec = ds.SERVICES[service_key]
+    assert ds.in_trading_hours(at_utc) is blocked
+    if blocked:
+        with pytest.raises(RuntimeError, match=f'{spec.service}_trading_hours_guard:twse_trading_hours'):
+            ds.guard_window(spec, at_utc)
+    else:
+        ds.guard_window(spec, at_utc)
+
+
 @pytest.mark.parametrize('bad', [
     'wei-go-20261203-shioaji-fix',  # yesterday TW
     'wei-go-20261205-shioaji-fix',  # tomorrow TW
@@ -542,12 +564,18 @@ def test_deploy_entry_guard_blocks_trading_hours_with_zero_writes_unless_overrid
     (PROXY, HEALTHY_PROXY),
     (RESEARCH, HEALTHY_RESEARCH),
 ])
-def test_deploy_pre_cutover_guard_leaves_new_revision_at_zero_traffic_when_window_opens(spec, health_doc, monkeypatch):
+@pytest.mark.parametrize('tick_pair', [
+    (tw('2026-12-07T08:29:00'), tw('2026-12-07T08:30:00')),
+    (datetime(2026, 12, 7, 0, 29, 0, tzinfo=timezone.utc), datetime(2026, 12, 7, 0, 30, 0, tzinfo=timezone.utc)),
+], ids=['tw', 'utc'])
+def test_deploy_pre_cutover_guard_leaves_new_revision_at_zero_traffic_when_window_opens(
+    spec, health_doc, tick_pair, monkeypatch
+):
     old_rev = f'{spec.service}-sv-old'
     image = f'{spec.repo}@{DIGEST}'
     fake, _ = setup_cloud(monkeypatch, spec, old_rev, {None: health_doc})
-    # Starts at 08:29 TW (passes entry guard), crosses into 08:30 TW before move_traffic.
-    ticks = iter([tw('2026-12-07T08:29:00'), tw('2026-12-07T08:30:00')])
+    # Starts at 08:29 TW (00:29Z, passes entry guard), crosses into 08:30 TW (00:30Z) before move_traffic.
+    ticks = iter(tick_pair)
 
     with pytest.raises(RuntimeError, match=f'{spec.service}_trading_hours_guard:twse_trading_hours'):
         ds.deploy(spec.key, image, old_rev, now_fn=ticks.__next__)

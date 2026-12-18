@@ -53,6 +53,17 @@ test('explicit empty outcome is preserved for an unchanged plan',async()=>{
  const result=await f.work('publish:0',{...f.input,debated_plan_id:oldId},guard)
  assert.equal(result.receipt.ready,true);assert.equal(result.receipt.pending_status,'empty');assert.equal(f.calls.length,0)
 })
+test('empty pendingBuys rebuilds when replan switches the L4 plan',async()=>{
+ const f=fixture();f.setState({meta:{status:'empty',run_id:1},pendingBuys:[]})
+ const replanned=await f.work('replan:0',f.input,guard)
+ assert.equal(replanned.receipt.debated_plan_id,oldId)
+ const published=await f.work('publish:0',replanned.receipt,guard)
+ assert.deepEqual(f.calls,['replan','rebuild'])
+ assert.equal(published.next,null)
+ assert.equal(published.receipt.ready,true)
+ assert.equal(published.receipt.plan_id,newId)
+ assert.deepEqual(published.receipt.symbols,['3311'])
+})
 test('daily-plan owner never settles when the corporate source cannot be published',async()=>{
  let settled=0
  const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{

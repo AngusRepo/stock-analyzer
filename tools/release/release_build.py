@@ -110,6 +110,12 @@ DEPENDENCY_AUTH_RE = re.compile(r'^wei-go-(\d{8})-[a-z0-9][a-z0-9-]{2,40}$')
 DELETION_MANIFEST_PATH = 'tools/release/controller_source_deletion_release.json'
 DELETION_MANIFEST_SCHEMA = 'controller-source-deletion-release-v1'
 DELETION_REFERENCE_SCOPES = ('ml-controller/', 'ml-service/', 'tools/', 'ci/', 'Dockerfile')
+# Exclude only the deletion manifest itself and the immutable historical equivalence certificate
+# (where retired filenames appear solely as historical hash keys, never runtime references).
+DELETION_REFERENCE_EXCLUDES = (
+    DELETION_MANIFEST_PATH,
+    'ml-controller/services/native_execution_equivalence.json',
+)
 TW = timezone(timedelta(hours=8))
 
 
@@ -225,7 +231,7 @@ def dependency_release_check(
 def deletion_reference_patterns(path: str) -> list[str]:
     """POSIX-ERE git-grep patterns for residual references to a deleted controller file."""
     filename = Path(path).name
-    patterns = [re.escape(filename)]
+    patterns = [rf'(^|[^a-zA-Z0-9_]){re.escape(filename)}([^a-zA-Z0-9_]|$)']
     if not path.endswith('.py'):
         return patterns
     relative = path.removeprefix('ml-controller/')[:-3]
@@ -261,7 +267,7 @@ def find_deleted_source_references(source: Path, commit: str, deleted_production
         cmd = ['git', '-C', str(source), 'grep', '-E', '-l']
         for pat in patterns:
             cmd.extend(['-e', pat])
-        cmd.extend([commit, '--', *DELETION_REFERENCE_SCOPES, f':(exclude){DELETION_MANIFEST_PATH}'])
+        cmd.extend([commit, '--', *DELETION_REFERENCE_SCOPES, *(f':(exclude){exc}' for exc in DELETION_REFERENCE_EXCLUDES)])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode == 0:
             hits = sorted({

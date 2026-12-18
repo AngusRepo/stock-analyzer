@@ -165,11 +165,12 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     }
     if (stage.startsWith('replan:')) {
       if(dailyPlanOwner(env))return {next:'publish:0',receipt:input}
+      const debatedPlanId = (await deps.readL4PortfolioPlan(env))?.plan_id ?? null
       const cfg = await deps.getTradingConfig(env.KV)
       if (cfg.l4Distribution && !await deps.flushL4Replans(env,String(input.signal_date)))
         throw new Error('premarket_l4_replan_delivery_failed')
       await guard()
-      return {next:`publish:${round}`,receipt:{...input,debated_plan_id:(await deps.readL4PortfolioPlan(env))?.plan_id ?? null}}
+      return {next:`publish:${round}`,receipt:{...input,debated_plan_id:debatedPlanId}}
     }
     if(dailyPlanOwner(env)) {
       await guard()

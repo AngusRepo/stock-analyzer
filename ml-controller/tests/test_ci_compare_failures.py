@@ -98,6 +98,21 @@ def test_preexisting_controller_ids_without_a_test_module_block(tmp_path):
         assert gate(root, head={'controller': [failure]}, base={'controller': [failure]}).returncode == 1, failure
 
 
+def test_r33_colab_failures_in_controller_block_new_and_preexisting(tmp_path):
+    fid = 'r33_colab: scripts.r33_colab.runner.tests.test_runner.TestX::test_broken'
+    new_root = tmp_path / 'new'
+    new_root.mkdir()
+    res_new = gate(new_root, head={'controller': [fid]}, base={})
+    assert res_new.returncode == 1, res_new.stdout
+    assert '### controller: new failures' in res_new.stdout and fid in res_new.stdout
+
+    pre_root = tmp_path / 'preexisting'
+    pre_root.mkdir()
+    res_pre = gate(pre_root, head={'controller': [fid]}, base={'controller': [fid]})
+    assert res_pre.returncode == 1, res_pre.stdout
+    assert 'failures in the P9 scope' in res_pre.stdout and fid in res_pre.stdout
+
+
 def test_service_failures_block_unless_allowlisted_preexisting(tmp_path):
     # Same module name as a P9 controller file: service ids never enter the P9 scope,
     # but pre-existing service failures still require an explicit allowlist entry.

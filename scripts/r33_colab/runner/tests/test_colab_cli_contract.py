@@ -296,7 +296,7 @@ class TestRealColabCliArgvContract:
         """Read-only `--help` smoke against local installed `colab` CLI (0 CU, no network)."""
         colab_path = shutil.which("colab")
         if not colab_path:
-            return
+            pytest.skip("colab CLI not installed on runner")
         proc = subprocess.run([colab_path, "new", "--help"], capture_output=True, text=True, timeout=10)
         assert proc.returncode == 0
         assert "--session" in proc.stdout and "-s" in proc.stdout

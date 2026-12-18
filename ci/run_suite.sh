@@ -69,6 +69,38 @@ case "$suite" in
           || fail "controller-1: cloudsql pytest produced no report"
       fi
     fi
+    # R33 Colab migration tests (C1 env, C2 shim, C3 runner, C5 verify_publish, C7 poller, etc.).
+    # Discovered dynamically so new subpackages under scripts/r33_colab/**/tests/ enter CI automatically.
+    # Runs in controller shard 1 (zero extra runner jobs; off the critical path) with r33_colab: failure IDs
+    # so ci/compare_failures.py compares base vs head and blocks on any new or pre-existing failure.
+    if [ -d ../scripts/r33_colab ]; then
+      mapfile -t r33_files < <(cd .. && find scripts/r33_colab -path '*/tests/test_*.py' -type f | sort)
+      if [ "${#r33_files[@]}" -gt 0 ]; then
+        echo "== controller shard 1 r33_colab tests: ${#r33_files[@]} files"
+        printf '  %s\n' "${r33_files[@]}"
+        rm -f "$RUNNER_TEMP/junit-r33-colab-all.xml"
+        r33_rc=0
+        (
+          cd ..
+          PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_files[@]}" \
+            -q -rs -p no:cacheprovider --timeout=120 -n logical --dist worksteal --durations=10 \
+            --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab-all.xml"
+        ) || r33_rc=$?
+        if [ "$r33_rc" -eq 5 ]; then
+          fail "controller-1: r33_colab pytest collected no tests"
+        elif [ -f "$RUNNER_TEMP/junit-r33-colab-all.xml" ]; then
+          r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab-all.xml" r33_colab)" \
+            || { fail "controller-1: r33_colab pytest produced no report"; r33_ids=""; }
+          if [ -n "$r33_ids" ]; then
+            printf '%s\n' "$r33_ids" >> "$out"
+          elif [ "$r33_rc" -ne 0 ]; then
+            fail "controller-1: r33_colab pytest exited $r33_rc without failure ids"
+          fi
+        else
+          fail "controller-1: r33_colab pytest produced no report"
+        fi
+      fi
+    fi
     cd ../worker
     mapfile -t pyfiles < <(for f in $(grep -l 'NAV_TEST_PYTHON' src/lib/*.test.ts | sort); do
       grep -rqF "$(basename "$f")" ../ml-controller/tests || echo "$f"; done)

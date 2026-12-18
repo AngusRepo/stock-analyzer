@@ -1908,3 +1908,411 @@ def test_incumbent_orders_limit_64_truncation_fails_closed():
         )
 
 
+def test_incumbent_same_day_distinct_auth_id_overwrites_entry_price():
+    """CR r3 建議-1 (kills P3): two buys on the same day with distinct entry_authorization.id overwrite entryPrice."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    note1 = json.dumps({'entry_authorization': {'id': 'plan1:rev1:2026-12-04:2330'}})
+    note2 = json.dumps({'entry_authorization': {'id': 'plan2:rev2:2026-12-04:2330'}})
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) VALUES "
+        "(1,'2330','TSMC','buy',1000,100.0,142,0,100142,?,'2026-12-04 01:20:00'),"
+        "(1,'2330','TSMC','buy',1000,106.0,151,0,106151,?,'2026-12-04 02:10:00')",
+        (note1, note2),
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-12-04','2330',107.0,99.0,'shioaji',1764810900000)"
+    )
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,105,100,105)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-04','finlab.price',195,195,195,195)")
+
+    states, _ = load_incumbent_pit_states(
+        SQLiteProxy(paper_conn), SQLiteProxy(market_conn),
+        signal_date='2026-12-04', symbols=['2330'], proxy='0050',
+    )
+    assert states['2330']['entryDate'] == '2026-12-04'
+    assert states['2330']['entryPrice'] == pytest.approx(106.0)
+
+
+def test_session_corporate_action_on_s1_and_offset2_real_cli_and_fail_closed(compiled_exec_cli, monkeypatch):
+    """CR r3 必修-11 (kills P7 + fail-closed checks):
+    (a) Incumbent corporate action effective on S+1 (offset=1) scales entryPrice/entryOrLow, populates priceAdjustments,
+        and real compiled Node CLI does not false-trigger hard_stop/ORL at post-split intraday price.
+    (b) Held position corporate action effective on offset=2 accumulates priceAdjustments and scales swingState.entryPrice
+        so real compiled Node CLI does not false-trigger hard_stop at post-second-split intraday price.
+    (c) Invalid adj_factor or missing signal_date daily price fails closed (ExecUnavailableError)."""
+    import services.l4_opb_arm_replay as arm_replay_mod
+    from services.l4_opb_exec_replay import _apply_session_corporate_action, invoke_exec_cli
+
+    # Fail-closed check on invalid factor
+    with pytest.raises(ExecUnavailableError, match='corporate_action_factor_invalid'):
+        _apply_session_corporate_action(
+            {'symbol': '2330', 'entryPrice': 100.0, 'entryOrLow': 98.0},
+            prev_adj_factor=0.0, cur_adj_factor=1.0, trade_day='2026-12-08',
+        )
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'chal', 'risk_aversion': 3.5}])
+    arms = arm_replay_mod._arms(policy)
+    base_d = dict(arms)['base']
+    chal_d = dict(arms)['chal']
+
+    # Timeline: entry=12-04 (raw=100, adj=25 -> r=0.25), S=12-07 (raw=100, adj=25 -> r=0.25),
+    # S+1=12-08 (first 2-for-1 split: raw=50, adj=25 -> r=0.50, step_f=0.5; intraday 48.0),
+    # offset2=12-09 (second 2-for-1 split: raw=25, adj=25 -> r=1.00, step_f=0.5; intraday 24.0).
+    signal_date = '2026-12-07'
+    s1_day = '2026-12-08'
+    s2_day = '2026-12-09'
+    raw_cfg = {
+        'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
+        'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+        'l4Distribution': {**policy, 'operating_mode': 'r33_roster_isotonic_v1'},
+        'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+    }
+
+    captured_exit_reqs: list[dict] = []
+
+    def tracking_real_cli(payload: dict) -> dict:
+        if payload.get('mode') == 'exit':
+            captured_exit_reqs.append(deepcopy(payload))
+        return invoke_exec_cli(payload, cli_path=compiled_exec_cli)
+
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    price_schedule = [
+        ('2026-12-04', 100.0, 25.0),
+        ('2026-12-07', 100.0, 25.0),
+        ('2026-12-08', 50.0, 25.0),
+        ('2026-12-09', 25.0, 25.0),
+        ('2026-12-10', 25.0, 25.0),
+    ]
+    for d, raw_px, adj_px in price_schedule:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330',?,'finlab.price',?,?,?,?)", (d, raw_px, raw_px, adj_px, adj_px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',2000,100.0,285,0,200285,'{}','2026-12-04 01:20:00')"
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-12-04','2330',101.0,98.0,'shioaji',1764810900000)"
+    )
+    paper_conn.execute(
+        'INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json,created_at) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        ('p-ca', 1, signal_date, 'b' * 64, 1, 'snap-ca', json.dumps({'execution_scope': 'paper', 'opb': {'arm_id': 'base'}}), f'{signal_date} 23:00:00'),
+    )
+    paper = SQLiteProxy(paper_conn)
+
+    def make_plan(sig_d: str):
+        return {
+            'schema_version': 'l4-portfolio-plan-v1', 'owner': 'l4_distribution', 'account_id': 1,
+            'signal_date': sig_d, 'parent_plan_id': None, 'plan_id': 'a' * 64,
+            'policy_identity': 'b' * 64, 'model_checksum': 'c' * 64, 'nav_at_decision': 1_000_000.0,
+            'execution_scope': 'paper',
+            'account_anchor': {'order_watermark': 1, 'cash': 800_000.0, 'positions': [{'symbol': '2330', 'shares': 2000}], 'settlement': {'unsettledBuyAmount': 0, 'unsettledSellAmount': 0}},
+            'weights': {'2330': 0.20}, 'targets': {'2330': {'weight': 0.20, 'current_weight': 0.20, 'locked': False, 'expected_return_gross': 0.02}},
+            'constraints': {'exposure_cap': 0.45, 'name_cap': 0.25, 'min_weight': 0.03, 'max_positions': 5},
+            'proof': {'within_tolerance': True, 'absolute_objective_gap': 0, 'tolerance': 1e-8, 'evaluated_candidate_count': 1, 'preselection': False},
+            'opb': {'enabled': True, 'status': 'learned_policy', 'arm_id': 'base'},
+            'sealed_execution': {'schema_version': 'l4-sealed-execution-v1', 'rotation_mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal', 'exit_rules': {}},
+            'r33_projection': {},
+        }
+
+    fake_solved = {
+        'snapshot_id': 'snap-ca', 'plan_id': 'p-ca',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425}, 'nav': 1_000_000.0,
+        'solve_failed': {}, 'consistency': 'verified', 'row_kind': ROW_LIVE,
+        'targets': {
+            base_d: {'weights': {'2330': 0.20}, 'current': {'2330': 0.20}, 'replay_plan_id': 'rp-b', 'effective_digest': '1' * 64, 'inert': False},
+            chal_d: {'weights': {'2330': 0.20}, 'current': {'2330': 0.20}, 'replay_plan_id': 'rp-c', 'effective_digest': '2' * 64, 'inert': False},
+        },
+        'plans': {base_d: make_plan(signal_date), chal_d: make_plan(signal_date)},
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    fake_snap = {'inputs': {
+        'recommendations': [{'symbol': '2330', 'sector': 'Tech'}],
+        'return_history': {'2330': [0.01] * 60},
+        'alpha_policy': {'l4Distribution': {'runtime': {
+            'signal_date': s1_day, 'l3_identity': policy['artifact']['l3_identity'],
+            'account': {'nav': 1_000_000.0, 'available_cash': 800_000.0,
+                        'holdings': [{'symbol': '2330', 'shares': 2000, 'price': 50.0, 'market_value': 100_000.0, 'sector': 'Tech'}],
+                        'risk_limits': {'exposure_cap': 0.45, 'name_cap': 0.25, 'max_positions': 5, 'buys_halted': False},
+                        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425}},
+        }}},
+    }}
+    kbar_px = {s1_day: 48.0, s2_day: 24.0}
+    res = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-10',
+        paper=paper, learning=learning, market=market,
+        raw_config=raw_cfg, raw_risk_config={},
+        run=lambda recs, pol, *, return_history, forced_arm: [{'_l4_portfolio_plan': make_plan(s1_day)}],
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 195.0 if sym == '0050' else kbar_px[s]) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=tracking_real_cli,
+        snapshot_loader=lambda prev_d, td: deepcopy(fake_snap),
+    )
+    assert res['status'] == 'materialized', res
+    assert res['rows'] == 4
+
+    # (a) offset=1 (S+1 split): entryPrice=50.0, priceAdjustments=[{12-08, 0.5}], 0 false exits at 48.0!
+    o1_reqs = [r for r in captured_exit_reqs if r['tradeDate'] == s1_day]
+    assert len(o1_reqs) == 2
+    o1_pos = o1_reqs[0]['positions'][0]
+    assert o1_pos['entryPrice'] == pytest.approx(50.0)
+    assert o1_pos['entryOrLow'] == pytest.approx(49.0)
+    assert o1_pos['priceAdjustments'] == [{'effectiveDate': s1_day, 'factor': pytest.approx(0.5)}]
+
+    # (b) offset=2 (second split): swingState.entryPrice=25.0, accumulated BOTH priceAdjustments, 0 false exits at 24.0!
+    o2_reqs = [r for r in captured_exit_reqs if r['tradeDate'] == s2_day]
+    assert len(o2_reqs) == 2
+    o2_pos = o2_reqs[0]['positions'][0]
+    assert o2_pos['swingState']['entryPrice'] == pytest.approx(25.0)
+    assert o2_pos['swingState']['entryOrLow'] == pytest.approx(24.5)
+    assert o2_pos['swingState']['priceAdjustments'] == [
+        {'effectiveDate': s1_day, 'factor': pytest.approx(0.5)},
+        {'effectiveDate': s2_day, 'factor': pytest.approx(0.5)},
+    ]
+
+    rows = learning.query('SELECT session_offset, execution_json FROM l4_opb_arm_replay_v3 ORDER BY session_offset')
+    for r in rows:
+        ej = json.loads(r['execution_json'])
+        assert ej['exits'] == [], f'unexpected false exit on offset {r["session_offset"]}: {ej["exits"]}'
+        if r['session_offset'] == 2:
+            sw = ej['tranche_state']['positions']['2330']['swingState']
+            assert sw['entryPrice'] == pytest.approx(25.0)
+            assert len(sw['priceAdjustments']) == 2
+
+    # (c) Missing signal_date daily price for incumbent must fail closed (not silently skip CA check).
+    market_conn2 = sqlite3.connect(':memory:')
+    market_conn2.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn2.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,100,100)")
+    market_conn2.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-08','finlab.price',100,100,100,100)")
+    for d in ('2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'):
+        market_conn2.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    res_miss = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-09',
+        paper=paper, learning=_make_learning_db(), market=SQLiteProxy(market_conn2),
+        raw_config=raw_cfg, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 100.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=tracking_real_cli,
+    )
+    assert res_miss['status'] == 'failed'
+    assert 'incumbent_signal_day_price_missing' in str(res_miss.get('reason'))
+
+
+def test_replay_cross_day_add_on_s1_overwrites_swing_state_and_keeps_original_shares(monkeypatch):
+    """CR r3 必修-12 (kills P12): when an incumbent is added on S+1 (offset=1) in replay_day_exec_v3,
+    the exit CLI position must have entryDate=S+1, entryPrice=add fill price, entryOrLow=S+1 OR low,
+    shares=inc+buy, and originalShares unchanged (matching prod paperEntryTasks.ts:2472-2538)."""
+    import services.l4_opb_arm_replay as arm_replay_mod
+
+    policy = _exec_policy(arms=[{'id': 'base'}])
+    base_d = dict(arm_replay_mod._arms(policy))['base']
+    signal_date = '2026-12-07'
+    s1_day = '2026-12-08'
+
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    for d, px in [('2026-12-04', 100.0), ('2026-12-07', 105.0), ('2026-12-08', 110.0), ('2026-12-09', 110.0)]:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330',?,'finlab.price',?,?,?,?)", (d, px, px, px, px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',1000,100.0,142,0,100142,'{}','2026-12-04 01:20:00')"
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-12-04','2330',101.0,98.0,'shioaji',1764810900000)"
+    )
+    paper_conn.execute(
+        'INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json,created_at) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        ('p-add', 1, signal_date, 'b' * 64, 1, 'snap-add', json.dumps({'execution_scope': 'paper', 'opb': {'arm_id': 'base'}}), f'{signal_date} 23:00:00'),
+    )
+    paper = SQLiteProxy(paper_conn)
+
+    # Current weight 0.11 (at open 110 -> q_inc = 1000 sh), target weight 0.22 (dw=0.11 filled at 112.0 -> q_buy=982 sh).
+    fake_solved = {
+        'snapshot_id': 'snap-add', 'plan_id': 'p-add',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425}, 'nav': 1_000_000.0,
+        'solve_failed': {}, 'consistency': 'verified', 'row_kind': ROW_LIVE,
+        'targets': {
+            base_d: {'weights': {'2330': 0.22}, 'current': {'2330': 0.11}, 'replay_plan_id': 'rp-b', 'effective_digest': '1' * 64, 'inert': False},
+        },
+        'plans': {base_d: {'plan_id': 'p-add', 'weights': {'2330': 0.22}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}}},
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    captured_exit_positions: list[dict] = []
+
+    def stub_cli(payload: dict) -> dict:
+        m = payload.get('mode')
+        if m == 'params':
+            return {'ok': True, 'meta': {
+                'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+                'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+                'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003},
+            }}
+        if m == 'entry':
+            return {'ok': True, 'results': {'2330': {
+                'status': 'filled', 'filled': True, 'fillMs': 1765156800000, 'fillMinute': '09:20',
+                'fillPrice': 112.0, 'orHigh': 111.5, 'orLow': 108.5, 'reason': 'first', 'flatOpenMinutes': 0,
+            }}}
+        if m == 'exit':
+            captured_exit_positions.extend(deepcopy(payload['positions']))
+            return {'ok': True, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+        raise AssertionError(f'unexpected mode {m}')
+
+    res = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-09',
+        paper=paper, learning=learning, market=market,
+        raw_config={}, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 110.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=stub_cli,
+    )
+    assert res['status'] == 'materialized', res
+    assert len(captured_exit_positions) == 1
+    pos = captured_exit_positions[0]
+    expected_q_inc = max(1, int(round((0.11 * 1_000_000.0) / 110.0)))
+    expected_q_buy = max(1, int(round((0.11 * 1_000_000.0) / 112.0)))
+    assert pos['entryDate'] == s1_day  # overwritten to S+1 (not 2026-12-04)
+    assert pos['entryPrice'] == pytest.approx(112.0)  # add fill price (not 100.0)
+    assert pos['entryOrLow'] == pytest.approx(108.5)  # S+1 OR low (not 98.0)
+    assert pos['originalShares'] == expected_q_inc  # NOT accumulated on cross-day add
+    assert pos['shares'] == expected_q_inc + expected_q_buy
+    assert pos['swingState'] is None
+    assert pos['priceAdjustments'] == []
+
+
+def test_warm_day_resolve_override_factory_matches_s_day_override_exact(monkeypatch):
+    """CR r3 必修-13 & 必修-14 (kills W1 & W2):
+    `resolve_override_factory(d)` and `replay_warm_day(day=d)` share single helper `_warm_override`,
+    producing identical `training_label_known_max` (attested fold date > hinge receipt date) AND
+    identical rebuilt five-session `risk_evidence_checksum` / `five_session_risk_evidence`."""
+    from services import l4_opb_cutover_warm_start as warm
+    from services import l4_opb_exec_replay as exec_mod
+    from services.r33_calibration_job import POOL_SOURCE
+    from test_r33_rank_pool import IDENTITY, _book, _ensemble
+
+    rng = np.random.default_rng(7)
+    n_days, n_names, horizon = 45, 12, 5
+    cal = [f'2026-{9 + i // 28:02d}-{1 + i % 28:02d}' for i in range(n_days + horizon + 12)]
+    score, excess, weight, day_rows = [], [], [], {}
+    for d in cal[:28]:
+        s = rng.normal(size=n_names)
+        e = 0.004 * np.maximum(s, 0) + rng.normal(scale=0.01, size=n_names)
+        day_rows[d] = np.arange(len(score), len(score) + n_names)
+        score += list(s)
+        excess += list(e - e.mean())
+        weight += [1.0 / n_names] * n_names
+    table = {
+        'score': np.asarray(score), 'excess': np.asarray(excess), 'weight': np.asarray(weight),
+        'day_rows': day_rows, 'horizon': horizon, 'calendar_index': {d: i for i, d in enumerate(cal)},
+    }
+    day = cal[35]
+    # Make attested fold train_label_known_max strictly AFTER past_only_curve's label_known_date (still < day),
+    # so dropping attested fold logic (W1) changes training_label_known_max!
+    _, curve_rcpt = warm.past_only_curve(table, day)
+    attested_known = cal[34]
+    assert curve_rcpt['label_known_date'] < attested_known < day
+
+    symbols, raws = _book()
+    ensemble = _ensemble()
+    models = tuple(ensemble['model_order'])
+    windows = {
+        'w2': {
+            'train_end': cal[25],
+            'test_start': cal[30],
+            'test_end': cal[40],
+            'train_label_known_max': attested_known,
+            'purge_method': 'actual_label_known_date',
+            'label_known_attested': True,
+        },
+    }
+    oof_rows = [
+        {'prediction_date': day, 'symbol': sym, 'model_name': m, 'raw_score': raws[sym][m], 'fold_id': 'w2'}
+        for sym in symbols for m in models
+    ]
+    pool = (symbols, {'source': POOL_SOURCE, 'signal_date': day, 'screener_run_id': 'run-1', 'membership_sha256': 'p' * 64})
+
+    # Build SQLite market DB with 40 prior sessions of prices & volumes for rebuild_five_session_risk_evidence + hold_status.
+    m_conn = sqlite3.connect(':memory:')
+    m_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL, volume REAL)')
+    price_rng = np.random.default_rng(11)
+    for sym in ['0050', *symbols]:
+        px = 100.0
+        for d in cal:
+            px = max(10.0, px * (1.0 + float(price_rng.normal(0.001, 0.01))))
+            m_conn.execute("INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?,1000000)", (sym, d, px, px, px, px))
+    market = SQLiteProxy(m_conn)
+
+    live = {
+        **_exec_policy(),
+        'artifact': {'l3_identity': dict(IDENTITY), 'model_checksum': 'm' * 64},
+        'constraints': {'return_history_lookback_sessions': 30},
+        'sealedExecution': {'require_matched_risk_horizon': True, 'minimum_covariance_windows': 5},
+    }
+    captured = {}
+
+    def fake_replay_day_exec_v3(**kwargs):
+        captured['override'] = kwargs['frozen_override']
+        captured['artifact'] = kwargs['artifact']
+        captured['factory'] = kwargs['resolve_override_factory']
+        return {'status': 'materialized', 'rows': 1}
+
+    monkeypatch.setattr(exec_mod, 'replay_day_exec_v3', fake_replay_day_exec_v3)
+
+    res = warm.replay_warm_day(
+        live=live, day=day, cutover_business_date=cal[-1],
+        oof_rows=oof_rows, windows=windows, table=table, ensemble=ensemble,
+        clients={'paper': None, 'learning': None, 'market': market},
+        pool=pool, raw_config={'exit': {'swingMaxHoldSessions': 4}}, exit_window=5,
+    )
+    assert res['status'] == 'materialized'
+
+    s_ov = captured['override']
+    s_art = captured['artifact']
+    f_ov, f_art = captured['factory'](day)
+
+    # W1: both S-day artifact and resolve_override_factory artifact MUST carry attested_known (> curve receipt date).
+    assert s_art['training_label_known_max'] == attested_known
+    assert f_art['training_label_known_max'] == s_art['training_label_known_max']
+
+    # W2: applying both overrides on identical frozen runtime/recommendations produces bit-identical risk evidence & checksum!
+    base_rt = {
+        'signal_date': day,
+        'l3_identity': {'cohort_id': 'old'},
+        'r33_rank_pool': {'screener_run_id': 'run-1', 'pool_membership_sha256': 'p' * 64},
+        'account': {'holdings': [{'symbol': symbols[0]}]},
+        'predictions': {},
+    }
+    base_recs = [{'symbol': s, 'alpha_context': {'risk_overlay': {'volatility_level': 'normal', 'liquidity_level': 'normal', 'flags': [], 'penalty': 0.0}}} for s in symbols]
+    s_out_rt, _ = s_ov(deepcopy(base_rt), deepcopy(base_recs))
+    f_out_rt, _ = f_ov(deepcopy(base_rt), deepcopy(base_recs))
+
+    assert s_ov.risk_source == warm.WARM_RISK_SOURCE
+    assert s_ov.risk_evidence_checksum is not None
+    assert f_ov.risk_source == s_ov.risk_source
+    assert f_ov.risk_evidence_checksum == s_ov.risk_evidence_checksum
+    assert f_out_rt['five_session_risk_evidence'] == s_out_rt['five_session_risk_evidence']
+
+
+

@@ -725,61 +725,52 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
         return held
     identity = live['artifact']['l3_identity']
     models = tuple(ensemble['model_order'])
-    scores = fold_scores(oof_rows, day, windows, models)
-    fold_ids = sorted({r['fold_id'] for r in oof_rows if r['prediction_date'] == day and r['model_name'] in models})
-    fold_trained_before(windows, fold_ids, day, table)
-    curve, receipt = past_only_curve(table, day)
     sealed = live.get('sealedExecution') if isinstance(live.get('sealedExecution'), dict) else {}
     rebuild_risk = bool(sealed.get('require_matched_risk_horizon'))
     risk_lookback = int((live.get('constraints') or {}).get('return_history_lookback_sessions', 252)) if rebuild_risk else None
     min_cov_windows = int(sealed['minimum_covariance_windows']) if rebuild_risk else None
-    override = frozen_override(day=day, scores=scores,
-                               pool=pool, load_pool=load_pool, load_latest=load_latest, ensemble=ensemble,
-                               l3_identity=identity, curve=curve, ehat_receipt=receipt, alpha_policy=alpha_policy,
-                               round_trip_cost=round_trip_cost, market_query=clients['market'].query,
-                               risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
-                               market_proxy=market_proxy(live))
-    label_known_max = receipt['label_known_date']
-    attested_fold_dates = [
-        windows[f]['train_label_known_max'] for f in fold_ids
-        if (windows[f].get('label_known_attested') is True
-            or windows[f].get('purge_method') == 'actual_label_known_date')
-        and _is_iso_date(windows[f].get('train_label_known_max'))
-    ]
-    if attested_fold_dates:
-        label_known_max = max(label_known_max, max(attested_fold_dates))
+    proxy_sym = market_proxy(live)
+
+    def _warm_override(target_day, *, use_ops_day_loaders: bool = False):
+        day_scores = fold_scores(oof_rows, target_day, windows, models)
+        day_fids = sorted({r['fold_id'] for r in oof_rows if r['prediction_date'] == target_day and r['model_name'] in models})
+        fold_trained_before(windows, day_fids, target_day, table)
+        day_curve, day_receipt = past_only_curve(table, target_day)
+        day_known = day_receipt['label_known_date']
+        day_attested = [
+            windows[f]['train_label_known_max'] for f in day_fids
+            if (windows[f].get('label_known_attested') is True
+                or windows[f].get('purge_method') == 'actual_label_known_date')
+            and _is_iso_date(windows[f].get('train_label_known_max'))
+        ]
+        if day_attested:
+            day_known = max(day_known, max(day_attested))
+        if use_ops_day_loaders:
+            from services.r33_rank_pool import load_serving_pool
+            ops_client = clients.get('ops')
+            day_pool = pool if ops_client is None else None
+            day_load_pool = ((lambda run_id, d=target_day: load_serving_pool(ops_client.query, signal_date=d, screener_run_id=run_id))
+                             if ops_client is not None else (load_pool if pool is None else None))
+            day_load_latest = ((lambda d=target_day: load_latest_pool(ops_client.query, d))
+                               if ops_client is not None else (load_latest if pool is None else None))
+        else:
+            day_pool, day_load_pool, day_load_latest = pool, load_pool, load_latest
+        ov = frozen_override(day=target_day, scores=day_scores,
+                             pool=day_pool, load_pool=day_load_pool, load_latest=day_load_latest, ensemble=ensemble,
+                             l3_identity=identity, curve=day_curve, ehat_receipt=day_receipt, alpha_policy=alpha_policy,
+                             round_trip_cost=round_trip_cost, market_query=clients['market'].query,
+                             risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
+                             market_proxy=proxy_sym)
+        return ov, day_known
+
+    override, label_known_max = _warm_override(day, use_ops_day_loaders=False)
     warm_art = warm_artifact(live['artifact'], day=day, label_known_max=label_known_max)
     try:
         if exec_aware:
             from services.l4_opb_exec_replay import replay_day_exec_v3
-            from services.r33_rank_pool import load_serving_pool
 
             def resolve_override_factory(prev_day):
-                prev_scores = fold_scores(oof_rows, prev_day, windows, models)
-                prev_fids = sorted({r['fold_id'] for r in oof_rows if r['prediction_date'] == prev_day
-                                    and r['model_name'] in models})
-                fold_trained_before(windows, prev_fids, prev_day, table)
-                prev_curve, prev_receipt = past_only_curve(table, prev_day)
-                prev_known = prev_receipt['label_known_date']
-                prev_attested = [
-                    windows[f]['train_label_known_max'] for f in prev_fids
-                    if (windows[f].get('label_known_attested') is True
-                        or windows[f].get('purge_method') == 'actual_label_known_date')
-                    and _is_iso_date(windows[f].get('train_label_known_max'))
-                ]
-                if prev_attested:
-                    prev_known = max(prev_known, max(prev_attested))
-                ops_client = clients.get('ops')
-                lp = (lambda run_id, d=prev_day: load_serving_pool(ops_client.query, signal_date=d, screener_run_id=run_id)) if ops_client is not None else load_pool
-                ll = (lambda d=prev_day: load_latest_pool(ops_client.query, d)) if ops_client is not None else load_latest
-                ov = frozen_override(day=prev_day, scores=prev_scores, pool=pool if ops_client is None else None,
-                                     load_pool=lp if ops_client is not None or pool is None else None,
-                                     load_latest=ll if ops_client is not None or pool is None else None,
-                                     ensemble=ensemble, l3_identity=identity, curve=prev_curve, ehat_receipt=prev_receipt,
-                                     alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
-                                     market_query=clients['market'].query,
-                                     risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
-                                     market_proxy=market_proxy(live))
+                ov, prev_known = _warm_override(prev_day, use_ops_day_loaders=True)
                 return ov, warm_artifact(live['artifact'], day=prev_day, label_known_max=prev_known)
 
             out = replay_day_exec_v3(

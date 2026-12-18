@@ -371,7 +371,7 @@ def _apply_session_corporate_action(
     """Apply corporate-action price-coordinate adjustment between `prev_day` and `trade_day`
     matching prod `adjustCanonicalCorporatePriceBasis` (price basis only, never shares)."""
     if not (math.isfinite(prev_adj_factor) and prev_adj_factor > 0 and math.isfinite(cur_adj_factor) and cur_adj_factor > 0):
-        return
+        raise ExecUnavailableError(f'corporate_action_factor_invalid:{pos.get("symbol")}:{trade_day}')
     step_f = float(prev_adj_factor) / float(cur_adj_factor)
     if abs(step_f - 1.0) <= _CORPORATE_ACTION_RATIO_TOL:
         return
@@ -1839,13 +1839,14 @@ def replay_day_exec_v3(
                             'priorCloses': deepcopy(pit_st['priorCloses']),
                         }
                         dp_sig = daily_prices.get((sym, signal_date))
-                        if dp_sig is not None:
-                            _apply_session_corporate_action(
-                                inc_pos,
-                                prev_adj_factor=float(dp_sig['adj_factor']),
-                                cur_adj_factor=float(dp['adj_factor']),
-                                trade_day=trade_day,
-                            )
+                        if dp_sig is None or dp_sig.get('adj_factor') is None:
+                            raise ExecUnavailableError(f'incumbent_signal_day_price_missing:{sym}:{signal_date}')
+                        _apply_session_corporate_action(
+                            inc_pos,
+                            prev_adj_factor=float(dp_sig['adj_factor']),
+                            cur_adj_factor=float(dp['adj_factor']),
+                            trade_day=trade_day,
+                        )
                         inc_positions[sym] = inc_pos
                     # Add filled new buys / adds to active positions for E4 intraday stop check.
                     active_positions = deepcopy(inc_positions)

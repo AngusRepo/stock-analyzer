@@ -441,13 +441,28 @@ def import_modules(native_source: str, changed_paths: list[str]) -> list[str]:
     return sorted(names)
 
 
-def cloudbuild_config(image: str, commit: str, tree: str, context_sha: str) -> dict:
+def live_cache_source(base_image: str, image: str) -> str:
+    """Validate that the BuildKit cache source is the live controller image digest in this project's AR repo."""
+    from verify_prebuilt_release import controller_image_prefix
+
+    if not isinstance(base_image, str) or not isinstance(image, str):
+        raise RuntimeError('cache_source_not_live_digest')
+    prefix = controller_image_prefix(PROJECT)
+    if (not re.fullmatch(re.escape(prefix) + r'[0-9a-f]{64}', base_image)
+            or base_image.split('@', 1)[0] != image.rsplit(':', 1)[0]):
+        raise RuntimeError('cache_source_not_live_digest')
+    return base_image
+
+
+def cloudbuild_config(image: str, commit: str, tree: str, context_sha: str, cache_from: str) -> dict:
     return dict(images=[image], timeout=TIMEOUT,
         serviceAccount=f'projects/{PROJECT}/serviceAccounts/stockvision-cloudrun-builder@{PROJECT}.iam.gserviceaccount.com',
         options=dict(logging='CLOUD_LOGGING_ONLY', machineType='E2_HIGHCPU_8', diskSizeGb=100),
         substitutions={'_SOURCE_SHA': commit, '_SOURCE_TREE_SHA': tree, '_SOURCE_CONTEXT_SHA256': context_sha}, steps=[
-            dict(name='gcr.io/cloud-builders/docker', args=['build', '--pull', '--label', 'stockvision.source=$_SOURCE_SHA',
-                 '--label', 'stockvision.tree=$_SOURCE_TREE_SHA', '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256', '-t', image, 'context']),
+            dict(name='gcr.io/cloud-builders/docker', env=['DOCKER_BUILDKIT=1'],
+                 args=['build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
+                       '--label', 'stockvision.source=$_SOURCE_SHA', '--label', 'stockvision.tree=$_SOURCE_TREE_SHA',
+                       '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256', '-t', image, 'context']),
             dict(name='gcr.io/cloud-builders/docker', args=['run', '--rm', '--network', 'none', '--read-only',
                  '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
                  '--tmpfs', '/tmp:rw,size=512m', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/tmp',
@@ -610,11 +625,12 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
     context_sha = sha(json.dumps(dict(build_mode='full', files=files, recipe=dockerfile.decode('utf-8'),
                                       probe=PROBE, plan=plan, grant_sha256=grant_sha), sort_keys=True).encode())
     image = baseline['image'].split('@', 1)[0] + ':' + commit
-    save(out / 'cloudbuild.json', cloudbuild_config(image, commit, tree, context_sha))
+    cache_from = live_cache_source(baseline['image'], image)
+    save(out / 'cloudbuild.json', cloudbuild_config(image, commit, tree, context_sha, cache_from))
     (out / '.gcloudignore').write_text('.gcloudignore\n', encoding='utf-8', newline='\n')
     # base_image / base_source_sha name the live deployment being replaced (drift, rollback, resume).
     packet = dict(build_mode='full', admission_mode=mode, source_sha=commit, tree=tree, branch=branch, image=image,
-        base_image=baseline['image'], base_source_sha=live, controller_source_sha=commit,
+        base_image=baseline['image'], cache_from=cache_from, base_source_sha=live, controller_source_sha=commit,
         context_files=files, dockerfile_sha256=sha(dockerfile), dockerignore_sha256=sha(dockerignore),
         changed_controller_files_not_probed=changed_not_probed, context_sha256=context_sha,
         scheduler_sha256=sha(git(source, 'show', f'{commit}:infra/gcp-scheduler-jobs.json', raw=True)),

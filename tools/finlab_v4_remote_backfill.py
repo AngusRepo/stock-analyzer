@@ -1775,6 +1775,9 @@ def write_training_breadth_capture(*,run_dir: Path, allow_historical_fetch: bool
 
 def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Path,
                                 years: int, end_date: str | None, start_date: str | None = None) -> None:
+    # Per-stock institutional share layer (Card #38 / L3 owner). Market-level
+    # foreign flow MUST NOT be derived by summing these per-stock shares; use
+    # `institutional_amount_summary_full_vintage` (#747 / #753) instead.
     fields = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
     if not all(field in frames for field in fields):
         return
@@ -1792,6 +1795,88 @@ def write_institutional_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Pat
     write_json(root / "manifest.json", {
         "schema_version": "finlab-institutional-single-capture-v1", "capture_id": run_dir.name,
         "end_date": end_date, "checksums": checksums,
+        **sealed_raw_source_binding(run_dir),
+    })
+
+
+# Market-level official foreign institutional amount vintage (Card #747 / #753).
+# Single-owner SPEC:
+# - Market-level foreign flow MUST come from official TWSE BFI82U + TPEx summary
+#   amounts (excluding foreign dealers and excluding TPEx bond ETFs 00xxxB).
+# - Market-level foreign values MUST NOT be derived by summing per-stock shares
+#   (`#38` owns the per-stock share layer in L3 `chip_diversity_full_vintage`;
+#   `#747`/`#753` owns the market-level official amount layer sealed here).
+INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_SCHEMA = "finlab-institutional-amount-summary-single-capture-v1"
+INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS = ("buy_amount", "sell_amount", "net_amount")
+OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS = (
+    "上市外資及陸資(不含外資自營商)",  # TWSE BFI82U foreign & Mainland investors excl. foreign dealers (TWD)
+    "上櫃外資及陸資(不含自營商)",      # TPEx insti/summary foreign & Mainland investors excl. foreign dealers & TPEx bond ETFs 00xxxB (TWD)
+)
+EXCLUDED_MARKET_FOREIGN_AMOUNT_COLUMNS = (
+    "上市外資自營商",
+    "上櫃外資自營商",
+    "上櫃外資及陸資合計",
+    "上市外資",
+)
+
+
+def select_official_market_foreign_amount_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Slice FinLab all-market institutional summary to the exact official ex-dealer foreign columns.
+
+    Preserves verbatim vendor values (including NaNs) without imputation. Fails closed
+    if either canonical TWSE/TPEx ex-dealer foreign column is missing, and excludes
+    foreign_dealer columns, OTC subtotals that include foreign_dealer, and legacy aliases.
+    TPEx bond ETFs (00xxxB) are already excluded upstream by TPEx insti/summary.
+    """
+    missing = [col for col in OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS if col not in frame.columns]
+    if missing:
+        raise ValueError("institutional_amount_summary_official_foreign_columns_missing:" + ",".join(missing))
+    out = frame.loc[:, list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS)].copy()
+    for col in OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out
+
+
+def write_institutional_amount_summary_vintage(
+    frames: dict[str, pd.DataFrame],
+    *,
+    run_dir: Path,
+    years: int,
+    end_date: str | None,
+    start_date: str | None = None,
+) -> None:
+    """Seal official market-level foreign institutional amounts (TWSE BFI82U + TPEx summary).
+
+    Market-level foreign values MUST NOT be derived by summing per-stock shares
+    (Card #38 owns per-stock shares in L3; Card #747/#753 owns official market amounts).
+    """
+    if not all(field in frames for field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS):
+        return
+    root = run_dir / "raw" / "institutional_amount_summary_full_vintage"
+    requested_start = start_date or start_date_for_years(years)
+    checksums: dict[str, str] = {}
+    selected_frames: dict[str, pd.DataFrame] = {}
+    for field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS:
+        filtered = filter_date_range(frames[field], start_date=requested_start, end_date=end_date)
+        frame = select_official_market_foreign_amount_columns(filtered)
+        if frame.empty or not frame.notna().any().any():
+            raise ValueError("institutional_amount_summary_vintage_empty:" + field)
+        path = root / f"{field}.parquet"
+        write_parquet(path, frame)
+        checksums[field] = hashlib.sha256(path.read_bytes()).hexdigest()
+        selected_frames[field] = frame
+    net_frame = selected_frames["net_amount"]
+    write_json(root / "manifest.json", {
+        "schema_version": INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_SCHEMA,
+        "capture_id": run_dir.name,
+        "start_date": str(net_frame.index.min())[:10],
+        "end_date": end_date,
+        "unit": "TWD",
+        "owner_contract": "official_market_amount_twse_bfi82u_plus_tpex_summary_excl_foreign_dealer_excl_tpex_bond_etf",
+        "owner_rule": "market_level_foreign_must_not_be_summed_from_per_stock_shares",
+        "columns": list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS),
+        "excluded_columns": list(EXCLUDED_MARKET_FOREIGN_AMOUNT_COLUMNS),
+        "checksums": checksums,
         **sealed_raw_source_binding(run_dir),
     })
 
@@ -3075,6 +3160,7 @@ def materialize_specs(
                     if spec.lane == "daily_price" and field in {"adj_close", "adj_open", "open", "high", "low", "close", "volume", "value", "market_value"}:
                         unsliced_frames[field] = source_frame
                     if ((spec.lane == "chip_diversity" and field in {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"})
+                            or (spec.lane == "institutional_amount_summary" and field in INSTITUTIONAL_AMOUNT_SUMMARY_VINTAGE_FIELDS)
                             or field in TRAINING_AUX_FIELDS.get(spec.lane, {})
                             or field in chip_pit_fields):
                         unsliced_frames[field] = source_frame
@@ -3260,6 +3346,8 @@ def materialize_specs(
                         "max_isolated_ratio": getattr(exc, "max_isolated_ratio", None),
                         "invalid_samples": exc.invalid_samples[:10],
                     })
+            if spec.lane == "institutional_amount_summary":
+                write_institutional_amount_summary_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
             if chip_pit_fields:
                 write_chip_pit_window_soft(unsliced_frames, lane=spec.lane, fields=chip_pit_fields, run_dir=run_dir,
                                            end_date=source_end_date, errors=chip_pit_errors)

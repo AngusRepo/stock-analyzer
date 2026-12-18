@@ -520,10 +520,6 @@ function retentionEligibilityWhere(target: AuditJsonTargetConfig): string {
               LIMIT 1
            ), ''))`
   }
-  if (target.id === 'pending_buy_items') {
-    // Design §1.1: skip debate_status='pending' rows that may still be updated by orchestrator.
-    return `COALESCE(pending_buy_items.debate_status, '') <> 'pending'`
-  }
   if (target.id !== 'screener_funnel_items') return '1=1'
   return `NOT EXISTS (
            SELECT 1

@@ -22,6 +22,7 @@ import release_build as build  # noqa: E402
 import release_receipts as receipts  # noqa: E402
 import release_rollout as rollout  # noqa: E402
 import runtime_context  # noqa: E402
+from verify_prebuilt_release import controller_image_prefix  # noqa: E402
 
 TW = timezone(timedelta(hours=8))
 DOCKERFILE = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
@@ -206,23 +207,128 @@ def test_import_list_is_generated_from_source():
         build.native_pipeline_members('def native_execution_identity():\n    return 1\n')
 
 
-def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging():
-    config = build.cloudbuild_config('img:sha', SHA, 'b' * 40, 'c' * 64)
+def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(tmp_path):
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    repo_ref = prefix.split('@', 1)[0]
+    cache_from = prefix + 'd' * 64
+    image = f'{repo_ref}:{SHA}'
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
     assert len(config['steps']) == 2 and config['timeout'] == '2400s'
-    assert config['steps'][0]['args'][-1] == 'context' and config['steps'][1]['args'][-1] == '/audit/probe.py'
+    assert config['images'] == [image]
+    assert config['steps'][0] == {
+        'name': 'gcr.io/cloud-builders/docker',
+        'env': ['DOCKER_BUILDKIT=1'],
+        'args': [
+            'build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
+            '--label', 'stockvision.source=$_SOURCE_SHA',
+            '--label', 'stockvision.tree=$_SOURCE_TREE_SHA',
+            '--label', 'stockvision.context=$_SOURCE_CONTEXT_SHA256',
+            '-t', image, 'context',
+        ],
+    }
+    assert config['steps'][1] == {
+        'name': 'gcr.io/cloud-builders/docker',
+        'args': [
+            'run', '--rm', '--network', 'none', '--read-only',
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
+            '--tmpfs', '/tmp:rw,size=512m', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'HOME=/tmp',
+            '-v', '/workspace:/audit:ro', '--entrypoint', 'python', image, '/audit/probe.py',
+        ],
+    }
     assert config['serviceAccount'].endswith('/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com')
     args = build.submit_args()
     assert '--async' in args and f'--gcs-source-staging-dir=gs://{runtime_context.PROJECT}-cb-staging-ae1/source' in args
     assert '--region=asia-east1' in args
 
 
+def test_build_submit_shape_guard_validates_cloudbuild_config(tmp_path, monkeypatch):
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'd' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+
+    ok_dir = tmp_path / 'ok_submit'
+    ok_dir.mkdir()
+    (ok_dir / 'cloudbuild.json').write_text(json.dumps(config), encoding='utf-8')
+    (ok_dir / 'deployment-build-packet.json').write_text(json.dumps({'build_mode': 'full'}), encoding='utf-8')
+    (ok_dir / 'upload-coverage.json').write_text(json.dumps({'status': 'PASS'}), encoding='utf-8')
+    monkeypatch.setattr(
+        build.subprocess,
+        'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps({'id': 'b-1', 'status': 'QUEUED'}), stderr=''),
+    )
+    res = build.submit(ok_dir)
+    assert res == {'status': 'QUEUED', 'id': 'b-1', 'source': SHA}
+
+    # Adding a 3rd step (e.g. legacy docker pull) must fail submit()'s shape guard before gcloud runs.
+    bad_dir = tmp_path / 'bad_submit'
+    bad_dir.mkdir()
+    bad_cfg = {**config, 'steps': [{'name': 'gcr.io/cloud-builders/docker', 'args': ['pull', cache_from]}, *config['steps']]}
+    (bad_dir / 'cloudbuild.json').write_text(json.dumps(bad_cfg), encoding='utf-8')
+    (bad_dir / 'deployment-build-packet.json').write_text(json.dumps({'build_mode': 'full'}), encoding='utf-8')
+    (bad_dir / 'upload-coverage.json').write_text(json.dumps({'status': 'PASS'}), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='build_packet_shape_unexpected'):
+        build.submit(bad_dir)
+
+
+def test_build_config_pins_machine_spec_and_probe_resources():
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'e' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+    assert config['options'] == {'logging': 'CLOUD_LOGGING_ONLY', 'machineType': 'E2_HIGHCPU_8', 'diskSizeGb': 100}
+    assert config['timeout'] == '2400s'
+    assert build.TIMEOUT == '2400s'
+    probe_args = config['steps'][1]['args']
+    assert probe_args[probe_args.index('--cpus') + 1] == '4'
+    assert probe_args[probe_args.index('--memory') + 1] == '4g'
+    assert probe_args[probe_args.index('--network') + 1] == 'none'
+    assert '--read-only' in probe_args
+
+
+def test_live_cache_source_accepts_only_live_controller_digest():
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    assert prefix == f'asia-east1-docker.pkg.dev/{runtime_context.PROJECT}/cloud-run-source-deploy/ml-controller@sha256:'
+    repo_ref = prefix.split('@', 1)[0]
+    valid = prefix + 'a' * 64
+    image = f'{repo_ref}:{SHA}'
+    assert build.live_cache_source(valid, image) == valid
+
+    gateway_repo = f'asia-east1-docker.pkg.dev/{runtime_context.PROJECT}/cloud-run-source-deploy/execution-gateway'
+    other_project_repo = 'asia-east1-docker.pkg.dev/other-project/cloud-run-source-deploy/ml-controller'
+    bad_sources = [
+        f'{repo_ref}:latest',
+        prefix + 'a' * 63,
+        prefix + 'A' * 64,
+        f'{gateway_repo}@sha256:' + 'a' * 64,
+        f'{other_project_repo}@sha256:' + 'a' * 64,
+        'docker.io/library/python@sha256:' + 'a' * 64,
+        f'{repo_ref}:latest@sha256:' + 'a' * 64,
+        '',
+    ]
+    for bad in bad_sources:
+        with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+            build.live_cache_source(bad, image)
+    with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+        build.live_cache_source(valid, f'{gateway_repo}:{SHA}')
+
+
 def test_production_build_keeps_the_native_identity_assertion():
-    # image.yml turns the assertion off with a build arg; Cloud Build must never pass one.
+    # image.yml turns the assertion off with a build arg; Cloud Build passes only BUILDKIT_INLINE_CACHE=1.
     assert re.search(r'^ARG NATIVE_IDENTITY_ASSERT=1$', DOCKERFILE, re.M)
     run = next(line for line in DOCKERFILE.splitlines() if 'native_release_owner_mismatch' in line)
     assert run.startswith('RUN if [ "$NATIVE_IDENTITY_ASSERT" = 0 ]; then ') and 'assert actual ==' in run
-    config = build.cloudbuild_config('img:sha', SHA, 'b' * 40, 'c' * 64)
-    assert not any('build-arg' in arg or 'NATIVE_IDENTITY_ASSERT' in arg for step in config['steps'] for arg in step['args'])
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'f' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+    assert not any('NATIVE_IDENTITY_ASSERT' in arg for step in config['steps'] for arg in step['args'])
+    step0_args = config['steps'][0]['args']
+    build_arg_positions = [i for i, arg in enumerate(step0_args) if 'build-arg' in arg]
+    assert len(build_arg_positions) == 1
+    idx = build_arg_positions[0]
+    assert step0_args[idx] == '--build-arg' and step0_args[idx + 1] == 'BUILDKIT_INLINE_CACHE=1'
+    assert not any('build-arg' in arg for arg in config['steps'][1]['args'])
 
 
 def test_build_wait_polls_describe_until_a_terminal_status(tmp_path):
@@ -1884,7 +1990,7 @@ def test_prepare_dependency_release_integration(tmp_path, monkeypatch):
     live_sha = git(repo, 'rev-parse', 'HEAD')
     git(repo, 'push', '-q', 'origin', 'main')
 
-    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    image_ref = controller_image_prefix(runtime_context.PROJECT) + '1' * 64
     baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
 
     def make_admission(ad_dir: Path, head_sha: str):
@@ -2083,7 +2189,7 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     legacy_blob = git(repo, 'rev-parse', f'{live_sha}:ml-controller/services/legacy_helper.py')
     git(repo, 'push', '-q', 'origin', 'main')
 
-    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    image_ref = controller_image_prefix(runtime_context.PROJECT) + '1' * 64
     baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
 
     def make_admission(ad_dir: Path, head_sha: str):
@@ -2157,5 +2263,36 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     }
     assert receipt['source_deletion'] == expected_del
     assert packet['source_deletion'] == expected_del
+    assert packet['cache_from'] == packet['base_image'] == image_ref
+    cb = json.loads((out_ok / 'cloudbuild.json').read_bytes())
+    assert cb['steps'][0]['env'] == ['DOCKER_BUILDKIT=1']
+    assert cb['steps'][0]['args'][cb['steps'][0]['args'].index('--cache-from') + 1] == image_ref
+
+    # 5) Different cache_from digests produce identical context_sha256 (cache_from excluded from context_sha)
+    image_ref_alt = controller_image_prefix(runtime_context.PROJECT) + '2' * 64
+    baseline_alt = {**baseline, 'image': image_ref_alt}
+    adm_alt = tmp_path / 'adm_alt'
+    adm_alt.mkdir(parents=True, exist_ok=True)
+    (adm_alt / 'baseline.json').write_text(json.dumps(baseline_alt), encoding='utf-8')
+    (adm_alt / 'admission-receipt.json').write_bytes((tmp_path / 'adm_ok' / 'admission-receipt.json').read_bytes())
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline_alt)
+    out_alt = tmp_path / 'out_alt'
+    build.prepare(repo, adm_alt, out_alt, live_sha)
+    packet_alt = json.loads((out_alt / 'deployment-build-packet.json').read_bytes())
+    assert packet_alt['cache_from'] == image_ref_alt and packet_alt['cache_from'] != packet['cache_from']
+    assert packet_alt['context_sha256'] == packet['context_sha256']
+
+    # 6) prepare() fails closed when baseline['image'] is a tag instead of a live digest (no cloudbuild.json written)
+    bad_tag_ref = controller_image_prefix(runtime_context.PROJECT).split('@', 1)[0] + ':latest'
+    baseline_tag = {**baseline, 'image': bad_tag_ref}
+    adm_tag = tmp_path / 'adm_tag'
+    adm_tag.mkdir(parents=True, exist_ok=True)
+    (adm_tag / 'baseline.json').write_text(json.dumps(baseline_tag), encoding='utf-8')
+    (adm_tag / 'admission-receipt.json').write_bytes((tmp_path / 'adm_ok' / 'admission-receipt.json').read_bytes())
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline_tag)
+    out_tag = tmp_path / 'out_tag'
+    with pytest.raises(RuntimeError, match='cache_source_not_live_digest'):
+        build.prepare(repo, adm_tag, out_tag, live_sha)
+    assert not (out_tag / 'cloudbuild.json').exists()
 
 

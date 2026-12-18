@@ -36,13 +36,18 @@ def fixture():
     sha = 'a' * 64
     price_fields = ('open','high','low','close','volume','value','adj_close','adj_open','market_value')
     institution_fields = ('foreign_net','trust_net','dealer_self_net','dealer_hedge_net')
+    amount_fields = ('buy_amount','sell_amount','net_amount')
+    official_foreign_cols = ['上市外資及陸資(不含外資自營商)', '上櫃外資及陸資(不含自營商)']
     for folder, fields, schema in (
         ('daily_price_full_vintage',price_fields,'finlab-adjusted-price-single-capture-v1'),
         ('chip_diversity_full_vintage',institution_fields,'finlab-institutional-single-capture-v1'),
+        ('institutional_amount_summary_full_vintage',amount_fields,'finlab-institutional-amount-summary-single-capture-v1'),
         ('training_auxiliary_full_vintage',FIELDS,'finlab-training-auxiliary-single-capture-v1')):
         m = {'schema_version':schema,'capture_id':'daily','end_date':day,'start_date':'2023-10-12',
              'checksums':{f:sha for f in fields},
              'fields':{f:{'sha256':sha,'start_date':'2023-10-12'} for f in fields}}
+        if folder == 'institutional_amount_summary_full_vintage':
+            m['columns'] = list(official_foreign_cols)
         b.put(f'{root}/{folder}/manifest.json',m)
         for f in fields: b.store[f'{root}/{folder}/{f}.parquet'] = b'presence-only-fixture'
     for name in ('broker','holding'):
@@ -227,13 +232,24 @@ def _seal_broker(b, days, symbols=120):
     b.put(root + '/broker.json', meta)
 
 
-def guarded_fixture(*, mv_days=GUARD_DAYS, inst_days=GUARD_DAYS, mv_value=1.0, broker_days=GUARD_DAYS, broker_symbols=120):
+def _amount_wide(days, cols=('上市外資及陸資(不含外資自營商)', '上櫃外資及陸資(不含自營商)'), value=1e8):
+    import io
+    import polars as pl
+    buffer = io.BytesIO()
+    pl.DataFrame({'date': days, **{c: [value] * len(days) for c in cols}}).write_parquet(buffer)
+    return buffer.getvalue()
+
+
+def guarded_fixture(*, mv_days=GUARD_DAYS, inst_days=GUARD_DAYS, mv_value=1.0, broker_days=GUARD_DAYS, broker_symbols=120,
+                    amount_days=GUARD_DAYS, amount_cols=('上市外資及陸資(不含外資自營商)', '上櫃外資及陸資(不含自營商)')):
     b = fixture()
     _seal_broker(b, broker_days, broker_symbols)
     _seal_real(b, 'daily_price_full_vintage', 'close', _wide(GUARD_DAYS))
     _seal_real(b, 'daily_price_full_vintage', 'market_value', _wide(mv_days, mv_value))
     for field in ('foreign_net', 'trust_net', 'dealer_self_net', 'dealer_hedge_net'):
         _seal_real(b, 'chip_diversity_full_vintage', field, _wide(inst_days if field == 'foreign_net' else GUARD_DAYS, 0.0))
+    for field in ('buy_amount', 'sell_amount', 'net_amount'):
+        _seal_real(b, 'institutional_amount_summary_full_vintage', field, _amount_wide(amount_days, cols=amount_cols))
     return b
 
 
@@ -280,4 +296,50 @@ def test_late_or_thin_broker_history_blocks_r33(kwargs):
 
 def test_non_r33_ignores_late_broker_history():
     assert guarded(guarded_fixture(broker_days=GUARD_DAYS[3:]))['status'] == 'inventory_ready'
+
+
+def test_missing_institutional_amount_summary_blocks_training_inventory():
+    b = fixture()
+    for suffix in ('manifest.json', 'buy_amount.parquet', 'sell_amount.parquet', 'net_amount.parquet'):
+        del b.store[f'daily/raw/institutional_amount_summary_full_vintage/{suffix}']
+    report = inspect(b)
+    assert report['status'] == 'blocked'
+    codes = {x['code'] for x in report['issues']}
+    assert {'manifest_missing', 'object_missing'} <= codes
+    assert any(x['path'].endswith('institutional_amount_summary_full_vintage/manifest.json') for x in report['issues'])
+
+
+@pytest.mark.parametrize('bad_cols', [
+    ['上市外資及陸資(不含外資自營商)', '上櫃外資及陸資(不含自營商)', '上市外資自營商'],
+    ['上市外資及陸資(不含外資自營商)', '上櫃外資及陸資合計'],
+    ['上市外資及陸資(不含外資自營商)', '上櫃外資及陸資(不含自營商)', '00679B'],
+])
+def test_foreign_dealer_or_bond_etf_columns_in_amount_summary_block_inventory(bad_cols):
+    b = guarded_fixture(amount_cols=tuple(bad_cols))
+    # Mutating only the parquet (even if manifest claims official columns) must fail require_aligned_history.
+    report = guarded(b, require_aligned_history=True)
+    assert report['status'] == 'blocked'
+    assert any(x['code'] == 'official_foreign_columns_mismatch' for x in report['issues'])
+    # Mutating manifest columns must also fail baseline inventory.
+    m_path = 'daily/raw/institutional_amount_summary_full_vintage/manifest.json'
+    m = json.loads(b.store[m_path])
+    m['columns'] = bad_cols
+    b.put(m_path, m)
+    report2 = inspect(b)
+    assert report2['status'] == 'blocked'
+    assert any(x['code'] == 'official_foreign_columns_mismatch' and x['path'] == m_path for x in report2['issues'])
+
+
+def test_late_institutional_amount_summary_history_blocks_r33():
+    report = guarded(guarded_fixture(amount_days=GUARD_DAYS[2:]), require_aligned_history=True)
+    issues = [x for x in report['issues'] if x['code'].startswith('r33_source_history_starts_after_price')]
+    assert report['status'] == 'blocked'
+    assert issues == [{
+        'code': 'r33_source_history_starts_after_price:institutional_amount_summary',
+        'path': 'daily/raw/institutional_amount_summary_full_vintage/net_amount.parquet',
+        'source': 'institutional_amount_summary',
+        'source_start': '2026-10-08',
+        'price_start': '2026-10-06',
+    }]
+
 

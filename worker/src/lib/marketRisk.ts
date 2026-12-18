@@ -4,7 +4,7 @@
  * 指標來源：
  *   VIX          → Yahoo Finance ^VIX（免費）
  *   TWII 歷史    → 單一 FinLab TAIEX／完整 TWSE 官方窗口（交易日驗證）
- *   外資籌碼     → D1 chip_data SUM（TWSE T86 每日寫入）
+ *   外資籌碼     → D1 canonical_institutional_amount_daily 官方全市場金額（TWSE BFI82U + TPEx 彙總表，不含外資自營商與上櫃債券 ETF；見 #747/#753）
  *   融資使用率   → TWSE MI_MARGN ALL（上市逐檔、同單位餘額／限額）
  *   ADL 騰落線  → D1 market_breadth（Wave2 每日寫入）
  *   多空排列    → D1 stock_prices MA5/MA20/MA60 計算
@@ -170,7 +170,7 @@ async function fetchTWIIHistory(db: D1Database, runDate: string): Promise<TwiiHi
   } catch { return [] }
 }
 
-// ── 3. 外資整體買賣超（D1 chip_data SUM，TWSE T86 已每日寫入）──────────────────
+// ── 3. 外資整體買賣超（D1 canonical_institutional_amount_daily 官方全市場金額：TWSE BFI82U + TPEx 彙總表，不含外資自營商與上櫃債券 ETF；市場層不得由個股股數加總代替，見 #747/#753）──
 async function fetchMarketForeignChip(db: D1Database, runDate: string): Promise<{
   net5d: number | null
   consecutiveSell: number

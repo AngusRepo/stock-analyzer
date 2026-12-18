@@ -197,9 +197,11 @@ def _align_features(
 
 
 def _artifact_version(bucket: Any, window: dict[str, Any], model_name: str) -> str:
+    from .oof_npz_safe import load_oof_npz
+
     model = dict((window.get("model_metrics") or {}).get(model_name) or {})
     raw = bucket.blob(str(model.get("oof_artifact") or "")).download_as_bytes()
-    data = np.load(io.BytesIO(raw), allow_pickle=True)
+    data = load_oof_npz(raw, legacy=True)
     metadata = json.loads(str(data["metadata"].item()))
     version = str(metadata.get("artifact_version") or "").strip()
     if not version:
@@ -294,11 +296,13 @@ def build_frozen_forward_extension(payload: dict[str, Any]) -> dict[str, Any]:
     latest = max(base["windows"], key=lambda row: int(row.get("window_id") or 0))
     source_fold = f"w{int(latest.get('window_id') or 0)}"
     train_end = str((latest.get("train_range") or [None, None])[1])[:10]
+    from .oof_npz_safe import load_oof_npz
+
     observed_source_dates: list[str] = []
     for model_name in CORE_MODELS:
         model = dict((latest.get("model_metrics") or {}).get(model_name) or {})
         raw = bucket.blob(str(model.get("oof_artifact") or "")).download_as_bytes()
-        source_data = np.load(io.BytesIO(raw), allow_pickle=True)
+        source_data = load_oof_npz(raw, legacy=True)
         observed_source_dates.extend(np.asarray(source_data["dates"]).astype(str).tolist())
     observed_source_max = max(observed_source_dates) if observed_source_dates else ""
     if (

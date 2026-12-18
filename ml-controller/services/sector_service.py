@@ -98,8 +98,39 @@ async def fetch_twse_chips(client: httpx.AsyncClient, date: str) -> list[dict]:
     return results
 
 
+def parse_tpex_chip_rows(rows: list[list[object]]) -> list[dict]:
+    """Parse TPEx 3itrade_hedge_result.php 24-column institutional chip rows.
+
+    Official TPEx column layout (parity with Worker twseApi.parseTpexChipRows):
+      - row[2..4]: foreign buy / sell / net (外資及陸資(不含外資自營商))
+      - row[11..13]: trust buy / sell / net (投信)
+      - row[20..22]: dealer total buy / sell / net (自營商合計)
+    Note: row[10] is foreign total net (row[4] + row[7]), NOT trust_net!
+    """
+    results: list[dict] = []
+    for row in rows:
+        if not row or len(row) <= 22:
+            continue
+        sid = str(row[0]).strip()
+        if not re.match(r"^\d{4,6}$", sid):
+            continue
+        results.append({
+            "symbol": sid,
+            "foreign_buy":  parse_tw_number(row[2]),
+            "foreign_sell": parse_tw_number(row[3]),
+            "foreign_net":  parse_tw_number(row[4]),
+            "trust_buy":    parse_tw_number(row[11]),
+            "trust_sell":   parse_tw_number(row[12]),
+            "trust_net":    parse_tw_number(row[13]),
+            "dealer_buy":   parse_tw_number(row[20]),
+            "dealer_sell":  parse_tw_number(row[21]),
+            "dealer_net":   parse_tw_number(row[22]),
+        })
+    return results
+
+
 async def fetch_tpex_chips(client: httpx.AsyncClient, date: str) -> list[dict]:
-    """TPEX 三大法人買賣超（完整欄位）。"""
+    """TPEX 三大法人買賣超（完整 24 欄對應）。"""
     url = "https://www.tpex.org.tw/web/stock/3insti/daily_trade/3itrade_hedge_result.php"
     params = {"l": "zh-tw", "d": roc_date(date), "t": "D", "o": "json"}
     resp = await client.get(url, params=params, timeout=30.0)
@@ -108,25 +139,8 @@ async def fetch_tpex_chips(client: httpx.AsyncClient, date: str) -> list[dict]:
     if body.get("stat") != "ok" or not body.get("tables"):
         return []
 
-    results = []
     table = body["tables"][0] if body["tables"] else {}
-    for row in table.get("data", []):
-        sid = row[0].strip()
-        if not re.match(r"^\d{4,6}$", sid):
-            continue
-        results.append({
-            "symbol": sid,
-            "foreign_buy":  parse_tw_number(row[2]),
-            "foreign_sell": parse_tw_number(row[3]),
-            "foreign_net":  parse_tw_number(row[4]),
-            "trust_buy":    parse_tw_number(row[8]),
-            "trust_sell":   parse_tw_number(row[9]),
-            "trust_net":    parse_tw_number(row[10]),
-            "dealer_buy":   parse_tw_number(row[12]) if len(row) > 12 else 0,
-            "dealer_sell":  parse_tw_number(row[13]) if len(row) > 13 else 0,
-            "dealer_net":   parse_tw_number(row[11]),
-        })
-    return results
+    return parse_tpex_chip_rows(table.get("data", []))
 
 
 async def fetch_twse_margin(client: httpx.AsyncClient, date: str) -> list[dict]:

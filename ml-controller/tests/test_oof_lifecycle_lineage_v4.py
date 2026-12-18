@@ -32,7 +32,7 @@ class _Bucket:
 
 def _prediction_npz(dates: list[str]) -> bytes:
     buffer = io.BytesIO()
-    np.savez_compressed(buffer, dates=np.asarray(dates, dtype=object))
+    np.savez_compressed(buffer, dates=np.asarray(dates, dtype=str))
     return buffer.getvalue()
 
 

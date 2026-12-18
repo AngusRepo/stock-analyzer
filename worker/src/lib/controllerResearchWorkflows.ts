@@ -1296,6 +1296,8 @@ type FinLabBackfillRunOptions = {
   canonicalDatasets?: string
   keyScopeJson?: string
   reuseSuccessfulArtifacts?: boolean
+  canonicalKeepExistingWhenNull?: string
+  postWritebacks?: boolean
   runId?: string
   dispatchAttempt?: number
   supersedeFunctionCallId?: string
@@ -1367,6 +1369,10 @@ function buildFinLabBackfillRequestBody(
       ? (optionalString(options.keyScopeJson) ?? optionalString((env as any).FINLAB_DAILY_SOURCE_KEY_SCOPE_JSON) ?? optionalString((env as any).FINLAB_DAILY_PRICE_KEY_SCOPE_JSON) ?? dailyKeyScopeJsonForLanes(dailyLanes))
       : optionalString(options.keyScopeJson),
     reuse_successful_artifacts: Boolean(options.reuseSuccessfulArtifacts),
+    ...(optionalString(options.canonicalKeepExistingWhenNull)
+      ? { canonical_keep_existing_when_null: optionalString(options.canonicalKeepExistingWhenNull) }
+      : {}),
+    ...(options.postWritebacks === false ? { post_writebacks: false } : {}),
     dispatch_attempt: Math.max(1, Math.min(FINLAB_DISPATCH_ATTEMPT_MAX, Math.floor(options.dispatchAttempt ?? 1))),
     supersede_function_call_id: optionalString(options.supersedeFunctionCallId),
     skip_diff_counts: dailySourceMode

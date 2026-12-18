@@ -674,10 +674,11 @@ def _load_oos_rank_payload_from_gcs(path: str) -> dict:
     if not blob.exists():
         raise FileNotFoundError(f"OOS artifact not found: {path}")
 
+    from app.oof_npz_safe import load_oof_npz
+
     buf = io.BytesIO()
     blob.download_to_file(buf)
-    buf.seek(0)
-    data = np.load(buf, allow_pickle=True)
+    data = load_oof_npz(buf.getvalue(), legacy=False)
     model_names = [str(name) for name in data["model_names"].tolist()]
     pred_matrix = np.asarray(data["pred_matrix"], dtype=float)
     predictions = {
@@ -689,11 +690,11 @@ def _load_oos_rank_payload_from_gcs(path: str) -> dict:
         "version": str(data["version"].tolist()),
         "predictions": predictions,
         "y_test": np.asarray(data["y_test"], dtype=float),
-        "dates_test": np.asarray(data["dates_test"]) if "dates_test" in data.files else np.asarray([], dtype=object),
+        "dates_test": np.asarray(data["dates_test"]) if "dates_test" in data else np.asarray([], dtype="<U1"),
         "feature_names": (
-            np.asarray(data["feature_names"], dtype=object)
-            if "feature_names" in data.files
-            else np.asarray([], dtype=object)
+            np.asarray(data["feature_names"], dtype=str)
+            if "feature_names" in data
+            else np.asarray([], dtype="<U1")
         ),
         "path": path,
     }
@@ -746,16 +747,18 @@ def _save_oos_rank_payload_to_gcs(path: str, payload: dict) -> dict:
         np.clip(np.asarray(payload["predictions"][name], dtype=float).reshape(-1), 0.0, 1.0)
         for name in model_names
     ])
+    from app.oof_npz_safe import as_unicode_array
+
     buf = io.BytesIO()
     np.savez_compressed(
         buf,
-        group=np.array(payload["group"]),
-        version=np.array(payload["version"]),
-        model_names=np.asarray(model_names, dtype=object),
+        group=np.asarray(str(payload["group"]), dtype=str),
+        version=np.asarray(str(payload["version"]), dtype=str),
+        model_names=as_unicode_array(model_names),
         pred_matrix=pred_matrix,
         y_test=np.asarray(payload["y_test"], dtype=float).reshape(-1),
-        dates_test=np.asarray(payload.get("dates_test", [])),
-        feature_names=np.asarray(payload.get("feature_names", []), dtype=object),
+        dates_test=as_unicode_array(payload.get("dates_test", [])),
+        feature_names=as_unicode_array(payload.get("feature_names", [])),
     )
     buf.seek(0)
     storage.Client().bucket(bucket_name).blob(path).upload_from_file(
@@ -3561,10 +3564,12 @@ def _load_verified_oof_resume_windows(
                 raise ValueError(
                     f"active8_oof_resume_coverage_mode_missing:{fold_id}:{model_name}"
                 )
+            from app.oof_npz_safe import load_oof_npz
+
             artifact_raw = bucket.blob(artifact_path).download_as_bytes()
             if hashlib.sha256(artifact_raw).hexdigest() != artifact_checksum:
                 raise ValueError(f"active8_oof_resume_artifact_checksum_mismatch:{fold_id}:{model_name}")
-            artifact = np.load(io.BytesIO(artifact_raw), allow_pickle=True)
+            artifact = load_oof_npz(artifact_raw, legacy=True)
             metadata = json.loads(str(artifact["metadata"].item()))
             expected_metadata = {
                 "schema_version": "active8-oof-predictions-v2",
@@ -5463,6 +5468,11 @@ def _post_worker_scheduler_callback(payload: dict, result: dict, status: str, su
             "summary": result.get("summary"),
             "requested_lanes": result.get("requested_lanes") or payload.get("lanes"),
             "canonical_d1_apply": result.get("canonical_d1_apply"),
+            **(
+                {"stock_id_validation_alerts": result.get("stock_id_validation_alerts")}
+                if result.get("stock_id_validation_alerts")
+                else {}
+            ),
             "force": bool(payload.get("force")),
             "continue_evening_chain": bool(payload.get("continue_evening_chain")),
             "daily_source_refresh": bool(payload.get("daily_source_refresh")),
@@ -5720,6 +5730,8 @@ def finlab_v4_backfill(payload: dict) -> dict:
         argv.extend(["--key-scope-json", str(payload["key_scope_json"])])
     if payload.get("reuse_successful_artifacts"):
         argv.append("--reuse-successful-artifacts")
+    if payload.get("canonical_keep_existing_when_null"):
+        argv.extend(["--canonical-keep-existing-when-null", str(payload["canonical_keep_existing_when_null"])])
     if payload.get("canonical_dry_run"):
         argv.append("--canonical-dry-run")
 
@@ -5810,6 +5822,8 @@ def finlab_v4_backfill(payload: dict) -> dict:
         # block the evening-chain callback after canonical D1 apply succeeds.
         backfill_ready = str(result.get("backfill_status") or "").strip().lower() == "ready"
         status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error else "error"
+        stock_id_alerts = result.get("stock_id_validation_alerts") or []
+        stock_id_alert_suffix = f" stock_id_validation_alerts={len(stock_id_alerts)}" if stock_id_alerts else ""
         summary = (
             f"FinLab V4 backfill run_id={result.get('run_id', run_id)} "
             f"status={result.get('backfill_status', 'ready')} "
@@ -5817,6 +5831,7 @@ def finlab_v4_backfill(payload: dict) -> dict:
             f"rows={result.get('summary', {}).get('finlab_rows', 'n/a')} "
             f"macro_context={result.get('macro_context_writeback', {}).get('status', 'ok')} "
             f"external_evidence={result.get('external_evidence_writeback', {}).get('status', 'ok')}"
+            f"{stock_id_alert_suffix}"
         )
         callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms)
         result["callback"] = callback

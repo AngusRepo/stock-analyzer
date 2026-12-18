@@ -4,19 +4,19 @@ Ported from wave1_modernnca_mps.py:38-230 and R0 colab_r0_train.py:755-966 so wa
 folds, deployment full-fit, and daily serving execute the exact same code path:
 
 - Input: pool features (any pool width: all131 / notech38 / chipfund21, with or without mkt16)
-  after daily cross-sectional Rank-Gauss (delegated to app.variant_transforms.daily_rank_gauss
-  when merged, with a bit-identical fallback for standalone testing).
+  transformed via D1 single-owner `app.variant_transforms.daily_rank_gauss`.
 - Feature scaler: robust IQR (fallback std -> 1.0), clip +-8.0, non-finite -> 0.0, fit strictly
   on inner train (fold) or full-fit train rows (deployment).
 - Network: PeriodicEmbedding(n_freq=8, sigma=0.2) + MLP residual block (d_embed=128,
   d_hidden=256, dropout=0.2), L2-normalized embedding, learnable log_temp.
 - Training: AdamW (lr=1.5e-3, wd=1e-4), SmoothL1Loss, batch=2048, train_bank=1024, max_epochs=12,
-  purged inner valid (last 20% train dates, inner_lkd < valid_start) early stopping.
+  purged inner valid (last 20% train dates, inner_lkd < valid_start) early stopping (patience=4,
+  aligned with R0 preregistration `r33_decouple_713_r0_matrix.json`).
 - Ensemble: 3 seeds (42 + window_id + 1000 * k, k=0,1,2) averaged.
 - Full-fit: fixed epochs = median of 7-fold early-stop epochs (Wei 2026-12-15 22:xx).
 - Artifact: pure `.pt` loaded strictly via `torch.load(..., map_location="cpu", weights_only=True)`
-  (NO joblib/pickle, NO numpy scalars or ndarrays; 8,192-row bank stored as `torch.Tensor` with
-  sha256 recorded in metadata).
+  (zero pickle/numpy; 8,192-row bank stored as `torch.Tensor` with `bank_sha256` and recorded
+  `transform_config` verified at serving time).
 """
 from __future__ import annotations
 
@@ -27,12 +27,15 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from .variant_transforms import daily_rank_gauss, default_rg_passthrough, load_pool_contract
+
 MODEL_NAME = "ModernNCA"
 ARTIFACT_SCHEMA = "torch_modernnca_v1"
 INPUT_CONTRACT_VERSION = "modernnca-tabular-bank-v1"
 FOLD_VALID_FRACTION = 0.2
 DEFAULT_SEEDS_PER_FOLD = 3
 
+# Aligned with registrations/r33_decouple_713_r0_matrix.json hyperparams.ModernNCA
 DEFAULT_CONFIG: dict[str, Any] = {
     "d_embed": 128,
     "d_hidden": 256,
@@ -46,7 +49,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "train_bank_size": 1024,
     "eval_bank_size": 8192,
     "max_epochs": 12,
-    "early_stop": 3,
+    "early_stop": 4,
     "early_stop_min_delta": 1e-4,
     "early_stop_metric": "valid_daily_ic",
     "steps_per_epoch_min": 50,
@@ -59,6 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "predict_batch_size": 4096,
     "inner_valid_fraction": FOLD_VALID_FRACTION,
     "full_fit_epochs": None,
+    "use_bf16": False,
 }
 
 
@@ -73,7 +77,11 @@ def seed_for(window_id: int, seed_k: int) -> int:
 
 
 def median_full_fit_epochs(fold_early_stop_epochs: Sequence[int]) -> int:
-    """Wei 2026-12-15 22:xx rule: deployment full-fit epochs = median of fold early-stop epochs."""
+    """Wei 2026-12-15 22:xx rule: deployment full-fit epochs = median of fold early-stop epochs.
+
+    Uses Python's round-half-to-even (`round()`) when the median of an even-length sequence lands
+    on `.5` (e.g. `4.5 -> 4`); for odd-length fold counts such as 7 folds, the median is exact.
+    """
     vals = [int(v) for v in fold_early_stop_epochs]
     if not vals or any(v < 1 for v in vals):
         raise ValueError("modernnca_full_fit_epochs_invalid")
@@ -99,90 +107,45 @@ def _resolve_full_fit_epochs(
     return epochs
 
 
-# ---------------------------------------------------------------- transforms
+# ---------------------------------------------------------------- transforms (single owner: D1)
 
 
-def _fallback_daily_rank_gauss(
-    X: np.ndarray,
-    dates: np.ndarray,
-    feature_names: Sequence[str],
+def build_transform_config(
     *,
+    use_rg: bool = True,
     passthrough: Sequence[str] | None = None,
-    min_universe_size: int | None = None,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Bit-identical fallback for standalone branches before D1 variant_transforms merges."""
-    from scipy.special import ndtri
-    from scipy.stats import rankdata
-
-    arr = np.asarray(X, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError("variant_rg_matrix_not_2d")
-    names = [str(n) for n in feature_names]
-    if arr.shape[1] != len(names):
-        raise ValueError("variant_rg_feature_names_mismatch")
-    day_keys = np.asarray([str(d)[:10] for d in np.asarray(dates).reshape(-1)])
-    if len(day_keys) != arr.shape[0]:
-        raise ValueError("variant_rg_dates_length_mismatch")
-
-    if passthrough is None:
-        pt_set = {"us_sentiment_score", "advance_ratio"}
-        try:
-            from . import market_conditioner as mc
-            for arm in ("mkt16", "mkt18"):
-                added, _ = mc.arm_columns(arm)
-                pt_set.update(added)
-        except Exception:  # noqa: BLE001
-            pass
+    pool_name: str | None = None,
+    market_arm: str | None = None,
+    pool_contract_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Canonical transform record embedded in ModernNCA artifacts for train=serve verification."""
+    if pool_contract_sha256 is None:
+        pool_contract_sha256 = str(load_pool_contract()["contract_sha256"])
+    if use_rg:
+        pt_list = sorted(default_rg_passthrough()) if passthrough is None else sorted({str(c) for c in passthrough})
     else:
-        pt_set = {str(c) for c in passthrough}
-
-    pt_mask = np.asarray([name in pt_set for name in names], dtype=bool)
-    out = np.zeros_like(arr, dtype=np.float32)
-    out[:, pt_mask] = arr[:, pt_mask]
-
-    order = np.argsort(day_keys, kind="mergesort")
-    sorted_days = day_keys[order]
-    splits = np.flatnonzero(sorted_days[1:] != sorted_days[:-1]) + 1
-    starts = np.concatenate([[0], splits]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-    ends = np.concatenate([splits, [len(day_keys)]]) if len(day_keys) else np.zeros(0, dtype=np.int64)
-
-    constant_day_cells = 0
-    low_count_cells = 0
-    min_day_rows = int(arr.shape[0])
-    rg_cols = np.flatnonzero(~pt_mask)
-    for s, e in zip(starts, ends):
-        idx = order[s:e]
-        n_day = int(len(idx))
-        if n_day < min_day_rows:
-            min_day_rows = n_day
-        if min_universe_size is not None and n_day < int(min_universe_size):
-            raise ValueError(f"variant_rg_universe_incomplete:day={day_keys[idx[0]]}:rows={n_day}<{int(min_universe_size)}")
-        block = arr[idx]
-        for j in rg_cols:
-            col = block[:, j]
-            fin = np.isfinite(col)
-            cnt = int(fin.sum())
-            if cnt < 5:
-                low_count_cells += 1
-                continue
-            vals = col[fin]
-            if float(vals.min()) == float(vals.max()):
-                out[idx[fin], j] = vals
-                constant_day_cells += 1
-                continue
-            ranks = rankdata(vals, method="average")
-            u = np.clip((ranks - 0.5) / float(cnt), 1e-4, 1.0 - 1e-4)
-            out[idx[fin], j] = ndtri(u).astype(np.float32)
-    receipt = {
-        "rows": int(arr.shape[0]),
-        "cols": int(arr.shape[1]),
-        "days": int(len(starts)),
-        "passthrough_columns": [n for n, m in zip(names, pt_mask) if m],
-        "constant_day_cells": int(constant_day_cells),
-        "low_count_cells": int(low_count_cells),
-        "min_day_rows": int(min_day_rows if len(starts) else 0),
+        pt_list = []
+    return {
+        "use_rg": bool(use_rg),
+        "passthrough": pt_list,
+        "pool_name": str(pool_name) if pool_name is not None else None,
+        "market_arm": str(market_arm) if market_arm is not None else None,
+        "pool_contract_sha256": str(pool_contract_sha256),
     }
-    return out, receipt
+
+
+def _normalize_transform_config(transform_config: dict[str, Any] | None) -> dict[str, Any]:
+    if transform_config is None:
+        return build_transform_config(use_rg=True)
+    if not isinstance(transform_config, dict) or "use_rg" not in transform_config:
+        raise ValueError("modernnca_transform_config_invalid")
+    return build_transform_config(
+        use_rg=bool(transform_config["use_rg"]),
+        passthrough=transform_config.get("passthrough"),
+        pool_name=transform_config.get("pool_name"),
+        market_arm=transform_config.get("market_arm"),
+        pool_contract_sha256=transform_config.get("pool_contract_sha256"),
+    )
 
 
 def prepare_features(
@@ -193,26 +156,35 @@ def prepare_features(
     use_rg: bool = True,
     passthrough: Sequence[str] | None = None,
     min_universe_size: int | None = None,
+    pool_name: str | None = None,
+    market_arm: str | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Apply daily Rank-Gauss (delegating to D1 variant_transforms when available) or pass raw float32."""
+    """Apply D1 single-owner `daily_rank_gauss` or pass raw float32; returns `(X, receipt)`."""
     names = [str(n) for n in feature_names]
+    tcfg = build_transform_config(
+        use_rg=use_rg,
+        passthrough=passthrough,
+        pool_name=pool_name,
+        market_arm=market_arm,
+    )
     if not use_rg:
         arr = np.asarray(X, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[1] != len(names):
             raise ValueError("modernnca_feature_shape_mismatch")
-        return arr, {"use_rg": False, "rows": int(arr.shape[0]), "cols": int(arr.shape[1])}
-    try:
-        from .variant_transforms import daily_rank_gauss
-    except ImportError:
-        daily_rank_gauss = _fallback_daily_rank_gauss
+        return arr, {
+            "use_rg": False,
+            "rows": int(arr.shape[0]),
+            "cols": int(arr.shape[1]),
+            "transform_config": tcfg,
+        }
     out, receipt = daily_rank_gauss(
         X,
         dates,
         names,
-        passthrough=passthrough,
+        passthrough=tcfg["passthrough"],
         min_universe_size=min_universe_size,
     )
-    return np.asarray(out, dtype=np.float32), {"use_rg": True, **receipt}
+    return np.asarray(out, dtype=np.float32), {"use_rg": True, **receipt, "transform_config": tcfg}
 
 
 # ---------------------------------------------------------------- model
@@ -490,6 +462,7 @@ def _train_single_seed(
     eval_bank_sz = int(cfg["eval_bank_size"])
     pred_bs = int(cfg["predict_batch_size"])
     grad_clip = float(cfg["grad_clip"])
+    use_bf16 = bool(cfg.get("use_bf16", False)) and device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     steps_per_epoch = min(
         int(cfg["steps_per_epoch_max"]),
         max(int(cfg["steps_per_epoch_min"]), n_in // max(bs, 1)),
@@ -515,10 +488,11 @@ def _train_single_seed(
                 q_idx = torch.randint(0, n_in, (bs,), device=device)
                 b_idx = torch.randint(0, n_in, (bank_sz,), device=device)
                 opt.zero_grad(set_to_none=True)
-                eq = model.encode(X_in_g[q_idx])
-                eb = model.encode(X_in_g[b_idx])
-                pred = model.predict_from_bank(eq, eb, y_in_g[b_idx])
-                loss = F.smooth_l1_loss(pred, y_in_g[q_idx])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    eq = model.encode(X_in_g[q_idx])
+                    eb = model.encode(X_in_g[b_idx])
+                    pred = model.predict_from_bank(eq, eb, y_in_g[b_idx])
+                    loss = F.smooth_l1_loss(pred, y_in_g[q_idx])
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 opt.step()
@@ -560,10 +534,11 @@ def _train_single_seed(
                 q_idx = torch.randint(0, n_in, (bs,), device=device)
                 b_idx = torch.randint(0, n_in, (bank_sz,), device=device)
                 opt.zero_grad(set_to_none=True)
-                eq = model.encode(X_in_g[q_idx])
-                eb = model.encode(X_in_g[b_idx])
-                pred = model.predict_from_bank(eq, eb, y_in_g[b_idx])
-                loss = F.smooth_l1_loss(pred, y_in_g[q_idx])
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    eq = model.encode(X_in_g[q_idx])
+                    eb = model.encode(X_in_g[b_idx])
+                    pred = model.predict_from_bank(eq, eb, y_in_g[b_idx])
+                    loss = F.smooth_l1_loss(pred, y_in_g[q_idx])
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 opt.step()
@@ -571,11 +546,12 @@ def _train_single_seed(
 
             model.eval()
             with torch.no_grad():
-                e_bank = _encode_matrix(model, X_va_bank, batch_size=pred_bs)
-                vp_l = []
-                for s in range(0, len(X_va_g), pred_bs):
-                    eq = model.encode(X_va_g[s : s + pred_bs])
-                    vp_l.append(model.predict_from_bank(eq, e_bank, y_va_bank).float().cpu().numpy())
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    e_bank = _encode_matrix(model, X_va_bank, batch_size=pred_bs)
+                    vp_l = []
+                    for s in range(0, len(X_va_g), pred_bs):
+                        eq = model.encode(X_va_g[s : s + pred_bs])
+                        vp_l.append(model.predict_from_bank(eq, e_bank, y_va_bank).float().cpu().numpy())
                 p_va = np.concatenate(vp_l) if vp_l else np.zeros(0, dtype=np.float32)
 
             val_mse = float(np.mean((p_va - y_va_n) ** 2)) if len(p_va) else float("nan")
@@ -673,6 +649,7 @@ def train_fold(
     train_idx: np.ndarray,
     *,
     feature_names: Sequence[str],
+    transform_config: dict[str, Any] | None = None,
     window_id: int = 0,
     config: dict[str, Any] | None = None,
     device=None,
@@ -680,6 +657,7 @@ def train_fold(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Train a 3-seed early-stopped fold bundle on already-prepared pool matrix X."""
     cfg = {**DEFAULT_CONFIG, **(config or {})}
+    tcfg = _normalize_transform_config(transform_config)
     names = [str(n) for n in feature_names]
     arr = np.asarray(X, dtype=np.float32)
     y_arr = np.asarray(y, dtype=np.float32).reshape(-1)
@@ -748,12 +726,14 @@ def train_fold(
         "early_stop_split": iv_meta,
         "bank_rows_per_seed": [int(sp["x_bank"].shape[0]) for sp in seeds_payload],
         "bank_sha256": bank_sha,
+        "transform_config": tcfg,
     }
     bundle = {
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
         "feature_names": names,
+        "transform_config": tcfg,
         "architecture": _arch_config(cfg, len(names)),
         "scaler": scaler,
         "target_stats": {"mean": float(y_mu), "std": float(y_sd)},
@@ -769,6 +749,7 @@ def train_full(
     train_idx: np.ndarray,
     *,
     feature_names: Sequence[str],
+    transform_config: dict[str, Any] | None = None,
     full_fit_epochs: int | None = None,
     fold_early_stop_epochs: Sequence[int] | None = None,
     window_id: int = 0,
@@ -778,6 +759,7 @@ def train_full(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Deployment full-fit: fixed epochs = median of 7-fold early-stop epochs, 3 seeds averaged."""
     cfg = {**DEFAULT_CONFIG, **(config or {})}
+    tcfg = _normalize_transform_config(transform_config)
     epochs = _resolve_full_fit_epochs(
         full_fit_epochs=full_fit_epochs,
         fold_early_stop_epochs=fold_early_stop_epochs,
@@ -837,12 +819,14 @@ def train_full(
         "seed_reports": seed_reports,
         "bank_rows_per_seed": [int(sp["x_bank"].shape[0]) for sp in seeds_payload],
         "bank_sha256": bank_sha,
+        "transform_config": tcfg,
     }
     bundle = {
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
         "feature_names": names,
+        "transform_config": tcfg,
         "architecture": _arch_config(cfg, len(names)),
         "scaler": scaler,
         "target_stats": {"mean": float(y_mu), "std": float(y_sd)},
@@ -881,21 +865,24 @@ def serialize_artifact(bundle: dict[str, Any], metadata: dict[str, Any] | None =
     seeds = bundle.get("seeds") or []
     if not seeds:
         raise ValueError("modernnca_artifact_seeds_empty")
+    tcfg = _normalize_transform_config(bundle.get("transform_config"))
     bank_sha = _compute_bank_sha256(seeds)
     if bundle.get("bank_sha256") != bank_sha:
         raise ValueError("modernnca_artifact_bank_sha_mismatch")
 
+    meta_out = {**dict(metadata or {}), "transform_config": tcfg, "bank_sha256": bank_sha}
     payload = _sanitize_weights_only({
         "schema_version": ARTIFACT_SCHEMA,
         "model_name": MODEL_NAME,
         "input_contract_version": INPUT_CONTRACT_VERSION,
         "feature_names": list(bundle["feature_names"]),
+        "transform_config": tcfg,
         "architecture": dict(bundle["architecture"]),
         "scaler": dict(bundle["scaler"]),
         "target_stats": dict(bundle["target_stats"]),
         "bank_sha256": bank_sha,
         "seeds": seeds,
-        "metadata": dict(metadata or {}),
+        "metadata": meta_out,
     })
     buf = io.BytesIO()
     torch.save(payload, buf)
@@ -917,6 +904,9 @@ def load_artifact_bytes(raw: bytes, *, expected_checksum: str | None = None) -> 
     blob = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     if not isinstance(blob, dict) or blob.get("schema_version") != ARTIFACT_SCHEMA:
         raise ValueError("modernnca_artifact_schema_invalid")
+    tcfg = blob.get("transform_config")
+    if not isinstance(tcfg, dict) or not isinstance(tcfg.get("use_rg"), bool):
+        raise ValueError("modernnca_artifact_transform_config_missing")
     seeds = blob.get("seeds") or []
     if not seeds:
         raise ValueError("modernnca_artifact_seeds_empty")
@@ -990,24 +980,54 @@ def predict_serving_universe(
     signal_date: str,
     symbols: Sequence[str],
     feature_names: Sequence[str],
-    use_rg: bool = True,
+    use_rg: bool | None = None,
     passthrough: Sequence[str] | None = None,
     min_universe_size: int | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
     expected_checksum: str | None = None,
     device=None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Serving entry point: loads pure `.pt` artifact (weights_only=True), runs full-universe RG,
-    and scores using the exact same `predict_bundle` path as walk-forward folds."""
+    """Serving entry point: loads pure `.pt` artifact (weights_only=True), enforces artifact's
+    recorded transform contract and full-universe guard, and scores via `predict_bundle`."""
     bundle = load_artifact_bytes(artifact, expected_checksum=expected_checksum) if isinstance(artifact, (bytes, bytearray)) else artifact
+    recorded = _normalize_transform_config(bundle.get("transform_config"))
+
+    if use_rg is not None and bool(use_rg) != bool(recorded["use_rg"]):
+        raise ValueError(
+            f"modernnca_serving_transform_mismatch:use_rg:caller={bool(use_rg)}!=artifact={bool(recorded['use_rg'])}"
+        )
+    effective_use_rg = bool(recorded["use_rg"])
+
+    if passthrough is not None:
+        caller_pt = sorted({str(c) for c in passthrough})
+        if effective_use_rg and caller_pt != recorded["passthrough"]:
+            raise ValueError("modernnca_serving_transform_mismatch:passthrough")
+
     sym_list = [str(s) for s in symbols]
+    if expected_universe_symbols is not None:
+        expected_set = {str(s) for s in expected_universe_symbols}
+        missing_syms = sorted(expected_set - set(sym_list))
+        if missing_syms:
+            raise ValueError(
+                f"variant_rg_universe_incomplete:missing_symbols={len(missing_syms)}:{','.join(missing_syms[:5])}"
+            )
+        if min_universe_size is None:
+            min_universe_size = len(expected_set)
+
+    if effective_use_rg:
+        if min_universe_size is None or int(min_universe_size) < 1:
+            raise ValueError("variant_rg_universe_incomplete:min_universe_size_required")
+
     day_arr = np.full(len(sym_list), str(signal_date)[:10], dtype="<U10")
     X_prepped, prep_receipt = prepare_features(
         X_day,
         day_arr,
         feature_names,
-        use_rg=use_rg,
-        passthrough=passthrough,
-        min_universe_size=min_universe_size,
+        use_rg=effective_use_rg,
+        passthrough=recorded["passthrough"] if effective_use_rg else None,
+        min_universe_size=int(min_universe_size) if effective_use_rg else None,
+        pool_name=recorded.get("pool_name"),
+        market_arm=recorded.get("market_arm"),
     )
     scores = predict_bundle(bundle, X_prepped, feature_names=feature_names, device=device)
     results: list[dict[str, Any]] = []
@@ -1025,6 +1045,7 @@ def predict_serving_universe(
         "scored": int(scored),
         "n_seeds": int(len(bundle["seeds"])),
         "bank_sha256": str(bundle["bank_sha256"]),
+        "transform_config": recorded,
         "prep_receipt": prep_receipt,
     }
     return results, receipt

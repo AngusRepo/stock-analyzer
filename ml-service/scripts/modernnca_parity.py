@@ -96,8 +96,9 @@ def _run_r0_research_reference_w6(
     te_local: np.ndarray,
     *,
     device_str: str,
+    hp: dict,
 ) -> np.ndarray:
-    """Exact research ModernNCA loop from colab_r0_train.py:755-951 on the same device."""
+    """Exact research ModernNCA loop from colab_r0_train.py:755-951 using R0 matrix hyperparams."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -168,10 +169,16 @@ def _run_r0_research_reference_w6(
     y_in_g = torch.from_numpy(y_in_n).to(device)
     X_va_g = torch.from_numpy(X_va_s).to(device)
     n_in, n_feat = X_in_s.shape
-    steps_per_epoch = min(250, max(50, n_in // 2048))
+    bs = int(hp["batch_size"])
+    bank_sz = int(hp["train_bank_size"])
+    eval_bank_sz = int(hp["eval_bank_size"])
+    max_epochs = int(hp["max_epochs"])
+    patience = int(hp["early_stop_patience"])
+    n_seeds = int(hp["n_seeds"])
+    steps_per_epoch = min(250, max(50, n_in // bs))
 
     seed_preds = []
-    for k in range(3):
+    for k in range(n_seeds):
         seed = 42 + 6 + 1000 * k
         torch.manual_seed(seed)
         if torch.cuda.is_available():
@@ -179,16 +186,16 @@ def _run_r0_research_reference_w6(
         rng = np.random.default_rng(seed)
 
         model = _ModernNCANet(n_feat, d_embed=128, d_hidden=256, dropout=0.2).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
-        va_bank_idx = torch.from_numpy(rng.choice(n_in, size=min(8192, n_in), replace=False)).long().to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=float(hp["lr"]), weight_decay=float(hp["weight_decay"]))
+        va_bank_idx = torch.from_numpy(rng.choice(n_in, size=min(eval_bank_sz, n_in), replace=False)).long().to(device)
         X_va_bank, y_va_bank = X_in_g[va_bank_idx], y_in_g[va_bank_idx]
 
         best_ic, best_state, bad = -1e9, None, 0
-        for _ep in range(12):
+        for _ep in range(max_epochs):
             model.train()
             for _ in range(steps_per_epoch):
-                q_idx = torch.randint(0, n_in, (2048,), device=device)
-                b_idx = torch.randint(0, n_in, (1024,), device=device)
+                q_idx = torch.randint(0, n_in, (bs,), device=device)
+                b_idx = torch.randint(0, n_in, (bank_sz,), device=device)
                 opt.zero_grad(set_to_none=True)
                 pred = model.predict_from_bank(model.encode(X_in_g[q_idx]), model.encode(X_in_g[b_idx]), y_in_g[b_idx])
                 loss = F.smooth_l1_loss(pred, y_in_g[q_idx])
@@ -207,7 +214,7 @@ def _run_r0_research_reference_w6(
                 best_state = {kk: vv.detach().cpu().clone() for kk, vv in model.state_dict().items()}
             else:
                 bad += 1
-                if bad >= 3:
+                if bad >= patience:
                     break
 
         if best_state is not None:
@@ -216,8 +223,8 @@ def _run_r0_research_reference_w6(
         n_all = len(y_tr_n)
         rcut = int(n_all * 0.5)
         fb_idx = np.concatenate([
-            rng.choice(n_all, size=min(4096, n_all), replace=False),
-            rng.choice(np.arange(rcut, n_all), size=min(4096, n_all - rcut), replace=False),
+            rng.choice(n_all, size=min(eval_bank_sz // 2, n_all), replace=False),
+            rng.choice(np.arange(rcut, n_all), size=min(eval_bank_sz // 2, n_all - rcut), replace=False),
         ])
         with torch.no_grad():
             e_bank_t = torch.cat([model.encode(torch.from_numpy(X_tr_s[fb_idx[s : s + 4096]]).to(device))
@@ -233,12 +240,27 @@ def _run_r0_research_reference_w6(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--r0-packed", required=True, help="Directory holding r0_meta_and_targets.npz and r0_x131_raw.npz")
+    ap.add_argument("--r0-matrix", default="", help="Optional path to r33_decouple_713_r0_matrix.json")
     ap.add_argument("--ref-oof", default="", help="Optional sealed cross-hardware research OOF (.npz or .parquet)")
     ap.add_argument("--same-device-ref", action="store_true", help="Run exact R0 research loop on same device for direct parity")
     ap.add_argument("--mode", choices=("r0", "wave1"), default="r0")
     ap.add_argument("--device", default="cpu", help="cpu | mps | cuda")
+    ap.add_argument("--use-bf16", action="store_true", help="Enable CUDA bfloat16 autocast (matching colab_r0_train.py)")
     ap.add_argument("--out", default="", help="Optional JSON report path")
     args = ap.parse_args()
+
+    hp_matrix = {
+        "lr": fam.DEFAULT_CONFIG["lr"],
+        "weight_decay": fam.DEFAULT_CONFIG["weight_decay"],
+        "batch_size": fam.DEFAULT_CONFIG["batch_size"],
+        "train_bank_size": fam.DEFAULT_CONFIG["train_bank_size"],
+        "eval_bank_size": fam.DEFAULT_CONFIG["eval_bank_size"],
+        "max_epochs": fam.DEFAULT_CONFIG["max_epochs"],
+        "early_stop_patience": fam.DEFAULT_CONFIG["early_stop"],
+        "n_seeds": fam.DEFAULT_CONFIG["n_seeds"],
+    }
+    if args.r0_matrix:
+        hp_matrix = json.loads(Path(args.r0_matrix).read_text(encoding="utf-8"))["hyperparams"]["ModernNCA"]
 
     t0 = time.time()
     packed = Path(args.r0_packed)
@@ -276,7 +298,7 @@ def main() -> int:
         X_sub = np.concatenate([X_sub, X_mkt], axis=1)
         col_names = col_names + mkt16_names
         passthrough = set(mkt16_names) | {"us_sentiment_score", "advance_ratio"}
-        cfg = {**fam.DEFAULT_CONFIG}
+        cfg = {**fam.DEFAULT_CONFIG, "use_bf16": bool(args.use_bf16)}
     else:
         passthrough = {"us_sentiment_score", "advance_ratio"}
         cfg = {
@@ -288,7 +310,15 @@ def main() -> int:
             "early_stop_min_delta": 1e-5,
         }
 
-    X_rg, rg_receipt = fam.prepare_features(X_sub, row_dates, col_names, use_rg=True, passthrough=list(passthrough))
+    X_rg, rg_receipt = fam.prepare_features(
+        X_sub,
+        row_dates,
+        col_names,
+        use_rg=True,
+        passthrough=list(passthrough),
+        pool_name="chipfund21",
+        market_arm="mkt16" if args.mode == "r0" else "none",
+    )
     tr_local = np.flatnonzero(tr_mask[use_idx])
     te_local = np.flatnonzero(te_mask[use_idx])
 
@@ -299,6 +329,7 @@ def main() -> int:
         lkd_str,
         tr_local,
         feature_names=col_names,
+        transform_config=rg_receipt["transform_config"],
         window_id=6,
         config=cfg,
         device=args.device,
@@ -317,7 +348,7 @@ def main() -> int:
     same_device_parity = None
     if args.same_device_ref and args.mode == "r0":
         ref_same = _run_r0_research_reference_w6(
-            X_rg, y5[use_idx], row_dates, lkd_str, tr_local, te_local, device_str=args.device
+            X_rg, y5[use_idx], row_dates, lkd_str, tr_local, te_local, device_str=args.device, hp=hp_matrix
         )
         same_device_parity = {
             **_daily_spearman_summary(te_dates, fold_preds, ref_same),

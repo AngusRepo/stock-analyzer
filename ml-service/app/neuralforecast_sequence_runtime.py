@@ -1347,7 +1347,6 @@ def load_neuralforecast_artifact(
     artifact_identity: dict[str, Any] | None = None,
 ) -> tuple[Any | None, dict[str, Any] | None]:
     _configure_neuralforecast_runtime()
-    from neuralforecast import NeuralForecast
 
     cfg = _require_model(model_name)
     governed = _governed_sequence_identity(model_name, version, artifact_identity)
@@ -1391,10 +1390,10 @@ def load_neuralforecast_artifact(
                 metadata.get("checksum") or metadata.get("artifact_checksum"),
                 artifact_name=str(getattr(artifact_blob, "name", artifact_path)),
             )
-        tmp = Path(tempfile.mkdtemp(prefix=f"nf_load_{model_name.lower()}_"))
-        _unzip_bytes(raw, tmp)
-        nf = NeuralForecast.load(path=str(tmp))
-        _MODEL_CACHE[cache_key] = {"model": nf, "metadata": metadata, "tmp_dir": str(tmp)}
+        from .nf_artifact_safe import load_nf_artifact_safe
+
+        nf = load_nf_artifact_safe(raw)
+        _MODEL_CACHE[cache_key] = {"model": nf, "metadata": metadata, "tmp_dir": None}
         return nf, metadata
     except Exception as exc:  # noqa: BLE001
         if governed:

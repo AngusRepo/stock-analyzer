@@ -434,7 +434,9 @@ def fold_receipts(manifest: dict, bucket) -> list[dict]:
 
     A fold with any unattested model is left out, so the leakage check fails it.
     """
-    import numpy as np
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
+
+    use_legacy = resolve_oof_legacy_mode(manifest, context="r33_monthly_lifecycle.fold_receipts")
     receipts = []
     for window in manifest.get("windows") or []:
         per_model = {}
@@ -443,7 +445,7 @@ def fold_receipts(manifest: dict, bucket) -> list[dict]:
             raw = bucket.blob(str(metric.get("oof_artifact") or "")).download_as_bytes()
             if hashlib.sha256(raw).hexdigest() != str(metric.get("artifact_checksum") or ""):
                 raise ValueError(f"r33_fold_artifact_checksum_mismatch:w{window['window_id']}:{name}")
-            metadata = json.loads(str(np.load(io.BytesIO(raw), allow_pickle=True)["metadata"].item()))
+            metadata = json.loads(str(load_oof_npz(raw, legacy=use_legacy)["metadata"].item()))
             per_model[name] = _artifact_train_label_known_max(metadata)
         if all(per_model.values()):
             receipts.append({"fold_id": f"w{window['window_id']}",

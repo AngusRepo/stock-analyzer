@@ -222,7 +222,7 @@ def build_model_artifact_metadata(
     """Build canonical metadata for a saved model artifact."""
 
     raw_artifact_checksum = (
-        artifact_payload.get("joblib_sha256")
+        artifact_payload.get("artifact_sha256") or artifact_payload.get("joblib_sha256")
         if isinstance(artifact_payload, dict)
         else None
     )

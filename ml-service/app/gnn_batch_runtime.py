@@ -18,6 +18,7 @@ import numpy as np
 
 from .artifact_contract import ArtifactValidationError, verify_artifact_bytes
 from .gnn_graph_contract import GNN_GRAPH_SEMANTIC_VERSION, build_feature_sector_edge_index
+from . import torch_safe_load
 
 logger = logging.getLogger(__name__)
 
@@ -151,8 +152,6 @@ def load_graphsage_artifact(pool: dict | None = None) -> GraphSAGEArtifact:
     if not blob.exists():
         raise RuntimeError(f"GNN GraphSAGE artifact missing in GCS: {artifact_path}")
 
-    import torch
-
     buf = io.BytesIO()
     blob.download_to_file(buf)
     raw = buf.getvalue()
@@ -199,7 +198,7 @@ def load_graphsage_artifact(pool: dict | None = None) -> GraphSAGEArtifact:
         "checksum": expected_checksum or metadata_checksum,
     }
     buf.seek(0)
-    payload = torch.load(buf, map_location="cpu", weights_only=False)
+    payload = torch_safe_load.load_torch_checkpoint_safe(buf, map_location="cpu")
     if not isinstance(payload, dict):
         raise RuntimeError("GNN GraphSAGE artifact payload must be a dict")
 

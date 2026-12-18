@@ -58,8 +58,10 @@ def main() -> int:
     }
     t0 = time.time()
     result = train_alstm_universal(payload, read_bytes=read_bytes, save=False)
+    from app.oof_npz_safe import load_oof_npz
+
     prod = result["oof"]
-    ref = np.load(work / f"oof_alstm_w{a.fold}.npz", allow_pickle=True)
+    ref = load_oof_npz(work / f"oof_alstm_w{a.fold}.npz", legacy=True)
     ref_meta = json.loads(str(ref["metadata"]))
     key = lambda d, s: np.char.add(np.char.add(np.asarray(d).astype(str), "|"), np.asarray(s).astype(str))
     prod_key, ref_key = key(prod["dates"], prod["symbols"]), key(ref["dates"], ref["symbols"])

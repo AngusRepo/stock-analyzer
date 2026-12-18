@@ -313,6 +313,21 @@ def test_artifact_security_and_tamper_guards():
     with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
         fam._normalize_transform_config(None)
 
+    # Kills mutation R3c: non-bool use_rg (e.g. string "false") MUST raise in _normalize_transform_config & serving
+    with pytest.raises(ValueError, match="modernnca_transform_config_invalid"):
+        fam._normalize_transform_config({"use_rg": "false"})
+    bundle_str_rg = {**bundle, "transform_config": {**bundle["transform_config"], "use_rg": "false"}}
+    with pytest.raises(ValueError, match="modernnca_transform_config_invalid"):
+        fam.predict_serving_universe(
+            bundle_str_rg,
+            X[:10],
+            signal_date=str(dates[0]),
+            symbols=[f"{2000 + i}" for i in range(10)],
+            feature_names=names,
+            min_universe_size=10,
+            device="cpu",
+        )
+
     bundle_no_tcfg = {k: v for k, v in bundle.items() if k != "transform_config"}
     with pytest.raises(ValueError, match="modernnca_artifact_transform_config_missing"):
         fam.serialize_artifact(bundle_no_tcfg)

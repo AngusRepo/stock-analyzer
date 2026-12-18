@@ -69,9 +69,32 @@ def _daily_spearman_summary(dates: np.ndarray, a: np.ndarray, b: np.ndarray) -> 
     }
 
 
+def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
+    """Load `.npz` without unrestricted pickle (uses C13-A `oof_npz_safe` when present, else `allow_pickle=False`)."""
+    try:
+        from app.oof_npz_safe import load_oof_npz
+    except ImportError:
+        with np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    return load_oof_npz(path, legacy=True)
+
+
+def _git_head_sha() -> str | None:
+    import subprocess
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        return None
+
+
 def _load_ref_oof(ref_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if ref_path.suffix == ".npz":
-        z = np.load(ref_path, allow_pickle=True)
+        z = _load_npz_safe(ref_path)
         return (
             np.asarray([str(d)[:10] for d in z["dates"]]),
             np.asarray(z["symbols"]).astype(str),
@@ -264,8 +287,8 @@ def main() -> int:
 
     t0 = time.time()
     packed = Path(args.r0_packed)
-    meta = np.load(packed / "r0_meta_and_targets.npz", allow_pickle=True)
-    x131 = np.load(packed / "r0_x131_raw.npz", allow_pickle=True)["X131"]
+    meta = _load_npz_safe(packed / "r0_meta_and_targets.npz")
+    x131 = _load_npz_safe(packed / "r0_x131_raw.npz")["X131"]
 
     dates_vocab = np.asarray(meta["dates_vocab"]).astype(str)
     syms_vocab = np.asarray(meta["syms_vocab"]).astype(str)
@@ -377,6 +400,7 @@ def main() -> int:
     gpu_name = torch.cuda.get_device_name(0) if args.device.startswith("cuda") and torch.cuda.is_available() else args.device
     gpu_cap = list(torch.cuda.get_device_capability(0)) if args.device.startswith("cuda") and torch.cuda.is_available() else None
     report = {
+        "git_head": _git_head_sha(),
         "mode": args.mode,
         "window_id": 6,
         "device": args.device,

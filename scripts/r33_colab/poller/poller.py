@@ -714,7 +714,6 @@ class ColabPoller:
         keychain_service: str = DEFAULT_KEYCHAIN_SERVICE,
         totp_account: str = DEFAULT_TOTP_ACCOUNT,
         bucket_names: Iterable[str] = (),
-        extra_secrets: Iterable[str] = (),
         card_labels: Sequence[str] = ("r33-colab-confirm",),
         max_comment_age_seconds: int = DEFAULT_MAX_COMMENT_AGE_SECONDS,
         max_failed_totp_attempts: int = DEFAULT_MAX_FAILED_TOTP_ATTEMPTS,
@@ -735,7 +734,6 @@ class ColabPoller:
         self._keychain_service = keychain_service
         self._totp_account = totp_account
         self._bucket_names = tuple(b for b in bucket_names if b)
-        self._extra_secrets = tuple(s for s in extra_secrets if s)
         self._card_labels = tuple(
             lbl.strip() for lbl in card_labels if isinstance(lbl, str) and lbl.strip()
         )
@@ -747,18 +745,14 @@ class ColabPoller:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
         self._logger = logger or logging.getLogger("scripts.r33_colab.poller")
-        self._log_filter = RedactingLogFilter(
-            extra_secrets=self._extra_secrets,
-            bucket_names=self._bucket_names,
-        )
+        self._log_filter = RedactingLogFilter(bucket_names=self._bucket_names)
         if not any(isinstance(f, RedactingLogFilter) for f in self._logger.filters):
             self._logger.addFilter(self._log_filter)
 
     def _redact(self, text: str, *, extra_secrets: Iterable[str] = ()) -> str:
-        combined_secrets = (*self._extra_secrets, *extra_secrets)
         return redact_sensitive_text(
             text,
-            extra_secrets=combined_secrets,
+            extra_secrets=extra_secrets,
             bucket_names=self._bucket_names,
         )
 
@@ -768,7 +762,7 @@ class ColabPoller:
     def _notify_discord(self, message: str) -> None:
         safe_msg = self._redact(message)
         if self._dry_run:
-            self._logger.info("[dry-run] skip Discord notification: %s", safe_msg)
+            self._logger.info("[dry-run] skip Discord notification (chars=%d)", len(safe_msg))
             return
         self._discord.send_message(safe_msg)
 
@@ -785,7 +779,7 @@ class ColabPoller:
     def _post_card_comment(self, issue_number: int, message: str) -> None:
         safe_msg = self._redact(message)
         if self._dry_run:
-            self._logger.info("[dry-run] skip issue #%d comment: %s", issue_number, safe_msg)
+            self._logger.info("[dry-run] skip issue #%d comment (chars=%d)", issue_number, len(safe_msg))
             return
         self._board.post_issue_comment(issue_number, safe_msg)
 
@@ -2298,7 +2292,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keychain_service=args.keychain_service,
                 totp_account=args.totp_account,
                 bucket_names=(bucket_name,),
-                extra_secrets=tuple(extra_secret_values),
                 card_labels=card_labels,
                 max_comment_age_seconds=max_age_s,
                 max_failed_totp_attempts=max_failed,

@@ -1819,13 +1819,26 @@ export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs
 /** Per-field bounds: an executable book is seconds old at most; the signal quote is a recovery price check. */
 export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQuoteMaxAgeMs, readonly [number, number]>> =
   Object.freeze({ book: [500, 10_000], l5Board: [500, 30_000], l5OddLot: [500, 60_000], signal: [5_000, 180_000] })
-function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
+function validExecutionQuoteMaxAgeMsShapeAndBounds(value: unknown): value is ExecutionQuoteMaxAgeMs {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const keys = Object.keys(value).sort().join(',')
-  return keys === 'book,l5Board,l5OddLot,signal' && Object.entries(value).every(([k, v]) => {
+  if (keys !== 'book,l5Board,l5OddLot,signal') return false
+  return Object.entries(value).every(([k, v]) => {
     const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
     return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
   })
+}
+function executionQuoteMaxAgeCrossFieldError(value: ExecutionQuoteMaxAgeMs): string | null {
+  // #744: execution book freshness ceiling must not exceed L5 quality age gates (book <= l5Board && book <= l5OddLot).
+  const violations: string[] = []
+  if (value.book > value.l5Board) violations.push(`book (${value.book}) <= l5Board (${value.l5Board})`)
+  if (value.book > value.l5OddLot) violations.push(`book (${value.book}) <= l5OddLot (${value.l5OddLot})`)
+  return violations.length > 0
+    ? `position.executionQuoteMaxAgeMs requires ${violations.join(' and ')}`
+    : null
+}
+function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
+  return validExecutionQuoteMaxAgeMsShapeAndBounds(value) && executionQuoteMaxAgeCrossFieldError(value) == null
 }
 /** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
 export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
@@ -1985,8 +1998,14 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (config.position.l4SecondWaitingDeadlineFill !== undefined
       && typeof config.position.l4SecondWaitingDeadlineFill !== 'boolean')
     errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
-  if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
-    errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+  if (config.position.executionQuoteMaxAgeMs !== undefined) {
+    if (!validExecutionQuoteMaxAgeMsShapeAndBounds(config.position.executionQuoteMaxAgeMs)) {
+      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+    } else {
+      const crossFieldError = executionQuoteMaxAgeCrossFieldError(config.position.executionQuoteMaxAgeMs)
+      if (crossFieldError) errors.push(crossFieldError)
+    }
+  }
   if (config.position.cooldownDays !== undefined && !validCooldownDays(config.position.cooldownDays))
     errors.push('position.cooldownDays must map valid exit categories to integer days in [0, 30]')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)

@@ -227,7 +227,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
     assert.equal(snapshot.pendingBuys[0].symbol,'2330')
     assert.equal(snapshot.pendingBuys[0].ml_entry_price,ownerPriceCase?599:20)
     assert.ok(snapshot.pendingBuys[0].watch_points.includes('l4_execution_reference:canonical_signal_close'))
-    assert.equal(snapshot.pendingBuys[0].debate_verdict,'PENDING')
+    assert.equal(snapshot.pendingBuys[0].debate_verdict,'SKIPPED')
     // Publication and entry must work while the advisory debate is pending.
     if(scenario==='daily_orl')await withPaperExecutionScope(f.ports,()=>requestL4Replan(f.env,plan.plan_id,['2330'],'debate_risk_reject'))
     await withPaperExecutionScope(f.ports,async()=>{

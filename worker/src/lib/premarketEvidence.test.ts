@@ -7,7 +7,6 @@ import { filterNewsEvidence, NEWS_FEATURES } from './newsEvidence'
 import { runDailyNewsAnalysis, parseReportJson, formatNewsDebateContext, readCurrentNewsReport, isReadyNight, validSessionFloor,
   buildPrompts } from './newsAnalyst'
 import { isReadyUSSignal } from './usLeading'
-import { callLLM } from './debateTrader'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { schedulerJobAccounting } from './schedulerManifestGovernance'
 
@@ -143,26 +142,8 @@ test('SQLite stage limits failed attempts across restarts and cooldowns', async 
     assert.equal(calls, 3)
   } finally { f.close() }
 })
-test('Configured tunnel honors token bounds and rejects truncated output', async () => {
-  const f = l4NativeFixture(); let finish = 'end_turn'
-  f.env.LOCAL_TUNNEL_URL = 'https://tunnel.invalid'
-  f.ports.fetchFrozen = async (input: any, init: any) => {
-    if (String(input) === 'https://tunnel.invalid/health') return Response.json({ ok: true })
-    assert.equal(String(input), 'https://tunnel.invalid/chat')
-    const body = JSON.parse(init.body)
-    assert.equal(body.max_tokens, 2048)
-    return Response.json({ stop_reason: finish, text: '{}' })
-  }
-  try {
-    const run = () => withPaperExecutionScope(f.ports, () => callLLM(f.env, 'fixture', 'fixture', .2, { maxTokens: 2048, json: true }))
-    assert.equal((await run()).result.text, '{}')
-    finish = 'max_tokens'; await assert.rejects(run(), /Configured LLM tunnel unavailable/)
-  } finally { f.close() }
-})
 test('watchdog ownership and entry-only readiness gate', () => {
   assert.equal(schedulerJobAccounting('premarket-evidence-watchdog').desiredState, 'ENABLED')
-  const source = readFileSync(new URL('./pendingBuyOrchestrator.ts', import.meta.url), 'utf8')
-  assert.ok(source.indexOf('premarket_evidence_wait:') < source.indexOf('const candidates: BatchDebateCandidate[]'))
   const exits = readFileSync(new URL('./paperExitTasks.ts', import.meta.url), 'utf8')
   assert.ok(!exits.includes('readCurrentNewsReport') && !exits.includes('premarket_evidence_wait'))
 })
@@ -304,15 +285,4 @@ test('news parser identifies actionable citation and assessment failures', () =>
     assert.equal(parseReportJson(JSON.stringify(bad), [row], error => { reason = error }), null)
     assert.equal(reason, expected)
   }
-})
-
-test('missing tunnel never calls a paid provider', async () => {
-  const f = l4NativeFixture()
-  let calls = 0
-  f.ports.fetchFrozen = async () => { calls++; throw new Error('unexpected network') }
-  try {
-    await assert.rejects(withPaperExecutionScope(f.ports, () => callLLM(f.env, 'system', 'news')),
-      /Configured LLM tunnel unavailable/)
-    assert.equal(calls, 0)
-  } finally { f.close() }
 })

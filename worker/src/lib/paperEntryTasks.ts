@@ -2561,7 +2561,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           pending.signal,
           pending.confidence,
           JSON.stringify({
-            debate: pending.debate_verdict,
             ml_entry: pending.ml_entry_price,
             ml_stop: pending.ml_stop_loss,
             ml_t1: pending.ml_target1,
@@ -2741,14 +2740,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           await databaseForTable(env, 'decision_logs').prepare(`
             INSERT INTO decision_logs
               (date, symbol, action, score_components, ml_signal, ml_confidence,
-               debate_verdict, debate_summary, market_risk, sector, entry_price)
-            VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?)
+               market_risk, sector, entry_price)
+            VALUES (?, ?, 'BUY', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(date, symbol, action) DO UPDATE SET
               score_components=excluded.score_components,
               ml_signal=excluded.ml_signal,
               ml_confidence=excluded.ml_confidence,
-              debate_verdict=excluded.debate_verdict,
-              debate_summary=excluded.debate_summary,
               market_risk=excluded.market_risk,
               sector=excluded.sector,
               entry_price=excluded.entry_price
@@ -2758,8 +2755,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             decisionScoreComponents,
             pending.signal,
             pending.confidence,
-            pending.debate_verdict ?? null,
-            null,
             marketRisk?.risk_level ?? null,
             recSector,
             fillPrice,

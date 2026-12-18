@@ -6,7 +6,7 @@ import { runEODExit } from './paperExitTasks'
 import { runDailySnapshot } from './paperWorkerTasks'
 import { withPaperExecutionScope, paperExecutionDate, type PaperExecutionPorts } from './paperExecutionScope'
 import { settlePaperT2 } from './paperSettlementTasks'
-import { setupMorningPendingBuys, reconcilePendingBuyDebates } from './pendingBuyOrchestrator'
+import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { runIntradayRescore } from './paperRescoreTasks'
 import { twToday } from './dateUtils'
 import { refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
@@ -37,7 +37,7 @@ export async function runNativePaperExecutionFrame(ports: NativePaperFramePorts,
       case 'morning':
         if ((await getTradingConfig(env.KV)).l4Distribution) await initializePrivateL4(env,await getPrevTradingDay(ports.databases.core,env.KV))
         await setupMorningPendingBuys(env); break
-      case 'preopen': await reconcilePendingBuyDebates(env, twToday()); break
+      case 'preopen': break
       case 'rescore': {
         if (!context.cron) throw new Error('native_paper_rescore_cron_missing')
         await runIntradayRescore(env, context.cron, twToday())

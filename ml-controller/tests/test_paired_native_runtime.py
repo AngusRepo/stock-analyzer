@@ -31,7 +31,7 @@ def test_daily_plan_reaches_real_native_registration_with_frozen_worker_policies
         reads = []
         context = {'schema_version': 'native-paper-source-context-v1', 'observed_at': NOW.isoformat(),
             'variables': {'FINLAB_L5_MARKET_DATA_ENABLED': '1', 'S12_INTRADAY_GATE_MODE': 'assist_entry'},
-            'frozen_kv': {'ml:config': '{}', 'ml:config.debate_max_rounds': '3', 'ml:adaptive_params': None}}
+            'frozen_kv': {'ml:config': '{}', 'ml:adaptive_params': None}}
         def context_reader():
             reads.append('context')
             return context
@@ -56,7 +56,7 @@ def test_daily_plan_reaches_real_native_registration_with_frozen_worker_policies
         state = objects.get(packet['initial_state_objects']['baseline'])
         private = PrivatePaperStore(**state, inputs={})
         try:
-            assert private.db.execute("SELECT value FROM _native_private_kv WHERE key='ml:config.debate_max_rounds'").fetchone()[0] == '3'
+            assert private.db.execute("SELECT value FROM _native_private_kv WHERE key='ml:config'").fetchone()[0] == '{}'
         finally:
             private.db.close()
         assert register_candidate_execution_plans(**args) == result

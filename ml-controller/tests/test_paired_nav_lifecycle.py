@@ -235,7 +235,7 @@ def test_changed_comparison_reaches_real_native_registration_and_pipeline_receip
         add_new_cohort(db, bucket)
     worker_context = {'schema_version': 'native-paper-source-context-v1',
         'observed_at': stamp('2026-09-08').isoformat(), 'variables': {},
-        'frozen_kv': {'ml:config': '{}', 'ml:config.debate_max_rounds': '3', 'ml:adaptive_params': None}}
+        'frozen_kv': {'ml:config': '{}', 'ml:adaptive_params': None}}
     captured_environment = None
     if change_kind == 'execution':
         from services.paired_nav_execution_environment import capture_execution_environment

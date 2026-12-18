@@ -1,20 +1,13 @@
-import { runWithMaintenanceLease, isMaintenanceLeaseBusy } from './maintenanceLease'
 import { sameHmmLineage } from './hmmLifecycle'
 import { requestL4Replan } from './l4Replan'
-import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, planIdFromAllocation, readL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, planIdFromAllocation, readL4PortfolioPlan } from './l4PortfolioPlan'
 import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { prewarmOddLotOrderbooks } from './paperIntradayData'
 import { brokerQuoteWindow } from './twMarketSession'
-import {
-  runBuyDebateBatchViaController,
-  type BatchDebateCandidate,
-  type StockProfile,
-} from './debateTrader'
 import { sendDiscordNotification } from './notify'
 import {
   expireRecentPendingBuys,
-  loadPendingBuySnapshot,
   replacePendingBuyState,
   type PendingBuy,
 } from './pendingBuyStore'
@@ -179,62 +172,6 @@ function parseWatchPoints(raw: unknown): string[] {
   }
 }
 
-interface CompletedL4DowngradeRow {
-  request_json: string
-  source_payload_json: string
-}
-
-export function settledL4DowngradeSymbols(
-  plan: L4PortfolioPlan,
-  rows: CompletedL4DowngradeRow[],
-): Set<string> {
-  const symbols = new Set<string>()
-  for (const row of rows) {
-    try {
-      const request = JSON.parse(row.request_json) as {
-        reason?: string
-        weight_caps?: Record<string, number>
-      }
-      const source = JSON.parse(row.source_payload_json) as L4PortfolioPlan
-      if (request.reason !== 'debate_risk_cap' || source.signal_date !== plan.signal_date) continue
-      for (const [symbol, cap] of Object.entries(request.weight_caps ?? {})) {
-        const originalWeight = source.targets?.[symbol]?.weight
-        const currentWeight = plan.targets[symbol]?.weight
-        const appliedCap = plan.constraints.name_caps?.[symbol]
-        if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0
-          && typeof originalWeight === 'number' && originalWeight > cap
-          && typeof currentWeight === 'number' && currentWeight > 0 && currentWeight <= cap + 1e-8
-          && typeof appliedCap === 'number' && Math.abs(appliedCap - cap) <= 1e-8) {
-          symbols.add(symbol)
-        }
-      }
-    } catch {
-      // Malformed evidence must not promote a pending debate.
-    }
-  }
-  return symbols
-}
-
-function formatDebateWatchPoints(watchPoints: string[] | undefined): string | null {
-  const points = (watchPoints ?? []).filter((point) =>
-    typeof point === 'string'
-    && point.trim().length > 0
-    && !/rrg(?:_|\s|:)|relative rotation/i.test(point),
-  )
-  if (!points.length) return null
-  const riskEvidence = points.filter((point) =>
-    point.includes('debate_required=true') ||
-    point.includes('alpha_risk_overlay') ||
-    point.includes('trading_attention_risk_evidence'),
-  )
-  const supportingEvidence = points.filter((point) => !riskEvidence.includes(point))
-  const promptPoints = [...riskEvidence, ...supportingEvidence].slice(0, 16)
-  return [
-    'Watch points / debate evidence:',
-    ...promptPoints.map((point) => `- ${point}`),
-  ].join('\n')
-}
-
 function clampNumber(value: unknown, lo: number, hi: number, fallback: number): number {
   const numeric = typeof value === 'number' && Number.isFinite(value) ? value : fallback
   return Math.max(lo, Math.min(hi, numeric))
@@ -391,29 +328,6 @@ async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
   return { usContextStr, newsContextStr, taifexContextStr, taifex }
 }
 
-async function loadStockProfiles(db: D1Database, symbols: string[]): Promise<Map<string, StockProfile>> {
-  const profileMap = new Map<string, StockProfile>()
-  if (!symbols.length) return profileMap
-  try {
-    const placeholders = symbols.map(() => '?').join(',')
-    const { results } = await db.prepare(
-      `SELECT symbol, business_desc, key_customers, key_suppliers
-         FROM stock_profiles
-        WHERE symbol IN (${placeholders})`,
-    ).bind(...symbols).all<any>()
-    for (const row of results ?? []) {
-      profileMap.set(row.symbol, {
-        business_desc: row.business_desc,
-        key_customers: row.key_customers,
-        key_suppliers: row.key_suppliers,
-      })
-    }
-  } catch (error) {
-    console.warn('[PendingBuyOrchestrator] stock_profiles query failed:', error)
-  }
-  return profileMap
-}
-
 async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string): Promise<{
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
@@ -481,11 +395,7 @@ async function persistPendingBuys(
     tradeDate,
     sourceRecoDate: typeof meta?.prev_day === 'string' ? String(meta.prev_day) : null,
     status: (meta?.status as any) ?? 'ready',
-    debateStatus: (meta?.debate_status as any) ?? (
-      pendingBuys.some((item) => item.debate_verdict === 'PENDING' || item.debate_status === 'pending')
-        ? 'pending'
-        : 'completed'
-    ),
+    debateStatus: (meta?.debate_status as any) ?? 'skipped',
     errorMessage: typeof meta?.reason === 'string' ? String(meta.reason) : null,
     pendingBuys,
     meta,
@@ -1084,9 +994,8 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
           ...softRiskWatchPoints,
           ...entryWatchPoints,
         ],
-        debate_verdict: 'PENDING',
-        debate_status: 'pending',
-        debate_turns: [],
+        debate_verdict: 'SKIPPED',
+        debate_status: 'skipped',
         risk_pct: riskPct,
         kelly_pct: allocationPlanId ? null : kellyResult?.pct ?? null,
         score_v2: scoreV2 ? serializeScoreV2Snapshot(scoreV2) : null,
@@ -1111,7 +1020,6 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       execution_pool_limit: pendingBuys.length,
       configured_buy_signal_count: configuredBuySignalCount,
       l4_plan_id: activeL4Plan?.plan_id ?? null,
-      debate_pool_policy: 'all_l4_sparse_buy_signals',
       execution_pool_policy: 'l4_sparse_final_buy_only',
       filter_audit: filterAudit,
       empty_reason: emptyReason,
@@ -1149,7 +1057,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       void sendDiscordNotification(
         env.DISCORD_WEBHOOK_URL,
         `Paper pending buys (${pendingBuys.length})\n${pendingBuys
-          .map((item) => `- ${item.symbol} ${item.name} @ ${item.ml_entry_price} ${item.signal} ${(item.confidence * 100).toFixed(0)}%${item.debate_verdict !== 'APPROVE' ? ` [${item.debate_verdict}]` : ''}`)
+          .map((item) => `- ${item.symbol} ${item.name} @ ${item.ml_entry_price} ${item.signal} ${(item.confidence * 100).toFixed(0)}%`)
           .join('\n')}`,
       )
     } else {
@@ -1163,113 +1071,4 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     await recordMorningSetupFailureWithoutReplacingState(env, pendingDate, message)
     throw error
   }
-}
-
-export async function reconcilePendingBuyDebates(env: Bindings, tradeDate = getTwDate()): Promise<string> {
-  const result = await runWithMaintenanceLease(databaseForDataDomain(env, 'ops'), {
-    taskName: 'pending-buy-debate', leaseGroup: `pending-buy-debate:${tradeDate}`, leaseSeconds: 600,
-    run: () => reconcilePendingBuyDebatesOwned(env, tradeDate),
-  })
-  return isMaintenanceLeaseBusy(result) ? `status=pending ${result.reason}` : result
-}
-
-/** Persist the debate opinion on the same run; never replace candidates or execution state. */
-export async function recordAdvisoryDebateResults(
-  db: D1Database,
-  tradeDate: string,
-  runId: number,
-  observations: Array<{ symbol: string; verdict: string; agentTurns?: unknown[] }>,
-): Promise<number> {
-  if (!Number.isSafeInteger(runId) || runId <= 0) return 0
-  let recorded = 0
-  for (const observation of observations) {
-    const turns = JSON.stringify(observation.agentTurns ?? [])
-    let result: D1Result
-    try {
-      result = await db.prepare(`UPDATE pending_buy_items
-        SET debate_verdict=?, debate_status='completed', debate_turns_json=?, updated_at=datetime('now')
-        WHERE run_id=? AND symbol=? AND debate_status='pending' AND EXISTS (
-          SELECT 1 FROM pending_buy_runs WHERE id=? AND trade_date=? AND status='ready'
-        )`).bind(observation.verdict, turns, runId, observation.symbol, runId, tradeDate).run()
-    } catch (error) {
-      if (!/no such column.*debate_turns_json/i.test(String(error))) throw error
-      result = await db.prepare(`UPDATE pending_buy_items
-        SET debate_verdict=?, debate_status='completed', updated_at=datetime('now')
-          WHERE run_id=? AND symbol=? AND debate_status='pending' AND EXISTS (
-          SELECT 1 FROM pending_buy_runs WHERE id=? AND trade_date=? AND status='ready'
-        )`).bind(observation.verdict, runId, observation.symbol, runId, tradeDate).run()
-    }
-    recorded += Number(result.meta?.changes ?? 0)
-  }
-  if (recorded > 0) {
-    await db.prepare(`UPDATE pending_buy_runs SET debate_status=CASE WHEN EXISTS (
-      SELECT 1 FROM pending_buy_items WHERE run_id=? AND debate_status='pending'
-    ) THEN 'pending' ELSE 'completed' END, updated_at=datetime('now')
-      WHERE id=? AND trade_date=? AND status='ready'`).bind(runId, runId, tradeDate).run()
-  }
-  return recorded
-}
-
-async function reconcilePendingBuyDebatesOwned(
-  env: Bindings,
-  tradeDate: string,
-): Promise<string> {
-  const snapshot = await loadPendingBuySnapshot(env, tradeDate, { allowFallbackRecent: false })
-  const pendingItems = snapshot.pendingBuys.filter((item) =>
-    (item.debate_verdict ?? 'PENDING') === 'PENDING' || (item.debate_status ?? 'pending') === 'pending',
-  )
-  if (!pendingItems.length) return 'no_pending_debate'
-  if (!env.ML_CONTROLLER_URL) {
-    return 'debate_observation_unavailable=no_controller'
-  }
-
-  const { usContextStr, newsContextStr, taifexContextStr } = await loadMacroContext(env, tradeDate)
-  if (!newsContextStr || !usContextStr || !taifexContextStr) {
-    return 'debate_observation_unavailable=premarket_evidence_wait:news_us_or_night'
-  }
-  const profileMap = await loadStockProfiles(
-    databaseForDataDomain(env, 'market'),
-    pendingItems.map((item) => item.symbol),
-  )
-  const mergedUsContext = [newsContextStr, usContextStr].filter(Boolean).join(' || ')
-  const candidates: BatchDebateCandidate[] = pendingItems.map((item) => ({
-    symbol: item.symbol,
-    stock_name: item.name ?? item.symbol,
-    signal: item.signal,
-    confidence: item.confidence,
-    reasoning: [
-      item.reason ?? 'ML ensemble signal',
-      formatDebateWatchPoints(item.watch_points),
-    ].filter(Boolean).join('\n'),
-    us_context: mergedUsContext || undefined,
-    taifex_context: taifexContextStr,
-    stock_profile: profileMap.get(item.symbol)
-      ? {
-          business_desc: profileMap.get(item.symbol)?.business_desc ?? undefined,
-          key_customers: profileMap.get(item.symbol)?.key_customers ?? undefined,
-          key_suppliers: profileMap.get(item.symbol)?.key_suppliers ?? undefined,
-        }
-      : undefined,
-    cache_key_date: tradeDate,
-  }))
-
-  const results = await runBuyDebateBatchViaController(candidates, {
-    ML_CONTROLLER_URL: env.ML_CONTROLLER_URL,
-    ML_CONTROLLER_SECRET: env.ML_CONTROLLER_SECRET,
-  })
-  if (!results || results.size === 0) {
-    return 'debate_observation_unavailable=debate_batch_unavailable'
-  }
-
-  const observations: Array<{ symbol: string; verdict: string; agentTurns?: unknown[] }> = []
-  for (const item of pendingItems) {
-    const debate = results.get(item.symbol)
-    if (debate?.terminalStatus === 'completed' && !debate.retryable) {
-      observations.push({ symbol: item.symbol, verdict: debate.verdict, agentTurns: debate.agentTurns ?? [] })
-    }
-  }
-  const recorded = await recordAdvisoryDebateResults(
-    databaseForDataDomain(env, 'paper'), tradeDate, Number(snapshot.meta?.run_id), observations,
-  )
-  return `debate_observed=${recorded} unavailable=${pendingItems.length - recorded} pending_buys_unchanged=${snapshot.pendingBuys.length}`
 }

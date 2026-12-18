@@ -1821,7 +1821,7 @@ def replay_day_exec_v3(
                     for sym in inc_syms:
                         cw = float(t['current'][sym])
                         dp = daily_prices.get((sym, trade_day))
-                        if dp is None or dp['adj_open'] is None or dp['open'] is None or dp['adj_close'] is None:
+                        if dp is None or dp['adj_open'] is None or dp['open'] is None or dp['adj_close'] is None or dp['close'] is None:
                             raise ExecUnavailableError(f'incumbent_price_missing:{sym}:{trade_day}')
                         pit_st = inc_pit_states_cache[sym]
                         q_inc = max(1, int(round((cw * tranche_nav) / float(dp['open']))))
@@ -1839,7 +1839,7 @@ def replay_day_exec_v3(
                             'priorCloses': deepcopy(pit_st['priorCloses']),
                         }
                         dp_sig = daily_prices.get((sym, signal_date))
-                        if dp_sig is None or dp_sig.get('adj_factor') is None:
+                        if dp_sig is None or dp_sig['adj_close'] is None or dp_sig['close'] is None:
                             raise ExecUnavailableError(f'incumbent_signal_day_price_missing:{sym}:{signal_date}')
                         _apply_session_corporate_action(
                             inc_pos,
@@ -1892,7 +1892,8 @@ def replay_day_exec_v3(
                     for sym, pos in active_positions.items():
                         dp_prev = daily_prices.get((sym, prev_day))
                         dp_cur = daily_prices.get((sym, trade_day))
-                        if dp_prev is None or dp_prev['adj_close'] is None or dp_cur is None or dp_cur['adj_close'] is None:
+                        if (dp_prev is None or dp_prev['adj_close'] is None or dp_prev['close'] is None
+                                or dp_cur is None or dp_cur['adj_close'] is None or dp_cur['close'] is None):
                             raise ExecUnavailableError(f'daily_price_missing:{sym}:{trade_day}')
                         lots_start[sym] = {'shares': float(pos['shares']), 'ref_price_adj': float(dp_prev['adj_close'])}
                         pos['entryFillMs'] = None  # held prior to trade_day

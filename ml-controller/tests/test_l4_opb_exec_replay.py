@@ -2111,6 +2111,26 @@ def test_session_corporate_action_on_s1_and_offset2_real_cli_and_fail_closed(com
     assert res_miss['status'] == 'failed'
     assert 'incumbent_signal_day_price_missing' in str(res_miss.get('reason'))
 
+    # (c2) CR r4 必修-15: signal_date row EXISTS in canonical_market_daily with ALL NULL prices (e.g. halted session)
+    # while S+1 has adj_close/close=0.95 -> MUST fail closed (never synthesize a fake factor=1/0.95=1.0526!).
+    market_conn3 = sqlite3.connect(':memory:')
+    market_conn3.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn3.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,95,95)")
+    market_conn3.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-07','finlab.price',NULL,NULL,NULL,NULL)")
+    market_conn3.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-08','finlab.price',100,100,95,95)")
+    for d in ('2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'):
+        market_conn3.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    res_null = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-09',
+        paper=paper, learning=_make_learning_db(), market=SQLiteProxy(market_conn3),
+        raw_config=raw_cfg, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 100.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=tracking_real_cli,
+    )
+    assert res_null['status'] == 'failed'
+    assert 'incumbent_signal_day_price_missing' in str(res_null.get('reason'))
+
 
 def test_replay_cross_day_add_on_s1_overwrites_swing_state_and_keeps_original_shares(monkeypatch):
     """CR r3 必修-12 (kills P12): when an incumbent is added on S+1 (offset=1) in replay_day_exec_v3,
@@ -2313,6 +2333,167 @@ def test_warm_day_resolve_override_factory_matches_s_day_override_exact(monkeypa
     assert f_ov.risk_source == s_ov.risk_source
     assert f_ov.risk_evidence_checksum == s_ov.risk_evidence_checksum
     assert f_out_rt['five_session_risk_evidence'] == s_out_rt['five_session_risk_evidence']
+
+
+def test_warm_day_resolve_override_factory_prev_day_ne_s_uses_prev_day_ops_pool_and_known_date(monkeypatch):
+    """CR r4 必修-16 (kills W3, W4, W5):
+    When `resolve_override_factory(prev_day)` is called with `prev_day != S` and an `ops` client:
+      (a) artifact `training_label_known_max` equals `prev_day`'s attested date (NOT S's);
+      (b) `ops` `load_serving_pool` receives `signal_date == prev_day` (NOT S's pool);
+      (c) `factory(prev_day)` produces the exact same `risk_evidence_checksum` as `replay_warm_day(day=prev_day)`
+          (and different from S's checksum)."""
+    from services import l4_opb_cutover_warm_start as warm
+    from services import l4_opb_exec_replay as exec_mod
+    from services import r33_rank_pool as rank_pool_mod
+    from services.r33_calibration_job import POOL_SOURCE
+    from test_r33_rank_pool import IDENTITY, _book, _ensemble
+
+    rng = np.random.default_rng(19)
+    n_days, n_names, horizon = 45, 12, 5
+    cal = [f'2026-{9 + i // 28:02d}-{1 + i % 28:02d}' for i in range(n_days + horizon + 12)]
+    score, excess, weight, day_rows = [], [], [], {}
+    for d in cal[:26]:
+        s = rng.normal(size=n_names)
+        e = 0.004 * np.maximum(s, 0) + rng.normal(scale=0.01, size=n_names)
+        day_rows[d] = np.arange(len(score), len(score) + n_names)
+        score += list(s)
+        excess += list(e - e.mean())
+        weight += [1.0 / n_names] * n_names
+    table = {
+        'score': np.asarray(score), 'excess': np.asarray(excess), 'weight': np.asarray(weight),
+        'day_rows': day_rows, 'horizon': horizon, 'calendar_index': {d: i for i, d in enumerate(cal)},
+    }
+    prev_day = cal[34]
+    s_day = cal[35]
+    prev_attested = cal[33]
+    s_attested = cal[34]
+    _, prev_curve_rcpt = warm.past_only_curve(table, prev_day)
+    _, s_curve_rcpt = warm.past_only_curve(table, s_day)
+    assert prev_curve_rcpt['label_known_date'] < prev_attested < prev_day
+    assert s_curve_rcpt['label_known_date'] < s_attested < s_day
+    assert prev_attested != s_attested
+
+    symbols, raws = _book()
+    ensemble = _ensemble()
+    models = tuple(ensemble['model_order'])
+    windows = {
+        'w_prev': {
+            'train_end': cal[24], 'test_start': prev_day, 'test_end': prev_day,
+            'train_label_known_max': prev_attested, 'purge_method': 'actual_label_known_date', 'label_known_attested': True,
+        },
+        'w_s': {
+            'train_end': cal[25], 'test_start': s_day, 'test_end': s_day,
+            'train_label_known_max': s_attested, 'purge_method': 'actual_label_known_date', 'label_known_attested': True,
+        },
+    }
+    oof_rows = (
+        [{'prediction_date': prev_day, 'symbol': sym, 'model_name': m, 'raw_score': raws[sym][m], 'fold_id': 'w_prev'}
+         for sym in symbols for m in models]
+        + [{'prediction_date': s_day, 'symbol': sym, 'model_name': m, 'raw_score': raws[sym][m] + 0.1, 'fold_id': 'w_s'}
+           for sym in symbols for m in models]
+    )
+
+    m_conn = sqlite3.connect(':memory:')
+    m_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL, volume REAL)')
+    price_rng = np.random.default_rng(23)
+    for sym in ['0050', *symbols]:
+        px = 100.0
+        for d in cal:
+            px = max(10.0, px * (1.0 + float(price_rng.normal(0.001, 0.015))))
+            m_conn.execute("INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?,1000000)", (sym, d, px, px, px, px))
+    market = SQLiteProxy(m_conn)
+
+    # Fake ops client + recording spy on load_serving_pool so W3 (skip ops loader) and W4 (pass s_day) both fail!
+    ops_calls: list[tuple[str, str]] = []
+
+    class FakeOpsClient:
+        def query(self, sql, params=()):
+            raise AssertionError('monkeypatched load_serving_pool should intercept ops.query')
+
+    def spy_load_serving_pool(ops_query, *, signal_date, screener_run_id):
+        ops_calls.append((signal_date, screener_run_id))
+        return symbols, {'source': POOL_SOURCE, 'signal_date': signal_date, 'screener_run_id': screener_run_id, 'membership_sha256': 'p' * 64}
+
+    monkeypatch.setattr(rank_pool_mod, 'load_serving_pool', spy_load_serving_pool)
+
+    live = {
+        **_exec_policy(),
+        'artifact': {'l3_identity': dict(IDENTITY), 'model_checksum': 'm' * 64},
+        'constraints': {'return_history_lookback_sessions': 30},
+        'sealedExecution': {'require_matched_risk_horizon': True, 'minimum_covariance_windows': 5},
+    }
+
+    captured_calls: dict[str, dict] = {}
+
+    def fake_replay_day_exec_v3(**kwargs):
+        captured_calls[kwargs['signal_date']] = {
+            'override': kwargs['frozen_override'],
+            'artifact': kwargs['artifact'],
+            'factory': kwargs['resolve_override_factory'],
+        }
+        return {'status': 'materialized', 'rows': 1}
+
+    monkeypatch.setattr(exec_mod, 'replay_day_exec_v3', fake_replay_day_exec_v3)
+
+    ops_client = FakeOpsClient()
+    s_pool = (symbols, {'source': POOL_SOURCE, 'signal_date': s_day, 'screener_run_id': 'run-s', 'membership_sha256': 'p' * 64})
+    prev_pool = (symbols, {'source': POOL_SOURCE, 'signal_date': prev_day, 'screener_run_id': 'run-prev', 'membership_sha256': 'p' * 64})
+
+    # 1) Run replay_warm_day for S (captures resolve_override_factory) and for prev_day (direct reference).
+    warm.replay_warm_day(
+        live=live, day=s_day, cutover_business_date=cal[-1],
+        oof_rows=oof_rows, windows=windows, table=table, ensemble=ensemble,
+        clients={'paper': None, 'learning': None, 'market': market, 'ops': ops_client},
+        pool=s_pool, raw_config={'exit': {'swingMaxHoldSessions': 4}}, exit_window=5,
+    )
+    warm.replay_warm_day(
+        live=live, day=prev_day, cutover_business_date=cal[-1],
+        oof_rows=oof_rows, windows=windows, table=table, ensemble=ensemble,
+        clients={'paper': None, 'learning': None, 'market': market, 'ops': ops_client},
+        pool=prev_pool, raw_config={'exit': {'swingMaxHoldSessions': 4}}, exit_window=5,
+    )
+
+    # 2) Invoke S's resolve_override_factory(prev_day) (prev_day != S!).
+    f_ov, f_art = captured_calls[s_day]['factory'](prev_day)
+    ref_prev_ov = captured_calls[prev_day]['override']
+    ref_prev_art = captured_calls[prev_day]['artifact']
+    ref_s_ov = captured_calls[s_day]['override']
+    ref_s_art = captured_calls[s_day]['artifact']
+
+    # (a) Kills W4 & W5: factory(prev_day) artifact carries prev_day's attested known date, NOT S's!
+    assert f_art['training_label_known_max'] == prev_attested
+    assert f_art['training_label_known_max'] == ref_prev_art['training_label_known_max']
+    assert f_art['training_label_known_max'] != ref_s_art['training_label_known_max']
+
+    base_recs = [{'symbol': s, 'alpha_context': {'risk_overlay': {'volatility_level': 'normal', 'liquidity_level': 'normal', 'flags': [], 'penalty': 0.0}}} for s in symbols]
+    prev_rt = {
+        'signal_date': prev_day,
+        'l3_identity': {'cohort_id': 'old'},
+        'r33_rank_pool': {'screener_run_id': 'run-prev', 'pool_membership_sha256': 'p' * 64},
+        'account': {'holdings': [{'symbol': symbols[0]}]},
+        'predictions': {},
+    }
+    s_rt = {
+        'signal_date': s_day,
+        'l3_identity': {'cohort_id': 'old'},
+        'r33_rank_pool': {'screener_run_id': 'run-s', 'pool_membership_sha256': 'p' * 64},
+        'account': {'holdings': [{'symbol': symbols[0]}]},
+        'predictions': {},
+    }
+
+    f_out_rt, _ = f_ov(deepcopy(prev_rt), deepcopy(base_recs))
+    ref_prev_out_rt, _ = ref_prev_ov(deepcopy(prev_rt), deepcopy(base_recs))
+    ref_s_ov(deepcopy(s_rt), deepcopy(base_recs))
+
+    # (b) Kills W3 & W4: ops load_serving_pool MUST be invoked with signal_date == prev_day!
+    assert ops_calls == [(prev_day, 'run-prev')]
+
+    # (c) Kills W4: factory(prev_day)'s risk_evidence_checksum matches replay_warm_day(day=prev_day), NOT S!
+    assert f_ov.risk_evidence_checksum is not None
+    assert f_ov.risk_evidence_checksum == ref_prev_ov.risk_evidence_checksum
+    assert f_ov.risk_evidence_checksum != ref_s_ov.risk_evidence_checksum
+    assert f_out_rt['five_session_risk_evidence'] == ref_prev_out_rt['five_session_risk_evidence']
+
 
 
 

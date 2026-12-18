@@ -37,9 +37,10 @@ CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
 ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
+SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_VALUE_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
-           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
+           ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, SWING_ENTRY_SCHEMA)
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
 # Ordered from least restrictive to most restrictive so post-change monotonicity is checked directly.
@@ -54,6 +55,27 @@ RISK_VALUE_ALLOWED_FIELDS = frozenset(RISK_VALUE_EXPOSURE_LIGHTS)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
+# board#249 Part B/C: trading:config.position.swingEntry fields a swing-entry link may add (add-only).
+SWING_ENTRY_FIELDS = frozenset({
+    'orWindowMinutes',
+    'rsThreshold',
+    'atrMultiplier',
+    'firstSignalStart',
+    'orTouchToleranceTicks',
+    'backfillCutoff',
+    'signalRecheckMaxRetries',
+    'signalRecheckMaxWaitMs',
+})
+SWING_ENTRY_DEFAULTS = {
+    'orWindowMinutes': 15,
+    'rsThreshold': 0,
+    'atrMultiplier': 1.5,
+    'firstSignalStart': '09:20',
+    'orTouchToleranceTicks': 0,
+    'backfillCutoff': None,
+    'signalRecheckMaxRetries': 2,
+    'signalRecheckMaxWaitMs': 3000,
+}
 # alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
 # (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
 V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
@@ -466,6 +488,102 @@ def fees_change_document(trading_config, *, fees_fields, engineering_receipt_che
     return activation, config
 
 
+def _parse_tw_session_offset_minutes(hhmm):
+    if type(hhmm) is not str or len(hhmm) != 5 or hhmm[2] != ':' or not (hhmm[:2].isdigit() and hhmm[3:].isdigit()):
+        return None
+    h, m = int(hhmm[:2]), int(hhmm[3:])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    total = h * 60 + m
+    open_min, last_min = 9 * 60, 13 * 60 + 20
+    if not (open_min < total <= last_min):
+        return None
+    return total - open_min
+
+
+def validate_swing_entry_fields(fields, existing=None):
+    """{key: value} a swing-entry link adds into trading:config.position.swingEntry (matches Worker resolveSwingEntryConfig)."""
+    if not isinstance(fields, dict) or not fields or set(fields) - SWING_ENTRY_FIELDS:
+        raise _fail('swing_entry_fields')
+    merged = {**SWING_ENTRY_DEFAULTS, **(existing or {}), **fields}
+    if 'orWindowMinutes' in fields:
+        v = fields['orWindowMinutes']
+        if type(v) is not int or not (5 <= v <= 60) or v % 5 != 0:
+            raise _fail('swing_entry_or_window_minutes')
+    if 'rsThreshold' in fields:
+        v = fields['rsThreshold']
+        if type(v) not in (int, float) or not math.isfinite(v) or not (-0.10 <= v <= 0.10):
+            raise _fail('swing_entry_rs_threshold')
+    if 'atrMultiplier' in fields:
+        v = fields['atrMultiplier']
+        if type(v) not in (int, float) or not math.isfinite(v) or not (0.1 <= v <= 5.0):
+            raise _fail('swing_entry_atr_multiplier')
+    if 'firstSignalStart' in fields:
+        offset = _parse_tw_session_offset_minutes(fields['firstSignalStart'])
+        if offset is None or offset % 5 != 0:
+            raise _fail('swing_entry_first_signal_start')
+    or_window = merged['orWindowMinutes']
+    first_offset = _parse_tw_session_offset_minutes(merged['firstSignalStart'])
+    if first_offset is None or first_offset < or_window + 5:
+        raise _fail('swing_entry_first_signal_before_or_window')
+    if 'orTouchToleranceTicks' in fields:
+        v = fields['orTouchToleranceTicks']
+        if type(v) is not int or not (0 <= v <= 5):
+            raise _fail('swing_entry_or_touch_tolerance_ticks')
+    if 'backfillCutoff' in fields:
+        v = fields['backfillCutoff']
+        if v is not None:
+            cutoff_offset = _parse_tw_session_offset_minutes(v)
+            if cutoff_offset is None or cutoff_offset < first_offset:
+                raise _fail('swing_entry_backfill_cutoff')
+    if 'signalRecheckMaxRetries' in fields:
+        v = fields['signalRecheckMaxRetries']
+        if type(v) is not int or not (0 <= v <= 5):
+            raise _fail('swing_entry_signal_recheck_max_retries')
+    if 'signalRecheckMaxWaitMs' in fields:
+        v = fields['signalRecheckMaxWaitMs']
+        if type(v) is not int or not (0 <= v <= 10_000):
+            raise _fail('swing_entry_signal_recheck_max_wait_ms')
+    return fields
+
+
+def apply_swing_entry_fields(config, fields):
+    """Add absent trading:config.position.swingEntry fields to raw KV or merged view; present keys never move."""
+    result = deepcopy(config)
+    position = result.setdefault('position', {})
+    if not isinstance(position, dict):
+        raise _fail('swing_entry_position_section')
+    existing = position.get('swingEntry')
+    if existing is not None and not isinstance(existing, dict):
+        raise _fail('swing_entry_section')
+    validate_swing_entry_fields(fields, existing=existing)
+    swing_entry = dict(existing) if existing is not None else {}
+    for key, value in fields.items():
+        if key in swing_entry:
+            raise _fail('swing_entry_field_present:' + key)
+        swing_entry[key] = deepcopy(value)
+    position['swingEntry'] = swing_entry
+    return result
+
+
+def swing_entry_change_document(trading_config, *, swing_entry_fields, engineering_receipt_checksum, source_reference):
+    """Swing-entry link: add absent trading:config.position.swingEntry fields; policy and risk_config stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('swing_entry_change_source_policy')
+    config = apply_swing_entry_fields(trading_config, swing_entry_fields)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': SWING_ENTRY_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'swing_entry_added_fields': deepcopy(swing_entry_fields),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_position_checksum': digest(trading_config.get('position')),
+        'next_position_checksum': digest(config['position']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
 def next_circuit_scales_config(trading_config):
     """Remove retired circuit.positionScales.lossStreak once circuit.lossGuard.scale owns P5."""
     l4 = trading_config.get('l4Distribution')
@@ -798,6 +916,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_fees_checksum') != digest(config['fees'])
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('fees_change')
+        next_risk = deepcopy(risk)
+    elif activation.get('schema_version') == SWING_ENTRY_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('swing_entry_change_source_policy')
+        config = apply_swing_entry_fields(trading, activation.get('swing_entry_added_fields'))
+        if (activation.get('previous_position_checksum') != digest(trading.get('position'))
+                or activation.get('next_position_checksum') != digest(config['position'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('swing_entry_change')
         next_risk = deepcopy(risk)
     elif activation.get('schema_version') == CIRCUIT_SCALES_SCHEMA:
         config = next_circuit_scales_config(trading)

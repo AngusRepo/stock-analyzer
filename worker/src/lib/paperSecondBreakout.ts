@@ -1,11 +1,12 @@
 import { assessAtrOnce, type AtrOnceEvidence } from './paperAtrOnce'
 import { assessSwingEntry, SWING_POLICY_VERSION, type SwingEntryInput, type SwingEntryDecision } from './paperSwingPolicy'
+import { SWING_ENTRY_CONFIG_DEFAULTS } from './tradingConfig'
 
 export const SECOND_BREAKOUT_POLICY = 'atr5-sma-second-breakout-s-v2' as const
 export const SECOND_WAITING_DEADLINE_POLICY = 'second-waiting-deadline-fill-v1' as const
 export const SECOND_BREAKOUT_EFFECTIVE_DATE = '2026-10-15'
 const MIN = 60_000
-export const secondMomentumPasses = (delta:number, atr5:number) => delta > 1.5*atr5 + 1e-10
+export const secondMomentumPasses = (delta:number, atr5:number, atrMultiplier:number = SWING_ENTRY_CONFIG_DEFAULTS.atrMultiplier) => delta > atrMultiplier*atr5 + 1e-10
 export type SecondBreakoutSignal = {
   signalMs: number; close: number; delta: number; atr5: number; threshold: number;
   priorHigh: number | null; newHigh: boolean; rWouldTrigger: boolean; sWouldTrigger: boolean;
@@ -40,6 +41,7 @@ export function recoveryDeadlineInBounds(date: string, signalMs: number, submitU
 
 /** Replay only completed bars. All structural qualification stays in the original OR15 evaluator. */
 export function assessSecondBreakout(input: SwingEntryInput, priorLastTR?: number): SecondBreakoutEvidence {
+  const atrMultiplier = input.entryConfig?.atrMultiplier ?? SWING_ENTRY_CONFIG_DEFAULTS.atrMultiplier
   const first = assessAtrOnce(input, priorLastTR)
   const open = Date.parse(input.tradeDate+'T09:00:00+08:00')
   const end = Math.min(open+260*MIN, open+Math.floor((input.nowMs-open)/(5*MIN))*5*MIN)
@@ -73,8 +75,8 @@ export function assessSecondBreakout(input: SwingEntryInput, priorLastTR?: numbe
         Math.abs(Math.max(...block.map(b=>b.high))-previous),Math.abs(Math.min(...block.map(b=>b.low))-previous)))
       closes.push(close);previous=close
     }
-    const close=closes.at(-1)!,delta=close-closes.at(-4)!,atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=1.5*atr5
-    const rWouldTrigger=secondMomentumPasses(delta,atr5),newHigh=close>priorHigh,sWouldTrigger=rWouldTrigger&&newHigh
+    const close=closes.at(-1)!,delta=close-closes.at(-4)!,atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=atrMultiplier*atr5
+    const rWouldTrigger=secondMomentumPasses(delta,atr5,atrMultiplier),newHigh=close>priorHigh,sWouldTrigger=rWouldTrigger&&newHigh
     const signal={signalMs:ms,close,delta,atr5,threshold,priorHigh,newHigh,rWouldTrigger,sWouldTrigger,legacyWouldBuy:false}
     result.signals.push(signal)
     Object.assign(result,{close,delta,atr5,threshold,priorHigh})
@@ -154,8 +156,9 @@ export function authorizeSecondWaitingDeadline(input: SwingEntryInput, evidence:
   if (input.boughtToday || input.alreadyHeld) return defer('swing_existing_position_or_daily_fill', { plan: true, position: false, window: true })
 
   const open = Date.parse(input.tradeDate + 'T09:00:00+08:00')
+  const orWindowMinutes = input.entryConfig?.orWindowMinutes ?? SWING_ENTRY_CONFIG_DEFAULTS.orWindowMinutes
   const orBars = input.bars.map(b => ({ ...b, startMs: b.startMs - (input.label === 'end' ? MIN : 0) }))
-    .filter(b => b.startMs >= open && b.startMs < open + 15 * MIN)
+    .filter(b => b.startMs >= open && b.startMs < open + orWindowMinutes * MIN)
   const orHigh = input.orRange?.high ?? (orBars.length > 0 ? Math.max(...orBars.map(b => b.high)) : NaN)
   const orLow = input.orRange?.low ?? (orBars.length > 0 ? Math.min(...orBars.map(b => b.low)) : NaN)
   if (![orHigh, orLow, input.maxBuyPrice, input.limitUp].every(v => Number.isFinite(v) && v > 0)) {

@@ -18,6 +18,7 @@ import { planIdFromWatchPoints } from './l4PortfolioPlan'
 import { loadMarketPriceHistoryBySymbols, loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
+import { SWING_ENTRY_CONFIG_DEFAULTS, type SwingEntryConfigResolution } from './tradingConfig'
 
 export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null
   /** KBAR-DIAG-1208: set only on rounds that read the symbol's minute bars. */
@@ -30,12 +31,24 @@ type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan
 // PAPER-EXEC-FILL-GAP: execution.entryDeadlineMs = l4EntryDeadlineMs(cfg) (E1), execution.quoteMaxAgeMs =
 // executionQuoteMaxAgeMs(cfg).signal (E3); both read once from trading:config by the caller.
 export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
-  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number; secondWaitingDeadlineFill?: boolean },
+  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number; secondWaitingDeadlineFill?: boolean; swingEntry?: SwingEntryConfigResolution },
   continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
+  const swingEntryConfig = execution.swingEntry
+  const entryValues = swingEntryConfig?.values ?? SWING_ENTRY_CONFIG_DEFAULTS
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
     let barError: string | null = null
     const barDiagnostics: { current: SwingBarDiagnostics | null } = { current: null }
+    if (swingEntryConfig && !swingEntryConfig.ok) {
+      const configError = `swing_entry_config_invalid:${swingEntryConfig.errors.map(e => `${e.field}(${e.reason})`).join('; ')}`
+      return {
+        assessment: { action: 'defer', reason: 'swing_entry_config_invalid', policy: SWING_POLICY_VERSION, conditions: { window: false } },
+        barSource: 'unavailable',
+        barError: configError,
+        barDiagnostics: null,
+        deadlineFill: { eligible: false, reason: 'swing_entry_config_invalid' },
+      }
+    }
     try {
         const useSecond=secondBreakoutEnabled(today)
         const db=paperDomainDatabase(env), account=paperAccountId()
@@ -76,12 +89,14 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             deadlineFill:{eligible:recovered.action==='pass',reason:recovered.reason}}
         }
         const sinceOpen=paperExecutionNow()-Date.parse(today+'T09:00:00+08:00')
+        const firstSignalOffsetMs=entryValues.firstSignalOffsetMinutes*60000
+        const orWindowMs=entryValues.orWindowMinutes*60000
         // PAPER-EXEC-FILL-GAP E1: the bar-minute bypass covers the original 30-minute recovery only; a late authorization
         // after that (up to the entry deadline) waits for the bar minute, so each latched symbol re-reads bars once per 5 minutes.
         const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)
-        if(!lateBypass && (sinceOpen<20*60000 || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
+        if(!lateBypass && (sinceOpen<firstSignalOffsetMs || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
           if(!inDeadlineMinute || savedSecond?.status!=='weak_waiting' || !Number.isFinite(savedSecond.firstSignalMs)) {
-            const reason=sinceOpen<20*60000?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
+            const reason=sinceOpen<firstSignalOffsetMs?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
             let assessment:SwingEntryDecision={action:'defer',reason,policy:SWING_POLICY_VERSION,conditions:{window:false}}
             const atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
             if(atr) assessment=applyAtrOnce(assessment,atr)
@@ -94,12 +109,13 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           .then(([bars,closes])=>({bars,closes}))
         const [minute,benchmark,previousSession]=await Promise.all([loadSwingMinuteBars(env,pending.symbol,today,barDiagnostics),
           swingBenchmark,getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,today)])
-        // ENTRY-BARS-1203: the first complete 09:00-09:14 range seen at/after 09:15 is latched; later
+        // ENTRY-BARS-1203: the first complete opening range seen at/after open+orWindowMinutes is latched; later
         // rounds may only widen it (each change is a recorded revision). Decisions use the latch.
         // Streaming bars that started after 09:00:00 missed the opening auction: the range then comes
         // from research bars, or is not latched this round (never from the incomplete stream).
-        const observed=paperExecutionNow()>=Date.parse(today+'T09:15:00+08:00')
-          ? await openingRangeObservation(minute,today,()=>loadOr15ResearchSessionBars(env,pending.symbol,today))
+        const openMs=Date.parse(today+'T09:00:00+08:00')
+        const observed=paperExecutionNow()>=openMs+orWindowMs
+          ? await openingRangeObservation(minute,today,()=>loadOr15ResearchSessionBars(env,pending.symbol,today),entryValues.orWindowMinutes)
           : {skip:'before_0915'}
         const computedRange='range' in observed ? {...observed.range,source:observed.source} : null
         let orLatch:OrRangeLatch|null, orChange:OrRangeChange|'not_latched'='unchanged'
@@ -115,8 +131,8 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             orRangeSkip:observed.skip,orRangeChange:'not_latched',orRangeComputed:null},barSource:minute.source,barError:null,
             barDiagnostics:barDiagnostics.current}
         }
-        const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=Date.parse(today+'T09:00:00+08:00')
-          && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
+        const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=openMs
+          && b.startMs<openMs+orWindowMs).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
         const activePlan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
@@ -130,7 +146,8 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           boughtToday:false,alreadyHeld:false,planReady:Boolean(activePlan?.execution_review),
           candidateAllowed:Boolean(pendingPlanId),
           orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined,
-          quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs}
+          quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs,
+          entryConfig:entryValues}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {

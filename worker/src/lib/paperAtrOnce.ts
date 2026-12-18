@@ -1,4 +1,5 @@
 import {assessSwingEntry, type SwingEntryInput, type SwingEntryDecision, type SwingMinute} from './paperSwingPolicy'
+import {SWING_ENTRY_CONFIG_DEFAULTS} from './tradingConfig'
 export const ATR_ONCE_POLICY = 'atr5-sma-first-signal-v1' as const
 export type AtrOnceEvidence = {
   policy: typeof ATR_ONCE_POLICY; status: 'waiting'|'unknown'|'passed'|'veto'; reason: string;
@@ -9,8 +10,10 @@ const MIN=60_000
 export function assessAtrOnce(input:SwingEntryInput, priorLastTR?:number):AtrOnceEvidence {
   const base={policy:ATR_ONCE_POLICY}
   const open=Date.parse(input.tradeDate+'T09:00:00+08:00')
+  const firstSignalOffsetMinutes=input.entryConfig?.firstSignalOffsetMinutes ?? SWING_ENTRY_CONFIG_DEFAULTS.firstSignalOffsetMinutes
+  const atrMultiplier=input.entryConfig?.atrMultiplier ?? SWING_ENTRY_CONFIG_DEFAULTS.atrMultiplier
   const end=Math.min(open+260*MIN,Math.floor((input.nowMs-open)/(5*MIN))*5*MIN+open)
-  for(let ms=open+20*MIN;ms<=end;ms+=5*MIN) {
+  for(let ms=open+firstSignalOffsetMinutes*MIN;ms<=end;ms+=5*MIN) {
     const signal=assessSwingEntry({...input,nowMs:ms,quote:{price:input.previousClose,observedAtMs:ms}})
     const c=signal.conditions??{}
     // ma60 is evidence only (R2b); it neither waits nor marks the first signal unknown.
@@ -33,7 +36,7 @@ export function assessAtrOnce(input:SwingEntryInput, priorLastTR?:number):AtrOnc
     }
     const close=closes.at(-1)!,close3=closes.at(-4)!,delta=close-close3
     if(trs.length<5) return {...first,close,close3,delta,status:'unknown',reason:'swing_atr_warmup_missing'}
-    const atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=1.5*atr5
+    const atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=atrMultiplier*atr5
     const passed=delta>threshold+1e-10
     return {...first,close,close3,delta,atr5,threshold,status:passed?'passed':'veto',
       reason:passed?'swing_atr_first_passed':'swing_atr_day_veto'}

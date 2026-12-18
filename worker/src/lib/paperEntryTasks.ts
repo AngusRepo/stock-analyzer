@@ -12,8 +12,8 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime } from './tradingConfig'
-import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
+import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
@@ -368,6 +368,71 @@ function pendingRunIdFromMeta(meta: Record<string, unknown> | undefined): number
   return Number.isFinite(runId) ? runId : null
 }
 
+const RETRYABLE_SIGNAL_RECHECK_STATUSES = new Set(['waiting_callback', 'stale_depth'])
+
+/** board#249 Part C(a): true when proxy diagnostic reports a call-auction / stabilization trial match. */
+export function isSimtradeActiveDiagnostic(diagnostic: string | undefined): boolean {
+  if (!diagnostic) return false
+  return orderbookDiagnosticFields(diagnostic).status === 'simtrade_active'
+}
+
+/** board#249 Part C(b): true only for transient waiting_callback / stale_depth orderbook misses (never simtrade_active). */
+export function isRetryableOrderbookDiagnostic(diagnostic: string | undefined): boolean {
+  if (!diagnostic) return false
+  return RETRYABLE_SIGNAL_RECHECK_STATUSES.has(orderbookDiagnosticFields(diagnostic).status)
+}
+
+export interface SignalBoundaryRecheckResult {
+  recovered: Map<string, IntradayOHLC>
+  retriesExecuted: number
+  totalWaitMs: number
+}
+
+/**
+ * board#249 Part C(b): bounded retry loop at the signal boundary minute for symbols whose
+ * streaming orderbook returned waiting_callback or stale_depth. Never retries simtrade_active
+ * or terminal errors, and strictly enforces both maxRetries and maxWaitMs.
+ */
+export async function recheckSignalBoundaryOrderbooks(input: {
+  symbols: string[]
+  maxRetries: number
+  maxWaitMs: number
+  fetchOrderbooks: (symbols: string[]) => Promise<Map<string, IntradayOHLC>>
+  getDiagnostic: (symbol: string) => string | undefined
+  nowMs?: () => number
+  sleep?: (ms: number) => Promise<void>
+}): Promise<SignalBoundaryRecheckResult> {
+  const recovered = new Map<string, IntradayOHLC>()
+  if (input.symbols.length === 0) return { recovered, retriesExecuted: 0, totalWaitMs: 0 }
+  const now = input.nowMs ?? paperExecutionNow
+  const sleepFn = input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const maxRetries = Math.max(0, Math.floor(input.maxRetries))
+  const maxWaitMs = Math.max(0, Math.floor(input.maxWaitMs))
+  const startedAtMs = now()
+
+  const initial = await input.fetchOrderbooks(input.symbols)
+  for (const [symbol, quote] of initial) recovered.set(symbol, quote)
+
+  let retriesExecuted = 0
+  let totalWaitMs = 0
+  for (let retry = 1; retry <= maxRetries; retry += 1) {
+    const remaining = input.symbols.filter(
+      (symbol) => !recovered.has(symbol) && isRetryableOrderbookDiagnostic(input.getDiagnostic(symbol)),
+    )
+    if (remaining.length === 0) break
+    const elapsedMs = Math.max(0, now() - startedAtMs)
+    const remainingBudgetMs = maxWaitMs - elapsedMs
+    if (remainingBudgetMs <= 0) break
+    const stepMs = Math.min(remainingBudgetMs, Math.max(1, Math.floor(maxWaitMs / maxRetries)))
+    await sleepFn(stepMs)
+    totalWaitMs += stepMs
+    retriesExecuted += 1
+    const attempt = await input.fetchOrderbooks(remaining)
+    for (const [symbol, quote] of attempt) recovered.set(symbol, quote)
+  }
+  return { recovered, retriesExecuted, totalWaitMs }
+}
+
 function shouldPersistActiveExecutionStatus(status: PendingBuyActiveExecutionStatus): boolean {
   return status === 'checked_waiting' ||
     status === 'requoted' ||
@@ -507,13 +572,46 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       riskState: cb,
     })
   }
+  // board#249 Part B/C: resolve per-field swing entry constants & recheck limits without failing getTradingConfig.
+  const swingEntryResolution = resolveSwingEntryConfig(cfg)
+  if (paperSwingOwner && !swingEntryResolution.ok) {
+    console.error(
+      `[Intraday] swingEntry config invalid (fail-closed): ${swingEntryResolution.errors.map((e) => `${e.field}:${e.reason}`).join('; ')}`,
+    )
+  } else if (paperSwingOwner && swingEntryResolution.missingFields.length > 0) {
+    const alertKey = `paper:alert:swing-entry-kv-defaults:${today}`
+    console.warn(`[Intraday] swingEntry KV fields absent, using defaults: ${swingEntryResolution.missingFields.join(',')}`)
+    const alreadyAlerted = await env.KV.get(alertKey).catch(() => null)
+    if (!alreadyAlerted) {
+      await env.KV.put(
+        alertKey,
+        JSON.stringify({
+          tradeDate: today,
+          missingFields: swingEntryResolution.missingFields,
+          defaults: swingEntryResolution.values,
+          recordedAt: paperExecutionDate().toISOString(),
+        }),
+        { expirationTtl: 86400 },
+      ).catch(() => {})
+      if ((env as any).DISCORD_WEBHOOK_URL) {
+        void sendDiscordNotification(
+          (env as any).DISCORD_WEBHOOK_URL,
+          `⚠️ **trading:config position.swingEntry 缺值告警**（${today}）：以下欄位未寫入 KV，暫以程式預設值執行：${swingEntryResolution.missingFields.join(', ')}`,
+        )
+      }
+    }
+  }
+
   // Re-read the live stream book at the signal boundary after the initial quote pass.
   const sinceOpen = paperExecutionNow() - Date.parse(`${today}T09:00:00+08:00`)
-  const signalWindowOpen = paperSwingOwner && sinceOpen >= 20 * 60_000
+  const firstSignalOffsetMs = swingEntryResolution.values.firstSignalOffsetMinutes * 60_000
+  const signalWindowOpen = paperSwingOwner && sinceOpen >= firstSignalOffsetMs
     && sinceOpen < (SWING_LAST_ENTRY_MINUTE_FROM_OPEN + 1) * 60_000
     && sinceOpen % (5 * 60_000) < 60_000
   const quoteStreamRecheckAttempted = new Set<string>()
-  if (signalWindowOpen) {
+  let quoteStreamRecheckRetries = 0
+  let quoteStreamRecheckWaitMs = 0
+  if (signalWindowOpen && swingEntryResolution.ok) {
     const signalMs = paperExecutionNow() - sinceOpen % (5 * 60_000)
     const unconfirmed = pendingSymbols.filter((symbol) => {
       const quote = ohlcMap.get(symbol)
@@ -523,12 +621,21 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })
     if (unconfirmed.length > 0) {
       for (const symbol of unconfirmed) quoteStreamRecheckAttempted.add(symbol)
-      const recovered = await batchGetExecutionOrderbooks(unconfirmed, {
-        SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-        PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-        marketDataLotType: 'board_lot',
-        onOrderbookDiagnostic,
+      const recheck = await recheckSignalBoundaryOrderbooks({
+        symbols: unconfirmed,
+        maxRetries: swingEntryResolution.values.signalRecheckMaxRetries,
+        maxWaitMs: swingEntryResolution.values.signalRecheckMaxWaitMs,
+        fetchOrderbooks: (batchSymbols) => batchGetExecutionOrderbooks(batchSymbols, {
+          SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+          PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+          marketDataLotType: 'board_lot',
+          onOrderbookDiagnostic,
+        }),
+        getDiagnostic: (symbol) => quoteDiagnostics.get(symbol),
       })
+      quoteStreamRecheckRetries = recheck.retriesExecuted
+      quoteStreamRecheckWaitMs = recheck.totalWaitMs
+      const recovered = recheck.recovered
       for (const [symbol, quote] of recovered) {
         ohlcMap.set(symbol, quote)
         priceMap.set(symbol, quote.last)
@@ -555,7 +662,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (paperSwingOwner) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
     const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,
-      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,secondWaitingDeadlineFill},async (pending,plan) => {
+      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,secondWaitingDeadlineFill,swingEntry:swingEntryResolution},async (pending,plan) => {
       if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
       const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
       return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
@@ -621,21 +728,48 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const zeroPriceSymbols = pendingSymbols.filter((s) => !priceMap.has(s) || priceMap.get(s) === 0)
-  if (zeroPriceSymbols.length > 0) {
-    const errMsg = `Shioaji quote anomaly: ${zeroPriceSymbols.join(',')}`
+  // board#249 Part C(a): simtrade_active (call auction / price stabilization) records defer/market_in_call_auction,
+  // never error, and never submits an order.
+  const simtradeSymbols = zeroPriceSymbols.filter((symbol) => isSimtradeActiveDiagnostic(quoteDiagnostics.get(symbol)))
+  const simtradeSymbolSet = new Set(simtradeSymbols)
+  const errorPriceSymbols = zeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
+  if (simtradeSymbols.length > 0) {
+    await Promise.all(simtradeSymbols.map((symbol) => recordPaperExecutionEvent(env, {
+      tradeDate: today,
+      symbol,
+      side: 'buy',
+      eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
+      status: 'defer',
+      reason: 'market_in_call_auction',
+      detail: {
+        stage: 'authoritative_market_data',
+        broker_quote_required: true,
+        contract_bypass_allowed: false,
+        simtrade_active: true,
+        orderbook_diagnostic: quoteDiagnostics.get(symbol) ?? 'simtrade_active',
+        stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
+        stream_recheck_retries: quoteStreamRecheckRetries,
+        stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
+      },
+      pendingRunId,
+      source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
+    })))
+  }
+  if (errorPriceSymbols.length > 0) {
+    const errMsg = `Shioaji quote anomaly: ${errorPriceSymbols.join(',')}`
     console.error(`[Intraday] error ${errMsg}`)
     await env.KV.put(
       `scheduler:run:intraday-error:${today}`,
-      JSON.stringify({ error: errMsg, symbols: zeroPriceSymbols, timestamp: paperExecutionDate().toISOString() }),
+      JSON.stringify({ error: errMsg, symbols: errorPriceSymbols, timestamp: paperExecutionDate().toISOString() }),
       { expirationTtl: 86400 },
     )
     if ((env as any).DISCORD_WEBHOOK_URL) {
       void sendDiscordNotification(
         (env as any).DISCORD_WEBHOOK_URL,
-        `Error **Shioaji quote missing** ${errMsg} (${zeroPriceSymbols.length}/${pendingSymbols.length} symbols)`,
+        `Error **Shioaji quote missing** ${errMsg} (${errorPriceSymbols.length}/${pendingSymbols.length} symbols)`,
       )
     }
-    await Promise.all(zeroPriceSymbols.map((symbol) => recordPaperExecutionEvent(env, {
+    await Promise.all(errorPriceSymbols.map((symbol) => recordPaperExecutionEvent(env, {
       tradeDate: today,
       symbol,
       side: 'buy',
@@ -648,12 +782,31 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         contract_bypass_allowed: false,
         orderbook_diagnostic: quoteDiagnostics.get(symbol) ?? 'unavailable_without_proxy_diagnostic',
         stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
+        stream_recheck_retries: quoteStreamRecheckRetries,
+        stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
       },
       pendingRunId,
       source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
     })))
   }
   if (priceMap.size === 0) {
+    if (errorPriceSymbols.length === 0 && simtradeSymbols.length > 0) {
+      const callAuctionTransition = applyPendingBuyExecutionStatusUpdates(
+        pendingBuys,
+        pendingBuys.map((item) => ({
+          symbol: item.symbol,
+          status: 'checked_waiting' as const,
+          reason: 'market_in_call_auction',
+        })),
+      )
+      await persistPendingBuyActiveState(
+        env,
+        today,
+        callAuctionTransition.activeItems as PendingBuy[],
+        { stage: 'authoritative_market_data', reason: 'market_in_call_auction', simtrade_active: true },
+      )
+      return holdingPoll
+    }
     const quoteUnavailableTransition = applyPendingBuyExecutionStatusUpdates(
       pendingBuys,
       pendingBuys.map((item) => ({

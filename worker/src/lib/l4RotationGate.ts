@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
-import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, type TradingConfig } from './tradingConfig'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -82,9 +82,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const continuationDeadlines=new Map<string,number>()
   // PAPER-EXEC-FILL-GAP E3: the same chase cap, entry deadline and quote ages as the entry path. Both assessors latch
   // one shared second-breakout authorization, so a different cap here would set that day's maxBuyPrice for both.
-  const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg)
+  const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg),swingEntry=resolveSwingEntryConfig(cfg)
   const assessor=createSwingEntryAssessor(env,date,cfg.position.strongBreakoutMaxEntryChasePct,
-    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async pending=>continuationDeadlines.get(pending.symbol)??null)
+    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,swingEntry},async pending=>continuationDeadlines.get(pending.symbol)??null)
   const after=input.positions.map(p=>({...p,shares:Number(p.shares)-(p.symbol===symbol?input.reduceShares:0)})).filter(p=>p.shares>0)
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)

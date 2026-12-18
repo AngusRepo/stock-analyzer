@@ -17,6 +17,7 @@ export function isL4PolicyV2(policy: unknown): boolean {
 export const L4_OPB_V2 = 'l4-opb-relative-arms-v2'
 export const L4_OPB_V3 = 'l4-opb-selection-arms-v3'
 export const L4_OPB_V3_REWARD = 'exposure_normalized_market_neutral_daily_v1'
+export const L4_OPB_V3_REWARD_EXEC_AWARE = 'execution_aware_exposure_normalized_market_neutral_daily_v1'
 const V3_KEYS = new Set(['schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
   'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
   'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
@@ -43,13 +44,14 @@ export function l4OpbV3Error(opb: any): string | null {
   if (typeof opb.enabled !== 'boolean') return 'enabled'
   if (!int(opb.reward_window_observations, 1, 10_000)) return 'reward_window_observations'
   if (!num(opb.reward_half_life_observations) || opb.reward_half_life_observations <= 0) return 'reward_half_life_observations'
-  if (opb.reward !== L4_OPB_V3_REWARD) return 'reward'
+  const isExecAware = opb.reward === L4_OPB_V3_REWARD_EXEC_AWARE
+  if (opb.reward !== L4_OPB_V3_REWARD && !isExecAware) return 'reward'
   if ('market_proxy' in opb && (typeof opb.market_proxy !== 'string' || !L4_OPB_MARKET_PROXY_PATTERN.test(opb.market_proxy)))
     return 'market_proxy'
   if ('arm_reference_exposure_cap' in opb && (!num(opb.arm_reference_exposure_cap)
       || opb.arm_reference_exposure_cap <= 0 || opb.arm_reference_exposure_cap > 1)) return 'arm_reference_exposure_cap'
   if (!num(opb.family_error_rate) || opb.family_error_rate <= 0 || opb.family_error_rate > 0.5) return 'family_error_rate'
-  if (!int(opb.hac_lag_sessions, 0, 10)) return 'hac_lag_sessions'
+  if (!int(opb.hac_lag_sessions, 0, isExecAware ? 19 : 10)) return 'hac_lag_sessions'
   if (!int(opb.critical_value_simulations, 1000, 200_000)) return 'critical_value_simulations'
   if (!num(opb.min_exposure_ratio) || opb.min_exposure_ratio <= 0 || opb.min_exposure_ratio > 1) return 'min_exposure_ratio'
   const inert = opb.inert_counterfactual

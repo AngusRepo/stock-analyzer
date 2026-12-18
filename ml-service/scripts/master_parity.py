@@ -58,6 +58,16 @@ def _daily_spearman_summary(dates: np.ndarray, a: np.ndarray, b: np.ndarray) -> 
     }
 
 
+def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
+    """Load `.npz` without unrestricted pickle (uses C13-A `oof_npz_safe` when present, else `allow_pickle=False`)."""
+    try:
+        from app.oof_npz_safe import load_oof_npz
+    except ImportError:
+        with np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    return load_oof_npz(path, legacy=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--r0-packed", required=True, help="Directory holding r0_meta_and_targets.npz and r0_x131_raw.npz")
@@ -70,8 +80,8 @@ def main() -> int:
 
     t0 = time.time()
     packed = Path(args.r0_packed)
-    meta = np.load(packed / "r0_meta_and_targets.npz", allow_pickle=True)
-    x131 = np.load(packed / "r0_x131_raw.npz", allow_pickle=True)["X131"]
+    meta = _load_npz_safe(packed / "r0_meta_and_targets.npz")
+    x131 = _load_npz_safe(packed / "r0_x131_raw.npz")["X131"]
 
     dates_vocab = [str(d)[:10] for d in meta["dates_vocab"].tolist()]
     syms_vocab = [str(s) for s in meta["syms_vocab"].tolist()]
@@ -137,7 +147,7 @@ def main() -> int:
     )
     serving_max_abs_diff = float(np.max(np.abs(serving_preds - fold_preds)))
 
-    ref = np.load(Path(args.ref_oof), allow_pickle=True)
+    ref = _load_npz_safe(Path(args.ref_oof))
     ref_dates = np.asarray([str(d)[:10] for d in ref["dates"]])
     ref_syms = np.asarray(ref["symbols"]).astype(str)
     ref_scores = np.asarray(ref["raw_scores"], dtype=np.float64)

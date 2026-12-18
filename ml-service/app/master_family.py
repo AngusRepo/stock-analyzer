@@ -1273,6 +1273,16 @@ def build_serving_window_from_rows(
     }
 
 
+def _load_prep_shard_safe(raw: bytes) -> dict[str, np.ndarray]:
+    """Load a prep `.npz` shard without unrestricted pickle (C13-A `oof_npz_safe` when present, else `allow_pickle=False`)."""
+    try:
+        from .oof_npz_safe import load_oof_npz
+    except ImportError:
+        with np.load(io.BytesIO(raw), allow_pickle=False) as shard:
+            return {k: shard[k] for k in shard.files}
+    return load_oof_npz(raw, legacy=True)
+
+
 def read_serving_feature_history(
     bucket,
     source: dict[str, Any],
@@ -1322,10 +1332,10 @@ def read_serving_feature_history(
         raw = bucket.blob(path).download_as_bytes()
         if hashlib.sha256(raw).hexdigest() != checksums[path]:
             raise ValueError(f"master_feature_history_incomplete:shard_checksum_mismatch:{path}")
-        with np.load(io.BytesIO(raw), allow_pickle=True) as shard:
-            s_dates = np.asarray([str(d)[:10] for d in shard["dates"]])
-            s_syms = shard["symbols"].astype(str)
-            s_X = shard["X"]
+        shard = _load_prep_shard_safe(raw)
+        s_dates = np.asarray([str(d)[:10] for d in shard["dates"]])
+        s_syms = shard["symbols"].astype(str)
+        s_X = shard["X"]
         if s_X.ndim != 2 or s_X.shape[1] != len(names):
             raise ValueError("master_feature_history_incomplete:shard_width_invalid")
         elig = s_dates <= sig_day

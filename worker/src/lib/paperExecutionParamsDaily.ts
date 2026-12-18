@@ -456,8 +456,8 @@ export async function recordDailyExecutionParams(
   const gateParamsJson = stableCanonicalJson(meta.gateParams)
   const exitParamsJson = stableCanonicalJson(meta.exitParams)
   const riskParamsJson = stableCanonicalJson({
-    maxDailyBuyOrders: meta.exitParams.maxDailyBuyOrders,
-    maxPerSector: meta.exitParams.maxPerSector,
+    order: { maxDailyBuyOrders: meta.exitParams.maxDailyBuyOrders },
+    position: { maxPerSector: meta.exitParams.maxPerSector },
   })
   const rawConfigJson = stableCanonicalJson(rawTradingConfig)
   const payloadChecksum = await computeExecutionParamsPayloadChecksum({

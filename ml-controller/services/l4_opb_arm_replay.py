@@ -811,15 +811,11 @@ def refresh_before_plan(config, signal_date, *, clients=None, deadline_seconds=P
     live = config.get('l4Distribution')
     if not is_v3(live) or not (live.get('opb') or {}).get('enabled'):
         return {'status': 'skipped', 'reason': 'policy_not_v3_enabled'}
-    business_date = (date.fromisoformat(signal_date) + timedelta(days=1)).isoformat()
     if is_exec_aware_reward(live):
-        raw_hold = (config.get('exit') or {}).get('swingMaxHoldSessions')
-        if type(raw_hold) is int and 0 <= raw_hold <= MAX_EXIT_WINDOW - 1:
-            window_days = raw_hold + 1
-        else:
-            window_days = MAX_EXIT_WINDOW
-        return attach_daily_replay(config, business_date, clients=clients, budget=window_days,
-                                   dates_limit=window_days + 1, deadline_seconds=deadline_seconds, solve=False)
+        # Execution-aware v3 requires snapshot reads, own-book re-solves, research kbars,
+        # and Node CLI execution; booking belongs solely to the nightly replay job (SPEC §5.3).
+        return {'status': 'skipped', 'reason': 'exec_aware_nightly_owner'}
+    business_date = (date.fromisoformat(signal_date) + timedelta(days=1)).isoformat()
     # S itself (immature) plus the HORIZON_SESSIONS plan days whose hold covers S.
     return attach_daily_replay(config, business_date, clients=clients, budget=HORIZON_SESSIONS,
                                dates_limit=HORIZON_SESSIONS + 1, deadline_seconds=deadline_seconds, solve=False)

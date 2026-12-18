@@ -29,6 +29,7 @@ from services.l4_opb_exec_replay import (
     RESEARCH_QUOTA_SAFETY_BUFFER_BYTES,
     STATUS_EXEC_UNAVAILABLE,
     ExecQuotaExceeded,
+    ExecUnavailableError,
     _build_v3_record,
     _insert_v3,
     compute_exec_session_piece,
@@ -259,9 +260,9 @@ def test_cr_mandatory_h_lag_hac_and_overlap_null_controls_fwer():
           f'H=5(lag=4,c={c_h5:.4f})={rate_h5:.4f} | '
           f'OLD(lag=2,c={c_old:.4f}) on H=11={rate_old_on_h11:.4f}')
 
-    # Monte Carlo 3-SE band around 0.10 on 3000 trials is ~0.016 (SE=0.0055).
-    assert rate_h11 <= 0.115, f'H=11 false-exit rate {rate_h11:.4f} exceeded FWER bound'
-    assert rate_h5 <= 0.115, f'H=5 false-exit rate {rate_h5:.4f} exceeded FWER bound'
+    # CR r1 必修-7: strict SPEC §0 bound <= family_error_rate (alpha=0.10) for both H=11 and H=5.
+    assert rate_h11 <= alpha, f'H=11 false-exit rate {rate_h11:.4f} exceeded FWER bound {alpha}'
+    assert rate_h5 <= alpha, f'H=5 false-exit rate {rate_h5:.4f} exceeded FWER bound {alpha}'
     assert c_h11 > c_old
     assert rate_old_on_h11 > 0.25, f'Expected old lag=2 on H=11 to inflate FWER, got {rate_old_on_h11:.4f}'
 
@@ -489,7 +490,7 @@ def test_replay_day_exec_v3_m3_unfilled_and_m4_planned_exposure_normalization(mo
                 sym = tgt['symbol']
                 if sym == '2330':
                     res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
-                                'fillMinute': '09:10', 'fillPrice': 100.0, 'reason': 'second_breakout', 'flatOpenMinutes': 0}
+                                'fillMinute': '09:10', 'fillPrice': 100.0, 'orLow': 99.0, 'reason': 'second_breakout', 'flatOpenMinutes': 0}
                 else:
                     res[sym] = {'symbol': sym, 'status': 'unfilled', 'filled': False, 'fillMs': None,
                                 'fillMinute': None, 'fillPrice': None, 'reason': 'no_breakout', 'flatOpenMinutes': 0}
@@ -793,7 +794,7 @@ def test_backfill_budget_v3_and_three_night_retry_terminal_booking(monkeypatch):
                     res[sym] = {'symbol': sym, 'status': 'execution_unknown', 'filled': False}
                 else:
                     res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
-                                'fillMinute': '09:10', 'fillPrice': 1000.0, 'reason': 'second_breakout',
+                                'fillMinute': '09:10', 'fillPrice': 1000.0, 'orLow': 990.0, 'reason': 'second_breakout',
                                 'flatOpenMinutes': 0}
             return {'ok': True, 'meta': meta, 'results': res}
         return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
@@ -1184,6 +1185,22 @@ def test_self_check_prod_execution_and_explain():
             "WHERE account_id=1 AND event_type='intraday_technical_decision' AND trade_date=?",
             ['2026-12-17'],
         ),
+        (
+            'pit_params_min_date_post_launch_guard',
+            'SELECT MIN(trade_date) AS first_date FROM paper_execution_params_daily_v1',
+            [],
+        ),
+        (
+            'incumbent_pit_orders_by_symbol',
+            'SELECT side, shares, price, created_at, note FROM paper_orders '
+            'WHERE symbol=? AND created_at<=? AND account_id=1 ORDER BY created_at DESC LIMIT 64',
+            ['2330', '2026-12-16 15:59:59'],
+        ),
+        (
+            'incumbent_pit_or_range_pk',
+            'SELECT or_low FROM paper_or_range_v1 WHERE account_id=1 AND trade_date=? AND symbol=?',
+            ['2026-12-04', '2330'],
+        ),
     ]:
         plan_rows = [row[3] for row in conn.execute(f'EXPLAIN QUERY PLAN {sql}', params).fetchall()]
         joined = ' | '.join(plan_rows)
@@ -1233,15 +1250,34 @@ def test_self_check_prod_execution_and_explain():
     assert {d['kind'] for d in mismatched['details']} == {'entry', 'exit'}
 
 
-def test_real_node_cli_params_entry_exit_roundtrip():
-    """End-to-end Python -> real compiled Node CLI (opbExecutionReplayCli.js) contract test."""
+@pytest.fixture(scope='module')
+def compiled_exec_cli(tmp_path_factory):
+    """Compile worker/src/lib/opbExecutionReplayCli.ts into a standalone Node CJS bundle (never skips on CI)."""
     import os
-    from services.l4_opb_exec_replay import invoke_exec_cli
+    import shutil
+    import subprocess
 
     cli_env = os.environ.get('OPB_EXEC_REPLAY_CLI')
-    cli_path = Path(cli_env) if cli_env else Path('/app/worker-dist/src/lib/opbExecutionReplayCli.js')
-    if not cli_path.exists():
-        pytest.skip(f'compiled CLI not present at {cli_path}')
+    if cli_env and Path(cli_env).exists():
+        return Path(cli_env)
+    node = shutil.which('node')
+    assert node, 'Node runtime is required for real CLI e2e verification; do not skip'
+    outfile = tmp_path_factory.mktemp('opb-exec-cli') / 'opbExecutionReplayCli.cjs'
+    script = "require('esbuild').buildSync(" + json.dumps({
+        'entryPoints': ['src/lib/opbExecutionReplayCli.ts'],
+        'outfile': str(outfile),
+        'bundle': True,
+        'platform': 'node',
+        'format': 'cjs',
+    }) + ')'
+    subprocess.run([node, '-e', script], cwd=REPO_ROOT / 'worker', check=True, capture_output=True, text=True)
+    assert outfile.exists()
+    return outfile
+
+
+def test_real_node_cli_params_entry_exit_roundtrip(compiled_exec_cli):
+    """End-to-end Python -> real compiled Node CLI contract test (never skips)."""
+    from services.l4_opb_exec_replay import invoke_exec_cli
 
     raw_cfg = {
         'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
@@ -1249,7 +1285,7 @@ def test_real_node_cli_params_entry_exit_roundtrip():
         'l4Distribution': {'operating_mode': 'r33_roster_isotonic_v1'},
         'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
     }
-    resp = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg}, cli_path=cli_path)
+    resp = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg}, cli_path=compiled_exec_cli)
     assert resp['ok'] is True
     assert resp['meta']['exitWindow'] == 11
     assert len(resp['meta']['gateParamsDigest']) == 64
@@ -1257,11 +1293,317 @@ def test_real_node_cli_params_entry_exit_roundtrip():
 
     # Dynamic H: swingMaxHoldSessions=7 -> exitWindow=8 (not hardcoded 11)
     raw_cfg_7 = {**raw_cfg, 'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 7}}
-    resp7 = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg_7}, cli_path=cli_path)
+    resp7 = invoke_exec_cli({'mode': 'params', 'rawTradingConfig': raw_cfg_7}, cli_path=compiled_exec_cli)
     assert resp7['meta']['exitWindow'] == 8
 
     # Fail-closed on invalid exit config
     bad_cfg = {**raw_cfg, 'exit': {'swingHardStopPct': 0.5, 'swingMaxHoldSessions': 10}}
     with pytest.raises(RuntimeError):
-        invoke_exec_cli({'mode': 'params', 'rawTradingConfig': bad_cfg}, cli_path=cli_path)
+        invoke_exec_cli({'mode': 'params', 'rawTradingConfig': bad_cfg}, cli_path=compiled_exec_cli)
+
+
+def _synth_kbars_for_date(trade_date: str, px: float = 100.0):
+    from datetime import datetime, timedelta, timezone
+    open_utc = datetime.fromisoformat(f'{trade_date}T01:00:00+00:00')  # 09:00 TW
+    rows = []
+    for i in range(270):
+        if 265 <= i < 269:
+            continue
+        end_tw = open_utc + timedelta(minutes=i + 1, hours=8)
+        rows.append({
+            'ts': end_tw.strftime('%Y-%m-%dT%H:%M:%S+08:00'),
+            'open': px, 'high': px + 0.5, 'low': px - 0.5, 'close': px, 'volume': 100,
+        })
+    return rows
+
+
+def test_replay_day_exec_v3_real_cli_e2e_incumbent_pit_nondefault_risk_and_offset2(compiled_exec_cli, monkeypatch):
+    """CR r1 必修-1 + Wei AQ Q1(a) + 必修-2 + 必修-4 real-CLI E2E:
+    - Real compiled Node CLI invoked for params, entry, and exit across offset=1 AND offset=2.
+    - Non-default risk config {order:{maxDailyBuyOrders:3}, position:{maxPerSector:3}} stored in
+      paper_execution_params_daily_v1 and verified via load_pit_execution_params -> real CLI.
+    - Prod PIT incumbent (2330) already held 8 sessions by S -> hits E5 time_stop (age=10) at offset=2!
+    """
+    import services.l4_opb_arm_replay as arm_replay_mod
+    from services.l4_opb_exec_replay import invoke_exec_cli
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'chal', 'risk_aversion': 3.5}])
+    arms = arm_replay_mod._arms(policy)
+    base_d = dict(arms)['base']
+    chal_d = dict(arms)['chal']
+
+    # Build 12 trading days: d0..d8 (9 sessions up to S=d8), entry=d9 (offset 1, age 9), d10 (offset 2, age 10 -> E5 time_stop!)
+    all_days = [
+        '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24',
+        '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-30',  # S = 2026-11-30 (entry on 2026-11-18 = 8 prior closes -> age 8 after S)
+        '2026-12-01', '2026-12-02', '2026-12-03',
+    ]
+    signal_date = '2026-11-30'
+    entry_day = '2026-12-01'
+    offset2_day = '2026-12-02'
+
+    raw_cfg = {
+        'position': {'strongBreakoutMaxEntryChasePct': 0.018, 'minPositionValue': 30000, 'maxPositions': 5},
+        'exit': {'swingHardStopPct': -0.10, 'swingMaxHoldSessions': 10},
+        'l4Distribution': {**policy, 'operating_mode': 'r33_roster_isotonic_v1'},
+        'fees': {'commission': 0.001425, 'minCommission': 20, 'tax': 0.003},
+    }
+    non_default_risk = {'order': {'maxDailyBuyOrders': 3}, 'position': {'maxPerSector': 3}}
+    real_cli = lambda payload: invoke_exec_cli(payload, cli_path=compiled_exec_cli)
+    params_meta = real_cli({'mode': 'params', 'rawTradingConfig': raw_cfg, 'rawRiskConfig': non_default_risk})['meta']
+    assert params_meta['exitParams']['maxDailyBuyOrders'] == 3
+    assert params_meta['exitParams']['maxPerSector'] == 3
+
+    learning = _make_learning_db()
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute(
+        'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+    )
+    for d in all_days:
+        for sym, px in [('0050', 195.0), ('2330', 100.0), ('2412', 50.0)]:
+            market_conn.execute(
+                "INSERT INTO canonical_market_daily VALUES (?,?,'finlab.price',?,?,?,?)",
+                (sym, d, px, px, px, px),
+            )
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    # Insert non-default PIT params snapshots for BOTH offset 1 (12-01) and offset 2 (12-02) in exact Worker nested format.
+    for td in (entry_day, offset2_day):
+        paper_conn.execute(
+            'INSERT INTO paper_execution_params_daily_v1 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                td, 'paper-execution-params-daily-v1',
+                json.dumps(params_meta['gateParams']), json.dumps(params_meta['exitParams']),
+                params_meta['gateParamsDigest'], params_meta['gateSourceDigest'],
+                params_meta['exitParamsDigest'], params_meta['exitSourceDigest'],
+                json.dumps(raw_cfg), json.dumps(non_default_risk), 'p' * 64, f'{td}T01:01:00Z',
+            ),
+        )
+    # Prod PIT incumbent 2330 entered on 2026-11-18 (09:20 TW = 01:20 UTC) at 100.0 with paper_or_range_v1 or_low = 98.5.
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',2000,100.0,285,0,200285,'{}','2026-11-18 01:20:00')"
+    )
+    paper_conn.execute(
+        "INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms) "
+        "VALUES (1,'2026-11-18','2330',101.0,98.5,'shioaji',1763428500000)"
+    )
+    paper_conn.execute(
+        'INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json,created_at) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        ('p-e2e', 1, signal_date, 'b' * 64, 1, 'snap-e2e', json.dumps({'execution_scope': 'paper', 'opb': {'arm_id': 'base'}}), f'{signal_date} 23:00:00'),
+    )
+    paper = SQLiteProxy(paper_conn)
+
+    def make_plan(sig_d, w_map):
+        return {
+            'schema_version': 'l4-portfolio-plan-v1',
+            'owner': 'l4_distribution',
+            'account_id': 1,
+            'signal_date': sig_d,
+            'parent_plan_id': None,
+            'plan_id': 'a' * 64,
+            'policy_identity': 'b' * 64,
+            'model_checksum': 'c' * 64,
+            'nav_at_decision': 1_000_000.0,
+            'execution_scope': 'paper',
+            'account_anchor': {'order_watermark': 1, 'cash': 800_000.0, 'positions': [{'symbol': '2330', 'shares': 2000}], 'settlement': {'unsettledBuyAmount': 0, 'unsettledSellAmount': 0}},
+            'weights': w_map,
+            'targets': {s: {'weight': w, 'current_weight': 0.20 if s == '2330' else 0.0, 'locked': False, 'expected_return_gross': 0.02} for s, w in w_map.items()},
+            'constraints': {'exposure_cap': 0.45, 'name_cap': 0.25, 'min_weight': 0.03, 'max_positions': 5},
+            'proof': {'within_tolerance': True, 'absolute_objective_gap': 0, 'tolerance': 1e-8, 'evaluated_candidate_count': len(w_map), 'preselection': False},
+            'opb': {'enabled': True, 'status': 'learned_policy', 'arm_id': 'base'},
+            'sealed_execution': {'schema_version': 'l4-sealed-execution-v1', 'rotation_mode': 'selected_ready_or_filled', 'expiry': 'retain_until_next_seal', 'exit_rules': {}},
+            'r33_projection': {},
+        }
+
+    fake_solved = {
+        'snapshot_id': 'snap-e2e',
+        'plan_id': 'p-e2e',
+        'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0,
+        'solve_failed': {},
+        'consistency': 'verified',
+        'row_kind': ROW_LIVE,
+        'targets': {
+            base_d: {'weights': {'2330': 0.20, '2412': 0.20}, 'current': {'2330': 0.20}, 'replay_plan_id': 'rp-b', 'effective_digest': '1' * 64, 'inert': False},
+            chal_d: {'weights': {'2330': 0.20, '2412': 0.15}, 'current': {'2330': 0.20}, 'replay_plan_id': 'rp-c', 'effective_digest': '2' * 64, 'inert': False},
+        },
+        'plans': {
+            base_d: make_plan(signal_date, {'2330': 0.20, '2412': 0.20}),
+            chal_d: make_plan(signal_date, {'2330': 0.20, '2412': 0.15}),
+        },
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    # Fake s_{k-1} snapshot + fake run() for offset=2 re-solve.
+    fake_snap = {
+        'inputs': {
+            'recommendations': [{'symbol': '2330', 'sector': 'Tech'}, {'symbol': '2412', 'sector': 'Telecom'}],
+            'return_history': {'2330': [0.01] * 60, '2412': [0.01] * 60},
+            'alpha_policy': {'l4Distribution': {'runtime': {
+                'signal_date': entry_day,
+                'l3_identity': policy['artifact']['l3_identity'],
+                'account': {'nav': 1_000_000.0, 'available_cash': 800_000.0,
+                            'holdings': [{'symbol': '2330', 'shares': 2000, 'price': 100.0, 'market_value': 200_000.0, 'sector': 'Tech'}],
+                            'risk_limits': {'exposure_cap': 0.45, 'name_cap': 0.25, 'max_positions': 5, 'buys_halted': False},
+                            'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425}},
+            }}},
+        }
+    }
+    fake_run = lambda recs, pol, *, return_history, forced_arm: [{'_l4_portfolio_plan': make_plan(entry_day, {'2330': 0.20})}]
+    fake_fetch = lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 195.0 if sym == '0050' else (100.0 if sym == '2330' else 50.0)) for sym in syms}, len(syms) * 14_000)
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+
+    # Run replay_day_exec_v3 through business_date='2026-12-03' -> books BOTH offset=1 (12-01) AND offset=2 (12-02) via REAL Node CLI!
+    res = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-03',
+        paper=paper, learning=learning, market=market,
+        raw_config=raw_cfg, raw_risk_config=non_default_risk,
+        run=fake_run, research_fetch=fake_fetch, usage_fetch=ok_usage,
+        cli_runner=real_cli, snapshot_loader=lambda prev_d, td: deepcopy(fake_snap),
+    )
+    assert res['status'] == 'materialized', res
+    assert res['rows'] == 4  # 2 arms x 2 offsets
+    rows = learning.query('SELECT arm_id, session_offset, status, params_source, execution_json FROM l4_opb_arm_replay_v3 ORDER BY arm_id, session_offset')
+    assert len(rows) == 4
+    assert all(r['status'] == 'complete' for r in rows)
+    assert all(r['params_source'] == 'worker_daily_snapshot' for r in rows)
+
+    # Verify Wei AQ Q1(a): incumbent 2330 (entered 2026-11-18) held 9 sessions on offset 1 (no exit),
+    # then hit age=10 -> E5 time_stop at 13:24 on offset 2!
+    base_o1 = json.loads([r['execution_json'] for r in rows if r['arm_id'] == 'base' and r['session_offset'] == 1][0])
+    base_o2 = json.loads([r['execution_json'] for r in rows if r['arm_id'] == 'base' and r['session_offset'] == 2][0])
+    assert base_o1['exits'] == []
+    assert len(base_o2['exits']) == 1
+    assert base_o2['exits'][0]['symbol'] == '2330'
+    assert base_o2['exits'][0]['reason'] == 'time_stop'
+    assert base_o2['exits'][0]['minute'] == '13:24'
+    assert base_o2['exits'][0]['shares'] == 2000
+
+
+def test_incumbent_missing_pit_state_fails_closed():
+    """CR r1 必修-1 + Wei AQ Q1(a): missing PIT order or OR low fails closed (ExecUnavailableError), never resets to open1."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper = SQLiteProxy(paper_conn)
+
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-01','finlab.price',100,100,100,100)")
+    market_conn.execute("INSERT INTO canonical_market_daily VALUES ('0050','2026-12-01','finlab.price',195,195,195,195)")
+    market = SQLiteProxy(market_conn)
+
+    # 1) No paper_orders row -> fail closed
+    with pytest.raises(ExecUnavailableError, match='incumbent_pit_orders_missing'):
+        load_incumbent_pit_states(paper, market, signal_date='2026-12-01', symbols=['2330'], proxy='0050')
+
+    # 2) Has buy order, but missing paper_or_range_v1 row (and no orLow in note) -> fail closed
+    paper_conn.execute(
+        "INSERT INTO paper_orders(account_id,symbol,name,side,shares,price,commission,tax,total_cost,note,created_at) "
+        "VALUES (1,'2330','TSMC','buy',1000,100.0,142,0,100142,'{}','2026-12-01 01:20:00')"
+    )
+    with pytest.raises(ExecUnavailableError, match='incumbent_pit_or_low_missing'):
+        load_incumbent_pit_states(paper, market, signal_date='2026-12-01', symbols=['2330'], proxy='0050')
+
+
+def test_refresh_before_plan_skips_exec_aware_with_zero_io():
+    """CR r1 必修-3: refresh_before_plan skips exec-aware v3 immediately with zero DB/snapshot/run/research/CLI calls."""
+    from services.l4_opb_arm_replay import refresh_before_plan
+
+    class ExplodingProxy:
+        def query(self, *a, **kw):
+            raise AssertionError('DB must not be queried by refresh_before_plan under exec-aware v3')
+        def batch_execute(self, *a, **kw):
+            raise AssertionError('DB must not be written by refresh_before_plan under exec-aware v3')
+
+    policy = _exec_policy()
+    out = refresh_before_plan(
+        {'l4Distribution': policy},
+        '2026-12-17',
+        clients={'paper': ExplodingProxy(), 'learning': ExplodingProxy(), 'market': ExplodingProxy()},
+    )
+    assert out == {'status': 'skipped', 'reason': 'exec_aware_nightly_owner'}
+
+
+def test_fees_single_owner_no_hardcode_defaults_fail_closed():
+    """CR r1 必修-5: missing or invalid commission/tax fails closed without hardcoded 0.001425/0.003 defaults."""
+    from services.l4_opb_exec_replay import _fees_from_pit_meta
+
+    assert _fees_from_pit_meta({'exitParams': {'commission': 0.001, 'tax': 0.002}}) == {
+        'buy_cost': 0.001, 'sell_cost': 0.003,
+    }
+    for bad in ({}, {'exitParams': {}}, {'exitParams': {'commission': 0.001}}, {'exitParams': {'tax': 0.003}},
+                {'exitParams': {'commission': -0.01, 'tax': 0.003}}):
+        with pytest.raises(ValueError, match='opb_exec_fees_missing'):
+            _fees_from_pit_meta(bad)
+
+
+def test_pit_params_post_launch_missing_snapshot_fails_closed_not_booking_kv():
+    """CR r1 必修-6: pre-launch days (< first_snapshot_date) allow booking_time_kv;
+    post-launch days (>= first_snapshot_date) with missing snapshot MUST fail closed (ExecUnavailableError)."""
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript((REPO_ROOT / 'worker/domain-schemas/paper.sql').read_text(encoding='utf-8'))
+    paper_conn.execute(
+        'INSERT INTO paper_execution_params_daily_v1 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        ('2026-12-10', 'paper-execution-params-daily-v1', '{}', '{}',
+         'g' * 64, 's' * 64, 'e' * 64, 'x' * 64,
+         json.dumps({'exit': {'swingMaxHoldSessions': 10}}), json.dumps({'order': {'maxDailyBuyOrders': 5}}),
+         'p' * 64, '2026-12-10T01:01:00Z'),
+    )
+    paper = SQLiteProxy(paper_conn)
+    fake_cli = lambda payload: {'ok': True, 'meta': {
+        'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+        'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+        'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003},
+    }}
+
+    # Pre-launch date (< 2026-12-10): booking_time_kv allowed
+    pre = load_pit_execution_params(paper, '2026-12-09', raw_trading_config={}, cli_runner=fake_cli)
+    assert pre['params_source'] == 'booking_time_kv'
+
+    # Post-launch date (>= 2026-12-10) missing snapshot: MUST fail closed!
+    with pytest.raises(ExecUnavailableError, match='opb_exec_pit_snapshot_missing_post_launch'):
+        load_pit_execution_params(paper, '2026-12-11', raw_trading_config={}, cli_runner=fake_cli)
+
+
+def test_resolve_tranche_arm_unique_holding_does_not_borrow_other_sector():
+    """CR r1 建議-3 & 建議-1: arm-unique holding keeps its own sector (not orig_holdings[0].sector),
+    and v3 distribution context SQL omits unused weights_json/current_json."""
+    captured = {}
+
+    def fake_run(recs, pol, *, return_history, forced_arm):
+        captured['holdings'] = deepcopy(pol['runtime']['account']['holdings'])
+        return [{'_l4_portfolio_plan': {'plan_id': 'p', 'weights': {}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}}}]
+
+    policy = _exec_policy()
+    snap = {'inputs': {
+        'recommendations': [{'symbol': '2330', 'sector': 'Semiconductors'}, {'symbol': '4958', 'sector': 'PCB'}],
+        'return_history': {'2330': [0.01] * 60, '4958': [0.01] * 60},
+        'alpha_policy': {'l4Distribution': {'runtime': {
+            'signal_date': '2026-12-16', 'l3_identity': policy['artifact']['l3_identity'],
+            'account': {
+                'nav': 1_000_000.0, 'available_cash': 800_000.0,
+                'holdings': [{'symbol': '2330', 'shares': 200, 'price': 1000.0, 'market_value': 200_000.0, 'sector': 'Semiconductors'}],
+                'risk_limits': {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5, 'buys_halted': False},
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+        }}},
+    }}
+    resolve_tranche_next_plan(
+        snapshot_content=snap, live_policy=policy, arm_id='ra_3p5',
+        tranche_holdings={'4958': {'shares': 500, 'price': 100.0, 'market_value': 50_000.0}},
+        tranche_nav=1_000_000.0, run=fake_run,
+    )
+    assert captured['holdings'][0]['symbol'] == '4958'
+    assert captured['holdings'][0]['sector'] == 'PCB'
+
+    # 建議-1: l4_distribution_context v3 query omits weights_json/current_json
+    ctx_src = (REPO_ROOT / 'ml-controller/services/l4_distribution_context.py').read_text(encoding='utf-8')
+    v3_section = ctx_src.split('FROM l4_opb_arm_replay_v3')[0].split('is_exec_aware_reward(frozen)')[-1]
+    assert 'weights_json' not in v3_section and 'current_json' not in v3_section
 

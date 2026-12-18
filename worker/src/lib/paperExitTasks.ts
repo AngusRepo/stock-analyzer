@@ -2029,16 +2029,13 @@ export function l4ExitShares(input: {
     nav: input.nav,
     minTradeValue: input.minTradeValue,
   }
-  const fullGate = input.gate.satisfied && input.gate.coverage >= 1 - 1e-9
   const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
   const exitRule = input.plan.sealed_execution?.exit_rules[input.symbol]
-  const reduce = fullGate
-    ? requested
-    : l4TargetExitShares({
-        ...targetInput,
-        rotationSatisfied: input.gate.satisfied,
-        rotationCoverage: input.gate.coverage,
-      })
+  const reduce = l4TargetExitShares({
+    ...targetInput,
+    rotationSatisfied: input.gate.satisfied,
+    rotationCoverage: input.gate.coverage,
+  })
   const forced = exitRule?.release === 'proportional_v1'
     ? l4TargetExitShares({ ...targetInput, rotationSatisfied: false, rotationCoverage: 0 })
     : 0

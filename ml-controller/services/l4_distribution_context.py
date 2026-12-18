@@ -73,7 +73,7 @@ def prepare_runtime_policy(*,policy,signal_date,predictions,manifest,account_rea
             return client_proxy_for_domain('learning').query(
                 'SELECT context_identity,signal_date,arm_digest,session_offset,schema_version,reward_semantic,'
                 'row_kind,status,known_date,delta,market_piece,arm_exposure,base_exposure,'
-                'arm_exec_exposure,base_exec_exposure,exit_window,exec_identical,weights_json,current_json '
+                'arm_exec_exposure,base_exec_exposure,exit_window,exec_identical '
                 'FROM l4_opb_arm_replay_v3 '
                 'WHERE context_identity=? AND known_date<=? '
                 'ORDER BY known_date DESC,signal_date DESC,arm_digest,session_offset LIMIT ?',

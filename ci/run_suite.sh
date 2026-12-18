@@ -143,12 +143,17 @@ case "$suite" in
     "$hygiene_py" "$tools/test_check_repo_hygiene.py" || fail "hygiene: repo hygiene unit tests"
     # Diff-only hygiene check relative to merge-base(HYGIENE_BASE_SHA, HEAD) so existing open PRs
     # never fail on untouched historical files; stdout emits only stable IDs (summary goes to stderr).
+    if [ "${HYGIENE_REQUIRE_DIFF:-}" = "1" ] && [ -z "${HYGIENE_BASE_SHA:-}" ]; then
+      fail "hygiene: missing base sha"
+      exit 0
+    fi
     if [ -n "${HYGIENE_BASE_SHA:-}" ] && [ "$HYGIENE_BASE_SHA" != "$(git rev-parse HEAD)" ]; then
       git rev-parse --verify --quiet "${HYGIENE_BASE_SHA}^{commit}" >/dev/null \
         || git fetch --no-tags --filter=blob:none origin "$HYGIENE_BASE_SHA" \
         || { fail "hygiene: fetch base commit for diff check"; exit 0; }
       merge_base="$(git merge-base "$HYGIENE_BASE_SHA" HEAD)" \
         || { fail "hygiene: merge-base for diff check"; exit 0; }
+      echo "hygiene diff: base=$HYGIENE_BASE_SHA merge_base=$merge_base --base-ref" >&2
       "$hygiene_py" "$tools/check_repo_hygiene.py" "$PWD" --base-ref "$merge_base" > "$RUNNER_TEMP/repo-hygiene.txt" || {
         cat "$RUNNER_TEMP/repo-hygiene.txt"
         sed 's/^/hygiene: /' "$RUNNER_TEMP/repo-hygiene.txt" >> "$out"

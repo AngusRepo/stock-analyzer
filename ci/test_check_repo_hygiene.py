@@ -240,7 +240,14 @@ class RepoHygieneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
-            linter_src = REPO_ROOT / "tools/modal_adhoc_lint.py"
+            # In CI, `.ci-tools` only sparse-checkouts `ci/` while cwd is the checked-out repo root.
+            candidates = [
+                REPO_ROOT / "tools/modal_adhoc_lint.py",
+                Path.cwd() / "tools/modal_adhoc_lint.py",
+            ]
+            linter_src = next((p for p in candidates if p.is_file()), None)
+            if linter_src is None:
+                self.fail(f"tools/modal_adhoc_lint.py not found in {[str(p) for p in candidates]}")
             (root / "tools").mkdir(parents=True, exist_ok=True)
             shutil.copy2(linter_src, root / "tools/modal_adhoc_lint.py")
             _write(
@@ -314,6 +321,26 @@ class RepoHygieneTests(unittest.TestCase):
             # Pre-existing untouched M0 files MUST still not fire
             self.assertNotIn("task_plan.md", joined)
             self.assertNotIn("docs/runbooks/legacy.md", joined)
+
+            # Verify CLI stderr summary prints explicit mode, base_ref, and scanned file count (M2)
+            cli_diff = subprocess.run(
+                ["python3", str(Path(hygiene.__file__).resolve()), str(root), "--base-ref", "main"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_diff.returncode, 1)
+            self.assertIn("mode=diff base_ref=main files=3", cli_diff.stderr)
+            self.assertNotIn("mode=diff", cli_diff.stdout)
+
+            _git(root, "checkout", "main")
+            cli_full = subprocess.run(
+                ["python3", str(Path(hygiene.__file__).resolve()), str(root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_full.returncode, 0)
+            self.assertIn("mode=full files=", cli_full.stderr)
+            self.assertEqual(cli_full.stdout.strip(), "")
 
 
 if __name__ == "__main__":

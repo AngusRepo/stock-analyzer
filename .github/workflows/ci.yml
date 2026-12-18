@@ -124,6 +124,7 @@ jobs:
         shell: bash
         env:
           HYGIENE_BASE_SHA: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && steps.ref.outputs.base || '' }}
+          HYGIENE_REQUIRE_DIFF: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && github.event_name == 'pull_request' && '1' || '' }}
         run: bash .ci-tools/ci/run_suite.sh "${{ matrix.suite }}" "$RUNNER_TEMP/failures.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

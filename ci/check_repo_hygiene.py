@@ -483,7 +483,7 @@ def check_modal_adhoc_scripts(
     return findings
 
 
-def run_all_checks(root: Path, base_ref: str | None = None) -> list[str]:
+def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list[str], int]:
     all_files = list_repo_files(root)
     diff_mode = base_ref is not None
     scoped_files = list_changed_files(root, base_ref) if diff_mode else all_files
@@ -495,7 +495,12 @@ def run_all_checks(root: Path, base_ref: str | None = None) -> list[str]:
     findings.extend(check_d1_migration_contract(root, all_files, scoped_files))
     findings.extend(check_kv_and_deploy_guards(root, scoped_files))
     findings.extend(check_modal_adhoc_scripts(root, scoped_files, diff_mode=diff_mode))
-    return sorted(set(findings))
+    return sorted(set(findings)), len(scoped_files)
+
+
+def run_all_checks(root: Path, base_ref: str | None = None) -> list[str]:
+    findings, _ = run_checks_with_stats(root, base_ref=base_ref)
+    return findings
 
 
 def main(argv: list[str]) -> int:
@@ -509,13 +514,18 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
 
-    findings = run_all_checks(root, base_ref=args.base_ref)
+    findings, file_count = run_checks_with_stats(root, base_ref=args.base_ref)
+    if args.base_ref is not None:
+        meta = f"mode=diff base_ref={args.base_ref} files={file_count}"
+    else:
+        meta = f"mode=full files={file_count}"
+
     if findings:
         for item in findings:
             print(item)
-        print(f"repo hygiene check failed: {len(findings)} finding(s)", file=sys.stderr)
+        print(f"repo hygiene check failed: {len(findings)} finding(s) ({meta})", file=sys.stderr)
         return 1
-    print(f"repo hygiene check passed ({root})", file=sys.stderr)
+    print(f"repo hygiene check passed ({meta}; root={root})", file=sys.stderr)
     return 0
 
 

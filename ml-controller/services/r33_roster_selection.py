@@ -662,7 +662,7 @@ def pairwise_pool_spearman(oof: pl.DataFrame, pool_by_date: dict[str, set[str]],
     k = len(models)
     rhos: dict[tuple[int, int], list[float]] = {(i, j): [] for i in range(k) for j in range(i + 1, k)}
 
-    for (day,), group in part.group_by(["prediction_date"]):
+    for (day,), group in part.sort(["prediction_date", "symbol"]).group_by(["prediction_date"], maintain_order=True):
         day_str = str(day)
         pool_syms = pool_by_date.get(day_str) if pool_by_date is not None else None
         if pool_by_date is not None:
@@ -671,7 +671,7 @@ def pairwise_pool_spearman(oof: pl.DataFrame, pool_by_date: dict[str, set[str]],
             group = group.filter(pl.col("symbol").is_in(list(pool_syms)))
         if group.height < MIN_DAY_ROWS:
             continue
-        syms = group["symbol"].unique().to_list()
+        syms = sorted(group["symbol"].unique().to_list())
         if len(syms) < MIN_DAY_ROWS:
             continue
         s_idx = {s: idx for idx, s in enumerate(syms)}

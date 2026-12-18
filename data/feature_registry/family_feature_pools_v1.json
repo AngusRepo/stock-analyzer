@@ -798,34 +798,34 @@
           "master_pv"
         ],
         "columns": [
-          "l1_brokerConcentration",
-          "l1_brokerNetAmount5d",
-          "l1_dealerNet5d",
-          "l1_foreignTrustNet5d",
-          "margin_balance",
-          "margin_change_5d_ts",
+          "institutional_net",
           "foreign_5d",
+          "l1_foreignTrustNet5d",
+          "l1_dealerNet5d",
           "dealer_ratio_5d",
           "chip_5d",
-          "institutional_net",
+          "l1_brokerConcentration",
+          "l1_brokerNetAmount5d",
+          "margin_balance",
+          "margin_change_5d_ts",
           "margin_ratio",
           "short_squeeze_proxy",
-          "l1_return20d",
-          "liq_amihud_21d",
-          "tech_volume_ratio_5",
-          "vol_share_turnover_21d",
-          "KMID",
-          "vwap_bias",
-          "KLEN",
-          "KLOW",
-          "vol_ratio_20d",
-          "KUP",
-          "ma10_bias",
           "return_3d",
+          "return_5d",
+          "l1_return20d",
           "volatility_5d",
           "volatility_20d",
+          "vol_ratio_20d",
+          "tech_volume_ratio_5",
+          "vwap_bias",
+          "KMID",
+          "KLEN",
+          "KUP",
+          "KLOW",
+          "ma10_bias",
           "ma60_bias",
-          "return_5d"
+          "liq_amihud_21d",
+          "vol_share_turnover_21d"
         ],
         "sequence_length": 20
       },
@@ -905,5 +905,5 @@
       "reason": "multivariate close sequence architecture"
     }
   },
-  "contract_sha256": "399bbc83956cc46b698fb1baf082223ae58a33c14dc572e38eb997e5490e4efa"
+  "contract_sha256": "89b2a80b1e92ab95c1b746e1b5bcef1ed18ed632cc151f810454ad3969f4955c"
 }

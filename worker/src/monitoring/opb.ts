@@ -30,6 +30,22 @@ export const REPLAY_V1_SQL = `SELECT signal_date, known_date, arm_id, arm_return
   FROM l4_opb_arm_replay_v1 WHERE context_identity = ? AND signal_date >= ?`
 export const REPLAY_V2_SQL = `SELECT signal_date, session_offset, known_date, arm_id, row_kind, status, arm_piece, base_piece, market_piece, delta
   FROM l4_opb_arm_replay_v2 WHERE context_identity = ? AND signal_date >= ?`
+// Single-DB latest-context replay lookup (board#782): resolves the newest signal_date's context_identity
+// via idx_l4_opb_arm_replay_v2_signal_date(signal_date DESC, context_identity) using two covering-index
+// SEARCH seeks (zero SCAN, zero TEMP B-TREE) and fetches its window in PK order. opbReport() itself passes
+// latest.context_identity from PAPER_DB.l4_portfolio_plans_v1 into REPLAY_V2_SQL directly.
+export const REPLAY_V2_LATEST_CONTEXT_SQL = `SELECT r.signal_date, r.session_offset, r.known_date, r.arm_id, r.row_kind, r.status,
+       r.arm_piece, r.base_piece, r.market_piece, r.delta
+  FROM l4_opb_arm_replay_v2 r
+ WHERE r.context_identity = (
+   SELECT context_identity
+     FROM l4_opb_arm_replay_v2
+    WHERE signal_date = (SELECT MAX(signal_date) FROM l4_opb_arm_replay_v2)
+    ORDER BY context_identity ASC
+    LIMIT 1
+ )
+   AND r.signal_date >= ?
+ ORDER BY r.signal_date, r.arm_digest, r.session_offset`
 const LEDGER_SQL = `SELECT arm_id, context_hash, samples, reward_sum, reward_mean, last_reward_at, updated_at
   FROM meta_reward_ledger WHERE policy_id = 'LinUCB'`
 

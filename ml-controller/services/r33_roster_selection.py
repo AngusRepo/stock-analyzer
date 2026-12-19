@@ -51,7 +51,7 @@ SCHEMAS = ("r33-roster-selection-v1", "r33-roster-selection-v2", SCHEMA)
 # The D1 evidence row (learning 0076 CHECK, worker modelRoster.ts) is unchanged: v3 only adds fields.
 EVIDENCE_SCHEMA = "r33-roster-selection-evidence-v1"
 SELECTION_MODES = ("family_pick", "dedup")
-# D0 (#716 R0 CR APPROVE, 2026-12-18; Wei 2026-12-17 AQ-1): mode (b) variants + dedup.
+# D0 (board#717, output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19): mode (b) variants + dedup 0.90; Wei 2026-12-19 AQ Q1/Q2.
 SELECTION_MODE = "dedup"
 DEDUP_THRESHOLD = 0.90
 DEDUP_SENSITIVITY = (0.85, 0.95)
@@ -788,7 +788,8 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
     model_name, raw_score, target_return, label_known_date, fold_id, entry_limit_up); fold order is the
     families' test_start order from `attestations`. `serving` is the published roster at selection time
     (what stays served when the selection fails closed); `nested_report` is report-only;
-    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused."""
+    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused.
+    `selection_mode` is test-only; prod callers MUST omit it so hardcoded `SELECTION_MODE` is used."""
     from services.alpha_model_roster import r33_slot_order
 
     mode = SELECTION_MODE if selection_mode is None else str(selection_mode)

@@ -1,6 +1,11 @@
 """R33 Colab execution shim (`#663-C2`): fake `modal` + local GCS mirror + task scheduler."""
 from __future__ import annotations
 
+from .bucket_guard import (
+    BucketSource,
+    resolve_staged_prep_bucket,
+    verify_staged_manifests_single_source_bucket,
+)
 from .exceptions import (
     ColabStageMissingError,
     FunctionCancelledError,
@@ -43,6 +48,13 @@ from .net_guard import (
     net_guard_context,
     uninstall_net_guard,
 )
+from .run_job import (
+    DEFAULT_MODEL_SLUGS,
+    FORBIDDEN_WRITABLE_PREFIXES,
+    FORBIDDEN_WRITABLE_SLUGS,
+    default_writable_prefixes,
+    run_shim_job,
+)
 from .runtime import (
     DEFAULT_PRODUCER_RUNTIME,
     DETERMINISTIC_ML_ENV,
@@ -64,17 +76,22 @@ from .scheduler import (
     TaskScheduler,
     current_function_call_id,
     current_input_id,
+    normalize_mem_map,
     pinned_cpu_context,
 )
 
 __all__ = [
+    "BucketSource",
     "ChildBootstrapConfig",
     "ColabStageMissingError",
     "DEFAULT_GPU_TOKENS",
     "DEFAULT_MIRROR_BUCKET_NAME",
+    "DEFAULT_MODEL_SLUGS",
     "DEFAULT_PRODUCER_RUNTIME",
     "DEFAULT_RAM_BUDGET_MB",
     "DETERMINISTIC_ML_ENV",
+    "FORBIDDEN_WRITABLE_PREFIXES",
+    "FORBIDDEN_WRITABLE_SLUGS",
     "FunctionCancelledError",
     "FunctionResourceSpec",
     "FunctionStats",
@@ -109,6 +126,7 @@ __all__ = [
     "compute_shim_tree_sha256",
     "current_function_call_id",
     "current_input_id",
+    "default_writable_prefixes",
     "gcs_shim_context",
     "install_gcs_shim",
     "install_modal_shim",
@@ -116,9 +134,13 @@ __all__ = [
     "is_net_guard_active",
     "modal_shim_context",
     "net_guard_context",
+    "normalize_mem_map",
     "pinned_cpu_context",
+    "resolve_staged_prep_bucket",
+    "run_shim_job",
     "setup_modal_code_layout",
     "uninstall_gcs_shim",
     "uninstall_modal_shim",
     "uninstall_net_guard",
+    "verify_staged_manifests_single_source_bucket",
 ]

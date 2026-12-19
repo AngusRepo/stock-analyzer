@@ -135,3 +135,23 @@ def raise_stage_missing_in_child(missing_path: str) -> None:
     from scripts.r33_colab.shim.exceptions import ColabStageMissingError
 
     raise ColabStageMissingError(missing_path)
+
+
+def report_bucket_and_allocate_rss(alloc_mb: int = 2) -> dict[str, Any]:
+    """Report child GCS bucket bindings and allocate a small buffer for peak RSS telemetry tests."""
+    from google.cloud import storage
+
+    buf = bytearray(max(0, int(alloc_mb)) * 1024 * 1024)
+    if buf:
+        buf[0] = 1
+        buf[-1] = 2
+    env_bucket = os.environ.get("GCS_BUCKET_NAME", "")
+    explicit_bucket = storage.Client().bucket(env_bucket)
+    default_bucket = storage.Client().bucket("")
+    return {
+        "pid": os.getpid(),
+        "env_bucket": env_bucket,
+        "explicit_bucket_name": explicit_bucket.name,
+        "default_bucket_name": default_bucket.name,
+        "alloc_bytes": len(buf),
+    }

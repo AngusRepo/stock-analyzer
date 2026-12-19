@@ -14,9 +14,19 @@ from __future__ import annotations
 
 import json
 import os
+import resource
 import sys
 from pathlib import Path
 from typing import Any
+
+
+def _current_process_peak_rss_mb() -> float:
+    """Return peak resident set size of the current worker process in MiB."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    raw = float(usage.ru_maxrss)
+    if sys.platform == "darwin":
+        return round(raw / (1024.0 * 1024.0), 2)
+    return round(raw / 1024.0, 2)
 
 
 def _bootstrap_shim_imports() -> Path:
@@ -107,6 +117,11 @@ def run_worker(input_json_path: str) -> int:
                 if isinstance(bootstrap_payload, dict)
                 else {}
             )
+            mem_map = (
+                dict(bootstrap_payload.get("mem_map") or {})
+                if isinstance(bootstrap_payload, dict)
+                else {}
+            )
             remote_sched = RemoteBrokerScheduler(
                 host=str(broker_info["host"]),
                 port=int(broker_info["port"]),
@@ -114,6 +129,7 @@ def run_worker(input_json_path: str) -> int:
                 ipc_dir=Path(str(broker_info["ipc_dir"])),
                 parent_call_id=call_id,
                 cpu_map=cpu_map,
+                mem_map=mem_map,
             )
             install_modal_shim(scheduler=remote_sched)
 
@@ -142,6 +158,7 @@ def run_worker(input_json_path: str) -> int:
             "exc": encode_exception(exc),
         }
 
+    outcome["peak_rss_mb"] = _current_process_peak_rss_mb()
     _write_result_atomic(result_path, outcome, dumps_json)
     return 0
 

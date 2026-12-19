@@ -119,6 +119,46 @@ void (async () => {
     assert(swing.source === 'research_start_label'
       && JSON.stringify(swing.bars.map((row) => twText(row.startMs))) === JSON.stringify(['2026-10-02 09:00', '2026-10-02 09:01']),
       'swing research bars must be converted exactly once (09:01 end label = 09:00 start)')
+
+    // #729 T3: loadOr15ResearchSessionBars drops volume <= 0 bars on both fresh fetch and KV cache hit.
+    const t3Now = Date.parse('2026-12-15T09:20:30+08:00')
+    Date.now = () => t3Now
+    const warns: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(' ')) }
+    try {
+      globalThis.fetch = async () => Response.json({ data: [
+        { ts: '2026-12-15T09:01:00+08:00', open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: 0 },
+        { ts: '2026-12-15T09:02:00+08:00', open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: -5 },
+        { ts: '2026-12-15T09:03:00+08:00', open: 37.0, high: 38.25, low: 37.0, close: 38.25, volume: 632 },
+      ] })
+      const fresh = await loadOr15ResearchSessionBars(env, '8932', '2026-12-15')
+      assert(JSON.stringify(fresh.map((r) => twText(r.startMs))) === JSON.stringify(['2026-12-15 09:02']),
+        'fresh research bars must drop volume <= 0 rows')
+      assert(warns.some((w) => w.includes('8932') && w.includes('2026-12-15') && w.includes('2') && w.includes('09:00')),
+        'dropping zero-volume research bars must log symbol, date, count, and first HH:MM')
+
+      // Legacy pre-deploy KV cache containing volume <= 0 bars must also be filtered on read.
+      warns.length = 0
+      cache.set('paper:or15-research-session:2026-12-15:8932', JSON.stringify({
+        minute: Math.floor(t3Now / 60_000),
+        label: 'start',
+        bars: [
+          { startMs: Date.parse('2026-12-15T09:00:00+08:00'), open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: 0 },
+          { startMs: Date.parse('2026-12-15T09:02:00+08:00'), open: 37.0, high: 38.25, low: 37.0, close: 38.25, volume: 632 },
+        ],
+      }))
+      let fetchedOnCacheHit = false
+      globalThis.fetch = async () => { fetchedOnCacheHit = true; throw new Error('must_not_fetch') }
+      const fromCache = await loadOr15ResearchSessionBars(env, '8932', '2026-12-15')
+      assert(!fetchedOnCacheHit, 'same-minute cache hit should not re-fetch')
+      assert(JSON.stringify(fromCache.map((r) => twText(r.startMs))) === JSON.stringify(['2026-12-15 09:02']),
+        'cached research bars must also drop volume <= 0 rows')
+      assert(warns.some((w) => w.includes('8932') && w.includes('2026-12-15') && w.includes('1') && w.includes('09:00')),
+        'cached zero-volume drop must emit console.warn')
+    } finally {
+      console.warn = originalWarn
+    }
   } finally {
     globalThis.fetch = originalFetch
     Date.now = originalNow

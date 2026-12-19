@@ -1,4 +1,4 @@
-import {assessSwingEntry, type SwingEntryInput, type SwingEntryDecision, type SwingMinute} from './paperSwingPolicy'
+import {assessSwingEntry, sessionFiveMinuteBlocks, type SwingEntryInput, type SwingEntryDecision, type SwingMinute} from './paperSwingPolicy'
 export const ATR_ONCE_POLICY = 'atr5-sma-first-signal-v1' as const
 export type AtrOnceEvidence = {
   policy: typeof ATR_ONCE_POLICY; status: 'waiting'|'unknown'|'passed'|'veto'; reason: string;
@@ -21,18 +21,22 @@ export function assessAtrOnce(input:SwingEntryInput, priorLastTR?:number):AtrOnc
     if(!c.or_touch || !c.vwap || !c.relative_strength) continue
     const first={...base,firstSignalMs:ms}
     const rows=input.bars.map(b=>({...b,startMs:b.startMs-(input.label==='end'?MIN:0)}))
-    const byTime=new Map(rows.map(b=>[b.startMs,b]))
+    const {missing, blocks}=sessionFiveMinuteBlocks(rows, input.provenNoTradeMinutes ?? [], open, ms)
+    if(missing.length>0) return {...first,status:'unknown',reason:'swing_atr_first_signal_evidence_missing'}
     const closes:number[]=[],trs:number[]=[]
     if(priorLastTR!=null && Number.isFinite(priorLastTR) && priorLastTR>=0) trs.push(priorLastTR)
     let previous=input.previousClose
-    for(let t=open;t<ms;t+=5*MIN) {
-      const block=Array.from({length:5},(_,i)=>byTime.get(t+i*MIN)!)
-      const high=Math.max(...block.map(b=>b.high)),low=Math.min(...block.map(b=>b.low)),close=block[4].close
-      trs.push(Math.max(high-low,Math.abs(high-previous),Math.abs(low-previous)))
-      closes.push(close);previous=close
+    for(const block of blocks) {
+      trs.push(Math.max(block.high-block.low,Math.abs(block.high-previous),Math.abs(block.low-previous)))
+      closes.push(block.close);previous=block.close
+    }
+    if(closes.length<4 || trs.length<5) {
+      const close=closes.at(-1),close3=closes.length>=4?closes.at(-4):undefined
+      const delta=close!=null && close3!=null ? close-close3 : undefined
+      return {...first,...(close!=null?{close}:{}),...(close3!=null?{close3}:{}),...(delta!=null?{delta}:{}),
+        status:'unknown',reason:'swing_atr_warmup_missing'}
     }
     const close=closes.at(-1)!,close3=closes.at(-4)!,delta=close-close3
-    if(trs.length<5) return {...first,close,close3,delta,status:'unknown',reason:'swing_atr_warmup_missing'}
     const atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=1.5*atr5
     const passed=delta>threshold+1e-10
     return {...first,close,close3,delta,atr5,threshold,status:passed?'passed':'veto',

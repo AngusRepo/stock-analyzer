@@ -27,13 +27,32 @@ export const RESEARCH_SOURCE = 'research_start_label'
 
 const positive = (x: number) => Number.isFinite(x) && x > 0
 
-/** High/low of the 15 start-labelled opening minutes, or null unless every minute is present and valid. */
-export function openingRangeFromBars(bars: SwingMinute[], tradeDate: string): { high: number; low: number } | null {
+/**
+ * High/low of the 15 start-labelled opening minutes (09:00-09:14).
+ * Every minute must either have a valid bar or appear in `provenNoTradeMinutes` (empty by default,
+ * keeping strict all-15 behavior). High/low use traded bars (volume > 0) only, requiring at least one.
+ */
+export function openingRangeFromBars(
+  bars: SwingMinute[],
+  tradeDate: string,
+  provenNoTradeMinutes: Iterable<number> = [],
+): { high: number; low: number } | null {
   const open = Date.parse(tradeDate + 'T09:00:00+08:00')
   const byStart = new Map(bars.map(b => [b.startMs, b]))
-  const minutes = Array.from({ length: 15 }, (_, i) => byStart.get(open + i * MIN))
-  if (minutes.some(b => !b || !positive(b.high) || !positive(b.low) || b.low > b.high)) return null
-  return { high: Math.max(...minutes.map(b => b!.high)), low: Math.min(...minutes.map(b => b!.low)) }
+  const proven = new Set(provenNoTradeMinutes)
+  const traded: SwingMinute[] = []
+  for (let i = 0; i < 15; i += 1) {
+    const t = open + i * MIN
+    const b = byStart.get(t)
+    if (!b) {
+      if (proven.has(t)) continue
+      return null
+    }
+    if (!positive(b.high) || !positive(b.low) || b.low > b.high) return null
+    if (Number.isFinite(b.volume) && b.volume > 0) traded.push(b)
+  }
+  if (!traded.length) return null
+  return { high: Math.max(...traded.map(b => b.high)), low: Math.min(...traded.map(b => b.low)) }
 }
 
 /**
@@ -42,18 +61,20 @@ export function openingRangeFromBars(bars: SwingMinute[], tradeDate: string): { 
  * auction, so the range comes from the research session bars (start-labelled at the research boundary) instead.
  * subscribedAt is kept only for a streaming range, the only source it describes.
  */
-export async function openingRangeObservation(minute: { bars: SwingMinute[]; source: string; subscribedAt?: string | null },
-  tradeDate: string, loadResearch: () => Promise<SwingMinute[]>):
-  Promise<{ range: { high: number; low: number }; source: string; subscribedAt: string | null } | { skip: string }> {
+export async function openingRangeObservation(
+  minute: { bars: SwingMinute[]; source: string; subscribedAt?: string | null; provenNoTradeMinutes?: number[] },
+  tradeDate: string,
+  loadResearch: () => Promise<SwingMinute[]>,
+): Promise<{ range: { high: number; low: number }; source: string; subscribedAt: string | null } | { skip: string }> {
   const streaming = minute.source === STREAMING_SOURCE
   const subscribedMs = Date.parse(minute.subscribedAt ?? '')
   if (!streaming || subscribedMs <= Date.parse(tradeDate + 'T09:00:00+08:00')) {
-    const range = openingRangeFromBars(minute.bars, tradeDate)
+    const range = openingRangeFromBars(minute.bars, tradeDate, streaming ? (minute.provenNoTradeMinutes ?? []) : [])
     return range ? { range, source: minute.source, subscribedAt: streaming ? minute.subscribedAt ?? null : null } : { skip: 'opening_minutes_incomplete' }
   }
   let research: SwingMinute[]
   try { research = await loadResearch() } catch { return { skip: 'stream_missed_open_research_unavailable' } }
-  const range = openingRangeFromBars(research, tradeDate)
+  const range = openingRangeFromBars(research, tradeDate, [])
   return range ? { range, source: RESEARCH_SOURCE, subscribedAt: null } : { skip: 'stream_missed_open_research_incomplete' }
 }
 

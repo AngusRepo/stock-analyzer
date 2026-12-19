@@ -130,6 +130,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           boughtToday:false,alreadyHeld:false,planReady:Boolean(activePlan?.execution_review),
           candidateAllowed:Boolean(pendingPlanId),
           orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined,
+          provenNoTradeMinutes:minute.provenNoTradeMinutes,
           quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)

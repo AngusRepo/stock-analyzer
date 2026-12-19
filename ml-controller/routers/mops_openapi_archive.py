@@ -1,6 +1,8 @@
 """Router for daily TWSE/TPEx MOPS OpenAPI & mopsfin dividend CSV archive (board#617 / #595)."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -9,6 +11,7 @@ from services.mops_openapi_archive import (
     run_mops_openapi_daily_archive,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/archive/mops-openapi", tags=["mops-openapi-archive"])
 
 
@@ -33,9 +36,12 @@ def run_mops_archive(req: MopsOpenapiArchiveRequest):
             holidays=req.holidays,
             capture_mode=req.capture_mode,
         )
-    except MopsArchiveUrlNotAllowed as exc:
-        raise HTTPException(status_code=400, detail={"error": str(exc)})
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail={"error": str(exc)})
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail={"error": str(exc)})
+    except MopsArchiveUrlNotAllowed:
+        logger.warning("mops_openapi_archive blocked disallowed URL (run_id=%s)", req.run_id)
+        raise HTTPException(status_code=400, detail={"error": "mops_archive_url_not_allowed"})
+    except ValueError:
+        logger.warning("mops_openapi_archive invalid request (run_id=%s)", req.run_id)
+        raise HTTPException(status_code=422, detail={"error": "mops_archive_invalid_request"})
+    except RuntimeError:
+        logger.exception("mops_openapi_archive runtime failure (run_id=%s)", req.run_id)
+        raise HTTPException(status_code=503, detail={"error": "mops_archive_unavailable"})

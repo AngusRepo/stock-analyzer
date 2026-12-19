@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Literal, Mapping
 
+from .bucket_guard import BucketSource
 from .exceptions import VmCredentialLeakError
 from .gcs_shim.mirror import (
     DEFAULT_MIRROR_BUCKET_NAME,
@@ -38,6 +39,7 @@ from .scheduler import (
     DEFAULT_GPU_TOKENS,
     DEFAULT_RAM_BUDGET_MB,
     TaskScheduler,
+    normalize_mem_map,
 )
 
 SHIM_RECEIPT_SCHEMA_VERSION = "r33-colab-shim-execution-receipt-v1"
@@ -292,8 +294,10 @@ class ShimRuntimeConfig:
     ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB
     max_workers: int = 8
     cpu_map: Mapping[str, int | float] = dataclasses.field(default_factory=dict)
+    mem_map: Mapping[str, int | float] = dataclasses.field(default_factory=dict)
     execution_mode: Literal["auto", "process", "thread"] = "auto"
     bucket_name: str = DEFAULT_MIRROR_BUCKET_NAME
+    bucket_source: BucketSource = "sentinel"
     producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
     enable_net_guard: bool = True
     check_default_vm_credential_paths: bool = False
@@ -306,6 +310,9 @@ class ShimRuntime:
 
     def __init__(self, config: ShimRuntimeConfig) -> None:
         self.config = config
+        if config.bucket_source not in {"staged_manifest", "sentinel"}:
+            raise ValueError("invalid_bucket_source")
+        self._normalized_mem_map = normalize_mem_map(config.mem_map)
         self.producer_sha = normalize_producer_sha(config.producer_sha)
         self.shim_tree_sha256 = compute_shim_tree_sha256()
         self.gcs_store: LocalGcsStore | None = None
@@ -383,6 +390,7 @@ class ShimRuntime:
             sys_path=tuple(sys.path),
             env_overrides=dict(env_updates),
             cpu_map={str(k): int(v) for k, v in self.config.cpu_map.items()},
+            mem_map=dict(self._normalized_mem_map),
             gpu_tokens=int(self.config.gpu_tokens),
             ram_budget_mb=int(self.config.ram_budget_mb),
         )
@@ -391,6 +399,7 @@ class ShimRuntime:
             ram_budget_mb=self.config.ram_budget_mb,
             max_workers=self.config.max_workers,
             cpu_map=self.config.cpu_map,
+            mem_map=self._normalized_mem_map,
             execution_mode=self.config.execution_mode,
             bootstrap_config=child_bootstrap,
             affinity_hook=self.config.affinity_hook,
@@ -461,6 +470,7 @@ class ShimRuntime:
             "producer_source_sha": self.producer_sha,
             "shim_tree_sha256": self.shim_tree_sha256,
             "shim_sha256": self.shim_tree_sha256,
+            "bucket_source": self.config.bucket_source,
             "elapsed_s": elapsed_s,
             "net_guard": {
                 "enabled": bool(self.config.enable_net_guard),
@@ -485,6 +495,8 @@ class ShimRuntime:
                 "peak_gpu_in_use": self.scheduler.peak_gpu_in_use,
                 "peak_ram_in_use_mb": self.scheduler.peak_ram_in_use_mb,
                 "total_submitted": self.scheduler.total_submitted,
+                "mem_map_applied": dict(sorted(self.scheduler.mem_map.items())),
+                "task_peak_rss_mb": self.scheduler.task_peak_rss_summary(),
             }
         if extra:
             receipt["extra"] = dict(extra)

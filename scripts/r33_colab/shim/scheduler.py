@@ -57,7 +57,7 @@ from .exceptions import (
 
 DEFAULT_GPU_TOKENS = 2
 MAX_GPU_TOKENS = 3
-DEFAULT_RAM_BUDGET_MB = 48 * 1024  # 48 GiB default for Colab L4 (53 GiB host)
+DEFAULT_RAM_BUDGET_MB = 32 * 1024  # 32 GiB default for Colab L4 (53 GiB host; 21 GiB headroom)
 
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "_worker.py"
 
@@ -117,6 +117,26 @@ def parse_memory_mb(memory_spec: Any, *, default_mb: int = 1024) -> int:
         memory_spec = memory_spec[0]
     val = int(round(float(memory_spec)))
     return max(1, val)
+
+
+def normalize_mem_map(mem_map: Mapping[str, int | float] | None) -> dict[str, int]:
+    """Validate and normalize per-function RAM admission overrides (positive integer MiB, fail-closed)."""
+    if mem_map is None:
+        return {}
+    if not isinstance(mem_map, Mapping):
+        raise SchedulerConfigError("invalid_mem_map:expected_mapping")
+    normalized: dict[str, int] = {}
+    for raw_key, raw_val in mem_map.items():
+        fn_name = str(raw_key or "").strip()
+        if not fn_name:
+            raise SchedulerConfigError("invalid_mem_map:empty_function_name")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise SchedulerConfigError(f"invalid_mem_map_value:{fn_name}:expected_positive_int_mb")
+        fval = float(raw_val)
+        if not math.isfinite(fval) or fval <= 0.0 or not fval.is_integer():
+            raise SchedulerConfigError(f"invalid_mem_map_value:{fn_name}:expected_positive_int_mb")
+        normalized[fn_name] = int(fval)
+    return normalized
 
 
 def parse_uses_gpu(gpu_spec: Any) -> bool:
@@ -253,6 +273,7 @@ class ChildBootstrapConfig:
     sys_path: tuple[str, ...] = ()
     env_overrides: dict[str, str] = dataclasses.field(default_factory=dict)
     cpu_map: dict[str, int] = dataclasses.field(default_factory=dict)
+    mem_map: dict[str, int] = dataclasses.field(default_factory=dict)
     gpu_tokens: int = DEFAULT_GPU_TOKENS
     ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB
 
@@ -512,6 +533,7 @@ class RemoteBrokerScheduler:
         ipc_dir: Path,
         parent_call_id: str | None = None,
         cpu_map: Mapping[str, int | float] | None = None,
+        mem_map: Mapping[str, int | float] | None = None,
         affinity_hook: Callable[[set[int]], None] | None = None,
     ) -> None:
         self._host = str(host)
@@ -522,6 +544,7 @@ class RemoteBrokerScheduler:
         self.cpu_map: dict[str, int] = {
             str(k): parse_cpu_count(v) for k, v in (cpu_map or {}).items()
         }
+        self.mem_map: dict[str, int] = normalize_mem_map(mem_map)
         self.affinity_hook = affinity_hook
 
     def _rpc(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -538,6 +561,11 @@ class RemoteBrokerScheduler:
         if spec.name in self.cpu_map:
             return self.cpu_map[spec.name]
         return parse_cpu_count(spec.cpu)
+
+    def resolve_memory_mb_for(self, spec: FunctionResourceSpec) -> int:
+        if spec.name in self.mem_map:
+            return self.mem_map[spec.name]
+        return parse_memory_mb(spec.memory_mb)
 
     def submit(
         self,
@@ -607,6 +635,7 @@ class TaskScheduler:
         ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB,
         max_workers: int = 8,
         cpu_map: Mapping[str, int | float] | None = None,
+        mem_map: Mapping[str, int | float] | None = None,
         execution_mode: Literal["auto", "process", "thread"] = "auto",
         clamp_oversized_memory: bool = True,
         ipc_dir: Path | None = None,
@@ -635,6 +664,7 @@ class TaskScheduler:
         self.cpu_map: dict[str, int] = {
             str(k): parse_cpu_count(v) for k, v in (cpu_map or {}).items()
         }
+        self.mem_map: dict[str, int] = normalize_mem_map(mem_map)
         self.bootstrap_config = bootstrap_config
         self.affinity_hook = affinity_hook
 
@@ -670,6 +700,7 @@ class TaskScheduler:
         self.peak_gpu_in_use = 0
         self.peak_ram_in_use_mb = 0
         self.total_submitted = 0
+        self._task_peak_rss_mb: dict[str, dict[str, Any]] = {}
 
     def _ensure_broker(self) -> tuple[str, int, str]:
         with self._broker_lock:
@@ -817,6 +848,48 @@ class TaskScheduler:
             return self.cpu_map[spec.name]
         return parse_cpu_count(spec.cpu)
 
+    def resolve_memory_mb_for(self, spec: FunctionResourceSpec) -> int:
+        if spec.name in self.mem_map:
+            return self.mem_map[spec.name]
+        return parse_memory_mb(spec.memory_mb)
+
+    def _record_task_peak_rss(self, fn_name: str, peak_rss_mb: Any) -> None:
+        if isinstance(peak_rss_mb, bool) or not isinstance(peak_rss_mb, (int, float)):
+            return
+        val = float(peak_rss_mb)
+        if not math.isfinite(val) or val <= 0.0:
+            return
+        rounded = round(val, 2)
+        with self._cond:
+            entry = self._task_peak_rss_mb.get(fn_name)
+            if entry is None:
+                self._task_peak_rss_mb[fn_name] = {
+                    "count": 1,
+                    "max_peak_rss_mb": rounded,
+                    "last_peak_rss_mb": rounded,
+                }
+            else:
+                entry["count"] = int(entry["count"]) + 1
+                if rounded > float(entry["max_peak_rss_mb"]):
+                    entry["max_peak_rss_mb"] = rounded
+                entry["last_peak_rss_mb"] = rounded
+
+    def task_peak_rss_summary(self) -> dict[str, dict[str, Any]]:
+        """Return a deterministic snapshot of per-function observed subprocess peak RSS (MiB)."""
+        with self._cond:
+            return {
+                fn_name: {
+                    "count": int(entry["count"]),
+                    "max_peak_rss_mb": float(entry["max_peak_rss_mb"]),
+                    "last_peak_rss_mb": float(entry["last_peak_rss_mb"]),
+                }
+                for fn_name, entry in sorted(self._task_peak_rss_mb.items())
+            }
+
+    @property
+    def task_peak_rss_mb(self) -> dict[str, dict[str, Any]]:
+        return self.task_peak_rss_summary()
+
     def _notify_state_change(self) -> None:
         with self._cond:
             self._cond.notify_all()
@@ -933,7 +1006,7 @@ class TaskScheduler:
         parent_call_id: str | None = None,
     ) -> TaskHandle:
         call_kwargs = dict(kwargs or {})
-        eff_ram_mb = int(spec.memory_mb)
+        eff_ram_mb = self.resolve_memory_mb_for(spec)
         if eff_ram_mb > self.ram_budget_mb_total:
             if self.clamp_oversized_memory:
                 eff_ram_mb = self.ram_budget_mb_total
@@ -1175,6 +1248,7 @@ class TaskScheduler:
 
             if result_path.is_file():
                 outcome = json.loads(result_path.read_text(encoding="utf-8"))
+                self._record_task_peak_rss(spec.name, outcome.get("peak_rss_mb"))
                 if outcome.get("status") == "ok":
                     value = decode_value(outcome.get("value"))
                     handle._finish(state="completed", result=value)
@@ -1312,6 +1386,7 @@ __all__ = [
     "TaskScheduler",
     "current_function_call_id",
     "current_input_id",
+    "normalize_mem_map",
     "parse_cpu_count",
     "parse_memory_mb",
     "parse_uses_gpu",

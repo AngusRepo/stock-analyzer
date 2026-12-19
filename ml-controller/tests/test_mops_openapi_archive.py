@@ -533,6 +533,30 @@ def test_run_id_idempotency_and_router_validation(monkeypatch):
     assert ok.json()["status"] == "ok"
 
 
+def test_service_results_never_carry_exception_or_payload_text():
+    """r4 CR: fix at the source so neither item errors, statuses nor summary echo exception/payload text."""
+    secret = "SECRET-gs-bucket-token-abc123"
+    now = datetime(2026, 12, 16, 16, 40, tzinfo=timezone.utc)
+
+    def boom(_u):
+        raise RuntimeError(secret)
+
+    full = run_mops_openapi_daily_archive(
+        run_id="mops-openapi-archive-2026-12-16-deadbeef", run_date="2026-12-16", holidays=[],
+        store=FakeArchiveStore(), fetcher=boom, now_utc=now,
+    )
+    assert secret not in json.dumps(full, default=str)
+    assert "error:fetch_failed:RuntimeError" in full["summary"]
+
+    bad_snap = archive_mops_openapi_market(
+        "twse", store=FakeArchiveStore(),
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", _twse_mops_fixture(snap_roc=secret)),
+        now_utc=now, holidays=frozenset(),
+    )
+    assert bad_snap["status"] == "error:invalid_snapshot_date"
+    assert secret not in json.dumps(bad_snap, default=str)
+
+
 def test_router_never_returns_exception_text(monkeypatch):
     """CodeQL py/stack-trace-exposure on train-20261219: free-text exception messages stay server-side."""
     from routers import mops_openapi_archive as mops_router

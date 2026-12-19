@@ -38,7 +38,7 @@ import pickle
 import pickletools
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 import numpy as np
 from numpy.lib import format as npy_format
@@ -359,22 +359,36 @@ def load_oof_npz(
     raw_or_path: bytes | bytearray | memoryview | os.PathLike[str] | str | io.IOBase,
     *,
     legacy: bool = False,
+    keys: Collection[str] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Load all arrays from an OOF `.npz` safely without calling `np.load(..., allow_pickle=True)`.
+    """Load arrays from an OOF/prep `.npz` safely without calling `np.load(..., allow_pickle=True)`.
 
-    Inspects EVERY member's `.npy` header first (M6), then eagerly loads every
-    member before returning a `dict[str, np.ndarray]`.
+    Inspects EVERY member's `.npy` header first (M6), then eagerly loads either
+    every member (`keys=None`) or strictly the requested `keys` subset before
+    returning a `dict[str, np.ndarray]`.
     """
+    wanted_keys: set[str] | None = None
+    if keys is not None:
+        wanted_keys = {str(k) for k in keys}
+        if not wanted_keys:
+            raise ValueError("oof_npz_keys_empty")
     buf = _open_zip_buffer(raw_or_path)
     try:
         with zipfile.ZipFile(buf, "r") as zf:
             # Phase 1 (M6): Eagerly inspect ALL member headers BEFORE reading any array.
             parsed = _inspect_zip_headers(zf, allow_object=legacy)
+            if wanted_keys is not None:
+                available = {member_name[:-4] for member_name in parsed}
+                missing = sorted(wanted_keys - available)
+                if missing:
+                    raise ValueError(f"oof_npz_missing_keys:{','.join(missing)}")
 
-            # Phase 2: Eagerly load every member safely.
+            # Phase 2: Eagerly load selected (or all) members safely.
             arrays: dict[str, np.ndarray] = {}
             for member_name, (info, shape, _fortran_order, dtype) in parsed.items():
                 key = member_name[:-4]
+                if wanted_keys is not None and key not in wanted_keys:
+                    continue
                 if dtype.hasobject:
                     raw_member = zf.read(info)
                     arrays[key] = _load_legacy_string_object_array(

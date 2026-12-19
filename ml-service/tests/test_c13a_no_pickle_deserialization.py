@@ -883,3 +883,39 @@ def test_legacy_np_str_full_fit_pt_regression_and_minimal_allowlist_boundaries(
         with pytest.raises(pickle.UnpicklingError):
             torch_safe_load.load_torch_checkpoint_safe(io.BytesIO(bad_buf.getvalue()), map_location="cpu")
     assert _SENTINEL_HITS == []
+
+
+def test_load_oof_npz_keys_subset_skips_unread_object_members_and_enforces_m6() -> None:
+    """Card #721 r5 M2: `load_oof_npz(..., keys=...)` keeps M6 full-header validation while
+    loading strictly the requested members (allowing prod prep shards that carry unrelated
+    `series_close`/`sequence_records` object arrays)."""
+    from app.oof_npz_safe import load_oof_npz
+
+    _SENTINEL_HITS.clear()
+    buf = io.BytesIO()
+    seq_rec = np.empty(1, dtype=object)
+    seq_rec[0] = _PoisonReduce("unread_seq_records")
+    np.savez_compressed(
+        buf,
+        X=np.array([[1.0, 2.0]], dtype=np.float32),
+        dates=np.asarray(["2026-06-22"], dtype=object),
+        symbols=np.asarray(["2330"], dtype=object),
+        sequence_records=seq_rec,
+    )
+    raw = buf.getvalue()
+
+    loaded = load_oof_npz(raw, legacy=True, keys=("dates", "symbols", "X"))
+    assert set(loaded.keys()) == {"dates", "symbols", "X"}
+    assert loaded["dates"].dtype.kind == "U" and loaded["dates"].tolist() == ["2026-06-22"]
+    assert loaded["symbols"].tolist() == ["2330"]
+    assert _SENTINEL_HITS == []
+
+    with pytest.raises(ValueError, match="oof_npz_missing_keys:not_present"):
+        load_oof_npz(raw, legacy=True, keys=("dates", "not_present"))
+
+    with pytest.raises(ValueError, match="oof_npz_keys_empty"):
+        load_oof_npz(raw, legacy=True, keys=())
+
+    with pytest.raises(ValueError, match="npz_object_dtype_forbidden"):
+        load_oof_npz(raw, legacy=False, keys=("X",))
+    assert _SENTINEL_HITS == []

@@ -26,7 +26,7 @@ from services.modal_client import batch_predict_contract
 from services.trading_config_loader import DEFAULT_REQUIRED_CONFIG
 from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency
 
-from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, intraday, regime, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure
+from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, intraday, regime, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure, mops_openapi_archive
 # 2026-04-07 Phase 1.6: Optuna routes 從 Modal 移到 Cloud Run
 try:
     from routers import optuna as optuna_router
@@ -137,6 +137,7 @@ app.include_router(l4_alpha_ev.router, dependencies=[Depends(verify_token)])
 app.include_router(allocator_ev_fusion.router, dependencies=[Depends(verify_token)])
 app.include_router(opb_arm_prior.router, dependencies=[Depends(verify_token)])
 app.include_router(s12_structure.router, dependencies=[Depends(verify_token)])
+app.include_router(mops_openapi_archive.router, dependencies=[Depends(verify_token)])
 # Read-only deploy consistency endpoint uses dedicated X-Monitoring-Read-Token
 # (fail-closed 503 when unconfigured, 401 on mismatch); isolated from X-Controller-Token.
 app.include_router(deploy_consistency.router)

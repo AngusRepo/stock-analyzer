@@ -474,8 +474,8 @@ test('Part B-3: valid non-default KV values drive OR window, RS threshold, ATR m
     { open: 100, high: 100.5, low: 99.5, close: 100 },
     { open: 100, high: 102.0, low: 100.0, close: 102.0 }, // 09:10-09:14 breakout bar
   ])
-  assert.deepEqual(openingRangeFromBars(or10Bars, DAY, 10), { high: 100.5, low: 99.5 })
-  assert.equal(openingRangeFromBars(or10Bars.slice(0, 10), DAY, 15), null)
+  assert.deepEqual(openingRangeFromBars(or10Bars, DAY, [], 10), { high: 100.5, low: 99.5 })
+  assert.equal(openingRangeFromBars(or10Bars.slice(0, 10), DAY, [], 15), null)
   const earlyInput = makeSwingInput({
     nowMs: at('09:15:05'),
     bars: or10Bars,

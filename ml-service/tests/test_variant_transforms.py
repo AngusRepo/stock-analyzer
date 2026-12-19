@@ -138,17 +138,59 @@ def test_family_feature_pools_contract_integrity_and_d0_backfill():
     assert set(contract["pools"]["notech38"]["columns"]) < set(FEATURES131)
     assert "mode_selected" not in contract["d0_decision"]
     assert "selection_mode" not in contract["d0_decision"]
+    assert "board#717" in contract["d0_decision"]["source"]
+    assert "D0_DECISION.md" in contract["d0_decision"]["source"]
     assert contract["d0_decision"]["legacy_variant_slots_retired"] is False
     p2 = contract["d0_decision"]["p2_market_block"]
     assert len(p2) == 6 and all(item["use_mkt16"] is True for item in p2.values())
-    # Family candidates explicitly declare pool, RG, and include_market settings.
+    # Family candidates explicitly declare pool, RG, include_market, and r0_alias settings.
     lgbm_new = contract["family_candidates"]["LightGBM"]["mode_b_new_variants"]
-    assert {v["alias"]: (v["pool"], v["include_market"], v["use_rg"]) for v in lgbm_new} == {
-        "LightGBM_NOTECH": ("notech38", True, True),
-        "LightGBM_CHIPFUND": ("chipfund21", True, True),
+    assert {v["alias"]: (v["pool"], v["include_market"], v["use_rg"], v["r0_alias"]) for v in lgbm_new} == {
+        "LightGBM_NOTECH": ("notech38", True, True, "LightGBM_NOTECHM_RG"),
+        "LightGBM_CHIPFUND": ("chipfund21", True, True, "LightGBM_CHIPFUNDM_RG"),
     }
+    h20_new = contract["family_candidates"]["LightGBM_H20"]["mode_b_new_variants"]
+    assert [(v["alias"], v["r0_alias"]) for v in h20_new] == [("LightGBM_H20", "LightGBM_H20M_RG")]
     nca_inc = contract["family_candidates"]["ModernNCA"]["incumbent"]
-    assert (nca_inc["pool"], nca_inc["include_market"], nca_inc["use_rg"]) == ("chipfund21", True, True)
+    assert (nca_inc["pool"], nca_inc["include_market"], nca_inc["use_rg"], nca_inc["r0_alias"]) == (
+        "chipfund21", True, True, "ModernNCA_CHIPFUNDM"
+    )
+    master_cfg = contract["family_candidates"]["MASTER"]
+    assert [(v["alias"], v["r0_alias"]) for v in master_cfg["mode_b_configs"]] == [
+        ("MASTER", "MASTER_MKT16_5D"),
+        ("MASTER_RESID3", "MASTER_MKT16_RESID3"),
+    ]
+    # Lock exact MASTER 28-channel literal order (R0 transforms.py CHIP_12 + MASTER_PV_16; kills M16/M17).
+    assert master_cfg["channels"]["columns"] == [
+        "institutional_net",
+        "foreign_5d",
+        "l1_foreignTrustNet5d",
+        "l1_dealerNet5d",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "margin_balance",
+        "margin_change_5d_ts",
+        "margin_ratio",
+        "short_squeeze_proxy",
+        "return_3d",
+        "return_5d",
+        "l1_return20d",
+        "volatility_5d",
+        "volatility_20d",
+        "vol_ratio_20d",
+        "tech_volume_ratio_5",
+        "vwap_bias",
+        "KMID",
+        "KLEN",
+        "KUP",
+        "KLOW",
+        "ma10_bias",
+        "ma60_bias",
+        "liq_amihud_21d",
+        "vol_share_turnover_21d",
+    ]
     # Exact wave1_mac_fast.py:183-213 chipfund21 & notech38 sets (no market cols).
     mkt_base = {"us_sentiment_score", "advance_ratio"}
     assert not (set(contract["pools"]["notech38"]["columns"]) & mkt_base)

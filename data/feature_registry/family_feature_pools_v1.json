@@ -1,6 +1,6 @@
 {
   "schema_version": "family-feature-pools-contract-v1",
-  "purpose": "R33 family feature pools, Rank-Gauss passthrough, market-block ordering, and D0 (#716 R0 CR APPROVE) configuration contract. Bound to producer SHA in repo JSON (never KV) to preserve OOF lineage.",
+  "purpose": "R33 family feature pools, Rank-Gauss passthrough, market-block ordering, and D0 (board#717, output/r33-decouple-20261215/D0_DECISION.md) configuration contract. Bound to producer SHA in repo JSON (never KV) to preserve OOF lineage.",
   "base_feature_semantic": "formal131-without-unverified-daily-owners-v1",
   "base_feature_count": 131,
   "base_feature_names_sha256": "be4a3323547897819a5d001737966f5701a7556bb3d284660e744ed2cbc26abd",
@@ -11,7 +11,7 @@
     "daily_rank_gauss (within-day Rank-Gauss; passthrough market columns and daily constant columns)"
   ],
   "d0_decision": {
-    "source": "board#716 R0 CR APPROVE (2026-12-18); Wei 2026-12-17 AQ-1",
+    "source": "board#717 D0 (output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19; P4 reported on S1); evidence: board#716 R0 CR APPROVE 2026-12-18, Wei 2026-12-17 AQ-1 & 2026-12-19 AQ Q1/Q2",
     "legacy_variant_slots_retired": false,
     "p2_market_block": {
       "LightGBM_NOTECH": {
@@ -675,7 +675,8 @@
           ],
           "p3_r0_use_rg": false,
           "spec_ref": "SPEC §3.5",
-          "include_market": true
+          "include_market": true,
+          "r0_alias": "LightGBM_NOTECHM_RG"
         },
         {
           "alias": "LightGBM_CHIPFUND",
@@ -690,7 +691,8 @@
           ],
           "p3_r0_use_rg": true,
           "spec_ref": "SPEC §3.5",
-          "include_market": true
+          "include_market": true,
+          "r0_alias": "LightGBM_CHIPFUNDM_RG"
         }
       ],
       "mode_c_pools": [
@@ -721,7 +723,8 @@
           ],
           "p3_r0_use_rg": false,
           "spec_ref": "SPEC §3.5",
-          "include_market": true
+          "include_market": true,
+          "r0_alias": "LightGBM_H20M_RG"
         }
       ]
     },
@@ -778,7 +781,8 @@
           "daily_rank_gauss"
         ],
         "p3_r0_use_rg": true,
-        "include_market": true
+        "include_market": true,
+        "r0_alias": "ModernNCA_CHIPFUNDM"
       },
       "mode_c_pools": [
         "all131",
@@ -833,20 +837,23 @@
         "alias": "MASTER",
         "gate": "mkt16",
         "use_rg": true,
-        "label_transform": null
+        "label_transform": null,
+        "r0_alias": "MASTER_MKT16_5D"
       },
       "mode_b_configs": [
         {
           "alias": "MASTER",
           "gate": "mkt16",
           "use_rg": true,
-          "label_transform": null
+          "label_transform": null,
+          "r0_alias": "MASTER_MKT16_5D"
         },
         {
           "alias": "MASTER_RESID3",
           "gate": "mkt16",
           "use_rg": true,
-          "label_transform": "label_resid3"
+          "label_transform": "label_resid3",
+          "r0_alias": "MASTER_MKT16_RESID3"
         }
       ],
       "mode_c_gates": [
@@ -905,5 +912,5 @@
       "reason": "multivariate close sequence architecture"
     }
   },
-  "contract_sha256": "89b2a80b1e92ab95c1b746e1b5bcef1ed18ed632cc151f810454ad3969f4955c"
+  "contract_sha256": "892cbe5f1b1a3b42983a9739429ea1ae15eccf8c73b84c4024b676cb71091946"
 }

@@ -336,10 +336,11 @@ def independent_replay(business_date, *, execution_id, config=None, clients=None
 # The second receipt row of an execution that ran the warm start (same live fields plus the
 # warm start's own); the Worker reads the newest row of the business date.
 WARM_RECEIPT_SUFFIX = '/warm_start'
-# Kept in warm_start_json (bounded: a date list is at most 4 x max_observations long).
+# Kept in warm_start_json (bounded: a date list is at most 4 x max_observations long;
+# risk_evidence_checksums has at most WARM_DATES_PER_RUN entries per run).
 WARM_RECEIPT_FIELDS = ('status', 'reason', 'cutover_signal_date', 'cutover_provisional', 'booked_days',
-                       'max_observations', 'progress', 'rejected_total', 'deferred_dates', 'failed_dates',
-                       'rejected_dates', 'pending_dates', 'membership_match_dates')
+                       'max_observations', 'progress', 'risk_source', 'risk_evidence_checksums', 'rejected_total',
+                       'deferred_dates', 'failed_dates', 'rejected_dates', 'pending_dates', 'membership_match_dates')
 
 
 def warm_start_enabled(config):

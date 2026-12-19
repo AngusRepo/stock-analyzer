@@ -57,13 +57,7 @@ export function explainExecutionEvent(raw: string): string | null {
   const combined = `${reason} ${detail ?? ''}`.trim()
 
   if (event.kind === 'debate') {
-    if (event.status === 'failed') {
-      return `辯論流程失敗：${reason}。系統採 fail-closed，不會在辯論未完成時硬下單。`
-    }
-    if (event.status === 'pending') {
-      return `辯論等待中：${reason}。先保留候選，等 verdict 回寫後再進入執行。`
-    }
-    return `辯論狀態：${event.status}，原因 ${reason}。`
+    return `歷史辯論事件（已停用）：${event.status}，原因 ${reason}。`
   }
 
   if (event.kind !== 'execution') return null
@@ -91,7 +85,7 @@ export function explainExecutionEvent(raw: string): string | null {
     return `重新估價：${reason}${detail ? `，${detail}` : ''}。現價與原掛單條件偏離，需重新計算買入價。`
   }
   if (event.status === 'skipped') {
-    return `略過進場：${reason}。這通常代表候選已過期、辯論未通過或風控條件不允許。`
+    return `略過進場：${reason}。這通常代表候選已過期或風控條件不允許。`
   }
   if (event.status === 'expired') {
     return `掛單過期：${reason}。候選沒有在有效時間內完成進場。`

@@ -370,6 +370,21 @@ def _evaluate(
     return result
 
 
+def _json_native_clone(obj: Any) -> Any:
+    def _default(value: Any) -> Any:
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.floating):
+            return float(value)
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        raise TypeError(f"Unsupported non-JSON type in checkpoint metadata: {type(value).__name__}")
+
+    return json.loads(json.dumps(obj, ensure_ascii=False, default=_default))
+
+
 def _save_artifact(
     *,
     bucket,
@@ -382,17 +397,19 @@ def _save_artifact(
 
     artifact_path = f"{folder}/{version}.pt"
     metadata_path = f"{folder}/metadata_{version}.json"
+    clean_metadata = _json_native_clone(metadata)
+    clean_architecture = _json_native_clone(metadata["architecture"])
     payload = {
         "state_dict": model.state_dict(),
-        "architecture": metadata["architecture"],
-        "metadata": metadata,
+        "architecture": clean_architecture,
+        "metadata": clean_metadata,
     }
     buf = io.BytesIO()
     torch.save(payload, buf)
     raw = buf.getvalue()
     checksum = "sha256:" + hashlib.sha256(raw).hexdigest()
     bucket.blob(artifact_path).upload_from_string(raw, content_type="application/octet-stream")
-    metadata = {**metadata, "checksum": checksum, "artifact_path": artifact_path, "metadata_path": metadata_path}
+    metadata = {**clean_metadata, "checksum": checksum, "artifact_path": artifact_path, "metadata_path": metadata_path}
     bucket.blob(metadata_path).upload_from_string(
         json.dumps(metadata, ensure_ascii=False, indent=2, sort_keys=True),
         content_type="application/json",

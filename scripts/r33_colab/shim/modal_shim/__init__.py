@@ -1,0 +1,66 @@
+"""Fail-closed fake `modal` module (`#663-C2`)."""
+from __future__ import annotations
+
+from ..exceptions import (
+    FunctionCancelledError,
+    FunctionTimeoutError,
+    UnsupportedModalApiError,
+)
+from ..scheduler import (
+    FunctionResourceSpec,
+    FunctionStats,
+    TaskHandle,
+    TaskScheduler,
+    current_function_call_id,
+    current_input_id,
+)
+from .api import (
+    ExecutionError,
+    InputCancellation,
+    InvalidError,
+    ModalShimApp,
+    ModalShimFunction,
+    ModalShimFunctionCall,
+    ModalShimImage,
+    ModalShimSecret,
+    ModalShimVolume,
+    NotFoundError,
+    RemoteError,
+    asgi_app,
+    build_modal_module,
+    concurrent,
+    get_active_scheduler,
+    install_modal_shim,
+    modal_shim_context,
+    uninstall_modal_shim,
+)
+
+__all__ = [
+    "ExecutionError",
+    "FunctionCancelledError",
+    "FunctionResourceSpec",
+    "FunctionStats",
+    "FunctionTimeoutError",
+    "InputCancellation",
+    "InvalidError",
+    "ModalShimApp",
+    "ModalShimFunction",
+    "ModalShimFunctionCall",
+    "ModalShimImage",
+    "ModalShimSecret",
+    "ModalShimVolume",
+    "NotFoundError",
+    "RemoteError",
+    "TaskHandle",
+    "TaskScheduler",
+    "UnsupportedModalApiError",
+    "asgi_app",
+    "build_modal_module",
+    "concurrent",
+    "current_function_call_id",
+    "current_input_id",
+    "get_active_scheduler",
+    "install_modal_shim",
+    "modal_shim_context",
+    "uninstall_modal_shim",
+]

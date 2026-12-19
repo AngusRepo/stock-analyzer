@@ -457,6 +457,7 @@ export async function runActive8OofLifecycle(
     oofProducer?: Active8OofProducer
     fullFitProducer?: Active8OofProducer
     externalAuthorizedAt?: string
+    force?: boolean
   } = {},
 ) {
   requireController(env)
@@ -563,7 +564,50 @@ export async function runActive8OofLifecycle(
     return `active8_oof_lifecycle status=skipped reason=${reason} job_dispatched=false cadence=${cadence}`
   }
   if (cadence === 'daily' && runDate) {
-    const { assertActive8DailyClosureRedispatchable } = await import('./active8DailyClosureFence')
+    const {
+      assertActive8DailyClosureRedispatchable,
+      readReusableActive8DailyClosure,
+    } = await import('./active8DailyClosureFence')
+    if (options.force !== true) {
+      const verified = await readReusableActive8DailyClosure(env, runDate)
+      if (verified) {
+        let opbAttention = ''
+        try {
+          const { opbIndependentReplayKey, opbReplayAttention, parseWarmStart } = await import('./opbIndependentReplay')
+          const raw = await env.KV.get(opbIndependentReplayKey(runDate))
+          if (raw) {
+            const m = JSON.parse(raw) as Record<string, unknown>
+            const list = (v: unknown): string[] => Array.isArray(v) ? v.map(String) : []
+            opbAttention = opbReplayAttention({
+              rejected: list(m.rejected_dates),
+              failed: list(m.failed_dates),
+              missingPrice: list(m.missing_price_dates),
+              deferred: list(m.deferred_dates),
+              runFailed: Boolean(m.run_failed),
+              capped: Boolean(m.capped),
+              warm: parseWarmStart(m.warm_start == null ? null : JSON.stringify(m.warm_start)),
+            }).trim()
+          }
+        } catch {
+          // Best-effort visibility only; never dispatches or blocks reuse.
+        }
+        return [
+          `run_id=${verified.run_id ?? options.schedulerRunId ?? `active8-oof-daily:${runDate}`}`,
+          'status=native_l4_daily_accounted',
+          'cadence=daily',
+          'completion_scope=verified_formal_paper_plan',
+          'evidence=reused_verified_daily_closure',
+          `source_attempt=${verified.attempt_id ?? 'unknown'}`,
+          ...(verified.ticket_id ? [`source_ticket=${verified.ticket_id}`] : []),
+          ...(verified.scheduler_run_id ? [`source_run=${verified.scheduler_run_id}`] : []),
+          `forward_data=${verified.forward_data.status}`,
+          `forward_observed=${verified.forward_data.latest_observed_signal_date ?? 'none'}`,
+          `forward_mature=${verified.forward_data.latest_mature_evaluation_date ?? 'none'}`,
+          'job_dispatched=false',
+          ...(opbAttention ? [opbAttention] : []),
+        ].join(' ')
+      }
+    }
     await assertActive8DailyClosureRedispatchable(env, runDate)
   }
   const resp = await controllerFetch(env, '/walk_forward/oof/lifecycle', {
@@ -700,6 +744,7 @@ export async function runActive8OofLifecycle(
     `cohort=${data.cohort_id ?? 'none'}`,
     `promoted=${Boolean(data.promoted)}`,
     `reason=${data.promotion_reason ?? data.reason ?? 'none'}`,
+    ...(options.force === true && cadence === 'daily' ? ['forced_redispatch=1'] : []),
     ...receiptSummaryFields,
   ].join(' ')
 }
@@ -1296,6 +1341,8 @@ type FinLabBackfillRunOptions = {
   canonicalDatasets?: string
   keyScopeJson?: string
   reuseSuccessfulArtifacts?: boolean
+  canonicalKeepExistingWhenNull?: string
+  postWritebacks?: boolean
   runId?: string
   dispatchAttempt?: number
   supersedeFunctionCallId?: string
@@ -1367,6 +1414,10 @@ function buildFinLabBackfillRequestBody(
       ? (optionalString(options.keyScopeJson) ?? optionalString((env as any).FINLAB_DAILY_SOURCE_KEY_SCOPE_JSON) ?? optionalString((env as any).FINLAB_DAILY_PRICE_KEY_SCOPE_JSON) ?? dailyKeyScopeJsonForLanes(dailyLanes))
       : optionalString(options.keyScopeJson),
     reuse_successful_artifacts: Boolean(options.reuseSuccessfulArtifacts),
+    ...(optionalString(options.canonicalKeepExistingWhenNull)
+      ? { canonical_keep_existing_when_null: optionalString(options.canonicalKeepExistingWhenNull) }
+      : {}),
+    ...(options.postWritebacks === false ? { post_writebacks: false } : {}),
     dispatch_attempt: Math.max(1, Math.min(FINLAB_DISPATCH_ATTEMPT_MAX, Math.floor(options.dispatchAttempt ?? 1))),
     supersede_function_call_id: optionalString(options.supersedeFunctionCallId),
     skip_diff_counts: dailySourceMode

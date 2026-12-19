@@ -24,8 +24,8 @@ export const SCHEDULE_ROW_MANIFEST_JOB: Readonly<Record<string, string>> = {}
 const schedule: ScheduleRow[] = [
   { task: 'us-leading', tw_time: manifestTwWindow('us-leading'), owner: 'gcp_scheduler', parameter_mode: 'reporting', layer: 'L0/L1 ops', description: 'Pre-market US leading signal readout.' },
   { task: 'news-analyst', tw_time: manifestTwWindow('news-analyst'), owner: 'gcp_scheduler', parameter_mode: 'reporting', layer: 'L0/L1 ops', description: 'Pre-market news analyst context.' },
-  { task: 'morning-setup', tw_time: manifestTwWindow('morning-setup'), owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Morning debate and pending-buy preparation.' },
-  { task: 'premarket-evidence-watchdog', tw_time: manifestTwWindow('premarket-evidence-watchdog'), owner: 'gcp_scheduler', parameter_mode: 'reporting', layer: 'L0/L1 ops', description: 'Recover evidence then continue pending debates.' },
+  { task: 'morning-setup', tw_time: manifestTwWindow('morning-setup'), owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Morning setup and pending-buy preparation.' },
+  { task: 'premarket-evidence-watchdog', tw_time: manifestTwWindow('premarket-evidence-watchdog'), owner: 'gcp_scheduler', parameter_mode: 'reporting', layer: 'L0/L1 ops', description: 'Recover evidence then continue pending premarket stages.' },
   { task: 'pre-market-warmup', tw_time: 'event-driven after morning-setup', owner: 'worker_chain', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Control-plane warmup before market open.' },
   { task: 'intraday-check', tw_time: '09:00-13:30', owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Market-hours quote sanity and execution guard.' },
   { task: 'eod-exit', tw_time: eodExitSchedule().twTime, owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Market close exit workflow.' },

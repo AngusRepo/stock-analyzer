@@ -75,10 +75,7 @@ from services.model_artifact_registry import (
     list_artifact_registry,
 )
 from services.model_ic_tracker import IC_EVALUATION_SEMANTIC_VERSION
-from services.market_regime_state import (
-    build_market_regime_contract_from_market_env,
-    resolve_market_regime_contract,
-)
+from services.market_regime_state import resolve_market_regime_contract
 from services.prediction_dispersion import build_prediction_dispersion_report
 from services.screener_sizing_policy import resolve_controller_screener_sizing
 from services.state_space_series import (
@@ -2289,17 +2286,6 @@ def _resolve_alpha_regime_label(
 
 def _resolve_runtime_regime_contract(state: dict[str, Any], *, scope: str) -> dict[str, Any]:
     regime_contract = resolve_market_regime_contract(kv_client)
-    if regime_contract.get("missing"):
-        regime_contract = build_market_regime_contract_from_market_env(
-            state.get("market_env"),
-            run_date=state.get("run_date"),
-        )
-        logger.warning(
-            "[Pipeline V2] market_regime_state missing in KV; using %s for run_date=%s scope=%s",
-            regime_contract.get("source"),
-            state.get("run_date"),
-            scope,
-        )
     regime_label = str(regime_contract.get("alpha_regime") or "unknown")
     if regime_contract.get("missing") or regime_label == "unknown":
         raise RuntimeError(

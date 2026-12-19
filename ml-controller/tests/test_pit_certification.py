@@ -716,3 +716,23 @@ def test_the_metadata_ml_service_writes_passes_the_lifecycle_binding_check(monke
     legacy = {k: v for k, v in payload.items() if k not in ("pit_certification", "pit_contract_version")}
     bucket.put("m/TabM.json", {"deployment_fit": {"input_scope": bounds(legacy)}})
     assert artifacts_missing_pit_binding(bucket, registry, **binding) == ["TabM"]
+
+
+def test_institutional_amount_summary_lane_is_registered_and_fail_closed():
+    assert "institutional_amount_summary" in pc.LANES
+    assert pc.LANE_MANIFESTS["institutional_amount_summary"] == "/institutional_amount_summary_full_vintage/manifest.json"
+    inv = inventory()
+    inv["manifest_sha256"] = {
+        k: v for k, v in inv["manifest_sha256"].items()
+        if not k.endswith("/institutional_amount_summary_full_vintage/manifest.json")
+    }
+    attached, _ = certified(inventory=inv)
+    assert attached["receipt"]["point_in_time_vintage_certified"] is False
+    assert "lane_manifest_unbound:institutional_amount_summary" in attached["receipt"]["reasons"]
+
+    bucket, _, contract = _bound_capture()
+    bucket.put(RUN + "/raw" + pc.LANE_MANIFESTS["institutional_amount_summary"], {"lane": "tampered"})
+    verified = _bound(bucket, contract)
+    assert verified["certified"] is False
+    assert "lane_manifest_changed:institutional_amount_summary" in verified["binding_reasons"]
+

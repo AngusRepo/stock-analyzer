@@ -36,7 +36,7 @@ const DEFAULT_POLICY: SchedulerTaskPolicy = {
 }
 
 export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
-  'premarket-evidence-watchdog': { kind: 'trading_day', holidayGated: true, description: 'bounded evidence recovery and pending debate continuation' },
+  'premarket-evidence-watchdog': { kind: 'trading_day', holidayGated: true, description: 'bounded evidence recovery and premarket stage continuation' },
   'intraday-check': { kind: 'trading_day', holidayGated: true, description: 'market-hours intraday execution guard' },
   'intraday-rescore': { kind: 'trading_day', holidayGated: true, description: 'market-hours intraday ML re-score' },
   'eod-exit': { kind: 'trading_day', holidayGated: true, description: 'market close exit workflow' },
@@ -86,7 +86,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'verify-v2': { kind: 'trading_day', holidayGated: true, description: 'daily verify and IC refresh' },
   'us-leading': { kind: 'trading_day', holidayGated: true, description: 'pre-market US leading signal' },
   'news-analyst': { kind: 'trading_day', holidayGated: true, description: 'pre-market news analyst' },
-  'morning-setup': { kind: 'trading_day', holidayGated: true, description: 'morning setup and debate' },
+  'morning-setup': { kind: 'trading_day', holidayGated: true, description: 'morning setup and pending-buy preparation' },
   'pre-market-warmup': { kind: 'trading_day', holidayGated: true, description: 'pre-market control-plane warmup' },
   'external-evidence': { kind: 'trading_day', holidayGated: true, description: 'daily formal-shadow GDELT and official evidence materialization' },
   'paper-trade': { kind: 'trading_day', holidayGated: true, description: 'paper trading execution' },
@@ -97,7 +97,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'model-ic-full-check': { kind: 'trading_week', holidayGated: true, description: 'Friday full model IC, promotion dry-run, and config evaluation' },
   'artifact-auto-promotion': { kind: 'research', holidayGated: false, description: 'evidence-complete artifact auto-promotion and serving projection readback' },
 
-  'debate-memory-retention': { kind: 'maintenance', holidayGated: false, description: 'daily debate memory retention' },
+  'twse-holiday-sync': { kind: 'maintenance', holidayGated: false, description: 'daily bounded TWSE holiday KV sync' },
   'audit-json-retention': { kind: 'maintenance', holidayGated: false, description: 'archive old D1 audit JSON blobs to R2 and scrub D1 pointers' },
   'retention-archive-only': { kind: 'maintenance', holidayGated: false, description: 'bounded checksum-verified archive-only retention; deleted_rows is always zero' },
   'retention-hot-window-drain': { kind: 'maintenance', holidayGated: false, description: 'daily dry-run of archive/checksum/exact-key bounded D1 hot-window drain' },

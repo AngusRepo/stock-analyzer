@@ -644,8 +644,10 @@ def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str
     (windows[].challenger_metrics, GCS-only). Every ready artifact is checksum-verified and must name
     its own cohort, fold and challenger; a non-ready slot is recorded with its reason, never read."""
     from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
     from services.r33_monthly_lifecycle import _artifact_train_label_known_max
 
+    use_legacy = resolve_oof_legacy_mode(manifest, context="r33_roster_selection.load_challenger_oof")
     cohort_id = str(manifest["cohort_id"])
     rows: list[dict] = []
     attest: dict[str, dict] = {}
@@ -670,7 +672,7 @@ def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str
             raw = bucket.blob(str(metric["oof_artifact"])).download_as_bytes()
             if hashlib.sha256(raw).hexdigest() != str(metric.get("artifact_checksum") or ""):
                 raise ValueError(f"r33_challenger_artifact_checksum_mismatch:{fold}:{name}")
-            data = np.load(io.BytesIO(raw), allow_pickle=True)
+            data = load_oof_npz(raw, legacy=use_legacy)
             meta = json.loads(str(data["metadata"].item()))
             if (str(meta.get("cohort_id")) != source_cohort or str(meta.get("fold_id")) != source_fold
                     or meta.get("model_name") not in (None, name)):
@@ -723,7 +725,9 @@ def family_attestations(manifest: dict, bucket) -> dict[str, dict]:
     artifact attests nothing, so leakage fails that family). Checksum-verified like fold_receipts: a
     missing or mismatched family artifact raises (the whole run fails closed; a manifest names only
     artifacts its windows wrote)."""
+    from services.oof_npz_safe import load_oof_npz, resolve_oof_legacy_mode
     from services.r33_monthly_lifecycle import _artifact_train_label_known_max
+    use_legacy = resolve_oof_legacy_mode(manifest, context="r33_roster_selection.family_attestations")
     out: dict[str, dict] = {}
     for window in manifest.get("windows") or []:
         fold = f"w{window['window_id']}"
@@ -732,7 +736,7 @@ def family_attestations(manifest: dict, bucket) -> dict[str, dict]:
             raw = bucket.blob(str(metric.get("oof_artifact") or "")).download_as_bytes()
             if hashlib.sha256(raw).hexdigest() != str(metric.get("artifact_checksum") or ""):
                 raise ValueError(f"r33_fold_artifact_checksum_mismatch:{fold}:{name}")
-            meta = json.loads(str(np.load(io.BytesIO(raw), allow_pickle=True)["metadata"].item()))
+            meta = json.loads(str(load_oof_npz(raw, legacy=use_legacy)["metadata"].item()))
             out.setdefault(name, {})[fold] = dict(test_start=str((window.get("test_range") or [None])[0])[:10],
                                                   train_label_known_max=_artifact_train_label_known_max(meta))
     return out

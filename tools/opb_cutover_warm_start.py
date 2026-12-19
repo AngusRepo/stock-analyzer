@@ -87,6 +87,8 @@ def main(argv=None):
                         help='signal date of the first formal plan under the new L3 (the nightly owner\'s '
                              'cutover); only holds whose five sessions closed on or before it are warmed')
     parser.add_argument('--days', type=int, default=None, help='default: KV cutover_warm_start.max_observations')
+    parser.add_argument('--dates', default=None,
+                        help='comma-separated YYYY-MM-DD signal dates to dry-run (dry-run only; never with --write)')
     parser.add_argument('--write', action='store_true')
     parser.add_argument('--deployed-sha', help='required with --write: the live controller commit')
     parser.add_argument('--expect-context', help='required with --write: context_identity printed by the dry run')
@@ -98,6 +100,8 @@ def main(argv=None):
                         help='comma-separated open PR numbers touching allocator sources that will not merge first')
     args = parser.parse_args(argv)
     if args.write:
+        if args.dates:
+            raise SystemExit('--dates is for dry-run inspection only and cannot be combined with --write')
         # The context hashes the allocator sources; rows written from any other
         # checkout land in a context the deployed controller never reads.
         import subprocess
@@ -133,10 +137,14 @@ def main(argv=None):
     bucket = storage.Client().bucket(os.environ.get('GCS_BUCKET_NAME', 'stockvision-models'))
     inputs = load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)
     oof_days = inputs['oof_days']
-    plans = [str(r['signal_date']) for r in clients['paper'].query(
-        'SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
-        'AND signal_date<=? AND signal_date>=? ORDER BY signal_date DESC LIMIT ?',
-        [args.cutover_signal_date, oof_days[0], 4 * days_wanted])]
+    if args.dates:
+        plans = [d.strip() for d in str(args.dates).split(',') if d.strip()]
+        days_wanted = len(plans)
+    else:
+        plans = [str(r['signal_date']) for r in clients['paper'].query(
+            'SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
+            'AND signal_date<=? AND signal_date>=? ORDER BY signal_date DESC LIMIT ?',
+            [args.cutover_signal_date, oof_days[0], 4 * days_wanted])]
     report, booked = {}, 0
     for day in plans:
         if booked >= days_wanted:

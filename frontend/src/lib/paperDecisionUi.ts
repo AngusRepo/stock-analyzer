@@ -1,13 +1,6 @@
-/** Debate is an observation attached to the execution pool, never a display admission filter. */
+/** Return the pending-buy execution pool as provided by the Worker payload without client-side admission filtering. */
 export function visiblePendingBuys(payload: { pendingBuys?: unknown } | null | undefined): any[] {
   return Array.isArray(payload?.pendingBuys) ? payload.pendingBuys : []
-}
-
-export function debateObservationLabel(row: { debate_status?: string; debate_verdict?: string }): string {
-  const status = String(row.debate_status ?? '').toLowerCase()
-  if (status !== 'completed') return status === 'failed' ? '辯論觀察失敗' : status === 'skipped' ? '辯論觀察略過' : '辯論觀察待完成'
-  const verdict = String(row.debate_verdict ?? '').toUpperCase()
-  return ({ APPROVE: '辯論觀察：贊成', DOWNGRADE: '辯論觀察：保守', REJECT: '辯論觀察：反對' } as Record<string, string>)[verdict] ?? '辯論觀察已完成'
 }
 
 export function positionL4View(raw: any): { label: string; weights: string | null; detail: string } {

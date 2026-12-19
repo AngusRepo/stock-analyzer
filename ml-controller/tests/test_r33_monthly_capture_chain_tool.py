@@ -177,6 +177,7 @@ class FakeWorld:
         raw = f"{root}/raw"
         price_root = f"{raw}/daily_price_full_vintage"
         chip_root = f"{raw}/chip_diversity_full_vintage"
+        inst_amount_root = f"{raw}/institutional_amount_summary_full_vintage"
         aux_root = f"{raw}/training_auxiliary_full_vintage"
         long_root = f"{raw}/training_long_full_vintage"
 
@@ -184,6 +185,7 @@ class FakeWorld:
         close_parquet = _make_wide_parquet(dates)
         mv_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
         foreign_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
+        inst_amount_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
 
         upload_meta = {
             "bucket": FAKE_BUCKET,
@@ -225,6 +227,11 @@ class FakeWorld:
             self.gcs[f"{price_root}/adj_open.parquet"] = b"adj-open"
         self.gcs[f"{price_root}/manifest.json"] = json.dumps({"schema_version": "finlab-adjusted-price-single-capture-v1"}).encode("utf-8")
         self.gcs[f"{chip_root}/foreign_net.parquet"] = foreign_parquet
+        self.gcs[f"{inst_amount_root}/net_amount.parquet"] = inst_amount_parquet
+        self.gcs[f"{inst_amount_root}/manifest.json"] = json.dumps({
+            "schema_version": "finlab-institutional-amount-summary-single-capture-v1",
+            "columns": ["上市外資及陸資(不含外資自營商)", "上櫃外資及陸資(不含自營商)"],
+        }).encode("utf-8")
         self.gcs[f"{aux_root}/manifest.json"] = json.dumps({"fields": aux_fields}).encode("utf-8")
         self.gcs[f"{long_root}/broker.json"] = json.dumps({"start": broker_start, "end": end_date, "rows": 1000}).encode("utf-8")
         self.gcs[f"{long_root}/holding.json"] = json.dumps({"start": "2023-12-01", "end": end_date, "rows": 500}).encode("utf-8")

@@ -8,8 +8,12 @@ import shutil
 import subprocess
 
 
+def controller_image_prefix(project: str) -> str:
+    return f"asia-east1-docker.pkg.dev/{project}/cloud-run-source-deploy/ml-controller@sha256:"
+
+
 def verify(build, *, image, source_sha, tree_sha, project, service_account):
-    prefix = f"asia-east1-docker.pkg.dev/{project}/cloud-run-source-deploy/ml-controller@sha256:"
+    prefix = controller_image_prefix(project)
     if not image.startswith(prefix) or not re.fullmatch(r"[a-f0-9]{64}", image[len(prefix):]):
         raise ValueError("prebuilt_image_scope_invalid")
     if (build.get("status") != "SUCCESS" or build.get("projectId") != project

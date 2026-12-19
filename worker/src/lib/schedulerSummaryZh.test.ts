@@ -73,7 +73,7 @@ test('錯誤／略過／dry run 狀態在句子裡講清楚', () => {
     assertHuman(id, sentence)
     assert.ok(sentence!.includes(part), `${id}: 缺「${part}」：${sentence}`)
   }
-  assert.ok(schedulerSummaryZh('debate-memory-retention', 'skipped by scheduler policy: holiday:2026-12-25; policy=trading_day')!.includes('假日休市'))
+  assert.ok(schedulerSummaryZh('twse-holiday-sync', 'skipped by scheduler policy: holiday:2026-12-25; policy=trading_day')!.includes('假日休市'))
 })
 
 test('認不得的 job 或原文回 undefined，前端退回 humanJobSummary', () => {

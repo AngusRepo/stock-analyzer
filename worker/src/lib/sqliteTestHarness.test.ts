@@ -160,13 +160,17 @@ test('sqliteTestHarness enforces D1 LIKE/GLOB 50-byte pattern limit, disallowed 
       "SELECT sqlite_compileoption_used('FTS5')",
       'SELECT power(2, 2)',
       "SELECT json_pretty('[]')",
-      'SELECT median(1)',
       'SELECT "sqlite_version"()',
       'SELECT `sqlite_version`()',
       'SELECT [sqlite_version]()',
     ]) {
       await assert.rejects(() => db.prepare(q).all(), /not authorized to use function/, `expected deny for: ${q}`)
     }
+    // `median` is compiled in newer Node/SQLite builds (denied by allowlist) and absent in older builds (no such function)
+    await assert.rejects(
+      () => db.prepare('SELECT median(1)').all(),
+      /not authorized to use function|no such function/,
+    )
     await assert.rejects(() => db.exec('SELECT sqlite_version();'), /not authorized to use function/)
     assert.equal(await db.prepare('SELECT pow(2, 3) AS v').first('v'), 8)
     assert.equal(await db.prepare(`SELECT json_extract('{"a":7}', '$.a') AS v`).first('v'), 7)

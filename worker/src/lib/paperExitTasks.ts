@@ -37,7 +37,7 @@ import { getRiskConfig } from './riskConfig'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
 import { buildPortfolioDeRiskPlan, type PortfolioDeRiskPlan } from './portfolioDeRisk'
 import { exitCategory } from './paperExitAttribution'
-import { checkL4RotationGate } from './l4RotationGate'
+import { checkL4RotationGate, summarizeRotationGateBookTelemetry } from './l4RotationGate'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
 import { computePaperTotalValue, getUnsettledSettlementSummary } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
@@ -1855,15 +1855,22 @@ export async function evaluateL4ExitDecision(
   const forcedShares = exitRule?.release === 'proportional_v1'
     ? l4TargetExitShares({ ...targetInput, rotationSatisfied: false, rotationCoverage: 0 })
     : 0
-  if (requested > 0 && exitRule && !gate.satisfied) {
+  if (requested > 0 && exitRule && (!gate.satisfied || exitRule.mode === 'selected_ready_or_filled')) {
     const emitEvent = args.recordEvent ?? recordPaperExecutionEvent
+    const bookTelemetry = summarizeRotationGateBookTelemetry('evidence' in gate ? gate.evidence : undefined)
     await emitEvent(env, {
       tradeDate: args.tradeDate, symbol: args.symbol, side: 'sell', eventType: 'paper_order',
-      status: 'pending', reason: 'l4_rotation_waiting_selected_leg', source: 'l4_sealed_rotation_v1',
+      status: gate.satisfied ? 'ready' : 'pending',
+      reason: gate.satisfied ? 'l4_rotation_selected_leg_satisfied' : 'l4_rotation_waiting_selected_leg',
+      source: 'l4_sealed_rotation_v1',
       detail: {
         plan_id: applicableL4Plan.plan_id, rule: exitRule,
         gate, coverage: gate.coverage, forced_shares: forcedShares, released_shares: reduceShares,
         weights_unchanged: reduceShares === 0,
+        book_source: bookTelemetry.book_source,
+        signal_book_source: bookTelemetry.signal_book_source,
+        quote_age_ms: bookTelemetry.quote_age_ms,
+        skip_stage: bookTelemetry.skip_stage,
       },
     }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
   }

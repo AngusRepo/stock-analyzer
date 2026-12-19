@@ -1259,7 +1259,13 @@ def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sea
     assert seen["precheck_payloads"] == [{
         "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
         "through": "2026-10-23", "aliases": list(ALIASES)}]
-    assert seen["selection_kwargs"]["block_precheck"] == {"ExtraTrees_MKT16": refused}
+    assert seen["selection_kwargs"]["block_precheck"] == {
+        "ExtraTrees_MKT16": refused,
+        "LightGBM_NOTECH": refused,
+        "LightGBM_CHIPFUND": refused,
+        "LightGBM_H20": refused,
+        "MASTER_RESID3": refused,
+    }
     sealed = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])
     record = sealed["block_precheck_receipt"]
     assert record["status"] == "ok" and record["reason"] is None and len(record["receipt_sha256"]) == 64

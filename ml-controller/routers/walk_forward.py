@@ -280,7 +280,15 @@ async def walk_forward_dry_run(req: WalkForwardRequest):
         from services.active8_release_model_profiles import model_profiles
         from services.alpha_model_roster import model_order
         selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
-        models = req.models or list(selected_order)
+        if req.models:
+            models = list(req.models)
+        elif req.model_profile_schema_version == R33_PROFILE:
+            try:
+                models = list(_r33_active_training_model_set())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            models = list(selected_order)
         if set(models)-set(selected_order):
             raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
         if set(req.challenger_models) & set(selected_order):
@@ -303,6 +311,7 @@ async def walk_forward_dry_run(req: WalkForwardRequest):
             "planned_model_evaluations": len(windows) * len(models),
             "estimated_tree_wall_clock_hours": planned_windows * 15 / 60 / max(1, req.concurrent_windows),
             "model_coverage": coverage,
+            "model_set": list(models),
             "data_access": data_access,
             "cohort_id": req.cohort_id or (
                 f"active8-oof-{req.start_date}-{req.end_date}-"
@@ -413,7 +422,15 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         from services.active8_release_model_profiles import model_profiles
         from services.alpha_model_roster import model_order
         selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
-        models = req.models or list(selected_order)
+        if req.models:
+            models = list(req.models)
+        elif req.model_profile_schema_version == R33_PROFILE:
+            try:
+                models = list(_r33_active_training_model_set())
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            models = list(selected_order)
         if set(models)-set(selected_order):
             raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
         if set(req.challenger_models) & set(selected_order):
@@ -460,6 +477,7 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
         "hmm_windows": hmm_windows,
         "batch_count": batch_count,
         "models": models,
+        "model_set": list(models),
         "model_profile_schema_version": req.model_profile_schema_version,
         "knowledge_cutoff_date": req.knowledge_cutoff_date,
         "concurrent_windows": req.concurrent_windows,
@@ -515,6 +533,7 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
             "request_created": request_created,
             "windows_planned": len(windows),
             "models": models,
+            "model_set": list(models),
             "model_coverage": model_coverage,
             "data_access": data_access,
             "resume_plan": resume_plan,
@@ -626,7 +645,7 @@ class OofStorageArchiveRequest(BaseModel):
 
 
 _ACTIVE8_TREE_MODELS = {"LightGBM", "XGBoost", "ExtraTrees"}
-_ACTIVE8_LIFECYCLE_MODELS = {"GNN", "TabM", "PatchTST", "iTransformer", "ALSTM"}
+_ACTIVE8_LIFECYCLE_MODELS = {"GNN", "TabM", "PatchTST", "iTransformer", "ALSTM", "ModernNCA", "MASTER"}
 _ACTIVE8_FULL_FIT_MODELS = _ACTIVE8_TREE_MODELS | _ACTIVE8_LIFECYCLE_MODELS | {"DLinear"}
 
 
@@ -755,13 +774,19 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
     from services.active8_release_training_contract import release_challenger_models, release_roster
     profiles = model_profiles(schema_version=profile_schema)
-    from services.alpha_model_roster import R33_FAMILY_ADDITIONS
-    cohort_set = set(manifest.get("model_set") or ())
-    # A cohort trained before the family additions (the 2026-12 seven-family cohort) full-fits from its own
-    # profiles: the same profiles without them (validate_profiles accepts exactly that).
-    prior_roster = bool(cohort_set) and not cohort_set & set(R33_FAMILY_ADDITIONS) and bool(set(profiles) & set(R33_FAMILY_ADDITIONS))
+    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_FAMILY_ADDITIONS
+    cohort_tuple = tuple(manifest.get("model_set") or ())
+    cohort_set = set(cohort_tuple)
+    # Any valid prior or R33_FAMILY_DISABLED subset cohort in R33_COHORT_MODEL_SETS (7, 8, 9, or 10 families)
+    # full-fits from its own profiles (the current profiles narrowed to cohort_set).
+    prior_roster = (
+        bool(cohort_set)
+        and cohort_tuple in R33_COHORT_MODEL_SETS
+        and cohort_set < set(profiles)
+        and (set(profiles) - cohort_set) <= set(R33_FAMILY_ADDITIONS)
+    )
     if prior_roster:
-        profiles = {name: profile for name, profile in profiles.items() if name not in R33_FAMILY_ADDITIONS}
+        profiles = {name: profile for name, profile in profiles.items() if name in cohort_set}
     challenger_pool = challenger_profiles(schema_version=profile_schema)
     candidate_models = set(model_order(profiles,complete=True))
     if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
@@ -3247,6 +3272,38 @@ def _oof_test_sessions(profile: str) -> int:
     return R33_OOF_TEST_SESSIONS if profile == R33_PROFILE else OOF_TEST_SESSIONS
 
 
+R33_DISABLEABLE_FAMILIES = frozenset({"ModernNCA", "MASTER"})
+
+
+def _r33_disabled_families() -> tuple[str, ...]:
+    """Parse R33_FAMILY_DISABLED env (Card #713-D4F / SPEC §3.7).
+
+    Accepts only a subset of {ModernNCA, MASTER}. Any other token or empty comma token raises
+    ValueError('r33_family_disable_invalid:...').
+    """
+    raw = os.environ.get("R33_FAMILY_DISABLED", "")
+    if not raw.strip():
+        return ()
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part for part in parts):
+        raise ValueError("r33_family_disable_invalid:empty_token")
+    invalid = sorted({part for part in parts if part not in R33_DISABLEABLE_FAMILIES})
+    if invalid:
+        raise ValueError("r33_family_disable_invalid:" + ",".join(invalid))
+    disabled = set(parts)
+    return tuple(name for name in ("ModernNCA", "MASTER") if name in disabled)
+
+
+def _r33_active_training_model_set() -> tuple[str, ...]:
+    """Effective R33 training model_set = R33_MODELS minus R33_FAMILY_DISABLED."""
+    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_MODELS
+    disabled = set(_r33_disabled_families())
+    model_set = tuple(name for name in R33_MODELS if name not in disabled)
+    if model_set not in R33_COHORT_MODEL_SETS:
+        raise ValueError("r33_family_disable_invalid:model_set_not_in_cohort_sets")
+    return model_set
+
+
 def _r33_challenger_models() -> list[str]:
     return [name.strip() for name in os.environ.get("R33_OOF_CHALLENGER_MODELS", "").split(",") if name.strip()]
 
@@ -4301,11 +4358,19 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         return {"status": "skipped", "reason": "r33_cohort_monthly_owner_only", "cadence": cadence,
                 "cohort_id": parent_manifest.get("cohort_id"), "training_dispatched": False,
                 "promotion_attempted": False}
+    r33_active_models: tuple[str, ...] | None = None
+    if req.model_profile_schema_version == R33_PROFILE and not req.continuation_only:
+        try:
+            r33_active_models = _r33_active_training_model_set()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     cohort_version = OOF_COHORT_ID_VERSION
     if req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
         cohort_version += "-" + req.model_profile_schema_version.removeprefix("active8-release-model-profiles-")
     if req.model_profile_schema_version == R33_PROFILE:
-        cohort_version += "-" + R33_ROSTER_COHORT_TAG
+        cohort_version += "-" + (
+            r33_roster_cohort_tag(r33_active_models) if r33_active_models is not None else R33_ROSTER_COHORT_TAG
+        )
 
     # Parent owns reusable fold lineage; the calendar and every new fold must
     # use the latest independently verified immutable prep.
@@ -4613,6 +4678,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 }
             plan = WalkForwardRequest(
                 model_profile_schema_version=req.model_profile_schema_version,
+                models=list(r33_active_models) if r33_active_models is not None else None,
                 start_date=start_date,
                 end_date=signal_end_date,
                 train_window_days=OOF_TRAIN_SESSIONS,
@@ -4641,6 +4707,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     cadence=cadence,
                     oof_producer=oof_producer,
                     full_fit_producer=full_fit_producer,
+                    **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
                     **extra,
                 )
 

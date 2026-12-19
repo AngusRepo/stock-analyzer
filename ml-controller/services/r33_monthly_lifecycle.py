@@ -245,6 +245,25 @@ def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, b
     return None
 
 
+def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[str, str]:
+    """Build {alias: refusal_reason} for select_roster from market block precheck results.
+
+    Mode (b) mkt16-dependent data variants (LightGBM_NOTECH/CHIPFUND/H20, MASTER_RESID3) inherit
+    any mkt16 block precheck failure observed on ExtraTrees_MKT16 so they fail closed before
+    sealing S (LightGBM_NOETF has no market block and is never affected).
+    """
+    refusals = {alias: reason for alias, reason in (results or {}).items() if reason is not None}
+    mkt16_failure = refusals.get("ExtraTrees_MKT16")
+    if mkt16_failure is not None:
+        from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
+        from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
+        for alias, (family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
+            transform = VARIANT_DATA_TRANSFORMS.get(variant, "")
+            if family == "MASTER" or "market_block:mkt16" in transform:
+                refusals.setdefault(alias, mkt16_failure)
+    return refusals
+
+
 async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name: str) -> dict:
     """The block precheck of this run's market challenger aliases (R33_MARKET_CHALLENGER_MODELS).
 
@@ -987,7 +1006,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                 candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
                 seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
                 serving=r33_roster_selection.serving_snapshot(learning_query),
-                block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
+                block_precheck=_effective_block_precheck_refusals(precheck["results"]))
             receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
                            manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
                            inputs=r33_roster_selection.receipt_inputs(

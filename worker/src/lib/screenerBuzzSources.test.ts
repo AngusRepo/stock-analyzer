@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { detectNewsBuzz } from './newsBuzz'
 import { detectPttBuzz } from './pttBuzz'
 import { detectAnueBuzz } from './anueBuzz'
 import { loadRuntimeThemeSignals } from './multiSourceThemeEvidence'
 
 test('real D1: news buzz uses bounded publication+ingestion and actual string sentiment labels', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE news(id INTEGER PRIMARY KEY,title TEXT,sentiment TEXT,published_at TEXT,created_at TEXT)').run()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import {
   closeEveningChainRootAndLog,
   closeEveningChainRootIfComplete,
@@ -31,10 +31,7 @@ async function applySql(db: D1Database, sql: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
   })
   try {
     const db = await mf.getD1Database('OPS')
@@ -216,7 +213,7 @@ class MapKv {
 }
 
 async function closureFixture() {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   const db = await mf.getD1Database('OPS')
   await applySql(db, opsMigration)
   await db.prepare(`CREATE TABLE pipeline_stage_runs (
@@ -588,7 +585,7 @@ test('an interrupted root closure is retried root-only; a root that already fail
 
 test('a past resume session counts only with its market-DB session evidence', async () => {
   const f = await closureFixture()
-  const market = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['MARKET'] })
+  const market = createLocalBindings({ d1Databases: ['MARKET'] })
   try {
     const kv = new MapKv()
     const marketDb = await market.getD1Database('MARKET')

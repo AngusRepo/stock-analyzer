@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { Miniflare } from 'miniflare'
 import { twToday } from './dateUtils'
+import { toSingleLineExecSql } from './sqliteTestHarness.testSupport'
 
 // One /obs events request must read the scheduler status and the data-quality report once,
 // not once more inside the deploy gate. Rows are Miniflare D1 meta.rows_read.
@@ -71,59 +72,73 @@ async function obsFixture() {
     script: 'export default { fetch() { return new Response("ok") } }',
     d1Databases: DOMAINS.map((domain) => `${domain.toUpperCase()}_DB`),
   })
-  const raw: Record<string, any> = {}
-  for (const domain of DOMAINS) {
-    const db = raw[domain] = await mf.getD1Database(`${domain.toUpperCase()}_DB`)
-    for (const statement of domainSchema(domain)) await db.prepare(statement).run()
-  }
-  const today = twToday()
-  const days = Array.from({ length: 10 }, (_, index) => new Date(Date.parse(`${today}T00:00:00Z`) - index * 86_400_000).toISOString().slice(0, 10))
-  const tickets = []
-  for (const date of days) {
-    for (let index = 0; index < 40; index++) {
-      tickets.push(raw.ops.prepare(`INSERT INTO scheduler_execution_tickets_v1
-        (ticket_id,dedupe_key,root_ticket_id,scheduler_job_id,task,business_date,run_id,attempt_id,ticket_kind,status,status_authority,payload_checksum)
-        VALUES (?,?,?,?,?,?,?,?,'physical_root','success','scheduler_http','x')`)
-        .bind(`t-${date}-${index}`, `d-${date}-${index}`, `t-${date}-${index}`, `job-${index}`, `task-${index}`, date, `r-${date}-${index}`, `a-${date}-${index}`))
+  try {
+    const raw: Record<string, any> = {}
+    for (const domain of DOMAINS) {
+      const db = raw[domain] = await mf.getD1Database(`${domain.toUpperCase()}_DB`)
+      const ddl = toSingleLineExecSql(domainSchema(domain))
+      if (ddl) await db.exec(`${ddl};`)
     }
-  }
-  await raw.ops.batch(tickets)
-  const market = []
-  for (const date of days) {
-    for (let stock = 1; stock <= 30; stock++) {
-      market.push(raw.market.prepare('INSERT INTO stock_prices (stock_id,date,close,volume) VALUES (?,?,100,1000)').bind(stock, date))
-      market.push(raw.market.prepare('INSERT INTO chip_data (symbol,date) VALUES (?,?)').bind(String(1000 + stock), date))
-      market.push(raw.market.prepare('INSERT INTO technical_indicators (stock_id,date) VALUES (?,?)').bind(stock, date))
-    }
-  }
-  await raw.market.batch(market)
+    const today = twToday()
+    // Seed via single WITH RECURSIVE statements instead of 1,300 row-by-row .prepare().bind()
+    // proxy round-trips, avoiding Miniflare loopback TCP TIME_WAIT exhaustion under concurrency.
+    await raw.ops.prepare(`WITH RECURSIVE
+      days(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM days WHERE d + 1 < 10),
+      slots(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM slots WHERE i + 1 < 40),
+      grid AS (SELECT date(?1, '-' || d || ' days') AS dt, i FROM days, slots)
+    INSERT INTO scheduler_execution_tickets_v1
+      (ticket_id,dedupe_key,root_ticket_id,scheduler_job_id,task,business_date,run_id,attempt_id,ticket_kind,status,status_authority,payload_checksum)
+    SELECT 't-' || dt || '-' || i, 'd-' || dt || '-' || i, 't-' || dt || '-' || i, 'job-' || i, 'task-' || i,
+      dt, 'r-' || dt || '-' || i, 'a-' || dt || '-' || i, 'physical_root', 'success', 'scheduler_http', 'x'
+    FROM grid`).bind(today).run()
+    await raw.market.batch([
+      raw.market.prepare(`WITH RECURSIVE
+        days(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM days WHERE d + 1 < 10),
+        stocks(s) AS (SELECT 1 UNION ALL SELECT s + 1 FROM stocks WHERE s < 30)
+      INSERT INTO stock_prices (stock_id,date,close,volume)
+      SELECT s, date(?1, '-' || d || ' days'), 100, 1000 FROM days, stocks`).bind(today),
+      raw.market.prepare(`WITH RECURSIVE
+        days(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM days WHERE d + 1 < 10),
+        stocks(s) AS (SELECT 1 UNION ALL SELECT s + 1 FROM stocks WHERE s < 30)
+      INSERT INTO chip_data (symbol,date)
+      SELECT CAST(1000 + s AS TEXT), date(?1, '-' || d || ' days') FROM days, stocks`).bind(today),
+      raw.market.prepare(`WITH RECURSIVE
+        days(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM days WHERE d + 1 < 10),
+        stocks(s) AS (SELECT 1 UNION ALL SELECT s + 1 FROM stocks WHERE s < 30)
+      INSERT INTO technical_indicators (stock_id,date)
+      SELECT s, date(?1, '-' || d || ' days') FROM days, stocks`).bind(today),
+    ])
 
-  const counter: Counter = { rows: 0, statements: [] }
-  const kvs = new Map<string, string>()
-  const env: any = {
-    KV: {
-      get: async (key: string, type?: string) => { const value = kvs.get(key) ?? null; return type === 'json' && value !== null ? JSON.parse(value) : value },
-      put: async (key: string, value: string) => { kvs.set(key, value) },
-      delete: async (key: string) => { kvs.delete(key) },
-      list: async () => ({ keys: [], list_complete: true }),
-    },
-    MULTI_D1_ACTIVE_DOMAINS: DOMAINS.join(','),
-    MULTI_D1_STRICT: 'true',
-  }
-  for (const domain of DOMAINS) env[`${domain.toUpperCase()}_DB`] = counting(raw[domain], counter)
-  env.DB = env.CORE_DB
-  const measure = async <T>(run: () => Promise<T>) => {
-    counter.rows = 0
-    counter.statements = []
-    const value = await run()
-    return {
-      value,
-      rows: counter.rows,
-      ticketScans: counter.statements.filter((query) => TICKET_SCAN.test(query)).length,
-      priceLatest: counter.statements.filter((query) => PRICE_LATEST.test(query)).length,
+    const counter: Counter = { rows: 0, statements: [] }
+    const kvs = new Map<string, string>()
+    const env: any = {
+      KV: {
+        get: async (key: string, type?: string) => { const value = kvs.get(key) ?? null; return type === 'json' && value !== null ? JSON.parse(value) : value },
+        put: async (key: string, value: string) => { kvs.set(key, value) },
+        delete: async (key: string) => { kvs.delete(key) },
+        list: async () => ({ keys: [], list_complete: true }),
+      },
+      MULTI_D1_ACTIVE_DOMAINS: DOMAINS.join(','),
+      MULTI_D1_STRICT: 'true',
     }
+    for (const domain of DOMAINS) env[`${domain.toUpperCase()}_DB`] = counting(raw[domain], counter)
+    env.DB = env.CORE_DB
+    const measure = async <T>(run: () => Promise<T>) => {
+      counter.rows = 0
+      counter.statements = []
+      const value = await run()
+      return {
+        value,
+        rows: counter.rows,
+        ticketScans: counter.statements.filter((query) => TICKET_SCAN.test(query)).length,
+        priceLatest: counter.statements.filter((query) => PRICE_LATEST.test(query)).length,
+      }
+    }
+    return { env, raw, today, measure, close: () => mf.dispose() }
+  } catch (error) {
+    await mf.dispose()
+    throw error
   }
-  return { env, raw, today, measure, close: () => mf.dispose() }
 }
 
 async function withFixture(run: (f: Awaited<ReturnType<typeof obsFixture>>) => Promise<void>) {

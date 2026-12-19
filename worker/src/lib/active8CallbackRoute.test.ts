@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { active8OofContinuationDelay } from './active8OofContinuationPolicy'
 import { active8DailyClosureFenceKey } from './active8DailyClosureFence'
@@ -15,8 +15,7 @@ const day = '2026-11-26'
 const prepDay = '2026-11-25'
 
 async function fixture(run: (f: any) => Promise<void>) {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("isolated") } }',
-    d1Databases: ['OPS', 'LEARNING', 'PAPER'], kvNamespaces: ['KV'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'LEARNING', 'PAPER'], kvNamespaces: ['KV'] })
   try {
     const ops = await mf.getD1Database('OPS')
     const learning = await mf.getD1Database('LEARNING')

@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { writeScreenerSeedBatches, assertScreenerSeedWriteResults, readScreenerCoreBeforeWrite } from './screenerSeedPersistence'
 import { pruneScreenerSeedRows } from './marketScreener'
 import { buildScreenerSeedUpsertSql } from './screenerSeedQuality'
 import { materializeScreenerCoreSeeds, screenerCoreSeedUpsertBindings } from './screenerCoreSeedMaterializer'
 
 test('actual D1 pre-write capture retains schema, allocation identity, absent rows and original update state', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT UNIQUE,name TEXT,sector TEXT,market TEXT)').run()
@@ -46,7 +46,7 @@ test('actual D1 pre-write capture retains schema, allocation identity, absent ro
 })
 
 test('real D1: second-batch failure retries idempotently and preserves existing ML-owned columns', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT UNIQUE)').run()

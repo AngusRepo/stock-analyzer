@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { runActive8OofLifecycle } from './controllerResearchWorkflows'
 import { closeEveningChainRootIfComplete } from './eveningChainRootClosure'
 import { l1NoNewEntriesFromFunnelRun, readL1NoNewEntriesDay } from './l1NoNewEntriesDay'
@@ -48,10 +48,7 @@ async function applySql(db: D1Database, sql: string): Promise<void> {
 }
 
 test('no-entry day: recommendation rows veto it, and the evening root closes without an Active-8 child', async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS', 'CORE'],
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'CORE'],
   })
   try {
     const ops = await mf.getD1Database('OPS')

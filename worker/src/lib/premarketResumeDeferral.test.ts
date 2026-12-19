@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { withPaperExecutionScope } from './paperExecutionScope'
 
@@ -20,10 +20,7 @@ async function seedHarness(options: {
   nowMs?: number
   fetchFrozen?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 } = {}) {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("isolated") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
     kvNamespaces: ['KV'],
   })
   const db = await mf.getD1Database('OPS')

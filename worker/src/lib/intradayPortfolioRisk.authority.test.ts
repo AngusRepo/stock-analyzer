@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { checkP9IntradayDrawdown, readP9IntradayHalt } from './intradayPortfolioRisk'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 
 async function main() {
- const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response("ok")}}',d1Databases:['PAPER']})
+ const mf=createLocalBindings({ d1Databases:['PAPER']})
  try {
  const db=await mf.getD1Database('PAPER') as unknown as D1Database
  await db.prepare(fs.readFileSync('domain-migrations/paper/0010_intraday_nav_risk.sql','utf8').replace(/^--.*$/gm,'')).run()

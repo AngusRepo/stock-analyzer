@@ -533,6 +533,33 @@ def test_run_id_idempotency_and_router_validation(monkeypatch):
     assert ok.json()["status"] == "ok"
 
 
+def test_router_never_returns_exception_text(monkeypatch):
+    """CodeQL py/stack-trace-exposure on train-20261219: free-text exception messages stay server-side."""
+    from routers import mops_openapi_archive as mops_router
+    secret = "gs://private-bucket/path token=abc123 Traceback (most recent call last)"
+    fake = {
+        "status": "error",
+        "summary": "twse=error:fetch_failed:TimeoutError tpex=ok",
+        "mops": [
+            {"market": "twse", "status": "error:fetch_failed:TimeoutError", "error": secret},
+            {"market": "tpex", "status": f"error:{secret}", "error": "header_changed"},
+        ],
+        "parquet": {"status": "parquet_error", "error": secret},
+    }
+    monkeypatch.setattr(mops_router, "run_mops_openapi_daily_archive", lambda **kw: fake)
+    app = FastAPI()
+    app.include_router(mops_router.router)
+    resp = TestClient(app).post("/archive/mops-openapi/run", json={
+        "run_id": "mops-openapi-archive-2026-12-16-abcdef12", "run_date": "2026-12-16"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert secret not in resp.text and "private-bucket" not in resp.text and "Traceback" not in resp.text
+    assert body["summary"] == fake["summary"]  # Worker's summary/status checks unchanged
+    assert body["mops"][0] == {"market": "twse", "status": "error:fetch_failed:TimeoutError", "error": "redacted"}
+    assert body["mops"][1]["status"] == "error:redacted" and body["mops"][1]["error"] == "header_changed"
+    assert body["parquet"]["error"] == "redacted"
+
+
 def test_default_http_fetch_disables_redirects_and_kills_m2(monkeypatch):
     import httpx
     from services import mops_openapi_archive as mod

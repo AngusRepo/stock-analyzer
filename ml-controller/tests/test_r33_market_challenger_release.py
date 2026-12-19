@@ -39,9 +39,15 @@ def test_the_aliases_are_the_explicit_allow_list():
     assert market == ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
                       "ExtraTrees_MKT18")
     assert all(roster.R33_CHALLENGER_BASE[a] == (a.split("_")[0], a.split("_")[1].lower()) for a in market)
-    assert roster.R33_VARIANT_CHALLENGER_BASE == {"LightGBM_NOETF": ("LightGBM", "noetf")}
-    assert ALIASES == (*market, "LightGBM_NOETF") and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
-    assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {"LightGBM", "ExtraTrees", "TabM"}
+    assert roster.R33_VARIANT_CHALLENGER_BASE == {
+        "LightGBM_NOETF": ("LightGBM", "noetf"),
+        "LightGBM_NOTECH": ("LightGBM", "notech"),
+        "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
+        "LightGBM_H20": ("LightGBM", "h20"),
+        "MASTER_RESID3": ("MASTER", "resid3"),
+    }
+    assert ALIASES == (*market, *roster.R33_VARIANT_CHALLENGER_BASE) and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
+    assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {"LightGBM", "ExtraTrees", "TabM", "MASTER"}
     assert {roster.R33_CHALLENGER_BASE[a][1] for a in market} == set(MARKET_CONDITIONER_ARM_FEATURE_COUNTS)
     retired = set(roster.R33_RETIRED_CHALLENGER_SLOTS.values())
     assert retired == {"LightGBM_MKT" + arm for arm in ("9", "16", "18")} | {"TabM_MKT" + arm for arm in ("0", "16", "18")}

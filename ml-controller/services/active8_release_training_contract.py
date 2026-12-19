@@ -42,7 +42,7 @@ RELEASE_TRAIN_GROUPS = ("tree", "dlinear", "patchtst")
 # S of challengers only: an empty train_model_groups falls back to the default groups.
 MARKET_CHALLENGER_GROUP = "market_challenger"
 TREE_MODEL_NAMES = ("LightGBM", "XGBoost", "ExtraTrees")
-RELEASE_ARTIFACT_LIFECYCLE_TARGETS = ("GNN", "TabM", "iTransformer", "ALSTM")
+RELEASE_ARTIFACT_LIFECYCLE_TARGETS = ("GNN", "TabM", "iTransformer", "ALSTM", "ModernNCA", "MASTER")
 RELEASE_CONTRACT_SCHEMA_VERSION = "active8-release-training-contract-v2"
 MODEL_CONFIG_ATTESTATION_SCHEMA_VERSION = "model-training-config-attestation-v2"
 TARGET_SEMANTIC = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
@@ -69,6 +69,8 @@ _MODEL_SPECS: dict[str, dict[str, str]] = {
     "PatchTST": {"family": "learned_sequence", "feature_schema": "close_channel_independent_v1", "trainer": "neuralforecast_patchtst"},
     "iTransformer": {"family": "learned_sequence", "feature_schema": "close_cross_stock_panel_v1", "trainer": "neuralforecast_itransformer"},
     "ALSTM": {"family": "learned_sequence", "feature_schema": "alpha360_ohlcv_vwap_window_v1", "trainer": "alstm_alpha360_artifact"},
+    "ModernNCA": {"family": "tabular_neural", "feature_schema": "modernnca_pool_rg_bank_v1", "trainer": "modernnca_tabular_bank_artifact"},
+    "MASTER": {"family": "learned_sequence", "feature_schema": "master_28ch_t20_mkt16_v1", "trainer": "master_28ch_t20_artifact"},
 }
 
 

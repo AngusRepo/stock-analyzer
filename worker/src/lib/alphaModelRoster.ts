@@ -4,10 +4,13 @@ export const TIMEXER_ALPHA_MODELS = LEGACY_ALPHA_MODELS.map(name => name === 'DL
 /** N13: the servable challengers (alpha_model_roster.R33_CHALLENGER_MODELS), an explicit allow-list (Wei 2026-12-06:
  *  LightGBM_MKT9/16, TabM_MKT0/16 retired); a monthly roster selection may admit any of them, after the families in
  *  slot order (R33_SLOT_ORDER). */
-export const R33_CHALLENGER_ALPHA_MODELS = ['LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
-  'TabM_MKT9', 'ExtraTrees_MKT18', 'LightGBM_NOETF']
-/** Families with no slot in the eight-model orders (alpha_model_roster.R33_FAMILY_ADDITIONS, Wei 2026-12-06). */
-export const R33_FAMILY_ADDITION_ALPHA_MODELS = ['ALSTM'] as const
+export const R33_CHALLENGER_ALPHA_MODELS = [
+  'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
+  'TabM_MKT9', 'ExtraTrees_MKT18', 'LightGBM_NOETF',
+  'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
+]
+/** Families with no slot in the eight-model orders (alpha_model_roster.R33_FAMILY_ADDITIONS, Wei 2026-12-06 & Card #713). */
+export const R33_FAMILY_ADDITION_ALPHA_MODELS = ['ALSTM', 'ModernNCA', 'MASTER'] as const
 export const R33_SLOT_ALPHA_MODELS = [...TIMEXER_ALPHA_MODELS, ...R33_FAMILY_ADDITION_ALPHA_MODELS, ...R33_CHALLENGER_ALPHA_MODELS]
 /** An R33 roster: non-empty, no repeats, R33 slot order (TimeXer slots, ALSTM, then challengers), no DLinear, no XGBoost
  *  (retired, Q5); no minimum size (Wei 2026-11-12 Q3). Same rule as alpha_model_roster.validate_r33_roster: the

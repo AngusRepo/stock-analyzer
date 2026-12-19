@@ -70,6 +70,8 @@ ARTIFACT_EXTENSIONS = {
     "PatchTST": "zip",
     "iTransformer": "zip",
     "ALSTM": "pt",
+    "ModernNCA": "pt",
+    "MASTER": "pt",
     "TimesFM": "json",
 }
 # N13: a served market-conditioner challenger keeps its base family's runtime format.
@@ -269,6 +271,16 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
         reason = alstm_metadata_blocker(_artifact_metadata(artifact))
         if reason:
             return f"artifact_alstm_{reason}_invalid"
+    if model_name == "ModernNCA":
+        from services.active8_release_model_profiles import modernnca_metadata_blocker
+        reason = modernnca_metadata_blocker(_artifact_metadata(artifact))
+        if reason:
+            return f"artifact_modernnca_{reason}_invalid"
+    if model_name == "MASTER":
+        from services.active8_release_model_profiles import master_metadata_blocker
+        reason = master_metadata_blocker(_artifact_metadata(artifact))
+        if reason:
+            return f"artifact_master_{reason}_invalid"
     if model_name in _CHALLENGER_BASE:
         if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
             return "artifact_candidate_type_not_canonical_oof_release"

@@ -215,6 +215,8 @@ function normalizeModelName(raw: unknown): string {
     patchtst: 'PatchTST',
     itransformer: 'iTransformer',
     alstm: 'ALSTM',
+    modernnca: 'ModernNCA',
+    master: 'MASTER',
     timesfm: 'TimesFM',
   }
   return aliases[compact] ?? value

@@ -82,7 +82,11 @@ class Release:
         for args in (('init', '-q'), ('config', 'user.email', 't@t'), ('config', 'user.name', 't'),
                      ('config', 'core.autocrlf', 'false')):
             git(self.repo, *args)
-        files = {'ml-controller/services/native_paper_sandbox.py': b'host = 1\n',
+        # The live owner's pipeline list is parsed from the live sandbox source (train-20261219-ng).
+        sandbox_src = ('def native_execution_identity(runner=None):\n'
+                       "    return digest({'pipeline': {name: h(name) for name in ("
+                       + ', '.join(repr(n) for n in PIPELINE) + ',)}})\n').encode()
+        files = {'ml-controller/services/native_paper_sandbox.py': sandbox_src,
                  'ml-controller/routers/intraday.py': b'rescore = 1\n',
                  **{'ml-controller/services/' + name: b'x = 1\n' for name in PIPELINE}}
         self.prior_bundle, self.bundle = b'old bundle', b'new bundle'
@@ -894,3 +898,15 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
         activate(monkeypatch, tmp_path, 'prepare-risk-nested-add', '--out', str(tmp_path / 'bad4'),
                  '--continue-from', str(tmp_path / 'r31-chain.json'), '--step', '2',
                  '--risk-nested-file', str(empty_file))
+
+
+def test_new_grant_proves_the_live_owner_when_the_release_removes_a_pipeline_member(tmp_path, monkeypatch):
+    """train-20261219-ng: #724 deletes pipeline members; the live owner keeps their live bytes."""
+    release = Release(tmp_path, monkeypatch).at('S')
+    (release.repo / 'ml-controller/services/m3.py').unlink()
+    git(release.repo, 'commit', '-qam', 'release removes m3')
+    del release.parts['pipeline']['m3.py']
+    release.owner = 'native-paper-v1:' + digest(release.parts)
+    release.at('S')
+    receipt = release.run()
+    assert receipt['prior_key'] == S_KEY and receipt['live_step'] == 0

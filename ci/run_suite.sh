@@ -55,8 +55,28 @@ case "$suite" in
       --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" >> "$out" || fail "controller-$shard: pytest produced no report"
     # Worker tests that drive controller Python skip in the worker suite (no pip deps there).
-    # Shard 1 runs the ones pytest does not already spawn with its own fixture.
+    # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus standalone
+    # scripts/r33_colab/verify_publish/tests (imports real controller validators) and Cloud SQL offline tests.
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
+    if [ -d ../scripts/r33_colab/verify_publish/tests ]; then
+      mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab/verify_publish/tests -name 'test_*.py' -type f 2>/dev/null | sort || true)
+      if [ "${#r33_colab_tests[@]}" -gt 0 ]; then
+        echo "== controller shard $shard/$shards: ${#r33_colab_tests[@]} r33_colab verify_publish test files"
+        rm -f "$RUNNER_TEMP/junit-r33-colab.xml"
+        (
+          cd ..
+          PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_colab_tests[@]}" -q -p no:cacheprovider \
+            --timeout=300 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml"
+        ) || true
+        if [ -f "$RUNNER_TEMP/junit-r33-colab.xml" ]; then
+          r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml")" \
+            || { fail "controller-$shard: r33_colab pytest produced no report"; r33_ids=""; }
+          [ -n "$r33_ids" ] && printf '%s\n' "$r33_ids" >> "$out" || true
+        else
+          fail "controller-$shard: r33_colab pytest produced no report"
+        fi
+      fi
+    fi
     # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
@@ -116,6 +136,25 @@ case "$suite" in
     PYTHONPATH="$PWD:$(cd .. && pwd):$(cd ../ml-controller && pwd)" python -m pytest "${files[@]}" -q -p no:cacheprovider \
       --timeout=300 --durations=20 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" service >> "$out" || fail "service: pytest produced no report"
+    if [ -f "../scripts/r33_colab/verify_publish/tests/test_artifact_gate.py" ]; then
+      echo "== service: r33_colab torch weights_only contract test"
+      rm -f "$RUNNER_TEMP/junit-r33-torch.xml"
+      (
+        cd ..
+        REQUIRE_TORCH_CONTRACT_TEST=1 PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest \
+          scripts/r33_colab/verify_publish/tests/test_artifact_gate.py \
+          -k test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals \
+          -v -p no:cacheprovider --timeout=120 --continue-on-collection-errors \
+          --junitxml="$RUNNER_TEMP/junit-r33-torch.xml"
+      ) || true
+      if [ -f "$RUNNER_TEMP/junit-r33-torch.xml" ]; then
+        r33_torch_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-torch.xml" service)" \
+          || { fail "service: r33_colab torch contract pytest produced no report"; r33_torch_ids=""; }
+        [ -n "$r33_torch_ids" ] && printf '%s\n' "$r33_torch_ids" >> "$out" || true
+      else
+        fail "service: r33_colab torch contract pytest produced no report"
+      fi
+    fi
     ;;
   shioaji)
     # shioaji-proxy (shioaji==1.7.7) and shioaji-research (shioaji==1.8.0) pin different SDK versions;
@@ -137,8 +176,63 @@ case "$suite" in
       fi
     done
     ;;
+  r33_colab)
+    # R33 Colab runner/shim/env offline unit & fixture tests (board#777).
+    # Shares ml-controller's pip cache without worker/frontend npm builds; skips (with explicit reasons)
+    # are surfaced via `-rs` so missing runner-only binaries like `colab` CLI are never silently ignored.
+    if [ ! -d scripts/r33_colab ]; then
+      echo "== r33_colab: scripts/r33_colab absent on this commit; 0 files"
+      exit 0
+    fi
+    mapfile -t r33_files < <(find scripts/r33_colab -type f -name 'test_*.py' | sort)
+    if [ "${#r33_files[@]}" -eq 0 ]; then
+      echo "== r33_colab: 0 test files found"
+      exit 0
+    fi
+    pins=()
+    [ -f ml-controller/constraints.txt ] && pins=(-c ml-controller/constraints.txt)
+    python -m pip install -q -r ml-controller/requirements.txt "${pins[@]}" \
+      pytest==9.0.3 pytest-timeout==2.4.0 pytest-xdist==3.8.0 \
+      || { fail "r33_colab: dependency install"; exit 0; }
+    echo "== r33_colab tests: ${#r33_files[@]} files"
+    r33_rc=0
+    PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_files[@]}" \
+      -q -rs -p no:cacheprovider --timeout=120 -n logical --dist worksteal --durations=20 \
+      --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml" || r33_rc=$?
+    r33_ids="$RUNNER_TEMP/r33-colab-failures.txt"
+    if ! python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml" r33_colab > "$r33_ids"; then
+      fail "r33_colab: pytest produced no report"
+    else
+      cat "$r33_ids" >> "$out"
+      if [ "$r33_rc" -eq 5 ]; then
+        fail "r33_colab: pytest collected no tests"
+      elif [ "$r33_rc" -ne 0 ] && ! grep -q '[^[:space:]]' "$r33_ids"; then
+        fail "r33_colab: pytest exited $r33_rc without failure ids"
+      fi
+    fi
+    ;;
   hygiene)
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"
+    hygiene_py="$(command -v python || command -v python3)" || { fail "hygiene: python not found"; exit 0; }
+    "$hygiene_py" "$tools/test_check_repo_hygiene.py" || fail "hygiene: repo hygiene unit tests"
+    # Diff-only hygiene check relative to merge-base(HYGIENE_BASE_SHA, HEAD) so existing open PRs
+    # never fail on untouched historical files; stdout emits only stable IDs (summary goes to stderr).
+    if [ "${HYGIENE_REQUIRE_DIFF:-}" = "1" ] && [ -z "${HYGIENE_BASE_SHA:-}" ]; then
+      fail "hygiene: missing base sha"
+      exit 0
+    fi
+    if [ -n "${HYGIENE_BASE_SHA:-}" ] && [ "$HYGIENE_BASE_SHA" != "$(git rev-parse HEAD)" ]; then
+      git rev-parse --verify --quiet "${HYGIENE_BASE_SHA}^{commit}" >/dev/null \
+        || git fetch --no-tags --filter=blob:none origin "$HYGIENE_BASE_SHA" \
+        || { fail "hygiene: fetch base commit for diff check"; exit 0; }
+      merge_base="$(git merge-base "$HYGIENE_BASE_SHA" HEAD)" \
+        || { fail "hygiene: merge-base for diff check"; exit 0; }
+      echo "hygiene diff: base=$HYGIENE_BASE_SHA merge_base=$merge_base --base-ref" >&2
+      "$hygiene_py" "$tools/check_repo_hygiene.py" "$PWD" --base-ref "$merge_base" > "$RUNNER_TEMP/repo-hygiene.txt" || {
+        cat "$RUNNER_TEMP/repo-hygiene.txt"
+        sed 's/^/hygiene: /' "$RUNNER_TEMP/repo-hygiene.txt" >> "$out"
+      }
+    fi
     ;;
   *) echo "unknown suite $suite" >&2; exit 2 ;;
 esac

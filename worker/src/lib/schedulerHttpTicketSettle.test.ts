@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import {
   admitSchedulerExecutionTicket,
   schedulerDeliveryIdentity,
@@ -15,7 +15,7 @@ import {
 const migration = fs.readFileSync('domain-migrations/ops/0011_scheduler_execution_tickets.sql', 'utf8')
 
 async function withDb(run: (db: D1Database) => Promise<void>): Promise<void> {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
     const db = await mf.getD1Database('OPS') as unknown as D1Database
     for (const statement of migration.replace(/^--.*$/gm, '').split(';').map((sql) => sql.trim()).filter(Boolean)) {

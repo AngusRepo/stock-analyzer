@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import {
   admitSchedulerChildTicket,
   admitSchedulerExecutionTicket,
@@ -19,10 +19,7 @@ function schedulerIdentity(jobId: string, scheduledAt: string) {
 }
 
 async function main(): Promise<void> {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
   })
   try {
     const db = await mf.getD1Database('OPS')

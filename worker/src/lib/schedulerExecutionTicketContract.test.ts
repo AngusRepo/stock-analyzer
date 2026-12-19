@@ -21,10 +21,15 @@ assert(manifest.jobs.some(job => job.id === 'active8-oof-daily' && job.task === 
 const retryEnabled = manifest.jobs.filter((job) => Number(job.retryConfig?.retryCount ?? 0) > 0)
 assert.deepEqual(
   retryEnabled.map((job) => job.id).sort(),
-  ['evening-chain', 'external-evidence', 'market-close-refresh', 'postclose-research-dispatch', 'retention-archive-only', 'weekly-cleanup'],
+  ['evening-chain', 'external-evidence', 'market-close-refresh', 'mops-openapi-archive', 'postclose-research-dispatch', 'retention-archive-only', 'weekly-cleanup'],
 )
 for (const job of retryEnabled) {
-  assert.equal(job.attemptDeadline, ['retention-archive-only','market-close-refresh','evening-chain','postclose-research-dispatch'].includes(job.id) ? '300s' : '60s')
+  const expectedDeadline = job.id === 'mops-openapi-archive'
+    ? '120s'
+    : ['retention-archive-only','market-close-refresh','evening-chain','postclose-research-dispatch'].includes(job.id)
+      ? '300s'
+      : '60s'
+  assert.equal(job.attemptDeadline, expectedDeadline)
   assert.equal(job.retryConfig?.retryCount, 2)
   assert.equal(job.retryConfig?.maxRetryDuration, '900s')
 }

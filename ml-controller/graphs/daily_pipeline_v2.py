@@ -1061,16 +1061,25 @@ async def node_build_payloads(state: PipelineStateV2) -> dict:
             frozen_sources=sources,
             verified_sources=view,
         )
+    from services.daily_capture_sources import filter_serving_stocks_by_chip_reconcile
+    serving_active_stocks, chip_reconcile_excluded = filter_serving_stocks_by_chip_reconcile(
+        state['active_stocks'], sources
+    )
+    if chip_reconcile_excluded:
+        logger.warning(
+            "[Pipeline V2] node_build_payloads excluded %d stock(s) from L3 serving via chip_reconcile: %s",
+            len(chip_reconcile_excluded), ",".join(chip_reconcile_excluded),
+        )
     from services.pipeline_slate_artifacts import shared_payload_pool, put_payloads
     # When the captured universe is exactly the formal slate, one build serves both:
     # the pool keeps only raw fields and is just the delta base, so loaded rows are unchanged.
     same_universe = [(s['id'], s['symbol']) for s in sources['stocks']] == [
-        (s['id'], s['symbol']) for s in state['active_stocks']]
+        (s['id'], s['symbol']) for s in serving_active_stocks]
     formal_rows = []
 
     def formal_slate():
         if not formal_rows:
-            formal_rows.append([dict(vars(p)) for p in build_slate(state['active_stocks'])])
+            formal_rows.append([dict(vars(p)) for p in build_slate(serving_active_stocks)])
         return formal_rows[0]
 
     # This union supplies RAW fields only. Its stock_meta/runtime_options are
@@ -1089,7 +1098,7 @@ async def node_build_payloads(state: PipelineStateV2) -> dict:
             build or (lambda: [dict(vars(p)) for p in build_slate(stocks)]),
             store=lambda rows, target_scope: put_payloads(rows, target_scope, shared_ref, shared))
 
-    formal_reference = save_slate(state['active_stocks'], formal_slate if same_universe else None)
+    formal_reference = save_slate(serving_active_stocks, formal_slate if same_universe else None)
     logger.info("[Pipeline V2] node_build_payloads formal slate saved seconds=%.1f", time.monotonic() - started)
     result = {"payload_source_observations": sources,
               "timexer_feature_source": capture_source, 'pipeline_slate_scope': scope,

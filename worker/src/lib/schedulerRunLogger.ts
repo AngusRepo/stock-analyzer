@@ -77,6 +77,7 @@ const TASK_NAMES: Record<string, string> = {
   'regime-compute': 'HMM Regime',
   'verify-v2': 'Verify (V2 LangGraph)',
   'twse-holiday-sync': 'TWSE Holiday Sync',
+  'mops-openapi-archive': 'MOPS OpenAPI Daily Archive',
   'audit-json-retention': 'Audit JSON Retention',
   'retention-archive-only': 'Retention Archive Only',
   'retention-hot-window-drain': 'Retention Hot Window Drain Preflight',

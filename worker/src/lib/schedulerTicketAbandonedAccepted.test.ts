@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
 import {
   admitSchedulerExecutionTicket,
@@ -20,7 +20,7 @@ const identity = (scheduledAt: string) => schedulerDeliveryIdentity(new Headers(
 }))
 
 async function withDb(run: (db: D1Database) => Promise<void>): Promise<void> {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
     const db = await mf.getD1Database('OPS')
     for (const statement of migration.replace(/^--.*$/gm, '').split(';').map((sql) => sql.trim()).filter(Boolean)) {

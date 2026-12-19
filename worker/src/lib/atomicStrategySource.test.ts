@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { RestEvidenceArtifactWriter } from '../node-runner/cloudflareRestBindings'
 import { buildLayer1WithAtomicSource, sealAtomicPostOverlaySource, buildAtomicStrategyShadow } from './atomicStrategyShadow'
@@ -40,8 +40,7 @@ async function originalWeightSource(strategies: StrategySpec[]) {
 }
 
 test('actual REST writer -> local D1/R2 canonical source -> full-universe Atomic replay, direct and chunked', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }',
-    d1Databases: ['NAV'], r2Buckets: ['EVIDENCE'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'], r2Buckets: ['EVIDENCE'] })
   const oldFetch = globalThis.fetch
   try {
     const db = await mf.getD1Database('NAV')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { persistSelectionEvidenceV4 } from './selectionReferenceEvidence'
 import { STRATEGY_FORMAL_LABELER_VERSION } from './strategySpec'
 import { MATRIX_RUN_SUMMARY_VERSION } from './strategyLabelMatrixRunSummary'
@@ -81,10 +81,7 @@ const input: Parameters<typeof persistSelectionEvidenceV4>[1] = {
 }
 
 async function main(): Promise<void> {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['LEARNING', 'IDENTITY'],
+  const mf = createLocalBindings({ d1Databases: ['LEARNING', 'IDENTITY'],
   })
   try {
     const learning = await mf.getD1Database('LEARNING')

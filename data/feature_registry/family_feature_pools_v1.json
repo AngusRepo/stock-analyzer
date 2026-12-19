@@ -1,0 +1,916 @@
+{
+  "schema_version": "family-feature-pools-contract-v1",
+  "purpose": "R33 family feature pools, Rank-Gauss passthrough, market-block ordering, and D0 (board#717, output/r33-decouple-20261215/D0_DECISION.md) configuration contract. Bound to producer SHA in repo JSON (never KV) to preserve OOF lineage.",
+  "base_feature_semantic": "formal131-without-unverified-daily-owners-v1",
+  "base_feature_count": 131,
+  "base_feature_names_sha256": "be4a3323547897819a5d001737966f5701a7556bb3d284660e744ed2cbc26abd",
+  "transform_order": [
+    "label_horizon:20 or label_resid3 (optional; requires FEATURES131 before pool narrowing)",
+    "market_block:mkt16 (optional; calls market_conditioner.apply_block on FEATURES131)",
+    "feature_pool:<name> (selects pool columns; preserves attached market block columns when present)",
+    "daily_rank_gauss (within-day Rank-Gauss; passthrough market columns and daily constant columns)"
+  ],
+  "d0_decision": {
+    "source": "board#717 D0 (output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19; P4 reported on S1); evidence: board#716 R0 CR APPROVE 2026-12-18, Wei 2026-12-17 AQ-1 & 2026-12-19 AQ Q1/Q2",
+    "legacy_variant_slots_retired": false,
+    "p2_market_block": {
+      "LightGBM_NOTECH": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.120769,
+        "none_mean_ic": 0.126135,
+        "d_ic_mean_none_minus_mkt16": 0.005366,
+        "d_ic_hac90_lower": -0.040362
+      },
+      "LightGBM_CHIPFUND": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.122253,
+        "none_mean_ic": 0.110979,
+        "d_ic_mean_none_minus_mkt16": -0.011274,
+        "d_ic_hac90_lower": -0.044903
+      },
+      "LightGBM_H20": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.062625,
+        "none_mean_ic": 0.053488,
+        "d_ic_mean_none_minus_mkt16": -0.009137,
+        "d_ic_hac90_lower": -0.024561
+      },
+      "ModernNCA": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.151598,
+        "none_mean_ic": 0.117467,
+        "d_ic_mean_none_minus_mkt16": -0.034131,
+        "d_ic_hac90_lower": -0.072583
+      },
+      "MASTER_MKT16_5D": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.117268,
+        "none_mean_ic": 0.101023,
+        "d_ic_mean_none_minus_mkt16": -0.016245,
+        "d_ic_hac90_lower": -0.05127
+      },
+      "MASTER_MKT16_RESID3": {
+        "use_mkt16": true,
+        "mkt16_mean_ic": 0.113168,
+        "none_mean_ic": 0.120579,
+        "d_ic_mean_none_minus_mkt16": 0.007411,
+        "d_ic_hac90_lower": -0.009423
+      }
+    },
+    "p3_rg_by_family_pool": {
+      "LightGBM:all131": {
+        "use_rg": true,
+        "rg_mean_ic": 0.106736,
+        "raw_mean_ic": 0.088184,
+        "d_ic_mean_rg_minus_raw": 0.018553,
+        "d_ic_hac90_lower": 0.008979,
+        "report_only": false
+      },
+      "LightGBM:notech38": {
+        "use_rg": false,
+        "rg_mean_ic": 0.120769,
+        "raw_mean_ic": 0.110044,
+        "d_ic_mean_rg_minus_raw": 0.010725,
+        "d_ic_hac90_lower": -0.001476,
+        "report_only": false
+      },
+      "LightGBM:chipfund21": {
+        "use_rg": true,
+        "rg_mean_ic": 0.122253,
+        "raw_mean_ic": 0.099865,
+        "d_ic_mean_rg_minus_raw": 0.022387,
+        "d_ic_hac90_lower": 0.012532,
+        "report_only": false
+      },
+      "ExtraTrees:all131": {
+        "use_rg": true,
+        "rg_mean_ic": 0.14012,
+        "raw_mean_ic": 0.123356,
+        "d_ic_mean_rg_minus_raw": 0.016764,
+        "d_ic_hac90_lower": 0.004773,
+        "report_only": false
+      },
+      "ExtraTrees:notech38": {
+        "use_rg": false,
+        "rg_mean_ic": 0.155884,
+        "raw_mean_ic": 0.141815,
+        "d_ic_mean_rg_minus_raw": 0.014069,
+        "d_ic_hac90_lower": -0.000734,
+        "report_only": false
+      },
+      "ExtraTrees:chipfund21": {
+        "use_rg": true,
+        "rg_mean_ic": 0.117918,
+        "raw_mean_ic": 0.09608,
+        "d_ic_mean_rg_minus_raw": 0.021838,
+        "d_ic_hac90_lower": 0.005856,
+        "report_only": false
+      },
+      "TabM:all131": {
+        "use_rg": false,
+        "rg_mean_ic": 0.08105,
+        "raw_mean_ic": 0.072193,
+        "d_ic_mean_rg_minus_raw": 0.008858,
+        "d_ic_hac90_lower": -0.004907,
+        "report_only": false
+      },
+      "TabM:notech38": {
+        "use_rg": false,
+        "rg_mean_ic": 0.070269,
+        "raw_mean_ic": 0.068849,
+        "d_ic_mean_rg_minus_raw": 0.001419,
+        "d_ic_hac90_lower": -0.012414,
+        "report_only": false
+      },
+      "TabM:chipfund21": {
+        "use_rg": false,
+        "rg_mean_ic": 0.085202,
+        "raw_mean_ic": 0.076854,
+        "d_ic_mean_rg_minus_raw": 0.008348,
+        "d_ic_hac90_lower": -0.010258,
+        "report_only": false
+      },
+      "LightGBM_H20:all131": {
+        "use_rg": false,
+        "rg_mean_ic": 0.062625,
+        "raw_mean_ic": 0.075856,
+        "d_ic_mean_rg_minus_raw": -0.013232,
+        "d_ic_hac90_lower": -0.035251,
+        "report_only": false
+      },
+      "ModernNCA:chipfund21": {
+        "use_rg": true,
+        "rg_mean_ic": 0.151598,
+        "raw_mean_ic": 0.131193,
+        "d_ic_mean_rg_minus_raw": 0.020406,
+        "d_ic_hac90_lower": 0.005663,
+        "report_only": true
+      }
+    },
+    "p4_nn_seed_stability_s1": {
+      "ModernNCA_CHIPFUNDM": {
+        "median_pair_rho": 0.81508,
+        "min_pair_rho": 0.793231,
+        "passes_080_report_only": true
+      },
+      "MASTER_MKT16_5D": {
+        "median_pair_rho": 0.773022,
+        "min_pair_rho": 0.75607,
+        "passes_080_report_only": false
+      },
+      "MASTER_MKT16_RESID3": {
+        "median_pair_rho": 0.748719,
+        "min_pair_rho": 0.739513,
+        "passes_080_report_only": false
+      }
+    },
+    "selection_mode_owner": "ml-controller/services/r33_roster_selection.py:SELECTION_MODE (single owner; omitted here per SPEC §3.3 & §3.5)"
+  },
+  "market": {
+    "with_market": {
+      "base_columns": [
+        "us_sentiment_score",
+        "advance_ratio"
+      ],
+      "block_arm": "mkt16",
+      "added_columns": [
+        "market_return_1d",
+        "market_return_5d",
+        "market_bias_20d",
+        "us_vix",
+        "us_sox_return",
+        "us_gspc_return",
+        "us_dxy_return",
+        "limit_down_count",
+        "limit_down_pct",
+        "adl_value",
+        "adl_trend_numeric",
+        "bull_alignment_pct",
+        "foreign_net_5d_market",
+        "foreign_consecutive_sell"
+      ],
+      "total_market_columns": 16
+    },
+    "without_market": {
+      "base_columns": [],
+      "block_arm": null,
+      "added_columns": [],
+      "total_market_columns": 0
+    }
+  },
+  "rg_passthrough": {
+    "columns": [
+      "us_sentiment_score",
+      "advance_ratio",
+      "market_return_1d",
+      "market_return_5d",
+      "market_bias_20d",
+      "us_vix",
+      "us_sox_return",
+      "us_gspc_return",
+      "us_dxy_return",
+      "limit_down_count",
+      "limit_down_pct",
+      "adl_value",
+      "adl_trend_numeric",
+      "bull_alignment_pct",
+      "foreign_net_5d_market",
+      "foreign_consecutive_sell"
+    ],
+    "columns_sha256": "84f07e6274b660cc9d71187db6ee052b46dc1600abb03bf0b9cd9dcef172749f",
+    "dynamic_rule": "Any non-passthrough column with daily finite distinct count <= 1 passes through unchanged on finite entries and increments receipt.constant_day_cells; daily finite count < 5 outputs 0.0."
+  },
+  "groups": {
+    "chip": {
+      "count": 12,
+      "columns": [
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "l1_dealerNet5d",
+        "l1_foreignTrustNet5d",
+        "margin_balance",
+        "margin_change_5d_ts",
+        "foreign_5d",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "institutional_net",
+        "margin_ratio",
+        "short_squeeze_proxy"
+      ]
+    },
+    "fund_val": {
+      "count": 9,
+      "columns": [
+        "l1_eps",
+        "l1_monthlyRevenueMoM",
+        "l1_monthlyRevenueYoY",
+        "l1_revenueGrowthYoY",
+        "l1_roe",
+        "val_bp",
+        "val_dp",
+        "val_ep",
+        "val_sp"
+      ]
+    },
+    "size_liq_vol": {
+      "count": 17,
+      "columns": [
+        "liq_amihud_21d",
+        "size_log_mktcap",
+        "vol_chg_turnover_1y",
+        "vol_cv_volprice_20d",
+        "vol_money_flow_5d",
+        "vol_share_turnover_21d",
+        "vol_signal_5d",
+        "vola_cv_90d",
+        "vola_min_130d",
+        "vola_realized_12m",
+        "vola_realized_1m",
+        "VSTD_10",
+        "VSTD_20",
+        "BETA_60",
+        "vol_ratio_20d",
+        "volatility_5d",
+        "volatility_20d"
+      ]
+    },
+    "master_pv": {
+      "count": 16,
+      "columns": [
+        "l1_return20d",
+        "liq_amihud_21d",
+        "tech_volume_ratio_5",
+        "vol_share_turnover_21d",
+        "KMID",
+        "vwap_bias",
+        "KLEN",
+        "KLOW",
+        "vol_ratio_20d",
+        "KUP",
+        "ma10_bias",
+        "return_3d",
+        "volatility_5d",
+        "volatility_20d",
+        "ma60_bias",
+        "return_5d"
+      ]
+    }
+  },
+  "pools": {
+    "all131": {
+      "feature_count": 131,
+      "stock_feature_count": 129,
+      "groups": [
+        "all_features131"
+      ],
+      "columns": [
+        "l1_bbBandwidthPct",
+        "l1_bestFvgStrength",
+        "l1_bestOrderBlockStrength",
+        "l1_bosBullish",
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "l1_closeAboveMa60Pct",
+        "l1_dealerNet5d",
+        "l1_diTrend",
+        "l1_displacementPct",
+        "l1_eps",
+        "l1_foreignTrustNet5d",
+        "l1_macdHist",
+        "l1_monthlyRevenueMoM",
+        "l1_monthlyRevenueYoY",
+        "l1_return20d",
+        "l1_revenueGrowthYoY",
+        "l1_roe",
+        "l1_smcBullishScore",
+        "l1_smcNetScore",
+        "l1_squeezeMomentum",
+        "l1_squeezeRelease",
+        "l1_volumeExpansion20",
+        "l1_volumeMomentumDivergence132710",
+        "liq_amihud_21d",
+        "mom_12m_1m",
+        "mom_9m",
+        "mom_close_to_52w_high",
+        "mom_hl52",
+        "mom_ma50_200_ratio",
+        "mom_macd_trend_10",
+        "mom_reversal_1m",
+        "mom_reversal_6m",
+        "mom_rsi_14",
+        "mom_vol_adj_12m",
+        "size_log_mktcap",
+        "tech_adx_14",
+        "tech_atr_14",
+        "tech_bbands_pctb_20",
+        "tech_bbi",
+        "tech_bias_20",
+        "tech_bullish_streak_5",
+        "tech_cmo_14",
+        "tech_dma_10_50",
+        "tech_donchian_pos_20",
+        "tech_ema_12_pos",
+        "tech_emv_14",
+        "tech_gap_down",
+        "tech_gap_up",
+        "tech_granville_score",
+        "tech_kd9_k",
+        "tech_kdj_j_9",
+        "tech_keltner_pos_20",
+        "tech_limit_up_streak_10",
+        "tech_locked_open_up_10",
+        "tech_ma_convergence",
+        "tech_mfi_14",
+        "tech_mtm_10",
+        "tech_obv",
+        "tech_psy_12",
+        "tech_roc_10",
+        "tech_sar",
+        "tech_slow_kd_14",
+        "tech_sma_20_pos",
+        "tech_tower_3",
+        "tech_trix_12",
+        "tech_volume_ratio_5",
+        "tech_vr_26",
+        "tech_williams_r_14",
+        "tech_wma_10_pos",
+        "val_bp",
+        "val_dp",
+        "val_ep",
+        "val_sp",
+        "vol_chg_turnover_1y",
+        "vol_cv_volprice_20d",
+        "vol_money_flow_5d",
+        "vol_share_turnover_21d",
+        "vol_signal_5d",
+        "vola_cv_90d",
+        "vola_min_130d",
+        "vola_realized_12m",
+        "vola_realized_1m",
+        "margin_balance",
+        "VSTD_10",
+        "linear_factor",
+        "CNTP_20",
+        "RSQR_20",
+        "VSTD_20",
+        "margin_change_5d_ts",
+        "CNTD_20",
+        "RESI_5",
+        "foreign_5d",
+        "BETA_60",
+        "KMID",
+        "rsi5_dulling",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "institutional_net",
+        "RESI_20",
+        "RESI_10",
+        "RSQR_60",
+        "vwap_bias",
+        "IMXD_20",
+        "RESI_60",
+        "KLEN",
+        "IMIN_20",
+        "KSFT",
+        "RSQR_10",
+        "KLOW",
+        "vol_ratio_20d",
+        "KUP",
+        "KUP2",
+        "CNTP_5",
+        "CORR_10",
+        "ma10_bias",
+        "CNTD_5",
+        "return_3d",
+        "volatility_5d",
+        "CNTN_20",
+        "CORD_10",
+        "margin_ratio",
+        "short_squeeze_proxy",
+        "volatility_20d",
+        "CNTN_5",
+        "ma60_bias",
+        "return_5d",
+        "KLOW2",
+        "us_sentiment_score",
+        "advance_ratio",
+        "KSFT2"
+      ],
+      "stock_columns": [
+        "l1_bbBandwidthPct",
+        "l1_bestFvgStrength",
+        "l1_bestOrderBlockStrength",
+        "l1_bosBullish",
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "l1_closeAboveMa60Pct",
+        "l1_dealerNet5d",
+        "l1_diTrend",
+        "l1_displacementPct",
+        "l1_eps",
+        "l1_foreignTrustNet5d",
+        "l1_macdHist",
+        "l1_monthlyRevenueMoM",
+        "l1_monthlyRevenueYoY",
+        "l1_return20d",
+        "l1_revenueGrowthYoY",
+        "l1_roe",
+        "l1_smcBullishScore",
+        "l1_smcNetScore",
+        "l1_squeezeMomentum",
+        "l1_squeezeRelease",
+        "l1_volumeExpansion20",
+        "l1_volumeMomentumDivergence132710",
+        "liq_amihud_21d",
+        "mom_12m_1m",
+        "mom_9m",
+        "mom_close_to_52w_high",
+        "mom_hl52",
+        "mom_ma50_200_ratio",
+        "mom_macd_trend_10",
+        "mom_reversal_1m",
+        "mom_reversal_6m",
+        "mom_rsi_14",
+        "mom_vol_adj_12m",
+        "size_log_mktcap",
+        "tech_adx_14",
+        "tech_atr_14",
+        "tech_bbands_pctb_20",
+        "tech_bbi",
+        "tech_bias_20",
+        "tech_bullish_streak_5",
+        "tech_cmo_14",
+        "tech_dma_10_50",
+        "tech_donchian_pos_20",
+        "tech_ema_12_pos",
+        "tech_emv_14",
+        "tech_gap_down",
+        "tech_gap_up",
+        "tech_granville_score",
+        "tech_kd9_k",
+        "tech_kdj_j_9",
+        "tech_keltner_pos_20",
+        "tech_limit_up_streak_10",
+        "tech_locked_open_up_10",
+        "tech_ma_convergence",
+        "tech_mfi_14",
+        "tech_mtm_10",
+        "tech_obv",
+        "tech_psy_12",
+        "tech_roc_10",
+        "tech_sar",
+        "tech_slow_kd_14",
+        "tech_sma_20_pos",
+        "tech_tower_3",
+        "tech_trix_12",
+        "tech_volume_ratio_5",
+        "tech_vr_26",
+        "tech_williams_r_14",
+        "tech_wma_10_pos",
+        "val_bp",
+        "val_dp",
+        "val_ep",
+        "val_sp",
+        "vol_chg_turnover_1y",
+        "vol_cv_volprice_20d",
+        "vol_money_flow_5d",
+        "vol_share_turnover_21d",
+        "vol_signal_5d",
+        "vola_cv_90d",
+        "vola_min_130d",
+        "vola_realized_12m",
+        "vola_realized_1m",
+        "margin_balance",
+        "VSTD_10",
+        "linear_factor",
+        "CNTP_20",
+        "RSQR_20",
+        "VSTD_20",
+        "margin_change_5d_ts",
+        "CNTD_20",
+        "RESI_5",
+        "foreign_5d",
+        "BETA_60",
+        "KMID",
+        "rsi5_dulling",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "institutional_net",
+        "RESI_20",
+        "RESI_10",
+        "RSQR_60",
+        "vwap_bias",
+        "IMXD_20",
+        "RESI_60",
+        "KLEN",
+        "IMIN_20",
+        "KSFT",
+        "RSQR_10",
+        "KLOW",
+        "vol_ratio_20d",
+        "KUP",
+        "KUP2",
+        "CNTP_5",
+        "CORR_10",
+        "ma10_bias",
+        "CNTD_5",
+        "return_3d",
+        "volatility_5d",
+        "CNTN_20",
+        "CORD_10",
+        "margin_ratio",
+        "short_squeeze_proxy",
+        "volatility_20d",
+        "CNTN_5",
+        "ma60_bias",
+        "return_5d",
+        "KLOW2",
+        "KSFT2"
+      ],
+      "sha256": "be4a3323547897819a5d001737966f5701a7556bb3d284660e744ed2cbc26abd",
+      "stock_sha256": "85a7c7b0930a37e04aaf3e2885d567b06dfe535b5028e6e72cc75e38ae14c494"
+    },
+    "notech38": {
+      "feature_count": 38,
+      "groups": [
+        "chip",
+        "fund_val",
+        "size_liq_vol"
+      ],
+      "columns": [
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "l1_dealerNet5d",
+        "l1_eps",
+        "l1_foreignTrustNet5d",
+        "l1_monthlyRevenueMoM",
+        "l1_monthlyRevenueYoY",
+        "l1_revenueGrowthYoY",
+        "l1_roe",
+        "liq_amihud_21d",
+        "size_log_mktcap",
+        "val_bp",
+        "val_dp",
+        "val_ep",
+        "val_sp",
+        "vol_chg_turnover_1y",
+        "vol_cv_volprice_20d",
+        "vol_money_flow_5d",
+        "vol_share_turnover_21d",
+        "vol_signal_5d",
+        "vola_cv_90d",
+        "vola_min_130d",
+        "vola_realized_12m",
+        "vola_realized_1m",
+        "margin_balance",
+        "VSTD_10",
+        "VSTD_20",
+        "margin_change_5d_ts",
+        "foreign_5d",
+        "BETA_60",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "institutional_net",
+        "vol_ratio_20d",
+        "volatility_5d",
+        "margin_ratio",
+        "short_squeeze_proxy",
+        "volatility_20d"
+      ],
+      "sha256": "a07df273051ed0c2f8e8cdcfe8f97edcf3d369866cb3a9f5404145cdc3c79207"
+    },
+    "chipfund21": {
+      "feature_count": 21,
+      "groups": [
+        "chip",
+        "fund_val"
+      ],
+      "columns": [
+        "l1_brokerConcentration",
+        "l1_brokerNetAmount5d",
+        "l1_dealerNet5d",
+        "l1_eps",
+        "l1_foreignTrustNet5d",
+        "l1_monthlyRevenueMoM",
+        "l1_monthlyRevenueYoY",
+        "l1_revenueGrowthYoY",
+        "l1_roe",
+        "val_bp",
+        "val_dp",
+        "val_ep",
+        "val_sp",
+        "margin_balance",
+        "margin_change_5d_ts",
+        "foreign_5d",
+        "dealer_ratio_5d",
+        "chip_5d",
+        "institutional_net",
+        "margin_ratio",
+        "short_squeeze_proxy"
+      ],
+      "sha256": "be7000146e130c67d046b6f88318d4e88f7e658ace44c327c35d2e85f5bc166a"
+    }
+  },
+  "family_candidates": {
+    "LightGBM": {
+      "incumbent": {
+        "alias": "LightGBM",
+        "pool": "all131",
+        "market": "incumbent_mkt2",
+        "use_rg": false,
+        "label_transform": null,
+        "include_market": true
+      },
+      "mode_b_new_variants": [
+        {
+          "alias": "LightGBM_NOTECH",
+          "pool": "notech38",
+          "market": "mkt16",
+          "use_rg": true,
+          "label_transform": null,
+          "transforms": [
+            "market_block:mkt16",
+            "feature_pool:notech38",
+            "daily_rank_gauss"
+          ],
+          "p3_r0_use_rg": false,
+          "spec_ref": "SPEC §3.5",
+          "include_market": true,
+          "r0_alias": "LightGBM_NOTECHM_RG"
+        },
+        {
+          "alias": "LightGBM_CHIPFUND",
+          "pool": "chipfund21",
+          "market": "mkt16",
+          "use_rg": true,
+          "label_transform": null,
+          "transforms": [
+            "market_block:mkt16",
+            "feature_pool:chipfund21",
+            "daily_rank_gauss"
+          ],
+          "p3_r0_use_rg": true,
+          "spec_ref": "SPEC §3.5",
+          "include_market": true,
+          "r0_alias": "LightGBM_CHIPFUNDM_RG"
+        }
+      ],
+      "mode_c_pools": [
+        "all131",
+        "notech38",
+        "chipfund21"
+      ],
+      "mode_c_markets": [
+        "mkt16",
+        "none"
+      ]
+    },
+    "LightGBM_H20": {
+      "family_group": "LightGBM_H20",
+      "aq_b_note": "Grouped by architecture + horizon (AQ-B): 20d target forms its own family separate from 5d LightGBM.",
+      "mode_b_new_variants": [
+        {
+          "alias": "LightGBM_H20",
+          "pool": "all131",
+          "market": "mkt16",
+          "use_rg": true,
+          "label_transform": "label_horizon:20",
+          "transforms": [
+            "label_horizon:20",
+            "market_block:mkt16",
+            "feature_pool:all131",
+            "daily_rank_gauss"
+          ],
+          "p3_r0_use_rg": false,
+          "spec_ref": "SPEC §3.5",
+          "include_market": true,
+          "r0_alias": "LightGBM_H20M_RG"
+        }
+      ]
+    },
+    "ExtraTrees": {
+      "incumbent": {
+        "alias": "ExtraTrees",
+        "pool": "all131",
+        "market": "incumbent_mkt2",
+        "use_rg": false,
+        "label_transform": null,
+        "include_market": true
+      },
+      "mode_b_new_variants": [],
+      "mode_c_pools": [
+        "all131",
+        "notech38",
+        "chipfund21"
+      ],
+      "mode_c_markets": [
+        "mkt16",
+        "none"
+      ]
+    },
+    "TabM": {
+      "incumbent": {
+        "alias": "TabM",
+        "pool": "all131",
+        "market": "incumbent_mkt2",
+        "use_rg": false,
+        "label_transform": null,
+        "include_market": true
+      },
+      "mode_b_new_variants": [],
+      "mode_c_pools": [
+        "all131",
+        "notech38",
+        "chipfund21"
+      ],
+      "mode_c_markets": [
+        "mkt16",
+        "none"
+      ]
+    },
+    "ModernNCA": {
+      "incumbent": {
+        "alias": "ModernNCA",
+        "pool": "chipfund21",
+        "market": "mkt16",
+        "use_rg": true,
+        "label_transform": null,
+        "transforms": [
+          "market_block:mkt16",
+          "feature_pool:chipfund21",
+          "daily_rank_gauss"
+        ],
+        "p3_r0_use_rg": true,
+        "include_market": true,
+        "r0_alias": "ModernNCA_CHIPFUNDM"
+      },
+      "mode_c_pools": [
+        "all131",
+        "notech38",
+        "chipfund21"
+      ],
+      "mode_c_markets": [
+        "mkt16",
+        "none"
+      ]
+    },
+    "MASTER": {
+      "channels": {
+        "count": 28,
+        "groups": [
+          "chip",
+          "master_pv"
+        ],
+        "columns": [
+          "institutional_net",
+          "foreign_5d",
+          "l1_foreignTrustNet5d",
+          "l1_dealerNet5d",
+          "dealer_ratio_5d",
+          "chip_5d",
+          "l1_brokerConcentration",
+          "l1_brokerNetAmount5d",
+          "margin_balance",
+          "margin_change_5d_ts",
+          "margin_ratio",
+          "short_squeeze_proxy",
+          "return_3d",
+          "return_5d",
+          "l1_return20d",
+          "volatility_5d",
+          "volatility_20d",
+          "vol_ratio_20d",
+          "tech_volume_ratio_5",
+          "vwap_bias",
+          "KMID",
+          "KLEN",
+          "KUP",
+          "KLOW",
+          "ma10_bias",
+          "ma60_bias",
+          "liq_amihud_21d",
+          "vol_share_turnover_21d"
+        ],
+        "sequence_length": 20
+      },
+      "incumbent": {
+        "alias": "MASTER",
+        "gate": "mkt16",
+        "use_rg": true,
+        "label_transform": null,
+        "r0_alias": "MASTER_MKT16_5D"
+      },
+      "mode_b_configs": [
+        {
+          "alias": "MASTER",
+          "gate": "mkt16",
+          "use_rg": true,
+          "label_transform": null,
+          "r0_alias": "MASTER_MKT16_5D"
+        },
+        {
+          "alias": "MASTER_RESID3",
+          "gate": "mkt16",
+          "use_rg": true,
+          "label_transform": "label_resid3",
+          "r0_alias": "MASTER_MKT16_RESID3"
+        }
+      ],
+      "mode_c_gates": [
+        "mkt16",
+        "none"
+      ],
+      "mode_c_targets": [
+        "5d",
+        "label_resid3"
+      ]
+    },
+    "ALSTM": {
+      "incumbent": {
+        "alias": "ALSTM",
+        "input": "alpha360",
+        "market": "none",
+        "include_market": false
+      },
+      "mode_c_markets": [
+        "none",
+        "mkt16"
+      ]
+    },
+    "GNN": {
+      "incumbent": {
+        "alias": "GNN",
+        "pool": "all131",
+        "market": "incumbent_mkt2",
+        "include_market": true
+      },
+      "pool_ablation_supported": false,
+      "reason": "graph architecture fixed to formal node features"
+    },
+    "TimeXer": {
+      "incumbent": {
+        "alias": "TimeXer",
+        "input": "sequence_exo131"
+      },
+      "pool_ablation_supported": false,
+      "reason": "sequence architecture"
+    },
+    "PatchTST": {
+      "incumbent": {
+        "alias": "PatchTST",
+        "input": "sequence_close"
+      },
+      "pool_ablation_supported": false,
+      "reason": "univariate channel-independent sequence architecture"
+    },
+    "iTransformer": {
+      "incumbent": {
+        "alias": "iTransformer",
+        "input": "sequence_close"
+      },
+      "pool_ablation_supported": false,
+      "reason": "multivariate close sequence architecture"
+    }
+  },
+  "contract_sha256": "892cbe5f1b1a3b42983a9739429ea1ae15eccf8c73b84c4024b676cb71091946"
+}

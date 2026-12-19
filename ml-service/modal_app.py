@@ -2568,7 +2568,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             lambda: master_batch_predict(
                 payloads,
                 signal_date=str(payload["run_date"]),
-                entry=entry,
+                entry={**entry, "model_name": alias},
                 source=prep_source,
             )
         )

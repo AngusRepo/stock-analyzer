@@ -870,37 +870,18 @@ def _extract_full_day_prep_matrix(
 
     raw_day_syms = view.get("day_universe_symbols")
     day_matrix = view.get("day_matrix")
-    if raw_day_syms is not None and day_matrix is not None:
-        day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
-        mat = np.asarray(day_matrix, dtype=np.float64)
-        if (
-            not day_syms
-            or len(set(day_syms)) != len(day_syms)
-            or mat.ndim != 2
-            or mat.shape != (len(day_syms), len(names_list))
-        ):
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
-        return view, day_syms, mat, names_list
-
-    rows = view.get("rows")
-    if isinstance(rows, dict) and rows:
-        if raw_day_syms is not None:
-            day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
-            missing = [s for s in day_syms if s not in rows]
-            if missing:
-                raise ValueError(
-                    f"variant_rg_universe_incomplete:day_matrix_rows_missing={len(missing)}:{','.join(missing[:5])}"
-                )
-        else:
-            day_syms = sorted(str(s).strip() for s in rows.keys() if str(s).strip())
-        if not day_syms:
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_empty")
-        mat = np.vstack([np.asarray(rows[s], dtype=np.float64).reshape(1, -1) for s in day_syms])
-        if mat.shape != (len(day_syms), len(names_list)):
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_width_invalid")
-        return view, day_syms, mat, names_list
-
-    raise ValueError("variant_rg_universe_incomplete:day_universe_missing")
+    if raw_day_syms is None or day_matrix is None:
+        raise ValueError("variant_rg_universe_incomplete:day_universe_missing")
+    day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+    mat = np.asarray(day_matrix, dtype=np.float64)
+    if (
+        not day_syms
+        or len(set(day_syms)) != len(day_syms)
+        or mat.ndim != 2
+        or mat.shape != (len(day_syms), len(names_list))
+    ):
+        raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
+    return view, day_syms, mat, names_list
 
 
 def _apply_variant_challenger_predictions(

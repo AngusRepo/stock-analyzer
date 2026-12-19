@@ -125,6 +125,11 @@ def test_modernnca_and_master_metadata_contracts_and_serving_resolver_guards():
     assert master_metadata_blocker(_master_meta()) is None
     assert master_metadata_blocker(_master_meta(channels=["c0"] * 27)) == "channel_contract"
     assert master_metadata_blocker(_master_meta(gate_mode="bad")) == "config_contract"
+    # CR r3 Should 3: strict alias -> (gate_mode, target) binding
+    assert master_metadata_blocker(_master_meta(gate_mode="none")) == "config_contract"
+    assert master_metadata_blocker(_master_meta(target="resid3")) == "config_contract"
+    assert master_metadata_blocker(_master_meta(model_name="MASTER_RESID3", target="5d"), expected_model_name="MASTER_RESID3") == "config_contract"
+    assert master_metadata_blocker(_master_meta(model_name="MASTER_RESID3", gate_mode="none", target="resid3"), expected_model_name="MASTER_RESID3") == "config_contract"
 
     resid3_meta = _master_meta(
         model_name="MASTER_RESID3",
@@ -211,6 +216,7 @@ def test_oof_challenger_env_controls_disable_new_config_slots(monkeypatch):
 def test_controller_and_ml_service_variant_transform_tables_match(monkeypatch):
     """CR r1 Must-Fix 4 + CR r2 Must-Fix 2 (kills mutation C8): lock VARIANT_DATA_TRANSFORMS == VARIANT_TRANSFORMS."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
     from app import variant_challengers as svc_variants
 
     assert profiles_owner.VARIANT_DATA_TRANSFORMS == svc_variants.VARIANT_TRANSFORMS
@@ -314,3 +320,140 @@ def test_paired_nav_atomic_dispatch_rejects_tampered_modernnca_master_outputs(mo
         slate_out = _run_with(field_name)["slates"][formal_key]
         assert slate_out["status"] != "ready", f"{field_name} tamper was not rejected: {slate_out}"
         assert "paired_nav_atomic_callback_formal_result_changed" in str(slate_out)
+
+
+def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_master_resid3(monkeypatch):
+    """CR r3 Must-Fix 1: real controller `build_release_training_contract` + real ml-service
+    `build_model_training_config_attestation` MUST pass for ModernNCA, MASTER, and MASTER_RESID3."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
+    from services.active8_release_training_contract import build_release_training_contract
+    from app import master_family, modernnca_family, variant_challengers
+    from app.training_policy import build_model_training_config_attestation
+
+    snapshot = {
+        "business_date": "2026-12-19",
+        "snapshot_id": "snap-20261219",
+        "prep_manifest_checksum": "a" * 64,
+    }
+    contract = build_release_training_contract(
+        run_date="2026-12-19",
+        dataset_snapshot=snapshot,
+        producer_source_sha="b" * 40,
+        model_profile_schema_version=R33_PROFILE,
+        models=["LightGBM", "ModernNCA", "MASTER", "MASTER_RESID3"],
+    )
+    repro = {**profiles_owner._CUDA_REPRODUCIBILITY, "seed": 42}
+    target_sem = profiles_owner.TARGET_SEMANTIC
+
+    # 1. ModernNCA release full-fit attestation
+    nca_profile = contract["model_profiles"]["ModernNCA"]
+    nca_payload = {
+        "release_training_contract": contract,
+        "dataset_snapshot": snapshot,
+        **nca_profile["payload_config"],
+    }
+    nca_cfg = {
+        **modernnca_family.DEFAULT_CONFIG,
+        **{k: nca_payload[k] for k in ("max_epochs", "early_stop", "n_seeds", "full_fit_epochs", "use_bf16") if nca_payload.get(k) is not None},
+    }
+    nca_att = build_model_training_config_attestation(
+        "ModernNCA",
+        nca_payload,
+        {
+            **nca_cfg,
+            "window_id": 0,
+            "device": "cuda",
+            "reproducibility": repro,
+            "input_contract_version": modernnca_family.INPUT_CONTRACT_VERSION,
+            "transform_config": {"use_rg": True, "pool_contract_sha256": "c" * 64},
+            "validation_split": None,
+            "target_semantic_version": target_sem,
+        },
+    )
+    assert nca_att["model_name"] == "ModernNCA"
+
+    # 2. MASTER release full-fit attestation (c_in single canonical key, use_bf16=False)
+    m_profile = contract["model_profiles"]["MASTER"]
+    m_payload = {
+        "release_training_contract": contract,
+        "dataset_snapshot": snapshot,
+        **m_profile["payload_config"],
+    }
+    m_cfg = {
+        **master_family.DEFAULT_CONFIG,
+        "gate_mode": m_payload["gate_mode"],
+        "target": m_payload["target_mode"],
+        "use_bf16": bool(m_payload.get("use_bf16", False)),
+        **{k: m_payload[k] for k in ("max_epochs", "early_stop", "n_seeds", "full_fit_epochs", "use_bf16") if m_payload.get(k) is not None},
+    }
+    m_att = build_model_training_config_attestation(
+        "MASTER",
+        m_payload,
+        {
+            **m_cfg,
+            "window_id": 0,
+            "device": "cuda",
+            "reproducibility": repro,
+            "input_contract_version": master_family.INPUT_CONTRACT_VERSION,
+            "gate_mode": "mkt16",
+            "target": "5d",
+            "validation_split": None,
+            "target_semantic_version": target_sem,
+        },
+    )
+    assert m_att["model_name"] == "MASTER"
+
+    # 3. MASTER_RESID3 release full-fit attestation via variant_challengers.release_request
+    mr3_profile = contract["challenger_profiles"]["MASTER_RESID3"]
+    assert mr3_profile["payload_config"]["target_mode"] == "resid3"
+    assert mr3_profile["required_effective_config"]["target"] == "resid3"
+    assert mr3_profile["required_effective_config"]["data_transform"] == "label_resid3"
+    mr3_payload = variant_challengers.release_request(
+        {"release_training_contract": contract, "dataset_snapshot": snapshot},
+        "MASTER_RESID3",
+        mr3_profile["payload_config"],
+    )
+    mr3_cfg = {
+        **master_family.DEFAULT_CONFIG,
+        "gate_mode": mr3_payload["gate_mode"],
+        "target": mr3_payload["target_mode"],
+        "use_bf16": bool(mr3_payload.get("use_bf16", False)),
+        **{k: mr3_payload[k] for k in ("max_epochs", "early_stop", "n_seeds", "full_fit_epochs", "use_bf16") if mr3_payload.get(k) is not None},
+    }
+    mr3_att = build_model_training_config_attestation(
+        "MASTER_RESID3",
+        mr3_payload,
+        {
+            **mr3_cfg,
+            "window_id": 0,
+            "device": "cuda",
+            "reproducibility": repro,
+            "input_contract_version": master_family.INPUT_CONTRACT_VERSION,
+            "gate_mode": mr3_payload["gate_mode"],
+            "target": mr3_payload["target_mode"],
+            "data_transform": variant_challengers.VARIANT_TRANSFORMS[mr3_payload["data_variant"]],
+            "validation_split": None,
+            "target_semantic_version": target_sem,
+        },
+    )
+    assert mr3_att["model_name"] == "MASTER_RESID3"
+
+    # Negative check: feeding target="5d" into MASTER_RESID3 attestation MUST fail closed
+    with pytest.raises(ValueError, match="release_model_profile_value_mismatch:effective_config.target"):
+        build_model_training_config_attestation(
+            "MASTER_RESID3",
+            mr3_payload,
+            {
+                **mr3_cfg,
+                "window_id": 0,
+                "device": "cuda",
+                "reproducibility": repro,
+                "input_contract_version": master_family.INPUT_CONTRACT_VERSION,
+                "gate_mode": "mkt16",
+                "target": "5d",
+                "data_transform": "label_resid3",
+                "validation_split": None,
+                "target_semantic_version": target_sem,
+            },
+        )

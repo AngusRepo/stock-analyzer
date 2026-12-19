@@ -103,6 +103,16 @@ def train_master_universal(
 
     payload = dict(payload or {})
     t0 = time.time()
+    alias = str(payload.get("oof_model_alias") or MODEL_NAME)
+    is_variant = alias != MODEL_NAME
+    target_mode = str(payload.get("target_mode") or ("resid3" if alias == "MASTER_RESID3" else "5d")).strip().lower()
+    gate_mode = str(payload.get("gate_mode") or "mkt16").strip().lower()
+    _alias_contract = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(alias)
+    if _alias_contract is not None and (gate_mode, target_mode) != _alias_contract:
+        raise ValueError(
+            f"master_alias_config_mismatch:{alias}:gate={gate_mode}:target={target_mode}:"
+            f"expected={_alias_contract[0]}/{_alias_contract[1]}"
+        )
     full_fit = requested(payload)
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     explicit = all(payload.get(k) for k in ("train_start", "train_end", "test_start", "test_end"))
@@ -120,10 +130,6 @@ def train_master_universal(
         def read_bytes(path: str) -> bytes:
             return bucket.blob(path).download_as_bytes()
 
-    alias = str(payload.get("oof_model_alias") or MODEL_NAME)
-    is_variant = alias != MODEL_NAME
-    target_mode = str(payload.get("target_mode") or ("resid3" if alias == "MASTER_RESID3" else "5d")).strip().lower()
-    gate_mode = str(payload.get("gate_mode") or "mkt16").strip().lower()
     folder = alias.lower() if is_variant else ARTIFACT_FOLDER
 
     gcs_prefix = str(payload.get("gcs_prefix") or (payload.get("data_slice") or {}).get("gcs_prefix") or "universal").strip().rstrip("/")
@@ -134,6 +140,7 @@ def train_master_universal(
         **fam.DEFAULT_CONFIG,
         "gate_mode": gate_mode,
         "target": target_mode,
+        "use_bf16": bool(payload.get("use_bf16", False)),
         **{k: payload[k] for k in ("max_epochs", "early_stop", "n_seeds", "full_fit_epochs", "use_bf16") if payload.get(k) is not None},
     }
     reproducibility = configure_training_reproducibility(fam.seed_for(window_id, 0))
@@ -245,11 +252,13 @@ def train_master_universal(
         )
         stage_timings["fold_fit_s"] = round(time.time() - t1, 3)
         t1 = time.time()
-        pred = fam.predict_panel_days(
+        test_rows, pred = fam.predict_panel_days(
             bundle,
             panel,
-            row_day_idx[test_rows],
-            row_sym_idx[test_rows],
+            row_day_idx,
+            row_sym_idx,
+            test_rows,
+            dates_vocab=dates_vocab,
             mkt16_by_day=mkt16_by_day,
             device=device,
         )
@@ -280,6 +289,25 @@ def train_master_universal(
         stage_timings["predict_s"] = round(time.time() - t1, 3)
         sample_count = int(len(tr_rows))
 
+    variant_block = None
+    variant_transform_key = None
+    if is_variant:
+        from .variant_challengers import ARTIFACT_SCHEMA as VAR_SCHEMA, VARIANT_TRANSFORMS
+        variant_name = str(payload.get("data_variant") or "resid3")
+        variant_transform_key = VARIANT_TRANSFORMS[variant_name]
+        variant_block = {
+            "schema_version": VAR_SCHEMA,
+            "alias": alias,
+            "base_model": MODEL_NAME,
+            "variant": variant_name,
+            "data_transform": variant_transform_key,
+            "receipt": {
+                "transform": variant_transform_key,
+                "rows_in": int(len(dates)),
+                "rows_out": int(usable.sum()),
+                **target_receipt,
+            },
+        }
     training_params = {**cfg, "window_id": window_id, "device": str(device), "reproducibility": reproducibility}
     attestation = build_model_training_config_attestation(
         alias,
@@ -291,6 +319,7 @@ def train_master_universal(
             "target": target_mode,
             "validation_split": split_meta,
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
+            **({"data_transform": variant_transform_key} if variant_transform_key is not None else {}),
         },
     )
     prep_lineage = (
@@ -305,24 +334,6 @@ def train_master_universal(
         if bucket is not None
         else {"gcs_prefix": gcs_prefix, "local": True}
     )
-    variant_block = None
-    if is_variant:
-        from .variant_challengers import ARTIFACT_SCHEMA as VAR_SCHEMA, VARIANT_TRANSFORMS
-        variant_name = str(payload.get("data_variant") or "resid3")
-        t_key = VARIANT_TRANSFORMS[variant_name]
-        variant_block = {
-            "schema_version": VAR_SCHEMA,
-            "alias": alias,
-            "base_model": MODEL_NAME,
-            "variant": variant_name,
-            "data_transform": t_key,
-            "receipt": {
-                "transform": t_key,
-                "rows_in": int(len(dates)),
-                "rows_out": int(usable.sum()),
-                **target_receipt,
-            },
-        }
     metadata = attach_prep_lineage_aliases({
         "schema_version": "master_formal_artifact_v1",
         "artifact_schema": fam.ARTIFACT_SCHEMA,
@@ -479,6 +490,12 @@ def master_batch_predict(
         from .model_store import _get_bucket
         bucket = _get_bucket()
     bundle = load_serving_artifact(bucket, entry)
+    expected_alias = str(entry.get("model_name") or "").strip() if isinstance(entry, dict) else ""
+    alias_contract = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(expected_alias)
+    if alias_contract is not None and (bundle.get("gate_mode"), bundle.get("target")) != alias_contract:
+        raise ValueError(
+            f"master_alias_config_mismatch:{expected_alias}:gate={bundle.get('gate_mode')}:target={bundle.get('target')}"
+        )
     sig_day = str(signal_date)[:10]
     payload_symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 
@@ -496,23 +513,38 @@ def master_batch_predict(
         raise ValueError(f"master_feature_history_incomplete:prep_view_failed:{view}")
 
     raw_day_syms = view.get("day_universe_symbols")
-    if isinstance(raw_day_syms, (list, tuple, set)):
-        day_universe = sorted({str(s).strip() for s in raw_day_syms if str(s).strip()})
-    elif isinstance(view.get("rows"), dict):
-        day_universe = sorted({str(s).strip() for s in view["rows"].keys() if str(s).strip()})
-    else:
-        day_universe = []
+    if not isinstance(raw_day_syms, (list, tuple, set)):
+        raise ValueError("master_feature_history_incomplete:day_universe_missing")
+    day_universe = sorted({str(s).strip() for s in raw_day_syms if str(s).strip()})
     if not day_universe:
         raise ValueError("master_feature_history_incomplete:day_universe_missing")
 
-    serving_window = fam.read_serving_feature_history(
-        bucket,
-        source,
-        signal_date=sig_day,
-        target_symbols=day_universe,
-        min_universe_size=len(day_universe),
-        expected_universe_symbols=day_universe,
+    # CR r3 Must-Fix 2: match training's per-session floor (`min_stocks_per_day`, missing cells zero-filled by
+    # build_panel) so IPOs / suspended symbols within the 20-day window do not fail-closed; signal_date completeness
+    # stays strictly enforced via expected_universe_symbols=day_universe.
+    min_session_floor = int(fam.DEFAULT_CONFIG["min_stocks_per_day"])
+    seq_len = int((bundle.get("architecture") or {}).get("seq_len") or fam.SEQ_LEN)
+    win_cache = view.setdefault("_master_serving_window_cache", {})
+    win_key = (
+        sig_day,
+        str(source.get("source_gcs_prefix") or ""),
+        str(source.get("source_receipt_checksum") or ""),
+        seq_len,
+        min_session_floor,
+        tuple(day_universe),
     )
+    serving_window = win_cache.get(win_key)
+    if serving_window is None:
+        serving_window = fam.read_serving_feature_history(
+            bucket,
+            source,
+            signal_date=sig_day,
+            target_symbols=day_universe,
+            seq_len=seq_len,
+            min_universe_size=min_session_floor,
+            expected_universe_symbols=day_universe,
+        )
+        win_cache[win_key] = serving_window
     blocks = None
     if bundle.get("gate_mode") == "mkt16":
         blocks = release.serving_blocks(active_views, bucket_factory=lambda: bucket)

@@ -52,7 +52,7 @@ R33_CHALLENGER_BASE = {"LightGBM_MKT0": ("LightGBM", "mkt0"), "ExtraTrees_MKT0":
 R33_MARKET_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
 # Data-variant challengers (ml-service app/variant_challengers.py): the base family's own payload with a
 # transform or transform chain (pool + market block + RG + target horizon/resid3), alias -> (base family, variant).
-# Mode (b) (Wei 2026-12-17 AQ-1 / #716 R0 CR APPROVE): keep existing 7 slots + add pool/horizon/resid3 configs.
+# Mode (b) (D0 board#717, output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19): keep existing 7 slots + add pool/horizon/resid3 configs.
 R33_VARIANT_CHALLENGER_BASE = {
     "LightGBM_NOETF": ("LightGBM", "noetf"),
     "LightGBM_NOTECH": ("LightGBM", "notech"),

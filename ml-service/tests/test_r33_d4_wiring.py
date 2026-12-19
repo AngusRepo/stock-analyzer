@@ -51,8 +51,15 @@ def test_variant_transform_chain_slots_and_expanded_tree_bases():
         assert s in default_list
     explicit_list = normalize_challengers(["et_mkt9", "lgbm_noetf"], list(R33_MODELS))
     assert explicit_list == ["et_mkt9", "lgbm_noetf"]
-    disabled_list = [] if True else normalize_challengers(list(slots), list(R33_MODELS))
-    assert disabled_list == []
+    assert normalize_challengers([], list(R33_MODELS)) == []
+
+    # CR r3 Should 6: lock third copy of transform chains (family_feature_pools_v1.json == VARIANT_TRANSFORMS)
+    from app import variant_transforms as vt
+    contract = vt.load_pool_contract()
+    for fam_key in ("LightGBM", "LightGBM_H20"):
+        for entry in contract["family_candidates"][fam_key].get("mode_b_new_variants") or []:
+            _base, var_key, _canon = variants.variant_base(entry["alias"])
+            assert "+".join(entry["transforms"]) == variants.VARIANT_TRANSFORMS[var_key]
 
 
 def test_serving_transform_batch_enforces_full_universe_rg_and_column_contract(small_market):
@@ -198,12 +205,19 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
     rng = np.random.default_rng(77)
     days = sessions(150)
     blocks, cut = _blocks(days)
-    n_days, n_syms = 25, 10
+    # Use n_syms=24 (>= prod min_stocks_per_day=20) and drop syms[-1] from the first 15 sessions
+    # to simulate an IPO / suspended stock within the 20-day window (CR r3 Must-Fix 2).
+    n_days, n_syms = 25, 24
     dates_vocab = list(cut[-n_days:])
     sig_day = dates_vocab[-1]
     syms = [f"{3100 + i}" for i in range(n_syms)]
-    row_dates = np.repeat(dates_vocab, n_syms)
-    row_syms = np.tile(syms, n_days)
+    ipo_sym = syms[-1]
+    ipo_first_day = dates_vocab[-5]  # present only in the last 5 of 20 sessions
+    row_dates_full = np.repeat(dates_vocab, n_syms)
+    row_syms_full = np.tile(syms, n_days)
+    keep_rows = ~((row_syms_full == ipo_sym) & (row_dates_full < ipo_first_day))
+    row_dates = row_dates_full[keep_rows]
+    row_syms = row_syms_full[keep_rows]
     X131 = rng.normal(0.0, 1.0, size=(len(row_dates), len(FEATURES131))).astype(np.float32)
     # Keep market cols constant per day
     us_idx = FEATURES131.index("us_sentiment_score")
@@ -288,7 +302,7 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
         "t_nhead": 2,
         "s_nhead": 2,
         "beta": 1.0,
-        "min_stocks_per_day": 5,
+        "min_stocks_per_day": 20,
     }
 
     m5_bundle, _ = master_fam.train_fold(
@@ -299,7 +313,7 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
 
     mr3_bundle, _ = master_fam.train_fold(
         panel, row_day_idx, row_sym_idx, y_syn, dates_vocab, lkd, np.arange(len(row_dates)),
-        mkt16_by_day=None, window_id=0, config={**m_cfg_base, "gate_mode": "none", "target": "resid3"}, device="cpu",
+        mkt16_by_day=mkt16_by_day, window_id=0, config={**m_cfg_base, "gate_mode": "mkt16", "target": "resid3"}, device="cpu",
     )
     mr3_bytes, mr3_chk = master_fam.serialize_artifact(mr3_bundle)
 
@@ -311,18 +325,22 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
         "universal/master/v1.pt": m5_bytes,
         "universal/master/v1_r3.pt": mr3_bytes,
     }
+    shard_downloads = []
 
     class _Blob:
-        def __init__(self, data: bytes):
+        def __init__(self, path: str, data: bytes):
+            self._path = path
             self._data = data
         def download_as_bytes(self) -> bytes:
+            if self._path == shard_path:
+                shard_downloads.append(self._path)
             return self._data
 
     class _Bucket:
         def __init__(self, store):
             self._store = store
         def blob(self, path: str):
-            return _Blob(self._store[path])
+            return _Blob(path, self._store[path])
 
     bucket = _Bucket(blobs)
     monkeypatch.setattr(release, "serving_blocks", lambda views, bucket_factory: blocks)
@@ -351,10 +369,11 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
     payloads_slate = payloads_full[:6]
 
     nca_entry = {"version": "v1", "gcs_path": "universal/modernnca/v1.pt", "checksum": nca_chk}
-    m5_entry = {"version": "v1", "gcs_path": "universal/master/v1.pt", "checksum": m5_chk}
-    mr3_entry = {"version": "v1_r3", "gcs_path": "universal/master/v1_r3.pt", "checksum": mr3_chk}
+    m5_entry = {"model_name": "MASTER", "version": "v1", "gcs_path": "universal/master/v1.pt", "checksum": m5_chk}
+    mr3_entry = {"model_name": "MASTER_RESID3", "version": "v1_r3", "gcs_path": "universal/master/v1_r3.pt", "checksum": mr3_chk}
 
-    # 1. Full 10-stock day run
+    # 1. Full 24-stock day run (including IPO stock missing first 15 sessions -> CR r3 Must-Fix 2!)
+    shard_downloads.clear()
     token = r33_prep_rows.PREP_VIEWS.set(views_full)
     try:
         nca_full = nca_tr.modernnca_batch_predict(payloads_full, signal_date=sig_day, entry=nca_entry, bucket=bucket)
@@ -368,6 +387,44 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
         mr3_full = master_tr.master_batch_predict(payloads_full, signal_date=sig_day, entry=mr3_entry, source=source, bucket=bucket)
         assert mr3_full["n_input"] == n_syms and mr3_full["n_success"] == n_syms
         assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in mr3_full["results"])
+
+        # CR r3 Nit 9: MASTER and MASTER_RESID3 share ONE 20-session GCS read via view cache!
+        assert len(shard_downloads) == 1
+
+        # CR r3 Must-Fix 2 train == serve check on IPO stock (missing first 15 of 20 sessions):
+        # Compute directly via training build_panel + predict_panel_days on the exact same 20-session window!
+        sig_day_idx = day_to_i[sig_day]
+        sig_row_idx = np.flatnonzero(row_day_idx == sig_day_idx)
+        base_mkt2_all = np.zeros((n_days, 2), dtype=np.float32)
+        for di, d in enumerate(dates_vocab):
+            m = row_dates == d
+            base_mkt2_all[di, 0] = float(np.nanmedian(X131[m, us_idx]))
+            base_mkt2_all[di, 1] = float(np.nanmedian(X131[m, adv_idx]))
+        mkt16_real, _, _ = master_fam.extract_mkt16_by_day(dates_vocab, base_mkt2_by_day=base_mkt2_all, blocks=blocks)
+        pred_idx, train_preds = master_fam.predict_panel_days(
+            m5_bundle, panel, row_day_idx, row_sym_idx, sig_row_idx, dates_vocab=dates_vocab, mkt16_by_day=mkt16_real, device="cpu"
+        )
+        train_by_sym = {syms[int(row_sym_idx[r])]: float(p) for r, p in zip(pred_idx, train_preds)}
+        serve_by_sym = {r["symbol"]: float(r["raw_score"]) for r in m5_full["results"]}
+        assert ipo_sym in serve_by_sym and ipo_sym in train_by_sym
+        for sym in syms:
+            assert serve_by_sym[sym] == pytest.approx(train_by_sym[sym], abs=1e-6), f"train!=serve for {sym}"
+
+        # CR r3 Should 3: alias -> (gate_mode, target) mismatch MUST fail closed on serving & training
+        with pytest.raises(ValueError, match="master_alias_config_mismatch"):
+            master_tr.master_batch_predict(
+                payloads_full, signal_date=sig_day, entry={**m5_entry, "model_name": "MASTER_RESID3"}, source=source, bucket=bucket
+            )
+        with pytest.raises(ValueError, match="master_alias_config_mismatch"):
+            master_tr.train_master_universal(
+                {"full_history_deployment_fit": True, "oof_model_alias": "MASTER", "target_mode": "resid3", "gate_mode": "mkt16"},
+                bucket=bucket,
+            )
+        with pytest.raises(ValueError, match="master_alias_config_mismatch"):
+            master_tr.train_master_universal(
+                {"full_history_deployment_fit": True, "oof_model_alias": "MASTER_RESID3", "target_mode": "5d", "gate_mode": "mkt16"},
+                bucket=bucket,
+            )
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
 
@@ -435,12 +492,22 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
 
-    # 7. Corrupt day_matrix shape MUST fail closed
+    # 7. Corrupt day_matrix shape AND CR r3 Should 4 (no slate `rows` fallback when day_matrix/day_universe missing)
     bad_mat_views = {None: {**views_slate[None], "day_matrix": np.zeros((2, len(FEATURES131)), dtype=np.float64)}}
     token = r33_prep_rows.PREP_VIEWS.set(bad_mat_views)
     try:
         with pytest.raises(ValueError, match="variant_rg_universe_incomplete:day_matrix_invalid"):
             nca_tr.modernnca_batch_predict(payloads_slate, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    rows_only_view = {None: {"signal_date": sig_day, "names": list(FEATURES131), "rows": views_slate[None]["rows"]}}
+    token = r33_prep_rows.PREP_VIEWS.set(rows_only_view)
+    try:
+        with pytest.raises(ValueError, match="variant_rg_universe_incomplete:day_universe_missing"):
+            nca_tr.modernnca_batch_predict(payloads_slate, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+        with pytest.raises(ValueError, match="master_feature_history_incomplete:day_universe_missing"):
+            master_tr.master_batch_predict(payloads_slate, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
 

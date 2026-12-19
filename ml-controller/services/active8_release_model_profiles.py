@@ -361,7 +361,7 @@ MODERNNCA_SETTINGS = {
     "max_epochs": 12, "early_stop": 4, "n_seeds": 3, "use_bf16": False,
 }
 MASTER_SETTINGS = {
-    "d_model": 64, "nhead": 4, "dropout": 0.2, "seq_len": 20, "n_channels": 28,
+    "d_model": 64, "nhead": 4, "dropout": 0.2, "seq_len": 20, "c_in": 28,
     "lr": 4e-4, "weight_decay": 1e-4, "max_epochs": 25, "early_stop": 5, "n_seeds": 3,
     "gate_mode": "mkt16", "target": "5d", "use_bf16": False,
 }
@@ -520,7 +520,11 @@ def master_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: st
     channels = metadata.get("channels")
     if not isinstance(channels, list) or len(channels) != 28 or int(metadata.get("seq_len") or 0) != 20:
         return "channel_contract"
-    if metadata.get("gate_mode") not in ("mkt16", "none") or metadata.get("target") not in ("5d", "resid3"):
+    expected_pair = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(expected_model_name)
+    if expected_pair is not None:
+        if (metadata.get("gate_mode"), metadata.get("target")) != expected_pair:
+            return "config_contract"
+    elif metadata.get("gate_mode") not in ("mkt16", "none") or metadata.get("target") not in ("5d", "resid3"):
         return "config_contract"
     if int(metadata.get("n_seeds") or 0) < 1:
         return "seeds"
@@ -549,6 +553,9 @@ def challenger_profiles(*, execution_profile: str | None = None,
             profile["runtime"].update(challenger_base=family, data_variant=arm)
             profile["payload_config"].update(challenger_model=family, oof_model_alias=alias, data_transform=transform)
             profile["required_effective_config"].update(data_transform=transform)
+            if family == "MASTER" and arm == "resid3":
+                profile["payload_config"].update(target_mode="resid3", gate_mode="mkt16")
+                profile["required_effective_config"].update(target="resid3", gate_mode="mkt16")
             out[alias] = profile
             continue
         profile["runtime"].update(challenger_base=family, market_conditioner_arm=arm)

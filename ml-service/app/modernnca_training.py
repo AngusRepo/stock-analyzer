@@ -458,36 +458,18 @@ def _extract_full_day_matrix(view: dict[str, Any]) -> tuple[list[str], np.ndarra
     names_list = [str(n) for n in raw_names]
     raw_day_syms = view.get("day_universe_symbols")
     day_matrix = view.get("day_matrix")
-    if raw_day_syms is not None and day_matrix is not None:
-        day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
-        mat = np.asarray(day_matrix, dtype=np.float32)
-        if (
-            not day_syms
-            or len(set(day_syms)) != len(day_syms)
-            or mat.ndim != 2
-            or mat.shape != (len(day_syms), len(names_list))
-        ):
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
-        return day_syms, mat, names_list
-
-    by_sym = view.get("rows")
-    if isinstance(by_sym, dict) and by_sym:
-        if raw_day_syms is not None:
-            day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
-            missing = [s for s in day_syms if s not in by_sym]
-            if missing:
-                raise ValueError(
-                    f"variant_rg_universe_incomplete:day_matrix_rows_missing={len(missing)}:{','.join(missing[:5])}"
-                )
-        else:
-            day_syms = sorted(str(s).strip() for s in by_sym.keys() if str(s).strip())
-        if not day_syms:
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_empty")
-        mat = np.vstack([np.asarray(by_sym[s], dtype=np.float32).reshape(1, -1) for s in day_syms])
-        if mat.shape != (len(day_syms), len(names_list)):
-            raise ValueError("variant_rg_universe_incomplete:day_matrix_width_invalid")
-        return day_syms, mat, names_list
-    raise ValueError("modernnca_serving_prep_view_schema_invalid")
+    if raw_day_syms is None or day_matrix is None:
+        raise ValueError("variant_rg_universe_incomplete:day_universe_missing")
+    day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+    mat = np.asarray(day_matrix, dtype=np.float32)
+    if (
+        not day_syms
+        or len(set(day_syms)) != len(day_syms)
+        or mat.ndim != 2
+        or mat.shape != (len(day_syms), len(names_list))
+    ):
+        raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
+    return day_syms, mat, names_list
 
 
 def modernnca_batch_predict(

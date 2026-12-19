@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import type { Bindings } from '../types'
 import {
   enqueuePostScreenerPipelineContinuation,
@@ -9,10 +9,7 @@ import {
 } from './postScreenerContinuation'
 
 test('pipeline provenance recovery is exact-error CAS fenced and once per Worker release', async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
   })
   try {
     const db = await mf.getD1Database('OPS')
@@ -131,10 +128,7 @@ test('pipeline provenance recovery is exact-error CAS fenced and once per Worker
 })
 
 test('stale queued post-screener continuation is re-enqueued once and remains lease-deduplicated', async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['OPS'],
+  const mf = createLocalBindings({ d1Databases: ['OPS'],
   })
   try {
     const db = await mf.getD1Database('OPS')
@@ -238,8 +232,7 @@ test('Paper runtime drift recovers only after exact reapproval and a newer Worke
 })
 
 test('Paper runtime reapproval requeues the failed pipeline stage once', async () => {
-  const mf = new Miniflare({modules:true,
-    script:'export default { fetch() { return new Response("ok") } }',d1Databases:['OPS']})
+  const mf = createLocalBindings({ d1Databases:['OPS']})
   try {
     const db = await mf.getD1Database('OPS')
     await db.prepare(`CREATE TABLE pipeline_stage_runs (
@@ -289,8 +282,7 @@ test('Provenance timeout requeues once per release without a newer release', asy
   assert.equal(pipelineProvenanceRecoveryDecision({failure,workerVersion}).reason,'provenance_timeout_retry_once_per_release')
   assert.equal(pipelineProvenanceRecoveryDecision({failure:{...failure,status:'running'},workerVersion}).retry,false)
   assert.equal(pipelineProvenanceRecoveryDecision({failure,workerVersion:{...workerVersion,id:''}}).retry,false)
-  const mf = new Miniflare({modules:true,
-    script:'export default { fetch() { return new Response("ok") } }',d1Databases:['OPS']})
+  const mf = createLocalBindings({ d1Databases:['OPS']})
   try {
     const db = await mf.getD1Database('OPS')
     await db.prepare(`CREATE TABLE pipeline_stage_runs (

@@ -98,6 +98,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'artifact-auto-promotion': { kind: 'research', holidayGated: false, description: 'evidence-complete artifact auto-promotion and serving projection readback' },
 
   'twse-holiday-sync': { kind: 'maintenance', holidayGated: false, description: 'daily bounded TWSE holiday KV sync' },
+  'mops-openapi-archive': { kind: 'maintenance', holidayGated: false, description: 'daily TW 00:40 write-once GCS archive of TWSE/TPEx MOPS OpenAPI material information and trading-day mopsfin dividend CSVs' },
   'audit-json-retention': { kind: 'maintenance', holidayGated: false, description: 'archive old D1 audit JSON blobs to R2 and scrub D1 pointers' },
   'retention-archive-only': { kind: 'maintenance', holidayGated: false, description: 'bounded checksum-verified archive-only retention; deleted_rows is always zero' },
   'retention-hot-window-drain': { kind: 'maintenance', holidayGated: false, description: 'daily dry-run of archive/checksum/exact-key bounded D1 hot-window drain' },

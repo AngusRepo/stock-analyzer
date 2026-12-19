@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { readSectorLeaderBonusSnapshot } from './sectorCorrelationSource'
 import { computeSectorLeaderBonusFromInputs, sectorLeaderBonusBatch } from './sectorCorrelation'
 import { buildScreenerSeedRow } from './screenerSeedQuality'
 
 test('real D1: original kernel parity, future-price exclusion, cold/future cache reconstruction without writes', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT,name TEXT,market TEXT,sector TEXT,listing_market TEXT)').run()

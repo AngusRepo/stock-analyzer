@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { Hono } from 'hono'
 import { handleStrategyMiningCallback, handleStrategyMiningD1Gateway, strategyMiningDispatchKey } from './strategyMiningGateway'
 import { admitSchedulerExecutionTicket, schedulerDeliveryIdentity, schedulerTicketClosureDefect } from './schedulerExecutionTickets'
@@ -22,7 +22,7 @@ class KV {
 }
 
 async function main() {
-  const mf = new Miniflare({ modules: true, script: 'export default {fetch(){return new Response("ok")}}', d1Databases: ['OPS', 'RESEARCH'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'RESEARCH'] })
   try {
     const ops = await mf.getD1Database('OPS')
     const research = await mf.getD1Database('RESEARCH')

@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         side: [base, head]
-        suite: [worker, controller-1, controller-2, controller-3, controller-4, controller-5, controller-6, frontend, hygiene, service, shioaji]
+        suite: [worker, controller-1, controller-2, controller-3, controller-4, controller-5, controller-6, frontend, hygiene, service, shioaji, r33_colab]
     steps:
       - name: Resolve commit
         id: ref
@@ -47,14 +47,15 @@ jobs:
             head='${{ github.sha }}'; base='${{ github.sha }}'
           fi
           [ "${{ matrix.side }}" = head ] && echo "sha=$head" >> "$GITHUB_OUTPUT" || echo "sha=$base" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      # Controller tests read older committed sources (git show <sha>:path), so controller
-      # suites fetch full history without blobs; other suites keep the one-commit checkout.
+      # Controller tests read older committed sources (git show <sha>:path), and hygiene head
+      # computes merge-base against the PR base so only files changed by the PR are checked.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.ref.outputs.sha }}
-          fetch-depth: ${{ startsWith(matrix.suite, 'controller') && '0' || '1' }}
-          filter: ${{ startsWith(matrix.suite, 'controller') && 'blob:none' || '' }}
+          fetch-depth: ${{ (startsWith(matrix.suite, 'controller') || (matrix.suite == 'hygiene' && matrix.side == 'head')) && '0' || '1' }}
+          filter: ${{ (startsWith(matrix.suite, 'controller') || (matrix.suite == 'hygiene' && matrix.side == 'head')) && 'blob:none' || '' }}
 
       # The comparison tooling comes from github.sha: on pull_request that is the
       # base+head merge commit, so a branch older than ci/ still gets the tools and a
@@ -100,7 +101,7 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.suite != 'hygiene' && matrix.suite != 'shioaji' && steps.cached.outputs.hit != 'true'
+        if: matrix.suite != 'hygiene' && matrix.suite != 'shioaji' && matrix.suite != 'r33_colab' && steps.cached.outputs.hit != 'true'
         with:
           node-version: '22'
 
@@ -109,8 +110,8 @@ jobs:
         with:
           # Same minor as the controller image (Dockerfile: Python 3.11.17); service as ml-service/Dockerfile (3.12).
           python-version: ${{ matrix.suite == 'service' && '3.12' || '3.11' }}
-          # Only controller, service, and shioaji suites install pip packages; caching elsewhere fails the post step.
-          cache: ${{ (startsWith(matrix.suite, 'controller') || matrix.suite == 'service' || matrix.suite == 'shioaji') && 'pip' || '' }}
+          # Only controller, service, shioaji, and r33_colab suites install pip packages; caching elsewhere fails the post step.
+          cache: ${{ (startsWith(matrix.suite, 'controller') || matrix.suite == 'service' || matrix.suite == 'shioaji' || matrix.suite == 'r33_colab') && 'pip' || '' }}
           cache-dependency-path: |
             ml-controller/requirements.txt
             ml-controller/constraints.txt
@@ -121,6 +122,9 @@ jobs:
       - name: Run suite
         if: steps.cached.outputs.hit != 'true'
         shell: bash
+        env:
+          HYGIENE_BASE_SHA: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && steps.ref.outputs.base || '' }}
+          HYGIENE_REQUIRE_DIFF: ${{ matrix.suite == 'hygiene' && matrix.side == 'head' && github.event_name == 'pull_request' && '1' || '' }}
         run: bash .ci-tools/ci/run_suite.sh "${{ matrix.suite }}" "$RUNNER_TEMP/failures.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -284,14 +288,15 @@ jobs:
           python ci/compare_failures.py failures scripts/p9_gate.ps1 "${main[@]}"
       # main only, after a passing gate: keep the head lists as the base for later runs of
       # this commit. Lists with an infrastructure failure are not kept (ci/base_cache.py).
-      # service is not kept: its unpinned dependencies may resolve differently a few days later,
-      # and it has no rerun, so its base always runs in the same workflow run as the head.
+      # service and r33_colab are not kept: service's unpinned dependencies may resolve differently
+      # a few days later, and neither has a confirm rerun, so their base always runs in the same
+      # workflow run as the head (avoiding time-dependent failures being misclassified as new).
       - name: Pack base lists
         id: pack
         if: github.event_name == 'push'
         run: |
           set -e
-          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker             $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji
+          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji
           [ -d "$RUNNER_TEMP/base-cache" ] && echo "key=$(bash ci/base_cache_key.sh . '${{ github.sha }}')" >> "$GITHUB_OUTPUT" || true
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.pack.outputs.key != ''

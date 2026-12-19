@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { finLabRequiresFullCapture, processUpdateBatch, runDailyUpdate, runFinLabBackfillWatchdog } from './updateOrchestrator'
 import { finLabCompositionBlockerSuffix, finLabStartMarkerKey } from './finLabDispatchFence'
 import { queueFinLabCompletion } from './finlabCompletionOutbox'
@@ -73,7 +73,7 @@ function marketDb(m: Market) {
 }
 
 async function fixture(t: any, market: Market = {}) {
-  const mf = new Miniflare({ modules: true, script: 'export default {fetch(){return new Response("ok")}}', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   t.after(() => mf.dispose())
   const ops = await mf.getD1Database('OPS')
   await ops.batch([

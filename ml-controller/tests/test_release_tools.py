@@ -28,6 +28,9 @@ TW = timezone(timedelta(hours=8))
 DOCKERFILE = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
 MODAL = release.modal_inputs(ROOT)
 SHA = 'a' * 40
+PINNED_CLOUD_BUILD_DOCKER_BUILDER = (
+    'gcr.io/cloud-builders/docker@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d'
+)
 
 
 def tw(text):
@@ -216,7 +219,7 @@ def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(
     assert len(config['steps']) == 2 and config['timeout'] == '2400s'
     assert config['images'] == [image]
     assert config['steps'][0] == {
-        'name': 'gcr.io/cloud-builders/docker',
+        'name': PINNED_CLOUD_BUILD_DOCKER_BUILDER,
         'env': ['DOCKER_BUILDKIT=1'],
         'args': [
             'build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
@@ -227,7 +230,7 @@ def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(
         ],
     }
     assert config['steps'][1] == {
-        'name': 'gcr.io/cloud-builders/docker',
+        'name': PINNED_CLOUD_BUILD_DOCKER_BUILDER,
         'args': [
             'run', '--rm', '--network', 'none', '--read-only',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '4', '--memory', '4g',
@@ -239,6 +242,37 @@ def test_build_config_has_build_and_probe_only_and_submit_is_async_with_staging(
     args = build.submit_args()
     assert '--async' in args and f'--gcs-source-staging-dir=gs://{runtime_context.PROJECT}-cb-staging-ae1/source' in args
     assert '--region=asia-east1' in args
+
+
+def test_cloud_build_docker_builder_is_pinned_by_exact_digest():
+    """Both controller Cloud Build steps pin the exact verified builder digest (board#737)."""
+    digest_pattern = re.compile(r'^gcr\.io/cloud-builders/docker@sha256:[0-9a-f]{64}$')
+    assert digest_pattern.fullmatch(build.CLOUD_BUILD_DOCKER_BUILDER)
+    assert build.CLOUD_BUILD_DOCKER_BUILDER == PINNED_CLOUD_BUILD_DOCKER_BUILDER
+
+    prefix = controller_image_prefix(runtime_context.PROJECT)
+    cache_from = prefix + 'd' * 64
+    image = f"{prefix.split('@', 1)[0]}:{SHA}"
+    config = build.cloudbuild_config(image, SHA, 'b' * 40, 'c' * 64, cache_from)
+    assert len(config['steps']) == 2
+    for step in config['steps']:
+        assert digest_pattern.fullmatch(step['name'])
+        assert step['name'] == PINNED_CLOUD_BUILD_DOCKER_BUILDER
+        assert step['name'] == build.CLOUD_BUILD_DOCKER_BUILDER
+
+    # No non-comment code line in release_build.py may reference an unpinned builder tag.
+    code_lines = [
+        line for line in (ROOT / 'tools/release/release_build.py').read_text(encoding='utf-8').splitlines()
+        if not line.lstrip().startswith('#')
+    ]
+    refs = re.findall(r'gcr\.io/cloud-builders/docker[^\s\'"]*', '\n'.join(code_lines))
+    assert refs == [PINNED_CLOUD_BUILD_DOCKER_BUILDER]
+
+    # #612 step 0 BuildKit args remain intact.
+    assert config['steps'][0]['env'] == ['DOCKER_BUILDKIT=1']
+    assert config['steps'][0]['args'][:6] == [
+        'build', '--pull', '--cache-from', cache_from, '--build-arg', 'BUILDKIT_INLINE_CACHE=1',
+    ]
 
 
 def test_build_submit_shape_guard_validates_cloudbuild_config(tmp_path, monkeypatch):
@@ -263,7 +297,7 @@ def test_build_submit_shape_guard_validates_cloudbuild_config(tmp_path, monkeypa
     # Adding a 3rd step (e.g. legacy docker pull) must fail submit()'s shape guard before gcloud runs.
     bad_dir = tmp_path / 'bad_submit'
     bad_dir.mkdir()
-    bad_cfg = {**config, 'steps': [{'name': 'gcr.io/cloud-builders/docker', 'args': ['pull', cache_from]}, *config['steps']]}
+    bad_cfg = {**config, 'steps': [{'name': PINNED_CLOUD_BUILD_DOCKER_BUILDER, 'args': ['pull', cache_from]}, *config['steps']]}
     (bad_dir / 'cloudbuild.json').write_text(json.dumps(bad_cfg), encoding='utf-8')
     (bad_dir / 'deployment-build-packet.json').write_text(json.dumps({'build_mode': 'full'}), encoding='utf-8')
     (bad_dir / 'upload-coverage.json').write_text(json.dumps({'status': 'PASS'}), encoding='utf-8')
@@ -2265,6 +2299,8 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     assert packet['source_deletion'] == expected_del
     assert packet['cache_from'] == packet['base_image'] == image_ref
     cb = json.loads((out_ok / 'cloudbuild.json').read_bytes())
+    assert cb['steps'][0]['name'] == PINNED_CLOUD_BUILD_DOCKER_BUILDER
+    assert cb['steps'][1]['name'] == PINNED_CLOUD_BUILD_DOCKER_BUILDER
     assert cb['steps'][0]['env'] == ['DOCKER_BUILDKIT=1']
     assert cb['steps'][0]['args'][cb['steps'][0]['args'].index('--cache-from') + 1] == image_ref
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { S12_REPLAY_ENGINE_SIGNATURE } from './s12ReplayContract'
 import {
   inspectS12TwCalibrationLifecycleCensoring,
@@ -8,10 +8,7 @@ import {
 } from './s12TwEquityCalibration'
 
 test('includes terminal lifecycle evidence and censors partial, missing, and post-snapshot cohorts', async () => {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['LEARNING'],
+  const mf = createLocalBindings({ d1Databases: ['LEARNING'],
   })
   try {
     const db = await mf.getD1Database('LEARNING')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { readScreenerNewsSentiment, readScreenerForeignFlow } from './screenerOverlayReads'
 import { loadCoreStockIdentitiesBySymbols, loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { loadSelectionHistoryFlags } from './marketScreener'
@@ -21,7 +21,7 @@ test('explicit failed D1 responses cannot masquerade as empty successfully captu
 })
 
 test('real local D1 news excludes future publication and late ingestion at the sealed cutoff', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE news(stock_id INTEGER,sentiment TEXT,published_at TEXT,created_at TEXT)').run()
@@ -53,7 +53,7 @@ test('real local D1 news excludes future publication and late ingestion at the s
 })
 
 test('real local D1 foreign flow cannot borrow future days to change regime or satisfy source coverage', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     for (const table of ['canonical_chip_daily', 'chip_data']) {

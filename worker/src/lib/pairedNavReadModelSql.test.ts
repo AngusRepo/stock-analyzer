@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { readPairedNav } from './pairedNavReadModel'
 
 async function main() {
-  const mf = new Miniflare({ modules: true,
-    script: 'export default { fetch() { return new Response("fixture") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     // Minimal legacy-compatible tables intentionally permit malformed rows.

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { reservePipelineExecutionDispatch, commitPipelineExecutionDispatch, acceptPipelineExecutionCallback } from './pipelineStageLease'
 
 async function main() {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
     const db = await mf.getD1Database('OPS')
     await db.prepare(`CREATE TABLE pipeline_stage_runs (

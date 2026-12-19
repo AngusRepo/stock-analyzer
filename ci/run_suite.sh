@@ -55,8 +55,28 @@ case "$suite" in
       --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" >> "$out" || fail "controller-$shard: pytest produced no report"
     # Worker tests that drive controller Python skip in the worker suite (no pip deps there).
-    # Shard 1 runs the ones pytest does not already spawn with its own fixture.
+    # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus standalone
+    # scripts/r33_colab/verify_publish/tests (imports real controller validators) and Cloud SQL offline tests.
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
+    if [ -d ../scripts/r33_colab/verify_publish/tests ]; then
+      mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab/verify_publish/tests -name 'test_*.py' -type f 2>/dev/null | sort || true)
+      if [ "${#r33_colab_tests[@]}" -gt 0 ]; then
+        echo "== controller shard $shard/$shards: ${#r33_colab_tests[@]} r33_colab verify_publish test files"
+        rm -f "$RUNNER_TEMP/junit-r33-colab.xml"
+        (
+          cd ..
+          PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_colab_tests[@]}" -q -p no:cacheprovider \
+            --timeout=300 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml"
+        ) || true
+        if [ -f "$RUNNER_TEMP/junit-r33-colab.xml" ]; then
+          r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml")" \
+            || { fail "controller-$shard: r33_colab pytest produced no report"; r33_ids=""; }
+          [ -n "$r33_ids" ] && printf '%s\n' "$r33_ids" >> "$out" || true
+        else
+          fail "controller-$shard: r33_colab pytest produced no report"
+        fi
+      fi
+    fi
     # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
@@ -116,6 +136,25 @@ case "$suite" in
     PYTHONPATH="$PWD:$(cd .. && pwd):$(cd ../ml-controller && pwd)" python -m pytest "${files[@]}" -q -p no:cacheprovider \
       --timeout=300 --durations=20 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" service >> "$out" || fail "service: pytest produced no report"
+    if [ -f "../scripts/r33_colab/verify_publish/tests/test_artifact_gate.py" ]; then
+      echo "== service: r33_colab torch weights_only contract test"
+      rm -f "$RUNNER_TEMP/junit-r33-torch.xml"
+      (
+        cd ..
+        REQUIRE_TORCH_CONTRACT_TEST=1 PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest \
+          scripts/r33_colab/verify_publish/tests/test_artifact_gate.py \
+          -k test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals \
+          -v -p no:cacheprovider --timeout=120 --continue-on-collection-errors \
+          --junitxml="$RUNNER_TEMP/junit-r33-torch.xml"
+      ) || true
+      if [ -f "$RUNNER_TEMP/junit-r33-torch.xml" ]; then
+        r33_torch_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-torch.xml" service)" \
+          || { fail "service: r33_colab torch contract pytest produced no report"; r33_torch_ids=""; }
+        [ -n "$r33_torch_ids" ] && printf '%s\n' "$r33_torch_ids" >> "$out" || true
+      else
+        fail "service: r33_colab torch contract pytest produced no report"
+      fi
+    fi
     ;;
   shioaji)
     # shioaji-proxy (shioaji==1.7.7) and shioaji-research (shioaji==1.8.0) pin different SDK versions;

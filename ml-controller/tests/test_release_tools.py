@@ -2332,3 +2332,39 @@ def test_prepare_source_deletion_integration(tmp_path, monkeypatch):
     assert not (out_tag / 'cloudbuild.json').exists()
 
 
+def test_find_deleted_source_references_excludes_equivalence_cert_and_bounds_filename(tmp_path):
+    repo = tmp_path / 'ref_repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 't@t')
+    git(repo, 'config', 'user.name', 't')
+    git(repo, 'config', 'core.autocrlf', 'false')
+
+    write(repo, 'ml-controller/services/native_execution_equivalence.json', json.dumps({
+        'pipeline': {'retired_foo_service.py': '0' * 64, 'native_paper_foo.py': '1' * 64},
+    }))
+    write(repo, 'ml-controller/services/other_note.py', '# historical ref: native_paper_foo.py\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'base')
+    sha1 = git(repo, 'rev-parse', 'HEAD')
+
+    # Only mentioned inside immutable native_execution_equivalence.json -> not a residual reference.
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/retired_foo_service.py']) == {}
+    # Filename boundary prevents routers/foo.py from substring-matching native_paper_foo.py.
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/routers/foo.py']) == {}
+    # Real reference in another ml-controller/*.py is still caught (while equivalence cert is excluded).
+    assert build.find_deleted_source_references(repo, sha1, ['ml-controller/services/native_paper_foo.py']) == {
+        'ml-controller/services/native_paper_foo.py': ['ml-controller/services/other_note.py'],
+    }
+
+    # Same filename appearing in another ml-controller/*.py is still reported as a residual reference.
+    write(repo, 'ml-controller/services/consumer.py', 'TARGET = "retired_foo_service.py"\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'add real ref')
+    sha2 = git(repo, 'rev-parse', 'HEAD')
+    assert build.find_deleted_source_references(repo, sha2, ['ml-controller/services/retired_foo_service.py']) == {
+        'ml-controller/services/retired_foo_service.py': ['ml-controller/services/consumer.py'],
+    }
+
+
+

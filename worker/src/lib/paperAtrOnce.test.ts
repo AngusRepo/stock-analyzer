@@ -95,3 +95,32 @@ test('actual 6994 09:50 first signal matches Python research .55 vs .585, day ve
  assert.equal(r.status,'veto');assert.equal(r.firstSignalMs,Date.parse('2026-10-05T09:50:00+08:00'))
  assert.ok(Math.abs(r.delta!-.55)<1e-10);assert.ok(Math.abs(r.atr5!-.39)<1e-10);assert.ok(Math.abs(r.threshold!-.585)<1e-10)
 })
+
+test('#729 T9/T10/T11 AtrOnce: proven leading gaps use partial/skipped blocks cleanly and fail-closed on short warmup', () => {
+  // T9: 09:00 and 09:01 proven trade-free -> first block is 09:02-09:04 (close = 09:04 close, high/low = 09:02-09:04).
+  const base = input([100, 100, 100, 102])
+  const delayedBars = base.bars.filter((b) => b.startMs >= open + 2 * MIN).map((b) => {
+    if (b.startMs === open + 2 * MIN) return { ...b, open: 100, high: 101, low: 99.5, close: 100.2 }
+    if (b.startMs === open + 3 * MIN) return { ...b, open: 100.2, high: 100.5, low: 100, close: 100.3 }
+    if (b.startMs === open + 4 * MIN) return { ...b, open: 100.3, high: 100.5, low: 100.2, close: 100.5 }
+    return b
+  })
+  const t9 = assessAtrOnce({ ...base, bars: delayedBars, provenNoTradeMinutes: [open, open + MIN] }, 0)
+  assert.equal(t9.firstSignalMs, open + 20 * MIN)
+  assert.equal(t9.close3, 100.5, 'first block close must come from last present minute 09:04')
+  assert.ok(Math.abs(t9.delta! - 1.5) < 1e-10)
+  assert.ok(Math.abs(t9.atr5! - 0.8) < 1e-10)
+  assert.equal(t9.status, 'passed')
+
+  // T11: unproven missing 09:00-09:01 fails closed as evidence missing.
+  assert.equal(assessAtrOnce({ ...base, bars: delayedBars }, 0).reason, 'swing_atr_first_signal_evidence_missing')
+
+  // T10: whole first block 09:00-09:04 proven trade-free (first trade 09:05), first signal 09:20 -> unknown/warmup_missing, never veto or NaN.
+  const proven5 = Array.from({ length: 5 }, (_, i) => open + i * MIN)
+  const delayed5 = base.bars.filter((b) => b.startMs >= open + 5 * MIN)
+  const t10 = assessAtrOnce({ ...base, bars: delayed5, provenNoTradeMinutes: proven5 }, 0)
+  assert.equal(t10.firstSignalMs, open + 20 * MIN)
+  assert.equal(t10.status, 'unknown')
+  assert.equal(t10.reason, 'swing_atr_warmup_missing')
+  assert.equal(t10.delta, undefined, 'short closes (<4) must not produce NaN delta')
+})

@@ -10,7 +10,6 @@ test('morning publication completes without debate and absorbs any in-flight deb
    warmup:async()=>{calls.push('warmup')},ensurePaperCorporateSource:async()=>{},settle:async()=>{calls.push('settle')},
    dispatchSinglePlan:async()=>{calls.push('allocate');return id},
    recoverPaperMorningSetup:async()=>{calls.push('pending');return 'ready'},
-   reconcilePendingBuyDebates:async()=>{calls.push('debate');throw new Error('debate must not be invoked')},
    loadPendingBuySnapshot:async()=>({pendingBuys:[],meta:{status:'empty'}} as any),
    readL4PortfolioPlan:async()=>({plan_id:id} as any),
    flushL4Replans:async()=>{throw new Error('optimizer must not be invoked')},

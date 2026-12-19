@@ -42,6 +42,26 @@ test('L5 veto is distinguished from insufficient capital', () => {
   assert.equal(view.availableCash, 966998)
 })
 
+test('#710 F3: split execution-book failure reasons render distinct Chinese labels', () => {
+  const cases: Array<[string, string]> = [
+    ['execution_book_stale_or_incomplete', '五檔報價過期或資料不完整'],
+    ['execution_book_unavailable', '無法取得即時五檔委託簿'],
+    ['non_shioaji_source', '非券商即時五檔來源'],
+    ['normalize_failed', '五檔報價格式異常'],
+  ]
+  for (const [code, label] of cases) {
+    const view = buildPendingBuyTradeView({
+      ml_entry_price: 405,
+      execution_preview: {
+        ...preview,
+        allocator: { ...preview.allocator!, action: 'skip', reason: 'l4_hard_risk_veto', budget_cap: 0, l5_status: 'blocked', l5_reasons: [code] },
+      },
+    })
+    assert.equal(view.gateReason, `L5 即時報價未通過：${label}`, code)
+    assert.doesNotMatch(view.gateReason!, /其他五檔檢查未通過/, code)
+  }
+})
+
 test('A owner explains its own wait', () => {
   const view = buildPendingBuyTradeView({ ml_entry_price: 48, execution_preview: {
     ...preview,

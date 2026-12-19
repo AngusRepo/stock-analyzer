@@ -16,7 +16,7 @@ from services.paired_nav_journal import encode, digest
 class NativeReadCapabilities:
     def __init__(self, *, broker_url: str, broker_token: str, controller_url: str,
                  trading_config: dict, predictions: dict, session_date: str,
-                 transport=None, kv_read=None, debate_reader=None, controller_token='', research_url='',
+                 transport=None, kv_read=None, controller_token='', research_url='',
                  shadow_hmac_secret='', shadow_scope=''):
         import httpx
         self.transport = transport or httpx.request
@@ -36,7 +36,6 @@ class NativeReadCapabilities:
             from services.kv_client import get
             kv_read = lambda key: get(key, strict=True)
         self.kv_read = kv_read
-        self.debate_reader = debate_reader
 
     @property
     def source_identity(self) -> dict:
@@ -49,8 +48,7 @@ class NativeReadCapabilities:
             'predictions_checksum': digest(self.predictions),
             'kv_context': getattr(self.kv_read, 'source_identity', None),
             'shadow_scope': self.shadow_scope,
-            'shadow_relay_owner': 'external-broker-observer-not-private-nav',
-            'debate': getattr(self.debate_reader, 'source_identity', None)}
+            'shadow_relay_owner': 'external-broker-observer-not-private-nav'}
 
     def source_kv(self, request: dict):
         if set(request) != {'key'} or not isinstance(request['key'], str) or not request['key']:
@@ -66,10 +64,6 @@ class NativeReadCapabilities:
         if set(request) != {'url', 'method', 'body'}:
             raise ValueError('native_source_http_request_invalid')
         url, method, body = request['url'], request['method'], request['body']
-        if self.controller_url and url == self.controller_url + '/debate/buy_batch':
-            if method != 'POST' or self.debate_reader is None or frame is None:
-                raise ValueError('native_source_private_debate_capability_missing')
-            return self.debate_reader.read_native(request, frame)
         if self.controller_url and url == self.controller_url + '/intraday/rescore':
             if method != 'POST':
                 raise ValueError('native_source_rescore_method_invalid')

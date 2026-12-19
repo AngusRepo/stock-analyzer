@@ -52,7 +52,7 @@ export const NONRETRYABLE_PREFIXES = [
   'premarket_successor_invalid',
   'premarket_owner_mismatch',
 ] as const
-const WAIT_ERROR = /premarket_wait:|premarket_evidence_wait:|status=pending/
+const WAIT_ERROR = /premarket_wait:|status=pending/
 const CONTROLLER_HTTP_4XX = /^Controller \S+ HTTP (4\d\d)\b/
 export function classifyPremarketFailure(error: unknown): PremarketFailureClass {
   const raw = String(error)

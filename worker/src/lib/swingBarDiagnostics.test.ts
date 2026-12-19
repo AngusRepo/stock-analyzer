@@ -8,6 +8,7 @@ import {
   SWING_BAR_DIAGNOSTICS_MISSING_LIST,
   type SwingBarDiagnostics,
 } from './s12RuntimeBars'
+import { openingRangeFromBars } from './paperOrRangeState'
 
 const T = '2026-12-08'
 const PROXY = 'https://proxy.example'
@@ -70,7 +71,7 @@ test('a complete stream is used and the diagnostics say so', async () => {
     used: 'streaming', stream_fetch: 'ok', unusable: null, research_fallback: null,
     stream_n: 25, stream_first: '09:00', stream_last: '09:24', subscribed_at: `${T}T08:59:58.000+08:00`,
     complete_until: '09:25', missing_n: 0, missing: [], missing_last: null, research_n: null, research_last: null,
-    filled_no_trade_minutes: 0, fill_rejected_reason: null, ...NO_PATCH,
+    filled_no_trade_minutes: 0, no_trade_leading_n: 0, fill_rejected_reason: null, ...NO_PATCH,
   })
 })
 
@@ -157,7 +158,7 @@ test('diagnostics stay under the byte bound and carry no URL', async () => {
   const worst: SwingBarDiagnostics = { ...diag, stream_fetch: 'x'.repeat(diag.stream_fetch.length),
     unusable: 'x'.repeat(24), research_fallback: 'x'.repeat(40), subscribed_at: 'x'.repeat(32),
     stream_n: 9999, stream_first: '09:00', stream_last: '13:29', restored_until: '13:29',
-    filled_no_trade_minutes: 270, fill_rejected_reason: 'subscribed_at_missing',
+    filled_no_trade_minutes: 270, no_trade_leading_n: 270, fill_rejected_reason: 'subscribed_at_missing',
     research_whole_day_reason: 'x'.repeat(40), patched_minutes_research: diag.missing, patched_n: 270, unpatched_n: 270,
     patch_error: 'x'.repeat(40) }
   assert.equal(diag.stream_fetch.length, 40)
@@ -282,12 +283,20 @@ test('no-trade fill rejected on the remaining continuity guards', async () => {
     [{ completed_before: `${T}T09:24:00+08:00` }, 'proxy_behind'],
     [{ truncated_bars: 1 }, 'bars_truncated'],
     [{ truncated_bars: null }, 'bars_truncated'],
-    [{}, 'leading_gap', ['09:00']],
   ]
   for (const [over, reason, skip = ['09:13', '09:14']] of cases) {
     const { value, diag, rows } = await withGaps(over, skip)
     assertPatched(value, rows, skip, diag, reason)
   }
+  // #729 SPEC r3: a leading 09:00 gap with valid volume proof is proven trade-free (omitted, never patched).
+  const lead = await withGaps({}, ['09:00'])
+  assert.equal(lead.value?.source, 'streaming_start_label')
+  assert.deepEqual(lead.value!.provenNoTradeMinutes, [minute('09:00')])
+  assert.equal(lead.value!.bars.some((b) => b.startMs === minute('09:00')), false)
+  assert.equal(lead.diag.fill_rejected_reason, null)
+  assert.equal(lead.diag.no_trade_leading_n, 1)
+  assert.equal(lead.diag.research_n, null)
+  assert.deepEqual(lead.diag.patched_minutes_research, [])
 })
 
 test('no gap: streaming bars are returned unchanged and the fill is not evaluated', async () => {
@@ -402,14 +411,17 @@ test('a fill never moves the 09:00-09:14 opening range (fill bars sit at the pre
   }
 })
 
-test('bar store restore: a missing 09:00 has no previous close, so it comes from research even before restored_until', async () => {
+test('bar store restore: a missing 09:00 before restored_until with proven restore volume is proven trade-free, not research', async () => {
   const { rows, restored } = restoredCase(['09:00', '09:13'])
   const c = newProcess(rows, { restored, last_tick_total_volume: vol(rows) + 9 })
   const { value, diag } = await load('10:30:20', { rows, subscribedAt: String(c.subscribed_at), continuity: c })
   assert.equal(value?.source, 'streaming_start_label')
+  assert.deepEqual(value!.provenNoTradeMinutes, [minute('09:00')])
+  assert.equal(diag.no_trade_leading_n, 1)
   assert.equal(diag.filled_no_trade_minutes, 1)
-  assert.deepEqual(diag.patched_minutes_research, ['09:00', '10:17', '10:18', '10:19'])
-  assert.equal(value!.bars[0].close, RESEARCH_PX)
+  assert.deepEqual(diag.patched_minutes_research, ['10:17', '10:18', '10:19'])
+  assert.equal(value!.bars.some((b) => b.startMs === minute('09:00')), false)
+  assert.equal(value!.bars[0].startMs, minute('09:01'))
 })
 
 // Review 1208: a stalled stream (last tick 09:10:30, nothing since) must not be flat-filled to 10:30.
@@ -484,4 +496,109 @@ test('a stalled stream with empty research fails closed instead of serving stale
   assert.equal(value, null)
   assert.match(String(error), /swing_bars_patch_unavailable:research_empty/)
   assert.equal(diag.unpatched_n, 79)
+})
+
+// #729 SPEC r3 T1 & T2: 2026-12-15 8932 bar-store inline fixture (delayed open at 09:02, missing 09:00/09:01/09:03).
+const T_8932 = '2026-12-15'
+const BARS_8932_1215 = [
+  { ts: '2026-12-15T09:02:00+08:00', open: 37.0, high: 38.25, low: 37.0, close: 38.25, volume: 632, session_epoch: 1 },
+  { ts: '2026-12-15T09:04:00+08:00', open: 38.15, high: 39.1, low: 37.4, close: 38.75, volume: 104, session_epoch: 1 },
+  { ts: '2026-12-15T09:05:00+08:00', open: 38.85, high: 39.3, low: 38.8, close: 39.05, volume: 92, session_epoch: 1 },
+  { ts: '2026-12-15T09:06:00+08:00', open: 39.05, high: 39.1, low: 39.0, close: 39.1, volume: 14, session_epoch: 1 },
+  { ts: '2026-12-15T09:07:00+08:00', open: 39.15, high: 39.45, low: 39.15, close: 39.45, volume: 25, session_epoch: 1 },
+  { ts: '2026-12-15T09:08:00+08:00', open: 39.4, high: 39.45, low: 39.35, close: 39.35, volume: 9, session_epoch: 1 },
+  { ts: '2026-12-15T09:09:00+08:00', open: 39.4, high: 39.7, low: 39.4, close: 39.55, volume: 14, session_epoch: 1 },
+  { ts: '2026-12-15T09:10:00+08:00', open: 39.5, high: 39.5, low: 39.25, close: 39.25, volume: 10, session_epoch: 1 },
+  { ts: '2026-12-15T09:11:00+08:00', open: 39.1, high: 39.1, low: 39.0, close: 39.0, volume: 26, session_epoch: 1 },
+  { ts: '2026-12-15T09:12:00+08:00', open: 39.0, high: 39.2, low: 38.8, close: 38.95, volume: 77, session_epoch: 1 },
+  { ts: '2026-12-15T09:13:00+08:00', open: 39.0, high: 39.15, low: 39.0, close: 39.0, volume: 7, session_epoch: 1 },
+  { ts: '2026-12-15T09:14:00+08:00', open: 38.95, high: 39.0, low: 38.95, close: 39.0, volume: 3, session_epoch: 1 },
+  { ts: '2026-12-15T09:15:00+08:00', open: 39.0, high: 39.0, low: 38.95, close: 38.95, volume: 13, session_epoch: 1 },
+  { ts: '2026-12-15T09:16:00+08:00', open: 38.95, high: 38.95, low: 38.6, close: 38.65, volume: 28, session_epoch: 1 },
+  { ts: '2026-12-15T09:17:00+08:00', open: 38.65, high: 38.7, low: 37.95, close: 38.15, volume: 88, session_epoch: 1 },
+  { ts: '2026-12-15T09:18:00+08:00', open: 38.25, high: 38.25, low: 37.4, close: 37.9, volume: 120, session_epoch: 1 },
+  { ts: '2026-12-15T09:19:00+08:00', open: 38.0, high: 38.1, low: 37.85, close: 38.1, volume: 81, session_epoch: 1 },
+]
+const VOL_8932_1215 = BARS_8932_1215.reduce((s, r) => s + r.volume, 0) // 1343
+
+async function load8932(volumeDelta: number, researchRefVolume: number) {
+  const cache = new Map<string, string>()
+  const env = {
+    SHIOAJI_PROXY_URL: PROXY,
+    S12_RESEARCH_KBARS_URL: RESEARCH,
+    PROXY_SERVICE_TOKEN: 'test-token',
+    KV: { get: async (k: string) => cache.get(k) ?? null, put: async (k: string, v: string) => { cache.set(k, v) } },
+  } as unknown as Parameters<typeof loadSwingMinuteBars>[0]
+  const originalFetch = globalThis.fetch, originalNow = Date.now
+  const sink: { current: SwingBarDiagnostics | null } = { current: null }
+  const c = {
+    subscribed_at: `${T_8932}T08:55:00.000+08:00`, subscription_epoch: 1, subscription_generation: 'p1:1:1',
+    session_epoch: 1, process_instance: 'p1', stream_live: true,
+    last_tick_total_volume: VOL_8932_1215 + volumeDelta, last_tick_ts: `${T_8932}T09:19:52+08:00`, last_tick_epoch: 1,
+    last_callback_at: `${T_8932}T09:19:52.000+08:00`, last_callback_epoch: 1,
+    pending_volume: 0, pending_bars: 0, truncated_bars: 0,
+    snapshot_at: `${T_8932}T09:20:20.000+08:00`, completed_before: `${T_8932}T09:20:00+08:00`, restored: null,
+  }
+  const researchPayload = [
+    { ts: `${T_8932}T09:01:00+08:00`, open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: researchRefVolume },
+    { ts: `${T_8932}T09:02:00+08:00`, open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: researchRefVolume },
+    { ts: `${T_8932}T09:04:00+08:00`, open: 39.9, high: 39.9, low: 39.9, close: 39.9, volume: researchRefVolume },
+    ...BARS_8932_1215.map((r) => ({
+      ts: new Date(Date.parse(r.ts) + 60_000).toISOString(),
+      open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume,
+    })),
+  ]
+  Date.now = () => Date.parse(`${T_8932}T09:20:20+08:00`)
+  globalThis.fetch = async (input) => {
+    const origin = new URL(String(input)).origin
+    if (origin === new URL(PROXY).origin) {
+      return Response.json({ data: BARS_8932_1215, subscribed_at: c.subscribed_at, tick_continuity: c })
+    }
+    if (origin === new URL(RESEARCH).origin) {
+      return Response.json({ data: researchPayload })
+    }
+    throw new Error('unexpected_url')
+  }
+  try {
+    const value = await loadSwingMinuteBars(env, '8932', T_8932, sink)
+    return { value, diag: sink.current! }
+  } finally {
+    globalThis.fetch = originalFetch
+    Date.now = originalNow
+  }
+}
+
+test('#729 T1 8932 delayed open: proven leading minutes omit research (vol=0 & vol>0) and keep OR 39.7/37.0', async () => {
+  const m = (hhmm: string) => Date.parse(`${T_8932}T${hhmm}:00+08:00`)
+  for (const researchVol of [0, 50]) {
+    const { value, diag } = await load8932(0, researchVol)
+    assert.equal(value.source, 'streaming_start_label')
+    assert.deepEqual(value.provenNoTradeMinutes, [m('09:00'), m('09:01')])
+    assert.equal(value.bars.some((b) => b.startMs === m('09:00') || b.startMs === m('09:01')), false)
+    const bar0903 = value.bars.find((b) => b.startMs === m('09:03'))
+    assert.deepEqual(bar0903, { startMs: m('09:03'), open: 38.25, high: 38.25, low: 38.25, close: 38.25, volume: 0 })
+    assert.equal(diag.research_n, null, `research must not be read when proof ok (researchVol=${researchVol})`)
+    assert.deepEqual(diag.patched_minutes_research, [])
+    assert.equal(diag.no_trade_leading_n, 2)
+    assert.equal(diag.filled_no_trade_minutes, 1)
+    assert.equal(diag.fill_rejected_reason, null)
+    assert.deepEqual(openingRangeFromBars(value.bars, T_8932, value.provenNoTradeMinutes), { high: 39.7, low: 37.0 })
+  }
+})
+
+test('#729 T2 8932 delayed open with volume mismatch (+1): leading minutes fall back to research', async () => {
+  const pos = await load8932(1, 50)
+  assert.equal(pos.diag.fill_rejected_reason, 'volume_mismatch')
+  assert.equal(pos.diag.no_trade_leading_n, 0)
+  assert.deepEqual(pos.value.provenNoTradeMinutes, [])
+  assert.deepEqual(pos.diag.patched_minutes_research, ['09:00', '09:01', '09:03'])
+  assert.deepEqual(openingRangeFromBars(pos.value.bars, T_8932, pos.value.provenNoTradeMinutes), { high: 39.9, low: 37.0 })
+
+  const zero = await load8932(1, 0)
+  assert.equal(zero.diag.fill_rejected_reason, 'volume_mismatch')
+  assert.equal(zero.diag.no_trade_leading_n, 0)
+  assert.deepEqual(zero.value.provenNoTradeMinutes, [])
+  assert.deepEqual(zero.diag.patched_minutes_research, [])
+  assert.equal(zero.diag.unpatched_n, 3)
+  assert.equal(openingRangeFromBars(zero.value.bars, T_8932, zero.value.provenNoTradeMinutes), null)
 })

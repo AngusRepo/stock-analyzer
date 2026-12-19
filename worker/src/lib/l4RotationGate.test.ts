@@ -343,3 +343,94 @@ test('Card #711 parity: rotation gate simulated buying power equals post-sell ge
     f.close()
   }
 })
+
+test('#710 F2 rotation wiring (xH): checkL4RotationGate passes KV executionQuoteMaxAgeMs.l5Board=1500 (blocks 2500ms symbol_event; default 3000ms passes)', async () => {
+  const runRotation = async (executionQuoteMaxAgeMs?: { book: number; l5Board: number; l5OddLot: number; signal: number }) => {
+    const f = l4NativeFixture()
+    const day = '2026-10-16'
+    const at = (clock: string) => Date.parse(`${day}T${clock.length === 5 ? clock + ':00' : clock}+08:00`)
+    const id = 'a'.repeat(64)
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+    f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+    if (executionQuoteMaxAgeMs) {
+      f.cfg.position.executionQuoteMaxAgeMs = executionQuoteMaxAgeMs
+      f.kvs.set('trading:config', JSON.stringify(f.cfg))
+    }
+    f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const srcIso = new Date(f.ports.nowMs - 2_500).toISOString()
+      const recvIso = new Date(f.ports.nowMs - 100).toISOString()
+      const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+      const quote = {
+        symbol: '2327', status: 'ok',
+        confirmation_mode: 'symbol_event', session_epoch: 1,
+        source_time: srcIso, received_at: recvIso, confirmed_at: recvIso,
+        quote_age_ms: 100, source_age_ms: 2_500,
+        lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+        last: 101, price: 101, open: 100, high: 101, low: 100, reference_price: 100, total_volume: 100000,
+        bid: 100.5, ask: 101, bid_prices: [100.5, 100, 99.9, 99.8, 99.7], ask_prices: [101, 101.5, 102, 102.5, 103],
+        bid_volume: 10000, ask_volume: 10000, bid_volumes: Array(5).fill(10000), ask_volumes: Array(5).fill(10000),
+      }
+      if (url.includes('orderbooks') || url.includes('snapshots') || url.includes('/quotes')) return Response.json({ data: { '2327': quote } })
+      if (url.includes('/orderbook/') || url.includes('/snapshot/')) return Response.json({ data: quote })
+      if (url.includes('trend')) return Response.json({ slope_5min: .002 })
+      throw new Error('unseeded_native_source:' + url)
+    }
+    const base: any = {
+      schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', account_id: 1,
+      signal_date: '2026-10-15', plan_id: id, parent_plan_id: null, policy_identity: 'b'.repeat(64), model_checksum: 'c'.repeat(64),
+      nav_at_decision: 1e6, account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+      weights: { '2327': .125 }, targets: { '2327': { weight: .125, current_weight: 0, locked: false, expected_return_gross: .03 } },
+      constraints: { exposure_cap: .45, name_cap: .125, min_weight: .03, max_positions: 5 },
+      proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+      opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    }
+    const review = await sealDailyReview({ plan: base, tradeDate: day, contextHash: 'd'.repeat(64), nowMs: at('08:00'), restrictions: [] })
+    f.sqls.paper.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json,activated) VALUES(?,1,?,?,?,?,1)')
+      .run(id, base.signal_date, base.policy_identity, 'f'.repeat(64), JSON.stringify(base))
+    f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(id)
+    await persistDailyReview(f.env.PAPER_DB, base, review, review.finalizedAtMs)
+    const open = at('09:00')
+    const bars = [100, 100, 100, 101].flatMap((close, n) => Array.from({ length: 5 }, (_, i) => ({ startMs: open + (n * 5 + i) * 60000, open: close, high: close, low: close, close, volume: 100 })))
+    const signal: any = {
+      tradeDate: day, nowMs: at('09:20'), label: 'start', bars, benchmarkBars: bars.map(b => ({ ...b, open: 100, high: 100, low: 100, close: 100 })),
+      previousClose: 100, benchmarkPreviousClose: 100, previousSession: '2026-10-15',
+      benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
+      quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
+    }
+    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+    await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
+    await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
+      tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
+      pendingBuys: [{ symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100, ml_stop_loss: null, ml_target1: null, ml_target2: null,
+        reason: 'fixture', watch_points: ['l4_plan:' + id], debate_verdict: 'PENDING', risk_pct: 0, kelly_pct: null }],
+    }))
+    const planObj = {
+      ...base, execution_review: review,
+      sealed_execution: {
+        schema_version: 'l4-sealed-execution-v1', rotation_mode: 'selected_ready_or_filled', expiry: 'retain_until_next_seal',
+        exit_rules: { '3374': { mode: 'selected_ready_or_filled', reason: 'synthetic_sealed_rotation', credits: [{ symbol: '2327', credit_start: 0, credit_end: 100_000 }] } },
+      },
+    }
+    f.ports.nowMs = at('09:25')
+    try {
+      return (await withPaperExecutionScope(f.ports, () => checkL4RotationGate(f.env, {
+        plan: planObj, symbol: '3374', reduceShares: 30, nav: 4e6, cfg: f.cfg,
+        positions: [{ symbol: '3374', shares: 30, entry_date: '2026-10-15' }],
+        prices: new Map([['3374', 20], ['2327', 101]]),
+        risk: { halt: false, maxPositionPct: f.cfg.circuit.maxPositionPct, buyConfThreshold: .6, sellConfThreshold: .65, targetExposurePct: .8 } as any,
+      }))).result
+    } finally { f.close() }
+  }
+
+  const tight = await runRotation({ book: 1500, l5Board: 1500, l5OddLot: 10000, signal: 90_000 })
+  assert.equal(tight.satisfied, false, 'KV l5Board=1500 must reject 2500ms board-lot symbol_event in rotation gate')
+  assert.equal(tight.evidence!['2327'].preparedGross, 0)
+
+  const baseline = await runRotation()
+  assert.equal(baseline.satisfied, true, 'default l5Board=3000 must accept 2500ms board-lot symbol_event in rotation gate')
+  assert.ok(baseline.evidence!['2327'].preparedGross >= 100_000)
+})

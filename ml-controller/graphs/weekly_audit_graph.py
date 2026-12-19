@@ -183,7 +183,7 @@ async def generate_weekly_audit() -> dict:
         # ── L2: Decision Attribution (7-day) ──
         decisions = await _d1_query(client, """
             SELECT symbol, action, score_components, chip_score, tech_score, ml_score, total_score,
-                   chip_pct, tech_pct, ml_pct, debate_verdict, ml_signal, ml_confidence
+                   chip_pct, tech_pct, ml_pct, ml_signal, ml_confidence
             FROM decision_logs
             WHERE date >= ? ORDER BY date
         """, [week_ago], domain=D1DataDomain.PAPER)
@@ -206,12 +206,6 @@ async def generate_weekly_audit() -> dict:
             for key, label in SCORE_V2_COMPONENTS
         ]
 
-        debate_counts = {"APPROVE": 0, "DOWNGRADE": 0, "REJECT": 0}
-        for d in decisions:
-            v = d.get("debate_verdict")
-            if v in debate_counts:
-                debate_counts[v] += 1
-
         l2 = {
             "total_decisions": len(decisions),
             "score_v2_payloads": f"{score_v2_payload_count}/{len(decisions)}",
@@ -225,7 +219,6 @@ async def generate_weekly_audit() -> dict:
                 key=lambda x: x[1]
             )[0] if decisions else "N/A",
             "factor_attribution": factor_attribution,
-            "debate_verdicts": debate_counts,
         }
 
         # ── L3: Model Health (latest) ──
@@ -322,9 +315,7 @@ async def generate_weekly_audit() -> dict:
             f"Chip Flow {l2['avg_chip_flow_contribution']} | "
             f"Technical Structure {l2['avg_technical_structure_contribution']} | "
             f"Fundamental Quality {l2['avg_fundamental_quality_contribution']} | "
-            f"News/Theme {l2['avg_news_theme_contribution']}\n"
-            f"- Debate: {debate_counts['APPROVE']} approve, "
-            f"{debate_counts['DOWNGRADE']} downgrade, {debate_counts['REJECT']} reject"
+            f"News/Theme {l2['avg_news_theme_contribution']}"
         )
 
         # Section 3: Model Health

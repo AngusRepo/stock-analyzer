@@ -1,5 +1,11 @@
-import { resolveAuthoritativeBuyExecutionSnapshot, resolveAuthoritativeSellExecutionSnapshot } from './authoritativeExecutionSnapshot'
+import {
+  resolveAuthoritativeBuyExecutionSnapshot,
+  resolveAuthoritativeSellExecutionSnapshot,
+  STREAM_HEARTBEAT_MAX_AGE_MS,
+} from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
+
+const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -10,6 +16,7 @@ const impossible4541 = resolveAuthoritativeBuyExecutionSnapshot({
   lotType: 'board_lot',
   nowMs: Date.parse('2026-07-13T01:04:20.000Z'),
   maxAgeMs: 1500,
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [
     { source: 'shioaji_hub', lotType: 'board_lot', bid: 63.2, ask: 63.4, ageMs: 9698 },
     { source: 'finlab_l5', lotType: 'board_lot', bid: 63.4, ask: 63.5, ageMs: 200 },
@@ -22,6 +29,7 @@ const disagreement = resolveAuthoritativeBuyExecutionSnapshot({
   limitPrice: 63.4,
   lotType: 'board_lot',
   maxAgeMs: 1500,
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [
     { source: 'shioaji_hub', lotType: 'board_lot', bid: 63.2, ask: 63.4, ageMs: 300 },
     { source: 'finlab_l5', lotType: 'board_lot', bid: 63.4, ask: 63.5, ageMs: 200 },
@@ -34,6 +42,7 @@ assert(disagreement.hardMismatch, 'conflicting fresh sources must set hard misma
 const ready = resolveAuthoritativeBuyExecutionSnapshot({
   limitPrice: 63.5,
   lotType: 'board_lot',
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [
     { source: 'shioaji_hub', lotType: 'board_lot', bid: 63.4, ask: 63.5, ageMs: 300 },
     { source: 'finlab_l5', lotType: 'board_lot', bid: 63.4, ask: 63.5, ageMs: 200 },
@@ -44,6 +53,7 @@ assert(ready.status === 'ready' && ready.ask === 63.5, 'agreeing fresh books sho
 const wrongLot = resolveAuthoritativeBuyExecutionSnapshot({
   limitPrice: 143,
   lotType: 'odd_lot',
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [
     { source: 'shioaji_hub', lotType: 'board_lot', bid: 142.5, ask: 143, ageMs: 200 },
   ],
@@ -64,9 +74,9 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     ageMs:0,sessionEpoch:1,streamHeartbeatAgeMs:633,confirmationMode:'quote_session_static_book',
     timingReceipt:{requestStartedAtMs:nowMs-80,responseReceivedAtMs:nowMs,quoteAgeMs:0,sourceAgeMs:6674},
   }
-  const resolve = (observation: typeof book, at=nowMs) => resolver({
+  const resolve = (observation: typeof book, at=nowMs, sourceMaxAgeMs=DEFAULT_SOURCE_MAX_AGE_MS) => resolver({
     limitPrice:resolver===resolveAuthoritativeBuyExecutionSnapshot?122:121.5,
-    lotType:'odd_lot',nowMs:at,maxAgeMs:1500,observations:[observation],
+    lotType:'odd_lot',nowMs:at,maxAgeMs:1500,sourceMaxAgeMs,observations:[observation],
   })
   const fresh = resolve(book)
   assert(fresh.status==='ready' && fresh.ageMs===80,'cross-clock confirmation must use broker age plus full transport time')
@@ -91,6 +101,25 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     {...book,source:'finlab_l5' as unknown as typeof book.source},
   ]) assert(resolve(observation).status==='blocked','invalid transport, dead stream, future broker event or stale source must fail closed')
   assert(resolve({...book,confirmationMode:'symbol_event'}).status==='ready','fresh symbol callback uses its own source-age bound')
+  // #710 T1: sourceMaxAgeMs drives symbol_event source-age bound for both buy and sell resolvers (KV l5OddLot=5000 blocks 7000ms).
+  assert(
+    resolve(
+      { ...book, confirmationMode: 'symbol_event', timingReceipt: { ...book.timingReceipt, sourceAgeMs: 7_000 } },
+      nowMs,
+      { boardLot: 3_000, oddLot: 5_000 },
+    ).status === 'blocked',
+    'KV l5OddLot=5000 must reject a 7000ms odd-lot symbol_event observation via timingReceipt',
+  )
+  // STREAM_HEARTBEAT_MAX_AGE_MS (10_000) is independent of l5OddLot: static book stays ready at 7000ms heartbeat even when oddLot=5000.
+  assert(STREAM_HEARTBEAT_MAX_AGE_MS === 10_000, 'stream heartbeat limit must remain 10000ms')
+  assert(
+    resolve(
+      { ...book, confirmationMode: 'quote_session_static_book', streamHeartbeatAgeMs: 7_000 },
+      nowMs,
+      { boardLot: 3_000, oddLot: 5_000 },
+    ).status === 'ready',
+    'quote_session_static_book heartbeat check must stay governed by STREAM_HEARTBEAT_MAX_AGE_MS, not l5OddLot',
+  )
 }
 
 for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthoritativeSellExecutionSnapshot]) {
@@ -102,10 +131,10 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     { ...base, ageMs: 0, sourceTime: '2026-09-07T01:00:00Z' },
     { ...base, ageMs: 0, receivedAt: 'not-a-date' },
   ]) {
-    assert(resolver({ limitPrice: 100, lotType: 'board_lot', nowMs, observations: [observation] }).status === 'blocked',
+    assert(resolver({ limitPrice: 100, lotType: 'board_lot', nowMs, sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS, observations: [observation] }).status === 'blocked',
       'missing, future, stale or invalid timestamp must not become a fresh quote')
   }
-  assert(resolver({ limitPrice: 100, lotType: 'board_lot', nowMs,
+  assert(resolver({ limitPrice: 100, lotType: 'board_lot', nowMs, sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
     observations: [{ ...base, ageMs: null, sourceTime: '2026-09-07T01:00:09Z' }] }).status === 'ready',
     'a valid real source timestamp supplies age without fabricating zero')
 }
@@ -119,12 +148,14 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     streamHeartbeatAgeMs: 200,
     confirmationMode: 'quote_session_static_book',
   }
-  const snapshot = (observation: typeof staticOdd) => resolver({
-    limitPrice: 100, lotType: 'odd_lot', nowMs, maxAgeMs: 1500, observations: [observation],
+  const snapshot = (observation: typeof staticOdd, sourceMaxAgeMs = DEFAULT_SOURCE_MAX_AGE_MS) => resolver({
+    limitPrice: 100, lotType: 'odd_lot', nowMs, maxAgeMs: 1500, sourceMaxAgeMs, observations: [observation],
   })
   assert(snapshot(staticOdd).status === 'ready', 'same-session 7.7s odd-lot book must remain executable')
   assert(snapshot({ ...staticOdd, confirmationMode: 'symbol_event' }).status === 'ready',
     'fresh callback with 7.7s broker source time must remain executable')
+  assert(snapshot({ ...staticOdd, confirmationMode: 'symbol_event' }, { boardLot: 3_000, oddLot: 5_000 }).status === 'blocked',
+    '#710 T1: KV l5OddLot=5000 must reject 7.7s odd-lot symbol_event without timingReceipt')
   assert(snapshot({ ...staticOdd, sourceTime: new Date(nowMs - 176_000).toISOString() }).status === 'ready',
     'an unchanged same-session book remains usable while actual stream callbacks continue')
   assert(snapshot({ ...staticOdd, streamHeartbeatAgeMs: 11_000 }).status === 'blocked',
@@ -145,13 +176,17 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     ageMs: 200, sourceTime: oldSource, receivedAt: new Date(nowMs - 200).toISOString(),
     sessionEpoch: 7, streamHeartbeatAgeMs: 200, confirmationMode: 'quote_session_static_book',
   }
-  const resolve = (observation: typeof book) => resolver({
+  const resolve = (observation: typeof book, sourceMaxAgeMs = DEFAULT_SOURCE_MAX_AGE_MS) => resolver({
     limitPrice: resolver === resolveAuthoritativeBuyExecutionSnapshot ? 100.5 : 100,
-    lotType: 'board_lot', nowMs, maxAgeMs: 1500, observations: [observation],
+    lotType: 'board_lot', nowMs, maxAgeMs: 1500, sourceMaxAgeMs, observations: [observation],
   })
   assert(resolve(book).status === 'ready', 'live callbacks may confirm an unchanged same-session stream book')
   assert(resolve({ ...book, confirmationMode: 'symbol_event' }).status === 'blocked',
     'an old event alone must not become executable')
+  assert(resolve({ ...book, confirmationMode: 'symbol_event', sourceTime: new Date(nowMs - 4_000).toISOString() }, { boardLot: 3_000, oddLot: 10_000 }).status === 'blocked',
+    'board-lot 4s symbol_event blocked under default 3000ms l5Board')
+  assert(resolve({ ...book, confirmationMode: 'symbol_event', sourceTime: new Date(nowMs - 4_000).toISOString() }, { boardLot: 5_000, oddLot: 10_000 }).status === 'ready',
+    '#710 T1: board-lot 4s symbol_event accepted when KV l5Board=5000')
   assert(resolve({ ...book, sessionEpoch: 0 }).status === 'blocked',
     'stream confirmation requires a valid broker session')
   assert(resolve({ ...book, receivedAt: new Date(nowMs - 2_000).toISOString() }).status === 'blocked',

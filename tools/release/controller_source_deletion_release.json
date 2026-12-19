@@ -1,16 +1,31 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": "wei-go-20261217-delete-llm-debate-contracts",
+  "authorization": "wei-go-20261218-delete-llm-debate-runtime",
   "deletions": [
     {
-      "path": "ml-controller/services/decision_engine_contract.py",
-      "live_blob": "2603b920b717cf1c66d2d1e4de3d5daa9cc1b20d",
-      "card": "board#754"
+      "path": "ml-controller/routers/debate.py",
+      "live_blob": "80ce5de584e9c5c217d110051787dc7d60712fad",
+      "card": "board#755"
     },
     {
-      "path": "ml-controller/services/langgraph_debate_contract.py",
-      "live_blob": "17b72215a8ab6d4b59cdce5a11af68e17a571338",
-      "card": "board#754"
+      "path": "ml-controller/services/debate_ab.py",
+      "live_blob": "d94b61c180998a72ca6d50c907067ce323034769",
+      "card": "board#755"
+    },
+    {
+      "path": "ml-controller/services/debate_execution_scope.py",
+      "live_blob": "ab85035e42dd570cdd768b82de21c2d756cad55e",
+      "card": "board#755"
+    },
+    {
+      "path": "ml-controller/services/debate_service.py",
+      "live_blob": "7c460764d72ed6278028786d8fda520e99e4791d",
+      "card": "board#755"
+    },
+    {
+      "path": "ml-controller/services/native_paper_debate.py",
+      "live_blob": "ee1fe53a1b8324d10cb3ed46264a8cbf161f668a",
+      "card": "board#755"
     }
   ]
 }

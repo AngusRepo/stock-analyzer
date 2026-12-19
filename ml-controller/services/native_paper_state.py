@@ -93,7 +93,7 @@ def prepare_native_state(*, base_state: dict[str, str], seed_rows: list[dict[str
                 raise ValueError('native_state_frozen_configuration_missing')
             store.db.execute('INSERT OR REPLACE INTO _native_private_kv VALUES(?,?,NULL,NULL)', (key, encode(value)))
         for key, raw in (frozen_kv or {}).items():
-            if key not in {'ml:config', 'ml:config.debate_max_rounds', 'ml:adaptive_params'}:
+            if key not in {'ml:config', 'ml:adaptive_params'}:
                 raise ValueError('native_state_unapproved_frozen_policy_key')
             store.db.execute('DELETE FROM _native_private_kv WHERE key=?', (key,))
             if raw is not None:

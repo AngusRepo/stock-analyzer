@@ -378,6 +378,21 @@ def native_parts(native):
     return owner, captured[0]
 
 
+def live_native_pipeline_names(sandbox_source: bytes) -> tuple[str, ...]:
+    """Pipeline member names, in order, from a native_paper_sandbox.py source's native_execution_identity."""
+    import ast
+    tree = ast.parse(sandbox_source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == 'native_execution_identity':
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.DictComp) and isinstance(sub.generators[0].iter, ast.Tuple):
+                    names = tuple(elt.value for elt in sub.generators[0].iter.elts
+                                  if isinstance(elt, ast.Constant) and isinstance(elt.value, str))
+                    if names and len(names) == len(sub.generators[0].iter.elts):
+                        return names
+    raise RuntimeError('live_native_pipeline_names_unparseable')
+
+
 def changed(before, after):
     return {k: {'previous': before.get(k), 'approved': after.get(k)}
             for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)}
@@ -452,14 +467,11 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
         raise RuntimeError('native_identity_does_not_use_new_bundle')
     old_parts = deepcopy(parts)
     old_parts['bundle'] = sha(prior_bundle)
-    live_files = set(git(source, 'ls-tree', '--name-only', expected_live, 'ml-controller/services/').split())
-    for name in list(old_parts['pipeline']):
-        # A pipeline member added by this release is absent from the live owner; a removed one
-        # still fails the live-owner proof below.
-        if 'ml-controller/services/' + name not in live_files:
-            del old_parts['pipeline'][name]
-            continue
-        old_parts['pipeline'][name] = sha(git(source, 'show', f'{expected_live}:ml-controller/services/{name}', raw=True))
+    # The live owner is rebuilt from the live tree's own pipeline list, so members this release
+    # adds are absent and members it removes (an approved deletion, e.g. #724) keep their live bytes.
+    old_parts['pipeline'] = {
+        name: sha(git(source, 'show', f'{expected_live}:ml-controller/services/{name}', raw=True))
+        for name in live_native_pipeline_names(git(source, 'show', f'{expected_live}:ml-controller/services/native_paper_sandbox.py', raw=True))}
     old_parts['private_host'] = sha(git(source, 'show', f'{expected_live}:ml-controller/services/native_paper_sandbox.py', raw=True))
     old_parts['rescore'] = sha(git(source, 'show', f'{expected_live}:ml-controller/routers/intraday.py', raw=True))
     live_behavior = json.loads(git(source, 'show', f'{expected_live}:{MANIFEST_PATHS[0]}', raw=True))

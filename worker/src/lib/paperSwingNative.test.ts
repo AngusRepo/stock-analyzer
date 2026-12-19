@@ -227,7 +227,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
     assert.equal(snapshot.pendingBuys[0].symbol,'2330')
     assert.equal(snapshot.pendingBuys[0].ml_entry_price,ownerPriceCase?599:20)
     assert.ok(snapshot.pendingBuys[0].watch_points.includes('l4_execution_reference:canonical_signal_close'))
-    assert.equal(snapshot.pendingBuys[0].debate_verdict,'PENDING')
+    assert.equal(snapshot.pendingBuys[0].debate_verdict,'SKIPPED')
     // Publication and entry must work while the advisory debate is pending.
     if(scenario==='daily_orl')await withPaperExecutionScope(f.ports,()=>requestL4Replan(f.env,plan.plan_id,['2330'],'debate_risk_reject'))
     await withPaperExecutionScope(f.ports,async()=>{
@@ -404,7 +404,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,0)
       const blocked:any=f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE status='allocator_skip' ORDER BY id DESC LIMIT 1").get()
       assert.match(blocked.detail_json,/l5_status=blocked/)
-      assert.match(blocked.detail_json,/missing_l5_quote/)
+      assert.match(blocked.detail_json,/l5_reasons=execution_book_stale_or_incomplete/)
       return
     }
     if(['wide_live_book','submit_expired'].includes(scenario)) {

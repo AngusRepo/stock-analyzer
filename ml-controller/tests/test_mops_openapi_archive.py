@@ -557,6 +557,85 @@ def test_service_results_never_carry_exception_or_payload_text():
     assert secret not in json.dumps(bad_snap, default=str)
 
 
+_LEAK = "SECRET-gs-bucket-token-xyz789"
+
+
+class _ExistsStore(FakeArchiveStore):
+    """Attempt markers write normally; the snapshot write collides (object_exists path)."""
+
+    def write_once(self, path, data, *, content_type):
+        if "attempt" in path:
+            return super().write_once(path, data, content_type=content_type)
+        raise ObjectAlreadyExistsError(_LEAK)
+
+
+class _BadUtf8(bytes):
+    def decode(self, *a, **k):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, _LEAK)
+
+
+def _mops(fetch_body=None, store=None):
+    return archive_mops_openapi_market(
+        "twse", store=store or FakeArchiveStore(),
+        fetcher=lambda _u: HttpFetchResult(200, "application/json", fetch_body or _twse_mops_fixture("1151215", "1151214")),
+        now_utc=datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc), holidays=frozenset(),
+    )
+
+
+def _div(body=None, store=None):
+    return archive_mopsfin_dividend_market(
+        "tpex", target_date=date(2026, 12, 15), run_id="r-leak", store=store or FakeArchiveStore(),
+        fetcher=lambda _u: HttpFetchResult(200, "text/csv", body if body is not None else _dividend_csv_fixture("1151215")),
+        now_utc=datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc), holidays=frozenset(),
+    )
+
+
+@pytest.mark.parametrize("case", ["mops_invalid_json", "mops_object_exists", "div_invalid_utf8", "div_invalid_csv",
+                                  "div_snapshot_date", "div_object_exists", "parquet"])
+def test_each_error_path_keeps_secret_out(case, monkeypatch):
+    """r5 CR: every service error path (incl. parquet) must keep exception/payload text out of results."""
+    import csv as _csv
+    import services.mops_openapi_archive as mod
+    if case == "mops_invalid_json":
+        real = mod.json.loads
+        monkeypatch.setattr(mod.json, "loads", lambda *a, **k: (_ for _ in ()).throw(ValueError(_LEAK)))
+        try:
+            res = _mops()
+        finally:
+            monkeypatch.setattr(mod.json, "loads", real)
+        expect = "error:invalid_json"
+    elif case == "mops_object_exists":
+        res, expect = _mops(store=_ExistsStore()), "error:object_exists"
+    elif case == "div_invalid_utf8":
+        res, expect = _div(body=_BadUtf8(b"x")), "error:invalid_utf8"
+    elif case == "div_invalid_csv":
+        monkeypatch.setattr(_csv, "reader", lambda *a, **k: (_ for _ in ()).throw(_csv.Error(_LEAK)))
+        res, expect = _div(), "error:invalid_csv"
+    elif case == "div_snapshot_date":
+        res, expect = _div(body=_dividend_csv_fixture(_LEAK)), "error:invalid_snapshot_date"
+    elif case == "div_object_exists":
+        res, expect = _div(store=_ExistsStore()), "error:object_exists"
+    else:
+        monkeypatch.setattr(mod, "maybe_build_previous_month_parquet", lambda *a, **k: (_ for _ in ()).throw(RuntimeError(_LEAK)))
+
+        def fetcher(url):
+            if url == TWSE_MOPS_OPENAPI_URL:
+                return HttpFetchResult(200, "application/json", _twse_mops_fixture("1151215", "1151214"))
+            if url == TPEX_MOPS_OPENAPI_URL:
+                return HttpFetchResult(200, "application/json", _tpex_mops_fixture("1151215", "1151214"))
+            return HttpFetchResult(200, "text/csv", _dividend_csv_fixture("1151215"))
+
+        res = run_mops_openapi_daily_archive(
+            run_id="mops-openapi-archive-2026-12-16-0badc0de", run_date="2026-12-16", holidays=[],
+            store=FakeArchiveStore(), fetcher=fetcher, now_utc=datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc))
+        expect = None
+        assert json.dumps(res.get("parquet", res), default=str).find("parquet") >= 0
+    dumped = json.dumps(res, default=str, ensure_ascii=False)
+    assert _LEAK not in dumped, dumped
+    if expect:
+        assert res["status"].startswith(expect), res["status"]
+
+
 def test_router_never_returns_exception_text(monkeypatch):
     """CodeQL py/stack-trace-exposure on train-20261219: free-text exception messages stay server-side."""
     from routers import mops_openapi_archive as mops_router

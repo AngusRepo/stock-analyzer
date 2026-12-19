@@ -809,7 +809,8 @@ def archive_mopsfin_dividend_market(
         raw_val = row[date_idx].strip() if date_idx < len(row) else ""
         iso = roc_to_iso(raw_val)
         if not iso:
-            return {"market": market, "status": f"error:invalid_snapshot_date:{raw_val}", "url": url, "attempt_path": attempt_path}
+            logger.warning("mopsfin_dividend invalid_snapshot_date (market=%s raw=%r)", market, raw_val)
+            return {"market": market, "status": "error:invalid_snapshot_date", "url": url, "attempt_path": attempt_path}
         snapshot_dates[iso] = snapshot_dates.get(iso, 0) + 1
 
     if len(snapshot_dates) != 1:

@@ -18,8 +18,172 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 
 const MAX_D1_BOUND_PARAMS = 100
 const MAX_D1_LIKE_GLOB_PATTERN_BYTES = 50
-const D1_DISALLOWED_FUNCTION_RE =
-  /\b(sqlite_version|sqlite_source_id|sqlite_compileoption_used|sqlite_compileoption_get|sqlite_offset|load_extension|fts3_tokenizer|sqlite_log|icu_load_collation)\s*\(/i
+
+/**
+ * Exact set of SQLite scalar/aggregate/window functions allowed by Cloudflare D1 / Miniflare
+ * (verified by `sqliteTestHarness.test.ts` against real Miniflare `pragma_function_list`).
+ * Any function exposed by `node:sqlite` outside this allowlist is rejected to match D1's authorizer.
+ */
+export const D1_ALLOWED_SQL_FUNCTIONS: ReadonlySet<string> = new Set([
+  '->',
+  '->>',
+  'abs',
+  'acos',
+  'acosh',
+  'asin',
+  'asinh',
+  'atan',
+  'atan2',
+  'atanh',
+  'avg',
+  'bm25',
+  'ceil',
+  'changes',
+  'char',
+  'coalesce',
+  'concat',
+  'concat_ws',
+  'cos',
+  'cosh',
+  'count',
+  'cume_dist',
+  'current_date',
+  'current_time',
+  'current_timestamp',
+  'date',
+  'datetime',
+  'degrees',
+  'dense_rank',
+  'exp',
+  'first_value',
+  'floor',
+  'format',
+  'glob',
+  'group_concat',
+  'hex',
+  'highlight',
+  'ifnull',
+  'iif',
+  'instr',
+  'json',
+  'json_array',
+  'json_array_length',
+  'json_extract',
+  'json_group_array',
+  'json_group_object',
+  'json_insert',
+  'json_object',
+  'json_patch',
+  'json_quote',
+  'json_remove',
+  'json_replace',
+  'json_set',
+  'json_type',
+  'json_valid',
+  'jsonb',
+  'jsonb_array',
+  'jsonb_extract',
+  'jsonb_group_array',
+  'jsonb_group_object',
+  'jsonb_insert',
+  'jsonb_object',
+  'jsonb_patch',
+  'jsonb_remove',
+  'jsonb_replace',
+  'jsonb_set',
+  'julianday',
+  'lag',
+  'last_insert_rowid',
+  'last_value',
+  'lead',
+  'length',
+  'like',
+  'likelihood',
+  'likely',
+  'ln',
+  'log',
+  'log2',
+  'lower',
+  'ltrim',
+  'match',
+  'max',
+  'min',
+  'mod',
+  'nth_value',
+  'ntile',
+  'nullif',
+  'octet_length',
+  'percent_rank',
+  'pi',
+  'pow',
+  'printf',
+  'quote',
+  'radians',
+  'random',
+  'randomblob',
+  'rank',
+  'replace',
+  'round',
+  'row_number',
+  'rtrim',
+  'sign',
+  'sin',
+  'sinh',
+  'snippet',
+  'sqrt',
+  'strftime',
+  'string_agg',
+  'substr',
+  'substring',
+  'sum',
+  'tan',
+  'tanh',
+  'time',
+  'timediff',
+  'total',
+  'total_changes',
+  'trim',
+  'trunc',
+  'typeof',
+  'unhex',
+  'unicode',
+  'unixepoch',
+  'unlikely',
+  'upper',
+  'zeroblob',
+])
+
+const EXTRA_KNOWN_DISALLOWED_SQL_FUNCTIONS = [
+  'load_extension',
+  'fts3_tokenizer',
+  'sqlite_log',
+  'sqlite_offset',
+  'icu_load_collation',
+]
+
+let cachedNodeSqliteKnownFunctions: ReadonlySet<string> | null = null
+
+function getNodeSqliteKnownFunctions(): ReadonlySet<string> {
+  if (cachedNodeSqliteKnownFunctions) return cachedNodeSqliteKnownFunctions
+  const known = new Set<string>(EXTRA_KNOWN_DISALLOWED_SQL_FUNCTIONS)
+  const probe = new DatabaseSync(':memory:')
+  try {
+    const rows = probe
+      .prepare("SELECT DISTINCT lower(name) AS name FROM pragma_function_list WHERE type IN ('s', 'a', 'w')")
+      .all() as Array<{ name: string }>
+    for (const row of rows) {
+      if (row.name) known.add(row.name.toLowerCase())
+    }
+  } finally {
+    probe.close()
+  }
+  cachedNodeSqliteKnownFunctions = known
+  return known
+}
+
+const SQL_FUNCTION_CALL_RE =
+  /(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(/g
+const DDL_TARGET_KEYWORDS = new Set(['table', 'into', 'references', 'view', 'trigger'])
 
 function stripSqlCommentsAndStrings(sql: string): string {
   let out = ''
@@ -62,9 +226,25 @@ function stripSqlCommentsAndStrings(sql: string): string {
 
 function assertD1AuthorizedFunctions(sql: string): void {
   const cleaned = stripSqlCommentsAndStrings(sql)
-  const match = D1_DISALLOWED_FUNCTION_RE.exec(cleaned)
-  if (match) {
-    throw new Error(`D1_ERROR: not authorized to use function: ${match[1].toLowerCase()}: SQLITE_ERROR`)
+  const known = getNodeSqliteKnownFunctions()
+  SQL_FUNCTION_CALL_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SQL_FUNCTION_CALL_RE.exec(cleaned)) !== null) {
+    const rawName =
+      match[1] !== undefined
+        ? match[1].replace(/""/g, '"')
+        : match[2] !== undefined
+          ? match[2].replace(/``/g, '`')
+          : match[3] !== undefined
+            ? match[3]
+            : match[4]
+    if (!rawName) continue
+    const fn = rawName.toLowerCase()
+    if (!known.has(fn) || D1_ALLOWED_SQL_FUNCTIONS.has(fn)) continue
+    const before = cleaned.slice(0, match.index).trimEnd()
+    const prevWord = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(before)?.[1]?.toLowerCase()
+    if (prevWord && DDL_TARGET_KEYWORDS.has(prevWord)) continue
+    throw new Error(`D1_ERROR: not authorized to use function: ${fn}: SQLITE_ERROR`)
   }
 }
 
@@ -94,14 +274,14 @@ function matchSqliteLike(patternRaw: unknown, subjectRaw: unknown, escapeRaw?: u
     escChar = toAsciiLower(escStr)
   }
 
-  const patLower = toAsciiLower(pattern)
+  const patChars = Array.from(toAsciiLower(pattern))
   const subjLower = toAsciiLower(String(subjectRaw))
   let re = '^'
-  for (let i = 0; i < patLower.length; i++) {
-    const ch = patLower[i]
+  for (let i = 0; i < patChars.length; i++) {
+    const ch = patChars[i]
     if (escChar !== null && ch === escChar) {
-      if (i + 1 < patLower.length) {
-        re += escapeRegexChar(patLower[++i])
+      if (i + 1 < patChars.length) {
+        re += escapeRegexChar(patChars[++i])
       } else {
         re += escapeRegexChar(ch)
       }
@@ -114,7 +294,7 @@ function matchSqliteLike(patternRaw: unknown, subjectRaw: unknown, escapeRaw?: u
     }
   }
   re += '$'
-  return new RegExp(re).test(subjLower) ? 1 : 0
+  return new RegExp(re, 'u').test(subjLower) ? 1 : 0
 }
 
 function matchSqliteGlob(patternRaw: unknown, subjectRaw: unknown): number | null {
@@ -125,10 +305,11 @@ function matchSqliteGlob(patternRaw: unknown, subjectRaw: unknown): number | nul
   if (Buffer.byteLength(pattern, 'utf8') > MAX_D1_LIKE_GLOB_PATTERN_BYTES) {
     throw new Error('D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR')
   }
+  const patChars = Array.from(pattern)
   const subject = String(subjectRaw)
   let re = '^'
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]
+  for (let i = 0; i < patChars.length; i++) {
+    const ch = patChars[i]
     if (ch === '*') {
       re += '[\\s\\S]*'
     } else if (ch === '?') {
@@ -136,20 +317,20 @@ function matchSqliteGlob(patternRaw: unknown, subjectRaw: unknown): number | nul
     } else if (ch === '[') {
       let j = i + 1
       let body = ''
-      if (j < pattern.length && (pattern[j] === '^' || pattern[j] === '!')) {
+      if (j < patChars.length && patChars[j] === '^') {
         body += '^'
         j++
       }
-      if (j < pattern.length && pattern[j] === ']') {
+      if (j < patChars.length && patChars[j] === ']') {
         body += '\\]'
         j++
       }
-      while (j < pattern.length && pattern[j] !== ']') {
-        const c = pattern[j]
+      while (j < patChars.length && patChars[j] !== ']') {
+        const c = patChars[j]
         body += c === '\\' ? '\\\\' : c
         j++
       }
-      if (j < pattern.length && pattern[j] === ']') {
+      if (j < patChars.length && patChars[j] === ']') {
         re += `[${body}]`
         i = j
       } else {
@@ -160,7 +341,7 @@ function matchSqliteGlob(patternRaw: unknown, subjectRaw: unknown): number | nul
     }
   }
   re += '$'
-  return new RegExp(re).test(subject) ? 1 : 0
+  return new RegExp(re, 'u').test(subject) ? 1 : 0
 }
 
 function installD1SqlGuards(db: DatabaseSync): void {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { Miniflare } from 'miniflare'
 import { createLocalBindings } from './sqliteTestHarness.testSupport'
 
 test('sqliteTestHarness matches D1 type errors, booleans, SQL error prefix, atomic batch, exec, raw, KV and R2', async () => {
@@ -144,16 +146,30 @@ test('sqliteTestHarness enforces D1 LIKE/GLOB 50-byte pattern limit, disallowed 
       /D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR/,
     )
 
-    // Must-Fix 2: D1 disallowed SQLite functions rejected in prepare() and exec(); string literals allowed
+    // Unicode surrogate-pair & SQLite GLOB negation semantics (match real D1)
+    assert.equal(await db.prepare("SELECT ('😀' LIKE '_') AS m").first('m'), 1)
+    assert.equal(await db.prepare("SELECT ('😀' GLOB '?') AS m").first('m'), 1)
+    assert.equal(await db.prepare("SELECT ('b' GLOB '[!a]') AS m").first('m'), 0)
+    assert.equal(await db.prepare("SELECT ('b' GLOB '[^a]') AS m").first('m'), 1)
+
+    // Must-Fix 2: D1 function allowlist rejects disallowed functions (bare & quoted) in prepare() and exec()
     for (const q of [
       'SELECT sqlite_version()',
       'SELECT sqlite_source_id()',
       "SELECT load_extension('mod_spatialite')",
       "SELECT sqlite_compileoption_used('FTS5')",
+      'SELECT power(2, 2)',
+      "SELECT json_pretty('[]')",
+      'SELECT median(1)',
+      'SELECT "sqlite_version"()',
+      'SELECT `sqlite_version`()',
+      'SELECT [sqlite_version]()',
     ]) {
-      await assert.rejects(() => db.prepare(q).all(), /not authorized to use function/)
+      await assert.rejects(() => db.prepare(q).all(), /not authorized to use function/, `expected deny for: ${q}`)
     }
     await assert.rejects(() => db.exec('SELECT sqlite_version();'), /not authorized to use function/)
+    assert.equal(await db.prepare('SELECT pow(2, 3) AS v').first('v'), 8)
+    assert.equal(await db.prepare(`SELECT json_extract('{"a":7}', '$.a') AS v`).first('v'), 7)
     assert.equal(
       await db.prepare("SELECT 'sqlite_version()' AS txt").first('txt'),
       'sqlite_version()',
@@ -175,6 +191,57 @@ test('sqliteTestHarness enforces D1 LIKE/GLOB 50-byte pattern limit, disallowed 
     )
   } finally {
     await mf.dispose()
+  }
+})
+
+test('sqliteTestHarness D1 function allowlist matches Miniflare D1 across entire pragma_function_list', async () => {
+  const raw = new DatabaseSync(':memory:')
+  const byName = new Map<string, number>()
+  try {
+    const rows = raw
+      .prepare("SELECT DISTINCT lower(name) AS name, narg FROM pragma_function_list WHERE type IN ('s', 'a', 'w')")
+      .all() as Array<{ name: string; narg: number }>
+    for (const r of rows) {
+      if (!byName.has(r.name) || r.narg >= 0) byName.set(r.name, r.narg)
+    }
+  } finally {
+    raw.close()
+  }
+  assert.ok(byName.size >= 150, `expected >=150 SQLite functions, got ${byName.size}`)
+
+  const realMf = new Miniflare({
+    modules: true,
+    script: 'export default { fetch() { return new Response("ok") } }',
+    d1Databases: ['DB'],
+  })
+  const localMf = createLocalBindings({ d1Databases: ['DB'] })
+  const classify = (msg: string) => (/not authorized|no such function/i.test(msg) ? 'DENY' : 'ALLOW')
+  try {
+    const realDb = await realMf.getD1Database('DB')
+    const localDb = await localMf.getD1Database('DB')
+    const miss: string[] = []
+    const extra: string[] = []
+    for (const [name, narg] of [...byName.entries()].sort()) {
+      const argCount = narg < 0 ? 1 : narg
+      const q = `SELECT ${name}(${Array.from({ length: argCount }, () => "'1'").join(',')}) AS v`
+      const probe = async (db: D1Database) => {
+        try {
+          await db.prepare(q).all()
+          return 'ok'
+        } catch (err: any) {
+          return String(err?.message ?? err)
+        }
+      }
+      const realState = classify(await probe(realDb))
+      const localState = classify(await probe(localDb))
+      if (realState === 'DENY' && localState === 'ALLOW') miss.push(name)
+      if (realState === 'ALLOW' && localState === 'DENY') extra.push(name)
+    }
+    assert.deepEqual(miss, [], `harness allowed functions that D1 rejects: ${miss.join(', ')}`)
+    assert.deepEqual(extra, [], `harness rejected functions that D1 allows: ${extra.join(', ')}`)
+  } finally {
+    await realMf.dispose()
+    await localMf.dispose()
   }
 })
 

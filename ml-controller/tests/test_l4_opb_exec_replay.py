@@ -2131,6 +2131,52 @@ def test_session_corporate_action_on_s1_and_offset2_real_cli_and_fail_closed(com
     assert res_null['status'] == 'failed'
     assert 'incumbent_signal_day_price_missing' in str(res_null.get('reason'))
 
+    # (c3) CR r5 必修-17: half-NULL S-day row (close=NULL, adj_close=95) MUST NOT cross-fill close=95 or
+    # fabricate adj_factor=1.0 -> must fail closed with incumbent_signal_day_price_missing (kills F_NULL_close_only).
+    from services.l4_opb_exec_replay import load_exec_daily_prices
+
+    market_conn4 = sqlite3.connect(':memory:')
+    market_conn4.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn4.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,95,95)")
+    market_conn4.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-07','finlab.price',NULL,NULL,95,95)")
+    market_conn4.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-08','finlab.price',100,100,95,95)")
+    for d in ('2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'):
+        market_conn4.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    loaded_half = load_exec_daily_prices({'2330'}, '2026-12-07', '2026-12-07', query=SQLiteProxy(market_conn4).query)
+    assert loaded_half[('2330', '2026-12-07')]['open'] is None
+    assert loaded_half[('2330', '2026-12-07')]['close'] is None
+    assert loaded_half[('2330', '2026-12-07')]['adj_close'] == pytest.approx(95.0)
+    assert loaded_half[('2330', '2026-12-07')]['adj_factor'] is None
+    res_half_close = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-09',
+        paper=paper, learning=_make_learning_db(), market=SQLiteProxy(market_conn4),
+        raw_config=raw_cfg, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 100.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=tracking_real_cli,
+    )
+    assert res_half_close['status'] == 'failed'
+    assert 'incumbent_signal_day_price_missing' in str(res_half_close.get('reason'))
+
+    # (c4) Companion half-NULL (close=100, adj_close=NULL) -> also fails closed (kills F_NULL_adjclose_only).
+    market_conn5 = sqlite3.connect(':memory:')
+    market_conn5.execute('CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)')
+    market_conn5.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-04','finlab.price',100,100,95,95)")
+    market_conn5.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-07','finlab.price',100,100,NULL,NULL)")
+    market_conn5.execute("INSERT INTO canonical_market_daily VALUES ('2330','2026-12-08','finlab.price',100,100,95,95)")
+    for d in ('2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09'):
+        market_conn5.execute("INSERT INTO canonical_market_daily VALUES ('0050',?,'finlab.price',195,195,195,195)", (d,))
+    res_half_adj = replay_day_exec_v3(
+        live=policy, signal_date=signal_date, business_date='2026-12-09',
+        paper=paper, learning=_make_learning_db(), market=SQLiteProxy(market_conn5),
+        raw_config=raw_cfg, raw_risk_config={},
+        research_fetch=lambda syms, s, e: ({sym: _synth_kbars_for_date(s, 100.0) for sym in syms}, len(syms) * 14_000),
+        usage_fetch=lambda: {'remaining_bytes': 500_000_000},
+        cli_runner=tracking_real_cli,
+    )
+    assert res_half_adj['status'] == 'failed'
+    assert 'incumbent_signal_day_price_missing' in str(res_half_adj.get('reason'))
+
 
 def test_replay_cross_day_add_on_s1_overwrites_swing_state_and_keeps_original_shares(monkeypatch):
     """CR r3 必修-12 (kills P12): when an incumbent is added on S+1 (offset=1) in replay_day_exec_v3,

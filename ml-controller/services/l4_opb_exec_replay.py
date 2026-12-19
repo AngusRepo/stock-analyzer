@@ -1007,11 +1007,8 @@ def load_exec_daily_prices(
             raw_close = _pos('close')
             adj_open = _pos('adj_open')
             adj_close = _pos('adj_close')
-            if raw_close is None and adj_close is not None:
-                raw_close = adj_close
-            if raw_open is None and adj_open is not None:
-                raw_open = adj_open
-            adj_factor = (adj_close / raw_close) if (adj_close is not None and raw_close is not None) else 1.0
+            # CR r5 必修-17: never cross-fill raw <-> adj or fabricate adj_factor=1.0 on half-NULL rows.
+            adj_factor = (adj_close / raw_close) if (adj_close is not None and raw_close is not None) else None
             vals = {
                 'open': raw_open,
                 'close': raw_close,
@@ -1800,7 +1797,7 @@ def replay_day_exec_v3(
                         }
                         if filled and fill_px is not None and fill_px > 0:
                             dp = daily_prices.get((sym, trade_day))
-                            if dp is None or dp['adj_close'] is None:
+                            if dp is None or dp['adj_close'] is None or dp['close'] is None:
                                 raise ExecUnavailableError(f'daily_price_missing:{sym}:{trade_day}')
                             adj_f = float(dp['adj_factor'])
                             fill_px_adj = fill_px * adj_f
@@ -1931,7 +1928,7 @@ def replay_day_exec_v3(
                     for sym in sorted(active_positions):
                         pos = active_positions[sym]
                         dp = daily_prices.get((sym, trade_day))
-                        if dp is None or dp['adj_close'] is None:
+                        if dp is None or dp['adj_close'] is None or dp['close'] is None:
                             raise ExecUnavailableError(f'daily_price_missing:{sym}:{trade_day}')
                         cli_positions.append({
                             'symbol': sym,

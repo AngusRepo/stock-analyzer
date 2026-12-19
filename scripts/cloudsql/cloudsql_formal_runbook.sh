@@ -242,6 +242,10 @@ import sys
 
 s_raw, e_raw = sys.argv[1], sys.argv[2]
 try:
+    import re as _re
+    for _raw in (s_raw, e_raw):
+        if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", _raw, _re.ASCII):
+            raise ValueError(_raw)
     sd = dt.date.fromisoformat(s_raw)
     ed = dt.date.fromisoformat(e_raw)
 except ValueError:
@@ -862,10 +866,11 @@ if int(maint.get("hour") if maint.get("hour") is not None else -1) != int(exp_ho
 
 def api_date(raw):
     """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
-    parts = str(raw or "").strip().split("-")
-    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+    import re as _re
+    m = _re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", str(raw or "").strip(), _re.ASCII)
+    if not m:
         raise ValueError(f"bad API date {raw!r}")
-    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+    return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 # F3: Deny maintenance period MUST cover active/next upcoming first Saturday 04:00-05:00 UTC!
@@ -900,7 +905,8 @@ for p in denies:
         if p_start <= maint_slot_start and p_end >= maint_slot_end:
             deny_covered = True
             break
-    except Exception:
+    except Exception as exc:
+        errors.append(f"denyMaintenancePeriods entry unparseable ({type(exc).__name__}): {p!r}")
         continue
 if not denies:
     errors.append("denyMaintenancePeriods is empty")
@@ -990,10 +996,11 @@ import sys
 
 def api_date(raw):
     """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
-    parts = str(raw or "").strip().split("-")
-    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+    import re as _re
+    m = _re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", str(raw or "").strip(), _re.ASCII)
+    if not m:
         raise ValueError(f"bad API date {raw!r}")
-    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+    return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 new_start = dt.date.fromisoformat(sys.argv[1])
@@ -1040,10 +1047,11 @@ import sys
 
 def api_date(raw):
     """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
-    parts = str(raw or "").strip().split("-")
-    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+    import re as _re
+    m = _re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", str(raw or "").strip(), _re.ASCII)
+    if not m:
         raise ValueError(f"bad API date {raw!r}")
-    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+    return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 exp_start, exp_end = sys.argv[1], sys.argv[2]

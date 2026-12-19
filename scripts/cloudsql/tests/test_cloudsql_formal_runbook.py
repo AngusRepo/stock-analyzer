@@ -681,6 +681,33 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertIn("REFUSED", p.stderr)
             self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
 
+    def test_780_cr_nits_strict_dates_and_unparseable_diagnostic(self) -> None:
+        # Nit-1: compact / week / unpadded request dates are rejected before any gcloud call
+        for bad in ("20270102", "2027-W01-6", "2027-1-2"):
+            with self.subTest(bad=bad):
+                with tempfile.TemporaryDirectory() as td:
+                    tdp = Path(td)
+                    log_path = tdp / "gcloud.jsonl"
+                    _make_mock_gcloud(tdp, log_path)
+                    p = subprocess.run(
+                        [str(RUNBOOK), "update-deny-period"],
+                        env={**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1",
+                             "DENY_REF_DATE": "2026-12-28", "DENY_START_DATE": bad, "DENY_END_DATE": "2027-01-04"},
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("Invalid deny maintenance dates", p.stderr)
+                    self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+        # Nit-2/3: non-ASCII digits and huge years are unparseable -> explicit diagnostic, FAIL (no traceback)
+        for bad in ("\uff12\uff10\uff12\uff17-1-2", "99999999999-1-2"):
+            with self.subTest(bad=bad):
+                proc = self._run_readback_with_mutation(
+                    lambda d, bad=bad: d["settings"].update(denyMaintenancePeriods=[{"startDate": bad, "endDate": "2027-1-4", "time": "00:00:00"}])
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unparseable", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
     def test_f4_create_db_psycopg_error_redacts_ip_and_omits_traceback(self) -> None:
         # Inject deterministic psycopg stub so this test runs cleanly in CI even without psycopg installed
         with tempfile.TemporaryDirectory() as td:

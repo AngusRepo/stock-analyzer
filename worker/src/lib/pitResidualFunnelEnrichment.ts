@@ -19,7 +19,7 @@ const ENRICHMENT_TASK = 'pit-residual-funnel-enrichment'
 const SNAPSHOT_MISSING_PREFIX = 'pit_residual_same_day_snapshot_missing:'
 // The post-close snapshot job lands the same-day shadow about six minutes after
 // the 14:20 dispatch queues this chain; past this window a missing shadow is a failure.
-const SNAPSHOT_PENDING_WINDOW_MS = 90 * 60_000
+export const SNAPSHOT_PENDING_WINDOW_MS = 90 * 60_000
 
 type CanonicalScreenerRun = {
   run_id: string
@@ -417,7 +417,7 @@ export async function pitResidualSnapshotPendingSummary(
 /** 14:20 post-pipeline step: the dataset-snapshot callback reruns it once the job finishes. */
 export async function enrichPitResidualFunnelForChain(
   env: Bindings,
-  input: { businessDate: string; pipelineCanonicalRunId: string },
+  input: { businessDate: string; pipelineCanonicalRunId: string; nowMs?: number },
 ): Promise<string> {
   try {
     return await enrichPitResidualFunnelOnce(env, input)

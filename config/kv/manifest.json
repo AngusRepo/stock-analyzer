@@ -307,6 +307,27 @@
           "optuna": false,
           "note": "PAPER-EXEC-FILL-GAP E3: the one owner of execution-time quote freshness (book, L5 board, L5 odd-lot, swing signal; replaces env EXECUTION_BOOK_MAX_AGE_MS, the odd-lot quote age env and the swing 90 s literal). Absent from the merged config until set (Paper grant identity); absent reads the default, which equals the pre-E3 values, so leaving it unset changes no decision. All four fields or none, with cross-field constraint book <= l5Board and book <= l5OddLot (#744); an invalid value fails closed. Not in any Optuna search space. Pre-trade stale_quote DEFER and L4 account valuation stay on position.maxQuoteAgeMs."
         },
+        "position.swingEntry": {
+          "owner": "trading:config",
+          "type": "object{orWindowMinutes?:int, rsThreshold?:number, atrMultiplier?:number, firstSignalStart?:HH:MM, orTouchToleranceTicks?:int, rsBetaAdjusted?:boolean, backfillCutoff?:HH:MM|null, signalRecheckMaxRetries?:int, signalRecheckMaxWaitMs?:int}",
+          "range": "orWindowMinutes 5..60 step 5; rsThreshold [-0.10,0.10]; atrMultiplier [0.1,5.0]; firstSignalStart (09:00,13:20] 5m boundary >= open+orWindowMinutes+5m; orTouchToleranceTicks [0,5]; rsBetaAdjusted boolean; backfillCutoff null or 5m boundary in [firstSignalStart,13:20]; signalRecheckMaxRetries [0,5]; signalRecheckMaxWaitMs [0,10000]",
+          "default": {
+            "orWindowMinutes": 15,
+            "rsThreshold": 0,
+            "atrMultiplier": 1.5,
+            "firstSignalStart": "09:20",
+            "orTouchToleranceTicks": 0,
+            "rsBetaAdjusted": false,
+            "backfillCutoff": null,
+            "signalRecheckMaxRetries": 1,
+            "signalRecheckMaxWaitMs": 2000
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:SWING_ENTRY_CONFIG_DEFAULTS",
+          "written_by": "tools/activate_l4_policy.py prepare-swing-entry --swing-entry-set KEY=JSON (add-only link l4-policy-swing-entry-change-v1) and prepare-swing-entry-value --swing-entry-change KEY=FROM_JSON:TO_JSON (value-change link l4-policy-swing-entry-value-change-v1; rollback restores prior raw KV)",
+          "optuna": false,
+          "note": "board#249 Part B/C: single owner for Paper swing first-signal structural constants (OR window 15m, RS threshold 0, ATR multiplier 1.5, first signal start 09:20, OR touch tolerance 0 ticks, beta-adjusted RS false, L4 in-plan backfill cutoff null/disabled) and signal-boundary quote recheck retry bounds (Wei 12/18 AQ: maxRetries 1, maxWaitMs 2000). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section leaves the merged config digest (Paper grant identity) unchanged. Validated per-field by resolveSwingEntryConfig: absent fields fall back to SWING_ENTRY_CONFIG_DEFAULTS with a once-daily alert; invalid core 4 fields (orWindowMinutes, rsThreshold, atrMultiplier, firstSignalStart) fail closed on swing entry only without failing validateTradingConfig; invalid auxiliary/default-off fields (orTouchToleranceTicks, rsBetaAdjusted, backfillCutoff, signalRecheckMaxRetries, signalRecheckMaxWaitMs) and unknown keys degrade only that field to its safest value with a once-daily warning alert without blocking swing entry. Not in any Optuna search space."
+        },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",
           "type": "number",

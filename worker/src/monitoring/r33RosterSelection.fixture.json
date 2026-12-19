@@ -1,6 +1,7 @@
 {
  "schema_version": "r33-roster-selection-evidence-v1",
- "selection_schema_version": "r33-roster-selection-v2",
+ "selection_schema_version": "r33-roster-selection-v3",
+ "selection_mode": "dedup",
  "cohort_id": "c-r33-dec",
  "manifest_checksum": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
  "knowledge_cutoff_date": "2026-12-06",
@@ -14,6 +15,51 @@
   "LightGBM",
   "LightGBM_MKT9"
  ],
+ "family_pick": {
+  "mode": "family_pick",
+  "applied": false,
+  "reason": "not_evaluated_selection_mode_dedup",
+  "metric": "signal.mean_ic",
+  "tie_break": [
+   "signal.hac90_lower_desc",
+   "incumbent_first",
+   "r33_slot_order_asc"
+  ],
+  "input_passers": [],
+  "kept": [],
+  "dropped": [],
+  "by_family": {}
+ },
+ "dedup": {
+  "mode": "dedup",
+  "applied": true,
+  "disabled": false,
+  "reason": null,
+  "threshold": 0.9,
+  "kept": [
+   "LightGBM",
+   "LightGBM_MKT9"
+  ],
+  "dropped": [],
+  "sensitivity": {
+   "0.85": {
+    "threshold": 0.85,
+    "kept": [
+     "LightGBM",
+     "LightGBM_MKT9"
+    ],
+    "dropped": []
+   },
+   "0.95": {
+    "threshold": 0.95,
+    "kept": [
+     "LightGBM",
+     "LightGBM_MKT9"
+    ],
+    "dropped": []
+   }
+  }
+ },
  "stepwise": {
   "start": [
    "LightGBM",
@@ -51,7 +97,8 @@
   }
  },
  "rule": {
-  "rule": "absolute-per-model-gate-then-bidirectional-stepwise-v2",
+  "rule": "absolute-per-model-gate-then-dedup-then-bidirectional-stepwise-v3",
+  "selection_mode": "dedup",
   "signal": "pool_daily_spearman_ic",
   "fwer": "studentized_romano_wolf_stepdown",
   "alpha": 0.1,
@@ -67,9 +114,36 @@
    "min_days": 3
   },
   "gate_rule": "absolute-per-model-gate-v1",
+  "family_pick": {
+   "metric": "signal.mean_ic",
+   "tie": [
+    "signal.hac90_lower_desc",
+    "incumbent_first",
+    "r33_slot_order_asc"
+   ],
+   "eligible": "passed_all_gates",
+   "horizon_grouped_families": true
+  },
+  "dedup": {
+   "timing": "post_gate_pre_stepwise",
+   "scope": "cross_family",
+   "order": "signal.mean_ic_desc",
+   "tie": [
+    "signal.hac90_lower_desc",
+    "incumbent_first",
+    "r33_slot_order_asc"
+   ],
+   "metric": "common_pool_daily_raw_score_spearman_mean",
+   "threshold": 0.9,
+   "sensitivity": [
+    0.85,
+    0.95
+   ],
+   "disabled_env": "R33_ROSTER_DEDUP_DISABLED"
+  },
   "stepwise": {
-   "start": "gate_passers",
-   "candidates": "gate_passers",
+   "start": "dedup_passers",
+   "candidates": "dedup_passers",
    "order": "removals_then_additions",
    "series": "composite_equal_weight_mean_z_pool_day_series",
    "qualify": {
@@ -189,7 +263,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": true,
+   "dedup_reason": null,
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "ExtraTrees",
@@ -277,7 +357,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "TabM",
@@ -364,7 +450,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "GNN",
@@ -451,7 +543,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "TimeXer",
@@ -538,7 +636,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "PatchTST",
@@ -625,7 +729,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "iTransformer",
@@ -712,7 +822,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "ALSTM",
@@ -799,7 +915,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "LightGBM_MKT0",
@@ -886,7 +1008,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "LightGBM_MKT9",
@@ -971,7 +1099,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": true,
+   "dedup_reason": null,
+   "dedup_max_rho": 0.42,
+   "dedup_matched_model": "LightGBM"
   },
   {
    "model_name": "LightGBM_MKT16",
@@ -1058,7 +1192,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "ExtraTrees_MKT0",
@@ -1145,7 +1285,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "ExtraTrees_MKT9",
@@ -1232,7 +1378,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "ExtraTrees_MKT16",
@@ -1319,7 +1471,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "TabM_MKT0",
@@ -1406,7 +1564,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "TabM_MKT9",
@@ -1493,7 +1657,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   },
   {
    "model_name": "TabM_MKT16",
@@ -1543,7 +1713,13 @@
      "w3"
     ]
    },
-   "stepwise_removed": false
+   "stepwise_removed": false,
+   "family_pick": null,
+   "family_pick_reason": "not_evaluated_selection_mode_dedup",
+   "dedup_kept": null,
+   "dedup_reason": "not_evaluated_gate_failed",
+   "dedup_max_rho": null,
+   "dedup_matched_model": null
   }
  ],
  "composite": {

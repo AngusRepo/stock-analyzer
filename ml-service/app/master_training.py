@@ -469,9 +469,9 @@ def master_batch_predict(
     source: dict[str, Any] | None = None,
     bucket=None,
     views: dict | None = None,
-    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Daily full-universe 20-session serving stage for MASTER / MASTER_RESID3."""
+    """Daily 20-session serving stage for MASTER / MASTER_RESID3: runs cross-sectional attention
+    on the FULL sealed prep day universe (train == serve), then emits scores strictly for payloads."""
     from . import market_conditioner_release as release
     from .r33_prep_rows import PREP_VIEWS
 
@@ -480,52 +480,60 @@ def master_batch_predict(
         bucket = _get_bucket()
     bundle = load_serving_artifact(bucket, entry)
     sig_day = str(signal_date)[:10]
-    symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
+    payload_symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 
     active_views = views if views is not None else PREP_VIEWS.get()
     if not isinstance(source, dict):
         raise ValueError("master_feature_history_incomplete:source_missing")
+    if not isinstance(active_views, dict) or not active_views:
+        raise ValueError("master_feature_history_incomplete:r33_prep_views_missing")
 
-    # Resolve full-day expected universe strictly from external truth (sealed prep view / caller), never payloads.
-    ext_set: set[str] = set()
-    if isinstance(active_views, dict) and active_views:
-        view = active_views.get(None) if None in active_views else next(iter(active_views.values()))
-        if isinstance(view, dict):
-            if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
-                ext_set.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
-            elif isinstance(view.get("rows"), dict):
-                ext_set.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
-    if expected_universe_symbols is not None:
-        ext_set.update(str(s).strip() for s in expected_universe_symbols if str(s).strip())
-    ext_universe = sorted(ext_set)
+    pit_ver = entry.get("pit_contract_version") if isinstance(entry, dict) else None
+    if pit_ver not in active_views:
+        raise ValueError(f"master_feature_history_incomplete:prep_view_missing:{pit_ver}")
+    view = active_views[pit_ver]
+    if not isinstance(view, dict):
+        raise ValueError(f"master_feature_history_incomplete:prep_view_failed:{view}")
 
-    if ext_universe:
-        missing_in_payload = sorted(set(ext_universe) - set(symbols))
-        if missing_in_payload:
-            raise ValueError(
-                f"master_feature_history_incomplete:payload_universe_missing={len(missing_in_payload)}:"
-                f"{','.join(missing_in_payload[:5])}"
-            )
+    raw_day_syms = view.get("day_universe_symbols")
+    if isinstance(raw_day_syms, (list, tuple, set)):
+        day_universe = sorted({str(s).strip() for s in raw_day_syms if str(s).strip()})
+    elif isinstance(view.get("rows"), dict):
+        day_universe = sorted({str(s).strip() for s in view["rows"].keys() if str(s).strip()})
+    else:
+        day_universe = []
+    if not day_universe:
+        raise ValueError("master_feature_history_incomplete:day_universe_missing")
 
     serving_window = fam.read_serving_feature_history(
         bucket,
         source,
         signal_date=sig_day,
-        target_symbols=symbols,
-        min_universe_size=len(ext_universe) if ext_universe else None,
-        expected_universe_symbols=ext_universe or None,
+        target_symbols=day_universe,
+        min_universe_size=len(day_universe),
+        expected_universe_symbols=day_universe,
     )
     blocks = None
     if bundle.get("gate_mode") == "mkt16":
-        if active_views is None:
-            raise ValueError("master_feature_history_incomplete:r33_prep_views_missing")
         blocks = release.serving_blocks(active_views, bucket_factory=lambda: bucket)
 
-    results, receipt = fam.predict_serving_universe(
+    full_results, receipt = fam.predict_serving_universe(
         bundle,
         serving_window,
         blocks=blocks,
     )
+    by_sym_result = {str(r.get("symbol") or ""): dict(r) for r in full_results}
+    results: list[dict[str, Any]] = []
+    for sym in payload_symbols:
+        row = by_sym_result.get(sym)
+        if row is None:
+            results.append({
+                "symbol": sym,
+                "available": False,
+                "error": f"master_symbol_missing_from_prep:{sym}",
+            })
+        else:
+            results.append(row)
     results = _attach_rank_scores(results)
     return {
         "results": results,

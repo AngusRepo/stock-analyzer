@@ -172,13 +172,17 @@ def test_modernnca_default_incumbent_transforms_fails_closed_when_missing(monkey
 
 
 def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_rg_guard(small_market, monkeypatch):
-    """CR r1 Must-Fix 1 & Must-Fix 3:
+    """CR r1 Must-Fix 1 & CR r2 Must-Fix 1 + Suggestion 1:
     - End-to-end serving for ModernNCA, MASTER (5d), and MASTER_RESID3 (resid3) using the exact
-      `r33_prep_rows.load_view` output schema (`names`, `rows`, `day_universe_symbols`, `signal_date`, `market_capture`).
-    - Verifies `modal_app._compute_pipeline_prediction_bundle` wraps `_modernnca` and `_master` in `_with_r33_prep`
-      and passes explicit `source` + `expected_universe_symbols`.
-    - Dropping 1 symbol from payloads vs sealed day universe MUST fail closed for ModernNCA and MASTER.
+      `r33_prep_rows.load_view` output schema (`names`, `rows`, `day_universe_symbols`, `day_matrix`,
+      `signal_date`, `market_capture`).
+    - Slate subset invariance (prod L1.5 slate ⊂ sealed full-market prep): 6-stock slate vs 10-stock
+      full day produces bit-identical `raw_score` for all 6 symbols across ModernNCA, MASTER, MASTER_RESID3.
+    - Per-symbol missing from prep (`9999`) isolates cleanly to that symbol without failing valid symbols.
+    - Fail-closed guards retained: missing `source`, missing `PREP_VIEWS`, failed PIT view error string
+      (never falls back to base `None` view), invalid `day_matrix` shape, receipt `batch_rows` mismatch.
     """
+    import copy
     import hashlib
     import io
     import json
@@ -226,6 +230,7 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
         "feature_semantic_version": FEATURE131_SEMANTIC,
         "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
         "batch_count": 1,
+        "batch_rows": [int(len(row_dates))],
         "feature_names_path": names_path,
         "output_checksums": {
             names_path: hashlib.sha256(names_bytes).hexdigest(),
@@ -314,56 +319,132 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
             return self._data
 
     class _Bucket:
+        def __init__(self, store):
+            self._store = store
         def blob(self, path: str):
-            return _Blob(blobs[path])
+            return _Blob(self._store[path])
 
-    bucket = _Bucket()
+    bucket = _Bucket(blobs)
     monkeypatch.setattr(release, "serving_blocks", lambda views, bucket_factory: blocks)
 
-    # Load real r33_prep_rows view (exact prod schema: names, rows, day_universe_symbols, signal_date, market_capture)
-    views = r33_prep_rows.load_views(bucket, {"base": source}, signal_date=sig_day, symbols=syms)
-    assert views[None]["day_universe_symbols"] == sorted(syms)
-    payloads = [{"symbol": s, "stock_id": i + 1} for i, s in enumerate(syms)]
+    # Verify receipt batch_rows mismatch fails closed in r33_prep_rows.load_view
+    bad_receipt = {k: v for k, v in receipt.items() if k != "receipt_checksum"}
+    bad_receipt["batch_rows"] = [int(len(row_dates)) - 1]
+    bad_receipt["receipt_checksum"] = hashlib.sha256(json.dumps(bad_receipt, sort_keys=True).encode("utf-8")).hexdigest()
+    bad_blobs = {**blobs, f"{prefix}/prep/immutable_receipt.json": json.dumps(bad_receipt).encode("utf-8")}
+    bad_source = {**source, "source_receipt_checksum": bad_receipt["receipt_checksum"]}
+    with pytest.raises(ValueError, match="r33_prep_shard_rows_mismatch"):
+        r33_prep_rows.load_view(_Bucket(bad_blobs), bad_source, signal_date=sig_day, symbols=syms)
 
-    # 1. ModernNCA E2E serving via real PREP_VIEWS
+    # Load real r33_prep_rows views for FULL 10-stock day AND 6-stock L1.5 slate subset
+    views_full = r33_prep_rows.load_views(bucket, {"base": source}, signal_date=sig_day, symbols=syms)
+    assert views_full[None]["day_universe_symbols"] == sorted(syms)
+    assert views_full[None]["day_matrix"].shape == (n_syms, len(FEATURES131))
+    payloads_full = [{"symbol": s, "stock_id": i + 1} for i, s in enumerate(syms)]
+
+    slate_syms = syms[:6]
+    views_slate = r33_prep_rows.load_views(bucket, {"base": source}, signal_date=sig_day, symbols=slate_syms)
+    # Prod invariant: rows only contains requested slate (6), while day_universe_symbols & day_matrix hold full market (10)
+    assert sorted(views_slate[None]["rows"].keys()) == sorted(slate_syms)
+    assert views_slate[None]["day_universe_symbols"] == sorted(syms)
+    assert views_slate[None]["day_matrix"].shape == (n_syms, len(FEATURES131))
+    payloads_slate = payloads_full[:6]
+
     nca_entry = {"version": "v1", "gcs_path": "universal/modernnca/v1.pt", "checksum": nca_chk}
-    token = r33_prep_rows.PREP_VIEWS.set(views)
+    m5_entry = {"version": "v1", "gcs_path": "universal/master/v1.pt", "checksum": m5_chk}
+    mr3_entry = {"version": "v1_r3", "gcs_path": "universal/master/v1_r3.pt", "checksum": mr3_chk}
+
+    # 1. Full 10-stock day run
+    token = r33_prep_rows.PREP_VIEWS.set(views_full)
     try:
-        nca_out = nca_tr.modernnca_batch_predict(payloads, signal_date=sig_day, entry=nca_entry, bucket=bucket)
-        assert nca_out["n_input"] == n_syms and nca_out["n_success"] == n_syms
-        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in nca_out["results"])
+        nca_full = nca_tr.modernnca_batch_predict(payloads_full, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+        assert nca_full["n_input"] == n_syms and nca_full["n_success"] == n_syms
+        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in nca_full["results"])
 
-        # Dropping 1 symbol from payloads vs view["day_universe_symbols"] MUST fail closed!
-        with pytest.raises(ValueError, match="variant_rg_universe_incomplete"):
-            nca_tr.modernnca_batch_predict(payloads[:-1], signal_date=sig_day, entry=nca_entry, bucket=bucket)
+        m5_full = master_tr.master_batch_predict(payloads_full, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
+        assert m5_full["n_input"] == n_syms and m5_full["n_success"] == n_syms
+        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in m5_full["results"])
 
-        # 2. MASTER (5d + mkt16) E2E serving with explicit source
-        m5_entry = {"version": "v1", "gcs_path": "universal/master/v1.pt", "checksum": m5_chk}
-        m5_out = master_tr.master_batch_predict(payloads, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
-        assert m5_out["n_input"] == n_syms and m5_out["n_success"] == n_syms
-        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in m5_out["results"])
-
-        # 3. MASTER_RESID3 (resid3 + gate_mode=none) E2E serving with explicit source
-        mr3_entry = {"version": "v1_r3", "gcs_path": "universal/master/v1_r3.pt", "checksum": mr3_chk}
-        mr3_out = master_tr.master_batch_predict(payloads, signal_date=sig_day, entry=mr3_entry, source=source, bucket=bucket)
-        assert mr3_out["n_input"] == n_syms and mr3_out["n_success"] == n_syms
-        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in mr3_out["results"])
-
-        # Omitting source MUST fail closed
-        with pytest.raises(ValueError, match="master_feature_history_incomplete:source_missing"):
-            master_tr.master_batch_predict(payloads, signal_date=sig_day, entry=m5_entry, source=None, bucket=bucket)
-
-        # Dropping 1 symbol from payloads vs day universe MUST fail closed
-        with pytest.raises(ValueError, match="master_feature_history_incomplete:payload_universe_missing"):
-            master_tr.master_batch_predict(payloads[:-1], signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
+        mr3_full = master_tr.master_batch_predict(payloads_full, signal_date=sig_day, entry=mr3_entry, source=source, bucket=bucket)
+        assert mr3_full["n_input"] == n_syms and mr3_full["n_success"] == n_syms
+        assert all(np.isfinite(r["raw_score"]) and np.isfinite(r["rank_score"]) for r in mr3_full["results"])
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
 
-    # Calling ModernNCA without PREP_VIEWS MUST fail closed
-    with pytest.raises(ValueError, match="modernnca_serving_requires_r33_prep_views"):
-        nca_tr.modernnca_batch_predict(payloads, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+    # 2. 6-stock slate subset run (train == serve: raw_score MUST be bit-identical to full 10-stock day!)
+    token = r33_prep_rows.PREP_VIEWS.set(views_slate)
+    try:
+        nca_sub = nca_tr.modernnca_batch_predict(payloads_slate, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+        m5_sub = master_tr.master_batch_predict(payloads_slate, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
+        mr3_sub = master_tr.master_batch_predict(payloads_slate, signal_date=sig_day, entry=mr3_entry, source=source, bucket=bucket)
 
-    # 4. Verify modal_app wraps _modernnca & _master in _with_r33_prep and passes explicit source
+        for label, full_out, sub_out in (
+            ("ModernNCA", nca_full, nca_sub),
+            ("MASTER", m5_full, m5_sub),
+            ("MASTER_RESID3", mr3_full, mr3_sub),
+        ):
+            assert sub_out["n_input"] == 6 and sub_out["n_success"] == 6, label
+            full_map = {r["symbol"]: r["raw_score"] for r in full_out["results"]}
+            sub_map = {r["symbol"]: r["raw_score"] for r in sub_out["results"]}
+            assert list(sub_map.keys()) == slate_syms, label
+            for sym in slate_syms:
+                assert sub_map[sym] == full_map[sym], f"{label} raw_score drifted for {sym}"
+
+        # 3. Per-symbol missing from prep (`9999`) isolates to `9999` only; valid symbols stay bit-identical
+        payloads_with_missing = payloads_slate[:3] + [{"symbol": "9999", "stock_id": 9999}]
+        nca_miss = nca_tr.modernnca_batch_predict(payloads_with_missing, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+        assert nca_miss["n_input"] == 4 and nca_miss["n_success"] == 3
+        assert nca_miss["results"][-1]["symbol"] == "9999"
+        assert nca_miss["results"][-1]["available"] is False
+        assert "modernnca_symbol_missing_from_prep:9999" in nca_miss["results"][-1]["error"]
+        for r in nca_miss["results"][:3]:
+            assert r["raw_score"] == next(x["raw_score"] for x in nca_full["results"] if x["symbol"] == r["symbol"])
+
+        m5_miss = master_tr.master_batch_predict(payloads_with_missing, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
+        assert m5_miss["n_input"] == 4 and m5_miss["n_success"] == 3
+        assert m5_miss["results"][-1]["symbol"] == "9999"
+        assert m5_miss["results"][-1]["available"] is False
+        assert "master_symbol_missing_from_prep:9999" in m5_miss["results"][-1]["error"]
+        for r in m5_miss["results"][:3]:
+            assert r["raw_score"] == next(x["raw_score"] for x in m5_full["results"] if x["symbol"] == r["symbol"])
+
+        # 4. Omitting source for MASTER MUST fail closed
+        with pytest.raises(ValueError, match="master_feature_history_incomplete:source_missing"):
+            master_tr.master_batch_predict(payloads_slate, signal_date=sig_day, entry=m5_entry, source=None, bucket=bucket)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 5. Calling without PREP_VIEWS MUST fail closed for both ModernNCA and MASTER
+    with pytest.raises(ValueError, match="modernnca_serving_requires_r33_prep_views"):
+        nca_tr.modernnca_batch_predict(payloads_slate, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+    with pytest.raises(ValueError, match="master_feature_history_incomplete:r33_prep_views_missing"):
+        master_tr.master_batch_predict(payloads_slate, signal_date=sig_day, entry=m5_entry, source=source, bucket=bucket)
+
+    # 6. CR r2 Suggestion 1: failed PIT view error string MUST fail closed (never fall back to base None view)
+    pit_err_views = {None: copy.deepcopy(views_slate[None]), "pit-v1": "r33_prep_view_failed:pit-v1:ValueError:corrupt"}
+    token = r33_prep_rows.PREP_VIEWS.set(pit_err_views)
+    try:
+        with pytest.raises(ValueError, match="modernnca_serving_prep_view_failed"):
+            nca_tr.modernnca_batch_predict(
+                payloads_slate, signal_date=sig_day, entry={**nca_entry, "pit_contract_version": "pit-v1"}, bucket=bucket
+            )
+        with pytest.raises(ValueError, match="master_feature_history_incomplete:prep_view_failed"):
+            master_tr.master_batch_predict(
+                payloads_slate, signal_date=sig_day, entry={**m5_entry, "pit_contract_version": "pit-v1"}, source=source, bucket=bucket
+            )
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 7. Corrupt day_matrix shape MUST fail closed
+    bad_mat_views = {None: {**views_slate[None], "day_matrix": np.zeros((2, len(FEATURES131)), dtype=np.float64)}}
+    token = r33_prep_rows.PREP_VIEWS.set(bad_mat_views)
+    try:
+        with pytest.raises(ValueError, match="variant_rg_universe_incomplete:day_matrix_invalid"):
+            nca_tr.modernnca_batch_predict(payloads_slate, signal_date=sig_day, entry=nca_entry, bucket=bucket)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 8. Verify modal_app wraps _modernnca & _master in _with_r33_prep and passes explicit source
     import inspect
     import modal_app
     src = inspect.getsource(modal_app._compute_pipeline_prediction_bundle)
@@ -372,11 +453,21 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
     assert "source=prep_source," in src
 
 
-def test_batch_prediction_variant_rg_universe_guard_rejects_partial_batch_and_chunking(small_market, monkeypatch):
-    """CR r1 Must-Fix 3 (kills mutation S4): tree variant serving checks against EXTERNAL universe
-    (sealed prep view day_universe_symbols / chunked full expected_symbols), NEVER contexts itself."""
+def test_batch_prediction_variant_full_day_serving_chunk_and_slate_invariance(small_market, monkeypatch):
+    """CR r2 Must-Fix 1 + Suggestion 1:
+    - Tree variant serving computes RG + predict ONCE per day on the full sealed prep day matrix (`day_matrix`),
+      caches scores on the view, and slices outputs per chunk/slate.
+    - Verifies:
+      1. Chunk invariance (`chunk_size=3` vs `chunk_size=10`): bit-identical scores & single transform/predict call.
+      2. End-to-end `predict_stock_v2_chunked_with_metrics` (`chunk_size=3` vs `chunk_size=10`) bit-identical.
+      3. Slate subset invariance (6-stock slate vs 10-stock full day): bit-identical scores for all 6 symbols.
+      4. Per-symbol missing from prep (`9999`) isolates to that symbol.
+      5. Fail-closed guards: missing PREP_VIEWS, missing day matrix/universe, and failed PIT view error string
+         (never falls back to base None view).
+    """
     from types import SimpleNamespace
     from app import batch_prediction, market_conditioner_release as release, r33_prep_rows
+    from app.prediction_runtime import _BATCH_FEATURE_RANK_SCORES_KEY
     from tests.test_market_conditioner_extra import sessions
 
     rng = np.random.default_rng(29)
@@ -388,10 +479,6 @@ def test_batch_prediction_variant_rg_universe_guard_rejects_partial_batch_and_ch
     X_day = rng.normal(0.0, 1.0, size=(n_syms, len(FEATURES131))).astype(np.float64)
     X_day[:, FEATURES131.index("us_sentiment_score")] = 0.2
     X_day[:, FEATURES131.index("advance_ratio")] = 0.5
-
-    class _SumModel:
-        def predict(self, X):
-            return np.asarray(X, dtype=np.float64).sum(axis=1)
 
     cond, reason = mc.conditioner_for_arm("mkt16", blocks)
     assert reason is None and cond is not None
@@ -405,6 +492,18 @@ def test_batch_prediction_variant_rg_universe_guard_rejects_partial_batch_and_ch
         min_universe_size=n_syms,
         expected_universe_symbols=syms,
     )
+
+    # Non-uniform weights guarantee any RG cross-section shift changes every stock's score
+    weights = np.linspace(0.5, 2.5, len(out_names), dtype=np.float64)
+
+    class _WeightedModel:
+        def __init__(self):
+            self.calls = 0
+        def predict(self, X):
+            self.calls += 1
+            return np.asarray(X, dtype=np.float64) @ weights
+
+    model = _WeightedModel()
     meta = {
         "model_name": "LightGBM_NOTECH",
         "feature_names": out_names,
@@ -416,9 +515,13 @@ def test_batch_prediction_variant_rg_universe_guard_rejects_partial_batch_and_ch
             "receipt": {"transform": variants.VARIANT_TRANSFORMS["notech"], "rows_out": n_syms},
         }),
     }
+    from app.alpha_model_roster import SERVABLE_MODELS
     pool = {
         "source_of_truth": "frozen_pipeline_modal_serving_manifest",
+        "active8_ensemble": {"kind": "r33_roster_isotonic"},
+        "l2_feature_sidecars": {"TimesFM": {"status": "retired"}},
         "models": {
+            **{name: {"status": "retired"} for name in SERVABLE_MODELS if name != "DLinear"},
             "LightGBM_NOTECH": {
                 "status": "active",
                 "gcs_path": "universal/lgbm/v1.txt",
@@ -426,66 +529,177 @@ def test_batch_prediction_variant_rg_universe_guard_rejects_partial_batch_and_ch
                 "version": "v1",
                 "serving_artifact_id": "a1",
                 "checksum": "c1",
-            }
+            },
         },
     }
     monkeypatch.setattr(release, "serving_blocks", lambda views, bucket_factory: blocks)
-    monkeypatch.setattr(batch_prediction, "_load_feature_artifact", lambda alias, **kw: (_SumModel(), meta))
+    monkeypatch.setattr(batch_prediction, "_load_feature_artifact", lambda alias, **kw: (model, meta))
 
-    def _make_ctxs(sym_indices):
-        return [
-            batch_prediction._FeatureBatchContext(
-                req=SimpleNamespace(symbol=syms[i], stock_id=i + 1, as_of_date=sig_day),
-                x_latest=X_day[i : i + 1],
-                feature_names=list(FEATURES131),
-            )
-            for i in sym_indices
-        ]
+    transform_calls = []
+    real_transform = variants.serving_transform_batch
 
-    # Case A: PREP_VIEWS carries full day_universe_symbols (10 stocks) -> full 10 scores OK, 9/10 MUST fail closed!
-    views = {
-        None: {
-            "signal_date": sig_day,
-            "names": list(FEATURES131),
-            "rows": {syms[i]: X_day[i : i + 1] for i in range(n_syms)},
-            "day_universe_symbols": list(syms),
+    def _counting_transform(*args, **kwargs):
+        transform_calls.append(len(kwargs.get("symbols") or []))
+        return real_transform(*args, **kwargs)
+
+    monkeypatch.setattr(variants, "serving_transform_batch", _counting_transform)
+
+    def _make_views(row_indices):
+        return {
+            None: {
+                "signal_date": sig_day,
+                "names": list(FEATURES131),
+                "rows": {syms[i]: X_day[i : i + 1] for i in row_indices},
+                "day_universe_symbols": list(syms),
+                "day_matrix": X_day.copy(),
+            }
         }
-    }
-    token = r33_prep_rows.PREP_VIEWS.set(views)
+
+    def _make_ctxs(sym_list):
+        out = []
+        for idx, sym in enumerate(sym_list):
+            row = X_day[syms.index(sym) : syms.index(sym) + 1] if sym in syms else np.zeros((1, len(FEATURES131)))
+            out.append(
+                batch_prediction._FeatureBatchContext(
+                    req=SimpleNamespace(symbol=sym, stock_id=idx + 1, as_of_date=sig_day),
+                    x_latest=row,
+                    feature_names=list(FEATURES131),
+                )
+            )
+        return out
+
+    # 1. Chunk invariance: chunk_size=10 (1 chunk) vs chunk_size=3 (4 chunks) -> bit-identical + single full-day compute
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(n_syms)))
     try:
-        full_ctxs = _make_ctxs(range(n_syms))
+        full_ctxs = _make_ctxs(syms)
         batch_prediction._apply_variant_challenger_predictions(full_ctxs, pool, {"LightGBM_NOTECH": "active"})
         assert all("LightGBM_NOTECH" in c.rank_scores and not c.model_errors for c in full_ctxs)
-
-        partial_ctxs = _make_ctxs(range(n_syms - 1))
-        batch_prediction._apply_variant_challenger_predictions(partial_ctxs, pool, {"LightGBM_NOTECH": "active"})
-        assert all("LightGBM_NOTECH" not in c.rank_scores for c in partial_ctxs)
-        assert all(any("variant_rg_universe_incomplete" in e for e in c.model_errors) for c in partial_ctxs)
+        full_scores = {c.req.symbol: c.rank_scores["LightGBM_NOTECH"] for c in full_ctxs}
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
 
-    # Case B: Chunked execution (_EXPECTED_UNIVERSE_SYMBOLS has 10 stocks, chunk only has 5) MUST fail closed!
-    chunk_views = {None: {"signal_date": sig_day}}
-    token_v = r33_prep_rows.PREP_VIEWS.set(chunk_views)
-    token_u = batch_prediction._EXPECTED_UNIVERSE_SYMBOLS.set(tuple(syms))
+    transform_calls.clear()
+    model.calls = 0
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(n_syms)))
     try:
-        chunk_ctxs = _make_ctxs(range(5))
-        batch_prediction._apply_variant_challenger_predictions(chunk_ctxs, pool, {"LightGBM_NOTECH": "active"})
-        assert all("LightGBM_NOTECH" not in c.rank_scores for c in chunk_ctxs)
-        assert all(any("variant_rg_universe_incomplete" in e for e in c.model_errors) for c in chunk_ctxs)
+        chunked_scores = {}
+        for start in range(0, n_syms, 3):
+            ctxs = _make_ctxs(syms[start : start + 3])
+            batch_prediction._apply_variant_challenger_predictions(ctxs, pool, {"LightGBM_NOTECH": "active"})
+            for c in ctxs:
+                assert not c.model_errors
+                chunked_scores[c.req.symbol] = c.rank_scores["LightGBM_NOTECH"]
+        assert chunked_scores == full_scores
+        # Full-day cache hit across all 4 chunks: transform & predict each invoked ONCE on all 10 stocks!
+        assert transform_calls == [n_syms]
+        assert model.calls == 1
     finally:
-        batch_prediction._EXPECTED_UNIVERSE_SYMBOLS.reset(token_u)
-        r33_prep_rows.PREP_VIEWS.reset(token_v)
+        r33_prep_rows.PREP_VIEWS.reset(token)
 
-    # Case C: Neither view universe nor caller expected_universe_symbols -> MUST fail closed (no self-check!)
-    token_v = r33_prep_rows.PREP_VIEWS.set({None: {"signal_date": sig_day}})
+    # 2. Slate subset invariance: 6-stock slate (rows has 6, day_matrix has all 10) -> bit-identical to full 10-stock day
+    slate_syms = syms[:6]
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(6)))
     try:
-        orphan_ctxs = _make_ctxs(range(n_syms))
+        slate_ctxs = _make_ctxs(slate_syms)
+        batch_prediction._apply_variant_challenger_predictions(slate_ctxs, pool, {"LightGBM_NOTECH": "active"})
+        for c in slate_ctxs:
+            assert not c.model_errors
+            assert c.rank_scores["LightGBM_NOTECH"] == full_scores[c.req.symbol]
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 3. End-to-end predict_stock_v2_chunked_with_metrics (chunk_size=3 vs chunk_size=10)
+    class _FakeReq:
+        def __init__(self, symbol, stock_id=0, as_of_date=sig_day, pit_contract_version=None, runtime_options=None):
+            self.symbol = symbol
+            self.stock_id = stock_id
+            self.as_of_date = as_of_date
+            self.pit_contract_version = pit_contract_version
+            self.runtime_options = dict(runtime_options or {})
+        def model_copy(self, *, update=None):
+            data = {
+                "symbol": self.symbol,
+                "stock_id": self.stock_id,
+                "as_of_date": self.as_of_date,
+                "pit_contract_version": self.pit_contract_version,
+                "runtime_options": self.runtime_options,
+            }
+            if update:
+                data.update(update)
+            return _FakeReq(**data)
+
+    monkeypatch.setattr(batch_prediction, "preload_batch_artifacts", lambda *a, **k: {})
+    monkeypatch.setattr(batch_prediction, "_is_real_runtime", lambda *a, **k: True)
+    monkeypatch.setattr(
+        batch_prediction,
+        "_runtime",
+        lambda: (
+            _FakeReq,
+            lambda req: {
+                "symbol": req.symbol,
+                "rank_scores": dict(req.runtime_options.get(_BATCH_FEATURE_RANK_SCORES_KEY) or {}),
+            },
+        ),
+    )
+    payloads = [{"symbol": s, "stock_id": i + 1, "as_of_date": sig_day} for i, s in enumerate(syms)]
+
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(n_syms)))
+    try:
+        out_one = batch_prediction.predict_stock_v2_chunked_with_metrics(payloads, chunk_size=10, pool_snapshot=pool)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    transform_calls.clear()
+    model.calls = 0
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(n_syms)))
+    try:
+        out_chunked = batch_prediction.predict_stock_v2_chunked_with_metrics(payloads, chunk_size=3, pool_snapshot=pool)
+        assert out_one["n_error"] == 0 and out_chunked["n_error"] == 0
+        assert out_chunked["chunk_count"] == 4
+        scores_one = {r["symbol"]: r["rank_scores"]["LightGBM_NOTECH"] for r in out_one["results"]}
+        scores_chunked = {r["symbol"]: r["rank_scores"]["LightGBM_NOTECH"] for r in out_chunked["results"]}
+        assert scores_chunked == scores_one == full_scores
+        assert transform_calls == [n_syms] and model.calls == 1
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 4. Per-symbol missing from prep (`9999`) isolates to that symbol only
+    token = r33_prep_rows.PREP_VIEWS.set(_make_views(range(n_syms)))
+    try:
+        miss_ctxs = _make_ctxs([syms[0], "9999", syms[1]])
+        batch_prediction._apply_variant_challenger_predictions(miss_ctxs, pool, {"LightGBM_NOTECH": "active"})
+        assert miss_ctxs[0].rank_scores["LightGBM_NOTECH"] == full_scores[syms[0]]
+        assert miss_ctxs[2].rank_scores["LightGBM_NOTECH"] == full_scores[syms[1]]
+        assert "LightGBM_NOTECH" not in miss_ctxs[1].rank_scores
+        assert any("variant_challenger_symbol_missing_from_prep:9999" in e for e in miss_ctxs[1].model_errors)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    # 5. Fail-closed guards: missing PREP_VIEWS, missing day matrix, and CR r2 Suggestion 1 failed PIT view error string
+    no_view_ctxs = _make_ctxs(syms[:2])
+    batch_prediction._apply_variant_challenger_predictions(no_view_ctxs, pool, {"LightGBM_NOTECH": "active"})
+    assert all(any("variant_challenger_requires_r33_prep_views" in e for e in c.model_errors) for c in no_view_ctxs)
+
+    token = r33_prep_rows.PREP_VIEWS.set({None: {"signal_date": sig_day, "names": list(FEATURES131)}})
+    try:
+        orphan_ctxs = _make_ctxs(syms[:2])
         batch_prediction._apply_variant_challenger_predictions(orphan_ctxs, pool, {"LightGBM_NOTECH": "active"})
         assert all("LightGBM_NOTECH" not in c.rank_scores for c in orphan_ctxs)
-        assert all(
-            any("variant_rg_universe_incomplete:min_universe_size_required" in e for e in c.model_errors)
-            for c in orphan_ctxs
-        )
+        assert all(any("variant_rg_universe_incomplete:day_universe_missing" in e for e in c.model_errors) for c in orphan_ctxs)
     finally:
-        r33_prep_rows.PREP_VIEWS.reset(token_v)
+        r33_prep_rows.PREP_VIEWS.reset(token)
+
+    pit_meta = {**meta, "pit_contract_version": "pit-v1"}
+    monkeypatch.setattr(batch_prediction, "_load_feature_artifact", lambda alias, **kw: (model, pit_meta))
+    pit_views = {
+        **_make_views(range(n_syms)),
+        "pit-v1": "r33_prep_view_failed:pit-v1:ValueError:corrupt",
+    }
+    token = r33_prep_rows.PREP_VIEWS.set(pit_views)
+    try:
+        pit_ctxs = _make_ctxs(syms[:2])
+        batch_prediction._apply_variant_challenger_predictions(pit_ctxs, pool, {"LightGBM_NOTECH": "active"})
+        assert all("LightGBM_NOTECH" not in c.rank_scores for c in pit_ctxs)
+        assert all(any("variant_challenger_prep_view_failed" in e for e in c.model_errors) for c in pit_ctxs)
+    finally:
+        r33_prep_rows.PREP_VIEWS.reset(token)

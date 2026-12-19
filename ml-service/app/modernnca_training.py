@@ -450,16 +450,44 @@ def _attach_rank_scores(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return results
 
 
-def _resolve_external_universe(view: dict[str, Any], expected_universe_symbols: Sequence[str] | None) -> list[str]:
-    """Collect expected full-day universe strictly from external truth (sealed prep view / caller), never payloads."""
-    ext: set[str] = set()
-    if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
-        ext.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
-    elif isinstance(view.get("rows"), dict):
-        ext.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
-    if expected_universe_symbols is not None:
-        ext.update(str(s).strip() for s in expected_universe_symbols if str(s).strip())
-    return sorted(ext)
+def _extract_full_day_matrix(view: dict[str, Any]) -> tuple[list[str], np.ndarray, list[str]]:
+    """Extract the full sealed prep cross-section `(day_symbols, day_matrix, feature_names)` for RG."""
+    raw_names = view.get("names")
+    if not isinstance(raw_names, list) or not raw_names:
+        raise ValueError("modernnca_serving_prep_view_schema_invalid")
+    names_list = [str(n) for n in raw_names]
+    raw_day_syms = view.get("day_universe_symbols")
+    day_matrix = view.get("day_matrix")
+    if raw_day_syms is not None and day_matrix is not None:
+        day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+        mat = np.asarray(day_matrix, dtype=np.float32)
+        if (
+            not day_syms
+            or len(set(day_syms)) != len(day_syms)
+            or mat.ndim != 2
+            or mat.shape != (len(day_syms), len(names_list))
+        ):
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
+        return day_syms, mat, names_list
+
+    by_sym = view.get("rows")
+    if isinstance(by_sym, dict) and by_sym:
+        if raw_day_syms is not None:
+            day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+            missing = [s for s in day_syms if s not in by_sym]
+            if missing:
+                raise ValueError(
+                    f"variant_rg_universe_incomplete:day_matrix_rows_missing={len(missing)}:{','.join(missing[:5])}"
+                )
+        else:
+            day_syms = sorted(str(s).strip() for s in by_sym.keys() if str(s).strip())
+        if not day_syms:
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_empty")
+        mat = np.vstack([np.asarray(by_sym[s], dtype=np.float32).reshape(1, -1) for s in day_syms])
+        if mat.shape != (len(day_syms), len(names_list)):
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_width_invalid")
+        return day_syms, mat, names_list
+    raise ValueError("modernnca_serving_prep_view_schema_invalid")
 
 
 def modernnca_batch_predict(
@@ -469,9 +497,9 @@ def modernnca_batch_predict(
     entry: dict,
     bucket=None,
     views: dict | None = None,
-    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Daily full-universe serving stage for ModernNCA."""
+    """Daily serving stage for ModernNCA: computes RG + prediction on the FULL sealed prep day
+    universe (train == serve), then emits scores strictly for the requested payload symbols."""
     from . import market_conditioner_release as release
     from .r33_prep_rows import PREP_VIEWS
     from .variant_transforms import select_feature_pool
@@ -482,23 +510,19 @@ def modernnca_batch_predict(
     bundle = load_serving_artifact(bucket, entry)
     tcfg = bundle["transform_config"]
     sig_day = str(signal_date)[:10]
-    symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
+    payload_symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 
     active_views = views if views is not None else PREP_VIEWS.get()
     if not isinstance(active_views, dict) or not active_views:
         raise ValueError("modernnca_serving_requires_r33_prep_views")
-    view = active_views.get(None) if None in active_views else next(iter(active_views.values()))
+    pit_ver = entry.get("pit_contract_version") if isinstance(entry, dict) else None
+    if pit_ver not in active_views:
+        raise ValueError(f"modernnca_serving_prep_view_missing:{pit_ver}")
+    view = active_views[pit_ver]
     if not isinstance(view, dict):
         raise ValueError(f"modernnca_serving_prep_view_failed:{view}")
-    by_sym = view.get("rows")
-    raw_names = view.get("names")
-    if not isinstance(by_sym, dict) or not isinstance(raw_names, list) or not raw_names:
-        raise ValueError("modernnca_serving_prep_view_schema_invalid")
-    missing_syms = [s for s in symbols if s not in by_sym]
-    if missing_syms:
-        raise ValueError(f"variant_rg_universe_incomplete:missing_prep_rows={len(missing_syms)}:{','.join(missing_syms[:5])}")
-    X_day = np.vstack([np.asarray(by_sym[s], dtype=np.float32).reshape(1, -1) for s in symbols])
-    names_cur = [str(n) for n in raw_names]
+
+    day_syms, X_full, names_cur = _extract_full_day_matrix(view)
 
     market_arm = tcfg.get("market_arm")
     if market_arm and str(market_arm) != "none":
@@ -507,23 +531,34 @@ def modernnca_batch_predict(
         conditioner, reason = conditioner_for_arm(str(market_arm), blocks)
         if reason or conditioner is None:
             raise ValueError(f"modernnca_serving_market_conditioner_failed:{reason or 'missing'}")
-        day_arr = np.full(len(symbols), sig_day, dtype="<U10")
-        X_day, names_cur, _ = apply_block(X_day, day_arr, names_cur, conditioner)
+        day_arr = np.full(len(day_syms), sig_day, dtype="<U10")
+        X_full, names_cur, _ = apply_block(X_full, day_arr, names_cur, conditioner)
 
     pool_name = tcfg.get("pool_name")
     if pool_name:
-        X_day, names_cur, _ = select_feature_pool(X_day, names_cur, str(pool_name))
+        X_full, names_cur, _ = select_feature_pool(X_full, names_cur, str(pool_name))
 
-    ext_universe = _resolve_external_universe(view, expected_universe_symbols)
-    results, receipt = fam.predict_serving_universe(
+    full_results, receipt = fam.predict_serving_universe(
         bundle,
-        X_day,
+        X_full,
         signal_date=sig_day,
-        symbols=symbols,
+        symbols=day_syms,
         feature_names=names_cur,
-        min_universe_size=len(ext_universe) if ext_universe else None,
-        expected_universe_symbols=ext_universe or None,
+        min_universe_size=len(day_syms),
+        expected_universe_symbols=day_syms,
     )
+    by_sym_result = {str(r.get("symbol") or ""): dict(r) for r in full_results}
+    results: list[dict[str, Any]] = []
+    for sym in payload_symbols:
+        row = by_sym_result.get(sym)
+        if row is None:
+            results.append({
+                "symbol": sym,
+                "available": False,
+                "error": f"modernnca_symbol_missing_from_prep:{sym}",
+            })
+        else:
+            results.append(row)
     results = _attach_rank_scores(results)
     return {
         "results": results,

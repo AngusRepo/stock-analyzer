@@ -208,8 +208,9 @@ def test_oof_challenger_env_controls_disable_new_config_slots(monkeypatch):
     assert wf._r33_challenger_models() == []
 
 
-def test_controller_and_ml_service_variant_transform_tables_match():
-    """CR r1 Must-Fix 4 (kills mutation C8): lock VARIANT_DATA_TRANSFORMS == VARIANT_TRANSFORMS."""
+def test_controller_and_ml_service_variant_transform_tables_match(monkeypatch):
+    """CR r1 Must-Fix 4 + CR r2 Must-Fix 2 (kills mutation C8): lock VARIANT_DATA_TRANSFORMS == VARIANT_TRANSFORMS."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
     from app import variant_challengers as svc_variants
 
     assert profiles_owner.VARIANT_DATA_TRANSFORMS == svc_variants.VARIANT_TRANSFORMS

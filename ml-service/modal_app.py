@@ -2456,7 +2456,6 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             chunk_size=chunk_size,
             batch_contract=payload.get("predict_batch_v2_contract") or {},
             pool_snapshot=frozen_pool,
-            expected_universe_symbols=expected_symbols,
         )
 
     def _gnn() -> dict:
@@ -2552,7 +2551,6 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
                 payloads,
                 signal_date=str(payload["run_date"]),
                 entry=entry,
-                expected_universe_symbols=expected_symbols,
             )
         )
 
@@ -2572,7 +2570,6 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
                 signal_date=str(payload["run_date"]),
                 entry=entry,
                 source=prep_source,
-                expected_universe_symbols=expected_symbols,
             )
         )
 

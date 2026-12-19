@@ -848,39 +848,65 @@ def _apply_market_challenger_predictions(
                 _record_feature_error(ctx, f"{alias}: batch_contract_failed:{type(exc).__name__}: {exc}")
 
 
-_EXPECTED_UNIVERSE_SYMBOLS: ContextVar[tuple[str, ...] | None] = ContextVar(
-    "batch_prediction_expected_universe_symbols", default=None
-)
-
-
-def _resolve_variant_expected_universe(
+def _extract_full_day_prep_matrix(
     views: dict | None,
     pit_version: str | None,
-    explicit_expected: Sequence[str] | None,
-) -> list[str]:
-    """Resolve full-day universe strictly from external truth (sealed prep view / caller), never contexts."""
-    ext: set[str] = set()
-    if isinstance(views, dict) and views:
-        view = views.get(pit_version) if pit_version in views else views.get(None)
-        if not isinstance(view, dict):
-            view = next((v for v in views.values() if isinstance(v, dict)), None)
-        if isinstance(view, dict):
-            if isinstance(view.get("day_universe_symbols"), (list, tuple, set)):
-                ext.update(str(s).strip() for s in view["day_universe_symbols"] if str(s).strip())
-            elif isinstance(view.get("rows"), dict):
-                ext.update(str(s).strip() for s in view["rows"].keys() if str(s).strip())
-    caller = explicit_expected if explicit_expected is not None else _EXPECTED_UNIVERSE_SYMBOLS.get()
-    if caller is not None:
-        ext.update(str(s).strip() for s in caller if str(s).strip())
-    return sorted(ext)
+) -> tuple[dict[str, Any], list[str], np.ndarray, list[str]]:
+    """Return `(view, day_symbols, day_matrix, feature_names)` for the exact artifact PIT version.
+
+    Never falls back to a different PIT version's view when the requested version failed (CR r2 S1).
+    """
+    if not isinstance(views, dict) or not views:
+        raise ValueError("variant_challenger_requires_r33_prep_views")
+    if pit_version not in views:
+        raise ValueError(f"variant_challenger_prep_view_missing:{pit_version}")
+    view = views[pit_version]
+    if not isinstance(view, dict):
+        raise ValueError(f"variant_challenger_prep_view_failed:{view}")
+    names = view.get("names")
+    if not isinstance(names, list) or not names:
+        raise ValueError("variant_rg_universe_incomplete:day_names_missing")
+    names_list = [str(n) for n in names]
+
+    raw_day_syms = view.get("day_universe_symbols")
+    day_matrix = view.get("day_matrix")
+    if raw_day_syms is not None and day_matrix is not None:
+        day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+        mat = np.asarray(day_matrix, dtype=np.float64)
+        if (
+            not day_syms
+            or len(set(day_syms)) != len(day_syms)
+            or mat.ndim != 2
+            or mat.shape != (len(day_syms), len(names_list))
+        ):
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
+        return view, day_syms, mat, names_list
+
+    rows = view.get("rows")
+    if isinstance(rows, dict) and rows:
+        if raw_day_syms is not None:
+            day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+            missing = [s for s in day_syms if s not in rows]
+            if missing:
+                raise ValueError(
+                    f"variant_rg_universe_incomplete:day_matrix_rows_missing={len(missing)}:{','.join(missing[:5])}"
+                )
+        else:
+            day_syms = sorted(str(s).strip() for s in rows.keys() if str(s).strip())
+        if not day_syms:
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_empty")
+        mat = np.vstack([np.asarray(rows[s], dtype=np.float64).reshape(1, -1) for s in day_syms])
+        if mat.shape != (len(day_syms), len(names_list)):
+            raise ValueError("variant_rg_universe_incomplete:day_matrix_width_invalid")
+        return view, day_syms, mat, names_list
+
+    raise ValueError("variant_rg_universe_incomplete:day_universe_missing")
 
 
 def _apply_variant_challenger_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict | None,
     model_status: dict[str, str],
-    *,
-    expected_universe_symbols: Sequence[str] | None = None,
 ) -> None:
     """Wei 12/06 & Card #713-D4: score each tabular data-variant challenger (app.variant_challengers)
     the published roster holds.
@@ -944,57 +970,63 @@ def _apply_variant_challenger_predictions(
             _apply_artifact_batch_predictions(scored, alias, model_obj, meta)
             continue
 
-        # Transform-chain variant (market_block / feature_pool / daily_rank_gauss): full universe batch.
+        # Transform-chain variant (market_block / feature_pool / daily_rank_gauss):
+        # Compute transform & predictions ONCE per day on the full sealed prep universe (train == serve),
+        # cache on the day's view, then look up each chunk's context symbols by symbol (chunk & slate invariant).
         try:
-            arm = variants.variant_requires_market_block(alias)
-            conditioner = None
-            signal_date = ""
-            if views is not None:
-                signal_date = str((views.get(None) or next(iter(views.values()))).get("signal_date") or "")
+            pit_version = _artifact_pit_version(meta)
+            view, day_syms, day_matrix, day_names = _extract_full_day_prep_matrix(views, pit_version)
+            signal_date = str(view.get("signal_date") or "")[:10]
             if not signal_date and contexts:
-                signal_date = str(getattr(contexts[0].req, "as_of_date", "") or getattr(contexts[0].req, "signal_date", "") or "")[:10]
-            if arm:
-                if views is None:
-                    raise ValueError("market_conditioner_requires_r33_prep_views")
-                from .market_conditioner import conditioner_for_arm
-                blocks = release.serving_blocks(views, bucket_factory=_get_bucket) if release.arm_blocks(arm) else {}
-                conditioner, reason = conditioner_for_arm(arm, blocks)
-                if reason or conditioner is None:
-                    raise ValueError(f"variant_challenger_serving_market_conditioner_failed:{reason or 'missing'}")
+                signal_date = str(
+                    getattr(contexts[0].req, "as_of_date", "")
+                    or getattr(contexts[0].req, "signal_date", "")
+                    or ""
+                )[:10]
 
-            rows_ctx: list[_FeatureBatchContext] = []
-            rows_x: list[np.ndarray] = []
-            base_names: list[str] | None = None
-            for ctx in contexts:
-                x_latest, fn = _feature_view(ctx, _artifact_pit_version(meta))
-                if base_names is None:
-                    base_names = list(fn)
-                elif list(fn) != base_names:
-                    raise ValueError("variant_challenger_serving_feature_names_inconsistent")
-                rows_ctx.append(ctx)
-                rows_x.append(np.asarray(x_latest, dtype=np.float64).reshape(-1))
-            if not rows_ctx or base_names is None:
-                continue
-            symbols = [str(getattr(c.req, "symbol", "")) for c in rows_ctx]
-            ext_universe = _resolve_variant_expected_universe(
-                views,
-                _artifact_pit_version(meta),
-                expected_universe_symbols,
-            )
-            X_batch, _out_names, _rec = variants.serving_transform_batch(
+            day_cache = view.setdefault("_variant_day_scores_cache", {})
+            cache_key = (
                 alias,
-                np.vstack(rows_x),
-                base_names,
-                signal_date=signal_date,
-                symbols=symbols,
-                meta=meta,
-                conditioner=conditioner,
-                min_universe_size=len(ext_universe) if ext_universe else None,
-                expected_universe_symbols=ext_universe or None,
+                str(identity["artifact_id"]),
+                str(identity["checksum"]),
+                signal_date,
+                id(model_obj),
             )
-            preds = np.asarray(model_obj.predict(X_batch)).reshape(-1)
-            for ctx, pred in zip(rows_ctx, preds):
-                _record_feature_score(ctx, alias, pred)
+            score_by_sym = day_cache.get(cache_key)
+            if score_by_sym is None:
+                arm = variants.variant_requires_market_block(alias)
+                conditioner = None
+                if arm:
+                    from .market_conditioner import conditioner_for_arm
+                    blocks = release.serving_blocks(views, bucket_factory=_get_bucket) if release.arm_blocks(arm) else {}
+                    conditioner, reason = conditioner_for_arm(arm, blocks)
+                    if reason or conditioner is None:
+                        raise ValueError(f"variant_challenger_serving_market_conditioner_failed:{reason or 'missing'}")
+                X_full, _out_names, _rec = variants.serving_transform_batch(
+                    alias,
+                    day_matrix,
+                    day_names,
+                    signal_date=signal_date,
+                    symbols=day_syms,
+                    meta=meta,
+                    conditioner=conditioner,
+                    min_universe_size=len(day_syms),
+                    expected_universe_symbols=day_syms,
+                )
+                preds_full = np.asarray(model_obj.predict(X_full), dtype=np.float64).reshape(-1)
+                if len(preds_full) != len(day_syms):
+                    raise ValueError(
+                        f"variant_challenger_serving_prediction_length_mismatch:{len(preds_full)}!={len(day_syms)}"
+                    )
+                score_by_sym = {sym: float(pred) for sym, pred in zip(day_syms, preds_full)}
+                day_cache[cache_key] = score_by_sym
+
+            for ctx in contexts:
+                sym = str(getattr(ctx.req, "symbol", "") or "").strip()
+                if sym not in score_by_sym:
+                    _record_feature_error(ctx, f"{alias}: variant_challenger_symbol_missing_from_prep:{sym}")
+                    continue
+                _record_feature_score(ctx, alias, score_by_sym[sym])
         except Exception as exc:  # noqa: BLE001 - this alias only.
             for ctx in contexts:
                 _record_feature_error(ctx, f"{alias}: {exc}")
@@ -1732,7 +1764,6 @@ def predict_stock_v2_chunked_with_metrics(
     chunk_size: int,
     batch_contract: dict | None = None,
     pool_snapshot: dict | None = None,
-    expected_universe_symbols: Sequence[str] | None = None,
 ) -> dict:
     """Freeze one governed pool snapshot across every chunk in a Modal bundle."""
     chunk_size = max(1, int(chunk_size))
@@ -1750,16 +1781,6 @@ def predict_stock_v2_chunked_with_metrics(
     from .r33_prep_rows import require_bound
     require_bound(resolved_pool)  # a stage-level failure, not one error row per chunk
 
-    full_expected = (
-        tuple(str(s).strip() for s in expected_universe_symbols if str(s).strip())
-        if expected_universe_symbols is not None
-        else tuple(
-            str(p.get("symbol") or p.get("stock_id") or "").strip()
-            for p in payloads
-            if isinstance(p, dict) and (p.get("symbol") or p.get("stock_id"))
-        )
-    )
-
     def chunk_error_rows(chunk: list[dict], reason: str) -> list[dict]:
         return [
             {
@@ -1773,28 +1794,24 @@ def predict_stock_v2_chunked_with_metrics(
             for item in chunk
         ]
 
-    universe_token = _EXPECTED_UNIVERSE_SYMBOLS.set(full_expected or None)
-    try:
-        for chunk in chunks:
-            try:
-                batch = predict_stock_v2_batch_with_metrics(
+    for chunk in chunks:
+        try:
+            batch = predict_stock_v2_batch_with_metrics(
+                chunk,
+                pool_snapshot=resolved_pool,
+            )
+            batch_responses.append(batch)
+            chunk_results = batch.get("results") if isinstance(batch, dict) else None
+            if isinstance(chunk_results, list) and len(chunk_results) == len(chunk):
+                results.extend(chunk_results)
+            else:
+                results.extend(chunk_error_rows(
                     chunk,
-                    pool_snapshot=resolved_pool,
-                )
-                batch_responses.append(batch)
-                chunk_results = batch.get("results") if isinstance(batch, dict) else None
-                if isinstance(chunk_results, list) and len(chunk_results) == len(chunk):
-                    results.extend(chunk_results)
-                else:
-                    results.extend(chunk_error_rows(
-                        chunk,
-                        "predict_batch_v2 returned invalid payload",
-                    ))
-            except Exception as exc:  # noqa: BLE001
-                reason = f"predict_batch_v2 chunk error: {type(exc).__name__}: {exc}"
-                results.extend(chunk_error_rows(chunk, reason))
-    finally:
-        _EXPECTED_UNIVERSE_SYMBOLS.reset(universe_token)
+                    "predict_batch_v2 returned invalid payload",
+                ))
+        except Exception as exc:  # noqa: BLE001
+            reason = f"predict_batch_v2 chunk error: {type(exc).__name__}: {exc}"
+            results.extend(chunk_error_rows(chunk, reason))
 
     return {
         "results": results,

@@ -387,7 +387,7 @@ export function actionableSignalScoreSummary(signal: ActionableSignal): string {
   const snapshot = readScoreV2Snapshot({ score_components: signal.score_v2 } as ScoreV2StorageRow)
   if (!snapshot) return ''
   return `Score V2 ${Math.round(snapshot.finalScore)} ` +
-    `(ML ${Math.round(snapshot.components.mlEdge)}, 籌 ${Math.round(snapshot.components.chipFlow)}, 技 ${Math.round(snapshot.components.technicalStructure)})`
+    `(ML ${Math.round(snapshot.components.mlEdge)}, 籌 ${snapshot.components.chipFlow == null ? 'N/A' : Math.round(snapshot.components.chipFlow)}, 技 ${Math.round(snapshot.components.technicalStructure)})`
 }
 
 /** Build a single Discord Embed with 3 fields: actionable / holdings / summary. */

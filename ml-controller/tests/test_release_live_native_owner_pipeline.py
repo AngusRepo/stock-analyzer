@@ -29,9 +29,9 @@ def test_parses_members_in_order():
 
 
 def test_removed_members_stay_in_the_live_list():
-    live = live_native_pipeline_names(_src(('a.py', 'debate_service.py', 'b.py')))
+    live = live_native_pipeline_names(_src(('a.py', 'removed_member.py', 'b.py')))
     release = live_native_pipeline_names(_src(('a.py', 'b.py')))
-    assert 'debate_service.py' in live and 'debate_service.py' not in release
+    assert 'removed_member.py' in live and 'removed_member.py' not in release
 
 
 def test_unparseable_source_fails_closed():

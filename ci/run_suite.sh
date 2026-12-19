@@ -156,11 +156,21 @@ case "$suite" in
       pytest==9.0.3 pytest-timeout==2.4.0 pytest-xdist==3.8.0 \
       || { fail "r33_colab: dependency install"; exit 0; }
     echo "== r33_colab tests: ${#r33_files[@]} files"
+    r33_rc=0
     PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_files[@]}" \
       -q -rs -p no:cacheprovider --timeout=120 -n logical --dist worksteal --durations=20 \
-      --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml" || true
-    python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml" r33_colab >> "$out" \
-      || fail "r33_colab: pytest produced no report"
+      --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml" || r33_rc=$?
+    r33_ids="$RUNNER_TEMP/r33-colab-failures.txt"
+    if ! python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml" r33_colab > "$r33_ids"; then
+      fail "r33_colab: pytest produced no report"
+    else
+      cat "$r33_ids" >> "$out"
+      if [ "$r33_rc" -eq 5 ]; then
+        fail "r33_colab: pytest collected no tests"
+      elif [ "$r33_rc" -ne 0 ] && ! grep -q '[^[:space:]]' "$r33_ids"; then
+        fail "r33_colab: pytest exited $r33_rc without failure ids"
+      fi
+    fi
     ;;
   hygiene)
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"

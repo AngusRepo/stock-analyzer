@@ -11,8 +11,8 @@ P9 scope = what scripts/p9_gate.ps1 runs on Windows: the worker, frontend and hy
 suites, the worker tests that drive controller Python, and the controller test files the
 script names. There a failure blocks even when the base has it too. The script stays the
 owner of the controller file list; a list that cannot be read blocks the gate. The service
-(ml-service) and shioaji (shioaji-proxy/research) suites are outside P9: only their new
-or unlisted pre-existing failures block.
+(ml-service), shioaji (shioaji-proxy/research), and r33_colab (scripts/r33_colab)
+suites are outside P9: only their new or unlisted pre-existing failures block.
 
 Every entry in ci/known_failures.txt must carry `# board#<n> <reason>` and a valid
 `remove after YYYY-MM-DD` date. Any entry whose expiry date is strictly before today

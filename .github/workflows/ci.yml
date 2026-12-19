@@ -284,14 +284,15 @@ jobs:
           python ci/compare_failures.py failures scripts/p9_gate.ps1 "${main[@]}"
       # main only, after a passing gate: keep the head lists as the base for later runs of
       # this commit. Lists with an infrastructure failure are not kept (ci/base_cache.py).
-      # service is not kept: its unpinned dependencies may resolve differently a few days later,
-      # and it has no rerun, so its base always runs in the same workflow run as the head.
+      # service and r33_colab are not kept: service's unpinned dependencies may resolve differently
+      # a few days later, and neither has a confirm rerun, so their base always runs in the same
+      # workflow run as the head (avoiding time-dependent failures being misclassified as new).
       - name: Pack base lists
         id: pack
         if: github.event_name == 'push'
         run: |
           set -e
-          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji r33_colab
+          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji
           [ -d "$RUNNER_TEMP/base-cache" ] && echo "key=$(bash ci/base_cache_key.sh . '${{ github.sha }}')" >> "$GITHUB_OUTPUT" || true
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.pack.outputs.key != ''

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { FINLAB_DAILY_VALUATION_FIELDS } from './controllerResearchWorkflows'
 import { finLabRetryScopeForReadiness } from './updateOrchestrator'
 import { finLabLatePublicationFieldsForLane, finLabRequiredFieldsForLane } from './finlabSourceContract'
@@ -17,7 +17,7 @@ const VALUATION_MISSING = 'canonical_fundamental_features:valuation_daily'
 type Row = [lane: string, field: string, status: string, targetRows: number]
 
 async function scopeFor(t: any, missingKeys: string[], rows: Row[], flags: Record<string, string> = {}) {
-  const mf = new Miniflare({ modules: true, script: 'export default {fetch(){return new Response("ok")}}', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   t.after(() => mf.dispose())
   const ops = await mf.getD1Database('OPS')
   await ops.batch([

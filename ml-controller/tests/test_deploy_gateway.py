@@ -542,6 +542,8 @@ def test_build_config_tags_the_commit_runs_as_the_builder_and_bakes_the_commit()
     tag = f'{dg.REPO}:${{_SOURCE_SHA}}'
     assert config['images'] == [tag]
     require, build = config['steps']
+    assert re.fullmatch(r'gcr\.io/cloud-builders/docker@sha256:[0-9a-f]{64}', require['name'])
+    assert build['name'] == require['name']
     assert require['id'] == 'require-commit' and '^[0-9a-f]{40}$$' in require['args'][1]
     args = build['args']
     assert args[args.index('--tag') + 1] == tag and args[args.index('--file') + 1] == dg.DOCKERFILE

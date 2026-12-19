@@ -3,6 +3,7 @@
  * tables from P2's migration when present, else from p2p3_contract.md. miniflare is wrangler's pinned dependency. */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { Miniflare } from 'miniflare'
+import { createMemoryKV, toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import type { MonitoringEnv } from './env'
 import type { ExecutedQuery } from './readOnlyD1'
 
@@ -94,22 +95,42 @@ export async function startFixture(): Promise<Fixture> {
   const bindings = ['DB', 'CORE_DB', 'MARKET_DB', 'LEARNING_DB', 'OPS_DB', 'EXECUTION_DB', 'PAPER_DB', 'RESEARCH_DB']
   const mf = new Miniflare({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }) } }',
-    d1Databases: Object.fromEntries(bindings.map((name) => [name, name.toLowerCase()])), kvNamespaces: ['KV'],
+    d1Databases: Object.fromEntries(bindings.map((name) => [name, name.toLowerCase()])),
   })
-  const raw: Record<string, D1Database> = {}
-  for (const name of bindings) raw[name] = await mf.getD1Database(name) as unknown as D1Database
-  for (const [domain, { binding, tables }] of Object.entries(FIXTURE_TABLES)) {
-    for (const stmt of domainDdl(domain, tables)) await raw[binding].prepare(stmt).run()
+  try {
+    const raw: Record<string, D1Database> = {}
+    for (const name of bindings) raw[name] = await mf.getD1Database(name) as unknown as D1Database
+    for (const [domain, { binding, tables }] of Object.entries(FIXTURE_TABLES)) {
+      const ddl = toSingleLineExecSql(domainDdl(domain, tables))
+      if (ddl) await raw[binding].exec(`${ddl};`)
+    }
+    const chainSql = toSingleLineExecSql(chainDdl())
+    if (chainSql) await raw.OPS_DB.exec(`${chainSql};`)
+    const kv = createMemoryKV()
+    const env = { ...raw, KV: kv } as unknown as MonitoringEnv
+    return { mf, env, raw, kv }
+  } catch (error) {
+    await mf.dispose()
+    throw error
   }
-  for (const stmt of chainDdl()) await raw.OPS_DB.prepare(stmt).run()
-  const kv = await mf.getKVNamespace('KV') as unknown as KVNamespace
-  const env = { ...raw, KV: kv } as unknown as MonitoringEnv
-  return { mf, env, raw, kv }
 }
 
 const columnCache = new Map<string, Array<{ name: string; type: string; notnull: number; dflt_value: unknown; pk: number }>>()
 
-/** Batched inserts; NOT NULL columns without a default that the row omits get a type-shaped filler. */
+function toSqlLiteral(value: unknown): string | null {
+  if (value === null) return 'NULL'
+  if (typeof value === 'boolean') return value ? '1' : '0'
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null
+  if (typeof value === 'bigint') return String(value)
+  if (typeof value === 'string') {
+    if (value.includes('\0')) return null
+    return `'${value.replace(/'/g, "''")}'`
+  }
+  return null
+}
+
+/** Multi-row batched inserts (packs up to 200 homogeneous rows per statement to avoid thousands of
+ * Miniflare SynchronousFetcher loopback HTTP round-trips); NOT NULL columns without a default get a type-shaped filler. */
 export async function insertRows(db: D1Database, table: string, rows: Array<Record<string, unknown>>): Promise<void> {
   if (!rows.length) return
   let columns = columnCache.get(table)
@@ -118,30 +139,79 @@ export async function insertRows(db: D1Database, table: string, rows: Array<Reco
     columnCache.set(table, columns)
   }
   const fill = columns.filter((col) => col.notnull && col.dflt_value == null && !(col.pk && /INT/i.test(col.type) && !col.notnull))
-  for (let offset = 0; offset < rows.length; offset += 400) {
-    const chunk = rows.slice(offset, offset + 400).map((row) => {
-      const full: Record<string, unknown> = { ...row }
-      for (const col of fill) if (!(col.name in full)) full[col.name] = /INT/i.test(col.type) ? 0 : /REAL/i.test(col.type) ? 0 : 'x'
-      return full
-    })
-    await db.batch(chunk.map((row) => {
+  const prepared = rows.map((row) => {
+    const full: Record<string, unknown> = { ...row }
+    for (const col of fill) if (!(col.name in full)) full[col.name] = /INT/i.test(col.type) ? 0 : /REAL/i.test(col.type) ? 0 : 'x'
+    return full
+  })
+
+  // Group contiguous rows with identical column lists and literal-safe values into multi-row INSERTs,
+  // staying well under D1's 100 KB single-statement limit.
+  const MAX_SQL_CHARS = 48_000
+  let idx = 0
+  while (idx < prepared.length) {
+    const firstNames = Object.keys(prepared[idx])
+    const key = firstNames.join('\0')
+    const prefix = `INSERT INTO ${table} (${firstNames.join(', ')}) VALUES `
+    const tuples: string[] = []
+    let sqlLen = prefix.length
+    let end = idx
+    while (end < prepared.length && tuples.length < 200) {
+      const row = prepared[end]
       const names = Object.keys(row)
-      return db.prepare(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).bind(...names.map((name) => row[name]))
-    }))
+      if (names.length !== firstNames.length || names.join('\0') !== key) break
+      const literals: string[] = []
+      let ok = true
+      for (const name of firstNames) {
+        const lit = toSqlLiteral(row[name])
+        if (lit === null) { ok = false; break }
+        literals.push(lit)
+      }
+      if (!ok) break
+      const tuple = `(${literals.join(', ')})`
+      if (tuples.length > 0 && sqlLen + tuple.length + 2 > MAX_SQL_CHARS) break
+      tuples.push(tuple)
+      sqlLen += tuple.length + 2
+      end++
+    }
+    if (tuples.length > 0) {
+      await db.prepare(`${prefix}${tuples.join(', ')}`).run()
+      idx = end
+    } else {
+      const row = prepared[idx]
+      const names = Object.keys(row)
+      await db.prepare(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).bind(...names.map((name) => row[name])).run()
+      idx++
+    }
   }
+}
+
+const explainCache = new WeakMap<D1Database, Map<string, string[]>>()
+
+async function explainDetails(db: D1Database, query: ExecutedQuery): Promise<string[]> {
+  let byKey = explainCache.get(db)
+  if (!byKey) {
+    byKey = new Map()
+    explainCache.set(db, byKey)
+  }
+  const key = `${query.sql}\0${JSON.stringify(query.params)}`
+  const cached = byKey.get(key)
+  if (cached) return cached
+  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
+  const details = plan.map((row) => row.detail)
+  byKey.set(key, details)
+  return details
 }
 
 /** Temp B-trees for ORDER BY / GROUP BY / DISTINCT: D1 bills each sorted row as a second read. */
 export async function tempSorts(db: D1Database, query: ExecutedQuery): Promise<string[]> {
-  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
-  return plan.map((row) => row.detail).filter((detail) => /TEMP B-TREE/.test(detail))
+  return (await explainDetails(db, query)).filter((detail) => /TEMP B-TREE/.test(detail))
 }
 
 /** Plan rows that read a whole table or index (SCAN <table|alias> [USING ...]). EQP names a table by its alias,
  * so every named SCAN counts; only constant-row and subquery scans (`SCAN (subquery-1)`) are not table reads. */
 export async function tableScans(db: D1Database, query: ExecutedQuery): Promise<string[]> {
-  const plan = (await db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).bind(...query.params).all<{ detail: string }>()).results ?? []
-  return plan.map((row) => row.detail).filter((detail) => /^SCAN \w+/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail))
+  return (await explainDetails(db, query)).filter((detail) => /^SCAN \w+/.test(detail) && !/^SCAN CONSTANT ROW/.test(detail))
 }
 
 export const day = (base: string, offset: number) => new Date(Date.parse(`${base}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10)

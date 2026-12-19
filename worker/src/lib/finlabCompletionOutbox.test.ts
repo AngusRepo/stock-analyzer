@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { queueFinLabCompletion, dispatchFinLabCompletion, runFinLabCompletionStage } from './finlabCompletionOutbox'
 import { markPipelineStageFenced } from './pipelineStageLease'
 
 async function fixture() {
- const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response("ok")}}',d1Databases:['OPS']})
+ const mf=createLocalBindings({ d1Databases:['OPS']})
  const db=await mf.getD1Database('OPS')
  await db.prepare(`CREATE TABLE pipeline_stage_runs(business_date TEXT,stage TEXT,canonical_run_id TEXT,status TEXT,cursor_key TEXT,
  processed_count INTEGER DEFAULT 0,expected_count INTEGER,persisted_count INTEGER DEFAULT 0,attempt_count INTEGER DEFAULT 0,

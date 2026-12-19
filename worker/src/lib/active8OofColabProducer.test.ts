@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
 import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
@@ -38,10 +38,7 @@ import {
 const DAY = '2026-12-15'
 
 async function withFixture(run: (f: any) => Promise<void>) {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("isolated") } }',
-    d1Databases: ['OPS', 'LEARNING'],
+  const mf = createLocalBindings({ d1Databases: ['OPS', 'LEARNING'],
     kvNamespaces: ['KV'],
   })
   try {

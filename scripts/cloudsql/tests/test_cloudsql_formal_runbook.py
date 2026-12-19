@@ -626,6 +626,96 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertEqual(p_ok.returncode, 0, f"stdout={p_ok.stdout}\nstderr={p_ok.stderr}")
             self.assertIn("DENY_PERIOD_UPDATE_PASS: start=2027-01-02 end=2027-01-04", p_ok.stdout)
 
+    def test_780_unpadded_api_deny_dates_readback_pass_and_expired_still_fails(self) -> None:
+        """#780: live Cloud SQL API returns startDate '2027-1-2' (no zero padding); must parse, not silently skip."""
+        unpadded = [{"startDate": "2027-1-2", "endDate": "2027-1-4", "time": "00:00:00"}]
+        proc = self._run_readback_with_mutation(lambda d: d["settings"].update(denyMaintenancePeriods=unpadded))
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("READBACK_PASS=true", proc.stdout)
+        self.assertIn("deny_covered=True", proc.stdout)
+        expired = [{"startDate": "2026-11-7", "endDate": "2026-11-9", "time": "00:00:00"}]
+        proc_exp = self._run_readback_with_mutation(lambda d: d["settings"].update(denyMaintenancePeriods=expired))
+        self.assertNotEqual(proc_exp.returncode, 0)
+        self.assertIn("does not cover", proc_exp.stderr)
+
+    def test_780_update_deny_period_unpadded_active_period_is_protected_and_readback_matches(self) -> None:
+        unpadded = _valid_describe_json()
+        unpadded["settings"]["denyMaintenancePeriods"] = [{"startDate": "2027-1-2", "endDate": "2027-1-4", "time": "00:00:00"}]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(tdp, log_path, describe_json=unpadded)
+            base = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
+            # Active unpadded period on Sat 2027-01-02: moving it to Feb must be REFUSED (was silently skipped).
+            p_strip = subprocess.run(
+                [str(RUNBOOK), "update-deny-period"],
+                env={**base, "DENY_REF_DATE": "2027-01-02", "DENY_START_DATE": "2027-02-06", "DENY_END_DATE": "2027-02-08"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_strip.returncode, 0)
+            self.assertIn("REFUSED", p_strip.stderr)
+            self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+            # Non-active update: padded request vs unpadded API readback must match.
+            p_ok = subprocess.run(
+                [str(RUNBOOK), "update-deny-period"],
+                env={**base, "DENY_REF_DATE": "2026-12-28", "DENY_START_DATE": "2027-01-02", "DENY_END_DATE": "2027-01-04"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_ok.returncode, 0, f"stdout={p_ok.stdout}\nstderr={p_ok.stderr}")
+            self.assertIn("DENY_PERIOD_UPDATE_PASS", p_ok.stdout)
+
+    def test_780_update_deny_period_refuses_unparseable_existing_period(self) -> None:
+        bad = _valid_describe_json()
+        bad["settings"]["denyMaintenancePeriods"] = [{"startDate": "2027/01/02", "endDate": "2027-1-4", "time": "00:00:00"}]
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(tdp, log_path, describe_json=bad)
+            p = subprocess.run(
+                [str(RUNBOOK), "update-deny-period"],
+                env={**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1",
+                     "DENY_REF_DATE": "2026-12-28", "DENY_START_DATE": "2027-01-02", "DENY_END_DATE": "2027-01-04"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("REFUSED", p.stderr)
+            self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+
+    def test_780_cr_nits_strict_dates_and_unparseable_diagnostic(self) -> None:
+        # Nit-1: compact / week / unpadded request dates are rejected before any gcloud call
+        for bad in ("20270102", "2027-W01-6", "2027-1-2"):
+            with self.subTest(bad=bad):
+                with tempfile.TemporaryDirectory() as td:
+                    tdp = Path(td)
+                    log_path = tdp / "gcloud.jsonl"
+                    _make_mock_gcloud(tdp, log_path)
+                    p = subprocess.run(
+                        [str(RUNBOOK), "update-deny-period"],
+                        env={**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1",
+                             "DENY_REF_DATE": "2026-12-28", "DENY_START_DATE": bad, "DENY_END_DATE": "2027-01-04"},
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("Invalid deny maintenance dates", p.stderr)
+                    self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+        # CR r2: verdict must not depend on period order
+        good = {"startDate": "2027-1-2", "endDate": "2027-1-4", "time": "00:00:00"}
+        badp = {"startDate": "11-01", "endDate": "11-03", "time": "00:00:00"}
+        for label, periods in (("bad_first", [badp, good]), ("good_first", [good, badp])):
+            with self.subTest(order=label):
+                proc = self._run_readback_with_mutation(lambda d, periods=periods: d["settings"].update(denyMaintenancePeriods=periods))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unparseable", proc.stderr)
+        # Nit-2/3: non-ASCII digits and huge years are unparseable -> explicit diagnostic, FAIL (no traceback)
+        for bad in ("\uff12\uff10\uff12\uff17-1-2", "99999999999-1-2"):
+            with self.subTest(bad=bad):
+                proc = self._run_readback_with_mutation(
+                    lambda d, bad=bad: d["settings"].update(denyMaintenancePeriods=[{"startDate": bad, "endDate": "2027-1-4", "time": "00:00:00"}])
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unparseable", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
     def test_f4_create_db_psycopg_error_redacts_ip_and_omits_traceback(self) -> None:
         # Inject deterministic psycopg stub so this test runs cleanly in CI even without psycopg installed
         with tempfile.TemporaryDirectory() as td:

@@ -13,7 +13,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / 'ci' / 'compare_failures.py'
 P9_SCRIPT = REPO / 'scripts' / 'p9_gate.ps1'
-SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji')
+SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji', 'r33_colab')
 P9_TEST = 'controller: tests.test_verify_pipeline_graph::test_fixture'
 OTHER_TEST = 'controller: tests.test_tabpack_core16::test_fixture'
 FIXTURE_TODAY = '2026-12-11'
@@ -44,6 +44,26 @@ def gate(tmp_path, head=None, base=None, flaky=(), p9_script=P9_SCRIPT, known_fa
     if today is not None:
         env['CI_TODAY'] = today
     return subprocess.run(args, capture_output=True, text=True, encoding='utf-8', env=env)
+
+
+def test_r33_colab_failures_block_unless_allowlisted_preexisting(tmp_path):
+    test = 'r33_colab: scripts.r33_colab.runner.tests.test_runner::test_broken_contract'
+    cases = (
+        ('preexisting-allowlisted', {'r33_colab': [test]}, {'r33_colab': [test]},
+         [f'{test} # board#777 allowlisted; remove after {FIXTURE_EXPIRY}'], 0),
+        ('preexisting-unlisted', {'r33_colab': [test]}, {'r33_colab': [test]}, [], 1),
+        ('new', {'r33_colab': [test]}, {},
+         [f'{test} # board#777 allowlisted; remove after {FIXTURE_EXPIRY}'], 1),
+        ('install', {'r33_colab': ['r33_colab: dependency install']}, {'r33_colab': ['r33_colab: dependency install']},
+         [f'r33_colab: dependency install # board#777 infra; remove after {FIXTURE_EXPIRY}'], 1),
+    )
+    for name, head, base, known, code in cases:
+        root = tmp_path / name
+        root.mkdir()
+        result = gate(root, head=head, base=base, known_failures=known, today=FIXTURE_TODAY)
+        assert result.returncode == code, (name, result.stdout)
+        if name == 'new':
+            assert '### r33_colab: new failures' in result.stdout and test in result.stdout
 
 
 def test_clean_head_passes(tmp_path):

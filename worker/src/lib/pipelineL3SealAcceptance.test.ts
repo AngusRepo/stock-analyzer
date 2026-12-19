@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { readFileSync } from 'node:fs'
 import { acceptPipelineL3Seal, acceptEveningRootL3Wait } from './pipelineL3SealAcceptance'
 
@@ -23,8 +23,7 @@ async function seedEveningRoot(db: any, day: string) {
 }
 
 test('L3 seal supersedes only same-run release-drift false failure; other terminal and stale runs stay fenced', async () => {
-  const mf = new Miniflare({ modules: true,
-    script: 'export default { fetch() { return new Response("isolated") } }', d1Databases: ['OPS'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
     const db = await mf.getD1Database('OPS')
     await db.prepare(`CREATE TABLE pipeline_stage_runs (business_date TEXT,stage TEXT,canonical_run_id TEXT,
@@ -54,9 +53,7 @@ test('L3 seal supersedes only same-run release-drift false failure; other termin
 
 test('authenticated L3 callback repairs canonical and KV together; stale or malformed receipt cannot', async () => {
   const { adminControlRoutes } = await import('../routes/adminControlRoutes')
-  const mf = new Miniflare({ modules: true,
-    script: 'export default { fetch() { return new Response("isolated") } }',
-    d1Databases: ['OPS'], kvNamespaces: ['KV'] })
+  const mf = createLocalBindings({ d1Databases: ['OPS'], kvNamespaces: ['KV'] })
   try {
     const db = await mf.getD1Database('OPS'), kv = await mf.getKVNamespace('KV') as unknown as KVNamespace
     await db.prepare(`CREATE TABLE pipeline_stage_runs (business_date TEXT,stage TEXT,canonical_run_id TEXT,
@@ -102,7 +99,7 @@ test('authenticated L3 callback repairs canonical and KV together; stale or malf
 })
 
 test('L3 root recovery fences stale runs, missing upstream, unrelated failures and terminal success',async()=>{
-  const mf=new Miniflare({modules:true,script:'export default { fetch(){return new Response("test")} }',d1Databases:['OPS']})
+  const mf=createLocalBindings({ d1Databases:['OPS']})
   try {
     const db=await mf.getD1Database('OPS'),day='2026-10-07',run='pipeline:current'
     await db.prepare(`CREATE TABLE pipeline_stage_runs (business_date TEXT,stage TEXT,canonical_run_id TEXT,

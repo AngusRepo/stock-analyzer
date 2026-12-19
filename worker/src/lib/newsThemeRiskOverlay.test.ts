@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { readExternalEvidenceRiskSnapshot } from './newsThemeRiskOverlay'
 import { ScreenerOverlayCapture } from './screenerOverlayCapture'
 
 test('real D1: event 241 is not dropped, future/late-ingested/late-quality events are excluded', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
+  const mf = createLocalBindings({ d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare(`CREATE TABLE external_evidence_items(id INTEGER PRIMARY KEY,source_id TEXT,source_kind TEXT,title TEXT,

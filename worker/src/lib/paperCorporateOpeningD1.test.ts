@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import { processPaperCorporateActions, type CorporateActionSnapshot } from './paperCorporateActions'
 import { readCorporateOpeningBasis } from './paperCorporateOpeningBasis'
 import { withPaperExecutionScope } from './paperExecutionScope'
 
 test('native D1 keeps opening evidence and the old maximum economic batch atomic', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("isolated") } }', d1Databases: ['PAPER'] })
+  const mf = createLocalBindings({ d1Databases: ['PAPER'] })
   try {
     const db = await mf.getD1Database('PAPER')
     for (const file of ['domain-migrations/paper/0001_paper_baseline.sql', 'domain-migrations/paper/0004_corporate_action_accounting.sql']) {
@@ -49,7 +49,7 @@ test('native D1 keeps opening evidence and the old maximum economic batch atomic
 })
 
 test('native D1 late original cash correction, payment and audit roll back together and retry once', async () => {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("isolated") } }', d1Databases: ['PAPER'] })
+  const mf = createLocalBindings({ d1Databases: ['PAPER'] })
   try {
     const db = await mf.getD1Database('PAPER')
     for (const file of ['domain-migrations/paper/0001_paper_baseline.sql', 'domain-migrations/paper/0004_corporate_action_accounting.sql']) {

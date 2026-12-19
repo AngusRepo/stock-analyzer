@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
+import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import type { Bindings } from '../types'
 import { acceptPipelineExecutionCallback, commitPipelineExecutionDispatch, reservePipelineExecutionDispatch } from './pipelineStageLease'
 import { enqueuePostScreenerPipelineRecovery, pipelineProvenanceRecoveryDecision, reconcilePipelineCloudFailure } from './postScreenerContinuation'
@@ -18,7 +18,7 @@ test('Cloud failure recovery uses terminal time, requires newer release and neve
 })
 
 test('real D1 retains expired authority, stores execution identity, and deduplicates failure recovery',async()=>{
-  const mf=new Miniflare({modules:true,script:'export default { fetch(){return new Response("ok")} }',d1Databases:['OPS']})
+  const mf=createLocalBindings({ d1Databases:['OPS']})
   const originalFetch=globalThis.fetch
   try {
     const db=await mf.getD1Database('OPS')

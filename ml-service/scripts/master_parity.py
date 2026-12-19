@@ -59,12 +59,8 @@ def _daily_spearman_summary(dates: np.ndarray, a: np.ndarray, b: np.ndarray) -> 
 
 
 def _load_npz_safe(path: Path) -> dict[str, np.ndarray]:
-    """Load `.npz` without unrestricted pickle (uses C13-A `oof_npz_safe` when present, else `allow_pickle=False`)."""
-    try:
-        from app.oof_npz_safe import load_oof_npz
-    except ImportError:
-        with np.load(path, allow_pickle=False) as z:
-            return {k: z[k] for k in z.files}
+    """Load `.npz` via C13-A `oof_npz_safe` without unrestricted pickle."""
+    from app.oof_npz_safe import load_oof_npz
     return load_oof_npz(path, legacy=True)
 
 

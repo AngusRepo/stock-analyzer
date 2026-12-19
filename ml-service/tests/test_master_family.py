@@ -378,6 +378,22 @@ def test_serving_feature_history_reader_fails_closed_when_incomplete_or_duplicat
         )
 
 
+_MASTER_POISON_HITS: list[str] = []
+
+
+def _record_master_poison_hit(tag: str) -> str:
+    _MASTER_POISON_HITS.append(tag)
+    return tag
+
+
+class _MasterPoisonPayload:
+    def __init__(self, tag: str):
+        self.tag = tag
+
+    def __reduce__(self):
+        return (_record_master_poison_hit, (self.tag,))
+
+
 def test_gcs_serving_feature_history_reader_with_mock_bucket():
     from app.formal_feature_contract import FEATURE131_SEMANTIC, FEATURES131
 
@@ -387,43 +403,40 @@ def test_gcs_serving_feature_history_reader_with_mock_bucket():
     syms_vocab = [f"{4000 + j}" for j in range(n_syms)]
     row_dates = np.repeat(dates_vocab, n_syms)
     row_syms = np.tile(syms_vocab, n_days)
-    X131 = rng.normal(0.0, 1.0, size=(len(row_dates), len(FEATURES131))).astype(np.float32)
+    n_rows = len(row_dates)
+    X131 = rng.normal(0.0, 1.0, size=(n_rows, len(FEATURES131))).astype(np.float32)
 
+    # M2: build a full prep_universal_batch-schema shard (including object-str arrays AND
+    # non-string object columns series_close / sequence_records written by universal_training.py:965-978).
     prefix = "universal/oof_forward_prep_v2/2026-02-22"
     names_bytes = json.dumps(list(FEATURES131)).encode("utf-8")
-    buf = io.BytesIO()
-    np.savez_compressed(buf, X=X131, dates=row_dates, symbols=row_syms)
-    shard_bytes = buf.getvalue()
+    series_close_obj = np.empty(2, dtype=object)
+    series_close_obj[0] = [100.0, 101.5, 102.0]
+    series_close_obj[1] = [50.0, 49.5, 51.0]
+    seq_records_obj = np.empty(2, dtype=object)
+    seq_records_obj[0] = {"symbol": "4000", "close": [100.0, 101.5]}
+    seq_records_obj[1] = {"symbol": "4001", "close": [50.0, 49.5]}
+
+    def _pack_shard(dates_arr, seq_rec_arr) -> bytes:
+        b = io.BytesIO()
+        np.savez_compressed(
+            b,
+            X=X131,
+            y=rng.normal(0.0, 0.01, size=n_rows).astype(np.float32),
+            target_returns=rng.normal(0.0, 0.01, size=n_rows).astype(np.float64),
+            dates=dates_arr,
+            symbols=np.asarray(row_syms.tolist(), dtype=object),
+            markets=np.asarray(["TWSE"] * n_rows, dtype=object),
+            label_known_dates=np.asarray(row_dates.tolist(), dtype=object),
+            sectors=np.asarray(["Tech"] * n_rows, dtype=object),
+            missingness_rates=np.zeros(len(FEATURES131), dtype=np.float32),
+            series_close=series_close_obj,
+            sequence_records=seq_rec_arr,
+        )
+        return b.getvalue()
 
     names_path = f"{prefix}/prep/feature_names.json"
     shard_path = f"{prefix}/prep/batch_0.npz"
-    receipt = {
-        "schema_version": "timexer-feature-receipt-v1",
-        "business_date": dates_vocab[-1],
-        "output_gcs_prefix": prefix,
-        "status": "ready",
-        "training_dispatched": False,
-        "feature_semantic_version": FEATURE131_SEMANTIC,
-        "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
-        "batch_count": 1,
-        "feature_names_path": names_path,
-        "output_checksums": {
-            names_path: hashlib.sha256(names_bytes).hexdigest(),
-            shard_path: hashlib.sha256(shard_bytes).hexdigest(),
-        },
-        "price_capture": {"capture_id": "p1"},
-        "institutional_capture": {"capture_id": "i1"},
-        "global_capture": {"capture_id": "g1"},
-    }
-    receipt_checksum = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode("utf-8")).hexdigest()
-    receipt["receipt_checksum"] = receipt_checksum
-    receipt_bytes = json.dumps(receipt).encode("utf-8")
-
-    blobs = {
-        f"{prefix}/prep/immutable_receipt.json": receipt_bytes,
-        names_path: names_bytes,
-        shard_path: shard_bytes,
-    }
 
     class _Blob:
         def __init__(self, payload: bytes):
@@ -432,72 +445,100 @@ def test_gcs_serving_feature_history_reader_with_mock_bucket():
         def download_as_bytes(self) -> bytes:
             return self._payload
 
-    class _Bucket:
-        def blob(self, path: str):
-            return _Blob(blobs[path])
+    def _make_bucket_and_source(shard_raw: bytes):
+        rec = {
+            "schema_version": "timexer-feature-receipt-v1",
+            "business_date": dates_vocab[-1],
+            "output_gcs_prefix": prefix,
+            "status": "ready",
+            "training_dispatched": False,
+            "feature_semantic_version": FEATURE131_SEMANTIC,
+            "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
+            "batch_count": 1,
+            "feature_names_path": names_path,
+            "output_checksums": {
+                names_path: hashlib.sha256(names_bytes).hexdigest(),
+                shard_path: hashlib.sha256(shard_raw).hexdigest(),
+            },
+            "price_capture": {"capture_id": "p1"},
+            "institutional_capture": {"capture_id": "i1"},
+            "global_capture": {"capture_id": "g1"},
+        }
+        rec_chk = hashlib.sha256(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()
+        rec["receipt_checksum"] = rec_chk
+        blobs = {
+            f"{prefix}/prep/immutable_receipt.json": json.dumps(rec).encode("utf-8"),
+            names_path: names_bytes,
+            shard_path: shard_raw,
+        }
 
-    source = {
-        "schema_version": "timexer-feature-source-v1",
-        "signal_date": dates_vocab[-1],
-        "status": "ready",
-        "training_dispatched": False,
-        "source_gcs_prefix": prefix,
-        "source_receipt_checksum": receipt_checksum,
-        "feature_semantic_version": FEATURE131_SEMANTIC,
-    }
+        class _Bucket:
+            def blob(self, path: str):
+                return _Blob(blobs[path])
+
+        src = {
+            "schema_version": "timexer-feature-source-v1",
+            "signal_date": dates_vocab[-1],
+            "status": "ready",
+            "training_dispatched": False,
+            "source_gcs_prefix": prefix,
+            "source_receipt_checksum": rec_chk,
+            "feature_semantic_version": FEATURE131_SEMANTIC,
+        }
+        return _Bucket(), src, rec_chk
+
+    shard_bytes = _pack_shard(np.asarray(row_dates.tolist(), dtype=object), seq_records_obj)
+    bucket, source, receipt_checksum = _make_bucket_and_source(shard_bytes)
+
     with pytest.raises(ValueError, match="master_feature_history_incomplete:min_universe_size_required"):
-        fam.read_serving_feature_history(_Bucket(), source, signal_date=dates_vocab[-1], seq_len=20)
+        fam.read_serving_feature_history(bucket, source, signal_date=dates_vocab[-1], seq_len=20)
 
     win = fam.read_serving_feature_history(
-        _Bucket(), source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
+        bucket, source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
     )
     assert win["x_seq"].shape == (n_syms, 20, 28)
     assert win["receipt"]["sessions"] == 20
     assert win["receipt_checksum"] == receipt_checksum
     assert set(win["market_capture"]) == {"price_capture", "institutional_capture", "global_capture"}
 
-    # M1 poison test: a prep shard containing a pickled object payload MUST raise and NEVER execute __reduce__
-    class _PoisonPayload:
-        def __reduce__(self):
-            return (eval, ("1 + 1",))
-
-    poison_buf = io.BytesIO()
-    poison_arr = np.empty(1, dtype=object)
-    poison_arr[0] = _PoisonPayload()
-    np.savez(
-        poison_buf,
-        X=X131[:1],
-        dates=poison_arr,
-        symbols=np.asarray(["2330"], dtype=str),
+    # M2 bit-exact parity: compare against direct build_serving_window_from_rows on the exact same arrays
+    idx_map = {n: i for i, n in enumerate(FEATURES131)}
+    needed_cols = list(fam.master_channels()) + [c for c in fam.MKT16_BASE_MARKET_COLS if c in idx_map]
+    keep_idx = [idx_map[c] for c in needed_cols]
+    ref_win = fam.build_serving_window_from_rows(
+        X131[:, keep_idx], row_dates, row_syms, needed_cols,
+        signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
     )
-    poison_bytes = poison_buf.getvalue()
-    poison_receipt = {
-        **receipt,
-        "output_checksums": {
-            **receipt["output_checksums"],
-            shard_path: hashlib.sha256(poison_bytes).hexdigest(),
-        },
-    }
-    del poison_receipt["receipt_checksum"]
-    poison_receipt["receipt_checksum"] = hashlib.sha256(
-        json.dumps(poison_receipt, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    poison_blobs = {
-        f"{prefix}/prep/immutable_receipt.json": json.dumps(poison_receipt).encode("utf-8"),
-        names_path: names_bytes,
-        shard_path: poison_bytes,
-    }
+    assert win["symbols"] == ref_win["symbols"]
+    assert np.array_equal(win["x_seq"], ref_win["x_seq"])
 
-    class _PoisonBucket:
-        def blob(self, path: str):
-            return _Blob(poison_blobs[path])
-
+    # M3 poison test 1 (READ key `dates`): MUST reject with forbidden_global / non_str / npz_object
+    # AND NEVER execute `_MasterPoisonPayload.__reduce__` (kills allow_pickle=True mutation!).
     import pickle
-    poison_source = {**source, "source_receipt_checksum": poison_receipt["receipt_checksum"]}
-    with pytest.raises((ValueError, pickle.UnpicklingError)):
+    _MASTER_POISON_HITS.clear()
+    poison_dates = np.empty(n_rows, dtype=object)
+    poison_dates[:] = row_dates.tolist()
+    poison_dates[0] = _MasterPoisonPayload("dates_read")
+    p_bucket, p_source, _ = _make_bucket_and_source(_pack_shard(poison_dates, seq_records_obj))
+    with pytest.raises((ValueError, pickle.UnpicklingError), match=r"forbidden_global|npz_object|non_str|forbidden"):
         fam.read_serving_feature_history(
-            _PoisonBucket(), poison_source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
+            p_bucket, p_source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
         )
+    assert _MASTER_POISON_HITS == []
+
+    # M3 poison test 2 (UNREAD key `sequence_records`): reader skips unread column, succeeds bit-exact,
+    # AND NEVER executes the poison payload.
+    _MASTER_POISON_HITS.clear()
+    poison_seq = np.empty(1, dtype=object)
+    poison_seq[0] = _MasterPoisonPayload("sequence_records_unread")
+    u_bucket, u_source, _ = _make_bucket_and_source(
+        _pack_shard(np.asarray(row_dates.tolist(), dtype=object), poison_seq)
+    )
+    u_win = fam.read_serving_feature_history(
+        u_bucket, u_source, signal_date=dates_vocab[-1], seq_len=20, min_universe_size=n_syms,
+    )
+    assert np.array_equal(u_win["x_seq"], win["x_seq"])
+    assert _MASTER_POISON_HITS == []
 
 
 def test_daily_rg_28_rejects_wrong_channel_order():

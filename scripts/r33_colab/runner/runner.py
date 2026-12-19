@@ -58,6 +58,7 @@ from .ledger import (
 from .outbox_filter import (
     OutboxPathError,
     classify_outbox_path,
+    derive_allowed_outbox_prefixes_from_shim,
     normalize_outbox_rel_path,
     should_include_outbox_path,
 )
@@ -155,6 +156,8 @@ _SAFE_COHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
 DEFAULT_TERMINAL_DOWNLOAD_RETRIES = 3
 DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
+DEFAULT_KEEPALIVE_TIMEOUT_S = 30
+KEEPALIVE_SCRIPT_FILENAME = "keepalive.py"
 
 
 class RunnerError(RuntimeError):
@@ -401,6 +404,8 @@ class RunnerConfig:
     auto_resolve_models_from_request: bool = True
     terminal_download_retries: int = DEFAULT_TERMINAL_DOWNLOAD_RETRIES
     terminal_download_retry_delay_s: float = DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S
+    keepalive_enabled: bool = True
+    keepalive_timeout_s: int = DEFAULT_KEEPALIVE_TIMEOUT_S
 
     @property
     def run_dir(self) -> Path:
@@ -455,6 +460,18 @@ class RunnerConfig:
         if self.venv_lock_path is not None:
             cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
         return tuple(cmd)
+
+    @property
+    def resolved_allowed_outbox_prefixes(self) -> tuple[str, ...]:
+        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2)."""
+        if self.allowed_outbox_prefixes is not None:
+            return tuple(self.allowed_outbox_prefixes)
+        return derive_allowed_outbox_prefixes_from_shim(
+            run_mode=self.run_mode,
+            cohort_id=self.cohort_id,
+            prep_prefix=self.prep_prefix,
+            window_ids=self.window_ids,
+        )
 
 
 @dataclass
@@ -1693,10 +1710,11 @@ class R33ColabRunner:
     def _write_vm_sha256_manifest(self, downloaded_files: Mapping[str, str]) -> Path:
         """Write C5-compatible filtered `vm_sha256_manifest.json` alongside `outbox/`."""
         manifest_path = self.config.run_dir / "vm_sha256_manifest.json"
+        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
         files_obj = {
             path: {"sha256": digest, "producer_runtime": self.config.producer_runtime}
             for path, digest in sorted(downloaded_files.items())
-            if should_include_outbox_path(path, allowed_prefixes=self.config.allowed_outbox_prefixes)
+            if should_include_outbox_path(path, allowed_prefixes=allowed_prefixes)
         }
         doc = {
             "producer_runtime": self.config.producer_runtime,
@@ -2343,6 +2361,7 @@ class R33ColabRunner:
         outbox_root = self.config.outbox_dir.resolve()
         max_terminal_attempts = 1 + max(0, int(self.config.terminal_download_retries))
         terminal_delay_s = max(0.0, float(self.config.terminal_download_retry_delay_s))
+        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
 
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
@@ -2351,7 +2370,7 @@ class R33ColabRunner:
             rel = normalize_outbox_rel_path(raw_rel)
             included, reason = classify_outbox_path(
                 rel,
-                allowed_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_prefixes=allowed_prefixes,
             )
             if not included:
                 assert reason is not None
@@ -2457,6 +2476,7 @@ class R33ColabRunner:
     ) -> list[str]:
         """S3: Move running-phase files absent from final VM outbox list into `outbox_quarantine/`."""
         final_included: set[str] = set()
+        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
             if not raw_rel:
@@ -2464,7 +2484,7 @@ class R33ColabRunner:
             rel = normalize_outbox_rel_path(raw_rel)
             included, _ = classify_outbox_path(
                 rel,
-                allowed_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_prefixes=allowed_prefixes,
             )
             if included:
                 final_included.add(rel)
@@ -2506,6 +2526,73 @@ class R33ColabRunner:
         if not isinstance(parsed, dict):
             raise TransportError("remote_status_not_an_object")
         return parsed
+
+    def _run_poll_keepalive(
+        self,
+        *,
+        session_name: str,
+        poll_count: int,
+    ) -> bool:
+        """Execute lightweight Jupyter kernel keepalive and append `poll_keepalive` ledger event (`board#781` Issue 3).
+
+        Returns True iff `exec_script` succeeded (`rc == 0` and `timed_out == False`).
+        Never raises: transport failures are recorded to ledger and returned as False so
+        `_poll_loop` routes them through the shared `consecutive_status_errors` / `session_lost` path.
+        """
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        keepalive_script_path = self.config.stage_dir / KEEPALIVE_SCRIPT_FILENAME
+        if not keepalive_script_path.is_file():
+            keepalive_script_path.write_text('print("r33_keepalive_ok")\n', encoding="utf-8")
+
+        timeout_s = max(1, int(self.config.keepalive_timeout_s))
+        t0 = self.monotonic_fn()
+        ok = False
+        rc: int | None = None
+        timed_out = False
+        error: str | None = None
+        try:
+            rc, timed_out, _out, err = self.transport.exec_script(
+                session_name,
+                keepalive_script_path,
+                timeout=timeout_s,
+            )
+            if timed_out:
+                error = f"keepalive_timeout:timeout_s={timeout_s}"
+            elif rc != 0:
+                detail = _redact_secrets(err or "", extra_secrets=self._extra_secrets)[-300:]
+                error = (
+                    f"keepalive_rc_nonzero:rc={rc}:{detail}"
+                    if detail
+                    else f"keepalive_rc_nonzero:rc={rc}"
+                )
+            else:
+                ok = True
+        except Exception as exc:
+            error = _redact_secrets(
+                f"{type(exc).__name__}:{exc}",
+                extra_secrets=self._extra_secrets,
+            )[-500:]
+        elapsed_s = round(max(0.0, self.monotonic_fn() - t0), 6)
+
+        append_ledger_event(
+            self.config.run_dir,
+            "poll_keepalive",
+            {
+                "poll": poll_count,
+                "session_name": session_name,
+                "ok": ok,
+                "rc": rc,
+                "timed_out": timed_out,
+                "elapsed_s": elapsed_s,
+                "error": error,
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        if not ok:
+            self._log(
+                f"poll_keepalive_error:poll={poll_count}:rc={rc}:timed_out={timed_out}:{error}"
+            )
+        return ok
 
     def _fetch_and_verify_execution_receipt(
         self,
@@ -2919,7 +3006,25 @@ class R33ColabRunner:
                     if consecutive_status_errors >= status_err_threshold:
                         if _check_session_liveness_on_error_streak(error_source="outbox_download"):
                             break
-                else:
+
+                # 4b. Lightweight Jupyter kernel keepalive while running (`board#781` Issue 3).
+                # Keeps the Colab kernel active to prevent idle reaper eviction while preserving
+                # detached `nohup` resilience, and shares `consecutive_status_errors` / `session_lost`.
+                keepalive_ok = True
+                if not is_terminal and self.config.keepalive_enabled:
+                    keepalive_ok = self._run_poll_keepalive(
+                        session_name=session_name,
+                        poll_count=poll_count,
+                    )
+                    if keepalive_ok:
+                        last_alive_mono = self.monotonic_fn()
+                    else:
+                        consecutive_status_errors += 1
+                        if consecutive_status_errors >= status_err_threshold:
+                            if _check_session_liveness_on_error_streak(error_source="kernel_keepalive"):
+                                break
+
+                if not poll_failed_downloads and keepalive_ok:
                     consecutive_status_errors = 0
 
                 if remote_state == "completed":
@@ -3283,7 +3388,7 @@ class R33ColabRunner:
                 required_challengers=eff_challengers,
                 window_ids=self.config.window_ids,
                 require_recovery_evidence=self.config.require_recovery_evidence,
-                allowed_outbox_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_outbox_prefixes=self.config.resolved_allowed_outbox_prefixes,
             )
         else:
             resume_plan = select_full_fit_resume_artifacts()

@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import io
 import json
+import logging
 import os
 from typing import Any, Callable, Protocol
 from urllib.parse import urlparse
@@ -22,6 +23,8 @@ from urllib.parse import urlparse
 import httpx
 
 from services.official_market_events import roc_to_iso
+
+logger = logging.getLogger(__name__)
 
 MOPS_OPENAPI_SCHEMA_VERSION = "mops-openapi-archive-v1"
 MOPSFIN_DIVIDEND_SCHEMA_VERSION = "mopsfin-dividend-archive-v1"
@@ -268,6 +271,22 @@ def normalize_published_time(value: Any) -> str:
     if not digits:
         return ""
     return digits.zfill(6)
+
+
+
+_NORMALIZE_STATUS = {
+    "body_not_array": "error:body_not_array",
+    "empty": "error:empty",
+    "row_not_object": "error:row_not_object",
+    "schema_missing": "error:schema_missing:see_server_log",
+    "unsupported_market": "error:unsupported_market",
+    "invalid_snapshot_date": "error:invalid_snapshot_date",
+}
+
+
+def _normalize_status(exc: ValueError) -> str:
+    """Map normalize_mops_rows ValueError codes to constant statuses (no remote payload text in responses)."""
+    return _NORMALIZE_STATUS.get(str(exc).split(":", 1)[0], "error:normalize_failed")
 
 
 def normalize_mops_rows(market: str, payload: Any) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int]]:
@@ -609,7 +628,8 @@ def archive_mops_openapi_market(
     except MopsArchiveUrlNotAllowed:
         raise
     except Exception as exc:
-        return {"market": market, "status": f"error:fetch_failed:{type(exc).__name__}", "url": url, "error": str(exc)}
+        logger.warning("mops_openapi_archive fetch_failed (market=%s)", market, exc_info=True)
+        return {"market": market, "status": f"error:fetch_failed:{type(exc).__name__}", "url": url, "error": "fetch_failed"}
 
     if 300 <= res.status_code < 400:
         return {"market": market, "status": "error:redirect", "url": url, "http_status": res.status_code, "redirect_url": res.redirect_url}
@@ -621,12 +641,14 @@ def archive_mops_openapi_market(
     try:
         payload = json.loads(res.body.decode("utf-8"))
     except Exception as exc:
-        return {"market": market, "status": "error:invalid_json", "url": url, "error": str(exc)}
+        logger.warning("mops_openapi_archive invalid_json (market=%s)", market, exc_info=True)
+        return {"market": market, "status": "error:invalid_json", "url": url, "error": "invalid_json"}
 
     try:
         rows, snapshot_dates, published_dates = normalize_mops_rows(market, payload)
     except ValueError as exc:
-        return {"market": market, "status": f"error:{exc}", "url": url, "error": str(exc)}
+        logger.warning("mops_openapi_archive normalize (market=%s)", market, exc_info=True)
+        return {"market": market, "status": _normalize_status(exc), "url": url, "error": "normalize_failed"}
 
     primary_snapshot_date = max(snapshot_dates.keys())
     prev_scheduled_date, already_archived_prior_day = (
@@ -673,7 +695,8 @@ def archive_mops_openapi_market(
         }
         store.write_once(manifest_path, _json_bytes(manifest), content_type="application/json")
     except ObjectAlreadyExistsError as exc:
-        return {"market": market, "status": "error:object_exists", "url": url, "error": str(exc)}
+        logger.warning("mops_openapi_archive object_exists (market=%s)", market, exc_info=True)
+        return {"market": market, "status": "error:object_exists", "url": url, "error": "object_exists"}
 
     gaps = (
         detect_recent_trading_day_gaps(
@@ -744,7 +767,8 @@ def archive_mopsfin_dividend_market(
     except MopsArchiveUrlNotAllowed:
         raise
     except Exception as exc:
-        return {"market": market, "status": f"error:fetch_failed:{type(exc).__name__}", "url": url, "error": str(exc), "attempt_path": attempt_path}
+        logger.warning("mops_openapi_archive fetch_failed (market=%s)", market, exc_info=True)
+        return {"market": market, "status": f"error:fetch_failed:{type(exc).__name__}", "url": url, "error": "fetch_failed", "attempt_path": attempt_path}
 
     if 300 <= res.status_code < 400:
         return {"market": market, "status": "error:redirect", "url": url, "http_status": res.status_code, "attempt_path": attempt_path}
@@ -758,7 +782,8 @@ def archive_mopsfin_dividend_market(
     try:
         text = res.body.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        return {"market": market, "status": "error:invalid_utf8", "url": url, "error": str(exc), "attempt_path": attempt_path}
+        logger.warning("mops_openapi_archive invalid_utf8 (market=%s)", market, exc_info=True)
+        return {"market": market, "status": "error:invalid_utf8", "url": url, "error": "invalid_utf8", "attempt_path": attempt_path}
 
     try:
         reader = csv.reader(io.StringIO(text))
@@ -768,7 +793,8 @@ def archive_mopsfin_dividend_market(
         columns = [col.strip() for col in header]
         data_rows = [row for row in reader if any(cell.strip() for cell in row)]
     except csv.Error as exc:
-        return {"market": market, "status": "error:invalid_csv", "url": url, "error": str(exc), "attempt_path": attempt_path}
+        logger.warning("mops_openapi_archive invalid_csv (market=%s)", market, exc_info=True)
+        return {"market": market, "status": "error:invalid_csv", "url": url, "error": "invalid_csv", "attempt_path": attempt_path}
 
     if len(data_rows) == 0:
         return {"market": market, "status": "error:empty", "url": url, "attempt_path": attempt_path}
@@ -837,7 +863,8 @@ def archive_mopsfin_dividend_market(
         }
         store.write_once(manifest_path, _json_bytes(manifest), content_type="application/json")
     except ObjectAlreadyExistsError as exc:
-        return {"market": market, "status": "error:object_exists", "url": url, "error": str(exc), "attempt_path": attempt_path}
+        logger.warning("mops_openapi_archive object_exists (market=%s)", market, exc_info=True)
+        return {"market": market, "status": "error:object_exists", "url": url, "error": "object_exists", "attempt_path": attempt_path}
 
     return {
         "market": market,
@@ -905,7 +932,8 @@ def run_mops_openapi_daily_archive(
                 source_sha=resolved_sha,
             )
         except Exception as exc:
-            parquet_result = {"status": "parquet_error", "error": str(exc)}
+            logger.warning("mops_openapi_archive parquet_failed", exc_info=True)
+            parquet_result = {"status": "parquet_error", "error": "parquet_failed"}
 
     # #595: dividend CSVs run for previous Taiwan calendar day D-1.
     dividend_target_date = parsed_run_date - timedelta(days=1)

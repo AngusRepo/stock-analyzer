@@ -153,6 +153,10 @@ export function buildAdminGcpTriggerTaskMap(
       const { runCorporateHistoryWeeklyExport } = await import('./corporateHistoryWeekly')
       return runCorporateHistoryWeeklyExport(c.env, requestedRunDate())
     },
+    'mops-openapi-archive': async () => {
+      const { runMopsOpenapiArchive } = await import('./mopsOpenapiArchive')
+      return runMopsOpenapiArchive(c.env, requestedRunDate())
+    },
     'weekly-drift-retrain': async () => {
       const runDate = requestedRunDate() || twToday()
       const detection = await runWeeklyDriftDetection(c.env, runDate)

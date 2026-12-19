@@ -1049,7 +1049,7 @@ function jsonTail<T = Record<string, any>>(raw: string, prefix: RegExp): T | und
 const TASK_ZH: Record<string, string> = {
   'audit-json-retention': '稽核 JSON 清理', 'artifact-reconcile': 'Artifact 對帳', 's12-replay-lifecycle': 'S12 重播生命週期',
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
-  'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步',
+  'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
@@ -2060,6 +2060,20 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     if (/^failed coverage_gate=/.test(raw)) return join(`${prefix}覆蓋率未達標`, fundamentalStatsZh(p.map))
     if (/^failed readback_failed\b/.test(raw)) return `${prefix}讀回失敗（原因見明細）`
     if (/^failed \S+/.test(raw)) return `${prefix}失敗（原因代碼見明細）`
+    return undefined
+  },
+
+  'mops-openapi-archive': (p) => {
+    const raw = p.raw
+    if (/^failed: mops-openapi-archive\b/.test(raw)) {
+      if (/\bgap:/.test(raw)) return '官方重訊與股利存檔偵測到交易日缺漏（原因見明細）'
+      return '官方重訊與股利存檔失敗（原因見明細）'
+    }
+    const twse = p.map.get('twse')
+    const tpex = p.map.get('tpex')
+    if (twse || tpex) {
+      return `官方重訊存檔完成（上市 ${twse ?? '-'}、上櫃 ${tpex ?? '-'}）`
+    }
     return undefined
   },
 

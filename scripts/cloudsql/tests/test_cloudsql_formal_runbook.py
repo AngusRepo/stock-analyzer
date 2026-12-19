@@ -698,6 +698,14 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn("Invalid deny maintenance dates", p.stderr)
                     self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]], [])
+        # CR r2: verdict must not depend on period order
+        good = {"startDate": "2027-1-2", "endDate": "2027-1-4", "time": "00:00:00"}
+        badp = {"startDate": "11-01", "endDate": "11-03", "time": "00:00:00"}
+        for label, periods in (("bad_first", [badp, good]), ("good_first", [good, badp])):
+            with self.subTest(order=label):
+                proc = self._run_readback_with_mutation(lambda d, periods=periods: d["settings"].update(denyMaintenancePeriods=periods))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unparseable", proc.stderr)
         # Nit-2/3: non-ASCII digits and huge years are unparseable -> explicit diagnostic, FAIL (no traceback)
         for bad in ("\uff12\uff10\uff12\uff17-1-2", "99999999999-1-2"):
             with self.subTest(bad=bad):

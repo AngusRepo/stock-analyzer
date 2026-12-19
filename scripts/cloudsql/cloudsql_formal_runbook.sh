@@ -904,7 +904,7 @@ for p in denies:
         p_end = dt.datetime(ed.year, ed.month, ed.day, t_parts[0], t_parts[1], t_parts[2])
         if p_start <= maint_slot_start and p_end >= maint_slot_end:
             deny_covered = True
-            break
+            # no break: every period must parse, so the verdict never depends on list order (#732 CR r2)
     except Exception as exc:
         errors.append(f"denyMaintenancePeriods entry unparseable ({type(exc).__name__}): {p!r}")
         continue

@@ -269,7 +269,7 @@ def test_real_native_registration_keeps_each_models_actual_buy_slate(prepared, n
             kv_read=calendar, runner=native_runner, clock=lambda: NOW,
             context_reader=lambda: {'schema_version': 'native-paper-source-context-v1',
                 'observed_at': NOW.isoformat(), 'variables': {},
-                'frozen_kv': {'ml:config': '{}', 'ml:config.debate_max_rounds': '3', 'ml:adaptive_params': None}})
+                'frozen_kv': {'ml:config': '{}', 'ml:adaptive_params': None}})
         assert result['status'] == 'native_execution_pairs_registered'
         registration = read_snapshot(db.query, result['registrations'][0]['snapshot_id'])['payload']['content']
         for arm, expected in [('baseline', ['2330']), ('candidate', ['2317'])]:

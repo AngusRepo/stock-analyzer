@@ -199,7 +199,7 @@ def test_real_pipeline_registers_all_other_lanes_before_route_audit_and_retries_
                 domain_queries={d: source_query for d in set(owners.values())},
                 kv_read=calendar, context_reader=lambda: {'schema_version': 'native-paper-source-context-v1',
                     'observed_at': NOW.isoformat(), 'variables': {},
-                    'frozen_kv': {'ml:config': '{}', 'ml:config.debate_max_rounds': '3', 'ml:adaptive_params': None}},
+                    'frozen_kv': {'ml:config': '{}', 'ml:adaptive_params': None}},
                 runner=native_runner, clock=lambda: NOW)
             if failure == 'route_coverage' and not injected and kw['collection']['plans'][0]['owner'] == 'l15_route':
                 injected.append(failure)

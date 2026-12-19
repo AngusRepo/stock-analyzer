@@ -33,8 +33,6 @@ def build_capture_source(*, snapshot_id, packet, objects, domain_queries, kv_rea
                          transport=None, clock=None, shadow_hmac_secret=''):
     from services.native_paper_source_capture import NativeSourceCapture
     from services.native_paper_read_capabilities import NativeReadCapabilities
-    from services.native_paper_debate import NativeCapturedDebate, NativeWorkersAIRead
-    from services.llm_debate_client import DEBATE_MODEL_POLICY
     from services.paired_native_sources import PairSourceKV
     from services.paired_native_models import prediction_arms, ModelScopedReader, PairedModelCapture
     from copy import copy
@@ -43,11 +41,8 @@ def build_capture_source(*, snapshot_id, packet, objects, domain_queries, kv_rea
     context = packet['source_context']
     if context['variables'] != packet['variables']:
         raise ValueError('native_capture_worker_context_mismatch')
-    rounds = 2  # Exactly two rounds, with each model taking each side.
     capture = NativeSourceCapture(objects=objects, domain_queries=domain_queries,
-        inference_reads={'native_debate_llm': NativeWorkersAIRead()}, clock=clock)
-    debate = NativeCapturedDebate(source_capture=capture, max_rounds=rounds,
-        session_date=packet['session_date'], model_name=DEBATE_MODEL_POLICY)
+        inference_reads={}, clock=clock)
     variables = packet['variables']
     if str(variables.get('LIVE_EXECUTION_SHADOW_GUARD_ENABLED', '')).lower() in {'1', 'true', 'yes', 'enabled', 'on'}:
         raise ValueError('native_external_broker_guard_cannot_govern_private_account')
@@ -56,7 +51,7 @@ def build_capture_source(*, snapshot_id, packet, objects, domain_queries, kv_rea
         controller_token=controller_token, research_url=variables.get('S12_RESEARCH_KBARS_URL', ''),
         shadow_hmac_secret=shadow_hmac_secret, shadow_scope=variables.get('LIVE_EXECUTION_SHADOW_SCOPE', ''),
         trading_config=packet['configuration']['trading_config'], predictions=packet['model_predictions'],
-        session_date=packet['session_date'], debate_reader=debate, transport=transport,
+        session_date=packet['session_date'], transport=transport,
         kv_read=PairSourceKV(snapshot_id=snapshot_id, packet=packet, objects=objects, kv_read=kv_read,
             corporate_reader=corporate_reader, clock=clock))
     capture.inference_reads.update(capabilities.registered())

@@ -366,7 +366,7 @@ def test_real_candidates_native_registration_readback_and_partial_retry(environm
         owners = native_runtime_manifest(native_runner)['tables']
         context = {'schema_version': 'native-paper-source-context-v1', 'observed_at': NOW.isoformat(),
             'variables': {'FINLAB_L5_MARKET_DATA_ENABLED': '1', 'S12_INTRADAY_GATE_MODE': 'assist_entry'},
-            'frozen_kv': {'ml:config': '{}', 'ml:config.debate_max_rounds': '3', 'ml:adaptive_params': None}}
+            'frozen_kv': {'ml:config': '{}', 'ml:adaptive_params': None}}
         original_register, original_pair = native.register_candidate_execution_plans, native.register_allocation_pair
         calls = []
         def register_pair(**kw):

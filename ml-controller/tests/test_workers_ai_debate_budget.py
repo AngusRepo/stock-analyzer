@@ -179,7 +179,7 @@ def test_denied_observation_is_persisted_and_cannot_reopen_on_lower_analytics(da
 
 
 
-def test_quota_policy_change_invalidates_native_execution_identity(tmp_path, monkeypatch):
+def test_quota_policy_change_does_not_invalidate_native_execution_identity(tmp_path, monkeypatch):
     from services.native_paper_sandbox import native_execution_identity
     runner = tmp_path / 'fixture.cjs'
     runner.write_bytes(b'fixture;')
@@ -189,7 +189,7 @@ def test_quota_policy_change_invalidates_native_execution_identity(tmp_path, mon
         value = read(path)
         return value + b'\n# changed quota policy' if path.name == 'workers_ai_debate_budget.py' else value
     monkeypatch.setattr(Path, 'read_bytes', changed)
-    assert native_execution_identity(runner) != before
+    assert native_execution_identity(runner) == before
 
 
 def test_provider_catchup_does_not_count_completed_calls_twice(database):

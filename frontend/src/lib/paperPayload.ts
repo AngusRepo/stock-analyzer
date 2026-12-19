@@ -22,9 +22,7 @@ export function paperPendingBuysFromPayload<T = any>(payload: unknown): T[] {
 
 export function activePaperTrajectorySymbols(pendingPayload: unknown, positionsPayload: unknown): string[] {
   const activePending = paperPendingBuysFromPayload<Record<string, unknown>>(pendingPayload)
-    .filter((row) => String(row.debate_status ?? '').toLowerCase() === 'completed'
-      && ['APPROVE', 'DOWNGRADE'].includes(String(row.debate_verdict ?? '').toUpperCase())
-      && !['filled', 'cancelled', 'expired', 'skipped'].includes(String(row.execution_status ?? '').toLowerCase()))
+    .filter((row) => !['filled', 'cancelled', 'expired', 'skipped'].includes(String(row.execution_status ?? '').toLowerCase()))
   const holdings = paperPositionsFromPayload<Record<string, unknown>>(positionsPayload)
     .filter((row) => Number(row.shares ?? 0) > 0)
   return [...new Set([...activePending, ...holdings]

@@ -1,0 +1,3726 @@
+"""Mac-side R33 Colab runner: staging, detached execution, incremental sync, resume, CU cap, L4 wait.
+
+Implements `#663-C3` (`SPEC.md` §2.1–§2.3, §4, §5.4; `SUBCARDS.md` C3; Wei D3/D5/D8/D9):
+- Code tar built via `git archive <producer_source_sha>` with Mac-side SHA-256 verification.
+- Pre-VM fail-closed check verifying `modal_app.py` `Image.from_id(...)` matches lock receipt `image_id`.
+- Immutable `run.json` pinning `lock_sha256`, `code_tar_sha256`, `shim_sha256`, `stage_cu_cap`;
+  any drift across sessions fails closed before creating a VM.
+- D3 zero-credential staging: no GCS/CF/controller/TOTP/Colab secrets ever cross to the VM.
+- D5 single-session authorization: each `AuthGrant` authorizes AT MOST one `colab new` call with
+  zero automatic retries; resuming requires a brand-new `AuthGrant`.
+- D9 L4 wait loop: polls L4 availability every 30 min up to 6 hours; times out with
+  `l4_unavailable_6h` and NEVER falls back to A100.
+- Detached VM execution (`setsid` + SIGHUP-immune supervisor) with 30h hard self-kill
+  (`MAX_VM_WALL_S = 108000`) and atomic `status.json`.
+- 5-min Mac polling loop with incremental outbox downloads to FireCuda
+  (`<runs_root>/<run_key>/outbox/`), outbox whitelist filtering excluding per-window
+  `feature_pool.json` and global `walk_forward/w<id>/` HMM files (2026-12-15 SA supplement),
+  C4-compatible GCS heartbeat (`external_heartbeat.json`), dual CU cap guard (`wall*2.73` vs
+  `colab usage` delta), 45-min idle progress alert, and 30-min offline reconnect support.
+- Guaranteed `finally:` cleanup executing `colab stop` and verifying `colab sessions` is empty.
+"""
+from __future__ import annotations
+
+import ast
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import errno
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
+
+from .ledger import (
+    CuCheckResult,
+    DualCuMeter,
+    IDLE_ALERT_SECONDS,
+    ImmutableRunRecord,
+    L4_WAIT_MAX_SECONDS,
+    L4_WAIT_POLL_INTERVAL_S,
+    MAX_VM_WALL_S,
+    MonthlyCuBudgetExceededError,
+    POLL_INTERVAL_SECONDS,
+    append_ledger_event,
+    check_monthly_cu_budget,
+    resolve_stage_cu_cap,
+    to_taipei_year_month,
+    write_or_verify_run_json,
+)
+from .outbox_filter import (
+    OutboxPathError,
+    classify_outbox_path,
+    normalize_outbox_rel_path,
+    should_include_outbox_path,
+)
+from .transport import (
+    ALLOWED_GPU_TYPE,
+    ColabSessionEntry,
+    ColabTransport,
+    ColabUsageSnapshot,
+    FOLD_HEARTBEAT_INTERVAL_S,
+    L4UnavailableError,
+    SessionCleanupError,
+    SessionCreationTimeoutError,
+    TransportError,
+    _parse_last_json_obj,
+    _redact_secrets,
+    assert_zero_vm_credentials,
+    redact_structure,
+    sha256_file,
+)
+
+# C4 External Heartbeat Contract (`ml-controller/services/external_producer.py`)
+EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
+EXTERNAL_HEARTBEAT_PRODUCER = "colab"
+DEFAULT_PRODUCER_RUNTIME = "colab-l4"
+
+# Canonical family -> slug mapping aligned with `ml-service/app/oof_artifact_recovery.py`
+# and `ml-service/app/alpha_model_roster.py`.
+FAMILY_MODEL_SLUGS: Mapping[str, str] = {
+    "XGBoost": "xgboost",
+    "ExtraTrees": "extratrees",
+    "LightGBM": "lightgbm",
+    "TabM": "tabm",
+    "GNN": "gnn",
+    "DLinear": "dlinear",
+    "PatchTST": "patchtst",
+    "iTransformer": "itransformer",
+    "TimeXer": "timexer",
+    "ALSTM": "alstm",
+}
+DEFAULT_REQUIRED_FAMILIES: tuple[str, ...] = (
+    "LightGBM",
+    "ExtraTrees",
+    "TabM",
+    "GNN",
+    "TimeXer",
+    "PatchTST",
+    "iTransformer",
+    "ALSTM",
+)
+# 7 R33 challengers from `ml-service/app/alpha_model_roster.py:R33_CHALLENGER_MODELS` (SPEC §9 / F4).
+DEFAULT_REQUIRED_CHALLENGERS: tuple[str, ...] = (
+    "LightGBM_MKT0",
+    "ExtraTrees_MKT0",
+    "ExtraTrees_MKT9",
+    "ExtraTrees_MKT16",
+    "TabM_MKT9",
+    "ExtraTrees_MKT18",
+    "LightGBM_NOETF",
+)
+CHALLENGER_SLOT_TO_MODEL: Mapping[str, str] = {
+    "lgbm_mkt0": "LightGBM_MKT0",
+    "et_mkt0": "ExtraTrees_MKT0",
+    "et_mkt9": "ExtraTrees_MKT9",
+    "et_mkt16": "ExtraTrees_MKT16",
+    "tabm_mkt9": "TabM_MKT9",
+    "et_mkt18": "ExtraTrees_MKT18",
+    "lgbm_noetf": "LightGBM_NOETF",
+}
+TREE_MODELS: frozenset[str] = frozenset({"XGBoost", "ExtraTrees", "LightGBM"})
+SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer"})
+DENSE_SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer", "TimeXer"})
+NON_TREE_METADATA_MODELS: frozenset[str] = frozenset({"TabM", "GNN", "ALSTM", "DLinear"})
+
+# Default C1 pinned venv interpreter relative path under `remote_root` (never system Py3.13 python).
+DEFAULT_VENV_PYTHON_REL = "venv/bin/python"
+_FORBIDDEN_SYSTEM_PYTHON_BASENAMES: frozenset[str] = frozenset({
+    "python",
+    "python3",
+    "python3.10",
+    "python3.11",
+    "python3.12",
+    "python3.13",
+})
+_FORBIDDEN_SYSTEM_PYTHON_PREFIXES: tuple[str, ...] = (
+    "/usr/bin/python",
+    "/usr/local/bin/python",
+    "/bin/python",
+)
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_COHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Process-level mutual-exclusion lock placed under `runs_root` (F1).
+RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
+DEFAULT_TERMINAL_DOWNLOAD_RETRIES = 3
+DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
+
+
+class RunnerError(RuntimeError):
+    """Base redacted runner error."""
+
+
+class RunnerBusyError(RunnerError):
+    """Raised fail-closed when another runner process already holds the runs_root flock (F1)."""
+
+
+class ImageIdMismatchError(RunnerError):
+    """Raised fail-closed when modal_app.py Image.from_id != lock receipt image_id."""
+
+
+class AuthGrantError(RunnerError):
+    """Base error for invalid or exhausted D5 session authorizations."""
+
+
+class AuthGrantExhaustedError(AuthGrantError):
+    """Raised when an AuthGrant is used to create a second Colab session (D5 violation)."""
+
+
+class AuthGrantMismatchError(AuthGrantError):
+    """Raised when an AuthGrant does not match the target run_key or request_sha256."""
+
+
+class D9RetryReadbackViolationError(RunnerError):
+    """Raised when D9×D5 readback detects an active session or CU charge after `colab new` failure."""
+
+
+class StagingVerificationError(RunnerError):
+    """Raised when staged inputs, code tar, or frozen shim tar fail SHA-256 verification."""
+
+
+class ShimVerificationError(StagingVerificationError):
+    """Raised fail-closed when frozen shim tree SHA-256 does not match `config.shim_sha256`."""
+
+
+class PinnedVenvError(RunnerError):
+    """Raised fail-closed when VM command attempts to use system python instead of C1 pinned venv."""
+
+
+class ExecutionReceiptVerificationError(RunnerError):
+    """Raised fail-closed when VM `work/execution_receipt.json` is missing or mismatches frozen shim SHA."""
+
+
+class DownloadIntegrityError(RunnerError):
+    """Raised when a downloaded outbox artifact fails SHA-256 verification against VM digest."""
+
+
+def model_slug(model_name: str) -> str:
+    """Resolve canonical filename slug for a model family or challenger."""
+    name = str(model_name or "").strip()
+    if name in FAMILY_MODEL_SLUGS:
+        return FAMILY_MODEL_SLUGS[name]
+    return name.lower().replace("-", "_")
+
+
+def external_heartbeat_gcs_path(cohort_id: str) -> str:
+    """Return canonical C4 GCS heartbeat path `walk_forward/oof_cohorts/<cohort_id>/external_heartbeat.json`."""
+    cid = str(cohort_id or "").strip()
+    if not cid or any(tok in cid for tok in ("/", "\\", "..")) or not _SAFE_COHORT_RE.fullmatch(cid):
+        raise ValueError(f"invalid_cohort_id:{cohort_id!r}")
+    return f"walk_forward/oof_cohorts/{cid}/external_heartbeat.json"
+
+
+def compute_canonical_request_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute canonical request SHA-256 aligned with `ml-controller/services/external_producer.py:335-343`."""
+    unsigned = {key: value for key, value in payload.items() if key != "request_sha256"}
+    canonical = json.dumps(unsigned, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _path_under_prefix(rel_path: str, prefix: str) -> bool:
+    clean_prefix = str(prefix or "").strip().strip("/")
+    if not clean_prefix:
+        return True
+    return rel_path == clean_prefix or rel_path.startswith(f"{clean_prefix}/")
+
+
+@dataclass
+class AuthGrant:
+    """Single-use Colab session creation grant supplied by C7 (or test stub) per Wei D5.
+
+    Enforces at-most-once `colab new` per authorization. Resume runs MUST supply a new
+    `AuthGrant` with a distinct `grant_id`.
+    """
+
+    grant_id: str
+    run_key: str
+    request_sha256: str
+    authorized_by: str
+    authorized_at: str
+    grant_kind: Literal["initial", "resume"] = "initial"
+    _consumed: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not str(self.grant_id or "").strip():
+            raise AuthGrantError("auth_grant_id_required")
+        if not str(self.run_key or "").strip():
+            raise AuthGrantError("auth_grant_run_key_required")
+        if not str(self.request_sha256 or "").strip():
+            raise AuthGrantError("auth_grant_request_sha256_required")
+        if not str(self.authorized_by or "").strip():
+            raise AuthGrantError("auth_grant_authorized_by_required")
+        if not str(self.authorized_at or "").strip():
+            raise AuthGrantError("auth_grant_authorized_at_required")
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
+
+    def consume_for_session_creation(
+        self,
+        *,
+        expected_run_key: str,
+        expected_request_sha256: str,
+    ) -> str:
+        """Consume this grant for exactly one `colab new` invocation (D5)."""
+        if self.run_key != expected_run_key:
+            raise AuthGrantMismatchError(
+                f"auth_grant_run_key_mismatch:grant={self.run_key}:expected={expected_run_key}"
+            )
+        if self.request_sha256.lower() != expected_request_sha256.lower():
+            raise AuthGrantMismatchError("auth_grant_request_sha256_mismatch")
+        if self._consumed:
+            raise AuthGrantExhaustedError(
+                f"auth_grant_already_consumed:{self.grant_id}:one_colab_new_per_grant"
+            )
+        self._consumed = True
+        return self.grant_id
+
+
+@dataclass(frozen=True)
+class StageItem:
+    """A single input file staged from Mac to Colab VM with mandatory Mac-side SHA-256."""
+
+    rel_path: str
+    local_path: Path
+    sha256: str
+    category: str = "input"  # "prep" | "sequence" | "capture" | "resume" | "config"
+
+
+@dataclass(frozen=True)
+class CodeTarResult:
+    """Result of building and verifying a producer-SHA git archive code tar on Mac."""
+
+    tar_path: Path
+    tar_sha256: str
+    producer_source_sha: str
+    modal_app_image_id: str
+
+
+@dataclass(frozen=True)
+class ShimTarResult:
+    """Result of packaging and verifying the frozen shim + env probe tar on Mac (F2/F4)."""
+
+    tar_path: Path
+    tar_sha256: str
+    shim_tree_sha256: str
+    included_files: tuple[str, ...] = ()
+    env_tree_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class OofResumePlan:
+    """Deterministic resume staging plan for OOF windows (SPEC §4 & §9)."""
+
+    complete_windows: tuple[int, ...]
+    partial_windows_skipped: tuple[int, ...]
+    missing_windows: tuple[int, ...]
+    staged_rel_paths: tuple[str, ...]
+    excluded_rel_paths: dict[str, str]
+    full_rerun: bool = False
+
+
+@dataclass(frozen=True)
+class AlertEvent:
+    """Structured redacted runner alert event (e.g. 45-min idle alert, CU cap stop)."""
+
+    code: str
+    message: str
+    run_key: str
+    cohort_id: str
+    session_name: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def validate_pinned_venv_python(python_path: str) -> str:
+    """Enforce SPEC §8.2 / §9 / F2: VM MUST use an explicit pinned venv interpreter, never system python."""
+    clean = str(python_path or "").strip()
+    if not clean:
+        raise PinnedVenvError("pinned_venv_python_empty")
+    if clean.lower() in _FORBIDDEN_SYSTEM_PYTHON_BASENAMES:
+        raise PinnedVenvError(f"system_python_forbidden:{clean!r}:must_use_pinned_venv_absolute_path")
+    if not clean.startswith("/"):
+        raise PinnedVenvError(f"venv_python_must_be_absolute:{clean!r}")
+    norm = clean.rstrip("/")
+    if any(norm == p or norm.startswith(p) for p in _FORBIDDEN_SYSTEM_PYTHON_PREFIXES):
+        raise PinnedVenvError(f"system_python_path_forbidden:{clean!r}:must_use_pinned_venv")
+    return norm
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    """Configuration for one R33 Colab run or resume execution."""
+
+    run_key: str
+    cohort_id: str
+    run_mode: Literal["oof", "full_fit"]
+    stage: str
+    producer_source_sha: str
+    request_sha256: str
+    lock_sha256: str
+    shim_sha256: str
+    lock_receipt_path: Path
+    repo_root: Path
+    runs_root: Path
+    required_families: tuple[str, ...] = DEFAULT_REQUIRED_FAMILIES
+    required_challengers: tuple[str, ...] = DEFAULT_REQUIRED_CHALLENGERS
+    require_recovery_evidence: bool = True
+    window_ids: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
+    prep_prefix: str = "universal"
+    stage_cu_cap_override: float | None = None
+    max_vm_wall_s: int = MAX_VM_WALL_S
+    idle_alert_seconds: float = float(IDLE_ALERT_SECONDS)
+    poll_interval_seconds: float = float(POLL_INTERVAL_SECONDS)
+    l4_wait_poll_interval_s: float = float(L4_WAIT_POLL_INTERVAL_S)
+    l4_wait_max_seconds: float = float(L4_WAIT_MAX_SECONDS)
+    status_error_session_check_threshold: int = 2
+    remote_root: str = "/content/r33_colab"
+    venv_python_path: str | None = None
+    venv_lock_path: Path | None = None
+    venv_setup_command: tuple[str, ...] | None = None
+    shim_source_root: Path | None = None
+    env_sha256: str | None = None
+    stage_list_path: Path | None = None
+    gcs_bucket_name: str | None = None
+    producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
+    allowed_outbox_prefixes: tuple[str, ...] | None = None
+    extra_secrets_to_redact: tuple[str, ...] = ()
+    vm_entrypoint: tuple[str, ...] | None = None
+    env_probe_command: tuple[str, ...] | None = None
+    auto_resolve_models_from_request: bool = True
+    terminal_download_retries: int = DEFAULT_TERMINAL_DOWNLOAD_RETRIES
+    terminal_download_retry_delay_s: float = DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S
+
+    @property
+    def run_dir(self) -> Path:
+        return Path(self.runs_root) / self.run_key
+
+    @property
+    def outbox_dir(self) -> Path:
+        return self.run_dir / "outbox"
+
+    @property
+    def stage_dir(self) -> Path:
+        return self.run_dir / "stage"
+
+    @property
+    def stage_cu_cap(self) -> float:
+        return resolve_stage_cu_cap(self.stage, override_cap=self.stage_cu_cap_override)
+
+    @property
+    def resolved_venv_python(self) -> str:
+        raw = self.venv_python_path or f"{self.remote_root.rstrip('/')}/{DEFAULT_VENV_PYTHON_REL}"
+        return validate_pinned_venv_python(raw)
+
+    @property
+    def resolved_vm_entrypoint(self) -> tuple[str, ...]:
+        remote_root = self.remote_root.rstrip("/")
+        if self.vm_entrypoint is not None:
+            if not self.vm_entrypoint:
+                raise PinnedVenvError("vm_entrypoint_empty")
+            validate_pinned_venv_python(self.vm_entrypoint[0])
+            cmd = list(self.vm_entrypoint)
+        else:
+            cmd = [
+                self.resolved_venv_python,
+                "-m",
+                "scripts.r33_colab.shim.run_job",
+                "--receipt-output",
+                f"{remote_root}/work/execution_receipt.json",
+            ]
+        if self.stage_list_path is not None and "--stage-list" not in cmd:
+            cmd.extend(["--stage-list", f"{remote_root}/work/stage_list.json"])
+        return tuple(cmd)
+
+    @property
+    def resolved_env_probe_command(self) -> tuple[str, ...]:
+        remote_root = self.remote_root.rstrip("/")
+        if self.env_probe_command is not None:
+            if not self.env_probe_command:
+                raise PinnedVenvError("env_probe_command_empty")
+            validate_pinned_venv_python(self.env_probe_command[0])
+            return tuple(self.env_probe_command)
+        cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe"]
+        if self.venv_lock_path is not None:
+            cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
+        return tuple(cmd)
+
+
+@dataclass
+class RunResult:
+    """Terminal summary returned by `R33ColabRunner.run` / `reconnect`."""
+
+    status: str  # "completed" | "failed" | "stopped_cu_cap" | "l4_unavailable_6h" | "killed_max_wall" | "session_lost"
+    run_key: str
+    cohort_id: str
+    run_mode: str
+    session_name: str | None
+    outbox_dir: Path
+    vm_sha256_manifest_path: Path | None
+    downloaded_files: dict[str, str]
+    excluded_outbox_paths: dict[str, str]
+    cu_summary: dict[str, Any]
+    alerts: list[AlertEvent]
+    session_stopped: bool
+    sessions_verified_empty: bool
+    resume_plan: OofResumePlan | None = None
+    execution_receipt_path: Path | None = None
+    detail: str = ""
+
+
+def _is_image_from_id_call(node: ast.Call) -> bool:
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr != "from_id":
+        return False
+    val = func.value
+    if isinstance(val, ast.Name) and val.id == "Image":
+        return True
+    if isinstance(val, ast.Attribute) and val.attr == "Image":
+        return True
+    return False
+
+
+def _extract_str_arg(call: ast.Call) -> str | None:
+    if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
+        return call.args[0].value.strip()
+    for kw in call.keywords:
+        if kw.arg in ("image_id", "id") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value.strip()
+    return None
+
+
+def extract_modal_image_id(modal_app_source: str) -> str:
+    """Extract the `Image.from_id("<id>")` string from `modal_app.py` via AST (fail-closed)."""
+    try:
+        tree = ast.parse(modal_app_source)
+    except SyntaxError as exc:
+        raise ImageIdMismatchError(f"modal_app_syntax_error:{exc}") from exc
+
+    dep_ids: list[str] = []
+    all_ids: list[str] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            target_names = {
+                t.id for t in stmt.targets if isinstance(t, ast.Name)
+            }
+            if "dependency_image" in target_names:
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.Call) and _is_image_from_id_call(sub):
+                        found = _extract_str_arg(sub)
+                        if found:
+                            dep_ids.append(found)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_image_from_id_call(node):
+            found = _extract_str_arg(node)
+            if found and found not in all_ids:
+                all_ids.append(found)
+
+    if len(set(dep_ids)) == 1:
+        return dep_ids[0]
+    if len(dep_ids) > 1:
+        raise ImageIdMismatchError(f"multiple_dependency_image_ids:{sorted(set(dep_ids))}")
+    if len(all_ids) == 1:
+        return all_ids[0]
+    if not all_ids:
+        raise ImageIdMismatchError("modal_app_image_from_id_missing")
+    raise ImageIdMismatchError(f"ambiguous_modal_image_ids:{all_ids}")
+
+
+def load_lock_receipt_image_id(lock_receipt: Path | Mapping[str, Any]) -> str:
+    """Read `image_id` from a C0/C1 lock receipt file or dict (fail-closed)."""
+    if isinstance(lock_receipt, Mapping):
+        doc = dict(lock_receipt)
+    else:
+        path = Path(lock_receipt)
+        if not path.is_file():
+            raise ImageIdMismatchError(f"lock_receipt_missing:{path}")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ImageIdMismatchError(f"lock_receipt_unreadable:{exc}") from exc
+    if not isinstance(doc, Mapping):
+        raise ImageIdMismatchError("lock_receipt_not_an_object")
+    for key in ("image_id", "modal_image_id", "dependency_image_id"):
+        val = doc.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    raise ImageIdMismatchError("lock_receipt_image_id_missing")
+
+
+def verify_image_id_matches_lock(
+    modal_app_source: str,
+    lock_receipt: Path | Mapping[str, Any],
+) -> str:
+    """Verify `modal_app.py` `Image.from_id(...)` matches lock receipt `image_id` before VM launch."""
+    modal_id = extract_modal_image_id(modal_app_source)
+    receipt_id = load_lock_receipt_image_id(lock_receipt)
+    if modal_id != receipt_id:
+        raise ImageIdMismatchError(
+            f"modal_image_id_mismatch:modal_app={modal_id}:lock_receipt={receipt_id}"
+        )
+    return modal_id
+
+
+def build_producer_code_tar(
+    repo_root: Path,
+    producer_source_sha: str,
+    output_tar: Path,
+) -> CodeTarResult:
+    """Package `producer_source_sha` via `git archive`, recompute Mac sha256, and extract Image.from_id."""
+    sha = str(producer_source_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(sha):
+        raise StagingVerificationError(f"invalid_producer_source_sha:{producer_source_sha!r}")
+
+    output_tar = Path(output_tar)
+    output_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = output_tar.parent / f".{output_tar.name}.tmp"
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "archive", "--format=tar", "-o", str(tmp_tar), sha],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        tmp_tar.unlink(missing_ok=True)
+        detail = _redact_secrets(proc.stderr or proc.stdout or "")[-500:]
+        raise StagingVerificationError(f"git_archive_failed:{proc.returncode}:{detail}")
+
+    tmp_tar.replace(output_tar)
+    tar_sha = sha256_file(output_tar)
+
+    modal_app_source: str | None = None
+    with tarfile.open(output_tar, "r") as tf:
+        for candidate in ("ml-service/modal_app.py", "./ml-service/modal_app.py"):
+            try:
+                member = tf.getmember(candidate)
+            except KeyError:
+                continue
+            extracted = tf.extractfile(member)
+            if extracted is not None:
+                modal_app_source = extracted.read().decode("utf-8")
+                break
+    if modal_app_source is None:
+        raise ImageIdMismatchError("modal_app_missing_from_code_tar")
+    image_id = extract_modal_image_id(modal_app_source)
+
+    return CodeTarResult(
+        tar_path=output_tar,
+        tar_sha256=tar_sha,
+        producer_source_sha=sha,
+        modal_app_image_id=image_id,
+    )
+
+
+# Canonical SHA-256 used when `scripts/r33_colab/env/` has no packaged files yet (F4).
+EMPTY_ENV_TREE_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _compute_tree_sha256(tree_root: Path, *, label: str) -> str:
+    """Compute deterministic SHA-256 over a Python package tree matching C2 `runtime.py:173-207`.
+
+    Excludes `tests/`, `__pycache__/`, dotfiles/dotdirs, `*.pyc`, and `*.pyo`.
+    """
+    root = Path(tree_root).resolve()
+    if not root.is_dir():
+        raise ShimVerificationError(f"{label}_root_missing:{root}")
+
+    entries: list[tuple[str, Path]] = []
+    for fp in root.rglob("*"):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(root)
+        parts = rel.parts
+        if not parts:
+            continue
+        if parts[0] == "tests":
+            continue
+        if any(part == "__pycache__" or part.startswith(".") for part in parts):
+            continue
+        if fp.suffix in {".pyc", ".pyo"}:
+            continue
+        entries.append((rel.as_posix(), fp))
+
+    if not entries:
+        raise ShimVerificationError(f"{label}_tree_empty:{root}")
+
+    hasher = hashlib.sha256()
+    for rel_posix, fp in sorted(entries, key=lambda item: item[0]):
+        raw = fp.read_bytes()
+        hasher.update(rel_posix.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(len(raw)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(raw)
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def compute_shim_tree_sha256(shim_root: Path) -> str:
+    """Compute deterministic SHA-256 over `scripts/r33_colab/shim/` matching C2 `runtime.py:173-207`."""
+    return _compute_tree_sha256(shim_root, label="shim")
+
+
+def compute_env_tree_sha256(env_root: Path) -> str:
+    """Compute deterministic SHA-256 over `scripts/r33_colab/env/` using the same tree-hash algorithm (F4)."""
+    return _compute_tree_sha256(env_root, label="env")
+
+
+def _resolve_r33_source_dirs(shim_source_root: Path) -> tuple[Path, Path, Path]:
+    src_root = Path(shim_source_root).resolve()
+    if (src_root / "shim").is_dir():
+        r33_root = src_root
+        shim_dir = src_root / "shim"
+    elif src_root.name == "shim" and src_root.is_dir():
+        shim_dir = src_root
+        r33_root = src_root.parent
+    else:
+        raise ShimVerificationError(f"shim_directory_not_found_under:{src_root}")
+    return r33_root, shim_dir, r33_root / "env"
+
+
+def _resolve_env_tree_sha256_for_source_root(shim_source_root: Path) -> str:
+    _, _, env_dir = _resolve_r33_source_dirs(shim_source_root)
+    if env_dir.is_dir() and _collect_package_files(env_dir, "scripts/r33_colab/env"):
+        return compute_env_tree_sha256(env_dir)
+    return EMPTY_ENV_TREE_SHA256
+
+
+def _collect_package_files(pkg_dir: Path, arc_prefix: str) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    for fp in sorted(pkg_dir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(pkg_dir)
+        parts = rel.parts
+        if not parts:
+            continue
+        if parts[0] == "tests":
+            continue
+        if any(part == "__pycache__" or part.startswith(".") for part in parts):
+            continue
+        if fp.suffix in {".pyc", ".pyo"}:
+            continue
+        out.append((f"{arc_prefix}/{rel.as_posix()}", fp))
+    return out
+
+
+def build_frozen_shim_tar(
+    shim_source_root: Path,
+    output_tar: Path,
+    *,
+    expected_shim_sha256: str,
+    expected_env_sha256: str | None = None,
+) -> ShimTarResult:
+    """Package frozen `scripts/r33_colab/shim/` + `env/` independently of producer SHA (F2/F4).
+
+    - Computes `compute_shim_tree_sha256(shim_dir)` AND `env_tree_sha256` on Mac BEFORE creating any VM.
+    - Fails closed with `ShimVerificationError` if shim digest != `expected_shim_sha256`
+      (or if `expected_env_sha256` is provided and mismatches `env_tree_sha256`).
+    - Produces deterministic tar overlaying `scripts/r33_colab/{shim,env}/` inside `<remote_root>/code/`.
+    """
+    r33_root, shim_dir, env_dir = _resolve_r33_source_dirs(shim_source_root)
+
+    actual_tree_sha = compute_shim_tree_sha256(shim_dir)
+    want_sha = str(expected_shim_sha256 or "").strip().lower().removeprefix("sha256:")
+    if not want_sha or actual_tree_sha != want_sha:
+        raise ShimVerificationError(
+            f"shim_tree_sha256_mismatch:actual={actual_tree_sha}:expected={want_sha}"
+        )
+
+    env_files = _collect_package_files(env_dir, "scripts/r33_colab/env") if env_dir.is_dir() else []
+    actual_env_sha = compute_env_tree_sha256(env_dir) if env_files else EMPTY_ENV_TREE_SHA256
+    if expected_env_sha256 is not None:
+        want_env_sha = str(expected_env_sha256 or "").strip().lower().removeprefix("sha256:")
+        if not want_env_sha or actual_env_sha != want_env_sha:
+            raise ShimVerificationError(
+                f"env_tree_sha256_mismatch:actual={actual_env_sha}:expected={want_env_sha}"
+            )
+
+    items: list[tuple[str, Path | None]] = []
+    r33_init = r33_root / "__init__.py"
+    items.append(("scripts/__init__.py", None))
+    items.append(("scripts/r33_colab/__init__.py", r33_init if r33_init.is_file() else None))
+    items.extend((arc, fp) for arc, fp in _collect_package_files(shim_dir, "scripts/r33_colab/shim"))
+    if env_files:
+        items.extend((arc, fp) for arc, fp in env_files)
+
+    output_tar = Path(output_tar)
+    output_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = output_tar.parent / f".{output_tar.name}.tmp"
+    included: list[str] = []
+    with tarfile.open(tmp_tar, "w") as tf:
+        for arcname, fp in sorted(items, key=lambda x: x[0]):
+            if fp is None:
+                data = b""
+                info = tarfile.TarInfo(name=arcname)
+                info.size = 0
+                info.mode = 0o644
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                tf.addfile(info, io.BytesIO(data))
+            else:
+                info = tf.gettarinfo(str(fp), arcname=arcname)
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                with fp.open("rb") as fh:
+                    tf.addfile(info, fh)
+            included.append(arcname)
+    tmp_tar.replace(output_tar)
+    return ShimTarResult(
+        tar_path=output_tar,
+        tar_sha256=sha256_file(output_tar),
+        shim_tree_sha256=actual_tree_sha,
+        included_files=tuple(included),
+        env_tree_sha256=actual_env_sha,
+    )
+
+
+def resolve_required_oof_models_from_request(
+    request_payload: Mapping[str, Any],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive `(required_families, required_challengers)` dynamically from `oof_request.json` (F4)."""
+    raw_expected = request_payload.get("expected_models") or request_payload.get("required_models")
+    if isinstance(raw_expected, (list, tuple)) and raw_expected:
+        fams: list[str] = []
+        challs: list[str] = []
+        known_challs = set(DEFAULT_REQUIRED_CHALLENGERS)
+        for item in raw_expected:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            if name in CHALLENGER_SLOT_TO_MODEL:
+                challs.append(CHALLENGER_SLOT_TO_MODEL[name])
+            elif name in known_challs or "_" in name:
+                challs.append(name)
+            else:
+                fams.append(name)
+        return (
+            tuple(dict.fromkeys(fams)) or DEFAULT_REQUIRED_FAMILIES,
+            tuple(dict.fromkeys(challs)),
+        )
+
+    raw_models = request_payload.get("models")
+    families = (
+        tuple(str(m).strip() for m in raw_models if str(m or "").strip())
+        if isinstance(raw_models, (list, tuple)) and raw_models
+        else DEFAULT_REQUIRED_FAMILIES
+    )
+    raw_slots = request_payload.get("challenger_slots") or request_payload.get("challengers")
+    if isinstance(raw_slots, (list, tuple)):
+        challengers = tuple(
+            dict.fromkeys(
+                CHALLENGER_SLOT_TO_MODEL.get(str(s).strip(), str(s).strip())
+                for s in raw_slots
+                if str(s or "").strip()
+            )
+        )
+    else:
+        challengers = DEFAULT_REQUIRED_CHALLENGERS
+    return families, challengers
+
+
+def _has_family_recovery_evidence(
+    *,
+    model_name: str,
+    prep_prefix: str,
+    cohort_id: str,
+    fold_id: str,
+    oof_prefixes: tuple[str, ...],
+    window_file_set: set[str],
+) -> bool:
+    """Verify recovery metadata / dense sequence evidence matching `oof_artifact_recovery.py:338-351`."""
+    slug = model_slug(model_name)
+    version = f"{cohort_id}-{fold_id}"
+    tree_meta = f"{prep_prefix}/frozen_models/{slug}/metadata_{version}.json"
+    non_tree_meta_candidates = (
+        f"universal/{slug}/metadata_{version}.json",
+        f"{prep_prefix}/{slug}/metadata_{version}.json",
+    )
+    evidence_candidates = tuple(f"{p}{slug}.evidence.json" for p in oof_prefixes)
+
+    if model_name in TREE_MODELS:
+        return tree_meta in window_file_set
+    if model_name == "TimeXer":
+        return any(p in window_file_set for p in evidence_candidates)
+    if model_name in SEQUENCE_MODELS:
+        return any(p in window_file_set for p in non_tree_meta_candidates) or any(
+            p in window_file_set for p in evidence_candidates
+        )
+    if model_name in NON_TREE_METADATA_MODELS:
+        return any(p in window_file_set for p in non_tree_meta_candidates) or tree_meta in window_file_set
+    return (
+        tree_meta in window_file_set
+        or any(p in window_file_set for p in non_tree_meta_candidates)
+        or any(p in window_file_set for p in evidence_candidates)
+    )
+
+
+def select_oof_resume_artifacts(
+    local_outbox_dir: Path,
+    *,
+    cohort_id: str,
+    prep_prefix: str = "universal",
+    required_families: Sequence[str] = DEFAULT_REQUIRED_FAMILIES,
+    required_challengers: Sequence[str] = DEFAULT_REQUIRED_CHALLENGERS,
+    window_ids: Sequence[int] = (0, 1, 2, 3, 4, 5, 6),
+    require_recovery_evidence: bool = True,
+    allowed_outbox_prefixes: Iterable[str] | None = None,
+) -> OofResumePlan:
+    """Select ONLY complete OOF windows (8 families + 7 challengers + recovery evidence) for resume staging.
+
+    Per SPEC §4, §9 & F4:
+    - Complete windows MUST have:
+        1. All `required_families` `.npz` files present and non-empty.
+        2. All `required_challengers` `.npz` files present and non-empty (e.g. `extratrees_mkt0.npz`,
+           `lightgbm_noetf.npz`) so `recover_completed_oof_windows` never skips a window missing challengers.
+        3. When `require_recovery_evidence=True`, all recovery metadata / dense sequence evidence files
+           (`frozen_models/<slug>/metadata_<c>-w<id>.json`, `universal/<slug>/metadata_<c>-w<id>.json`,
+           and `timexer.evidence.json` / sequence evidence) present.
+    - Partial windows (missing ANY family, challenger, or required recovery evidence) are NOT staged.
+    - Per-window `feature_pool.json` and global `walk_forward/w<id>/` HMM files are always excluded.
+    """
+    outbox = Path(local_outbox_dir)
+    if not required_families:
+        raise ValueError("required_families_must_be_non_empty")
+    required_family_list = tuple(str(m).strip() for m in required_families if str(m or "").strip())
+    required_challenger_list = tuple(str(m).strip() for m in required_challengers if str(m or "").strip())
+    all_required_models = (*required_family_list, *required_challenger_list)
+    required_slugs = tuple(dict.fromkeys(model_slug(m) for m in all_required_models))
+    clean_prep = str(prep_prefix or "universal").strip().strip("/")
+
+    all_local_files: list[str] = []
+    if outbox.is_dir():
+        for fp in sorted(outbox.rglob("*")):
+            if fp.is_file() and fp.stat().st_size > 0:
+                rel = normalize_outbox_rel_path(fp.relative_to(outbox).as_posix())
+                all_local_files.append(rel)
+
+    complete_windows: list[int] = []
+    partial_windows: list[int] = []
+    missing_windows: list[int] = []
+    staged_paths: list[str] = []
+    excluded_paths: dict[str, str] = {}
+
+    for rel in all_local_files:
+        ok, reason = classify_outbox_path(rel, allowed_prefixes=allowed_outbox_prefixes)
+        if not ok and reason is not None:
+            excluded_paths[rel] = reason
+
+    for raw_wid in window_ids:
+        wid = int(raw_wid)
+        fold_id = f"w{wid}"
+        oof_prefixes = (
+            f"{clean_prep}/oof/{cohort_id}/{fold_id}/",
+            f"walk_forward/oof_cohorts/{cohort_id}/{fold_id}/",
+        )
+        version_token = f"{cohort_id}-{fold_id}"
+
+        present_slugs: set[str] = set()
+        window_files: list[str] = []
+        for rel in all_local_files:
+            in_window = any(rel.startswith(p) for p in oof_prefixes) or (
+                version_token in rel
+                and (
+                    rel.startswith(f"{clean_prep}/frozen_models/")
+                    or rel.startswith(f"{clean_prep}/")
+                    or rel.startswith("universal/")
+                )
+            )
+            if not in_window:
+                continue
+            ok, reason = classify_outbox_path(rel, allowed_prefixes=allowed_outbox_prefixes)
+            if not ok:
+                if reason is not None:
+                    excluded_paths[rel] = reason
+                continue
+            window_files.append(rel)
+            for slug in required_slugs:
+                if any(rel == f"{p}{slug}.npz" for p in oof_prefixes):
+                    present_slugs.add(slug)
+
+        if not window_files:
+            missing_windows.append(wid)
+            continue
+
+        window_file_set = set(window_files)
+        all_npz_present = all(slug in present_slugs for slug in required_slugs)
+        evidence_ok = True
+        if all_npz_present and require_recovery_evidence:
+            for fam in required_family_list:
+                if not _has_family_recovery_evidence(
+                    model_name=fam,
+                    prep_prefix=clean_prep,
+                    cohort_id=cohort_id,
+                    fold_id=fold_id,
+                    oof_prefixes=oof_prefixes,
+                    window_file_set=window_file_set,
+                ):
+                    evidence_ok = False
+                    break
+
+        if all_npz_present and evidence_ok:
+            complete_windows.append(wid)
+            staged_paths.extend(window_files)
+        else:
+            partial_windows.append(wid)
+
+    return OofResumePlan(
+        complete_windows=tuple(complete_windows),
+        partial_windows_skipped=tuple(partial_windows),
+        missing_windows=tuple(missing_windows),
+        staged_rel_paths=tuple(sorted(set(staged_paths))),
+        excluded_rel_paths=dict(sorted(excluded_paths.items())),
+        full_rerun=False,
+    )
+
+
+def select_full_fit_resume_artifacts() -> OofResumePlan:
+    """Full-fit interruptions always rerun the entire full-fit cleanly (SPEC §4 & C3)."""
+    return OofResumePlan(
+        complete_windows=(),
+        partial_windows_skipped=(),
+        missing_windows=(),
+        staged_rel_paths=(),
+        excluded_rel_paths={},
+        full_rerun=True,
+    )
+
+
+class GcsHeartbeatWriter:
+    """Writes C4-compliant `external_heartbeat.json` to an injectable GCS bucket object.
+
+    Contract (`ml-controller/services/external_producer.py:6-54`):
+    - Path: `walk_forward/oof_cohorts/<cohort_id>/external_heartbeat.json`
+    - Required fields: `schema_version`, `cohort_id`, `producer`, `updated_at`, `stage`
+    - Optional fields: `authorized_at`, `run_key`, `session_id`, `cu_used`, `detail`
+    """
+
+    def __init__(
+        self,
+        bucket: Any,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        extra_secrets: tuple[str, ...] = (),
+    ) -> None:
+        self.bucket = bucket
+        self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.extra_secrets = extra_secrets
+        self.history: list[dict[str, Any]] = []
+
+    def write(
+        self,
+        *,
+        cohort_id: str,
+        stage: str,
+        run_key: str,
+        session_id: str | None = None,
+        authorized_at: str | None = None,
+        cu_used: float | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any]:
+        path = external_heartbeat_gcs_path(cohort_id)
+        now_iso = self.now_fn().astimezone(timezone.utc).isoformat()
+        payload: dict[str, Any] = {
+            "schema_version": EXTERNAL_HEARTBEAT_SCHEMA_VERSION,
+            "cohort_id": cohort_id,
+            "producer": EXTERNAL_HEARTBEAT_PRODUCER,
+            "updated_at": now_iso,
+            "stage": str(stage),
+            "run_key": run_key,
+        }
+        if authorized_at:
+            payload["authorized_at"] = str(authorized_at)
+        if session_id:
+            payload["session_id"] = str(session_id)
+        if cu_used is not None:
+            payload["cu_used"] = round(float(cu_used), 4)
+        if detail:
+            payload["detail"] = _redact_secrets(detail, extra_secrets=self.extra_secrets)
+
+        sanitized = redact_structure(payload, extra_secrets=self.extra_secrets)
+        if self.bucket is not None:
+            blob = self.bucket.blob(path)
+            blob.upload_from_string(
+                json.dumps(sanitized, sort_keys=True),
+                content_type="application/json",
+            )
+        self.history.append({"path": path, "payload": sanitized})
+        return sanitized
+
+
+def _render_stage_unpack_script(
+    *,
+    remote_root: str,
+    code_tar_sha256: str,
+    code_parts: Sequence[str],
+    shim_tar_sha256: str,
+    shim_parts: Sequence[str],
+    inputs_tar_sha256: str,
+    inputs_parts: Sequence[str],
+    resume_tar_sha256: str | None = None,
+    resume_parts: Sequence[str] = (),
+    venv_lock_sha256: str | None = None,
+    stage_list_sha256: str | None = None,
+) -> str:
+    """Render VM-side prepare script that verifies SHA-256, unpacks producer code, and overlays frozen shim."""
+    return (
+        "import hashlib, json, os, shutil, sys, tarfile\n"
+        f"ROOT = {remote_root!r}\n"
+        f"CODE_SHA = {code_tar_sha256!r}\n"
+        f"CODE_PARTS = {list(code_parts)!r}\n"
+        f"SHIM_SHA = {shim_tar_sha256!r}\n"
+        f"SHIM_PARTS = {list(shim_parts)!r}\n"
+        f"INPUTS_SHA = {inputs_tar_sha256!r}\n"
+        f"INPUTS_PARTS = {list(inputs_parts)!r}\n"
+        f"RESUME_SHA = {resume_tar_sha256!r}\n"
+        f"RESUME_PARTS = {list(resume_parts)!r}\n"
+        f"VENV_LOCK_SHA = {venv_lock_sha256!r}\n"
+        f"STAGE_LIST_SHA = {stage_list_sha256!r}\n"
+        "def _assemble_and_verify(src_tar, dst_tar, parts, want_sha):\n"
+        "    h = hashlib.sha256()\n"
+        "    os.makedirs(os.path.dirname(dst_tar), exist_ok=True)\n"
+        "    if parts:\n"
+        "        tmp = dst_tar + '.assembling'\n"
+        "        try:\n"
+        "            with open(tmp, 'wb') as out_fh:\n"
+        "                for p in parts:\n"
+        "                    with open(p, 'rb') as in_fh:\n"
+        "                        for buf in iter(lambda: in_fh.read(1048576), b''):\n"
+        "                            out_fh.write(buf)\n"
+        "                            h.update(buf)\n"
+        "            if h.hexdigest() != want_sha:\n"
+        "                raise RuntimeError(f'tar_sha256_mismatch:{dst_tar}:{h.hexdigest()}!={want_sha}')\n"
+        "            os.replace(tmp, dst_tar)\n"
+        "        except Exception:\n"
+        "            if os.path.exists(tmp): os.remove(tmp)\n"
+        "            raise\n"
+        "        for p in parts:\n"
+        "            if os.path.exists(p): os.remove(p)\n"
+        "    else:\n"
+        "        with open(src_tar, 'rb') as in_fh:\n"
+        "            for buf in iter(lambda: in_fh.read(1048576), b''):\n"
+        "                h.update(buf)\n"
+        "        if h.hexdigest() != want_sha:\n"
+        "            raise RuntimeError(f'tar_sha256_mismatch:{src_tar}:{h.hexdigest()}!={want_sha}')\n"
+        "        if os.path.abspath(src_tar) != os.path.abspath(dst_tar):\n"
+        "            os.replace(src_tar, dst_tar)\n"
+        "for sub in ('code', 'staged', 'outbox', 'work'):\n"
+        "    os.makedirs(os.path.join(ROOT, sub), exist_ok=True)\n"
+        "code_dst = os.path.join(ROOT, 'code.tar')\n"
+        "shim_dst = os.path.join(ROOT, 'shim.tar')\n"
+        "inputs_dst = os.path.join(ROOT, 'staged_inputs.tar')\n"
+        "_assemble_and_verify('/content/code.tar', code_dst, CODE_PARTS, CODE_SHA)\n"
+        "_assemble_and_verify('/content/shim.tar', shim_dst, SHIM_PARTS, SHIM_SHA)\n"
+        "_assemble_and_verify('/content/staged_inputs.tar', inputs_dst, INPUTS_PARTS, INPUTS_SHA)\n"
+        "code_dir = os.path.join(ROOT, 'code')\n"
+        "with tarfile.open(code_dst, 'r') as tf:\n"
+        "    tf.extractall(code_dir, filter='data')\n"
+        "# F2: Replace any shim/env from producer SHA with the independently frozen shim tar.\n"
+        "for subpkg in ('shim', 'env'):\n"
+        "    target_pkg = os.path.join(code_dir, 'scripts', 'r33_colab', subpkg)\n"
+        "    if os.path.exists(target_pkg):\n"
+        "        shutil.rmtree(target_pkg)\n"
+        "with tarfile.open(shim_dst, 'r') as tf:\n"
+        "    shim_files = len(tf.getmembers())\n"
+        "    tf.extractall(code_dir, filter='data')\n"
+        "os.remove(shim_dst)\n"
+        "with tarfile.open(inputs_dst, 'r') as tf:\n"
+        "    tf.extractall(os.path.join(ROOT, 'staged'), filter='data')\n"
+        "os.remove(inputs_dst)\n"
+        "resume_count = 0\n"
+        "if RESUME_SHA:\n"
+        "    resume_dst = os.path.join(ROOT, 'resume_artifacts.tar')\n"
+        "    _assemble_and_verify('/content/resume_artifacts.tar', resume_dst, RESUME_PARTS, RESUME_SHA)\n"
+        "    with tarfile.open(resume_dst, 'r') as tf:\n"
+        "        resume_count = len(tf.getmembers())\n"
+        "        tf.extractall(os.path.join(ROOT, 'staged'), filter='data')\n"
+        "    os.remove(resume_dst)\n"
+        "if VENV_LOCK_SHA:\n"
+        "    _assemble_and_verify('/content/modal_lock.txt', os.path.join(ROOT, 'work', 'modal_lock.txt'), [], VENV_LOCK_SHA)\n"
+        "if STAGE_LIST_SHA:\n"
+        "    _assemble_and_verify('/content/stage_list.json', os.path.join(ROOT, 'work', 'stage_list.json'), [], STAGE_LIST_SHA)\n"
+        "print(json.dumps({'ok': True, 'shim_files': shim_files, 'resume_files': resume_count}))\n"
+        "sys.exit(0)\n"
+    )
+
+
+def _render_detached_launcher_script(
+    *,
+    remote_root: str,
+    run_key: str,
+    cohort_id: str,
+    run_mode: str,
+    producer_source_sha: str,
+    max_vm_wall_s: int,
+    entrypoint: Sequence[str],
+    heartbeat_interval_s: float = FOLD_HEARTBEAT_INTERVAL_S,
+) -> str:
+    """Render VM script that launches a SIGHUP/setsid detached supervisor with 30h hard self-kill.
+
+    Guarantees:
+    - Enforces pinned venv interpreter existence (`os.path.isfile(ENTRYPOINT[0])`) before spawning (F2).
+    - Detached via `start_new_session=True` (`setsid`) + `SIGHUP` ignored + stdio redirected,
+      so Mac disconnect/sleep never interrupts training.
+    - Enforces `MAX_VM_WALL_S` (default 108,000s = 30h) hard self-kill inside VM.
+    - Scrubs all credential env vars from child environment (D3).
+    - Sets deterministic env vars from `modal_app.py:139-143`.
+    - Caches outbox SHA-256 by `(st_size, st_mtime_ns)` to avoid redundant GB-scale disk I/O (S4).
+    - Writes atomic `status.json` for Mac 5-min polling.
+    - Emits `{"heartbeat": true, "phase": "start", "run_id": ...}` for launch watchdog.
+    """
+    return (
+        "import hashlib, json, os, signal, subprocess, sys, time\n"
+        f"ROOT = {json.dumps(remote_root)}\n"
+        f"RUN_KEY = {json.dumps(run_key)}\n"
+        f"COHORT_ID = {json.dumps(cohort_id)}\n"
+        f"RUN_MODE = {json.dumps(run_mode)}\n"
+        f"PRODUCER_SHA = {json.dumps(producer_source_sha)}\n"
+        f"MAX_VM_WALL_S = {int(max_vm_wall_s)}\n"
+        f"ENTRYPOINT = {json.dumps(list(entrypoint))}\n"
+        f"HEARTBEAT_S = {float(heartbeat_interval_s)}\n"
+        "if not ENTRYPOINT or not os.path.isabs(ENTRYPOINT[0]) or not os.path.isfile(ENTRYPOINT[0]):\n"
+        "    raise RuntimeError(f'pinned_venv_interpreter_missing:{ENTRYPOINT[:1]}')\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "outbox_dir = os.path.join(ROOT, 'outbox')\n"
+        "os.makedirs(work_dir, exist_ok=True)\n"
+        "os.makedirs(outbox_dir, exist_ok=True)\n"
+        "supervisor_path = os.path.join(work_dir, 'detached_supervisor.py')\n"
+        "supervisor_code = '''\n"
+        "import hashlib, json, os, signal, subprocess, sys, time\n"
+        "from datetime import datetime, timezone\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        "ROOT = sys.argv[1]\n"
+        "RUN_KEY = sys.argv[2]\n"
+        "COHORT_ID = sys.argv[3]\n"
+        "RUN_MODE = sys.argv[4]\n"
+        "PRODUCER_SHA = sys.argv[5]\n"
+        "MAX_VM_WALL_S = int(sys.argv[6])\n"
+        "ENTRYPOINT = json.loads(sys.argv[7])\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "outbox_dir = os.path.join(ROOT, 'outbox')\n"
+        "status_path = os.path.join(work_dir, 'status.json')\n"
+        "FORBIDDEN_TOKENS = ('SECRET', 'TOKEN', 'PASSWORD', 'PRIVATE_KEY', 'CREDENTIAL', 'KEYCHAIN', 'TOTP', 'API_KEY')\n"
+        "FORBIDDEN_PREFIXES = ('GOOGLE_APPLICATION_', 'GCP_', 'CF_', 'COLAB_SECRET', 'FINLAB_')\n"
+        "clean_env = {\n"
+        "    k: v for k, v in os.environ.items()\n"
+        "    if not any(tok in k.upper() for tok in FORBIDDEN_TOKENS)\n"
+        "    and not any(k.upper().startswith(p) for p in FORBIDDEN_PREFIXES)\n"
+        "    and k.upper() not in ('GCS_BUCKET_NAME', 'GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'GITHUB_TOKEN', 'GH_TOKEN')\n"
+        "}\n"
+        "clean_env.update({\n"
+        "    'PYTHONHASHSEED': '42',\n"
+        "    'CUBLAS_WORKSPACE_CONFIG': ':4096:8',\n"
+        "    'TORCH_FLOAT32_MATMUL_PRECISION': 'high',\n"
+        "    'STOCKVISION_SOURCE_SHA': PRODUCER_SHA,\n"
+        "    'R33_STAGED_DIR': os.path.join(ROOT, 'staged'),\n"
+        "    'R33_OUTBOX_DIR': outbox_dir,\n"
+        "    'R33_RUN_KEY': RUN_KEY,\n"
+        "    'R33_COHORT_ID': COHORT_ID,\n"
+        "    'R33_RUN_MODE': RUN_MODE,\n"
+        "})\n"
+        "_sha_cache = {}\n"
+        "def _scan_outbox():\n"
+        "    files = []\n"
+        "    seen = set()\n"
+        "    for dp, _, fns in os.walk(outbox_dir):\n"
+        "        for fn in sorted(fns):\n"
+        "            if fn.endswith('.tmp'): continue\n"
+        "            full = os.path.join(dp, fn)\n"
+        "            rel = os.path.relpath(full, outbox_dir).replace(os.sep, '/')\n"
+        "            try:\n"
+        "                st = os.stat(full)\n"
+        "            except OSError:\n"
+        "                continue\n"
+        "            seen.add(rel)\n"
+        "            sig = (st.st_size, st.st_mtime_ns)\n"
+        "            cached = _sha_cache.get(rel)\n"
+        "            if cached is not None and cached[0] == sig:\n"
+        "                digest = cached[1]\n"
+        "            else:\n"
+        "                h = hashlib.sha256()\n"
+        "                with open(full, 'rb') as fh:\n"
+        "                    for buf in iter(lambda: fh.read(1048576), b''): h.update(buf)\n"
+        "                digest = h.hexdigest()\n"
+        "                _sha_cache[rel] = (sig, digest)\n"
+        "            files.append({'path': rel, 'sha256': digest})\n"
+        "    for stale in list(_sha_cache.keys()):\n"
+        "        if stale not in seen:\n"
+        "            _sha_cache.pop(stale, None)\n"
+        "    return sorted(files, key=lambda x: x['path'])\n"
+        "def _write_status(payload):\n"
+        "    tmp = status_path + '.tmp'\n"
+        "    with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "        json.dump(payload, fh, sort_keys=True)\n"
+        "        fh.flush()\n"
+        "        os.fsync(fh.fileno())\n"
+        "    os.replace(tmp, status_path)\n"
+        "t0 = time.monotonic()\n"
+        "started_iso = datetime.now(timezone.utc).isoformat()\n"
+        "last_files = []\n"
+        "last_progress_iso = started_iso\n"
+        "with open(os.path.join(work_dir, 'job.log'), 'w', encoding='utf-8') as log_fh, \\\n"
+        "     open(os.path.join(work_dir, 'job.err'), 'w', encoding='utf-8') as err_fh:\n"
+        "    proc = subprocess.Popen(ENTRYPOINT, cwd=os.path.join(ROOT, 'code'), env=clean_env,\n"
+        "                            stdin=subprocess.DEVNULL, stdout=log_fh, stderr=err_fh, start_new_session=True)\n"
+        "    state = 'running'\n"
+        "    rc = None\n"
+        "    while True:\n"
+        "        elapsed = time.monotonic() - t0\n"
+        "        now_iso = datetime.now(timezone.utc).isoformat()\n"
+        "        cur_files = _scan_outbox()\n"
+        "        if cur_files != last_files:\n"
+        "            last_files = cur_files\n"
+        "            last_progress_iso = now_iso\n"
+        "        if elapsed >= MAX_VM_WALL_S:\n"
+        "            try: os.killpg(proc.pid, signal.SIGKILL)\n"
+        "            except Exception: proc.kill()\n"
+        "            state = 'killed_max_wall'\n"
+        "            rc = 124\n"
+        "            _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
+        "                           'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                           'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
+        "                           'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
+        "                           'completed_tasks': [f['path'] for f in cur_files],\n"
+        "                           'outbox_files': cur_files, 'exit_code': rc})\n"
+        "            break\n"
+        "        rc = proc.poll()\n"
+        "        if rc is not None:\n"
+        "            state = 'completed' if rc == 0 else 'failed'\n"
+        "            cur_files = _scan_outbox()\n"
+        "            _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
+        "                           'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                           'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
+        "                           'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
+        "                           'completed_tasks': [f['path'] for f in cur_files],\n"
+        "                           'outbox_files': cur_files, 'exit_code': rc})\n"
+        "            break\n"
+        "        _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
+        "                       'state': 'running', 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                       'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
+        "                       'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
+        "                       'completed_tasks': [f['path'] for f in cur_files],\n"
+        "                       'outbox_files': cur_files, 'exit_code': None})\n"
+        "        try:\n"
+        "            proc.wait(timeout=min(30.0, max(0.1, MAX_VM_WALL_S - elapsed)))\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            pass\n"
+        "'''\n"
+        "with open(supervisor_path, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(supervisor_code)\n"
+        "print(json.dumps({'heartbeat': True, 'run_id': RUN_KEY, 'phase': 'start', 'elapsed_s': 0.0}), flush=True)\n"
+        "with open(os.path.join(work_dir, 'supervisor.log'), 'w', encoding='utf-8') as s_out:\n"
+        "    sup = subprocess.Popen(\n"
+        "        [sys.executable, supervisor_path, ROOT, RUN_KEY, COHORT_ID, RUN_MODE, PRODUCER_SHA, str(MAX_VM_WALL_S), json.dumps(ENTRYPOINT)],\n"
+        "        stdin=subprocess.DEVNULL, stdout=s_out, stderr=subprocess.STDOUT, start_new_session=True\n"
+        "    )\n"
+        "print(json.dumps({'ok': True, 'run_key': RUN_KEY, 'supervisor_pid': sup.pid, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
+        "sys.exit(0)\n"
+    )
+
+
+def _package_stage_tar(stage_items: Sequence[StageItem], tar_path: Path) -> str:
+    """Verify every item's Mac-side SHA-256 and bundle into a deterministic tar archive."""
+    tar_path = Path(tar_path)
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = tar_path.parent / f".{tar_path.name}.tmp"
+    sorted_items = sorted(stage_items, key=lambda x: normalize_outbox_rel_path(x.rel_path))
+    with tarfile.open(tmp_tar, "w") as tf:
+        for item in sorted_items:
+            rel = normalize_outbox_rel_path(item.rel_path)
+            src = Path(item.local_path)
+            if not src.is_file():
+                tmp_tar.unlink(missing_ok=True)
+                raise StagingVerificationError(f"stage_input_missing:{rel}")
+            actual_sha = sha256_file(src)
+            want_sha = str(item.sha256 or "").strip().lower().removeprefix("sha256:")
+            if actual_sha != want_sha:
+                tmp_tar.unlink(missing_ok=True)
+                raise StagingVerificationError(
+                    f"stage_input_sha256_mismatch:{rel}:actual={actual_sha}:expected={want_sha}"
+                )
+            info = tf.gettarinfo(str(src), arcname=rel)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            with src.open("rb") as fh:
+                tf.addfile(info, fh)
+    tmp_tar.replace(tar_path)
+    return sha256_file(tar_path)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+class R33ColabRunner:
+    """Orchestrates a single R33 Colab execution or reconnect lifecycle on Mac Studio."""
+
+    def __init__(
+        self,
+        config: RunnerConfig,
+        transport: ColabTransport,
+        *,
+        gcs_bucket: Any = None,
+        heartbeat_writer: GcsHeartbeatWriter | None = None,
+        on_alert: Callable[[AlertEvent], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.config = config
+        self.transport = transport
+        self.sleep_fn = sleep_fn
+        self.monotonic_fn = monotonic_fn
+        self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.on_alert = on_alert
+
+        # S7: Redact Mac-side GCS bucket names by default across logs, alerts, state, ledger, and transport.
+        secret_candidates: list[str] = list(config.extra_secrets_to_redact)
+        for cand in (
+            config.gcs_bucket_name,
+            getattr(gcs_bucket, "name", None),
+            os.environ.get("GCS_BUCKET_NAME"),
+        ):
+            cleaned = str(cand or "").strip()
+            if cleaned and cleaned not in secret_candidates:
+                secret_candidates.append(cleaned)
+        self._extra_secrets: tuple[str, ...] = tuple(secret_candidates)
+
+        merged_transport_secrets = tuple(
+            dict.fromkeys((*transport.extra_secrets_to_redact, *self._extra_secrets))
+        )
+        transport.extra_secrets_to_redact = merged_transport_secrets
+
+        self.heartbeat_writer = heartbeat_writer or GcsHeartbeatWriter(
+            gcs_bucket,
+            now_fn=self.now_fn,
+            extra_secrets=self._extra_secrets,
+        )
+        self.alerts: list[AlertEvent] = []
+        self.logs: list[str] = []
+
+    def _log(self, msg: str) -> str:
+        clean = _redact_secrets(msg, extra_secrets=self._extra_secrets)
+        self.logs.append(clean)
+        return clean
+
+    def _emit_alert(
+        self,
+        *,
+        code: str,
+        message: str,
+        session_name: str,
+        details: Mapping[str, Any] | None = None,
+        write_ledger: bool = True,
+    ) -> AlertEvent:
+        event = AlertEvent(
+            code=str(code),
+            message=_redact_secrets(message, extra_secrets=self._extra_secrets),
+            run_key=self.config.run_key,
+            cohort_id=self.config.cohort_id,
+            session_name=session_name,
+            details=redact_structure(dict(details or {}), extra_secrets=self._extra_secrets),
+        )
+        self.alerts.append(event)
+        if write_ledger:
+            append_ledger_event(
+                self.config.run_dir,
+                f"alert:{code}",
+                {"message": event.message, "session_name": session_name, "details": event.details},
+                extra_secrets=self._extra_secrets,
+            )
+        if self.on_alert is not None:
+            self.on_alert(event)
+        return event
+
+    @contextmanager
+    def _acquire_runner_lock(self, *, operation: str, session_name: str = "") -> Iterator[Path]:
+        """Acquire non-blocking exclusive `fcntl.flock` on `<runs_root>/.r33_colab_runner.lock` (F1).
+
+        Serializes `run()` and `reconnect()` across the entire `runs_root` so:
+        - A second worker can NEVER kill a live worker's VM via startup stale-session recovery.
+        - Concurrent `reconnect()` pollers can NEVER race on `session_state.json` / `colab stop`.
+        - Concurrent runs across different `run_key`s can NEVER bypass `check_monthly_cu_budget` (TOCTOU).
+        On lock contention, emits alert (without writing to `run_dir` state/ledger) and raises
+        `RunnerBusyError("runner_lock_held")`. Never unlinks the lock file on release.
+        """
+        lock_dir = Path(self.config.runs_root)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / RUNNER_LOCK_FILENAME
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
+                    exc, BlockingIOError
+                ):
+                    msg = f"runner_lock_held:operation={operation}:lock_path={lock_path}"
+                    self._emit_alert(
+                        code="runner_lock_held",
+                        message=msg,
+                        session_name=session_name,
+                        details={"operation": operation, "lock_path": str(lock_path)},
+                        write_ledger=False,
+                    )
+                    raise RunnerBusyError(
+                        _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                    ) from exc
+                raise
+            try:
+                meta = json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "run_key": self.config.run_key,
+                        "cohort_id": self.config.cohort_id,
+                        "operation": operation,
+                        "acquired_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                    },
+                    sort_keys=True,
+                )
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, (meta + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            try:
+                yield lock_path
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    def _validate_stage_binding(
+        self,
+        stage_items: Sequence[StageItem],
+    ) -> tuple[str, dict[str, Any]]:
+        """Fail-closed pre-VM stage binding check (CR r3 F2; second line of defense).
+
+        Executed BEFORE writing `run.json`, recovering stale sessions, consuming `AuthGrant`,
+        or calling `colab new`:
+        1. `stage_items` MUST be non-empty (`stage_items_empty`).
+        2. Any `rel_path` under `walk_forward/oof_cohorts/<X>/` MUST have `X == config.cohort_id`
+           (`stage_items_cohort_mismatch`).
+        3. Must contain EXACTLY ONE request item matching `run_mode` & `cohort_id`:
+           - OOF: `walk_forward/oof_cohorts/<cohort_id>/oof_request.json`
+           - Full-fit: `walk_forward/oof_cohorts/<cohort_id>/full_fit/*.request.json`
+           Missing -> `stage_request_missing`; >1 -> `stage_request_ambiguous`.
+        4. Request file MUST exist, match its staged SHA-256, parse as JSON object, and satisfy:
+           - canonical SHA-256 (excluding `request_sha256`, `sort_keys=True, allow_nan=False`) == `config.request_sha256`
+           - `payload["request_sha256"]` == `config.request_sha256`
+           - `payload["cohort_id"]` == `config.cohort_id`
+           Any mismatch -> `stage_request_mismatch`.
+        5. When request specifies `prep_gcs_prefix` (or full-fit `gcs_prefix`) / `sequence_gcs_prefix`,
+           every staged item with `category == "prep"` / `"sequence"` MUST fall under that prefix.
+        Returns `(bound_request_rel_path, bound_request_payload)` for downstream S6 model resolution.
+        """
+        if not stage_items:
+            raise StagingVerificationError("stage_items_empty")
+
+        cohort_id = str(self.config.cohort_id or "").strip()
+        expected_oof_req = f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
+        expected_ff_prefix = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/"
+
+        normalized_items: list[tuple[str, StageItem]] = []
+        matched_requests: list[tuple[str, StageItem]] = []
+
+        for item in stage_items:
+            try:
+                rel = normalize_outbox_rel_path(item.rel_path)
+            except OutboxPathError as exc:
+                raise StagingVerificationError(f"stage_item_invalid_path:{item.rel_path}:{exc}") from exc
+            normalized_items.append((rel, item))
+
+            if rel.startswith("walk_forward/oof_cohorts/"):
+                parts = rel.split("/")
+                if len(parts) < 4 or parts[2] != cohort_id:
+                    raise StagingVerificationError(
+                        f"stage_items_cohort_mismatch:item={rel}:expected_cohort={cohort_id}"
+                    )
+
+            if self.config.run_mode == "oof":
+                if rel == expected_oof_req:
+                    matched_requests.append((rel, item))
+            elif self.config.run_mode == "full_fit":
+                if rel.startswith(expected_ff_prefix):
+                    leaf = rel[len(expected_ff_prefix) :]
+                    if "/" not in leaf and leaf.endswith(".request.json") and len(leaf) > len(".request.json"):
+                        matched_requests.append((rel, item))
+            else:
+                raise StagingVerificationError(f"stage_request_unsupported_run_mode:{self.config.run_mode}")
+
+        if not matched_requests:
+            raise StagingVerificationError(
+                f"stage_request_missing:run_mode={self.config.run_mode}:cohort_id={cohort_id}"
+            )
+        if len(matched_requests) > 1:
+            raise StagingVerificationError(
+                f"stage_request_ambiguous:count={len(matched_requests)}:paths={[r for r, _ in matched_requests]}"
+            )
+
+        req_rel, req_item = matched_requests[0]
+        req_path = Path(req_item.local_path)
+        if not req_path.is_file():
+            raise StagingVerificationError(f"stage_request_mismatch:file_missing:{req_rel}")
+
+        actual_file_sha = sha256_file(req_path)
+        declared_item_sha = str(req_item.sha256 or "").strip().lower().removeprefix("sha256:")
+        if not declared_item_sha or actual_file_sha != declared_item_sha:
+            raise StagingVerificationError(
+                f"stage_input_sha256_mismatch:{req_rel}:actual={actual_file_sha}:expected={declared_item_sha}"
+            )
+
+        try:
+            req_payload = json.loads(req_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:invalid_json:{req_rel}:{type(exc).__name__}"
+            ) from exc
+        if not isinstance(req_payload, dict):
+            raise StagingVerificationError(f"stage_request_mismatch:not_an_object:{req_rel}")
+
+        expected_req_sha = str(self.config.request_sha256 or "").strip().lower().removeprefix("sha256:")
+        try:
+            computed_req_sha = compute_canonical_request_sha256(req_payload)
+        except (TypeError, ValueError) as exc:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:non_canonical_payload:{req_rel}:{exc}"
+            ) from exc
+        embedded_req_sha = str(req_payload.get("request_sha256") or "").strip().lower().removeprefix("sha256:")
+        embedded_cohort = str(req_payload.get("cohort_id") or "").strip()
+
+        if not expected_req_sha or computed_req_sha != expected_req_sha:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:canonical_sha:computed={computed_req_sha}:expected={expected_req_sha}"
+            )
+        if not embedded_req_sha or embedded_req_sha != expected_req_sha:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:embedded_sha:embedded={embedded_req_sha}:expected={expected_req_sha}"
+            )
+        if embedded_cohort != cohort_id:
+            raise StagingVerificationError(
+                f"stage_request_mismatch:cohort_id:embedded={embedded_cohort!r}:expected={cohort_id!r}"
+            )
+
+        raw_prep_prefix = str(
+            req_payload.get("prep_gcs_prefix")
+            or (req_payload.get("gcs_prefix") if self.config.run_mode == "full_fit" else "")
+            or ""
+        ).strip().strip("/")
+        raw_seq_prefix = str(req_payload.get("sequence_gcs_prefix") or "").strip().strip("/")
+
+        for rel, item in normalized_items:
+            cat = str(item.category or "").strip().lower()
+            if cat == "prep" and raw_prep_prefix and not _path_under_prefix(rel, raw_prep_prefix):
+                raise StagingVerificationError(
+                    f"stage_prep_prefix_mismatch:item={rel}:expected_prefix={raw_prep_prefix}"
+                )
+            if cat == "sequence" and raw_seq_prefix and not _path_under_prefix(rel, raw_seq_prefix):
+                raise StagingVerificationError(
+                    f"stage_sequence_prefix_mismatch:item={rel}:expected_prefix={raw_seq_prefix}"
+                )
+
+        return req_rel, req_payload
+
+    @property
+    def _state_path(self) -> Path:
+        return self.config.run_dir / "session_state.json"
+
+    def _load_state(self) -> dict[str, Any]:
+        if not self._state_path.is_file():
+            return {
+                "run_key": self.config.run_key,
+                "stage": self.config.stage,
+                "used_grant_ids": [],
+                "cumulative_cu": 0.0,
+                "monthly_cu": {},
+                "last_session_started_at": None,
+                "downloaded_files": {},
+                "excluded_outbox_paths": {},
+                "active_session": None,
+                "pending_session": None,
+            }
+        doc = json.loads(self._state_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            doc.setdefault("monthly_cu", {})
+            doc.setdefault("last_session_started_at", None)
+        return doc
+
+    def _save_state(self, state: Mapping[str, Any]) -> None:
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        payload = dict(state)
+        payload.setdefault("stage", self.config.stage)
+        payload["updated_at"] = self.now_fn().astimezone(timezone.utc).isoformat()
+        sanitized = redact_structure(payload, extra_secrets=self._extra_secrets)
+        tmp = self._state_path.parent / f".{self._state_path.name}.tmp"
+        tmp.write_text(json.dumps(sanitized, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self._state_path)
+
+    def _write_vm_sha256_manifest(self, downloaded_files: Mapping[str, str]) -> Path:
+        """Write C5-compatible filtered `vm_sha256_manifest.json` alongside `outbox/`."""
+        manifest_path = self.config.run_dir / "vm_sha256_manifest.json"
+        files_obj = {
+            path: {"sha256": digest, "producer_runtime": self.config.producer_runtime}
+            for path, digest in sorted(downloaded_files.items())
+            if should_include_outbox_path(path, allowed_prefixes=self.config.allowed_outbox_prefixes)
+        }
+        doc = {
+            "producer_runtime": self.config.producer_runtime,
+            "files": files_obj,
+        }
+        tmp = manifest_path.parent / f".{manifest_path.name}.tmp"
+        tmp.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(manifest_path)
+        return manifest_path
+
+    def _consume_grant_persisted(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        state: dict[str, Any],
+    ) -> str:
+        grant_id = auth_grant.consume_for_session_creation(
+            expected_run_key=self.config.run_key,
+            expected_request_sha256=self.config.request_sha256,
+        )
+        used_grants: list[str] = list(state.get("used_grant_ids") or [])
+        if grant_id not in used_grants:
+            used_grants.append(grant_id)
+        state["used_grant_ids"] = used_grants
+        self._save_state(state)
+        return grant_id
+
+    @staticmethod
+    def _select_own_orphan_targets(
+        session_name: str,
+        live_entries: Sequence[ColabSessionEntry],
+        pre_create_snapshot: frozenset[str] | set[str],
+    ) -> tuple[list[str], list[str]]:
+        """Partition live sessions into own/new-`[?]` targets vs foreign sessions (Wei 12/16 AQ / F1).
+
+        Only TWO kinds of sessions may EVER be stopped by orphan cleanup:
+        1. This run's exact `session_name`.
+        2. An unnamed `[?]` server-side assignment that appeared AFTER `pre_create_snapshot`.
+        All other named sessions (e.g. colab-mining research VMs) are strictly foreign and NEVER stopped.
+        """
+        own_targets: list[str] = []
+        foreign_sessions: list[str] = []
+        seen_own: set[str] = set()
+        for entry in live_entries:
+            ident = str(entry.identifier or "").strip()
+            if not ident:
+                continue
+            is_own_named = ident == session_name
+            is_new_unnamed_orphan = entry.is_unnamed_orphan and ident not in pre_create_snapshot
+            if is_own_named or is_new_unnamed_orphan:
+                if ident not in seen_own:
+                    seen_own.add(ident)
+                    own_targets.append(ident)
+            else:
+                foreign_sessions.append(ident)
+        return own_targets, foreign_sessions
+
+    @staticmethod
+    def _usage_from_state_dict(raw: Any) -> ColabUsageSnapshot | None:
+        if not isinstance(raw, Mapping):
+            return None
+        rem = raw.get("remaining_cu")
+        used = raw.get("used_cu")
+        if rem is None and used is None:
+            return None
+        return ColabUsageSnapshot(
+            remaining_cu=float(rem) if rem is not None else None,
+            used_cu=float(used) if used is not None else None,
+        )
+
+    def _book_session_cu_in_state(
+        self,
+        state: dict[str, Any],
+        *,
+        prior_run_cu: float,
+        prior_month_cu: float,
+        session_month: str,
+        check_result: CuCheckResult,
+        started_at_iso: str | None = None,
+        monotonic_floor: bool = True,
+    ) -> float:
+        """Persist run cumulative CU and per-calendar-month CU into `state` (F2/F3)."""
+        target_total = round(float(check_result.total_effective_cu), 6)
+        if monotonic_floor:
+            target_total = round(max(float(state.get("cumulative_cu") or 0.0), target_total), 6)
+        session_eff = round(max(0.0, target_total - float(prior_run_cu)), 6)
+        state["cumulative_cu"] = target_total
+
+        monthly_cu = dict(state.get("monthly_cu") or {})
+        if session_month:
+            target_month_val = round(float(prior_month_cu) + session_eff, 6)
+            if monotonic_floor:
+                target_month_val = round(max(float(monthly_cu.get(session_month) or 0.0), target_month_val), 6)
+            monthly_cu[session_month] = target_month_val
+        state["monthly_cu"] = monthly_cu
+        if started_at_iso:
+            state["last_session_started_at"] = started_at_iso
+        if isinstance(state.get("active_session"), dict):
+            state["active_session"]["last_session_effective_cu"] = session_eff
+        return target_total
+
+    def _reconcile_unclosed_session_cu(
+        self,
+        *,
+        state: dict[str, Any],
+        session_doc: Mapping[str, Any],
+        stage_cu_cap: float,
+        reason: str,
+        usage_only_if_no_vm: bool = False,
+    ) -> CuCheckResult:
+        """Reconcile & book CU for an unclosed `active_session` or `pending_session` after Mac crash (F3).
+
+        Takes `max(colab usage delta, wall_clock * 2.73)` (with wall clock capped at `max_vm_wall_s`).
+        If `colab usage` cannot be read, falls back conservatively to wall clock.
+        """
+        session_name = str(session_doc.get("session_name") or "")
+        started_at_iso = str(session_doc.get("started_at_iso") or "")
+        session_month = str(session_doc.get("session_month") or "") or to_taipei_year_month(
+            started_at_iso or self.now_fn()
+        )
+        prior_run_cu = (
+            float(session_doc["prior_cumulative_cu"])
+            if session_doc.get("prior_cumulative_cu") is not None
+            else float(state.get("cumulative_cu") or 0.0)
+        )
+        raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+        if session_doc.get("prior_month_cu") is not None:
+            prior_month_cu = float(session_doc["prior_month_cu"])
+        elif session_month and session_month in raw_monthly:
+            prior_month_cu = float(raw_monthly.get(session_month) or 0.0)
+        else:
+            prior_month_cu = 0.0
+
+        usage_start = self._usage_from_state_dict(session_doc.get("usage_start"))
+        current_usage: ColabUsageSnapshot | None = None
+        try:
+            current_usage = self.transport.query_usage()
+        except Exception as exc:
+            self._log(f"reconcile_usage_query_failed:{reason}:{type(exc).__name__}:{exc}")
+
+        wall_s = 0.0
+        if not usage_only_if_no_vm:
+            started_dt = _parse_iso_utc(started_at_iso)
+            if started_dt is not None:
+                elapsed_s = max(0.0, (self.now_fn().astimezone(timezone.utc) - started_dt).total_seconds())
+                wall_s = min(float(self.config.max_vm_wall_s), elapsed_s)
+
+        meter = DualCuMeter(
+            stage_cu_cap=stage_cu_cap,
+            usage_start=usage_start,
+            cumulative_prior_cu=prior_run_cu,
+        )
+        chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
+        booked_total = self._book_session_cu_in_state(
+            state,
+            prior_run_cu=prior_run_cu,
+            prior_month_cu=prior_month_cu,
+            session_month=session_month,
+            check_result=chk,
+            started_at_iso=started_at_iso or None,
+            monotonic_floor=True,
+        )
+        effective_check = CuCheckResult(
+            wall_s=chk.wall_s,
+            wall_cu=chk.wall_cu,
+            usage_delta_cu=chk.usage_delta_cu,
+            session_effective_cu=round(max(chk.session_effective_cu, booked_total - prior_run_cu), 6),
+            cumulative_prior_cu=round(prior_run_cu, 6),
+            total_effective_cu=booked_total,
+            stage_cu_cap=chk.stage_cu_cap,
+            exceeded=booked_total >= chk.stage_cu_cap,
+            limiting_source=chk.limiting_source,
+        )
+        append_ledger_event(
+            self.config.run_dir,
+            "unclosed_session_cu_reconciled",
+            {
+                "reason": reason,
+                "session_name": session_name,
+                "session_month": session_month,
+                **effective_check.to_dict(),
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        return effective_check
+
+    def _recover_stale_sessions_on_run_start(
+        self,
+        *,
+        state: dict[str, Any],
+        stage_cu_cap: float,
+    ) -> None:
+        """Recover unclosed `active_session` (F3) and `pending_session` (S1/F1/F3) after Mac crash."""
+        active = state.get("active_session")
+        pending = state.get("pending_session")
+        if not isinstance(active, dict) and not isinstance(pending, dict):
+            return
+
+        if isinstance(active, dict) and active.get("session_name"):
+            old_name = str(active["session_name"])
+            stopped_stale = False
+            try:
+                live_entries = self.transport.list_session_entries()
+                live_ids = [e.identifier for e in live_entries]
+            except Exception as exc:
+                self._log(f"run_start_stale_active_list_failed:{old_name}:{type(exc).__name__}:{exc}")
+                live_ids = []
+            if old_name in live_ids:
+                # Only stop THIS run's own stale active session; never touch foreign sessions (F1).
+                try:
+                    self.transport.stop_session(old_name, ignore_not_found=True)
+                    stopped_stale = True
+                except Exception as stop_exc:
+                    self._log(f"run_start_stale_active_stop_failed:{old_name}:{stop_exc}")
+            chk = self._reconcile_unclosed_session_cu(
+                state=state,
+                session_doc=active,
+                stage_cu_cap=stage_cu_cap,
+                reason="run_start_unclosed_active_session",
+            )
+            state["active_session"] = None
+            self._save_state(state)
+            self._emit_alert(
+                code="unclosed_active_session_recovered",
+                message=(
+                    f"reconciled_unclosed_active_session:{old_name}:stopped_stale={stopped_stale}"
+                    f":booked_cu={chk.total_effective_cu}"
+                ),
+                session_name=old_name,
+                details={"stopped_stale": stopped_stale, **chk.to_dict()},
+            )
+
+        if isinstance(pending, dict) and pending.get("session_name"):
+            pending_name = str(pending["session_name"])
+            pre_snap = frozenset(str(x) for x in (pending.get("pre_sessions_snapshot") or []) if str(x))
+            own_targets: list[str] = []
+            foreign_sessions: list[str] = []
+            try:
+                live_entries = self.transport.list_session_entries()
+                own_targets, foreign_sessions = self._select_own_orphan_targets(
+                    pending_name, live_entries, pre_snap
+                )
+            except Exception as exc:
+                self._log(f"run_start_pending_list_failed:{pending_name}:{type(exc).__name__}:{exc}")
+            for target in own_targets:
+                try:
+                    self.transport.stop_session(target, ignore_not_found=True)
+                except Exception as stop_exc:
+                    self._log(f"run_start_pending_stop_failed:{target}:{stop_exc}")
+            if foreign_sessions:
+                self._emit_alert(
+                    code="foreign_session_detected_not_stopped",
+                    message=f"pending_recovery_foreign_sessions_untouched:{foreign_sessions}",
+                    session_name=pending_name,
+                    details={"foreign_sessions": foreign_sessions, "own_targets_stopped": own_targets},
+                )
+            chk = self._reconcile_unclosed_session_cu(
+                state=state,
+                session_doc=pending,
+                stage_cu_cap=stage_cu_cap,
+                reason="run_start_unclosed_pending_session",
+                usage_only_if_no_vm=(len(own_targets) == 0),
+            )
+            state["pending_session"] = None
+            self._save_state(state)
+            if own_targets or chk.session_effective_cu > 0.0:
+                self._emit_alert(
+                    code="pending_session_recovered",
+                    message=(
+                        f"recovered_pending_session:{pending_name}:stopped={own_targets}"
+                        f":booked_cu={chk.total_effective_cu}"
+                    ),
+                    session_name=pending_name,
+                    details={"stopped_targets": own_targets, **chk.to_dict()},
+                )
+
+    def _cleanup_orphan_after_create_error(
+        self,
+        session_name: str,
+        *,
+        pre_create_snapshot: frozenset[str] | set[str] = frozenset(),
+        live_entries: Sequence[ColabSessionEntry] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """S1 + F1 guard: after an uncertain `colab new` error, stop ONLY own `session_name` or new `[?]` orphan.
+
+        Strictly obeys Wei 12/16 AQ mutual-exclusion rule: NEVER stops unrelated named sessions
+        (such as colab-mining research VMs); emits an alert instead.
+        """
+        if live_entries is None:
+            try:
+                live_entries = self.transport.list_session_entries()
+            except Exception as exc:
+                self._log(f"orphan_check_list_sessions_failed:{type(exc).__name__}:{exc}")
+                return [], []
+        if not live_entries:
+            return [], []
+
+        own_targets, foreign_sessions = self._select_own_orphan_targets(
+            session_name, live_entries, pre_create_snapshot
+        )
+        for target in own_targets:
+            try:
+                self.transport.stop_session(target, ignore_not_found=True)
+            except Exception as stop_exc:
+                self._log(f"orphan_cleanup_stop_failed:{target}:{stop_exc}")
+
+        if foreign_sessions:
+            self._emit_alert(
+                code="foreign_session_detected_not_stopped",
+                message=f"orphan_cleanup_skipped_foreign_sessions:{foreign_sessions}",
+                session_name=session_name,
+                details={
+                    "foreign_sessions": foreign_sessions,
+                    "own_targets_stopped": own_targets,
+                },
+            )
+
+        if own_targets:
+            try:
+                remaining_entries = self.transport.list_session_entries()
+                remaining_ids = {e.identifier for e in remaining_entries}
+                still_alive_own = [t for t in own_targets if t in remaining_ids]
+                if still_alive_own:
+                    self._log(f"orphan_cleanup_verify_own_still_alive:{still_alive_own}")
+            except Exception as verify_exc:
+                self._log(f"orphan_cleanup_verify_failed:{verify_exc}")
+        return own_targets, foreign_sessions
+
+    def _acquire_session_with_d9_d5_guard(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        session_name: str,
+        state: dict[str, Any],
+        remote_status_path: str,
+        remote_outbox_dir: str,
+        remote_receipt_path: str,
+        stage_cu_cap: float | None = None,
+    ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
+        """Acquire an L4 Colab VM enforcing Wei D9×D5 (SPEC §9), Wei 12/16 AQ F1, and S1/S3 guards.
+
+        Rules (Wei 2026-12-16 AQ):
+        - Never falls back to A100 or Modal.
+        - Pre-flight: if ANY active session exists on account, emit alert, NEVER stop it, and abort.
+        - Records `pending_session` (including pre-create session snapshot & usage baseline) in
+          `session_state.json` BEFORE `colab new` (S1/F1/F3).
+        - Calls `colab new -s <session_name> --gpu L4` inside `try`:
+          * On success: immediately consumes `auth_grant`, persists `used_grant_ids` and
+            `active_session` (with `prior_cumulative_cu` / `prior_month_cu` / `session_month`).
+          * On `L4UnavailableError`: performs mandatory readback (`colab sessions` == [] AND
+            `colab usage` balance unchanged & active_assignments == 0). Only when BOTH readbacks
+            confirm zero side effects is the grant NOT consumed and retried every 30 min up to
+            12 retries (6h total). If readback detects ANY active session or CU charge (or fails),
+            consumes the grant, cleans up ONLY own/new-`[?]` orphan (NEVER foreign named sessions),
+            alerts Wei, and raises `D9RetryReadbackViolationError`.
+          * On ANY non-capacity error (including `SessionCreationTimeoutError` / HTTP 400):
+            immediately consumes the grant (0 automatic retries per D5), inspects `colab sessions`
+            to stop ONLY own/new-`[?]` orphan (F1/S1), and re-raises.
+        """
+        # Pre-flight: confirm clean baseline usage & no lingering sessions before attempting allocation.
+        pre_entries = self.transport.list_session_entries()
+        pre_sessions = [e.identifier for e in pre_entries]
+        if pre_sessions:
+            msg = f"pre_create_active_sessions_exist:{pre_sessions}"
+            self._emit_alert(
+                code="foreign_session_detected_preflight",
+                message=msg,
+                session_name=session_name,
+                details={"active_sessions": pre_sessions},
+            )
+            raise SessionCleanupError(
+                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+            )
+        pre_create_snapshot: frozenset[str] = frozenset(pre_sessions)
+        usage_baseline: ColabUsageSnapshot | None = None
+        try:
+            usage_baseline = self.transport.query_usage()
+        except Exception as exc:
+            self._log(f"initial_usage_query_skipped:{type(exc).__name__}:{exc}")
+
+        wait_start = self.monotonic_fn()
+        max_retries = (
+            max(0, int(self.config.l4_wait_max_seconds // self.config.l4_wait_poll_interval_s))
+            if self.config.l4_wait_poll_interval_s > 0
+            else 0
+        )
+        attempt = 0
+        effective_stage_cu_cap = (
+            float(stage_cu_cap) if stage_cu_cap is not None else float(self.config.stage_cu_cap)
+        )
+
+        while True:
+            attempt += 1
+            attempt_now = self.now_fn().astimezone(timezone.utc)
+            attempt_started_iso = attempt_now.isoformat()
+            attempt_month = to_taipei_year_month(attempt_now)
+            prior_run_cu = float(state.get("cumulative_cu") or 0.0)
+            raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+            prior_month_cu = float(raw_monthly.get(attempt_month) or 0.0)
+            current_run_month_cu: float | None = (
+                float(raw_monthly.get(attempt_month) or 0.0) if raw_monthly else None
+            )
+            # S1 / SPEC §9: Re-verify calendar-month total CU budget before EVERY `create_session`
+            # attempt using `attempt_month` (protects cross-month D9 waits e.g. Dec 31 -> Jan 1).
+            try:
+                check_monthly_cu_budget(
+                    self.config.runs_root,
+                    stage=self.config.stage,
+                    stage_cu_cap=effective_stage_cu_cap,
+                    year_month=attempt_month,
+                    current_run_key=self.config.run_key,
+                    current_run_prior_cu=prior_run_cu,
+                    current_run_month_cu=current_run_month_cu,
+                )
+            except MonthlyCuBudgetExceededError as exc:
+                state["pending_session"] = None
+                self._save_state(state)
+                self._emit_alert(
+                    code="monthly_cu_budget_exceeded",
+                    message=str(exc),
+                    session_name=session_name,
+                    details={"stage": self.config.stage, "year_month": attempt_month, "attempt": attempt},
+                )
+                raise
+            usage_start_dict = (
+                {
+                    "remaining_cu": usage_baseline.remaining_cu,
+                    "used_cu": usage_baseline.used_cu,
+                }
+                if usage_baseline is not None
+                else None
+            )
+            state["pending_session"] = {
+                "session_name": session_name,
+                "grant_id": auth_grant.grant_id,
+                "attempt": attempt,
+                "started_at_iso": attempt_started_iso,
+                "session_month": attempt_month,
+                "prior_cumulative_cu": prior_run_cu,
+                "prior_month_cu": prior_month_cu,
+                "pre_sessions_snapshot": sorted(pre_create_snapshot),
+                "usage_start": usage_start_dict,
+            }
+            self._save_state(state)
+
+            try:
+                self.transport.create_session(session_name, gpu_type=ALLOWED_GPU_TYPE)
+            except L4UnavailableError as exc:
+                # Mandatory Wei D9×D5 readback guard: sessions MUST be 0 AND CU balance MUST be unchanged.
+                try:
+                    live_entries = self.transport.list_session_entries()
+                    live_sessions = [e.identifier for e in live_entries]
+                except Exception as rb_exc:
+                    self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    msg = f"d9_l4_retry_readback_sessions_failed:{type(rb_exc).__name__}:{rb_exc}"
+                    self._emit_alert(
+                        code="d9_l4_retry_readback_failed",
+                        message=msg,
+                        session_name=session_name,
+                        details={"attempt": attempt},
+                    )
+                    raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
+
+                if live_sessions:
+                    self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                    own_stopped, foreign_untouched = self._cleanup_orphan_after_create_error(
+                        session_name,
+                        pre_create_snapshot=pre_create_snapshot,
+                        live_entries=live_entries,
+                    )
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    msg = f"d9_l4_retry_blocked_session_present:active={live_sessions}"
+                    self._emit_alert(
+                        code="d9_l4_retry_blocked_session_present",
+                        message=msg,
+                        session_name=session_name,
+                        details={
+                            "attempt": attempt,
+                            "active_sessions": live_sessions,
+                            "own_targets_stopped": own_stopped,
+                            "foreign_sessions_untouched": foreign_untouched,
+                        },
+                    )
+                    raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
+
+                try:
+                    usage_after = self.transport.query_usage()
+                except Exception as rb_exc:
+                    self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    msg = f"d9_l4_retry_readback_usage_failed:{type(rb_exc).__name__}:{rb_exc}"
+                    self._emit_alert(
+                        code="d9_l4_retry_readback_failed",
+                        message=msg,
+                        session_name=session_name,
+                        details={"attempt": attempt},
+                    )
+                    raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
+
+                cu_charged = (
+                    usage_baseline is None
+                    or usage_after.balance_decreased_from(usage_baseline)
+                    or (usage_after.active_assignments is not None and usage_after.active_assignments > 0)
+                )
+                if cu_charged:
+                    delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
+                    self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    msg = (
+                        f"d9_l4_retry_blocked_cu_charged:delta={delta}"
+                        f":active_assignments={usage_after.active_assignments}"
+                        f":baseline_known={usage_baseline is not None}"
+                    )
+                    self._emit_alert(
+                        code="d9_l4_retry_blocked_cu_charged",
+                        message=msg,
+                        session_name=session_name,
+                        details={
+                            "attempt": attempt,
+                            "delta_cu": delta,
+                            "active_assignments": usage_after.active_assignments,
+                        },
+                    )
+                    raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
+
+                # Verified 0 active sessions and 0 CU charged -> grant NOT consumed; eligible for D9 wait retry.
+                self._log(f"l4_unavailable_readback_clean:attempt={attempt}:sessions=0:cu_delta=0")
+                append_ledger_event(
+                    self.config.run_dir,
+                    "l4_unavailable_retry_wait",
+                    {"attempt": attempt, "max_retries": max_retries, "detail": str(exc)},
+                    extra_secrets=self._extra_secrets,
+                )
+                # S3: Waiting heartbeat is best-effort so transient GCS outage never aborts 6h wait or leaks pending_session.
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage="waiting_l4_capacity",
+                        run_key=self.config.run_key,
+                        authorized_at=auth_grant.authorized_at,
+                        cu_used=float(state.get("cumulative_cu") or 0.0),
+                        detail=f"l4_unavailable_attempt_{attempt}",
+                    )
+                except Exception as hb_exc:
+                    self._log(f"l4_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+
+                elapsed = self.monotonic_fn() - wait_start
+                retries_done = attempt - 1
+                if elapsed >= self.config.l4_wait_max_seconds or retries_done >= max_retries:
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    self._log(f"l4_unavailable_6h:elapsed_s={round(elapsed, 1)}:attempts={attempt}")
+                    self._emit_alert(
+                        code="l4_unavailable_6h",
+                        message=f"l4_unavailable_after_{attempt}_attempts_{round(elapsed, 1)}s",
+                        session_name=session_name,
+                        details={"elapsed_s": round(elapsed, 3), "attempts": attempt},
+                    )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "l4_unavailable_6h",
+                        {"elapsed_s": round(elapsed, 3), "attempts": attempt},
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return False, None, usage_baseline, 0.0
+
+                remaining = max(0.0, self.config.l4_wait_max_seconds - elapsed)
+                sleep_s = min(self.config.l4_wait_poll_interval_s, remaining)
+                if sleep_s > 0.0:
+                    self.sleep_fn(sleep_s)
+                continue
+
+            except Exception:
+                # Non-capacity failure (e.g. TimeoutExpired, HTTP 400, network failure):
+                # Consume grant (D5: zero auto-retry) + inspect `colab sessions` & stop ONLY own/new-`[?]` orphan (F1/S1).
+                self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                self._cleanup_orphan_after_create_error(
+                    session_name,
+                    pre_create_snapshot=pre_create_snapshot,
+                )
+                state["pending_session"] = None
+                self._save_state(state)
+                raise
+
+            # `colab new` succeeded: immediately consume grant and persist `active_session` (S1/F2/F3).
+            session_started_mono = self.monotonic_fn()
+            session_started_dt = self.now_fn().astimezone(timezone.utc)
+            session_started_iso = session_started_dt.isoformat()
+            session_month = to_taipei_year_month(session_started_dt)
+            prior_run_cu = float(state.get("cumulative_cu") or 0.0)
+            raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+            prior_month_cu = float(raw_monthly.get(session_month) or 0.0)
+            grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+            state["pending_session"] = None
+            state["last_session_started_at"] = session_started_iso
+            state["active_session"] = {
+                "session_name": session_name,
+                "remote_status_path": remote_status_path,
+                "remote_outbox_dir": remote_outbox_dir,
+                "remote_receipt_path": remote_receipt_path,
+                "authorized_at": auth_grant.authorized_at,
+                "started_at_iso": session_started_iso,
+                "session_month": session_month,
+                "prior_cumulative_cu": prior_run_cu,
+                "prior_month_cu": prior_month_cu,
+                "last_session_effective_cu": 0.0,
+                "usage_start": usage_start_dict,
+            }
+            self._save_state(state)
+            return True, grant_id, usage_baseline, session_started_mono
+
+    def _sync_outbox_incremental(
+        self,
+        *,
+        session_name: str,
+        remote_outbox_dir: str,
+        remote_files: Sequence[Mapping[str, Any]],
+        downloaded_files: dict[str, str],
+        excluded_outbox_paths: dict[str, str],
+        fail_on_sha_mismatch: bool = False,
+        failed_downloads: list[str] | None = None,
+    ) -> list[str]:
+        """Download newly completed outbox artifacts, excluding non-manifest SA-banned paths.
+
+        - Running phase (`fail_on_sha_mismatch=False`):
+          * Transient download errors (`TransportError` / `subprocess.TimeoutExpired`) are logged,
+            recorded in the ledger, appended to `failed_downloads`, and skipped for retry on the
+            next poll without aborting the run or killing the VM (F3).
+          * Transient SHA-256 mismatches or missing VM digests are skipped for retry on the next poll.
+        - Terminal phase (`fail_on_sha_mismatch=True`):
+          * Missing or non-64-hex VM `sha256` fails closed with `DownloadIntegrityError` (S2).
+          * Download errors retry up to `config.terminal_download_retries` times with
+            `config.terminal_download_retry_delay_s` backoff before failing closed with
+            `DownloadIntegrityError` (F3).
+          * Any SHA-256 mismatch fails closed with `DownloadIntegrityError`.
+        """
+        newly_downloaded: list[str] = []
+        self.config.outbox_dir.mkdir(parents=True, exist_ok=True)
+        outbox_root = self.config.outbox_dir.resolve()
+        max_terminal_attempts = 1 + max(0, int(self.config.terminal_download_retries))
+        terminal_delay_s = max(0.0, float(self.config.terminal_download_retry_delay_s))
+
+        for entry in remote_files:
+            raw_rel = str(entry.get("path") or "").strip()
+            if not raw_rel:
+                continue
+            rel = normalize_outbox_rel_path(raw_rel)
+            included, reason = classify_outbox_path(
+                rel,
+                allowed_prefixes=self.config.allowed_outbox_prefixes,
+            )
+            if not included:
+                assert reason is not None
+                excluded_outbox_paths[rel] = reason
+                continue
+
+            vm_sha = str(entry.get("sha256") or "").strip().lower()
+            if not vm_sha or not _HEX64_RE.fullmatch(vm_sha):
+                if fail_on_sha_mismatch:
+                    raise DownloadIntegrityError(
+                        f"outbox_missing_or_invalid_vm_sha256:{rel}:vm_sha={vm_sha!r}"
+                    )
+                self._log(f"outbox_missing_or_invalid_vm_sha256_skip_running:{rel}")
+                continue
+
+            local_dest = (self.config.outbox_dir / rel).resolve()
+            try:
+                local_dest.relative_to(outbox_root)
+            except ValueError as exc:
+                raise DownloadIntegrityError(f"outbox_path_escape:{rel}") from exc
+
+            if rel in downloaded_files and downloaded_files[rel] == vm_sha and local_dest.is_file():
+                continue
+
+            remote_src = f"{remote_outbox_dir.rstrip('/')}/{rel}"
+            if not fail_on_sha_mismatch:
+                try:
+                    self.transport.download_file(session_name, remote_src, local_dest)
+                except (TransportError, subprocess.TimeoutExpired) as exc:
+                    local_dest.unlink(missing_ok=True)
+                    err_text = f"{type(exc).__name__}:{exc}"
+                    self._log(f"outbox_download_transient_error:{rel}:{err_text}")
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "outbox_download_transient_error",
+                        {
+                            "session_name": session_name,
+                            "rel_path": rel,
+                            "error": err_text,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    if failed_downloads is not None:
+                        failed_downloads.append(rel)
+                    continue
+            else:
+                last_dl_exc: Exception | None = None
+                for dl_attempt in range(1, max_terminal_attempts + 1):
+                    try:
+                        self.transport.download_file(session_name, remote_src, local_dest)
+                        last_dl_exc = None
+                        break
+                    except (TransportError, subprocess.TimeoutExpired) as exc:
+                        local_dest.unlink(missing_ok=True)
+                        last_dl_exc = exc
+                        err_text = f"{type(exc).__name__}:{exc}"
+                        self._log(
+                            f"outbox_terminal_download_retry:{rel}:attempt={dl_attempt}/{max_terminal_attempts}:{err_text}"
+                        )
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "outbox_terminal_download_retry",
+                            {
+                                "session_name": session_name,
+                                "rel_path": rel,
+                                "attempt": dl_attempt,
+                                "max_attempts": max_terminal_attempts,
+                                "error": err_text,
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        if dl_attempt < max_terminal_attempts and terminal_delay_s > 0.0:
+                            self.sleep_fn(terminal_delay_s)
+                if last_dl_exc is not None:
+                    raise DownloadIntegrityError(
+                        _redact_secrets(
+                            f"outbox_terminal_download_failed:{rel}:attempts={max_terminal_attempts}"
+                            f":{type(last_dl_exc).__name__}:{last_dl_exc}",
+                            extra_secrets=self._extra_secrets,
+                        )
+                    ) from last_dl_exc
+
+            actual_sha = sha256_file(local_dest)
+            if actual_sha != vm_sha:
+                local_dest.unlink(missing_ok=True)
+                if fail_on_sha_mismatch:
+                    raise DownloadIntegrityError(
+                        f"outbox_download_sha256_mismatch:{rel}:mac={actual_sha}:vm={vm_sha}"
+                    )
+                self._log(f"outbox_download_sha_mismatch_retry_next_poll:{rel}")
+                continue
+            downloaded_files[rel] = actual_sha
+            newly_downloaded.append(rel)
+        return newly_downloaded
+
+    def _quarantine_unlisted_outbox_files(
+        self,
+        *,
+        session_name: str,
+        remote_files: Sequence[Mapping[str, Any]],
+        downloaded_files: dict[str, str],
+        preserved_rel_paths: frozenset[str] | set[str],
+    ) -> list[str]:
+        """S3: Move running-phase files absent from final VM outbox list into `outbox_quarantine/`."""
+        final_included: set[str] = set()
+        for entry in remote_files:
+            raw_rel = str(entry.get("path") or "").strip()
+            if not raw_rel:
+                continue
+            rel = normalize_outbox_rel_path(raw_rel)
+            included, _ = classify_outbox_path(
+                rel,
+                allowed_prefixes=self.config.allowed_outbox_prefixes,
+            )
+            if included:
+                final_included.add(rel)
+
+        quarantined: list[str] = []
+        quarantine_root = self.config.run_dir / "outbox_quarantine"
+        outbox_root = self.config.outbox_dir.resolve()
+        for rel in sorted(list(downloaded_files.keys())):
+            if rel in final_included or rel in preserved_rel_paths:
+                continue
+            src = (self.config.outbox_dir / rel).resolve()
+            try:
+                src.relative_to(outbox_root)
+            except ValueError:
+                downloaded_files.pop(rel, None)
+                quarantined.append(rel)
+                continue
+            if src.is_file():
+                dst = quarantine_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+            downloaded_files.pop(rel, None)
+            quarantined.append(rel)
+            self._log(f"outbox_terminal_file_quarantined:{rel}")
+
+        if quarantined:
+            append_ledger_event(
+                self.config.run_dir,
+                "outbox_terminal_files_quarantined",
+                {"session_name": session_name, "quarantined_files": quarantined},
+                extra_secrets=self._extra_secrets,
+            )
+        return quarantined
+
+    def _fetch_remote_status(self, session_name: str, remote_status_path: str) -> dict[str, Any]:
+        local_status = self.config.run_dir / "remote_status.json"
+        self.transport.download_file(session_name, remote_status_path, local_status)
+        parsed = json.loads(local_status.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise TransportError("remote_status_not_an_object")
+        return parsed
+
+    def _fetch_and_verify_execution_receipt(
+        self,
+        *,
+        session_name: str,
+        remote_receipt_path: str,
+        expected_shim_sha256: str,
+        expected_env_tree_sha256: str | None = None,
+    ) -> Path:
+        """Download `<remote_root>/work/execution_receipt.json` and verify VM shim/producer/env SHAs (F2/F4/S5)."""
+        local_receipt = self.config.run_dir / "execution_receipt.json"
+        try:
+            self.transport.download_file(session_name, remote_receipt_path, local_receipt)
+            receipt = json.loads(local_receipt.read_text(encoding="utf-8"))
+        except Exception as exc:
+            msg = f"execution_receipt_download_or_parse_failed:{type(exc).__name__}:{exc}"
+            self._emit_alert(
+                code="execution_receipt_verification_failed",
+                message=msg,
+                session_name=session_name,
+            )
+            raise ExecutionReceiptVerificationError(
+                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+            ) from exc
+
+        if not isinstance(receipt, Mapping):
+            msg = "execution_receipt_not_an_object"
+            self._emit_alert(code="execution_receipt_verification_failed", message=msg, session_name=session_name)
+            raise ExecutionReceiptVerificationError(msg)
+
+        vm_shim_sha = str(
+            receipt.get("shim_tree_sha256") or receipt.get("shim_sha256") or ""
+        ).strip().lower().removeprefix("sha256:")
+        want_shim_sha = str(expected_shim_sha256 or "").strip().lower().removeprefix("sha256:")
+        if not vm_shim_sha or vm_shim_sha != want_shim_sha:
+            msg = f"execution_receipt_shim_sha256_mismatch:vm={vm_shim_sha}:frozen={want_shim_sha}"
+            self._emit_alert(
+                code="execution_receipt_verification_failed",
+                message=msg,
+                session_name=session_name,
+                details={"vm_shim_sha256": vm_shim_sha, "frozen_shim_sha256": want_shim_sha},
+            )
+            raise ExecutionReceiptVerificationError(msg)
+
+        # S5: `producer_source_sha` is mandatory fail-closed (never silently pass when omitted).
+        vm_producer_sha = str(receipt.get("producer_source_sha") or "").strip().lower()
+        want_producer_sha = self.config.producer_source_sha.strip().lower()
+        if not vm_producer_sha or vm_producer_sha != want_producer_sha:
+            msg = f"execution_receipt_producer_sha_mismatch:vm={vm_producer_sha}:frozen={want_producer_sha}"
+            self._emit_alert(
+                code="execution_receipt_verification_failed",
+                message=msg,
+                session_name=session_name,
+                details={"vm_producer_source_sha": vm_producer_sha, "frozen_producer_source_sha": want_producer_sha},
+            )
+            raise ExecutionReceiptVerificationError(msg)
+
+        # F4: If VM receipt reports `env_tree_sha256` and run froze one, enforce exact match.
+        vm_env_sha = str(receipt.get("env_tree_sha256") or "").strip().lower().removeprefix("sha256:")
+        if vm_env_sha and expected_env_tree_sha256:
+            want_env_sha = str(expected_env_tree_sha256).strip().lower().removeprefix("sha256:")
+            if vm_env_sha != want_env_sha:
+                msg = f"execution_receipt_env_sha256_mismatch:vm={vm_env_sha}:frozen={want_env_sha}"
+                self._emit_alert(
+                    code="execution_receipt_verification_failed",
+                    message=msg,
+                    session_name=session_name,
+                    details={"vm_env_tree_sha256": vm_env_sha, "frozen_env_tree_sha256": want_env_sha},
+                )
+                raise ExecutionReceiptVerificationError(msg)
+
+        self._log(f"execution_receipt_verified:shim_tree_sha256={vm_shim_sha}")
+        return local_receipt
+
+    def _stop_and_verify_cleanup(
+        self,
+        session_name: str,
+        *,
+        ignore_not_found: bool = False,
+    ) -> tuple[bool, bool, ColabUsageSnapshot | None]:
+        """Mandatory `finally:` teardown honoring Wei 12/16 AQ (F1) and S4 active_assignments verification.
+
+        - Stops ONLY this run's `session_name`.
+        - Fails closed (`SessionCleanupError`) ONLY if THIS run's `session_name` is still alive.
+        - If other unrelated sessions exist on the account (e.g. colab-mining research VMs):
+          emits alert `foreign_session_alive_at_teardown`, sets `sessions_verified_empty=False`,
+          NEVER stops them and NEVER raises (so completed OOF is never discarded).
+        - S4: Also checks `colab usage` `active_assignments == 0`; if `> 0` while `colab sessions`
+          returned empty, emits alert `teardown_active_assignments_nonzero` and sets
+          `sessions_verified_empty=False` (preventing false-positive empty verification).
+        """
+        self.transport.stop_session(session_name, ignore_not_found=ignore_not_found)
+        live_entries = self.transport.list_session_entries()
+        live_sessions = [e.identifier for e in live_entries]
+        if session_name in live_sessions:
+            raise SessionCleanupError(
+                _redact_secrets(
+                    f"colab_session_still_active:{session_name}:active={live_sessions}",
+                    extra_secrets=self._extra_secrets,
+                )
+            )
+        other_sessions = [s for s in live_sessions if s != session_name]
+        post_usage: ColabUsageSnapshot | None = None
+        try:
+            post_usage = self.transport.query_usage()
+        except Exception as exc:
+            self._log(f"teardown_usage_query_skipped:{type(exc).__name__}:{exc}")
+
+        sessions_verified_empty = True
+        if other_sessions:
+            sessions_verified_empty = False
+            self._emit_alert(
+                code="foreign_session_alive_at_teardown",
+                message=f"other_sessions_still_active_at_teardown:own={session_name}:others={other_sessions}",
+                session_name=session_name,
+                details={"own_session": session_name, "other_sessions": other_sessions},
+            )
+            self._log(f"session_stopped_with_other_sessions_alive:{session_name}:others={other_sessions}")
+        elif post_usage is not None and post_usage.active_assignments is not None and post_usage.active_assignments > 0:
+            sessions_verified_empty = False
+            self._emit_alert(
+                code="teardown_active_assignments_nonzero",
+                message=(
+                    f"colab_sessions_empty_but_active_assignments_nonzero:{session_name}"
+                    f":active_assignments={post_usage.active_assignments}"
+                ),
+                session_name=session_name,
+                details={"active_assignments": post_usage.active_assignments},
+            )
+            self._log(
+                f"session_stopped_but_active_assignments_nonzero:{session_name}"
+                f":active_assignments={post_usage.active_assignments}"
+            )
+        else:
+            self._log(f"session_stopped_and_verified_empty:{session_name}")
+        return True, sessions_verified_empty, post_usage
+
+    def _poll_loop(
+        self,
+        *,
+        session_name: str,
+        remote_status_path: str,
+        remote_outbox_dir: str,
+        remote_receipt_path: str,
+        expected_shim_sha256: str,
+        expected_env_tree_sha256: str | None = None,
+        authorized_at: str,
+        cu_meter: DualCuMeter,
+        session_started_mono: float,
+        state: dict[str, Any],
+        resume_plan: OofResumePlan | None,
+    ) -> RunResult:
+        """Poll detached VM every 5 min, sync outbox, emit GCS heartbeat, enforce CU cap, F3 session-lost & 45m idle."""
+        downloaded_files: dict[str, str] = dict(state.get("downloaded_files") or {})
+        excluded_outbox_paths: dict[str, str] = dict(state.get("excluded_outbox_paths") or {})
+        last_completed_tasks: tuple[str, ...] = tuple(state.get("last_completed_tasks") or ())
+        last_progress_mono = self.monotonic_fn()
+        last_alive_mono = self.monotonic_fn()
+        idle_alerted_at_progress = False
+        consecutive_status_errors = 0
+        status_err_threshold = max(1, int(self.config.status_error_session_check_threshold))
+        poll_count = 0
+
+        active_snapshot = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
+        session_started_iso = (
+            str(active_snapshot.get("started_at_iso") or "")
+            or self.now_fn().astimezone(timezone.utc).isoformat()
+        )
+        session_month = (
+            str(active_snapshot.get("session_month") or "")
+            or to_taipei_year_month(session_started_iso)
+        )
+        prior_run_cu = round(float(cu_meter.cumulative_prior_cu), 6)
+        raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+        if active_snapshot.get("prior_month_cu") is not None:
+            prior_month_cu = round(float(active_snapshot["prior_month_cu"]), 6)
+        else:
+            prior_month_cu = round(float(raw_monthly.get(session_month) or 0.0), 6)
+
+        final_status = "failed"
+        final_detail = ""
+        execution_receipt_path: Path | None = None
+        session_stopped = False
+        sessions_verified_empty = False
+        cleanup_exc: Exception | None = None
+        last_cu_check = cu_meter.evaluate(wall_s=max(0.0, self.monotonic_fn() - session_started_mono))
+
+        def _active_session_payload(session_eff_cu: float) -> dict[str, Any]:
+            return {
+                "session_name": session_name,
+                "remote_status_path": remote_status_path,
+                "remote_outbox_dir": remote_outbox_dir,
+                "remote_receipt_path": remote_receipt_path,
+                "authorized_at": authorized_at,
+                "started_at_iso": session_started_iso,
+                "session_month": session_month,
+                "prior_cumulative_cu": prior_run_cu,
+                "prior_month_cu": prior_month_cu,
+                "last_session_effective_cu": round(float(session_eff_cu), 6),
+                "usage_start": (
+                    {
+                        "remaining_cu": cu_meter.usage_start.remaining_cu,
+                        "used_cu": cu_meter.usage_start.used_cu,
+                    }
+                    if cu_meter.usage_start is not None
+                    else None
+                ),
+            }
+
+        def _maybe_emit_idle_alert(now_mono: float) -> None:
+            nonlocal idle_alerted_at_progress
+            idle_s = now_mono - last_progress_mono
+            if idle_s >= self.config.idle_alert_seconds and not idle_alerted_at_progress:
+                idle_alerted_at_progress = True
+                self._emit_alert(
+                    code="runner_idle_45m",
+                    message=f"no_task_progress_for_{round(idle_s, 1)}s",
+                    session_name=session_name,
+                    details={
+                        "idle_seconds": round(idle_s, 1),
+                        "threshold_seconds": self.config.idle_alert_seconds,
+                        "completed_tasks_count": len(last_completed_tasks),
+                    },
+                )
+
+        preserved_resumed: frozenset[str] = (
+            frozenset(resume_plan.staged_rel_paths)
+            if resume_plan is not None
+            else frozenset(str(p) for p in (state.get("resumed_staged_rel_paths") or ()) if str(p))
+        )
+
+        def _check_session_liveness_on_error_streak(*, error_source: str) -> bool:
+            """Return True if VM session vanished and caller must abort poll loop as `session_lost`."""
+            nonlocal final_status, final_detail, last_cu_check, last_alive_mono
+            live_sessions: list[str] | None = None
+            try:
+                live_sessions = self.transport.list_sessions()
+            except Exception as sess_exc:
+                # Mac offline / network down: cannot verify server sessions; wait for recovery.
+                self._log(
+                    f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
+                )
+            if live_sessions is None:
+                return False
+            if session_name not in live_sessions:
+                # F3: VM vanished mid-run! Abort immediately & cap wall-clock at last_alive_mono.
+                alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+                last_cu_check = cu_meter.evaluate(
+                    wall_s=alive_wall_s,
+                    current_usage=current_usage,
+                )
+                final_status = "session_lost"
+                final_detail = (
+                    f"vm_session_lost_mid_poll:{session_name}"
+                    f":source={error_source}:consecutive_errors={consecutive_status_errors}"
+                )
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage="session_lost",
+                        run_key=self.config.run_key,
+                        session_id=session_name,
+                        authorized_at=authorized_at,
+                        cu_used=last_cu_check.total_effective_cu,
+                        detail=final_detail,
+                    )
+                except Exception as hb_exc:
+                    self._log(f"heartbeat_write_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                self._emit_alert(
+                    code="session_lost",
+                    message=final_detail,
+                    session_name=session_name,
+                    details={
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_status_errors,
+                        "alive_wall_s": round(alive_wall_s, 3),
+                        "active_sessions": live_sessions,
+                    },
+                )
+                return True
+            # Confirmed VM is still alive on Colab server.
+            last_alive_mono = self.monotonic_fn()
+            return False
+
+        try:
+            while True:
+                poll_count += 1
+                now_mono = self.monotonic_fn()
+                wall_s = max(0.0, now_mono - session_started_mono)
+
+                # 1. Dual CU check: wall_s/3600*2.73 AND colab usage delta (taking max).
+                current_usage: ColabUsageSnapshot | None = None
+                try:
+                    current_usage = self.transport.query_usage()
+                except Exception as exc:
+                    self._log(f"usage_query_transient_error:{type(exc).__name__}:{exc}")
+
+                last_cu_check = cu_meter.evaluate(wall_s=wall_s, current_usage=current_usage)
+                # F3: Persist cumulative_cu + monthly_cu on EVERY poll so Mac crash never drops booked CU.
+                self._book_session_cu_in_state(
+                    state,
+                    prior_run_cu=prior_run_cu,
+                    prior_month_cu=prior_month_cu,
+                    session_month=session_month,
+                    check_result=last_cu_check,
+                    started_at_iso=session_started_iso,
+                    monotonic_floor=True,
+                )
+                state["active_session"] = _active_session_payload(last_cu_check.session_effective_cu)
+                self._save_state(state)
+                append_ledger_event(
+                    self.config.run_dir,
+                    "poll_cu_check",
+                    {"poll": poll_count, "session_name": session_name, **last_cu_check.to_dict()},
+                    extra_secrets=self._extra_secrets,
+                )
+
+                if last_cu_check.exceeded:
+                    final_status = "stopped_cu_cap"
+                    final_detail = (
+                        f"cu_cap_exceeded:effective={last_cu_check.total_effective_cu}"
+                        f":cap={last_cu_check.stage_cu_cap}:source={last_cu_check.limiting_source}"
+                    )
+                    try:
+                        self.heartbeat_writer.write(
+                            cohort_id=self.config.cohort_id,
+                            stage="stopped_cu_cap",
+                            run_key=self.config.run_key,
+                            session_id=session_name,
+                            authorized_at=authorized_at,
+                            cu_used=last_cu_check.total_effective_cu,
+                            detail=final_detail,
+                        )
+                    except Exception as exc:
+                        self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+                    self._emit_alert(
+                        code="cu_cap_exceeded",
+                        message=final_detail,
+                        session_name=session_name,
+                        details=last_cu_check.to_dict(),
+                    )
+                    break
+
+                # 2. Poll VM status.json; on >= N consecutive failures check `colab sessions` (F3).
+                try:
+                    remote_status = self._fetch_remote_status(session_name, remote_status_path)
+                except Exception as exc:
+                    consecutive_status_errors += 1
+                    self._log(
+                        f"poll_status_transient_error:streak={consecutive_status_errors}:{type(exc).__name__}:{exc}"
+                    )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "poll_transient_error",
+                        {
+                            "poll": poll_count,
+                            "consecutive_errors": consecutive_status_errors,
+                            "error": f"{type(exc).__name__}:{exc}",
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+
+                    if consecutive_status_errors >= status_err_threshold:
+                        if _check_session_liveness_on_error_streak(error_source="status_download"):
+                            break
+
+                    # F3: Never skip 45-min idle check during transient status errors.
+                    _maybe_emit_idle_alert(self.monotonic_fn())
+                    self.sleep_fn(self.config.poll_interval_seconds)
+                    continue
+
+                # Status fetch succeeded -> VM confirmed alive at this instant.
+                last_alive_mono = self.monotonic_fn()
+
+                # 3. Write Mac GCS heartbeat (C4 contract) after confirming VM liveness.
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage=f"{self.config.run_mode}_running",
+                        run_key=self.config.run_key,
+                        session_id=session_name,
+                        authorized_at=authorized_at,
+                        cu_used=last_cu_check.total_effective_cu,
+                        detail=f"poll={poll_count}:downloaded={len(downloaded_files)}",
+                    )
+                except Exception as exc:
+                    self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+
+                remote_state = str(remote_status.get("state") or "running").strip()
+                remote_files = remote_status.get("outbox_files") or []
+                completed_tasks = tuple(sorted(str(t) for t in (remote_status.get("completed_tasks") or [])))
+                is_terminal = remote_state in ("completed", "failed", "killed_max_wall")
+
+                # 4. Incrementally download completed artifacts (filtered by outbox_filter; F3 retry while running).
+                poll_failed_downloads: list[str] = []
+                newly_synced = self._sync_outbox_incremental(
+                    session_name=session_name,
+                    remote_outbox_dir=remote_outbox_dir,
+                    remote_files=remote_files,
+                    downloaded_files=downloaded_files,
+                    excluded_outbox_paths=excluded_outbox_paths,
+                    fail_on_sha_mismatch=is_terminal,
+                    failed_downloads=poll_failed_downloads,
+                )
+
+                # F3: Running-phase download errors count toward `status_error_session_check_threshold`
+                # so a vanished VM still transitions cleanly to `session_lost`, while transient glitches
+                # retry on the next poll without killing the VM.
+                if poll_failed_downloads:
+                    consecutive_status_errors += 1
+                    if consecutive_status_errors >= status_err_threshold:
+                        if _check_session_liveness_on_error_streak(error_source="outbox_download"):
+                            break
+                else:
+                    consecutive_status_errors = 0
+
+                if remote_state == "completed":
+                    # S3: Quarantine any running-phase downloads absent from final VM outbox list
+                    # (preserving complete windows resumed from prior sessions).
+                    self._quarantine_unlisted_outbox_files(
+                        session_name=session_name,
+                        remote_files=remote_files,
+                        downloaded_files=downloaded_files,
+                        preserved_rel_paths=preserved_resumed,
+                    )
+
+                # Track task progress for 45-min idle guard.
+                made_progress = bool(newly_synced) or (completed_tasks != last_completed_tasks)
+                if made_progress:
+                    last_completed_tasks = completed_tasks
+                    last_progress_mono = self.monotonic_fn()
+                    idle_alerted_at_progress = False
+
+                state.update({
+                    "downloaded_files": downloaded_files,
+                    "excluded_outbox_paths": excluded_outbox_paths,
+                    "last_completed_tasks": list(last_completed_tasks),
+                    "active_session": _active_session_payload(last_cu_check.session_effective_cu),
+                })
+                self._book_session_cu_in_state(
+                    state,
+                    prior_run_cu=prior_run_cu,
+                    prior_month_cu=prior_month_cu,
+                    session_month=session_month,
+                    check_result=last_cu_check,
+                    started_at_iso=session_started_iso,
+                    monotonic_floor=True,
+                )
+                self._save_state(state)
+
+                if remote_state == "completed":
+                    # F2/F4/S5: Download & verify VM execution_receipt.json.
+                    execution_receipt_path = self._fetch_and_verify_execution_receipt(
+                        session_name=session_name,
+                        remote_receipt_path=remote_receipt_path,
+                        expected_shim_sha256=expected_shim_sha256,
+                        expected_env_tree_sha256=expected_env_tree_sha256,
+                    )
+                    final_status = "completed"
+                    final_detail = f"completed_files={len(downloaded_files)}"
+                    try:
+                        self.heartbeat_writer.write(
+                            cohort_id=self.config.cohort_id,
+                            stage=f"{self.config.run_mode}_completed",
+                            run_key=self.config.run_key,
+                            session_id=session_name,
+                            authorized_at=authorized_at,
+                            cu_used=last_cu_check.total_effective_cu,
+                            detail=final_detail,
+                        )
+                    except Exception as exc:
+                        self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+                    break
+
+                if remote_state in ("failed", "killed_max_wall"):
+                    final_status = remote_state
+                    final_detail = _redact_secrets(
+                        remote_status.get("error") or f"remote_state={remote_state}:rc={remote_status.get('exit_code')}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    try:
+                        self.heartbeat_writer.write(
+                            cohort_id=self.config.cohort_id,
+                            stage=f"{self.config.run_mode}_{remote_state}",
+                            run_key=self.config.run_key,
+                            session_id=session_name,
+                            authorized_at=authorized_at,
+                            cu_used=last_cu_check.total_effective_cu,
+                            detail=final_detail,
+                        )
+                    except Exception as exc:
+                        self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+                    self._emit_alert(
+                        code=f"remote_{remote_state}",
+                        message=final_detail,
+                        session_name=session_name,
+                        details={"exit_code": remote_status.get("exit_code")},
+                    )
+                    break
+
+                # 5. 45-min idle progress alert (SPEC §4).
+                _maybe_emit_idle_alert(self.monotonic_fn())
+                self.sleep_fn(self.config.poll_interval_seconds)
+        finally:
+            post_usage: ColabUsageSnapshot | None = None
+            try:
+                session_stopped, sessions_verified_empty, post_usage = self._stop_and_verify_cleanup(
+                    session_name,
+                    ignore_not_found=(final_status == "session_lost"),
+                )
+            except Exception as exc:
+                cleanup_exc = exc
+                self._log(f"session_cleanup_error:{type(exc).__name__}:{exc}")
+            # Record sealed cumulative CU & per-month CU, then clear active_session marker.
+            # F3: On `session_lost`, cap wall-clock at `last_alive_mono` so dead-VM time never bills phantom CU.
+            if final_status == "session_lost":
+                final_wall_s = max(0.0, last_alive_mono - session_started_mono)
+            else:
+                final_wall_s = max(0.0, self.monotonic_fn() - session_started_mono)
+            if post_usage is None:
+                try:
+                    post_usage = self.transport.query_usage()
+                except Exception:
+                    pass
+            last_cu_check = cu_meter.evaluate(wall_s=final_wall_s, current_usage=post_usage)
+            self._book_session_cu_in_state(
+                state,
+                prior_run_cu=prior_run_cu,
+                prior_month_cu=prior_month_cu,
+                session_month=session_month,
+                check_result=last_cu_check,
+                started_at_iso=session_started_iso,
+                monotonic_floor=(final_status != "session_lost"),
+            )
+            state["downloaded_files"] = downloaded_files
+            state["excluded_outbox_paths"] = excluded_outbox_paths
+            state["active_session"] = None
+            state["pending_session"] = None
+            self._save_state(state)
+            append_ledger_event(
+                self.config.run_dir,
+                "session_closed",
+                {
+                    "session_name": session_name,
+                    "status": final_status,
+                    "session_stopped": session_stopped,
+                    "sessions_verified_empty": sessions_verified_empty,
+                    "session_month": session_month,
+                    **last_cu_check.to_dict(),
+                },
+                extra_secrets=self._extra_secrets,
+            )
+
+        if cleanup_exc is not None:
+            raise SessionCleanupError(
+                _redact_secrets(
+                    f"cleanup_failed_after_{final_status}:{cleanup_exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+            ) from cleanup_exc
+
+        manifest_path = self._write_vm_sha256_manifest(downloaded_files)
+        return RunResult(
+            status=final_status,
+            run_key=self.config.run_key,
+            cohort_id=self.config.cohort_id,
+            run_mode=self.config.run_mode,
+            session_name=session_name,
+            outbox_dir=self.config.outbox_dir,
+            vm_sha256_manifest_path=manifest_path,
+            downloaded_files=downloaded_files,
+            excluded_outbox_paths=excluded_outbox_paths,
+            cu_summary=last_cu_check.to_dict(),
+            alerts=list(self.alerts),
+            session_stopped=session_stopped,
+            sessions_verified_empty=sessions_verified_empty,
+            resume_plan=resume_plan,
+            execution_receipt_path=execution_receipt_path,
+            detail=final_detail,
+        )
+
+    def run(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        stage_items: Sequence[StageItem],
+        session_name: str,
+        vm_env: Mapping[str, str] | None = None,
+        code_tar_override: CodeTarResult | None = None,
+        shim_tar_override: ShimTarResult | None = None,
+    ) -> RunResult:
+        """Execute a full R33 Colab session with runs_root flock, pre-VM guards, D9×D5 auth, pinned venv + frozen shim, and poll."""
+        with self._acquire_runner_lock(operation="run", session_name=session_name):
+            return self._run_locked(
+                auth_grant=auth_grant,
+                stage_items=stage_items,
+                session_name=session_name,
+                vm_env=vm_env,
+                code_tar_override=code_tar_override,
+                shim_tar_override=shim_tar_override,
+            )
+
+    def _run_locked(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        stage_items: Sequence[StageItem],
+        session_name: str,
+        vm_env: Mapping[str, str] | None = None,
+        code_tar_override: CodeTarResult | None = None,
+        shim_tar_override: ShimTarResult | None = None,
+    ) -> RunResult:
+        # 0. Pre-VM F2 pinned venv validation (fail closed before touching VM if system python configured).
+        resolved_venv_python = self.config.resolved_venv_python
+        resolved_entrypoint = self.config.resolved_vm_entrypoint
+        resolved_probe_cmd = self.config.resolved_env_probe_command
+
+        # 1. Pre-VM D3 zero-credential check.
+        assert_zero_vm_credentials(
+            vm_env=vm_env or {},
+            staged_paths=[item.rel_path for item in stage_items],
+        )
+
+        # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
+        _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
+
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. Build/verify producer-SHA code tar on Mac & check Image.from_id == lock receipt (BEFORE opening VM).
+        code_tar = code_tar_override or build_producer_code_tar(
+            self.config.repo_root,
+            self.config.producer_source_sha,
+            self.config.stage_dir / "code.tar",
+        )
+        lock_image_id = load_lock_receipt_image_id(self.config.lock_receipt_path)
+        if code_tar.modal_app_image_id != lock_image_id:
+            raise ImageIdMismatchError(
+                f"modal_image_id_mismatch:modal_app={code_tar.modal_app_image_id}:lock_receipt={lock_image_id}"
+            )
+
+        # 2b. F2/F4: Independently package frozen shim + env probe & verify tree sha256 BEFORE opening VM.
+        if shim_tar_override is not None:
+            want_shim = self.config.shim_sha256.strip().lower().removeprefix("sha256:")
+            if shim_tar_override.shim_tree_sha256.strip().lower() != want_shim:
+                raise ShimVerificationError(
+                    f"shim_tree_sha256_mismatch:actual={shim_tar_override.shim_tree_sha256}:expected={want_shim}"
+                )
+            if self.config.env_sha256 is not None:
+                want_env = self.config.env_sha256.strip().lower().removeprefix("sha256:")
+                actual_override_env = str(shim_tar_override.env_tree_sha256 or "").strip().lower().removeprefix("sha256:")
+                if not actual_override_env or actual_override_env != want_env:
+                    raise ShimVerificationError(
+                        f"env_tree_sha256_mismatch:actual={actual_override_env}:expected={want_env}"
+                    )
+            shim_tar = shim_tar_override
+        else:
+            shim_src = self.config.shim_source_root or Path(__file__).resolve().parents[1]
+            shim_tar = build_frozen_shim_tar(
+                shim_src,
+                self.config.stage_dir / "shim.tar",
+                expected_shim_sha256=self.config.shim_sha256,
+                expected_env_sha256=self.config.env_sha256,
+            )
+
+        # Optional C1 lock file & S5 stage_list.json pre-VM verification.
+        venv_lock_sha: str | None = None
+        if self.config.venv_lock_path is not None:
+            lock_path = Path(self.config.venv_lock_path)
+            if not lock_path.is_file():
+                raise StagingVerificationError(f"venv_lock_missing:{lock_path}")
+            venv_lock_sha = sha256_file(lock_path)
+            want_lock = self.config.lock_sha256.strip().lower().removeprefix("sha256:")
+            if venv_lock_sha != want_lock:
+                raise StagingVerificationError(
+                    f"venv_lock_sha256_mismatch:actual={venv_lock_sha}:expected={want_lock}"
+                )
+
+        stage_list_sha: str | None = None
+        if self.config.stage_list_path is not None:
+            sl_path = Path(self.config.stage_list_path)
+            if not sl_path.is_file():
+                raise StagingVerificationError(f"stage_list_missing:{sl_path}")
+            stage_list_sha = sha256_file(sl_path)
+
+        # 3. Write or verify immutable `run.json` (F4: freezes lock, code_tar, shim, env_tree, shim_tar, image_id).
+        now_utc = self.now_fn().astimezone(timezone.utc)
+        now_iso = now_utc.isoformat()
+        candidate_record = ImmutableRunRecord(
+            run_key=self.config.run_key,
+            cohort_id=self.config.cohort_id,
+            run_mode=self.config.run_mode,
+            stage=self.config.stage,
+            producer_source_sha=self.config.producer_source_sha,
+            request_sha256=self.config.request_sha256,
+            lock_sha256=self.config.lock_sha256,
+            code_tar_sha256=code_tar.tar_sha256,
+            shim_sha256=shim_tar.shim_tree_sha256,
+            env_tree_sha256=shim_tar.env_tree_sha256,
+            shim_tar_sha256=shim_tar.tar_sha256,
+            image_id=lock_image_id,
+            stage_cu_cap=self.config.stage_cu_cap,
+            max_vm_wall_s=self.config.max_vm_wall_s,
+            idle_alert_seconds=int(self.config.idle_alert_seconds),
+            created_at=now_iso,
+        )
+        persisted_record, _ = write_or_verify_run_json(self.config.run_dir, candidate_record)
+
+        # 4. Validate D5 AuthGrant (persisted grant_id uniqueness + run_key/request_sha256 check).
+        state = self._load_state()
+        used_grants: list[str] = list(state.get("used_grant_ids") or [])
+        if auth_grant.grant_id in used_grants:
+            raise AuthGrantExhaustedError(
+                f"auth_grant_already_used_in_run_state:{auth_grant.grant_id}"
+            )
+        if auth_grant.run_key != self.config.run_key:
+            raise AuthGrantMismatchError(
+                f"auth_grant_run_key_mismatch:grant={auth_grant.run_key}:expected={self.config.run_key}"
+            )
+        if auth_grant.request_sha256.lower() != self.config.request_sha256.lower():
+            raise AuthGrantMismatchError("auth_grant_request_sha256_mismatch")
+        if auth_grant.consumed:
+            raise AuthGrantExhaustedError(
+                f"auth_grant_already_consumed:{auth_grant.grant_id}:one_colab_new_per_grant"
+            )
+
+        # 4a. F3 + S1: Reconcile any unclosed `active_session` or `pending_session` left by a prior Mac crash
+        # BEFORE checking monthly CU budget or opening a new VM.
+        self._recover_stale_sessions_on_run_start(
+            state=state,
+            stage_cu_cap=persisted_record.stage_cu_cap,
+        )
+
+        # 4b. F2 / SPEC §9: Enforce calendar-month total CU cap across ALL stages using Taiwan time of session start.
+        year_month = to_taipei_year_month(now_utc)
+        raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+        current_run_prior_cu = float(state.get("cumulative_cu") or 0.0)
+        current_run_month_cu: float | None = (
+            float(raw_monthly.get(year_month) or 0.0) if raw_monthly else None
+        )
+        try:
+            check_monthly_cu_budget(
+                self.config.runs_root,
+                stage=self.config.stage,
+                stage_cu_cap=persisted_record.stage_cu_cap,
+                year_month=year_month,
+                current_run_key=self.config.run_key,
+                current_run_prior_cu=current_run_prior_cu,
+                current_run_month_cu=current_run_month_cu,
+            )
+        except MonthlyCuBudgetExceededError as exc:
+            self._emit_alert(
+                code="monthly_cu_budget_exceeded",
+                message=str(exc),
+                session_name=session_name,
+                details={"stage": self.config.stage, "year_month": year_month},
+            )
+            raise
+
+        # 5. Compute resume plan (F4: complete windows + recovery evidence for OOF; S6/F2: auto-resolve ONLY from bound request).
+        if self.config.run_mode == "oof":
+            eff_families = self.config.required_families
+            eff_challengers = self.config.required_challengers
+            if (
+                self.config.auto_resolve_models_from_request
+                and eff_families == DEFAULT_REQUIRED_FAMILIES
+                and eff_challengers == DEFAULT_REQUIRED_CHALLENGERS
+            ):
+                eff_families, eff_challengers = resolve_required_oof_models_from_request(bound_request_payload)
+            resume_plan = select_oof_resume_artifacts(
+                self.config.outbox_dir,
+                cohort_id=self.config.cohort_id,
+                prep_prefix=self.config.prep_prefix,
+                required_families=eff_families,
+                required_challengers=eff_challengers,
+                window_ids=self.config.window_ids,
+                require_recovery_evidence=self.config.require_recovery_evidence,
+                allowed_outbox_prefixes=self.config.allowed_outbox_prefixes,
+            )
+        else:
+            resume_plan = select_full_fit_resume_artifacts()
+
+        # Package staged inputs tar (verifying Mac-side SHA-256 of every staged file BEFORE opening VM).
+        inputs_tar = self.config.stage_dir / "staged_inputs.tar"
+        inputs_tar_sha = _package_stage_tar(stage_items, inputs_tar)
+
+        resume_tar: Path | None = None
+        resume_tar_sha: str | None = None
+        if resume_plan.staged_rel_paths:
+            resume_items = [
+                StageItem(
+                    rel_path=rel,
+                    local_path=self.config.outbox_dir / rel,
+                    sha256=sha256_file(self.config.outbox_dir / rel),
+                    category="resume",
+                )
+                for rel in resume_plan.staged_rel_paths
+            ]
+            assert_zero_vm_credentials(vm_env={}, staged_paths=[i.rel_path for i in resume_items])
+            resume_tar = self.config.stage_dir / "resume_artifacts.tar"
+            resume_tar_sha = _package_stage_tar(resume_items, resume_tar)
+
+        remote_root = self.config.remote_root.rstrip("/")
+        remote_status_path = f"{remote_root}/work/status.json"
+        remote_outbox_dir = f"{remote_root}/outbox"
+        remote_receipt_path = f"{remote_root}/work/execution_receipt.json"
+
+        # 6 & 7. D9×D5 session acquisition with readback guard, S1 per-attempt monthly cap, & S1 orphan cleanup.
+        acquired, grant_id, usage_start, session_started_mono = self._acquire_session_with_d9_d5_guard(
+            auth_grant=auth_grant,
+            session_name=session_name,
+            state=state,
+            remote_status_path=remote_status_path,
+            remote_outbox_dir=remote_outbox_dir,
+            remote_receipt_path=remote_receipt_path,
+            stage_cu_cap=persisted_record.stage_cu_cap,
+        )
+        if not acquired:
+            return RunResult(
+                status="l4_unavailable_6h",
+                run_key=self.config.run_key,
+                cohort_id=self.config.cohort_id,
+                run_mode=self.config.run_mode,
+                session_name=None,
+                outbox_dir=self.config.outbox_dir,
+                vm_sha256_manifest_path=None,
+                downloaded_files=dict(state.get("downloaded_files") or {}),
+                excluded_outbox_paths=dict(state.get("excluded_outbox_paths") or {}),
+                cu_summary={
+                    "total_effective_cu": float(state.get("cumulative_cu") or 0.0),
+                    "stage_cu_cap": persisted_record.stage_cu_cap,
+                    "exceeded": False,
+                },
+                alerts=list(self.alerts),
+                session_stopped=False,
+                sessions_verified_empty=True,
+                resume_plan=resume_plan,
+                detail="l4_unavailable_6h",
+            )
+
+        state["resumed_staged_rel_paths"] = list(resume_plan.staged_rel_paths)
+        self._save_state(state)
+
+        cu_meter = DualCuMeter(
+            stage_cu_cap=persisted_record.stage_cu_cap,
+            usage_start=usage_start,
+            cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
+        )
+        append_ledger_event(
+            self.config.run_dir,
+            "session_created",
+            {
+                "session_name": session_name,
+                "grant_id": grant_id,
+                "gpu_type": ALLOWED_GPU_TYPE,
+                "shim_tree_sha256": shim_tar.shim_tree_sha256,
+                "venv_python": resolved_venv_python,
+                "complete_windows_staged": list(resume_plan.complete_windows),
+                "partial_windows_skipped": list(resume_plan.partial_windows_skipped),
+            },
+            extra_secrets=self._extra_secrets,
+        )
+
+        # From this point forward, a Colab VM exists: ANY failure MUST run `colab stop` + verify empty.
+        launched = False
+        try:
+            self.heartbeat_writer.write(
+                cohort_id=self.config.cohort_id,
+                stage="staging",
+                run_key=self.config.run_key,
+                session_id=session_name,
+                authorized_at=auth_grant.authorized_at,
+                cu_used=cu_meter.cumulative_prior_cu,
+            )
+
+            # 8. Upload producer code tar, frozen shim tar, staged inputs, optional lock/stage_list, and resume tar.
+            code_parts = self.transport.upload_chunked(
+                session_name, code_tar.tar_path, "/content", self.config.stage_dir / "chunks_code"
+            )
+            shim_parts = self.transport.upload_chunked(
+                session_name, shim_tar.tar_path, "/content", self.config.stage_dir / "chunks_shim"
+            )
+            inputs_parts = self.transport.upload_chunked(
+                session_name, inputs_tar, "/content", self.config.stage_dir / "chunks_inputs"
+            )
+            resume_parts: list[str] = []
+            if resume_tar is not None:
+                resume_parts = self.transport.upload_chunked(
+                    session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
+                )
+            if self.config.venv_lock_path is not None:
+                self.transport.upload_file(session_name, Path(self.config.venv_lock_path), "/content/modal_lock.txt")
+            if self.config.stage_list_path is not None:
+                self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
+
+            unpack_script = self.config.stage_dir / "prepare_vm.py"
+            unpack_script.write_text(
+                _render_stage_unpack_script(
+                    remote_root=remote_root,
+                    code_tar_sha256=code_tar.tar_sha256,
+                    code_parts=code_parts,
+                    shim_tar_sha256=shim_tar.tar_sha256,
+                    shim_parts=shim_parts,
+                    inputs_tar_sha256=inputs_tar_sha,
+                    inputs_parts=inputs_parts,
+                    resume_tar_sha256=resume_tar_sha,
+                    resume_parts=resume_parts,
+                    venv_lock_sha256=venv_lock_sha,
+                    stage_list_sha256=stage_list_sha,
+                ),
+                encoding="utf-8",
+            )
+            rc, timed_out, out, err = self.transport.exec_script(
+                session_name, unpack_script, timeout=self.transport.cli_timeout_s
+            )
+            sentinel = _parse_last_json_obj(out)
+            if timed_out or rc != 0 or not (sentinel and sentinel.get("ok") is True):
+                detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
+                raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
+
+            # 8b. Optional C1 pinned venv build step (when venv_setup_command is configured).
+            if self.config.venv_setup_command:
+                setup_script = self.config.stage_dir / "setup_venv.py"
+                setup_script.write_text(
+                    "import json, subprocess, sys\n"
+                    f"CMD = {json.dumps(list(self.config.venv_setup_command))}\n"
+                    f"CWD = {json.dumps(remote_root + '/code')}\n"
+                    "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
+                    "if proc.stdout: print(proc.stdout)\n"
+                    "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
+                    "sys.exit(proc.returncode)\n",
+                    encoding="utf-8",
+                )
+                s_rc, s_to, s_out, s_err = self.transport.exec_script(
+                    session_name, setup_script, timeout=self.transport.cli_timeout_s
+                )
+                if s_to or s_rc != 0:
+                    detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
+                    raise PinnedVenvError(f"vm_venv_setup_failed:rc={s_rc}:timed_out={s_to}:{detail}")
+
+            # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
+            probe_script = self.config.stage_dir / "run_probe.py"
+            probe_script.write_text(
+                "import json, os, subprocess, sys\n"
+                f"CMD = {json.dumps(list(resolved_probe_cmd))}\n"
+                f"CWD = {json.dumps(remote_root + '/code')}\n"
+                "if not CMD or not os.path.isabs(CMD[0]) or not os.path.isfile(CMD[0]):\n"
+                "    print(f'pinned_venv_interpreter_missing:{CMD[:1]}', file=sys.stderr)\n"
+                "    sys.exit(127)\n"
+                "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
+                "if proc.stdout: print(proc.stdout)\n"
+                "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
+                "sys.exit(proc.returncode)\n",
+                encoding="utf-8",
+            )
+            p_rc, p_to, p_out, p_err = self.transport.exec_script(
+                session_name, probe_script, timeout=min(300.0, self.transport.cli_timeout_s)
+            )
+            if p_to or p_rc != 0:
+                detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
+                raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
+
+            # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + 30h hard self-kill).
+            launcher_script = self.config.stage_dir / f"launch_{self.config.run_key}.py"
+            launcher_script.write_text(
+                _render_detached_launcher_script(
+                    remote_root=remote_root,
+                    run_key=self.config.run_key,
+                    cohort_id=self.config.cohort_id,
+                    run_mode=self.config.run_mode,
+                    producer_source_sha=self.config.producer_source_sha,
+                    max_vm_wall_s=self.config.max_vm_wall_s,
+                    entrypoint=resolved_entrypoint,
+                ),
+                encoding="utf-8",
+            )
+            l_rc, l_to, l_out, l_err = self.transport.exec_script(
+                session_name, launcher_script, timeout=min(180.0, self.transport.cli_timeout_s)
+            )
+            l_sentinel = _parse_last_json_obj(l_out)
+            if l_to or l_rc != 0 or not (l_sentinel and l_sentinel.get("ok") is True):
+                detail = _redact_secrets(l_err or l_out, extra_secrets=self._extra_secrets)[-800:]
+                raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
+
+            launched = True
+        finally:
+            if not launched:
+                post_usage_pre: ColabUsageSnapshot | None = None
+                try:
+                    _, _, post_usage_pre = self._stop_and_verify_cleanup(session_name)
+                except Exception as cleanup_err:
+                    self._log(f"pre_launch_cleanup_error:{cleanup_err}")
+                    raise
+                finally:
+                    # F3: Book CU consumed during failed staging/probe/launch before clearing active_session.
+                    active_meta = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
+                    pre_started_iso = str(active_meta.get("started_at_iso") or "")
+                    pre_month = str(active_meta.get("session_month") or "") or to_taipei_year_month(
+                        pre_started_iso or self.now_fn()
+                    )
+                    pre_prior_run_cu = float(active_meta.get("prior_cumulative_cu", cu_meter.cumulative_prior_cu))
+                    raw_m = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+                    pre_prior_month_cu = float(active_meta.get("prior_month_cu", raw_m.get(pre_month, 0.0)))
+                    if post_usage_pre is None:
+                        try:
+                            post_usage_pre = self.transport.query_usage()
+                        except Exception:
+                            pass
+                    pre_chk = cu_meter.evaluate(
+                        wall_s=max(0.0, self.monotonic_fn() - session_started_mono),
+                        current_usage=post_usage_pre,
+                    )
+                    self._book_session_cu_in_state(
+                        state,
+                        prior_run_cu=pre_prior_run_cu,
+                        prior_month_cu=pre_prior_month_cu,
+                        session_month=pre_month,
+                        check_result=pre_chk,
+                        started_at_iso=pre_started_iso or None,
+                        monotonic_floor=True,
+                    )
+                    state["active_session"] = None
+                    state["pending_session"] = None
+                    self._save_state(state)
+
+        # 11. Hand off to 5-min poll loop (which owns `finally: colab stop` + `colab sessions` verification).
+        return self._poll_loop(
+            session_name=session_name,
+            remote_status_path=remote_status_path,
+            remote_outbox_dir=remote_outbox_dir,
+            remote_receipt_path=remote_receipt_path,
+            expected_shim_sha256=persisted_record.shim_sha256,
+            expected_env_tree_sha256=persisted_record.env_tree_sha256,
+            authorized_at=auth_grant.authorized_at,
+            cu_meter=cu_meter,
+            session_started_mono=session_started_mono,
+            state=state,
+            resume_plan=resume_plan,
+        )
+
+    def reconnect(
+        self,
+        *,
+        code_tar_sha256: str,
+        image_id: str | None = None,
+        env_tree_sha256: str | None = None,
+        shim_tar_sha256: str | None = None,
+    ) -> RunResult:
+        """Reconnect Mac to an already-running detached Colab session (e.g. after 30-min Mac offline).
+
+        Acquires `<runs_root>/.r33_colab_runner.lock` (F1) before reading state or calling `colab`.
+        Does NOT call `colab new` and does NOT require a new `AuthGrant`. Verifies frozen
+        `run.json` versions (including `env_tree_sha256` / `shim_tar_sha256` when frozen) before
+        resuming the 5-min poll & incremental outbox download loop. If the VM is already gone,
+        reconciles & books the unclosed session's CU (`max(usage_delta, wall_cu)`) before returning
+        `session_lost` (F3).
+        """
+        with self._acquire_runner_lock(operation="reconnect"):
+            return self._reconnect_locked(
+                code_tar_sha256=code_tar_sha256,
+                image_id=image_id,
+                env_tree_sha256=env_tree_sha256,
+                shim_tar_sha256=shim_tar_sha256,
+            )
+
+    def _reconnect_locked(
+        self,
+        *,
+        code_tar_sha256: str,
+        image_id: str | None = None,
+        env_tree_sha256: str | None = None,
+        shim_tar_sha256: str | None = None,
+    ) -> RunResult:
+        resolved_image_id = image_id or load_lock_receipt_image_id(self.config.lock_receipt_path)
+        existing_run_path = self.config.run_dir / "run.json"
+        existing_raw: Mapping[str, Any] = {}
+        if existing_run_path.is_file():
+            try:
+                loaded = json.loads(existing_run_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    existing_raw = loaded
+            except Exception:
+                existing_raw = {}
+
+        resolved_env_sha: str | None = env_tree_sha256 or self.config.env_sha256
+        if resolved_env_sha is None and existing_raw.get("env_tree_sha256") is not None:
+            shim_src = self.config.shim_source_root or Path(__file__).resolve().parents[1]
+            resolved_env_sha = _resolve_env_tree_sha256_for_source_root(shim_src)
+
+        resolved_shim_tar_sha: str | None = shim_tar_sha256
+        if resolved_shim_tar_sha is None and existing_raw.get("shim_tar_sha256") is not None:
+            staged_shim_tar = self.config.stage_dir / "shim.tar"
+            if staged_shim_tar.is_file():
+                resolved_shim_tar_sha = sha256_file(staged_shim_tar)
+
+        candidate_record = ImmutableRunRecord(
+            run_key=self.config.run_key,
+            cohort_id=self.config.cohort_id,
+            run_mode=self.config.run_mode,
+            stage=self.config.stage,
+            producer_source_sha=self.config.producer_source_sha,
+            request_sha256=self.config.request_sha256,
+            lock_sha256=self.config.lock_sha256,
+            code_tar_sha256=code_tar_sha256,
+            shim_sha256=self.config.shim_sha256,
+            env_tree_sha256=resolved_env_sha,
+            shim_tar_sha256=resolved_shim_tar_sha,
+            image_id=resolved_image_id,
+            stage_cu_cap=self.config.stage_cu_cap,
+            max_vm_wall_s=self.config.max_vm_wall_s,
+            idle_alert_seconds=int(self.config.idle_alert_seconds),
+        )
+        persisted_record, created = write_or_verify_run_json(self.config.run_dir, candidate_record)
+        if created:
+            raise RunnerError("reconnect_requires_existing_run_json")
+
+        state = self._load_state()
+        active = state.get("active_session")
+        if not isinstance(active, dict) or not active.get("session_name"):
+            raise RunnerError("reconnect_no_active_session_recorded")
+
+        session_name = str(active["session_name"])
+        live_entries = self.transport.list_session_entries()
+        live_sessions = [e.identifier for e in live_entries]
+        if session_name not in live_sessions:
+            # F3: Session vanished while Mac was down — reconcile & book CU before returning `session_lost`!
+            reconciled_check = self._reconcile_unclosed_session_cu(
+                state=state,
+                session_doc=active,
+                stage_cu_cap=persisted_record.stage_cu_cap,
+                reason="reconnect_session_lost",
+            )
+            state["active_session"] = None
+            state["pending_session"] = None
+            self._save_state(state)
+            if live_sessions:
+                self._emit_alert(
+                    code="foreign_session_alive_at_teardown",
+                    message=f"other_sessions_alive_on_reconnect_session_lost:own={session_name}:others={live_sessions}",
+                    session_name=session_name,
+                    details={"own_session": session_name, "other_sessions": live_sessions},
+                )
+            try:
+                self.heartbeat_writer.write(
+                    cohort_id=self.config.cohort_id,
+                    stage="session_lost",
+                    run_key=self.config.run_key,
+                    session_id=session_name,
+                    authorized_at=str(active.get("authorized_at") or ""),
+                    cu_used=reconciled_check.total_effective_cu,
+                    detail=f"session_not_found_on_reconnect:{session_name}",
+                )
+            except Exception as exc:
+                self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+            return RunResult(
+                status="session_lost",
+                run_key=self.config.run_key,
+                cohort_id=self.config.cohort_id,
+                run_mode=self.config.run_mode,
+                session_name=session_name,
+                outbox_dir=self.config.outbox_dir,
+                vm_sha256_manifest_path=self._write_vm_sha256_manifest(state.get("downloaded_files") or {}),
+                downloaded_files=dict(state.get("downloaded_files") or {}),
+                excluded_outbox_paths=dict(state.get("excluded_outbox_paths") or {}),
+                cu_summary=reconciled_check.to_dict(),
+                alerts=list(self.alerts),
+                session_stopped=True,
+                sessions_verified_empty=len(live_sessions) == 0,
+                detail=f"session_not_found_on_reconnect:{session_name}",
+            )
+
+        started_dt = _parse_iso_utc(active.get("started_at_iso"))
+        elapsed_before_reconnect = 0.0
+        if started_dt is not None:
+            elapsed_before_reconnect = max(
+                0.0,
+                (self.now_fn().astimezone(timezone.utc) - started_dt).total_seconds(),
+            )
+        reconstructed_start_mono = self.monotonic_fn() - elapsed_before_reconnect
+
+        usage_start = self._usage_from_state_dict(active.get("usage_start"))
+        # F3: Use `prior_cumulative_cu` (pre-session baseline) so per-poll persisted CU is NEVER double-counted!
+        base_prior_cu = (
+            float(active["prior_cumulative_cu"])
+            if active.get("prior_cumulative_cu") is not None
+            else float(state.get("cumulative_cu") or 0.0)
+        )
+        cu_meter = DualCuMeter(
+            stage_cu_cap=persisted_record.stage_cu_cap,
+            usage_start=usage_start,
+            cumulative_prior_cu=base_prior_cu,
+        )
+        append_ledger_event(
+            self.config.run_dir,
+            "session_reconnected",
+            {
+                "session_name": session_name,
+                "elapsed_before_reconnect_s": round(elapsed_before_reconnect, 1),
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        remote_root = self.config.remote_root.rstrip("/")
+        remote_receipt_path = str(
+            active.get("remote_receipt_path") or f"{remote_root}/work/execution_receipt.json"
+        )
+        return self._poll_loop(
+            session_name=session_name,
+            remote_status_path=str(active["remote_status_path"]),
+            remote_outbox_dir=str(active["remote_outbox_dir"]),
+            remote_receipt_path=remote_receipt_path,
+            expected_shim_sha256=persisted_record.shim_sha256,
+            expected_env_tree_sha256=persisted_record.env_tree_sha256,
+            authorized_at=str(active.get("authorized_at") or ""),
+            cu_meter=cu_meter,
+            session_started_mono=reconstructed_start_mono,
+            state=state,
+            resume_plan=None,
+        )

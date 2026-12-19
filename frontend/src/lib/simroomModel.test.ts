@@ -138,7 +138,7 @@ test('F2: a quote older than 90 s stays on screen as stale through the real disp
   assert.equal(selectSimQuote(null, null, NOW), null)
 })
 
-test('F7: partial fills keep running checks; a retired S12 preview never drives the ladder; risk-skip and debate labels survive', () => {
+test('F7: partial fills keep running checks; a retired S12 preview never drives the ladder; risk-skip survives without retired debate label', () => {
   const quote = { price: 1005, as_of: new Date(NOW).toISOString() }
   const partial = buildSimRow(item({ execution_status: 'partially_filled', today_fills: { shares: 500, average_price: 1004 } }), quote, NOW)
   assert.notEqual(partial.status, 'filled', 'the remainder is still live')
@@ -155,7 +155,7 @@ test('F7: partial fills keep running checks; a retired S12 preview never drives 
 
   const flagged = buildSimRow(item({ watch_points: ['alpha_risk_overlay:skip=true;reason=x'], debate_status: 'completed', debate_verdict: 'DOWNGRADE' }), quote, NOW)
   assert.equal(flagged.riskSkip, true)
-  assert.equal(flagged.debateLabel, '辯論觀察：保守')
+  assert.ok(!('debateLabel' in flagged))
 })
 
 test('N2: reference gap is measured from the reference price and the 20% limit is symmetric', () => {

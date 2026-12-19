@@ -686,8 +686,7 @@ async function reconcileLegacyP6DisplayMeta(
     const rank = current.percentile_rank == null ? 'n/a' : current.percentile_rank.toFixed(4)
     return {
       ...(meta ?? {}),
-      error_message: `P6 owner ��Market D1 ${current.date ?? 'latest'} zone=${current.zone} rank=${rank}${snapshotDate} w� setup �Y halted 
-��M� look-ahead`,
+      error_message: `P6 owner 已改回 Market D1（${current.date ?? 'latest'} zone=${current.zone} rank=${rank}）；${snapshotDate} 歷史 setup 紀錄仍保留 halted（不重放以避免 look-ahead）`,
       p6_runtime_reconciliation: {
         status: 'owner_repaired_historical_run_not_replayed',
         production_effect: false,

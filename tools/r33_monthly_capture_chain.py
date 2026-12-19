@@ -51,6 +51,7 @@ CAPTURE_YEARS = 3
 CAPTURE_LANES = (
     "daily_price",
     "chip_diversity",
+    "institutional_amount_summary",
     "revenue",
     "fundamental_factor_diversity",
     "training_shareholding",
@@ -1057,6 +1058,7 @@ class MonthlyCaptureChainRunner:
         raw_root = f"{capture_root}/raw"
         price_root = f"{raw_root}/daily_price_full_vintage"
         chip_root = f"{raw_root}/chip_diversity_full_vintage"
+        inst_amount_root = f"{raw_root}/institutional_amount_summary_full_vintage"
         aux_root = f"{raw_root}/training_auxiliary_full_vintage"
         long_root = f"{raw_root}/training_long_full_vintage"
 
@@ -1066,6 +1068,8 @@ class MonthlyCaptureChainRunner:
             close_bytes = self._gcs_download_ro(f"{price_root}/close.parquet")
             mv_bytes = self._gcs_download_ro(f"{price_root}/market_value.parquet")
             foreign_bytes = self._gcs_download_ro(f"{chip_root}/foreign_net.parquet")
+            inst_amount_bytes = self._gcs_download_ro(f"{inst_amount_root}/net_amount.parquet")
+            inst_amount_manifest = json.loads(self._gcs_download_ro(f"{inst_amount_root}/manifest.json").decode("utf-8"))
             aux_manifest = json.loads(self._gcs_download_ro(f"{aux_root}/manifest.json").decode("utf-8"))
             broker_receipt = json.loads(self._gcs_download_ro(f"{long_root}/broker.json").decode("utf-8"))
             holding_receipt = json.loads(self._gcs_download_ro(f"{long_root}/holding.json").decode("utf-8"))
@@ -1084,6 +1088,7 @@ class MonthlyCaptureChainRunner:
         price_start = _parquet_min_date(close_bytes)
         market_value_start = _parquet_min_date(mv_bytes)
         institutional_start = _parquet_min_date(foreign_bytes)
+        institutional_amount_start = _parquet_min_date(inst_amount_bytes)
         broker_start = str(broker_receipt.get("start") or "")[:10]
         holding_start = str(holding_receipt.get("start") or "")[:10]
 
@@ -1112,12 +1117,15 @@ class MonthlyCaptureChainRunner:
             "price": price_start,
             "market_value": market_value_start,
             "institutional": institutional_start,
+            "institutional_amount_summary": institutional_amount_start,
             "broker": broker_start,
             "holding": holding_start,
             "aux_daily": aux_starts,
         }
 
         failures: list[str] = []
+        if inst_amount_manifest.get("schema_version") != "finlab-institutional-amount-summary-single-capture-v1":
+            failures.append(f"institutional_amount_summary_schema_mismatch={inst_amount_manifest.get('schema_version')}")
         if manifest.get("backfill_status") != "ready":
             failures.append(f"backfill_status={manifest.get('backfill_status')}")
         blockers = manifest.get("source_key_blockers") or []
@@ -1135,6 +1143,7 @@ class MonthlyCaptureChainRunner:
             ("price", price_start),
             ("market_value", market_value_start),
             ("institutional", institutional_start),
+            ("institutional_amount_summary", institutional_amount_start),
             ("broker", broker_start),
         ):
             if not start_val or start_val > first_expected_session:

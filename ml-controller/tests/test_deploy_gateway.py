@@ -596,7 +596,7 @@ def test_gateway_jobs_live_in_the_wif_bound_workflow_behind_production_approval(
     assert job['needs'] == 'gateway-plan' and job['if'] == "needs.gateway-plan.outputs.gateway == 'true'"
     assert job['environment'] == 'production' and job['permissions']['id-token'] == 'write'
     assert 'name' not in job, 'the confirmed-point lookup matches the job id'
-    assert 'options: [changed, controller, gateway]' in text
+    assert 'options: [changed, controller, gateway, shioaji]' in text
     # units=gateway deploys only the gateway: the controller plan does not run.
     assert "inputs.units == 'gateway'" in jobs['plan']['if']
 
@@ -639,7 +639,7 @@ def test_gateway_steps_decide_gate_build_deploy_and_verify_in_order():
     assert upload['with'] == {'name': dg.CONFIRMED_ARTIFACT, 'path': '${{ runner.temp }}/gateway-confirmed/sha.txt',
                               'retention-days': 90, 'if-no-files-found': 'error'}
     uploads = [job for job, body in jobs.items() for step in body['steps'] if 'upload-artifact' in str(step.get('uses', ''))]
-    assert uploads == [dg.SYNC_JOB], 'no other job uploads anything'
+    assert uploads == [dg.SYNC_JOB, 'shioaji'], 'only gateway and shioaji upload confirmed-point markers'
     # A missing marker costs one approval later; it must neither fail the run nor roll back a verified deploy.
     assert verify['id'] == 'verify' and 'continue-on-error' not in verify
     assert record['continue-on-error'] is True and upload['continue-on-error'] is True

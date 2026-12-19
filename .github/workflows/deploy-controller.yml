@@ -19,6 +19,8 @@ name: deploy-controller
 # Inert until the repository variable CD_CONTROLLER_ENABLED is 'true'.
 # Jobs gateway-plan / gateway deploy the Cloud Run service stockvision-execution-gateway (tools/deploy_gateway.py)
 # under the same WIF identity and `production` approval; inert until CD_GATEWAY_ENABLED is 'true'.
+# Jobs shioaji-plan / shioaji deploy shioaji-proxy and shioaji-research (tools/deploy_shioaji.py)
+# under the same WIF identity and `production` approval; inert until CD_SHIOAJI_ENABLED is 'true'.
 on:
   push:
     branches: [main]
@@ -30,9 +32,9 @@ on:
         options: [dry-run, deploy, verify, reconcile]
         default: dry-run
       units:
-        description: changed = only what differs from live; controller = the controller even if not; gateway = only the execution gateway, even if not
+        description: changed = only what differs from live; controller = the controller even if not; gateway = only the execution gateway, even if not; shioaji = only shioaji-proxy & shioaji-research, even if not
         type: choice
-        options: [changed, controller, gateway]
+        options: [changed, controller, gateway, shioaji]
         default: changed
       sha:
         description: verify / reconcile only - release commit (default this run's commit)
@@ -48,6 +50,10 @@ on:
         default: ''
       gateway_override:
         description: gateway only - Wei's go (wei-go-YYYYMMDD-<slug>, today) to replace the gateway during TWSE hours or while a broker session is up
+        type: string
+        default: ''
+      shioaji_override:
+        description: shioaji only - Wei's go (wei-go-YYYYMMDD-<slug>, today) to deploy shioaji-proxy or shioaji-research during TWSE hours (08:30-13:31 TW)
         type: string
         default: ''
 
@@ -67,7 +73,7 @@ concurrency:
 
 jobs:
   plan:
-    if: vars.CD_CONTROLLER_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'gateway'))
+    if: vars.CD_CONTROLLER_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'gateway' || inputs.units == 'shioaji'))
     runs-on: ubuntu-latest
     timeout-minutes: 160
     permissions:
@@ -299,7 +305,7 @@ jobs:
   # gateway_override.
   # No production turn: the gateway shares no resource with the controller rollout or the Cloudflare deploy.
   gateway-plan:
-    if: vars.CD_GATEWAY_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'controller'))
+    if: vars.CD_GATEWAY_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'controller' || inputs.units == 'shioaji'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -477,3 +483,218 @@ jobs:
         env:
           PREVIOUS: ${{ steps.decide.outputs.revision }}
         run: python3 tools/deploy_gateway.py rollback --to "$PREVIOUS"
+
+  # shioaji-proxy & shioaji-research (board#661, tools/deploy_shioaji.py). Each service is its own unit:
+  # Dockerfile + COPY sources + cloudbuild.shioaji-<service>.yaml, built by Cloud Build as
+  # stockvision-cloudrun-builder, tagged <commit>, deployed by digest with --no-traffic, verified via
+  # reusable tag URL /health (both Authorization Bearer app token and X-Serverless-Authorization ID token),
+  # then switched to 100% traffic (or rolled back on failure). Secret bindings are reconciled strictly via
+  # --remove-secrets on extras and fail closed on missing/mismatched bindings.
+  # Trading-hours guard blocks BOTH services on weekdays 08:30-13:31 Taiwan time (aligned with
+  # realtime-runtime-min-0-trading-close) unless a dispatch carries shioaji_override.
+  # No production turn: shioaji services share no resource with the controller rollout or Cloudflare deploy.
+  shioaji-plan:
+    if: vars.CD_SHIOAJI_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'controller' || inputs.units == 'gateway'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      proxy: ${{ steps.units.outputs.proxy }}
+      research: ${{ steps.units.outputs.research }}
+      any: ${{ steps.units.outputs.any }}
+      services: ${{ steps.units.outputs.services }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select shioaji services
+        id: units
+        env:
+          CHOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.units == 'shioaji' && 'shioaji' || 'changed' }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/deploy_shioaji.py plan --service all --choice "$CHOICE" | tee -a "$GITHUB_OUTPUT"
+
+  shioaji:
+    name: shioaji (${{ matrix.service }})
+    needs: shioaji-plan
+    if: needs.shioaji-plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    # Above the sum of the step limits (auth 5, proxy-token 5, decide 15, gate 145, build 60, readback 5,
+    # deploy 60, verify-token 5, verify 15, record 5, confirmed 5, board 5, move-board 5, rollback 15 = 350)
+    # plus checkout / setup, so a slow step fails on its own limit and the rollback step still runs.
+    timeout-minutes: 370
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        service: ${{ fromJSON(needs.shioaji-plan.outputs.services || '[]') }}
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      SERVICE: ${{ matrix.service }}
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'deploy' }}
+      CHOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.units == 'shioaji' && 'shioaji' || 'changed' }}
+      # Only a manual dispatch can carry it; tools/deploy_shioaji.py validates it (today's Taiwan date).
+      SHIOAJI_DEPLOY_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.shioaji_override || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Still the main tip
+        id: tip
+        run: |
+          set -e
+          remote="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$remote" = "$GITHUB_SHA" ]; then echo "current=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::main moved to $remote; nothing deployed by this run"; echo "current=false" >> "$GITHUB_OUTPUT"; fi
+      # Stdlib Python and gcloud only from here on: this job holds the OIDC token and installs nothing.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: auth
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://shioaji-${{ matrix.service }}-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        if: steps.tip.outputs.current == 'true'
+      # App-level /health Bearer token from Secret Manager (automatically masked; passed only via env).
+      - uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        id: proxy-token
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        with:
+          secrets: |-
+            proxy_service_token:gen-lang-client-0602998820/stockvision-shioaji-proxy-service-token
+      - name: Decide shioaji
+        id: decide
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 15
+        env:
+          SHIOAJI_ID_TOKEN: ${{ steps.auth.outputs.id_token }}
+          PROXY_SERVICE_TOKEN: ${{ steps.proxy-token.outputs.proxy_service_token }}
+        run: python3 tools/deploy_shioaji.py decide --service "$SERVICE" --choice "$CHOICE" | tee -a "$GITHUB_OUTPUT"
+      - name: Require ci gate on every pushed commit since live
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        timeout-minutes: 145
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.decide.outputs.gate_base }}
+        run: python3 tools/deploy_units.py gate --base "$BASE"
+      - name: Build shioaji
+        id: build
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        timeout-minutes: 60
+        run: python3 tools/deploy_shioaji.py build --service "$SERVICE" --out "$RUNNER_TEMP/shioaji-$SERVICE" | tee -a "$GITHUB_OUTPUT"
+      # A fresh ID token (valid 1 h) for the staged tag URL /health readback after approval, gate wait, and build.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: readback
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://shioaji-${{ matrix.service }}-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      - name: Deploy shioaji
+        id: deploy
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        timeout-minutes: 60
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          REVISION: ${{ steps.decide.outputs.revision }}
+          SHIOAJI_ID_TOKEN: ${{ steps.readback.outputs.id_token }}
+          PROXY_SERVICE_TOKEN: ${{ steps.proxy-token.outputs.proxy_service_token }}
+        run: |
+          set -e
+          [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || { echo "::notice::main moved; not deploying"; echo "skipped=main-moved" >> "$GITHUB_OUTPUT"; exit 0; }
+          python3 tools/deploy_shioaji.py deploy --service "$SERVICE" --image "$IMAGE" --expected-revision "$REVISION" | tee -a "$GITHUB_OUTPUT"
+      # Another fresh ID token for the post-cutover readback.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: verify-token
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://shioaji-${{ matrix.service }}-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      # Its success (with the artifact below) records this commit as the service's confirmed point for later plans
+      # (tools/deploy_shioaji.py SYNC_STEP, ServiceSpec.confirmed_artifact): keep the names.
+      - name: Verify shioaji
+        id: verify
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        timeout-minutes: 15
+        env:
+          SHIOAJI_ID_TOKEN: ${{ steps.verify-token.outputs.id_token }}
+          PROXY_SERVICE_TOKEN: ${{ steps.proxy-token.outputs.proxy_service_token }}
+          DEPLOY: ${{ steps.decide.outputs.deploy }}
+          LIVE: ${{ steps.decide.outputs.live_sha }}
+          DEPLOYED: ${{ steps.deploy.outputs.revision }}
+        run: |
+          set -e
+          case "$DEPLOY" in
+            false) python3 tools/deploy_shioaji.py verify --service "$SERVICE" --expect "$LIVE" ;;
+            true)
+              [ -n "$DEPLOYED" ] || { echo "::error::no shioaji-$SERVICE revision deployed for $GITHUB_SHA"; exit 1; }
+              python3 tools/deploy_shioaji.py verify --service "$SERVICE" --expect "$GITHUB_SHA" --revision "$DEPLOYED" ;;
+            *) echo "::error::no shioaji-$SERVICE decision for $GITHUB_SHA"; exit 1 ;;
+          esac
+      - name: Record shioaji confirmation
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/shioaji-$SERVICE-confirmed"
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/shioaji-$SERVICE-confirmed/sha.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: confirmed
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          name: shioaji-${{ matrix.service }}-confirmed
+          path: ${{ runner.temp }}/shioaji-${{ matrix.service }}-confirmed/sha.txt
+          retention-days: 90
+          if-no-files-found: error
+      # Board (GitHub Projects): after verified deploy, record the live commit and move eligible cards to Live.
+      - id: board
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            board_pat:gen-lang-client-0602998820/stockvision-cd-board-pat
+      - name: Move board cards to Live
+        if: steps.board.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ steps.board.outputs.board_pat }}
+          DEPLOY: ${{ steps.decide.outputs.deploy }}
+          LIVE: ${{ steps.decide.outputs.live_sha }}
+        run: |
+          set -e
+          sha="$LIVE"
+          [ "$DEPLOY" = true ] && sha="$GITHUB_SHA"
+          [ -n "$sha" ] || { echo "no live sha recorded for shioaji-$SERVICE"; exit 0; }
+          python3 ci/board/mark_live.py --unit "shioaji-$SERVICE" --sha "$sha" || echo "::warning::board update failed; cards stay in Ready (SessionStart digest lists them)"
+      - name: Roll back shioaji traffic
+        if: (failure() || cancelled()) && steps.build.outputs.image != '' && steps.decide.outputs.revision != '' && steps.verify.outcome != 'success'
+        timeout-minutes: 15
+        env:
+          PREVIOUS: ${{ steps.decide.outputs.revision }}
+        run: python3 tools/deploy_shioaji.py rollback --service "$SERVICE" --to "$PREVIOUS"

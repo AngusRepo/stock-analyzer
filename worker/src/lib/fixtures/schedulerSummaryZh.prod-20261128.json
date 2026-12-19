@@ -107,9 +107,9 @@
    "summary": "external evidence receipt=ready target=2026-11-27 gdelt=fetch_failed items=1 stock_theme_features=0 d1_queries=14 d1_http_attempts=14 d1_retries=0 write_batches=5"
   },
   {
-   "id": "debate-memory-retention",
+   "id": "twse-holiday-sync",
    "lastStatus": "success",
-   "summary": "deleted=0 rows_read=2"
+   "summary": "holiday_sync=2026:ok+0,2027:ok+0"
   },
   {
    "id": "artifact-reconcile",

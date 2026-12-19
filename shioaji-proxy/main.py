@@ -2606,6 +2606,11 @@ def health(authorization: str | None = Header(default=None)):
         "last_reconnect_at": _last_reconnect_at,
         "last_reconnect_reason": _last_reconnect_reason,
         "tw_time": get_tw_now().isoformat(),
+        # Baked in at build time (shioaji-proxy/Dockerfile); exposed only on authenticated /health.
+        "provenance": {
+            "sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", ""),
+            "schema": "v1",
+        },
     }
 
 

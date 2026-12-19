@@ -60,7 +60,7 @@ export function AudienceRoleStrip() {
         {
           title: '模擬交易室',
           subtitle: 'paper execution',
-          body: '給你自己看的交易工作台：pending buys、debate、quote sanity、T1/T2/Stop 與 execution audit 都要能追。',
+          body: '給你自己看的交易工作台：pending buys、quote sanity、T1/T2/Stop 與 execution audit 都要能追。',
           tone: 'ok' as WorkstationTone,
         },
         {
@@ -91,7 +91,7 @@ export function RecommendationLaneExplainer() {
           <WorkstationPill tone="info">tradable lane</WorkstationPill>
         </div>
         <p className="mt-2 text-xs leading-5 text-[#8a92a6]">
-          可進入 morning setup、T2/debate、pending buys 與盤中 quote sanity，這一區才會影響自動交易。
+          可進入 morning setup、pending buys 與盤中 quote sanity，這一區才會影響自動交易。
         </p>
       </div>
       <div className="bg-[linear-gradient(135deg,#111821,#0b0d12)] p-4">

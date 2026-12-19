@@ -5,13 +5,14 @@ import numpy as np
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/"ml-controller"))
 from services.l4_distribution import digest
 from services.l4_distribution_dataset import build_native_oof_rows,NET_LABEL_SCHEMA
+from services.oof_npz_safe import load_oof_npz
 OUT=ROOT/"audits/l4-design-repair/final-adjudication/corrected-comparison"
 COHORT="l4-population-price-corrected-20260914"
 def read(p):return json.loads(p.read_text(encoding="utf-8-sig"))
 def decode(raw,window,model,expected_sha=None):
  checksum=hashlib.sha256(raw).hexdigest()
  if expected_sha:assert checksum==expected_sha
- loaded=np.load(io.BytesIO(raw),allow_pickle=True);a={k:loaded[k] for k in loaded.files};loaded.close();meta=json.loads(str(a["metadata"].item()))
+ a=load_oof_npz(raw,legacy=True);meta=json.loads(str(a["metadata"].item()))
  assert meta["model_name"]==model and meta["target_semantic_version"]==NET_LABEL_SCHEMA
  assert meta["generation_mode"]=="purged_oof"
  split=meta["split_metadata"]
@@ -35,7 +36,7 @@ def main():
    with zipfile.ZipFile(path) as z:
     for name in z.namelist():
      if "/oof/" not in name or not name.endswith(".npz"):continue
-     raw=z.read(name);model=json.loads(str(np.load(io.BytesIO(raw),allow_pickle=True)["metadata"].item()))["model_name"]
+     raw=z.read(name);model=json.loads(str(load_oof_npz(raw,legacy=True)["metadata"].item()))["model_name"]
      rows,meta,checksum=decode(raw,window,model);predictions.extend(rows)
      inventory.append({"fold":fold,"model":model,"path":str(path.relative_to(ROOT))+":"+name,"sha256":checksum,"retrained":True,"rows":len(rows)})
   for model in ["DLinear","PatchTST","iTransformer"]:

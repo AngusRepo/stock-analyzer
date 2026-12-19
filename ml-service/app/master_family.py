@@ -1274,13 +1274,9 @@ def build_serving_window_from_rows(
 
 
 def _load_prep_shard_safe(raw: bytes) -> dict[str, np.ndarray]:
-    """Load a prep `.npz` shard without unrestricted pickle (C13-A `oof_npz_safe` when present, else `allow_pickle=False`)."""
-    try:
-        from .oof_npz_safe import load_oof_npz
-    except ImportError:
-        with np.load(io.BytesIO(raw), allow_pickle=False) as shard:
-            return {k: shard[k] for k in shard.files}
-    return load_oof_npz(raw, legacy=True)
+    """Load only `dates`, `symbols`, `X` from a prep `.npz` shard via C13-A `oof_npz_safe`."""
+    from .oof_npz_safe import load_oof_npz
+    return load_oof_npz(raw, legacy=True, keys=("dates", "symbols", "X"))
 
 
 def read_serving_feature_history(

@@ -903,9 +903,14 @@ def test_prepare_risk_nested_add_cli_chain_and_guardrails(tmp_path, monkeypatch)
 def test_new_grant_proves_the_live_owner_when_the_release_removes_a_pipeline_member(tmp_path, monkeypatch):
     """train-20261219-ng: #724 deletes pipeline members; the live owner keeps their live bytes."""
     release = Release(tmp_path, monkeypatch).at('S')
+    sandbox = release.repo / 'ml-controller/services/native_paper_sandbox.py'
+    released = sandbox.read_bytes().replace(b", 'm3.py'", b'')
+    assert released != sandbox.read_bytes()
+    sandbox.write_bytes(released)  # the release drops m3 from its own pipeline tuple, as #724 does
     (release.repo / 'ml-controller/services/m3.py').unlink()
     git(release.repo, 'commit', '-qam', 'release removes m3')
     del release.parts['pipeline']['m3.py']
+    release.parts['private_host'] = sha(released)
     release.owner = 'native-paper-v1:' + digest(release.parts)
     release.at('S')
     receipt = release.run()

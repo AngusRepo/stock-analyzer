@@ -523,14 +523,14 @@ def test_v2_manifest_reuses_verified_parent_artifacts():
         buffer = io.BytesIO()
         np.savez_compressed(
             buffer,
-            metadata=np.asarray(json.dumps(metadata), dtype=object),
+            metadata=np.asarray(json.dumps(metadata), dtype=str),
             raw_scores=np.asarray([0.2]),
             rank_scores=np.asarray([0.7]),
             targets=np.asarray([0.03]),
-            dates=np.asarray(["2026-06-26"]),
-            symbols=np.asarray(["2330"]),
-            markets=np.asarray(["LISTED"]),
-            label_known_dates=np.asarray(["2026-07-03"]),
+            dates=np.asarray(["2026-06-26"], dtype=str),
+            symbols=np.asarray(["2330"], dtype=str),
+            markets=np.asarray(["LISTED"], dtype=str),
+            label_known_dates=np.asarray(["2026-07-03"], dtype=str),
         )
         payload = buffer.getvalue()
         artifact_path = f"oof/{model_name}.npz"

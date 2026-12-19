@@ -158,6 +158,7 @@ export async function processActive8AfterDatasetSnapshot(
   const claim = await claimSchedulerExecutionTicket(opsDb, { ticketId, runId })
   if (!claim.shouldExecute) return
 
+  let reusedRootTicketId: string | null = null
   try {
     await requireReadyBacktestSnapshot(env, businessDate, snapshotId)
     const { runActive8OofLifecycle } = await import('./controllerResearchWorkflows')
@@ -166,11 +167,12 @@ export async function processActive8AfterDatasetSnapshot(
       schedulerRunId: runId,
     })
     const status = classifySchedulerRunSummary(summary)
-    await updateSchedulerExecutionTicket(opsDb, {
+    const reusedVerifiedDailyClosure = status === 'success' && summary.includes('evidence=reused_verified_daily_closure')
+    const settledChild = await updateSchedulerExecutionTicket(opsDb, {
       ticketId,
       runId,
       status: schedulerTicketStatusForRunLog(status),
-      authority: 'durable_queue',
+      authority: reusedVerifiedDailyClosure ? 'logical_child' : 'durable_queue',
       summary,
     })
     await logSchedulerResult(env.KV, 'active8-oof-daily', {
@@ -180,6 +182,9 @@ export async function processActive8AfterDatasetSnapshot(
       run_id: runId,
       run_date: businessDate,
     }, env)
+    if (reusedVerifiedDailyClosure) {
+      reusedRootTicketId = settledChild.root_ticket_id ?? null
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     await updateSchedulerExecutionTicket(opsDb, {
@@ -191,6 +196,26 @@ export async function processActive8AfterDatasetSnapshot(
       error: message,
     })
     throw error
+  }
+  if (reusedRootTicketId !== null) {
+    const root = await loadLatestSchedulerRootTicket(opsDb, {
+      schedulerJobId: 'evening-chain', businessDate,
+    })
+    if (!root || root.ticket_id === reusedRootTicketId) {
+      const { closeEveningChainRootIfComplete } = await import('./eveningChainRootClosure')
+      const closure = await closeEveningChainRootIfComplete(opsDb, { businessDate })
+      if (closure.status === 'closed_success' || closure.status === 'closed_error') {
+        await logSchedulerResult(env.KV, 'evening-chain', {
+          status: closure.status === 'closed_success' ? 'success' : 'error',
+          summary: closure.summary,
+          error: closure.blockers.length ? closure.blockers.join(',') : undefined,
+          duration_ms: 0,
+          run_id: closure.canonical_run_id ?? runId,
+          run_date: businessDate,
+          strict: true,
+        }, env)
+      }
+    }
   }
 }
 

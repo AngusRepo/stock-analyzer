@@ -29,10 +29,10 @@ def validate_full_history(*, signal_dates, label_known_dates, cutoff):
         raise ValueError("deployment_refit_future_or_invalid_label")
     return {
         "method": "full_known_history_refit_after_validation",
-        "rows": len(signals),
-        "train_range": [min(signals), max(signals)],
-        "label_known_date_max": max(known),
-        "knowledge_cutoff_date": cutoff,
+        "rows": int(len(signals)),
+        "train_range": [str(min(signals)), str(max(signals))],
+        "label_known_date_max": str(max(known)),
+        "knowledge_cutoff_date": str(cutoff),
         "validation_models_are_not_served": True,
     }
 

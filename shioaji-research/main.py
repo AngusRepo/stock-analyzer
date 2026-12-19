@@ -565,6 +565,11 @@ def health(authorization: str | None = Header(default=None)):
         "reconnect_cooldown_seconds": _effective_reconnect_cooldown(),
         "logout_failures": _logout_failures,
         "last_logout_failure": _last_logout_failure,
+        # Baked in at build time (shioaji-research/Dockerfile); exposed only on authenticated /health.
+        "provenance": {
+            "sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", ""),
+            "schema": "v1",
+        },
     }
 
 

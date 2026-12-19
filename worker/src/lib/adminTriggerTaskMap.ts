@@ -10,6 +10,7 @@ export interface SchedulerCallbackContext {
   policyReason?: string
   oofProducer?: 'modal' | 'colab'
   fullFitProducer?: 'modal' | 'colab'
+  isManualTrigger?: boolean
 }
 
 export interface TriggerDeps {

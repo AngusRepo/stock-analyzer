@@ -31,10 +31,10 @@ export function materializeScreenerCoreSeeds(candidates: CoreSeedCandidate[], co
       const chipMeta = context.chipMetadata.get(c.symbol)
       const taxPoint = context.taxonomyPoints.get(c.symbol)
       const tagParts: string[] = []
-      if (flag?.highFreq) tagParts.push(`?? 擃 (20d ?仿 ${flag.freq20d} 甈?`)
-      if (flag?.newMoney) tagParts.push('?? ?啗???(30d 擐?)')
+      if (flag?.highFreq) tagParts.push(`📌 高頻 (20d 入選 ${flag.freq20d} 次)`)
+      if (flag?.newMoney) tagParts.push('🆕 新資金 (30d 首見)')
       if (sectorB && sectorB.bonus > 0 && sectorB.avgCorr !== null) {
-        tagParts.push(`?? ?黎??? (corr=${sectorB.avgCorr.toFixed(2)}, +${sectorB.bonus})`)
+        tagParts.push(`🔗 族群連動 (corr=${sectorB.avgCorr.toFixed(2)}, +${sectorB.bonus})`)
       }
       for (const tag of c.strategy_tags ?? []) tagParts.push(tag)
       const seed = buildScreenerSeedRow({

@@ -234,6 +234,35 @@ def test_health_hardening_anonymous_skips_usage_and_authenticated_returns_full(
     assert no_tok_resp.json() == {"status": "disconnected", "service": "shioaji-research", "connected": False}
 
 
+def test_health_provenance_exposed_only_when_authenticated(monkeypatch: pytest.MonkeyPatch) -> None:
+    sha = "b" * 40
+    research = _load_research(
+        monkeypatch,
+        "shioaji_research_health_prov",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN="unit-research-token",
+        STOCKVISION_SOURCE_SHA=sha,
+    )
+    research.connected = True
+    monkeypatch.setattr(research, "_usage_status", lambda **_k: {"connections": 1})
+
+    anon = _asgi_request(research.app, "GET", "/health")
+    assert anon.status_code == 200
+    assert "provenance" not in anon.json()
+    assert sha not in anon.text
+
+    authed = _asgi_request(research.app, "GET", "/health", headers={"Authorization": "Bearer unit-research-token"})
+    assert authed.status_code == 200
+    assert authed.json()["provenance"] == {"sourceSha": sha, "schema": "v1"}
+
+    monkeypatch.delenv("STOCKVISION_SOURCE_SHA", raising=False)
+    authed_empty = _asgi_request(
+        research.app, "GET", "/health", headers={"Authorization": "Bearer unit-research-token"}
+    )
+    assert authed_empty.status_code == 200
+    assert authed_empty.json()["provenance"] == {"sourceSha": "", "schema": "v1"}
+
+
 def test_structural_router_auth_guard_covers_every_route_except_health(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

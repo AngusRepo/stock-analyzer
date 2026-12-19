@@ -115,7 +115,7 @@ export function DailyRecommendationPanelV2() {
             <div>
               <p className="text-xs font-semibold text-ok">上市櫃交易流</p>
               <p className="text-xs text-muted-foreground">
-                會進 morning setup / debate / pending buys，自動交易只看這一區。
+                會進 morning setup / pending buys，自動交易只看這一區。
               </p>
             </div>
             <Badge variant="outline" className="border-ok/30 text-xs text-ok">

@@ -7,9 +7,31 @@ import type { Bindings } from '../types'
  * repair receipt: it only decides whether another dispatch can change the outcome.
  */
 export const active8DailyClosureFenceKey = (day: string) => `active8:oof:daily:closure-unverified:${day}`
+export const active8DailyClosureVerifiedKey = (day: string) => `active8:oof:daily:closure-verified:${day}`
 const SCHEMA = 'active8-daily-closure-unverified-v1'
+const VERIFIED_SCHEMA = 'active8-daily-closure-verified-v1'
 const TTL_SECONDS = 14 * 86400
 const REASON_CHARS = 300
+
+export type Active8DailyForwardReceipt = {
+  status: string
+  latest_observed_signal_date: string | null
+  latest_mature_evaluation_date: string | null
+  latest_training_eligible_date: string | null
+}
+
+export type Active8DailyVerifiedClosureReceipt = {
+  schema_version: typeof VERIFIED_SCHEMA
+  business_date: string
+  closure_inputs: string | null
+  receipt: Record<string, unknown>
+  forward_data: Active8DailyForwardReceipt
+  run_id: string | null
+  attempt_id: string | null
+  ticket_id: string | null
+  scheduler_run_id: string | null
+  recorded_at: string
+}
 
 type ClosureFence = {
   schema_version: typeof SCHEMA
@@ -89,4 +111,75 @@ export async function assertActive8DailyClosureRedispatchable(env: Bindings, day
   if (verification.status !== 'failed' || verification.reason.slice(0, REASON_CHARS) !== fence.reason) return
   throw new Error(`active8_daily_blocked:new_l4_daily_closure_unverified:${day}:${verification.reason}`
     + `:recorded_run=${fence.run_id ?? 'unknown'}:awaiting=closure_input_change`)
+}
+
+/**
+ * Records a verified daily native L4 closure receipt after callback verification and allocator readiness
+ * succeed with `forward_learning_data.status === 'refreshed'`. Later same-day triggers (snapshot-ready
+ * logical child, watchdog retries) re-verify this receipt against Paper D1 without dispatching Cloud Run.
+ */
+export async function recordActive8DailyClosureVerified(
+  env: Bindings,
+  day: string,
+  input: {
+    receipt: Record<string, unknown>
+    forwardData: Active8DailyForwardReceipt
+    runId?: string
+    attemptId?: string
+    ticketId?: string
+    schedulerRunId?: string
+  },
+): Promise<void> {
+  const record: Active8DailyVerifiedClosureReceipt = {
+    schema_version: VERIFIED_SCHEMA,
+    business_date: day,
+    closure_inputs: await closureInputs(env),
+    receipt: input.receipt,
+    forward_data: input.forwardData,
+    run_id: input.runId ?? null,
+    attempt_id: input.attemptId ?? null,
+    ticket_id: input.ticketId ?? null,
+    scheduler_run_id: input.schedulerRunId ?? null,
+    recorded_at: new Date().toISOString(),
+  }
+  await env.KV.put(active8DailyClosureVerifiedKey(day), JSON.stringify(record), { expirationTtl: TTL_SECONDS })
+}
+
+/**
+ * Checks whether a daily native L4 closure receipt for `day` is already recorded and still verifies
+ * against live Paper D1 (no Cloud Run call). Fail-open on any KV read error, malformed record,
+ * non-refreshed forward state, or failed/transient re-verification so a changed head plan or D1
+ * hiccup always falls through to normal dispatch.
+ */
+export async function readReusableActive8DailyClosure(
+  env: Bindings,
+  day: string,
+): Promise<Active8DailyVerifiedClosureReceipt | null> {
+  let record: Active8DailyVerifiedClosureReceipt | null
+  try {
+    record = await env.KV.get(active8DailyClosureVerifiedKey(day), 'json') as Active8DailyVerifiedClosureReceipt | null
+  } catch (error) {
+    console.warn(`[active8-daily] verified closure receipt read failed for ${day}; dispatch proceeds:`, error)
+    return null
+  }
+  if (record == null) return null
+  if (
+    record.schema_version !== VERIFIED_SCHEMA
+    || record.business_date !== day
+    || !record.receipt || typeof record.receipt !== 'object' || Array.isArray(record.receipt)
+    || !record.forward_data || typeof record.forward_data !== 'object'
+    || record.forward_data.status !== 'refreshed'
+  ) {
+    console.warn(`[active8-daily] verified closure receipt unreadable for ${day}; dispatch proceeds`)
+    return null
+  }
+  try {
+    const { verifyL4DailyClosureWithRetry } = await import('./l4DistributionClosure')
+    const verification = await verifyL4DailyClosureWithRetry(env, record.receipt, day)
+    if (verification.status !== 'verified') return null
+    return record
+  } catch (error) {
+    console.warn(`[active8-daily] verified closure re-verification threw for ${day}; dispatch proceeds:`, error)
+    return null
+  }
 }

@@ -161,9 +161,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     const round = Number(stage.split(':')[1])
     if (stage.startsWith('debate:')) {
       if (dailyPlanOwner(env)) {
-        const summary = await deps.reconcilePendingBuyDebates(env,date).catch((error) =>
-          `debate_observation_failed=${error instanceof Error ? error.message : String(error)}`)
-        return {next:null,receipt:{...input,advisory_debate:summary}}
+        return {next:null,receipt:{...input,advisory_debate:'retired'}}
       }
       const summary = await deps.reconcilePendingBuyDebates(env,date)
       const state = await deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})
@@ -184,7 +182,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       await guard()
       if(input.entry_decision==='no_new_entries')
         return {next:null,receipt:{...input,ready:true,pending_status:'empty',plan_id:null,symbols:[]}}
-      return {next:'debate:0',receipt:await deps.finalizeSinglePlan(env,date,input)}
+      return {next:null,receipt:await deps.finalizeSinglePlan(env,date,input)}
     }
     const cfg = await deps.getTradingConfig(env.KV)
     let state = await deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})

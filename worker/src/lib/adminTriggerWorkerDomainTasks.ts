@@ -28,8 +28,6 @@ const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
   '30 4 * * 1-5': 'rescore-1230',
 }
 const RESCORE_CRONS = new Set(Object.keys(RESCORE_SLOT_TASK_BY_CRON))
-// debate-memory-retention is not here: a bounded indexed delete on paper needs no lease (it was skipped
-// behind audit-json 11 of 14 nights).
 const D1_HEAVY_MAINTENANCE_TASKS = new Set([
   'audit-json-retention', 'retention-archive-only', 'retention-hot-window-drain', 'artifact-reconcile',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration',
@@ -1003,18 +1001,9 @@ export function buildAdminWorkerDomainTaskMap(
       await ensurePremarketEventChain(c.env,twToday())
       return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
     }),
-    'debate-memory-retention': async () => {
-      const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
+    'twse-holiday-sync': async () => {
       const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
-      // The daily holiday:* KV sync rides this run: bounded, never throws, never fails the retention.
-      const holidaySync = runTwseHolidaySyncBounded(c.env)
-      try {
-        const retention = await deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
-        return `${retention} ${await holidaySync}`
-      } catch (error) {
-        console.warn(`[debate-memory-retention] ${await holidaySync}`)
-        throw error
-      }
+      return runTwseHolidaySyncBounded(c.env)
     },
     'audit-json-retention': async () => {
       const {

@@ -1,5 +1,5 @@
 import { completedPendingBuys, currentDisplayPrice } from '@/lib/pendingBuyDisplay'
-import { visiblePendingBuys, debateObservationLabel, positionL4View } from '@/lib/paperDecisionUi'
+import { visiblePendingBuys, positionL4View } from '@/lib/paperDecisionUi'
 /**
  * 模擬交易室 — Auto Trade Bot 專頁
  *
@@ -371,7 +371,6 @@ type PaperDisplayQuotesQuery = ReturnType<typeof usePaperDisplayQuotes>
 
 const RUN_STATE_VIEW: Record<string, { tone: 'ok' | 'warn' | 'fail' | 'na'; label: string }> = {
   ready_to_execute: { tone: 'ok', label: '待執行' },
-  debate_pending: { tone: 'na', label: '辯論觀察中' },
   filled: { tone: 'ok', label: '已成交' },
   skipped: { tone: 'na', label: '已跳過' },
   expired: { tone: 'na', label: '已過期' },
@@ -468,7 +467,7 @@ function SignalTable({ onSelectSymbol, quotesQuery }: { onSelectSymbol?: (s: str
   })
   const clock = useTwClock()
   const [manualView, setManualView] = useState<SimroomView | null>(null)
-  // 辯論只是觀察：待買清單不依 debate 狀態或結論過濾。
+  // 待買清單直接顯示執行池候選，不另行過濾。
   const allPendingBuys = visiblePendingBuys(pbData)
   const buys = allPendingBuys
   const completed = completedPendingBuys(pbData)
@@ -956,7 +955,7 @@ function TrajectorySection() {
     retry: 1,
   })
   if (pending.isLoading || positions.isLoading || (symbols.length > 0 && flow.isLoading)) return <BotSection title="持倉／待買強弱軌跡" kicker="讀取中" />
-  if (symbols.length === 0) return <BotSection title="持倉／待買強弱軌跡" kicker="目前沒有持倉，也沒有辯論通過的待買股，沒有軌跡可畫" />
+  if (symbols.length === 0) return <BotSection title="持倉／待買強弱軌跡" kicker="目前沒有持倉，也沒有待買股，沒有軌跡可畫" />
   if (flow.data && (flow.data.stock_series ?? []).length === 0) {
     return <BotSection title="持倉／待買強弱軌跡" kicker={`${symbols.join('、')} 近 10 個交易日沒有軌跡資料`} />
   }
@@ -1636,7 +1635,7 @@ export default function BotDashboard() {
               <WorkstationCatCard
                 src="/stockvision-cats/03_ai_signal_skewer_stall.png"
                 title="AI 串燒別亂買"
-                caption="L4 產生待買清單，盤中依進場條件、風控與報價執行；辯論僅供觀察。"
+                caption="L4 產生待買清單，盤中依進場條件、風控與報價執行。"
                 tone="info"
               />
             </div>

@@ -365,6 +365,34 @@
           "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.dailyPnlLossLimitPct",
           "optuna": false,
           "note": "P8 single-day percentage loss halt threshold (-3% vs prior day NAV). Single owner of single-day loss control together with portfolio.dailyPnlLossLimit in worker/src/lib/riskChecks/p8DailyPnl.ts (supersedes retired T1.4 checkDailyDrawdown per Wei 2026-12-11 AQ, board#620 / #227). Threshold unchanged; not in any Optuna search space."
+        },
+        "portfolio.storedRiskV2.memberRules": {
+          "owner": "trading:risk_config",
+          "type": "object<vix|twii_vol20|twii_bias|foreign_consecutive_sell|foreign_net_5d|adl_trend|bull_alignment_pct, MemberRule>",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/activate_l4_policy.py prepare-risk-nested-add (l4-policy-risk-nested-add-v1, add-only)",
+          "note": "board#750 / #732 D3 Phase 1 (Wei 12/16 AQ-6, AQ-8; 12/17 #736, 12/17 two-step rollout AQ): sole owner of the 7 stored_risk_v2 member severity curves (bands with transform none|abs and Phase 1 interp='step', severity/otherwise in [0,1]; category map for adl_trend where unlisted values are missing). Train N (#713) writes only with no reader on the old Worker (which preserves the field untouched while keeping foreignNet5dTrigger='net_sell'); becomes KV-owned with no program default (missing -> configUnavailable, invalid -> runtime blocker) once PR #706 (Train N+1) lands, followed by foreignNet5dTrigger removal via l4-policy-risk-retired-remove-v1 and a tightening card. margin_ratio remains owned by storedRiskV2.marginRatioPct. Not in any Optuna search space; parameter scans follow #632."
+        },
+        "portfolio.regimeFamilyLevels": {
+          "owner": "trading:risk_config",
+          "type": "object{bear,volatile,volatileConstructive,sideways,bull: RiskLevel}",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/activate_l4_policy.py prepare-risk-nested-add (l4-policy-risk-nested-add-v1, add-only)",
+          "note": "board#750 / #732 D3 Phase 1 (Wei 12/16 AQ-6, AQ-8; 12/17 #736, 12/17 two-step rollout AQ): sole owner of the HMM regime family to canonical market risk level mapping (bear, volatile, volatileConstructive, sideways, bull -> green|yellow|orange|red|black), replacing hardcoded marketRiskRuntime.ts literals. Train N (#713) writes only with no reader on the old Worker (which preserves the field untouched); becomes KV-owned with no program default (missing -> configUnavailable, invalid -> runtime blocker) once PR #706 (Train N+1) lands. Not in any Optuna search space; parameter scans follow #632."
+        },
+        "portfolio.constructiveVolatile": {
+          "owner": "trading:risk_config",
+          "type": "object{minBullAlignmentPct: number, minAdvanceRatio: number, maxVol10dShockMultiple: number}",
+          "range": "minBullAlignmentPct [0, 100]; minAdvanceRatio [0, 1]; maxVol10dShockMultiple > 0",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/activate_l4_policy.py prepare-risk-nested-add (l4-policy-risk-nested-add-v1, add-only)",
+          "note": "board#750 / #732 D3 Phase 1 (Wei 12/16 AQ-6, AQ-8; 12/17 #736, 12/17 two-step rollout AQ): sole owner of the constructive-volatile relief thresholds in marketRiskRuntime.ts (minBullAlignmentPct, minAdvanceRatio, maxVol10dShockMultiple). Train N (#713) writes only with no reader on the old Worker (which preserves the field untouched); becomes KV-owned with no program default (missing -> configUnavailable, invalid -> runtime blocker) once PR #706 (Train N+1) lands. REGIME_CONFIRMATION_LOOKBACK_SESSIONS=10 stays in code pending AQ-4. Not in any Optuna search space; parameter scans follow #632."
         }
       }
     }

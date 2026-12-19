@@ -860,6 +860,14 @@ if str(mw_day).upper() not in ("6", exp_day.upper()):
 if int(maint.get("hour") if maint.get("hour") is not None else -1) != int(exp_hour):
     errors.append(f"maintenanceWindow.hour={maint.get('hour')!r} != {exp_hour}")
 
+def api_date(raw):
+    """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
+    parts = str(raw or "").strip().split("-")
+    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+        raise ValueError(f"bad API date {raw!r}")
+    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+
+
 # F3: Deny maintenance period MUST cover active/next upcoming first Saturday 04:00-05:00 UTC!
 ref_raw = os.environ.get("DENY_REF_DATE", "").strip()
 if ref_raw:
@@ -881,8 +889,8 @@ maint_slot_end = dt.datetime(target_sat.year, target_sat.month, target_sat.day, 
 deny_covered = False
 for p in denies:
     try:
-        sd = dt.date.fromisoformat(str(p.get("startDate") or ""))
-        ed = dt.date.fromisoformat(str(p.get("endDate") or ""))
+        sd = api_date(p.get("startDate"))
+        ed = api_date(p.get("endDate"))
         t_raw = str(p.get("time") or "00:00:00")
         t_parts = [int(x) for x in t_raw.split(":")[:3]]
         while len(t_parts) < 3:
@@ -980,6 +988,14 @@ import json
 import os
 import sys
 
+def api_date(raw):
+    """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
+    parts = str(raw or "").strip().split("-")
+    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+        raise ValueError(f"bad API date {raw!r}")
+    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+
+
 new_start = dt.date.fromisoformat(sys.argv[1])
 new_end = dt.date.fromisoformat(sys.argv[2])
 ref_raw = os.environ.get("DENY_REF_DATE", "").strip()
@@ -989,10 +1005,12 @@ data = json.loads(os.environ.get("CUR_DENY_JSON") or "{}")
 periods = (data.get("settings") or {}).get("denyMaintenancePeriods") or []
 for p in periods:
     try:
-        sd = dt.date.fromisoformat(str(p.get("startDate") or ""))
-        ed = dt.date.fromisoformat(str(p.get("endDate") or ""))
+        sd = api_date(p.get("startDate"))
+        ed = api_date(p.get("endDate"))
     except Exception:
-        continue
+        # Fail closed: an unparseable existing period could be the active one (#780).
+        sys.stderr.write(f"REFUSED: cannot parse existing deny period {p!r}; refusing to replace it.\n")
+        sys.exit(1)
     if sd <= today_tw < ed:
         if not (new_start <= today_tw < new_end):
             sys.stderr.write(
@@ -1014,17 +1032,31 @@ PY
     echo "[3/3] Reading back updated denyMaintenancePeriods..."
     DENY_JSON="$(run_gcloud sql instances describe "$INSTANCE" --format='json(settings.denyMaintenancePeriods)' --verbosity=error)"
     DENY_JSON="$DENY_JSON" python3 - "$DENY_START_DATE" "$DENY_END_DATE" <<'PY'
+import datetime as dt
 import json
 import os
 import sys
 
+
+def api_date(raw):
+    """Cloud SQL API returns deny dates without zero padding (e.g. 2027-1-2); accept Y-M-D strictly (#780)."""
+    parts = str(raw or "").strip().split("-")
+    if len(parts) != 3 or not all(x.isdigit() for x in parts):
+        raise ValueError(f"bad API date {raw!r}")
+    return dt.date(int(parts[0]), int(parts[1]), int(parts[2]))
+
+
 exp_start, exp_end = sys.argv[1], sys.argv[2]
 data = json.loads(os.environ.get("DENY_JSON") or "{}")
 periods = (data.get("settings") or {}).get("denyMaintenancePeriods") or []
-matched = any(
-    str(p.get("startDate")) == exp_start and str(p.get("endDate")) == exp_end
-    for p in periods
-)
+def _same(p):
+    try:
+        return api_date(p.get("startDate")) == api_date(exp_start) and api_date(p.get("endDate")) == api_date(exp_end)
+    except ValueError:
+        return False
+
+
+matched = any(_same(p) for p in periods)
 if not matched:
     sys.stderr.write(f"DENY_READBACK_FAIL: expected {exp_start}..{exp_end}, got {periods!r}\n")
     sys.exit(1)

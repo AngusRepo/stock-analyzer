@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime } from './tradingConfig'
+import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -50,7 +50,7 @@ import {
 import { fetchFinLabExecutionPreview } from './finlabExecutionPreviewClient'
 import { buildStockVisionOrderIntent } from './stockvisionOrderIntent'
 import { buildPaperBrokerReconciliation } from './paperBrokerReconciliation'
-import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
+import { resolveAuthoritativeBuyExecutionSnapshot, type AuthoritativeSourceMaxAgeMs } from './authoritativeExecutionSnapshot'
 import { buildTwOrderLegs, getTwTickSize, normalizeTwFilledSharesForRequestedOrder, normalizeTwLimitPrice } from './twMarketRules'
 import {
   normalizeTwEquityStopPrice,
@@ -551,6 +551,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
+  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = { boardLot: quoteMaxAgeMs.l5Board, oddLot: quoteMaxAgeMs.l5OddLot }
+  const minDepthLevelsCfg = l5MinDepthLevels(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   if (paperSwingOwner) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
@@ -1266,11 +1268,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       ? {quotes:new Map<string,FinLabL5Quote>(),status:'direct_authoritative_book',blockedReasons:[],envMissing:[],liveSubmitEnabled:false,canSubmitRealOrder:false}
       : await fetchFinLabL5MarketDataSnapshot(env as any, [pending.symbol])
     let finLabL5Quote = finLabL5MarketDataSnapshot.quotes.get(pending.symbol) ?? null
+    let finLabL5MissingReason: string | null = null
     if (paperSwingOwner || !finLabL5Quote) {
       const book=(await batchGetExecutionOrderbooks([pending.symbol],{
         SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'board_lot',
       })).get(pending.symbol)
-      finLabL5Quote=validatedBookL5(pending.symbol,book,quoteMaxAgeMs.book)
+      const validated = validatedBookL5(pending.symbol, book, quoteMaxAgeMs.book, sourceMaxAgeMs)
+      finLabL5Quote = validated.quote
+      finLabL5MissingReason = validated.quote ? null : validated.reason
       if(book && finLabL5Quote)currentOhlc={...currentOhlc,...book}
     }
     const l5Thresholds={
@@ -1281,30 +1286,40 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         // its limit stay at or below the authorization's maxBuyPrice (swingExecutionRejection), which bounds the price.
         // Other owners have no such ceiling and keep the board-lot spread limit.
         maxOddLotSpreadPct: paperSwingOwner ? null : undefined,
-        minDepthLevels: Math.max(1, Math.floor(optionalPositiveNumber(env.FINLAB_L5_MIN_DEPTH_LEVELS, 5))),
+        minDepthLevels: minDepthLevelsCfg.boardLot,
+        minOddLotDepthLevels: minDepthLevelsCfg.oddLot,
         minTopAskVolume: optionalPositiveNumber(env.FINLAB_L5_MIN_TOP_ASK_VOLUME, 1),
         minOrderBookImbalance: Number.isFinite(Number(env.FINLAB_L5_MIN_ORDER_BOOK_IMBALANCE))
           ? Number(env.FINLAB_L5_MIN_ORDER_BOOK_IMBALANCE)
           : -0.7
     }
-    let finLabL5Quality = quoteQualityFromL5(finLabL5Quote,l5Thresholds)
+    let finLabL5Quality = quoteQualityFromL5(finLabL5Quote, l5Thresholds, finLabL5MissingReason)
     const l4PlanId = planIdFromWatchPoints(pending.watch_points)
     const fetchOddLotL5 = async () => {
       const odd = (await batchGetExecutionOrderbooks([pending.symbol], {
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'odd_lot',
       })).get(pending.symbol)
-      const oddL5 = odd?.lotType === 'odd_lot' ? validatedBookL5(pending.symbol,odd,quoteMaxAgeMs.book) : null
-      return { odd, oddL5, quality: quoteQualityFromL5(oddL5, l5Thresholds) }
+      const validated = !odd
+        ? { quote: null, reason: 'no_book' as const }
+        : odd.lotType !== 'odd_lot'
+          ? { quote: null, reason: 'execution_book_unavailable' as const }
+          : validatedBookL5(pending.symbol, odd, quoteMaxAgeMs.book, sourceMaxAgeMs)
+      const oddL5 = validated.quote
+      return { odd, oddL5, quality: quoteQualityFromL5(oddL5, l5Thresholds, validated.quote ? null : validated.reason) }
     }
     const fetchBoardLotL5 = async () => {
       const book = (await batchGetExecutionOrderbooks([pending.symbol], {
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'board_lot',
       })).get(pending.symbol)
-      const l5 = (book?.lotType ?? 'board_lot') === 'board_lot' && book
-        ? validatedBookL5(pending.symbol,book,quoteMaxAgeMs.book) : null
-      return { book, l5, quality: quoteQualityFromL5(l5, l5Thresholds) }
+      const validated = !book
+        ? { quote: null, reason: 'no_book' as const }
+        : (book.lotType ?? 'board_lot') !== 'board_lot'
+          ? { quote: null, reason: 'execution_book_unavailable' as const }
+          : validatedBookL5(pending.symbol, book, quoteMaxAgeMs.book, sourceMaxAgeMs)
+      const l5 = validated.quote
+      return { book, l5, quality: quoteQualityFromL5(l5, l5Thresholds, validated.quote ? null : validated.reason) }
     }
     let oddLotBookChecked = false
     let sizingReason: string | null = null
@@ -1806,6 +1821,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       limitPrice,
       lotType: currentOhlc.lotType ?? 'board_lot',
       maxAgeMs: quoteMaxAgeMs.book,
+      sourceMaxAgeMs,
       maxDisagreementTicks: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_DISAGREEMENT_TICKS, 1),
       observations: [
         currentOhlc ? shioajiBookObservation(currentOhlc) : null,
@@ -2101,6 +2117,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         lotType, previousLotType: authoritativeSnapshot.lotType, currentOhlc, price, limitPrice,
         authorizedShares: shares, budget, slippageTicks: cfg.position.fillSlippageTicks ?? 1,
         maxAgeMs: quoteMaxAgeMs.book,
+        sourceMaxAgeMs,
         maxDisagreementTicks: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_DISAGREEMENT_TICKS, 1),
         fetchBook: (lot) => lot === 'odd_lot'
           ? fetchOddLotL5().then(({ odd, oddL5, quality }) => ({ book: odd, l5: oddL5, quality }))
@@ -2814,7 +2831,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   return holdingPoll
 }
 
-type RelockL5 = ReturnType<typeof validatedBookL5>
+type RelockL5 = FinLabL5Quote | null
 type RelockQuality = ReturnType<typeof quoteQualityFromL5>
 export type EntryLotRelock =
   | { status: 'locked'; ohlc: IntradayOHLC; l5: RelockL5; quality: RelockQuality
@@ -2925,7 +2942,7 @@ export function l4CappedEntryDetail(continuation: L4EntryContinuation, cause: st
 export async function relockEntryLot(input: {
   lotType: 'odd_lot' | 'board_lot'; previousLotType: string; currentOhlc: IntradayOHLC | undefined
   price: number; limitPrice: number; authorizedShares: number; budget: number; slippageTicks: number
-  maxAgeMs: number; maxDisagreementTicks: number
+  maxAgeMs: number; sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs; maxDisagreementTicks: number
   fetchBook: (lotType: 'odd_lot' | 'board_lot') => Promise<{ book: IntradayOHLC | undefined; l5: RelockL5; quality: RelockQuality }>
 }): Promise<EntryLotRelock> {
   const { lotType } = input
@@ -2941,6 +2958,7 @@ export async function relockEntryLot(input: {
     limitPrice: input.limitPrice,
     lotType,
     maxAgeMs: input.maxAgeMs,
+    sourceMaxAgeMs: input.sourceMaxAgeMs,
     maxDisagreementTicks: input.maxDisagreementTicks,
     observations: [
       shioajiBookObservation(ohlc),

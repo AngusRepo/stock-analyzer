@@ -250,12 +250,19 @@ export interface TradingConfig {
     l4EntryContinuationDeadline?: string
     // #603 Phase 1-B (#644)：13:20 second_waiting 限價補買開關（boolean，single owner）。不放進 DEFAULT_TRADING_CONFIG；缺值或 false 等於關閉。
     l4SecondWaitingDeadlineFill?: boolean
-    // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
+    // PAPER-EXEC-FILL-GAP E3 / #710 T1：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、
+    // l5Board／l5OddLot＝交易所 source age 上限，同時是非 swing L5 品質閘門的時效上限（同一概念、一個 owner）、
     // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
     executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
+    // #710 T3：L5 最小深度檔數唯一 owner（boardLot／oddLot，整數 [1, 5]）。同 executionQuoteMaxAgeMs 不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；
+    // 缺值用 L5_MIN_DEPTH_LEVELS_DEFAULT（{ boardLot: 5, oddLot: 5 }）。
+    l5MinDepthLevels?: L5MinDepthLevels
     // #601：出場冷卻天數唯一 owner（trading:config.position.cooldownDays）。不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；
     // 缺值或部分設定時以 DEFAULT_COOLDOWN_DAYS 補齊（ModelRebalance/EhatDecay 預設 0）。
     cooldownDays?: CooldownDaysConfig
+    // board#249 Part B/C：swing first-signal 結構常數與邊界分鐘 recheck 重試設定唯一 owner。
+    // 不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；缺值使用程式預設＋告警，型別錯逐欄驗證並 fail-closed（不擋整體 config 與無關交易）。
+    swingEntry?: SwingEntryConfig
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -1848,6 +1855,28 @@ export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>):
   return { ...value }
 }
 
+export interface L5MinDepthLevels { boardLot: number; oddLot: number }
+/** #710 T3: defaults preserve legacy 5-level depth gate when KV field is unset. */
+export const L5_MIN_DEPTH_LEVELS_DEFAULT: Readonly<L5MinDepthLevels> =
+  Object.freeze({ boardLot: 5, oddLot: 5 })
+export const L5_MIN_DEPTH_LEVELS_BOUNDS: Readonly<Record<keyof L5MinDepthLevels, readonly [number, number]>> =
+  Object.freeze({ boardLot: [1, 5], oddLot: [1, 5] })
+function validL5MinDepthLevels(value: unknown): value is L5MinDepthLevels {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value).sort().join(',')
+  return keys === 'boardLot,oddLot' && Object.entries(value).every(([k, v]) => {
+    const [min, max] = L5_MIN_DEPTH_LEVELS_BOUNDS[k as keyof L5MinDepthLevels]
+    return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
+  })
+}
+/** #710 T3: single owner reader of L5 minimum depth levels. An invalid KV value fails closed. */
+export function l5MinDepthLevels(config: Pick<TradingConfig, 'position'>): L5MinDepthLevels {
+  const value = config.position.l5MinDepthLevels
+  if (value === undefined) return { ...L5_MIN_DEPTH_LEVELS_DEFAULT }
+  if (!validL5MinDepthLevels(value)) throw new Error('l5_min_depth_levels_invalid')
+  return { ...value }
+}
+
 export type PostExitCooldownCategory =
   | 'HardStop'
   | 'InitStop'
@@ -1891,6 +1920,290 @@ export function resolveCooldownDays(config?: Pick<TradingConfig, 'position'> | n
   if (override === undefined) return { ...DEFAULT_COOLDOWN_DAYS }
   if (!validCooldownDays(override)) throw new Error('position_cooldown_days_invalid')
   return { ...DEFAULT_COOLDOWN_DAYS, ...override }
+}
+
+/**
+ * board#249 Part B/C: Paper swing entry structural constants and signal-boundary quote recheck retry limits.
+ * Deliberately omitted from DEFAULT_TRADING_CONFIG so an unset KV field leaves the merged config digest
+ * (Paper grant identity) unchanged. Validated per-field by resolveSwingEntryConfig (never rejects unrelated
+ * trading:config sections or protective exits).
+ */
+export interface SwingEntryConfig {
+  orWindowMinutes?: number
+  rsThreshold?: number
+  atrMultiplier?: number
+  firstSignalStart?: string
+  orTouchToleranceTicks?: number
+  rsBetaAdjusted?: boolean
+  backfillCutoff?: string | null
+  signalRecheckMaxRetries?: number
+  signalRecheckMaxWaitMs?: number
+}
+
+export interface ResolvedSwingEntryConfig {
+  orWindowMinutes: number
+  rsThreshold: number
+  atrMultiplier: number
+  firstSignalStart: string
+  firstSignalOffsetMinutes: number
+  orTouchToleranceTicks: number
+  rsBetaAdjusted: boolean
+  backfillCutoff: string | null
+  signalRecheckMaxRetries: number
+  signalRecheckMaxWaitMs: number
+}
+
+export interface SwingEntryFieldError {
+  field: string
+  reason: string
+}
+
+export interface SwingEntryConfigResolution {
+  values: ResolvedSwingEntryConfig
+  missingFields: string[]
+  /** Core signal field errors (orWindowMinutes / rsThreshold / atrMultiplier / firstSignalStart / non-object section): fail closed on swing entry. */
+  errors: SwingEntryFieldError[]
+  /** Auxiliary/default-off field fallbacks and unknown keys: emit alert without blocking swing entry. */
+  warnings: SwingEntryFieldError[]
+  ok: boolean
+}
+
+export const SWING_ENTRY_CONFIG_DEFAULTS: Readonly<ResolvedSwingEntryConfig> = Object.freeze({
+  orWindowMinutes: 15,
+  rsThreshold: 0,
+  atrMultiplier: 1.5,
+  firstSignalStart: '09:20',
+  firstSignalOffsetMinutes: 20,
+  orTouchToleranceTicks: 0,
+  rsBetaAdjusted: false,
+  backfillCutoff: null,
+  signalRecheckMaxRetries: 1,
+  signalRecheckMaxWaitMs: 2000,
+})
+
+export const SWING_ENTRY_CONFIG_BOUNDS = Object.freeze({
+  orWindowMinutes: [5, 60] as readonly [number, number],
+  rsThreshold: [-0.10, 0.10] as readonly [number, number],
+  atrMultiplier: [0.1, 5.0] as readonly [number, number],
+  orTouchToleranceTicks: [0, 5] as readonly [number, number],
+  signalRecheckMaxRetries: [0, 5] as readonly [number, number],
+  signalRecheckMaxWaitMs: [0, 10_000] as readonly [number, number],
+})
+
+const SWING_ENTRY_CONFIG_KEYS = new Set<string>([
+  'orWindowMinutes',
+  'rsThreshold',
+  'atrMultiplier',
+  'firstSignalStart',
+  'orTouchToleranceTicks',
+  'rsBetaAdjusted',
+  'backfillCutoff',
+  'signalRecheckMaxRetries',
+  'signalRecheckMaxWaitMs',
+])
+
+const SWING_ENTRY_DEFAULT_FIELD_LIST = [
+  'orWindowMinutes',
+  'rsThreshold',
+  'atrMultiplier',
+  'firstSignalStart',
+  'orTouchToleranceTicks',
+  'rsBetaAdjusted',
+  'backfillCutoff',
+  'signalRecheckMaxRetries',
+  'signalRecheckMaxWaitMs',
+] as const
+
+function parseTwSessionOffsetMinutes(hhmm: unknown): number | null {
+  if (typeof hhmm !== 'string' || !/^\d{2}:\d{2}$/.test(hhmm)) return null
+  const [hStr, mStr] = hhmm.split(':')
+  const h = Number(hStr)
+  const m = Number(mStr)
+  if (!Number.isSafeInteger(h) || !Number.isSafeInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return null
+  const totalMin = h * 60 + m
+  const openMin = 9 * 60
+  const lastEntryMin = 13 * 60 + 20
+  if (totalMin <= openMin || totalMin > lastEntryMin) return null
+  return totalMin - openMin
+}
+
+/**
+ * board#249 Part B/C: per-field validation and resolution of trading:config.position.swingEntry.
+ * - Absent section or absent field -> falls back to SWING_ENTRY_CONFIG_DEFAULTS and records field in missingFields (caller alerts).
+ * - Core signal fields (orWindowMinutes / rsThreshold / atrMultiplier / firstSignalStart) invalid -> recorded in errors, ok=false (caller fails closed on swing entry without blocking unrelated config/exits).
+ * - Default-off / auxiliary fields invalid -> ONLY that field falls back to its safest/conservative value (orTouchToleranceTicks->0, rsBetaAdjusted->false, backfillCutoff->null, signalRecheckMaxRetries->0, signalRecheckMaxWaitMs->0) and is recorded in warnings (alert only, does not block swing entry).
+ * - Unknown keys -> recorded in warnings (alert only, forward-compatible with add-only links deployed before Worker).
+ */
+export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'> | null): SwingEntryConfigResolution {
+  const raw = config?.position?.swingEntry as unknown
+  if (raw === undefined) {
+    return {
+      values: { ...SWING_ENTRY_CONFIG_DEFAULTS },
+      missingFields: [...SWING_ENTRY_DEFAULT_FIELD_LIST],
+      errors: [],
+      warnings: [],
+      ok: true,
+    }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...SWING_ENTRY_CONFIG_DEFAULTS },
+      missingFields: [],
+      errors: [{ field: 'position.swingEntry', reason: 'must be a plain object' }],
+      warnings: [],
+      ok: false,
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const values: ResolvedSwingEntryConfig = { ...SWING_ENTRY_CONFIG_DEFAULTS }
+  const missingFields: string[] = []
+  const errors: SwingEntryFieldError[] = []
+  const warnings: SwingEntryFieldError[] = []
+
+  for (const key of Object.keys(obj)) {
+    if (!SWING_ENTRY_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `position.swingEntry.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+
+  // 1. orWindowMinutes (core)
+  if (obj.orWindowMinutes === undefined) {
+    missingFields.push('orWindowMinutes')
+  } else if (
+    typeof obj.orWindowMinutes !== 'number'
+    || !Number.isSafeInteger(obj.orWindowMinutes)
+    || obj.orWindowMinutes < SWING_ENTRY_CONFIG_BOUNDS.orWindowMinutes[0]
+    || obj.orWindowMinutes > SWING_ENTRY_CONFIG_BOUNDS.orWindowMinutes[1]
+    || obj.orWindowMinutes % 5 !== 0
+  ) {
+    errors.push({ field: 'position.swingEntry.orWindowMinutes', reason: 'must be an integer multiple of 5 in [5, 60]' })
+  } else {
+    values.orWindowMinutes = obj.orWindowMinutes
+  }
+
+  // 2. rsThreshold (core)
+  if (obj.rsThreshold === undefined) {
+    missingFields.push('rsThreshold')
+  } else if (
+    typeof obj.rsThreshold !== 'number'
+    || !Number.isFinite(obj.rsThreshold)
+    || obj.rsThreshold < SWING_ENTRY_CONFIG_BOUNDS.rsThreshold[0]
+    || obj.rsThreshold > SWING_ENTRY_CONFIG_BOUNDS.rsThreshold[1]
+  ) {
+    errors.push({ field: 'position.swingEntry.rsThreshold', reason: 'must be a finite number in [-0.10, 0.10]' })
+  } else {
+    values.rsThreshold = obj.rsThreshold
+  }
+
+  // 3. atrMultiplier (core)
+  if (obj.atrMultiplier === undefined) {
+    missingFields.push('atrMultiplier')
+  } else if (
+    typeof obj.atrMultiplier !== 'number'
+    || !Number.isFinite(obj.atrMultiplier)
+    || obj.atrMultiplier < SWING_ENTRY_CONFIG_BOUNDS.atrMultiplier[0]
+    || obj.atrMultiplier > SWING_ENTRY_CONFIG_BOUNDS.atrMultiplier[1]
+  ) {
+    errors.push({ field: 'position.swingEntry.atrMultiplier', reason: 'must be a finite number in [0.1, 5.0]' })
+  } else {
+    values.atrMultiplier = obj.atrMultiplier
+  }
+
+  // 4. firstSignalStart (core)
+  let firstSignalStartValid = true
+  if (obj.firstSignalStart === undefined) {
+    missingFields.push('firstSignalStart')
+  } else {
+    const offset = parseTwSessionOffsetMinutes(obj.firstSignalStart)
+    if (offset == null || offset % 5 !== 0) {
+      firstSignalStartValid = false
+      errors.push({ field: 'position.swingEntry.firstSignalStart', reason: 'must be HH:MM Taiwan time on a 5-minute boundary in (09:00, 13:20]' })
+    } else {
+      values.firstSignalStart = obj.firstSignalStart as string
+      values.firstSignalOffsetMinutes = offset
+    }
+  }
+  if (firstSignalStartValid && values.firstSignalOffsetMinutes < values.orWindowMinutes + 5) {
+    errors.push({
+      field: 'position.swingEntry.firstSignalStart',
+      reason: `must be at least orWindowMinutes + 5 (${values.orWindowMinutes + 5}m after 09:00)`,
+    })
+  }
+
+  // 5. orTouchToleranceTicks (default-off / auxiliary -> invalid degrades to 0 + warning)
+  if (obj.orTouchToleranceTicks === undefined) {
+    missingFields.push('orTouchToleranceTicks')
+  } else if (
+    typeof obj.orTouchToleranceTicks !== 'number'
+    || !Number.isSafeInteger(obj.orTouchToleranceTicks)
+    || obj.orTouchToleranceTicks < SWING_ENTRY_CONFIG_BOUNDS.orTouchToleranceTicks[0]
+    || obj.orTouchToleranceTicks > SWING_ENTRY_CONFIG_BOUNDS.orTouchToleranceTicks[1]
+  ) {
+    values.orTouchToleranceTicks = 0
+    warnings.push({ field: 'position.swingEntry.orTouchToleranceTicks', reason: 'must be an integer in [0, 5]; degraded to 0' })
+  } else {
+    values.orTouchToleranceTicks = obj.orTouchToleranceTicks
+  }
+
+  // 6. rsBetaAdjusted (Arm ②, default-off -> invalid degrades to false + warning)
+  if (obj.rsBetaAdjusted === undefined) {
+    missingFields.push('rsBetaAdjusted')
+  } else if (typeof obj.rsBetaAdjusted !== 'boolean') {
+    values.rsBetaAdjusted = false
+    warnings.push({ field: 'position.swingEntry.rsBetaAdjusted', reason: 'must be boolean; degraded to false' })
+  } else {
+    values.rsBetaAdjusted = obj.rsBetaAdjusted
+  }
+
+  // 7. backfillCutoff (Arm ①, default-off null -> invalid degrades to null + warning; must be 5m boundary)
+  if (obj.backfillCutoff === undefined) {
+    missingFields.push('backfillCutoff')
+  } else if (obj.backfillCutoff === null) {
+    values.backfillCutoff = null
+  } else {
+    const cutoffOffset = parseTwSessionOffsetMinutes(obj.backfillCutoff)
+    if (cutoffOffset == null || cutoffOffset % 5 !== 0) {
+      values.backfillCutoff = null
+      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: 'must be null or HH:MM Taiwan time on a 5-minute boundary in (09:00, 13:20]; degraded to null' })
+    } else if (cutoffOffset < values.firstSignalOffsetMinutes) {
+      values.backfillCutoff = null
+      warnings.push({ field: 'position.swingEntry.backfillCutoff', reason: `must be at or after firstSignalStart (${values.firstSignalStart}); degraded to null` })
+    } else {
+      values.backfillCutoff = obj.backfillCutoff as string
+    }
+  }
+
+  // 8. signalRecheckMaxRetries (Part C(b) auxiliary -> invalid degrades to 0 + warning)
+  if (obj.signalRecheckMaxRetries === undefined) {
+    missingFields.push('signalRecheckMaxRetries')
+  } else if (
+    typeof obj.signalRecheckMaxRetries !== 'number'
+    || !Number.isSafeInteger(obj.signalRecheckMaxRetries)
+    || obj.signalRecheckMaxRetries < SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxRetries[0]
+    || obj.signalRecheckMaxRetries > SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxRetries[1]
+  ) {
+    values.signalRecheckMaxRetries = 0
+    warnings.push({ field: 'position.swingEntry.signalRecheckMaxRetries', reason: 'must be an integer in [0, 5]; degraded to 0' })
+  } else {
+    values.signalRecheckMaxRetries = obj.signalRecheckMaxRetries
+  }
+
+  // 9. signalRecheckMaxWaitMs (Part C(b) auxiliary -> invalid degrades to 0 + warning)
+  if (obj.signalRecheckMaxWaitMs === undefined) {
+    missingFields.push('signalRecheckMaxWaitMs')
+  } else if (
+    typeof obj.signalRecheckMaxWaitMs !== 'number'
+    || !Number.isSafeInteger(obj.signalRecheckMaxWaitMs)
+    || obj.signalRecheckMaxWaitMs < SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxWaitMs[0]
+    || obj.signalRecheckMaxWaitMs > SWING_ENTRY_CONFIG_BOUNDS.signalRecheckMaxWaitMs[1]
+  ) {
+    values.signalRecheckMaxWaitMs = 0
+    warnings.push({ field: 'position.swingEntry.signalRecheckMaxWaitMs', reason: 'must be an integer in [0, 10000]; degraded to 0' })
+  } else {
+    values.signalRecheckMaxWaitMs = obj.signalRecheckMaxWaitMs
+  }
+
+  return { values, missingFields, errors, warnings, ok: errors.length === 0 }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
@@ -2006,6 +2319,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       if (crossFieldError) errors.push(crossFieldError)
     }
   }
+  if (config.position.l5MinDepthLevels !== undefined && !validL5MinDepthLevels(config.position.l5MinDepthLevels))
+    errors.push('position.l5MinDepthLevels must set boardLot and oddLot, each an integer within L5_MIN_DEPTH_LEVELS_BOUNDS (1-5)')
   if (config.position.cooldownDays !== undefined && !validCooldownDays(config.position.cooldownDays))
     errors.push('position.cooldownDays must map valid exit categories to integer days in [0, 30]')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)

@@ -176,8 +176,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(quantity<1)continue
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
+    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot}
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
-      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(book)]})
+      maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(book)]})
     if(snapshot.status!=='ready')continue
     const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
@@ -194,7 +195,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType})).get(replacement)
     if(!fresh)continue
     const current=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
-      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(fresh)]})
+      maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(fresh)]})
     if(current.status!=='ready')continue
     const depth=matchPaperOrderAgainstAuthoritativeDepth({snapshot:current,requestedShares:quantity,limitPrice})
     const expires=Math.min(continuation?.continuationUntilMs??auth.submitUntilMs,

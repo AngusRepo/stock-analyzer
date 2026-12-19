@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         side: [base, head]
-        suite: [worker, controller-1, controller-2, controller-3, controller-4, controller-5, controller-6, frontend, hygiene, service, shioaji]
+        suite: [worker, controller-1, controller-2, controller-3, controller-4, controller-5, controller-6, frontend, hygiene, service, shioaji, r33_colab]
     steps:
       - name: Resolve commit
         id: ref
@@ -101,7 +101,7 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.suite != 'hygiene' && matrix.suite != 'shioaji' && steps.cached.outputs.hit != 'true'
+        if: matrix.suite != 'hygiene' && matrix.suite != 'shioaji' && matrix.suite != 'r33_colab' && steps.cached.outputs.hit != 'true'
         with:
           node-version: '22'
 
@@ -110,8 +110,8 @@ jobs:
         with:
           # Same minor as the controller image (Dockerfile: Python 3.11.17); service as ml-service/Dockerfile (3.12).
           python-version: ${{ matrix.suite == 'service' && '3.12' || '3.11' }}
-          # Only controller, service, and shioaji suites install pip packages; caching elsewhere fails the post step.
-          cache: ${{ (startsWith(matrix.suite, 'controller') || matrix.suite == 'service' || matrix.suite == 'shioaji') && 'pip' || '' }}
+          # Only controller, service, shioaji, and r33_colab suites install pip packages; caching elsewhere fails the post step.
+          cache: ${{ (startsWith(matrix.suite, 'controller') || matrix.suite == 'service' || matrix.suite == 'shioaji' || matrix.suite == 'r33_colab') && 'pip' || '' }}
           cache-dependency-path: |
             ml-controller/requirements.txt
             ml-controller/constraints.txt
@@ -288,14 +288,15 @@ jobs:
           python ci/compare_failures.py failures scripts/p9_gate.ps1 "${main[@]}"
       # main only, after a passing gate: keep the head lists as the base for later runs of
       # this commit. Lists with an infrastructure failure are not kept (ci/base_cache.py).
-      # service is not kept: its unpinned dependencies may resolve differently a few days later,
-      # and it has no rerun, so its base always runs in the same workflow run as the head.
+      # service and r33_colab are not kept: service's unpinned dependencies may resolve differently
+      # a few days later, and neither has a confirm rerun, so their base always runs in the same
+      # workflow run as the head (avoiding time-dependent failures being misclassified as new).
       - name: Pack base lists
         id: pack
         if: github.event_name == 'push'
         run: |
           set -e
-          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker             $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji
+          python ci/base_cache.py failures "$RUNNER_TEMP/base-cache" worker $(seq -f 'controller-%g' 1 "$CONTROLLER_SHARDS") frontend hygiene shioaji
           [ -d "$RUNNER_TEMP/base-cache" ] && echo "key=$(bash ci/base_cache_key.sh . '${{ github.sha }}')" >> "$GITHUB_OUTPUT" || true
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.pack.outputs.key != ''

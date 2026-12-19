@@ -60,8 +60,25 @@ def prepare_runtime_policy(*,policy,signal_date,predictions,manifest,account_rea
             logging.getLogger(__name__).warning('[L4] r33 rank pool has no row for held symbols=%s',unranked)
     from services.l4_execution_evidence import bind_calibration_packets
     frozen['runtime'].update(bind_calibration_packets(frozen,signal_date))
-    from services.l4_opb_selection import context_identity, is_v2, is_v3
-    if reward_reader is None and is_v3(frozen):
+    from services.l4_opb_selection import MAX_EXIT_WINDOW, context_identity, is_exec_aware_reward, is_v2, is_v3
+    if reward_reader is None and is_exec_aware_reward(frozen):
+        # Execution-aware v3 learns from l4_opb_arm_replay_v3 (indexed on context_identity, known_date).
+        def reward_reader():
+            from services.d1_domain_client import client_proxy_for_domain
+            opb_cfg = frozen.get('opb') or {}
+            num_arms = max(1, len(opb_cfg.get('arms') or ()))
+            window_obs = int(opb_cfg.get('reward_window_observations') or 60)
+            warm_obs = int((opb_cfg.get('cutover_warm_start') or {}).get('max_observations') or 0)
+            row_limit = (window_obs + warm_obs + MAX_EXIT_WINDOW) * num_arms * MAX_EXIT_WINDOW
+            return client_proxy_for_domain('learning').query(
+                'SELECT context_identity,signal_date,arm_digest,session_offset,schema_version,reward_semantic,'
+                'row_kind,status,known_date,delta,market_piece,arm_exposure,base_exposure,'
+                'arm_exec_exposure,base_exec_exposure,exit_window,exec_identical '
+                'FROM l4_opb_arm_replay_v3 '
+                'WHERE context_identity=? AND known_date<=? '
+                'ORDER BY known_date DESC,signal_date DESC,arm_digest,session_offset LIMIT ?',
+                [context_identity(frozen, identity), signal_date, row_limit])
+    elif reward_reader is None and is_v3(frozen):
         # v3 learns from the session-piece replay ledger, frozen into the plan inputs.
         # weights_json/current_json: selection zeroes the delta of an arm row whose book is base's.
         def reward_reader():

@@ -799,7 +799,8 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   const opsDb = options.opsDb !== undefined ? options.opsDb : resolveOpsDbSafe(options.env)
   const kv = options.env.KV ?? null
   const hmacKey = (options.env.PG_MIRROR_HMAC_KEY ?? '').trim()
-  const controllerUrl = (options.env.ML_CONTROLLER_URL ?? '').trim().replace(/\/+$/, '')
+  let controllerUrl = (options.env.ML_CONTROLLER_URL ?? '').trim()
+  while (controllerUrl.endsWith('/')) controllerUrl = controllerUrl.slice(0, -1)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const breaker = options.breaker ?? defaultWorkerCircuitBreaker
   const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS

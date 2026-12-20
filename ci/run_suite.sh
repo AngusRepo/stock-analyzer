@@ -55,28 +55,9 @@ case "$suite" in
       --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" >> "$out" || fail "controller-$shard: pytest produced no report"
     # Worker tests that drive controller Python skip in the worker suite (no pip deps there).
-    # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus standalone
-    # scripts/r33_colab/verify_publish/tests (imports real controller validators) and Cloud SQL offline tests.
+    # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus Cloud SQL
+    # offline tests (scripts/r33_colab/verify_publish/tests runs exclusively in the r33_colab suite).
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
-    if [ -d ../scripts/r33_colab/verify_publish/tests ]; then
-      mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab/verify_publish/tests -name 'test_*.py' -type f 2>/dev/null | sort || true)
-      if [ "${#r33_colab_tests[@]}" -gt 0 ]; then
-        echo "== controller shard $shard/$shards: ${#r33_colab_tests[@]} r33_colab verify_publish test files"
-        rm -f "$RUNNER_TEMP/junit-r33-colab.xml"
-        (
-          cd ..
-          PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest "${r33_colab_tests[@]}" -q -p no:cacheprovider \
-            --timeout=300 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-r33-colab.xml"
-        ) || true
-        if [ -f "$RUNNER_TEMP/junit-r33-colab.xml" ]; then
-          r33_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-colab.xml")" \
-            || { fail "controller-$shard: r33_colab pytest produced no report"; r33_ids=""; }
-          [ -n "$r33_ids" ] && printf '%s\n' "$r33_ids" >> "$out" || true
-        else
-          fail "controller-$shard: r33_colab pytest produced no report"
-        fi
-      fi
-    fi
     # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
@@ -215,6 +196,15 @@ case "$suite" in
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"
     hygiene_py="$(command -v python || command -v python3)" || { fail "hygiene: python not found"; exit 0; }
     "$hygiene_py" "$tools/test_check_repo_hygiene.py" || fail "hygiene: repo hygiene unit tests"
+    # Fail-closed guard: no Python test file may be collected by two CI suites unless explicitly allowlisted.
+    "$hygiene_py" "$tools/check_suite_overlap.py" --repo-root "$PWD" --run-suite "$tools/run_suite.sh" --shards "${CONTROLLER_SHARDS:-6}" > "$RUNNER_TEMP/suite-overlap.txt" || {
+      cat "$RUNNER_TEMP/suite-overlap.txt"
+      if [ -s "$RUNNER_TEMP/suite-overlap.txt" ]; then
+        sed 's/^/hygiene: /' "$RUNNER_TEMP/suite-overlap.txt" >> "$out"
+      else
+        fail "hygiene: suite test overlap"
+      fi
+    }
     # Diff-only hygiene check relative to merge-base(HYGIENE_BASE_SHA, HEAD) so existing open PRs
     # never fail on untouched historical files; stdout emits only stable IDs (summary goes to stderr).
     if [ "${HYGIENE_REQUIRE_DIFF:-}" = "1" ] && [ -z "${HYGIENE_BASE_SHA:-}" ]; then

@@ -20,13 +20,29 @@ from pathlib import Path
 from typing import Any
 
 
-def _current_process_peak_rss_mb() -> float:
-    """Return peak resident set size of the current worker process in MiB."""
-    usage = resource.getrusage(resource.RUSAGE_SELF)
+def _rusage_maxrss_mb(who: int) -> float:
+    """Return `ru_maxrss` for `who` (`RUSAGE_SELF` or `RUSAGE_CHILDREN`) in MiB."""
+    usage = resource.getrusage(who)
     raw = float(usage.ru_maxrss)
     if sys.platform == "darwin":
         return round(raw / (1024.0 * 1024.0), 2)
     return round(raw / 1024.0, 2)
+
+
+def _current_process_peak_rss_metrics() -> dict[str, float]:
+    """Return self, children, and combined max peak RSS (MiB) for the worker."""
+    self_mb = _rusage_maxrss_mb(resource.RUSAGE_SELF)
+    children_mb = _rusage_maxrss_mb(resource.RUSAGE_CHILDREN)
+    return {
+        "peak_rss_mb": round(max(self_mb, children_mb), 2),
+        "self_peak_rss_mb": self_mb,
+        "children_peak_rss_mb": children_mb,
+    }
+
+
+def _current_process_peak_rss_mb() -> float:
+    """Return peak resident set size of the current worker (max of self and children) in MiB."""
+    return _current_process_peak_rss_metrics()["peak_rss_mb"]
 
 
 def _bootstrap_shim_imports() -> Path:
@@ -158,7 +174,10 @@ def run_worker(input_json_path: str) -> int:
             "exc": encode_exception(exc),
         }
 
-    outcome["peak_rss_mb"] = _current_process_peak_rss_mb()
+    rss_metrics = _current_process_peak_rss_metrics()
+    outcome["peak_rss_mb"] = rss_metrics["peak_rss_mb"]
+    outcome["self_peak_rss_mb"] = rss_metrics["self_peak_rss_mb"]
+    outcome["children_peak_rss_mb"] = rss_metrics["children_peak_rss_mb"]
     _write_result_atomic(result_path, outcome, dumps_json)
     return 0
 

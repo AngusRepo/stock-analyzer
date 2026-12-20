@@ -44,8 +44,11 @@ from scripts.r33_colab.shim.gcs_shim.mirror import (
     GcsShimConfig,
     LocalGcsStore,
 )
+from scripts.r33_colab.shim import _worker as shim_worker
 from scripts.r33_colab.shim.run_job import (
     DEFAULT_MODEL_SLUGS,
+    NON_TREE_UNIVERSAL_SLUGS,
+    _is_forbidden_writable_prefix,
     default_writable_prefixes,
     main as run_job_main,
     run_shim_job,
@@ -174,6 +177,17 @@ def test_resolve_staged_prep_bucket_single_bucket_parent_child_and_zero_leak(
     assert rss_entry["count"] == 1
     assert 1.0 < rss_entry["max_peak_rss_mb"] < 65536.0
     assert rss_entry["last_peak_rss_mb"] == rss_entry["max_peak_rss_mb"]
+    assert rss_entry["max_self_peak_rss_mb"] > 1.0
+    assert rss_entry["max_children_peak_rss_mb"] >= 0.0
+
+    # Real-time task_peak_rss.jsonl is written alongside execution_receipt.json.
+    rss_jsonl_path = receipt_path.parent / "task_peak_rss.jsonl"
+    assert rss_jsonl_path.is_file()
+    rss_lines = [json.loads(line) for line in rss_jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rss_lines) == 1
+    assert rss_lines[0]["fn"] == "report_bucket_and_allocate_rss"
+    assert rss_lines[0]["peak_rss_mb"] == rss_entry["max_peak_rss_mb"]
+    assert STUB_BUCKET not in rss_jsonl_path.read_text(encoding="utf-8")
 
 
 def test_resolve_staged_prep_bucket_multi_bucket_fails_closed_and_zero_leak_stderr(
@@ -328,16 +342,17 @@ def test_mac_stager_verify_staged_manifests_single_source_bucket(tmp_path: Path)
     )
 
     summary = verify_staged_manifests_single_source_bucket(staged_dir, STUB_BUCKET)
-    assert summary == {"gs_uri_count": 3, "single_source_bucket": True}
+    assert summary == {"manifest_count": 2, "gs_uri_count": 3, "single_source_bucket": True}
     assert STUB_BUCKET not in json.dumps(summary)
 
-    # Explicit manifest_rel_paths subset
+    # Explicit manifest_rel_paths subset + required_manifest_rel_path
     subset_summary = verify_staged_manifests_single_source_bucket(
         staged_dir,
         STUB_BUCKET,
         manifest_rel_paths=("universal/prep/manifest.json",),
+        required_manifest_rel_path="universal/prep/manifest.json",
     )
-    assert subset_summary == {"gs_uri_count": 2, "single_source_bucket": True}
+    assert subset_summary == {"manifest_count": 1, "gs_uri_count": 2, "single_source_bucket": True}
     assert STUB_BUCKET not in json.dumps(subset_summary)
 
     # Mixed bucket in second manifest MUST raise without leaking either bucket name
@@ -383,6 +398,57 @@ def test_mac_stager_verify_staged_manifests_single_source_bucket(tmp_path: Path)
         )
 
 
+def test_mac_stager_fails_closed_when_zero_manifests_or_required_manifest_missing(tmp_path: Path) -> None:
+    """Should-1: Layer-1 MUST raise `staged_manifests_missing` when 0 manifests or required manifest missing."""
+    empty_dir = tmp_path / "empty_staged"
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="^staged_manifests_missing$"):
+        verify_staged_manifests_single_source_bucket(empty_dir, STUB_BUCKET)
+
+    # Non-manifest JSON alone still yields manifest_count == 0 -> fail closed.
+    _write_json(empty_dir / "universal" / "prep" / "other.json", {"ok": True})
+    with pytest.raises(ValueError, match="^staged_manifests_missing$"):
+        verify_staged_manifests_single_source_bucket(empty_dir, STUB_BUCKET)
+
+    # Empty explicit manifest_rel_paths -> fail closed.
+    with pytest.raises(ValueError, match="^staged_manifests_missing$"):
+        verify_staged_manifests_single_source_bucket(empty_dir, STUB_BUCKET, manifest_rel_paths=())
+
+    # Secondary manifest exists, but required `<prep_prefix>/prep/manifest.json` is missing -> fail closed.
+    partial_dir = tmp_path / "partial_staged"
+    _write_json(
+        partial_dir / "universal" / "sequence" / "sequence_manifest.json",
+        {"uri": f"gs://{STUB_BUCKET}/universal/sequence/batch_0.npz"},
+    )
+    with pytest.raises(ValueError, match="^staged_manifests_missing$"):
+        verify_staged_manifests_single_source_bucket(
+            partial_dir,
+            STUB_BUCKET,
+            required_manifest_rel_path="universal/prep/manifest.json",
+        )
+    with pytest.raises(ValueError, match="^staged_manifests_missing$"):
+        verify_staged_manifests_single_source_bucket(
+            partial_dir,
+            STUB_BUCKET,
+            manifest_rel_paths=("universal/sequence/sequence_manifest.json",),
+            required_manifest_rel_path="universal/prep/manifest.json",
+        )
+
+
+def test_run_job_module_cli_help_emits_zero_runtime_warning() -> None:
+    """Should-2: `python -m scripts.r33_colab.shim.run_job --help` emits 0 RuntimeWarning on stderr."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "scripts.r33_colab.shim.run_job", "--help"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "RuntimeWarning" not in proc.stderr
+    assert proc.stderr.strip() == ""
+
+
 # ---------------------------------------------------------------------------
 # Issue 2: Non-tree `universal/<slug>/` + `timesfm` writable prefixes
 # ---------------------------------------------------------------------------
@@ -401,9 +467,38 @@ def test_default_writable_prefixes_non_tree_universal_slugs_timesfm_and_forbidde
     )
 
     assert "timesfm" in DEFAULT_MODEL_SLUGS
-    for slug in ("tabm", "alstm", "timexer", "timesfm", "gnn", "dlinear", "patchtst", "itransformer"):
+    assert NON_TREE_UNIVERSAL_SLUGS == (
+        "alstm",
+        "dlinear",
+        "gnn",
+        "itransformer",
+        "patchtst",
+        "tabm",
+        "tabm_mkt9",
+        "timexer",
+        "timesfm",
+    )
+    assert set(NON_TREE_UNIVERSAL_SLUGS).issubset(set(DEFAULT_MODEL_SLUGS))
+
+    for slug in NON_TREE_UNIVERSAL_SLUGS:
         assert f"universal/{slug}/" in prefixes
         assert f"{prep_prefix}/{slug}/" in prefixes
+
+    # Should-3: Tree models remain restricted to `<prep_prefix>/<slug>/` (NOT `universal/<slug>/`).
+    tree_slugs = (
+        "lightgbm",
+        "extratrees",
+        "xgboost",
+        "lightgbm_mkt0",
+        "extratrees_mkt0",
+        "extratrees_mkt9",
+        "extratrees_mkt16",
+        "extratrees_mkt18",
+        "lightgbm_noetf",
+    )
+    for tree_slug in tree_slugs:
+        assert f"{prep_prefix}/{tree_slug}/" in prefixes
+        assert f"universal/{tree_slug}/" not in prefixes
 
     # Forbidden production prefixes MUST NEVER appear in writable prefixes.
     for forbidden in FORBIDDEN_PROD_PREFIXES:
@@ -420,15 +515,26 @@ def test_default_writable_prefixes_non_tree_universal_slugs_timesfm_and_forbidde
     )
     allowed_paths = (
         "universal/tabm/v1.pt",
+        "universal/tabm_mkt9/metadata_cohort-781-w0.json",
         "universal/alstm/metadata_cohort-781-w0.json",
         "universal/timexer/v1.safetensors",
         "universal/timesfm/metadata_v1.json",
+        f"{prep_prefix}/lightgbm/metadata_cohort-781-w0.json",
     )
     for rel in allowed_paths:
         store.write_bytes(rel, b"ok")
         # Compatible with C3 runner outbox_filter (none of these are excluded as forbidden prod paths).
         included, reason = classify_outbox_path(rel)
         assert included is True and reason is None
+
+    # Tree model writing to `universal/lightgbm/...` under nested prep MUST be blocked.
+    for blocked_tree_path in (
+        "universal/lightgbm/v1.txt",
+        "universal/extratrees/v1.joblib",
+        "universal/xgboost/v1.json",
+    ):
+        with pytest.raises(PermissionError, match="gcs_write_outside_writable_prefixes"):
+            store.write_bytes(blocked_tree_path, b"blocked")
 
     for forbidden_path in (
         "universal/serving/active.json",
@@ -445,6 +551,19 @@ def test_default_writable_prefixes_non_tree_universal_slugs_timesfm_and_forbidde
         default_writable_prefixes(run_mode="oof", cohort_id="c1", model_slugs=("registry",))
     with pytest.raises(ValueError, match="forbidden_prep_prefix"):
         default_writable_prefixes(run_mode="oof", cohort_id="c1", prep_prefix="universal/serving")
+
+    # Nit-1: normalized `_is_forbidden_writable_prefix` catches traversal via `cohort_id` & direct calls.
+    assert _is_forbidden_writable_prefix("universal/serving/") is True
+    assert _is_forbidden_writable_prefix("walk_forward/oof_cohorts/../../universal/serving/") is True
+    assert _is_forbidden_writable_prefix("../../../etc/") is True
+    assert _is_forbidden_writable_prefix("") is True
+    assert _is_forbidden_writable_prefix("universal/tabm/") is False
+    with pytest.raises(ValueError, match="forbidden_writable_prefix"):
+        default_writable_prefixes(
+            run_mode="oof",
+            cohort_id="../../universal/serving",
+            prep_prefix=prep_prefix,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -631,3 +750,74 @@ def test_subprocess_peak_rss_mb_recorded_across_multiple_calls_in_receipt(tmp_pa
     assert entry["max_peak_rss_mb"] > 1.0
     assert entry["last_peak_rss_mb"] > 1.0
     assert entry["max_peak_rss_mb"] >= entry["last_peak_rss_mb"]
+    assert entry["max_self_peak_rss_mb"] > 1.0
+    assert entry["max_children_peak_rss_mb"] >= 0.0
+
+
+def test_worker_peak_rss_includes_rusage_children_and_flushes_jsonl_per_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Should-4: `peak_rss_mb = max(self, children)` and each task appends immediately to `task_peak_rss.jsonl`."""
+    import resource
+
+    # 1. Unit proof: when RUSAGE_CHILDREN > RUSAGE_SELF, peak_rss_mb reflects the child peak.
+    scale = 1024 * 1024 if sys.platform == "darwin" else 1024
+
+    def _fake_getrusage(who: int) -> Any:
+        if who == resource.RUSAGE_SELF:
+            return types.SimpleNamespace(ru_maxrss=100 * scale)
+        if who == resource.RUSAGE_CHILDREN:
+            return types.SimpleNamespace(ru_maxrss=256 * scale)
+        raise AssertionError(f"unexpected who={who}")
+
+    monkeypatch.setattr(shim_worker.resource, "getrusage", _fake_getrusage)
+    metrics = shim_worker._current_process_peak_rss_metrics()
+    assert metrics == {
+        "peak_rss_mb": 256.0,
+        "self_peak_rss_mb": 100.0,
+        "children_peak_rss_mb": 256.0,
+    }
+    monkeypatch.undo()
+
+    # 2. Real subprocess + real-time JSONL flush per completed task BEFORE receipt is written.
+    rss_log = tmp_path / "work" / "task_peak_rss.jsonl"
+    cfg = ShimRuntimeConfig(
+        producer_sha=TEST_PRODUCER_SHA,
+        staged_dir=tmp_path / "staged",
+        outbox_dir=tmp_path / "outbox",
+        execution_mode="process",
+        rss_log_path=rss_log,
+    )
+    with ShimRuntime(cfg) as rt:
+        import modal
+
+        app = modal.App("rss-children-jsonl-test")
+        fn = app.function(cpu=1, memory=2048, timeout=30)(
+            _scheduler_workers.spawn_child_allocating_rss
+        )
+        res1 = fn.remote(8)
+        assert res1["pid"] != os.getpid()
+        assert res1["child_alloc_bytes"] == 8 * 1024 * 1024
+
+        # Immediately after task 1 (before task 2 or write_execution_receipt), JSONL already has 1 line!
+        assert rss_log.is_file()
+        lines_after_1 = [json.loads(line) for line in rss_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines_after_1) == 1
+        rec1 = lines_after_1[0]
+        assert rec1["fn"] == "spawn_child_allocating_rss"
+        assert isinstance(rec1["ts"], str) and rec1["ts"]
+        assert rec1["self_peak_rss_mb"] > 1.0
+        assert rec1["children_peak_rss_mb"] > 1.0
+        assert rec1["peak_rss_mb"] == round(max(rec1["self_peak_rss_mb"], rec1["children_peak_rss_mb"]), 2)
+
+        res2 = fn.remote(12)
+        assert res2["child_alloc_bytes"] == 12 * 1024 * 1024
+        lines_after_2 = [json.loads(line) for line in rss_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines_after_2) == 2
+        assert lines_after_2[1]["fn"] == "spawn_child_allocating_rss"
+        assert lines_after_2[1]["children_peak_rss_mb"] > 1.0
+
+        summary = rt.scheduler.task_peak_rss_summary()  # type: ignore[union-attr]
+        assert summary["spawn_child_allocating_rss"]["count"] == 2
+        assert summary["spawn_child_allocating_rss"]["max_children_peak_rss_mb"] > 1.0

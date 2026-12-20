@@ -3,8 +3,9 @@
 Design invariants:
 - Layer 1 (Mac stager): `verify_staged_manifests_single_source_bucket` recursively scans
   EVERY `gs://` URI across staged manifest JSON files, verifies every URI matches
-  `expected_bucket`, fails closed on malformed JSON/URI or bucket mismatch, and returns a
-  zero-leak receipt summary `{"gs_uri_count": int, "single_source_bucket": True}`.
+  `expected_bucket`, fails closed on missing manifests (`manifest_count == 0` or missing
+  required manifest), malformed JSON/URI, or bucket mismatch, and returns a zero-leak receipt
+  summary `{"manifest_count": int, "gs_uri_count": int, "single_source_bucket": True}`.
 - Layer 2 (VM `run_job.py`): `resolve_staged_prep_bucket` recursively scans EVERY `gs://`
   URI in `<staged_dir>/<prep_prefix>/prep/manifest.json` (never short-circuiting on the
   first URI!):
@@ -109,11 +110,21 @@ def verify_staged_manifests_single_source_bucket(
     staged_dir: Path | str,
     expected_bucket: str,
     manifest_rel_paths: Sequence[str] | None = None,
+    *,
+    required_manifest_rel_path: str | None = None,
 ) -> dict[str, Any]:
     """Mac-side stager check verifying EVERY `gs://` URI in staged manifests matches `expected_bucket`.
 
+    Fail-closed when:
+    - `expected_bucket` is empty/invalid (`ValueError("invalid_expected_bucket")`),
+    - `staged_dir` does not exist (`FileNotFoundError("staged_dir_missing")`),
+    - zero manifests are found or `required_manifest_rel_path` is missing
+      (`ValueError("staged_manifests_missing")`),
+    - any explicit path in `manifest_rel_paths` is missing (`FileNotFoundError("staged_manifest_missing")`),
+    - any manifest has corrupt JSON, non-object root, malformed `gs://` URI, or a bucket != `expected_bucket`.
+
     Returns a non-sensitive summary suitable for `STAGE_RECEIPT.json`:
-    `{"gs_uri_count": int, "single_source_bucket": True}`.
+    `{"manifest_count": int, "gs_uri_count": int, "single_source_bucket": True}`.
     Never echoes any bucket name or URI in returned values or raised exceptions.
     """
     clean_expected = str(expected_bucket or "").strip()
@@ -131,6 +142,10 @@ def verify_staged_manifests_single_source_bucket(
             if not cand.is_file():
                 raise FileNotFoundError("staged_manifest_missing")
             manifest_paths.append(cand)
+        if required_manifest_rel_path is not None:
+            req_cand = _safe_staged_child(root, str(required_manifest_rel_path))
+            if not req_cand.is_file() or req_cand not in manifest_paths:
+                raise ValueError("staged_manifests_missing")
     else:
         for fp in sorted(root.rglob("*.json")):
             if not fp.is_file():
@@ -139,7 +154,17 @@ def verify_staged_manifests_single_source_bucket(
             if any(part.startswith(".") for part in rel_parts):
                 continue
             if "manifest" in fp.name.lower():
-                manifest_paths.append(fp)
+                manifest_paths.append(fp.resolve())
+        if required_manifest_rel_path is not None:
+            req_cand = _safe_staged_child(root, str(required_manifest_rel_path))
+            if not req_cand.is_file():
+                raise ValueError("staged_manifests_missing")
+            if req_cand not in manifest_paths:
+                manifest_paths.append(req_cand)
+
+    manifest_paths = list(dict.fromkeys(manifest_paths))
+    if not manifest_paths:
+        raise ValueError("staged_manifests_missing")
 
     total_gs_uris = 0
     for manifest_path in manifest_paths:
@@ -152,6 +177,7 @@ def verify_staged_manifests_single_source_bucket(
         total_gs_uris += len(buckets)
 
     return {
+        "manifest_count": len(manifest_paths),
         "gs_uri_count": total_gs_uris,
         "single_source_bucket": True,
     }

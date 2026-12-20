@@ -15,13 +15,25 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .bucket_guard import (
-    resolve_staged_prep_bucket,
-    verify_staged_manifests_single_source_bucket,
-)
+from .bucket_guard import resolve_staged_prep_bucket
 from .exceptions import SchedulerConfigError
 from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
 from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB, normalize_mem_map
+
+# Non-tree model slugs with verified code-level writes to `universal/<slug>/`
+# (SA #781 Issue 2). Tree families remain restricted to `<prep_prefix>/<slug>/`.
+NON_TREE_UNIVERSAL_SLUGS: tuple[str, ...] = (
+    "alstm",
+    "dlinear",
+    "gnn",
+    "itransformer",
+    "patchtst",
+    "tabm",
+    "tabm_mkt9",
+    "timexer",
+    "timesfm",
+)
+_NON_TREE_UNIVERSAL_SLUG_SET: frozenset[str] = frozenset(NON_TREE_UNIVERSAL_SLUGS)
 
 DEFAULT_MODEL_SLUGS: tuple[str, ...] = (
     "lightgbm",
@@ -77,19 +89,38 @@ def _parse_mem_map_arg(raw_arg: str) -> dict[str, int]:
     return normalize_mem_map(parsed)
 
 
+def _normalize_prefix_for_forbidden_check(prefix: str) -> str:
+    """Normalize slashes and resolve `..` segments before comparing against forbidden prefixes."""
+    raw = str(prefix or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            else:
+                return ""
+            continue
+        parts.append(seg)
+    if not parts:
+        return ""
+    return "/".join(parts) + "/"
+
+
 def _is_forbidden_prep_prefix(prep_prefix: str) -> bool:
-    norm = str(prep_prefix or "").strip().lstrip("/")
-    if not norm:
+    norm_dir = _normalize_prefix_for_forbidden_check(prep_prefix)
+    if not norm_dir:
         return True
-    norm_dir = norm.rstrip("/") + "/"
     return any(norm_dir.startswith(forbidden) for forbidden in FORBIDDEN_WRITABLE_PREFIXES)
 
 
 def _is_forbidden_writable_prefix(prefix: str) -> bool:
-    norm = str(prefix or "").strip().lstrip("/")
-    if not norm:
+    norm_dir = _normalize_prefix_for_forbidden_check(prefix)
+    if not norm_dir:
         return True
-    norm_dir = norm.rstrip("/") + "/"
     return any(
         norm_dir.startswith(forbidden) or forbidden.startswith(norm_dir)
         for forbidden in FORBIDDEN_WRITABLE_PREFIXES
@@ -106,9 +137,9 @@ def default_writable_prefixes(
 ) -> tuple[str, ...]:
     """Single-source-of-truth writable GCS prefix whitelist shared by C2 shim and C3 runner.
 
-    Always allows both `<prep_prefix>/<slug>/` and `universal/<slug>/` for non-tree & tree
-    model families (including `timesfm`), while strictly forbidding `universal/serving/`,
-    `universal/registry/`, and `market_regime/`.
+    Allows `<prep_prefix>/<slug>/` for all model families and additionally allows
+    `universal/<slug>/` ONLY for verified non-tree model families (`NON_TREE_UNIVERSAL_SLUGS`),
+    while strictly forbidding `universal/serving/`, `universal/registry/`, and `market_regime/`.
     """
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
     if not clean_prep:
@@ -143,7 +174,8 @@ def default_writable_prefixes(
         ):
             raise ValueError(f"forbidden_model_slug:{clean_slug}")
         prefixes.append(f"{clean_prep}/{clean_slug}/")
-        prefixes.append(f"universal/{clean_slug}/")
+        if clean_slug in _NON_TREE_UNIVERSAL_SLUG_SET:
+            prefixes.append(f"universal/{clean_slug}/")
 
     if run_mode == "full_fit":
         prefixes.append(f"{clean_prep}/models/")
@@ -192,6 +224,7 @@ def run_shim_job(
     discover_reads: bool = False,
     stage_list_output: Path | None = None,
     receipt_output: Path | None = None,
+    rss_log_path: Path | None = None,
     gpu_tokens: int = DEFAULT_GPU_TOKENS,
     ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB,
     execution_mode: str = "auto",
@@ -218,6 +251,11 @@ def run_shim_job(
     )
     bucket_name, bucket_source = resolve_staged_prep_bucket(Path(staged_dir), prep_prefix)
     normalized_mem_map = normalize_mem_map(mem_map)
+    effective_rss_log_path: Path | None = (
+        Path(rss_log_path)
+        if rss_log_path is not None
+        else (Path(receipt_output).parent / "task_peak_rss.jsonl" if receipt_output is not None else None)
+    )
 
     cfg = ShimRuntimeConfig(
         producer_sha=producer_sha,
@@ -237,6 +275,7 @@ def run_shim_job(
         producer_runtime=producer_runtime,
         enable_net_guard=True,
         check_default_vm_credential_paths=check_default_vm_credential_paths,
+        rss_log_path=effective_rss_log_path,
     )
 
     with ShimRuntime(cfg) as rt:
@@ -303,6 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--discover-reads", action="store_true")
     parser.add_argument("--stage-list-output", default="")
     parser.add_argument("--receipt-output", default="")
+    parser.add_argument("--rss-log-path", default="")
     parser.add_argument("--gpu-tokens", type=int, default=DEFAULT_GPU_TOKENS)
     parser.add_argument("--ram-budget-mb", type=int, default=DEFAULT_RAM_BUDGET_MB)
     parser.add_argument("--execution-mode", default="auto", choices=("auto", "process", "thread"))
@@ -348,6 +388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else (outbox_dir.parent / "work" / "execution_receipt.json")
     )
     stage_list_output = Path(args.stage_list_output) if args.stage_list_output else None
+    rss_log_path = Path(args.rss_log_path) if args.rss_log_path else (receipt_output.parent / "task_peak_rss.jsonl")
 
     summary = run_shim_job(
         run_mode=args.run_mode,
@@ -364,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         discover_reads=bool(args.discover_reads),
         stage_list_output=stage_list_output,
         receipt_output=receipt_output,
+        rss_log_path=rss_log_path,
         gpu_tokens=args.gpu_tokens,
         ram_budget_mb=args.ram_budget_mb,
         execution_mode=args.execution_mode,

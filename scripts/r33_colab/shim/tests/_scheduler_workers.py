@@ -155,3 +155,26 @@ def report_bucket_and_allocate_rss(alloc_mb: int = 2) -> dict[str, Any]:
         "default_bucket_name": default_bucket.name,
         "alloc_bytes": len(buf),
     }
+
+
+def spawn_child_allocating_rss(child_alloc_mb: int = 8) -> dict[str, Any]:
+    """Spawn a real child subprocess that allocates memory so `RUSAGE_CHILDREN` is measurable."""
+    import subprocess
+    import sys
+
+    size_bytes = max(1, int(child_alloc_mb)) * 1024 * 1024
+    code = (
+        f"b = bytearray({size_bytes}); "
+        "b[0] = 1; b[-1] = 2; "
+        "print(len(b))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return {
+        "pid": os.getpid(),
+        "child_alloc_bytes": int(proc.stdout.strip()),
+    }

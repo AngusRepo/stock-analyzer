@@ -303,6 +303,7 @@ class ShimRuntimeConfig:
     check_default_vm_credential_paths: bool = False
     credential_paths_to_check: tuple[Path, ...] = ()
     affinity_hook: Callable[[set[int]], None] | None = None
+    rss_log_path: Path | None = None
 
 
 class ShimRuntime:
@@ -403,6 +404,7 @@ class ShimRuntime:
             execution_mode=self.config.execution_mode,
             bootstrap_config=child_bootstrap,
             affinity_hook=self.config.affinity_hook,
+            rss_log_path=self.config.rss_log_path,
         )
         install_modal_shim(scheduler=self.scheduler)
         return self

@@ -48,13 +48,6 @@ from .net_guard import (
     net_guard_context,
     uninstall_net_guard,
 )
-from .run_job import (
-    DEFAULT_MODEL_SLUGS,
-    FORBIDDEN_WRITABLE_PREFIXES,
-    FORBIDDEN_WRITABLE_SLUGS,
-    default_writable_prefixes,
-    run_shim_job,
-)
 from .runtime import (
     DEFAULT_PRODUCER_RUNTIME,
     DETERMINISTIC_ML_ENV,
@@ -86,12 +79,9 @@ __all__ = [
     "ColabStageMissingError",
     "DEFAULT_GPU_TOKENS",
     "DEFAULT_MIRROR_BUCKET_NAME",
-    "DEFAULT_MODEL_SLUGS",
     "DEFAULT_PRODUCER_RUNTIME",
     "DEFAULT_RAM_BUDGET_MB",
     "DETERMINISTIC_ML_ENV",
-    "FORBIDDEN_WRITABLE_PREFIXES",
-    "FORBIDDEN_WRITABLE_SLUGS",
     "FunctionCancelledError",
     "FunctionResourceSpec",
     "FunctionStats",
@@ -126,7 +116,6 @@ __all__ = [
     "compute_shim_tree_sha256",
     "current_function_call_id",
     "current_input_id",
-    "default_writable_prefixes",
     "gcs_shim_context",
     "install_gcs_shim",
     "install_modal_shim",
@@ -137,7 +126,6 @@ __all__ = [
     "normalize_mem_map",
     "pinned_cpu_context",
     "resolve_staged_prep_bucket",
-    "run_shim_job",
     "setup_modal_code_layout",
     "uninstall_gcs_shim",
     "uninstall_modal_shim",

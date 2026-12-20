@@ -1,0 +1,2708 @@
+"""Cloud SQL Stage 1 (S1-5, board#789 / #581): Daily L0/L1/L2 parity and Saturday
+weekly full-table COUNT + <200k canonical checksum verification.
+
+SPEC references:
+  - SPEC §4.3 (daily 05:00 TW L0/L1/L2 bounded 3-day indexed window; small tables
+    <20,000 rows full L0; Saturday weekly exact COUNT + <200k full-table checksum)
+  - SPEC §9a Q2 (clock columns allow <= 2.0s tolerance; all other columns diff 0;
+    reconcile always uses D1 values)
+  - SPEC §3.6 (`pg_mirror.parity_runs_v1` & `pg_mirror.reconcile_queue_v1`)
+  - SPEC §3.9b / SECURITY_REVIEW S-F (strict logging hygiene: counts, table names,
+    run_id, run_date, level, status, error_class, SQLSTATE only; NEVER log SQL
+    text, bind parameters, cell values, DSNs, or raw PG error messages)
+  - SECURITY_REVIEW §10-8 (scope discipline: daily parity inspects ONLY the recent
+    3-day indexed change window and is strictly a second-line verification control;
+    primary missed-write detection is guaranteed by design-level markers —
+    write-ahead `inflight`, `budget` table_dirty, KV `pg_mirror:lost:*`,
+    `unmirrored_context`, and apply rowcount reconcile)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import heapq
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import sqlite3
+import struct
+import time
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+import uuid
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger("pg_mirror.parity")
+
+TW_TZ = ZoneInfo("Asia/Taipei")
+
+PARITY_REPORT_SCHEMA = "stockvision-pg-mirror-parity-v1"
+CHECKSUM_ALGORITHM = "canonical-sha256-v1"
+# PG16 forbids `pg_*` user schema names (SQLSTATE 42939 ReservedName); aligned with S1-3 `pg_mirror_schema.sql`.
+DEFAULT_MIRROR_SCHEMA = "sv_mirror"
+
+# ── SPEC §4.3 / §9a Q2 / B2 / B6 / E2 defaults ───────────────────────────────
+DEFAULT_DAILY_WINDOW_DAYS = 3
+DEFAULT_L2_SAMPLE_SIZE = 200
+DEFAULT_CLOCK_TOLERANCE_SECONDS = 2.0
+DEFAULT_SMALL_TABLE_ROW_THRESHOLD = 20_000
+DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS = 200_000
+DEFAULT_MAX_ROWS_READ_PER_RUN = 200_000
+DEFAULT_WEEKLY_MAX_ROWS_READ_PER_RUN = 10_000_000
+DEFAULT_SLOW_QUERY_THRESHOLD_SEC = 5.0
+DEFAULT_SLOW_QUERY_COOLDOWN_SEC = 60.0
+DEFAULT_L2_PK_FETCH_LIMIT = 50_000
+DEFAULT_WEEKLY_PAGE_SIZE = 5_000
+DEFAULT_HORIZON_VALUES: tuple[int, ...] = (1, 3, 5, 10, 20, 60)
+
+EXIT_OK = 0
+EXIT_OVERLOAD_7429 = 2
+EXIT_EXPLAIN_FAILED = 4
+EXIT_ROWS_READ_BREAKER = 6
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}(?::?\d{2})?)?$"
+)
+_CLOCK_DEFAULT_RE = re.compile(
+    r"(?:current_timestamp|datetime\s*\(\s*'now'|strftime\s*\([^)]*'now')",
+    re.IGNORECASE,
+)
+
+_KNOWN_CLOCK_COLUMNS = frozenset(
+    {
+        "created_at",
+        "updated_at",
+        "applied_at",
+        "enqueued_at",
+        "last_attempt_at",
+        "resolved_at",
+        "generated_at",
+        "computed_at",
+        "synced_at",
+        "verified_at",
+        "recorded_at",
+        "evaluated_at",
+        "published_at",
+        "retired_at",
+        "captured_at",
+        "started_at",
+        "finished_at",
+        "completed_at",
+        "ingested_at",
+        "written_at",
+        "modified_at",
+        "inserted_at",
+        "checked_at",
+        "refreshed_at",
+        "decided_at",
+        "settled_at",
+        "promoted_at",
+        "archived_at",
+        "released_at",
+        "ts_utc",
+    }
+)
+
+_AUTO_WINDOW_TIMESTAMP_COLS = (
+    "updated_at",
+    "created_at",
+    "last_attempt_at",
+    "generated_at",
+    "computed_at",
+    "recorded_at",
+    "evaluated_at",
+    "applied_at",
+    "enqueued_at",
+)
+_AUTO_WINDOW_DATE_COLS = (
+    "signal_date",
+    "prediction_date",
+    "price_date",
+    "trade_date",
+    "snapshot_date",
+    "business_date",
+    "date",
+    "as_of_date",
+    "run_date",
+)
+
+_OVERLOAD_TOKENS = (
+    "7429",
+    "d1 db is overloaded",
+    "overloaded",
+    "requests queued for too long",
+    "code: 7500",
+    '"code": 7500',
+    '"code":7500',
+    "http 429",
+    "too many requests",
+    "sqlite_busy",
+)
+
+_SYSTEM_TABLES = frozenset({"sqlite_sequence", "d1_migrations", "_cf_KV"})
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_KEYRANGE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+DEFAULT_TYPE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "type_overrides.json"
+
+
+# ── Exceptions ────────────────────────────────────────────────────────────────
+class ParityError(RuntimeError):
+    """Base error carrying a sanitized error_class and exit_code (S-F)."""
+
+    exit_code: int = 1
+    error_class: str = "parity_error"
+
+    def __init__(self, error_class: str | None = None, *, detail: str | None = None) -> None:
+        cls_name = error_class or self.error_class
+        self.error_class = cls_name
+        super().__init__(detail or cls_name)
+
+
+class ExplainGateError(ParityError):
+    exit_code = EXIT_EXPLAIN_FAILED
+    error_class = "explain_scan_rejected"
+
+
+class RowsReadCircuitBreakerError(ParityError):
+    exit_code = EXIT_ROWS_READ_BREAKER
+    error_class = "rows_read_breaker"
+
+
+class D1OverloadStopError(ParityError):
+    exit_code = EXIT_OVERLOAD_7429
+    error_class = "d1_overload_7429"
+
+
+# ── Identifier & error sanitizers (S-F) ──────────────────────────────────────
+def _safe_ident(name: str) -> str:
+    if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
+        raise ValueError("pg_mirror_parity_unsafe_identifier")
+    return name
+
+
+def _q(ident: str) -> str:
+    return f'"{_safe_ident(ident)}"'
+
+
+def _safe_error_class(exc: BaseException) -> str:
+    """Return strictly a SQLSTATE or short class token — never raw DB error text."""
+    if isinstance(exc, ParityError):
+        return exc.error_class
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        return f"pg_{sqlstate}"
+    if is_overload_7429_error(exc):
+        return "d1_overload_7429"
+    token = re.sub(r"[^a-z0-9_]", "_", type(exc).__name__.lower()).strip("_")
+    return (token[:48] or "unknown_error")
+
+
+def is_overload_7429_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(tok in text for tok in _OVERLOAD_TOKENS)
+
+
+def is_saturday_maintenance_window(now_utc: datetime) -> bool:
+    """True during Saturday 11:00-13:00 TW (03:00-05:00 UTC) Cloud SQL maintenance (SPEC §4.3)."""
+    utc_dt = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+    tw_dt = utc_dt.astimezone(TW_TZ)
+    return tw_dt.weekday() == 5 and (11 <= tw_dt.hour < 13)
+
+
+def explain_plan_has_scan(plan_rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Detect any full table/index SCAN in SQLite EXPLAIN QUERY PLAN output (SPEC §4.3 / B2).
+
+    Rejects `SCAN tbl`, `SCAN TABLE tbl`, `SCAN tbl USING INDEX ...`, and
+    `SCAN tbl USING COVERING INDEX ...`. Allows only `SEARCH ...` (plus
+    non-table `SCAN CONSTANT` / `SCAN SUBQUERY` if ever emitted).
+    """
+    for row in plan_rows:
+        detail = str(row.get("detail") or row.get("plan") or "").strip().upper()
+        if not detail:
+            continue
+        if re.search(r"\bSCAN\b", detail) and not re.search(r"\bSCAN\s+(?:SUBQUERY|CONSTANT)\b", detail):
+            return True
+    return False
+
+
+# ── Type & timestamp normalization ───────────────────────────────────────────
+def normalize_pg_type(decl_type: str | None) -> str:
+    """Map SQLite or PG declared type strings into canonical PG parity types."""
+    raw = (decl_type or "").strip().upper()
+    if not raw:
+        return "TEXT"
+    if "JSONB" in raw:
+        return "JSONB"
+    if "TIMESTAMPTZ" in raw or "TIMESTAMP WITH TIME ZONE" in raw:
+        return "TIMESTAMPTZ"
+    if "TIMESTAMP" in raw:
+        return "TIMESTAMP"
+    if any(tok in raw for tok in ("INT", "SERIAL")):
+        return "BIGINT"
+    if any(tok in raw for tok in ("REAL", "FLOA", "DOUB", "NUM", "DEC")):
+        return "DOUBLE PRECISION"
+    if any(tok in raw for tok in ("BLOB", "BYTEA", "BIN")):
+        return "BYTEA"
+    if "BOOL" in raw:
+        return "BOOLEAN"
+    return "TEXT"
+
+
+def format_utc_ts(dt_val: datetime) -> str:
+    utc_dt = dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+    return utc_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse StockVision UTC timestamp strings or datetime objects into UTC-aware datetime."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    m = _TS_RE.match(raw)
+    if not m:
+        return None
+    date_part, time_part, frac_part, tz_part = m.groups()
+    micro = int(frac_part.ljust(6, "0")) if frac_part else 0
+    base = datetime.strptime(f"{date_part} {time_part}", "%Y-%m-%d %H:%M:%S").replace(microsecond=micro)
+    if not tz_part or tz_part == "Z":
+        return base.replace(tzinfo=timezone.utc)
+    sign = 1 if tz_part[0] == "+" else -1
+    digits = tz_part[1:].replace(":", "")
+    hours = int(digits[:2])
+    minutes = int(digits[2:4]) if len(digits) >= 4 else 0
+    offset = timezone(timedelta(minutes=sign * (hours * 60 + minutes)))
+    return base.replace(tzinfo=offset).astimezone(timezone.utc)
+
+
+def _format_canonical_utc_ts(dt_val: datetime) -> str:
+    utc_dt = dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+    return utc_dt.strftime("%Y-%m-%d %H:%M:%S.%fZ")
+
+
+def is_float_nan(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    return False
+
+
+def is_float_inf(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isinf(value)
+    if isinstance(value, Decimal):
+        return value.is_infinite()
+    return False
+
+
+def is_text_nan_anomaly(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in {"nan", "+nan", "-nan"}
+
+
+def is_text_inf_anomaly(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in {
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+        "__sv_pos_inf__",
+        "__sv_neg_inf__",
+    }
+
+
+def _float_sign_inf(value: Any) -> int:
+    if isinstance(value, float) and math.isinf(value):
+        return 1 if value > 0 else -1
+    if isinstance(value, Decimal) and value.is_infinite():
+        return 1 if value > 0 else -1
+    return 0
+
+
+# ── Data models ──────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class ColumnSpec:
+    name: str
+    pg_type: str = "TEXT"
+    is_pk: bool = False
+    pk_pos: int = 0
+    not_null: bool = False
+    is_clock: bool = False
+
+    def __post_init__(self) -> None:
+        _safe_ident(self.name)
+
+
+@dataclass(frozen=True)
+class WindowSpec:
+    """Indexed bounded window for daily L0/L1/L2 parity (SPEC §4.3)."""
+
+    mode: str  # date_lookback | timestamp_lookback | date_lookback_dual_partial_index | horizon_date_lookback | cohort_keyrange | rowid_tail | full_small_table
+    column: str | None = None
+    window_days: int = DEFAULT_DAILY_WINDOW_DAYS
+    supporting_indexes: tuple[str, ...] = ()
+    horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
+    cohort_ids: tuple[str, ...] = ()
+    partial_null_column: str | None = None
+    rowid_min: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.column is not None:
+            _safe_ident(self.column)
+        if self.partial_null_column is not None:
+            _safe_ident(self.partial_null_column)
+
+
+@dataclass(frozen=True)
+class TableParitySpec:
+    name: str
+    columns: tuple[ColumnSpec, ...]
+    pk_columns: tuple[str, ...]
+    window: WindowSpec | None = None
+    clock_columns: frozenset[str] = frozenset()
+    estimated_rows: int | None = None
+    allow_small_table_scan: bool = False
+    catchup_class: str = "full"
+
+    def __post_init__(self) -> None:
+        _safe_ident(self.name)
+        for pk in self.pk_columns:
+            _safe_ident(pk)
+
+    @property
+    def column_map(self) -> dict[str, ColumnSpec]:
+        return {c.name: c for c in self.columns}
+
+    @property
+    def effective_clock_columns(self) -> frozenset[str]:
+        from_cols = {c.name for c in self.columns if c.is_clock}
+        return frozenset(from_cols | set(self.clock_columns))
+
+    def is_small_table(self, threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD) -> bool:
+        return bool(
+            self.allow_small_table_scan
+            and self.estimated_rows is not None
+            and self.estimated_rows < threshold
+        )
+
+
+@dataclass
+class D1QueryResult:
+    rows: list[dict[str, Any]]
+    rows_read: int
+    duration_sec: float = 0.0
+    explain_plan: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LayerResult:
+    run_id: str
+    run_date: str
+    table_name: str
+    level: str  # 'L0' | 'L1' | 'L2' | 'weekly'
+    status: str  # 'ok' | 'diff' | 'error' | 'skipped'
+    diff_count: int
+    metrics: dict[str, Any] = field(default_factory=dict)
+    reconcile_keys: list[dict[str, Any]] = field(default_factory=list)
+    needs_table_reconcile: bool = False
+    rows_read: int = 0
+    error_class: str | None = None
+
+    def to_db_tuple(self) -> tuple[str, str, str, str, str, int, str]:
+        return (
+            self.run_id,
+            self.run_date,
+            self.table_name,
+            self.level,
+            json.dumps(self.metrics, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+            int(max(0, self.diff_count)),
+            self.status,
+        )
+
+
+@dataclass(frozen=True)
+class TableChecksumResult:
+    table_name: str
+    engine: str
+    row_count: int
+    checksum: str
+    business_checksum: str
+    algorithm: str = CHECKSUM_ALGORITHM
+    clock_values_by_pk: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
+class ParityRunReport:
+    run_id: str
+    run_date: str
+    mode: str  # 'daily' | 'weekly'
+    status: str = "ok"  # 'ok' | 'diff' | 'error' | 'stopped'
+    error_class: str | None = None
+    exit_code: int = EXIT_OK
+    tables_checked: int = 0
+    tables_skipped: int = 0
+    tables_with_diff: int = 0
+    diff_count: int = 0
+    rows_read: int = 0
+    reconcile_enqueued: int = 0
+    explain_plans_verified: int = 0
+    results: list[LayerResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Sanitized report dict safe for HTTP responses and structured audit logs (S-F)."""
+        return {
+            "schema": PARITY_REPORT_SCHEMA,
+            "run_id": self.run_id,
+            "run_date": self.run_date,
+            "mode": self.mode,
+            "status": self.status,
+            "error_class": self.error_class,
+            "exit_code": self.exit_code,
+            "tables_checked": self.tables_checked,
+            "tables_skipped": self.tables_skipped,
+            "tables_with_diff": self.tables_with_diff,
+            "diff_count": self.diff_count,
+            "rows_read": self.rows_read,
+            "reconcile_enqueued": self.reconcile_enqueued,
+            "explain_plans_verified": self.explain_plans_verified,
+            "scope_note": "second_line_verification_only_markers_are_primary",
+            "layers": [
+                {
+                    "table_name": r.table_name,
+                    "level": r.level,
+                    "status": r.status,
+                    "diff_count": r.diff_count,
+                    "rows_read": r.rows_read,
+                    "error_class": r.error_class,
+                    "metrics": r.metrics,
+                }
+                for r in self.results
+            ],
+        }
+
+
+# ── Readers & hard-gate wrapper (B2 / B6) ────────────────────────────────────
+class LearningD1ReaderProtocol(Protocol):
+    def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]: ...
+
+    def query(self, sql: str, params: Sequence[Any]) -> D1QueryResult: ...
+
+
+class SqliteD1Reader:
+    """Local SQLite learning DB reader implementing LearningD1ReaderProtocol."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+        cur = self._conn.execute(f"EXPLAIN QUERY PLAN {sql}", tuple(params))
+        cols = [d[0] for d in cur.description or ()]
+        out: list[dict[str, Any]] = []
+        for row in cur.fetchall():
+            if len(cols) == 4:
+                out.append({"id": row[0], "parent": row[1], "notused": row[2], "detail": row[3]})
+            else:
+                out.append({"detail": " ".join(str(x) for x in row)})
+        return out
+
+    def query(self, sql: str, params: Sequence[Any]) -> D1QueryResult:
+        t0 = time.monotonic()
+        cur = self._conn.execute(sql, tuple(params))
+        cols = [d[0] for d in cur.description or ()]
+        raw_rows = cur.fetchall()
+        dur = time.monotonic() - t0
+        rows = [dict(zip(cols, r)) for r in raw_rows]
+        rows_read = max(len(rows), 1)
+        return D1QueryResult(rows=rows, rows_read=rows_read, duration_sec=dur)
+
+
+class CloudflareD1LearningReader:
+    """Production learning D1 reader backed by `services.d1_domain_client`."""
+
+    def __init__(self, domain_client: Any | None = None) -> None:
+        if domain_client is None:
+            from services.d1_domain_client import D1DataDomain, DomainD1Client  # type: ignore[import-not-found]
+
+            domain_client = DomainD1Client(D1DataDomain.LEARNING)
+        self._client = domain_client
+
+    def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+        res = self._client.query(f"EXPLAIN QUERY PLAN {sql}", list(params))
+        if isinstance(res, list):
+            return [dict(r) if isinstance(r, Mapping) else {"detail": str(r)} for r in res]
+        return []
+
+    def query(self, sql: str, params: Sequence[Any]) -> D1QueryResult:
+        t0 = time.monotonic()
+        if hasattr(self._client, "query_with_meta"):
+            rows, meta = self._client.query_with_meta(sql, list(params))
+            dur = time.monotonic() - t0
+            rows_read = int((meta or {}).get("rows_read") or len(rows or []))
+            return D1QueryResult(rows=list(rows or []), rows_read=rows_read, duration_sec=dur)
+        rows = self._client.query(sql, list(params)) or []
+        dur = time.monotonic() - t0
+        return D1QueryResult(rows=list(rows), rows_read=max(len(rows), 1), duration_sec=dur)
+
+
+class GuardedD1Reader:
+    """Enforces B2 (EXPLAIN no-SCAN gate) and B6 (rows_read cap, slow cooldown, 7429 stop)."""
+
+    def __init__(
+        self,
+        reader: LearningD1ReaderProtocol,
+        *,
+        max_rows_read_per_run: int = DEFAULT_MAX_ROWS_READ_PER_RUN,
+        slow_query_threshold_sec: float = DEFAULT_SLOW_QUERY_THRESHOLD_SEC,
+        slow_query_cooldown_sec: float = DEFAULT_SLOW_QUERY_COOLDOWN_SEC,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._reader = reader
+        self.max_rows_read_per_run = int(max_rows_read_per_run)
+        self.slow_query_threshold_sec = float(slow_query_threshold_sec)
+        self.slow_query_cooldown_sec = float(slow_query_cooldown_sec)
+        self._sleep = sleep_fn
+        self.total_rows_read = 0
+        self.explain_plans_verified = 0
+        self.cooldown_count = 0
+
+    def query(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        allow_scan: bool = False,
+        expected_max_rows_read: int | None = None,
+        table_name: str = "",
+        level: str = "",
+    ) -> D1QueryResult:
+        if self.total_rows_read >= self.max_rows_read_per_run:
+            raise RowsReadCircuitBreakerError("rows_read_run_limit_exceeded")
+
+        # Always run EXPLAIN QUERY PLAN before executing D1 SQL (B2).
+        try:
+            plan_rows = self._reader.explain(sql, params)
+        except Exception as exc:
+            if is_overload_7429_error(exc):
+                raise D1OverloadStopError("d1_overload_7429") from None
+            raise ParityError(_safe_error_class(exc)) from None
+
+        plan_lines = [str(r.get("detail") or r.get("plan") or "") for r in plan_rows]
+        self.explain_plans_verified += 1
+        if not allow_scan and explain_plan_has_scan(plan_rows):
+            logger.error(
+                "[pg_mirror.parity] explain_scan_rejected table=%s level=%s",
+                table_name,
+                level,
+            )
+            raise ExplainGateError("explain_scan_rejected")
+
+        try:
+            res = self._reader.query(sql, params)
+        except Exception as exc:
+            if is_overload_7429_error(exc):
+                logger.error(
+                    "[pg_mirror.parity] d1_overload_7429_stop table=%s level=%s rows_read=%d",
+                    table_name,
+                    level,
+                    self.total_rows_read,
+                )
+                raise D1OverloadStopError("d1_overload_7429") from None
+            raise ParityError(_safe_error_class(exc)) from None
+
+        res.explain_plan = plan_lines
+        self.total_rows_read += max(0, int(res.rows_read))
+
+        if res.duration_sec >= self.slow_query_threshold_sec and self.slow_query_cooldown_sec > 0:
+            self.cooldown_count += 1
+            logger.warning(
+                "[pg_mirror.parity] slow_query_cooldown table=%s level=%s cooldown_sec=%.1f",
+                table_name,
+                level,
+                self.slow_query_cooldown_sec,
+            )
+            self._sleep(self.slow_query_cooldown_sec)
+
+        if expected_max_rows_read is not None and res.rows_read > (2 * expected_max_rows_read):
+            logger.error(
+                "[pg_mirror.parity] rows_read_2x_breaker table=%s level=%s rows_read=%d limit=%d",
+                table_name,
+                level,
+                res.rows_read,
+                2 * expected_max_rows_read,
+            )
+            raise RowsReadCircuitBreakerError("rows_read_2x_estimate_exceeded")
+
+        if self.total_rows_read > self.max_rows_read_per_run:
+            logger.error(
+                "[pg_mirror.parity] rows_read_run_breaker table=%s level=%s total_rows_read=%d limit=%d",
+                table_name,
+                level,
+                self.total_rows_read,
+                self.max_rows_read_per_run,
+            )
+            raise RowsReadCircuitBreakerError("rows_read_run_limit_exceeded")
+
+        return res
+
+
+# ── S1-0 overrides & schema discovery ────────────────────────────────────────
+def load_keyrange_overrides(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load S1-0 `catchup_keyrange_overrides.json` when available; gracefully returns {} if absent."""
+    target = Path(path) if path is not None else DEFAULT_KEYRANGE_OVERRIDES_PATH
+    if not target.is_file():
+        return {}
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    tables = raw.get("tables") if isinstance(raw, Mapping) else None
+    if not isinstance(tables, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for tname, cfg in tables.items():
+        if isinstance(tname, str) and _IDENT_RE.fullmatch(tname) and isinstance(cfg, Mapping):
+            out[tname] = dict(cfg)
+    return out
+
+
+def load_type_overrides(path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Load Stage 0 / S1-0 `type_overrides.json` grouped by learning table name."""
+    target = Path(path) if path is not None else DEFAULT_TYPE_OVERRIDES_PATH
+    if not target.is_file():
+        return {}
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    items = raw.get("overrides") if isinstance(raw, Mapping) else None
+    if not isinstance(items, list):
+        return {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("domain") not in (None, "learning"):
+            continue
+        tname = str(item.get("table") or "")
+        if _IDENT_RE.fullmatch(tname):
+            grouped.setdefault(tname, []).append(dict(item))
+    return grouped
+
+
+def _window_from_override(
+    override_cfg: Mapping[str, Any],
+    *,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    cohort_ids: Sequence[str] = (),
+) -> WindowSpec | None:
+    mode = str(override_cfg.get("window_mode") or "").strip()
+    col = override_cfg.get("window_column")
+    if not mode or not isinstance(col, str) or not _IDENT_RE.fullmatch(col):
+        return None
+    raw_days = override_cfg.get("window_days")
+    if isinstance(raw_days, int) and raw_days > 0:
+        eff_days = min(raw_days, daily_window_days)
+    else:
+        eff_days = daily_window_days
+    indexes = tuple(str(x) for x in (override_cfg.get("supporting_indexes") or []) if isinstance(x, str))
+    if mode == "date_lookback_dual_partial_index":
+        partial_col = str(override_cfg.get("partial_null_column") or "counterfactual_reward")
+        return WindowSpec(
+            mode=mode,
+            column=col,
+            window_days=eff_days,
+            supporting_indexes=indexes,
+            partial_null_column=partial_col,
+        )
+    if mode == "horizon_date_lookback":
+        horizons = tuple(int(x) for x in (override_cfg.get("horizon_values") or DEFAULT_HORIZON_VALUES))
+        return WindowSpec(
+            mode=mode,
+            column=col,
+            window_days=eff_days,
+            supporting_indexes=indexes,
+            horizon_values=horizons,
+        )
+    if mode == "cohort_keyrange":
+        return WindowSpec(
+            mode=mode,
+            column=col,
+            window_days=eff_days,
+            supporting_indexes=indexes,
+            cohort_ids=tuple(str(c) for c in cohort_ids),
+        )
+    if mode in {"date_lookback", "timestamp_lookback"}:
+        return WindowSpec(
+            mode=mode,
+            column=col,
+            window_days=eff_days,
+            supporting_indexes=indexes,
+        )
+    return None
+
+
+def _detect_clock_column(name: str, pg_type: str, default_expr: str | None = None) -> bool:
+    if pg_type in {"TIMESTAMPTZ", "TIMESTAMP"}:
+        return True
+    if default_expr and _CLOCK_DEFAULT_RE.search(str(default_expr)):
+        return True
+    if pg_type == "TEXT" and name.lower() in _KNOWN_CLOCK_COLUMNS:
+        return True
+    return False
+
+
+def discover_table_specs_from_sqlite(
+    conn: sqlite3.Connection,
+    *,
+    overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    estimated_rows_by_table: Mapping[str, int] | None = None,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    tables: Sequence[str] | None = None,
+    cohort_ids_by_table: Mapping[str, Sequence[str]] | None = None,
+) -> list[TableParitySpec]:
+    """Introspect a SQLite learning schema + S1-0 overrides into TableParitySpec list."""
+    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides()
+    est_map = dict(estimated_rows_by_table or {})
+    cohort_map = dict(cohort_ids_by_table or {})
+
+    cur = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    )
+    all_names = [str(r[0]) for r in cur.fetchall() if str(r[0]) not in _SYSTEM_TABLES]
+    if tables is not None:
+        wanted = set(tables)
+        all_names = [n for n in all_names if n in wanted]
+
+    specs: list[TableParitySpec] = []
+    for tname in all_names:
+        if not _IDENT_RE.fullmatch(tname):
+            continue
+        info_rows = conn.execute(f"PRAGMA table_info({_q(tname)})").fetchall()
+        cols: list[ColumnSpec] = []
+        pks: list[tuple[int, str]] = []
+        for r in info_rows:
+            cname = str(r[1])
+            pg_t = normalize_pg_type(str(r[2] or ""))
+            not_null = bool(r[3])
+            dflt = r[4]
+            pk_pos = int(r[5] or 0)
+            is_clock = _detect_clock_column(cname, pg_t, str(dflt) if dflt is not None else None)
+            cols.append(
+                ColumnSpec(
+                    name=cname,
+                    pg_type=pg_t,
+                    is_pk=pk_pos > 0,
+                    pk_pos=pk_pos,
+                    not_null=not_null,
+                    is_clock=is_clock,
+                )
+            )
+            if pk_pos > 0:
+                pks.append((pk_pos, cname))
+        pks.sort(key=lambda x: x[0])
+        pk_cols = tuple(c for _, c in pks)
+        if not pk_cols:
+            # Fallback to SQLite rowid if a table has no declared PK.
+            pk_cols = ("rowid",)
+
+        # Discover leading indexed columns (excluding partial indexes unless from overrides).
+        leading_indexed_cols: dict[str, list[str]] = {}
+        for idx_row in conn.execute(f"PRAGMA index_list({_q(tname)})").fetchall():
+            idx_name = str(idx_row[1])
+            is_partial = bool(idx_row[4]) if len(idx_row) > 4 else False
+            if is_partial:
+                continue
+            idx_cols = conn.execute(f"PRAGMA index_info({_q(idx_name)})").fetchall()
+            if idx_cols:
+                lead_col = str(idx_cols[0][2])
+                leading_indexed_cols.setdefault(lead_col, []).append(idx_name)
+        if len(pk_cols) >= 1 and pk_cols[0] != "rowid":
+            leading_indexed_cols.setdefault(pk_cols[0], []).append("PRIMARY_KEY")
+
+        est_rows = est_map.get(tname)
+        is_small = est_rows is not None and est_rows < small_table_threshold
+
+        window: WindowSpec | None = None
+        if tname in ov_map:
+            window = _window_from_override(
+                ov_map[tname],
+                daily_window_days=daily_window_days,
+                cohort_ids=cohort_map.get(tname, ()),
+            )
+        if window is None:
+            col_names = {c.name for c in cols}
+            for ts_col in _AUTO_WINDOW_TIMESTAMP_COLS:
+                if ts_col in col_names and ts_col in leading_indexed_cols:
+                    window = WindowSpec(
+                        mode="timestamp_lookback",
+                        column=ts_col,
+                        window_days=daily_window_days,
+                        supporting_indexes=tuple(leading_indexed_cols[ts_col]),
+                    )
+                    break
+        if window is None:
+            col_names = {c.name for c in cols}
+            for dt_col in _AUTO_WINDOW_DATE_COLS:
+                if dt_col in col_names and dt_col in leading_indexed_cols:
+                    window = WindowSpec(
+                        mode="date_lookback",
+                        column=dt_col,
+                        window_days=daily_window_days,
+                        supporting_indexes=tuple(leading_indexed_cols[dt_col]),
+                    )
+                    break
+        if window is None and is_small:
+            window = WindowSpec(mode="full_small_table")
+
+        clock_cols = frozenset(c.name for c in cols if c.is_clock)
+        specs.append(
+            TableParitySpec(
+                name=tname,
+                columns=tuple(cols),
+                pk_columns=pk_cols,
+                window=window,
+                clock_columns=clock_cols,
+                estimated_rows=est_rows,
+                allow_small_table_scan=is_small,
+                catchup_class=str(ov_map.get(tname, {}).get("catchup_class") or "full"),
+            )
+        )
+    return specs
+
+
+def discover_table_specs_from_pg(
+    pg_conn: Any,
+    *,
+    learning_schema: str = "learning",
+    overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    tables: Sequence[str] | None = None,
+    cohort_ids_by_table: Mapping[str, Sequence[str]] | None = None,
+) -> list[TableParitySpec]:
+    """Introspect PG `learning` schema catalog + reltuples + S1-0 overrides."""
+    _safe_ident(learning_schema)
+    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides()
+    cohort_map = dict(cohort_ids_by_table or {})
+
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname, GREATEST(0, c.reltuples)::bigint AS est_rows
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+            ORDER BY c.relname
+            """,
+            (learning_schema,),
+        )
+        table_rows = cur.fetchall()
+
+        wanted = set(tables) if tables is not None else None
+        target_tables = [
+            (str(r[0]), int(r[1]))
+            for r in table_rows
+            if str(r[0]) not in _SYSTEM_TABLES and (wanted is None or str(r[0]) in wanted)
+        ]
+
+        specs: list[TableParitySpec] = []
+        for tname, est_rows in target_tables:
+            if not _IDENT_RE.fullmatch(tname):
+                continue
+            cur.execute(
+                """
+                SELECT column_name, data_type, is_nullable, column_default
+                FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                ORDER BY ordinal_position
+                """,
+                (learning_schema, tname),
+            )
+            col_rows = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT a.attname
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                WHERE n.nspname = %s AND c.relname = %s AND i.indisprimary
+                ORDER BY k.ord
+                """,
+                (learning_schema, tname),
+            )
+            pk_cols = tuple(str(r[0]) for r in cur.fetchall())
+            pk_pos_map = {name: idx + 1 for idx, name in enumerate(pk_cols)}
+
+            # Leading columns of non-partial indexes
+            cur.execute(
+                """
+                SELECT a.attname, ic.relname
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_class ic ON ic.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+                WHERE n.nspname = %s AND c.relname = %s AND i.indpred IS NULL
+                """,
+                (learning_schema, tname),
+            )
+            leading_indexed_cols: dict[str, list[str]] = {}
+            for attname, idxname in cur.fetchall():
+                leading_indexed_cols.setdefault(str(attname), []).append(str(idxname))
+
+            cols: list[ColumnSpec] = []
+            for cname, dtype, nullable, dflt in col_rows:
+                cname_s = str(cname)
+                if cname_s == "legacy_rowid":
+                    # Stage 0 synthetic column not present in D1 SQLite.
+                    continue
+                pg_t = normalize_pg_type(str(dtype or ""))
+                is_clock = _detect_clock_column(cname_s, pg_t, str(dflt) if dflt is not None else None)
+                cols.append(
+                    ColumnSpec(
+                        name=cname_s,
+                        pg_type=pg_t,
+                        is_pk=cname_s in pk_pos_map,
+                        pk_pos=pk_pos_map.get(cname_s, 0),
+                        not_null=(str(nullable).upper() == "NO"),
+                        is_clock=is_clock,
+                    )
+                )
+
+            if not pk_cols:
+                pk_cols = ("rowid",)
+
+            is_small = est_rows < small_table_threshold
+            window: WindowSpec | None = None
+            if tname in ov_map:
+                window = _window_from_override(
+                    ov_map[tname],
+                    daily_window_days=daily_window_days,
+                    cohort_ids=cohort_map.get(tname, ()),
+                )
+            if window is None:
+                col_names = {c.name for c in cols}
+                for ts_col in _AUTO_WINDOW_TIMESTAMP_COLS:
+                    if ts_col in col_names and ts_col in leading_indexed_cols:
+                        window = WindowSpec(
+                            mode="timestamp_lookback",
+                            column=ts_col,
+                            window_days=daily_window_days,
+                            supporting_indexes=tuple(leading_indexed_cols[ts_col]),
+                        )
+                        break
+            if window is None:
+                col_names = {c.name for c in cols}
+                for dt_col in _AUTO_WINDOW_DATE_COLS:
+                    if dt_col in col_names and dt_col in leading_indexed_cols:
+                        window = WindowSpec(
+                            mode="date_lookback",
+                            column=dt_col,
+                            window_days=daily_window_days,
+                            supporting_indexes=tuple(leading_indexed_cols[dt_col]),
+                        )
+                        break
+            if window is None and is_small:
+                window = WindowSpec(mode="full_small_table")
+
+            specs.append(
+                TableParitySpec(
+                    name=tname,
+                    columns=tuple(cols),
+                    pk_columns=pk_cols,
+                    window=window,
+                    clock_columns=frozenset(c.name for c in cols if c.is_clock),
+                    estimated_rows=est_rows,
+                    allow_small_table_scan=is_small,
+                    catchup_class=str(ov_map.get(tname, {}).get("catchup_class") or "full"),
+                )
+            )
+    return specs
+
+
+# ── Window predicate builders (SQLite + PG) ──────────────────────────────────
+def _resolve_window_branches(
+    spec: TableParitySpec,
+    *,
+    run_date: str,
+    now_utc: datetime,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    dialect: str,  # 'sqlite' | 'pg'
+) -> list[tuple[str, tuple[Any, ...]]] | None:
+    """Return list of `(where_sql, params)` branches for the table's indexed window.
+
+    Returns `None` when the table has no valid indexed window (e.g. cohort_keyrange
+    without active cohort_ids, or large table with no indexed window).
+    """
+    win = spec.window
+    if win is None:
+        return None
+    ph = "?" if dialect == "sqlite" else "%s"
+
+    if win.mode == "full_small_table":
+        return [("", ())]
+
+    ref_date = date.fromisoformat(run_date)
+    lookback = max(1, int(min(win.window_days, daily_window_days)))
+
+    if win.mode == "date_lookback":
+        assert win.column is not None
+        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        return [(f"WHERE {_q(win.column)} >= {ph}", (cutoff,))]
+
+    if win.mode == "timestamp_lookback":
+        assert win.column is not None
+        cutoff_dt = now_utc - timedelta(days=lookback)
+        cutoff = format_utc_ts(cutoff_dt)
+        return [(f"WHERE {_q(win.column)} >= {ph}", (cutoff,))]
+
+    if win.mode == "date_lookback_dual_partial_index":
+        assert win.column is not None
+        pcol = _q(win.partial_null_column or "counterfactual_reward")
+        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        return [
+            (f"WHERE {pcol} IS NULL AND {_q(win.column)} >= {ph}", (cutoff,)),
+            (f"WHERE {pcol} IS NOT NULL AND {_q(win.column)} >= {ph}", (cutoff,)),
+        ]
+
+    if win.mode == "horizon_date_lookback":
+        assert win.column is not None
+        horizons = tuple(win.horizon_values or DEFAULT_HORIZON_VALUES)
+        if not horizons:
+            return None
+        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        in_phs = ", ".join(ph for _ in horizons)
+        return [(f'WHERE "horizon_days" IN ({in_phs}) AND {_q(win.column)} >= {ph}', (*horizons, cutoff))]
+
+    if win.mode == "cohort_keyrange":
+        assert win.column is not None
+        if not win.cohort_ids:
+            return None
+        in_phs = ", ".join(ph for _ in win.cohort_ids)
+        return [(f"WHERE {_q(win.column)} IN ({in_phs})", tuple(win.cohort_ids))]
+
+    if win.mode == "rowid_tail":
+        assert win.column is not None
+        lb = 0 if win.rowid_min is None else int(win.rowid_min)
+        return [(f"WHERE {_q(win.column)} >= {ph}", (lb,))]
+
+    return None
+
+
+# ── Cell & clock comparison (SPEC §9a Q2) ────────────────────────────────────
+def compare_clock_values(
+    d1_val: Any,
+    pg_val: Any,
+    *,
+    tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> tuple[bool, float | None, str | None]:
+    """Compare a clock column under Wei Q2 rule: |d1 - pg| <= 2.0s passes."""
+    if d1_val is None and pg_val is None:
+        return True, 0.0, None
+    if d1_val is None or pg_val is None:
+        return False, None, "null_mismatch"
+    dt1 = parse_utc_timestamp(d1_val)
+    dt2 = parse_utc_timestamp(pg_val)
+    if dt1 is not None and dt2 is not None:
+        delta = abs((dt1 - dt2).total_seconds())
+        if delta <= float(tolerance_seconds):
+            return True, delta, None
+        return False, delta, "clock_delta_exceeded"
+    # Non-timestamp value inside a clock column falls back to strict equality.
+    if str(d1_val) == str(pg_val):
+        return True, 0.0, None
+    return False, None, "clock_unparseable_mismatch"
+
+
+def compare_cell_values(
+    d1_val: Any,
+    pg_val: Any,
+    col_spec: ColumnSpec,
+    *,
+    is_clock: bool = False,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    """Strict cell comparison between D1 (SQLite) and PG values.
+
+    Never leaks raw cell contents in returned metadata (S-F).
+    """
+    if is_clock or col_spec.is_clock:
+        ok, delta, reason = compare_clock_values(
+            d1_val, pg_val, tolerance_seconds=clock_tolerance_seconds
+        )
+        meta = {"delta_seconds": round(delta, 6)} if delta is not None else {}
+        return ok, reason, meta
+
+    # NaN detection MUST run before NULL / numeric checks so PG NaN vs SQLite NULL is always caught!
+    d1_nan = is_float_nan(d1_val) or (col_spec.pg_type == "DOUBLE PRECISION" and is_text_nan_anomaly(d1_val))
+    pg_nan = is_float_nan(pg_val) or (col_spec.pg_type == "DOUBLE PRECISION" and is_text_nan_anomaly(pg_val))
+    if d1_nan or pg_nan:
+        if d1_nan and pg_nan and (is_float_nan(d1_val) == is_float_nan(pg_val)):
+            return True, None, {}
+        return False, "nan_mismatch", {}
+
+    d1_inf = _float_sign_inf(d1_val)
+    pg_inf = _float_sign_inf(pg_val)
+    if d1_inf != 0 or pg_inf != 0:
+        if d1_inf == pg_inf:
+            return True, None, {}
+        return False, "inf_mismatch", {}
+
+    if d1_val is None and pg_val is None:
+        return True, None, {}
+    if d1_val is None or pg_val is None:
+        return False, "null_mismatch", {}
+
+    pg_t = col_spec.pg_type
+    if pg_t == "BIGINT":
+        try:
+            i1 = int(d1_val) if not isinstance(d1_val, bool) else (1 if d1_val else 0)
+            i2 = int(pg_val) if not isinstance(pg_val, bool) else (1 if pg_val else 0)
+        except (ValueError, TypeError):
+            return False, "int_parse_mismatch", {}
+        return (True, None, {}) if i1 == i2 else (False, "value_mismatch", {})
+
+    if pg_t == "BOOLEAN":
+        b1 = bool(int(d1_val)) if isinstance(d1_val, (int, float)) else bool(d1_val)
+        b2 = bool(int(pg_val)) if isinstance(pg_val, (int, float)) else bool(pg_val)
+        return (True, None, {}) if b1 == b2 else (False, "value_mismatch", {})
+
+    if pg_t == "DOUBLE PRECISION":
+        try:
+            f1 = float(d1_val)
+            f2 = float(pg_val)
+        except (ValueError, TypeError):
+            return False, "float_parse_mismatch", {}
+        if f1 == 0.0 and f2 == 0.0:
+            return True, None, {}
+        if math.isclose(f1, f2, rel_tol=1e-12, abs_tol=1e-15):
+            return True, None, {}
+        return False, "float_value_mismatch", {}
+
+    if pg_t == "BYTEA":
+        b1 = bytes(d1_val) if isinstance(d1_val, (bytes, bytearray, memoryview)) else None
+        b2 = bytes(pg_val) if isinstance(pg_val, (bytes, bytearray, memoryview)) else None
+        if b1 is None or b2 is None:
+            return False, "bytes_type_mismatch", {}
+        return (True, None, {}) if b1 == b2 else (False, "bytes_mismatch", {})
+
+    if pg_t == "JSONB":
+        try:
+            j1 = json.loads(d1_val) if isinstance(d1_val, str) else d1_val
+            j2 = json.loads(pg_val) if isinstance(pg_val, str) else pg_val
+        except (ValueError, TypeError):
+            return False, "json_parse_mismatch", {}
+        s1 = json.dumps(j1, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        s2 = json.dumps(j2, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return (True, None, {}) if s1 == s2 else (False, "json_mismatch", {})
+
+    if pg_t in {"TIMESTAMPTZ", "TIMESTAMP"}:
+        dt1 = parse_utc_timestamp(d1_val)
+        dt2 = parse_utc_timestamp(pg_val)
+        if dt1 is not None and dt2 is not None:
+            return (True, None, {}) if dt1 == dt2 else (False, "timestamp_mismatch", {})
+
+    return (True, None, {}) if str(d1_val) == str(pg_val) else (False, "value_mismatch", {})
+
+
+# ── Cross-engine canonical checksum (SPEC §4.3 weekly <200k) ─────────────────
+def canonicalize_cell_bytes(value: Any, col_spec: ColumnSpec) -> bytes:
+    """Encode any D1 (SQLite) or PG cell into identical canonical bytes.
+
+    Guarantees:
+      - NULL -> b"N" (never collides with empty string b"T:0:" or b"F:NAN")
+      - DOUBLE PRECISION / REAL -> IEEE-754 big-endian 64-bit hex with -0.0 -> +0.0,
+        NaN -> b"F:NAN", +Inf -> b"F:+INF", -Inf -> b"F:-INF"
+      - BIGINT -> b"I:<int>" (bool mapped to 1/0)
+      - TEXT -> length-prefixed UTF-8 b"T:<byte_len>:<utf8>" (zero delimiter collisions)
+      - BYTEA / BLOB -> b"B:<byte_len>:<hex>"
+      - JSONB -> length-prefixed sorted-key compact JSON b"J:<byte_len>:<utf8>"
+      - TIMESTAMPTZ / TIMESTAMP / datetime -> canonical UTC b"TS:<YYYY-MM-DD HH:MM:SS.ffffffZ>"
+    """
+    if value is None:
+        return b"N"
+
+    pg_t = col_spec.pg_type
+    if pg_t == "DOUBLE PRECISION":
+        if is_float_nan(value):
+            return b"F:NAN"
+        if is_float_inf(value):
+            return b"F:+INF" if _float_sign_inf(value) > 0 else b"F:-INF"
+        if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+            fv = float(value)
+            if fv == 0.0:
+                fv = 0.0
+            return b"F:" + struct.pack(">d", fv).hex().encode("ascii")
+        # Text anomaly inside a REAL column (SQLite dynamic typing) stays distinct!
+        raw = str(value).encode("utf-8")
+        return f"T:{len(raw)}:".encode("ascii") + raw
+
+    if pg_t == "BIGINT":
+        if isinstance(value, bool):
+            return b"I:1" if value else b"I:0"
+        if isinstance(value, (int, Decimal)):
+            return f"I:{int(value)}".encode("ascii")
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            return f"I:{int(value)}".encode("ascii")
+        raw = str(value).encode("utf-8")
+        return f"T:{len(raw)}:".encode("ascii") + raw
+
+    if pg_t == "BOOLEAN":
+        bval = bool(int(value)) if isinstance(value, (int, float)) else bool(value)
+        return b"I:1" if bval else b"I:0"
+
+    if pg_t == "BYTEA":
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            raw = bytes(value)
+            return f"B:{len(raw)}:".encode("ascii") + raw.hex().encode("ascii")
+        raw = str(value).encode("utf-8")
+        return f"T:{len(raw)}:".encode("ascii") + raw
+
+    if pg_t == "JSONB":
+        try:
+            obj = json.loads(value) if isinstance(value, str) else value
+            raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return f"J:{len(raw)}:".encode("ascii") + raw
+        except (ValueError, TypeError):
+            raw = str(value).encode("utf-8")
+            return f"T:{len(raw)}:".encode("ascii") + raw
+
+    if pg_t in {"TIMESTAMPTZ", "TIMESTAMP"} or isinstance(value, datetime):
+        dt_val = parse_utc_timestamp(value)
+        if dt_val is not None:
+            return b"TS:" + _format_canonical_utc_ts(dt_val).encode("ascii")
+
+    raw = str(value).encode("utf-8")
+    return f"T:{len(raw)}:".encode("ascii") + raw
+
+
+def canonical_row_digest(
+    row: Mapping[str, Any],
+    ordered_columns: Sequence[ColumnSpec],
+) -> bytes:
+    """Compute a deterministic SHA-256 digest for one row across the given columns."""
+    parts: list[bytes] = []
+    for col in ordered_columns:
+        parts.append(col.name.encode("utf-8") + b"=" + canonicalize_cell_bytes(row.get(col.name), col))
+    return hashlib.sha256(b"\x1f".join(parts)).digest()
+
+
+def _pk_tuple(row: Mapping[str, Any], pk_columns: Sequence[str]) -> tuple[Any, ...]:
+    out: list[Any] = []
+    for pk in pk_columns:
+        val = row.get(pk)
+        if isinstance(val, bool):
+            val = 1 if val else 0
+        out.append(val)
+    return tuple(out)
+
+
+def _pk_dict(pk_columns: Sequence[str], pk_vals: Sequence[Any]) -> dict[str, Any]:
+    return {col: val for col, val in zip(pk_columns, pk_vals)}
+
+
+def deterministic_pk_hash_key(
+    table_name: str,
+    pk_vals: Sequence[Any],
+    *,
+    seed: str,
+) -> str:
+    """Compute deterministic SHA-256 hash key for L2 PK hash-mod sampling."""
+    payload = json.dumps([seed, table_name, list(pk_vals)], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def select_deterministic_l2_pks(
+    table_name: str,
+    pks: Iterable[tuple[Any, ...]],
+    *,
+    sample_size: int = DEFAULT_L2_SAMPLE_SIZE,
+    seed: str,
+) -> list[tuple[Any, ...]]:
+    """Deterministically select up to `sample_size` PKs via PK hash ordering."""
+    if sample_size <= 0:
+        return []
+    seen: set[tuple[Any, ...]] = set()
+    scored: list[tuple[str, tuple[Any, ...]]] = []
+    for pk in pks:
+        if pk in seen:
+            continue
+        seen.add(pk)
+        scored.append((deterministic_pk_hash_key(table_name, pk, seed=seed), pk))
+    if len(scored) <= sample_size:
+        scored.sort(key=lambda x: x[0])
+        return [pk for _, pk in scored]
+    top = heapq.nsmallest(sample_size, scored, key=lambda x: x[0])
+    return [pk for _, pk in top]
+
+
+# ── SQL execution helpers for PG ─────────────────────────────────────────────
+def _pg_table_ref(learning_schema: str, table_name: str) -> str:
+    return f"{_q(learning_schema)}.{_q(table_name)}"
+
+
+def _pg_query_dicts(pg_conn: Any, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    with pg_conn.cursor() as cur:
+        cur.execute(sql, tuple(params))
+        cols = [d[0] for d in cur.description or ()]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+# ── Weekly full-table checksum (SQLite & PG identical algorithm) ─────────────
+def _pk_order_clause(spec: TableParitySpec, *, dialect: str) -> str:
+    col_map = spec.column_map
+    parts: list[str] = []
+    for pk in spec.pk_columns:
+        c = col_map.get(pk)
+        is_text = c is not None and c.pg_type == "TEXT"
+        if is_text:
+            coll = "COLLATE BINARY" if dialect == "sqlite" else 'COLLATE "C"'
+            parts.append(f"{_q(pk)} {coll} ASC")
+        else:
+            parts.append(f"{_q(pk)} ASC")
+    return ", ".join(parts)
+
+
+def _stream_checksum_from_rows(
+    spec: TableParitySpec,
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    engine: str,
+    capture_clock_values: bool = False,
+) -> TableChecksumResult:
+    sorted_all_cols = tuple(sorted(spec.columns, key=lambda c: c.name))
+    clock_names = spec.effective_clock_columns
+    sorted_biz_cols = tuple(c for c in sorted_all_cols if c.name not in clock_names)
+
+    full_hasher = hashlib.sha256()
+    biz_hasher = hashlib.sha256()
+    clock_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    count = 0
+
+    for row in rows:
+        count += 1
+        full_hasher.update(canonical_row_digest(row, sorted_all_cols))
+        biz_hasher.update(canonical_row_digest(row, sorted_biz_cols))
+        if capture_clock_values and clock_names:
+            pk_t = _pk_tuple(row, spec.pk_columns)
+            clock_map[pk_t] = {cn: row.get(cn) for cn in clock_names}
+
+    return TableChecksumResult(
+        table_name=spec.name,
+        engine=engine,
+        row_count=count,
+        checksum=full_hasher.hexdigest(),
+        business_checksum=biz_hasher.hexdigest(),
+        algorithm=CHECKSUM_ALGORITHM,
+        clock_values_by_pk=clock_map,
+    )
+
+
+def compute_sqlite_table_checksum(
+    d1_reader: GuardedD1Reader,
+    spec: TableParitySpec,
+    *,
+    page_size: int = DEFAULT_WEEKLY_PAGE_SIZE,
+    max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
+    capture_clock_values: bool = False,
+) -> TableChecksumResult:
+    """Compute canonical full-table SHA-256 checksum on SQLite / D1 in PK order (E2 keyset)."""
+    select_cols = ", ".join(_q(c.name) for c in spec.columns)
+    order_sql = _pk_order_clause(spec, dialect="sqlite")
+    pk_cols = spec.pk_columns
+    col_map = spec.column_map
+    can_keyset = all(pk != "rowid" for pk in pk_cols)
+
+    all_rows: list[dict[str, Any]] = []
+    last_pk: tuple[Any, ...] | None = None
+    offset = 0
+
+    while True:
+        if can_keyset and last_pk is not None:
+            if len(pk_cols) == 1:
+                pk0 = pk_cols[0]
+                coll = "COLLATE BINARY" if (col_map.get(pk0) and col_map[pk0].pg_type == "TEXT") else ""
+                sql = (
+                    f"SELECT {select_cols} FROM {_q(spec.name)} "
+                    f"WHERE {_q(pk0)} {coll} > ? ORDER BY {order_sql} LIMIT ?"
+                )
+                params: tuple[Any, ...] = (last_pk[0], int(page_size))
+            else:
+                # Lexicographic disjunction preserves exact COLLATE BINARY order on composite PKs.
+                disjuncts: list[str] = []
+                key_params: list[Any] = []
+                for idx, pk in enumerate(pk_cols):
+                    coll = "COLLATE BINARY" if (col_map.get(pk) and col_map[pk].pg_type == "TEXT") else ""
+                    eq_parts = []
+                    for prev_i in range(idx):
+                        prev_pk = pk_cols[prev_i]
+                        prev_coll = "COLLATE BINARY" if (col_map.get(prev_pk) and col_map[prev_pk].pg_type == "TEXT") else ""
+                        eq_parts.append(f"{_q(prev_pk)} {prev_coll} = ?")
+                        key_params.append(last_pk[prev_i])
+                    eq_parts.append(f"{_q(pk)} {coll} > ?")
+                    key_params.append(last_pk[idx])
+                    disjuncts.append("(" + " AND ".join(eq_parts) + ")")
+                sql = (
+                    f"SELECT {select_cols} FROM {_q(spec.name)} "
+                    f"WHERE {' OR '.join(disjuncts)} ORDER BY {order_sql} LIMIT ?"
+                )
+                params = (*key_params, int(page_size))
+        elif can_keyset:
+            sql = f"SELECT {select_cols} FROM {_q(spec.name)} ORDER BY {order_sql} LIMIT ?"
+            params = (int(page_size),)
+        else:
+            sql = f"SELECT {select_cols} FROM {_q(spec.name)} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+            params = (int(page_size), int(offset))
+
+        res = d1_reader.query(
+            sql,
+            params,
+            allow_scan=True,
+            table_name=spec.name,
+            level="weekly",
+        )
+        if not res.rows:
+            break
+        all_rows.extend(res.rows)
+        if len(all_rows) > max_rows:
+            raise ParityError("weekly_checksum_row_limit_exceeded")
+        if len(res.rows) < page_size:
+            break
+        if can_keyset:
+            last_pk = _pk_tuple(res.rows[-1], pk_cols)
+        else:
+            offset += len(res.rows)
+    return _stream_checksum_from_rows(
+        spec,
+        all_rows,
+        engine="sqlite",
+        capture_clock_values=capture_clock_values,
+    )
+
+
+def compute_pg_table_checksum(
+    pg_conn: Any,
+    spec: TableParitySpec,
+    *,
+    learning_schema: str = "learning",
+    page_size: int = DEFAULT_WEEKLY_PAGE_SIZE,
+    max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
+    capture_clock_values: bool = False,
+) -> TableChecksumResult:
+    """Compute canonical full-table SHA-256 checksum on PostgreSQL in identical PK order."""
+    select_cols = ", ".join(_q(c.name) for c in spec.columns)
+    order_sql = _pk_order_clause(spec, dialect="pg")
+    tbl = _pg_table_ref(learning_schema, spec.name)
+
+    sorted_all_cols = tuple(sorted(spec.columns, key=lambda c: c.name))
+    clock_names = spec.effective_clock_columns
+    sorted_biz_cols = tuple(c for c in sorted_all_cols if c.name not in clock_names)
+
+    full_hasher = hashlib.sha256()
+    biz_hasher = hashlib.sha256()
+    clock_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    count = 0
+
+    sql = f"SELECT {select_cols} FROM {tbl} ORDER BY {order_sql}"
+    with pg_conn.cursor() as cur:
+        cur.execute(sql)
+        col_names = [d[0] for d in cur.description or ()]
+        while True:
+            batch = cur.fetchmany(int(page_size))
+            if not batch:
+                break
+            for raw_row in batch:
+                count += 1
+                if count > max_rows:
+                    raise ParityError("weekly_checksum_row_limit_exceeded")
+                row = dict(zip(col_names, raw_row))
+                full_hasher.update(canonical_row_digest(row, sorted_all_cols))
+                biz_hasher.update(canonical_row_digest(row, sorted_biz_cols))
+                if capture_clock_values and clock_names:
+                    pk_t = _pk_tuple(row, spec.pk_columns)
+                    clock_map[pk_t] = {cn: row.get(cn) for cn in clock_names}
+
+    return TableChecksumResult(
+        table_name=spec.name,
+        engine="pg",
+        row_count=count,
+        checksum=full_hasher.hexdigest(),
+        business_checksum=biz_hasher.hexdigest(),
+        algorithm=CHECKSUM_ALGORITHM,
+        clock_values_by_pk=clock_map,
+    )
+
+
+# ── L0: Window COUNT + PK min/max ────────────────────────────────────────────
+def _merge_min(cur_val: Any, new_val: Any) -> Any:
+    if new_val is None:
+        return cur_val
+    if cur_val is None:
+        return new_val
+    return new_val if new_val < cur_val else cur_val
+
+
+def _merge_max(cur_val: Any, new_val: Any) -> Any:
+    if new_val is None:
+        return cur_val
+    if cur_val is None:
+        return new_val
+    return new_val if new_val > cur_val else cur_val
+
+
+def _query_l0_side(
+    spec: TableParitySpec,
+    branches: Sequence[tuple[str, tuple[Any, ...]]],
+    *,
+    dialect: str,
+    d1_reader: GuardedD1Reader | None = None,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+    allow_scan: bool = False,
+) -> tuple[dict[str, Any], int]:
+    agg_parts = ["COUNT(*) AS __row_count"]
+    for idx, pk in enumerate(spec.pk_columns):
+        agg_parts.append(f"MIN({_q(pk)}) AS __pk_min_{idx}")
+        agg_parts.append(f"MAX({_q(pk)}) AS __pk_max_{idx}")
+    select_sql = ", ".join(agg_parts)
+    tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
+
+    total_count = 0
+    pk_min: dict[str, Any] = {pk: None for pk in spec.pk_columns}
+    pk_max: dict[str, Any] = {pk: None for pk in spec.pk_columns}
+    rows_read = 0
+
+    for where_sql, params in branches:
+        sql = f"SELECT {select_sql} FROM {tbl} {where_sql}".strip()
+        if dialect == "sqlite":
+            assert d1_reader is not None
+            res = d1_reader.query(
+                sql,
+                params,
+                allow_scan=allow_scan,
+                table_name=spec.name,
+                level="L0",
+            )
+            rows_read += res.rows_read
+            row = res.rows[0] if res.rows else {}
+        else:
+            rows = _pg_query_dicts(pg_conn, sql, params)
+            row = rows[0] if rows else {}
+        total_count += int(row.get("__row_count") or 0)
+        for idx, pk in enumerate(spec.pk_columns):
+            pk_min[pk] = _merge_min(pk_min[pk], row.get(f"__pk_min_{idx}"))
+            pk_max[pk] = _merge_max(pk_max[pk], row.get(f"__pk_max_{idx}"))
+
+    return {"row_count": total_count, "pk_min": pk_min, "pk_max": pk_max}, rows_read
+
+
+def run_table_l0(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    now_utc: datetime,
+    learning_schema: str = "learning",
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> LayerResult:
+    """L0: bounded-window exact COUNT and PK min/max comparison."""
+    allow_scan = spec.is_small_table(small_table_threshold)
+    d1_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+    )
+    pg_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+    )
+    if d1_branches is None or pg_branches is None:
+        return LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L0",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+
+    d1_m, rows_read = _query_l0_side(
+        spec, d1_branches, dialect="sqlite", d1_reader=d1_reader, allow_scan=allow_scan
+    )
+    pg_m, _ = _query_l0_side(
+        spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
+    )
+
+    diffs: list[dict[str, Any]] = []
+    count_delta = abs(int(d1_m["row_count"]) - int(pg_m["row_count"]))
+    if count_delta != 0:
+        diffs.append({"metric": "row_count", "d1": d1_m["row_count"], "pg": pg_m["row_count"], "delta": count_delta})
+
+    col_map = spec.column_map
+    clock_cols = spec.effective_clock_columns
+    for pk in spec.pk_columns:
+        cspec = col_map.get(pk, ColumnSpec(name=pk, pg_type="TEXT"))
+        for bound in ("pk_min", "pk_max"):
+            ok, reason, meta = compare_cell_values(
+                d1_m[bound][pk],
+                pg_m[bound][pk],
+                cspec,
+                is_clock=(pk in clock_cols),
+                clock_tolerance_seconds=clock_tolerance_seconds,
+            )
+            if not ok:
+                diffs.append({"metric": f"{bound}:{pk}", "reason": reason, **meta})
+
+    diff_count = len(diffs)
+    return LayerResult(
+        run_id=run_id,
+        run_date=run_date,
+        table_name=spec.name,
+        level="L0",
+        status="diff" if diff_count > 0 else "ok",
+        diff_count=diff_count,
+        metrics={
+            "window_mode": spec.window.mode if spec.window else None,
+            "d1_count": d1_m["row_count"],
+            "pg_count": pg_m["row_count"],
+            "count_delta": count_delta,
+            "diff_summary": diffs,
+            "rows_read": rows_read,
+        },
+        needs_table_reconcile=(diff_count > 0),
+        rows_read=rows_read,
+    )
+
+
+# ── L1: A7 per-column distribution within window ─────────────────────────────
+def _build_l1_select_sql(spec: TableParitySpec, *, dialect: str) -> str:
+    parts: list[str] = ["COUNT(*) AS __row_count"]
+    if len(spec.pk_columns) == 1:
+        parts.append(f"COUNT(DISTINCT {_q(spec.pk_columns[0])}) AS __pk_distinct")
+    else:
+        pk_args = ", ".join(_q(pk) for pk in spec.pk_columns)
+        if dialect == "sqlite":
+            parts.append(f"COUNT(DISTINCT json_array({pk_args})) AS __pk_distinct")
+        else:
+            parts.append(f"COUNT(DISTINCT ({pk_args})) AS __pk_distinct")
+
+    for idx, col in enumerate(spec.columns):
+        qc = _q(col.name)
+        parts.append(f"COUNT({qc}) AS __c{idx}_non_null")
+        parts.append(f"SUM(CASE WHEN {qc} IS NULL THEN 1 ELSE 0 END) AS __c{idx}_null")
+
+        if col.pg_type == "DOUBLE PRECISION":
+            if dialect == "sqlite":
+                nan_cond = f"(typeof({qc}) = 'text' AND lower(trim({qc})) IN ('nan','+nan','-nan'))"
+                inf_cond = (
+                    f"((typeof({qc}) = 'real' AND ({qc} > 1e308 OR {qc} < -1e308)) "
+                    f"OR (typeof({qc}) = 'text' AND lower(trim({qc})) IN "
+                    f"('inf','+inf','-inf','infinity','+infinity','-infinity','__sv_pos_inf__','__sv_neg_inf__')))"
+                )
+                finite_expr = f"CASE WHEN typeof({qc}) IN ('integer','real') AND {qc} <= 1e308 AND {qc} >= -1e308 THEN {qc} END"
+            else:
+                nan_cond = f"({qc} = 'NaN'::double precision)"
+                inf_cond = f"({qc} = 'Infinity'::double precision OR {qc} = '-Infinity'::double precision)"
+                finite_expr = (
+                    f"CASE WHEN {qc} IS NOT NULL AND {qc} <> 'NaN'::double precision "
+                    f"AND {qc} <> 'Infinity'::double precision AND {qc} <> '-Infinity'::double precision THEN {qc} END"
+                )
+            parts.append(f"SUM(CASE WHEN {nan_cond} THEN 1 ELSE 0 END) AS __c{idx}_nan")
+            parts.append(f"SUM(CASE WHEN {inf_cond} THEN 1 ELSE 0 END) AS __c{idx}_inf")
+            parts.append(f"SUM({finite_expr}) AS __c{idx}_sum")
+            parts.append(f"MIN({finite_expr}) AS __c{idx}_min")
+            parts.append(f"MAX({finite_expr}) AS __c{idx}_max")
+        elif col.pg_type == "BIGINT":
+            parts.append(f"SUM({qc}) AS __c{idx}_sum")
+            parts.append(f"MIN({qc}) AS __c{idx}_min")
+            parts.append(f"MAX({qc}) AS __c{idx}_max")
+        elif col.pg_type == "BYTEA":
+            len_fn = "length" if dialect == "sqlite" else "octet_length"
+            parts.append(f"SUM({len_fn}({qc})) AS __c{idx}_sum")
+        elif col.pg_type == "BOOLEAN":
+            if dialect == "sqlite":
+                parts.append(f"SUM(CASE WHEN {qc} THEN 1 ELSE 0 END) AS __c{idx}_sum")
+            else:
+                parts.append(f"SUM(CASE WHEN {qc} THEN 1 ELSE 0 END) AS __c{idx}_sum")
+        elif col.pg_type != "JSONB":
+            # TEXT / TIMESTAMP / TIMESTAMPTZ
+            parts.append(f"MIN({qc}) AS __c{idx}_min")
+            parts.append(f"MAX({qc}) AS __c{idx}_max")
+    return ", ".join(parts)
+
+
+def _merge_sum(cur_val: Any, new_val: Any) -> Any:
+    if new_val is None:
+        return cur_val
+    if cur_val is None:
+        return new_val
+    return cur_val + new_val
+
+
+def _query_l1_side(
+    spec: TableParitySpec,
+    branches: Sequence[tuple[str, tuple[Any, ...]]],
+    *,
+    dialect: str,
+    d1_reader: GuardedD1Reader | None = None,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+    allow_scan: bool = False,
+) -> tuple[dict[str, Any], int]:
+    select_sql = _build_l1_select_sql(spec, dialect=dialect)
+    tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
+
+    total_rows = 0
+    pk_distinct = 0
+    col_stats: dict[str, dict[str, Any]] = {
+        c.name: {"non_null": 0, "null": 0, "nan": 0, "inf": 0, "sum": None, "min": None, "max": None}
+        for c in spec.columns
+    }
+    rows_read = 0
+
+    for where_sql, params in branches:
+        sql = f"SELECT {select_sql} FROM {tbl} {where_sql}".strip()
+        if dialect == "sqlite":
+            assert d1_reader is not None
+            res = d1_reader.query(
+                sql,
+                params,
+                allow_scan=allow_scan,
+                table_name=spec.name,
+                level="L1",
+            )
+            rows_read += res.rows_read
+            row = res.rows[0] if res.rows else {}
+        else:
+            rows = _pg_query_dicts(pg_conn, sql, params)
+            row = rows[0] if rows else {}
+
+        total_rows += int(row.get("__row_count") or 0)
+        # Disjoint branches (e.g. IS NULL vs IS NOT NULL partial indexes) sum distinct PKs cleanly.
+        pk_distinct += int(row.get("__pk_distinct") or 0)
+        for idx, col in enumerate(spec.columns):
+            st = col_stats[col.name]
+            st["non_null"] += int(row.get(f"__c{idx}_non_null") or 0)
+            st["null"] += int(row.get(f"__c{idx}_null") or 0)
+            if col.pg_type == "DOUBLE PRECISION":
+                st["nan"] += int(row.get(f"__c{idx}_nan") or 0)
+                st["inf"] += int(row.get(f"__c{idx}_inf") or 0)
+            if f"__c{idx}_sum" in row:
+                st["sum"] = _merge_sum(st["sum"], row.get(f"__c{idx}_sum"))
+            if f"__c{idx}_min" in row:
+                st["min"] = _merge_min(st["min"], row.get(f"__c{idx}_min"))
+            if f"__c{idx}_max" in row:
+                st["max"] = _merge_max(st["max"], row.get(f"__c{idx}_max"))
+
+    return {"row_count": total_rows, "pk_distinct": pk_distinct, "columns": col_stats}, rows_read
+
+
+def run_table_l1(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    now_utc: datetime,
+    learning_schema: str = "learning",
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> LayerResult:
+    """L1 (A7 distribution): per-column count/sum/min/max/NULL/NaN/Inf + PK distinct count."""
+    allow_scan = spec.is_small_table(small_table_threshold)
+    d1_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+    )
+    pg_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+    )
+    if d1_branches is None or pg_branches is None:
+        return LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L1",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+
+    d1_m, rows_read = _query_l1_side(
+        spec, d1_branches, dialect="sqlite", d1_reader=d1_reader, allow_scan=allow_scan
+    )
+    pg_m, _ = _query_l1_side(
+        spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
+    )
+
+    diffs: list[dict[str, Any]] = []
+    if d1_m["pk_distinct"] != pg_m["pk_distinct"]:
+        diffs.append(
+            {
+                "column": "__pk__",
+                "metric": "pk_distinct",
+                "d1": d1_m["pk_distinct"],
+                "pg": pg_m["pk_distinct"],
+            }
+        )
+
+    clock_cols = spec.effective_clock_columns
+    for col in spec.columns:
+        s1 = d1_m["columns"][col.name]
+        s2 = pg_m["columns"][col.name]
+        is_clock = col.name in clock_cols
+
+        for count_key in ("non_null", "null", "nan", "inf"):
+            if int(s1[count_key]) != int(s2[count_key]):
+                diffs.append(
+                    {
+                        "column": col.name,
+                        "metric": count_key,
+                        "d1": int(s1[count_key]),
+                        "pg": int(s2[count_key]),
+                    }
+                )
+
+        if col.pg_type in {"BIGINT", "DOUBLE PRECISION", "BYTEA", "BOOLEAN"}:
+            v1, v2 = s1["sum"], s2["sum"]
+            if (v1 is None) != (v2 is None):
+                diffs.append({"column": col.name, "metric": "sum", "reason": "null_mismatch"})
+            elif v1 is not None and v2 is not None:
+                if col.pg_type == "DOUBLE PRECISION":
+                    if not math.isclose(float(v1), float(v2), rel_tol=1e-9, abs_tol=1e-9):
+                        diffs.append({"column": col.name, "metric": "sum", "reason": "float_sum_mismatch"})
+                else:
+                    if int(v1) != int(v2):
+                        diffs.append({"column": col.name, "metric": "sum", "reason": "int_sum_mismatch"})
+
+        if col.pg_type not in {"BYTEA", "BOOLEAN", "JSONB"}:
+            for bound in ("min", "max"):
+                ok, reason, meta = compare_cell_values(
+                    s1[bound],
+                    s2[bound],
+                    col,
+                    is_clock=is_clock,
+                    clock_tolerance_seconds=clock_tolerance_seconds,
+                )
+                if not ok:
+                    diffs.append({"column": col.name, "metric": bound, "reason": reason, **meta})
+
+    diff_count = len(diffs)
+    return LayerResult(
+        run_id=run_id,
+        run_date=run_date,
+        table_name=spec.name,
+        level="L1",
+        status="diff" if diff_count > 0 else "ok",
+        diff_count=diff_count,
+        metrics={
+            "window_mode": spec.window.mode if spec.window else None,
+            "d1_pk_distinct": d1_m["pk_distinct"],
+            "pg_pk_distinct": pg_m["pk_distinct"],
+            "columns_checked": len(spec.columns),
+            "diff_summary": diffs,
+            "rows_read": rows_read,
+        },
+        needs_table_reconcile=(diff_count > 0),
+        rows_read=rows_read,
+    )
+
+
+# ── L2: Bounded-window deterministic PK hash-mod sampling (<=200 rows) ───────
+def _fetch_window_pks(
+    spec: TableParitySpec,
+    branches: Sequence[tuple[str, tuple[Any, ...]]],
+    *,
+    dialect: str,
+    d1_reader: GuardedD1Reader | None = None,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+    allow_scan: bool = False,
+    max_pk_fetch: int = DEFAULT_L2_PK_FETCH_LIMIT,
+) -> tuple[list[tuple[Any, ...]], int]:
+    pk_sql = ", ".join(_q(pk) for pk in spec.pk_columns)
+    tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
+    ph = "?" if dialect == "sqlite" else "%s"
+
+    pks: list[tuple[Any, ...]] = []
+    rows_read = 0
+    remaining = max(1, int(max_pk_fetch))
+
+    for where_sql, params in branches:
+        if remaining <= 0:
+            break
+        sql = f"SELECT {pk_sql} FROM {tbl} {where_sql} LIMIT {ph}".strip()
+        full_params = (*params, remaining)
+        if dialect == "sqlite":
+            assert d1_reader is not None
+            res = d1_reader.query(
+                sql,
+                full_params,
+                allow_scan=allow_scan,
+                table_name=spec.name,
+                level="L2",
+            )
+            rows_read += res.rows_read
+            rows = res.rows
+        else:
+            rows = _pg_query_dicts(pg_conn, sql, full_params)
+        for row in rows:
+            pks.append(_pk_tuple(row, spec.pk_columns))
+        remaining -= len(rows)
+
+    return pks, rows_read
+
+
+def _fetch_rows_by_pks(
+    spec: TableParitySpec,
+    pks: Sequence[tuple[Any, ...]],
+    *,
+    dialect: str,
+    d1_reader: GuardedD1Reader | None = None,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+    allow_scan: bool = False,
+) -> tuple[dict[tuple[Any, ...], dict[str, Any]], int]:
+    if not pks:
+        return {}, 0
+    select_cols = ", ".join(_q(c.name) for c in spec.columns)
+    # Include synthetic rowid if table fell back to rowid PK.
+    if spec.pk_columns == ("rowid",) and "rowid" not in {c.name for c in spec.columns}:
+        select_cols = f'"rowid", {select_cols}'
+    tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
+    ph = "?" if dialect == "sqlite" else "%s"
+
+    out: dict[tuple[Any, ...], dict[str, Any]] = {}
+    rows_read = 0
+
+    if len(spec.pk_columns) == 1:
+        pk_col = _q(spec.pk_columns[0])
+        batch_size = 50
+        for i in range(0, len(pks), batch_size):
+            batch = pks[i : i + batch_size]
+            in_phs = ", ".join(ph for _ in batch)
+            sql = f"SELECT {select_cols} FROM {tbl} WHERE {pk_col} IN ({in_phs})"
+            params = tuple(pk[0] for pk in batch)
+            if dialect == "sqlite":
+                assert d1_reader is not None
+                res = d1_reader.query(
+                    sql,
+                    params,
+                    allow_scan=allow_scan,
+                    table_name=spec.name,
+                    level="L2",
+                )
+                rows_read += res.rows_read
+                rows = res.rows
+            else:
+                rows = _pg_query_dicts(pg_conn, sql, params)
+            for r in rows:
+                out[_pk_tuple(r, spec.pk_columns)] = r
+    else:
+        # Composite PK: single-tuple indexed PK lookup keeps EXPLAIN strictly SEARCH (0 SCAN).
+        cond = " AND ".join(f"{_q(pk)} = {ph}" for pk in spec.pk_columns)
+        sql = f"SELECT {select_cols} FROM {tbl} WHERE {cond}"
+        for pk_vals in pks:
+            if dialect == "sqlite":
+                assert d1_reader is not None
+                res = d1_reader.query(
+                    sql,
+                    pk_vals,
+                    allow_scan=allow_scan,
+                    table_name=spec.name,
+                    level="L2",
+                )
+                rows_read += res.rows_read
+                rows = res.rows
+            else:
+                rows = _pg_query_dicts(pg_conn, sql, pk_vals)
+            for r in rows:
+                out[_pk_tuple(r, spec.pk_columns)] = r
+
+    return out, rows_read
+
+
+def run_table_l2(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    now_utc: datetime,
+    learning_schema: str = "learning",
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    sample_size: int = DEFAULT_L2_SAMPLE_SIZE,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+    sample_seed: str | None = None,
+    max_pk_fetch: int = DEFAULT_L2_PK_FETCH_LIMIT,
+) -> LayerResult:
+    """L2: deterministic PK hash-mod sampling strictly inside the indexed change window."""
+    allow_scan = spec.is_small_table(small_table_threshold)
+    d1_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+    )
+    pg_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+    )
+    if d1_branches is None or pg_branches is None:
+        return LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L2",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+
+    seed = sample_seed or run_date
+    d1_pks, rr1 = _fetch_window_pks(
+        spec,
+        d1_branches,
+        dialect="sqlite",
+        d1_reader=d1_reader,
+        allow_scan=allow_scan,
+        max_pk_fetch=max_pk_fetch,
+    )
+    pg_pks, _ = _fetch_window_pks(
+        spec,
+        pg_branches,
+        dialect="pg",
+        pg_conn=pg_conn,
+        learning_schema=learning_schema,
+        max_pk_fetch=max_pk_fetch,
+    )
+
+    d1_selected = select_deterministic_l2_pks(spec.name, d1_pks, sample_size=sample_size, seed=seed)
+    pg_selected = select_deterministic_l2_pks(spec.name, pg_pks, sample_size=sample_size, seed=seed)
+    # Deterministic union catches both missing-in-PG and extra-in-PG rows inside the window.
+    target_pks = select_deterministic_l2_pks(
+        spec.name,
+        [*d1_selected, *pg_selected],
+        sample_size=max(sample_size, len(d1_selected) + len(pg_selected)),
+        seed=seed,
+    )
+    # Cap union at 2 * sample_size to stay strictly bounded.
+    target_pks = target_pks[: max(1, sample_size * 2)]
+
+    d1_rows, rr2 = _fetch_rows_by_pks(
+        spec,
+        target_pks,
+        dialect="sqlite",
+        d1_reader=d1_reader,
+        allow_scan=allow_scan,
+    )
+    pg_rows, _ = _fetch_rows_by_pks(
+        spec,
+        target_pks,
+        dialect="pg",
+        pg_conn=pg_conn,
+        learning_schema=learning_schema,
+    )
+    total_rr = rr1 + rr2
+
+    clock_cols = spec.effective_clock_columns
+    missing_in_pg = 0
+    extra_in_pg = 0
+    cell_diff_count = 0
+    clock_within_tol_count = 0
+    column_diff_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+    reconcile_keys: list[dict[str, Any]] = []
+
+    for pk in target_pks:
+        r1 = d1_rows.get(pk)
+        r2 = pg_rows.get(pk)
+        if r1 is None and r2 is None:
+            continue
+        if r1 is not None and r2 is None:
+            missing_in_pg += 1
+            reason_counts["missing_in_pg"] = reason_counts.get("missing_in_pg", 0) + 1
+            reconcile_keys.append({"pk": _pk_dict(spec.pk_columns, pk), "reason": "parity_L2_missing_in_pg"})
+            continue
+        if r1 is None and r2 is not None:
+            extra_in_pg += 1
+            reason_counts["extra_in_pg"] = reason_counts.get("extra_in_pg", 0) + 1
+            reconcile_keys.append({"pk": _pk_dict(spec.pk_columns, pk), "reason": "parity_L2_extra_in_pg"})
+            continue
+
+        assert r1 is not None and r2 is not None
+        row_has_diff = False
+        row_reasons: list[str] = []
+        for col in spec.columns:
+            is_clock = col.name in clock_cols
+            ok, reason, meta = compare_cell_values(
+                r1.get(col.name),
+                r2.get(col.name),
+                col,
+                is_clock=is_clock,
+                clock_tolerance_seconds=clock_tolerance_seconds,
+            )
+            if ok:
+                if is_clock and meta.get("delta_seconds", 0.0) > 0.0:
+                    clock_within_tol_count += 1
+                continue
+            row_has_diff = True
+            cell_diff_count += 1
+            column_diff_counts[col.name] = column_diff_counts.get(col.name, 0) + 1
+            rk = reason or "value_mismatch"
+            reason_counts[rk] = reason_counts.get(rk, 0) + 1
+            if rk not in row_reasons:
+                row_reasons.append(rk)
+        if row_has_diff:
+            reconcile_keys.append(
+                {
+                    "pk": _pk_dict(spec.pk_columns, pk),
+                    "reason": f"parity_L2_{row_reasons[0]}" if row_reasons else "parity_L2_cell_diff",
+                }
+            )
+
+    diff_count = missing_in_pg + extra_in_pg + cell_diff_count
+    return LayerResult(
+        run_id=run_id,
+        run_date=run_date,
+        table_name=spec.name,
+        level="L2",
+        status="diff" if diff_count > 0 else "ok",
+        diff_count=diff_count,
+        metrics={
+            "window_mode": spec.window.mode if spec.window else None,
+            "sample_size_cap": sample_size,
+            "sampled_rows": len(target_pks),
+            "missing_in_pg": missing_in_pg,
+            "extra_in_pg": extra_in_pg,
+            "cell_diff_count": cell_diff_count,
+            "clock_within_tolerance_count": clock_within_tol_count,
+            "column_diff_counts": column_diff_counts,
+            "reason_counts": reason_counts,
+            "rows_read": total_rr,
+        },
+        reconcile_keys=reconcile_keys,
+        rows_read=total_rr,
+    )
+
+
+# ── Weekly mode: Full-table exact COUNT + <200k canonical checksum ───────────
+def run_table_weekly(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    learning_schema: str = "learning",
+    weekly_checksum_max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+    page_size: int = DEFAULT_WEEKLY_PAGE_SIZE,
+) -> LayerResult:
+    """Weekly mode (Saturday window): full-table exact COUNT + <200k full-table checksum."""
+    d1_cnt_res = d1_reader.query(
+        f"SELECT COUNT(*) AS __cnt FROM {_q(spec.name)}",
+        (),
+        allow_scan=True,
+        table_name=spec.name,
+        level="weekly",
+    )
+    d1_count = int((d1_cnt_res.rows[0] if d1_cnt_res.rows else {}).get("__cnt") or 0)
+    rows_read = d1_cnt_res.rows_read
+
+    pg_cnt_rows = _pg_query_dicts(
+        pg_conn,
+        f"SELECT COUNT(*) AS __cnt FROM {_pg_table_ref(learning_schema, spec.name)}",
+        (),
+    )
+    pg_count = int((pg_cnt_rows[0] if pg_cnt_rows else {}).get("__cnt") or 0)
+    count_delta = abs(d1_count - pg_count)
+
+    checksum_eligible = max(d1_count, pg_count) < int(weekly_checksum_max_rows)
+    metrics: dict[str, Any] = {
+        "mode": "weekly",
+        "d1_count": d1_count,
+        "pg_count": pg_count,
+        "count_delta": count_delta,
+        "checksum_threshold_rows": int(weekly_checksum_max_rows),
+        "checksum_eligible": checksum_eligible,
+        "checksum_algorithm": CHECKSUM_ALGORITHM,
+    }
+
+    diff_count = 1 if count_delta != 0 else 0
+    reconcile_keys: list[dict[str, Any]] = []
+
+    if checksum_eligible:
+        rr_before = d1_reader.total_rows_read
+        has_clocks = bool(spec.effective_clock_columns)
+        d1_ck = compute_sqlite_table_checksum(
+            d1_reader,
+            spec,
+            page_size=page_size,
+            max_rows=weekly_checksum_max_rows,
+            capture_clock_values=has_clocks,
+        )
+        rows_read += d1_reader.total_rows_read - rr_before
+        pg_ck = compute_pg_table_checksum(
+            pg_conn,
+            spec,
+            learning_schema=learning_schema,
+            page_size=page_size,
+            max_rows=weekly_checksum_max_rows,
+            capture_clock_values=has_clocks,
+        )
+
+        exact_checksum_match = d1_ck.checksum == pg_ck.checksum
+        business_checksum_match = d1_ck.business_checksum == pg_ck.business_checksum
+        clock_exceeded = 0
+
+        if exact_checksum_match:
+            checksum_ok = True
+        elif business_checksum_match and has_clocks and count_delta == 0:
+            # Business columns are bit-for-bit identical; verify clock columns obey Q2 <= 2.0s.
+            all_pks = set(d1_ck.clock_values_by_pk.keys()) | set(pg_ck.clock_values_by_pk.keys())
+            for pk in all_pks:
+                m1 = d1_ck.clock_values_by_pk.get(pk) or {}
+                m2 = pg_ck.clock_values_by_pk.get(pk) or {}
+                for cname in spec.effective_clock_columns:
+                    ok, _, _ = compare_clock_values(
+                        m1.get(cname), m2.get(cname), tolerance_seconds=clock_tolerance_seconds
+                    )
+                    if not ok:
+                        clock_exceeded += 1
+                        reconcile_keys.append(
+                            {"pk": _pk_dict(spec.pk_columns, pk), "reason": "parity_weekly_clock_exceeded"}
+                        )
+            checksum_ok = clock_exceeded == 0
+        else:
+            checksum_ok = False
+
+        metrics.update(
+            {
+                "d1_checksum": d1_ck.checksum,
+                "pg_checksum": pg_ck.checksum,
+                "d1_business_checksum": d1_ck.business_checksum,
+                "pg_business_checksum": pg_ck.business_checksum,
+                "exact_checksum_match": exact_checksum_match,
+                "business_checksum_match": business_checksum_match,
+                "checksum_match": checksum_ok,
+                "clock_exceeded_count": clock_exceeded,
+                "checksum_rows": d1_ck.row_count,
+            }
+        )
+        if not checksum_ok:
+            diff_count += max(1, clock_exceeded)
+    else:
+        metrics["checksum_skipped_reason"] = "row_count_ge_200k"
+
+    metrics["rows_read"] = rows_read
+    return LayerResult(
+        run_id=run_id,
+        run_date=run_date,
+        table_name=spec.name,
+        level="weekly",
+        status="diff" if diff_count > 0 else "ok",
+        diff_count=diff_count,
+        metrics=metrics,
+        reconcile_keys=reconcile_keys,
+        needs_table_reconcile=(diff_count > 0 and not reconcile_keys),
+        rows_read=rows_read,
+    )
+
+
+# ── Persistence to `pg_mirror.parity_runs_v1` & `reconcile_queue_v1` ─────────
+def write_parity_run_row(
+    pg_conn: Any,
+    result: LayerResult,
+    *,
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
+) -> None:
+    """Idempotently upsert one layer result into `<mirror_schema>.parity_runs_v1`."""
+    tbl = f"{_q(mirror_schema)}.{_q('parity_runs_v1')}"
+    sql = (
+        f"INSERT INTO {tbl} (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+        f"VALUES (%s, %s, %s, %s, %s, %s, %s) "
+        f"ON CONFLICT (run_id, table_name, level) DO UPDATE SET "
+        f"run_date = EXCLUDED.run_date, "
+        f"metrics_json = EXCLUDED.metrics_json, "
+        f"diff_count = EXCLUDED.diff_count, "
+        f"status = EXCLUDED.status"
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(sql, result.to_db_tuple())
+    pg_conn.commit()
+
+
+def enqueue_reconcile_item(
+    pg_conn: Any,
+    *,
+    table_name: str,
+    key_dict: Mapping[str, Any] | None,
+    reason: str,
+    enqueued_at: str,
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
+) -> None:
+    """Insert a diff item into `<mirror_schema>.reconcile_queue_v1` for S1-4 catch-up."""
+    _safe_ident(table_name)
+    tbl = f"{_q(mirror_schema)}.{_q('reconcile_queue_v1')}"
+    key_json = (
+        json.dumps(dict(key_dict), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if key_dict is not None
+        else None
+    )
+    sql = (
+        f"INSERT INTO {tbl} (table_name, key_json, reason, enqueued_at, state) "
+        f"VALUES (%s, %s, %s, %s, 'pending')"
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(sql, (table_name, key_json, reason[:64], enqueued_at))
+    pg_conn.commit()
+
+
+# ── Main orchestrator & router entrypoint ────────────────────────────────────
+def run_parity(
+    *,
+    table_specs: Sequence[TableParitySpec],
+    d1_reader: LearningD1ReaderProtocol,
+    pg_conn: Any,
+    mode: str = "daily",
+    run_id: str | None = None,
+    run_date: str | None = None,
+    now_utc: datetime | None = None,
+    learning_schema: str = "learning",
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    sample_size: int = DEFAULT_L2_SAMPLE_SIZE,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    weekly_checksum_max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
+    max_rows_read_per_run: int | None = None,
+    slow_query_threshold_sec: float = DEFAULT_SLOW_QUERY_THRESHOLD_SEC,
+    slow_query_cooldown_sec: float = DEFAULT_SLOW_QUERY_COOLDOWN_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    write_results: bool = True,
+    enqueue_reconcile: bool = True,
+    enforce_maintenance_window: bool = False,
+) -> ParityRunReport:
+    """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables."""
+    norm_mode = (mode or "daily").strip().lower()
+    if norm_mode not in {"daily", "weekly"}:
+        raise ParityError("invalid_mode")
+
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    eff_run_date = (run_date or now.date().isoformat()).strip()
+    if not _DATE_RE.fullmatch(eff_run_date):
+        raise ParityError("invalid_run_date")
+    eff_run_id = (run_id or f"parity-{norm_mode}-{eff_run_date}-{uuid.uuid4().hex[:12]}").strip()
+
+    report = ParityRunReport(run_id=eff_run_id, run_date=eff_run_date, mode=norm_mode)
+
+    if norm_mode == "weekly" and enforce_maintenance_window and is_saturday_maintenance_window(now):
+        report.status = "stopped"
+        report.error_class = "saturday_maintenance_window"
+        logger.warning(
+            "[pg_mirror.parity] weekly_deferred_maintenance run_id=%s run_date=%s",
+            eff_run_id,
+            eff_run_date,
+        )
+        return report
+
+    rows_limit = (
+        int(max_rows_read_per_run)
+        if max_rows_read_per_run is not None
+        else (DEFAULT_WEEKLY_MAX_ROWS_READ_PER_RUN if norm_mode == "weekly" else DEFAULT_MAX_ROWS_READ_PER_RUN)
+    )
+    guarded_d1 = GuardedD1Reader(
+        d1_reader,
+        max_rows_read_per_run=rows_limit,
+        slow_query_threshold_sec=slow_query_threshold_sec,
+        slow_query_cooldown_sec=slow_query_cooldown_sec,
+        sleep_fn=sleep_fn,
+    )
+    enqueued_ts = format_utc_ts(now)
+
+    try:
+        for spec in table_specs:
+            table_had_diff = False
+            table_key_reconciled = False
+            table_needs_table_reconcile = False
+            table_reconcile_reason = ""
+            table_checked = False
+
+            if norm_mode == "daily":
+                layer_runners: tuple[tuple[str, Callable[[], LayerResult]], ...] = (
+                    (
+                        "L0",
+                        lambda s=spec: run_table_l0(
+                            s,
+                            d1_reader=guarded_d1,
+                            pg_conn=pg_conn,
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            now_utc=now,
+                            learning_schema=learning_schema,
+                            daily_window_days=daily_window_days,
+                            small_table_threshold=small_table_threshold,
+                            clock_tolerance_seconds=clock_tolerance_seconds,
+                        ),
+                    ),
+                    (
+                        "L1",
+                        lambda s=spec: run_table_l1(
+                            s,
+                            d1_reader=guarded_d1,
+                            pg_conn=pg_conn,
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            now_utc=now,
+                            learning_schema=learning_schema,
+                            daily_window_days=daily_window_days,
+                            small_table_threshold=small_table_threshold,
+                            clock_tolerance_seconds=clock_tolerance_seconds,
+                        ),
+                    ),
+                    (
+                        "L2",
+                        lambda s=spec: run_table_l2(
+                            s,
+                            d1_reader=guarded_d1,
+                            pg_conn=pg_conn,
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            now_utc=now,
+                            learning_schema=learning_schema,
+                            daily_window_days=daily_window_days,
+                            small_table_threshold=small_table_threshold,
+                            sample_size=sample_size,
+                            clock_tolerance_seconds=clock_tolerance_seconds,
+                        ),
+                    ),
+                )
+            else:
+                layer_runners = (
+                    (
+                        "weekly",
+                        lambda s=spec: run_table_weekly(
+                            s,
+                            d1_reader=guarded_d1,
+                            pg_conn=pg_conn,
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            learning_schema=learning_schema,
+                            weekly_checksum_max_rows=weekly_checksum_max_rows,
+                            clock_tolerance_seconds=clock_tolerance_seconds,
+                        ),
+                    ),
+                )
+
+            for level_name, runner in layer_runners:
+                try:
+                    lres = runner()
+                except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError):
+                    raise
+                except Exception as exc:
+                    if hasattr(pg_conn, "rollback"):
+                        try:
+                            pg_conn.rollback()
+                        except Exception:
+                            pass
+                    err_cls = _safe_error_class(exc)
+                    lres = LayerResult(
+                        run_id=eff_run_id,
+                        run_date=eff_run_date,
+                        table_name=spec.name,
+                        level=level_name,
+                        status="error",
+                        diff_count=0,
+                        metrics={"error_class": err_cls},
+                        error_class=err_cls,
+                    )
+                    logger.error(
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=%s error_class=%s",
+                        eff_run_id,
+                        spec.name,
+                        lres.level,
+                        err_cls,
+                    )
+
+                report.results.append(lres)
+                if write_results:
+                    write_parity_run_row(pg_conn, lres, mirror_schema=mirror_schema)
+
+                if lres.status in {"ok", "diff"}:
+                    table_checked = True
+                if lres.status == "diff":
+                    table_had_diff = True
+                    report.diff_count += lres.diff_count
+                    if enqueue_reconcile and lres.reconcile_keys:
+                        for item in lres.reconcile_keys:
+                            enqueue_reconcile_item(
+                                pg_conn,
+                                table_name=spec.name,
+                                key_dict=item["pk"],
+                                reason=str(item.get("reason") or f"parity_{lres.level}_diff"),
+                                enqueued_at=enqueued_ts,
+                                mirror_schema=mirror_schema,
+                            )
+                            report.reconcile_enqueued += 1
+                            table_key_reconciled = True
+                    elif lres.needs_table_reconcile:
+                        table_needs_table_reconcile = True
+                        table_reconcile_reason = table_reconcile_reason or f"parity_{lres.level}_diff"
+                elif lres.status == "error" and report.error_class is None:
+                    report.error_class = lres.error_class or "parity_layer_error"
+
+                logger.info(
+                    "[pg_mirror.parity] layer_complete run_id=%s table=%s level=%s status=%s diff_count=%d rows_read=%d",
+                    eff_run_id,
+                    spec.name,
+                    lres.level,
+                    lres.status,
+                    lres.diff_count,
+                    lres.rows_read,
+                )
+
+            if table_checked:
+                report.tables_checked += 1
+            else:
+                report.tables_skipped += 1
+
+            if table_had_diff:
+                report.tables_with_diff += 1
+                if enqueue_reconcile and table_needs_table_reconcile and not table_key_reconciled:
+                    enqueue_reconcile_item(
+                        pg_conn,
+                        table_name=spec.name,
+                        key_dict=None,
+                        reason=table_reconcile_reason or f"parity_{norm_mode}_diff",
+                        enqueued_at=enqueued_ts,
+                        mirror_schema=mirror_schema,
+                    )
+                    report.reconcile_enqueued += 1
+
+    except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError) as exc:
+        report.status = "stopped"
+        report.error_class = exc.error_class
+        report.exit_code = exc.exit_code
+        report.rows_read = guarded_d1.total_rows_read
+        report.explain_plans_verified = guarded_d1.explain_plans_verified
+        logger.error(
+            "[pg_mirror.parity] hard_gate_stop run_id=%s mode=%s error_class=%s exit_code=%d rows_read=%d",
+            eff_run_id,
+            norm_mode,
+            exc.error_class,
+            exc.exit_code,
+            report.rows_read,
+        )
+        return report
+
+    report.rows_read = guarded_d1.total_rows_read
+    report.explain_plans_verified = guarded_d1.explain_plans_verified
+
+    if report.error_class is not None:
+        report.status = "error"
+    elif report.diff_count > 0:
+        report.status = "diff"
+        report.error_class = "parity_diff_detected"
+        logger.warning(
+            "[pg_mirror.parity] parity_diff_alert run_id=%s mode=%s tables_checked=%d tables_with_diff=%d diff_count=%d reconcile_enqueued=%d",
+            eff_run_id,
+            norm_mode,
+            report.tables_checked,
+            report.tables_with_diff,
+            report.diff_count,
+            report.reconcile_enqueued,
+        )
+    else:
+        report.status = "ok"
+
+    logger.info(
+        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s tables_checked=%d tables_skipped=%d diff_count=%d rows_read=%d explain_verified=%d",
+        eff_run_id,
+        norm_mode,
+        report.status,
+        report.tables_checked,
+        report.tables_skipped,
+        report.diff_count,
+        report.rows_read,
+        report.explain_plans_verified,
+    )
+    return report
+
+
+def run(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    d1_reader: LearningD1ReaderProtocol | None = None,
+    pg_conn: Any = None,
+    table_specs: Sequence[TableParitySpec] | None = None,
+    overrides_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Router entrypoint called by `routers/pg_mirror_ops.py` `/internal/pg-mirror/learning/parity`."""
+    body = dict(payload or {})
+    mode = str(body.get("mode") or "daily").strip().lower()
+    if mode not in {"daily", "weekly"}:
+        return {"status": "failed", "error_class": "invalid_mode"}
+
+    run_date_raw = body.get("run_date")
+    if run_date_raw is not None:
+        run_date = str(run_date_raw).strip()
+        if not _DATE_RE.fullmatch(run_date):
+            return {"status": "failed", "error_class": "invalid_run_date"}
+    else:
+        run_date = None
+
+    run_id_raw = body.get("trigger_id") or body.get("run_id")
+    run_id = str(run_id_raw).strip()[:128] if run_id_raw else None
+    tables_filter = body.get("tables")
+    if tables_filter is not None and not isinstance(tables_filter, list):
+        return {"status": "failed", "error_class": "invalid_tables_filter"}
+
+    owned_pg_conn = False
+    conn = pg_conn
+    if conn is None:
+        from pg_mirror import connect as pg_connect  # type: ignore[import-not-found]
+
+        conn = pg_connect.connect()
+        owned_pg_conn = True
+
+    try:
+        reader = d1_reader if d1_reader is not None else CloudflareD1LearningReader()
+        specs = table_specs
+        if specs is None:
+            overrides = load_keyrange_overrides(overrides_path)
+            specs = discover_table_specs_from_pg(
+                conn,
+                overrides=overrides,
+                tables=[str(t) for t in tables_filter] if tables_filter else None,
+            )
+        report = run_parity(
+            table_specs=specs,
+            d1_reader=reader,
+            pg_conn=conn,
+            mode=mode,
+            run_id=run_id,
+            run_date=run_date,
+            enforce_maintenance_window=bool(body.get("enforce_maintenance_window", False)),
+        )
+        return report.to_dict()
+    finally:
+        if owned_pg_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

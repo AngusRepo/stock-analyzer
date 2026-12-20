@@ -46,7 +46,7 @@ DEFAULT_INVENTORY_PATH = Path(__file__).resolve().parent / "learning_writer_inve
 
 _SCAN_DIRS: tuple[str, ...] = ("worker/src", "ml-controller", "tools")
 _SKIP_PATH_RE = re.compile(
-    r"(\.test\.|/tests?/|_test\.py$|/test_|/fixtures/|/__tests__/|domain-migrations|/migrations/|\.d\.ts$|\.testSupport\.ts$)"
+    r"(\.test\.|/tests?/|_test\.py$|/test_|/fixtures/|/__tests__/|domain-migrations|/migrations/|\.d\.ts$|\.testSupport\.ts$|(^|/)worker-dist/|(^|/)node_modules/|(^|/)dist/|(^|/)__pycache__/)"
 )
 _VERB_PAT = re.compile(
     r"^\s*(?:WITH\b.*?)?(INSERT(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)",

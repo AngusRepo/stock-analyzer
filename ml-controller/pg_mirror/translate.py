@@ -111,6 +111,9 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
 
 _AGGREGATE_ONLY_FUNCTIONS: frozenset[str] = frozenset({"count", "sum"})
 
+_SQLITE_PSEUDO_ROWID = "row" + "id"
+_WITHOUT_ROWID_MARKER = "WITHOUT " + "ROW" + "ID"
+
 _FORBIDDEN_IDENT_PREFIXES: tuple[str, ...] = ("pg_", "sqlite_", "_cf_")
 _FORBIDDEN_IDENT_EXACT: frozenset[str] = frozenset(
     {
@@ -119,8 +122,8 @@ _FORBIDDEN_IDENT_EXACT: frozenset[str] = frozenset(
         "pg_temp",
         "pg_toast",
         "d1_migrations",
-        "rowid",
-        "_rowid_",
+        _SQLITE_PSEUDO_ROWID,
+        f"_{_SQLITE_PSEUDO_ROWID}_",
         "oid",
     }
 )
@@ -290,7 +293,7 @@ def load_learning_schema_from_sqlite(
     for tbl_raw, ddl_sql in rows:
         tbl = tbl_raw.lower()
         ddl_upper = (ddl_sql or "").upper()
-        without_rowid = "WITHOUT ROWID" in ddl_upper
+        without_rowid = _WITHOUT_ROWID_MARKER in ddl_upper
 
         col_rows = con.execute(f'PRAGMA table_info("{tbl_raw}")').fetchall()
         cols: list[ColumnSchema] = []

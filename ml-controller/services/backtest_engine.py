@@ -1925,38 +1925,49 @@ def score_multi_factor(
     if not chip_history.is_empty():
         # Last 5 days of chip data
         recent = chip_history.tail(5).sort("date")
-        net_buy_shares = 0
-        consec_buy_days = 0
-        counting_consec = True
-        for i in range(len(recent) - 1, -1, -1):
-            row = recent.row(i, named=True)
-            day_net = (row.get("foreign_net") or 0) + (row.get("trust_net") or 0) + (row.get("dealer_net") or 0)
-            net_buy_shares += day_net
-            if counting_consec:
-                if day_net > 0:
-                    consec_buy_days += 1
-                else:
-                    counting_consec = False
+        inst_rows = [
+            row
+            for i in range(len(recent))
+            for row in (recent.row(i, named=True),)
+            if row.get("foreign_net") is not None
+            or row.get("trust_net") is not None
+            or row.get("dealer_net") is not None
+        ]
+        if inst_rows:
+            net_buy_shares = 0
+            consec_buy_days = 0
+            counting_consec = True
+            for i in range(len(inst_rows) - 1, -1, -1):
+                row = inst_rows[i]
+                day_net = (row.get("foreign_net") or 0) + (row.get("trust_net") or 0) + (row.get("dealer_net") or 0)
+                net_buy_shares += day_net
+                if counting_consec:
+                    if day_net > 0:
+                        consec_buy_days += 1
+                    else:
+                        counting_consec = False
 
-        net_buy_amount = net_buy_shares * latest_close
-        avg_daily_turnover = float(np.mean(volumes * closes)) if n > 0 else 0.0
-        chip_intensity = (
-            net_buy_amount / avg_daily_turnover if avg_daily_turnover > 0 else 0
-        )
+            net_buy_amount = net_buy_shares * latest_close
+            avg_daily_turnover = float(np.mean(volumes * closes)) if n > 0 else 0.0
+            chip_intensity = (
+                net_buy_amount / avg_daily_turnover if avg_daily_turnover > 0 else 0
+            )
 
-        chip_score = _score_institutional_chip_intensity(chip_intensity)
+            chip_score = _score_institutional_chip_intensity(chip_intensity)
 
-        if abs(chip_intensity) > 0.03:
-            sign = "+" if chip_intensity >= 0 else ""
-            reasons.append(f"institutional_turnover_intensity_{sign}{chip_intensity * 100:.1f}%")
+            if abs(chip_intensity) > 0.03:
+                sign = "+" if chip_intensity >= 0 else ""
+                reasons.append(f"institutional_turnover_intensity_{sign}{chip_intensity * 100:.1f}%")
 
-        cb_bonus = sc.consec_buy_bonus_tiers
-        cb_days = sc.consec_buy_day_thresholds
-        if chip_intensity > 0 and consec_buy_days >= cb_days[0]:
-            chip_score += cb_bonus[0]
-            reasons.append(f"consecutive_buy_days_{consec_buy_days}")
-        elif chip_intensity > 0 and consec_buy_days >= cb_days[1]:
-            chip_score += cb_bonus[1]
+            cb_bonus = sc.consec_buy_bonus_tiers
+            cb_days = sc.consec_buy_day_thresholds
+            if chip_intensity > 0 and consec_buy_days >= cb_days[0]:
+                chip_score += cb_bonus[0]
+                reasons.append(f"consecutive_buy_days_{consec_buy_days}")
+            elif chip_intensity > 0 and consec_buy_days >= cb_days[1]:
+                chip_score += cb_bonus[1]
+        else:
+            reasons.append("missing_institutional_chip")
 
         chip_np_like = _chip_np_from_frame(recent)
         recent_n = min(5, chip_np_like["n"])

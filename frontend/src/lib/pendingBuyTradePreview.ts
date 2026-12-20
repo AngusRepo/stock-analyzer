@@ -152,6 +152,10 @@ export function buildPendingBuyTradeView(item: PendingBuyTradeInput): PendingBuy
     weak_l5_imbalance: '委託簿買盤不足',
     missing_executable_l1: '缺少可成交一檔報價',
     l5_depth_incomplete: '五檔深度不足',
+    execution_book_stale_or_incomplete: '五檔報價過期或資料不完整',
+    execution_book_unavailable: '無法取得即時五檔委託簿',
+    non_shioaji_source: '非券商即時五檔來源',
+    normalize_failed: '五檔報價格式異常',
   }
   const l5Reasons = (preview?.allocator?.l5_reasons ?? []).map((reason) => l5ReasonLabels[reason] ?? '其他五檔檢查未通過')
   const availableCash = nonnegative(preview?.allocator?.available_cash)

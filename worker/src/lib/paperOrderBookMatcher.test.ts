@@ -3,10 +3,12 @@ import { resolveAuthoritativeBuyExecutionSnapshot, resolveAuthoritativeSellExecu
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 
 const now = Date.parse('2026-07-13T01:04:00.500Z')
+const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
 const buy = resolveAuthoritativeBuyExecutionSnapshot({
   limitPrice: 64,
   lotType: 'board_lot',
   nowMs: now,
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [{
     source: 'shioaji_hub', lotType: 'board_lot', bid: 63.5, ask: 63.6,
     bidPrices: [63.5, 63.4], askPrices: [63.6, 63.7], bidVolumes: [3, 5], askVolumes: [1, 2],
@@ -27,6 +29,7 @@ const sell = resolveAuthoritativeSellExecutionSnapshot({
   limitPrice: 63.4,
   lotType: 'odd_lot',
   nowMs: now,
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [{
     source: 'shioaji_hub', lotType: 'odd_lot', bid: 63.5, ask: 63.6,
     bidPrices: [63.5, 63.4], askPrices: [63.6], bidVolumes: [200, 400], askVolumes: [300],

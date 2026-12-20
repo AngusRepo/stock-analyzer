@@ -24,6 +24,7 @@ from copy import deepcopy
 from datetime import date
 from functools import lru_cache
 import math
+import sys
 
 import numpy as np
 
@@ -175,6 +176,27 @@ def validate_constraints(constraints):
     return constraints
 
 
+def min_weight_for_value(min_trade_value, nav):
+    """Smallest weight whose IEEE-754 double product with nav reaches min_trade_value.
+
+    Mirrors worker/src/lib/riskPositionSizing.ts (riskNameCap floor): when min_trade_value / nav
+    rounds down so floor * nav < min_trade_value (e.g. 30000 / 946458.33 * 946458.33 ==
+    29999.999999999996), nudge upward by 1 + eps so Worker's strict `budget < minPosVal` check
+    never blocks an exact-minimum plan target as `allocator_budget_below_min`.
+    """
+    min_value = finite(min_trade_value, 'min_trade')
+    nav_value = finite(nav, 'nav')
+    if nav_value <= 0:
+        raise ValueError('l4_distribution_account_value_invalid')
+    if min_value <= 0:
+        return min_value / nav_value
+    floor = min_value / nav_value
+    if floor * nav_value < min_value:
+        bumped = floor * (1.0 + sys.float_info.epsilon)
+        floor = 1.0 if min_value <= nav_value and bumped > 1.0 else bumped
+    return floor
+
+
 def risk_envelope(account, nav):
     """The account risk limits and fees are the only envelope owner."""
     hard, fees = account.get('risk_limits'), account.get('fees')
@@ -183,7 +205,7 @@ def risk_envelope(account, nav):
     envelope = {'exposure_cap': finite(hard['exposure_cap'], 'risk_exposure'),
         'name_cap': finite(hard['name_cap'], 'risk_name'),
         'max_positions': hard['max_positions'],
-        'min_weight': finite(hard['min_trade_value'], 'min_trade') / nav,
+        'min_weight': min_weight_for_value(hard['min_trade_value'], nav),
         'buy_cost': finite(fees['buy_cost'], 'buy_cost'), 'sell_cost': finite(fees['sell_cost'], 'sell_cost')}
     if (not 0 <= envelope['exposure_cap'] <= 1 or not 0 <= envelope['name_cap'] <= 1
             or type(envelope['max_positions']) is not int or envelope['max_positions'] < 1

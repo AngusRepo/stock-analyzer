@@ -225,18 +225,7 @@ class EntrySources:
         self.bars = bars
         self.price = price
         self.trading = native_config()['trading']
-        from services.native_paper_debate import NativeCapturedDebate
-        from services.native_paper_source_capture import NativeSourceCapture, ImmutableNativeObjects
-        from services.llm_debate_client import DEBATE_MODEL_POLICY
-        from test_native_paper_source_capture import Bucket
         self.llm_calls = []
-        def provider(request):
-            self.llm_calls.append(request)
-            return {'text': 'VERDICT: APPROVE | CONVICTION: 85\nSynthetic evidence.', 'source': 'cloudflare_workers_ai:' + request['model'], 'usage': []}
-        capture = NativeSourceCapture(objects=ImmutableNativeObjects(Bucket()), clock=lambda: self.observed,
-                                      domain_queries={}, inference_reads={'native_debate_llm': provider})
-        self.debate = NativeCapturedDebate(source_capture=capture, max_rounds=3,
-                                          session_date='2026-09-07', model_name=DEBATE_MODEL_POLICY)
 
     def read(self, operation, request, frame):
         assert operation == 'frozen_fetch'
@@ -251,7 +240,6 @@ class EntrySources:
             research_url='https://research.fixture',
             trading_config=self.trading, predictions={'2330': {'signal_raw': 'BUY', 'direction_accuracy': .85}},
             session_date='2026-09-07', transport=transport,
-            debate_reader=self.debate,
             kv_read=lambda key: None, shadow_hmac_secret='synthetic-shadow-secret',
             shadow_scope=str(configured.get('LIVE_EXECUTION_SHADOW_SCOPE', '')))
         response = reader.frozen_fetch(request, frame=frame)
@@ -497,7 +485,7 @@ def test_swing_ready_entry_executes_in_private_account(native_runner, whole_sess
         from services.paired_nav_journal import replay_session
         fills = native_fills(result['frames'], 1)
         assert len(result['frames']) == 281 and any(f['side'] == 'buy' for f in fills)
-        assert source.llm_calls  # Original private debate ran; no pre-approved pending flag.
+        assert not source.llm_calls and not any('/debate/buy_batch' in r for r in source.routes)  # preopen is a no-op after PR-B debate removal.
         ledger = replay_session(previous={'cash': 5000000., 'nav': 5000000., 'positions': {}},
             fills=fills, marks={'2330': 103.}, corporate_actions=[], session_date='2026-09-07', fees=source.trading['fees'])
         validate_native_account(result['frames'][-1]['result']['valuation'], ledger)

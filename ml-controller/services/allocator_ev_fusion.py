@@ -180,7 +180,8 @@ def _feature_values(
     chip = _float_or_none(components.get("chipFlow"))
     technical = _float_or_none(components.get("technicalStructure"))
     avg_rank = _float_or_none(ev2.get("avg_rank"))
-    score_values = (final_score, ml_edge, fundamental, chip, technical)
+    # Exclude chipFlow from score_v2_available because chip availability is carried explicitly by chip_flow_available.
+    score_values = (final_score, ml_edge, fundamental, technical)
     return {
         "l4_expected_return": l4_value if l4_value is not None else 0.0,
         "l4_available": 1.0 if l4_value is not None else 0.0,
@@ -189,6 +190,7 @@ def _feature_values(
         "ml_edge_norm": (ml_edge / 25.0) if ml_edge is not None else 0.0,
         "fundamental_quality_norm": (fundamental / 25.0) if fundamental is not None else 0.0,
         "chip_flow_norm": (chip / 25.0) if chip is not None else 0.0,
+        "chip_flow_available": 1.0 if chip is not None else 0.0,
         "technical_structure_norm": (technical / 25.0) if technical is not None else 0.0,
         "ensemble_directional_margin": (avg_rank - 0.5) if avg_rank is not None else 0.0,
         "score_v2_available": 1.0 if all(value is not None for value in score_values) else 0.0,

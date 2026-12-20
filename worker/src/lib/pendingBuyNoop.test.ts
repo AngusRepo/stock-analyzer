@@ -47,6 +47,12 @@ async function main() {
   assert.equal(JSON.parse(kv.get('paper:pending_buys_meta:2026-10-02')!).run_id, second)
   assert.notEqual(await replacePendingBuyState(env, { ...changed,
     pendingBuys: [{ ...changed.pendingBuys[0], debate_verdict: 'DOWNGRADE', debate_status: 'completed' }] }), second)
+  const omittedVerdictItem = { ...item, symbol: '2330', debate_verdict: undefined as unknown as string }
+  const defaultRunId = await replacePendingBuyState(env, { ...params, debateStatus: 'skipped', pendingBuys: [omittedVerdictItem] })
+  const defaultRow = sqlite.prepare('SELECT debate_verdict, debate_status, debate_turns_json FROM pending_buy_items WHERE run_id = ?').get(defaultRunId) as any
+  assert.equal(defaultRow.debate_verdict, 'SKIPPED', 'omitted debate_verdict must default to SKIPPED')
+  assert.equal(defaultRow.debate_status, 'skipped')
+  assert.equal(defaultRow.debate_turns_json, null)
   sqlite.close()
   console.log('Pending no-op: 100 identical updates -> 1 run; KV recovery and real changes PASS')
 }

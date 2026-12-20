@@ -25,9 +25,11 @@ const intent = buildStockVisionOrderIntent({
   adaptivePolicy: { maxEntryChasePct: 0.003 },
 })
 
+const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
 const snapshot = resolveAuthoritativeBuyExecutionSnapshot({
   limitPrice: 143,
   lotType: 'board_lot',
+  sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
   observations: [{
     source: 'shioaji_hub',
     lotType: 'board_lot',
@@ -217,12 +219,14 @@ async function main(): Promise<void> {
   const sellSnapshot = resolveAuthoritativeSellExecutionSnapshot({
     limitPrice: 142,
     lotType: 'board_lot',
+    sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
     observations: [{ source: 'shioaji_hub', lotType: 'board_lot', bid: 142.5, ask: 143, ageMs: 100 }],
   })
   assert.equal(sellSnapshot.status, 'ready')
   const blockedSellSnapshot = resolveAuthoritativeSellExecutionSnapshot({
     limitPrice: 143,
     lotType: 'board_lot',
+    sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
     observations: [{ source: 'shioaji_hub', lotType: 'board_lot', bid: 142.5, ask: 143, ageMs: 100 }],
   })
   assert.equal(blockedSellSnapshot.status, 'blocked')

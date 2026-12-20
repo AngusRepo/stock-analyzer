@@ -98,7 +98,9 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     assert.equal(snapshot.pendingBuys[0].symbol,'2330')
     assert.equal(snapshot.pendingBuys[0].ml_entry_price,20)
     assert.ok(snapshot.pendingBuys[0].watch_points.includes('l4_execution_reference:canonical_signal_close'))
-    assert.equal(snapshot.pendingBuys[0].debate_verdict,'PENDING')
+    assert.equal(snapshot.pendingBuys[0].debate_verdict,'SKIPPED')
+    assert.equal(snapshot.pendingBuys[0].debate_status,'skipped')
+    assert.equal(f.sqls.paper.prepare('SELECT debate_turns_json FROM pending_buy_items LIMIT 1').get()?.debate_turns_json,null)
     // AUD-21: an order from an earlier session without that session's close is a fail-closed P8 block, not a loss.
     f.sqls.paper.exec("INSERT INTO paper_orders(id,account_id,symbol,side,shares,price,total_cost,created_at) VALUES(900,1,'9999','sell',1,20,20,'2026-09-10T05:00:00Z')")
     f.ports.nowMs=Date.parse('2026-09-14T01:43:00Z')
@@ -140,6 +142,8 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     assert.equal(f.sqls.paper.prepare('SELECT status FROM paper_order_intents').get()?.status,'partial')
     assert.equal(f.sqls.paper.prepare('SELECT amount FROM paper_settlements').get()?.amount,20028)
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1)
+    const firstBuyNote=JSON.parse(String(f.sqls.paper.prepare("SELECT note FROM paper_orders WHERE side='buy' ORDER BY id LIMIT 1").get()?.note))
+    assert.equal(Object.hasOwn(firstBuyNote,'debate'),false,'paper_orders.note must omit retired debate field')
     const topupProgress={schema_version:'position-tp1-progress-v1',entry_date:'2026-09-14',target_shares:2000,filled_shares:1000}
     f.sqls.paper.prepare("UPDATE paper_positions SET trade_lifecycle_json=json_set(trade_lifecycle_json,'$.position_tp1_progress',json(?))").run(JSON.stringify(topupProgress))
     for(let index=0;index<2;index++) {

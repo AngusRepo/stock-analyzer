@@ -32,9 +32,6 @@ def isolated_execution_environment(monkeypatch):
             'ML_CONTROLLER_URL': 'https://controller.fixture'}
         return value
     monkeypatch.setattr(fixture, 'environment_packet', packet)
-    from services import native_paper_debate
-    monkeypatch.setattr(native_paper_debate.NativeWorkersAIRead, '__call__', lambda self, request:
-        {'text': 'VERDICT: APPROVE | CONVICTION: 85\nSynthetic fixture.', 'source': 'workers_ai', 'usage': []})
 
 
 @pytest.mark.parametrize('full_atomic', ['native_policy_execution','native_policy_holdings'], indirect=True)

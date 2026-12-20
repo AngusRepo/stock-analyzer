@@ -5,10 +5,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/19 AQ「今天加開 new-grant，8 支一起上 (Recommended)」(new-grant #690 #692 #693 #695 #702 #710 #714 #724)",
+  "authorization": "Wei 12/20 AQ「今晚修＋再跑 new-grant (Recommended)」(new-grant train-20261220b-ng: retire frozen KV ml:config.debate_max_rounds after #724; carries #714 swingEntry 9 defaults P1)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261220-ng",
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261220b-ng",
   "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:train-20261220-ng-p1"
+    "ml:active8:paper_runtime_approval:v1:train-20261220b-ng-p1"
   ]
 }

@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "5bcf3b11f2a9bf7a6e9e344baa4c15d65da574cf",
+  "production_baseline_source": "7c9a7e364b9b540ca05502dc8a495857ef4ddf38",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "c7a8eee1fe64aee0421cfb742bc2083fa85c3b9c1424827c6cf10c352fb226ab",
-  "prior_configuration_checksum": "60bfb912d909e4f10c07f8d3228ee2a322b8ed354dc1fe3682ae6362140e47d8",
+  "prior_approval_checksum": "2faf620d5a3494e836f841418ae4c99b5b56736734a552c9ea075fc7d4b60730",
+  "prior_configuration_checksum": "decdff3f88cd83ab20d518930846bda039a9947392bb29d96481fd8274966f36",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "921df9ec26c851a692717808dc9f2a368cd976c35976113bfbaf6fb1f90decc7",
@@ -63,7 +63,7 @@
       "paired_nav_strategy_bundle.py": "3dbe9efe0b8aefca708e71b9643f6d1de500accb0f350724a08075b00d3ee29c",
       "recommendation_service.py": "921df9ec26c851a692717808dc9f2a368cd976c35976113bfbaf6fb1f90decc7",
       "active8_paper_admission.py": "b87dd7725e69540417bf0b4b0a1459073f8f9e00ddef22b50caf1c0b502d33a2",
-      "strategy_nav_runtime_approval.py": "04636ce25fd6c7e8112978a7859735d7952e1279d5e0d6e0f5cd51a07aab376b",
+      "strategy_nav_runtime_approval.py": "4c8b83506eb6876414ef0b9b33883ae3864949a2e415c316f587bf88680082b0",
       "active8_nav_adoption.py": "18d0c9043d870fbb766bb3895ac0b8731127f08caf5174847c9919caa69eff08",
       "active8_nav_inference.py": "14e005eff3c58e9563b1fd12fd59307317de9c9cb28e23bc34bff5eb0c05371e",
       "strategy_ab.py": "4fbb197a1d3965aa30f48a65a60f84b5c8970ae5451c9cab3d089941fbbb29fc",
@@ -103,6 +103,9 @@
   },
   "execution_owner_version": "native-paper-v1:016454133014e0d7f8d0d5f8324d162ee1848ffc24f4cae5800ca31a21eddf11",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
+  "retired_frozen_kv": {
+    "ml:config.debate_max_rounds": null
+  },
   "policy_activations": [
     {
       "schema_version": "l4-policy-swing-entry-change-v1",
@@ -125,7 +128,7 @@
       "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
       "previous_position_checksum": "71d842172eb1cb5ae2e1d2bfaab5e971c2f9523e38f93388bef29a9bc31a372e",
       "next_position_checksum": "ea231002e2b7e02cc9c08a02f0bfb4d409bbc39ee5fad2176ad8f6aa95965cec",
-      "engineering_receipt_checksum": "4516b238b36b08a8c91d4d0b4ed093bb94fc74744f4623e90619846dbb85825a",
+      "engineering_receipt_checksum": "2f0d54ee88973ab8f2ae6bf0ffd315d1e10dd8f43eb3dd8e0f50e27d32f57230",
       "source_reference": "Wei 12/19 AQ「今晚一起寫 9 欄預設值」"
     }
   ]

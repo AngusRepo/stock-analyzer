@@ -67,10 +67,29 @@ DEFAULT_SCAN_ROOTS: tuple[str, ...] = (
 
 SCAN_EXTENSIONS: tuple[str, ...] = (".ts", ".py", ".js", ".mjs", ".sql")
 
+WALK_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".pytest_cache",
+        ".test_tmp",
+        ".tmp",
+        ".venv",
+        ".venv-smoke",
+        ".wrangler",
+        "__pycache__",
+        "dev-dist",
+        "dist",
+        "lightning_logs",
+        "node_modules",
+        "vendor",
+        "worker-dist",
+    }
+)
+
 SKIP_PATH_RE = re.compile(
     r"(\.test\.|/tests?/|_test\.py$|/test_|/fixtures/|/__tests__/|"
     r"domain-migrations/|/migrations/|domain-schemas/|\.d\.ts$|"
-    r"\.testSupport\.ts$|^scripts/cloudsql/|/node_modules/|/\.venv/|/vendor/)"
+    r"\.testSupport\.ts$|^scripts/cloudsql/|/node_modules/|/\.venv/|/vendor/|/worker-dist/)"
 )
 
 STATIC_OR_DYNAMIC_SQL_RE = re.compile(
@@ -853,9 +872,7 @@ def scan_learning_writers(
         if not root_d.exists():
             continue
         for base, dirnames, files in os.walk(root_d):
-            dirnames[:] = sorted(
-                dn for dn in dirnames if dn not in {".git", "node_modules", ".venv", "__pycache__", "vendor", "dist"}
-            )
+            dirnames[:] = sorted(dn for dn in dirnames if dn not in WALK_SKIP_DIRS)
             for fname in sorted(files):
                 p = Path(base) / fname
                 rel = p.relative_to(repo_root).as_posix()
@@ -1500,9 +1517,7 @@ def verify_runtime_ddl_in_pg_ddl(repo_root: Path) -> dict[str, Any]:
         if not root_d.exists():
             continue
         for base, dirnames, files in os.walk(root_d):
-            dirnames[:] = sorted(
-                dn for dn in dirnames if dn not in {".git", "node_modules", ".venv", "__pycache__", "vendor", "dist"}
-            )
+            dirnames[:] = sorted(dn for dn in dirnames if dn not in WALK_SKIP_DIRS)
             for fname in sorted(files):
                 p = Path(base) / fname
                 rel = p.relative_to(repo_root).as_posix()

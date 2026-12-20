@@ -100,6 +100,15 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             inv_path.write_text(json.dumps(inv), encoding="utf-8")
             self.assertTrue(slw.check_inventory_ratchet(syn, inv_path)["ok"])
 
+            # Gitignored CI build output under ml-controller/worker-dist/ must be ignored.
+            compiled_dir = syn / "ml-controller" / "worker-dist" / "src" / "lib"
+            compiled_dir.mkdir(parents=True)
+            (compiled_dir / "compiledWriter.js").write_text(
+                "export function f(db) { return db.prepare('INSERT INTO predictions (stock_id) VALUES (?)') }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(slw.check_inventory_ratchet(syn, inv_path)["ok"])
+
             # Mutation A: add an unregistered static learning writer
             rogue = syn / "worker" / "src" / "lib" / "rogueWriter.ts"
             rogue.write_text(

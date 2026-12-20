@@ -492,7 +492,7 @@ def alstm_metadata_blocker(metadata: dict[str, Any]) -> str | None:
 MODERNNCA_ARTIFACT_SCHEMA = "torch_modernnca_v1"
 MODERNNCA_INPUT_CONTRACT = "modernnca-tabular-bank-v1"
 MASTER_ARTIFACT_SCHEMA = "torch_master_v1"
-MASTER_INPUT_CONTRACT = "master-28ch-t20-v1"
+MASTER_INPUT_CONTRACT = "master-panel28-t20-v1"
 
 
 def modernnca_metadata_blocker(metadata: dict[str, Any]) -> str | None:

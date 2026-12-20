@@ -417,12 +417,12 @@ def test_modernnca_and_master_batch_predict_e2e_with_real_load_view_schema_and_r
             )
         with pytest.raises(ValueError, match="master_alias_config_mismatch"):
             master_tr.train_master_universal(
-                {"full_history_deployment_fit": True, "oof_model_alias": "MASTER", "target_mode": "resid3", "gate_mode": "mkt16"},
+                {"generation_mode": "oof_full_fit_release", "oof_model_alias": "MASTER", "target_mode": "resid3", "gate_mode": "mkt16"},
                 bucket=bucket,
             )
         with pytest.raises(ValueError, match="master_alias_config_mismatch"):
             master_tr.train_master_universal(
-                {"full_history_deployment_fit": True, "oof_model_alias": "MASTER_RESID3", "target_mode": "5d", "gate_mode": "mkt16"},
+                {"generation_mode": "oof_full_fit_release", "oof_model_alias": "MASTER_RESID3", "target_mode": "5d", "gate_mode": "mkt16"},
                 bucket=bucket,
             )
     finally:
@@ -770,3 +770,161 @@ def test_batch_prediction_variant_full_day_serving_chunk_and_slate_invariance(sm
         assert all(any("variant_challenger_prep_view_failed" in e for e in c.model_errors) for c in pit_ctxs)
     finally:
         r33_prep_rows.PREP_VIEWS.reset(token)
+
+
+def test_train_master_universal_fold_and_release_full_fit_attestation_e2e(monkeypatch):
+    """CR r4 Must-Fix 1: execute real `train_master_universal` over in-memory sealed prep
+    (MASTER fold, MASTER release full-fit, MASTER_RESID3 release full-fit) with real controller
+    `build_release_training_contract` payload_config, asserting attestation and `master_metadata_blocker`."""
+    import hashlib
+    import io
+    import json
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-controller"))
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
+
+    from app import market_conditioner as mc
+    from app import master_training as mt
+    from app import training_policy as tp
+    from app import training_reproducibility as trp
+    from app import variant_challengers as vc
+    from app.formal_feature_contract import FEATURES131, R33_PROFILE
+    from services import active8_release_model_profiles as prof
+    from services.active8_release_training_contract import build_release_training_contract
+    from tests.test_market_conditioner_extra import sessions
+    from tests.test_market_conditioner_release import _blocks
+
+    monkeypatch.setattr(mc, "BULL_MIN_ELIGIBLE", 20)
+    rng = np.random.default_rng(7)
+    blocks, cut = _blocks(sessions(150))
+    days = list(cut[-90:])
+    syms = [f"{1000 + i}" for i in range(30)]
+    dates = [d for d in days for _ in syms]
+    symbols = [s for _ in days for s in syms]
+    n = len(dates)
+
+    X = rng.normal(size=(n, len(FEATURES131))).astype(np.float32)
+    fi = {c: i for i, c in enumerate(FEATURES131)}
+    for c in ("us_sentiment_score", "advance_ratio"):
+        if c in fi:
+            X[:, fi[c]] = 0.5
+    markets = np.array(["TWSE"] * n)
+    tr = rng.normal(0.0, 0.02, size=n)
+    d_arr = np.array(dates)
+    lkd = np.array([str(np.busday_offset(np.datetime64(d), 6, roll="forward")) for d in dates])
+
+    prefix = "universal/synthetic"
+    names_b = json.dumps(list(FEATURES131)).encode("utf-8")
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        X=X,
+        dates=d_arr,
+        symbols=np.array(symbols),
+        markets=markets,
+        target_returns=tr,
+        label_known_dates=lkd,
+    )
+    shard = buf.getvalue()
+    man = {
+        "status": "ready",
+        "batch_rows": [n],
+        "output_checksums": {
+            f"{prefix}/prep/feature_names.json": hashlib.sha256(names_b).hexdigest(),
+            f"{prefix}/prep/batch_0.npz": hashlib.sha256(shard).hexdigest(),
+        },
+    }
+    man["manifest_checksum"] = hashlib.sha256(json.dumps(man, sort_keys=True).encode("utf-8")).hexdigest()
+    blobs = {
+        f"{prefix}/prep/manifest.json": json.dumps(man).encode("utf-8"),
+        f"{prefix}/prep/feature_names.json": names_b,
+        f"{prefix}/prep/batch_0.npz": shard,
+    }
+    rb = lambda p: blobs[p]
+
+    # 1. MASTER fold mode (real train_fold + predict_panel_days + OOF output)
+    fold_payload = {
+        "gcs_prefix": prefix,
+        "generation_mode": "purged_oof",
+        "train_start": days[0],
+        "train_end": days[64],
+        "test_start": days[72],
+        "test_end": days[-1],
+        "window_id": 1,
+        "max_epochs": 1,
+        "early_stop": 1,
+        "n_seeds": 1,
+        "gate_mode": "mkt16",
+        "target_mode": "5d",
+        "market_conditioner_blocks": blocks,
+    }
+    fold_out = mt.train_master_universal(fold_payload, read_bytes=rb, save=False, research_device="cpu")
+    assert fold_out["status"] == "ok"
+    assert fold_out["model"] == "MASTER"
+    assert fold_out["oof"] is not None and len(fold_out["oof"]["raw_scores"]) > 0
+    assert prof.master_metadata_blocker(fold_out["metadata"], expected_model_name="MASTER") is None
+
+    # 2. MASTER & MASTER_RESID3 release full-fit against real controller release contract
+    # On CPU-only hosts, normalize only the hardware device/reproducibility profile strings for CUDA-only contract check.
+    snapshot = {
+        "business_date": "2026-12-19",
+        "snapshot_id": "snap-20261219",
+        "prep_manifest_checksum": man["manifest_checksum"],
+    }
+    contract = build_release_training_contract(
+        run_date="2026-12-19",
+        dataset_snapshot=snapshot,
+        producer_source_sha="b" * 40,
+        model_profile_schema_version=R33_PROFILE,
+        models=["LightGBM", "ModernNCA", "MASTER", "MASTER_RESID3"],
+    )
+    monkeypatch.setattr(trp, "configure_training_reproducibility", lambda seed: {**prof._CUDA_REPRODUCIBILITY, "seed": seed})
+    orig_attest = tp.build_model_training_config_attestation
+
+    def _attest_cuda_on_cpu(name, payload, cfg, *a, **kw):
+        return orig_attest(name, payload, {**cfg, "device": "cuda"}, *a, **kw)
+
+    monkeypatch.setattr(tp, "build_model_training_config_attestation", _attest_cuda_on_cpu)
+    # Keep release training fast on CPU without altering contract-pinned fields (use 1 epoch / 1 seed via family train_full)
+    orig_train_full = mt.fam.train_full
+
+    def _fast_train_full(*a, **kw):
+        cfg = {**(kw.get("config") or {}), "n_seeds": 1}
+        kw = {**kw, "config": cfg, "full_fit_epochs": 1}
+        return orig_train_full(*a, **kw)
+
+    monkeypatch.setattr(mt.fam, "train_full", _fast_train_full)
+
+    base_rel = {
+        "release_training_contract": contract,
+        "dataset_snapshot": snapshot,
+        "gcs_prefix": prefix,
+        "device": "cpu",
+        "generation_mode": "oof_full_fit_release",
+        "as_of_date": "2030-01-02",
+        "full_fit_epochs": 1,
+        "market_conditioner_blocks": blocks,
+    }
+
+    m5_payload = {**base_rel, **contract["model_profiles"]["MASTER"]["payload_config"]}
+    m5_out = mt.train_master_universal(m5_payload, read_bytes=rb, save=False, research_device="cpu")
+    assert m5_out["status"] == "ok"
+    m5_meta = m5_out["metadata"]
+    assert m5_meta.get("model_training_config_attestation") is not None
+    assert m5_meta["model_training_config_attestation"]["model_name"] == "MASTER"
+    assert prof.master_metadata_blocker(m5_meta, expected_model_name="MASTER") is None
+
+    mr3_payload = vc.release_request(
+        base_rel,
+        "MASTER_RESID3",
+        contract["challenger_profiles"]["MASTER_RESID3"]["payload_config"],
+    )
+    mr3_out = mt.train_master_universal(mr3_payload, read_bytes=rb, save=False, research_device="cpu")
+    assert mr3_out["status"] == "ok"
+    mr3_meta = mr3_out["metadata"]
+    assert mr3_meta.get("model_training_config_attestation") is not None
+    assert mr3_meta["model_training_config_attestation"]["model_name"] == "MASTER_RESID3"
+    assert mr3_meta["model_training_config_attestation"]["effective_config"]["data_transform"] == "label_resid3"
+    assert mr3_meta["variant_challenger"]["alias"] == "MASTER_RESID3"
+    assert prof.master_metadata_blocker(mr3_meta, expected_model_name="MASTER_RESID3") is None

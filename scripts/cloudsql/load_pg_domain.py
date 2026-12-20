@@ -815,8 +815,6 @@ def load_domain_to_pg(
     connect_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute full single-transaction 00->10->COPY->20->30(NOT VALID+VALIDATE)->40->50 + readback."""
-    import psycopg  # type: ignore
-
     if target_mode not in ("test", "formal"):
         raise LoadValidationError(f"REFUSED: unknown target_mode={target_mode!r}")
     is_formal = target_mode == "formal"
@@ -840,6 +838,9 @@ def load_domain_to_pg(
     else:
         # CR M1: test mode must only ever touch a local *test* database (guard existed but was never called).
         assert_safe_test_dsn(dsn)
+
+    # #739 r3 MF1：safety guard 不依賴 driver；driver 在 guard 全部通過後才載入
+    import psycopg  # type: ignore
 
     validate_logical_schema_v2(logical_schema)
     domain = str(logical_schema["domain"])

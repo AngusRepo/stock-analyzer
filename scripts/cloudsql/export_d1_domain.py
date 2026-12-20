@@ -102,7 +102,7 @@ BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
 
 # Explicit dates blocked (remember to append future monthly-retrain first weekends before each month!)
 BLOCKED_DATES: dict[str, str] = {
-    "2026-12-20": "Reserved Sunday window for backlog drain (#496)",
+    # 2026-12-20 原本保留給 #496 drain；Wei 12/19 AQ「0b 匯完再 resume」改成當天先跑 Stage 0b、匯完才 resume drain
     "2027-01-02": "SPEC §8: monthly strategy mining / monthly retrain freeze",
     "2027-01-03": "SPEC §8: monthly retrain freeze",
 }

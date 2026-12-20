@@ -666,6 +666,135 @@ def test_new_grant_blocks_a_dropped_variable_without_a_reviewed_retirement(tmp_p
     assert [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS] == before
 
 
+# train-20261220-ng: #724 retired the native LLM debate runtime; the Worker no longer reads this frozen KV key.
+DEBATE = 'ml:config.debate_max_rounds'
+
+
+def pin_retired_frozen_key(release, live_present):
+    """Every live grant pins DEBATE=None; the Worker context still carries it (pre-deploy) or not (post-deploy)."""
+    for grant in release.grants:
+        grant['configuration']['native_execution_policy']['frozen_kv'][DEBATE] = None
+        seal(grant)
+    if live_present:
+        release.current['native_execution_policy']['frozen_kv'][DEBATE] = None
+    return release
+
+
+@pytest.mark.parametrize('live_present', [True, False])   # Worker not yet deployed / already deployed
+def test_new_grant_retires_the_debate_rounds_frozen_key(tmp_path, monkeypatch, live_present):
+    release = pin_retired_frozen_key(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), live_present)
+    receipt = release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    assert receipt['prior_key'] == S_KEY
+    # The grant pins the post-deploy Worker context: the key is gone, nothing else moved.
+    assert grant['configuration']['native_execution_policy']['frozen_kv'] == {}
+    assert DEBATE in grant['prior_runtime_approval']['configuration']['native_execution_policy']['frozen_kv']
+    assert manifest['retired_frozen_kv'] == {DEBATE: None}
+    assert 'retired_execution_variables' not in manifest
+    assert validate(release, monkeypatch, grant, manifest) == grant
+
+
+def test_new_grant_without_a_pinned_frozen_key_declares_no_frozen_retirement(tmp_path, monkeypatch):
+    release = Release(tmp_path, monkeypatch, policy_keys=False).at('S')
+    release.run()
+    _, manifest = release.manifests()
+    assert 'retired_frozen_kv' not in manifest
+
+
+def test_new_grant_rejects_a_changed_value_of_the_retired_frozen_key(tmp_path, monkeypatch):
+    release = pin_retired_frozen_key(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), False)
+    release.current['native_execution_policy']['frozen_kv'][DEBATE] = '3'
+    with pytest.raises(RuntimeError, match='^live_step_unmatched$'):
+        release.run()
+    assert not release.out.exists()
+
+
+@pytest.mark.parametrize('case', ['still_pinned', 'other_key', 'other_value', 'empty', 'undeclared'])
+def test_source_release_accepts_only_the_exact_declared_frozen_retirement(tmp_path, monkeypatch, case):
+    release = pin_retired_frozen_key(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), True)
+    release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    frozen = grant['configuration']['native_execution_policy']['frozen_kv']
+    if case == 'still_pinned':        # declared, but the grant still carries the key
+        frozen[DEBATE] = None
+    elif case == 'other_key':         # a declaration outside the reviewed list
+        manifest['retired_frozen_kv'] = {DEBATE: None, 'ml:config': None}
+    elif case == 'other_value':
+        manifest['retired_frozen_kv'] = {DEBATE: '3'}
+    elif case == 'empty':
+        manifest['retired_frozen_kv'] = {}
+    elif case == 'undeclared':        # the key is dropped with no declaration
+        del manifest['retired_frozen_kv']
+    resealed(grant, manifest)
+    error = ('strategy_nav_runtime_economic_configuration_changed' if case == 'undeclared'
+             else 'strategy_nav_runtime_source_release_invalid')
+    with pytest.raises(RuntimeError, match='^' + error + '$'):
+        validate(release, monkeypatch, grant, manifest)
+
+
+def test_new_grant_blocks_a_dropped_frozen_key_without_a_reviewed_retirement(tmp_path, monkeypatch):
+    """Not a general exemption: a frozen KV key dropped without an entry in RETIRED_FROZEN_KV fails the re-pin."""
+    from services import strategy_nav_runtime_approval
+    release = pin_retired_frozen_key(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), False)
+    monkeypatch.setattr(strategy_nav_runtime_approval, 'RETIRED_FROZEN_KV', {})
+    before = [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS]
+    with pytest.raises(RuntimeError, match='^live_step_unmatched$'):
+        release.run()
+    assert not release.out.exists() and NEW_KEY not in release.reads
+    assert [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS] == before
+
+
+def test_new_grant_continues_from_a_policy_step_with_the_retired_frozen_key(tmp_path, monkeypatch):
+    """CR r1 Should 1: with staged policy grants, the live-step match still finds exactly the activated step."""
+    release = pin_retired_frozen_key(Release(tmp_path, monkeypatch).at('P2'), False)
+    receipt = release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    assert receipt['prior_key'] == P_KEYS[1] and receipt['live_step'] == 2
+    assert DEBATE not in grant['configuration']['native_execution_policy']['frozen_kv']
+    assert manifest['retired_frozen_kv'] == {DEBATE: None}
+
+
+def test_live_step_match_restores_only_the_declared_frozen_key():
+    owner = 'native-paper-v1:' + '0' * 64
+    grants = live_grants(owner)
+    for grant in grants:
+        grant['configuration']['native_execution_policy']['frozen_kv'][DEBATE] = None
+    reads = {key: {'http_status': 200, 'body': g} for key, g in zip([S_KEY, *P_KEYS], grants)}
+    after = runtime_configuration_identity(configuration('S', NEW_SOURCES, 'native-paper-v1:' + '9' * 64))
+    assert admission.match_live_step([S_KEY, *P_KEYS], reads, after, runtime_configuration_identity, digest) == 0
+    for grant in grants:   # any other dropped frozen key is drift
+        grant['configuration']['native_execution_policy']['frozen_kv']['ml:config.other'] = None
+    with pytest.raises(RuntimeError, match='live_step_unmatched'):
+        admission.match_live_step([S_KEY, *P_KEYS], reads, after, runtime_configuration_identity, digest)
+
+
+def test_new_grant_rejects_a_prior_pin_of_another_value_for_the_retired_frozen_key(tmp_path, monkeypatch):
+    """The prior grant pinned DEBATE='3' and the Worker no longer reads it: not the reviewed retirement."""
+    release = Release(tmp_path, monkeypatch, policy_keys=False).at('S')
+    for grant in release.grants:
+        grant['configuration']['native_execution_policy']['frozen_kv'][DEBATE] = '3'
+        seal(grant)
+    with pytest.raises(RuntimeError, match='^live_step_unmatched$'):
+        release.run()
+    assert not release.out.exists()
+
+
+def test_source_release_rejects_another_frozen_key_dropped_next_to_the_declared_one(tmp_path, monkeypatch):
+    release = Release(tmp_path, monkeypatch, policy_keys=False).at('S')
+    for grant in release.grants:
+        grant['configuration']['native_execution_policy']['frozen_kv'].update({DEBATE: None, 'ml:config': '{}'})
+        seal(grant)
+    release.current['native_execution_policy']['frozen_kv']['ml:config'] = '{}'
+    release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    assert manifest['retired_frozen_kv'] == {DEBATE: None}
+    assert validate(release, monkeypatch, grant, manifest) == grant
+    del grant['configuration']['native_execution_policy']['frozen_kv']['ml:config']
+    resealed(grant, manifest)
+    with pytest.raises(RuntimeError, match='^strategy_nav_runtime_economic_configuration_changed$'):
+        validate(release, monkeypatch, grant, manifest)
+
+
 def test_prepare_circuit_scales_continues_a_new_chain_from_the_live_step(tmp_path, monkeypatch):
     from services.l4_policy_activation import CIRCUIT_SCALES_SCHEMA, chain_states
     cutover = json.loads((ROOT / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))

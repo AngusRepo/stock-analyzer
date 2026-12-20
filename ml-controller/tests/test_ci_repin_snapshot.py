@@ -641,6 +641,13 @@ def test_manifest_validation_rejects_extra_key_and_non_hex_exfiltration(tmp_path
         snap_mod.validate_manifests(repo, head_sha, auth_bytes=AUTH_TEXT.encode('utf-8'), release_id=RELEASE_ID, review=REVIEW_REL)
     assert exc3.value.code == 'manifest_field_not_allowed:source.retired_execution_variables'
 
+    # Exfiltration via retired_frozen_kv when absent in HEAD -> manifest_field_not_allowed
+    bad_kv = {**source_manifest, 'retired_frozen_kv': {'trading:config': 'private-trading-config-secret'}}
+    (repo / SOURCE_REL).write_text(json.dumps(bad_kv, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(snap_mod.SnapshotError) as exc_kv:
+        snap_mod.validate_manifests(repo, head_sha, auth_bytes=AUTH_TEXT.encode('utf-8'), release_id=RELEASE_ID, review=REVIEW_REL)
+    assert exc_kv.value.code == 'manifest_field_not_allowed:source.retired_frozen_kv'
+
     # Exfiltration via policy_activations when no policy chain expected -> manifest_field_not_allowed
     bad_pa_nochain = {**source_manifest, 'policy_activations': [{'schema_version': 'v1', 'leak': 'trading-config'}]}
     (repo / SOURCE_REL).write_text(json.dumps(bad_pa_nochain, indent=2) + '\n', encoding='utf-8')

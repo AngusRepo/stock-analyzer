@@ -358,11 +358,11 @@ def _make_config_and_inputs(
 
     req_unsigned: dict[str, Any] = {
         "cohort_id": cohort_id,
-        "prep_gcs_prefix": "universal/prep",
+        "prep_gcs_prefix": "universal",
         "sequence_gcs_prefix": "universal/sequence",
     }
     if run_mode == "full_fit":
-        req_unsigned["gcs_prefix"] = "universal/prep"
+        req_unsigned["gcs_prefix"] = "universal"
     if request_payload_override:
         req_unsigned.update(request_payload_override)
     req_sha = compute_canonical_request_sha256(req_unsigned)

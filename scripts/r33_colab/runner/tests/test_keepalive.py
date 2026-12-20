@@ -5,11 +5,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from scripts.r33_colab.runner.outbox_filter import (
+    compute_allowed_outbox_prefixes_sha256,
+    derive_allowed_outbox_prefixes_from_shim,
+)
 from scripts.r33_colab.runner.runner import (
     DEFAULT_KEEPALIVE_TIMEOUT_S,
     KEEPALIVE_SCRIPT_FILENAME,
     R33ColabRunner,
     RunnerConfig,
+    StageItem,
+    StagingVerificationError,
 )
 from scripts.r33_colab.runner.tests.test_runner import (
     FakeBucket,
@@ -384,6 +392,94 @@ class TestKernelKeepalive:
         assert transport.keepalive_calls == []
         assert _read_ledger_events(cfg.run_dir, "poll_keepalive") == []
 
+    def test_keepalive_failing_emits_alert_once_when_session_alive_and_resets_after_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        """Should-2: emit `keepalive_failing` once per failure streak while session is alive, reset on ok."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ka-alert")
+        clock = FakeClock()
+        alerts = []
+        # threshold = 2:
+        # Poll 1: fail (streak=1) -> no alert
+        # Poll 2: fail (streak=2, session alive) -> emit `keepalive_failing` (#1)
+        # Poll 3: fail (streak=3, session alive) -> suppressed (already alerted)
+        # Poll 4: ok -> reset streak & alert flag
+        # Poll 5: fail (streak=1) -> no alert
+        # Poll 6: fail (streak=2, session alive) -> emit `keepalive_failing` (#2)
+        # Poll 7: completed
+        transport = KeepaliveScriptTransport(
+            status_seq=[
+                {"state": "running", "completed_tasks": ["w0"], "outbox_files": []},
+                {"state": "running", "completed_tasks": ["w0"], "outbox_files": []},
+                {"state": "running", "completed_tasks": ["w0"], "outbox_files": []},
+                {"state": "running", "completed_tasks": ["w0", "w1"], "outbox_files": []},
+                {"state": "running", "completed_tasks": ["w0", "w1"], "outbox_files": []},
+                {"state": "running", "completed_tasks": ["w0", "w1"], "outbox_files": []},
+                {"state": "completed", "completed_tasks": ["w0", "w1", "w2"], "outbox_files": []},
+            ],
+            keepalive_outcomes=[
+                (1, False, "", "ka err 1"),
+                (1, False, "", "ka err 2"),
+                (None, True, "", ""),
+                (0, False, "r33_keepalive_ok\n", ""),
+                (1, False, "", "ka err 4"),
+                (1, False, "", "ka err 5"),
+            ],
+            vanish_on_keepalive_fail_index=None,
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            on_alert=alerts.append,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        res = runner.run(auth_grant=_make_grant(cfg, "g-ka-alert"), stage_items=stage_items, session_name="sv-ka-alert")
+        assert res.status == "completed"
+        ka_alerts = [a for a in alerts if a.code == "keepalive_failing"]
+        assert len(ka_alerts) == 2
+        assert ka_alerts[0].details["error_source"] == "kernel_keepalive"
+        assert ka_alerts[0].details["consecutive_errors"] == 2
+        assert ka_alerts[0].details["poll"] == 2
+        assert ka_alerts[1].details["poll"] == 6
+        assert not any(a.code == "session_lost" for a in alerts)
+
+    def test_keepalive_always_overwrites_stale_contaminated_script(self, tmp_path: Path) -> None:
+        """Nit-1: `_run_poll_keepalive` MUST overwrite pre-existing `keepalive.py` on every run."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ka-overwrite")
+        cfg.stage_dir.mkdir(parents=True, exist_ok=True)
+        stale_script = cfg.stage_dir / KEEPALIVE_SCRIPT_FILENAME
+        stale_script.write_text('raise RuntimeError("stale_contaminated_keepalive")\n', encoding="utf-8")
+
+        clock = FakeClock()
+        transport = KeepaliveScriptTransport(
+            status_seq=[
+                {"state": "running", "completed_tasks": ["w0"], "outbox_files": []},
+                {"state": "completed", "completed_tasks": ["w0"], "outbox_files": []},
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        res = runner.run(auth_grant=_make_grant(cfg, "g-ka-ow"), stage_items=stage_items, session_name="sv-ka-ow")
+        assert res.status == "completed"
+        assert len(transport.keepalive_calls) == 1
+        assert transport.keepalive_calls[0]["content"] == 'print("r33_keepalive_ok")\n'
+        assert stale_script.read_text(encoding="utf-8") == 'print("r33_keepalive_ok")\n'
+
 
 class TestRunnerDefaultOutboxAllowlistIntegration:
     """End-to-end runner check that default C3 allowlist accepts `universal/<slug>/` and blocks prod serving/registry."""
@@ -392,22 +488,37 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
         self, tmp_path: Path
     ) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
-        base_cfg, stage_items = _make_config_and_inputs(
+        prep_prefix = "shadow_a_prep"
+        base_cfg, base_items = _make_config_and_inputs(
             tmp_path,
             repo=repo,
             producer_sha=sha,
             run_key="r33-outbox-univ",
             run_mode="full_fit",
+            request_payload_override={
+                "prep_gcs_prefix": prep_prefix,
+                "gcs_prefix": prep_prefix,
+            },
         )
+        stage_items = [
+            StageItem(
+                rel_path=f"{prep_prefix}/prep/batch_0.npz",
+                local_path=base_items[0].local_path,
+                sha256=base_items[0].sha256,
+                category="prep",
+            ),
+            *base_items[1:],
+        ]
         cfg = RunnerConfig(
             **{
                 **base_cfg.__dict__,
-                "prep_prefix": "shadow_a_prep",
+                "prep_prefix": prep_prefix,
                 "allowed_outbox_prefixes": None,
             }
         )
         assert "universal/tabm/" in cfg.resolved_allowed_outbox_prefixes
         assert "universal/timesfm/" in cfg.resolved_allowed_outbox_prefixes
+        assert "universal/lightgbm/" not in cfg.resolved_allowed_outbox_prefixes
         assert "universal/serving/" not in cfg.resolved_allowed_outbox_prefixes
         assert "universal/registry/" not in cfg.resolved_allowed_outbox_prefixes
 
@@ -465,3 +576,170 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
             "universal/timexer/v20261206.pt",
             "universal/timesfm/v20261206.pt",
         }
+
+    def test_default_config_prep_prefix_derives_and_freezes_from_nested_request_payload(
+        self, tmp_path: Path
+    ) -> None:
+        """Must-Fix-1 + Should-1: C7 poller default `prep_prefix='universal'` derives from nested `req_payload`."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        nested_prep = "universal/canonical_adjusted_v6/2026-12-04-monthly"
+        cfg, base_items = _make_config_and_inputs(
+            tmp_path,
+            repo=repo,
+            producer_sha=sha,
+            run_key="r33-nested-req",
+            run_mode="oof",
+            request_payload_override={
+                "prep_gcs_prefix": nested_prep,
+                "windows": [{"window_id": 0}, {"window_id": 1}, {"window_id": 2}],
+            },
+        )
+        assert cfg.prep_prefix == "universal"
+        assert cfg.allowed_outbox_prefixes is None
+        stage_items = [
+            StageItem(
+                rel_path=f"{nested_prep}/prep/batch_0.npz",
+                local_path=base_items[0].local_path,
+                sha256=base_items[0].sha256,
+                category="prep",
+            ),
+            *base_items[1:],
+        ]
+
+        payloads = {
+            f"{nested_prep}/oof/{cfg.cohort_id}/w0/lightgbm.npz": b"nested-oof-bytes",
+            f"{nested_prep}/manifests/m.json": b'{"manifest": 1}',
+            f"{nested_prep}/frozen_models/lightgbm/a.txt": b"nested-frozen-tree",
+            "universal/tabm/v20261206.pt": b"univ-tabm",
+            "universal/lightgbm/stray_tree.txt": b"tree-must-not-use-universal-root",
+        }
+        remote_outbox = "/content/r33_colab/outbox"
+        outbox_files = [{"path": rel, "sha256": sha256_bytes(raw)} for rel, raw in payloads.items()]
+        remote_files = {f"{remote_outbox}/{rel}": raw for rel, raw in payloads.items()}
+
+        clock = FakeClock()
+        transport = KeepaliveScriptTransport(
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": outbox_files}],
+            remote_files=remote_files,
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        res = runner.run(auth_grant=_make_grant(cfg, "g-nested"), stage_items=stage_items, session_name="sv-nested")
+        assert res.status == "completed"
+
+        for expected in (
+            f"{nested_prep}/oof/{cfg.cohort_id}/w0/lightgbm.npz",
+            f"{nested_prep}/manifests/m.json",
+            f"{nested_prep}/frozen_models/lightgbm/a.txt",
+            "universal/tabm/v20261206.pt",
+        ):
+            assert expected in res.downloaded_files
+            assert (cfg.outbox_dir / expected).read_bytes() == payloads[expected]
+
+        # Tree artifact under `universal/lightgbm/` MUST be excluded when prep_prefix is nested!
+        assert "universal/lightgbm/stray_tree.txt" not in res.downloaded_files
+        assert res.excluded_outbox_paths["universal/lightgbm/stray_tree.txt"] == "excluded_outside_allowed_prefix"
+
+        # Verify frozen allowlist SHA-256 is written into `run.json`.
+        expected_derived = derive_allowed_outbox_prefixes_from_shim(
+            run_mode="oof",
+            cohort_id=cfg.cohort_id,
+            prep_prefix=nested_prep,
+            window_ids=(0, 1, 2),
+        )
+        expected_sha = compute_allowed_outbox_prefixes_sha256(expected_derived)
+        run_doc = json.loads((cfg.run_dir / "run.json").read_text(encoding="utf-8"))
+        assert run_doc["allowed_outbox_prefixes_sha256"] == expected_sha
+        assert run_doc["frozen_versions"]["allowed_outbox_prefixes_sha256"] == expected_sha
+
+        assert res.vm_sha256_manifest_path is not None
+        manifest = json.loads(res.vm_sha256_manifest_path.read_text(encoding="utf-8"))
+        assert set(manifest["files"].keys()) == {
+            f"{nested_prep}/oof/{cfg.cohort_id}/w0/lightgbm.npz",
+            f"{nested_prep}/manifests/m.json",
+            f"{nested_prep}/frozen_models/lightgbm/a.txt",
+            "universal/tabm/v20261206.pt",
+        }
+
+    def test_explicit_config_prep_prefix_mismatch_fails_closed_before_create_session(
+        self, tmp_path: Path
+    ) -> None:
+        """Must-Fix-1: explicit non-default `config.prep_prefix != req_payload` fails BEFORE VM (0 CU)."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        nested_prep = "universal/canonical_adjusted_v6/2026-12-04-monthly"
+        base_cfg, base_items = _make_config_and_inputs(
+            tmp_path,
+            repo=repo,
+            producer_sha=sha,
+            run_key="r33-prep-mismatch",
+            request_payload_override={"prep_gcs_prefix": nested_prep},
+        )
+        cfg = RunnerConfig(**{**base_cfg.__dict__, "prep_prefix": "shadow_other_prep"})
+        stage_items = [
+            StageItem(
+                rel_path=f"{nested_prep}/prep/batch_0.npz",
+                local_path=base_items[0].local_path,
+                sha256=base_items[0].sha256,
+                category="prep",
+            ),
+            *base_items[1:],
+        ]
+        transport = KeepaliveScriptTransport(
+            status_seq=[{"state": "completed", "completed_tasks": [], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+        )
+        runner = R33ColabRunner(cfg, transport, sleep_fn=lambda _: None)
+        grant = _make_grant(cfg, "g-mismatch")
+
+        with pytest.raises(StagingVerificationError, match="stage_prep_prefix_config_mismatch"):
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-mismatch")
+
+        assert transport.new_calls == []
+        assert grant.consumed is False
+        assert not (cfg.run_dir / "run.json").exists()
+
+    def test_forbidden_prep_prefix_fails_closed_before_create_session(
+        self, tmp_path: Path
+    ) -> None:
+        """Should-1: allowlist derivation runs & fails BEFORE `create_session` (0 sessions, 0 CU)."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        forbidden_prep = "universal/serving"
+        cfg, base_items = _make_config_and_inputs(
+            tmp_path,
+            repo=repo,
+            producer_sha=sha,
+            run_key="r33-forbidden-prep",
+            request_payload_override={"prep_gcs_prefix": forbidden_prep},
+        )
+        stage_items = [
+            StageItem(
+                rel_path=f"{forbidden_prep}/prep/batch_0.npz",
+                local_path=base_items[0].local_path,
+                sha256=base_items[0].sha256,
+                category="prep",
+            ),
+            *base_items[1:],
+        ]
+        transport = KeepaliveScriptTransport(
+            status_seq=[{"state": "completed", "completed_tasks": [], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+        )
+        runner = R33ColabRunner(cfg, transport, sleep_fn=lambda _: None)
+        grant = _make_grant(cfg, "g-forb-prep")
+
+        with pytest.raises(ValueError, match="forbidden_prep_prefix"):
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-forb-prep")
+
+        assert transport.new_calls == []
+        assert grant.consumed is False
+        assert not (cfg.run_dir / "run.json").exists()

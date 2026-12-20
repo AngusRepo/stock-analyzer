@@ -17,8 +17,17 @@ directories pass C5 verification cleanly without stray or forbidden files.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import re
 from typing import Any, Iterable, Mapping, Sequence
+
+from scripts.r33_colab.shim import run_job as _shim_run_job
+from scripts.r33_colab.shim.run_job import (
+    DEFAULT_MODEL_SLUGS,
+    NON_TREE_UNIVERSAL_SLUGS,
+    default_writable_prefixes,
+)
 
 # 1. Per-window feature_pool.json produced by feature_selection_per_window.
 _WINDOW_FEATURE_POOL_RE = re.compile(
@@ -40,30 +49,11 @@ FORBIDDEN_PROD_EXACT_PATHS: frozenset[str] = frozenset({
     "universal/shap_audit.json",
 })
 
-# 4. Canonical model artifact slugs whose trainers hardcode `universal/<slug>/`
-# regardless of `prep_prefix` (board#781 Issue 2: alstm_training, dlinear_universal,
-# gnn_training, neuralforecast_sequence_runtime, model_serving_contract, timexer_job,
-# timesfm_universal). Kept in sync with C2 shim `_default_writable_prefixes` + `timesfm`.
-UNIVERSAL_MODEL_ARTIFACT_SLUGS: tuple[str, ...] = (
-    "lightgbm",
-    "extratrees",
-    "xgboost",
-    "tabm",
-    "gnn",
-    "dlinear",
-    "patchtst",
-    "itransformer",
-    "timexer",
-    "alstm",
-    "timesfm",
-    "lightgbm_mkt0",
-    "extratrees_mkt0",
-    "extratrees_mkt9",
-    "extratrees_mkt16",
-    "extratrees_mkt18",
-    "tabm_mkt9",
-    "lightgbm_noetf",
-)
+
+def compute_allowed_outbox_prefixes_sha256(prefixes: Sequence[str]) -> str:
+    """Return deterministic SHA-256 hex digest of a frozen `allowed_outbox_prefixes` sequence."""
+    canonical = json.dumps(list(prefixes), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 class OutboxPathError(ValueError):
@@ -106,7 +96,7 @@ def classify_outbox_path(
 
     if allowed_prefixes is not None:
         dir_prefixes: list[str] = []
-        exact_or_dir_entries: list[str] = []
+        exact_entries: list[str] = []
         for raw_p in allowed_prefixes:
             cleaned_p = str(raw_p or "").strip()
             if not cleaned_p:
@@ -114,12 +104,11 @@ def classify_outbox_path(
             if cleaned_p.endswith("/"):
                 dir_prefixes.append(normalize_outbox_rel_path(cleaned_p.rstrip("/")) + "/")
             else:
-                exact_or_dir_entries.append(normalize_outbox_rel_path(cleaned_p))
-        if not dir_prefixes and not exact_or_dir_entries:
+                exact_entries.append(normalize_outbox_rel_path(cleaned_p))
+        if not dir_prefixes and not exact_entries:
             return False, "excluded_outside_allowed_prefix"
         matched = any(norm.startswith(prefix) for prefix in dir_prefixes) or any(
-            norm == entry or norm.startswith(entry + "/")
-            for entry in exact_or_dir_entries
+            norm == entry for entry in exact_entries
         )
         if not matched:
             return False, "excluded_outside_allowed_prefix"
@@ -137,16 +126,12 @@ def derive_allowed_outbox_prefixes_from_shim(
 ) -> tuple[str, ...]:
     """Derive C3 `allowed_outbox_prefixes` from C2 shim's single source of truth (`board#781` Issue 2).
 
-    Imports `default_writable_prefixes` (or `_default_writable_prefixes`) from
-    `scripts.r33_colab.shim.run_job`, removes paths always excluded by C3/C5
-    (`walk_forward/w<id>/` HMM snapshots and `FORBIDDEN_PROD_PREFIXES`), and guarantees
-    `universal/<slug>/` (including `timesfm`) is allowed even when `prep_prefix != "universal"`.
+    Delegates directly to `scripts.r33_colab.shim.run_job.default_writable_prefixes` (letting
+    fail-closed `ValueError` for forbidden prep prefixes or slugs propagate directly without
+    swallowing), then removes paths always excluded by C3/C5 (`walk_forward/w<id>/` HMM
+    snapshots and `FORBIDDEN_PROD_PREFIXES` / `FORBIDDEN_PROD_EXACT_PATHS`).
     """
-    from scripts.r33_colab.shim import run_job as shim_run_job
-
-    shim_fn = getattr(shim_run_job, "default_writable_prefixes", None) or getattr(
-        shim_run_job, "_default_writable_prefixes"
-    )
+    shim_fn = getattr(_shim_run_job, "default_writable_prefixes", default_writable_prefixes)
     shim_prefixes = shim_fn(
         run_mode=run_mode,
         cohort_id=cohort_id,
@@ -168,17 +153,6 @@ def derive_allowed_outbox_prefixes_from_shim(
         if any((norm_no_slash + "/").startswith(forb) for forb in FORBIDDEN_PROD_PREFIXES):
             continue
         derived.append(cleaned)
-
-    clean_prep = str(prep_prefix or "universal").strip().strip("/") or "universal"
-    for slug in (*UNIVERSAL_MODEL_ARTIFACT_SLUGS, *model_slugs):
-        clean_slug = str(slug or "").strip().lower().replace("-", "_")
-        if not clean_slug:
-            continue
-        for prefix_root in (clean_prep, "universal"):
-            candidate = f"{prefix_root}/{clean_slug}/"
-            if any(candidate.startswith(forb) for forb in FORBIDDEN_PROD_PREFIXES):
-                continue
-            derived.append(candidate)
 
     return tuple(dict.fromkeys(derived))
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 import pytest
 
 from scripts.r33_colab.runner.outbox_filter import (
+    DEFAULT_MODEL_SLUGS,
     FORBIDDEN_PROD_EXACT_PATHS,
     FORBIDDEN_PROD_PREFIXES,
+    NON_TREE_UNIVERSAL_SLUGS,
     OutboxPathError,
-    UNIVERSAL_MODEL_ARTIFACT_SLUGS,
     classify_outbox_path,
+    compute_allowed_outbox_prefixes_sha256,
     derive_allowed_outbox_prefixes_from_shim,
     filter_outbox_paths,
     filter_vm_sha256_manifest,
@@ -202,24 +204,110 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
     def test_forbidden_prod_paths_blocked_even_when_in_allowed_prefixes(
         self, forbidden_path: str
     ) -> None:
-        # Even if a caller explicitly passes forbidden prefixes or malicious slugs, defense-in-depth blocks them.
-        malicious_derived = derive_allowed_outbox_prefixes_from_shim(
+        # Must-Fix-2: C2 `default_writable_prefixes` fails closed on forbidden model slugs;
+        # `derive_allowed_outbox_prefixes_from_shim` MUST propagate `ValueError` (never swallow).
+        with pytest.raises(ValueError, match="forbidden_model_slug:serving"):
+            derive_allowed_outbox_prefixes_from_shim(
+                run_mode="full_fit",
+                cohort_id="r33-2026-12",
+                prep_prefix="universal",
+                model_slugs=("serving", "registry"),
+            )
+
+        # Defense-in-depth: even if a caller manually injects forbidden prefixes into `allowed_prefixes`,
+        # `classify_outbox_path` / `should_include_outbox_path` MUST still block them.
+        manual_forbidden_prefixes = (
+            "universal/serving/",
+            "universal/registry/",
+            "market_regime/",
+            "universal/",
+        )
+        ok, reason = classify_outbox_path(forbidden_path, allowed_prefixes=manual_forbidden_prefixes)
+        assert ok is False
+        assert reason == "excluded_forbidden_prod_path"
+        assert should_include_outbox_path(forbidden_path, allowed_prefixes=manual_forbidden_prefixes) is False
+
+    @pytest.mark.parametrize("bad_slug", ["serving", "registry", "../serving", "tabm/nested"])
+    def test_derive_propagates_forbidden_model_slug_value_error(self, bad_slug: str) -> None:
+        with pytest.raises(ValueError, match="forbidden_model_slug:"):
+            derive_allowed_outbox_prefixes_from_shim(
+                run_mode="oof",
+                cohort_id="r33-2026-12",
+                prep_prefix="universal",
+                model_slugs=(bad_slug,),
+            )
+
+    @pytest.mark.parametrize("bad_prep", ["universal/serving", "universal/registry", "market_regime"])
+    def test_derive_propagates_forbidden_prep_prefix_value_error(self, bad_prep: str) -> None:
+        with pytest.raises(ValueError, match="forbidden_prep_prefix"):
+            derive_allowed_outbox_prefixes_from_shim(
+                run_mode="oof",
+                cohort_id="r33-2026-12",
+                prep_prefix=bad_prep,
+            )
+
+    def test_single_source_slugs_and_nested_prep_restricts_universal_to_non_tree_models(self) -> None:
+        """Should-3: C3 imports single-source slugs from C2; nested prep allows universal/<non-tree>/ only."""
+        assert DEFAULT_MODEL_SLUGS is shim_run_job.DEFAULT_MODEL_SLUGS
+        assert NON_TREE_UNIVERSAL_SLUGS is shim_run_job.NON_TREE_UNIVERSAL_SLUGS
+
+        nested = "universal/canonical_adjusted_v6/2026-12-04-cohort"
+        derived = derive_allowed_outbox_prefixes_from_shim(
             run_mode="full_fit",
             cohort_id="r33-2026-12",
-            prep_prefix="universal",
-            model_slugs=("serving", "registry"),
+            prep_prefix=nested,
+            window_ids=(0, 1, 2),
         )
-        assert "universal/serving/" not in malicious_derived
-        assert "universal/registry/" not in malicious_derived
+        # Non-tree models are allowed under `universal/<slug>/` AND `<nested>/<slug>/`.
+        assert should_include_outbox_path("universal/tabm/v20261206.pt", allowed_prefixes=derived) is True
+        assert should_include_outbox_path("universal/timesfm/v20261206.pt", allowed_prefixes=derived) is True
+        assert should_include_outbox_path(f"{nested}/tabm/v20261206.pt", allowed_prefixes=derived) is True
 
-        for prefixes in (
-            malicious_derived,
-            ("universal/serving/", "universal/registry/", "market_regime/", "universal/"),
+        # Tree models under nested prep MUST stay under `<nested>/<slug>/`, NOT `universal/<slug>/`!
+        for tree_slug in ("lightgbm", "extratrees", "xgboost", "lightgbm_mkt0", "lightgbm_noetf"):
+            assert f"universal/{tree_slug}/" not in derived
+            ok_univ, reason_univ = classify_outbox_path(
+                f"universal/{tree_slug}/model.txt", allowed_prefixes=derived
+            )
+            assert ok_univ is False
+            assert reason_univ == "excluded_outside_allowed_prefix"
+            assert should_include_outbox_path(
+                f"{nested}/{tree_slug}/model.txt", allowed_prefixes=derived
+            ) is True
+
+        # Nested prep artifacts (OOF, manifests, frozen_models) are included.
+        assert should_include_outbox_path(
+            f"{nested}/oof/r33-2026-12/w0/lightgbm.npz", allowed_prefixes=derived
+        ) is True
+        assert should_include_outbox_path(f"{nested}/manifests/m.json", allowed_prefixes=derived) is True
+        assert should_include_outbox_path(
+            f"{nested}/frozen_models/lightgbm/a.txt", allowed_prefixes=derived
+        ) is True
+
+    def test_exact_filename_allowed_entry_does_not_match_directory_prefix(self) -> None:
+        """Nit-2 (kills K12): exact file entries (no trailing `/`) MUST NOT match `<entry>/...`."""
+        derived = derive_allowed_outbox_prefixes_from_shim(
+            run_mode="full_fit",
+            cohort_id="r33-2026-12",
+            prep_prefix="shadow_a_prep",
+        )
+        assert should_include_outbox_path("shadow_a_prep/model_pool.json", allowed_prefixes=derived) is True
+        assert should_include_outbox_path("shadow_a_prep/ic_tracking.json", allowed_prefixes=derived) is True
+
+        for rogue_nested in (
+            "shadow_a_prep/model_pool.json/x",
+            "shadow_a_prep/model_pool.json/nested/file.bin",
+            "shadow_a_prep/ic_tracking.json/x",
         ):
-            ok, reason = classify_outbox_path(forbidden_path, allowed_prefixes=prefixes)
+            ok, reason = classify_outbox_path(rogue_nested, allowed_prefixes=derived)
             assert ok is False
-            assert reason == "excluded_forbidden_prod_path"
-            assert should_include_outbox_path(forbidden_path, allowed_prefixes=prefixes) is False
+            assert reason == "excluded_outside_allowed_prefix"
+            assert should_include_outbox_path(rogue_nested, allowed_prefixes=derived) is False
+
+        # Deterministic sha256 helper check
+        digest = compute_allowed_outbox_prefixes_sha256(derived)
+        assert len(digest) == 64
+        assert digest == compute_allowed_outbox_prefixes_sha256(list(derived))
 
     @pytest.mark.parametrize("run_mode", ["oof", "full_fit"])
     @pytest.mark.parametrize("prep_prefix", ["universal", "shadow_a_prep"])
@@ -259,7 +347,7 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
             ok, reason = classify_outbox_path(sample_path, allowed_prefixes=c3_derived)
             assert ok is True, f"C2 writable path {sample_path!r} silently excluded by C3: {reason}"
             checked += 1
-        assert checked >= len(UNIVERSAL_MODEL_ARTIFACT_SLUGS)
+        assert checked >= len(DEFAULT_MODEL_SLUGS)
 
         # Verify exact files from C2 (`ic_tracking.json`, and `model_pool.json` for full_fit) pass cleanly.
         assert should_include_outbox_path(f"{prep_prefix}/ic_tracking.json", allowed_prefixes=c3_derived) is True
@@ -288,6 +376,8 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
             return (
                 f"walk_forward/oof_cohorts/{cohort_id}/",
                 f"{prep_prefix}/custom_from_c2/",
+                "universal/tabm/",
+                "universal/timesfm/",
                 "walk_forward/w0/",
                 "universal/serving/",
             )

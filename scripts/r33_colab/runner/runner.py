@@ -60,6 +60,7 @@ from .ledger import (
 from .outbox_filter import (
     OutboxPathError,
     classify_outbox_path,
+    compute_allowed_outbox_prefixes_sha256,
     derive_allowed_outbox_prefixes_from_shim,
     normalize_outbox_rel_path,
     should_include_outbox_path,
@@ -1453,6 +1454,9 @@ class R33ColabRunner:
         )
         self.alerts: list[AlertEvent] = []
         self.logs: list[str] = []
+        self._frozen_prep_prefix: str | None = None
+        self._frozen_allowed_outbox_prefixes: tuple[str, ...] | None = None
+        self._frozen_allowed_outbox_prefixes_sha256: str | None = None
 
     def _log(self, msg: str) -> str:
         clean = _redact_secrets(msg, extra_secrets=self._extra_secrets)
@@ -1680,6 +1684,74 @@ class R33ColabRunner:
 
         return req_rel, req_payload
 
+    def _freeze_allowed_outbox_prefixes_from_request(
+        self,
+        bound_request_payload: Mapping[str, Any],
+    ) -> tuple[str, tuple[str, ...], str]:
+        """Derive and freeze `allowed_outbox_prefixes` from validated `req_payload` BEFORE session creation.
+
+        Aligns C3's outbox allowlist source-of-truth 1:1 with `shim/run_job.py` (`board#781` Must-Fix-1 / Should-1):
+        - Extracts `prep_prefix` from `req_payload["prep_gcs_prefix"] or req_payload["gcs_prefix"] or "universal"`.
+        - Extracts `window_ids` from `req_payload.get("windows")`.
+        - Fails closed with `StagingVerificationError("stage_prep_prefix_config_mismatch:...")` when an
+          explicit non-default `config.prep_prefix` conflicts with `req_payload`.
+        - Validates explicit `config.allowed_outbox_prefixes` or derives via `derive_allowed_outbox_prefixes_from_shim`
+          so any forbidden prep prefix / invalid path raises BEFORE `create_session` (0 CU burned).
+        """
+        req_prep_prefix = (
+            str(
+                bound_request_payload.get("prep_gcs_prefix")
+                or bound_request_payload.get("gcs_prefix")
+                or "universal"
+            )
+            .strip()
+            .strip("/")
+            or "universal"
+        )
+        cfg_prep_prefix = str(self.config.prep_prefix or "universal").strip().strip("/") or "universal"
+        if cfg_prep_prefix != "universal" and cfg_prep_prefix != req_prep_prefix:
+            raise StagingVerificationError(
+                f"stage_prep_prefix_config_mismatch:config={cfg_prep_prefix}:request={req_prep_prefix}"
+            )
+
+        req_window_ids = tuple(
+            int(w["window_id"])
+            for w in (bound_request_payload.get("windows") or ())
+            if isinstance(w, Mapping) and "window_id" in w
+        )
+
+        if self.config.allowed_outbox_prefixes is not None:
+            validated: list[str] = []
+            for raw_p in self.config.allowed_outbox_prefixes:
+                cleaned_p = str(raw_p or "").strip()
+                if not cleaned_p:
+                    continue
+                if cleaned_p.endswith("/"):
+                    normalize_outbox_rel_path(cleaned_p.rstrip("/"))
+                else:
+                    normalize_outbox_rel_path(cleaned_p)
+                validated.append(cleaned_p)
+            frozen = tuple(validated)
+        else:
+            frozen = derive_allowed_outbox_prefixes_from_shim(
+                run_mode=self.config.run_mode,
+                cohort_id=self.config.cohort_id,
+                prep_prefix=req_prep_prefix,
+                window_ids=req_window_ids,
+            )
+
+        allowlist_sha = compute_allowed_outbox_prefixes_sha256(frozen)
+        self._frozen_prep_prefix = req_prep_prefix
+        self._frozen_allowed_outbox_prefixes = frozen
+        self._frozen_allowed_outbox_prefixes_sha256 = allowlist_sha
+        return req_prep_prefix, frozen, allowlist_sha
+
+    def _get_frozen_allowed_outbox_prefixes(self) -> tuple[str, ...]:
+        """Return pre-VM frozen allowlist (falling back to config only if called outside `run`/`reconnect`)."""
+        if self._frozen_allowed_outbox_prefixes is not None:
+            return self._frozen_allowed_outbox_prefixes
+        return self.config.resolved_allowed_outbox_prefixes
+
     def _resolve_required_prep_manifest_rel_path(
         self,
         bound_request_payload: Mapping[str, Any],
@@ -1808,7 +1880,7 @@ class R33ColabRunner:
     def _write_vm_sha256_manifest(self, downloaded_files: Mapping[str, str]) -> Path:
         """Write C5-compatible filtered `vm_sha256_manifest.json` alongside `outbox/`."""
         manifest_path = self.config.run_dir / "vm_sha256_manifest.json"
-        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
         files_obj = {
             path: {"sha256": digest, "producer_runtime": self.config.producer_runtime}
             for path, digest in sorted(downloaded_files.items())
@@ -2459,7 +2531,7 @@ class R33ColabRunner:
         outbox_root = self.config.outbox_dir.resolve()
         max_terminal_attempts = 1 + max(0, int(self.config.terminal_download_retries))
         terminal_delay_s = max(0.0, float(self.config.terminal_download_retry_delay_s))
-        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
 
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
@@ -2574,7 +2646,7 @@ class R33ColabRunner:
     ) -> list[str]:
         """S3: Move running-phase files absent from final VM outbox list into `outbox_quarantine/`."""
         final_included: set[str] = set()
-        allowed_prefixes = self.config.resolved_allowed_outbox_prefixes
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
             if not raw_rel:
@@ -2639,8 +2711,7 @@ class R33ColabRunner:
         """
         self.config.stage_dir.mkdir(parents=True, exist_ok=True)
         keepalive_script_path = self.config.stage_dir / KEEPALIVE_SCRIPT_FILENAME
-        if not keepalive_script_path.is_file():
-            keepalive_script_path.write_text('print("r33_keepalive_ok")\n', encoding="utf-8")
+        keepalive_script_path.write_text('print("r33_keepalive_ok")\n', encoding="utf-8")
 
         timeout_s = max(1, int(self.config.keepalive_timeout_s))
         t0 = self.monotonic_fn()
@@ -2850,6 +2921,7 @@ class R33ColabRunner:
         last_progress_mono = self.monotonic_fn()
         last_alive_mono = self.monotonic_fn()
         idle_alerted_at_progress = False
+        keepalive_failing_alerted = False
         consecutive_status_errors = 0
         status_err_threshold = max(1, int(self.config.status_error_session_check_threshold))
         poll_count = 0
@@ -3116,11 +3188,28 @@ class R33ColabRunner:
                     )
                     if keepalive_ok:
                         last_alive_mono = self.monotonic_fn()
+                        keepalive_failing_alerted = False
                     else:
                         consecutive_status_errors += 1
                         if consecutive_status_errors >= status_err_threshold:
                             if _check_session_liveness_on_error_streak(error_source="kernel_keepalive"):
                                 break
+                            if not keepalive_failing_alerted:
+                                keepalive_failing_alerted = True
+                                self._emit_alert(
+                                    code="keepalive_failing",
+                                    message=(
+                                        f"kernel_keepalive_failing_session_alive:{session_name}"
+                                        f":consecutive_errors={consecutive_status_errors}"
+                                    ),
+                                    session_name=session_name,
+                                    details={
+                                        "error_source": "kernel_keepalive",
+                                        "consecutive_errors": consecutive_status_errors,
+                                        "threshold": status_err_threshold,
+                                        "poll": poll_count,
+                                    },
+                                )
 
                 if not poll_failed_downloads and keepalive_ok:
                     consecutive_status_errors = 0
@@ -3335,6 +3424,13 @@ class R33ColabRunner:
         # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
         _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
 
+        # 1b-2. Pre-VM freeze of `allowed_outbox_prefixes` derived from validated `req_payload` (`#781` Must-Fix-1 / Should-1).
+        (
+            resolved_prep_prefix,
+            frozen_allowed_outbox_prefixes,
+            frozen_allowlist_sha,
+        ) = self._freeze_allowed_outbox_prefixes_from_request(bound_request_payload)
+
         # 1c. Pre-VM Layer-1 Mac stager single-source GCS bucket verification (`#781`, fail-closed BEFORE VM).
         stage_bucket_receipt = self._verify_staged_inputs_single_source_bucket(
             stage_items,
@@ -3421,6 +3517,7 @@ class R33ColabRunner:
             idle_alert_seconds=int(self.config.idle_alert_seconds),
             created_at=now_iso,
             stage_bucket_receipt=stage_bucket_receipt,
+            allowed_outbox_prefixes_sha256=frozen_allowlist_sha,
         )
         self._write_stage_bucket_receipt(stage_bucket_receipt)
         persisted_record, _ = write_or_verify_run_json(self.config.run_dir, candidate_record)
@@ -3489,12 +3586,12 @@ class R33ColabRunner:
             resume_plan = select_oof_resume_artifacts(
                 self.config.outbox_dir,
                 cohort_id=self.config.cohort_id,
-                prep_prefix=self.config.prep_prefix,
+                prep_prefix=resolved_prep_prefix,
                 required_families=eff_families,
                 required_challengers=eff_challengers,
                 window_ids=self.config.window_ids,
                 require_recovery_evidence=self.config.require_recovery_evidence,
-                allowed_outbox_prefixes=self.config.resolved_allowed_outbox_prefixes,
+                allowed_outbox_prefixes=frozen_allowed_outbox_prefixes,
             )
         else:
             resume_plan = select_full_fit_resume_artifacts()
@@ -3557,6 +3654,8 @@ class R33ColabRunner:
                 detail="l4_unavailable_6h",
             )
 
+        state["allowed_outbox_prefixes"] = list(frozen_allowed_outbox_prefixes)
+        state["allowed_outbox_prefixes_sha256"] = frozen_allowlist_sha
         state["resumed_staged_rel_paths"] = list(resume_plan.staged_rel_paths)
         self._save_state(state)
 
@@ -3812,6 +3911,23 @@ class R33ColabRunner:
             if staged_shim_tar.is_file():
                 resolved_shim_tar_sha = sha256_file(staged_shim_tar)
 
+        state = self._load_state()
+        raw_saved_allowlist = state.get("allowed_outbox_prefixes")
+        if isinstance(raw_saved_allowlist, list):
+            frozen_reconnect_prefixes = tuple(str(p) for p in raw_saved_allowlist)
+            resolved_allowlist_sha: str | None = compute_allowed_outbox_prefixes_sha256(
+                frozen_reconnect_prefixes
+            )
+        else:
+            frozen_reconnect_prefixes = self.config.resolved_allowed_outbox_prefixes
+            resolved_allowlist_sha = (
+                compute_allowed_outbox_prefixes_sha256(frozen_reconnect_prefixes)
+                if existing_raw.get("allowed_outbox_prefixes_sha256") is not None
+                else None
+            )
+        self._frozen_allowed_outbox_prefixes = frozen_reconnect_prefixes
+        self._frozen_allowed_outbox_prefixes_sha256 = resolved_allowlist_sha
+
         candidate_record = ImmutableRunRecord(
             run_key=self.config.run_key,
             cohort_id=self.config.cohort_id,
@@ -3828,12 +3944,12 @@ class R33ColabRunner:
             stage_cu_cap=self.config.stage_cu_cap,
             max_vm_wall_s=self.config.max_vm_wall_s,
             idle_alert_seconds=int(self.config.idle_alert_seconds),
+            allowed_outbox_prefixes_sha256=resolved_allowlist_sha,
         )
         persisted_record, created = write_or_verify_run_json(self.config.run_dir, candidate_record)
         if created:
             raise RunnerError("reconnect_requires_existing_run_json")
 
-        state = self._load_state()
         active = state.get("active_session")
         if not isinstance(active, dict) or not active.get("session_name"):
             raise RunnerError("reconnect_no_active_session_recorded")

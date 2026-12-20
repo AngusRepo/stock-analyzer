@@ -63,6 +63,11 @@ def resolve_iam_db_user(env: Mapping[str, str] | None = None) -> str:
             user = sa_email[: -len(suffix)] if sa_email.endswith(suffix) else sa_email
         else:
             prefix = (source.get("PG_IAM_USER_PREFIX") or "").strip()
+            if not prefix:
+                if (source.get("CLOUD_RUN_JOB") or "").strip():
+                    prefix = (source.get("PG_JOB_IAM_USER_PREFIX") or "").strip()
+                else:
+                    prefix = (source.get("PG_SERVICE_IAM_USER_PREFIX") or "").strip()
             project = (source.get("GCP_PROJECT_ID") or "").strip()
             if not prefix or not project:
                 raise PgMirrorConnectError("iam_user_unconfigured")

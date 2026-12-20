@@ -87,7 +87,6 @@ EXPECTED_BINDING_MAPS: dict[str, dict[str, str]] = {
     },
     "BACKTEST_RESEARCH_SECRET_BINDINGS": {
         "CF_API_TOKEN": "stockvision-cf-api-token:latest",
-        "PG_MIRROR_HMAC_KEY": "stockvision-pg-mirror-hmac-key:latest",
         "STOCKVISION_AUTH_TOKEN": "stockvision-stockvision-auth-token:latest",
     },
     "STRATEGY_MINING_SECRET_BINDINGS": {

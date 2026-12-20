@@ -118,7 +118,7 @@ BASE_SECRET_BINDINGS="${BASE_SECRET_BINDINGS},CF_WORKERS_AI_API_TOKEN=${CF_WORKE
 RUN_SECRET_BINDINGS="${BASE_SECRET_BINDINGS},PG_MIRROR_HMAC_KEY=${PG_MIRROR_HMAC_KEY_SECRET}"
 SERVICE_SECRET_BINDINGS="${RUN_SECRET_BINDINGS},RETRAIN_CALLBACK_TOKEN=${RETRAIN_CALLBACK_TOKEN_SECRET},ML_SERVICE_SECRET=${ML_SERVICE_SECRET_SECRET},PROXY_SERVICE_TOKEN=${PROXY_SERVICE_TOKEN_SECRET},EXECUTION_GATEWAY_SERVICE_TOKEN=${EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET}"
 S12_STRUCTURE_SECRET_BINDINGS="CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET},PROXY_SERVICE_TOKEN=${PROXY_SERVICE_TOKEN_SECRET},PG_MIRROR_HMAC_KEY=${PG_MIRROR_HMAC_KEY_SECRET}"
-BACKTEST_RESEARCH_SECRET_BINDINGS="CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET},PG_MIRROR_HMAC_KEY=${PG_MIRROR_HMAC_KEY_SECRET}"
+BACKTEST_RESEARCH_SECRET_BINDINGS="CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET}"
 MODAL_PREDICT_BATCH_SIZE_CANDIDATES="${MODAL_PREDICT_BATCH_SIZE_CANDIDATES:-80|120|160}"
 MODAL_PREDICT_BATCH_SIZE_OBSERVATION_SOURCE="${MODAL_PREDICT_BATCH_SIZE_OBSERVATION_SOURCE:-auto}"
 TIMESFM_MIN_SEQUENCE_COVERAGE="${TIMESFM_MIN_SEQUENCE_COVERAGE:-0.80}"
@@ -165,7 +165,8 @@ RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_CONNECT_MODE=${PG_CONNECT_MODE}"
 RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_AUTH_MODE=${PG_AUTH_MODE}"
 RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_DBNAME=${PG_DBNAME}"
 RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_SET_ROLE=${PG_SET_ROLE}"
-RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_IAM_USER_PREFIX=${PG_SERVICE_IAM_USER_PREFIX}"
+RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_SERVICE_IAM_USER_PREFIX=${PG_SERVICE_IAM_USER_PREFIX}"
+RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_JOB_IAM_USER_PREFIX=${PG_JOB_IAM_USER_PREFIX}"
 if [ -n "${CF_ACCOUNT_ID:-}" ]; then
   RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},CF_ACCOUNT_ID=${CF_ACCOUNT_ID}"
 fi
@@ -1061,8 +1062,14 @@ sync_oof_materialize_job() {
 sync_l4_distribution_job() {
   local env_file="$1"
   local service_account_args=()
+  local cloudsql_update_args=()
+  local cloudsql_create_args=()
   if [ -n "${VERIFY_JOB_SERVICE_ACCOUNT:-}" ]; then
     service_account_args=(--service-account="$VERIFY_JOB_SERVICE_ACCOUNT")
+  fi
+  if [ -n "${CLOUD_SQL_CONNECTION_NAME:-}" ]; then
+    cloudsql_update_args=(--add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME")
+    cloudsql_create_args=(--set-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME")
   fi
 
   if gcloud run jobs describe "$L4_DISTRIBUTION_JOB_NAME" \
@@ -1081,7 +1088,7 @@ sync_l4_distribution_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
-        --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
+        ${cloudsql_update_args[@]+"${cloudsql_update_args[@]}"} \
         --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "L4 distribution candidate job update failed" >&2
@@ -1101,7 +1108,7 @@ sync_l4_distribution_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --labels="$PROVENANCE_LABELS" \
-        --set-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
+        ${cloudsql_create_args[@]+"${cloudsql_create_args[@]}"} \
         --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "L4 distribution candidate job create failed" >&2
@@ -1212,6 +1219,7 @@ run_preflight() {
   require_nonempty "PROXY_SERVICE_TOKEN_SECRET" "Secret Manager reference for shioaji-proxy relay token, e.g. stockvision-shioaji-proxy-service-token:latest"
   require_nonempty "EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET" "Secret Manager reference for execution-gateway relay token, e.g. stockvision-execution-gateway-service-token:3"
   require_nonempty "PG_MIRROR_HMAC_KEY_SECRET" "Secret Manager reference for dedicated pg_mirror HMAC key, e.g. stockvision-pg-mirror-hmac-key:latest"
+  require_nonempty "CLOUD_SQL_CONNECTION_NAME" "Cloud SQL connection name composed from GCP_PROJECT_ID:GCP_REGION:CLOUDSQL_INSTANCE_NAME"
 
   for var_name in "${REQUIRED_ENV_VARS[@]}"; do
     print_preflight_value "$var_name"
@@ -1437,7 +1445,6 @@ load_verify_job_template "$VERIFY_JOB_META_FILE"
 
 # ── Step 3/4: Update Job image ───────────────────────────────────────────────
 echo "=== Step 3/4: Update Job $JOB image to match Service ==="
-GCLOUD_JOB_RUNTIME_ENV_VARS="${GCLOUD_RUNTIME_ENV_VARS/PG_IAM_USER_PREFIX=${PG_SERVICE_IAM_USER_PREFIX}/PG_IAM_USER_PREFIX=${PG_JOB_IAM_USER_PREFIX}}"
 if ! gcloud run jobs update "$JOB" \
     --region="$REGION" \
     --image="$NEW_IMAGE" \
@@ -1447,7 +1454,7 @@ if ! gcloud run jobs update "$JOB" \
     --update-labels="$PROVENANCE_LABELS" \
     --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
     --set-secrets="$RUN_SECRET_BINDINGS" \
-    --update-env-vars="$GCLOUD_JOB_RUNTIME_ENV_VARS"; then
+    --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS"; then
   echo "❌ Job update failed" >&2
   exit 4
 fi

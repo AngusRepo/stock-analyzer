@@ -687,6 +687,30 @@ def test_connect_factory_modes_iam_password_file_and_sslmode_enforcement(tmp_pat
     assert c1.current_user == "sv_controller"
     assert c2.current_user == "sv_controller"
 
+    # 1b. Automatic service vs job IAM prefix selection via CLOUD_RUN_JOB
+    assert (
+        pg_connect.resolve_iam_db_user(
+            {
+                "PG_SERVICE_IAM_USER_PREFIX": "stockvision-ml-controller",
+                "PG_JOB_IAM_USER_PREFIX": "stockvision-pipeline",
+                "GCP_PROJECT_ID": "proj",
+                "K_SERVICE": "ml-controller",
+            }
+        )
+        == "stockvision-ml-controller@proj.iam"
+    )
+    assert (
+        pg_connect.resolve_iam_db_user(
+            {
+                "PG_SERVICE_IAM_USER_PREFIX": "stockvision-ml-controller",
+                "PG_JOB_IAM_USER_PREFIX": "stockvision-pipeline",
+                "GCP_PROJECT_ID": "proj",
+                "CLOUD_RUN_JOB": "pipeline-v2",
+            }
+        )
+        == "stockvision-pipeline@proj.iam"
+    )
+
     # 2. private_ip rejects sslmode=require / disable / missing sslrootcert
     ca_file = tmp_path / "server-ca.pem"
     ca_file.write_text("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n", encoding="utf-8")

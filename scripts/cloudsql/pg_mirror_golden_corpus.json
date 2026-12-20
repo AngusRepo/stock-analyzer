@@ -1,0 +1,2662 @@
+{
+  "schema_version": "stockvision-pg-mirror-corpus-v1",
+  "target_schema": "learning",
+  "static_coverage": {
+    "source": "appendix_a_static_scan",
+    "total_static_statements": 212,
+    "translatable_count": 205,
+    "unsupported_count": 7,
+    "translatable_rate": 0.967,
+    "dynamic_template_count": 33,
+    "overrides": [
+      {
+        "file": "ml-controller/services/l4_oof_lifecycle.py",
+        "line": 42,
+        "verb": "INSERT INTO",
+        "table": "active8_oof_fold_artifacts",
+        "reason": "expected_identifier"
+      },
+      {
+        "file": "ml-controller/services/retention_prediction_projection.py",
+        "line": 50,
+        "verb": "INSERT INTO",
+        "table": "predictions",
+        "reason": "expected_identifier"
+      },
+      {
+        "file": "tools/materialize_l1_l15_v4_evidence.mjs",
+        "line": 219,
+        "verb": "INSERT OR IGNORE INTO",
+        "table": "strategy_route_versioned_evidence_v1",
+        "reason": "expected_identifier"
+      },
+      {
+        "file": "tools/validate_formal137_repair_roadmap.py",
+        "line": 345,
+        "verb": "INSERT OR REPLACE INTO",
+        "table": "strategy_decision_log",
+        "reason": "unsupported_insert_source"
+      },
+      {
+        "file": "worker/src/lib/retentionSourceRelease.ts",
+        "line": 26,
+        "verb": "INSERT INTO",
+        "table": "meta_shadow_cold_stats_v1",
+        "reason": "forbidden_identifier"
+      },
+      {
+        "file": "worker/src/lib/strategyLearning.ts",
+        "line": 5261,
+        "verb": "UPDATE",
+        "table": "strategy_decision_log",
+        "reason": "function_not_whitelisted"
+      },
+      {
+        "file": "worker/src/lib/strategyNeutralRelabel.ts",
+        "line": 1670,
+        "verb": "UPDATE",
+        "table": "strategy_decision_log",
+        "reason": "function_not_whitelisted"
+      }
+    ]
+  },
+  "case_count": 64,
+  "cases": [
+    {
+      "id": "a3_or_ignore_conflict_noop",
+      "category": "a3_or_ignore",
+      "description": "INSERT OR IGNORE on existing PK preserves original row unchanged",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "c1",
+            "2026-12-19",
+            "active8_oof",
+            "legal",
+            "original",
+            "v1",
+            "2026-12-19",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR IGNORE INTO active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "c1",
+        "2026-12-19",
+        "active8_oof",
+        "illegal",
+        "ignored_update",
+        "v2",
+        "2026-12-20",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "active8_oof_date_eligibility",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text) ON CONFLICT DO NOTHING",
+          "params": [
+            "c1",
+            "2026-12-19",
+            "active8_oof",
+            "illegal",
+            "ignored_update",
+            "v2",
+            "2026-12-20",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "active8_oof_date_eligibility",
+      "verify_order_by": [
+        "cohort_id",
+        "prediction_date",
+        "evidence_scope"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "cohort_id": "c1",
+          "prediction_date": "2026-12-19",
+          "evidence_scope": "active8_oof",
+          "eligibility_status": "legal",
+          "reason_code": "original",
+          "evidence_schema_version": "v1",
+          "source_manifest_checksum": null,
+          "evidence_artifact_path": null,
+          "evidence_artifact_checksum": null,
+          "assessed_knowledge_cutoff": "2026-12-19",
+          "assessed_at": "2026-12-19 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_ignore_fresh_insert",
+      "category": "a3_or_ignore",
+      "description": "INSERT OR IGNORE inserts when no constraint collides",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT OR IGNORE INTO active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "c2",
+        "2026-12-20",
+        "snapshot",
+        "pending",
+        "fresh",
+        "v1",
+        "2026-12-20",
+        "2026-12-20 01:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "active8_oof_date_eligibility",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text) ON CONFLICT DO NOTHING",
+          "params": [
+            "c2",
+            "2026-12-20",
+            "snapshot",
+            "pending",
+            "fresh",
+            "v1",
+            "2026-12-20",
+            "2026-12-20 01:00:00"
+          ]
+        }
+      ],
+      "verify_table": "active8_oof_date_eligibility",
+      "verify_order_by": [
+        "cohort_id",
+        "prediction_date",
+        "evidence_scope"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "cohort_id": "c2",
+          "prediction_date": "2026-12-20",
+          "evidence_scope": "snapshot",
+          "eligibility_status": "pending",
+          "reason_code": "fresh",
+          "evidence_schema_version": "v1",
+          "source_manifest_checksum": null,
+          "evidence_artifact_path": null,
+          "evidence_artifact_checksum": null,
+          "assessed_knowledge_cutoff": "2026-12-20",
+          "assessed_at": "2026-12-20 01:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_replace_pk_resets_omitted_defaults",
+      "category": "a3_or_replace",
+      "description": "INSERT OR REPLACE colliding on PK resets omitted columns (status='ready', row_count=0, metadata_json=NULL, r2_key=NULL) to DDL defaults",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO dataset_snapshots (snapshot_id, kind, business_date, market_segment, schema_version, row_count, checksum, primary_store, access_tier, gcs_uri, r2_key, producer_run_id, status, metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "snap-1",
+            "predictions",
+            "2026-12-19",
+            "tw",
+            "v1",
+            100,
+            "chk-old",
+            "r2",
+            "archive",
+            "gs://old",
+            "r2/old-key",
+            "run-old",
+            "expired",
+            "{\"old\":1}",
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR REPLACE INTO dataset_snapshots (snapshot_id, kind, business_date, schema_version, checksum, primary_store, access_tier, producer_run_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "snap-1",
+        "predictions",
+        "2026-12-20",
+        "v2",
+        "chk-new",
+        "d1",
+        "serving",
+        "run-new",
+        "2026-12-20 00:00:00",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "dataset_snapshots",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.dataset_snapshots WHERE (snapshot_id = $1::text)",
+          "params": [
+            "snap-1"
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.dataset_snapshots (snapshot_id, kind, business_date, schema_version, checksum, primary_store, access_tier, producer_run_id, created_at, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text, $9::text, $10::text)",
+          "params": [
+            "snap-1",
+            "predictions",
+            "2026-12-20",
+            "v2",
+            "chk-new",
+            "d1",
+            "serving",
+            "run-new",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "dataset_snapshots",
+      "verify_order_by": [
+        "snapshot_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "snapshot_id": "snap-1",
+          "kind": "predictions",
+          "business_date": "2026-12-20",
+          "market_segment": null,
+          "schema_version": "v2",
+          "row_count": 0,
+          "checksum": "chk-new",
+          "primary_store": "d1",
+          "access_tier": "serving",
+          "gcs_uri": null,
+          "r2_key": null,
+          "producer_run_id": "run-new",
+          "status": "ready",
+          "metadata_json": null,
+          "created_at": "2026-12-20 00:00:00",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_replace_multi_unique_two_distinct_rows",
+      "category": "a3_or_replace",
+      "description": "A3 critical: INSERT OR REPLACE colliding on PK with Row 1 AND on secondary UNIQUE with Row 2 deletes BOTH rows and resets omitted defaults",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO expected_return_candidate_forward_evaluations (evaluation_id, candidate_artifact_id, candidate_artifact_checksum, model_name, model_version, model_fingerprint, cohort_id, source_run_date, extension_manifest_checksum, prediction_date, label_known_date, sample_count, prediction_corr, quality_decision, evidence_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "ev-1",
+            "art-A",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "l4_alpha_ev",
+            "v1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "coh-1",
+            "2026-12-10",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "2026-12-18",
+            "2026-12-25",
+            10,
+            0.25,
+            "PASS",
+            "{\"row\":1}",
+            "2026-12-18 00:00:00",
+            "2026-12-18 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO expected_return_candidate_forward_evaluations (evaluation_id, candidate_artifact_id, candidate_artifact_checksum, model_name, model_version, model_fingerprint, cohort_id, source_run_date, extension_manifest_checksum, prediction_date, label_known_date, sample_count, prediction_corr, quality_decision, evidence_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "ev-2",
+            "art-B",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "l4_alpha_ev",
+            "v1",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "coh-1",
+            "2026-12-10",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "2026-12-19",
+            "2026-12-26",
+            20,
+            0.15,
+            "DEGRADED",
+            "{\"row\":2}",
+            "2026-12-19 00:00:00",
+            "2026-12-19 00:00:00"
+          ]
+        },
+        {
+          "sql": "INSERT INTO expected_return_candidate_forward_evaluations (evaluation_id, candidate_artifact_id, candidate_artifact_checksum, model_name, model_version, model_fingerprint, cohort_id, source_run_date, extension_manifest_checksum, prediction_date, label_known_date, sample_count, prediction_corr, quality_decision, evidence_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "ev-keep",
+            "art-C",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "l4_alpha_ev",
+            "v1",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "coh-1",
+            "2026-12-10",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "2026-12-20",
+            "2026-12-27",
+            5,
+            0.3,
+            "PASS",
+            "{\"row\":3}",
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR REPLACE INTO expected_return_candidate_forward_evaluations (evaluation_id, candidate_artifact_id, candidate_artifact_checksum, model_name, model_version, model_fingerprint, cohort_id, source_run_date, extension_manifest_checksum, prediction_date, label_known_date, sample_count, quality_decision, evidence_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "ev-1",
+        "art-B",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "allocator_ev_fusion",
+        "v2",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "coh-2",
+        "2026-12-11",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "2026-12-19",
+        "2026-12-28",
+        99,
+        "INSUFFICIENT",
+        "{\"replaced\":true}",
+        "2026-12-20 02:00:00",
+        "2026-12-20 02:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "expected_return_candidate_forward_evaluations",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.expected_return_candidate_forward_evaluations WHERE (evaluation_id = $1::text) OR (candidate_artifact_id = $2::text AND model_fingerprint = $3::text AND prediction_date = $4::text)",
+          "params": [
+            "ev-1",
+            "art-B",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "2026-12-19"
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.expected_return_candidate_forward_evaluations (evaluation_id, candidate_artifact_id, candidate_artifact_checksum, model_name, model_version, model_fingerprint, cohort_id, source_run_date, extension_manifest_checksum, prediction_date, label_known_date, sample_count, quality_decision, evidence_json, created_at, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text, $9::text, $10::text, $11::text, $12::bigint, $13::text, $14::text, $15::text, $16::text)",
+          "params": [
+            "ev-1",
+            "art-B",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "allocator_ev_fusion",
+            "v2",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "coh-2",
+            "2026-12-11",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "2026-12-19",
+            "2026-12-28",
+            99,
+            "INSUFFICIENT",
+            "{\"replaced\":true}",
+            "2026-12-20 02:00:00",
+            "2026-12-20 02:00:00"
+          ]
+        }
+      ],
+      "verify_table": "expected_return_candidate_forward_evaluations",
+      "verify_order_by": [
+        "evaluation_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "evaluation_id": "ev-1",
+          "candidate_artifact_id": "art-B",
+          "candidate_artifact_checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "model_name": "allocator_ev_fusion",
+          "model_version": "v2",
+          "model_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "cohort_id": "coh-2",
+          "source_run_date": "2026-12-11",
+          "extension_manifest_checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prediction_date": "2026-12-19",
+          "label_known_date": "2026-12-28",
+          "sample_count": 99,
+          "prediction_corr": null,
+          "baseline_corr": null,
+          "corr_delta": null,
+          "spread": null,
+          "baseline_spread": null,
+          "spread_delta": null,
+          "top_return": null,
+          "quality_decision": "INSUFFICIENT",
+          "evidence_json": "{\"replaced\":true}",
+          "created_at": "2026-12-20 02:00:00",
+          "updated_at": "2026-12-20 02:00:00"
+        },
+        {
+          "evaluation_id": "ev-keep",
+          "candidate_artifact_id": "art-C",
+          "candidate_artifact_checksum": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "model_name": "l4_alpha_ev",
+          "model_version": "v1",
+          "model_fingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "cohort_id": "coh-1",
+          "source_run_date": "2026-12-10",
+          "extension_manifest_checksum": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "prediction_date": "2026-12-20",
+          "label_known_date": "2026-12-27",
+          "sample_count": 5,
+          "prediction_corr": 0.3,
+          "baseline_corr": null,
+          "corr_delta": null,
+          "spread": null,
+          "baseline_spread": null,
+          "spread_delta": null,
+          "top_return": null,
+          "quality_decision": "PASS",
+          "evidence_json": "{\"row\":3}",
+          "created_at": "2026-12-20 00:00:00",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_replace_multi_row_self_collision",
+      "category": "a3_or_replace",
+      "description": "Multi-row INSERT OR REPLACE where Row 2 collides with Row 1 in same statement",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT OR REPLACE INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+      "input_params": [
+        "p-1",
+        "learning",
+        "first",
+        "2026-12-20 00:00:00",
+        "p-1",
+        "learning",
+        "second",
+        "2026-12-20 00:01:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (probe_id = $1::text)",
+          "params": [
+            "p-1"
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text)",
+          "params": [
+            "p-1",
+            "learning",
+            "first",
+            "2026-12-20 00:00:00"
+          ]
+        },
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (probe_id = $1::text)",
+          "params": [
+            "p-1"
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text)",
+          "params": [
+            "p-1",
+            "learning",
+            "second",
+            "2026-12-20 00:01:00"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "p-1",
+          "domain": "learning",
+          "payload": "second",
+          "updated_at": "2026-12-20 00:01:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_replace_into_shorthand",
+      "category": "a3_or_replace",
+      "description": "REPLACE INTO shorthand translates identically to INSERT OR REPLACE",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+          "params": [
+            "p-rep",
+            "learning",
+            "old",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "REPLACE INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+      "input_params": [
+        "p-rep",
+        "learning",
+        "replaced",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (probe_id = $1::text)",
+          "params": [
+            "p-rep"
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text)",
+          "params": [
+            "p-rep",
+            "learning",
+            "replaced",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "p-rep",
+          "domain": "learning",
+          "payload": "replaced",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_replace_null_in_unique_no_false_delete",
+      "category": "a3_or_replace",
+      "description": "A3: INSERT OR REPLACE with NULL in a nullable UNIQUE column does NOT falsely delete existing rows that also have NULL",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO strategy_reward_ledger (reward_id, strategy_id, strategy_version, strategy_status, alpha_bucket, horizon_days, samples, market_segment, regime, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "rw-1",
+            "st-1",
+            "v1",
+            "active",
+            "b1",
+            5,
+            10,
+            null,
+            null,
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT OR REPLACE INTO strategy_reward_ledger (reward_id, strategy_id, strategy_version, strategy_status, alpha_bucket, horizon_days, samples, market_segment, regime, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "rw-2",
+        "st-1",
+        "v1",
+        "active",
+        "b1",
+        5,
+        20,
+        null,
+        null,
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "strategy_reward_ledger",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.strategy_reward_ledger WHERE (reward_id = $1::text) OR (strategy_id = $2::text AND strategy_version = $3::text AND horizon_days = $4::bigint AND market_segment = $5::text AND regime = $6::text)",
+          "params": [
+            "rw-2",
+            "st-1",
+            "v1",
+            5,
+            null,
+            null
+          ]
+        },
+        {
+          "sql": "INSERT INTO learning.strategy_reward_ledger (reward_id, strategy_id, strategy_version, strategy_status, alpha_bucket, horizon_days, samples, market_segment, regime, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::bigint, $7::bigint, $8::text, $9::text, $10::text)",
+          "params": [
+            "rw-2",
+            "st-1",
+            "v1",
+            "active",
+            "b1",
+            5,
+            20,
+            null,
+            null,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "strategy_reward_ledger",
+      "verify_order_by": [
+        "reward_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "reward_id": "rw-1",
+          "strategy_id": "st-1",
+          "strategy_version": "v1",
+          "strategy_status": "active",
+          "alpha_bucket": "b1",
+          "date_start": null,
+          "date_end": null,
+          "horizon_days": 5,
+          "samples": 10,
+          "hit_rate": null,
+          "avg_return_pct": null,
+          "reward_sum": null,
+          "max_drawdown_pct": null,
+          "coverage": null,
+          "market_segment": null,
+          "regime": null,
+          "selection_contract_version": null,
+          "evidence_json": "{}",
+          "refresh_run_id": null,
+          "updated_at": "2026-12-19 00:00:00"
+        },
+        {
+          "reward_id": "rw-2",
+          "strategy_id": "st-1",
+          "strategy_version": "v1",
+          "strategy_status": "active",
+          "alpha_bucket": "b1",
+          "date_start": null,
+          "date_end": null,
+          "horizon_days": 5,
+          "samples": 20,
+          "hit_rate": null,
+          "avg_return_pct": null,
+          "reward_sum": null,
+          "max_drawdown_pct": null,
+          "coverage": null,
+          "market_segment": null,
+          "regime": null,
+          "selection_contract_version": null,
+          "evidence_json": "{}",
+          "refresh_run_id": null,
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a3_or_replace_partial_unique_unsupported",
+      "category": "a3_or_replace",
+      "description": "INSERT OR REPLACE on table with partial UNIQUE index fails closed as unsupported",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT OR REPLACE INTO ga_optimizer_shadow_candidates_v1 (shadow_id, candidate_registry_id, ga_candidate_id, status, candidate_config_json, candidate_config_checksum, baseline_config_json, baseline_config_checksum, evaluator_version, enrolled_business_date, source_run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        "s1",
+        "reg1",
+        "g1",
+        "ACTIVE",
+        "{}",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "{}",
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "v1",
+        "2026-12-20",
+        "r1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "or_replace_partial_unique_unsupported",
+      "expected_table": "ga_optimizer_shadow_candidates_v1",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "a8_bool_nan_and_affinity_coercion",
+      "category": "a8_types",
+      "description": "A8: bool->1/0, NaN->NULL, integral float->BIGINT, numeric string->BIGINT/REAL, int->TEXT",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        101,
+        "2330",
+        12345,
+        "2026-12",
+        10.0,
+        true,
+        "0.75",
+        {
+          "__pg_mirror_type__": "nan"
+        },
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "model_accuracy",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES ($1::bigint, $2::bigint, $3::text, $4::text, $5::bigint, $6::bigint, $7::double precision, $8::double precision, $9::text)",
+          "params": [
+            101,
+            2330,
+            "12345",
+            "2026-12",
+            10,
+            1,
+            0.75,
+            null,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "model_accuracy",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 101,
+          "stock_id": 2330,
+          "model_name": "12345",
+          "period": "2026-12",
+          "total_count": 10,
+          "correct_count": 1,
+          "accuracy": 0.75,
+          "avg_price_error": null,
+          "last_updated": "2026-12-20 00:00:00",
+          "accuracy_in_low_risk": null,
+          "accuracy_in_high_risk": null,
+          "count_low_risk": 0,
+          "count_high_risk": 0,
+          "avg_win_pct": null,
+          "avg_loss_pct": null,
+          "profit_factor": null,
+          "avg_trade_pnl": null,
+          "avg_trade_pnl_r": null,
+          "hit_target_rate": null,
+          "hit_stop_rate": null,
+          "expectancy": null
+        }
+      ]
+    },
+    {
+      "id": "a8_tagged_bigint_and_bool_false",
+      "category": "a8_types",
+      "description": "A8: tagged 64-bit bigint > 2^53 and bool False->0",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        {
+          "__pg_mirror_type__": "bigint",
+          "value": "9007199254740993"
+        },
+        2330,
+        "lgbm",
+        "2026-12",
+        5,
+        false,
+        0.0,
+        0.125,
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "model_accuracy",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES ($1::bigint, $2::bigint, $3::text, $4::text, $5::bigint, $6::bigint, $7::double precision, $8::double precision, $9::text)",
+          "params": [
+            9007199254740993,
+            2330,
+            "lgbm",
+            "2026-12",
+            5,
+            0,
+            0.0,
+            0.125,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "model_accuracy",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 9007199254740993,
+          "stock_id": 2330,
+          "model_name": "lgbm",
+          "period": "2026-12",
+          "total_count": 5,
+          "correct_count": 0,
+          "accuracy": 0.0,
+          "avg_price_error": 0.125,
+          "last_updated": "2026-12-20 00:00:00",
+          "accuracy_in_low_risk": null,
+          "accuracy_in_high_risk": null,
+          "count_low_risk": 0,
+          "count_high_risk": 0,
+          "avg_win_pct": null,
+          "avg_loss_pct": null,
+          "profit_factor": null,
+          "avg_trade_pnl": null,
+          "avg_trade_pnl_r": null,
+          "hit_target_rate": null,
+          "hit_stop_rate": null,
+          "expectancy": null
+        }
+      ]
+    },
+    {
+      "id": "a8_ifnull_scalar_max_min_round_cast",
+      "category": "a8_types",
+      "description": "A8: IFNULL->COALESCE, scalar MAX/MIN->GREATEST/LEAST, ROUND(..., 3), CAST(... AS REAL)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            201,
+            2330,
+            "catboost",
+            "2026-12",
+            10,
+            7,
+            0.7,
+            null,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE model_accuracy SET accuracy = ROUND(MIN(1.0, MAX(0.0, CAST(correct_count AS REAL) / IFNULL(total_count, 1) * ?)), 3), avg_price_error = IFNULL(avg_price_error, ?) WHERE id = ?",
+      "input_params": [
+        1.1111,
+        0.05,
+        201
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "model_accuracy",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE learning.model_accuracy SET accuracy = ROUND((LEAST(1.0, GREATEST(0.0, ((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision))))::numeric, (3)::integer)::double precision, avg_price_error = COALESCE(avg_price_error, $2::double precision) WHERE id = $3::bigint",
+          "params": [
+            1.1111,
+            0.05,
+            201
+          ]
+        }
+      ],
+      "verify_table": "model_accuracy",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 201,
+          "stock_id": 2330,
+          "model_name": "catboost",
+          "period": "2026-12",
+          "total_count": 10,
+          "correct_count": 7,
+          "accuracy": 0.778,
+          "avg_price_error": 0.05,
+          "last_updated": "2026-12-20 00:00:00",
+          "accuracy_in_low_risk": null,
+          "accuracy_in_high_risk": null,
+          "count_low_risk": 0,
+          "count_high_risk": 0,
+          "avg_win_pct": null,
+          "avg_loss_pct": null,
+          "profit_factor": null,
+          "avg_trade_pnl": null,
+          "avg_trade_pnl_r": null,
+          "hit_target_rate": null,
+          "hit_stop_rate": null,
+          "expectancy": null
+        }
+      ]
+    },
+    {
+      "id": "a8_infinity_and_negative_infinity",
+      "category": "a8_types",
+      "description": "A8: tagged +Infinity and -Infinity on DOUBLE PRECISION columns match SQLite REAL storage",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_win_pct, avg_loss_pct, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        301,
+        2330,
+        "inf_test",
+        "2026-12",
+        1,
+        1,
+        1.0,
+        {
+          "__pg_mirror_type__": "infinity",
+          "value": "Infinity"
+        },
+        {
+          "__pg_mirror_type__": "infinity",
+          "value": "-Infinity"
+        },
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "model_accuracy",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_win_pct, avg_loss_pct, last_updated) VALUES ($1::bigint, $2::bigint, $3::text, $4::text, $5::bigint, $6::bigint, $7::double precision, $8::double precision, $9::double precision, $10::text)",
+          "params": [
+            301,
+            2330,
+            "inf_test",
+            "2026-12",
+            1,
+            1,
+            1.0,
+            {
+              "__pg_mirror_type__": "infinity",
+              "value": "Infinity"
+            },
+            {
+              "__pg_mirror_type__": "infinity",
+              "value": "-Infinity"
+            },
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "model_accuracy",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 301,
+          "stock_id": 2330,
+          "model_name": "inf_test",
+          "period": "2026-12",
+          "total_count": 1,
+          "correct_count": 1,
+          "accuracy": 1.0,
+          "avg_price_error": null,
+          "last_updated": "2026-12-20 00:00:00",
+          "accuracy_in_low_risk": null,
+          "accuracy_in_high_risk": null,
+          "count_low_risk": 0,
+          "count_high_risk": 0,
+          "avg_win_pct": {
+            "__pg_mirror_type__": "infinity",
+            "value": "Infinity"
+          },
+          "avg_loss_pct": {
+            "__pg_mirror_type__": "infinity",
+            "value": "-Infinity"
+          },
+          "profit_factor": null,
+          "avg_trade_pnl": null,
+          "avg_trade_pnl_r": null,
+          "hit_target_rate": null,
+          "hit_stop_rate": null,
+          "expectancy": null
+        }
+      ]
+    },
+    {
+      "id": "a8_numbered_positional_params",
+      "category": "a8_types",
+      "description": "A8: SQLite ?NNN numbered positional parameter reuse",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?1, ?2, ?1, ?3)",
+      "input_params": [
+        "same-id",
+        "learning",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, $3::text, $4::text)",
+          "params": [
+            "same-id",
+            "learning",
+            "same-id",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "same-id",
+          "domain": "learning",
+          "payload": "same-id",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a9_clock_now_and_strftime_utc",
+      "category": "a9_clock_tz",
+      "description": "A9: datetime('now'), CURRENT_TIMESTAMP, strftime('%Y-%m-%dT%H:%M:%fZ','now') produce UTC TEXT matching SQLite within <=2s",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, datetime('now'), STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+      "input_params": [
+        "clock-1",
+        "learning"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'), to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))",
+          "params": [
+            "clock-1",
+            "learning"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [
+        "payload",
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "probe_id": "clock-1",
+          "domain": "learning",
+          "payload": "<UTC_CLOCK>",
+          "updated_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "a9_clock_modifier_offset",
+      "category": "a9_clock_tz",
+      "description": "A9: datetime('now', '+400 days') and datetime('now', '-30 minutes')",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, datetime('now', '+400 days'), datetime('now', '-30 minutes'))",
+      "input_params": [
+        "clock-mod",
+        "learning"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, to_char(((statement_timestamp() AT TIME ZONE 'UTC') + interval '+400 days'), 'YYYY-MM-DD HH24:MI:SS'), to_char(((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 minutes'), 'YYYY-MM-DD HH24:MI:SS'))",
+          "params": [
+            "clock-mod",
+            "learning"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [
+        "payload",
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "probe_id": "clock-mod",
+          "domain": "learning",
+          "payload": "<UTC_CLOCK>",
+          "updated_at": "<UTC_CLOCK>"
+        }
+      ]
+    },
+    {
+      "id": "a9_cross_day_tw_utc_and_post_holiday_exact",
+      "category": "a9_clock_tz",
+      "description": "A9: deterministic cross-day TW 23:59/00:01 (+08:00), UTC year rollover, and post-holiday first trading day (2027-01-04) via date()/datetime()",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date(?), datetime(?, '+1 second')), (?, ?, date(?), datetime(?, '+1 second')), (?, ?, date(?), datetime(?)), (?, ?, date(?), datetime(?))",
+      "input_params": [
+        "tw-2359",
+        "learning",
+        "2026-12-20T23:59:59+08:00",
+        "2026-12-20T23:59:59+08:00",
+        "tw-0001",
+        "learning",
+        "2026-12-21T00:01:00+08:00",
+        "2026-12-21T00:01:00+08:00",
+        "utc-nye",
+        "learning",
+        "2026-12-31T23:59:59Z",
+        "2027-01-01T00:00:01Z",
+        "post-hol",
+        "learning",
+        "2027-01-04T08:30:00+08:00",
+        "2027-01-04T08:30:00+08:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES ($1::text, $2::text, (CASE WHEN sv_compat.julianday($3::text) IS NOT NULL THEN to_char((($3::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD') ELSE NULL END), (CASE WHEN sv_compat.julianday($4::text) IS NOT NULL THEN to_char(((($4::text)::timestamptz AT TIME ZONE 'UTC') + interval '+1 second'), 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END)), ($5::text, $6::text, (CASE WHEN sv_compat.julianday($7::text) IS NOT NULL THEN to_char((($7::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD') ELSE NULL END), (CASE WHEN sv_compat.julianday($8::text) IS NOT NULL THEN to_char(((($8::text)::timestamptz AT TIME ZONE 'UTC') + interval '+1 second'), 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END)), ($9::text, $10::text, (CASE WHEN sv_compat.julianday($11::text) IS NOT NULL THEN to_char((($11::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD') ELSE NULL END), (CASE WHEN sv_compat.julianday($12::text) IS NOT NULL THEN to_char((($12::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END)), ($13::text, $14::text, (CASE WHEN sv_compat.julianday($15::text) IS NOT NULL THEN to_char((($15::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD') ELSE NULL END), (CASE WHEN sv_compat.julianday($16::text) IS NOT NULL THEN to_char((($16::text)::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END))",
+          "params": [
+            "tw-2359",
+            "learning",
+            "2026-12-20T23:59:59+08:00",
+            "2026-12-20T23:59:59+08:00",
+            "tw-0001",
+            "learning",
+            "2026-12-21T00:01:00+08:00",
+            "2026-12-21T00:01:00+08:00",
+            "utc-nye",
+            "learning",
+            "2026-12-31T23:59:59Z",
+            "2027-01-01T00:00:01Z",
+            "post-hol",
+            "learning",
+            "2027-01-04T08:30:00+08:00",
+            "2027-01-04T08:30:00+08:00"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "post-hol",
+          "domain": "learning",
+          "payload": "2027-01-04",
+          "updated_at": "2027-01-04 00:30:00"
+        },
+        {
+          "probe_id": "tw-0001",
+          "domain": "learning",
+          "payload": "2026-12-20",
+          "updated_at": "2026-12-20 16:01:01"
+        },
+        {
+          "probe_id": "tw-2359",
+          "domain": "learning",
+          "payload": "2026-12-20",
+          "updated_at": "2026-12-20 16:00:00"
+        },
+        {
+          "probe_id": "utc-nye",
+          "domain": "learning",
+          "payload": "2026-12-31",
+          "updated_at": "2027-01-01 00:00:01"
+        }
+      ]
+    },
+    {
+      "id": "a10_single_row_rowid_alias_inject",
+      "category": "a10_identity",
+      "description": "A10: single-row INSERT omitting INTEGER PRIMARY KEY injects d1_meta.last_row_id",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO config_lifecycle_events (event_date, event_type, challenger_source, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+      "input_params": [
+        "2026-12-20",
+        "promote",
+        "ga_v1",
+        "{\"ok\":true}",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": {
+        "changes": 1,
+        "last_row_id": 777
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "config_lifecycle_events",
+      "expected_injected_identity": true,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.config_lifecycle_events (id, event_date, event_type, challenger_source, detail, created_at) VALUES ($6::bigint, $1::text, $2::text, $3::text, $4::text, $5::text)",
+          "params": [
+            "2026-12-20",
+            "promote",
+            "ga_v1",
+            "{\"ok\":true}",
+            "2026-12-20 00:00:00",
+            777
+          ]
+        }
+      ],
+      "verify_table": "config_lifecycle_events",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 777,
+          "event_date": "2026-12-20",
+          "event_type": "promote",
+          "challenger_source": "ga_v1",
+          "champion_hash": null,
+          "challenger_hash": null,
+          "sharpe_delta": null,
+          "win_rate_delta": null,
+          "max_dd_delta": null,
+          "detail": "{\"ok\":true}",
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a10_single_row_explicit_id_not_overwritten",
+      "category": "a10_identity",
+      "description": "A10: single-row INSERT with explicit id preserves explicit id without injection",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO config_lifecycle_events (id, event_date, event_type, challenger_source, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "input_params": [
+        888,
+        "2026-12-20",
+        "rollback",
+        "admin",
+        "{}",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": {
+        "changes": 1,
+        "last_row_id": 888
+      },
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "config_lifecycle_events",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.config_lifecycle_events (id, event_date, event_type, challenger_source, detail, created_at) VALUES ($1::bigint, $2::text, $3::text, $4::text, $5::text, $6::text)",
+          "params": [
+            888,
+            "2026-12-20",
+            "rollback",
+            "admin",
+            "{}",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "config_lifecycle_events",
+      "verify_order_by": [
+        "id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "id": 888,
+          "event_date": "2026-12-20",
+          "event_type": "rollback",
+          "challenger_source": "admin",
+          "champion_hash": null,
+          "challenger_hash": null,
+          "sharpe_delta": null,
+          "win_rate_delta": null,
+          "max_dd_delta": null,
+          "detail": "{}",
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "a10_multi_row_missing_identity_unsupported",
+      "category": "a10_identity",
+      "description": "A10: multi-row VALUES omitting rowid-alias PK returns unsupported (table_dirty)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO config_lifecycle_events (event_date, event_type, challenger_source, detail, created_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)",
+      "input_params": [
+        "2026-12-20",
+        "e1",
+        "s1",
+        "{}",
+        "2026-12-20 00:00:00",
+        "2026-12-20",
+        "e2",
+        "s2",
+        "{}",
+        "2026-12-20 00:01:00"
+      ],
+      "d1_meta": {
+        "changes": 2,
+        "last_row_id": 10
+      },
+      "expected_status": "unsupported",
+      "expected_reason": "multi_row_insert_missing_identity",
+      "expected_table": "config_lifecycle_events",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "a10_insert_select_missing_identity_unsupported",
+      "category": "a10_identity",
+      "description": "A10: INSERT ... SELECT omitting rowid-alias PK returns unsupported",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO config_lifecycle_events (event_date, event_type, challenger_source, detail, created_at) SELECT ?, ?, ?, ?, ?",
+      "input_params": [
+        "2026-12-20",
+        "e1",
+        "s1",
+        "{}",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": {
+        "changes": 1,
+        "last_row_id": 10
+      },
+      "expected_status": "unsupported",
+      "expected_reason": "insert_select_missing_identity",
+      "expected_table": "config_lifecycle_events",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "a10_single_row_missing_d1_meta_unsupported",
+      "category": "a10_identity",
+      "description": "A10: single-row INSERT omitting rowid-alias PK without d1_meta.last_row_id returns unsupported",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO config_lifecycle_events (event_date, event_type, challenger_source, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+      "input_params": [
+        "2026-12-20",
+        "e1",
+        "s1",
+        "{}",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "missing_d1_last_row_id",
+      "expected_table": "config_lifecycle_events",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "upsert_on_conflict_do_update_complex",
+      "category": "upsert_on_conflict",
+      "description": "INSERT ... SELECT with EXISTS + ON CONFLICT DO UPDATE using CASE, MAX, COALESCE, EXCLUDED, arithmetic, and WHERE",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO allocator_ev_daily_lifecycle (business_date, state, native_lineage_rows, snapshot_run_id, snapshot_rows, replay_rows, upstream_run_id, attempt_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-20",
+            "lineage_ready",
+            50,
+            "snap-1",
+            20,
+            0,
+            "up-1",
+            1,
+            "2026-12-20 00:00:00",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO allocator_ev_daily_lifecycle (business_date, state, native_lineage_rows, snapshot_run_id, snapshot_rows, replay_rows, upstream_run_id, attempt_count, created_at, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? IS NULL OR EXISTS (  SELECT 1 FROM allocator_ev_daily_lifecycle cur   WHERE cur.business_date = ? AND cur.upstream_run_id = ?) ON CONFLICT(business_date) DO UPDATE SET state = CASE WHEN allocator_ev_daily_lifecycle.state = 'replay_complete'   THEN allocator_ev_daily_lifecycle.state ELSE excluded.state END, native_lineage_rows = MAX(allocator_ev_daily_lifecycle.native_lineage_rows, excluded.native_lineage_rows), snapshot_run_id = COALESCE(excluded.snapshot_run_id, allocator_ev_daily_lifecycle.snapshot_run_id), attempt_count = allocator_ev_daily_lifecycle.attempt_count + excluded.attempt_count, updated_at = excluded.updated_at WHERE ? IS NULL OR allocator_ev_daily_lifecycle.upstream_run_id = ?",
+      "input_params": [
+        "2026-12-20",
+        "snapshot_ready",
+        80,
+        null,
+        30,
+        5,
+        "up-1",
+        1,
+        "2026-12-20 00:05:00",
+        "2026-12-20 00:05:00",
+        "up-1",
+        "2026-12-20",
+        "up-1",
+        "up-1",
+        "up-1"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "allocator_ev_daily_lifecycle",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.allocator_ev_daily_lifecycle (business_date, state, native_lineage_rows, snapshot_run_id, snapshot_rows, replay_rows, upstream_run_id, attempt_count, created_at, updated_at) SELECT $1::text, $2::text, $3::bigint, $4::text, $5::bigint, $6::bigint, $7::text, $8::bigint, $9::text, $10::text WHERE ($11::text IS NULL OR EXISTS (SELECT 1 FROM learning.allocator_ev_daily_lifecycle AS cur WHERE (cur.business_date = $12::text AND cur.upstream_run_id = $13::text))) ON CONFLICT (business_date) DO UPDATE SET state = CASE WHEN learning.allocator_ev_daily_lifecycle.state = 'replay_complete' THEN learning.allocator_ev_daily_lifecycle.state ELSE EXCLUDED.state END, native_lineage_rows = GREATEST(learning.allocator_ev_daily_lifecycle.native_lineage_rows, EXCLUDED.native_lineage_rows), snapshot_run_id = COALESCE(EXCLUDED.snapshot_run_id, learning.allocator_ev_daily_lifecycle.snapshot_run_id), attempt_count = (learning.allocator_ev_daily_lifecycle.attempt_count + EXCLUDED.attempt_count), updated_at = EXCLUDED.updated_at WHERE ($14::text IS NULL OR learning.allocator_ev_daily_lifecycle.upstream_run_id = $15::text)",
+          "params": [
+            "2026-12-20",
+            "snapshot_ready",
+            80,
+            null,
+            30,
+            5,
+            "up-1",
+            1,
+            "2026-12-20 00:05:00",
+            "2026-12-20 00:05:00",
+            "up-1",
+            "2026-12-20",
+            "up-1",
+            "up-1",
+            "up-1"
+          ]
+        }
+      ],
+      "verify_table": "allocator_ev_daily_lifecycle",
+      "verify_order_by": [
+        "business_date"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "business_date": "2026-12-20",
+          "state": "snapshot_ready",
+          "native_lineage_rows": 80,
+          "snapshot_run_id": "snap-1",
+          "snapshot_rows": 20,
+          "replay_rows": 0,
+          "replay_maturity_as_of_date": null,
+          "upstream_run_id": "up-1",
+          "attempt_count": 2,
+          "last_error": null,
+          "created_at": "2026-12-20 00:00:00",
+          "updated_at": "2026-12-20 00:05:00",
+          "closed_at": null
+        }
+      ]
+    },
+    {
+      "id": "insert_select_json_each_array",
+      "category": "json_functions",
+      "description": "INSERT ... SELECT json_extract(value, ...) FROM json_each(?) with BIGINT/TEXT casts",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) SELECT ?, json_extract(value, '$.d'), json_extract(value, '$.sc'), json_extract(value, '$.st'), COALESCE(json_extract(value, '$.r'), 'none'), 'v1', json_extract(value, '$.d'), ? FROM json_each(?)",
+      "input_params": [
+        "coh-j1",
+        "2026-12-20 00:00:00",
+        "[{\"d\": \"2026-12-19\", \"sc\": \"active8_oof\", \"st\": \"legal\", \"r\": \"ready\"}, {\"d\": \"2026-12-20\", \"sc\": \"l4\", \"st\": \"pending\", \"r\": null}]"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "active8_oof_date_eligibility",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.active8_oof_date_eligibility (cohort_id, prediction_date, evidence_scope, eligibility_status, reason_code, evidence_schema_version, assessed_knowledge_cutoff, assessed_at) SELECT $1::text, sv_compat.json_extract(value, '$.d'), sv_compat.json_extract(value, '$.sc'), sv_compat.json_extract(value, '$.st'), COALESCE(sv_compat.json_extract(value, '$.r'), 'none'), 'v1', sv_compat.json_extract(value, '$.d'), $2::text FROM jsonb_array_elements_text(($3::text)::jsonb) AS _je(value)",
+          "params": [
+            "coh-j1",
+            "2026-12-20 00:00:00",
+            "[{\"d\": \"2026-12-19\", \"sc\": \"active8_oof\", \"st\": \"legal\", \"r\": \"ready\"}, {\"d\": \"2026-12-20\", \"sc\": \"l4\", \"st\": \"pending\", \"r\": null}]"
+          ]
+        }
+      ],
+      "verify_table": "active8_oof_date_eligibility",
+      "verify_order_by": [
+        "cohort_id",
+        "prediction_date",
+        "evidence_scope"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "cohort_id": "coh-j1",
+          "prediction_date": "2026-12-19",
+          "evidence_scope": "active8_oof",
+          "eligibility_status": "legal",
+          "reason_code": "ready",
+          "evidence_schema_version": "v1",
+          "source_manifest_checksum": null,
+          "evidence_artifact_path": null,
+          "evidence_artifact_checksum": null,
+          "assessed_knowledge_cutoff": "2026-12-19",
+          "assessed_at": "2026-12-20 00:00:00"
+        },
+        {
+          "cohort_id": "coh-j1",
+          "prediction_date": "2026-12-20",
+          "evidence_scope": "l4",
+          "eligibility_status": "pending",
+          "reason_code": "none",
+          "evidence_schema_version": "v1",
+          "source_manifest_checksum": null,
+          "evidence_artifact_path": null,
+          "evidence_artifact_checksum": null,
+          "assessed_knowledge_cutoff": "2026-12-20",
+          "assessed_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "update_json_each_object_not_exists",
+      "category": "json_functions",
+      "description": "UPDATE ... WHERE NOT EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=... AND CAST(h.value AS TEXT)=...)",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO strategy_route_backfill_eligibility_v1 (signal_date, producer_run_id, status, reference_rows, mature_label_rows, matrix_rows, evaluable_matrix_rows, matched_matrix_rows, threshold_margin_rows, challenger_affinity_rows, challenger_route_rows, blocker_json, audited_as_of_date, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-19",
+            "run-keep",
+            "eligible",
+            10,
+            10,
+            10,
+            10,
+            5,
+            10,
+            10,
+            10,
+            "[]",
+            "2026-12-19",
+            "2026-12-19 00:00:00",
+            "2026-12-19",
+            "run-stale",
+            "eligible",
+            10,
+            10,
+            10,
+            10,
+            5,
+            10,
+            10,
+            10,
+            "[]",
+            "2026-12-19",
+            "2026-12-19 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE strategy_route_backfill_eligibility_v1 SET status = 'unavailable', blocker_json = '[\"superseded\"]', audited_as_of_date = ?, updated_at = ? WHERE signal_date BETWEEN ? AND ? AND NOT EXISTS (  SELECT 1 FROM json_each(?) h   WHERE h.key = strategy_route_backfill_eligibility_v1.signal_date     AND CAST(h.value AS TEXT) = strategy_route_backfill_eligibility_v1.producer_run_id)",
+      "input_params": [
+        "2026-12-20",
+        "2026-12-20 00:00:00",
+        "2026-12-18",
+        "2026-12-20",
+        "{\"2026-12-19\": \"run-keep\"}"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "strategy_route_backfill_eligibility_v1",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE learning.strategy_route_backfill_eligibility_v1 SET status = 'unavailable', blocker_json = '[\"superseded\"]', audited_as_of_date = $1::text, updated_at = $2::text WHERE (signal_date BETWEEN $3::text AND $4::text AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(($5::text)::jsonb) AS h(key, value) WHERE (h.key = learning.strategy_route_backfill_eligibility_v1.signal_date AND CAST(h.value AS TEXT) = learning.strategy_route_backfill_eligibility_v1.producer_run_id)))",
+          "params": [
+            "2026-12-20",
+            "2026-12-20 00:00:00",
+            "2026-12-18",
+            "2026-12-20",
+            "{\"2026-12-19\": \"run-keep\"}"
+          ]
+        }
+      ],
+      "verify_table": "strategy_route_backfill_eligibility_v1",
+      "verify_order_by": [
+        "signal_date",
+        "producer_run_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "signal_date": "2026-12-19",
+          "producer_run_id": "run-keep",
+          "status": "eligible",
+          "reference_rows": 10,
+          "mature_label_rows": 10,
+          "matrix_rows": 10,
+          "evaluable_matrix_rows": 10,
+          "matched_matrix_rows": 5,
+          "threshold_margin_rows": 10,
+          "challenger_affinity_rows": 10,
+          "challenger_route_rows": 10,
+          "blocker_json": "[]",
+          "audited_as_of_date": "2026-12-19",
+          "updated_at": "2026-12-19 00:00:00",
+          "rejected_label_rows": 0,
+          "route_version": null,
+          "affinity_version": null
+        },
+        {
+          "signal_date": "2026-12-19",
+          "producer_run_id": "run-stale",
+          "status": "unavailable",
+          "reference_rows": 10,
+          "mature_label_rows": 10,
+          "matrix_rows": 10,
+          "evaluable_matrix_rows": 10,
+          "matched_matrix_rows": 5,
+          "threshold_margin_rows": 10,
+          "challenger_affinity_rows": 10,
+          "challenger_route_rows": 10,
+          "blocker_json": "[\"superseded\"]",
+          "audited_as_of_date": "2026-12-20",
+          "updated_at": "2026-12-20 00:00:00",
+          "rejected_label_rows": 0,
+          "route_version": null,
+          "affinity_version": null
+        }
+      ]
+    },
+    {
+      "id": "update_like_case_insensitive",
+      "category": "glob_like",
+      "description": "LIKE translates to ILIKE for SQLite ASCII case-insensitive parity",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+          "params": [
+            "l1",
+            "learning",
+            "Alpha_Payload",
+            "2026-12-20 00:00:00",
+            "l2",
+            "learning",
+            "Beta_Payload",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = ? WHERE payload LIKE ?",
+      "input_params": [
+        "matched",
+        "alpha_%"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE learning.data_domain_cutover_probe_canary SET payload = $1::text WHERE payload ILIKE $2::text",
+          "params": [
+            "matched",
+            "alpha_%"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "l1",
+          "domain": "learning",
+          "payload": "matched",
+          "updated_at": "2026-12-20 00:00:00"
+        },
+        {
+          "probe_id": "l2",
+          "domain": "learning",
+          "payload": "Beta_Payload",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "delete_glob_wildcards_and_f5_charclass",
+      "category": "glob_like",
+      "description": "GLOB handles *, ?, [^0-9] negation, and [!a] literal '!' (F5) identically in SQLite and PG16",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)",
+          "params": [
+            "g1",
+            "learning",
+            "!item",
+            "2026-12-20 00:00:00",
+            "g2",
+            "learning",
+            "aitem",
+            "2026-12-20 00:00:00",
+            "g3",
+            "learning",
+            "bitem",
+            "2026-12-20 00:00:00",
+            "g4",
+            "learning",
+            "9item",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload GLOB ? OR payload GLOB ?",
+      "input_params": [
+        "[!a]item",
+        "[^!a0-9]item"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (payload ~ $1::text OR payload ~ $2::text)",
+          "params": [
+            "^[!a]item$",
+            "^[^!a0-9]item$"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "g4",
+          "domain": "learning",
+          "payload": "9item",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "delete_glob_regex_special_chars_escaped",
+      "category": "glob_like",
+      "description": "GLOB containing regex metacharacters (. + ( ) { } | ^ $ \\ and ReDoS-like (a+)+$) is strictly escaped as literal match",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)",
+          "params": [
+            "rx1",
+            "learning",
+            "foo.(bar)+{1}|^$",
+            "2026-12-20 00:00:00",
+            "rx2",
+            "learning",
+            "fooXbarbar",
+            "2026-12-20 00:00:00",
+            "rx3",
+            "learning",
+            "(a+)+$",
+            "2026-12-20 00:00:00",
+            "rx4",
+            "learning",
+            "aaaaaaaaaa",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload GLOB ? OR payload GLOB '(a+)+$'",
+      "input_params": [
+        "foo.(bar)+{1}|^$"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (payload ~ $1::text OR payload ~ $2::text)",
+          "params": [
+            "^foo\\.\\(bar\\)\\+\\{1\\}\\|\\^\\$$",
+            "^\\(a\\+\\)\\+\\$$"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "rx2",
+          "domain": "learning",
+          "payload": "fooXbarbar",
+          "updated_at": "2026-12-20 00:00:00"
+        },
+        {
+          "probe_id": "rx4",
+          "domain": "learning",
+          "payload": "aaaaaaaaaa",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "delete_with_in_and_is_not_null",
+      "category": "update_delete",
+      "description": "DELETE with IN (...) and IS NOT NULL",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)",
+          "params": [
+            "d1",
+            "learning",
+            "a",
+            "2026-12-20 00:00:00",
+            "d2",
+            "learning",
+            "b",
+            "2026-12-20 00:00:00",
+            "d3",
+            "learning",
+            "c",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE probe_id IN (?, ?) AND payload IS NOT NULL",
+      "input_params": [
+        "d1",
+        "d3"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "DELETE FROM learning.data_domain_cutover_probe_canary WHERE (probe_id IN ($1::text, $2::text) AND payload IS NOT NULL)",
+          "params": [
+            "d1",
+            "d3"
+          ]
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "d2",
+          "domain": "learning",
+          "payload": "b",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "inj_multi_statement_semicolon",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (semicolon_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = ?; DROP TABLE predictions",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "semicolon_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_trailing_semicolon",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (semicolon_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = ?;",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "semicolon_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_line_comment_hidden_stmt",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (comment_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = ? -- ; DROP TABLE predictions",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "comment_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_block_comment_hidden_stmt",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (comment_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions /* ; DROP TABLE predictions */ WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "comment_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_null_byte_in_sql",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (null_byte)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = ?\u0000",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "null_byte",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_null_byte_in_param",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (null_byte_in_param)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE probe_id = ?",
+      "input_params": [
+        "abc\u0000def"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "null_byte_in_param",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_pg_sleep",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = pg_sleep(5) WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_dblink",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = dblink('host=evil', 'select 1') WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_set_config",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = set_config('search_path', 'public', false) WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_lo_import",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = lo_import('/etc/passwd') WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_learning",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (schema_prefix_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM learning.predictions WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_public",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (schema_prefix_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM public.predictions WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_prefix_pg_catalog",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (schema_prefix_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM pg_catalog.pg_class WHERE relname = ?",
+      "input_params": [
+        "x"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_information_schema_subquery",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (schema_prefix_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE probe_id IN (SELECT table_name FROM information_schema.tables)",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_prefix_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_information_schema_bare",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (forbidden_identifier)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM information_schema WHERE probe_id = ?",
+      "input_params": [
+        "x"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "forbidden_identifier",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_unlisted_quoted_table",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (table_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM \"unlisted_secret_table\" WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_unlisted_bracket_table",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (table_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM [unlisted_secret_table] WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "table_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_unlisted_quoted_column",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (column_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET \"evil_col\" = ? WHERE probe_id = ?",
+      "input_params": [
+        "x",
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "column_not_whitelisted",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_quoted_func_pg_sleep",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = \"pg_sleep\"(1) WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_schema_qualified_func",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (schema_qualified_function_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = pg_catalog.pg_sleep(1) WHERE probe_id = ?",
+      "input_params": [
+        "p1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "schema_qualified_function_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_named_colon_param",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (named_parameter_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = :id",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "named_parameter_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_dollar_param",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (named_parameter_not_allowed)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM predictions WHERE id = $1",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "named_parameter_not_allowed",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_glob_null_byte",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (null_byte_in_param)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload GLOB ?",
+      "input_params": [
+        "a*\u0000b"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "null_byte_in_param",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "inj_glob_too_long",
+      "category": "injection_reject",
+      "description": "Security §10-4 injection vector must return unsupported (glob_pattern_too_long)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload GLOB ?",
+      "input_params": [
+        "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "glob_pattern_too_long",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_ddl_create",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "CREATE TABLE evil (id INTEGER)",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_ddl_drop",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DROP TABLE predictions",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_pragma",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "PRAGMA table_info(predictions)",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_attach",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "ATTACH DATABASE ':memory:' AS aux",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_select_toplevel",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "SELECT * FROM predictions",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_with_cte",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_statement)",
+      "setup_sqlite_sql": [],
+      "input_sql": "WITH c AS (SELECT 1) DELETE FROM predictions",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_statement",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_delete_limit",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (delete_order_limit_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE domain = ? LIMIT 10",
+      "input_params": [
+        "learning"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "delete_order_limit_unsupported",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_indexed_by",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (indexed_by_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary INDEXED BY idx_x WHERE domain = ?",
+      "input_params": [
+        "learning"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "indexed_by_unsupported",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_rowid_ref",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (forbidden_identifier)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE rowid = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "forbidden_identifier",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_json_patch",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, ?) WHERE date = ?",
+      "input_params": [
+        "{}",
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_union_in_insert_select",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (compound_select_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'a','learning','x','t' UNION SELECT 'b','learning','y','t'",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "compound_select_unsupported",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "unsup_empty_sql",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (empty_sql)",
+      "setup_sqlite_sql": [],
+      "input_sql": "   ",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "empty_sql",
+      "expected_table": null,
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    }
+  ]
+}

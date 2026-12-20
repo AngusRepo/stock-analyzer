@@ -57,7 +57,7 @@ def _master_meta(model_name: str = "MASTER", target: str = "5d", **override):
     meta = {
         "artifact_schema": "torch_master_v1",
         "model_name": model_name,
-        "input_contract_version": "master-28ch-t20-v1",
+        "input_contract_version": "master-panel28-t20-v1",
         "channels": [f"c{i}" for i in range(28)],
         "seq_len": 20,
         "gate_mode": "mkt16",
@@ -323,8 +323,11 @@ def test_paired_nav_atomic_dispatch_rejects_tampered_modernnca_master_outputs(mo
 
 
 def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_master_resid3(monkeypatch):
-    """CR r3 Must-Fix 1: real controller `build_release_training_contract` + real ml-service
-    `build_model_training_config_attestation` MUST pass for ModernNCA, MASTER, and MASTER_RESID3."""
+    """CR r3 Must-Fix 1 (spec-layer contract check): real controller `build_release_training_contract` +
+    real ml-service `build_model_training_config_attestation` MUST pass for ModernNCA, MASTER, and MASTER_RESID3.
+    Note: this controller test verifies the contract/attestation spec shape without executing PyTorch trainers;
+    full trainer execution (`train_master_universal` -> attestation -> `master_metadata_blocker`) is tested in
+    `ml-service/tests/test_r33_d4_wiring.py::test_train_master_universal_fold_and_release_full_fit_attestation_e2e`."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
     from services.active8_release_training_contract import build_release_training_contract

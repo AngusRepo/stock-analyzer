@@ -156,7 +156,7 @@ def train_master_universal(
 
     channels = fam.master_channels()
     ch_idx = [feature_names.index(c) for c in channels]
-    X_28_rg, rg_receipt = fam.daily_rg_28(X[:, ch_idx], dates, channels)
+    X_28_rg, rg_receipt = fam.daily_rg_28(X[:, ch_idx], dates, channels=channels)
 
     dates_vocab = sorted(set(dates.tolist()))
     syms_vocab = sorted(set(symbols.tolist()))
@@ -164,15 +164,15 @@ def train_master_universal(
     s2i = {s: i for i, s in enumerate(syms_vocab)}
     row_day_idx = np.array([d2i[d] for d in dates.tolist()], dtype=np.int32)
     row_sym_idx = np.array([s2i[s] for s in symbols.tolist()], dtype=np.int32)
-    panel = fam.build_panel(X_28_rg, row_day_idx, row_sym_idx, len(dates_vocab), len(syms_vocab))
+    panel = fam.build_panel(X_28_rg, row_day_idx, row_sym_idx, n_days=len(dates_vocab), n_syms=len(syms_vocab))
 
     y_target, keep_mask, target_receipt = fam.compute_target(
         target_returns,
-        X,
         dates,
         markets,
-        feature_names,
-        target_mode=target_mode,
+        target=target_mode,
+        X_base=X,
+        feature_names=feature_names,
     )
     rank_5d = recompute_global_cross_sectional_rank(target_returns, dates, markets)
 
@@ -374,7 +374,7 @@ def train_master_universal(
             "prep_lineage": prep_lineage,
         },
         **build_model_feature_policy_metadata(
-            alias,
+            MODEL_NAME,
             list(channels),
             selection_evidence={"selection_method": "master_28ch_contract", "gate_mode": gate_mode, "target": target_mode},
         ),

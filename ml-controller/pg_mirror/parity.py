@@ -347,14 +347,14 @@ class ColumnSpec:
 class WindowSpec:
     """Indexed bounded window for daily L0/L1/L2 parity (SPEC §4.3)."""
 
-    mode: str  # date_lookback | timestamp_lookback | date_lookback_dual_partial_index | horizon_date_lookback | cohort_keyrange | rowid_tail | full_small_table
+    mode: str  # date_lookback | timestamp_lookback | date_lookback_dual_partial_index | horizon_date_lookback | cohort_keyrange | pk_range_tail | full_small_table
     column: str | None = None
     window_days: int = DEFAULT_DAILY_WINDOW_DAYS
     supporting_indexes: tuple[str, ...] = ()
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
     cohort_ids: tuple[str, ...] = ()
     partial_null_column: str | None = None
-    rowid_min: int | None = None
+    pk_min: int | None = None
 
     def __post_init__(self) -> None:
         if self.column is not None:
@@ -806,9 +806,6 @@ def discover_table_specs_from_sqlite(
                 pks.append((pk_pos, cname))
         pks.sort(key=lambda x: x[0])
         pk_cols = tuple(c for _, c in pks)
-        if not pk_cols:
-            # Fallback to SQLite rowid if a table has no declared PK.
-            pk_cols = ("rowid",)
 
         # Discover leading indexed columns (excluding partial indexes unless from overrides).
         leading_indexed_cols: dict[str, list[str]] = {}
@@ -821,7 +818,7 @@ def discover_table_specs_from_sqlite(
             if idx_cols:
                 lead_col = str(idx_cols[0][2])
                 leading_indexed_cols.setdefault(lead_col, []).append(idx_name)
-        if len(pk_cols) >= 1 and pk_cols[0] != "rowid":
+        if len(pk_cols) >= 1:
             leading_indexed_cols.setdefault(pk_cols[0], []).append("PRIMARY_KEY")
 
         est_rows = est_map.get(tname)
@@ -978,7 +975,7 @@ def discover_table_specs_from_pg(
                 )
 
             if not pk_cols:
-                pk_cols = ("rowid",)
+                pk_cols = ()
 
             is_small = est_rows < small_table_threshold
             window: WindowSpec | None = None
@@ -1089,9 +1086,9 @@ def _resolve_window_branches(
         in_phs = ", ".join(ph for _ in win.cohort_ids)
         return [(f"WHERE {_q(win.column)} IN ({in_phs})", tuple(win.cohort_ids))]
 
-    if win.mode == "rowid_tail":
+    if win.mode == "pk_range_tail":
         assert win.column is not None
-        lb = 0 if win.rowid_min is None else int(win.rowid_min)
+        lb = 0 if win.pk_min is None else int(win.pk_min)
         return [(f"WHERE {_q(win.column)} >= {ph}", (lb,))]
 
     return None
@@ -1419,7 +1416,7 @@ def compute_sqlite_table_checksum(
     order_sql = _pk_order_clause(spec, dialect="sqlite")
     pk_cols = spec.pk_columns
     col_map = spec.column_map
-    can_keyset = all(pk != "rowid" for pk in pk_cols)
+    can_keyset = bool(pk_cols)
 
     all_rows: list[dict[str, Any]] = []
     last_pk: tuple[Any, ...] | None = None
@@ -1977,9 +1974,6 @@ def _fetch_rows_by_pks(
     if not pks:
         return {}, 0
     select_cols = ", ".join(_q(c.name) for c in spec.columns)
-    # Include synthetic rowid if table fell back to rowid PK.
-    if spec.pk_columns == ("rowid",) and "rowid" not in {c.name for c in spec.columns}:
-        select_cols = f'"rowid", {select_cols}'
     tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
     ph = "?" if dialect == "sqlite" else "%s"
 

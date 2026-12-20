@@ -1,0 +1,420 @@
+/**
+ * Cloud SQL Stage 1 (S1-2, board#786 / #581):
+ * Node-runner spool sink for `screenerJobMain.ts` and `s12StructureBatchJobMain.ts`.
+ *
+ * Kept separate from `learningMirrorRecorder.ts` so `node:fs` / `node:path` are NEVER
+ * pulled into the Cloudflare Worker (`worker/src/index.ts`) bundle.
+ *
+ * Contracts (SPEC §3.3 W3, §3.6; SECURITY_REVIEW §10-3, S-F; S1-3 `apply.py`):
+ * 1. Write-ahead `inflight` marker: written to ops D1 (`kind='table_dirty'`,
+ *    `error_class='inflight'`, `payload_mac=NULL`, KV `pg_mirror:lost:*` fallback)
+ *    BEFORE the first learning D1 write, and echoed as the first JSONL line
+ *    `{"event":"inflight","flush_id":"...","tables":[...]}` so parent `apply_spool_file`
+ *    marks it `applied` after processing the spool.
+ * 2. Spool file path comes from `PG_MIRROR_SPOOL`, enforced mode `0600`, and MUST NOT
+ *    reside inside `ATOMIC_CHECKPOINT_DIR`.
+ * 3. Hard 256 MiB cap (`NODE_SPOOL_MAX_BYTES`): exceeding stops spooling immediately
+ *    and writes an ops D1 `table_dirty` (`error_class='spool_overflow'`) marker.
+ * 4. Node child never holds `PG_MIRROR_HMAC_KEY`, so node NEVER writes `kind='payload'`
+ *    to ops outbox — only unsigned markers (`inflight`, `spool_overflow`, `ddl_seen`,
+ *    `unmirrored_context`, `spool_unavailable`, `spool_write_error`).
+ * 5. Logs emit ONLY counts, table counts, `flush_id`, `source`, `error_class`, and byte
+ *    counters — zero SQL text, zero bind parameters, zero credentials (S-F).
+ */
+
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import type { Bindings } from '../types'
+import { databaseForDataDomain } from './dataDomainRegistry'
+import {
+  createEmptyLearningMirrorMetrics,
+  createLearningMirrorD1,
+  LearningMirrorRecorder,
+  sanitizePgMirrorTableNames,
+  utf8ByteLength,
+  writeOpsOutboxRecord,
+  type LearningMirrorFlushPayload,
+  type LearningMirrorLogger,
+  type LearningMirrorMetrics,
+  type LearningMirrorSink,
+  type LearningMirrorSinkResult,
+  type OpsOutboxWriterOptions,
+} from './learningMirrorRecorder'
+import { resolveLearningMirrorRouting, type LearningMirrorEnv } from './learningMirrorRouting'
+
+export const NODE_SPOOL_MAX_BYTES = 256 * 1024 * 1024 // 256 MiB (SPEC §3.3 #3, §10-3)
+
+export interface NodeSpoolMirrorSinkOptions {
+  source: 'node:screener' | 'node:s12' | string
+  spoolPath: string | null | undefined
+  jobTables: readonly string[]
+  opsDb?: D1Database | null
+  kv?: KVNamespace | null
+  atomicCheckpointDir?: string | null
+  maxSpoolBytes?: number
+  now?: () => number
+  logger?: LearningMirrorLogger
+  metrics?: LearningMirrorMetrics
+}
+
+export interface NodeSpoolMirrorSink extends LearningMirrorSink {
+  writeInflightMarker(runId?: string): Promise<string>
+  getBytesWritten(): number
+  isOverflowed(): boolean
+  getInflightFlushId(): string | null
+}
+
+function isPathInsideDir(candidatePath: string, forbiddenRoot: string | null | undefined): boolean {
+  const root = (forbiddenRoot ?? '').trim()
+  if (!root) return false
+  try {
+    const resolvedCandidate = path.resolve(candidatePath)
+    const resolvedRoot = path.resolve(root)
+    const rel = path.relative(resolvedRoot, resolvedCandidate)
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+  } catch {
+    return true
+  }
+}
+
+function makeMarkerFlushId(prefix: string, runId?: string): string {
+  const cleanPrefix = prefix.replace(/[^A-Za-z0-9:._-]/g, '_').slice(0, 36)
+  const cleanRun = runId ? runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32) : ''
+  const rand = crypto.randomUUID().replaceAll('-', '').slice(0, 24)
+  return (cleanRun ? `${cleanPrefix}:${cleanRun}:${rand}` : `${cleanPrefix}:${rand}`).slice(0, 128)
+}
+
+function appendSpoolLineStrict0600(spoolPath: string, line: string): void {
+  const fd = fs.openSync(
+    spoolPath,
+    fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_WRONLY,
+    0o600,
+  )
+  try {
+    fs.fchmodSync(fd, 0o600)
+    fs.writeSync(fd, line, undefined, 'utf8')
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): NodeSpoolMirrorSink {
+  const source = options.source
+  const rawSpoolPath = (options.spoolPath ?? '').trim()
+  const maxSpoolBytes = Math.max(1, options.maxSpoolBytes ?? NODE_SPOOL_MAX_BYTES)
+  const jobTables = sanitizePgMirrorTableNames(options.jobTables)
+  const effectiveJobTables = jobTables.length > 0 ? jobTables : ['__unknown_learning__']
+  const logger = options.logger ?? console
+  const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
+  const now = options.now ?? Date.now
+
+  const outboxOpts: OpsOutboxWriterOptions = {
+    opsDb: options.opsDb ?? null,
+    kv: options.kv ?? null,
+    hmacKey: null, // Node child never holds PG_MIRROR_HMAC_KEY (SPEC §3.6, §10-3).
+    now,
+    logger,
+    metrics,
+  }
+
+  let bytesWritten = 0
+  let overflowed = false
+  let spoolDisabled = false
+  let spoolDisableReason: string | null = null
+  let inflightFlushId: string | null = null
+  const unmirroredMarked = new Set<string>()
+
+  // Validate spool path upfront (must exist/be configured and never under ATOMIC_CHECKPOINT_DIR).
+  if (!rawSpoolPath) {
+    spoolDisabled = true
+    spoolDisableReason = 'spool_path_missing'
+  } else if (isPathInsideDir(rawSpoolPath, options.atomicCheckpointDir)) {
+    spoolDisabled = true
+    spoolDisableReason = 'spool_inside_atomic_checkpoint_dir'
+  } else {
+    try {
+      if (fs.existsSync(rawSpoolPath)) {
+        const stat = fs.statSync(rawSpoolPath)
+        bytesWritten = stat.size
+        fs.chmodSync(rawSpoolPath, 0o600)
+      }
+    } catch {
+      spoolDisabled = true
+      spoolDisableReason = 'spool_stat_failed'
+    }
+  }
+
+  async function writeDirtyMarker(
+    prefix: string,
+    tables: readonly string[],
+    errorClass: string,
+    entryCount: number,
+  ): Promise<boolean> {
+    const clean = sanitizePgMirrorTableNames(tables)
+    const effective = clean.length > 0 ? clean : effectiveJobTables
+    const flushId = makeMarkerFlushId(prefix)
+    const res = await writeOpsOutboxRecord(
+      {
+        flushId,
+        source,
+        kind: 'table_dirty',
+        tables: effective,
+        entryCount,
+        errorClass,
+        payload: null,
+      },
+      outboxOpts,
+    )
+    return res.persistedToOutbox || res.persistedToKv
+  }
+
+  return {
+    getBytesWritten(): number {
+      return bytesWritten
+    },
+
+    isOverflowed(): boolean {
+      return overflowed
+    },
+
+    getInflightFlushId(): string | null {
+      return inflightFlushId
+    },
+
+    async writeInflightMarker(runId?: string): Promise<string> {
+      const flushId = makeMarkerFlushId(`inflight:${source}`, runId)
+      inflightFlushId = flushId
+
+      await writeOpsOutboxRecord(
+        {
+          flushId,
+          source,
+          kind: 'table_dirty',
+          tables: effectiveJobTables,
+          entryCount: 0,
+          errorClass: 'inflight',
+          payload: null,
+        },
+        outboxOpts,
+      )
+
+      if (spoolDisabled) {
+        logger.warn(
+          `[pg_mirror] node_spool_disabled flush_id=${flushId} source=${source} reason=${spoolDisableReason ?? 'unknown'}`,
+        )
+        return flushId
+      }
+
+      const headerLine = `${JSON.stringify({
+        event: 'inflight',
+        flush_id: flushId,
+        tables: effectiveJobTables,
+      })}\n`
+      const headerBytes = utf8ByteLength(headerLine)
+      if (bytesWritten + headerBytes > maxSpoolBytes) {
+        overflowed = true
+        await writeDirtyMarker(`overflow:${source}`, effectiveJobTables, 'spool_overflow', 0)
+        logger.warn(
+          `[pg_mirror] node_spool_overflow source=${source} bytes_written=${bytesWritten} max_bytes=${maxSpoolBytes}`,
+        )
+        return flushId
+      }
+
+      try {
+        appendSpoolLineStrict0600(rawSpoolPath, headerLine)
+        bytesWritten += headerBytes
+      } catch {
+        spoolDisabled = true
+        spoolDisableReason = 'spool_write_error'
+        await writeDirtyMarker(`spoolerr:${source}`, effectiveJobTables, 'spool_write_error', 0)
+        logger.error(
+          `[pg_mirror] node_spool_write_failed flush_id=${flushId} source=${source} phase=inflight`,
+        )
+      }
+      return flushId
+    },
+
+    async sendFlush(
+      payload: LearningMirrorFlushPayload,
+      context: { tables: string[]; useBudgetMarker: boolean },
+    ): Promise<LearningMirrorSinkResult> {
+      const touchedTables = sanitizePgMirrorTableNames([...effectiveJobTables, ...context.tables])
+
+      if (overflowed) {
+        // Already capped at 256 MiB and marked table_dirty; stop spooling.
+        return { ok: false, status: 'outbox', errorClass: 'spool_overflow', alreadyPersisted: true }
+      }
+
+      if (spoolDisabled) {
+        const persisted = await writeDirtyMarker(
+          `spoolunavail:${source}`,
+          touchedTables,
+          spoolDisableReason ?? 'spool_unavailable',
+          payload.entries.length,
+        )
+        return {
+          ok: false,
+          status: 'outbox',
+          errorClass: spoolDisableReason ?? 'spool_unavailable',
+          alreadyPersisted: persisted,
+        }
+      }
+
+      const line = `${JSON.stringify(payload)}\n`
+      const lineBytes = utf8ByteLength(line)
+
+      if (bytesWritten + lineBytes > maxSpoolBytes) {
+        overflowed = true
+        const persisted = await writeDirtyMarker(
+          `overflow:${source}`,
+          touchedTables,
+          'spool_overflow',
+          payload.entries.length,
+        )
+        logger.warn(
+          `[pg_mirror] node_spool_overflow flush_id=${payload.flush_id} source=${source} ` +
+          `bytes_written=${bytesWritten} next_bytes=${lineBytes} max_bytes=${maxSpoolBytes} ` +
+          `table_count=${touchedTables.length}`,
+        )
+        return {
+          ok: false,
+          status: 'outbox',
+          errorClass: 'spool_overflow',
+          alreadyPersisted: persisted,
+        }
+      }
+
+      try {
+        appendSpoolLineStrict0600(rawSpoolPath, line)
+        bytesWritten += lineBytes
+        metrics.appliedFlushes += 1
+        return { ok: true, status: 'spooled', errorClass: null }
+      } catch {
+        spoolDisabled = true
+        spoolDisableReason = 'spool_write_error'
+        const persisted = await writeDirtyMarker(
+          `spoolerr:${source}`,
+          touchedTables,
+          'spool_write_error',
+          payload.entries.length,
+        )
+        logger.error(
+          `[pg_mirror] node_spool_write_failed flush_id=${payload.flush_id} source=${source} ` +
+          `entry_count=${payload.entries.length} table_count=${touchedTables.length}`,
+        )
+        return {
+          ok: false,
+          status: 'outbox',
+          errorClass: 'spool_write_error',
+          alreadyPersisted: persisted,
+        }
+      }
+    },
+
+    async onDdlSeen(tables): Promise<void> {
+      metrics.ddlSeenCount += 1
+      const effective = tables.length > 0 ? tables : ['__ddl_learning__']
+      await writeDirtyMarker(`ddl:${source}`, effective, 'ddl_seen', 1)
+      logger.warn(
+        `[pg_mirror] ddl_seen source=${source} table_count=${effective.length}`,
+      )
+    },
+
+    async onUnmirroredContext(methodName, tables): Promise<void> {
+      metrics.unmirroredContextCount += 1
+      const cleanMethod = String(methodName || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 48)
+      if (unmirroredMarked.has(cleanMethod)) return
+      unmirroredMarked.add(cleanMethod)
+      const effective = tables.length > 0 ? tables : effectiveJobTables
+      await writeDirtyMarker(`unmirrored:${source}:${cleanMethod}`, effective, 'unmirrored_context', 0)
+      logger.warn(
+        `[pg_mirror] unmirrored_context source=${source} method=${cleanMethod} table_count=${effective.length}`,
+      )
+    },
+  }
+}
+
+export interface WithNodeSpoolLearningMirrorOptions {
+  source: 'node:screener' | 'node:s12' | string
+  runId?: string
+  jobTables: readonly string[]
+  spoolPath?: string | null
+  atomicCheckpointDir?: string | null
+  maxSpoolBytes?: number
+  now?: () => number
+  logger?: LearningMirrorLogger
+  metrics?: LearningMirrorMetrics
+}
+
+function resolveOpsDbForNode(env: LearningMirrorEnv): D1Database | null {
+  try {
+    return databaseForDataDomain(env as Pick<Bindings, 'DB'> & Partial<Bindings>, 'ops')
+  } catch {
+    return env.OPS_DB ?? null
+  }
+}
+
+/**
+ * Wrap a node-runner job (`screenerJobMain`, `s12StructureBatchJobMain`):
+ * - Reads KV `db:routing:v1:learning` once at job start.
+ * - When mode !== `dual_write_read_d1`: calls `fn(baseEnv)` directly with 0 proxy,
+ *   0 inflight marker, and 0 spool I/O.
+ * - When enabled: writes write-ahead `inflight` marker BEFORE `fn` starts (before first D1 write),
+ *   wraps `LEARNING_DB` with spool recorder, and flushes all buffered writes in `finally`.
+ */
+export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv, TResult>(
+  baseEnv: TEnv,
+  options: WithNodeSpoolLearningMirrorOptions,
+  fn: (effectiveEnv: TEnv) => Promise<TResult>,
+): Promise<TResult> {
+  const routing = await resolveLearningMirrorRouting(baseEnv, { logger: options.logger })
+  if (!routing.enabled || !baseEnv?.LEARNING_DB) {
+    return await fn(baseEnv)
+  }
+
+  const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
+  const spoolPath = options.spoolPath !== undefined ? options.spoolPath : process.env.PG_MIRROR_SPOOL
+  const atomicCheckpointDir =
+    options.atomicCheckpointDir !== undefined
+      ? options.atomicCheckpointDir
+      : process.env.ATOMIC_CHECKPOINT_DIR
+
+  const sink = createNodeSpoolMirrorSink({
+    source: options.source,
+    spoolPath,
+    jobTables: options.jobTables,
+    opsDb: resolveOpsDbForNode(baseEnv),
+    kv: baseEnv.KV ?? null,
+    atomicCheckpointDir,
+    maxSpoolBytes: options.maxSpoolBytes,
+    now: options.now,
+    logger: options.logger,
+    metrics,
+  })
+
+  // SPEC §3.3 #1 / Card #786: write-ahead inflight marker MUST be written BEFORE the first D1 write.
+  await sink.writeInflightMarker(options.runId)
+
+  const recorder = new LearningMirrorRecorder({
+    source: options.source,
+    sink,
+    contextTables: options.jobTables,
+    logger: options.logger,
+    metrics,
+  })
+
+  const mirroredEnv: TEnv = {
+    ...baseEnv,
+    LEARNING_DB: createLearningMirrorD1(baseEnv.LEARNING_DB, recorder),
+  }
+
+  try {
+    return await fn(mirroredEnv)
+  } finally {
+    try {
+      await recorder.finishInvocation()
+    } catch {
+      ;(options.logger ?? console).error(`[pg_mirror] node_finally_flush_error source=${options.source}`)
+    }
+  }
+}

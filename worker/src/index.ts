@@ -21,6 +21,7 @@ import { runDailySnapshot, runPaperAutoTrade } from './lib/paperWorkerTasks'
 import { runEODExit } from './lib/paperExitTasks'
 import { handleScheduledCron } from './lib/cronOrchestrator'
 import { withOpsRuntimeScope } from './lib/opsRuntimeScope'
+import { withWorkerLearningMirror } from './lib/learningMirrorRecorder'
 import { isPipelineStageLeaseBusy } from './lib/pipelineStageLease'
 import {
   runWeeklyAudit as runWeeklyAuditWorkflow,
@@ -178,14 +179,21 @@ app.get('/api/health', async (c) => c.json(await buildWorkerHealthResponse(c.env
 // called without env (logSchedulerRunResult) still alert and record chain stage state.
 export default {
   fetch: (...args: Parameters<typeof app.fetch>) =>
-    withOpsRuntimeScope(args[1] as Bindings, () => app.fetch(...args)),
+    withWorkerLearningMirror(
+      args[1] as Bindings,
+      args[2] as Pick<ExecutionContext, 'waitUntil'> | undefined,
+      (effectiveEnv) =>
+        withOpsRuntimeScope(effectiveEnv, () => app.fetch(args[0], effectiveEnv, args[2])),
+    ),
 
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     if ((env as any).ENABLE_CLOUDFLARE_CRON !== '1') {
       console.warn(`[Cron] Cloudflare scheduled trigger ignored (${event.cron}); GCP Scheduler is the production owner.`)
       return
     }
-    await withOpsRuntimeScope(env, () => handleScheduledCron(event, env, ctx))
+    await withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
+      withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+    )
   },
 
   async queue(
@@ -193,53 +201,54 @@ export default {
     env: Bindings,
     ctx: ExecutionContext,
   ): Promise<void> {
-    void ctx
-    // One scope per message: a ticket bound while handling one message never leaks into the next.
-    for (const msg of batch.messages) {
-      await withOpsRuntimeScope(env, async () => {
-        try {
-          console.log('[Queue] Delivery received', JSON.stringify({
-            messageId: msg.id, type: msg.body?.type, date: msg.body?.triggerTime,
-            runId: msg.body?.runId, attempts: msg.attempts,
-          }))
-          if (msg.body.type === 'data_domain_shadow_backfill' && msg.body.dataDomain === 'ops') {
-            console.warn('[Queue] OPS shadow backfill moved to HTTP-isolated scheduler; acknowledging legacy message')
+    await withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
+      // One scope per message: a ticket bound while handling one message never leaks into the next.
+      for (const msg of batch.messages) {
+        await withOpsRuntimeScope(effectiveEnv, async () => {
+          try {
+            console.log('[Queue] Delivery received', JSON.stringify({
+              messageId: msg.id, type: msg.body?.type, date: msg.body?.triggerTime,
+              runId: msg.body?.runId, attempts: msg.attempts,
+            }))
+            if (msg.body.type === 'data_domain_shadow_backfill' && msg.body.dataDomain === 'ops') {
+              console.warn('[Queue] OPS shadow backfill moved to HTTP-isolated scheduler; acknowledging legacy message')
+              msg.ack()
+              return
+            }
+            await processUpdateBatch(msg.body, effectiveEnv, {
+              runMarketScreener,
+              runMarketScreenerAsync: runScreenerV2,
+              runMLAndRiskV2,
+            })
+            console.log('[Queue] Delivery completed', msg.id)
             msg.ack()
-            return
+          } catch (e) {
+            const attempts = Math.max(1, Number(msg.attempts ?? 1))
+            if (isPipelineStageLeaseBusy(e)) {
+              // Another owner's live stage lease: redeliver after it instead of acknowledging the message away.
+              console.warn(`[Queue] ${e.message} (attempt=${attempts})`)
+              msg.retry({ delaySeconds: e.delaySeconds })
+              return
+            }
+            console.error(`[Queue] Message failed, will retry (attempt=${attempts}):`, e)
+            if (msg.body.type === 'update_batch') {
+              await recordIndicatorQueueMessageFailure(effectiveEnv, msg.body, e, attempts).catch((logError) => {
+                console.error('[Queue] Indicator failure receipt write failed:', logError)
+              })
+              const shardIndex = Number.isFinite(msg.body.shardIndex) ? Number(msg.body.shardIndex) : 0
+              msg.retry({ delaySeconds: indicatorQueueRetryDelaySeconds(attempts, shardIndex) })
+            } else if (msg.body.type === 'active8_callback_settlement') {
+              const { recordActive8CallbackSettlementFailure } = await import('./lib/active8CallbackSettlement')
+              await recordActive8CallbackSettlementFailure(effectiveEnv, msg.body, e, attempts).catch((alertError) => {
+                console.error('[Queue] Active-8 settlement failure alert failed:', alertError)
+              })
+              msg.retry()
+            } else {
+              msg.retry()
+            }
           }
-          await processUpdateBatch(msg.body, env, {
-            runMarketScreener,
-            runMarketScreenerAsync: runScreenerV2,
-            runMLAndRiskV2,
-          })
-          console.log('[Queue] Delivery completed', msg.id)
-          msg.ack()
-        } catch (e) {
-          const attempts = Math.max(1, Number(msg.attempts ?? 1))
-          if (isPipelineStageLeaseBusy(e)) {
-            // Another owner's live stage lease: redeliver after it instead of acknowledging the message away.
-            console.warn(`[Queue] ${e.message} (attempt=${attempts})`)
-            msg.retry({ delaySeconds: e.delaySeconds })
-            return
-          }
-          console.error(`[Queue] Message failed, will retry (attempt=${attempts}):`, e)
-          if (msg.body.type === 'update_batch') {
-            await recordIndicatorQueueMessageFailure(env, msg.body, e, attempts).catch((logError) => {
-              console.error('[Queue] Indicator failure receipt write failed:', logError)
-            })
-            const shardIndex = Number.isFinite(msg.body.shardIndex) ? Number(msg.body.shardIndex) : 0
-            msg.retry({ delaySeconds: indicatorQueueRetryDelaySeconds(attempts, shardIndex) })
-          } else if (msg.body.type === 'active8_callback_settlement') {
-            const { recordActive8CallbackSettlementFailure } = await import('./lib/active8CallbackSettlement')
-            await recordActive8CallbackSettlementFailure(env, msg.body, e, attempts).catch((alertError) => {
-              console.error('[Queue] Active-8 settlement failure alert failed:', alertError)
-            })
-            msg.retry()
-          } else {
-            msg.retry()
-          }
-        }
-      })
-    }
+        })
+      }
+    })
   },
 }

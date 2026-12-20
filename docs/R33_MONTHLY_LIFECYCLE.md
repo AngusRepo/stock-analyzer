@@ -7,6 +7,12 @@
 - **Worker (`worker/wrangler.toml`)**：`R33_MONTHLY_PROFILE = "1"` 必須寫在 `[vars]`（Worker deploy 無 `keep_vars`）。
 - **Scheduler (`infra/gcp-scheduler-jobs.json`)**：`active8-oof-weekly` 維持 `"desiredState": "PAUSED"`。
 - **Challenger kill switch**：停用所有 challenger 必須在 controller 設 `R33_OOF_CHALLENGERS_DISABLED=1`（把 `R33_OOF_CHALLENGER_MODELS` 設成空字串**不會**停用，會 fallback 回預設 slots）。
+- **New-Family No-Go Switch（`R33_FAMILY_DISABLED`，board `#723` / Wei 12/20 AQ）**：
+  - 僅接受 `ModernNCA`、`MASTER` 或兩者逗號分隔（空值為全開；無效 token 或空逗號項目會 HTTP 422 fail-closed）。
+  - **只關本體語意（Wei 12/20 AQ）**：`R33_FAMILY_DISABLED=MASTER` **只停用 `MASTER` 基礎家族本體**，不會自動排除變體 `MASTER_RESID3`。若 12/28 拍板 `MASTER` 全線 no-go、需連同 `MASTER_RESID3` 一起排除，**必須同時設定** `R33_OOF_CHALLENGER_MODELS` 為扣掉 `master_resid3` 的 10 個既有 slot：
+    `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20`。
+  - **禁止在 cohort 執行中途切換 env**：`cohort_id` 每次非 continuation 呼叫都依當下 `R33_FAMILY_DISABLED` 重算 tag；中途修改會產生新的 `cohort_id` 並重新派訓。依 SPEC §8，僅允許於 1 月月訓 trigger 之前修改（進行中的 `continuation_only` 輪詢固定沿用 parent cohort，不受 env 影響）。
+  - **`MASTER` `mkt16` 覆蓋率早報與 11/29 規則（Wei 12/20 AQ）**：N13 precheck 會直接驗證 `MASTER` 與 `MASTER_RESID3` 的完整 prep 區間 `[signal_date_min, signal_date_max]`（不拿 `ExtraTrees_MKT16` 的 `[start, through]` 代理）。1 月 trigger 前可呼叫唯讀 `r33_monthly_lifecycle.master_mkt16_coverage_early_report`（或 `market_conditioner_release.master_mkt16_coverage_early_report`）提早檢查 `master_would_fail_closed`；依 11/29 規則，若 `mkt16` 有缺口，precheck 不會靜默移除 `MASTER` 基礎家族，整個 release 維持 fail-closed，待補齊 capture 後重跑。
 - **Controller + Modal 同 SHA 同步部署**：兩者都從 `data/feature_registry/` 讀 PIT contract，必須同一個 source SHA 且避開 evening chain（TW 21:00–23:50）與重試時段部署；SHA 不同時 Modal 會 `pipeline_modal_source_sha_mismatch` 拒單。
 - **Cloud Run vs Modal 邊界**：Cloud Run `ml-service` image 未掛載 `data/feature_registry`（帶 PIT version 會 fail-closed `pit_contract_missing`）；只有 Modal image 有掛載。
 - **Modal warmup 陷阱**：warmup payload 不含 `per_stock_ts`，v1 冠軍升格後 warmup 回 `pit_lagged_history_missing` 屬預期，非故障。

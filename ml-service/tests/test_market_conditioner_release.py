@@ -369,3 +369,57 @@ def test_challenger_evidence_with_the_real_builder_uses_the_base_family_policy()
     assert alias["policy"] == family["policy"]
     assert {key: alias[key] for key in ("decision", "failed_gates", "coverage_mean")} == {
         key: family[key] for key in ("decision", "failed_gates", "coverage_mean")}
+
+
+def test_master_and_master_resid3_precheck_uses_full_prep_to_signal_date_max_and_early_report(monkeypatch):
+    """Wei 2026-12-20 AQ2: MASTER & MASTER_RESID3 N13 precheck MUST validate the full prep range
+    [signal_date_min, signal_date_max] (NOT ExtraTrees_MKT16's shorter [start, through]) and expose
+    a pre-trigger mkt16 coverage early report."""
+    import copy
+    from tests.test_market_conditioner_extra import sessions
+
+    monkeypatch.setattr(mc, "BULL_MIN_ELIGIBLE", 20)
+    all_sessions = sessions(150)
+    blocks, cut = _blocks(all_sessions)
+    prep_days = list(cut[-60:])
+    through = prep_days[-6]  # 5 sessions before signal_date_max (mirrors full-fit maturity tail)
+    prep = {
+        "manifest_checksum": "a" * 64,
+        "signal_date_min": prep_days[0],
+        "signal_date_max": prep_days[-1],
+        "dates": len(prep_days),
+    }
+
+    # 1. Full coverage -> ExtraTrees_MKT16, MASTER, MASTER_RESID3 all pass; early report says ok
+    ok_res = release.precheck_from_blocks(
+        blocks, prep, through=through, sessions=prep_days,
+        aliases=["ExtraTrees_MKT16", "MASTER", "MASTER_RESID3"],
+    )
+    assert ok_res == {"ExtraTrees_MKT16": None, "MASTER": None, "MASTER_RESID3": None}
+    ok_report = release.build_mkt16_coverage_early_report(blocks, prep, sessions=prep_days)
+    assert ok_report["schema_version"] == release.MKT16_EARLY_REPORT_SCHEMA
+    assert ok_report["master_would_fail_closed"] is False
+    assert ok_report["master_reason"] is None and ok_report["master_resid3_reason"] is None
+    assert all(b["ok"] is True and b["missing_sessions_count"] == 0 for b in ok_report["blocks"].values())
+
+    # 2. Strip tail sessions (through, signal_date_max] from `history` block and re-seal sha256:
+    # ExtraTrees_MKT16 MUST STILL PASS ([start, through] intact), while MASTER & MASTER_RESID3 MUST FAIL!
+    gapped = copy.deepcopy(blocks)
+    hist_vals = {d: v for d, v in gapped["history"]["values"].items() if str(d)[:10] <= through}
+    gapped["history"]["values"] = hist_vals
+    gapped["history"]["block_sha256"] = mc._block_sha(gapped["history"]["columns"], hist_vals)
+
+    gap_res = release.precheck_from_blocks(
+        gapped, prep, through=through, sessions=prep_days,
+        aliases=["ExtraTrees_MKT16", "MASTER", "MASTER_RESID3"],
+    )
+    assert gap_res["ExtraTrees_MKT16"] is None
+    assert gap_res["MASTER"] is not None and gap_res["MASTER"].startswith("market_challenger_precheck_dates_uncovered:history:")
+    assert gap_res["MASTER_RESID3"] is not None and gap_res["MASTER_RESID3"].startswith("market_challenger_precheck_dates_uncovered:history:")
+
+    gap_report = release.build_mkt16_coverage_early_report(gapped, prep, sessions=prep_days)
+    assert gap_report["master_would_fail_closed"] is True
+    assert gap_report["master_reason"] == gap_res["MASTER"]
+    assert gap_report["blocks"]["history"]["ok"] is False
+    assert gap_report["blocks"]["history"]["missing_sessions_count"] == 5
+    assert gap_report["blocks"]["history"]["missing_sessions_sample"] == prep_days[-5:]

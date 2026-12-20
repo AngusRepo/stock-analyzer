@@ -1249,28 +1249,42 @@ ALIASES = ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MK
 
 
 def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sealed(monkeypatch):
-    # The market challengers only: a data variant (LightGBM_NOETF) reads no market block.
+    # N13 checks market challengers plus MASTER / MASTER_RESID3 full-prep mkt16 coverage (Wei 12/20 AQ2).
     from services.alpha_model_roster import R33_MARKET_CHALLENGER_MODELS as R33_CHALLENGER_MODELS
     refused = "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
-    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck={"ExtraTrees_MKT16": refused})
+    master_tail_refused = "market_challenger_precheck_dates_uncovered:history:end=2026-10-30"
+    _, seen = _patch_lifecycle(
+        monkeypatch,
+        checks_status="fail",
+        precheck={
+            "ExtraTrees_MKT16": refused,
+            "MASTER": master_tail_refused,
+            "MASTER_RESID3": master_tail_refused,
+        },
+    )
     bucket = Bucket()
     _run(bucket)
     assert tuple(R33_CHALLENGER_MODELS) == ALIASES
     assert seen["precheck_payloads"] == [{
         "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
-        "through": "2026-10-23", "aliases": list(ALIASES)}]
+        "through": "2026-10-23", "aliases": [*ALIASES, "MASTER", "MASTER_RESID3"]}]
+    # Base family MASTER is NEVER refused by precheck (Wei 11/29); MASTER_RESID3 uses its own full-prep result.
+    assert "MASTER" not in seen["selection_kwargs"]["block_precheck"]
     assert seen["selection_kwargs"]["block_precheck"] == {
         "ExtraTrees_MKT16": refused,
         "LightGBM_NOTECH": refused,
         "LightGBM_CHIPFUND": refused,
         "LightGBM_H20": refused,
-        "MASTER_RESID3": refused,
+        "MASTER_RESID3": master_tail_refused,
     }
     sealed = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])
     record = sealed["block_precheck_receipt"]
     assert record["status"] == "ok" and record["reason"] is None and len(record["receipt_sha256"]) == 64
     assert record["through"] == "2026-10-23" and record["prep_manifest_checksum"] == "p" * 64
     assert record["results"]["ExtraTrees_MKT16"] == refused and record["results"]["ExtraTrees_MKT9"] is None
+    assert record["results"]["MASTER"] == master_tail_refused
+    assert record["master_mkt16_early_report"]["master_would_fail_closed"] is True
+    assert record["master_mkt16_early_report"]["master_reason"] == master_tail_refused
     # A rerun reads the sealed selection: no second precheck.
     _run(bucket)
     assert len(seen["precheck_payloads"]) == 1

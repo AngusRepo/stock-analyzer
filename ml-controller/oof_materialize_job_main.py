@@ -1204,6 +1204,9 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    install_pg_mirror_hook(source="controller:active8-oof-materialize")
     raise SystemExit(asyncio.run(_run()))
 
 

@@ -1871,11 +1871,16 @@ def test_committed_dependency_release_manifest_is_valid_and_inert_without_change
     commit_req = (ROOT / 'ml-controller/requirements.txt').read_bytes()
     commit_con = (ROOT / 'ml-controller/constraints.txt').read_bytes()
     digest = 'sha256:' + '9' * 64
-    today = '2026-12-14'
+    auth = data.get('authorization')
+    auth_match = build.DEPENDENCY_AUTH_RE.fullmatch(auth) if isinstance(auth, str) else None
+    today = (
+        f'{auth_match.group(1)[:4]}-{auth_match.group(1)[4:6]}-{auth_match.group(1)[6:8]}'
+        if auth_match
+        else '2026-12-14'
+    )
     # Rule 2: regardless of authorization state, unchanged live==commit stays inert (returns None).
     assert build.dependency_release_check(commit_req, commit_con, commit_req, commit_con, raw, digest, today) is None
 
-    auth = data.get('authorization')
     if auth is not None:
         assert isinstance(auth, str) and build.DEPENDENCY_AUTH_RE.fullmatch(auth)
         assert data['target'] == {

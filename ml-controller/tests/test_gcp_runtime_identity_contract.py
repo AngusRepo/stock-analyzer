@@ -269,3 +269,39 @@ def test_every_application_job_and_deploy_secret_is_declared_in_runtime_identiti
     }
     assert controller_secrets.isdisjoint(forbidden_broker_secrets)
     assert pipeline_secrets.isdisjoint(forbidden_broker_secrets)
+
+
+def test_cloudsql_stage1_iam_condition_and_forbidden_roles_contract() -> None:
+    """SPEC §3.9 / SECURITY_REVIEW S-B, S-E, S-H: runtime SAs have conditional Cloud SQL roles and forbidden broad roles."""
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+
+    # 1. Dedicated HMAC secret only on controller & pipeline SAs, never on proxy/research/gateway.
+    hmac_secret = "stockvision-pg-mirror-hmac-key"
+    assert hmac_secret in contract["secret_access"]["controller"]
+    assert hmac_secret in contract["secret_access"]["pipeline"]
+    for isolated_alias in ("shioaji_proxy", "shioaji_research", "execution_gateway"):
+        assert hmac_secret not in contract["secret_access"][isolated_alias]
+
+    # 2. Cloud SQL IAM bindings scoped strictly to stockvision-pg-formal via IAM condition.
+    cs = contract["cloudsql_iam_bindings"]
+    assert cs["instance"] == "stockvision-pg-formal"
+    assert set(cs["roles"]) == {"roles/cloudsql.client", "roles/cloudsql.instanceUser"}
+    assert set(cs["service_accounts"]) == {"controller", "pipeline"}
+    cond_expr = cs["condition"]["expression"]
+    assert "stockvision-pg-formal" in cond_expr
+    assert "resource.name ==" in cond_expr
+
+    # 3. Forbidden project roles explicitly guard controller & pipeline SAs against broad/admin Cloud SQL roles.
+    required_forbidden = {
+        "roles/cloudsql.admin",
+        "roles/cloudsql.editor",
+        "roles/editor",
+        "roles/owner",
+    }
+    forbidden_map = contract["forbidden_project_roles"]
+    for alias in ("controller", "pipeline"):
+        declared_forbidden = set(forbidden_map[alias])
+        assert required_forbidden <= declared_forbidden, f"{alias} missing forbidden roles: {required_forbidden - declared_forbidden}"
+        granted_project_roles = set(contract.get("project_roles", {}).get(alias, []))
+        assert granted_project_roles.isdisjoint(declared_forbidden)
+        assert set(cs["roles"]).isdisjoint(declared_forbidden)

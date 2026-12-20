@@ -22,9 +22,11 @@ from services.json_logging import RootTicketMiddleware, configure_json_logging
 
 # One JSON object per log line (Cloud Logging jsonPayload); same levels as before (root WARNING).
 configure_json_logging()
+from pg_mirror.hook import install as install_pg_mirror_hook
+install_pg_mirror_hook(source="controller:ml-controller")
 from services.modal_client import batch_predict_contract
 from services.trading_config_loader import DEFAULT_REQUIRED_CONFIG
-from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency
+from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency, pg_mirror_ops
 
 from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, regime, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, meta_learning, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure, mops_openapi_archive
 # 2026-04-07 Phase 1.6: Optuna routes 從 Modal 移到 Cloud Run
@@ -79,11 +81,11 @@ app.add_middleware(
 
 
 async def verify_token(request: Request) -> None:
-    """Worker → Controller 服務間驗證。ML_CONTROLLER_SECRET 未設定時跳過（開發環境）。"""
+    """Worker → Controller 服務間驗證。ML_CONTROLLER_SECRET 未設定時於 production 或 Cloud Run 拒絕（W-4 fail-closed）。"""
     if not _CONTROLLER_TOKEN:
-        if _ENVIRONMENT == "production":
+        if _ENVIRONMENT == "production" or _IS_CLOUD_RUNTIME:
             raise HTTPException(status_code=500, detail="ML_CONTROLLER_SECRET not configured")
-        return  # dev mode: skip auth
+        return  # local dev mode only: skip auth
     token = request.headers.get("X-Controller-Token", "")
     if not hmac.compare_digest(token.encode("utf-8"), _CONTROLLER_TOKEN.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid controller token")
@@ -140,6 +142,9 @@ app.include_router(mops_openapi_archive.router, dependencies=[Depends(verify_tok
 # Read-only deploy consistency endpoint uses dedicated X-Monitoring-Read-Token
 # (fail-closed 503 when unconfigured, 401 on mismatch); isolated from X-Controller-Token.
 app.include_router(deploy_consistency.router)
+# Cloud SQL Stage 1 shadow-write ops use dedicated X-PG-Mirror-Sig HMAC auth
+# (fail-closed 503 when PG_MIRROR_HMAC_KEY is unconfigured, 401 on mismatch/expiry).
+app.include_router(pg_mirror_ops.router)
 # 2026-04-07 Phase 1.6: optuna routes 從 Modal 移到 Cloud Run
 if optuna_router:
     app.include_router(optuna_router.router, dependencies=[Depends(verify_token)])

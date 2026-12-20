@@ -334,7 +334,7 @@ def _make_config_and_inputs(
     shim_sha256: str | None = None,
     stage_list_path: Path | None = None,
     venv_lock_path: Path | None = None,
-    gcs_bucket_name: str | None = None,
+    gcs_bucket_name: str | None = "unit-test-models-bucket",
     run_key: str = "r33-202612-test-1",
     cohort_id: str = "r33-2026-12",
     request_payload_override: dict[str, Any] | None = None,
@@ -375,6 +375,33 @@ def _make_config_and_inputs(
     req_file = tmp_path / "inputs" / f"req_{run_key}_{run_mode}.json"
     req_file.write_text(json.dumps(req_doc, sort_keys=True), encoding="utf-8")
 
+    raw_prep = str(
+        req_unsigned.get("prep_gcs_prefix")
+        or (req_unsigned.get("gcs_prefix") if run_mode == "full_fit" else "")
+        or "universal"
+    ).strip().strip("/") or "universal"
+    manifest_rel = (
+        f"{raw_prep}/manifest.json"
+        if (raw_prep == "prep" or raw_prep.endswith("/prep"))
+        else f"{raw_prep}/prep/manifest.json"
+    )
+    manifest_bucket = str(gcs_bucket_name or "unit-test-models-bucket").strip()
+    manifest_file = tmp_path / "inputs" / f"manifest_{run_key}_{run_mode}.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "active8-canonical-adjusted-prep-v3",
+                "global_capture": {
+                    "us_component": {
+                        "gcs_uri": f"gs://{manifest_bucket}/global/us_daily.parquet",
+                    }
+                },
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
     stage_items = [
         StageItem(
             rel_path="universal/prep/batch_0.npz",
@@ -387,6 +414,12 @@ def _make_config_and_inputs(
             local_path=req_file,
             sha256=sha256_file(req_file),
             category="config",
+        ),
+        StageItem(
+            rel_path=manifest_rel,
+            local_path=manifest_file,
+            sha256=sha256_file(manifest_file),
+            category="prep",
         ),
     ]
     cfg = RunnerConfig(

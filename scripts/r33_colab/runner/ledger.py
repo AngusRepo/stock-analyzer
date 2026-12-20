@@ -447,6 +447,7 @@ class ImmutableRunRecord:
     idle_alert_seconds: int = IDLE_ALERT_SECONDS
     created_at: str = ""
     schema_version: str = RUN_RECORD_SCHEMA_VERSION
+    stage_bucket_receipt: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not str(self.run_key or "").strip():
@@ -504,6 +505,8 @@ class ImmutableRunRecord:
             tar_sha = self.shim_tar_sha256.lower().removeprefix("sha256:")
             payload["shim_tar_sha256"] = tar_sha
             frozen_versions["shim_tar_sha256"] = tar_sha
+        if self.stage_bucket_receipt is not None:
+            payload["stage_bucket_receipt"] = dict(self.stage_bucket_receipt)
         payload["frozen_versions"] = frozen_versions
         return payload
 
@@ -514,6 +517,7 @@ class ImmutableRunRecord:
         try:
             raw_env_sha = data.get("env_tree_sha256")
             raw_shim_tar_sha = data.get("shim_tar_sha256")
+            raw_stage_receipt = data.get("stage_bucket_receipt")
             return cls(
                 schema_version=str(data.get("schema_version") or RUN_RECORD_SCHEMA_VERSION),
                 run_key=str(data["run_key"]),
@@ -532,6 +536,9 @@ class ImmutableRunRecord:
                 max_vm_wall_s=int(data.get("max_vm_wall_s", MAX_VM_WALL_S)),
                 idle_alert_seconds=int(data.get("idle_alert_seconds", IDLE_ALERT_SECONDS)),
                 created_at=str(data.get("created_at") or ""),
+                stage_bucket_receipt=(
+                    dict(raw_stage_receipt) if isinstance(raw_stage_receipt, Mapping) else None
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RunRecordCorruptError(f"run_json_invalid:{exc}") from exc

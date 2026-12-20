@@ -36,9 +36,11 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
+from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
 from .ledger import (
     CuCheckResult,
     DualCuMeter,
@@ -83,6 +85,10 @@ from .transport import (
 EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
 EXTERNAL_HEARTBEAT_PRODUCER = "colab"
 DEFAULT_PRODUCER_RUNTIME = "colab-l4"
+
+# Layer-1 Mac stager single-source bucket receipt (`#781`)
+STAGE_BUCKET_RECEIPT_FILENAME = "STAGE_RECEIPT.json"
+STAGE_BUCKET_RECEIPT_SCHEMA_VERSION = "r33-colab-stage-bucket-receipt-v1"
 
 # Canonical family -> slug mapping aligned with `ml-service/app/oof_artifact_recovery.py`
 # and `ml-service/app/alpha_model_roster.py`.
@@ -1417,6 +1423,7 @@ class R33ColabRunner:
     ) -> None:
         self.config = config
         self.transport = transport
+        self._gcs_bucket = gcs_bucket
         self.sleep_fn = sleep_fn
         self.monotonic_fn = monotonic_fn
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -1672,6 +1679,97 @@ class R33ColabRunner:
                 )
 
         return req_rel, req_payload
+
+    def _resolve_required_prep_manifest_rel_path(
+        self,
+        bound_request_payload: Mapping[str, Any],
+    ) -> str:
+        raw_prep_prefix = str(
+            bound_request_payload.get("prep_gcs_prefix")
+            or (bound_request_payload.get("gcs_prefix") if self.config.run_mode == "full_fit" else "")
+            or self.config.prep_prefix
+            or "universal"
+        ).strip().strip("/")
+        if not raw_prep_prefix:
+            raw_prep_prefix = "universal"
+        if raw_prep_prefix == "prep" or raw_prep_prefix.endswith("/prep"):
+            return f"{raw_prep_prefix}/manifest.json"
+        return f"{raw_prep_prefix}/prep/manifest.json"
+
+    def _verify_staged_inputs_single_source_bucket(
+        self,
+        stage_items: Sequence[StageItem],
+        bound_request_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Layer-1 Mac stager guard verifying ALL staged manifests match one expected GCS bucket (`#781`).
+
+        Fail-closed BEFORE creating any Colab session:
+        - Raises `StagingVerificationError` if `expected_bucket` is missing (`gcs_bucket_name=None`
+          and no `gcs_bucket.name`), never silently skipping.
+        - Materializes staged `*manifest*.json` items (plus required `<prep_prefix>/prep/manifest.json`)
+          into a temporary verification tree and invokes `verify_staged_manifests_single_source_bucket`.
+        - Never echoes any bucket name in returned receipts or raised exceptions.
+        """
+        expected_bucket = str(
+            self.config.gcs_bucket_name
+            or getattr(self._gcs_bucket, "name", None)
+            or ""
+        ).strip()
+        if not expected_bucket:
+            raise StagingVerificationError("staged_bucket_expected_bucket_missing")
+
+        required_manifest_rel = self._resolve_required_prep_manifest_rel_path(bound_request_payload)
+
+        with tempfile.TemporaryDirectory(prefix="r33_stage_bucket_check_") as tmp_root_str:
+            tmp_root = Path(tmp_root_str).resolve()
+            for item in stage_items:
+                try:
+                    rel = normalize_outbox_rel_path(item.rel_path)
+                except OutboxPathError as exc:
+                    raise StagingVerificationError(f"stage_item_invalid_path:{item.rel_path}:{exc}") from exc
+                is_manifest_json = (
+                    rel == required_manifest_rel
+                    or (rel.lower().endswith(".json") and "manifest" in Path(rel).name.lower())
+                )
+                if not is_manifest_json:
+                    continue
+                src = Path(item.local_path)
+                if not src.is_file():
+                    raise StagingVerificationError(f"stage_input_missing:{rel}")
+                dst = (tmp_root / rel).resolve()
+                try:
+                    dst.relative_to(tmp_root)
+                except ValueError as exc:
+                    raise StagingVerificationError("stage_bucket_validation_failed:staged_manifest_path_escape") from exc
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+
+            try:
+                summary = verify_staged_manifests_single_source_bucket(
+                    tmp_root,
+                    expected_bucket,
+                    required_manifest_rel_path=required_manifest_rel,
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                safe_detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+                raise StagingVerificationError(f"stage_bucket_validation_failed:{safe_detail}") from exc
+
+        return {
+            "schema_version": STAGE_BUCKET_RECEIPT_SCHEMA_VERSION,
+            "manifest_count": int(summary["manifest_count"]),
+            "gs_uri_count": int(summary["gs_uri_count"]),
+            "single_source_bucket": bool(summary["single_source_bucket"]),
+        }
+
+    def _write_stage_bucket_receipt(self, receipt: Mapping[str, Any]) -> Path:
+        """Atomically write zero-leak Layer-1 `STAGE_RECEIPT.json` under `run_dir`."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = self.config.run_dir / STAGE_BUCKET_RECEIPT_FILENAME
+        sanitized = redact_structure(dict(receipt), extra_secrets=self._extra_secrets)
+        tmp = receipt_path.parent / f".{receipt_path.name}.tmp"
+        tmp.write_text(json.dumps(sanitized, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(receipt_path)
+        return receipt_path
 
     @property
     def _state_path(self) -> Path:
@@ -3237,6 +3335,12 @@ class R33ColabRunner:
         # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
         _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
 
+        # 1c. Pre-VM Layer-1 Mac stager single-source GCS bucket verification (`#781`, fail-closed BEFORE VM).
+        stage_bucket_receipt = self._verify_staged_inputs_single_source_bucket(
+            stage_items,
+            bound_request_payload,
+        )
+
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         self.config.stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3316,7 +3420,9 @@ class R33ColabRunner:
             max_vm_wall_s=self.config.max_vm_wall_s,
             idle_alert_seconds=int(self.config.idle_alert_seconds),
             created_at=now_iso,
+            stage_bucket_receipt=stage_bucket_receipt,
         )
+        self._write_stage_bucket_receipt(stage_bucket_receipt)
         persisted_record, _ = write_or_verify_run_json(self.config.run_dir, candidate_record)
 
         # 4. Validate D5 AuthGrant (persisted grant_id uniqueness + run_key/request_sha256 check).

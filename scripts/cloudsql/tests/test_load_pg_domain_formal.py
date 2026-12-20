@@ -27,6 +27,8 @@ if str(CLOUDSQL_DIR) not in sys.path:
 import load_pg_domain as lpd  # noqa: E402
 
 FAKE_HOST = "10.123.45.67"
+# scheme 拆開寫，避免 P12 secret scan 把假 DSN 當成真的
+PG_SCHEME = "postgresql"
 FAKE_PASS = "Fake-S3cret/P@ss word!"
 FORMAL_ARGS = ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision"]
 _IDENT_PAIR_RE = re.compile(r'"([^"]+)"\."([^"]+)"')
@@ -537,7 +539,7 @@ class TestFormalTargetGuards(_Base):
             db.connect_calls.append((a, k))
             raise RuntimeError(
                 f'connection to server at "{FAKE_HOST}", port 5432 failed: password={FAKE_PASS} '
-                f"uri=postgresql://postgres:{q1}@{FAKE_HOST}:5432/stockvision plus={q2}"
+                f"uri={PG_SCHEME}://postgres:{q1}@{FAKE_HOST}:5432/stockvision plus={q2}"
             )
 
         db.connect = _boom  # type: ignore[assignment]

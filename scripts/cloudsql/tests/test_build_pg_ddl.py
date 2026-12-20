@@ -448,8 +448,8 @@ class TestBuildPgDdl(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("CLOUDSQL_TEST_PG_DSN", err.getvalue())
 
-    def test_learning_repo_schema_emits_l4_opb_arm_replay_v2_signal_date_desc_index(self) -> None:
-        """Board #782: idx_l4_opb_arm_replay_v2_signal_date(signal_date DESC, context_identity) syncs to PG DDL."""
+    def test_learning_repo_schema_emits_l4_opb_arm_replay_v2_signal_date_index(self) -> None:
+        """Board #782: idx_l4_opb_arm_replay_v2_signal_date(signal_date, context_identity) syncs to PG DDL."""
         import sqlite3
 
         repo_root = Path(__file__).resolve().parents[3]
@@ -467,13 +467,13 @@ class TestBuildPgDdl(unittest.TestCase):
         self.assertEqual(len(matching), 1)
         self.assertEqual(matching[0]["table"], "l4_opb_arm_replay_v2")
         self.assertFalse(matching[0]["unique"])
-        self.assertEqual(matching[0]["cols"], ["signal_date DESC", "context_identity"])
+        self.assertEqual(matching[0]["cols"], ["signal_date", "context_identity"])
         self.assertIsNone(matching[0]["where"])
 
         bundle = bpd.build_domain_ddl_bundle(logical)
         self.assertIn(
             'CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v2_signal_date" '
-            'ON "learning"."l4_opb_arm_replay_v2" ("signal_date" DESC, "context_identity");',
+            'ON "learning"."l4_opb_arm_replay_v2" ("signal_date", "context_identity");',
             bundle["20_indexes.sql"],
         )
 

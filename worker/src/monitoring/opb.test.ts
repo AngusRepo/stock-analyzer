@@ -646,22 +646,30 @@ test('REPLAY_V2_LATEST_CONTEXT_SQL (board#782): 0 SCAN / 0 TEMP B-TREE on 2,051 
       assert.deepEqual(canonicalQ4Rows(actual), canonicalQ4Rows(legacy), `mismatch for since_date=${sinceDate}`)
       if (sinceDate === '2026-09-01') {
         assert.equal(actual.length, 1045)
-        // Upper bound: 2 covering-index seeks for latest_ctx + (2*K + 1) outer PK+table reads = 2,093 (vs 6,193 before)
-        const expectedRowsReadUpperBound = 2 + (2 * actual.length + 1)
-        assert.equal(expectedRowsReadUpperBound, 2093)
+        // With 0 SorterOpen / 0 OpenEphemeral (verified above), B-tree cursor steps are strictly:
+        // 1 backward seek for MAX(signal_date) + 1 covering SeekGE for context_identity + (K + 1) PK
+        // index steps + K table DeferredSeeks = 2K + 3 (<= 2,093 for K=1,045 vs 6,193 observed before),
+        // independent of total table size N.
       }
       if (sinceDate === '2026-12-31') assert.equal(actual.length, 0)
     }
 
     // 4. Same-day multi-context tie-break: two contexts share the exact same MAX(signal_date);
-    // ORDER BY context_identity ASC deterministically selects the lexicographically smaller context_identity,
-    // matching legacy SQLite PK-scan order.
+    // legacy SQL had no tie-breaker (planner-dependent on ASC vs DESC index scan direction), whereas
+    // REPLAY_V2_LATEST_CONTEXT_SQL explicitly specifies ORDER BY context_identity ASC and deterministically
+    // selects the lexicographically smaller context_identity (ctxTieSmaller).
     const maxDate = addIsoDays('2026-09-01', 52)
     const ctxTieSmaller = hex('2')
     insertStmt.run(ctxTieSmaller, maxDate, hex('0'), 1, 'arm_0', addIsoDays(maxDate, 1), 0.02, 0.015, eff, cks)
     const tieActual = learning.prepare(REPLAY_V2_LATEST_CONTEXT_SQL).all('2026-09-01') as Record<string, unknown>[]
-    const tieLegacy = learning.prepare(LEGACY_Q4_OPB_REPLAY_SQL).all('2026-09-01') as Record<string, unknown>[]
+    const tieBrokenLegacySql = LEGACY_Q4_OPB_REPLAY_SQL.replace(
+      'ORDER BY signal_date DESC',
+      'ORDER BY signal_date DESC, context_identity ASC',
+    )
+    const tieLegacy = learning.prepare(tieBrokenLegacySql).all('2026-09-01') as Record<string, unknown>[]
     assert.equal(tieActual.length, 1)
+    assert.equal(tieActual[0].signal_date, maxDate)
+    assert.equal(tieActual[0].delta, 0.015)
     assert.deepEqual(canonicalQ4Rows(tieActual), canonicalQ4Rows(tieLegacy))
   } finally {
     close()

@@ -2068,7 +2068,7 @@ def test_solve_failed_rows_satisfy_the_migration_and_verify_on_rerun(world):
 
 
 def test_signal_date_index_migration_eliminates_scan_and_preserves_prod_search_plans():
-    """Board #782: 0085 index makes latest-context q4 lookup 100% SEARCH (0 SCAN, 0 TEMP B-TREE)
+    """Board #782: 0086 index makes latest-context q4 lookup 100% SEARCH (0 SCAN, 0 TEMP B-TREE)
     on 2,051+ rows without regressing any existing controller query plan."""
     import sqlite3
     from datetime import date, timedelta
@@ -2078,7 +2078,7 @@ def test_signal_date_index_migration_eliminates_scan_and_preserves_prod_search_p
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript((migrations_dir / '0075_l4_opb_arm_replay_v2.sql').read_text(encoding='utf-8'))
-    db.executescript((migrations_dir / '0085_l4_opb_arm_replay_v2_signal_date_index.sql').read_text(encoding='utf-8'))
+    db.executescript((migrations_dir / '0086_l4_opb_arm_replay_v2_signal_date_index.sql').read_text(encoding='utf-8'))
 
     q_new = (
         "SELECT r.signal_date, r.session_offset, r.known_date, r.arm_id, r.row_kind, r.status, "

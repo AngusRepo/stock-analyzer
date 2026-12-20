@@ -438,15 +438,15 @@ def test_mac_stager_fails_closed_when_zero_manifests_or_required_manifest_missin
 def test_run_job_module_cli_help_emits_zero_runtime_warning() -> None:
     """Should-2: `python -m scripts.r33_colab.shim.run_job --help` emits 0 RuntimeWarning on stderr."""
     proc = subprocess.run(
-        [sys.executable, "-m", "scripts.r33_colab.shim.run_job", "--help"],
+        [sys.executable, "-W", "error::RuntimeWarning", "-m", "scripts.r33_colab.shim.run_job", "--help"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0
+    assert proc.returncode == 0, proc.stderr
     assert "RuntimeWarning" not in proc.stderr
-    assert proc.stderr.strip() == ""
+    assert "found in sys.modules" not in proc.stderr
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,527 @@
+{
+  "schema_version": "stockvision-cloudsql-s1-0-verification-evidence-v1",
+  "spec_ref": "output/cloudsql-s1-stage1-20261219/SPEC.md",
+  "card_ref": "AngusRepo/stockvision-board#784",
+  "verifications": {
+    "modal_runtime_learning_writes": {
+      "writes_learning_at_runtime": false,
+      "ml_service_direct_sql_dml_hits": [],
+      "services_imports_checked_count": 78,
+      "services_imports_with_d1_write": [],
+      "controller_finlab_d1_proxy_allows_learning": false,
+      "evidence": [
+        "ml-service/modal_app.py:150 (add_local_dir mounts ml-controller/services; static AST check confirms 0 imported symbols invoke D1 writes)",
+        "ml-service/app/paired_nav_atomic_inference.py:14 -> ml-controller/services/paired_nav_journal.py:76-84 (imports only pure sha256 helper `digest`, never D1 writers)",
+        "ml-service/app/d1_client.py:53-124 (read-only query_database/query/query_domain/query_one)",
+        "ml-service/app/serving_resolver.py:1131-1144,1196,1206 (sole learning D1 caller in ml-service; SELECT-only)",
+        "ml-controller/routers/finlab.py:32-103 (D1_PROXY_DOMAIN_TABLE_WHITELIST allows only core/market/ops; learning is excluded)"
+      ]
+    },
+    "native_paper_host_learning_writes": {
+      "writes_learning_d1": false,
+      "conclusion": "Sealed native paper host never writes to production learning D1; all SQL executes inside PrivatePaperStore sqlite3.connect(':memory:') with source-table writes raising native_paper_source_write_forbidden.",
+      "evidence": [
+        "worker/src/node-runner/nativePaperJobMain.ts:9-10,21-25 (stdin/stdout JSON bridge only; no REST adapter or credentials)",
+        "worker/src/node-runner/sealedPaperBindings.ts:14,56-65,113-118,158 (synthetic D1Database bridge shims; exec forbidden; production_effect: false)",
+        "ml-controller/services/native_paper_sandbox.py:61,107-148,388-391,420 (sqlite3.connect(':memory:'), clean_env strips all CF/GCP secrets, raises native_paper_source_write_forbidden on source table writes)"
+      ]
+    },
+    "atomic_population_read_only": {
+      "is_read_only_on_learning": true,
+      "binds_learning_db": false,
+      "escalation_to_sa_required": false,
+      "conclusion": "Verified strictly read-only on learning: atomicPopulationJobMain.ts does NOT bind LEARNING_DB at all, binds only CF_D1_OPS_DB_ID wrapped in a SELECT-only guard throwing atomic_population_read_only on any non-SELECT SQL, and sets MULTI_D1_ACTIVE_DOMAINS='ops' / MULTI_D1_STRICT='true'. No edit to ml-controller/services/ needed.",
+      "evidence": [
+        "worker/src/node-runner/atomicPopulationJobMain.ts:1,14-22 (binds only read-only OPS_DB with /^\\s*SELECT\\b/i guard throwing atomic_population_read_only; LEARNING_DB absent)",
+        "worker/src/lib/atomicStrategySource.ts:156,188,214-262 (reads ops pipeline_runs/run_artifacts and R2 artifacts only; production_effect: false)",
+        "ml-controller/services/atomic_population_runtime.py:1,11-49 (read-only subprocess wrapper returning JSON stdout)"
+      ]
+    },
+    "runtime_ddl_in_pg_ddl": {
+      "all_present_in_pg_ddl": true,
+      "total_runtime_ddl_statements": 43,
+      "worker_runtime_ddl_statements": 42,
+      "worker_create_objects": 36,
+      "worker_alter_columns": 6,
+      "missing_from_pg": [],
+      "objects": [
+        {
+          "file": "tools/active12_promotion_local_closure.py",
+          "line": 136,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_spec_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 517,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "entry_model_replay_reports",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 533,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_entry_model_replay_reports_date",
+          "on_table": "entry_model_replay_reports",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 537,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_entry_model_replay_reports_gate",
+          "on_table": "entry_model_replay_reports",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 104,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 120,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_evidence",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 131,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_events",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 86,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "s12_tw_calibration_runs",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 96,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "s12_tw_calibration_artifacts",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 116,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_s12_tw_calibration_active",
+          "on_table": "s12_tw_calibration_artifacts",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 529,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_spec_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 551,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_status",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 553,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_bucket",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 555,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_family",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 557,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_decision_log",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 582,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_decision_log_date",
+          "on_table": "strategy_decision_log",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 584,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_learning_daily_stats",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 603,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_strategy_date",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 605,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_date",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 607,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_decision_contract",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 609,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_reward_contract",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 611,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_learning_head",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 629,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_reward_ledger",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 651,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_strategy",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 653,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_status",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 655,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_policy_state",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 664,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_adaptive_policy_history_v2",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 677,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_adaptive_policy_history_v2_pit",
+          "on_table": "strategy_adaptive_policy_history_v2",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 679,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_evidence_rebuild_runs_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 700,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_evidence_rebuild_v5_status",
+          "on_table": "strategy_evidence_rebuild_runs_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 702,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_evidence_rebuild_v5_producer",
+          "on_table": "strategy_evidence_rebuild_runs_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 704,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_replacement_cutover_guards_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 712,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_replacement_cutover_guards_v5_run",
+          "on_table": "strategy_replacement_cutover_guards_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 714,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_replacement_decisions_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 971,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_refresh",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 974,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_reward_ledger.refresh_run_id",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 975,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.family_id",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 976,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.variant_id",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 977,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.owner_type",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 978,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.promotion_status",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 979,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.candidate_policy_json",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+          "line": 11,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_production_policy_history_v1",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+          "line": 27,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_production_policy_history_v1_cutoff",
+          "on_table": "strategy_production_policy_history_v1",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        }
+      ]
+    },
+    "node_runner_ops_d1_env": {
+      "has_ops_d1_env_in_deploy_and_node": true,
+      "env_var_name": "CF_D1_OPS_DB_ID",
+      "conclusion": "CF_D1_OPS_DB_ID is already defined and injected into RUNTIME_ENV_VARS, REQUIRED_ENV_VARS, and VERIFY_JOB_ENV_FILE for all Cloud Run Jobs (including screener-v2, s12-structure-batch, and jobs invoking atomic_population_runtime), and all 3 node-runner TS entrypoints already bind OPS_DB via RestD1Database.fromEnv('CF_D1_OPS_DB_ID'). Ready for S1-2 write-ahead markers.",
+      "evidence": [
+        "deploy_ml_controller.sh:58,124,209 (CF_D1_OPS_DB_ID in RUNTIME_ENV_VARS and REQUIRED_ENV_VARS)",
+        "deploy_ml_controller.sh:531-602,1365 (build_verify_job_env_file merges pipeline-v2 and service envs into VERIFY_JOB_ENV_FILE)",
+        "deploy_ml_controller.sh:713,733,764,780,1406,1407 (sync_screener_job and sync_s12_structure_job pass --env-vars-file)",
+        "ml-controller/screener_job_main.py:155 (env = os.environ.copy())",
+        "ml-controller/s12_structure_job_main.py:48 (env=os.environ.copy())",
+        "ml-controller/services/atomic_population_runtime.py:34 (env={**os.environ, ...})",
+        "worker/src/node-runner/screenerJobMain.ts:50 (OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))",
+        "worker/src/node-runner/s12StructureBatchJobMain.ts:44 (OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))",
+        "worker/src/node-runner/atomicPopulationJobMain.ts:14 (RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))"
+      ]
+    },
+    "controller_kv_write_client": {
+      "has_existing_kv_write_client": false,
+      "existing_client_path": "ml-controller/services/kv_client.py",
+      "existing_client_mode": "read_only",
+      "kv_env_vars_deployed": [
+        "CF_API_TOKEN",
+        "CF_ACCOUNT_ID",
+        "CF_KV_NAMESPACE_ID"
+      ],
+      "conclusion": "No existing KV write client in ml-controller: services/kv_client.py is strictly read-only (HTTP GET only: _get_remote, get, get_json). Per SPEC §3.6, controller/parent outbox write failures fall back to counter + error-log alerting (or S1-4 may add a dedicated PUT helper under ml-controller/pg_mirror/ without modifying services/).",
+      "evidence": [
+        "ml-controller/services/kv_client.py:2,46-101 (explicitly read-only; implements only GET via _get_remote/get/get_json; zero PUT/DELETE methods)",
+        "deploy_ml_controller.sh:87,121,155,238 (CF_KV_NAMESPACE_ID and CF_ACCOUNT_ID are already deployed to Cloud Run runtime env)"
+      ]
+    },
+    "multi_row_idless_inserts_s10_5": {
+      "rowid_alias_tables": {
+        "active8_ensemble_pointer_v1": "singleton_id",
+        "config_lifecycle_events": "id",
+        "config_lifecycle_state": "id",
+        "model_accuracy": "id",
+        "model_health_daily": "id",
+        "model_lifecycle_events": "id",
+        "model_lifecycle_state": "id",
+        "parameter_candidate_events": "id",
+        "parameter_candidate_evidence": "id",
+        "predictions": "id",
+        "s12_exit_policy_head_v1": "singleton_id",
+        "s12_replay_cold_identities_v1": "id",
+        "s12_replay_trade_outcomes": "id",
+        "s12_structure_snapshots": "id",
+        "state_space_shadow_results": "id",
+        "stock_memories": "id",
+        "strategy_evidence_owner_calibration_head_v1": "singleton_id",
+        "strategy_replacement_authority_v1": "singleton_id",
+        "strategy_route_calibration_head_v1": "singleton_id",
+        "trade_performance": "id"
+      },
+      "rowid_alias_multi_row_idless_sites": [],
+      "non_rowid_alias_multi_row_sites_count": 34,
+      "non_rowid_alias_multi_row_tables": [
+        "allocator_ev_daily_lifecycle",
+        "allocator_ev_feature_snapshot_staging",
+        "allocator_ev_feature_snapshots",
+        "canonical_selection_outcomes_v1",
+        "ga_optimizer_shadow_candidates_v1",
+        "learning_retention_releases_v1",
+        "meta_reward_ledger",
+        "meta_shadow_cold_stats_v1",
+        "paired_nav_assessment_reservations_v1",
+        "paired_nav_daily_journal_v1",
+        "paired_nav_nominations_v1",
+        "price_horizon_label_rejections_v1",
+        "price_horizon_label_rejections_v2",
+        "price_horizon_labels_v1",
+        "price_horizon_labels_v2",
+        "s12_replay_cold_identities_v1",
+        "s12_replay_cold_rewards_v1",
+        "selection_evidence_staging_runs_v1",
+        "selection_reference_snapshots_v1",
+        "strategy_evidence_metric_snapshot_rows_v2",
+        "strategy_evidence_metrics_v1",
+        "strategy_label_matrix_runs_v4",
+        "strategy_label_matrix_staging_v4",
+        "strategy_label_matrix_v4",
+        "strategy_learning_daily_stats",
+        "strategy_replacement_cutover_guards_v5",
+        "strategy_route_calibration_head_v1",
+        "strategy_route_versioned_evidence_v1",
+        "strategy_spec_registry"
+      ],
+      "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code; all id-omitting INSERTs into rowid_alias tables are single-row VALUES (...), and INSERT...SELECT into rowid_alias tables explicitly supply the PK column. Contiguous rowid derivation in S1-1 is not required."
+    }
+  }
+}

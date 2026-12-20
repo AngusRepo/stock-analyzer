@@ -53,9 +53,13 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
 - **Generated artifacts** (prod captures, logical schemas, diffs, DDL bundles, JSONL exports, type reports, rewrite plans) MUST be written to FireCuda:
   `/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/`
   and MUST **NOT** be committed to git.
-- **Only two JSON config/contract files are committed under `scripts/cloudsql/`**:
+- **Committed JSON config/contract/inventory files under `scripts/cloudsql/`**:
   1. `scripts/cloudsql/s1_exclusions.json` (S0-1)
   2. `scripts/cloudsql/trigger_error_contract.json` (S0-3)
+  3. `scripts/cloudsql/learning_writer_inventory.json` (S1-0 writer ratchet inventory & per-process table lists)
+  4. `scripts/cloudsql/learning_pg_migration_manifest.json` (S1-0 Q4 learning D1→PG migration baseline manifest)
+  5. `scripts/cloudsql/s1_0_verification_evidence.json` (S1-0 path:line verification evidence)
+  6. `scripts/cloudsql/catchup_keyrange_overrides.json` (S1-0 draft bounded catch-up windows for `full` tables)
 - **Public Repo Hygiene (E1)**: NEVER commit real GCS bucket names, GCP project IDs/numbers, IP addresses, Cloudflare account IDs, D1 UUIDs, or live connection strings.
 
 ---

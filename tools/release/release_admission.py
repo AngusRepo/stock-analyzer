@@ -408,8 +408,10 @@ def source_only_normalized(before: dict, after: dict) -> dict:
         normalized[name] = before[name]
     normalized['native_execution_policy']['execution_owner_version'] = before['native_execution_policy']['execution_owner_version']
     # PAPER-EXEC-FILL-GAP: reviewed Worker variable retirements (the Worker may already be deployed).
-    from services.strategy_nav_runtime_approval import restore_retired_variables, retired_variables
+    from services.strategy_nav_runtime_approval import (restore_retired_frozen_kv, restore_retired_variables,
+                                                        retired_frozen_kv, retired_variables)
     restore_retired_variables(normalized, retired_variables(before, normalized))
+    restore_retired_frozen_kv(normalized, retired_frozen_kv(before, normalized))
     return normalized
 
 
@@ -515,13 +517,23 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
     before = runtime_configuration_identity(prior['configuration'])
     # A retired Worker variable leaves the grant even while the Worker still sets it, so the grant
     # pins the post-deploy configuration.
-    from services.strategy_nav_runtime_approval import RETIRED_EXECUTION_VARIABLES, restore_retired_variables, retired_variables
+    from services.strategy_nav_runtime_approval import (RETIRED_EXECUTION_VARIABLES, RETIRED_FROZEN_KV,
+                                                        restore_retired_frozen_kv, restore_retired_variables,
+                                                        retired_frozen_kv, retired_variables)
     variables = current['native_execution_policy']['variables']
     for name, value in RETIRED_EXECUTION_VARIABLES.items():
         if before['native_execution_policy']['variables'].get(name) == value and variables.get(name) == value:
             del variables[name]
+    # Same for a frozen KV key the release's Worker no longer reads: admission runs before the Worker
+    # deploy, so the live Worker context still carries it (train-20261220-ng pinned it and failed).
+    frozen = current['native_execution_policy'].get('frozen_kv') or {}
+    prior_frozen = before['native_execution_policy'].get('frozen_kv') or {}
+    for frozen_key, value in RETIRED_FROZEN_KV.items():
+        if prior_frozen.get(frozen_key, ...) == value and frozen.get(frozen_key, ...) == value:
+            del frozen[frozen_key]
     after = runtime_configuration_identity(current)
     retired = retired_variables(before, after)
+    retired_kv = retired_frozen_kv(before, after)
     if after['native_execution_policy']['execution_owner_version'] != owner:
         raise RuntimeError('new_native_owner_is_not_raw_exact_source_owner')
     source_delta = {name: changed(before[name], after[name]) for name in
@@ -531,6 +543,7 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
         normalized[name] = before[name]
     normalized['native_execution_policy']['execution_owner_version'] = before['native_execution_policy']['execution_owner_version']
     restore_retired_variables(normalized, retired)  # PAPER-EXEC-FILL-GAP: only the declared retirements
+    restore_retired_frozen_kv(normalized, retired_kv)
     if digest(normalized) != digest(before):
         raise RuntimeError('source_only_release_has_economic_or_policy_drift')
     manifest = dict(schema_version='strategy-nav-source-release-v1', scope='paper', source_equivalence=False,
@@ -540,6 +553,8 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
         approved_sources={k: current[k] for k in source_delta}, execution_owner_version=owner, review=review)
     if retired:  # PAPER-EXEC-FILL-GAP: validate_source_release accepts exactly this declaration
         manifest['retired_execution_variables'] = retired
+    if retired_kv:
+        manifest['retired_frozen_kv'] = retired_kv
     services = source / 'ml-controller/services'
     originals = {name: (services / name).read_bytes() for name in MANIFESTS}
     behavior = json.loads(originals[MANIFESTS[0]])

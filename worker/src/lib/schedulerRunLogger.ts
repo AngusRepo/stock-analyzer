@@ -78,6 +78,8 @@ const TASK_NAMES: Record<string, string> = {
   'verify-v2': 'Verify (V2 LangGraph)',
   'twse-holiday-sync': 'TWSE Holiday Sync',
   'mops-openapi-archive': 'MOPS OpenAPI Daily Archive',
+  'pg-mirror-catchup': 'PG Mirror Outbox Catch-up',
+  'pg-mirror-parity': 'PG Mirror Parity Check',
   'audit-json-retention': 'Audit JSON Retention',
   'retention-archive-only': 'Retention Archive Only',
   'retention-hot-window-drain': 'Retention Hot Window Drain Preflight',

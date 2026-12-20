@@ -54,6 +54,8 @@ const SYNC_REQUIRED_TASKS = new Set([
   'weekly-backtest',
   'corporate-history-weekly',
   'mops-openapi-archive',
+  'pg-mirror-catchup',
+  'pg-mirror-parity',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
   'model-ic-full-check',

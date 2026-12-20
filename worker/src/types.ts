@@ -43,6 +43,8 @@ export type Bindings = {
   /** '1' sends monthly OOF to the R33 seven-model candidate-only lifecycle. */
   R33_MONTHLY_PROFILE?: string
   ML_CONTROLLER_SECRET?: string
+  // Dedicated HMAC-SHA256 signing key for Cloud SQL Stage 1 pg-mirror endpoints & outbox MAC (SPEC §3.4/§3.6/§3.9).
+  PG_MIRROR_HMAC_KEY?: string
   // Dedicated private broker execution gateway. Secrets must be configured as
   // Cloudflare secrets, never plaintext wrangler vars.
   EXECUTION_GATEWAY_URL?: string

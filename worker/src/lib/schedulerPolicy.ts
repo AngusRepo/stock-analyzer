@@ -99,6 +99,8 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
 
   'twse-holiday-sync': { kind: 'maintenance', holidayGated: false, description: 'daily bounded TWSE holiday KV sync' },
   'mops-openapi-archive': { kind: 'maintenance', holidayGated: false, description: 'daily TW 00:40 write-once GCS archive of TWSE/TPEx MOPS OpenAPI material information and trading-day mopsfin dividend CSVs' },
+  'pg-mirror-catchup': { kind: 'maintenance', holidayGated: false, description: 'every-15m Cloud SQL Stage 1 learning outbox catch-up, KV lost-marker drain, and retention purge' },
+  'pg-mirror-parity': { kind: 'maintenance', holidayGated: false, description: 'daily 05:00 TW and Saturday weekly Cloud SQL Stage 1 learning parity verification' },
   'audit-json-retention': { kind: 'maintenance', holidayGated: false, description: 'archive old D1 audit JSON blobs to R2 and scrub D1 pointers' },
   'retention-archive-only': { kind: 'maintenance', holidayGated: false, description: 'bounded checksum-verified archive-only retention; deleted_rows is always zero' },
   'retention-hot-window-drain': { kind: 'maintenance', holidayGated: false, description: 'daily dry-run of archive/checksum/exact-key bounded D1 hot-window drain' },

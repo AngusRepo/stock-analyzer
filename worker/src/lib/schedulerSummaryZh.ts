@@ -1050,6 +1050,7 @@ const TASK_ZH: Record<string, string> = {
   'audit-json-retention': '稽核 JSON 清理', 'artifact-reconcile': 'Artifact 對帳', 's12-replay-lifecycle': 'S12 重播生命週期',
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
   'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
+  'pg-mirror-catchup': 'Cloud SQL 鏡像補追', 'pg-mirror-parity': 'Cloud SQL 鏡像對帳',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
@@ -2073,6 +2074,32 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     const tpex = p.map.get('tpex')
     if (twse || tpex) {
       return `官方重訊存檔完成（上市 ${twse ?? '-'}、上櫃 ${tpex ?? '-'}）`
+    }
+    return undefined
+  },
+
+  'pg-mirror-catchup': (p) => {
+    const raw = p.raw
+    if (/^failed: pg-mirror-catchup\b/.test(raw)) {
+      return 'Cloud SQL 鏡像補追失敗（原因見明細）'
+    }
+    const replayed = p.map.get('replayed')
+    const pending = p.map.get('pending_remaining')
+    if (replayed !== undefined || pending !== undefined) {
+      return `Cloud SQL 鏡像補追完成（重放 ${replayed ?? '0'} 筆、待處理 ${pending ?? '0'} 筆）`
+    }
+    return undefined
+  },
+
+  'pg-mirror-parity': (p) => {
+    const raw = p.raw
+    if (/^failed: pg-mirror-parity\b/.test(raw)) {
+      return 'Cloud SQL 鏡像對帳失敗（原因見明細）'
+    }
+    const mode = p.map.get('mode') === 'weekly' ? '每週' : '每日'
+    const diff = p.map.get('diff_count')
+    if (diff !== undefined) {
+      return `Cloud SQL ${mode}鏡像對帳完成（差異 ${diff} 筆）`
     }
     return undefined
   },

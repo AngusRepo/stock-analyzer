@@ -79,6 +79,16 @@ LONG_JOB_MAX_DURATION_SEC: dict[str, tuple[int, str]] = {
     "evening-chain": (3600, "evening pipeline Cloud Run / Queue chain conservative 60m ceiling"),
 }
 
+# Explicit SPEC §5 C3b fail-safe maintenance-tolerant jobs:
+# pg-mirror-catchup runs every 15m and intentionally remains enabled through Sat 11:00-13:00 TW;
+# any Cloud SQL maintenance error keeps pending items safely in ops D1 outbox for the next tick.
+FAILSAFE_MAINT_TOLERANT_JOBS: dict[str, str] = {
+    "pg-mirror-catchup": (
+        "SPEC §5 C3b: catch-up runs every 15m; Saturday 11:00–13:00 TW maintenance failures "
+        "safely remain in ops outbox and replay after maintenance"
+    ),
+}
+
 MONTHLY_RE = re.compile(
     r"^\s*(first|second|third|fourth|last)\s+"
     r"(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\s+"
@@ -251,6 +261,7 @@ def scan_scheduler_jobs(
     jobs = scheduler_data.get("jobs") or []
     uncovered: list[CollisionFinding] = []
     covered_by_deny: list[CollisionFinding] = []
+    tolerated_failsafe: list[CollisionFinding] = []
     paused_skipped: list[str] = []
     paused_collision_warnings: list[CollisionFinding] = []
 
@@ -280,6 +291,7 @@ def scan_scheduler_jobs(
                 # Monthly first Saturday/Sunday jobs are protected when deny_first_weekend is enabled
                 is_first_wknd = (ordinal == "first") and (tw_dow in (6, 0))
                 is_covered = bool(deny_first_weekend and is_first_wknd)
+                failsafe_reason = FAILSAFE_MAINT_TOLERANT_JOBS.get(job_id)
                 end_day_offset, end_min_day = divmod(start_min + dur_min, 1440)
                 end_day_label = IDX_TO_DAY_NAME[(tw_dow + end_day_offset) % 7]
                 finding = CollisionFinding(
@@ -299,11 +311,15 @@ def scan_scheduler_jobs(
                         "PAUSED job would overlap maintenance window if re-enabled"
                         if is_paused_only
                         else (
-                            "Covered by monthly first Sat–Sun Cloud SQL deny maintenance period"
-                            if is_covered
+                            failsafe_reason
+                            if failsafe_reason
                             else (
-                                f"Overlaps maintenance window {IDX_TO_DAY_NAME[maint_dow]} "
-                                f"{_fmt_hhmm(win_start % 1440)}–{_fmt_hhmm(win_end % 1440)} TW"
+                                "Covered by monthly first Sat–Sun Cloud SQL deny maintenance period"
+                                if is_covered
+                                else (
+                                    f"Overlaps maintenance window {IDX_TO_DAY_NAME[maint_dow]} "
+                                    f"{_fmt_hhmm(win_start % 1440)}–{_fmt_hhmm(win_end % 1440)} TW"
+                                )
                             )
                         )
                     ),
@@ -311,8 +327,10 @@ def scan_scheduler_jobs(
                 if not seen_for_job:
                     seen_for_job = True
                     if is_paused_only:
-                        if not is_covered:
+                        if not is_covered and not failsafe_reason:
                             paused_collision_warnings.append(finding)
+                    elif failsafe_reason:
+                        tolerated_failsafe.append(finding)
                     elif is_covered:
                         covered_by_deny.append(finding)
                     else:
@@ -333,6 +351,8 @@ def scan_scheduler_jobs(
         "paused_jobs_skipped": paused_skipped,
         "paused_collision_warning_count": len(paused_collision_warnings),
         "paused_collision_warnings": [asdict(f) for f in paused_collision_warnings],
+        "tolerated_failsafe_overlap_count": len(tolerated_failsafe),
+        "tolerated_failsafe_overlaps": [asdict(f) for f in tolerated_failsafe],
         "uncovered_collision_count": len(uncovered),
         "covered_by_deny_period_count": len(covered_by_deny),
         "uncovered_collisions": [asdict(f) for f in uncovered],
@@ -376,12 +396,18 @@ def main(argv: list[str] | None = None) -> int:
             f"(gcloud SAT {mw['gcloud_hour_utc']:02d}:00 UTC) | "
             f"scanned={report['total_jobs_scanned']} paused_skipped={len(report['paused_jobs_skipped'])} "
             f"covered_by_deny={report['covered_by_deny_period_count']} "
+            f"tolerated_failsafe={report['tolerated_failsafe_overlap_count']} "
             f"uncovered_collisions={report['uncovered_collision_count']}"
         )
         for item in report["covered_by_deny_period"]:
             print(
                 f"  [DENY-COVERED] {item['job_id']}: {item['occurrence_day_tw']} {item['start_tw']}–{item['end_tw']} TW "
                 f"({item['duration_source']})"
+            )
+        for item in report["tolerated_failsafe_overlaps"]:
+            print(
+                f"  [FAILSAFE-TOLERATED] {item['job_id']}: {item['occurrence_day_tw']} {item['start_tw']}–{item['end_tw']} TW "
+                f"({item['duration_source']}) — {item['reason']}"
             )
         for item in report["paused_collision_warnings"]:
             print(

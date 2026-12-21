@@ -414,6 +414,13 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["FAKE_POLICY_JSON"] = str(policy_file)
     env["FAKE_GCLOUD_LOG"] = str(log_file)
+    env["NO_COLOR"] = "1"
+
+    import re
+
+    def _clean_pwsh_output(proc: subprocess.CompletedProcess[str]) -> str:
+        combined = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout + " " + proc.stderr)
+        return " ".join(combined.replace("|", " ").split())
 
     cond = minimal_contract["cloudsql_iam_bindings"]["condition"]
     members = [
@@ -434,7 +441,7 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
         text=True,
     )
     assert ok_res.returncode == 0, f"expected -Apply pass: stdout={ok_res.stdout}\nstderr={ok_res.stderr}"
-    assert "[iam-readback] verified Cloud SQL conditional bindings and zero forbidden_project_roles" in ok_res.stdout
+    assert "[iam-readback] verified Cloud SQL conditional bindings and zero forbidden_project_roles" in _clean_pwsh_output(ok_res)
     logged = log_file.read_text(encoding="utf-8")
     assert "projects add-iam-policy-binding test-proj-000 --member=serviceAccount:ctl@test-proj-000.iam.gserviceaccount.com --role=roles/cloudsql.client" in logged
     assert "projects add-iam-policy-binding test-proj-000 --member=serviceAccount:pipe@test-proj-000.iam.gserviceaccount.com --role=roles/cloudsql.instanceUser" in logged
@@ -454,8 +461,7 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
         text=True,
     )
     assert miss_res.returncode != 0
-    miss_text = " ".join((miss_res.stdout + " " + miss_res.stderr).replace("|", " ").split())
-    assert "missing conditional Cloud SQL binding" in miss_text
+    assert "missing conditional Cloud SQL binding" in _clean_pwsh_output(miss_res)
 
     # Fail closed if any SA holds a forbidden project role.
     forbidden_policy = {
@@ -471,5 +477,4 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
         text=True,
     )
     assert forb_res.returncode != 0
-    forb_text = " ".join((forb_res.stdout + " " + forb_res.stderr).replace("|", " ").split())
-    assert "forbidden_project_roles violation" in forb_text
+    assert "forbidden_project_roles violation" in _clean_pwsh_output(forb_res)

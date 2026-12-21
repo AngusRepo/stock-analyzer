@@ -1,12 +1,17 @@
 """Cloud SQL Stage 1 (S1-4, board#788 / #581): OutboxStore interface, ops D1
-implementation, in-memory test implementation, HMAC payload_mac verification,
-and 30/30/45-day retention purge.
+implementation, in-memory test implementation, and 30/30/45-day retention purge.
 
-SPEC references:
-  - SPEC §3.6 (outbox contract, payload_mac, capacity bounds, retention, OutboxStore)
-  - SECURITY_REVIEW §10-7 (HMAC authentication, poison retention, OutboxStore abstraction)
-  - SECURITY_REVIEW S-A (dedicated PG_MIRROR_HMAC_KEY with current/next key rotation)
-  - SECURITY_REVIEW S-F (never log SQL text, params, payload, DSN, or raw PG errors)
+SPEC & CR r2 alignments:
+  - F1: Default PG control-plane schema is `sv_mirror` (never `pg_mirror`).
+  - F2: `sv_mirror.applied_flush_v1.applied_at` is TEXT (`YYYY-MM-DD HH:MM:SS` UTC);
+    `purge_pg_applied_flushes` binds UTC TEXT strings matching S1-3 `apply.py`.
+  - F6: Python HMAC signing/verification has a SINGLE owner (`pg_mirror.mac` from S1-3).
+    `outbox.py` delegates directly to `pg_mirror.mac` when installed, and matches its exact
+    semantics (`bytes | str`, `.strip()`, `<=256` char flush_id without CR/LF/NUL).
+  - F9 / F10: `VALID_STATES` includes `dirty_recorded` and `quarantined_unknown_table`.
+  - Malformed outbox rows encountered during `list_pending` are returned as quarantined
+    records (never crashing an entire catch-up pass).
+  - SECURITY_REVIEW S-F: never log SQL text, bound parameters, payloads, DSNs, or keys.
 """
 from __future__ import annotations
 
@@ -14,15 +19,18 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 logger = logging.getLogger("pg_mirror.outbox")
 
 # ── SPEC §3.6 capacity & retention constants ──────────────────────────────────
+DEFAULT_MIRROR_SCHEMA = "sv_mirror"  # SA 12/21 ruling (F1): PG16 rejects `pg_*` schemas (42939)
+
 MAX_PART_BYTES = 512 * 1024                    # 512 KiB per part
 MAX_INVOCATION_PAYLOAD_BYTES = 8 * 1024 * 1024 # 8 MiB per invocation
 MAX_GLOBAL_PENDING_PAYLOAD_BYTES = 200 * 1024 * 1024  # 200 MiB global ops-db guard
@@ -32,22 +40,34 @@ OUTBOX_HEADER_RETENTION_DAYS = 30
 POISON_PARTS_MAX_RETENTION_DAYS = 30
 PG_APPLIED_FLUSH_RETENTION_DAYS = 45
 
+MAX_FLUSH_ID_LENGTH = 256
 PG_MIRROR_SIG_VERSION = "v1"
-PG_MIRROR_SIG_WINDOW_SECONDS = 300
 
 VALID_DOMAINS = frozenset({"learning"})
 VALID_KINDS = frozenset({"payload", "table_dirty", "key_dirty"})
-VALID_STATES = frozenset({"pending", "applied", "reconciled", "poison"})
-TERMINAL_STATES = frozenset({"applied", "reconciled", "poison"})
+VALID_STATES = frozenset({
+    "pending",
+    "applied",
+    "reconciled",
+    "poison",
+    "dirty_recorded",
+    "quarantined_unknown_table",
+})
+TERMINAL_STATES = frozenset({
+    "applied",
+    "reconciled",
+    "poison",
+    "dirty_recorded",
+    "quarantined_unknown_table",
+})
 
-_FLUSH_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_V1_HEX_RE = re.compile(r"^v1=([0-9a-f]{64})$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UTC_FMT = "%Y-%m-%d %H:%M:%S"
 
 
 def format_utc_ts(dt: datetime | None = None) -> str:
-    """Format a UTC datetime as 'YYYY-MM-DD HH:MM:SS' matching SPEC §3.6."""
+    """Format a UTC datetime as 'YYYY-MM-DD HH:MM:SS' matching S1-3 `apply.utc_now_text()`."""
     resolved = dt or datetime.now(timezone.utc)
     if resolved.tzinfo is None:
         resolved = resolved.replace(tzinfo=timezone.utc)
@@ -76,8 +96,19 @@ def parse_utc_ts(raw: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def is_valid_flush_id(flush_id: Any) -> bool:
+    """Flush ID rule aligned with S1-3 `pg_mirror.mac._validate_flush_id` (F6)."""
+    if not isinstance(flush_id, str):
+        return False
+    if not flush_id or len(flush_id) > MAX_FLUSH_ID_LENGTH:
+        return False
+    if any(ch in flush_id for ch in ("\n", "\r", "\x00")):
+        return False
+    return True
+
+
 def _validate_flush_id(flush_id: str) -> str:
-    if not isinstance(flush_id, str) or not _FLUSH_ID_RE.fullmatch(flush_id):
+    if not is_valid_flush_id(flush_id):
         raise ValueError("pg_mirror_invalid_flush_id")
     return flush_id
 
@@ -92,112 +123,110 @@ def _sanitize_tables(tables: Sequence[str]) -> list[str]:
     return sorted(clean)
 
 
-# ── Cross-language HMAC-SHA256 helpers (byte-exact with worker/src/lib/pgMirrorSign.ts) ─
-# When S1-3's `pg_mirror.mac` is merged, delegate if its canonical helpers are exported;
-# otherwise use the identical SPEC §3.4 / §3.6 canonical implementation here.
-def _hmac_sha256_hex(key: str, message: bytes) -> str:
-    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+# ── F6: Single-owner MAC delegation to S1-3 `pg_mirror.mac` ──────────────────
+def _import_s1_3_mac() -> Any | None:
+    try:
+        from pg_mirror import mac as pg_mac  # type: ignore[import-not-found]
+        return pg_mac
+    except ImportError:
+        return None
 
 
-def compute_payload_mac(key: str, flush_id: str, parts: Sequence[str]) -> str:
-    """Compute SPEC §3.6 / §10-7 outbox `payload_mac` (`v1=<hex>`).
-
-    Canonical message (UTF-8), byte-identical to `computePgMirrorPayloadMac` in TS:
-        "v1\\n" + flush_id + "\\n" + "".join(parts)
-    """
-    if not isinstance(key, str) or not key:
+def _normalize_key_bytes(key: bytes | str) -> bytes:
+    if isinstance(key, bytes):
+        raw = key.strip()
+    elif isinstance(key, str):
+        raw = key.strip().encode("utf-8")
+    else:
+        raise TypeError("HMAC key must be bytes or str")
+    if not raw:
         raise ValueError("pg_mirror_hmac_key_missing")
+    return raw
+
+
+def normalize_hmac_keys(keys: Sequence[bytes | str | None] | None) -> tuple[bytes, ...]:
+    """Normalize key sequence (`bytes` or `str`, stripped) matching S1-3 `mac.load_hmac_keys`."""
+    if keys is None:
+        pg_mac = _import_s1_3_mac()
+        if pg_mac is not None:
+            return tuple(pg_mac.load_hmac_keys())
+        out: list[bytes] = []
+        for var in ("PG_MIRROR_HMAC_KEY", "PG_MIRROR_HMAC_KEY_NEXT"):
+            val = (os.environ.get(var) or "").strip()
+            if val:
+                enc = val.encode("utf-8")
+                if enc not in out:
+                    out.append(enc)
+        return tuple(out)
+    normalized: list[bytes] = []
+    for k in keys:
+        if k is None:
+            continue
+        if isinstance(k, bytes):
+            raw = k.strip()
+        elif isinstance(k, str):
+            raw = k.strip().encode("utf-8")
+        else:
+            continue
+        if raw and raw not in normalized:
+            normalized.append(raw)
+    return tuple(normalized)
+
+
+def compute_outbox_payload_mac(key: bytes | str, flush_id: str, parts: Sequence[str]) -> str:
+    """Delegate outbox `payload_mac` computation to S1-3 `pg_mirror.mac.compute_payload_mac` (F6)."""
+    pg_mac = _import_s1_3_mac()
+    if pg_mac is not None:
+        return str(pg_mac.compute_payload_mac(key, flush_id, parts))
+    key_bytes = _normalize_key_bytes(key)
     _validate_flush_id(flush_id)
-    canonical = f"{PG_MIRROR_SIG_VERSION}\n{flush_id}\n{''.join(parts)}".encode("utf-8")
-    return f"{PG_MIRROR_SIG_VERSION}={_hmac_sha256_hex(key, canonical)}"
+    mac = hmac.new(key_bytes, digestmod=hashlib.sha256)
+    mac.update(f"{PG_MIRROR_SIG_VERSION}\n{flush_id}\n".encode("utf-8"))
+    for part in parts:
+        if not isinstance(part, str):
+            raise TypeError("Outbox payload part must be str")
+        mac.update(part.encode("utf-8"))
+    return f"{PG_MIRROR_SIG_VERSION}={mac.hexdigest()}"
 
 
-def verify_payload_mac(
-    keys: Sequence[str | None],
+def verify_outbox_payload_mac(
+    keys: Sequence[bytes | str | None] | None,
     flush_id: str,
     parts: Sequence[str],
     payload_mac: str | None,
 ) -> tuple[bool, str]:
-    """Fail-closed verification of outbox `payload_mac` with current/next key rotation."""
-    valid_keys = [k for k in keys if isinstance(k, str) and len(k) > 0]
-    if not valid_keys:
-        return False, "hmac_key_not_configured"
-    if not isinstance(flush_id, str) or not _FLUSH_ID_RE.fullmatch(flush_id):
+    """Delegate outbox `payload_mac` verification to S1-3 `pg_mirror.mac.verify_payload_mac` (F6).
+
+    Accepts both `bytes` (from S1-3 `mac.load_hmac_keys()`) and `str` keys, stripping
+    surrounding whitespace identically to S1-3 `mac.py`.
+    """
+    active_keys = normalize_hmac_keys(keys)
+    pg_mac = _import_s1_3_mac()
+    if pg_mac is not None:
+        return pg_mac.verify_payload_mac(
+            flush_id=flush_id,
+            parts=parts,
+            payload_mac=payload_mac or "",
+            keys=active_keys,
+        )
+    if not active_keys:
+        return False, "hmac_key_unconfigured"
+    if not is_valid_flush_id(flush_id):
         return False, "invalid_flush_id"
-    raw = (payload_mac or "").strip()
-    prefix = f"{PG_MIRROR_SIG_VERSION}="
-    if not raw.startswith(prefix):
-        return False, "invalid_mac_format"
-    provided_hex = raw[len(prefix):]
-    if not _HEX64_RE.fullmatch(provided_hex):
-        return False, "invalid_mac_hex"
-    canonical = f"{PG_MIRROR_SIG_VERSION}\n{flush_id}\n{''.join(parts)}".encode("utf-8")
-    for key in valid_keys:
-        expected_hex = _hmac_sha256_hex(key, canonical)
-        if hmac.compare_digest(provided_hex, expected_hex):
+    if not isinstance(payload_mac, str):
+        return False, "mac_mismatch"
+    try:
+        mac_ascii = payload_mac.strip().encode("ascii").decode("ascii")
+    except UnicodeEncodeError:
+        return False, "mac_mismatch"
+    if not _V1_HEX_RE.fullmatch(mac_ascii):
+        return False, "mac_mismatch"
+    provided = mac_ascii.encode("ascii")
+    for key_bytes in active_keys:
+        expected = compute_outbox_payload_mac(key_bytes, flush_id, parts).encode("ascii")
+        if hmac.compare_digest(provided, expected):
             return True, "ok"
     return False, "mac_mismatch"
-
-
-def sign_mirror_request(
-    key: str,
-    flush_id: str,
-    body: bytes | str,
-    ts: int,
-) -> str:
-    """Compute SPEC §3.4 / S-A HTTP `X-PG-Mirror-Sig` header value (`v1=<hex>`).
-
-    Canonical message (UTF-8), byte-identical to `signPgMirrorRequest` in TS:
-        "v1\\n" + str(ts) + "\\n" + flush_id + "\\n" + sha256(body).hexdigest()
-    """
-    if not isinstance(key, str) or not key:
-        raise ValueError("pg_mirror_hmac_key_missing")
-    _validate_flush_id(flush_id)
-    body_bytes = body.encode("utf-8") if isinstance(body, str) else bytes(body)
-    body_sha256 = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"{PG_MIRROR_SIG_VERSION}\n{int(ts)}\n{flush_id}\n{body_sha256}".encode("utf-8")
-    return f"{PG_MIRROR_SIG_VERSION}={_hmac_sha256_hex(key, canonical)}"
-
-
-def verify_mirror_request(
-    keys: Sequence[str | None],
-    header_value: str | None,
-    ts: int | str | None,
-    flush_id: str | None,
-    body: bytes | str,
-    *,
-    now_seconds: int | None = None,
-    window_seconds: int = PG_MIRROR_SIG_WINDOW_SECONDS,
-) -> tuple[bool, str]:
-    """Fail-closed verification of HTTP `X-PG-Mirror-Sig` with ±300s window & key rotation."""
-    valid_keys = [k for k in keys if isinstance(k, str) and len(k) > 0]
-    if not valid_keys:
-        return False, "hmac_key_not_configured"
-    raw_sig = (header_value or "").strip()
-    prefix = f"{PG_MIRROR_SIG_VERSION}="
-    if not raw_sig.startswith(prefix):
-        return False, "invalid_sig_format"
-    provided_hex = raw_sig[len(prefix):]
-    if not _HEX64_RE.fullmatch(provided_hex):
-        return False, "invalid_sig_hex"
-    ts_str = str(ts if ts is not None else "").strip()
-    if not re.fullmatch(r"\d{1,16}", ts_str):
-        return False, "invalid_ts"
-    ts_int = int(ts_str)
-    now_int = int(now_seconds if now_seconds is not None else datetime.now(timezone.utc).timestamp())
-    if abs(now_int - ts_int) > window_seconds:
-        return False, "ts_out_of_window"
-    fid = (flush_id or "").strip()
-    if not _FLUSH_ID_RE.fullmatch(fid):
-        return False, "invalid_flush_id"
-    body_bytes = body.encode("utf-8") if isinstance(body, str) else bytes(body)
-    body_sha256 = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"{PG_MIRROR_SIG_VERSION}\n{ts_str}\n{fid}\n{body_sha256}".encode("utf-8")
-    for key in valid_keys:
-        expected_hex = _hmac_sha256_hex(key, canonical)
-        if hmac.compare_digest(provided_hex, expected_hex):
-            return True, "ok"
-    return False, "sig_mismatch"
 
 
 def split_payload_into_parts(payload_text: str, max_part_bytes: int = MAX_PART_BYTES) -> list[str]:
@@ -214,7 +243,6 @@ def split_payload_into_parts(payload_text: str, max_part_bytes: int = MAX_PART_B
     n = len(raw)
     while start < n:
         end = min(start + max_part_bytes, n)
-        # Step back if we landed in the middle of a UTF-8 continuation byte (10xxxxxx).
         while end > start and end < n and (raw[end] & 0xC0) == 0x80:
             end -= 1
         if end == start:
@@ -241,8 +269,11 @@ class OutboxEntry:
     attempts: int = 0
     last_attempt_at: str | None = None
     resolved_at: str | None = None
+    malformed_reason: str | None = None
 
     def __post_init__(self) -> None:
+        if self.malformed_reason is not None:
+            return
         _validate_flush_id(self.flush_id)
         if self.domain not in VALID_DOMAINS:
             raise ValueError(f"Unsupported outbox domain: {self.domain!r}")
@@ -327,7 +358,7 @@ def enqueue_outbox_entry(
     created_at: str | None = None,
     payload_text: str | None = None,
     keys: list[dict[str, Any]] | None = None,
-    hmac_key: str | None = None,
+    hmac_key: bytes | str | None = None,
     max_part_bytes: int = MAX_PART_BYTES,
     max_invocation_bytes: int = MAX_INVOCATION_PAYLOAD_BYTES,
     max_global_pending_bytes: int = MAX_GLOBAL_PENDING_PAYLOAD_BYTES,
@@ -351,7 +382,11 @@ def enqueue_outbox_entry(
         text = payload_text or ""
         payload_bytes = len(text.encode("utf-8"))
         global_pending = store.pending_payload_bytes()
-        if not hmac_key:
+        has_key = bool(
+            (isinstance(hmac_key, bytes) and hmac_key.strip())
+            or (isinstance(hmac_key, str) and hmac_key.strip())
+        )
+        if not has_key:
             logger.warning(
                 "[pg_mirror.outbox] missing_hmac_key_downgrade flush_id=%s tables=%d",
                 flush_id,
@@ -369,7 +404,8 @@ def enqueue_outbox_entry(
             effective_kind = "table_dirty"
         else:
             parts = split_payload_into_parts(text, max_part_bytes=max_part_bytes)
-            payload_mac = compute_payload_mac(hmac_key, flush_id, parts)
+            assert hmac_key is not None
+            payload_mac = compute_outbox_payload_mac(hmac_key, flush_id, parts)
     elif effective_kind == "key_dirty":
         if not effective_keys or len(effective_keys) > MAX_KEY_DIRTY_COUNT:
             effective_kind = "table_dirty"
@@ -413,7 +449,7 @@ class InMemoryOutboxStore(OutboxStore):
             tables=list(entry.tables),
             keys=json.loads(json.dumps(entry.keys)) if entry.keys is not None else None,
             entry_count=entry.entry_count,
-            payload_parts=len(parts) if entry.kind == "payload" else entry.payload_parts,
+            payload_parts=len(parts) if (entry.kind == "payload" and entry.payload_parts == 0) else entry.payload_parts,
             payload_mac=entry.payload_mac,
             error_class=entry.error_class,
             state=entry.state,
@@ -421,6 +457,7 @@ class InMemoryOutboxStore(OutboxStore):
             created_at=entry.created_at,
             last_attempt_at=entry.last_attempt_at,
             resolved_at=entry.resolved_at,
+            malformed_reason=entry.malformed_reason,
         )
         self._headers[entry.flush_id] = stored
         if parts:
@@ -447,6 +484,7 @@ class InMemoryOutboxStore(OutboxStore):
             created_at=entry.created_at,
             last_attempt_at=entry.last_attempt_at,
             resolved_at=entry.resolved_at,
+            malformed_reason=entry.malformed_reason,
         )
 
     def get_parts(self, flush_id: str) -> list[str]:
@@ -516,14 +554,12 @@ class InMemoryOutboxStore(OutboxStore):
         poison_cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=poison_parts_max_days)
         stats = PurgeStats()
 
-        # 1. Delete parts for applied/reconciled entries immediately, and for poison entries
-        #    either after reconcile (resolved_at set) or after poison_parts_max_days.
         for fid, entry in list(self._headers.items()):
             if fid not in self._parts:
                 continue
             created_dt = parse_utc_ts(entry.created_at)
             should_delete_parts = False
-            if entry.state in ("applied", "reconciled"):
+            if entry.state in ("applied", "reconciled", "dirty_recorded", "quarantined_unknown_table"):
                 should_delete_parts = True
             elif entry.state == "poison":
                 if entry.resolved_at is not None:
@@ -533,7 +569,6 @@ class InMemoryOutboxStore(OutboxStore):
             if should_delete_parts:
                 stats.parts_deleted += len(self._parts.pop(fid, []))
 
-        # 2. Delete terminal headers older than header_retention_days (along with any leftover parts).
         for fid, entry in list(self._headers.items()):
             if entry.state not in TERMINAL_STATES:
                 continue
@@ -574,12 +609,16 @@ def _default_ops_d1_executor() -> D1ExecutorProtocol:
     return DomainD1Client(D1DataDomain.OPS)
 
 
-def _row_to_entry(row: dict[str, Any]) -> OutboxEntry:
+def _row_to_entry(row: Mapping[str, Any]) -> OutboxEntry:
+    """Parse an ops D1 row into OutboxEntry without crashing the batch on malformed rows (F6)."""
+    raw_fid = str(row.get("flush_id") or "")
     tables_raw = row.get("tables_json") or "[]"
     try:
-        tables = json.loads(tables_raw) if isinstance(tables_raw, str) else list(tables_raw)
+        parsed_tables = json.loads(tables_raw) if isinstance(tables_raw, str) else list(tables_raw)
+        tables = [str(t) for t in parsed_tables] if isinstance(parsed_tables, list) else []
     except (TypeError, ValueError):
         tables = []
+
     keys_raw = row.get("keys_json")
     keys: list[dict[str, Any]] | None = None
     if keys_raw is not None:
@@ -589,22 +628,37 @@ def _row_to_entry(row: dict[str, Any]) -> OutboxEntry:
                 keys = parsed_keys
         except (TypeError, ValueError):
             keys = None
+
+    domain = str(row.get("domain") or "learning")
+    kind = str(row.get("kind") or "table_dirty")
+    state = str(row.get("state") or "pending")
+    malformed_reason: str | None = None
+    if not is_valid_flush_id(raw_fid):
+        malformed_reason = "invalid_flush_id"
+    elif domain not in VALID_DOMAINS:
+        malformed_reason = "invalid_domain"
+    elif kind not in VALID_KINDS:
+        malformed_reason = "invalid_kind"
+    elif state not in VALID_STATES:
+        malformed_reason = "invalid_state"
+
     return OutboxEntry(
-        flush_id=str(row["flush_id"]),
-        domain=str(row["domain"]),
-        source=str(row["source"]),
-        kind=str(row["kind"]),
-        tables=[str(t) for t in tables],
+        flush_id=raw_fid,
+        domain=domain,
+        source=str(row.get("source") or ""),
+        kind=kind,
+        tables=tables,
         keys=keys,
         entry_count=int(row.get("entry_count") or 0),
         payload_parts=int(row.get("payload_parts") or 0),
         payload_mac=row.get("payload_mac"),
         error_class=str(row.get("error_class") or ""),
-        state=str(row.get("state") or "pending"),
+        state=state,
         attempts=int(row.get("attempts") or 0),
         created_at=str(row.get("created_at") or ""),
         last_attempt_at=row.get("last_attempt_at"),
         resolved_at=row.get("resolved_at"),
+        malformed_reason=malformed_reason,
     )
 
 
@@ -615,6 +669,11 @@ class OpsD1OutboxStore(OutboxStore):
         self._exec = executor if executor is not None else _default_ops_d1_executor()
 
     def put(self, entry: OutboxEntry, parts: Sequence[str] = ()) -> bool:
+        payload_parts_val = (
+            len(parts)
+            if (entry.kind == "payload" and entry.payload_parts == 0)
+            else int(entry.payload_parts)
+        )
         res = self._exec.execute(
             """
             INSERT OR IGNORE INTO pg_mirror_outbox_v1 (
@@ -631,7 +690,7 @@ class OpsD1OutboxStore(OutboxStore):
                 json.dumps(entry.tables, separators=(",", ":")),
                 json.dumps(entry.keys, separators=(",", ":")) if entry.keys is not None else None,
                 int(entry.entry_count),
-                len(parts) if entry.kind == "payload" else int(entry.payload_parts),
+                payload_parts_val,
                 entry.payload_mac,
                 entry.error_class,
                 entry.state,
@@ -795,14 +854,13 @@ class OpsD1OutboxStore(OutboxStore):
         poison_cutoff = format_utc_ts(now_utc.astimezone(timezone.utc) - timedelta(days=poison_parts_max_days))
         stats = PurgeStats()
 
-        # 1. Parts of applied/reconciled entries + reconciled or >30d poison entries.
         r1 = self._exec.execute(
             """
             DELETE FROM pg_mirror_outbox_parts_v1
              WHERE flush_id IN (
                SELECT flush_id
                  FROM pg_mirror_outbox_v1
-                WHERE state IN ('applied', 'reconciled')
+                WHERE state IN ('applied', 'reconciled', 'dirty_recorded', 'quarantined_unknown_table')
                    OR (state = 'poison' AND (resolved_at IS NOT NULL OR created_at <= ?))
              )
             """,
@@ -810,14 +868,13 @@ class OpsD1OutboxStore(OutboxStore):
         )
         stats.parts_deleted += int((r1.get("meta") or {}).get("changes") or 0)
 
-        # 2. Clean any remaining parts before removing >30d terminal headers.
         r2 = self._exec.execute(
             """
             DELETE FROM pg_mirror_outbox_parts_v1
              WHERE flush_id IN (
                SELECT flush_id
                  FROM pg_mirror_outbox_v1
-                WHERE state IN ('applied', 'reconciled', 'poison')
+                WHERE state IN ('applied', 'reconciled', 'poison', 'dirty_recorded', 'quarantined_unknown_table')
                   AND created_at <= ?
              )
             """,
@@ -825,11 +882,10 @@ class OpsD1OutboxStore(OutboxStore):
         )
         stats.parts_deleted += int((r2.get("meta") or {}).get("changes") or 0)
 
-        # 3. Delete >30d terminal headers.
         r3 = self._exec.execute(
             """
             DELETE FROM pg_mirror_outbox_v1
-             WHERE state IN ('applied', 'reconciled', 'poison')
+             WHERE state IN ('applied', 'reconciled', 'poison', 'dirty_recorded', 'quarantined_unknown_table')
                AND created_at <= ?
             """,
             [header_cutoff],
@@ -843,16 +899,20 @@ def purge_pg_applied_flushes(
     now_utc: datetime,
     *,
     retention_days: int = PG_APPLIED_FLUSH_RETENTION_DAYS,
-    schema: str = "pg_mirror",
+    schema: str = DEFAULT_MIRROR_SCHEMA,
 ) -> int:
-    """Purge PG `pg_mirror.applied_flush_v1` rows older than 45 days (SPEC §3.6 / §10-7)."""
+    """Purge PG `sv_mirror.applied_flush_v1` rows older than 45 days (SPEC §3.6, CR F1/F2).
+
+    `applied_at` in S1-3 `pg_mirror_schema.sql` is TEXT (`YYYY-MM-DD HH:MM:SS` UTC),
+    so the bound cutoff MUST be formatted as TEXT (never a Python `datetime` object).
+    """
     if not _IDENT_RE.fullmatch(schema):
         raise ValueError("invalid_pg_schema")
-    cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=retention_days)
+    cutoff_text = format_utc_ts(now_utc.astimezone(timezone.utc) - timedelta(days=retention_days))
     with pg_conn.cursor() as cur:
         cur.execute(
             f'DELETE FROM "{schema}"."applied_flush_v1" WHERE applied_at <= %s',
-            (cutoff,),
+            (cutoff_text,),
         )
         deleted = int(cur.rowcount or 0)
     pg_conn.commit()

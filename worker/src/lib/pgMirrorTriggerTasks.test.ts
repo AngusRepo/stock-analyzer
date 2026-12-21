@@ -178,8 +178,35 @@ test('pgMirrorSign: cross-language HMAC request signature & payload_mac match Py
   assert.equal(missingKey.ok, false)
   assert.equal(missingKey.reason, 'hmac_key_not_configured')
 
+  // Key trimming parity with S1-3 mac.py (F6): trailing newline/spaces produce identical MAC/sig
+  const signedTrimmed = await signPgMirrorRequest({
+    key: `  ${CROSS_LANG_KEY}\n`,
+    flushId: CROSS_LANG_FLUSH_ID,
+    body: CROSS_LANG_BODY,
+    ts: CROSS_LANG_TS,
+  })
+  assert.equal(signedTrimmed.headerValue, EXPECTED_REQ_SIG_HEADER)
+
+  // Long flush_id up to 256 chars accepted (aligned with S1-3 mac.py MAX_FLUSH_ID_LENGTH=256)
+  const longFlushId = `flush:${'a'.repeat(240)}`
+  const signedLong = await signPgMirrorRequest({
+    key: CROSS_LANG_KEY,
+    flushId: longFlushId,
+    body: CROSS_LANG_BODY,
+    ts: CROSS_LANG_TS,
+  })
+  const verifiedLong = await verifyPgMirrorRequest({
+    keys: [`${CROSS_LANG_KEY}\n`],
+    headerValue: signedLong.headerValue,
+    ts: signedLong.ts,
+    flushId: longFlushId,
+    body: CROSS_LANG_BODY,
+    nowSeconds: CROSS_LANG_TS,
+  })
+  assert.deepEqual(verifiedLong, { ok: true })
+
   // Outbox payload_mac cross-language vector
-  const mac = await computePgMirrorPayloadMac(CROSS_LANG_KEY, CROSS_LANG_FLUSH_ID, CROSS_LANG_PARTS)
+  const mac = await computePgMirrorPayloadMac(` ${CROSS_LANG_KEY}\n`, CROSS_LANG_FLUSH_ID, CROSS_LANG_PARTS)
   assert.equal(mac, EXPECTED_PAYLOAD_MAC)
 
   const macOk = await verifyPgMirrorPayloadMac({
@@ -222,7 +249,7 @@ test('drainKvLostMarkersToOutbox: converts KV pg_mirror:lost:* markers into ops 
   const k1 = buildPgMirrorLostKvKey('20261220', 'aaaa1111bbbb2222')
   const k2 = buildPgMirrorLostKvKey('20261220', 'cccc3333dddd4444')
   await kv.put(k1, serializePgMirrorLostValue(['predictions', 'model_accuracy']))
-  await kv.put(k2, JSON.stringify({ tables: ['strategy_decision_log'] }))
+  await kv.put(k2, JSON.stringify({ tables: ['strategy_decision_log'], lost_at: '2026-12-20 09:15:00' }))
   await kv.put('unrelated:key', 'keep-me')
 
   const env = {
@@ -239,7 +266,7 @@ test('drainKvLostMarkersToOutbox: converts KV pg_mirror:lost:* markers into ops 
   assert.equal(await kv.get('unrelated:key'), 'keep-me')
 
   const rows = sqliteDb
-    .prepare('SELECT flush_id, domain, source, kind, tables_json, entry_count, error_class, state, payload_mac FROM pg_mirror_outbox_v1 ORDER BY flush_id')
+    .prepare('SELECT flush_id, domain, source, kind, tables_json, entry_count, error_class, state, payload_mac, created_at FROM pg_mirror_outbox_v1 ORDER BY flush_id')
     .all() as Array<Record<string, unknown>>
   assert.equal(rows.length, 2)
   assert.equal(rows[0].flush_id, 'kv_lost:20261220:aaaa1111bbbb2222')
@@ -251,6 +278,26 @@ test('drainKvLostMarkersToOutbox: converts KV pg_mirror:lost:* markers into ops 
   assert.equal(rows[0].error_class, 'kv_lost')
   assert.equal(rows[0].state, 'pending')
   assert.equal(rows[0].payload_mac, null)
+  // F4-2: conservative created_at uses key date minus 1 day at 00:00:00 UTC when lost_at absent
+  assert.equal(rows[0].created_at, '2026-12-19 00:00:00')
+  // F4-2: when JSON value provides explicit lost_at, honor it
+  assert.equal(rows[1].created_at, '2026-12-20 09:15:00')
+
+  // F9 & F10: verify 0035 CHECK allows dirty_recorded and quarantined_unknown_table, rejects invalid states
+  for (const state of ['dirty_recorded', 'quarantined_unknown_table']) {
+    sqliteDb.prepare(`
+      INSERT INTO pg_mirror_outbox_v1 (
+        flush_id, domain, source, kind, tables_json, entry_count, error_class, state, created_at
+      ) VALUES (?, 'learning', 'worker', 'table_dirty', '["predictions"]', 1, 'test', ?, '2026-12-20 14:00:00')
+    `).run(`state-check-${state}`, state)
+  }
+  assert.throws(() => {
+    sqliteDb.prepare(`
+      INSERT INTO pg_mirror_outbox_v1 (
+        flush_id, domain, source, kind, tables_json, entry_count, error_class, state, created_at
+      ) VALUES ('state-check-bad', 'learning', 'worker', 'table_dirty', '["predictions"]', 1, 'test', 'invalid_state', '2026-12-20 14:00:00')
+    `).run()
+  }, /CHECK constraint failed/)
 
   // Failure path: if ops D1 fails, KV marker MUST remain untouched so nothing is lost
   const kFail = buildPgMirrorLostKvKey('20261220', 'eeee5555ffff6666')

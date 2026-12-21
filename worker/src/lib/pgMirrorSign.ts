@@ -35,7 +35,7 @@ export const PG_MIRROR_LOST_KEY_PREFIX = 'pg_mirror:lost:'
 export const PG_MIRROR_LOST_TTL_SECONDS = 35 * 86_400
 const PG_MIRROR_LOST_KEY_RE = /^pg_mirror:lost:(\d{8}):([A-Za-z0-9_-]{8,64})$/
 const VALID_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
-const VALID_FLUSH_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/
+const MAX_FLUSH_ID_LENGTH = 256
 const HEX_64_RE = /^[0-9a-f]{64}$/
 
 const encoder = new TextEncoder()
@@ -55,16 +55,24 @@ function bytesToHex(bytes: Uint8Array): string {
   return out
 }
 
+function isValidFlushId(flushId: string): boolean {
+  if (typeof flushId !== 'string' || flushId.length === 0 || flushId.length > MAX_FLUSH_ID_LENGTH) {
+    return false
+  }
+  return !/[\r\n\0]/.test(flushId)
+}
+
 function assertValidFlushId(flushId: string): void {
-  if (!flushId || !VALID_FLUSH_ID_RE.test(flushId)) {
+  if (!isValidFlushId(flushId)) {
     throw new Error('pg_mirror_invalid_flush_id')
   }
 }
 
-function assertValidKey(key: string): void {
-  if (typeof key !== 'string' || key.length === 0) {
+function normalizeKey(key: string): string {
+  if (typeof key !== 'string' || key.trim().length === 0) {
     throw new Error('pg_mirror_hmac_key_missing')
   }
+  return key.trim()
 }
 
 export async function sha256Hex(data: string | Uint8Array): Promise<string> {
@@ -74,10 +82,10 @@ export async function sha256Hex(data: string | Uint8Array): Promise<string> {
 }
 
 export async function hmacSha256Hex(key: string, message: string | Uint8Array): Promise<string> {
-  assertValidKey(key)
+  const trimmedKey = normalizeKey(key)
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(key),
+    encoder.encode(trimmedKey),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -128,13 +136,13 @@ export async function signPgMirrorRequest(params: {
   body: string | Uint8Array
   ts?: number
 }): Promise<PgMirrorSignedRequest> {
-  assertValidKey(params.key)
+  const trimmedKey = normalizeKey(params.key)
   assertValidFlushId(params.flushId)
   const tsInt = Math.floor(params.ts ?? Date.now() / 1000)
   const ts = String(tsInt)
   const bodySha256 = await sha256Hex(params.body)
   const message = buildPgMirrorCanonicalRequestMessage(ts, params.flushId, bodySha256)
-  const signatureHex = await hmacSha256Hex(params.key, message)
+  const signatureHex = await hmacSha256Hex(trimmedKey, message)
   return {
     signatureHex,
     headerValue: `${PG_MIRROR_SIG_VERSION}=${signatureHex}`,
@@ -175,7 +183,9 @@ export async function verifyPgMirrorRequest(params: {
   nowSeconds?: number
   windowSeconds?: number
 }): Promise<PgMirrorVerifyResult> {
-  const validKeys = params.keys.filter((k): k is string => typeof k === 'string' && k.length > 0)
+  const validKeys = params.keys
+    .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    .map((k) => k.trim())
   if (validKeys.length === 0) {
     return { ok: false, reason: 'hmac_key_not_configured' }
   }
@@ -199,7 +209,7 @@ export async function verifyPgMirrorRequest(params: {
     return { ok: false, reason: 'ts_out_of_window' }
   }
   const flushId = (params.flushId ?? '').trim()
-  if (!VALID_FLUSH_ID_RE.test(flushId)) {
+  if (!isValidFlushId(flushId)) {
     return { ok: false, reason: 'invalid_flush_id' }
   }
   const bodySha256 = await sha256Hex(params.body)
@@ -222,10 +232,10 @@ export async function computePgMirrorPayloadMac(
   flushId: string,
   parts: readonly string[],
 ): Promise<string> {
-  assertValidKey(key)
+  const trimmedKey = normalizeKey(key)
   assertValidFlushId(flushId)
   const canonical = `${PG_MIRROR_SIG_VERSION}\n${flushId}\n${parts.join('')}`
-  const hex = await hmacSha256Hex(key, canonical)
+  const hex = await hmacSha256Hex(trimmedKey, canonical)
   return `${PG_MIRROR_SIG_VERSION}=${hex}`
 }
 
@@ -235,11 +245,13 @@ export async function verifyPgMirrorPayloadMac(params: {
   parts: readonly string[]
   payloadMac: string | null | undefined
 }): Promise<PgMirrorVerifyResult> {
-  const validKeys = params.keys.filter((k): k is string => typeof k === 'string' && k.length > 0)
+  const validKeys = params.keys
+    .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+    .map((k) => k.trim())
   if (validKeys.length === 0) {
     return { ok: false, reason: 'hmac_key_not_configured' }
   }
-  if (!VALID_FLUSH_ID_RE.test(params.flushId)) {
+  if (!isValidFlushId(params.flushId)) {
     return { ok: false, reason: 'invalid_flush_id' }
   }
   const rawMac = (params.payloadMac ?? '').trim()

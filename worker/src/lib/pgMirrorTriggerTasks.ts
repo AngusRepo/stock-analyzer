@@ -19,6 +19,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { opsCorrelationHeaders } from './opsRuntimeScope'
 import {
   buildPgMirrorRequestHeaders,
+  parsePgMirrorLostKvKey,
   parsePgMirrorLostValue,
   PG_MIRROR_LOST_KEY_PREFIX,
 } from './pgMirrorSign'
@@ -94,6 +95,46 @@ function resolveHmacKey(env: Pick<Bindings, 'PG_MIRROR_HMAC_KEY'>): string {
 }
 
 /**
+ * Resolve conservative `created_at` for a drained KV `pg_mirror:lost:<yyyymmdd>:<uuid>` marker (CR r1 F4-2).
+ *
+ * Priority:
+ *   1. Explicit `lost_at` / `created_at` timestamp embedded in JSON value object (if S1-2 supplies one).
+ *   2. Key date (`yyyymmdd`) minus 1 day at 00:00:00 UTC so a delayed drain never misses writes from the
+ *      day of the D1/outbox failure (conservative lookback covers timezone skew across UTC/Asia-Taipei).
+ *   3. Fallback to `fallbackUtc` only if the key lacks a valid `yyyymmdd` segment.
+ */
+function resolveKvLostCreatedAt(kvKey: string, rawValue: string | null, fallbackUtc: string): string {
+  if (rawValue) {
+    try {
+      const parsed = JSON.parse(rawValue) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const candidate = (parsed as { lost_at?: unknown; created_at?: unknown }).lost_at
+          ?? (parsed as { created_at?: unknown }).created_at
+        if (typeof candidate === 'string' && candidate.trim().length >= 10) {
+          const parsedMs = Date.parse(candidate.trim().replace(' ', 'T') + (candidate.includes('T') || candidate.endsWith('Z') ? '' : 'Z'))
+          if (Number.isFinite(parsedMs)) {
+            return new Date(parsedMs).toISOString().slice(0, 19).replace('T', ' ')
+          }
+        }
+      }
+    } catch {
+      // Ignore non-JSON or array values and derive from key date below.
+    }
+  }
+  const parsedKey = parsePgMirrorLostKvKey(kvKey)
+  if (parsedKey) {
+    const y = parsedKey.dateYyyymmdd.slice(0, 4)
+    const m = parsedKey.dateYyyymmdd.slice(4, 6)
+    const d = parsedKey.dateYyyymmdd.slice(6, 8)
+    const dayStartMs = Date.parse(`${y}-${m}-${d}T00:00:00Z`)
+    if (Number.isFinite(dayStartMs)) {
+      return new Date(dayStartMs - 86_400_000).toISOString().slice(0, 19).replace('T', ' ')
+    }
+  }
+  return fallbackUtc
+}
+
+/**
  * Convert KV `pg_mirror:lost:*` fallback markers into ops D1 `pg_mirror_outbox_v1`
  * rows (`kind='table_dirty'`, `error_class='kv_lost'`).
  *
@@ -105,7 +146,7 @@ export async function drainKvLostMarkersToOutbox(
   options: { nowUtc?: string; maxKeys?: number } = {},
 ): Promise<KvLostDrainResult> {
   const maxKeys = Math.max(1, Math.min(options.maxKeys ?? DEFAULT_MAX_KV_LOST_KEYS_PER_RUN, 2000))
-  const createdAt = options.nowUtc ?? formatUtcTimestamp()
+  const fallbackUtc = options.nowUtc ?? formatUtcTimestamp()
   const opsDb = databaseForDataDomain(env as Bindings, 'ops')
 
   let scanned = 0
@@ -134,7 +175,8 @@ export async function drainKvLostMarkersToOutbox(
         const rawValue = await env.KV.get(kvKey)
         const tables = parsePgMirrorLostValue(rawValue)
         const tablesPayload = tables.length > 0 ? tables : ['__unknown_kv_lost__']
-        const flushId = `kv_lost:${kvKey.slice(PG_MIRROR_LOST_KEY_PREFIX.length)}`.slice(0, 128)
+        const flushId = `kv_lost:${kvKey.slice(PG_MIRROR_LOST_KEY_PREFIX.length)}`.slice(0, 256)
+        const markerCreatedAt = resolveKvLostCreatedAt(kvKey, rawValue, fallbackUtc)
         await opsDb.prepare(`
           INSERT OR IGNORE INTO pg_mirror_outbox_v1 (
             flush_id, domain, source, kind, tables_json, keys_json,
@@ -145,7 +187,7 @@ export async function drainKvLostMarkersToOutbox(
           flushId,
           JSON.stringify(tablesPayload),
           tablesPayload.length,
-          createdAt,
+          markerCreatedAt,
         ).run()
         await env.KV.delete(kvKey)
         converted += 1

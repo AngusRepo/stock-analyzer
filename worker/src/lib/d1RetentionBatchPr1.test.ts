@@ -1473,6 +1473,20 @@ test('F6 + Card #815 Defect 2: guard reads evening required DAG stages (not phys
     assert.equal(receipt1.status, 'skipped')
     assert.match(receipt1.last_error, /evening_chain_stages_missing/)
 
+    // 2b. CR r1 F1 (kills mutant M7): weekday + physical_root `triggered` + 0 stage rows at 16:10 UTC -> DEFERRED.
+    insTicket.run(
+      'ec-2026-12-22-triggered', 'dk-2026-12-22', 'ec-2026-12-22-triggered', '2026-12-22',
+      'pipeline-dispatch:2026-12-22:r1', 'evening-chain started; awaiting stage rows',
+    )
+    const resTriggeredNoStages = await checkEveningChainClosedForRetention(opsD1, {
+      nowMs: wed0010Tw, // 2026-12-22T16:10:00Z (Wed 00:10 TW -> chainDate 2026-12-22)
+    })
+    assert.equal(resTriggeredNoStages.allowed, false)
+    assert.equal(resTriggeredNoStages.chainBusinessDate, '2026-12-22')
+    assert.equal(resTriggeredNoStages.reason, 'evening_chain_stages_missing')
+    assert.equal(resTriggeredNoStages.eveningChainTicketId, 'ec-2026-12-22-triggered')
+    assert.equal(resTriggeredNoStages.eveningChainStatus, 'triggered')
+
     // 3. Incomplete evening chain (screener_v2 running, downstream missing) -> DEFERRED.
     insStage.run('2026-12-22', 'finlab_market', '2026-12-22:finlab-completion-v1', 'success', null)
     insStage.run('2026-12-22', 'finlab_sequence', '2026-12-22:finlab-completion-v1', 'success', null)

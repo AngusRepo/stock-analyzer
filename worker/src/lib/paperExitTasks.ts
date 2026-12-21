@@ -37,7 +37,7 @@ import { getRiskConfig } from './riskConfig'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
 import { buildPortfolioDeRiskPlan, type PortfolioDeRiskPlan } from './portfolioDeRisk'
 import { exitCategory } from './paperExitAttribution'
-import { checkL4RotationGate, summarizeRotationGateBookTelemetry } from './l4RotationGate'
+import { checkL4RotationGate, loadIntradayRotationForbiddenBuys, summarizeRotationGateBookTelemetry } from './l4RotationGate'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
 import { computePaperTotalValue, getUnsettledSettlementSummary } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
@@ -1283,6 +1283,9 @@ export async function pollIntradayStopLoss(
   } catch {
     console.warn('[L4Target] target unavailable; holding risk exits remain active')
   }
+  const intradayForbiddenBuys = applicableL4Plan
+    ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
+    : undefined
   let l4CurrentNav: number | null = null
   let intradayDeRiskPlan: PortfolioDeRiskPlan | null = null
   let p9Triggered = false
@@ -1439,6 +1442,7 @@ export async function pollIntradayStopLoss(
       currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
       positions, prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
       cfg, risk: effectivePortfolioRisk,
+      forbiddenBuys: intradayForbiddenBuys,
     })
     const exitResolution = resolvePositionExit({
       positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
@@ -1585,6 +1589,7 @@ export async function pollIntradayStopLoss(
         prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
         cfg,
         risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
       })
       if (!preCommit.proceed) continue
       const txValue = sellFillPrice * shares
@@ -1755,6 +1760,7 @@ export async function pollIntradayStopLoss(
         prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
         cfg,
         risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
       })
       if (!preCommit.proceed) continue
       const txValue = fillPrice * sellShares
@@ -1898,6 +1904,7 @@ export async function recheckL4RotationBeforeSell(
     prices: Map<string, number>
     cfg: TradingConfig
     risk: CircuitBreakerState
+    forbiddenBuys?: ReadonlySet<string>
     checkGate?: typeof checkL4RotationGate
     recordEvent?: typeof recordPaperExecutionEvent
   },
@@ -1914,6 +1921,7 @@ export async function recheckL4RotationBeforeSell(
   }
   const runGate = args.checkGate ?? checkL4RotationGate
   const emitEvent = args.recordEvent ?? recordPaperExecutionEvent
+  const forbiddenBuys = args.forbiddenBuys ?? await loadIntradayRotationForbiddenBuys(env, args.applicableL4Plan)
   const targetInput = {
     plan: args.applicableL4Plan,
     symbol: args.symbol,
@@ -1935,6 +1943,7 @@ export async function recheckL4RotationBeforeSell(
       nav: args.l4CurrentNav,
       cfg: args.cfg,
       risk: args.risk,
+      forbiddenBuys,
     })
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
@@ -1996,6 +2005,7 @@ export async function evaluateL4ExitDecision(
     prices: Map<string, number>
     cfg: TradingConfig
     risk: CircuitBreakerState
+    forbiddenBuys?: ReadonlySet<string>
     checkGate?: typeof checkL4RotationGate
     recordEvent?: typeof recordPaperExecutionEvent
   },
@@ -2013,10 +2023,14 @@ export async function evaluateL4ExitDecision(
   const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
   const exitRule = applicableL4Plan.sealed_execution?.exit_rules[args.symbol]
   const runGate = args.checkGate ?? checkL4RotationGate
+  const forbiddenBuys = requested > 0 && exitRule
+    ? (args.forbiddenBuys ?? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan))
+    : undefined
   const gate = requested > 0 && exitRule
     ? await runGate(env, {
         plan: applicableL4Plan, symbol: args.symbol, reduceShares: requested,
         positions: args.positions, prices: args.prices, nav: l4CurrentNav, cfg: args.cfg, risk: args.risk,
+        forbiddenBuys,
       }).catch(error => {
         console.warn('[L4Rotation] readiness unavailable; defer soft rotation', error)
         return { satisfied: false, coverage: 0, reason: 'readiness_unavailable', validUntilMs: undefined }

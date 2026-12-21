@@ -11,7 +11,7 @@ import {
 import { quoteQualityFromL5 } from './finlabL5MarketData'
 import { shioajiBookObservation, validatedBookL5 } from './paperExecutionBook'
 import { loadConsecutiveAttentionSymbols, loadTradingRestrictionBuckets } from './tradingRestrictions'
-import { isOnCooldown } from './postExit'
+import { isOnCooldown, listActiveCooldownSymbols } from './postExit'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -147,7 +147,51 @@ export interface L4RotationGateResult {
 export const POOLED_ROTATION_ORDERS_SQL = `SELECT symbol,shares,price,note FROM paper_orders WHERE account_id=? AND side='buy' AND created_at>=? AND created_at<? ORDER BY id`
 
 /** Indexed query for recent simtrade / call-auction / hard-veto events (hits idx_paper_execution_events_symbol; 0 SCAN). */
-export const RECENT_SIMTRADE_OR_VETO_SQL = `SELECT account_id,trade_date,event_type,reason,detail_json,created_at FROM paper_execution_events WHERE symbol=? AND created_at>=? ORDER BY created_at DESC LIMIT 50`
+export const RECENT_SIMTRADE_OR_VETO_SQL = `SELECT account_id,trade_date,event_type,reason,detail_json,created_at FROM paper_execution_events WHERE symbol=? AND created_at>=? AND trade_date=? ORDER BY created_at DESC LIMIT 100`
+
+/**
+ * board#802 (v1.2 R2, CR F10 / SA Ruling): load today's active intraday forbidden_buys set
+ * from KV post-exit cooldowns + non-expired l4_replan_outbox_v1 vetoes for this plan's
+ * signal_date (matching l4AccountContext.ts:75-78). Fail-open on transient DB/KV error.
+ */
+export async function loadIntradayRotationForbiddenBuys(
+  env: Bindings,
+  plan: L4PortfolioPlan | null,
+): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!plan) return out
+  try {
+    if (env.KV) {
+      for (const sym of await listActiveCooldownSymbols(env.KV)) {
+        const clean = String(sym ?? '').trim().toUpperCase()
+        if (clean) out.add(clean)
+      }
+    }
+  } catch {
+    // fail-open
+  }
+  try {
+    const { results } = await paperDomainDatabase(env).prepare(
+      "SELECT o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE p.signal_date=? AND o.status<>'expired'",
+    ).bind(plan.signal_date).all<{ request_json: string }>()
+    for (const row of results ?? []) {
+      try {
+        const parsed = JSON.parse(row.request_json) as { veto_symbols?: unknown }
+        if (Array.isArray(parsed.veto_symbols)) {
+          for (const sym of parsed.veto_symbols) {
+            const clean = String(sym ?? '').trim().toUpperCase()
+            if (clean) out.add(clean)
+          }
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+  } catch {
+    // fail-open
+  }
+  return out
+}
 
 function isSimtradeDiagOrText(value: unknown): boolean {
   if (typeof value !== 'string' || !value) return false
@@ -515,7 +559,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(consecutiveAttentionSymbols.has(replacement)){recordSkip('consecutive_attention_excluded');continue}
     if(input.forbiddenBuys?.has(replacement) || (env.KV && await isOnCooldown(env.KV,replacement).catch(()=>false))){recordSkip('forbidden_buy');continue}
     const recentEvents = await db.prepare(RECENT_SIMTRADE_OR_VETO_SQL)
-      .bind(replacement, simtradeSinceUtc)
+      .bind(replacement, simtradeSinceUtc, date)
       .all<{account_id:number;trade_date:string;event_type:string;reason:string|null;detail_json:string|null;created_at:string}>()
       .then((res) => res.results ?? [])
       .catch(() => [])

@@ -212,11 +212,11 @@ export const UNFILLABLE_FEEDBACK_PENDING_EVENTS_SQL = `
   GROUP BY trade_date, symbol, status, reason
 `.trim()
 
-/** Indexed per-session dedupe probe (S2: at most 1 l4_unfillable_feedback event per trade_date). */
+/** Indexed per-session dedupe probe (S2/S5: at most 1 non-warning l4_unfillable_feedback event per trade_date). */
 export const UNFILLABLE_FEEDBACK_EXISTING_EVENT_SQL = `
   SELECT id
   FROM paper_execution_events
-  WHERE account_id = ? AND event_type = 'l4_unfillable_feedback' AND trade_date = ?
+  WHERE account_id = ? AND event_type = 'l4_unfillable_feedback' AND trade_date = ? AND status != 'warning'
   LIMIT 1
 `.trim()
 

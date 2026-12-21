@@ -496,9 +496,16 @@ async function tradedUniverse(marketDb: D1Database, tradeDate: string, symbols: 
   return traded
 }
 
+/** board#802 (CR F11 / SA ruling): per-source negative-cache backoff window on official feed failure (5 minutes). */
+export const OFFICIAL_SOURCE_FAILURE_BACKOFF_MS = 5 * 60_000
+
 /** Thrown when any official source failed; names each failed source for the alert. */
 export class OfficialRestrictionsIncompleteError extends Error {
-  constructor(readonly tradeDate: string, readonly failedSources: Array<{ source: string; error: string }>) {
+  constructor(
+    readonly tradeDate: string,
+    readonly failedSources: Array<{ source: string; error: string }>,
+    readonly newlyWarnedSources: string[] = failedSources.map((row) => row.source),
+  ) {
     super(`official_trading_restrictions_incomplete:${failedSources.map((row) => row.source).join(',')}`)
     this.name = 'OfficialRestrictionsIncompleteError'
   }
@@ -585,10 +592,51 @@ export async function refreshOfficialTradingRestrictions(
     status?: string
     trade_date?: string
     source_dates?: Record<string, string>
+    source_failed_at?: Record<string, string>
+    source_failure_warned_date?: Record<string, string>
+    source_recovery_logged_date?: Record<string, string>
   } | null
+  const sameDayPrior = priorStatus?.trade_date === tradeDate
   const mergedSourceDates: Record<string, string> = {
     ...(priorStatus?.source_dates ?? {}),
     ...refreshedSourceDates,
+  }
+  const mergedSourceFailedAt: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_failed_at ?? {}) }
+    : {}
+  const mergedFailureWarnedDate: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_failure_warned_date ?? {}) }
+    : {}
+  const mergedRecoveryLoggedDate: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_recovery_logged_date ?? {}) }
+    : {}
+  const nowIso = paperExecutionDate().toISOString()
+  const recoveredSources: string[] = []
+  for (const source of Object.keys(refreshedSourceDates)) {
+    const hadFailure = Boolean(mergedSourceFailedAt[source]) || mergedFailureWarnedDate[source] === tradeDate
+    delete mergedSourceFailedAt[source]
+    if (hadFailure && mergedRecoveryLoggedDate[source] !== tradeDate) {
+      recoveredSources.push(source)
+      mergedRecoveryLoggedDate[source] = tradeDate
+    }
+  }
+  const newlyWarnedSources: string[] = []
+  for (const { source } of failedSources) {
+    mergedSourceFailedAt[source] = nowIso
+    if (mergedFailureWarnedDate[source] !== tradeDate) {
+      newlyWarnedSources.push(source)
+      mergedFailureWarnedDate[source] = tradeDate
+    }
+  }
+  if (recoveredSources.length > 0) {
+    await recordPaperExecutionEvent(env, {
+      tradeDate,
+      eventType: 'paper_order',
+      status: 'ok',
+      reason: 'official_restrictions_refresh_recovered',
+      source: 'trading_restrictions_v1',
+      detail: { trade_date: tradeDate, recovered_sources: recoveredSources },
+    }).catch(() => {})
   }
   if (failedSources.length > 0) {
     console.error(`[TradingRestrictions] official refresh incomplete for ${tradeDate}: ${JSON.stringify(failedSources)}`)
@@ -598,23 +646,50 @@ export async function refreshOfficialTradingRestrictions(
       failed_sources: failedSources,
       source_counts: counts,
       source_dates: mergedSourceDates,
-      checked_at: paperExecutionDate().toISOString(),
+      source_failed_at: mergedSourceFailedAt,
+      source_failure_warned_date: mergedFailureWarnedDate,
+      source_recovery_logged_date: mergedRecoveryLoggedDate,
+      checked_at: nowIso,
     }
     const keepSuccess = priorStatus?.status === 'success' && priorStatus.trade_date === tradeDate
-    await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(keepSuccess ? { ...priorStatus, source_dates: mergedSourceDates, last_failed_attempt: attempt } : attempt),
-      { expirationTtl: 86400 })
-    throw new OfficialRestrictionsIncompleteError(tradeDate, failedSources)
+    await env.KV.put(
+      REFRESH_STATUS_KEY,
+      JSON.stringify(
+        keepSuccess
+          ? {
+              ...priorStatus,
+              source_dates: mergedSourceDates,
+              source_failed_at: mergedSourceFailedAt,
+              source_failure_warned_date: mergedFailureWarnedDate,
+              source_recovery_logged_date: mergedRecoveryLoggedDate,
+              last_failed_attempt: attempt,
+            }
+          : attempt,
+      ),
+      { expirationTtl: 86400 },
+    )
+    throw new OfficialRestrictionsIncompleteError(tradeDate, failedSources, newlyWarnedSources)
   }
 
-  const checkedAt = paperExecutionDate().toISOString()
+  const checkedAt = nowIso
   const nextStatus = requestedSet
     ? (priorStatus?.status === 'success' && priorStatus.trade_date === tradeDate
-        ? { ...priorStatus, source_dates: mergedSourceDates, checked_at: checkedAt }
+        ? {
+            ...priorStatus,
+            source_dates: mergedSourceDates,
+            source_failed_at: mergedSourceFailedAt,
+            source_failure_warned_date: mergedFailureWarnedDate,
+            source_recovery_logged_date: mergedRecoveryLoggedDate,
+            checked_at: checkedAt,
+          }
         : {
             status: priorStatus?.status ?? 'partial',
-            trade_date: priorStatus?.trade_date ?? tradeDate,
+            trade_date: tradeDate,
             source_counts: counts,
             source_dates: mergedSourceDates,
+            source_failed_at: mergedSourceFailedAt,
+            source_failure_warned_date: mergedFailureWarnedDate,
+            source_recovery_logged_date: mergedRecoveryLoggedDate,
             checked_at: checkedAt,
           })
     : {
@@ -622,17 +697,20 @@ export async function refreshOfficialTradingRestrictions(
         trade_date: tradeDate,
         source_counts: counts,
         source_dates: mergedSourceDates,
+        source_failed_at: mergedSourceFailedAt,
+        source_failure_warned_date: mergedFailureWarnedDate,
+        source_recovery_logged_date: mergedRecoveryLoggedDate,
         checked_at: checkedAt,
       }
   await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(nextStatus), { expirationTtl: 86400 })
-  await env.KV.put('market:restricted_execution_checked_at', paperExecutionDate().toISOString(), { expirationTtl: 3600 })
+  await env.KV.put('market:restricted_execution_checked_at', checkedAt, { expirationTtl: 3600 })
   await env.KV.put('market:trading_restrictions:checked_at', checkedAt, { expirationTtl: 86400 })
   return counts
 }
 
 /**
- * board#802 (v1.3 R1, CR F4): premarket (<08:45 publication) TPEX disposition refresh.
- * Fail-open on failure: logs + emits a warning execution event and continues without blocking premarket.
+ * board#802 (v1.3 R1, CR F4/F11): premarket (<08:45 publication) TPEX disposition refresh.
+ * Fail-open on failure: logs + emits at most one warning execution event per session and continues.
  */
 export async function refreshPremarketTpexDisposition(
   env: Bindings,
@@ -644,14 +722,17 @@ export async function refreshPremarketTpexDisposition(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     console.warn(`[TradingRestrictions] premarket TPEX disposition refresh failed (fail-open) for ${tradeDate}: ${message}`)
-    await recordPaperExecutionEvent(env, {
-      tradeDate,
-      eventType: 'paper_order',
-      status: 'warning',
-      reason: 'premarket_tpex_disposition_refresh_failed',
-      source: 'trading_restrictions_v1',
-      detail: { trade_date: tradeDate, source: 'official.tpex_punish', fail_open: true, error: message },
-    }).catch(() => {})
+    const shouldWarn = !(error instanceof OfficialRestrictionsIncompleteError) || error.newlyWarnedSources.length > 0
+    if (shouldWarn) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate,
+        eventType: 'paper_order',
+        status: 'warning',
+        reason: 'premarket_tpex_disposition_refresh_failed',
+        source: 'trading_restrictions_v1',
+        detail: { trade_date: tradeDate, source: 'official.tpex_punish', fail_open: true, error: message },
+      }).catch(() => {})
+    }
     return { ok: false, count: 0, error: message }
   }
 }
@@ -760,17 +841,19 @@ export async function loadTradingRestrictionSet(
     for (const symbol of kvRows) target.add(symbol)
     if (kvRows.length) addSourceCount(sourceCounts, 'kv_fallback', kvRows.length)
 
-    // board#802 (v1.3 R1, CR F4): evaluate freshness PER official source rather than collapsing
-    // across all sources with a single scalar latestSourceDate (where a fresh twse_punish masked
-    // a stale tpex_punish).
+    // board#802 (v1.3 R1, CR F4/F11): evaluate freshness PER official source rather than collapsing
+    // across all sources with a single scalar latestSourceDate, and apply per-source 5m negative-cache
+    // backoff + first-failure/recovery-only warning events within the same session.
     const refreshTtlMs = options.refreshTtlMs ?? 12 * 60 * 60_000
+    const nowMs = paperExecutionNow()
     const checkedAtMs = currentKv.checkedAt ? Date.parse(currentKv.checkedAt) : 0
-    const kvTtlExpired = !Number.isFinite(checkedAtMs) || paperExecutionNow() - checkedAtMs > refreshTtlMs
+    const kvTtlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs
     const refreshStatus = options.refreshOfficialIfStale
       ? await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
           status?: string
           trade_date?: string
           source_dates?: Record<string, string>
+          source_failed_at?: Record<string, string>
         } | null
       : null
     const staleSources = OFFICIAL_RESTRICTION_SOURCES.filter((source) => {
@@ -779,21 +862,36 @@ export async function loadTradingRestrictionSet(
       const statusDate = refreshStatus?.source_dates?.[source]
         ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
       if (statusDate && statusDate >= tradeDate && !kvTtlExpired) return false
+      const failedAtIso = refreshStatus?.trade_date === tradeDate
+        ? refreshStatus?.source_failed_at?.[source]
+        : undefined
+      if (failedAtIso) {
+        const failedAtMs = Date.parse(failedAtIso)
+        if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
+          return false
+        }
+      }
       return true
     })
     if (options.refreshOfficialIfStale && staleSources.length > 0 && (kvTtlExpired || staleSources.length < OFFICIAL_RESTRICTION_SOURCES.length || Object.keys(canonical.latestSourceDateBySource).length > 0)) {
-      // A failed source keeps its last good rows; refresh_status records the failure and a warning event is emitted (fail-open).
+      // A failed source keeps its last good rows; refresh_status records per-source backoff and emits
+      // at most one warning event per failed source per session (plus one recovery event when it heals).
       const officialCounts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: staleSources }).catch(async (error) => {
         const message = error instanceof Error ? error.message : String(error)
         console.error(`[TradingRestrictions] entry-time official refresh failed: ${message}`)
-        await recordPaperExecutionEvent(env, {
-          tradeDate,
-          eventType: 'paper_order',
-          status: 'warning',
-          reason: 'official_restrictions_refresh_failed',
-          source: 'trading_restrictions_v1',
-          detail: { trade_date: tradeDate, stale_sources: staleSources, fail_open: true, error: message },
-        }).catch(() => {})
+        const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
+          ? error.newlyWarnedSources
+          : staleSources
+        if (newlyWarned.length > 0) {
+          await recordPaperExecutionEvent(env, {
+            tradeDate,
+            eventType: 'paper_order',
+            status: 'warning',
+            reason: 'official_restrictions_refresh_failed',
+            source: 'trading_restrictions_v1',
+            detail: { trade_date: tradeDate, stale_sources: newlyWarned, fail_open: true, error: message },
+          }).catch(() => {})
+        }
         return {} as Record<string, number>
       })
       for (const [source, count] of Object.entries(officialCounts)) addSourceCount(sourceCounts, source, count)

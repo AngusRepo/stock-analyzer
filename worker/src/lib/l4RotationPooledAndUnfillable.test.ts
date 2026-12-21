@@ -48,13 +48,15 @@ import {
 } from './l4UnfillableFeedback'
 import { captureL4AccountContext } from './l4AccountContext'
 import {
+  OFFICIAL_SOURCE_FAILURE_BACKOFF_MS,
   loadConsecutiveAttentionSymbols,
   loadTradingRestrictionSet,
   refreshPremarketTpexDisposition,
 } from './tradingRestrictions'
+import { requestL4Replan } from './l4Replan'
 import { executePaperSellBatch } from './paperSellTransaction'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
-import { withPaperExecutionScope } from './paperExecutionScope'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+import { advancePaperExecutionClock, paperExecutionNow, withPaperExecutionScope } from './paperExecutionScope'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
@@ -628,6 +630,219 @@ test('F1 (R0 12/21 id 229614 replay): sell deadline uses auth deadline (not 1-2s
   }
 })
 
+test('F9 (R0 M1/M2 killer): pollIntradayStopLoss E2E full_sell & partial_sell replay 12/21 01:22:10->01:22:15 and block commit when recheck fails mid-tick', async () => {
+  async function runPollE2E(mode: 'full_sell' | 'partial_sell', midTickSimtrade: boolean) {
+    const setup = await setupLive1221ReadinessFixture({ pooledFallback: false })
+    const { f, day, prev, at, plan, risk } = setup
+    try {
+      const l3 = {
+        artifact_id: 'l3-fixture',
+        cohort_id: 'cohort-fixture',
+        payload_checksum: 'a'.repeat(64),
+        base_artifact_set_checksum: 'b'.repeat(64),
+      }
+      ;(plan as any).execution_scope = 'private_research'
+      ;(plan as any).l3_identity = l3
+      f.ports.allocateL4Private = async () => { throw new Error('unused') }
+      useV2PrivatePolicy(f.cfg, {
+        schema_version: 'l4-distribution-v1',
+        feature_schema: 'full-l3-30-all-available-signals-v3',
+        model_checksum: plan.model_checksum,
+        l3_identity: l3,
+      })
+      f.cfg.position.fillSlippageTicks = 0
+      f.kvs.set('trading:config', JSON.stringify(f.cfg))
+      invalidateConfigCache()
+      f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
+      f.sqls.learning.prepare('INSERT OR REPLACE INTO active8_ensemble_pointer_v1 VALUES(1,?,?,?,?)')
+        .run(l3.artifact_id, l3.cohort_id, l3.payload_checksum, l3.base_artifact_set_checksum)
+      // Ensure getPrevTradingDay(coreDb, KV) resolves to 2026-12-18 (plan.signal_date)
+      // and 1216 prior close matches 76.9 so live shadow price-band check passes cleanly.
+      f.sqls.core.exec("INSERT OR REPLACE INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('2026-12-18',30000,10,'green')")
+      f.sqls.market.prepare('INSERT OR REPLACE INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(101,?,76.9,77.5,76.5,76.9,76.9,5000000)').run(prev)
+
+      const initialShares = mode === 'full_sell' ? 391 : 2000
+      if (mode === 'partial_sell') {
+        // NAV ~ 945,669: 2000 shares * 76.9 = 153,800 (~15.4%); target weight 0.0769 -> 1000 shares -> partial_sell 1000 shares!
+        plan.weights['3045'] = 0
+        plan.targets['3045'].weight = 0
+        plan.weights['1216'] = 0.0769
+        plan.targets['1216'].weight = 0.0769
+        plan.targets['1216'].current_weight = 0.1538
+        plan.constraints.exposure_cap = 0.80
+        plan.account_anchor!.positions = plan.account_anchor!.positions.map((p) =>
+          p.symbol === '1216' ? { ...p, shares: initialShares } : p,
+        )
+        plan.sealed_execution!.exit_rules = {
+          '1216': {
+            ...plan.sealed_execution!.exit_rules['1216'],
+            credits: [{ symbol: '8932', credit_start: 0, credit_end: 76_900 }],
+          },
+        }
+      }
+      // Update persisted plan & review so readL4PortfolioPlan(env) loads the exact execution_scope/l3_identity/weights!
+      f.sqls.paper.prepare('UPDATE l4_portfolio_plans_v1 SET payload_json=? WHERE plan_id=?')
+        .run(JSON.stringify(plan), plan.plan_id)
+      f.sqls.paper.prepare('DELETE FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?').run(day)
+      f.sqls.paper.prepare('DELETE FROM paper_daily_plan_reviews_v1 WHERE account_id=1 AND trade_date=?').run(day)
+      const review = await sealDailyReview({ plan, tradeDate: day, contextHash: 'e'.repeat(64), nowMs: at('08:00:00'), restrictions: [] })
+      await persistDailyReview(f.env.PAPER_DB, plan, review, review.finalizedAtMs)
+      plan.execution_review = review
+
+      // Seed 1216 holding (and enough cash so NAV matches plan.nav_at_decision ~ 1,000,000).
+      const cashNeeded = Math.round(plan.nav_at_decision - initialShares * 76.9)
+      f.sqls.paper.prepare('UPDATE paper_accounts SET cash=?, initial_cash=? WHERE id=1').run(cashNeeded, cashNeeded)
+      f.sqls.paper.prepare(
+        `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop,highest_since_entry,original_shares)
+         VALUES(1,'1216','1216',?,76.9,76.9,?,60,80,?)`,
+      ).run(initialShares, prev, initialShares)
+
+      // Fire the mid-tick hook AFTER evaluateL4ExitDecision passes at 01:22:10 and fetchFreshPositionExitBooks
+      // completes cleanly for 1216, right when execution shadow / pre-commit recheck runs (01:22:15, replaying id 229614)!
+      let saw8932GateFetch = false
+      let saw1216FreshExitBook = false
+      let midTickHookFired = false
+      const mkBook = (sym: string, px: number, isOdd: boolean) => {
+        const nowIso = new Date(paperExecutionNow() - 19).toISOString()
+        const bid = px
+        const ask = px + 0.5
+        return {
+          symbol: sym, status: 'ok', source_time: nowIso, received_at: nowIso, confirmed_at: nowIso,
+          quote_age_ms: 19, source_age_ms: 19,
+          lot_type: isOdd ? 'odd_lot' : 'board_lot',
+          volume_unit: isOdd ? 'shares' : 'lots',
+          last: px, price: px, open: px, high: px, low: px, reference_price: px, total_volume: 100_000,
+          bid, ask, bid_prices: [bid, bid - 0.5, bid - 1, bid - 1.5, bid - 2],
+          ask_prices: [ask, ask + 0.5, ask + 1, ask + 1.5, ask + 2],
+          bid_volume: 10_000, ask_volume: 10_000,
+          bid_volumes: Array(5).fill(10_000), ask_volumes: Array(5).fill(10_000),
+        }
+      }
+      const origPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
+      ;(f.env.PAPER_DB as any).prepare = (sql: string) => {
+        if (saw1216FreshExitBook && !midTickHookFired && (sql.includes('execution_shadow') || sql.includes('l4_replan_outbox_v1'))) {
+          midTickHookFired = true
+          // Replay 12/21 id 229614: 5 seconds elapse between gate (01:22:10) and shadow/commit (01:22:15)!
+          advancePaperExecutionClock(at('09:22:15'))
+          if (midTickSimtrade) {
+            // 8932 enters call auction/simtrade AFTER initial gate passed, BEFORE D1 commit!
+            f.sqls.paper.prepare(
+              `INSERT INTO paper_execution_events(account_id,trade_date,symbol,side,event_type,status,reason,detail_json,source,created_at)
+               VALUES(1,?,'8932','buy','intraday_technical_decision','defer','market_in_call_auction',?,'or15-5m-orl8-20-v1','2026-12-21 01:22:14')`,
+            ).run(day, JSON.stringify({ simtrade_active: true }))
+          }
+        }
+        return origPrepare(sql)
+      }
+      f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const bodyText = String(init?.body ?? '')
+        const isOdd = url.includes('lot_type=odd_lot') || bodyText.includes('odd_lot')
+        if (url.includes('trend')) return Response.json({ slope_5min: 0.002 })
+        const wants1216 = url.includes('1216') || bodyText.includes('1216')
+        const wants8932 = url.includes('8932') || bodyText.includes('8932')
+        if (wants8932) saw8932GateFetch = true
+        if (wants1216 && saw8932GateFetch && (url.includes('orderbook') || url.includes('snapshot') || url.includes('quote'))) {
+          saw1216FreshExitBook = true
+        }
+        const nowIso = new Date(paperExecutionNow() - 19).toISOString()
+        const data: Record<string, any> = {}
+        if (wants1216 || !wants8932) data['1216'] = mkBook('1216', 76.9, isOdd)
+        if (wants8932) {
+          data['8932'] = {
+            symbol: '8932', status: 'ok', source_time: nowIso, received_at: nowIso, confirmed_at: nowIso,
+            quote_age_ms: 19, source_age_ms: 19,
+            lot_type: isOdd ? 'odd_lot' : 'board_lot',
+            volume_unit: isOdd ? 'shares' : 'lots',
+            last: 101, price: 101, open: 100, high: 101, low: 100, reference_price: 100, total_volume: 100_000,
+            bid: 100.5, ask: 101,
+            bid_prices: [100.5, 100, 99.5, 99, 98.5],
+            ask_prices: [101, 101.5, 102, 102.5, 103],
+            bid_volume: 10_000, ask_volume: 10_000,
+            bid_volumes: Array(5).fill(10_000), ask_volumes: Array(5).fill(10_000),
+          }
+        }
+        if (url.includes('/orderbook/') || url.includes('/snapshot/')) {
+          const single = wants8932 ? data['8932'] : data['1216']
+          return Response.json({ data: single })
+        }
+        return Response.json({ data })
+      }
+
+      f.ports.nowMs = at('09:22:10')
+      await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))
+      assert.equal(midTickHookFired, true, `${mode} pollIntradayStopLoss must reach fresh exit book & pre-commit path`)
+
+      const sellOrders = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='1216' AND side='sell'").all() as Array<{ shares: number; price: number }>
+      const posRow = f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='1216'").get() as { shares: number } | undefined
+      const unsatEvents = f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE symbol='1216' AND reason='l4_rotation_pre_commit_recheck_unsatisfied'").all()
+
+      if (midTickSimtrade) {
+        assert.equal(sellOrders.length, 0, `${mode} MUST NOT commit sell when pre-commit recheck detects mid-tick simtrade (kills M1/M2)`)
+        assert.equal(posRow?.shares, initialShares, `${mode} position shares must remain untouched when recheck blocks`)
+        assert.equal(unsatEvents.length, 1, `${mode} must emit 1 l4_rotation_pre_commit_recheck_unsatisfied event`)
+      } else {
+        const allEv = f.sqls.paper.prepare('SELECT symbol, event_type, status, reason, detail_json FROM paper_execution_events ORDER BY id').all()
+        assert.equal(sellOrders.length, 1, `${mode} 12/21 01:22:10->01:22:15 replay MUST fill 1 sell order; events=${JSON.stringify(allEv)}`)
+        if (mode === 'full_sell') {
+          assert.equal(sellOrders[0].shares, 391)
+          assert.equal(posRow, undefined, 'full_sell must close 1216 position')
+        } else {
+          assert.ok(sellOrders[0].shares > 0 && sellOrders[0].shares < initialShares, `partial_sell must reduce partial shares, got ${sellOrders[0].shares}`)
+          assert.equal(posRow?.shares, initialShares - sellOrders[0].shares)
+        }
+      }
+    } finally {
+      f.close()
+    }
+  }
+
+  await runPollE2E('full_sell', false)
+  await runPollE2E('full_sell', true)
+  await runPollE2E('partial_sell', false)
+  await runPollE2E('partial_sell', true)
+})
+
+test('F10 (R2 prod forbidden_buys wiring): intraday l4_replan_outbox_v1 veto blocks evaluateL4ExitDecision & recheckL4RotationBeforeSell without manual forbiddenBuys', async () => {
+  const { f, day, plan, positions, prices, risk } = await setupLive1221ReadinessFixture()
+  try {
+    // Baseline: without replan veto, evaluateL4ExitDecision approves 1216 sell because 8932 is ready.
+    const baseline = (await withPaperExecutionScope(f.ports, () => evaluateL4ExitDecision(f.env, {
+      tradeDate: day, symbol: '1216', shares: 391, originalShares: 391, currentPrice: 76.9,
+      l4CurrentNav: plan.nav_at_decision, applicableL4Plan: plan, riskDecision: null,
+      positionDecision: { action: 'hold', reason: 'hold' } as any,
+      positions, prices, cfg: f.cfg, risk,
+    }))).result
+    assert.ok(baseline && baseline.sellShares === 391, 'baseline without veto must approve 1216 sell')
+
+    // Insert an active intraday replan veto on 8932 (prod path via requestL4Replan -> l4_replan_outbox_v1).
+    await withPaperExecutionScope(f.ports, () => requestL4Replan(f.env, plan.plan_id, ['8932'], 'intraday_veto_8932'))
+
+    // Call evaluateL4ExitDecision WITHOUT passing forbiddenBuys manually: prod wiring MUST load veto & block!
+    const blockedEvents: any[] = []
+    const blocked = (await withPaperExecutionScope(f.ports, () => evaluateL4ExitDecision(f.env, {
+      tradeDate: day, symbol: '1216', shares: 391, originalShares: 391, currentPrice: 76.9,
+      l4CurrentNav: plan.nav_at_decision, applicableL4Plan: plan, riskDecision: null,
+      positionDecision: { action: 'hold', reason: 'hold' } as any,
+      positions, prices, cfg: f.cfg, risk,
+      recordEvent: async (_env, evt) => { blockedEvents.push(evt) },
+    }))).result
+    assert.equal(blocked, null, 'evaluateL4ExitDecision must load intraday replan veto and return null (kills F10/M17)')
+    assert.equal(blockedEvents[0]?.detail?.skip_stage, 'forbidden_buy')
+
+    // Call recheckL4RotationBeforeSell WITHOUT passing forbiddenBuys manually: must also block!
+    const recheckBlocked = (await withPaperExecutionScope(f.ports, () => recheckL4RotationBeforeSell(f.env, {
+      tradeDate: day, symbol: '1216', shares: 391, originalShares: 391, sellShares: 391, currentPrice: 76.9,
+      l4CurrentNav: plan.nav_at_decision, applicableL4Plan: plan,
+      decision: { action: 'full_sell', sellShares: 391, reason: `[L4Target] plan=${plan.plan_id};target=0` },
+      positions, prices, cfg: f.cfg, risk,
+    }))).result
+    assert.equal(recheckBlocked.proceed, false, 'recheckL4RotationBeforeSell must also load intraday replan veto and block')
+  } finally {
+    f.close()
+  }
+})
+
 test('F2 (R0b 12/21 tick isolation): per-holding throw logs error event and continues to evaluate next holding without aborting pollIntradayStopLoss', async () => {
   const f = l4NativeFixture()
   const day = '2026-12-21'
@@ -891,7 +1106,8 @@ test('F4 (R1 v1.3): per-source freshness triggers TPEX refresh even when TWSE pu
     assert.equal(warnEvents.length, 1)
     assert.equal(warnEvents[0].status, 'warning')
 
-    // Premarket TPEX helper also fails open and writes warning event!
+    // Premarket TPEX helper on a clean status key also fails open and writes 1 warning event!
+    f.kvs.delete('market:trading_restrictions:refresh_status')
     const pre = (await withPaperExecutionScope(f.ports, () => refreshPremarketTpexDisposition(f.env, tradeDate))).result
     assert.equal(pre.ok, false)
     const preWarn = f.sqls.paper.prepare(
@@ -899,6 +1115,104 @@ test('F4 (R1 v1.3): per-source freshness triggers TPEX refresh even when TWSE pu
     ).all() as Array<{ status: string; reason: string }>
     assert.equal(preWarn.length, 1)
     assert.equal(preWarn[0].status, 'warning')
+  } finally {
+    f.close()
+  }
+})
+
+test('F11 (SA ruling): failed official sources back off for 5m negative cache, warn once per source per session, and emit one recovery event on heal', async () => {
+  const f = l4NativeFixture()
+  const tradeDate = '2026-12-21'
+  const at = (clock: string) => Date.parse(`${tradeDate}T${clock}+08:00`)
+  // Seed 5 of 6 official sources fresh on 12/21; ONLY official.tpex_punish is stale (12/18).
+  for (const [sym, rType, mkt, src] of [
+    ['2330', 'disposition', 'TWSE', 'official.twse_punish'],
+    ['2330', 'attention', 'TWSE', 'official.twse_notice'],
+    ['2330', 'halted', 'TWSE', 'official.twse_halt'],
+    ['8932', 'attention', 'TPEX', 'official.tpex_notice'],
+    ['8932', 'halted', 'TPEX', 'official.tpex_halt'],
+  ] as const) {
+    f.sqls.market.prepare(
+      `INSERT INTO canonical_trading_restrictions(symbol,restriction_type,market_segment,start_date,end_date,source,source_date,lineage_json,active)
+       VALUES(?,?,?,'2026-12-21','2026-12-31',?,'2026-12-21','{}',1)`,
+    ).run(sym, rType, mkt, src)
+  }
+  f.sqls.market.prepare(
+    `INSERT INTO canonical_trading_restrictions(symbol,restriction_type,market_segment,start_date,end_date,source,source_date,lineage_json,active)
+     VALUES('8932','disposition','TPEX','2026-12-18','2026-12-25','official.tpex_punish','2026-12-18','{}',1)`,
+  ).run()
+
+  let tpexFetches = 0
+  let tpexHealthy = false
+  f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('tpex')) {
+      tpexFetches += 1
+      if (!tpexHealthy) return new Response('Service Unavailable', { status: 503 })
+      return Response.json([])
+    }
+    return Response.json({ stat: 'OK', fields: ['證券代號'], data: [] })
+  }
+
+  try {
+    // 1. 09:05: first failure -> fetches TPEX once, writes 1 warning event.
+    f.ports.nowMs = at('09:05:00')
+    await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
+      refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
+    }))
+    assert.equal(tpexFetches, 1)
+    assert.equal(
+      f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_failed'").get()!.n,
+      1,
+    )
+
+    // 2. 09:06 (+1m < 5m backoff): negative cache MUST skip HTTP fetch and write 0 new warnings!
+    f.ports.nowMs = at('09:06:00')
+    await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
+      refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
+    }))
+    assert.equal(tpexFetches, 1, 'must NOT refetch within 5m negative-cache backoff window')
+    assert.equal(
+      f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_failed'").get()!.n,
+      1,
+    )
+
+    // 3. 09:11 (+6m >= 5m backoff): retries TPEX (still 503) -> increments fetch, MUST NOT duplicate same-day warning!
+    f.ports.nowMs = at('09:05:00') + OFFICIAL_SOURCE_FAILURE_BACKOFF_MS + 60_000
+    await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
+      refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
+    }))
+    assert.equal(tpexFetches, 2, 'must retry once 5m backoff expires')
+    assert.equal(
+      f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_failed'").get()!.n,
+      1,
+      'warning event must be written ONLY once per failed source per session',
+    )
+
+    // 4. 09:17 (+6m after second failure): upstream recovers (200) -> succeeds & writes 1 recovery event!
+    tpexHealthy = true
+    f.ports.nowMs += OFFICIAL_SOURCE_FAILURE_BACKOFF_MS + 60_000
+    await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
+      refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
+    }))
+    assert.equal(tpexFetches, 3)
+    const recovered = f.sqls.paper.prepare(
+      "SELECT status, reason, detail_json FROM paper_execution_events WHERE reason='official_restrictions_refresh_recovered'",
+    ).all() as Array<{ status: string; reason: string; detail_json: string }>
+    assert.equal(recovered.length, 1, 'must emit exactly 1 recovery event when failed source heals')
+    assert.equal(recovered[0].status, 'ok')
+    assert.deepEqual(JSON.parse(recovered[0].detail_json).recovered_sources, ['official.tpex_punish'])
+
+    // 5. 09:18: source is now fresh in refresh_status -> 0 extra fetches and still 1 recovery event!
+    f.ports.nowMs += 60_000
+    await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
+      refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
+    }))
+    assert.equal(tpexFetches, 3)
+    assert.equal(
+      f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_recovered'").get()!.n,
+      1,
+    )
   } finally {
     f.close()
   }
@@ -1117,7 +1431,7 @@ test('T2 + S2 (D1 E2E, single-event-per-session dedupe, morning skip, fail-open,
       ['UNFILLABLE_FEEDBACK_PENDING_EVENTS_SQL', UNFILLABLE_FEEDBACK_PENDING_EVENTS_SQL, [1, '2026-12-15', '2026-12-18']],
       ['UNFILLABLE_FEEDBACK_EXISTING_EVENT_SQL', UNFILLABLE_FEEDBACK_EXISTING_EVENT_SQL, [1, '2026-12-18']],
       ['POOLED_ROTATION_ORDERS_SQL', POOLED_ROTATION_ORDERS_SQL, [1, '2026-12-18 00:00:00', '2026-12-18 23:59:59']],
-      ['RECENT_SIMTRADE_OR_VETO_SQL', RECENT_SIMTRADE_OR_VETO_SQL, ['8932', '2026-12-21 01:07:10']],
+      ['RECENT_SIMTRADE_OR_VETO_SQL', RECENT_SIMTRADE_OR_VETO_SQL, ['8932', '2026-12-21 01:07:10', '2026-12-21']],
     ] as const
     for (const [name, sql, params] of paperChecks) {
       const rows = f.sqls.paper.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>

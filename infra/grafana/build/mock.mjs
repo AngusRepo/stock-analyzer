@@ -68,6 +68,13 @@ export function mockResponses(nowIso) {
   const mtdGross = month.reduce((sum, row) => sum + row.gross, 0)
   const mtdNet = month.reduce((sum, row) => sum + row.net, 0)
   const mtdCredit = month.reduce((sum, row) => sum + row.credit, 0)
+  const yesterdayTime = midnight(date(-1))
+  const yesterdayRows = billingRows.filter((row) => row.time === yesterdayTime)
+  const yesterdayBilling = {
+    gross: round(yesterdayRows.reduce((sum, row) => sum + row.gross, 0)),
+    net: round(yesterdayRows.reduce((sum, row) => sum + row.net, 0)),
+    credit: round(yesterdayRows.reduce((sum, row) => sum + row.credit, 0)),
+  }
   const elapsed = Number(today.slice(8, 10))
   const monthDays = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate()
 
@@ -196,6 +203,25 @@ export function mockResponses(nowIso) {
     }))
   }).flat()
 
+  // Cloud SQL instance fixture (#807 B1): intermittent running days matching billingRows (up=1, realistic CPU/RAM/disk/connections)
+  // and STOPPED periods including today (up=0, null utilization/connections) so both 運轉中 and 未運轉 states are exercised.
+  const csqlActiveDays = new Set(billingRows.filter((row) => row.svc === 'Cloud SQL').map((row) => new Date(Date.parse(row.time) + TW).toISOString().slice(0, 10)))
+  csqlActiveDays.delete(today)
+  const cloudSqlSeries = Array.from({ length: 30 * 4 }, (_, i) => {
+    const at = now - (30 * 4 - 1 - i) * 6 * 3600_000
+    const localDay = new Date(at + TW).toISOString().slice(0, 10)
+    const active = csqlActiveDays.has(localDay)
+    return {
+      time: new Date(at).toISOString(),
+      up: active ? 1 : 0,
+      cpu: active ? round(0.14 + rand() * 0.24, 3) : null,
+      memory: active ? round(0.46 + rand() * 0.2, 3) : null,
+      disk: active ? round(0.19 + i * 0.0002, 3) : null,
+      connections: active ? Math.round(4 + rand() * 12) : null,
+    }
+  })
+  const cloudSqlStatus = [{ time: nowIso, up: 0 }]
+
   // Training and research jobs, one row per job and Taiwan day it ran: 'ok|…' or 'fail|…' with the runs and minutes that day.
   const JOB_DAYS = [['pipeline-v2', 'weekday', 42], ['screener-v2', 'weekday', 9], ['verify-v2', 'weekday', 6], ['active8-oof-materialize', 'weekday', 18],
     ['dataset-snapshot-export', 'weekday', 4], ['realtime-runtime', 'weekday', 270], ['optuna-research-sweep', 'mon-thu', 95], ['weekly-backtest-research', 'sunday', 140]]
@@ -220,8 +246,13 @@ export function mockResponses(nowIso) {
     'mock:billing-daily-service-grid': { rows: billingDailyServiceGrid },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
+    'mock:billing-yesterday': { rows: [yesterdayBilling] },
     'mock:billing-forecast': { rows: [{ forecast: round(mtdGross / elapsed * monthDays), gross: round(mtdGross), net: round(mtdNet), credit: round(mtdCredit) }] },
     'mock:cloud-run-latency-p95': { rows: cloudRunLatencyP95 },
+    'mock:cloud-sql-status': { rows: cloudSqlStatus },
+    'mock:cloud-sql-up': { rows: cloudSqlSeries.map(({ time, up }) => ({ time, up })) },
+    'mock:cloud-sql-utilization': { rows: cloudSqlSeries.map(({ time, cpu, memory, disk }) => ({ time, cpu, memory, disk })) },
+    'mock:cloud-sql-connections': { rows: cloudSqlSeries.map(({ time, connections }) => ({ time, connections })) },
     // Names fit under a gauge; the period (本月, KV 今日) is in the panel description.
     'plan:cloudflare-quota': { rows: cfQuota },
     'mock:cloudflare-quota': { rows: cfQuota },

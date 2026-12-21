@@ -1715,6 +1715,7 @@ def scan_pg_mirror_forbidden_learning_d1_writes(repo_root: Path) -> list[dict[st
                 continue
             for lineno, sval in _ast_non_docstring_strings(scope):
                 if _PG_MIRROR_SQL_DML_RE.search(sval):
+                    excerpt = re.sub(r"\s+", " ", sval)[:80]
                     violations.append(
                         {
                             "file": rel,
@@ -1722,7 +1723,7 @@ def scan_pg_mirror_forbidden_learning_d1_writes(repo_root: Path) -> list[dict[st
                             "kind": "pg_mirror_learning_scope_sql_dml",
                             "detail": (
                                 f"Scope `{scope.name}` references learning D1 and contains SQL DML "
-                                f"(`{re.sub(r'\\s+', ' ', sval)[:80]}`)"
+                                f"(`{excerpt}`)"
                             ),
                         }
                     )

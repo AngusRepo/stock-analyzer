@@ -1,5 +1,5 @@
-/** /v1/trading/channel-health (#800-C, Card #809): read-only status strip for shioaji-proxy /health.
- * Reads SHIOAJI_PROXY_URL and optional SHIOAJI_PROXY_SERVICE_TOKEN from env (never hardcoded, never returned or logged).
+/** /v1/trading/channel-health (#800-C, Card #809, #836): read-only status strip for shioaji-proxy /health.
+ * Reads SHIOAJI_PROXY_URL and optional SHIOAJI_PROXY_HEALTH_TOKEN from env (never hardcoded, never returned or logged).
  * Off-hours (outside Taiwan 08:30–13:30 on trading days) returns market_closed without waking the scale-to-zero Cloud Run
  * proxy, unless the caller explicitly passes ?probe=1 (used for on-demand operator readback, never by Grafana polling).
  * Note: shioaji-proxy /health returns HTTP 200 with a stripped payload (omitting connected/quote_session_up/process_poisoned)
@@ -250,13 +250,13 @@ export async function tradingChannelHealthReport(
   const marketWindow = await resolveMarketWindow(env, nowMs)
 
   const rawUrl = String(env.SHIOAJI_PROXY_URL ?? '').trim()
-  const token = String(env.SHIOAJI_PROXY_SERVICE_TOKEN ?? '').trim()
+  const token = String(env.SHIOAJI_PROXY_HEALTH_TOKEN ?? '').trim()
   const missing: string[] = []
   if (!rawUrl) missing.push('SHIOAJI_PROXY_URL')
-  if (!token) missing.push('SHIOAJI_PROXY_SERVICE_TOKEN')
+  if (!token) missing.push('SHIOAJI_PROXY_HEALTH_TOKEN')
 
   if (missing.length > 0) {
-    const brief = '尚未設定 proxy 連線位址或服務金鑰'
+    const brief = '尚未設定 proxy 連線位址或健康讀取金鑰'
     return {
       status: 'unconfigured',
       reason_code: 'missing_config',
@@ -337,7 +337,7 @@ export async function tradingChannelHealthReport(
   }
 
   if (response.status === 401 || response.status === 403) {
-    const brief = `Proxy 驗證失敗（HTTP ${response.status}），請確認服務金鑰`
+    const brief = `Proxy 驗證失敗（HTTP ${response.status}），請確認健康讀取金鑰`
     return {
       status: 'auth_error',
       reason_code: `http_${response.status}`,
@@ -412,7 +412,7 @@ export async function tradingChannelHealthReport(
     || typeof body.process_poisoned !== 'boolean'
   ) {
     if (body.service === 'shioaji-proxy' && typeof body.status === 'string') {
-      const brief = 'Proxy 拒絕服務金鑰（僅回傳精簡公開狀態），請確認金鑰一致'
+      const brief = 'Proxy 拒絕健康讀取金鑰（僅回傳精簡公開狀態），請確認金鑰一致'
       return {
         status: 'auth_error',
         reason_code: 'token_rejected',

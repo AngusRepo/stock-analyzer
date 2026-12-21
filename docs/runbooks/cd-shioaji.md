@@ -78,3 +78,34 @@ gcloud run services update-traffic shioaji-research --region=asia-east1 --to-rev
    ```
 3. 以 `--update-tags=cd-verify=<new-revision>` 掛上 tag，帶 `Authorization: Bearer <PROXY_SERVICE_TOKEN>` 與 `X-Serverless-Authorization: Bearer <ID token>` 讀回 tag URL `/health`，確認 `provenance.sourceSha == ${SHA}` 且服務健康欄位正常。
 4. 確認無誤後再以 `gcloud run services update-traffic <service> --region=asia-east1 --to-revisions=<new-revision>=100` 切換流量。
+
+## 6. `/health` 專用 Read Token 與 `PROXY_SERVICE_TOKEN` 輪替（board#836）
+
+### 6.1 權限分離契約
+- **`PROXY_SERVICE_TOKEN`**（Secret Manager：`stockvision-shioaji-proxy-service-token`）：全權服務金鑰，僅供主 Worker、`ml-controller`／pipeline、`execution-gateway` 與 CD `/health` 讀回使用。
+- **`PROXY_HEALTH_READ_TOKEN`**（Secret Manager：`stockvision-shioaji-proxy-health-read-token`）：**僅限 `shioaji-proxy` 的 `GET /health` 唯讀監控用**（對應監控 Worker secret `SHIOAJI_PROXY_HEALTH_TOKEN`）。`shioaji-research` 不需此 secret。
+  - `GET /health` 接受 `PROXY_SERVICE_TOKEN` 或 `PROXY_HEALTH_READ_TOKEN`（皆為 constant-time 比對），回傳完整健康欄位；未授權或無效 Bearer 僅回最小 payload。
+  - 其他所有受保護 route（含 `POST /execution/stop-watches`、`/orderbook/watchlist` 等）收到 `PROXY_HEALTH_READ_TOKEN` 一律回 **HTTP 401**（不回 403，避免洩漏有效 token）。
+  - 啟動防呆：在 `ENVIRONMENT=production` 或 Cloud Run 環境下，若 `PROXY_HEALTH_READ_TOKEN == PROXY_SERVICE_TOKEN`，行程啟動即 `raise RuntimeError`（fail-closed）。
+- **`STOP_BREACH_WEBHOOK_TOKEN`**：不再預設沿用 `PROXY_SERVICE_TOKEN`；若設定了 `STOP_BREACH_WEBHOOK_URL` 但未設 `STOP_BREACH_WEBHOOK_TOKEN`，推播直接 fail-closed（不發送請求、記錄 `stop_breach_webhook_token_missing` 且不印 URL／token），並在授權 `/health` 回報 `stop_breach_webhook: "token_missing"`。
+
+### 6.2 首次啟用 Read Token（由 M1-c 執行，每步皆需 Wei go，收盤後進行）
+1. **T0（唯讀前置）**：檢查 `shioaji-proxy` 現行 env 是否存在 `STOP_BREACH_WEBHOOK_URL`／`STOP_BREACH_WEBHOOK_TOKEN`（只列名稱，不印值）。
+2. **T4（建 Secret + IAM + 綁定 env）**：
+   - 產生高熵隨機 read token，透過 stdin 寫入 Secret Manager `stockvision-shioaji-proxy-health-read-token`（只讀回長度 > 0，不印值）。
+   - 授權 `stockvision-shioaji-proxy@gen-lang-client-0602998820.iam.gserviceaccount.com` 取得 `roles/secretmanager.secretAccessor`（與 `infra/gcp-runtime-identities.json` 一致）。
+   - 於本變更合入 `main` 後、執行 `cd-shioaji` 前（收盤後），將 `PROXY_HEALTH_READ_TOKEN=stockvision-shioaji-proxy-health-read-token:latest` 綁定至 `shioaji-proxy` Cloud Run service（因 `tools/deploy_shioaji.py` 的 `reconcile_secrets` 對宣告清單為 fail-closed 且禁止 CD 自行執行 `--update-secrets`）。
+3. **T5（收盤後部署 proxy）**：透過 `deploy-controller.yml`（`cd-shioaji`，非 08:30–13:31 TW 且避開月訓凍結期與其他 proxy 同日部署）部署 `shioaji-proxy`；讀回 `/health` 確認 `provenance.sourceSha == <merge-sha>` 與 `health_read_token_configured: true`。
+4. **T6（監控 Worker 切換 secret）**：
+   - 將相同 read token 透過 stdin 寫入監控 Worker `SHIOAJI_PROXY_HEALTH_TOKEN`（`wrangler secret put --config worker/wrangler.monitoring.toml SHIOAJI_PROXY_HEALTH_TOKEN`，只驗長度）。
+   - 刪除舊 secret `SHIOAJI_PROXY_SERVICE_TOKEN`（`wrangler secret delete --config worker/wrangler.monitoring.toml SHIOAJI_PROXY_SERVICE_TOKEN`）。
+   - 讀回監控 Worker `/v1/trading/channel-health?probe=1` 確認回傳完整欄位，且 `wrangler secret list` 只剩 `SHIOAJI_PROXY_HEALTH_TOKEN`。
+
+### 6.3 `PROXY_SERVICE_TOKEN` 輪替步驟（T7，需 Wei go，收盤後執行）
+> 監控 Worker 改用 read token 且移除舊 secret 後，立即輪替 `PROXY_SERVICE_TOKEN`，確保舊金鑰失效。
+1. **盤點持有者**：以唯讀腳本 `scripts/broker_secret_binding_readback.py` 與 `scripts/audit_cloudrun_secret_bindings.ps1` 列出所有持有 `PROXY_SERVICE_TOKEN` 的服務／Worker／CD 端點（主 Worker、`ml-controller`／pipeline、`execution-gateway`、`shioaji-proxy`、`shioaji-research`、`deploy-controller.yml`）。
+2. **寫入新版本**：產生新隨機 token，透過 stdin 新增 Secret Manager `stockvision-shioaji-proxy-service-token` 新版本（先不刪除舊版本）。
+3. **同步呼叫端**：依序更新主 Worker 等非 Secret Manager 自動拉取的持有者；Cloud Run 服務／Job 依 `latest` 版本於收盤後建立新 revision 生效。
+4. **收盤後重部署／刷新並讀回**：收盤後（13:31 TW 後）觸發 `shioaji-proxy` 與 `shioaji-research` 刷新 revision，逐一驗證每個持有者呼叫回傳 HTTP 200（含 CD `/health` 讀回）。
+5. **停用舊版本**：確認所有持有者 200 且無異常 401 後，於 Secret Manager disable 舊版 `stockvision-shioaji-proxy-service-token`。
+6. **次一交易日讀回（T8）**：於上線後第一個交易日 09:00–09:30 台灣時間讀回監控 Worker 交易通道健康條正常、且 `shioaji-proxy` 401 計數無異常增加。

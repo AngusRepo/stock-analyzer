@@ -117,6 +117,7 @@ SERVICES: dict[str, ServiceSpec] = {
             'SHIOAJI_ACCOUNT_ID': ('stockvision-shioaji-account-id', 'latest'),
             'SHIOAJI_PERSON_ID': ('stockvision-shioaji-person-id', 'latest'),
             'PROXY_SERVICE_TOKEN': ('stockvision-shioaji-proxy-service-token', 'latest'),
+            'PROXY_HEALTH_READ_TOKEN': ('stockvision-shioaji-proxy-health-read-token', 'latest'),
         },
     ),
     'research': ServiceSpec(

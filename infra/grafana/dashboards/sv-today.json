@@ -5141,11 +5141,1883 @@
   },
   {
    "type": "canvas",
+   "title": "交易通道健康",
+   "description": "即時監看 Shioaji 交易通道狀態（券商連線、報價連線、毒化狀態、試撮狀態、五檔新鮮度）；畫面上只列短值，詳細原因與檢查時間請滑鼠停在任一卡片上看 tooltip。非交易時段（台灣時間 08:30–13:30 以外或休市日）不喚醒 proxy，顯示非盤中；尚未設定 proxy 位址與金鑰時顯示未設定。憑證到期倒數不在此列（另卡處理）。",
+   "gridPos": {
+    "x": 0,
+    "y": 11,
+    "w": 24,
+    "h": 3
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([(\n  $tone := { 'ok': 'ok', 'warn': 'warn', 'bad': 'fail', 'idle': 'pending' };\n  $merge($map(rows, function($v, $i) {(\n    $t := $lookup($tone, $v.tone);\n    $st := $t ? $t : 'pending';\n    {\n      'k' & $i: 'card',\n      're' & $i: 're_' & $st,\n      'm' & $i: 'm_' & $st,\n      'rc' & $i: 'rc_' & $st,\n      'n' & $i: $v.label,\n      'v' & $i: $v.value,\n      $v.label: $v.tip_status,\n      $v.label & '~1': $v.tip_note,\n      $v.label & '~2': $v.tip_meta\n    }\n  )}))\n)])",
+     "columns": [],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/trading/channel-health",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "options": {
+    "inlineEditing": false,
+    "showAdvancedTypes": false,
+    "panZoom": false,
+    "infinitePan": false,
+    "tooltip": {
+     "mode": "single",
+     "disableForOneClick": false
+    },
+    "root": {
+     "type": "frame",
+     "name": "root",
+     "placement": {
+      "left": 0,
+      "top": 0,
+      "width": 100,
+      "height": 100
+     },
+     "constraint": {
+      "horizontal": "left",
+      "vertical": "top"
+     },
+     "background": {
+      "color": {
+       "fixed": "transparent"
+      }
+     },
+     "border": {
+      "color": {
+       "fixed": "transparent"
+      }
+     },
+     "elements": [
+      {
+       "type": "rectangle",
+       "name": "chCard0",
+       "placement": {
+        "left": 0,
+        "top": 0,
+        "right": 80.64,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k0",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "re0",
+         "fixed": "transparent"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chName0",
+       "placement": {
+        "left": 1.1616,
+        "top": 8,
+        "right": 81.80160000000001,
+        "bottom": 50
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8ecf3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "n0",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "chDot0",
+       "placement": {
+        "left": 1.1616,
+        "top": 65.75,
+        "right": 98.32884585987262,
+        "bottom": 21.75
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "m0",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chVal0",
+       "placement": {
+        "left": 2.1211541401273886,
+        "top": 54,
+        "right": 81.80160000000001,
+        "bottom": 10
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "field": "rc0",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "v0",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "券商連線",
+       "placement": {
+        "left": 0,
+        "top": 0,
+        "right": 80.64,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "券商連線",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"券商連線~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"券商連線~2\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "chCard1",
+       "placement": {
+        "left": 20.16,
+        "top": 0,
+        "right": 60.480000000000004,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k1",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "re1",
+         "fixed": "transparent"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chName1",
+       "placement": {
+        "left": 21.3216,
+        "top": 8,
+        "right": 61.6416,
+        "bottom": 50
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8ecf3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "n1",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "chDot1",
+       "placement": {
+        "left": 21.3216,
+        "top": 65.75,
+        "right": 78.1688458598726,
+        "bottom": 21.75
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "m1",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chVal1",
+       "placement": {
+        "left": 22.281154140127388,
+        "top": 54,
+        "right": 61.641600000000004,
+        "bottom": 10
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "field": "rc1",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "v1",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "報價連線",
+       "placement": {
+        "left": 20.16,
+        "top": 0,
+        "right": 60.480000000000004,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "報價連線",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"報價連線~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"報價連線~2\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "chCard2",
+       "placement": {
+        "left": 40.32,
+        "top": 0,
+        "right": 40.32,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k2",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "re2",
+         "fixed": "transparent"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chName2",
+       "placement": {
+        "left": 41.4816,
+        "top": 8,
+        "right": 41.4816,
+        "bottom": 50
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8ecf3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "n2",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "chDot2",
+       "placement": {
+        "left": 41.4816,
+        "top": 65.75,
+        "right": 58.00884585987261,
+        "bottom": 21.75
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "m2",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chVal2",
+       "placement": {
+        "left": 42.44115414012739,
+        "top": 54,
+        "right": 41.4816,
+        "bottom": 10
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "field": "rc2",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "v2",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "毒化狀態",
+       "placement": {
+        "left": 40.32,
+        "top": 0,
+        "right": 40.32,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "毒化狀態",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"毒化狀態~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"毒化狀態~2\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "chCard3",
+       "placement": {
+        "left": 60.480000000000004,
+        "top": 0,
+        "right": 20.159999999999997,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k3",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "re3",
+         "fixed": "transparent"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chName3",
+       "placement": {
+        "left": 61.641600000000004,
+        "top": 8,
+        "right": 21.321599999999997,
+        "bottom": 50
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8ecf3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "n3",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "chDot3",
+       "placement": {
+        "left": 61.641600000000004,
+        "top": 65.75,
+        "right": 37.848845859872604,
+        "bottom": 21.75
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "m3",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chVal3",
+       "placement": {
+        "left": 62.60115414012739,
+        "top": 54,
+        "right": 21.321599999999997,
+        "bottom": 10
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "field": "rc3",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "v3",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "試撮狀態",
+       "placement": {
+        "left": 60.480000000000004,
+        "top": 0,
+        "right": 20.159999999999997,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "試撮狀態",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"試撮狀態~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"試撮狀態~2\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "chCard4",
+       "placement": {
+        "left": 80.64,
+        "top": 0,
+        "right": 0,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k4",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "re4",
+         "fixed": "transparent"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chName4",
+       "placement": {
+        "left": 81.80160000000001,
+        "top": 8,
+        "right": 1.1615999999999929,
+        "bottom": 50
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8ecf3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "n4",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "chDot4",
+       "placement": {
+        "left": 81.80160000000001,
+        "top": 65.75,
+        "right": 17.688845859872604,
+        "bottom": 21.75
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "m4",
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "chVal4",
+       "placement": {
+        "left": 82.76115414012739,
+        "top": 54,
+        "right": 1.1616,
+        "bottom": 10
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "left",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "field": "rc4",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "v4",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "五檔新鮮度",
+       "placement": {
+        "left": 80.64,
+        "top": 0,
+        "right": 0,
+        "bottom": 0
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "五檔新鮮度",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"五檔新鮮度~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"五檔新鮮度~2\"]}",
+         "url": ""
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "completed": {
+         "text": "完成",
+         "color": "#5fb3bb",
+         "index": 0
+        },
+        "c_completed": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 1
+        },
+        "success": {
+         "text": "完成",
+         "color": "#5fb3bb",
+         "index": 2
+        },
+        "c_success": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 3
+        },
+        "noop": {
+         "text": "無事可做",
+         "color": "#5fb3bb",
+         "index": 4
+        },
+        "c_noop": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 5
+        },
+        "retry_success": {
+         "text": "重試後完成",
+         "color": "#5fb3bb",
+         "index": 6
+        },
+        "c_retry_success": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 7
+        },
+        "running": {
+         "text": "執行中",
+         "color": "#8ab8ff",
+         "index": 8
+        },
+        "c_running": {
+         "text": "c",
+         "color": "#a8caff",
+         "index": 9
+        },
+        "waiting": {
+         "text": "等待中",
+         "color": "#5c606b",
+         "index": 10
+        },
+        "c_waiting": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 11
+        },
+        "not_started": {
+         "text": "未開始",
+         "color": "#5c606b",
+         "index": 12
+        },
+        "c_not_started": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 13
+        },
+        "pending": {
+         "text": "未開始",
+         "color": "#5c606b",
+         "index": 14
+        },
+        "c_pending": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 15
+        },
+        "out_of_window": {
+         "text": "未到時段",
+         "color": "#5c606b",
+         "index": 16
+        },
+        "c_out_of_window": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 17
+        },
+        "stale": {
+         "text": "待確認",
+         "color": "#5c606b",
+         "index": 18
+        },
+        "c_stale": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 19
+        },
+        "skipped": {
+         "text": "略過",
+         "color": "#464a52",
+         "index": 20
+        },
+        "c_skipped": {
+         "text": "c",
+         "color": "#7b808b",
+         "index": 21
+        },
+        "at_risk": {
+         "text": "趕不上截止",
+         "color": "#ff9830",
+         "index": 22
+        },
+        "c_at_risk": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 23
+        },
+        "attention": {
+         "text": "應跑未跑",
+         "color": "#ff9830",
+         "index": 24
+        },
+        "c_attention": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 25
+        },
+        "overdue": {
+         "text": "逾時",
+         "color": "#ff9830",
+         "index": 26
+        },
+        "c_overdue": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 27
+        },
+        "stuck": {
+         "text": "卡住",
+         "color": "#f2495c",
+         "index": 28
+        },
+        "c_stuck": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 29
+        },
+        "missed": {
+         "text": "漏跑",
+         "color": "#f2495c",
+         "index": 30
+        },
+        "c_missed": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 31
+        },
+        "failed": {
+         "text": "失敗",
+         "color": "#f2495c",
+         "index": 32
+        },
+        "c_failed": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 33
+        },
+        "error": {
+         "text": "失敗",
+         "color": "#f2495c",
+         "index": 34
+        },
+        "c_error": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 35
+        },
+        "blocked": {
+         "text": "中止",
+         "color": "#f2495c",
+         "index": 36
+        },
+        "c_blocked": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 37
+        },
+        "watcher_blocked": {
+         "text": "被擋住",
+         "color": "#ff9830",
+         "index": 38
+        },
+        "c_watcher_blocked": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 39
+        },
+        "ready": {
+         "text": "就緒",
+         "color": "#5fb3bb",
+         "index": 40
+        },
+        "c_ready": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 41
+        },
+        "ok": {
+         "text": "正常",
+         "color": "#5fb3bb",
+         "index": 42
+        },
+        "c_ok": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 43
+        },
+        "warn": {
+         "text": "注意",
+         "color": "#ff9830",
+         "index": 44
+        },
+        "c_warn": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 45
+        },
+        "fail": {
+         "text": "未過",
+         "color": "#f2495c",
+         "index": 46
+        },
+        "c_fail": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 47
+        },
+        "critical": {
+         "text": "重大",
+         "color": "#f2495c",
+         "index": 48
+        },
+        "c_critical": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 49
+        },
+        "warning": {
+         "text": "注意",
+         "color": "#ff9830",
+         "index": 50
+        },
+        "c_warning": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 51
+        },
+        "healthy": {
+         "text": "正常",
+         "color": "#5fb3bb",
+         "index": 52
+        },
+        "c_healthy": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 53
+        },
+        "pending_maturity": {
+         "text": "等待成熟",
+         "color": "#5c606b",
+         "index": 54
+        },
+        "c_pending_maturity": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 55
+        },
+        "pass": {
+         "text": "通過",
+         "color": "#5fb3bb",
+         "index": 56
+        },
+        "c_pass": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 57
+        },
+        "collecting": {
+         "text": "收集中",
+         "color": "#8ab8ff",
+         "index": 58
+        },
+        "c_collecting": {
+         "text": "c",
+         "color": "#a8caff",
+         "index": 59
+        },
+        "not_applicable_no_real_intents": {
+         "text": "不適用（沒有真實下單）",
+         "color": "#5c606b",
+         "index": 60
+        },
+        "c_not_applicable_no_real_intents": {
+         "text": "c",
+         "color": "#9a9ea8",
+         "index": 61
+        },
+        "owner_read_unavailable": {
+         "text": "讀不到來源",
+         "color": "#ff9830",
+         "index": 62
+        },
+        "c_owner_read_unavailable": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 63
+        },
+        "match": {
+         "text": "一致",
+         "color": "#5fb3bb",
+         "index": 64
+        },
+        "c_match": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 65
+        },
+        "drift": {
+         "text": "漂移",
+         "color": "#ff9830",
+         "index": 66
+        },
+        "c_drift": {
+         "text": "c",
+         "color": "#ffb357",
+         "index": 67
+        },
+        "missing": {
+         "text": "缺少",
+         "color": "#f2495c",
+         "index": 68
+        },
+        "c_missing": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 69
+        },
+        "invalid": {
+         "text": "無效",
+         "color": "#f2495c",
+         "index": 70
+        },
+        "c_invalid": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 71
+        },
+        "PASS": {
+         "text": "通過",
+         "color": "#5fb3bb",
+         "index": 72
+        },
+        "c_PASS": {
+         "text": "c",
+         "color": "#5fb3bb",
+         "index": 73
+        },
+        "FAIL": {
+         "text": "未過",
+         "color": "#f2495c",
+         "index": 74
+        },
+        "c_FAIL": {
+         "text": "c",
+         "color": "#ff7a8a",
+         "index": 75
+        },
+        "mk_completed": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 76
+        },
+        "mk_success": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 77
+        },
+        "mk_noop": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 78
+        },
+        "mk_retry_success": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 79
+        },
+        "mk_running": {
+         "text": "k",
+         "color": "#8ab8ff",
+         "index": 80
+        },
+        "mk_waiting": {
+         "text": "k",
+         "color": "#111218",
+         "index": 81
+        },
+        "mk_not_started": {
+         "text": "k",
+         "color": "#111218",
+         "index": 82
+        },
+        "mk_pending": {
+         "text": "k",
+         "color": "#111218",
+         "index": 83
+        },
+        "mk_out_of_window": {
+         "text": "k",
+         "color": "#111218",
+         "index": 84
+        },
+        "mk_stale": {
+         "text": "k",
+         "color": "#111218",
+         "index": 85
+        },
+        "mk_skipped": {
+         "text": "k",
+         "color": "#111218",
+         "index": 86
+        },
+        "mk_at_risk": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 87
+        },
+        "mk_attention": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 88
+        },
+        "mk_overdue": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 89
+        },
+        "mk_stuck": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 90
+        },
+        "mk_missed": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 91
+        },
+        "mk_failed": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 92
+        },
+        "mk_error": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 93
+        },
+        "mk_blocked": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 94
+        },
+        "mk_watcher_blocked": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 95
+        },
+        "mk_ready": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 96
+        },
+        "mk_ok": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 97
+        },
+        "mk_warn": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 98
+        },
+        "mk_fail": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 99
+        },
+        "mk_critical": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 100
+        },
+        "mk_warning": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 101
+        },
+        "mk_healthy": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 102
+        },
+        "mk_pending_maturity": {
+         "text": "k",
+         "color": "#111218",
+         "index": 103
+        },
+        "mk_pass": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 104
+        },
+        "mk_collecting": {
+         "text": "k",
+         "color": "#8ab8ff",
+         "index": 105
+        },
+        "mk_not_applicable_no_real_intents": {
+         "text": "k",
+         "color": "#111218",
+         "index": 106
+        },
+        "mk_owner_read_unavailable": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 107
+        },
+        "mk_match": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 108
+        },
+        "mk_drift": {
+         "text": "k",
+         "color": "#ff9830",
+         "index": 109
+        },
+        "mk_missing": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 110
+        },
+        "mk_invalid": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 111
+        },
+        "mk_PASS": {
+         "text": "k",
+         "color": "#1d6b73",
+         "index": 112
+        },
+        "mk_FAIL": {
+         "text": "k",
+         "color": "#f2495c",
+         "index": 113
+        },
+        "mk_parked": {
+         "text": "k",
+         "color": "#a9abb3",
+         "index": 114
+        },
+        "pc_done": {
+         "text": "p",
+         "color": "#5fb3bb",
+         "index": 115
+        },
+        "pc_part": {
+         "text": "p",
+         "color": "#a9abb3",
+         "index": 116
+        },
+        "f_none": {
+         "text": "f",
+         "color": "#191b20",
+         "index": 117
+        },
+        "f_wide": {
+         "text": "f",
+         "color": "#1e2228",
+         "index": 118
+        },
+        "f_mid": {
+         "text": "f",
+         "color": "#1f2731",
+         "index": 119
+        },
+        "f_tight": {
+         "text": "f",
+         "color": "#47371a",
+         "index": 120
+        },
+        "f_late": {
+         "text": "f",
+         "color": "#6a4412",
+         "index": 121
+        },
+        "m_ready": {
+         "text": "m",
+         "color": "#1d6b73",
+         "index": 122
+        },
+        "rc_ready": {
+         "text": "rc",
+         "color": "#5fb3bb",
+         "index": 123
+        },
+        "re_ready": {
+         "text": "re",
+         "color": "#292c37",
+         "index": 124
+        },
+        "m_ok": {
+         "text": "m",
+         "color": "#1d6b73",
+         "index": 125
+        },
+        "rc_ok": {
+         "text": "rc",
+         "color": "#5fb3bb",
+         "index": 126
+        },
+        "re_ok": {
+         "text": "re",
+         "color": "#292c37",
+         "index": 127
+        },
+        "m_waiting": {
+         "text": "m",
+         "color": "#ff9830",
+         "index": 128
+        },
+        "rc_waiting": {
+         "text": "rc",
+         "color": "#ffb357",
+         "index": 129
+        },
+        "re_waiting": {
+         "text": "re",
+         "color": "#ff9830",
+         "index": 130
+        },
+        "m_warn": {
+         "text": "m",
+         "color": "#ff9830",
+         "index": 131
+        },
+        "rc_warn": {
+         "text": "rc",
+         "color": "#ffb357",
+         "index": 132
+        },
+        "re_warn": {
+         "text": "re",
+         "color": "#ff9830",
+         "index": 133
+        },
+        "m_blocked": {
+         "text": "m",
+         "color": "#f2495c",
+         "index": 134
+        },
+        "rc_blocked": {
+         "text": "rc",
+         "color": "#ff7a8a",
+         "index": 135
+        },
+        "re_blocked": {
+         "text": "re",
+         "color": "#f2495c",
+         "index": 136
+        },
+        "m_fail": {
+         "text": "m",
+         "color": "#f2495c",
+         "index": 137
+        },
+        "rc_fail": {
+         "text": "rc",
+         "color": "#ff7a8a",
+         "index": 138
+        },
+        "re_fail": {
+         "text": "re",
+         "color": "#f2495c",
+         "index": 139
+        },
+        "m_pending": {
+         "text": "m",
+         "color": "#5c606b",
+         "index": 140
+        },
+        "rc_pending": {
+         "text": "rc",
+         "color": "#9a9ea8",
+         "index": 141
+        },
+        "re_pending": {
+         "text": "re",
+         "color": "#292c37",
+         "index": 142
+        },
+        "m_running": {
+         "text": "m",
+         "color": "#5c606b",
+         "index": 143
+        },
+        "rc_running": {
+         "text": "rc",
+         "color": "#9a9ea8",
+         "index": 144
+        },
+        "re_running": {
+         "text": "re",
+         "color": "#292c37",
+         "index": 145
+        },
+        "card": {
+         "text": "card",
+         "color": "#15161c",
+         "index": 146
+        }
+       }
+      }
+     ],
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#5c606b",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "id": 4
+  },
+  {
+   "type": "canvas",
    "title": "流程鏈",
    "description": "一段一排，由左到右＝先後，下排＝旁支（不擋主線），箭頭＝相依（完成後轉青、執行中藍）；粗框＝必要階段，細框＝只看失敗的階段。框色與左上圓點＝狀態（✓ 完成、… 執行中、! 逾時、✕ 失敗；灰點 …＝排定的等待，例如等 14:20 盤後派送，不算耗時）；每段標題旁＝必要階段完成數；底色只標還沒完成的站：離截止 10–30 分＝灰藍，不到 10 分＝琥珀，超過截止＝深琥珀；準時完成的不上色（滑鼠停在方塊上看餘裕），逾時完成的維持深琥珀。Intraday check 整段盤中都在跑，只看狀態、不算餘裕。方塊下方一行：完成＝耗時、執行中＝已經過、未開始＝餘裕；右側淡紫 +Xm＝比平常慢（今晚耗時超過近 14 天中位數 1.5 倍且多 5 分以上，時間軸少於兩個業務日時不顯示）。方塊右上圓點＝這一站寫入的資料集是否就緒。滑鼠停在方塊或圓點上看起訖、截止、預估、平常耗時、嘗試次數與錯誤。",
    "gridPos": {
     "x": 0,
-    "y": 11,
+    "y": 14,
     "w": 24,
     "h": 22
    },
@@ -17162,7 +19034,7 @@
      }
     }
    ],
-   "id": 4
+   "id": 5
   },
   {
    "type": "state-timeline",
@@ -17170,7 +19042,7 @@
    "description": "最近兩個業務日每一站的狀態變化（前一晚完整、今晚進行中），一列一站（順序同流程鏈）：藍＝執行中（藍色那段的長度＝耗時）、深青＝已完成（延續到下一次狀態變化）、紅＝失敗或中止、灰＝未開始。滑鼠停在色帶上看起訖。",
    "gridPos": {
     "x": 0,
-    "y": 33,
+    "y": 36,
     "w": 24,
     "h": 14
    },
@@ -17314,7 +19186,7 @@
     },
     "overrides": []
    },
-   "id": 5
+   "id": 6
   }
  ]
 }

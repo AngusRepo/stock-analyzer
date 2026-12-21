@@ -423,3 +423,134 @@ def test_master_and_master_resid3_precheck_uses_full_prep_to_signal_date_max_and
     assert gap_report["blocks"]["history"]["ok"] is False
     assert gap_report["blocks"]["history"]["missing_sessions_count"] == 5
     assert gap_report["blocks"]["history"]["missing_sessions_sample"] == prep_days[-5:]
+
+
+def test_r33_master_mkt16_report_cli_warns_and_exits_2_on_tail_gap_without_gcs_writes(monkeypatch, capsys):
+    """PR #736 r2 F1: standalone read-only CLI tools/r33_master_mkt16_report.py must report
+    master_would_fail_closed=True, emit WARN to stderr, exit 2 on trailing mkt16 gap,
+    exit 0 on full coverage, exit 1 on unavailable error, and NEVER write any GCS object."""
+    import copy
+    import hashlib
+    import importlib.util
+    import json
+    from pathlib import Path
+    from tests.test_market_conditioner_extra import sessions
+
+    cli_path = Path(__file__).resolve().parents[2] / "tools" / "r33_master_mkt16_report.py"
+    spec = importlib.util.spec_from_file_location("r33_master_mkt16_report", cli_path)
+    cli = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(cli)
+
+    monkeypatch.setattr(mc, "BULL_MIN_ELIGIBLE", 20)
+    all_sessions = sessions(150)
+    blocks, cut = _blocks(all_sessions)
+    prep_days = list(cut[-60:])
+    through = prep_days[-6]
+
+    unsigned_manifest = {
+        "signal_date_min": prep_days[0],
+        "signal_date_max": prep_days[-1],
+        "dates": len(prep_days),
+        "price_capture": {
+            "capture_id": "px-1",
+            "capture_manifest_path": "p/m.json",
+            "capture_manifest_sha256": "1" * 64,
+            "checksums": {"close": "2" * 64},
+        },
+        "institutional_capture": {
+            "capture_manifest_path": "i/m.json",
+            "checksums": {"foreign_net": "3" * 64},
+        },
+        "global_capture": {
+            "breadth_manifest_sha256": "4" * 64,
+        },
+    }
+    checksum = hashlib.sha256(json.dumps(unsigned_manifest, sort_keys=True).encode("utf-8")).hexdigest()
+    manifest = {**unsigned_manifest, "manifest_checksum": checksum}
+    manifest_text = json.dumps(manifest)
+
+    writes: list[str] = []
+
+    class _ReadOnlyBlob:
+        def __init__(self, name: str):
+            self.name = name
+
+        def download_as_text(self) -> str:
+            if self.name == "universal/canonical_prep/p1/manifest.json":
+                return manifest_text
+            raise FileNotFoundError(self.name)
+
+        def download_as_bytes(self) -> bytes:
+            return self.download_as_text().encode("utf-8")
+
+        def upload_from_string(self, *args, **kwargs):
+            writes.append(f"upload_from_string:{self.name}")
+            raise AssertionError("read-only CLI must never write to GCS")
+
+        def upload_from_filename(self, *args, **kwargs):
+            writes.append(f"upload_from_filename:{self.name}")
+            raise AssertionError("read-only CLI must never write to GCS")
+
+        def delete(self, *args, **kwargs):
+            writes.append(f"delete:{self.name}")
+            raise AssertionError("read-only CLI must never delete from GCS")
+
+    class _ReadOnlyBucket:
+        name = "test-readonly-bucket"
+
+        def blob(self, path: str) -> _ReadOnlyBlob:
+            return _ReadOnlyBlob(path)
+
+    # 1. Full coverage -> exit 0, master_would_fail_closed=False, no stderr WARN, zero GCS writes
+    ok_builders = {k: (lambda b, p, _v=v: _v) for k, v in blocks.items()}
+    rc_ok = cli.main(
+        ["--prep-prefix", "universal/canonical_prep/p1", "--manifest-checksum", checksum, "--bucket", "test-readonly-bucket"],
+        bucket_factory=lambda _name: _ReadOnlyBucket(),
+        block_builders=ok_builders,
+        sessions_fn=lambda _b, _p: prep_days,
+    )
+    out_ok = capsys.readouterr()
+    assert rc_ok == 0
+    assert json.loads(out_ok.out)["master_would_fail_closed"] is False
+    assert "WARN" not in out_ok.err
+    assert writes == []
+
+    # 2. Trailing mkt16 gap -> exit 2, master_would_fail_closed=True, WARN on stderr, zero GCS writes
+    gapped = copy.deepcopy(blocks)
+    hist_vals = {d: v for d, v in gapped["history"]["values"].items() if str(d)[:10] <= through}
+    gapped["history"]["values"] = hist_vals
+    gapped["history"]["block_sha256"] = mc._block_sha(gapped["history"]["columns"], hist_vals)
+    gap_builders = {k: (lambda b, p, _v=v: _v) for k, v in gapped.items()}
+    rc_gap = cli.main(
+        ["--prep-prefix", "universal/canonical_prep/p1/manifest.json", "--manifest-checksum", checksum, "--bucket", "test-readonly-bucket"],
+        bucket_factory=lambda _name: _ReadOnlyBucket(),
+        block_builders=gap_builders,
+        sessions_fn=lambda _b, _p: prep_days,
+    )
+    out_gap = capsys.readouterr()
+    assert rc_gap == 2
+    payload_gap = json.loads(out_gap.out)
+    assert payload_gap["status"] == "gap_detected"
+    assert payload_gap["master_would_fail_closed"] is True
+    assert payload_gap["master_reason"].startswith("market_challenger_precheck_dates_uncovered:history:")
+    assert "WARN" in out_gap.err and "master_would_fail_closed=true" in out_gap.err
+    assert writes == []
+
+    # 3. Transient transport error -> exit 1, status=unavailable, master_would_fail_closed=True, WARN on stderr
+    def _boom(_b, _p):
+        raise RuntimeError("gcs_timeout")
+
+    rc_err = cli.main(
+        ["--prep-prefix", "universal/canonical_prep/p1", "--manifest-checksum", checksum, "--bucket", "test-readonly-bucket"],
+        bucket_factory=lambda _name: _ReadOnlyBucket(),
+        block_builders={"history": _boom, "capture_extra": _boom, "us_credit": _boom},
+        sessions_fn=lambda _b, _p: prep_days,
+    )
+    out_err = capsys.readouterr()
+    assert rc_err == 1
+    payload_err = json.loads(out_err.out)
+    assert payload_err["status"] == "unavailable"
+    assert payload_err["master_would_fail_closed"] is True
+    assert "WARN" in out_err.err
+    assert writes == []

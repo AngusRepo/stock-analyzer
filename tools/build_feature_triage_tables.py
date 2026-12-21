@@ -175,22 +175,43 @@ def _emit(frame: pd.DataFrame, path: Path, *, check: bool) -> bool:
     return True
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--window-start", default="")
     parser.add_argument("--window-end", default="")
     parser.add_argument("--universe", default="sii")
     parser.add_argument("--tables", choices=["all", "finlab701", "strategy95"], default="all")
+    parser.add_argument("--output-dir", default=str(TRIAGE_DIR))
+    parser.add_argument(
+        "--output-suffix",
+        default="",
+        help="Optional suffix (e.g. window stem YYYYMMDD_YYYYMMDD) so regenerated tables never overwrite baseline CSVs.",
+    )
     parser.add_argument("--check", action="store_true", help="compare with the committed tables, write nothing")
-    args = parser.parse_args()
-    start, end = triage_window()
-    start, end = args.window_start or start, args.window_end or end
-    paths = triage_paths(window_stem(start, end), universe=args.universe)
+    args = parser.parse_args(argv)
+    cfg_start, cfg_end = triage_window()
+    start, end = args.window_start or cfg_start, args.window_end or cfg_end
+    stem = window_stem(start, end)
+    paths = triage_paths(stem, universe=args.universe)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    suffix = args.output_suffix.strip().lstrip("_")
+    if not suffix and (start != cfg_start or end != cfg_end) and not args.check:
+        suffix = stem
+
+    def _out_path(base_name: str) -> Path:
+        if not suffix:
+            return out_dir / f"{base_name}.csv"
+        return out_dir / f"{base_name}_{suffix}.csv"
+
     # Every table is built before any is written, so a failing input never leaves a partial rebuild.
     outputs: list[tuple[pd.DataFrame, Path]] = []
     if args.tables in ("all", "finlab701"):
         triage, keep = build_finlab701(_read(paths["augment701_best"]))
-        outputs += [(triage, FINLAB701_TRIAGE), (keep, FINLAB701_KEEP)]
+        outputs += [
+            (triage, _out_path("finlab701_triage_best_by_field")),
+            (keep, _out_path("finlab701_recommended_keep_candidates")),
+        ]
     if args.tables in ("all", "strategy95"):
         overlap = json.loads(paths["overlap_json"].read_text(encoding="utf-8-sig"))
         mapping = build_strategy95_mapping(
@@ -199,7 +220,7 @@ def main() -> int:
             _read(paths["ml106_best"]),
             overlap.get("parameters") or {},
         )
-        outputs.append((mapping, STRATEGY95_MAPPING))
+        outputs.append((mapping, _out_path("strategy95_vs_ml106_full_mapping")))
     ok = True
     for frame, path in outputs:
         ok &= _emit(frame, path, check=args.check)

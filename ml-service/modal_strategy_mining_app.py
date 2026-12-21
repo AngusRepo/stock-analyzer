@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import modal
 
@@ -17,12 +18,31 @@ CONTROLLER_SERVICES_DIR = REPO_ROOT / "ml-controller" / "services"
 FEATURE_REGISTRY_DIR = REPO_ROOT / "data" / "feature_registry"
 FINLAB_SOURCE_CONTRACT = REPO_ROOT / "data" / "finlab_source_contract.json"
 STRATEGY_MINING_JOB = REPO_ROOT / "ml-controller" / "strategy_mining_job_main.py"
-SIMILARITY_PAIRS = (
-    REPO_ROOT
-    / "output"
-    / "feature_universe_triage"
-    / "formal137_pairwise_similarity_long_20260617.csv"
+MONTHLY_MINING_CONFIG = FEATURE_REGISTRY_DIR / "pymoo_monthly_mining_config_v1.json"
+DEFAULT_SIMILARITY_PAIRS_REL = (
+    "output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv"
 )
+
+
+def _resolve_similarity_pairs_relpath(config_path: Path = MONTHLY_MINING_CONFIG) -> str:
+    """Resolve relative similarity_pairs path from monthly mining config so Modal mounts the active file."""
+    rel = DEFAULT_SIMILARITY_PAIRS_REL
+    if config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        contract = config.get("feature_pool_contract")
+        if isinstance(contract, dict):
+            raw = str(contract.get("similarity_pairs") or "").strip()
+            if raw:
+                rel = raw.replace("\\", "/")
+    posix = PurePosixPath(rel)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise ValueError(f"invalid_similarity_pairs_relpath:{rel}")
+    return posix.as_posix()
+
+
+SIMILARITY_PAIRS_REL = _resolve_similarity_pairs_relpath()
+SIMILARITY_PAIRS = REPO_ROOT / SIMILARITY_PAIRS_REL
+SIMILARITY_PAIRS_REMOTE = f"/root/{SIMILARITY_PAIRS_REL}"
 REQUIREMENTS = SERVICE_DIR / "requirements.txt"
 
 _RELEASE_PROVENANCE_ENV = {
@@ -53,7 +73,7 @@ image = (
     .add_local_file(str(STRATEGY_MINING_JOB), remote_path="/root/strategy_mining_job_main.py")
     .add_local_file(
         str(SIMILARITY_PAIRS),
-        remote_path="/root/output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv",
+        remote_path=SIMILARITY_PAIRS_REMOTE,
     )
 )
 

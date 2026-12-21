@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import math
@@ -10,14 +11,22 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "data" / "feature_registry" / "unified_feature_registry_v1.json"
+PYMOO_REGISTRY = ROOT / "data" / "feature_registry" / "unified_feature_registry_pymoo_v1.json"
 PAIRWISE = ROOT / "output" / "feature_universe_triage" / "unified179_pairwise_similarity_long_20260617.csv"
 BACKTEST = ROOT / "output" / "feature_universe_triage" / "unified179_feature_backtest_report_20260617.csv"
 OUT_DIR = ROOT / "output" / "feature_universe_triage"
 REGISTRY_DIR = ROOT / "data" / "feature_registry"
+V1_CONTRACT_JSON = REGISTRY_DIR / "formal137_similarity_contract_v1.json"
+V1_CONTRACT_CSV = OUT_DIR / "formal137_feature_similarity_contract_20260617.csv"
+V1_PAIRS_CSV = OUT_DIR / "formal137_pairwise_similarity_long_20260617.csv"
+PYMOO_CONTRACT_JSON = REGISTRY_DIR / "formal137_similarity_contract_pymoo_v1.json"
 
 
 def _rel(path: Path) -> str:
-    return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    try:
+        return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
@@ -117,8 +126,15 @@ def _component_leaders(
     }
 
 
-def main() -> int:
-    registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
+def build_similarity_contract(
+    *,
+    registry_path: Path = REGISTRY,
+    pairwise_path: Path = PAIRWISE,
+    backtest_path: Path = BACKTEST,
+    schema_version: str = "stockvision-formal137-similarity-contract-v1",
+    triage_window_meta: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
     features = [
         row
         for row in registry.get("features", [])
@@ -127,9 +143,9 @@ def main() -> int:
     feature_ids = sorted(str(row["feature_id"]) for row in features)
     feature_set = set(feature_ids)
     meta = {str(row["feature_id"]): row for row in features}
-    metrics = {row["feature_id"]: row for row in _read_csv(BACKTEST)}
+    metrics = {row["feature_id"]: row for row in _read_csv(backtest_path)}
 
-    pair_rows_all = _read_csv(PAIRWISE)
+    pair_rows_all = _read_csv(pairwise_path)
     pair_rows = [
         row for row in pair_rows_all
         if row.get("feature_a") in feature_set and row.get("feature_b") in feature_set
@@ -221,22 +237,28 @@ def main() -> int:
         if size >= 2
     }
 
-    summary = {
-        "schema_version": "stockvision-formal137-similarity-contract-v1",
-        "policy": {
-            "formal_pool": "137 = 69 core_prior + 68 evidence_watch",
-            "duplicate_levels": {
-                "high_duplicate": "nearest abs rank corr >= 0.8",
-                "related_cluster": "0.4 <= nearest abs rank corr < 0.8",
-                "independent_candidate": "nearest abs rank corr < 0.4",
-                "similarity_refresh_required": "feature is in formal pool but not present in the pairwise source artifact",
-            },
-            "effect": "metadata_only; no selector or top-k behavior change",
+    core_count = role_counts.get("core_prior", 0)
+    watch_count = role_counts.get("evidence_watch", 0)
+    policy: dict[str, Any] = {
+        "formal_pool": f"{len(feature_ids)} = {core_count} core_prior + {watch_count} evidence_watch",
+        "duplicate_levels": {
+            "high_duplicate": "nearest abs rank corr >= 0.8",
+            "related_cluster": "0.4 <= nearest abs rank corr < 0.8",
+            "independent_candidate": "nearest abs rank corr < 0.4",
+            "similarity_refresh_required": "feature is in formal pool but not present in the pairwise source artifact",
         },
+        "effect": "metadata_only; no selector or top-k behavior change",
+    }
+    if triage_window_meta:
+        policy["triage_window"] = triage_window_meta
+
+    summary = {
+        "schema_version": schema_version,
+        "policy": policy,
         "source_files": {
-            "registry": _rel(REGISTRY),
-            "pairwise_long": _rel(PAIRWISE),
-            "backtest_report": _rel(BACKTEST),
+            "registry": _rel(registry_path),
+            "pairwise_long": _rel(pairwise_path),
+            "backtest_report": _rel(backtest_path),
         },
         "counts": {
             "formal_features": len(feature_ids),
@@ -252,12 +274,85 @@ def main() -> int:
         "high_duplicate_clusters": high_clusters,
         "related_clusters": related_clusters,
     }
+    return summary, rows, pair_rows
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path = OUT_DIR / "formal137_feature_similarity_contract_20260617.csv"
-    pairs_path = OUT_DIR / "formal137_pairwise_similarity_long_20260617.csv"
-    json_path = REGISTRY_DIR / "formal137_similarity_contract_v1.json"
+
+def _assert_not_overwriting_v1(
+    json_path: Path,
+    csv_path: Path,
+    pairs_path: Path,
+    *,
+    allow_v1_overwrite: bool,
+) -> None:
+    if allow_v1_overwrite:
+        return
+    protected = {
+        V1_CONTRACT_JSON.resolve(),
+        V1_CONTRACT_CSV.resolve(),
+        V1_PAIRS_CSV.resolve(),
+    }
+    for candidate in (json_path, csv_path, pairs_path):
+        if candidate.resolve() in protected:
+            raise ValueError(
+                f"refusing_to_overwrite_v1_similarity_artifact:{candidate} "
+                "(use --target pymoo with a new window suffix or --allow-v1-overwrite)"
+            )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Build formal137/pymoo similarity contract and pairs CSV without overwriting v1."
+    )
+    parser.add_argument("--target", choices=["pymoo", "v1"], default="pymoo")
+    parser.add_argument("--registry", default="")
+    parser.add_argument("--pairwise", default="")
+    parser.add_argument("--backtest", default="")
+    parser.add_argument("--window-start", default="")
+    parser.add_argument("--window-end", default="")
+    parser.add_argument("--output-suffix", default="")
+    parser.add_argument("--output-json", default="")
+    parser.add_argument("--output-csv", default="")
+    parser.add_argument("--output-pairs-csv", default="")
+    parser.add_argument("--schema-version", default="")
+    parser.add_argument("--allow-v1-overwrite", action="store_true")
+    args = parser.parse_args(argv)
+
+    window_suffix = (
+        f"{args.window_start}_{args.window_end}".replace("-", "")
+        if (args.window_start and args.window_end)
+        else ""
+    )
+    suffix = args.output_suffix.strip().lstrip("_") or window_suffix or ("pymoo_v1" if args.target == "pymoo" else "20260617")
+    if args.target == "pymoo":
+        registry_path = Path(args.registry) if args.registry else PYMOO_REGISTRY
+        pairwise_path = Path(args.pairwise) if args.pairwise else (OUT_DIR / f"unified179_pairwise_similarity_long_{suffix}.csv")
+        backtest_path = Path(args.backtest) if args.backtest else (OUT_DIR / f"unified179_feature_backtest_report_{suffix}.csv")
+        json_path = Path(args.output_json) if args.output_json else PYMOO_CONTRACT_JSON
+        csv_path = Path(args.output_csv) if args.output_csv else (OUT_DIR / f"formal137_feature_similarity_contract_pymoo_{suffix}.csv")
+        pairs_path = Path(args.output_pairs_csv) if args.output_pairs_csv else (OUT_DIR / f"formal137_pairwise_similarity_long_pymoo_{suffix}.csv")
+        schema_version = args.schema_version or "stockvision-formal137-similarity-contract-pymoo-v1"
+    else:
+        registry_path = Path(args.registry) if args.registry else REGISTRY
+        pairwise_path = Path(args.pairwise) if args.pairwise else PAIRWISE
+        backtest_path = Path(args.backtest) if args.backtest else BACKTEST
+        json_path = Path(args.output_json) if args.output_json else V1_CONTRACT_JSON
+        csv_path = Path(args.output_csv) if args.output_csv else V1_CONTRACT_CSV
+        pairs_path = Path(args.output_pairs_csv) if args.output_pairs_csv else V1_PAIRS_CSV
+        schema_version = args.schema_version or "stockvision-formal137-similarity-contract-v1"
+
+    _assert_not_overwriting_v1(json_path, csv_path, pairs_path, allow_v1_overwrite=args.allow_v1_overwrite)
+    triage_window_meta = {"start": args.window_start, "end": args.window_end} if window_suffix else None
+    summary, rows, pair_rows = build_similarity_contract(
+        registry_path=registry_path,
+        pairwise_path=pairwise_path,
+        backtest_path=backtest_path,
+        schema_version=schema_version,
+        triage_window_meta=triage_window_meta,
+    )
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    pairs_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
     _write_csv(rows, csv_path)
     _write_csv(pair_rows, pairs_path)
     json_path.write_text(json.dumps({**summary, "features": rows}, ensure_ascii=False, indent=2), encoding="utf-8")

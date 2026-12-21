@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import math
@@ -12,7 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from feature_triage_window import triage_paths  # noqa: E402
+from feature_triage_window import triage_paths, triage_window, window_stem  # noqa: E402
 
 TRIAGE_INPUTS = triage_paths()  # window from pymoo_monthly_mining_config_v1 research_protocol.feature_triage_window
 REGISTRY = ROOT / "data" / "feature_registry" / "unified_feature_registry_v1.json"
@@ -108,14 +109,19 @@ def _summarize_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _load_backtest_rows() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    strategy = {row["factor_id"]: row for row in _read_csv(STRATEGY95_BEST)}
-    ml = {row["feature_id"]: row for row in _read_csv(ML106_BEST)}
+def _load_backtest_rows(
+    strategy95_best: Path = STRATEGY95_BEST,
+    ml106_best: Path = ML106_BEST,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    strategy = {row["factor_id"]: row for row in _read_csv(strategy95_best)}
+    ml = {row["feature_id"]: row for row in _read_csv(ml106_best)}
     return strategy, ml
 
 
-def _load_ic_summaries() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    data = json.loads(OVERLAP_JSON.read_text(encoding="utf-8"))
+def _load_ic_summaries(
+    overlap_json: Path = OVERLAP_JSON,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    data = json.loads(overlap_json.read_text(encoding="utf-8"))
     return data.get("strategy_summary") or {}, data.get("ml_summary") or {}
 
 
@@ -162,12 +168,16 @@ def _metric_row(feature: dict[str, Any], strategy_best: dict[str, str], ml_best:
     }
 
 
-def _homogeneity(active_rows: list[dict[str, Any]], registry_features: list[dict[str, Any]]) -> dict[str, Any]:
+def _homogeneity(
+    active_rows: list[dict[str, Any]],
+    registry_features: list[dict[str, Any]],
+    overlap_pairs: Path = OVERLAP_PAIRS,
+) -> dict[str, Any]:
     active_ids = {row["feature_id"] for row in active_rows}
     candidate_ml = {row["feature_id"] for row in active_rows if row["origin_pool"] == "ml106"}
     raw_ml = {row["feature_id"] for row in registry_features if row.get("origin_pool") == "ml106"}
     alias_ml = {row["feature_id"] for row in registry_features if row.get("origin_pool") == "ml106" and row.get("active_pool_status") == "alias"}
-    pair_rows = _read_csv(OVERLAP_PAIRS)
+    pair_rows = _read_csv(overlap_pairs)
 
     def pair_stats(rows: list[dict[str, str]]) -> dict[str, Any]:
         corrs = [_num(row.get("abs_rank_corr")) for row in rows]
@@ -322,8 +332,42 @@ def _markdown(report: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
-    registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Merge unified179 feature backtest report for a triage window.")
+    parser.add_argument("--window-start", default="")
+    parser.add_argument("--window-end", default="")
+    parser.add_argument("--universe", default="sii")
+    parser.add_argument("--registry", default=str(REGISTRY))
+    parser.add_argument("--strategy95-best", default="")
+    parser.add_argument("--ml106-best", default="")
+    parser.add_argument("--overlap-json", default="")
+    parser.add_argument("--overlap-pairs", default="")
+    parser.add_argument("--output-dir", default=str(OUT_DIR))
+    parser.add_argument(
+        "--output-suffix",
+        default="",
+        help="Output filename suffix (defaults to YYYYMMDD_YYYYMMDD when window overrides are given, else 20260617).",
+    )
+    args = parser.parse_args(argv)
+
+    cfg_start, cfg_end = triage_window()
+    start = args.window_start or cfg_start
+    end = args.window_end or cfg_end
+    stem = window_stem(start, end)
+    inputs = triage_paths(stem, universe=args.universe)
+    registry_path = Path(args.registry)
+    strategy95_best = Path(args.strategy95_best) if args.strategy95_best else inputs["strategy95_best"]
+    ml106_best = Path(args.ml106_best) if args.ml106_best else inputs["ml106_best"]
+    overlap_json = Path(args.overlap_json) if args.overlap_json else inputs["overlap_json"]
+    overlap_pairs = Path(args.overlap_pairs) if args.overlap_pairs else inputs["overlap_pairs"]
+    out_dir = Path(args.output_dir)
+
+    window_overridden = bool(args.window_start or args.window_end) and (start != cfg_start or end != cfg_end)
+    suffix = args.output_suffix.strip().lstrip("_") or (stem if window_overridden else "20260617")
+    if window_overridden and suffix == "20260617":
+        raise ValueError("refusing_to_overwrite_20260617_baseline_with_new_window")
+
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
     features = registry["features"]
     active_features = [
         feature
@@ -331,8 +375,8 @@ def main() -> int:
         if feature.get("active_pool_status") == "candidate"
         and feature.get("origin_pool") in {"strategy95", "ml106"}
     ]
-    strategy_best, ml_best = _load_backtest_rows()
-    strategy_ic, ml_ic = _load_ic_summaries()
+    strategy_best, ml_best = _load_backtest_rows(strategy95_best, ml106_best)
+    strategy_ic, ml_ic = _load_ic_summaries(overlap_json)
     rows = [_metric_row(feature, strategy_best, ml_best, strategy_ic, ml_ic) for feature in active_features]
     rows.sort(
         key=lambda row: (
@@ -345,13 +389,14 @@ def main() -> int:
     origin_counts = Counter(row["origin_pool"] for row in rows)
     summary = {
         "schema_version": "stockvision-unified179-feature-backtest-report-v1",
+        "window": {"start": start, "end": end},
         "source": {
-            "registry": _rel(REGISTRY),
-            "strategy95_best": _rel(STRATEGY95_BEST),
-            "ml106_best": _rel(ML106_BEST),
-            "overlap_json": _rel(OVERLAP_JSON),
-            "overlap_pairs": _rel(OVERLAP_PAIRS),
-            "note": "Merged from existing FinLab research-only artifacts; no new FinLab rerun.",
+            "registry": _rel(registry_path),
+            "strategy95_best": _rel(strategy95_best),
+            "ml106_best": _rel(ml106_best),
+            "overlap_json": _rel(overlap_json),
+            "overlap_pairs": _rel(overlap_pairs),
+            "note": "Merged from FinLab research-only artifacts; no new FinLab rerun.",
         },
         "summary": {
             "active_candidate_count": len(rows),
@@ -375,13 +420,13 @@ def main() -> int:
             origin: _summarize_group([row for row in rows if row["origin_pool"] == origin])
             for origin in sorted(origin_counts)
         },
-        "homogeneity": _homogeneity(rows, features),
+        "homogeneity": _homogeneity(rows, features, overlap_pairs=overlap_pairs),
     }
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path = OUT_DIR / "unified179_feature_backtest_report_20260617.csv"
-    json_path = OUT_DIR / "unified179_feature_backtest_summary_20260617.json"
-    md_path = OUT_DIR / "unified179_feature_backtest_report_20260617.md"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / f"unified179_feature_backtest_report_{suffix}.csv"
+    json_path = out_dir / f"unified179_feature_backtest_summary_{suffix}.json"
+    md_path = out_dir / f"unified179_feature_backtest_report_{suffix}.md"
     _write_csv(rows, csv_path)
     json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     md_path.write_text(_markdown(summary, rows), encoding="utf-8")

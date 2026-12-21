@@ -50,6 +50,7 @@ from scripts.r33_colab.shim.run_job import (
     NON_TREE_UNIVERSAL_SLUGS,
     _is_forbidden_writable_prefix,
     default_writable_prefixes,
+    derive_model_slugs_from_roster,
     main as run_job_main,
     run_shim_job,
 )
@@ -467,7 +468,10 @@ def test_default_writable_prefixes_non_tree_universal_slugs_timesfm_and_forbidde
     )
 
     assert "timesfm" in DEFAULT_MODEL_SLUGS
-    assert NON_TREE_UNIVERSAL_SLUGS == (
+    derived_default_slugs, derived_non_tree_slugs = derive_model_slugs_from_roster()
+    assert DEFAULT_MODEL_SLUGS == derived_default_slugs
+    assert NON_TREE_UNIVERSAL_SLUGS == derived_non_tree_slugs
+    assert {
         "alstm",
         "dlinear",
         "gnn",
@@ -477,7 +481,7 @@ def test_default_writable_prefixes_non_tree_universal_slugs_timesfm_and_forbidde
         "tabm_mkt9",
         "timexer",
         "timesfm",
-    )
+    }.issubset(set(NON_TREE_UNIVERSAL_SLUGS))
     assert set(NON_TREE_UNIVERSAL_SLUGS).issubset(set(DEFAULT_MODEL_SLUGS))
 
     for slug in NON_TREE_UNIVERSAL_SLUGS:

@@ -2662,6 +2662,1237 @@
     "h": 8
    },
    "id": 17
+  },
+  {
+   "type": "stat",
+   "title": "Cloud SQL 雙寫狀態",
+   "gridPos": {
+    "x": 0,
+    "y": 44,
+    "w": 24,
+    "h": 3
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($active := routing.status = 'dual_write_read_d1';\n      $bad := outbox.poison + outbox.quarantined_unknown_table;\n      $lag := outbox.oldest_pending_age_min;\n      $pcell := function($p) {\n        $p.state = 'ok' ? 'ok|一致'\n          : $p.state = 'diff' ? 'bad|差異 ' & $string($p.diff_count) & ' 筆'\n          : $p.state = 'error' ? 'bad|失敗'\n          : $p.state = 'stopped' ? 'warn|中斷'\n          : ($active ? 'warn|未知' : 'na|未知')\n      };\n      { 'route': routing.status = 'dual_write_read_d1' ? 'ok|雙寫啟用'\n          : routing.status = 'd1_only' ? 'wait|僅寫 D1'\n          : routing.status = 'not_enabled' ? 'na|未啟用'\n          : 'warn|未知',\n        'pending': outbox.status = 'not_enabled' ? 'na|未啟用'\n          : outbox.status = 'unknown' ? 'warn|未知'\n          : outbox.pending > 0 ? 'warn|' & $string(outbox.pending) & ' 筆'\n          : 'ok|0 筆',\n        'bad': outbox.status = 'not_enabled' ? 'na|未啟用'\n          : outbox.status = 'unknown' ? 'warn|未知'\n          : $bad > 0 ? 'bad|' & $string($bad) & ' 筆'\n          : 'ok|0 筆',\n        'lag': outbox.status = 'not_enabled' ? 'na|未啟用'\n          : outbox.status = 'unknown' ? 'warn|未知'\n          : (outbox.pending = 0 or $lag = null) ? 'ok|無積壓'\n          : ($lag >= 60 ? 'bad|' : $lag >= 15 ? 'warn|' : 'info|') & ($lag != null ? ($lag < 60 ? $string($round($lag)) & ' 分' : $lag < 1440 ? $string($round($lag / 60, 1)) & ' h'\n  : $string($round($lag / 1440, 1)) & ' 天') : '—'),\n        'daily': $pcell(parity.daily),\n        'weekly': $pcell(parity.weekly) })])",
+     "columns": [
+      {
+       "selector": "route",
+       "text": "雙寫路由",
+       "type": "string"
+      },
+      {
+       "selector": "pending",
+       "text": "Outbox 待補",
+       "type": "string"
+      },
+      {
+       "selector": "bad",
+       "text": "Outbox 異常",
+       "type": "string"
+      },
+      {
+       "selector": "lag",
+       "text": "最舊待補延遲",
+       "type": "string"
+      },
+      {
+       "selector": "daily",
+       "text": "每日比對",
+       "type": "string"
+      },
+      {
+       "selector": "weekly",
+       "text": "每週校驗",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/pg-mirror/learning",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "雙寫路由": 0,
+       "Outbox 待補": 1,
+       "Outbox 異常": 2,
+       "最舊待補延遲": 3,
+       "每日比對": 4,
+       "每週校驗": 5
+      }
+     }
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/.*/",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "wideLayout": false,
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "showPercentChange": false,
+    "text": {
+     "titleSize": 12,
+     "valueSize": 20
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#e8e9ec",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "尚未接資料"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "雙寫路由"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Outbox 待補"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Outbox 異常"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "最舊待補延遲"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "每日比對"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "每週校驗"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "description": "Learning 域 D1 到 Cloud SQL 雙寫即時狀態（來源：監控 Worker）。雙寫路由＝目前寫入模式（雙寫啟用／僅寫 D1／未啟用／未知）；Outbox 待補＝尚未補寫到 PG 的佇列筆數；Outbox 異常＝毒丸與隔離筆數（≥1 紅底）；最舊待補延遲＝最久未補寫項目的等待時間；每日比對與每週校驗＝KV 摘要結果，缺摘要、格式不符或過期（每日 > 26 小時、每週 > 7 天 6 小時）時一律顯示未知。",
+   "id": 18
+  },
+  {
+   "type": "table",
+   "title": "雙寫 Outbox 細項",
+   "description": "依補寫類型拆分的 Outbox 佇列明細（負載補寫、整表重同步、鍵值重同步）：待補＝等待補寫的筆數；毒丸／隔離＝超過重試上限或未知資料表的筆數。資料表尚未建立時顯示未啟用。",
+   "gridPos": {
+    "x": 0,
+    "y": 47,
+    "w": 12,
+    "h": 6
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($st := outbox.status; $tp := outbox.table_present;\n      [\n        { 'kind': '負載補寫', 'pending': outbox.pending_by_kind.payload, 'bad': outbox.by_kind.payload - outbox.pending_by_kind.payload },\n        { 'kind': '整表重同步', 'pending': outbox.pending_by_kind.table_dirty, 'bad': outbox.by_kind.table_dirty - outbox.pending_by_kind.table_dirty },\n        { 'kind': '鍵值重同步', 'pending': outbox.pending_by_kind.key_dirty, 'bad': outbox.by_kind.key_dirty - outbox.pending_by_kind.key_dirty }\n      ].{\n        'kind': kind,\n        'state': $tp != true ? ($st = 'unknown' ? 'warn|未知' : 'na|未啟用') : bad > 0 ? 'bad|異常' : pending > 0 ? 'warn|待補' : 'ok|正常',\n        'pending': $tp = true ? $string(pending) & ' 筆' : '—',\n        'bad': $tp = true ? $string(bad) & ' 筆' : '—',\n        'note': $st = 'not_enabled' ? '尚未套用資料表' : $st = 'unknown' ? '讀取失敗' : bad > 0 ? '含毒丸或隔離項目' : pending > 0 ? '等待自動補寫' : '佇列清空'\n      })])",
+     "columns": [
+      {
+       "selector": "kind",
+       "text": "類型",
+       "type": "string"
+      },
+      {
+       "selector": "state",
+       "text": "狀態",
+       "type": "string"
+      },
+      {
+       "selector": "pending",
+       "text": "待補",
+       "type": "string"
+      },
+      {
+       "selector": "bad",
+       "text": "毒丸／隔離",
+       "type": "string"
+      },
+      {
+       "selector": "note",
+       "text": "說明",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/pg-mirror/learning",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "類型": 0,
+       "狀態": 1,
+       "待補": 2,
+       "毒丸／隔離": 3,
+       "說明": 4
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "尚未啟用"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "類型"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 80
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "待補"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 76
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "毒丸／隔離"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 96
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 19
+  },
+  {
+   "type": "table",
+   "title": "雙寫比對摘要",
+   "description": "每日增量比對與每週全量校驗的 KV 摘要（來源：監控 Worker）。缺摘要、格式不符、版本不符或超過新鮮度門檻（每日 26 小時、每週 7 天 6 小時）時一律顯示未知。",
+   "gridPos": {
+    "x": 12,
+    "y": 47,
+    "w": 12,
+    "h": 6
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($active := routing.status = 'dual_write_read_d1';\n      $rw := {\"missing\":\"尚無摘要\",\"stale\":\"摘要已過期\",\"invalid_json\":\"格式錯誤\",\"invalid_shape\":\"格式錯誤\",\"invalid_schema_version\":\"版本不符\",\"mode_mismatch\":\"模式不符\",\"invalid_status\":\"狀態無效\",\"invalid_run_id\":\"編號無效\",\"invalid_run_date\":\"日期無效\",\"missing_finished_at\":\"缺少完成時間\",\"invalid_finished_at\":\"時間格式無效\",\"invalid_error_class\":\"錯誤碼無效\",\"kv_read_failed\":\"KV 讀取失敗\",\"kv_binding_missing\":\"KV 未綁定\"}; $dw := {\"pg_extra\":\"PG 多出列\",\"pg_missing\":\"PG 缺少列\",\"mixed\":\"雙向差異\",\"checksum_only\":\"校驗碼不同\"};\n      [\n        { 'item': '每日比對', 'p': parity.daily },\n        { 'item': '每週校驗', 'p': parity.weekly }\n      ].($p := p; $st := $p.state; {\n        'item': item,\n        'state': $st = 'ok' ? 'ok|一致' : $st = 'diff' ? 'bad|有差異' : $st = 'error' ? 'bad|失敗' : $st = 'stopped' ? 'warn|中斷' : ($active ? 'warn|未知' : 'na|未知'),\n        'date': $p.run_date ? $p.run_date : '—',\n        'tables': $type($p.tables_checked) = 'number' ? $string($p.tables_checked) & ' 表' : '—',\n        'diff': $type($p.diff_count) = 'number' ? ($string($p.diff_count) & ' 筆／' & $string($p.tables_with_diff) & ' 表') : '—',\n        'note': $st = 'ok' ? '無差異'\n          : $st = 'unknown' ? ($r := $lookup($rw, $p.reason); $r ? $r : '摘要無效')\n          : $st = 'diff' ? ($d := $lookup($dw, $p.weekly_diff_direction); $d ? $d : '已排入補齊')\n          : $st = 'stopped' ? '分段執行中斷'\n          : '執行失敗，見 log'\n      }))])",
+     "columns": [
+      {
+       "selector": "item",
+       "text": "項目",
+       "type": "string"
+      },
+      {
+       "selector": "state",
+       "text": "狀態",
+       "type": "string"
+      },
+      {
+       "selector": "date",
+       "text": "檢查日",
+       "type": "string"
+      },
+      {
+       "selector": "tables",
+       "text": "檢查表數",
+       "type": "string"
+      },
+      {
+       "selector": "diff",
+       "text": "差異",
+       "type": "string"
+      },
+      {
+       "selector": "note",
+       "text": "說明",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/pg-mirror/learning",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "項目": 0,
+       "狀態": 1,
+       "檢查日": 2,
+       "檢查表數": 3,
+       "差異": 4,
+       "說明": 5
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "未知"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "項目"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 88
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 80
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "檢查日"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 96
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "檢查表數"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 84
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "差異"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 108
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 20
   }
  ]
 }

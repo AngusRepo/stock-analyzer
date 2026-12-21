@@ -4690,8 +4690,15 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             date_ic_cache[path] = list(evidence.get("date_cluster_ics") or [])
         return date_ic_cache[path]
 
+    from app.alpha_model_roster import is_r33_training_model_set
+    from app.formal_feature_contract import R33_PROFILE
+    r33_training_subset = (
+        profile_schema == R33_PROFILE
+        and is_r33_training_model_set(models)
+        and set(models) <= set(active8_models)
+    )
     per_model_promotion_evidence = {}
-    for model_name in active8_models:
+    for model_name in (models if r33_training_subset else active8_models):
         fold_metrics = []
         artifact_contract_gaps = []
         for window_result in all_results:
@@ -4804,7 +4811,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         aggregate["oof_ready_folds"] == len(all_results)
         and not aggregate["oof_failed_folds"]
         and not model_coverage["unsupported_models"]
-        and list(models) == list(active8_models)
+        and (r33_training_subset or list(models) == list(active8_models))
     )
 
     # Persist to GCS

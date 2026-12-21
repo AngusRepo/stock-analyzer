@@ -144,12 +144,35 @@ def test_a_new_selection_on_a_seven_family_manifest_names_its_own_families_and_t
     assert seen["precheck_payloads"][0]["aliases"] == [*roster.R33_MARKET_CHALLENGER_MODELS, *life.MASTER_PRECHECK_ALIASES]
 
 
-def test_an_unknown_cohort_model_set_still_fails_the_lifecycle(monkeypatch):
+@pytest.mark.parametrize(
+    "bad_model_set",
+    [
+        [],
+        ["ExtraTrees", "LightGBM"],
+        ["LightGBM", "XGBoost"],
+        ["LightGBM", "DLinear"],
+        ["LightGBM", "LightGBM_NOETF"],
+        ["LightGBM", "Unknown"],
+    ],
+)
+def test_an_unknown_cohort_model_set_still_fails_the_lifecycle(monkeypatch, bad_model_set):
     from test_r33_monthly_lifecycle import Bucket, _patch_lifecycle, _run
-    manifest = {**_december_manifest(), "model_set": ["LightGBM", "ExtraTrees"]}
+    manifest = {**_december_manifest(), "model_set": bad_model_set}
     _patch_lifecycle(monkeypatch, manifest=manifest)
     with pytest.raises(ValueError, match="r33_manifest_contract_invalid"):
         _run(Bucket())
+
+
+def test_a_disabled_family_subset_manifest_passes_lifecycle_and_drops_excluded_families_from_candidates(monkeypatch):
+    """Card #865 (TY-11): R33_FAMILY_DISABLED over original families produces a valid subset
+    manifest.model_set (e.g. LightGBM + ExtraTrees only); lifecycle accepts it and only submits
+    those active families + challengers to roster selection."""
+    from test_r33_monthly_lifecycle import Bucket, _patch_lifecycle, _run
+    subset = ["LightGBM", "ExtraTrees"]
+    manifest = {**_december_manifest(), "model_set": subset}
+    _, seen = _patch_lifecycle(monkeypatch, manifest=manifest, checks_status="fail")
+    _run(Bucket())
+    assert tuple(seen["selection_kwargs"]["candidates"]) == (*subset, *roster.R33_CHALLENGER_MODELS)
 
 
 @pytest.fixture

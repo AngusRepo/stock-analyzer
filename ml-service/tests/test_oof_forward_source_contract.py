@@ -87,3 +87,36 @@ def test_exact_fold_forward_source_contract_rejects_legacy_or_wrong_fold_source(
     assert result["ready"] is False
     assert "exact_tree_source_state_invalid:LightGBM" in result["reasons"]
     assert "exact_core_source_version_mismatch:TabM" in result["reasons"]
+
+
+def test_exact_fold_forward_source_contract_honors_disabled_core_families_in_requested_models():
+    """Card #865 (TY-11): When R33_FAMILY_DISABLED excludes LightGBM/TabM/GNN, Modal writes the
+    active subset into model_coverage.requested_models; disabled families are not required, while
+    still-active core families fail closed if their artifacts are missing."""
+    window, paths = _valid_window()
+    # Disable LightGBM, TabM, GNN -> only ExtraTrees + TimeXer active
+    for disabled in ("LightGBM", "XGBoost", "TabM", "GNN"):
+        window["model_metrics"].pop(disabled, None)
+        window["tree_result"]["artifact_registrations"].pop(disabled, None)
+        window.pop(f"{disabled}_result", None)
+    window["model_coverage"] = {
+        "requested_models": ["ExtraTrees", "TimeXer"],
+        "active8_models": ["LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer", "ALSTM", "ModernNCA", "MASTER"],
+    }
+    ok = assess_fold_forward_sources(
+        window,
+        cohort_id="active8-oof-v6-test",
+        bucket=_Bucket(paths),
+    )
+    assert ok["ready"] is True
+    assert ok["reasons"] == []
+
+    # Active family ExtraTrees missing its artifact still fails closed
+    window["tree_result"]["artifact_registrations"].pop("ExtraTrees")
+    bad = assess_fold_forward_sources(
+        window,
+        cohort_id="active8-oof-v6-test",
+        bucket=_Bucket(paths),
+    )
+    assert bad["ready"] is False
+    assert "exact_tree_source_state_invalid:ExtraTrees" in bad["reasons"]

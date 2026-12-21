@@ -37,9 +37,10 @@ def assess_fold_forward_sources(
                 'reasons':['reused_forward_source_invalid:' + str(exc)], 'window_id':window_id}
 
     metrics = window.get("model_metrics") if isinstance(window.get("model_metrics"), dict) else {}
-    # A declared roster without a core model (R33 drops XGBoost) owns no artifact for it.
+    # A declared roster without a core model (R33 drops XGBoost, or R33_FAMILY_DISABLED drops a family)
+    # owns no artifact for it. Prefer requested_models when present (Modal sets it on every fold).
     coverage = window.get("model_coverage") if isinstance(window.get("model_coverage"), dict) else {}
-    roster = set(coverage.get("active8_models") or CORE_MODELS)
+    roster = set(coverage.get("requested_models") or coverage.get("active8_models") or CORE_MODELS)
     core_models = [name for name in CORE_MODELS if name in roster]
     tree_models = [name for name in TREE_MODELS if name in roster]
 
@@ -82,6 +83,8 @@ def assess_fold_forward_sources(
         require_object(artifact.get("metadata_path"), f"exact_tree_source_metadata_missing:{model_name}")
 
     for model_name in ("TabM", "GNN"):
+        if model_name not in roster:
+            continue
         result = window.get(f"{model_name}_result")
         result = result if isinstance(result, dict) else {}
         if result.get("status") != "ok":

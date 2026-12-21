@@ -427,7 +427,7 @@ def test_f3_router_signature_apply_result_object_and_catalog_loading(tmp_path: P
     assert "predictions" in catalog
     assert "strategy_decision_log" in catalog
     # Suggest #5: rowid-only append_only tables map D1 `rowid` -> PG `legacy_rowid`
-    non_alias = [m for m in catalog.values() if m.d1_rowid_column == "rowid" and m.pg_rowid_column == "legacy_rowid"]
+    non_alias = [m for m in catalog.values() if m.d1_rowid_column in ("rowid", "_rowid_") and m.pg_rowid_column == "legacy_rowid"]
     assert len(non_alias) > 0
 
     # 2. Missing required catalog files MUST fail closed (never silently return {})

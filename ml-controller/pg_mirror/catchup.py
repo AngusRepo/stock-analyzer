@@ -165,7 +165,7 @@ class TableCatchupMeta:
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
 
     def resolved_d1_rowid_col(self) -> str:
-        return self.d1_rowid_column or self.rowid_column or (self.pk_columns[0] if self.pk_columns else "rowid")
+        return self.d1_rowid_column or self.rowid_column or (self.pk_columns[0] if self.pk_columns else "_rowid_")
 
     def resolved_pg_rowid_col(self) -> str:
         return self.pg_rowid_column or self.rowid_column or (self.pk_columns[0] if self.pk_columns else "legacy_rowid")
@@ -274,16 +274,23 @@ def load_table_catalog(
             all_cols = tuple(str(r[1]) for r in col_info)
             pk_rows = sorted((r for r in col_info if int(r[5] or 0) > 0), key=lambda r: int(r[5]))
             pk_cols = tuple(str(r[1]) for r in pk_rows)
-            without_rowid = "WITHOUT ROWID" in str(create_sql or "").upper()
-
             cls_entry = learning_classes.get(tname) or {}
+            if "without_rowid" in cls_entry:
+                without_rowid = bool(cls_entry.get("without_rowid"))
+            else:
+                try:
+                    schema_conn.execute(f'SELECT _rowid_ FROM "{tname}" LIMIT 0')
+                    without_rowid = False
+                except sqlite3.OperationalError:
+                    without_rowid = True
+
             c_class = str(cls_entry.get("catchup_class") or "full")
             rowid_alias = cls_entry.get("rowid_alias")
             if isinstance(rowid_alias, str) and _IDENT_RE.fullmatch(rowid_alias):
                 d1_rowid_col: str | None = rowid_alias
                 pg_rowid_col: str | None = rowid_alias
             elif not without_rowid:
-                d1_rowid_col = "rowid"
+                d1_rowid_col = "_rowid_"
                 pg_rowid_col = "legacy_rowid"
             else:
                 d1_rowid_col = pk_cols[0] if pk_cols else None
@@ -775,10 +782,10 @@ def _paginate_indexed_range_d1(
             offset += len(page)
         return all_rows
 
-    # Two-phase keyset on (range_col, rowid): 0 SCAN and 0 OFFSET waste across SQLite indexes.
+    # Two-phase keyset on (range_col, _rowid_): 0 SCAN and 0 OFFSET waste across SQLite indexes.
     first_sql = (
-        f'SELECT rowid AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-        f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" ASC, rowid ASC LIMIT ?'
+        f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
+        f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" ASC, _rowid_ ASC LIMIT ?'
     )
     page = guarded_d1.query_guarded(
         first_sql,
@@ -798,10 +805,10 @@ def _paginate_indexed_range_d1(
         last_val = page[-1][safe_col]
         last_rowid = int(page[-1]["__sv_rowid__"])
 
-        # Phase A: drain all remaining rows sharing the exact same `last_val` with `rowid > last_rowid`.
+        # Phase A: drain all remaining rows sharing the exact same `last_val` with `_rowid_ > last_rowid`.
         tail_sql = (
-            f'SELECT rowid AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?'
+            f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
+            f'WHERE {prefix}"{safe_col}" = ? AND _rowid_ > ? ORDER BY _rowid_ ASC LIMIT ?'
         )
         while True:
             tail_page = guarded_d1.query_guarded(
@@ -821,8 +828,8 @@ def _paginate_indexed_range_d1(
 
         # Phase B: advance strictly past `last_val`.
         next_sql = (
-            f'SELECT rowid AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" > ? ORDER BY "{safe_col}" ASC, rowid ASC LIMIT ?'
+            f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
+            f'WHERE {prefix}"{safe_col}" > ? ORDER BY "{safe_col}" ASC, _rowid_ ASC LIMIT ?'
         )
         page = guarded_d1.query_guarded(
             next_sql,

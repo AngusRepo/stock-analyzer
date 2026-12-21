@@ -6,7 +6,9 @@
       "digest": "665b8ae09245b1ad856c09d00f7b19a7e925899a00526dd9a674e5da867fe2c6",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
-        "alphaFramework.allocation.opbArmPrior"
+        "alphaFramework.allocation.opbArmPrior",
+        "l4Distribution.artifact",
+        "l4Distribution.opb.approved_policy_identity"
       ],
       "fields": {
         "circuit.maxPositionPct": {

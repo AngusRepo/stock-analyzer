@@ -71,7 +71,9 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         self.assertTrue(res["ok"], f"Inventory ratchet failed on main: {res['errors']}")
         self.assertGreaterEqual(res["live_static_count"], 280)
         self.assertEqual(res["live_inventory"]["summary"]["dynamic_unresolved_count"], 0)
-        self.assertEqual(res["live_inventory"]["learning_table_count"], 145)
+        live_table_count = len(self.schema_info["tables"])
+        self.assertEqual(res["live_inventory"]["learning_table_count"], live_table_count)
+        self.assertGreaterEqual(live_table_count, 145)
 
         ev_res = slw.check_verification_evidence_ratchet(
             REPO_ROOT,
@@ -258,9 +260,11 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             self.assertEqual({h["method"] for h in hits3}, {"exec", "dump"})
 
     def test_5_q4_learning_migration_pg_pairs_green_and_mutations_fail(self) -> None:
+        manifest_data = json.loads(slw.DEFAULT_MIGRATION_MANIFEST_PATH.read_text(encoding="utf-8"))
         res_main = slw.check_learning_migration_pg_pairs(REPO_ROOT)
         self.assertTrue(res_main["ok"], f"Q4 migration ratchet failed on main: {res_main['errors']}")
-        self.assertEqual(res_main["baseline_count"], 83)
+        self.assertEqual(res_main["baseline_count"], len(manifest_data["baseline_migrations"]))
+        self.assertGreaterEqual(res_main["baseline_count"], 83)
         self.assertEqual(res_main["missing_pg_counterparts"], [])
 
         with tempfile.TemporaryDirectory() as td:
@@ -268,22 +272,32 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             d1_dir = syn / "worker" / "domain-migrations" / "learning"
             pg_dir = syn / "scripts" / "cloudsql" / "pg_migrations" / "learning"
             shutil.copytree(REPO_ROOT / "worker" / "domain-migrations" / "learning", d1_dir)
-            pg_dir.mkdir(parents=True)
+            src_pg_dir = REPO_ROOT / slw.DEFAULT_PG_MIGRATIONS_REL
+            if src_pg_dir.is_dir():
+                shutil.copytree(src_pg_dir, pg_dir)
+            else:
+                pg_dir.mkdir(parents=True)
             manifest_path = syn / "scripts" / "cloudsql" / "learning_pg_migration_manifest.json"
             shutil.copy2(slw.DEFAULT_MIGRATION_MANIFEST_PATH, manifest_path)
 
+            # Pre-mutation: copied repo state (including any compliant post-0084 PG pairs) MUST pass.
+            res_pre = slw.check_learning_migration_pg_pairs(syn, manifest_path)
+            self.assertTrue(res_pre["ok"], f"Pre-mutation copied repo failed: {res_pre['errors']}")
+            self.assertEqual(res_pre["missing_pg_counterparts"], [])
+
             # Mutation A: add a new learning D1 migration WITHOUT a PG counterpart -> FAIL
-            new_d1 = d1_dir / "0085_test_new_index.sql"
+            probe_name = "9999_cr_probe.sql"
+            new_d1 = d1_dir / probe_name
             new_d1.write_text(
                 "CREATE INDEX IF NOT EXISTS idx_test_q4 ON predictions(prediction_date);\n",
                 encoding="utf-8",
             )
             res_missing = slw.check_learning_migration_pg_pairs(syn, manifest_path)
             self.assertFalse(res_missing["ok"])
-            self.assertEqual(res_missing["missing_pg_counterparts"], ["0085_test_new_index.sql"])
+            self.assertEqual(res_missing["missing_pg_counterparts"], [probe_name])
 
             # Mutation B: add PG counterpart with SQLite-only syntax -> FAIL
-            new_pg = pg_dir / "0085_test_new_index.sql"
+            new_pg = pg_dir / probe_name
             new_pg.write_text(
                 "CREATE TABLE learning.bad_tbl (id INTEGER PRIMARY KEY AUTOINCREMENT);\n",
                 encoding="utf-8",

@@ -2,6 +2,7 @@
 """Unit & live PG16 tests for Card #790 (S1-6 r2) gap_reload_learning.py."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime as dt
 import io
 import json
@@ -12,8 +13,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
-from typing import Any
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 try:
@@ -122,6 +124,103 @@ def _seed_sv_mirror_schema(cur: Any) -> None:
     )
 
 
+@dataclass
+class _FakeOutboxEntry:
+    flush_id: str
+    domain: str
+    source: str
+    kind: str
+    tables: list[str]
+    entry_count: int
+    error_class: str
+    created_at: str
+    keys: list[dict[str, Any]] | None = None
+    payload_parts: int = 0
+    payload_mac: str | None = None
+    state: str = "pending"
+    attempts: int = 0
+    last_attempt_at: str | None = None
+    resolved_at: str | None = None
+    malformed_reason: str | None = None
+
+
+class _FakeOutboxStore:
+    """In-memory test double matching `#748` `pg_mirror.outbox.OutboxStore` protocol."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _FakeOutboxEntry] = {}
+        self.parts: dict[str, list[str]] = {}
+
+    def put(self, entry: Any, parts: Sequence[str] = ()) -> bool:
+        fid = str(getattr(entry, "flush_id"))
+        if fid in self.entries:
+            return False
+        self.entries[fid] = _FakeOutboxEntry(
+            flush_id=fid,
+            domain=str(getattr(entry, "domain", "learning")),
+            source=str(getattr(entry, "source", "")),
+            kind=str(getattr(entry, "kind", "table_dirty")),
+            tables=list(getattr(entry, "tables", []) or []),
+            keys=list(getattr(entry, "keys")) if getattr(entry, "keys", None) is not None else None,
+            entry_count=int(getattr(entry, "entry_count", 1)),
+            payload_parts=int(getattr(entry, "payload_parts", len(parts))),
+            payload_mac=getattr(entry, "payload_mac", None),
+            error_class=str(getattr(entry, "error_class", "")),
+            state=str(getattr(entry, "state", "pending")),
+            attempts=int(getattr(entry, "attempts", 0)),
+            created_at=str(getattr(entry, "created_at", "")),
+            last_attempt_at=getattr(entry, "last_attempt_at", None),
+            resolved_at=getattr(entry, "resolved_at", None),
+            malformed_reason=getattr(entry, "malformed_reason", None),
+        )
+        if parts:
+            self.parts[fid] = [str(p) for p in parts]
+        return True
+
+    def get(self, flush_id: str) -> _FakeOutboxEntry | None:
+        return self.entries.get(flush_id)
+
+    def list_pending(self, limit: int = 100, *, kind: str | None = None) -> list[_FakeOutboxEntry]:
+        out = [
+            e
+            for e in self.entries.values()
+            if e.state == "pending" and (kind is None or e.kind == kind)
+        ]
+        out.sort(key=lambda e: (e.created_at, e.flush_id))
+        return out[:limit]
+
+    def count_pending(self) -> int:
+        return sum(1 for e in self.entries.values() if e.state == "pending")
+
+    def mark(
+        self,
+        flush_id: str,
+        *,
+        state: str | None = None,
+        error_class: str | None = None,
+        attempts: int | None = None,
+        last_attempt_at: str | None = None,
+        resolved_at: str | None = None,
+        delete_parts: bool = False,
+    ) -> bool:
+        e = self.entries.get(flush_id)
+        if e is None:
+            return False
+        if state is not None:
+            e.state = state
+        if error_class is not None:
+            e.error_class = error_class
+        if attempts is not None:
+            e.attempts = attempts
+        if last_attempt_at is not None:
+            e.last_attempt_at = last_attempt_at
+        if resolved_at is not None:
+            e.resolved_at = resolved_at
+        if delete_parts:
+            self.parts.pop(flush_id, None)
+        return True
+
+
 class _DummyHttpResp:
     def __init__(self, body: dict[str, Any], status: int = 200) -> None:
         self._raw = json.dumps(body).encode("utf-8")
@@ -211,70 +310,97 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                 with self.assertRaises(grl.DsnSecurityError):
                     grl.validate_safe_pg_dsn("dbname=stockvision", env=bad_env)
 
-    def test_f2_rest_ops_dirty_store_parameterized_and_7429_immediate_stop(self) -> None:
+    def test_f2_n4_rest_ops_executor_7429_and_single_owner_outbox_guards(self) -> None:
         recorded: list[dict[str, Any]] = []
 
         def _ok_opener(req: Any, timeout: int = 30) -> _DummyHttpResp:
             body = json.loads(req.data.decode("utf-8"))
             recorded.append(body)
-            if "SELECT flush_id" in body["sql"]:
-                return _DummyHttpResp(
-                    {
-                        "success": True,
-                        "result": [
-                            {
-                                "success": True,
-                                "results": [
-                                    {
-                                        "flush_id": "f1",
-                                        "domain": "learning",
-                                        "source": "worker",
-                                        "kind": "key_dirty",
-                                        "tables_json": '["predictions"]',
-                                        "keys_json": '[{"table":"predictions","pk":{"id":1}}]',
-                                        "error_class": "dirty_capture",
-                                        "state": "pending",
-                                        "created_at": "2026-12-30 12:00:00",
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                )
-            return _DummyHttpResp({"success": True, "result": [{"success": True, "results": []}]})
+            # SPEC §12-10: row data containing "7429" MUST NOT false-trigger D1OverloadError!
+            return _DummyHttpResp(
+                {
+                    "success": True,
+                    "result": [
+                        {
+                            "success": True,
+                            "meta": {"changes": 1},
+                            "results": [{"flush_id": "f-7429", "note": "symbol 7429 data row"}],
+                        }
+                    ],
+                }
+            )
 
-        store = grl.CloudflareRestOpsDirtyStore(
+        executor = grl.CloudflareRestOpsD1Executor(
             account_id="a" * 32,
             database_id="00000000-0000-4000-8000-000000000001",
             api_token="__SENTINEL_CF_TOK_9F3__",
             opener=_ok_opener,
         )
-        rows = store.list_pending_dirty("predictions")
+        rows = executor.query("SELECT 1 WHERE flush_id = ?", ["f-7429"])
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["flush_id"], "f1")
-        store.mark_reconciled("f1", "2026-12-30 12:05:00")
-        fid = store.record_table_dirty("predictions", source="gap_reload:abort", error_class="gap_reload_failed")
-        self.assertTrue(fid.startswith("gap-dirty-"))
-        self.assertEqual(len(recorded), 3)
-        self.assertEqual(recorded[1]["params"], ["2026-12-30 12:05:00", "f1"])
+        self.assertEqual(rows[0]["flush_id"], "f-7429")
+        res = executor.execute("UPDATE t SET s = ? WHERE id = ?", ["ok", "f-7429"])
+        self.assertEqual(res["meta"]["changes"], 1)
+        self.assertEqual(recorded[1]["params"], ["ok", "f-7429"])
 
-        # 7429 overload stops immediately with 0 retries and leaks 0 secrets
+        # D1 code 7429 stops immediately with 0 retries and leaks 0 secrets
         calls = {"n": 0}
 
         def _overload_opener(req: Any, timeout: int = 30) -> _DummyHttpResp:
             calls["n"] += 1
-            return _DummyHttpResp({"success": False, "errors": [{"code": 7429, "message": "too many resources __SENTINEL_CF_TOK_9F3__"}]})
+            return _DummyHttpResp(
+                {"success": False, "errors": [{"code": 7429, "message": "overloaded __SENTINEL_CF_TOK_9F3__"}]}
+            )
 
-        bad_store = grl.CloudflareRestOpsDirtyStore(
+        bad_exec = grl.CloudflareRestOpsD1Executor(
             account_id="a" * 32,
             database_id="00000000-0000-4000-8000-000000000001",
             api_token="__SENTINEL_CF_TOK_9F3__",
             opener=_overload_opener,
         )
         with self.assertRaises(grl.D1OverloadError) as cm:
-            bad_store.list_pending_dirty("predictions")
+            bad_exec.query("SELECT 1")
         self.assertEqual(calls["n"], 1, "Must stop on 7429 with 0 retries")
         self.assertNotIn("__SENTINEL_CF_TOK_9F3__", str(cm.exception))
+
+        # HTTP 429 also stops immediately with 0 retries
+        calls_429 = {"n": 0}
+
+        def _http_429_opener(req: Any, timeout: int = 30) -> _DummyHttpResp:
+            calls_429["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+
+        bad_exec_429 = grl.CloudflareRestOpsD1Executor(
+            account_id="a" * 32,
+            database_id="00000000-0000-4000-8000-000000000001",
+            api_token="__SENTINEL_CF_TOK_9F3__",
+            opener=_http_429_opener,
+        )
+        with self.assertRaises(grl.D1OverloadError):
+            bad_exec_429.query("SELECT 1")
+        self.assertEqual(calls_429["n"], 1)
+
+        # F2: build_ops_outbox_store refuses ops_sqlite in non-local mode (exit 2)
+        with self.assertRaises(grl.GapReloadError) as cm_f2:
+            grl.build_ops_outbox_store(ops_sqlite=Path("/tmp/fake_ops.sqlite"), local_mode=False)
+        self.assertEqual(cm_f2.exception.exit_code, grl.EXIT_REFUSED)
+        self.assertIn("--ops-sqlite", str(cm_f2.exception))
+
+        # N4: build_ops_outbox_store & build_production_catchup_runner fail closed if #748 module absent
+        with mock.patch.object(grl, "_load_pg_mirror_outbox", side_effect=grl.GapReloadError("missing #748 outbox")):
+            with self.assertRaises(grl.GapReloadError):
+                grl.build_ops_outbox_store(
+                    local_mode=False,
+                    account_id="a" * 32,
+                    database_id="00000000-0000-4000-8000-000000000001",
+                    api_token="tok",
+                )
+        with mock.patch.object(grl, "_load_pg_mirror_catchup", side_effect=grl.GapReloadError("missing #748 catchup")):
+            with self.assertRaises(grl.GapReloadError):
+                grl.build_production_catchup_runner(
+                    dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                    ops_store=_FakeOutboxStore(),
+                )
 
         # Non-local mode MUST refuse ops_store=None (F2)
         with tempfile.TemporaryDirectory() as td:
@@ -292,6 +418,88 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                     local_mode=False,
                 )
             self.assertIn("ops D1 outbox store", str(cm_req.exception))
+
+    def test_f2_f5_cli_rejects_ops_sqlite_in_prod_and_enforces_positive_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            schema_p = tdp / "learning.json"
+            schema_p.write_text(json.dumps(_sample_logical_schema()), encoding="utf-8")
+            env = {**os.environ, "PG_DSN": f"{PG_SCHEME}://admin@127.0.0.1:5432/stockvision"}
+            env.pop("CLOUDSQL_TEST_PG_DSN", None)
+
+            # F2: non-local (no --source-sqlite) + --ops-sqlite -> exit 2 REFUSED!
+            proc_ops = subprocess.run(
+                [
+                    sys.executable,
+                    str(GAP_RELOAD_SCRIPT),
+                    "--logical-schema",
+                    str(schema_p),
+                    "--work-dir",
+                    str(tdp / "work"),
+                    "--ops-sqlite",
+                    str(tdp / "ops.sqlite"),
+                    "--out",
+                    str(tdp / "rcpt.json"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_ops.returncode, grl.EXIT_REFUSED)
+            self.assertIn("--ops-sqlite is forbidden in production", proc_ops.stderr)
+
+            # F5: --max-rows-read-budget <= 0 -> exit 2 REFUSED!
+            for bad_b in ("0", "-10"):
+                proc_b = subprocess.run(
+                    [
+                        sys.executable,
+                        str(GAP_RELOAD_SCRIPT),
+                        "--logical-schema",
+                        str(schema_p),
+                        "--work-dir",
+                        str(tdp / "work"),
+                        "--source-sqlite",
+                        str(tdp / "src.sqlite"),
+                        "--max-rows-read-budget",
+                        bad_b,
+                        "--out",
+                        str(tdp / "rcpt.json"),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_b.returncode, grl.EXIT_REFUSED)
+                self.assertIn("--max-rows-read-budget", proc_b.stderr)
+
+            # F5: CLI default budget constant MUST be a positive int (never None)
+            self.assertIsInstance(grl.DEFAULT_MAX_ROWS_READ_BUDGET, int)
+            self.assertGreater(grl.DEFAULT_MAX_ROWS_READ_BUDGET, 0)
+
+    def test_n1_outbox_table_tracker_cross_group_and_between_group_cutoff(self) -> None:
+        tracker = grl.OutboxTableTracker()
+        t_g1_exp = dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc)
+        t_between = "2026-12-30 12:00:05"
+        t_g2_exp = dt.datetime(2026, 12, 30, 12, 0, 10, tzinfo=dt.timezone.utc)
+        tracker.table_export_started_at["table_a"] = t_g1_exp
+        tracker.table_export_started_at["table_b"] = t_g2_exp
+
+        # Entry created BETWEEN G1 export and G2 export touching BOTH tables:
+        # G2 is superseded (12:00:10 > 12:00:05), but G1 is NOT (12:00:00 <= 12:00:05)!
+        entry = {
+            "flush_id": "cross-between-1",
+            "tables": ["table_a", "table_b"],
+            "created_at": t_between,
+        }
+        newly = tracker.refresh_superseded(entry)
+        self.assertEqual(newly, {"table_b"})
+        self.assertFalse(tracker.is_fully_covered("cross-between-1"))
+        self.assertEqual(tracker.uncovered_tables("cross-between-1"), {"table_a"})
+
+        # Only after table_a is reconciled in tail pass does the entry become fully covered!
+        tracker.mark_table_done("cross-between-1", "table_a")
+        self.assertTrue(tracker.is_fully_covered("cross-between-1"))
+        self.assertEqual(tracker.uncovered_tables("cross-between-1"), set())
 
     def test_f3_plan_fk_reload_groups_topological_and_subset_guards(self) -> None:
         all_t = {"standalone", "grandparent", "parent", "child_a", "child_b"}
@@ -338,72 +546,6 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                 all_schema_tables={"a", "b"},
                 fk_edges=[("a", "b"), ("b", "a")],
             )
-
-    def test_f5_b6_full_reconcile_enforces_explain_pacing_and_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            dbp = tdp / "src.sqlite"
-            sc = sqlite3.connect(str(dbp))
-            sc.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)")
-            for i in range(1, 8):
-                sc.execute("INSERT INTO t1 VALUES (?, ?)", (i, f"v{i}"))
-            sc.commit()
-            sc.close()
-
-            tmeta = {
-                "name": "t1",
-                "without_rowid": False,
-                "rowid_alias": "id",
-                "autoincrement": False,
-                "columns": [
-                    {"name": "id", "decl_type": "INTEGER", "pk_pos": 1, "notnull": True},
-                    {"name": "val", "decl_type": "TEXT", "pk_pos": 0, "notnull": False},
-                ],
-            }
-
-            class _FakeCur:
-                def execute(self, sql: str, params: Any = None) -> None:
-                    self._sql = sql
-
-                def fetchall(self) -> list[tuple[Any, ...]]:
-                    return []
-
-            sleeps: list[float] = []
-            ex_dir = tdp / "explain"
-            res = grl._reconcile_table_full_from_source(
-                _FakeCur(),
-                source=grl.SqliteSourceBackend(dbp),
-                schema="learning",
-                table_meta=tmeta,
-                pg_cols={"id": "BIGINT", "val": "TEXT"},
-                pg_not_null={"id": True, "val": False},
-                approved_actions={},
-                explain_dir=ex_dir,
-                page_size=3,
-                sleep_sec=0.5,
-                max_rows_read_budget=100,
-                local_mode=False,
-                sleep_fn=lambda s: sleeps.append(s),
-            )
-            self.assertEqual(res["upserted"], 7)
-            self.assertGreaterEqual(len(sleeps), 2, "Must pace between pages with sleep_sec (B6/F5)")
-            self.assertTrue((ex_dir / "t1.reconcile.explain.json").is_file())
-
-            # Exceeding 2x rows_read budget trips RowsReadBudgetError!
-            with self.assertRaises(grl.RowsReadBudgetError):
-                grl._reconcile_table_full_from_source(
-                    _FakeCur(),
-                    source=grl.SqliteSourceBackend(dbp),
-                    schema="learning",
-                    table_meta=tmeta,
-                    pg_cols={"id": "BIGINT", "val": "TEXT"},
-                    pg_not_null={"id": True, "val": False},
-                    approved_actions={},
-                    page_size=3,
-                    sleep_sec=0.0,
-                    max_rows_read_budget=2,
-                    local_mode=True,
-                )
 
     def test_cli_rejects_unsafe_remote_dsn_and_redacts_secret(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -543,28 +685,37 @@ class TestGapReloadLivePG16(unittest.TestCase):
                         """
                     )
 
-            # Seed ops outbox with:
+            # Seed ops outbox (#748 OutboxStore protocol) with:
             # 1) Pre-capture table_dirty (older than reload -> superseded without redundant D1 re-read!)
             # 2) Active inflight marker (MUST remain pending, never marked reconciled! F2)
-            ops_store = grl.SqliteOpsDirtyStore(ops_sqlite)
-            ops_store.ensure_schema()
+            ops_store = _FakeOutboxStore()
             now_utc = dt.datetime.now(dt.timezone.utc)
             old_ts = (now_utc - dt.timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
             active_inflight_ts = (now_utc - dt.timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
-            oc = sqlite3.connect(str(ops_sqlite))
-            oc.execute(
-                """
-                INSERT INTO pg_mirror_outbox_v1
-                  (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
-                   payload_parts, payload_mac, error_class, state, attempts, created_at)
-                VALUES
-                  ('old-dirty-1', 'learning', 'worker', 'table_dirty', '["predictions"]', NULL, 1, 0, NULL, 'breaker_open', 'pending', 0, ?),
-                  ('inflight-job-1', 'learning', 'node:screener', 'table_dirty', '["predictions"]', NULL, 1, 0, NULL, 'inflight', 'pending', 0, ?)
-                """,
-                (old_ts, active_inflight_ts),
+            ops_store.put(
+                _FakeOutboxEntry(
+                    flush_id="old-dirty-1",
+                    domain="learning",
+                    source="worker",
+                    kind="table_dirty",
+                    tables=["predictions"],
+                    entry_count=1,
+                    error_class="breaker_open",
+                    created_at=old_ts,
+                )
             )
-            oc.commit()
-            oc.close()
+            ops_store.put(
+                _FakeOutboxEntry(
+                    flush_id="inflight-job-1",
+                    domain="learning",
+                    source="node:screener",
+                    kind="table_dirty",
+                    tables=["predictions"],
+                    entry_count=1,
+                    error_class="inflight",
+                    created_at=active_inflight_ts,
+                )
+            )
 
             # Simulate kill BEFORE reload so we test end-to-end post-kill receipt unlock!
             kv = pma.FileKVStore(kv_file)
@@ -664,11 +815,8 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 self.assertEqual(lingering, [])
 
                 # Verify active inflight marker is STILL pending, while old pre-capture dirty is reconciled!
-                oc = sqlite3.connect(str(ops_sqlite))
-                states = dict(oc.execute("SELECT flush_id, state FROM pg_mirror_outbox_v1").fetchall())
-                oc.close()
-                self.assertEqual(states["old-dirty-1"], "reconciled")
-                self.assertEqual(states["inflight-job-1"], "pending")
+                self.assertEqual(ops_store.get("old-dirty-1").state, "reconciled")  # type: ignore[union-attr]
+                self.assertEqual(ops_store.get("inflight-job-1").state, "pending")  # type: ignore[union-attr]
 
                 # Verify emitted full-coverage receipt unlocks post-kill enable!
                 rcpt_p = tdp / "gap_receipt.json"
@@ -680,6 +828,7 @@ class TestGapReloadLivePG16(unittest.TestCase):
                     receipt_path=rcpt_p,
                     ledger=ledger,
                     pg_dsn=dsn,
+                    schema_name=schema_name,
                 )
                 self.assertEqual(en_res["status"], "ENABLE_OK")
                 self.assertTrue(en_res["receipt_verified"]["pg_cross_checked"])
@@ -881,6 +1030,426 @@ class TestGapReloadLivePG16(unittest.TestCase):
                     with conn.cursor() as cur:
                         cur.execute(f'SELECT id, p_id, score FROM "{schema_name}".a_child ORDER BY id')
                         self.assertEqual(cur.fetchall(), [(1, "p1", 0.5), (2, "p2", 0.9)])
+            finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_n1_live_pg_cross_fk_group_key_dirty_and_payload_tail_pass(self) -> None:
+        """N1 (SPEC §11-9) + N4 (§11-8): Reproduces CR r2 probe Segments G (key_dirty) & G2 (payload).
+
+        Two separate FK groups: G1 (`persona_opinions`) and G2 (`strategy_learning_daily_stats`).
+        After G2 exports, D1 mutates `persona_opinions` (already reloaded in G1!) and enqueues a
+        cross-group outbox item with tables=[persona_opinions, strategy_learning_daily_stats]:
+          - Right after G2 finishes (BEFORE tail pass), the entry MUST remain `pending`!
+          - Segment G (`key_dirty`): tail pass reconciles G1 key from D1 (0.42 -> 0.11), marks reconciled, D1 == PG!
+          - Segment G2 (`payload`): without `catchup_runner` fails closed (forbids full-table re-read);
+            with `catchup_runner` replays/reconciles G1 (0.42 -> 0.22), records `catchup_reconciled_rows`, D1 == PG!
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+
+        schema_name = "learning_n1_cross_grp_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261221",
+            "tables": [
+                {
+                    "name": "persona_opinions",
+                    "without_rowid": False,
+                    "rowid_alias": None,
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "date", "decl_type": "TEXT", "pk_pos": 1, "notnull": True},
+                        {"name": "symbol", "decl_type": "TEXT", "pk_pos": 2, "notnull": True},
+                        {"name": "trust_strength", "decl_type": "REAL", "pk_pos": 0, "notnull": False},
+                    ],
+                },
+                {
+                    "name": "strategy_learning_daily_stats",
+                    "without_rowid": False,
+                    "rowid_alias": None,
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "date", "decl_type": "TEXT", "pk_pos": 1, "notnull": True},
+                        {"name": "strategy_id", "decl_type": "TEXT", "pk_pos": 2, "notnull": True},
+                        {"name": "win_rate", "decl_type": "REAL", "pk_pos": 0, "notnull": False},
+                    ],
+                },
+            ],
+            "sqlite_sequence": [],
+        }
+
+        def _reset_dbs(src_sqlite: Path) -> None:
+            if src_sqlite.exists():
+                src_sqlite.unlink()
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.executescript(
+                """
+                CREATE TABLE persona_opinions (
+                  date TEXT NOT NULL,
+                  symbol TEXT NOT NULL,
+                  trust_strength REAL,
+                  PRIMARY KEY (date, symbol)
+                );
+                INSERT INTO persona_opinions VALUES ('2026-12-21', '2317', 0.42);
+                CREATE TABLE strategy_learning_daily_stats (
+                  date TEXT NOT NULL,
+                  strategy_id TEXT NOT NULL,
+                  win_rate REAL,
+                  PRIMARY KEY (date, strategy_id)
+                );
+                INSERT INTO strategy_learning_daily_stats VALUES ('2026-12-21', 's1', 0.60);
+                """
+            )
+            sc.commit()
+            sc.close()
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(
+                        f"""
+                        CREATE TABLE "{schema_name}".persona_opinions (
+                          date TEXT NOT NULL,
+                          symbol TEXT NOT NULL,
+                          trust_strength DOUBLE PRECISION,
+                          legacy_rowid BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+                          PRIMARY KEY (date, symbol)
+                        );
+                        CREATE TABLE "{schema_name}".strategy_learning_daily_stats (
+                          date TEXT NOT NULL,
+                          strategy_id TEXT NOT NULL,
+                          win_rate DOUBLE PRECISION,
+                          legacy_rowid BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+                          PRIMARY KEY (date, strategy_id)
+                        );
+                        """
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "cross.sqlite"
+            try:
+                # --- Segment G: cross-group key_dirty ---
+                _reset_dbs(src_sqlite)
+                ops_g = _FakeOutboxStore()
+                state_after_g2: list[str] = []
+
+                def _inject_seg_g(tname: str) -> None:
+                    if tname == "strategy_learning_daily_stats":
+                        c = sqlite3.connect(str(src_sqlite))
+                        c.execute("UPDATE persona_opinions SET trust_strength = 0.11 WHERE date='2026-12-21' AND symbol='2317'")
+                        c.execute("UPDATE strategy_learning_daily_stats SET win_rate = 0.77 WHERE date='2026-12-21' AND strategy_id='s1'")
+                        c.commit()
+                        c.close()
+                        ops_g.put(
+                            _FakeOutboxEntry(
+                                flush_id="cross-seg-g",
+                                domain="learning",
+                                source="worker",
+                                kind="key_dirty",
+                                tables=["persona_opinions", "strategy_learning_daily_stats"],
+                                keys=[
+                                    {"table": "persona_opinions", "pk": {"date": "2026-12-21", "symbol": "2317"}},
+                                    {"table": "strategy_learning_daily_stats", "pk": {"date": "2026-12-21", "strategy_id": "s1"}},
+                                ],
+                                entry_count=2,
+                                error_class="lock_timeout",
+                                created_at=(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                            )
+                        )
+
+                def _check_after_g2(grp: list[str]) -> None:
+                    if "strategy_learning_daily_stats" in grp:
+                        e = ops_g.get("cross-seg-g")
+                        assert e is not None
+                        state_after_g2.append(e.state)
+
+                rcpt_g = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "work_g",
+                    ops_store=ops_g,
+                    schema_name=schema_name,
+                    local_mode=True,
+                    on_before_copy=_inject_seg_g,
+                    on_after_group=_check_after_g2,
+                )
+                self.assertEqual(state_after_g2, ["pending"], "Cross-group key_dirty MUST stay pending after G2 before tail pass!")
+                self.assertEqual(rcpt_g["status"], "GAP_RELOAD_OK")
+                self.assertEqual(rcpt_g["diff_count"], 0)
+                self.assertEqual(ops_g.get("cross-seg-g").state, "reconciled")  # type: ignore[union-attr]
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'SELECT trust_strength FROM "{schema_name}".persona_opinions WHERE symbol = %s', ("2317",))
+                        self.assertAlmostEqual(cur.fetchone()[0], 0.11)
+                        cur.execute(f'SELECT win_rate FROM "{schema_name}".strategy_learning_daily_stats WHERE strategy_id = %s', ("s1",))
+                        self.assertAlmostEqual(cur.fetchone()[0], 0.77)
+
+                # --- Segment G2: cross-group payload MUST fail closed without catchup_runner, and converge WITH catchup_runner ---
+                _reset_dbs(src_sqlite)
+                ops_g2_fail = _FakeOutboxStore()
+
+                def _inject_seg_g2(store: _FakeOutboxStore, new_val: float) -> Any:
+                    def _hook(tname: str) -> None:
+                        if tname == "strategy_learning_daily_stats":
+                            c = sqlite3.connect(str(src_sqlite))
+                            c.execute(
+                                "UPDATE persona_opinions SET trust_strength = ? WHERE date='2026-12-21' AND symbol='2317'",
+                                (new_val,),
+                            )
+                            c.commit()
+                            c.close()
+                            store.put(
+                                _FakeOutboxEntry(
+                                    flush_id="cross-seg-g2",
+                                    domain="learning",
+                                    source="worker",
+                                    kind="payload",
+                                    tables=["persona_opinions", "strategy_learning_daily_stats"],
+                                    entry_count=2,
+                                    error_class="worker_5s_timeout",
+                                    created_at=(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                                )
+                            )
+                    return _hook
+
+                with self.assertRaises(grl.GapReloadError) as cm_no_cu:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "work_g2_fail",
+                        ops_store=ops_g2_fail,
+                        schema_name=schema_name,
+                        local_mode=True,
+                        catchup_runner=None,
+                        on_before_copy=_inject_seg_g2(ops_g2_fail, 0.22),
+                    )
+                self.assertIn("catchup_runner", str(cm_no_cu.exception))
+                self.assertEqual(ops_g2_fail.get("cross-seg-g2").state, "pending")  # type: ignore[union-attr]
+
+                # Now run Segment G2 WITH catchup_runner (simulating #748 pg_mirror.catchup.run!)
+                _reset_dbs(src_sqlite)
+                ops_g2_ok = _FakeOutboxStore()
+                g2_state_after_group: list[str] = []
+
+                def _check_g2_after_group(grp: list[str]) -> None:
+                    if "strategy_learning_daily_stats" in grp:
+                        e = ops_g2_ok.get("cross-seg-g2")
+                        assert e is not None
+                        g2_state_after_group.append(e.state)
+
+                def _mock_748_catchup(payload: dict[str, Any]) -> dict[str, Any]:
+                    # Replays cross-seg-g2 to PG and marks applied/reconciled in ops_g2_ok
+                    with psycopg.connect(dsn) as pgc:
+                        with pgc.cursor() as cur:
+                            cur.execute(
+                                f'UPDATE "{schema_name}".persona_opinions SET trust_strength = 0.22 '
+                                "WHERE date='2026-12-21' AND symbol='2317'"
+                            )
+                        pgc.commit()
+                    ops_g2_ok.mark("cross-seg-g2", state="reconciled", resolved_at=grl.utc_now_d1(), delete_parts=True)
+                    return {"status": "ok", "replayed": 1, "reconciled": 1, "pending_remaining": 0}
+
+                rcpt_g2 = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "work_g2_ok",
+                    ops_store=ops_g2_ok,
+                    schema_name=schema_name,
+                    local_mode=True,
+                    catchup_runner=_mock_748_catchup,
+                    on_before_copy=_inject_seg_g2(ops_g2_ok, 0.22),
+                    on_after_group=_check_g2_after_group,
+                )
+                self.assertEqual(g2_state_after_group, ["pending"])
+                self.assertEqual(rcpt_g2["status"], "GAP_RELOAD_OK")
+                self.assertEqual(rcpt_g2["diff_count"], 0)
+                self.assertEqual(rcpt_g2["catchup_reconciled_rows"], 2)
+                self.assertEqual(ops_g2_ok.get("cross-seg-g2").state, "reconciled")  # type: ignore[union-attr]
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'SELECT trust_strength FROM "{schema_name}".persona_opinions WHERE symbol = %s', ("2317",))
+                        self.assertAlmostEqual(cur.fetchone()[0], 0.22)
+            finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_n2_live_pg_crash_lingering_capture_trigger_blocks_and_cleanup_recovers(self) -> None:
+        """N2 (SPEC §11-7): Reproduces CR r2 probe Segment H.
+
+        Simulates process crash right after `enable_capture`:
+          - `readback`, `enable`, AND next `run_gap_reload` ALL fail closed (exit 2) mentioning `--cleanup-capture`.
+          - Running `--cleanup-capture` drops ONLY `sv_gc_trg_%`/`sv_gc_fn_%` (leaves non-capture user triggers intact!).
+          - After cleanup, `readback`, `run_gap_reload`, and `enable` all succeed!
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+
+        schema_name = "learning_n2_crash_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261221",
+            "tables": [
+                {
+                    "name": "persona_opinions",
+                    "without_rowid": False,
+                    "rowid_alias": None,
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "date", "decl_type": "TEXT", "pk_pos": 1, "notnull": True},
+                        {"name": "symbol", "decl_type": "TEXT", "pk_pos": 2, "notnull": True},
+                        {"name": "trust_strength", "decl_type": "REAL", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "n2.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute(
+                "CREATE TABLE persona_opinions (date TEXT NOT NULL, symbol TEXT NOT NULL, trust_strength REAL, PRIMARY KEY (date, symbol))"
+            )
+            sc.execute("INSERT INTO persona_opinions VALUES ('2026-12-21', '2330', 0.81)")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(
+                        f"""
+                        CREATE TABLE "{schema_name}".persona_opinions (
+                          date TEXT NOT NULL,
+                          symbol TEXT NOT NULL,
+                          trust_strength DOUBLE PRECISION,
+                          legacy_rowid BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+                          PRIMARY KEY (date, symbol)
+                        );
+                        CREATE OR REPLACE FUNCTION "{schema_name}".user_non_capture_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                        BEGIN RETURN NEW; END; $$;
+                        CREATE TRIGGER user_non_capture_trg AFTER INSERT ON "{schema_name}".persona_opinions
+                          FOR EACH ROW EXECUTE FUNCTION "{schema_name}".user_non_capture_fn();
+                        """
+                    )
+
+            kv = pma.FileKVStore(tdp / "kv.json")
+            try:
+                # Simulate crash immediately after enable_capture commits!
+                conn_crash = psycopg.connect(dsn)
+                cap = grl.PgTriggerDirtyCapture(
+                    conn_crash,
+                    schema=schema_name,
+                    table_metas={"persona_opinions": lschema["tables"][0]},
+                )
+                cap.enable_capture(["persona_opinions"])
+                conn_crash.close()  # Abrupt disconnect — trigger remains!
+
+                # 1. readback MUST refuse!
+                with self.assertRaises(grl.GapReloadError) as cm_rb:
+                    pma.cmd_readback(kv=kv, pg_dsn=dsn, schema_name=schema_name)
+                self.assertIn("--cleanup-capture", str(cm_rb.exception))
+
+                # 2. enable MUST refuse!
+                with self.assertRaises(pma.ReceiptGateError) as cm_en:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref="5b8902aa66ee927c",
+                        logical_schema=lschema,
+                        pg_dsn=dsn,
+                        schema_name=schema_name,
+                    )
+                self.assertIn("--cleanup-capture", str(cm_en.exception))
+
+                # 3. next run_gap_reload MUST refuse!
+                with self.assertRaises(grl.GapReloadError) as cm_gr:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "w_blocked",
+                        schema_name=schema_name,
+                        local_mode=True,
+                    )
+                self.assertEqual(cm_gr.exception.exit_code, grl.EXIT_REFUSED)
+                self.assertIn("--cleanup-capture", str(cm_gr.exception))
+
+                # 4. Run CLI --cleanup-capture -> drops ONLY sv_gc_trg_% / sv_gc_fn_%!
+                env = {**os.environ, "PG_DSN": dsn}
+                env.pop("CLOUDSQL_TEST_PG_DSN", None)
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(GAP_RELOAD_SCRIPT),
+                        "--cleanup-capture",
+                        "--schema-name",
+                        schema_name,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"cleanup failed:\n{proc.stdout}\n{proc.stderr}")
+                cleaned = json.loads(proc.stdout)
+                self.assertEqual(cleaned["status"], "CLEANUP_CAPTURE_OK")
+                self.assertEqual(len(cleaned["dropped_triggers"]), 1)
+                self.assertEqual(cleaned["remaining_triggers"], 0)
+
+                # Non-capture user trigger MUST still exist untouched!
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT COUNT(*) FROM pg_trigger tg
+                              JOIN pg_class c ON c.oid = tg.tgrelid
+                              JOIN pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = %s AND tg.tgname = 'user_non_capture_trg'
+                            """,
+                            (schema_name,),
+                        )
+                        self.assertEqual(int(cur.fetchone()[0]), 1)
+
+                # 5. Now readback, run_gap_reload, and enable all pass!
+                rb_ok = pma.cmd_readback(kv=kv, pg_dsn=dsn, schema_name=schema_name)
+                self.assertEqual(rb_ok["status"], "READBACK_OK")
+                self.assertEqual(rb_ok["pg_capture_check"]["lingering_capture_triggers"], 0)
+
+                rcpt = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_ok",
+                    schema_name=schema_name,
+                    local_mode=True,
+                )
+                self.assertEqual(rcpt["status"], "GAP_RELOAD_OK")
+                rcpt_p = tdp / "rcpt_n2.json"
+                rcpt_p.write_text(json.dumps(rcpt), encoding="utf-8")
+                en_ok = pma.cmd_enable(
+                    kv=kv,
+                    release_ref="5b8902aa66ee927c",
+                    logical_schema=lschema,
+                    receipt_path=rcpt_p,
+                    pg_dsn=dsn,
+                    schema_name=schema_name,
+                )
+                self.assertEqual(en_ok["status"], "ENABLE_OK")
             finally:
                 with psycopg.connect(dsn, autocommit=True) as conn:
                     with conn.cursor() as cur:

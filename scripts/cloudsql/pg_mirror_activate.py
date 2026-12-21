@@ -88,7 +88,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import sys
 import time
 from typing import Any, Callable, Iterable, Protocol
@@ -116,9 +115,9 @@ DEFAULT_DRAIN_SECONDS = 65
 MIN_PROD_DRAIN_SECONDS = 65
 MAX_FUTURE_CLOCK_SKEW_SEC = 300
 
-VALID_POST_KILL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload", "reconcile"})
-VALID_INITIAL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload", "reconcile", "initial_load_g1_g11"})
-VALID_RECEIPT_STATUSES: frozenset[str] = frozenset({"OK", "PASS", "PASSED", "RECONCILED", "GAP_RELOAD_OK"})
+VALID_POST_KILL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload"})
+VALID_INITIAL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload", "initial_load_g1_g11"})
+VALID_RECEIPT_STATUSES: frozenset[str] = frozenset({"OK", "PASS", "PASSED", "GAP_RELOAD_OK"})
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -387,149 +386,98 @@ class FileStateLedger:
         return latest
 
 
-class OpsOutboxAdapter(Protocol):
-    def insert_table_dirty(
-        self,
-        *,
-        flush_id: str,
-        tables: list[str],
-        source: str,
-        error_class: str,
-        created_at: str,
-    ) -> None: ...
-    def get_row(self, flush_id: str) -> dict[str, Any] | None: ...
-    def count_pending(self) -> int: ...
+# N4: Single-owner ops outbox via `#748` `ml-controller/pg_mirror/outbox.py` (`OpsD1OutboxStore`).
+# Hand-rolled SQLite / Cloudflare REST SQL against `pg_mirror_outbox_v1` has been removed.
+OpsOutboxStore = grl.OutboxStoreProtocol
 
 
-class SqliteOpsOutboxAdapter:
-    """Local SQLite ops D1 `pg_mirror_outbox_v1` adapter (SPEC §3.6 contract)."""
+def _ops_get_normalized(ops_outbox: OpsOutboxStore, flush_id: str) -> dict[str, Any] | None:
+    row = ops_outbox.get(flush_id)
+    if row is None:
+        return None
+    return grl._normalize_outbox_entry(row)
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
 
-    def ensure_schema(self) -> None:
-        grl.SqliteOpsDirtyStore(self.db_path).ensure_schema()
+def _ops_insert_table_dirty(
+    ops_outbox: OpsOutboxStore,
+    *,
+    flush_id: str,
+    tables: list[str],
+    source: str,
+    error_class: str,
+    created_at: str,
+) -> None:
+    try:
+        pg_outbox = grl._load_pg_mirror_outbox()
+        entry = pg_outbox.OutboxEntry(
+            flush_id=flush_id,
+            domain="learning",
+            source=source,
+            kind="table_dirty",
+            tables=list(tables),
+            keys=None,
+            entry_count=max(1, len(tables)),
+            payload_parts=0,
+            payload_mac=None,
+            error_class=error_class,
+            state="pending",
+            attempts=0,
+            created_at=created_at,
+        )
+    except grl.GapReloadError:
+        from types import SimpleNamespace
 
-    def insert_table_dirty(
-        self,
-        *,
-        flush_id: str,
-        tables: list[str],
-        source: str,
-        error_class: str,
-        created_at: str,
-    ) -> None:
-        self.ensure_schema()
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        try:
-            conn.execute(
+        entry = SimpleNamespace(
+            flush_id=flush_id,
+            domain="learning",
+            source=source,
+            kind="table_dirty",
+            tables=list(tables),
+            keys=None,
+            entry_count=max(1, len(tables)),
+            payload_parts=0,
+            payload_mac=None,
+            error_class=error_class,
+            state="pending",
+            attempts=0,
+            created_at=created_at,
+            last_attempt_at=None,
+            resolved_at=None,
+            malformed_reason=None,
+        )
+    ops_outbox.put(entry)
+
+
+def _pg_check_no_lingering_capture_triggers(pg_dsn: str, *, schema: str = "learning") -> dict[str, int]:
+    """N2 (SPEC §11-7): Verify 0 lingering `sv_gc_trg_%` triggers / `sv_gc_fn_%` functions in PG."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    with psycopg.connect(pg_dsn) as conn:
+        grl.assert_no_lingering_capture_triggers(conn, schema=schema)
+    return {"lingering_capture_triggers": 0, "lingering_capture_functions": 0}
+
+
+def _pg_count_pending_reconcile_queue(pg_dsn: str) -> int:
+    """Count pending rows in PG `sv_mirror.reconcile_queue_v1` (SPEC §11-8 pre-enable catch-up gate)."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
                 """
-                INSERT OR IGNORE INTO pg_mirror_outbox_v1
-                  (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
-                   payload_parts, payload_mac, error_class, state, attempts, created_at)
-                VALUES (?, 'learning', ?, 'table_dirty', ?, NULL, ?, 0, NULL, ?, 'pending', 0, ?)
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'reconcile_queue_v1'
                 """,
-                (flush_id, source, json.dumps(tables), len(tables), error_class, created_at),
+                (MIRROR_SCHEMA,),
             )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def get_row(self, flush_id: str) -> dict[str, Any] | None:
-        if not self.db_path.is_file():
-            return None
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            cur = conn.execute("SELECT * FROM pg_mirror_outbox_v1 WHERE flush_id = ?", (flush_id,))
-            row = cur.fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-    def count_pending(self) -> int:
-        if not self.db_path.is_file():
-            return 0
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        try:
-            cur = conn.execute("SELECT COUNT(*) FROM pg_mirror_outbox_v1 WHERE domain = 'learning' AND state = 'pending'")
+            if cur.fetchone() is None:
+                return 0
+            cur.execute(f"SELECT COUNT(*) FROM {m_schema}.reconcile_queue_v1 WHERE state = 'pending'")
             return int(cur.fetchone()[0])
-        finally:
-            conn.close()
-
-
-class CloudflareRestOpsOutboxAdapter:
-    """Live Cloudflare ops D1 REST adapter (parameterized queries only; 0 secret leaks)."""
-
-    def __init__(
-        self,
-        *,
-        account_id: str,
-        database_id: str,
-        api_token: str,
-        opener: Callable[..., Any] | None = None,
-        timeout_sec: int = 30,
-    ) -> None:
-        if not (account_id and database_id and api_token):
-            raise ActivateError("REFUSED: CF_ACCOUNT_ID, CF_D1_OPS_DB_ID, and CF_API_TOKEN are required for live ops D1")
-        self._account_id = account_id
-        self._database_id = database_id
-        self._api_token = api_token
-        self._opener = opener or urllib.request.urlopen
-        self._timeout = timeout_sec
-
-    def _query(self, sql: str, params: list[Any] | None = None) -> list[dict[str, Any]]:
-        url = (
-            f"https://api.cloudflare.com/client/v4/accounts/{self._account_id}"
-            f"/d1/database/{self._database_id}/query"
-        )
-        payload: dict[str, Any] = {"sql": sql}
-        if params is not None:
-            payload["params"] = params
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={"Authorization": "Bearer " + self._api_token, "Content-Type": "application/json"},
-        )
-        try:
-            with self._opener(req, timeout=self._timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raise ActivateError(f"Ops D1 REST query failed HTTP {exc.code}") from None
-        except Exception as exc:
-            raise ActivateError(f"Ops D1 REST query failed ({type(exc).__name__})") from None
-        if not isinstance(data, dict) or data.get("success") is False or data.get("errors"):
-            raise ActivateError("Ops D1 REST query returned error")
-        results = (data.get("result") or [{}])[0].get("results") or []
-        return list(results)
-
-    def insert_table_dirty(
-        self,
-        *,
-        flush_id: str,
-        tables: list[str],
-        source: str,
-        error_class: str,
-        created_at: str,
-    ) -> None:
-        self._query(
-            """
-            INSERT OR IGNORE INTO pg_mirror_outbox_v1
-              (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
-               payload_parts, payload_mac, error_class, state, attempts, created_at)
-            VALUES (?, 'learning', ?, 'table_dirty', ?, NULL, ?, 0, NULL, ?, 'pending', 0, ?)
-            """,
-            [flush_id, source, json.dumps(tables), len(tables), error_class, created_at],
-        )
-
-    def get_row(self, flush_id: str) -> dict[str, Any] | None:
-        rows = self._query("SELECT * FROM pg_mirror_outbox_v1 WHERE flush_id = ? LIMIT 1", [flush_id])
-        return rows[0] if rows else None
-
-    def count_pending(self) -> int:
-        rows = self._query("SELECT COUNT(*) AS cnt FROM pg_mirror_outbox_v1 WHERE domain = 'learning' AND state = 'pending'")
-        return int(rows[0].get("cnt", 0)) if rows else 0
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +531,7 @@ def _pg_query_receipt_and_kill_history(
                 f"""
                 SELECT run_id, run_date, table_name, level, metrics_json, diff_count, status
                   FROM {m_schema}.parity_runs_v1
-                 WHERE table_name IN ('__gap_reload__', '__reconcile__', '__kill_switch__')
+                 WHERE table_name IN ('__gap_reload__', '__kill_switch__')
                  ORDER BY run_date DESC, run_id DESC
                 """
             )
@@ -594,9 +542,7 @@ def _pg_query_receipt_and_kill_history(
                 tname = str(table_name or "").strip()
                 ev_type = str(metrics.get("event") or "").strip().lower()
                 rtype = str(metrics.get("receipt_type") or "").strip().lower()
-                if not rtype and tname == "__reconcile__":
-                    rtype = "reconcile"
-                elif not rtype and tname == "__gap_reload__":
+                if not rtype and tname == "__gap_reload__":
                     rtype = "gap_reload"
                 st = str(status or "").strip().upper()
                 ts_raw = metrics.get("completed_at") or metrics.get("killed_at")
@@ -608,11 +554,12 @@ def _pg_query_receipt_and_kill_history(
                     if latest_kill is None or ts > latest_kill:
                         latest_kill = ts
                 elif (
-                    rtype in VALID_POST_KILL_RECEIPT_TYPES
+                    tname == "__gap_reload__"
+                    and rtype in VALID_POST_KILL_RECEIPT_TYPES
                     and st in VALID_RECEIPT_STATUSES
                     and int(diff_count or 0) == 0
                 ):
-                    raw_tbls = metrics.get("tables_reloaded") or metrics.get("tables_reconciled")
+                    raw_tbls = metrics.get("tables_reloaded")
                     tbl_list = [str(t) for t in raw_tbls] if isinstance(raw_tbls, list) else []
                     rec_obj = {
                         "receipt_type": rtype,
@@ -623,6 +570,7 @@ def _pg_query_receipt_and_kill_history(
                         "status": st,
                         "tables_reloaded": tbl_list,
                         "tables_sha256": metrics.get("tables_sha256"),
+                        "catchup_reconciled_rows": int(metrics.get("catchup_reconciled_rows") or 0),
                         "source": f"{MIRROR_SCHEMA}.parity_runs_v1",
                     }
                     receipts_by_run_id[str(run_id)] = rec_obj
@@ -779,13 +727,11 @@ def _validate_receipt_payload(
     raw_tables = (
         receipt.get("tables_reloaded")
         if receipt.get("tables_reloaded") is not None
-        else receipt.get("tables_reconciled")
-        if receipt.get("tables_reconciled") is not None
         else receipt.get("tables_loaded")
     )
     if not isinstance(raw_tables, list) or not raw_tables:
         raise ReceiptGateError(
-            "REFUSED: Receipt missing non-empty tables_reloaded/tables_reconciled/tables_loaded list (F4a)"
+            "REFUSED: Receipt missing non-empty tables_reloaded/tables_loaded list (F4a)"
         )
     covered_tables = {str(t) for t in raw_tables if isinstance(t, str) and t.strip()}
     missing_tables = sorted(expected_tables - covered_tables)
@@ -810,24 +756,35 @@ def _validate_receipt_payload(
     if last_kill_at is not None and completed_ts <= last_kill_at:
         raise ReceiptGateError(
             f"REFUSED: Stale receipt — receipt completed_at ({completed_ts.isoformat()}) "
-            f"<= last_kill_at ({last_kill_at.isoformat()}). Run gap_reload_learning.py or reconcile AFTER kill first."
+            f"<= last_kill_at ({last_kill_at.isoformat()}). Run gap_reload_learning.py AFTER kill first."
         )
 
-    # F4a: When PG is connected and receipt came from a local file (non-initial), cross-check run_id in PG!
+    # N3 / F4a (SPEC §11-6): Every gap_reload receipt MUST be cross-checked against PG parity_runs_v1!
     run_id = str(receipt.get("run_id") or "").strip()
     pg_cross_checked = False
-    if from_file_with_pg and rtype in VALID_POST_KILL_RECEIPT_TYPES:
+    if rtype in VALID_POST_KILL_RECEIPT_TYPES:
         if not run_id:
-            raise ReceiptGateError("REFUSED: File receipt missing run_id for PG parity_runs_v1 cross-check (F4a)")
+            raise ReceiptGateError("REFUSED: Receipt missing run_id for PG parity_runs_v1 cross-check (N3 / §11-6)")
         if pg_receipts_by_run_id is None or run_id not in pg_receipts_by_run_id:
             raise ReceiptGateError(
-                f"REFUSED: Receipt run_id={run_id!r} not found as diff_count=0/ok in PG {MIRROR_SCHEMA}.parity_runs_v1 (F4a)"
+                f"REFUSED: Receipt run_id={run_id!r} not found as diff_count=0/ok __gap_reload__ in PG "
+                f"{MIRROR_SCHEMA}.parity_runs_v1 (N3 / §11-6)"
             )
         pg_rec = pg_receipts_by_run_id[run_id]
         pg_sha = pg_rec.get("tables_sha256")
         if pg_sha and str(pg_sha).lower() != computed_sha.lower():
             raise ReceiptGateError(
                 f"REFUSED: Receipt run_id={run_id!r} tables_sha256 mismatches PG {MIRROR_SCHEMA}.parity_runs_v1"
+            )
+        pg_tables = {str(t) for t in (pg_rec.get("tables_reloaded") or []) if str(t).strip()}
+        if pg_tables and not expected_tables.issubset(pg_tables):
+            raise ReceiptGateError(
+                f"REFUSED: PG parity_runs_v1 run_id={run_id!r} does not cover all expected learning tables (F4a)"
+            )
+        pg_ts = parse_utc_ts(pg_rec.get("completed_at"), field_name=f"pg_parity_runs[{run_id}].completed_at")
+        if last_kill_at is not None and pg_ts <= last_kill_at:
+            raise ReceiptGateError(
+                f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= last_kill_at ({last_kill_at.isoformat()})"
             )
         pg_cross_checked = True
 
@@ -840,6 +797,7 @@ def _validate_receipt_payload(
         "tables_expected": len(expected_tables),
         "tables_sha256": computed_sha,
         "pg_cross_checked": pg_cross_checked,
+        "catchup_reconciled_rows": int(receipt.get("catchup_reconciled_rows") or 0),
         "completed_at": completed_ts.isoformat().replace("+00:00", "Z"),
         "last_kill_at": last_kill_at.isoformat().replace("+00:00", "Z") if last_kill_at else None,
     }
@@ -889,11 +847,14 @@ def cmd_enable(
     receipt_path: Path | None = None,
     ledger: FileStateLedger | None = None,
     pg_dsn: str | None = None,
+    ops_outbox: OpsOutboxStore | None = None,
+    catchup_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    schema_name: str = "learning",
     explicit_last_kill_at: str | None = None,
     allow_initial_activation: bool = False,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing F4a+F4b receipt gates."""
+    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing N2/N3/F4/§11-8 gates."""
     sha = validate_release_ref(release_ref)
 
     if expected_tables is not None:
@@ -907,15 +868,21 @@ def cmd_enable(
     if not req_tables:
         raise ReceiptGateError("REFUSED: expected learning table set cannot be empty (F4a)")
 
-    kv_raw = kv.get_json(ROUTING_KV_KEY)
+    # N3 (SPEC §11-6): enable ALWAYS requires PG_DSN (hand-crafted local receipts can NEVER unlock enable!)
+    if not pg_dsn:
+        raise ReceiptGateError(
+            "REFUSED: enable requires PG_DSN / CLOUDSQL_TEST_PG_DSN to cross-check PG "
+            f"{MIRROR_SCHEMA}.parity_runs_v1, kill history, and lingering capture triggers (N3 / SPEC §11-6)"
+        )
 
-    pg_kill: dt.datetime | None = None
-    pg_receipt: dict[str, Any] | None = None
-    pg_receipts_map: dict[str, dict[str, Any]] | None = None
-    pg_applied_count = 0
-    pg_kill_count = 0
-    if pg_dsn:
-        pg_kill, pg_receipt, pg_receipts_map, pg_applied_count, pg_kill_count = _pg_query_receipt_and_kill_history(pg_dsn)
+    # N2 (SPEC §11-7): Refuse enable if ANY lingering capture trigger remains on learning tables!
+    try:
+        _pg_check_no_lingering_capture_triggers(pg_dsn, schema=schema_name)
+    except grl.GapReloadError as exc:
+        raise ReceiptGateError(str(exc)) from None
+
+    kv_raw = kv.get_json(ROUTING_KV_KEY)
+    pg_kill, pg_receipt, pg_receipts_map, pg_applied_count, pg_kill_count = _pg_query_receipt_and_kill_history(pg_dsn)
 
     has_explicit_kill, last_kill_at = resolve_last_kill_timestamp(
         kv_raw=kv_raw,
@@ -930,12 +897,7 @@ def cmd_enable(
         if has_explicit_kill or pg_kill_count > 0:
             raise ReceiptGateError(
                 "REFUSED: --initial-activation cannot be used after a kill event has been recorded (F4b); "
-                "provide a post-kill full-coverage gap_reload or reconcile receipt."
-            )
-        if not pg_dsn:
-            raise ReceiptGateError(
-                "REFUSED: --initial-activation requires PG_DSN / CLOUDSQL_TEST_PG_DSN to prove "
-                f"{MIRROR_SCHEMA}.applied_flush_v1 == 0 and 0 __kill_switch__ events (F4b)"
+                "provide a post-kill full-coverage gap_reload receipt."
             )
         if pg_applied_count != 0:
             raise ReceiptGateError(
@@ -957,8 +919,8 @@ def cmd_enable(
         receipt_obj = pg_receipt
     else:
         raise ReceiptGateError(
-            "REFUSED: Cannot enable dual_write_read_d1 without a verified gap_reload or reconcile receipt "
-            f"(supply --receipt <path> or PG {MIRROR_SCHEMA}.parity_runs_v1 record)"
+            "REFUSED: Cannot enable dual_write_read_d1 without a verified gap_reload receipt "
+            f"(supply --receipt <path> matching PG {MIRROR_SCHEMA}.parity_runs_v1 or rely on PG record)"
         )
 
     verified = _validate_receipt_payload(
@@ -968,9 +930,56 @@ def cmd_enable(
         last_kill_at=last_kill_at,
         allow_initial_activation=allow_initial_activation,
         pg_receipts_by_run_id=pg_receipts_map,
-        from_file_with_pg=(from_file and bool(pg_dsn)),
+        from_file_with_pg=from_file,
         now_fn=now_fn,
     )
+
+    # SPEC §11-8: Drain any reload->enable dirty rows via #748 catch-up before flipping KV!
+    pre_enable_catchup_rows = 0
+    pending_pg_q = _pg_count_pending_reconcile_queue(pg_dsn)
+    pending_outbox = ops_outbox.count_pending() if ops_outbox is not None else 0
+    if (pending_pg_q > 0 or pending_outbox > 0) and catchup_runner is not None:
+        for pass_no in range(1, grl.MAX_CATCHUP_TAIL_PASSES + 1):
+            c_res = catchup_runner({"trigger_id": f"pre-enable:{sha[:8]}:{pass_no}", "max_batch": 200})
+            if not isinstance(c_res, dict) or str(c_res.get("status") or "").lower() != "ok":
+                raise ReceiptGateError(
+                    f"REFUSED: Pre-enable #748 catch-up failed on pass {pass_no}: {c_res!r} (SPEC §11-8)"
+                )
+            pass_rows = (
+                int(c_res.get("replayed") or 0)
+                + int(c_res.get("reconciled") or 0)
+                + int(c_res.get("reconcile_queue_processed") or 0)
+                + int(c_res.get("table_dirty_processed") or 0)
+            )
+            pre_enable_catchup_rows += pass_rows
+            pending_pg_q = _pg_count_pending_reconcile_queue(pg_dsn)
+            pending_outbox = ops_outbox.count_pending() if ops_outbox is not None else 0
+            if pending_pg_q == 0 and pending_outbox == 0:
+                break
+            if pass_rows == 0:
+                break
+    if pending_pg_q > 0:
+        raise ReceiptGateError(
+            f"REFUSED: {pending_pg_q} pending row(s) remain in {MIRROR_SCHEMA}.reconcile_queue_v1; "
+            "drain via #748 catch-up (--run-catchup) before enable (SPEC §11-8)"
+        )
+    if ops_outbox is not None and pending_outbox > 0:
+        # Only fail if non-inflight pending entries remain
+        now_utc = now_fn().astimezone(dt.timezone.utc)
+        non_inflight = [
+            e
+            for raw in ops_outbox.list_pending(limit=200)
+            for e in (grl._normalize_outbox_entry(raw),)
+            if e["domain"] == "learning"
+            and not grl._is_active_inflight(e, now_utc=now_utc, inflight_timeout_sec=grl.DEFAULT_INFLIGHT_TIMEOUT_SEC)
+        ]
+        if non_inflight:
+            raise ReceiptGateError(
+                f"REFUSED: {len(non_inflight)} pending ops outbox item(s) remain; "
+                "drain via #748 catch-up (--run-catchup) before enable (SPEC §11-8)"
+            )
+
+    verified["pre_enable_catchup_rows"] = pre_enable_catchup_rows
 
     now_iso = utc_now_iso(now_fn)
     new_val = {
@@ -1000,6 +1009,7 @@ def cmd_enable(
         "kv_key": ROUTING_KV_KEY,
         "value": new_val,
         "receipt_verified": verified,
+        "pre_enable_catchup_rows": pre_enable_catchup_rows,
     }
 
 
@@ -1128,9 +1138,10 @@ def cmd_readback(
     kv: KVStore,
     expect_mode: str | None = None,
     pg_dsn: str | None = None,
-    ops_outbox: OpsOutboxAdapter | None = None,
+    ops_outbox: OpsOutboxStore | None = None,
+    schema_name: str = "learning",
 ) -> dict[str, Any]:
-    """Read back KV routing state (fail-safe to d1_only on missing/invalid) + optional PG/outbox stats."""
+    """Read back KV routing state (fail-safe to d1_only on missing/invalid) + PG capture trigger & flush checks (N2 / §11-7)."""
     if expect_mode is not None and expect_mode not in ALLOWED_ROUTING_MODES:
         raise ActivateError(f"REFUSED: Invalid --expect-mode={expect_mode!r}")
 
@@ -1140,7 +1151,12 @@ def cmd_readback(
             f"READBACK_MISMATCH: expected effective_mode={expect_mode!r}, got {rb['effective_mode']!r}"
         )
 
-    pg_stats = _pg_readback_applied_flush(pg_dsn) if pg_dsn else None
+    capture_check = None
+    pg_stats = None
+    if pg_dsn:
+        # N2 (SPEC §11-7): Fail closed if ANY lingering sv_gc_trg_% trigger or sv_gc_fn_% function exists!
+        capture_check = _pg_check_no_lingering_capture_triggers(pg_dsn, schema=schema_name)
+        pg_stats = _pg_readback_applied_flush(pg_dsn)
     outbox_pending = ops_outbox.count_pending() if ops_outbox is not None else None
     return {
         "action": "readback",
@@ -1148,6 +1164,7 @@ def cmd_readback(
         "kv_key": ROUTING_KV_KEY,
         "routing": rb,
         "pg_applied_flush": pg_stats,
+        "pg_capture_check": capture_check,
         "ops_outbox_pending": outbox_pending,
     }
 
@@ -1156,7 +1173,7 @@ def cmd_canary(
     *,
     kv: KVStore,
     pg_dsn: str,
-    ops_outbox: OpsOutboxAdapter | None = None,
+    ops_outbox: OpsOutboxStore | None = None,
     apply_url: str | None = None,
     hmac_key: str | None = None,
     local_canary_apply: bool = False,
@@ -1246,7 +1263,7 @@ def cmd_canary(
     canary_outbox_rows = 0
     total_pending = None
     if ops_outbox is not None:
-        canary_outbox_rows = 1 if ops_outbox.get_row(flush_id) is not None else 0
+        canary_outbox_rows = 1 if _ops_get_normalized(ops_outbox, flush_id) is not None else 0
         total_pending = ops_outbox.count_pending()
         if canary_outbox_rows != 0:
             raise ActivateError(
@@ -1270,14 +1287,14 @@ def cmd_canary(
 
 def cmd_mark_dirty(
     *,
-    ops_outbox: OpsOutboxAdapter,
+    ops_outbox: OpsOutboxStore,
     tables: list[str],
     window: str | None = None,
     source: str = "manual:mark-dirty",
     logical_schema: dict[str, Any] | None = None,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Insert a `table_dirty` marker into ops D1 `pg_mirror_outbox_v1` and verify readback (SPEC §3.10).
+    """Insert a `table_dirty` marker into ops D1 `pg_mirror_outbox_v1` via `#748` `OpsD1OutboxStore` (SPEC §3.10).
 
     F6 (SA ruling #2): `--window` is NOT supported in Stage 1 S1-6 (ops outbox schema has no window column)
     and MUST fail closed (exit 2) rather than silently discarding the window!
@@ -1307,7 +1324,8 @@ def cmd_mark_dirty(
     now_dt = now_fn().astimezone(dt.timezone.utc)
     flush_id = f"mark-dirty-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     created_at = utc_now_d1(now_fn)
-    ops_outbox.insert_table_dirty(
+    _ops_insert_table_dirty(
+        ops_outbox,
         flush_id=flush_id,
         tables=cleaned,
         source=source,
@@ -1315,7 +1333,7 @@ def cmd_mark_dirty(
         created_at=created_at,
     )
 
-    row = ops_outbox.get_row(flush_id)
+    row = _ops_get_normalized(ops_outbox, flush_id)
     if row is None or row.get("state") != "pending" or row.get("kind") != "table_dirty":
         raise ActivateError(f"MARK_DIRTY_READBACK_FAIL: outbox row missing or invalid for {flush_id}")
 
@@ -1345,14 +1363,26 @@ def _build_kv(args: argparse.Namespace) -> tuple[KVStore, bool]:
     )
 
 
-def _build_ops_outbox(args: argparse.Namespace, *, required: bool = False) -> OpsOutboxAdapter | None:
-    if getattr(args, "ops_sqlite", None) is not None:
-        return SqliteOpsOutboxAdapter(args.ops_sqlite)
+def _build_ops_outbox(
+    args: argparse.Namespace,
+    *,
+    required: bool = False,
+    local_mode: bool = True,
+) -> OpsOutboxStore | None:
+    ops_sqlite = getattr(args, "ops_sqlite", None)
+    if ops_sqlite is not None:
+        return grl.build_ops_outbox_store(ops_sqlite=ops_sqlite, local_mode=local_mode)
     acct = os.environ.get("CF_ACCOUNT_ID", "").strip()
     db_id = os.environ.get("CF_D1_OPS_DB_ID", "").strip()
-    tok = os.environ.get("CF_API_TOKEN", "").strip()
+    tok = (os.environ.get("CF_API_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
     if acct and db_id and tok:
-        return CloudflareRestOpsOutboxAdapter(account_id=acct, database_id=db_id, api_token=tok)
+        return grl.build_ops_outbox_store(
+            ops_sqlite=None,
+            local_mode=False,
+            account_id=acct,
+            database_id=db_id,
+            api_token=tok,
+        )
     if required:
         raise ActivateError("REFUSED: Supply --ops-sqlite (local) or CF_ACCOUNT_ID + CF_D1_OPS_DB_ID + CF_API_TOKEN (live)")
     return None
@@ -1360,24 +1390,25 @@ def _build_ops_outbox(args: argparse.Namespace, *, required: bool = False) -> Op
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Card #790 (S1-6 r2) Cloud SQL Stage 1 learning mirror activation / kill / drain / readback / canary / mark-dirty CLI."
+        description="Card #790 (S1-6 r3) Cloud SQL Stage 1 learning mirror activation / kill / drain / readback / canary / mark-dirty CLI."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def _add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--kv-file", type=Path, default=None, help="Local JSON KV store file (local drill/test mode).")
         p.add_argument("--state-file", type=Path, default=None, help="Local JSON ledger file tracking kill/enable events.")
-        p.add_argument("--ops-sqlite", type=Path, default=None, help="Local SQLite ops outbox DB path.")
+        p.add_argument("--ops-sqlite", type=Path, default=None, help="Local SQLite ops outbox DB path (local mode ONLY).")
 
-    p_en = sub.add_parser("enable", help="Flip db:routing:v1:learning to dual_write_read_d1 (REQUIRES full-coverage post-kill receipt).")
+    p_en = sub.add_parser("enable", help="Flip db:routing:v1:learning to dual_write_read_d1 (REQUIRES PG_DSN + full-coverage gap_reload receipt).")
     _add_common(p_en)
     p_en.add_argument("--release-ref", required=True, help="7-40 hex git SHA.")
     p_en.add_argument("--logical-schema", type=Path, required=True, help="Learning v2 logical schema JSON (F4a full-table coverage check).")
     p_en.add_argument("--exclusions", type=Path, default=None)
-    p_en.add_argument("--receipt", type=Path, default=None, help="Path to gap_reload / reconcile / initial_load receipt JSON.")
+    p_en.add_argument("--receipt", type=Path, default=None, help="Path to gap_reload / initial_load receipt JSON (cross-checked in PG).")
     p_en.add_argument("--last-kill-at", default=None, help="Optional explicit last kill UTC timestamp.")
     p_en.add_argument("--initial-activation", action="store_true", help="Permit initial_load_g1_g11 ONLY when PG has 0 flushes and 0 kills.")
     p_en.add_argument("--use-pg-receipt", action="store_true", help="Read PG sv_mirror.parity_runs_v1 for kill/receipt history.")
+    p_en.add_argument("--run-catchup", action="store_true", help="SPEC §11-8: Run #748 catch-up to drain reload->enable dirty rows before flipping KV.")
     p_en.add_argument("--execute", action="store_true", help="Required for live Cloudflare KV mutation.")
 
     p_kill = sub.add_parser("kill", help="Kill switch: flip db:routing:v1:learning to d1_only and record __kill_switch__ in PG.")
@@ -1394,7 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
     p_drain.add_argument("--expect-mode", default=None, choices=sorted(ALLOWED_ROUTING_MODES))
     p_drain.add_argument("--check-pg", action="store_true", help="Also check PG applied_flush_v1 delta during/after drain.")
 
-    p_rb = sub.add_parser("readback", help="Read back db:routing:v1:learning + optional PG/outbox stats.")
+    p_rb = sub.add_parser("readback", help="Read back db:routing:v1:learning + PG capture trigger check (N2) & outbox stats.")
     _add_common(p_rb)
     p_rb.add_argument("--expect-mode", default=None, choices=sorted(ALLOWED_ROUTING_MODES))
     p_rb.add_argument("--check-pg", action="store_true")
@@ -1425,10 +1456,13 @@ def main(argv: list[str] | None = None) -> int:
             ledger = FileStateLedger(args.state_file) if args.state_file else None
             lschema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
             excl = json.loads(args.exclusions.read_text(encoding="utf-8")) if (args.exclusions and args.exclusions.is_file()) else None
-            # Connect to PG whenever PG_DSN / CLOUDSQL_TEST_PG_DSN is set (or --use-pg-receipt / --initial-activation)
             use_dsn = pg_dsn or None
-            if args.use_pg_receipt and not use_dsn:
-                raise ReceiptGateError("REFUSED: --use-pg-receipt requires PG_DSN or CLOUDSQL_TEST_PG_DSN")
+            ops = _build_ops_outbox(args, required=bool(args.run_catchup), local_mode=not is_live)
+            catchup_runner = None
+            if args.run_catchup:
+                if not use_dsn or ops is None:
+                    raise ReceiptGateError("REFUSED: --run-catchup requires PG_DSN and ops outbox store")
+                catchup_runner = grl.build_production_catchup_runner(dsn=use_dsn, ops_store=ops)
             res = cmd_enable(
                 kv=kv,
                 release_ref=args.release_ref,
@@ -1437,6 +1471,8 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_path=args.receipt,
                 ledger=ledger,
                 pg_dsn=use_dsn,
+                ops_outbox=ops,
+                catchup_runner=catchup_runner,
                 explicit_last_kill_at=args.last_kill_at,
                 allow_initial_activation=args.initial_activation,
             )
@@ -1467,9 +1503,12 @@ def main(argv: list[str] | None = None) -> int:
                 pg_dsn=use_dsn,
             )
         elif args.command == "readback":
-            kv, _ = _build_kv(args)
-            ops = _build_ops_outbox(args, required=False)
-            use_dsn = pg_dsn if (args.check_pg and pg_dsn) else None
+            kv, is_live = _build_kv(args)
+            ops = _build_ops_outbox(args, required=False, local_mode=not is_live)
+            if args.check_pg and not pg_dsn:
+                raise ActivateError("REFUSED: --check-pg requires PG_DSN or CLOUDSQL_TEST_PG_DSN")
+            # N2 (§11-7): Whenever PG_DSN / CLOUDSQL_TEST_PG_DSN is set, always verify 0 lingering capture triggers!
+            use_dsn = pg_dsn or None
             res = cmd_readback(
                 kv=kv,
                 expect_mode=args.expect_mode,
@@ -1482,7 +1521,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ActivateError("REFUSED: Live canary requires --execute")
             if not pg_dsn:
                 raise ActivateError("REFUSED: PG_DSN or CLOUDSQL_TEST_PG_DSN is required for canary readback")
-            ops = _build_ops_outbox(args, required=False)
+            ops = _build_ops_outbox(args, required=False, local_mode=not is_live)
             res = cmd_canary(
                 kv=kv,
                 pg_dsn=pg_dsn,
@@ -1492,10 +1531,17 @@ def main(argv: list[str] | None = None) -> int:
                 require_zero_total_pending=args.require_zero_pending,
             )
         elif args.command == "mark-dirty":
+            if args.window is not None:
+                err = ActivateError(
+                    "REFUSED: --window is not supported in Stage 1 S1-6 (pg_mirror_outbox_v1 has no window column; "
+                    "refusing to silently discard --window). Use gap_reload_learning.py --tables for historical backfill."
+                )
+                err.exit_code = EXIT_REFUSED
+                raise err
             is_live_ops = args.ops_sqlite is None
             if is_live_ops and not args.execute:
                 raise ActivateError("REFUSED: Live ops D1 mark-dirty requires --execute")
-            ops = _build_ops_outbox(args, required=True)
+            ops = _build_ops_outbox(args, required=True, local_mode=not is_live_ops)
             assert ops is not None
             tables: list[str] = []
             for raw_t in args.table:

@@ -2,6 +2,7 @@
 """Unit & live PG16 tests for Card #790 (S1-6 r2) pg_mirror_activate.py."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import hmac
@@ -15,7 +16,7 @@ import threading
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Sequence
 from unittest import mock
 
 try:
@@ -92,6 +93,120 @@ def _fixed_clock(iso: str):
     return lambda: ts
 
 
+@dataclass
+class _FakeOutboxEntry:
+    flush_id: str
+    domain: str
+    source: str
+    kind: str
+    tables: list[str]
+    entry_count: int
+    error_class: str
+    created_at: str
+    keys: list[dict[str, Any]] | None = None
+    payload_parts: int = 0
+    payload_mac: str | None = None
+    state: str = "pending"
+    attempts: int = 0
+    last_attempt_at: str | None = None
+    resolved_at: str | None = None
+    malformed_reason: str | None = None
+
+
+class _FakeOutboxStore:
+    """In-memory test double matching `#748` `pg_mirror.outbox.OutboxStore` protocol."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _FakeOutboxEntry] = {}
+
+    def put(self, entry: Any, parts: Sequence[str] = ()) -> bool:
+        fid = str(getattr(entry, "flush_id"))
+        if fid in self.entries:
+            return False
+        self.entries[fid] = _FakeOutboxEntry(
+            flush_id=fid,
+            domain=str(getattr(entry, "domain", "learning")),
+            source=str(getattr(entry, "source", "")),
+            kind=str(getattr(entry, "kind", "table_dirty")),
+            tables=list(getattr(entry, "tables", []) or []),
+            keys=list(getattr(entry, "keys")) if getattr(entry, "keys", None) is not None else None,
+            entry_count=int(getattr(entry, "entry_count", 1)),
+            payload_parts=int(getattr(entry, "payload_parts", len(parts))),
+            payload_mac=getattr(entry, "payload_mac", None),
+            error_class=str(getattr(entry, "error_class", "")),
+            state=str(getattr(entry, "state", "pending")),
+            attempts=int(getattr(entry, "attempts", 0)),
+            created_at=str(getattr(entry, "created_at", "")),
+        )
+        return True
+
+    def get(self, flush_id: str) -> _FakeOutboxEntry | None:
+        return self.entries.get(flush_id)
+
+    def list_pending(self, limit: int = 100, *, kind: str | None = None) -> list[_FakeOutboxEntry]:
+        out = [
+            e for e in self.entries.values() if e.state == "pending" and (kind is None or e.kind == kind)
+        ]
+        out.sort(key=lambda e: (e.created_at, e.flush_id))
+        return out[:limit]
+
+    def count_pending(self) -> int:
+        return sum(1 for e in self.entries.values() if e.state == "pending")
+
+    def mark(
+        self,
+        flush_id: str,
+        *,
+        state: str | None = None,
+        error_class: str | None = None,
+        attempts: int | None = None,
+        last_attempt_at: str | None = None,
+        resolved_at: str | None = None,
+        delete_parts: bool = False,
+    ) -> bool:
+        e = self.entries.get(flush_id)
+        if e is None:
+            return False
+        if state is not None:
+            e.state = state
+        if resolved_at is not None:
+            e.resolved_at = resolved_at
+        return True
+
+
+def _mock_pg_enable_patches(
+    *,
+    pg_kill: dt.datetime | None = None,
+    pg_receipt: dict[str, Any] | None = None,
+    pg_receipts_map: dict[str, dict[str, Any]] | None = None,
+    pg_applied_count: int = 0,
+    pg_kill_count: int = 0,
+    pending_reconcile_queue: int = 0,
+):
+    """Context manager stacking PG mocks for offline cmd_enable unit tests."""
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    stack.enter_context(
+        mock.patch.object(
+            pma,
+            "_pg_check_no_lingering_capture_triggers",
+            return_value={"lingering_capture_triggers": 0, "lingering_capture_functions": 0},
+        )
+    )
+    stack.enter_context(
+        mock.patch.object(
+            pma,
+            "_pg_query_receipt_and_kill_history",
+            return_value=(pg_kill, pg_receipt, pg_receipts_map or {}, pg_applied_count, pg_kill_count),
+        )
+    )
+    stack.enter_context(
+        mock.patch.object(pma, "_pg_count_pending_reconcile_queue", return_value=pending_reconcile_queue)
+    )
+    return stack
+
+
 def _fake_s13_mac_module() -> types.ModuleType:
     """Stub mirroring S1-3 `ml-controller/pg_mirror/mac.py` signature for offline F8 tests."""
     mod = types.ModuleType("pg_mirror.mac")
@@ -152,29 +267,74 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
         self.assertEqual(ok["effective_mode"], pma.MODE_DUAL_WRITE)
         self.assertIsNone(ok["warning"])
 
-    def test_enable_refused_without_receipt_or_without_logical_schema(self) -> None:
+    def test_enable_refused_without_pg_dsn_without_receipt_or_without_logical_schema(self) -> None:
+        """N3 (SPEC §11-6): enable ALWAYS requires PG_DSN; missing PG_DSN, receipt, or logical_schema fails closed."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             kv = pma.FileKVStore(tdp / "kv.json")
             ledger = pma.FileStateLedger(tdp / "ledger.json")
-            # Missing receipt
+            rcpt = _write_json(tdp / "r.json", _make_receipt(completed_at="2026-12-30T11:55:00Z"))
+
+            # N3: Missing pg_dsn -> REFUSED even with valid gap_reload JSON file!
+            with self.assertRaises(pma.ReceiptGateError) as cm_nopg:
+                pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=_sample_logical_schema(),
+                    receipt_path=rcpt,
+                    ledger=ledger,
+                    pg_dsn=None,
+                    now_fn=_fixed_clock("2026-12-30T12:00:00Z"),
+                )
+            self.assertIn("PG_DSN", str(cm_nopg.exception))
+
+            # N3 (Segment B3): Hand-written `reconcile` receipt -> REFUSED without PG_DSN AND with PG_DSN!
+            reconcile_rcpt = _write_json(
+                tdp / "reconcile_b3.json",
+                _make_receipt(receipt_type="reconcile", completed_at="2026-12-30T12:05:00Z", status="OK"),
+            )
             with self.assertRaises(pma.ReceiptGateError):
                 pma.cmd_enable(
                     kv=kv,
                     release_ref=FAKE_SHA,
                     logical_schema=_sample_logical_schema(),
-                    receipt_path=None,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:00:00Z"),
+                    receipt_path=reconcile_rcpt,
+                    pg_dsn=None,
+                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                 )
+            with _mock_pg_enable_patches(
+                pg_receipts_map={"run-test-1": _make_receipt(receipt_type="reconcile", completed_at="2026-12-30T12:05:00Z", status="OK")}
+            ):
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=_sample_logical_schema(),
+                        receipt_path=reconcile_rcpt,
+                        pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+
+            # Missing receipt with PG_DSN
+            with _mock_pg_enable_patches():
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=_sample_logical_schema(),
+                        receipt_path=None,
+                        ledger=ledger,
+                        pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                        now_fn=_fixed_clock("2026-12-30T12:00:00Z"),
+                    )
             # Missing logical_schema / expected_tables (F4a)
-            rcpt = _write_json(tdp / "r.json", _make_receipt(completed_at="2026-12-30T11:55:00Z"))
             with self.assertRaises(pma.ReceiptGateError):
                 pma.cmd_enable(
                     kv=kv,
                     release_ref=FAKE_SHA,
                     receipt_path=rcpt,
                     ledger=ledger,
+                    pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
                     now_fn=_fixed_clock("2026-12-30T12:00:00Z"),
                 )
             self.assertIsNone(kv.get_json(pma.ROUTING_KV_KEY))
@@ -185,51 +345,56 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             tdp = Path(td)
             kv = pma.FileKVStore(tdp / "kv.json")
             ledger = pma.FileStateLedger(tdp / "ledger.json")
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
 
             # Only 1 of 3 tables reloaded -> REFUSED!
-            partial = _write_json(
-                tdp / "partial.json",
-                _make_receipt(completed_at="2026-12-30T12:05:00Z", tables_reloaded=["predictions"]),
-            )
-            with self.assertRaises(pma.ReceiptGateError) as cm:
-                pma.cmd_enable(
-                    kv=kv,
-                    release_ref=FAKE_SHA,
-                    logical_schema=_sample_logical_schema(),
-                    receipt_path=partial,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                )
-            self.assertIn("Incomplete receipt coverage", str(cm.exception))
+            partial_obj = _make_receipt(completed_at="2026-12-30T12:05:00Z", tables_reloaded=["predictions"])
+            partial = _write_json(tdp / "partial.json", partial_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"run-test-1": partial_obj}):
+                with self.assertRaises(pma.ReceiptGateError) as cm:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=_sample_logical_schema(),
+                        receipt_path=partial,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("Incomplete receipt coverage", str(cm.exception))
 
             # Empty tables_reloaded -> REFUSED!
             empty_tbls = _write_json(
                 tdp / "empty.json",
                 _make_receipt(completed_at="2026-12-30T12:05:00Z", tables_reloaded=[]),
             )
-            with self.assertRaises(pma.ReceiptGateError):
-                pma.cmd_enable(
-                    kv=kv,
-                    release_ref=FAKE_SHA,
-                    logical_schema=_sample_logical_schema(),
-                    receipt_path=empty_tbls,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                )
+            with _mock_pg_enable_patches():
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=_sample_logical_schema(),
+                        receipt_path=empty_tbls,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
 
             # Tampered tables_sha256 -> REFUSED!
             tampered_obj = _make_receipt(completed_at="2026-12-30T12:05:00Z")
             tampered_obj["tables_sha256"] = "0" * 64
             tampered = _write_json(tdp / "tampered.json", tampered_obj)
-            with self.assertRaises(pma.ReceiptGateError):
-                pma.cmd_enable(
-                    kv=kv,
-                    release_ref=FAKE_SHA,
-                    logical_schema=_sample_logical_schema(),
-                    receipt_path=tampered,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                )
+            with _mock_pg_enable_patches():
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=_sample_logical_schema(),
+                        receipt_path=tampered,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
 
     def test_f4b_enable_post_kill_blocks_stale_receipt_and_initial_activation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -237,8 +402,9 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             kv = pma.FileKVStore(tdp / "kv.json")
             ledger = pma.FileStateLedger(tdp / "ledger.json")
             lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
 
-            # 1. --initial-activation WITHOUT pg_dsn MUST fail closed (F4b: cannot verify 0 PG flushes/kills)
+            # 1. --initial-activation WITHOUT pg_dsn MUST fail closed (F4b / N3)
             init_rcpt = _write_json(
                 tdp / "init.json",
                 _make_receipt(receipt_type="initial_load_g1_g11", completed_at="2026-12-20T10:00:00Z", status="PASS"),
@@ -268,35 +434,41 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_D1_ONLY)
 
             # 3. Stale receipt BEFORE kill -> REFUSED
-            stale_before = _write_json(tdp / "stale_before.json", _make_receipt(completed_at="2026-12-30T11:59:59Z"))
-            with self.assertRaises(pma.ReceiptGateError):
-                pma.cmd_enable(
-                    kv=kv,
-                    release_ref=FAKE_SHA,
-                    logical_schema=lschema,
-                    receipt_path=stale_before,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                )
+            stale_before_obj = _make_receipt(completed_at="2026-12-30T11:59:59Z", run_id="r-stale-1")
+            stale_before = _write_json(tdp / "stale_before.json", stale_before_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-1": stale_before_obj}):
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=stale_before,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
 
             # 4. Equal timestamp receipt -> REFUSED (must be strictly >)
-            stale_eq = _write_json(tdp / "stale_eq.json", _make_receipt(completed_at="2026-12-30T12:00:00Z"))
-            with self.assertRaises(pma.ReceiptGateError):
-                pma.cmd_enable(
-                    kv=kv,
-                    release_ref=FAKE_SHA,
-                    logical_schema=lschema,
-                    receipt_path=stale_eq,
-                    ledger=ledger,
-                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                )
+            stale_eq_obj = _make_receipt(completed_at="2026-12-30T12:00:00Z", run_id="r-stale-eq")
+            stale_eq = _write_json(tdp / "stale_eq.json", stale_eq_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-eq": stale_eq_obj}):
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=stale_eq,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
 
             # 5. --initial-activation after kill (even with mocked PG returning 0 flushes) -> REFUSED (kills CR r1 M2!)
             init_after = _write_json(
                 tdp / "init_after.json",
                 _make_receipt(receipt_type="initial_load_g1_g11", completed_at="2026-12-30T12:05:00Z", status="PASS"),
             )
-            with mock.patch.object(pma, "_pg_query_receipt_and_kill_history", return_value=(None, None, {}, 0, 0)):
+            with _mock_pg_enable_patches(pg_applied_count=0, pg_kill_count=0):
                 with self.assertRaises(pma.ReceiptGateError):
                     pma.cmd_enable(
                         kv=kv,
@@ -304,13 +476,13 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                         logical_schema=lschema,
                         receipt_path=init_after,
                         ledger=ledger,
-                        pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                        pg_dsn=local_dsn,
                         allow_initial_activation=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
             # 5b. --initial-activation WITHOUT ledger when PG has applied_flush_v1 > 0 OR pg_kill_count > 0 -> REFUSED!
-            with mock.patch.object(pma, "_pg_query_receipt_and_kill_history", return_value=(None, None, {}, 3, 0)):
+            with _mock_pg_enable_patches(pg_applied_count=3, pg_kill_count=0):
                 with self.assertRaises(pma.ReceiptGateError) as cm_app:
                     pma.cmd_enable(
                         kv=kv,
@@ -318,13 +490,13 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                         logical_schema=lschema,
                         receipt_path=init_after,
                         ledger=None,
-                        pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                        pg_dsn=local_dsn,
                         allow_initial_activation=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
                 self.assertIn("applied_flush_v1", str(cm_app.exception))
 
-            with mock.patch.object(pma, "_pg_query_receipt_and_kill_history", return_value=(None, None, {}, 0, 1)):
+            with _mock_pg_enable_patches(pg_applied_count=0, pg_kill_count=1):
                 with self.assertRaises(pma.ReceiptGateError) as cm_pgk:
                     pma.cmd_enable(
                         kv=kv,
@@ -332,47 +504,110 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                         logical_schema=lschema,
                         receipt_path=init_after,
                         ledger=None,
-                        pg_dsn=f"{PG_SCHEME}://localhost:5432/testdb",
+                        pg_dsn=local_dsn,
                         allow_initial_activation=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
                 self.assertIn("kill event", str(cm_pgk.exception))
 
-            # 6. Bad diff_count / status / domain / future ts -> REFUSED
+            # 6. Bad diff_count / status / domain / future ts / reconcile type -> REFUSED
             for bad_name, bad_payload in (
                 ("diff_nonzero", _make_receipt(completed_at="2026-12-30T12:05:00Z", diff_count=1)),
                 ("bad_status", _make_receipt(completed_at="2026-12-30T12:05:00Z", status="FAILED")),
                 ("wrong_domain", _make_receipt(completed_at="2026-12-30T12:05:00Z", domain="market")),
                 ("future_ts", _make_receipt(completed_at="2026-12-30T13:00:00Z")),
+                ("reconcile_disallowed_n3", _make_receipt(receipt_type="reconcile", completed_at="2026-12-30T12:05:00Z", status="OK")),
             ):
                 with self.subTest(bad=bad_name):
                     p = _write_json(tdp / f"{bad_name}.json", bad_payload)
-                    with self.assertRaises(pma.ReceiptGateError):
-                        pma.cmd_enable(
-                            kv=kv,
-                            release_ref=FAKE_SHA,
-                            logical_schema=lschema,
-                            receipt_path=p,
-                            ledger=ledger,
-                            now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-                        )
+                    with _mock_pg_enable_patches():
+                        with self.assertRaises(pma.ReceiptGateError):
+                            pma.cmd_enable(
+                                kv=kv,
+                                release_ref=FAKE_SHA,
+                                logical_schema=lschema,
+                                receipt_path=p,
+                                ledger=ledger,
+                                pg_dsn=local_dsn,
+                                now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                            )
 
-            # 7. Fresh full-coverage reconcile receipt (> kill) -> ALLOWED
-            fresh_rec = _write_json(
-                tdp / "fresh_rec.json",
-                _make_receipt(receipt_type="reconcile", completed_at="2026-12-30T12:05:00Z", status="RECONCILED"),
-            )
-            res_ok = pma.cmd_enable(
-                kv=kv,
-                release_ref=FAKE_SHA,
-                logical_schema=lschema,
-                receipt_path=fresh_rec,
-                ledger=ledger,
-                now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
-            )
+            # 7. Fresh full-coverage gap_reload receipt (> kill) cross-checked in PG -> ALLOWED!
+            fresh_obj = _make_receipt(receipt_type="gap_reload", completed_at="2026-12-30T12:05:00Z", status="GAP_RELOAD_OK", run_id="gap-ok-7")
+            fresh_rec = _write_json(tdp / "fresh_gap.json", fresh_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-ok-7": fresh_obj}):
+                res_ok = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    receipt_path=fresh_rec,
+                    ledger=ledger,
+                    pg_dsn=local_dsn,
+                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                )
             self.assertEqual(res_ok["status"], "ENABLE_OK")
+            self.assertTrue(res_ok["receipt_verified"]["pg_cross_checked"])
             self.assertEqual(res_ok["receipt_verified"]["tables_covered"], len(SAMPLE_TABLES))
             self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_DUAL_WRITE)
+
+    def test_n4_spec_11_8_pre_enable_catchup_drains_pending_dirty_before_enable(self) -> None:
+        """SPEC §11-8: enable fails closed if pending dirty/outbox rows remain undrained; drains via catchup_runner."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            kv = pma.FileKVStore(tdp / "kv.json")
+            lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
+            fresh_obj = _make_receipt(receipt_type="gap_reload", completed_at="2026-12-30T12:05:00Z", run_id="gap-11-8")
+            fresh_rec = _write_json(tdp / "fresh_11_8.json", fresh_obj)
+
+            ops = _FakeOutboxStore()
+            ops.put(
+                _FakeOutboxEntry(
+                    flush_id="between-reload-enable-1",
+                    domain="learning",
+                    source="worker",
+                    kind="payload",
+                    tables=["predictions"],
+                    entry_count=1,
+                    error_class="mirror_gap",
+                    created_at="2026-12-30 12:06:00",
+                )
+            )
+
+            # Without catchup_runner -> REFUSED because pending reload->enable outbox entry remains!
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-11-8": fresh_obj}, pending_reconcile_queue=0):
+                with self.assertRaises(pma.ReceiptGateError) as cm:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=fresh_rec,
+                        pg_dsn=local_dsn,
+                        ops_outbox=ops,
+                        catchup_runner=None,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("catch-up", str(cm.exception))
+
+            # With catchup_runner -> drains pending outbox, records pre_enable_catchup_rows, unlocks enable!
+            def _drain_catchup(payload: dict[str, Any]) -> dict[str, Any]:
+                ops.mark("between-reload-enable-1", state="reconciled", resolved_at="2026-12-30 12:09:00", delete_parts=True)
+                return {"status": "ok", "replayed": 1, "reconciled": 2, "pending_remaining": 0}
+
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-11-8": fresh_obj}, pending_reconcile_queue=0):
+                en_res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    receipt_path=fresh_rec,
+                    pg_dsn=local_dsn,
+                    ops_outbox=ops,
+                    catchup_runner=_drain_catchup,
+                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                )
+            self.assertEqual(en_res["status"], "ENABLE_OK")
+            self.assertEqual(en_res["pre_enable_catchup_rows"], 3)
+            self.assertEqual(ops.count_pending(), 0)
 
     def test_kill_requires_pg_record_by_default_and_flips_kv_first(self) -> None:
         """F4(b): kill flips KV to d1_only first, then fails closed if PG __kill_switch__ cannot be recorded."""
@@ -389,7 +624,7 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
         """F6 (SA ruling #2): --window MUST fail closed (exit 2) and write 0 outbox rows."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            ops = pma.SqliteOpsOutboxAdapter(tdp / "ops.sqlite")
+            ops = _FakeOutboxStore()
             lschema = _sample_logical_schema()
 
             with self.assertRaises(pma.ActivateError) as cm:
@@ -403,7 +638,7 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             self.assertIn("--window is not supported", str(cm.exception))
             self.assertEqual(ops.count_pending(), 0)
 
-            # CLI --window also exits 2 and writes 0 rows
+            # CLI --window also exits 2 and creates 0 files/rows
             p_win = subprocess.run(
                 [
                     sys.executable,
@@ -421,9 +656,9 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             )
             self.assertEqual(p_win.returncode, pma.EXIT_REFUSED)
             self.assertIn("--window is not supported", p_win.stderr)
-            self.assertEqual(ops.count_pending(), 0)
+            self.assertFalse((tdp / "ops.sqlite").exists())
 
-            # Without --window succeeds and validates schema
+            # Without --window succeeds via #748 OutboxStore protocol and validates schema
             res = pma.cmd_mark_dirty(
                 ops_outbox=ops,
                 tables=["predictions"],
@@ -498,74 +733,49 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             self.assertNotEqual(p_kill_nopg.returncode, 0)
             self.assertIn("KILL_PG_RECORD_FAIL", p_kill_nopg.stderr)
 
-            # 3. enable with stale receipt -> exit != 0
-            stale = _write_json(tdp / "stale.json", _make_receipt(completed_at="2020-01-01T00:00:00Z"))
-            p_stale = subprocess.run(
-                [
-                    sys.executable,
-                    str(ACTIVATE_SCRIPT),
-                    "enable",
-                    "--kv-file",
-                    str(kv_file),
-                    "--state-file",
-                    str(state_file),
-                    "--logical-schema",
-                    str(schema_file),
-                    "--release-ref",
-                    FAKE_SHA,
-                    "--receipt",
-                    str(stale),
-                ],
-                env=clean_env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(p_stale.returncode, 0)
-            self.assertIn("Stale receipt", p_stale.stderr)
-
-            # 4. enable with fresh full-coverage receipt -> exit 0
+            # 3. N3 (Segment B3): enable WITHOUT PG_DSN with hand-crafted gap_reload OR reconcile JSON -> REFUSED (exit 2)!
             fresh_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5)).isoformat(timespec="seconds").replace("+00:00", "Z")
-            fresh = _write_json(tdp / "fresh.json", _make_receipt(completed_at=fresh_ts))
-            p_ok = subprocess.run(
+            for label, rtype in (("gap_reload_nopg", "gap_reload"), ("reconcile_b3_nopg", "reconcile")):
+                f_rcpt = _write_json(tdp / f"{label}.json", _make_receipt(receipt_type=rtype, completed_at=fresh_ts))
+                p_ref = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ACTIVATE_SCRIPT),
+                        "enable",
+                        "--kv-file",
+                        str(kv_file),
+                        "--state-file",
+                        str(state_file),
+                        "--logical-schema",
+                        str(schema_file),
+                        "--release-ref",
+                        FAKE_SHA,
+                        "--receipt",
+                        str(f_rcpt),
+                    ],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_ref.returncode, pma.EXIT_REFUSED, f"Expected exit 2 for {label}")
+                self.assertIn("PG_DSN", p_ref.stderr)
+
+            # 4. readback --check-pg without PG_DSN -> fails closed!
+            p_rb_nopg = subprocess.run(
                 [
                     sys.executable,
                     str(ACTIVATE_SCRIPT),
-                    "enable",
+                    "readback",
                     "--kv-file",
                     str(kv_file),
-                    "--state-file",
-                    str(state_file),
-                    "--logical-schema",
-                    str(schema_file),
-                    "--release-ref",
-                    FAKE_SHA,
-                    "--receipt",
-                    str(fresh),
+                    "--check-pg",
                 ],
                 env=clean_env,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
-            self.assertIn("ENABLE_OK", p_ok.stdout)
-
-            # 5. mark-dirty without --window -> exit 0
-            p_md = subprocess.run(
-                [
-                    sys.executable,
-                    str(ACTIVATE_SCRIPT),
-                    "mark-dirty",
-                    "--ops-sqlite",
-                    str(ops_file),
-                    "--table",
-                    "predictions,strategy_flags",
-                ],
-                env=clean_env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(p_md.returncode, 0, p_md.stderr)
-            self.assertIn("MARK_DIRTY_OK", p_md.stdout)
+            self.assertNotEqual(p_rb_nopg.returncode, 0)
+            self.assertIn("PG_DSN", p_rb_nopg.stderr)
 
 
 @_live_pg
@@ -651,8 +861,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 tdp = Path(td)
                 kv = pma.FileKVStore(tdp / "kv.json")
-                ops = pma.SqliteOpsOutboxAdapter(tdp / "ops.sqlite")
-                ops.ensure_schema()
+                ops = _FakeOutboxStore()
                 lschema = _sample_logical_schema()
 
                 # 1. Initial activation with 0 flushes and 0 kills in PG -> ALLOWED
@@ -777,6 +986,30 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
                 self.assertIn("not found", str(cm_forged.exception))
+
+                # 7b. N3 (Segment B3): Hand-crafted `reconcile` receipt MUST BE REFUSED even with PG_DSN (and without PG_DSN)!
+                b3_reconcile = _write_json(
+                    tdp / "b3_reconcile.json",
+                    _make_receipt(receipt_type="reconcile", completed_at="2026-12-30T12:06:00Z", status="OK", run_id="b3-forged"),
+                )
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=b3_reconcile,
+                        pg_dsn=None,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                with self.assertRaises(pma.ReceiptGateError):
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=b3_reconcile,
+                        pg_dsn=dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
 
                 # 8. Valid full-coverage post-kill receipt in PG -> enable succeeds (both PG-only & file cross-checked)!
                 full_sha = grl.compute_tables_sha256(SAMPLE_TABLES)

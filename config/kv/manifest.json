@@ -328,6 +328,32 @@
           "optuna": false,
           "note": "board#249 Part B/C: single owner for Paper swing first-signal structural constants (OR window 15m, RS threshold 0, ATR multiplier 1.5, first signal start 09:20, OR touch tolerance 0 ticks, beta-adjusted RS false, L4 in-plan backfill cutoff null/disabled) and signal-boundary quote recheck retry bounds (Wei 12/18 AQ: maxRetries 1, maxWaitMs 2000). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section leaves the merged config digest (Paper grant identity) unchanged. Validated per-field by resolveSwingEntryConfig: absent fields fall back to SWING_ENTRY_CONFIG_DEFAULTS with a once-daily alert; invalid core 4 fields (orWindowMinutes, rsThreshold, atrMultiplier, firstSignalStart) fail closed on swing entry only without failing validateTradingConfig; invalid auxiliary/default-off fields (orTouchToleranceTicks, rsBetaAdjusted, backfillCutoff, signalRecheckMaxRetries, signalRecheckMaxWaitMs) and unknown keys degrade only that field to its safest value with a once-daily warning alert without blocking swing entry. Not in any Optuna search space."
         },
+        "position.l4Rotation": {
+          "owner": "trading:config",
+          "type": "object{pooledFallback?:boolean}",
+          "range": "pooledFallback boolean",
+          "default": {
+            "pooledFallback": false
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:L4_ROTATION_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "board#802 (Wei 12/21 AQ, A2): enables same-plan pooled confirmed-fill fallback in checkL4RotationGate when a conditional exit rule's primary bound leg has coverage < 1. Default OFF in code and deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to pooledFallback=false with warning without failing validateTradingConfig. Not in any Optuna search space."
+        },
+        "position.l4UnfillableFeedback": {
+          "owner": "trading:config",
+          "type": "object{enabled?:boolean, consecutiveSessions?:int, blockSessions?:int}",
+          "range": "enabled boolean; consecutiveSessions int [1, 5]; blockSessions int [1, 10]",
+          "default": {
+            "enabled": false,
+            "consecutiveSessions": 2,
+            "blockSessions": 3
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:L4_UNFILLABLE_FEEDBACK_DEFAULTS",
+          "optuna": false,
+          "note": "board#802 (Wei 12/21 AQ, B): enables EOD unfillable-buy feedback in captureL4AccountContext -> forbidden_buys after consecutiveSessions market-structure-unfillable trading days for blockSessions trading days (currently held symbols excluded; D1 read errors fail-open). Default OFF in code and deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to conservative defaults (enabled=false, consecutiveSessions=2, blockSessions=3) with warning without failing validateTradingConfig. Not in any Optuna search space."
+        },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",
           "type": "number",

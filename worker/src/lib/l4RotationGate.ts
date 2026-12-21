@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
-import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, resolveL4RotationConfig, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -103,13 +103,189 @@ export function rotationCreditsSatisfied(credits:Array<{symbol:string;credit_sta
   return credits.length>0 && rotationCreditCoverage(credits,evidence,nowMs)>=1-1e-9
 }
 
+export interface PooledRotationAllocationItem {
+  leg: string
+  amount: number
+}
+
+export interface PooledRotationRuleAllocation {
+  incumbent: string
+  quota: number
+  primaryCoverage: number
+  pooled: PooledRotationAllocationItem[]
+  pooledAmount: number
+  totalCoverage: number
+}
+
+export interface L4RotationGateResult {
+  satisfied: boolean
+  coverage: number
+  reason: string
+  validUntilMs?: number
+  evidence?: Record<string, RotationCandidateEvidence>
+  pooled?: PooledRotationAllocationItem[]
+  pooled_enabled?: boolean
+}
+
+/** Indexed query for same-day buy fills (hits idx_paper_orders_account_side_created; 0 SCAN). */
+export const POOLED_ROTATION_ORDERS_SQL = `SELECT symbol,shares,price,note FROM paper_orders WHERE account_id=? AND side='buy' AND created_at>=? AND created_at<? ORDER BY id`
+
+type ExitRule = NonNullable<L4PortfolioPlan['sealed_execution']>['exit_rules'][string]
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * board#802 (Wei 12/21 AQ, A2): deterministic ordered set of same-plan buy legs eligible to contribute
+ * excess confirmed fills to the shared rotation pool.
+ *
+ * Includes every symbol with active review/plan target weight > current_weight PLUS every in-plan
+ * backfill destination (`plan.execution_review.backfills[].toSymbol`), deduplicated and sorted by
+ * `expected_return_gross` DESC (non-finite last), tie-break `symbol` ASC.
+ */
+export function pooledRotationLegSymbols(plan: L4PortfolioPlan): string[] {
+  const reviewWeights = plan.execution_review?.weights ?? plan.weights ?? {}
+  const legs = new Set<string>()
+  for (const [sym, rawWeight] of Object.entries(reviewWeights)) {
+    const targetWeight = Number(rawWeight ?? 0)
+    const currentWeight = Number(plan.targets?.[sym]?.current_weight ?? 0)
+    if (Number.isFinite(targetWeight) && targetWeight > (Number.isFinite(currentWeight) ? currentWeight : 0) + 1e-12) {
+      legs.add(sym)
+    }
+  }
+  for (const backfill of plan.execution_review?.backfills ?? []) {
+    if (backfill?.toSymbol) legs.add(backfill.toSymbol)
+  }
+  return [...legs].sort((a, b) => {
+    const ea = plan.targets?.[a]?.expected_return_gross
+    const eb = plan.targets?.[b]?.expected_return_gross
+    const fa = typeof ea === 'number' && Number.isFinite(ea)
+    const fb = typeof eb === 'number' && Number.isFinite(eb)
+    if (fa && fb && ea !== eb) return eb - ea
+    if (fa !== fb) return fa ? -1 : 1
+    return compareAscii(a, b)
+  })
+}
+
+/**
+ * board#802 (Wei 12/21 AQ, A2): pure, deterministic, clock-free pooled rotation allocation across
+ * all `selected_ready_or_filled` exit rules of the same plan using CONFIRMED buy fills only.
+ *
+ * Semantics:
+ * - Each leg's pool contribution is `max(0, confirmedFill(leg) - maxSealedCreditEndAcrossAllRules(leg))`,
+ *   preventing double-counting with primary sealed credits.
+ * - Exit rules are processed in ascending incumbent `expected_return_gross` order (worst incumbent exits
+ *   first; tie-break `symbol` ASC) and draw from legs sorted by `expected_return_gross` DESC (`symbol` ASC).
+ * - Guarantees `sum(allocated across all rules) <= sum(remaining pool across all legs)` and order-invariant
+ *   results regardless of which incumbent invokes `checkL4RotationGate`.
+ *
+ * Stress-scenario note (SPEC §5 A2 / T1): `ml-controller/services/l4_portfolio_execution.py` sealed stress
+ * scenarios model only each rule's primary bound leg credits without pooled fallback, so under pooled
+ * fallback the controller stress model slightly underestimates conditional exit release capacity while
+ * keeping `allocator_runtime_source_identity` and OPB context untouched.
+ */
+export function pooledRotationAllocation(
+  plan: L4PortfolioPlan,
+  rules: Record<string, ExitRule>,
+  fillsByLeg: Record<string, number>,
+): Record<string, PooledRotationRuleAllocation> {
+  const conditionalEntries = Object.entries(rules).filter(
+    ([, r]) => r != null && r.mode === 'selected_ready_or_filled' && Array.isArray(r.credits) && r.credits.length > 0,
+  )
+  const pooledLegs = pooledRotationLegSymbols(plan)
+
+  const maxSealedEndByLeg: Record<string, number> = {}
+  for (const [, r] of conditionalEntries) {
+    for (const c of r.credits!) {
+      if (Number.isFinite(c.credit_end)) {
+        maxSealedEndByLeg[c.symbol] = Math.max(maxSealedEndByLeg[c.symbol] ?? 0, c.credit_end)
+      }
+    }
+  }
+
+  const remainingByLeg: Record<string, number> = {}
+  for (const leg of pooledLegs) {
+    const rawFill = Number(fillsByLeg[leg] ?? 0)
+    const confirmedFill = Number.isFinite(rawFill) && rawFill > 0 ? rawFill : 0
+    const reserved = maxSealedEndByLeg[leg] ?? 0
+    remainingByLeg[leg] = Math.max(0, confirmedFill - reserved)
+  }
+
+  const fillsOnlyEvidence: Record<string, RotationCandidateEvidence> = {}
+  for (const [sym, rawFill] of Object.entries(fillsByLeg)) {
+    const confirmedFill = Number.isFinite(rawFill) && rawFill > 0 ? rawFill : 0
+    fillsOnlyEvidence[sym] = { grossCredit: confirmedFill, preparedGross: 0 }
+  }
+
+  conditionalEntries.sort(([symA], [symB]) => {
+    const ea = plan.targets?.[symA]?.expected_return_gross
+    const eb = plan.targets?.[symB]?.expected_return_gross
+    const fa = typeof ea === 'number' && Number.isFinite(ea)
+    const fb = typeof eb === 'number' && Number.isFinite(eb)
+    if (fa && fb && ea !== eb) return ea - eb
+    if (fa !== fb) return fa ? -1 : 1
+    return compareAscii(symA, symB)
+  })
+
+  const out: Record<string, PooledRotationRuleAllocation> = {}
+  for (const [incumbent, r] of conditionalEntries) {
+    const quota = r.credits!.reduce((sum, c) => sum + Math.max(0, c.credit_end - c.credit_start), 0)
+    const primaryCoverage = rotationCreditCoverage(r.credits!, fillsOnlyEvidence, 0)
+    let deficit = quota > 0 ? Math.max(0, (1 - primaryCoverage) * quota) : 0
+    const pooled: PooledRotationAllocationItem[] = []
+    for (const leg of pooledLegs) {
+      if (deficit <= 1e-9) break
+      const avail = remainingByLeg[leg] ?? 0
+      if (avail <= 1e-9) continue
+      const take = Math.min(deficit, avail)
+      remainingByLeg[leg] = Math.max(0, avail - take)
+      deficit -= take
+      pooled.push({ leg, amount: take })
+    }
+    const pooledAmount = pooled.reduce((sum, item) => sum + item.amount, 0)
+    const totalCoverage = quota > 0 ? Math.min(1, primaryCoverage + pooledAmount / quota) : primaryCoverage
+    out[incumbent] = {
+      incumbent,
+      quota,
+      primaryCoverage,
+      pooled,
+      pooledAmount,
+      totalCoverage,
+    }
+  }
+  return out
+}
+
+function trimPooledToDeficit(
+  items: PooledRotationAllocationItem[],
+  maxDeficit: number,
+): PooledRotationAllocationItem[] {
+  if (!(maxDeficit > 1e-9) || items.length === 0) return []
+  const trimmed: PooledRotationAllocationItem[] = []
+  let rem = maxDeficit
+  for (const item of items) {
+    if (rem <= 1e-9) break
+    const take = Math.min(rem, item.amount)
+    if (take > 1e-9) {
+      trimmed.push({ leg: item.leg, amount: take })
+      rem -= take
+    }
+  }
+  return trimmed
+}
+
 /** Check only preselected legs. This does NOT optimize, create an order, or find a replacement. */
 export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPlan;symbol:string;reduceShares:number;
-  positions:any[];prices:Map<string,number>;nav:number;cfg:TradingConfig;risk:CircuitBreakerState}):Promise<{
-    satisfied:boolean;coverage:number;reason:string;validUntilMs?:number;evidence?:Record<string,RotationCandidateEvidence>}> {
+  positions:any[];prices:Map<string,number>;nav:number;cfg:TradingConfig;risk:CircuitBreakerState}):Promise<L4RotationGateResult> {
   const {plan,symbol,cfg,risk}=input,rule=plan.sealed_execution?.exit_rules[symbol]
   if(!rule || rule.mode==='unconditional')return {satisfied:true,coverage:1,reason:'unconditional'}
   if(rule.mode==='retain_until_next_seal' || !plan.execution_review)return {satisfied:false,coverage:0,reason:'retain_until_next_seal'}
+  const rotationCfg=resolveL4RotationConfig(cfg)
+  if(rotationCfg.warnings.length>0) {
+    console.warn('[L4Rotation] invalid position.l4Rotation fields degraded:', rotationCfg.warnings)
+  }
+  const pooledEnabled=rotationCfg.values.pooledFallback
   const db=paperDomainDatabase(env),date=plan.execution_review.tradeDate,evidence:Record<string,RotationCandidateEvidence>={}
   const targets=[...new Set(rule.credits!.map(c=>c.symbol))]
   for(const replacement of targets) {
@@ -140,16 +316,88 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       if(evidence[replacement].grossCredit<maxEnd)evidence[replacement].skip_stage=stage
     }
   }
+  const applyPooledFallback = async (
+    baseCoverage: number,
+    baseReason: string,
+    baseDeadline: number,
+  ): Promise<L4RotationGateResult> => {
+    const pooledLegs = pooledRotationLegSymbols(plan)
+    const allRuleCreditSymbols = Object.values(plan.sealed_execution?.exit_rules ?? {})
+      .flatMap((r) => (r?.mode === 'selected_ready_or_filled' ? (r.credits ?? []).map((c) => c.symbol) : []))
+    const neededLegs = [...new Set([...pooledLegs, ...allRuleCreditSymbols])]
+    const fillsByLeg: Record<string, number> = {}
+    for (const sym of targets) {
+      fillsByLeg[sym] = evidence[sym]?.grossCredit ?? 0
+    }
+    const extraLegs = neededLegs.filter((leg) => !Object.hasOwn(fillsByLeg, leg))
+    if (extraLegs.length > 0) {
+      const extraSet = new Set(extraLegs)
+      const { results: dayOrders } = await db.prepare(POOLED_ROTATION_ORDERS_SQL)
+        .bind(paperAccountId(), date + ' 00:00:00', date + ' 23:59:59')
+        .all<{ symbol: string; shares: number; price: number; note: string }>()
+      const byLeg = new Map<string, Array<{ shares: number; price: number; note: string }>>()
+      for (const order of dayOrders ?? []) {
+        if (!extraSet.has(order.symbol)) continue
+        if (parsePaperOrderNote(order.note).l4_plan_id !== plan.plan_id) continue
+        let list = byLeg.get(order.symbol)
+        if (!list) {
+          list = []
+          byLeg.set(order.symbol, list)
+        }
+        list.push(order)
+      }
+      for (const leg of extraLegs) {
+        const fills = byLeg.get(leg) ?? []
+        const qty = fills.reduce((n, o) => n + Number(o.shares), 0)
+        const gross = fills.reduce((n, o) => n + Number(o.shares) * Number(o.price), 0)
+        const holding = input.positions.find((p) => p.symbol === leg && p.entry_date === date)
+        const retained = Math.min(qty, Number(holding?.shares ?? 0))
+        let credit = qty > 0 ? (gross * retained) / qty : 0
+        const auth = fills.length
+          ? (parsePaperOrderNote(fills[0].note).entry_authorization as { id: string; requestedShares: number; maxPrice: number } | undefined)
+          : null
+        if (auth && retained === qty && (qty === auth.requestedShares || await readL4EntryCappedCompletion(env, date, leg, auth.id, qty))) {
+          credit += Number(auth.maxPrice)
+        }
+        fillsByLeg[leg] = credit
+      }
+    }
+    const allocations = pooledRotationAllocation(plan, plan.sealed_execution?.exit_rules ?? {}, fillsByLeg)
+    const ruleAlloc = allocations[symbol]
+    const quota = ruleAlloc?.quota ?? 0
+    const remainingDeficit = quota > 0 ? Math.max(0, (1 - baseCoverage) * quota) : 0
+    const pooled = trimPooledToDeficit(ruleAlloc?.pooled ?? [], remainingDeficit)
+    const pooledAmount = pooled.reduce((sum, item) => sum + item.amount, 0)
+    const totalCoverage = quota > 0 ? Math.min(1, baseCoverage + pooledAmount / quota) : baseCoverage
+    const satisfied = totalCoverage >= 1 - 1e-9
+    return {
+      satisfied,
+      coverage: totalCoverage,
+      ...(Number.isFinite(baseDeadline) ? { validUntilMs: baseDeadline } : {}),
+      reason: satisfied && pooledAmount > 0 ? 'pooled_same_plan_fills_confirmed' : baseReason,
+      evidence,
+      pooled,
+      pooled_enabled: true,
+    }
+  }
   const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
-  if(filledCoverage>=1-1e-9)return {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
+  if(filledCoverage>=1-1e-9) {
+    return pooledEnabled
+      ? {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence,pooled:[],pooled_enabled:true}
+      : {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
+  }
   if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){
     markUnfilledSkip('replacement_entry_not_allowed')
-    return {satisfied:false,coverage:filledCoverage,reason:'replacement_entry_not_allowed',evidence}
+    return pooledEnabled
+      ? await applyPooledFallback(filledCoverage, 'replacement_entry_not_allowed', Infinity)
+      : {satisfied:false,coverage:filledCoverage,reason:'replacement_entry_not_allowed',evidence}
   }
   const riskCfg=await getRiskConfig(env.KV)
   if(riskCfg.system.killSwitch){
     markUnfilledSkip('kill_switch')
-    return {satisfied:false,coverage:filledCoverage,reason:'kill_switch',evidence}
+    return pooledEnabled
+      ? await applyPooledFallback(filledCoverage, 'kill_switch', Infinity)
+      : {satisfied:false,coverage:filledCoverage,reason:'kill_switch',evidence}
   }
   const pending=(await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})).pendingBuys
   // L4-FILL-WINDOW-EXTEND: a held replacement's continuation keeps the deadline fixed at its first fill.
@@ -331,6 +579,14 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     }
   }
   const coverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
-  return {satisfied:coverage>=1-1e-9,coverage,
-    ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence}
+  if (!pooledEnabled) {
+    return {satisfied:coverage>=1-1e-9,coverage,
+      ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence}
+  }
+  if (coverage >= 1 - 1e-9) {
+    return {satisfied:true,coverage,
+      ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence,
+      pooled:[],pooled_enabled:true}
+  }
+  return await applyPooledFallback(coverage, 'sealed_selected_entry_readiness', deadline)
 }

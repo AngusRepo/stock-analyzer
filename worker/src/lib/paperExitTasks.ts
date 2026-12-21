@@ -1871,6 +1871,8 @@ export async function evaluateL4ExitDecision(
         signal_book_source: bookTelemetry.signal_book_source,
         quote_age_ms: bookTelemetry.quote_age_ms,
         skip_stage: bookTelemetry.skip_stage,
+        pooled_enabled: 'pooled_enabled' in gate ? gate.pooled_enabled === true : false,
+        pooled: 'pooled' in gate && Array.isArray(gate.pooled) ? gate.pooled : [],
       },
     }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
   }

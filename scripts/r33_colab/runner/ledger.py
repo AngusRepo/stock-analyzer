@@ -330,7 +330,7 @@ class CuCheckResult:
     total_effective_cu: float
     stage_cu_cap: float
     exceeded: bool
-    limiting_source: str  # "wall_clock" | "colab_usage" | "tied"
+    limiting_source: str  # "wall_clock" | "colab_usage" | "tied" | "wall_clock_foreign_vm_active"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -347,7 +347,13 @@ class CuCheckResult:
 
 
 class DualCuMeter:
-    """Dual CU accounting: tracks `wall_s / 3600 * 2.73` AND `colab usage` delta, enforcing max."""
+    """Dual CU accounting: tracks `wall_s / 3600 * 2.73` AND `colab usage` delta, enforcing max.
+
+    When `foreign_sessions_present=True` (Card #804 F1b), account-wide `colab usage` delta
+    includes concurrent foreign research VM burn (~2x); in that mode `session_effective_cu`
+    uses our own L4 `wall_cu` (`limiting_source="wall_clock_foreign_vm_active"`) while still
+    recording raw `usage_delta_cu` for observability/audit.
+    """
 
     def __init__(
         self,
@@ -356,6 +362,7 @@ class DualCuMeter:
         usage_start: ColabUsageSnapshot | None = None,
         cumulative_prior_cu: float = 0.0,
         rate_cu_per_hour: float = L4_CU_PER_HOUR,
+        foreign_sessions_present: bool = False,
     ) -> None:
         cap = float(stage_cu_cap)
         if not math.isfinite(cap) or cap <= 0.0:
@@ -367,6 +374,7 @@ class DualCuMeter:
         self.usage_start = usage_start
         self.cumulative_prior_cu = prior
         self.rate_cu_per_hour = float(rate_cu_per_hour)
+        self.foreign_sessions_present = bool(foreign_sessions_present)
         self.latest_usage: ColabUsageSnapshot | None = usage_start
         self.last_check: CuCheckResult | None = None
 
@@ -383,7 +391,10 @@ class DualCuMeter:
         if self.usage_start is not None and self.latest_usage is not None:
             usage_delta = self.latest_usage.delta_from(self.usage_start)
 
-        if usage_delta is None:
+        if self.foreign_sessions_present:
+            session_eff = wall_cu
+            source = "wall_clock_foreign_vm_active"
+        elif usage_delta is None:
             session_eff = wall_cu
             source = "wall_clock"
         elif usage_delta > wall_cu:

@@ -44,6 +44,7 @@ from .ledger import (
     DualCuMeter,
     IDLE_ALERT_SECONDS,
     ImmutableRunRecord,
+    L4_CU_PER_HOUR,
     L4_WAIT_MAX_SECONDS,
     L4_WAIT_POLL_INTERVAL_S,
     MAX_VM_WALL_S,
@@ -51,6 +52,7 @@ from .ledger import (
     POLL_INTERVAL_SECONDS,
     append_ledger_event,
     check_monthly_cu_budget,
+    compute_wall_cu,
     resolve_stage_cu_cap,
     to_taipei_year_month,
     write_or_verify_run_json,
@@ -1848,6 +1850,7 @@ class R33ColabRunner:
             stage_cu_cap=stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=prior_run_cu,
+            foreign_sessions_present=bool(session_doc.get("foreign_sessions_present")),
         )
         chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
         booked_total = self._book_session_cu_in_state(
@@ -2093,7 +2096,9 @@ class R33ColabRunner:
         if foreign_sessions:
             msg = (
                 f"pre_create_foreign_sessions_running_continuing:{foreign_sessions}"
-                " (monthly training continues; Wei decides whether to stop foreign VM)"
+                " (monthly training continues; foreign research VM may occupy L4 quota"
+                " and cause L4 allocation failure / grant consumption under D5 —"
+                " recommend stopping the foreign research VM; Wei decides)"
             )
             self._emit_alert(
                 code="foreign_session_detected_preflight",
@@ -2117,11 +2122,20 @@ class R33ColabRunner:
                 extra_secrets=self._extra_secrets,
             )
         pre_create_snapshot: frozenset[str] = frozenset(pre_sessions)
+        foreign_sessions_present = bool(foreign_sessions)
         usage_baseline: ColabUsageSnapshot | None = None
         try:
             usage_baseline = self.transport.query_usage()
         except Exception as exc:
             self._log(f"initial_usage_query_skipped:{type(exc).__name__}:{exc}")
+
+        if foreign_sessions_present:
+            if usage_baseline is not None and usage_baseline.active_assignments is not None:
+                baseline_active_assignments = int(usage_baseline.active_assignments)
+            else:
+                baseline_active_assignments = len(pre_create_snapshot)
+        else:
+            baseline_active_assignments = 0
 
         wait_start = self.monotonic_fn()
         max_retries = (
@@ -2184,6 +2198,7 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "pre_sessions_snapshot": sorted(pre_create_snapshot),
+                "foreign_sessions_present": foreign_sessions_present,
                 "usage_start": usage_start_dict,
             }
             self._save_state(state)
@@ -2208,7 +2223,10 @@ class R33ColabRunner:
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
 
-                if live_sessions:
+                unexpected_live_sessions = [
+                    s for s in live_sessions if s not in pre_create_snapshot
+                ]
+                if unexpected_live_sessions:
                     self._consume_grant_persisted(auth_grant=auth_grant, state=state)
                     own_stopped, foreign_untouched = self._cleanup_orphan_after_create_error(
                         session_name,
@@ -2217,14 +2235,16 @@ class R33ColabRunner:
                     )
                     state["pending_session"] = None
                     self._save_state(state)
-                    msg = f"d9_l4_retry_blocked_session_present:active={live_sessions}"
+                    msg = f"d9_l4_retry_blocked_session_present:active={unexpected_live_sessions}"
                     self._emit_alert(
                         code="d9_l4_retry_blocked_session_present",
                         message=msg,
                         session_name=session_name,
                         details={
                             "attempt": attempt,
+                            "unexpected_sessions": unexpected_live_sessions,
                             "active_sessions": live_sessions,
+                            "pre_create_snapshot": sorted(pre_create_snapshot),
                             "own_targets_stopped": own_stopped,
                             "foreign_sessions_untouched": foreign_untouched,
                         },
@@ -2246,19 +2266,47 @@ class R33ColabRunner:
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
 
-                cu_charged = (
-                    usage_baseline is None
-                    or usage_after.balance_decreased_from(usage_baseline)
-                    or (usage_after.active_assignments is not None and usage_after.active_assignments > 0)
+                delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
+                assignments_increased = (
+                    usage_after.active_assignments is not None
+                    and usage_after.active_assignments > baseline_active_assignments
                 )
+                if foreign_sessions_present:
+                    elapsed_since_baseline_s = max(0.0, self.monotonic_fn() - wait_start)
+                    foreign_count = max(1, len(pre_create_snapshot))
+                    reported_rate = max(
+                        float(usage_after.usage_rate_hourly or 0.0),
+                        float(usage_baseline.usage_rate_hourly or 0.0) if usage_baseline is not None else 0.0,
+                    )
+                    foreign_rate_cu_per_hr = max(L4_CU_PER_HOUR * foreign_count, reported_rate)
+                    foreign_burn_allowance_cu: float | None = round(
+                        compute_wall_cu(elapsed_since_baseline_s, rate_cu_per_hour=foreign_rate_cu_per_hr)
+                        + (0.5 * foreign_count),
+                        6,
+                    )
+                    unexpected_balance_drop = (
+                        delta is not None and delta > foreign_burn_allowance_cu
+                    )
+                    cu_charged = (
+                        usage_baseline is None
+                        or assignments_increased
+                        or unexpected_balance_drop
+                    )
+                else:
+                    foreign_burn_allowance_cu = None
+                    cu_charged = (
+                        usage_baseline is None
+                        or usage_after.balance_decreased_from(usage_baseline)
+                        or assignments_increased
+                    )
                 if cu_charged:
-                    delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
                     self._consume_grant_persisted(auth_grant=auth_grant, state=state)
                     state["pending_session"] = None
                     self._save_state(state)
                     msg = (
                         f"d9_l4_retry_blocked_cu_charged:delta={delta}"
                         f":active_assignments={usage_after.active_assignments}"
+                        f":baseline_assignments={baseline_active_assignments}"
                         f":baseline_known={usage_baseline is not None}"
                     )
                     self._emit_alert(
@@ -2269,12 +2317,19 @@ class R33ColabRunner:
                             "attempt": attempt,
                             "delta_cu": delta,
                             "active_assignments": usage_after.active_assignments,
+                            "baseline_active_assignments": baseline_active_assignments,
+                            "foreign_sessions_present": foreign_sessions_present,
+                            "foreign_burn_allowance_cu": foreign_burn_allowance_cu,
                         },
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
 
-                # Verified 0 active sessions and 0 CU charged -> grant NOT consumed; eligible for D9 wait retry.
-                self._log(f"l4_unavailable_readback_clean:attempt={attempt}:sessions=0:cu_delta=0")
+                # Verified 0 unexpected active sessions and no unexpected CU charged -> grant NOT consumed; eligible for D9 wait retry.
+                self._log(
+                    f"l4_unavailable_readback_clean:attempt={attempt}"
+                    f":unexpected_sessions=0:cu_delta={delta}"
+                    f":foreign_sessions_present={foreign_sessions_present}"
+                )
                 append_ledger_event(
                     self.config.run_dir,
                     "l4_unavailable_retry_wait",
@@ -2354,6 +2409,8 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "last_session_effective_cu": 0.0,
+                "foreign_sessions_present": foreign_sessions_present,
+                "pre_sessions_snapshot": sorted(pre_create_snapshot),
                 "usage_start": usage_start_dict,
             }
             self._save_state(state)
@@ -2751,6 +2808,7 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "last_session_effective_cu": round(float(session_eff_cu), 6),
+                "foreign_sessions_present": cu_meter.foreign_sessions_present,
                 "usage_start": (
                     {
                         "remaining_cu": cu_meter.usage_start.remaining_cu,
@@ -3399,6 +3457,10 @@ class R33ColabRunner:
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
+            foreign_sessions_present=bool(
+                isinstance(state.get("active_session"), Mapping)
+                and state["active_session"].get("foreign_sessions_present")
+            ),
         )
         append_ledger_event(
             self.config.run_dir,
@@ -3743,6 +3805,7 @@ class R33ColabRunner:
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
+            foreign_sessions_present=bool(active.get("foreign_sessions_present")),
         )
         append_ledger_event(
             self.config.run_dir,

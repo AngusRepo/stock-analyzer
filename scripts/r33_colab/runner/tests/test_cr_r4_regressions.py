@@ -675,7 +675,7 @@ class TestF2StageBindingSecondLineOfDefense:
         )
         res = R33ColabRunner(cfg, t_ok).run(
             auth_grant=_make_grant(cfg, "g-ok"),
-            stage_items=[good_prep, good_seq, req_item],
+            stage_items=[good_prep, good_seq, req_item, stage_items[2]],
             session_name="sv-ok",
         )
         assert res.status == "completed"

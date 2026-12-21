@@ -135,3 +135,46 @@ def raise_stage_missing_in_child(missing_path: str) -> None:
     from scripts.r33_colab.shim.exceptions import ColabStageMissingError
 
     raise ColabStageMissingError(missing_path)
+
+
+def report_bucket_and_allocate_rss(alloc_mb: int = 2) -> dict[str, Any]:
+    """Report child GCS bucket bindings and allocate a small buffer for peak RSS telemetry tests."""
+    from google.cloud import storage
+
+    buf = bytearray(max(0, int(alloc_mb)) * 1024 * 1024)
+    if buf:
+        buf[0] = 1
+        buf[-1] = 2
+    env_bucket = os.environ.get("GCS_BUCKET_NAME", "")
+    explicit_bucket = storage.Client().bucket(env_bucket)
+    default_bucket = storage.Client().bucket("")
+    return {
+        "pid": os.getpid(),
+        "env_bucket": env_bucket,
+        "explicit_bucket_name": explicit_bucket.name,
+        "default_bucket_name": default_bucket.name,
+        "alloc_bytes": len(buf),
+    }
+
+
+def spawn_child_allocating_rss(child_alloc_mb: int = 8) -> dict[str, Any]:
+    """Spawn a real child subprocess that allocates memory so `RUSAGE_CHILDREN` is measurable."""
+    import subprocess
+    import sys
+
+    size_bytes = max(1, int(child_alloc_mb)) * 1024 * 1024
+    code = (
+        f"b = bytearray({size_bytes}); "
+        "b[0] = 1; b[-1] = 2; "
+        "print(len(b))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return {
+        "pid": os.getpid(),
+        "child_alloc_bytes": int(proc.stdout.strip()),
+    }

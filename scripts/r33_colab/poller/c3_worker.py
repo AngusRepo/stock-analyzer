@@ -441,6 +441,8 @@ def execute_job_spec(
             "runs_root": Path(spec["runs_root"]),
             "extra_secrets_to_redact": tuple(extra_redact),
         }
+        if bucket_name and "gcs_bucket_name" not in extra_cfg:
+            candidate_cfg["gcs_bucket_name"] = bucket_name
 
         # S2: Resolve cohort-specific required_families / required_challengers from request hint.
         models_hint = spec.get("request_models_hint")

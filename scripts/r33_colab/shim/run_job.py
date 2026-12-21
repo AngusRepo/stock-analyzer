@@ -15,15 +15,119 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .bucket_guard import resolve_staged_prep_bucket
+from .exceptions import SchedulerConfigError
 from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
-from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB
+from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB, normalize_mem_map
+
+# Non-tree model slugs with verified code-level writes to `universal/<slug>/`
+# (SA #781 Issue 2). Tree families remain restricted to `<prep_prefix>/<slug>/`.
+NON_TREE_UNIVERSAL_SLUGS: tuple[str, ...] = (
+    "alstm",
+    "dlinear",
+    "gnn",
+    "itransformer",
+    "patchtst",
+    "tabm",
+    "tabm_mkt9",
+    "timexer",
+    "timesfm",
+)
+_NON_TREE_UNIVERSAL_SLUG_SET: frozenset[str] = frozenset(NON_TREE_UNIVERSAL_SLUGS)
+
+DEFAULT_MODEL_SLUGS: tuple[str, ...] = (
+    "lightgbm",
+    "extratrees",
+    "xgboost",
+    "tabm",
+    "gnn",
+    "dlinear",
+    "patchtst",
+    "itransformer",
+    "timexer",
+    "alstm",
+    "timesfm",
+    "lightgbm_mkt0",
+    "extratrees_mkt0",
+    "extratrees_mkt9",
+    "extratrees_mkt16",
+    "extratrees_mkt18",
+    "tabm_mkt9",
+    "lightgbm_noetf",
+)
+
+FORBIDDEN_WRITABLE_SLUGS: frozenset[str] = frozenset({"serving", "registry"})
+FORBIDDEN_WRITABLE_PREFIXES: tuple[str, ...] = (
+    "universal/serving/",
+    "universal/registry/",
+    "market_regime/",
+)
 
 
 def _load_json_file(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def _default_writable_prefixes(
+def _parse_mem_map_arg(raw_arg: str) -> dict[str, int]:
+    cleaned = str(raw_arg or "").strip()
+    if not cleaned:
+        return {}
+    if cleaned.startswith("{"):
+        raw_text = cleaned
+    else:
+        cand = Path(cleaned)
+        if cand.is_file():
+            raw_text = cand.read_text(encoding="utf-8")
+        else:
+            raw_text = cleaned
+    try:
+        parsed = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise SchedulerConfigError("invalid_mem_map_json") from exc
+    if not isinstance(parsed, Mapping):
+        raise SchedulerConfigError("invalid_mem_map_json:expected_object")
+    return normalize_mem_map(parsed)
+
+
+def _normalize_prefix_for_forbidden_check(prefix: str) -> str:
+    """Normalize slashes and resolve `..` segments before comparing against forbidden prefixes."""
+    raw = str(prefix or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            else:
+                return ""
+            continue
+        parts.append(seg)
+    if not parts:
+        return ""
+    return "/".join(parts) + "/"
+
+
+def _is_forbidden_prep_prefix(prep_prefix: str) -> bool:
+    norm_dir = _normalize_prefix_for_forbidden_check(prep_prefix)
+    if not norm_dir:
+        return True
+    return any(norm_dir.startswith(forbidden) for forbidden in FORBIDDEN_WRITABLE_PREFIXES)
+
+
+def _is_forbidden_writable_prefix(prefix: str) -> bool:
+    norm_dir = _normalize_prefix_for_forbidden_check(prefix)
+    if not norm_dir:
+        return True
+    return any(
+        norm_dir.startswith(forbidden) or forbidden.startswith(norm_dir)
+        for forbidden in FORBIDDEN_WRITABLE_PREFIXES
+    )
+
+
+def default_writable_prefixes(
     *,
     run_mode: str,
     cohort_id: str,
@@ -31,7 +135,18 @@ def _default_writable_prefixes(
     window_ids: Sequence[int] = (),
     model_slugs: Sequence[str] = (),
 ) -> tuple[str, ...]:
+    """Single-source-of-truth writable GCS prefix whitelist shared by C2 shim and C3 runner.
+
+    Allows `<prep_prefix>/<slug>/` for all model families and additionally allows
+    `universal/<slug>/` ONLY for verified non-tree model families (`NON_TREE_UNIVERSAL_SLUGS`),
+    while strictly forbidding `universal/serving/`, `universal/registry/`, and `market_regime/`.
+    """
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
+    if not clean_prep:
+        clean_prep = "universal"
+    if _is_forbidden_prep_prefix(clean_prep):
+        raise ValueError("forbidden_prep_prefix")
+
     prefixes: list[str] = [
         f"walk_forward/oof_cohorts/{cohort_id}/",
         f"{clean_prep}/oof/{cohort_id}/",
@@ -46,33 +161,34 @@ def _default_writable_prefixes(
     wids = list(window_ids) if window_ids else list(range(16))
     for wid in wids:
         prefixes.append(f"walk_forward/w{int(wid)}/")
-    default_slugs = (
-        "lightgbm",
-        "extratrees",
-        "xgboost",
-        "tabm",
-        "gnn",
-        "dlinear",
-        "patchtst",
-        "itransformer",
-        "timexer",
-        "alstm",
-        "lightgbm_mkt0",
-        "extratrees_mkt0",
-        "extratrees_mkt9",
-        "extratrees_mkt16",
-        "extratrees_mkt18",
-        "tabm_mkt9",
-        "lightgbm_noetf",
-    )
-    for slug in (*default_slugs, *model_slugs):
+
+    for slug in (*DEFAULT_MODEL_SLUGS, *model_slugs):
         clean_slug = str(slug or "").strip().lower().replace("-", "_")
-        if clean_slug:
-            prefixes.append(f"{clean_prep}/{clean_slug}/")
+        if not clean_slug:
+            continue
+        if (
+            clean_slug in FORBIDDEN_WRITABLE_SLUGS
+            or "/" in clean_slug
+            or "\\" in clean_slug
+            or ".." in clean_slug
+        ):
+            raise ValueError(f"forbidden_model_slug:{clean_slug}")
+        prefixes.append(f"{clean_prep}/{clean_slug}/")
+        if clean_slug in _NON_TREE_UNIVERSAL_SLUG_SET:
+            prefixes.append(f"universal/{clean_slug}/")
+
     if run_mode == "full_fit":
         prefixes.append(f"{clean_prep}/models/")
         prefixes.append(f"{clean_prep}/model_pool.json")
-    return tuple(dict.fromkeys(prefixes))
+
+    deduped = tuple(dict.fromkeys(prefixes))
+    for p in deduped:
+        if _is_forbidden_writable_prefix(p):
+            raise ValueError(f"forbidden_writable_prefix:{p}")
+    return deduped
+
+
+_default_writable_prefixes = default_writable_prefixes
 
 
 def _resolve_request_path(staged_dir: Path, run_mode: str, cohort_id: str) -> Path:
@@ -104,9 +220,11 @@ def run_shim_job(
     run_key: str = "",
     stage_list: tuple[str, ...] | None = None,
     cpu_map: Mapping[str, int | float] | None = None,
+    mem_map: Mapping[str, int | float] | None = None,
     discover_reads: bool = False,
     stage_list_output: Path | None = None,
     receipt_output: Path | None = None,
+    rss_log_path: Path | None = None,
     gpu_tokens: int = DEFAULT_GPU_TOKENS,
     ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB,
     execution_mode: str = "auto",
@@ -125,11 +243,18 @@ def run_shim_job(
         for w in (request_payload.get("windows") or ())
         if isinstance(w, Mapping) and "window_id" in w
     ]
-    writable_prefixes = _default_writable_prefixes(
+    writable_prefixes = default_writable_prefixes(
         run_mode=run_mode,
         cohort_id=cohort_id,
         prep_prefix=prep_prefix,
         window_ids=req_window_ids,
+    )
+    bucket_name, bucket_source = resolve_staged_prep_bucket(Path(staged_dir), prep_prefix)
+    normalized_mem_map = normalize_mem_map(mem_map)
+    effective_rss_log_path: Path | None = (
+        Path(rss_log_path)
+        if rss_log_path is not None
+        else (Path(receipt_output).parent / "task_peak_rss.jsonl" if receipt_output is not None else None)
     )
 
     cfg = ShimRuntimeConfig(
@@ -143,10 +268,14 @@ def run_shim_job(
         gpu_tokens=gpu_tokens,
         ram_budget_mb=ram_budget_mb,
         cpu_map=dict(cpu_map or {}),
+        mem_map=normalized_mem_map,
+        bucket_name=bucket_name,
+        bucket_source=bucket_source,
         execution_mode=execution_mode,  # type: ignore[arg-type]
         producer_runtime=producer_runtime,
         enable_net_guard=True,
         check_default_vm_credential_paths=check_default_vm_credential_paths,
+        rss_log_path=effective_rss_log_path,
     )
 
     with ShimRuntime(cfg) as rt:
@@ -209,9 +338,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--request-path", default="")
     parser.add_argument("--stage-list", default="")
     parser.add_argument("--cpu-map", default="")
+    parser.add_argument("--mem-map-json", default="")
     parser.add_argument("--discover-reads", action="store_true")
     parser.add_argument("--stage-list-output", default="")
     parser.add_argument("--receipt-output", default="")
+    parser.add_argument("--rss-log-path", default="")
     parser.add_argument("--gpu-tokens", type=int, default=DEFAULT_GPU_TOKENS)
     parser.add_argument("--ram-budget-mb", type=int, default=DEFAULT_RAM_BUDGET_MB)
     parser.add_argument("--execution-mode", default="auto", choices=("auto", "process", "thread"))
@@ -249,12 +380,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(raw_map, Mapping):
             cpu_map = {str(k): v for k, v in raw_map.items()}
 
+    mem_map = _parse_mem_map_arg(args.mem_map_json)
+
     receipt_output = (
         Path(args.receipt_output)
         if args.receipt_output
         else (outbox_dir.parent / "work" / "execution_receipt.json")
     )
     stage_list_output = Path(args.stage_list_output) if args.stage_list_output else None
+    rss_log_path = Path(args.rss_log_path) if args.rss_log_path else (receipt_output.parent / "task_peak_rss.jsonl")
 
     summary = run_shim_job(
         run_mode=args.run_mode,
@@ -267,9 +401,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_key=args.run_key,
         stage_list=stage_list,
         cpu_map=cpu_map,
+        mem_map=mem_map,
         discover_reads=bool(args.discover_reads),
         stage_list_output=stage_list_output,
         receipt_output=receipt_output,
+        rss_log_path=rss_log_path,
         gpu_tokens=args.gpu_tokens,
         ram_budget_mb=args.ram_budget_mb,
         execution_mode=args.execution_mode,

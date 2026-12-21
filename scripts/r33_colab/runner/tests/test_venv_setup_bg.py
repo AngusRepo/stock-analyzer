@@ -480,7 +480,7 @@ class TestDetachedVenvSetupSubprocessReal:
             for sig in (signal.SIGHUP, signal.SIGKILL):
                 try:
                     os.killpg(parent.pid, sig)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
                 if sig == signal.SIGHUP:
                     time.sleep(0.05)

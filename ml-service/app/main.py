@@ -634,6 +634,28 @@ async def regime_current(req: RegimeRequest, request: Request):
     return await asyncio.to_thread(_compute_regime_current, req)
 
 
+class ShadowV4InferRequest(BaseModel):
+    candidate: str
+    market_env: dict
+    force_retrain: bool = False  # Rejected; maintain_shadow_hmm_v4 owns shadow fitting.
+
+
+def _compute_shadow_v4_infer(req: ShadowV4InferRequest) -> dict:
+    from .regime_v4 import compute_shadow_v4_infer
+    return compute_shadow_v4_infer(
+        req.candidate,
+        req.market_env,
+        force_retrain=req.force_retrain,
+    )
+
+
+@app.post("/regime/shadow-v4/infer")
+async def regime_shadow_v4_infer(req: ShadowV4InferRequest, request: Request):
+    """Read-only HMM v4 shadow inference from `market_regime_shadow_v4/` (board#733 S3)."""
+    await verify_service_token(request)
+    return await asyncio.to_thread(_compute_shadow_v4_infer, req)
+
+
 # Walk-forward endpoints (Sprint 6b / 2026-04-18 #32)
 
 class WalkForwardHMMTrainRequest(BaseModel):

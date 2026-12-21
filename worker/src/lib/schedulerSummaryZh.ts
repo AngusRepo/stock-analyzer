@@ -1085,7 +1085,7 @@ const TASK_ZH: Record<string, string> = {
   'audit-json-retention': '稽核 JSON 清理', 'artifact-reconcile': 'Artifact 對帳', 's12-replay-lifecycle': 'S12 重播生命週期',
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
   'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
-  'pg-mirror-catchup': 'Cloud SQL 鏡像補追', 'pg-mirror-parity': 'Cloud SQL 鏡像對帳',
+  'pg-mirror-catchup': 'Cloud SQL 鏡像補追', 'pg-mirror-parity': 'Cloud SQL 鏡像對帳', 'regime-shadow-v4-daily': 'HMM v4 影子雙跑',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',

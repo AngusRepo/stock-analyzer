@@ -419,6 +419,93 @@ def test_backfill_pit_cutoff_rejects_future_trained_model_409():
     assert bucket.writes == []
 
 
+def test_backfill_past_date_never_dispatches_maintenance():
+    """CR r2 Must-Fix F2: past-date backfill with stale metadata and valid policy must skip maintenance."""
+    dates, _, client = _make_market(80, end="2026-12-20")
+    run_d = dates[-1]  # Past run_date D = 2026-12-20
+    prev_d = dates[-2]
+    now_d_plus_5 = datetime(2026, 12, 25, 15, 20, tzinfo=timezone.utc)  # TW 2026-12-25 23:20
+    pit_trained_at = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)  # Trained before D EOD
+
+    bucket = FakeBucket()
+    bucket.seed("market_regime_shadow_v4/maintenance-policy.json", _valid_policy())
+    # Stale metadata (>28 days old as of now) that WOULD trigger maintenance on a live run
+    bucket.seed(
+        "market_regime_shadow_v4/v4d/metadata.json",
+        {
+            "contract_hash": shadow_contract_hash("v4d"),
+            "artifact_generation": "1",
+            "trained_at": (now_d_plus_5 - timedelta(days=30)).isoformat(),
+        },
+    )
+    bucket.seed("market_regime_shadow_v4/seeds/v4d/seed.json", _seed_doc("v4d", prev_d, "bull_market"))
+
+    spawned_payloads: list[dict] = []
+
+    async def fake_spawn(payload):
+        spawned_payloads.append(payload)
+        return "call-should-never-run"
+
+    async def pit_ok_infer(cand, env):
+        return {
+            "candidate": cand,
+            "raw_label": "bear_market",
+            "posterior": {"bull_market": 0.05, "volatile": 0.05, "sideways": 0.05, "bear_market": 0.85},
+            "model": {
+                "sha256": "a" * 64,
+                "generation": "1",
+                "trained_at": pit_trained_at.isoformat(),
+                "artifact_path": f"market_regime_shadow_v4/{cand}/versions/t/model.joblib",
+            },
+        }
+
+    res = asyncio.run(
+        regime_shadow.run_shadow_v4(
+            run_d,
+            candidates=["v4d"],
+            market_client=client,
+            bucket=bucket,
+            infer_fn=pit_ok_infer,
+            spawn_fn=fake_spawn,
+            clock=lambda: now_d_plus_5,
+            min_sessions=70,
+        )
+    )
+    assert res["status"] == "ok"
+    assert res["maintenance"] == "skipped_backfill"
+    assert res["maintenance_call_id"] is None
+    assert spawned_payloads == []
+    assert res["candidates"]["v4d"]["status"] == "written"
+
+    # Also verify fail-closed 503 when infer response omits model.trained_at (CR r2 Suggestion 2)
+    async def missing_trained_at_infer(cand, env):
+        return {
+            "candidate": cand,
+            "raw_label": "bear_market",
+            "posterior": {"bull_market": 0.05, "volatile": 0.05, "sideways": 0.05, "bear_market": 0.85},
+            "model": {"sha256": "a" * 64, "generation": "1"},
+        }
+
+    bucket_missing = FakeBucket()
+    bucket_missing.seed("market_regime_shadow_v4/seeds/v4d/seed.json", _seed_doc("v4d", prev_d, "bull_market"))
+    with pytest.raises(HTTPException) as exc_missing_ts:
+        asyncio.run(
+            regime_shadow.run_shadow_v4(
+                run_d,
+                candidates=["v4d"],
+                market_client=client,
+                bucket=bucket_missing,
+                infer_fn=missing_trained_at_infer,
+                spawn_fn=fake_spawn,
+                clock=lambda: now_d_plus_5,
+                min_sessions=70,
+            )
+        )
+    assert exc_missing_ts.value.status_code == 503
+    assert "HMM_V4_TRAINED_AT_MISSING" in exc_missing_ts.value.detail
+    assert bucket_missing.writes == []
+
+
 def test_controller_hysteresis_matches_research_bit_for_bit_and_enforces_prob_threshold():
     """CR r1 Must-Fix 3 (kills mutant K7): controller hysteresis matches ml-service research implementation."""
     ml_service_dir = str(REPO_ROOT / "ml-service")

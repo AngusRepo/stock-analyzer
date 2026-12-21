@@ -428,7 +428,8 @@ async def run_shadow_v4(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     run_date_eod = datetime.fromisoformat(f"{run_date}T23:59:59+08:00").astimezone(timezone.utc)
-    effective_as_of = min(now.astimezone(timezone.utc), run_date_eod)
+    now_utc = now.astimezone(timezone.utc)
+    effective_as_of = min(now_utc, run_date_eod)
     env["inference_as_of"] = effective_as_of.astimezone(TW_TZ).isoformat()
     if len(env["dates"]) < 2:
         raise HTTPException(status_code=422, detail="HMM_V4_PRICE_GAP:no_previous_session")
@@ -436,36 +437,42 @@ async def run_shadow_v4(
 
     bkt = bucket or await asyncio.to_thread(_get_gcs_bucket)
 
-    # Check if maintenance is due and spawn S4 non-blocking
-    policy = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/maintenance-policy.json")
-    lease = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/maintenance-lease.json")
-    due_candidates: list[str] = []
-    for cand in selected:
-        meta = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/{cand}/metadata.json")
-        if _candidate_refresh_due(meta, now=now, contract_hash=shadow_contract_hash(cand)):
-            due_candidates.append(cand)
-
+    # Check if maintenance is due and spawn S4 non-blocking.
+    # Only live runs for the current Taiwan date may dispatch maintenance; past-date
+    # backfills carry a truncated market_env ending at run_date and must never retrain.
+    now_tw_date = now.astimezone(TW_TZ).date().isoformat()
     maintenance_status = "not_due"
     maintenance_call_id: str | None = None
-    if due_candidates:
-        if not _shadow_policy_enabled(policy, tuple(due_candidates)):
-            maintenance_status = "not_approved"
-        elif lease and _parse_ts(lease["expires_at"]) > now:
-            maintenance_status = "running"
-        else:
-            spawner = spawn_fn or _spawn_shadow_maintenance
-            try:
-                maint_payload = {
-                    "mode": "live",
-                    "candidates": due_candidates,
-                    "market_env": env,
-                    "required_until": (now + timedelta(days=1)).isoformat(),
-                }
-                maintenance_call_id = await asyncio.wait_for(spawner(maint_payload), timeout=15)
-                maintenance_status = "dispatched"
-            except Exception:
-                logger.exception("[regime_shadow] shadow maintenance dispatch failed")
-                maintenance_status = "dispatch_failed"
+    if now_tw_date != run_date:
+        maintenance_status = "skipped_backfill"
+    else:
+        policy = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/maintenance-policy.json")
+        lease = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/maintenance-lease.json")
+        due_candidates: list[str] = []
+        for cand in selected:
+            meta = await asyncio.to_thread(_read_gcs_json, bkt, f"{SHADOW_GCS_PREFIX}/{cand}/metadata.json")
+            if _candidate_refresh_due(meta, now=now, contract_hash=shadow_contract_hash(cand)):
+                due_candidates.append(cand)
+
+        if due_candidates:
+            if not _shadow_policy_enabled(policy, tuple(due_candidates)):
+                maintenance_status = "not_approved"
+            elif lease and _parse_ts(lease["expires_at"]) > now:
+                maintenance_status = "running"
+            else:
+                spawner = spawn_fn or _spawn_shadow_maintenance
+                try:
+                    maint_payload = {
+                        "mode": "live",
+                        "candidates": due_candidates,
+                        "market_env": env,
+                        "required_until": (now + timedelta(days=1)).isoformat(),
+                    }
+                    maintenance_call_id = await asyncio.wait_for(spawner(maint_payload), timeout=15)
+                    maintenance_status = "dispatched"
+                except Exception:
+                    logger.exception("[regime_shadow] shadow maintenance dispatch failed")
+                    maintenance_status = "dispatch_failed"
 
     infer_callable = infer_fn or _call_ml_service_infer
     candidate_results: dict[str, Any] = {}
@@ -475,19 +482,23 @@ async def run_shadow_v4(
         c_hash = shadow_contract_hash(cand)
         infer_res = await infer_callable(cand, env)
         model_trained_at = (infer_res.get("model") or {}).get("trained_at")
-        if model_trained_at:
-            try:
-                trained_ts = _parse_ts(model_trained_at)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"HMM_V4_TRAINED_AT_INVALID:{cand}",
-                ) from exc
-            if trained_ts > effective_as_of:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"HMM_V4_MODEL_TRAINED_AFTER_AS_OF:{cand}",
-                )
+        if not model_trained_at:
+            raise HTTPException(
+                status_code=503,
+                detail=f"HMM_V4_TRAINED_AT_MISSING:{cand}",
+            )
+        try:
+            trained_ts = _parse_ts(model_trained_at)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"HMM_V4_TRAINED_AT_INVALID:{cand}",
+            ) from exc
+        if trained_ts > effective_as_of:
+            raise HTTPException(
+                status_code=409,
+                detail=f"HMM_V4_MODEL_TRAINED_AFTER_AS_OF:{cand}",
+            )
         posterior = infer_res["posterior"]
 
         prev_eff, prev_pending, prev_confirm, seed_checksum = await asyncio.to_thread(

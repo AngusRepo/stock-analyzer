@@ -68,6 +68,13 @@ CASE_BRANCH_RE = re.compile(r'^\s*([A-Za-z0-9_.*|-]+)\)\s*(.*)$')
 FOR_LOOP_RE = re.compile(r'^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?);\s*do\s*$')
 SHARD1_GUARD_RE = re.compile(r'\[\s*"\$shard"\s*=\s*1\s*\]')
 SHELL_PREFIX_KEYWORDS = frozenset({"then", "else", "do", "!"})
+MAPFILE_OPTS_WITH_VALUE = frozenset({"-d", "-n", "-O", "-s", "-u", "-C", "-c"})
+TRACKED_VAR_REF_RE = re.compile(
+    r"^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[@*]\])?\})$"
+)
+VAR_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
+STDOUT_REDIR_RE = re.compile(r'(?:^|\s)1?>\s*(?:"([^"]+)"|\'([^\']+)\'|(\S+))')
+STDIN_REDIR_RE = re.compile(r'(?:^|\s)0?<\s*(?:"([^"]+)"|\'([^\']+)\'|(\S+))')
 
 
 def _strip_shell_comment(line: str) -> str:
@@ -273,17 +280,20 @@ def _run_shard_controller(
     return result
 
 
-def _collect_from_find(tokens: list[str], cwd: Path, repo_root: Path) -> set[str]:
-    """Evaluate `find <root> [-maxdepth N] [-type f] [-name pat] [! -name pat]` for `.py` files."""
+def _collect_from_find(tokens: list[str], cwd: Path, repo_root: Path) -> tuple[set[str], bool]:
+    """Evaluate `find <root> [-maxdepth N] [-type f] [-name pat] [! -name pat]` for `.py` files.
+
+    Returns `(collected_paths, is_python_test_collector)`.
+    """
     if not tokens or tokens[0] != "find":
-        return set()
+        return set(), False
     roots: list[str] = []
     idx = 1
     while idx < len(tokens) and not tokens[idx].startswith("-") and tokens[idx] != "!":
         roots.append(tokens[idx])
         idx += 1
     if not roots:
-        return set()
+        return set(), False
 
     maxdepth: int | None = None
     include_names: list[str] = []
@@ -320,7 +330,7 @@ def _collect_from_find(tokens: list[str], cwd: Path, repo_root: Path) -> set[str
         idx += 1
 
     if not include_names or not any(".py" in p for p in include_names):
-        return set()
+        return set(), False
 
     found: set[str] = set()
     for raw_root in roots:
@@ -355,28 +365,31 @@ def _collect_from_find(tokens: list[str], cwd: Path, repo_root: Path) -> set[str
                 rel = _normalize_rel(repo_root, Path(dirpath) / fname)
                 if rel:
                     found.add(rel)
-    return found
+    return found, True
 
 
 def _collect_from_ls_pipeline(
     segment: str,
     cwd: Path,
     repo_root: Path,
-) -> set[str]:
-    """Evaluate `ls <py-glob> [| grep -v <regex>]`."""
+) -> tuple[set[str], bool]:
+    """Evaluate `ls <py-glob> [| grep -v <regex>]`.
+
+    Returns `(collected_paths, is_python_test_collector)`.
+    """
     pipe_parts = [p.strip() for p in segment.split("|")]
     if not pipe_parts:
-        return set()
+        return set(), False
     try:
         ls_tokens = shlex.split(pipe_parts[0])
     except ValueError:
-        return set()
+        return set(), False
     if not ls_tokens or ls_tokens[0] != "ls":
-        return set()
+        return set(), False
 
     globs = [t for t in ls_tokens[1:] if not t.startswith("-") and ".py" in t and "$" not in t]
     if not globs:
-        return set()
+        return set(), False
 
     exclude_regexes: list[str] = []
     for part in pipe_parts[1:]:
@@ -401,13 +414,55 @@ def _collect_from_ls_pipeline(
             rel = _normalize_rel(repo_root, match)
             if rel:
                 found.add(rel)
-    return found
+    return found, True
+
+
+def _extract_mapfile_var(tokens: list[str]) -> str | None:
+    """Return the destination array variable name of a `mapfile`/`readarray` command."""
+    if not tokens or tokens[0] not in ("mapfile", "readarray"):
+        return None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in MAPFILE_OPTS_WITH_VALUE:
+            i += 2
+            continue
+        if tok == "--":
+            i += 1
+            break
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tok) else None
+    if i < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", tokens[i]):
+        return tokens[i]
+    return "MAPFILE"
+
+
+def _extract_redir_target(pattern: re.Pattern[str], segment: str) -> str | None:
+    """Return the first redirection target matching `pattern` in `segment`."""
+    m = pattern.search(segment)
+    if not m:
+        return None
+    return m.group(1) or m.group(2) or m.group(3)
+
+
+def _is_tracked_var_reference(target: str, tracked_vars: set[str]) -> bool:
+    """Return True iff `target` is a pure reference to a variable in `tracked_vars`."""
+    m = TRACKED_VAR_REF_RE.match(target)
+    if not m:
+        return False
+    var_name = m.group(1) or m.group(2)
+    return var_name in tracked_vars
 
 
 def _collect_from_pytest_or_python(
     tokens: list[str],
     cwd: Path,
     repo_root: Path,
+    *,
+    tracked_vars: set[str] | None = None,
+    suite_label: str = "",
 ) -> set[str]:
     """Collect explicit test files/dirs passed to `pytest` or direct `python .../test_*.py`."""
     if not tokens:
@@ -435,6 +490,7 @@ def _collect_from_pytest_or_python(
 
     found: set[str] = set()
     if pytest_start is not None:
+        known_vars = tracked_vars or set()
         i = pytest_start
         while i < len(cmd_tokens):
             tok = cmd_tokens[i]
@@ -446,9 +502,18 @@ def _collect_from_pytest_or_python(
                 continue
             # Strip nodeid suffix (`path/to/test_x.py::TestCls::test_fn`)
             target = tok.split("::", 1)[0]
-            if "$" in target or not target:
+            if not target:
                 i += 1
                 continue
+            if "$" in target:
+                if _is_tracked_var_reference(target, known_vars):
+                    i += 1
+                    continue
+                suite_ctx = f" in suite `{suite_label}`" if suite_label else ""
+                raise ValueError(
+                    f"unresolved pytest target `{target}`{suite_ctx} "
+                    "(not populated by a tracked find/ls/shard_controller mapfile)"
+                )
             candidate = (cwd / target).resolve()
             if candidate.is_file() and candidate.suffix == ".py":
                 rel = _normalize_rel(repo_root, candidate)
@@ -582,59 +647,131 @@ def _process_shell_segment(
     shards: int,
     target_suites: list[str],
     suite_files: dict[str, set[str]],
-) -> Path:
-    """Process one shell command segment, updating `cwd` and recording collected Python tests."""
+    *,
+    tracked_vars: set[str],
+    shard_output_files: set[str],
+    suite_label: str,
+) -> tuple[Path, bool]:
+    """Process one shell command segment, updating `cwd` and recording collected Python tests.
+
+    Returns `(updated_cwd, used_tracked_collector)`.
+    """
     seg = segment.strip()
     if not seg:
-        return cwd
+        return cwd, False
 
     # Strip trailing redirections like `> "$RUNNER_TEMP/..."` or `2>/dev/null`
     seg_no_redir = re.sub(r'\s*(?:[0-9]*>>?|<)\s*(?:"[^"]*"|\'[^\']*\'|\S+)', "", seg).strip()
     if not seg_no_redir:
-        return cwd
+        return cwd, False
 
     # Pure subshell wrapper `( ... )`
     if seg_no_redir.startswith("(") and seg_no_redir.endswith(")"):
         inner = seg_no_redir[1:-1].strip()
         sub_cwd = cwd
+        any_collector = False
         for sub_seg in _split_top_level(inner):
-            sub_cwd = _process_shell_segment(
-                sub_seg, sub_cwd, repo_root, shard_script, shards, target_suites, suite_files
+            sub_cwd, used = _process_shell_segment(
+                sub_seg,
+                sub_cwd,
+                repo_root,
+                shard_script,
+                shards,
+                target_suites,
+                suite_files,
+                tracked_vars=tracked_vars,
+                shard_output_files=shard_output_files,
+                suite_label=suite_label,
             )
-        return cwd  # Subshell does not mutate outer cwd
+            any_collector = any_collector or used
+        return cwd, any_collector  # Subshell does not mutate outer cwd
 
     # Check for `<(...)` process substitutions (e.g. `mapfile -t arr < <(cd .. && find ...)`)
     proc_subs = _extract_process_substitutions(seg)
     if proc_subs:
+        prefix = seg.split("<(", 1)[0].rstrip()
+        if prefix.endswith("<"):
+            prefix = prefix[:-1].rstrip()
+        mapfile_var: str | None = None
+        try:
+            prefix_tokens = shlex.split(prefix)
+        except ValueError:
+            prefix_tokens = []
+        while prefix_tokens and prefix_tokens[0] in SHELL_PREFIX_KEYWORDS:
+            prefix_tokens = prefix_tokens[1:]
+        mapfile_var = _extract_mapfile_var(prefix_tokens)
+
+        any_collector = False
         for inner in proc_subs:
             sub_cwd = cwd
             for sub_seg in _split_top_level(inner):
-                sub_cwd = _process_shell_segment(
-                    sub_seg, sub_cwd, repo_root, shard_script, shards, target_suites, suite_files
+                sub_cwd, used = _process_shell_segment(
+                    sub_seg,
+                    sub_cwd,
+                    repo_root,
+                    shard_script,
+                    shards,
+                    target_suites,
+                    suite_files,
+                    tracked_vars=tracked_vars,
+                    shard_output_files=shard_output_files,
+                    suite_label=suite_label,
                 )
-        return cwd
+                any_collector = any_collector or used
+        if mapfile_var is not None:
+            if any_collector:
+                tracked_vars.add(mapfile_var)
+            else:
+                tracked_vars.discard(mapfile_var)
+        return cwd, any_collector
 
     # `cd <dir>`
     try:
         tokens = shlex.split(seg_no_redir)
     except ValueError:
-        return cwd
+        return cwd, False
     while tokens and tokens[0] in SHELL_PREFIX_KEYWORDS:
         tokens = tokens[1:]
     if not tokens:
-        return cwd
+        return cwd, False
 
     if tokens[0] == "cd" and len(tokens) >= 2 and "$" not in tokens[1]:
-        return (cwd / tokens[1]).resolve()
+        return (cwd / tokens[1]).resolve(), False
+
+    # `mapfile -t files < "$RUNNER_TEMP/shard.txt"` (stdin redir from shard_controller output)
+    mapfile_var = _extract_mapfile_var(tokens)
+    if mapfile_var is not None:
+        stdin_src = _extract_redir_target(STDIN_REDIR_RE, seg)
+        if stdin_src is not None and stdin_src in shard_output_files:
+            tracked_vars.add(mapfile_var)
+            return cwd, True
+        tracked_vars.discard(mapfile_var)
+        return cwd, False
+
+    # Direct shell variable assignment/mutation invalidates any prior tracked `mapfile` variable.
+    assign_match = VAR_ASSIGN_RE.match(tokens[0])
+    if assign_match:
+        var_name = assign_match.group(1)
+        if (
+            len(tokens) == 1
+            or tokens[0].startswith(f"{var_name}=(")
+            or tokens[0].startswith(f"{var_name}+=(")
+        ):
+            tracked_vars.discard(var_name)
+            return cwd, False
 
     # `shard_controller.py`
     if any("shard_controller.py" in t for t in tokens):
         shard_map = _run_shard_controller(repo_root, shard_script, shards)
         for sname, files in shard_map.items():
             suite_files[sname].update(files)
-        return cwd
+        stdout_dest = _extract_redir_target(STDOUT_REDIR_RE, seg)
+        if stdout_dest is not None:
+            shard_output_files.add(stdout_dest)
+        return cwd, True
 
     collected: set[str] = set()
+    used_collector = False
     if tokens[0] == "find":
         # Take only the `find` command before any pipe
         find_part = seg_no_redir.split("|", 1)[0].strip()
@@ -642,9 +779,11 @@ def _process_shell_segment(
             find_tokens = shlex.split(find_part)
         except ValueError:
             find_tokens = tokens
-        collected.update(_collect_from_find(find_tokens, cwd, repo_root))
+        found, used_collector = _collect_from_find(find_tokens, cwd, repo_root)
+        collected.update(found)
     elif tokens[0] == "ls":
-        collected.update(_collect_from_ls_pipeline(seg_no_redir, cwd, repo_root))
+        found, used_collector = _collect_from_ls_pipeline(seg_no_redir, cwd, repo_root)
+        collected.update(found)
     else:
         # Handle pipes by inspecting the first command, or direct python/pytest call
         first_cmd = seg_no_redir.split("|", 1)[0].strip()
@@ -652,12 +791,20 @@ def _process_shell_segment(
             first_tokens = shlex.split(first_cmd)
         except ValueError:
             first_tokens = tokens
-        collected.update(_collect_from_pytest_or_python(first_tokens, cwd, repo_root))
+        collected.update(
+            _collect_from_pytest_or_python(
+                first_tokens,
+                cwd,
+                repo_root,
+                tracked_vars=tracked_vars,
+                suite_label=suite_label,
+            )
+        )
 
     if collected:
         for sname in target_suites:
             suite_files[sname].update(collected)
-    return cwd
+    return cwd, used_collector
 
 
 def collect_python_suite_files(
@@ -690,6 +837,8 @@ def collect_python_suite_files(
             target_suites = [pattern]
 
         cwd_stack: list[Path] = [repo_root.resolve()]
+        tracked_vars: set[str] = set()
+        shard_output_files: set[str] = set()
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -705,8 +854,9 @@ def collect_python_suite_files(
                     cwd_stack.pop()
                 continue
 
+            suite_label = target_suites[0] if len(target_suites) == 1 else pattern
             for seg in _split_top_level(stripped):
-                cwd_stack[-1] = _process_shell_segment(
+                cwd_stack[-1], _ = _process_shell_segment(
                     seg,
                     cwd_stack[-1],
                     repo_root,
@@ -714,6 +864,9 @@ def collect_python_suite_files(
                     shards,
                     target_suites,
                     suite_files,
+                    tracked_vars=tracked_vars,
+                    shard_output_files=shard_output_files,
+                    suite_label=suite_label,
                 )
 
     return dict(suite_files)

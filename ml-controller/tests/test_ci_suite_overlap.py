@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -20,6 +21,16 @@ REPO = Path(__file__).resolve().parents[2]
 CI_DIR = REPO / "ci"
 CHECK_SCRIPT = CI_DIR / "check_suite_overlap.py"
 RUN_SUITE = CI_DIR / "run_suite.sh"
+
+# Anchor on non-comment code lines (not comment prose that other PRs may update).
+CLOUDSQL_IF_ANCHOR_RE = re.compile(
+    r"^[ \t]*if \[ -d \.\./scripts/cloudsql/tests \]; then$",
+    re.MULTILINE,
+)
+R33_PYTEST_ANCHOR_RE = re.compile(
+    r"^[ \t]*PYTHONPATH=.*python -m pytest \"\$\{r33_files\[@\]\}\"",
+    re.MULTILINE,
+)
 
 VERIFY_PUBLISH_FILES = frozenset({
     "scripts/r33_colab/verify_publish/tests/test_artifact_gate.py",
@@ -93,18 +104,21 @@ def test_hygiene_suite_invokes_check_suite_overlap() -> None:
     assert "check_suite_overlap.py" in hygiene_text
 
 
+def _inject_before_anchor(run_suite_text: str, anchor_re: re.Pattern[str], snippet: str) -> str:
+    match = anchor_re.search(run_suite_text)
+    assert match is not None, f"anchor pattern {anchor_re.pattern!r} not found in run_suite.sh"
+    return run_suite_text[: match.start()] + snippet + "\n" + run_suite_text[match.start() :]
+
+
 def test_duplicate_verify_publish_in_controller_1_fails_closed(tmp_path: Path) -> None:
     original = RUN_SUITE.read_text(encoding="utf-8")
-    anchor = '# Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).'
-    assert anchor in original
     injected = (
         "    if [ -d ../scripts/r33_colab/verify_publish/tests ]; then\n"
         "      mapfile -t r33_colab_tests < <(cd .. && find scripts/r33_colab/verify_publish/tests -name 'test_*.py' -type f | sort)\n"
-        "    fi\n"
-        f"    {anchor}"
+        "    fi"
     )
     mutated = tmp_path / "run_suite.sh"
-    mutated.write_text(original.replace(anchor, injected, 1), encoding="utf-8")
+    mutated.write_text(_inject_before_anchor(original, CLOUDSQL_IF_ANCHOR_RE, injected), encoding="utf-8")
 
     proc = _run_checker("--repo-root", str(REPO), "--run-suite", str(mutated), "--shards", "6")
     assert proc.returncode == 1, f"expected overlap failure, got rc={proc.returncode}\n{proc.stderr}"
@@ -116,18 +130,60 @@ def test_duplicate_verify_publish_in_controller_1_fails_closed(tmp_path: Path) -
 
 def test_duplicate_single_pytest_target_across_controller_1_and_r33_colab_fails_closed(tmp_path: Path) -> None:
     original = RUN_SUITE.read_text(encoding="utf-8")
-    anchor = '# Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).'
-    assert anchor in original
-    injected = (
-        "    python -m pytest ../scripts/r33_colab/runner/tests/test_runner.py -q || true\n"
-        f"    {anchor}"
-    )
+    injected = "    python -m pytest ../scripts/r33_colab/runner/tests/test_runner.py -q || true"
     mutated = tmp_path / "run_suite.sh"
-    mutated.write_text(original.replace(anchor, injected, 1), encoding="utf-8")
+    mutated.write_text(_inject_before_anchor(original, CLOUDSQL_IF_ANCHOR_RE, injected), encoding="utf-8")
 
     proc = _run_checker("--repo-root", str(REPO), "--run-suite", str(mutated), "--shards", "6")
     assert proc.returncode == 1
     assert "suite-overlap: scripts/r33_colab/runner/tests/test_runner.py (controller-1, r33_colab)" in proc.stdout
+
+
+def test_unresolved_pytest_variable_target_fails_closed(tmp_path: Path) -> None:
+    """Indirect `$var` pytest targets not populated by tracked find/ls/shard_controller fail closed (S1)."""
+    original = RUN_SUITE.read_text(encoding="utf-8")
+
+    # Case 1: plain shell array passed to pytest without find/ls/shard_controller tracking.
+    injected_array = (
+        "    extra=(scripts/cloudsql/tests/test_build_pg_ddl.py)\n"
+        '    python -m pytest "${extra[@]}" -q || true'
+    )
+    mutated_array = tmp_path / "run_suite_array.sh"
+    mutated_array.write_text(
+        _inject_before_anchor(original, R33_PYTEST_ANCHOR_RE, injected_array),
+        encoding="utf-8",
+    )
+    proc = _run_checker("--repo-root", str(REPO), "--run-suite", str(mutated_array), "--shards", "6")
+    assert proc.returncode == 1, f"expected fail-closed on unresolved array, got rc={proc.returncode}\n{proc.stderr}"
+    assert "suite-overlap-error: unresolved pytest target" in proc.stdout
+    assert "${extra[@]}" in proc.stdout
+
+    # Case 2: mutating/appending to an otherwise tracked `mapfile` array invalidates tracking.
+    injected_append = "    r33_files+=(scripts/cloudsql/tests/test_build_pg_ddl.py)"
+    mutated_append = tmp_path / "run_suite_append.sh"
+    mutated_append.write_text(
+        _inject_before_anchor(original, R33_PYTEST_ANCHOR_RE, injected_append),
+        encoding="utf-8",
+    )
+    proc_append = _run_checker("--repo-root", str(REPO), "--run-suite", str(mutated_append), "--shards", "6")
+    assert proc_append.returncode == 1, f"expected fail-closed on mutated tracked array\n{proc_append.stderr}"
+    assert "suite-overlap-error: unresolved pytest target" in proc_append.stdout
+    assert "${r33_files[@]}" in proc_append.stdout
+
+    # Case 3: `mapfile` fed from an untracked command (`echo`) must not mark the variable tracked.
+    injected_echo = (
+        "    mapfile -t sneaky < <(echo scripts/cloudsql/tests/test_build_pg_ddl.py)\n"
+        '    python -m pytest "${sneaky[@]}" -q || true'
+    )
+    mutated_echo = tmp_path / "run_suite_echo.sh"
+    mutated_echo.write_text(
+        _inject_before_anchor(original, R33_PYTEST_ANCHOR_RE, injected_echo),
+        encoding="utf-8",
+    )
+    proc_echo = _run_checker("--repo-root", str(REPO), "--run-suite", str(mutated_echo), "--shards", "6")
+    assert proc_echo.returncode == 1, f"expected fail-closed on untracked mapfile\n{proc_echo.stderr}"
+    assert "suite-overlap-error: unresolved pytest target" in proc_echo.stdout
+    assert "${sneaky[@]}" in proc_echo.stdout
 
 
 def test_find_overlaps_unit_cases() -> None:

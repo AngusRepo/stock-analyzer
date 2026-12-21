@@ -471,11 +471,19 @@ class TestBuildPgDdl(unittest.TestCase):
         self.assertIsNone(matching[0]["where"])
 
         bundle = bpd.build_domain_ddl_bundle(logical)
-        self.assertIn(
+        expected_stmt = (
             'CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v2_signal_date" '
-            'ON "learning"."l4_opb_arm_replay_v2" ("signal_date", "context_identity");',
-            bundle["20_indexes.sql"],
+            'ON "learning"."l4_opb_arm_replay_v2" ("signal_date", "context_identity");'
         )
+        self.assertIn(expected_stmt, bundle["20_indexes.sql"])
+        pg_mig = repo_root / "scripts/cloudsql/pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql"
+        self.assertTrue(pg_mig.is_file(), f"missing paired PG migration {pg_mig}")
+        pg_mig_norm = " ".join(
+            line.strip()
+            for line in pg_mig.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("--")
+        )
+        self.assertEqual(pg_mig_norm, expected_stmt)
 
 
 if __name__ == "__main__":

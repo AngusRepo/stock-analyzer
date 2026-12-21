@@ -81,6 +81,7 @@ COPY output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.
 COPY worker/migration_strategy_mining_ledger_2026_06_18.sql /app/worker/migration_strategy_mining_ledger_2026_06_18.sql
 COPY worker/domain-schemas/learning.sql /app/worker/domain-schemas/learning.sql
 COPY scripts/cloudsql/learning_writer_inventory.json /app/scripts/cloudsql/learning_writer_inventory.json
+COPY scripts/cloudsql/catchup_keyrange_overrides.json /app/scripts/cloudsql/catchup_keyrange_overrides.json
 RUN mkdir -p /app/tools
 COPY tools/finlab_v4_remote_backfill.py /app/tools/finlab_v4_remote_backfill.py
 COPY tools/finlab_macro_context_snapshot.py /app/tools/finlab_macro_context_snapshot.py

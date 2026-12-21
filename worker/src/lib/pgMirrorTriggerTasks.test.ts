@@ -22,10 +22,15 @@ import {
 } from './pgMirrorSign'
 import {
   drainKvLostMarkersToOutbox,
+  PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+  pgMirrorParityStateKvKey,
   resolvePgMirrorParityMode,
   runPgMirrorCatchupTask,
   runPgMirrorParityTask,
+  type PgMirrorParityContinuationRequest,
+  type PgMirrorParityKvState,
 } from './pgMirrorTriggerTasks'
+import { logSchedulerResult } from './schedulerRunLogger'
 
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -400,7 +405,7 @@ test('runPgMirrorCatchupTask & runPgMirrorParityTask: sign with dedicated HMAC k
     triggerId: 'parity-test-001',
     fetchImpl: fakeFetch,
   })
-  assert.match(paritySummary, /pg-mirror-parity status=ok mode=weekly/)
+  assert.match(paritySummary, /pg-mirror-parity status=complete mode=weekly/)
   assert.match(paritySummary, /tables_checked=145 diff_count=0/)
   assert.equal(capturedRequests.length, 2)
 
@@ -454,4 +459,217 @@ test('runPgMirrorCatchupTask & runPgMirrorParityTask: sign with dedicated HMAC k
     console.warn = origWarn
     console.error = origErr
   }
+})
+
+test('G2 (§11-2/§12-2/§12-3): segmented parity continuation, KV cursor resume, timeout mode tag, cumulative 200k budget_exhausted, and alert_dedup_scope', async () => {
+  const kv = new FakeKvNamespace()
+  const enqueued: Array<{ msg: any; opts: any }> = []
+  const envBase = {
+    KV: kv as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+    UPDATE_QUEUE: {
+      send: async (msg: any, opts?: any) => {
+        enqueued.push({ msg, opts })
+      },
+    },
+  } as any
+
+  // 1) 3-segment continuation -> complete -> 4th call is no-op
+  const seenPayloads: Array<Record<string, unknown>> = []
+  let segCall = 0
+  const threeSegFetch: typeof fetch = async (_input, init) => {
+    seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+    segCall += 1
+    if (segCall === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial', next_cursor: 'tbl_40', rows_read: 30_000, tables_checked: 40, diff_count: 0,
+      }), { status: 200 })
+    }
+    if (segCall === 2) {
+      return new Response(JSON.stringify({
+        status: 'partial', next_cursor: 'tbl_80', rows_read: 40_000, tables_checked: 40, diff_count: 0,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'complete', next_cursor: null, rows_read: 25_000, tables_checked: 65, diff_count: 0,
+    }), { status: 200 })
+  }
+
+  const s1 = await runPgMirrorParityTask(envBase, { mode: 'weekly', runDate: '2026-12-20', nowSeconds: CROSS_LANG_TS, fetchImpl: threeSegFetch })
+  assert.match(s1, /status=partial mode=weekly/)
+  assert.match(s1, /next_cursor=tbl_40/)
+  assert.equal(enqueued.length, 1)
+  assert.equal(enqueued[0].msg.type, 'pg_mirror_parity_continuation')
+  assert.equal(enqueued[0].msg.cursorKey, 'tbl_40')
+  assert.equal(enqueued[0].msg.parityMode, 'weekly')
+
+  // Seg 2 resumes from KV cursor automatically!
+  const s2 = await runPgMirrorParityTask(envBase, { mode: 'weekly', runDate: '2026-12-20', nowSeconds: CROSS_LANG_TS + 10, fetchImpl: threeSegFetch })
+  assert.match(s2, /status=partial mode=weekly/)
+  assert.equal(seenPayloads[1].cursor, 'tbl_40')
+  assert.equal(seenPayloads[1].rows_read_so_far, 30_000)
+  assert.equal(seenPayloads[1].time_budget_sec, 240)
+  assert.equal(seenPayloads[1].alert_dedup_scope, 'weekly')
+  assert.equal(enqueued.length, 2)
+
+  // Seg 3 completes
+  const s3 = await runPgMirrorParityTask(envBase, { mode: 'weekly', runDate: '2026-12-20', nowSeconds: CROSS_LANG_TS + 20, fetchImpl: threeSegFetch })
+  assert.match(s3, /status=complete mode=weekly/)
+  assert.match(s3, /segments=3 tables_checked=145 diff_count=0 rows_read=95000/)
+  assert.equal(seenPayloads[2].cursor, 'tbl_80')
+  assert.equal(seenPayloads[2].rows_read_so_far, 70_000)
+  assert.equal(enqueued.length, 2)
+
+  const kvStateRaw = await kv.get(pgMirrorParityStateKvKey('weekly', '2026-12-20'))
+  assert.ok(kvStateRaw)
+  const kvState = JSON.parse(kvStateRaw) as PgMirrorParityKvState
+  assert.equal(kvState.status, 'complete')
+  assert.equal(kvState.rows_read_total, 95_000)
+  assert.equal(kvState.cursor, null)
+
+  // 4th invocation after complete is a pure no-op (0 extra fetch calls)
+  const s4 = await runPgMirrorParityTask(envBase, { mode: 'weekly', runDate: '2026-12-20', nowSeconds: CROSS_LANG_TS + 30, fetchImpl: threeSegFetch })
+  assert.match(s4, /status=complete mode=weekly run_date=2026-12-20 noop=1/)
+  assert.equal(segCall, 3)
+
+  // 2) Segment 2 timeout -> KV saved as error/timeout preserving Seg 1 cursor, thrown error includes mode=weekly!
+  const kvTimeout = new FakeKvNamespace()
+  const envTimeout = { ...envBase, KV: kvTimeout as unknown as KVNamespace }
+  const continuations: PgMirrorParityContinuationRequest[] = []
+  let tCall = 0
+  const timeoutFetch: typeof fetch = async () => {
+    tCall += 1
+    if (tCall === 1) {
+      return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_20', rows_read: 10_000, tables_checked: 20, diff_count: 0 }), { status: 200 })
+    }
+    const err = new Error('timed out')
+    err.name = 'TimeoutError'
+    throw err
+  }
+  await runPgMirrorParityTask(envTimeout, {
+    mode: 'weekly',
+    runDate: '2026-12-21',
+    nowSeconds: CROSS_LANG_TS,
+    fetchImpl: timeoutFetch,
+    scheduleContinuation: async (next) => { continuations.push(next) },
+  })
+  assert.equal(continuations.length, 1)
+  assert.equal(continuations[0].cursor, 'tbl_20')
+
+  await assert.rejects(
+    () => runPgMirrorParityTask(envTimeout, {
+      mode: 'weekly',
+      runDate: '2026-12-21',
+      nowSeconds: CROSS_LANG_TS + 10,
+      fetchImpl: timeoutFetch,
+    }),
+    /mode=weekly.*error_class=timeout/,
+  )
+  const errState = JSON.parse((await kvTimeout.get(pgMirrorParityStateKvKey('weekly', '2026-12-21')))!) as PgMirrorParityKvState
+  assert.equal(errState.status, 'error')
+  assert.equal(errState.error_class, 'timeout')
+  assert.equal(errState.cursor, 'tbl_20')
+
+  // 3) Cumulative rows_read across 2 segments > 200,000 -> budget_exhausted + throw with mode=daily
+  const kvBudget = new FakeKvNamespace()
+  const envBudget = { ...envBase, KV: kvBudget as unknown as KVNamespace }
+  let bCall = 0
+  const budgetFetch: typeof fetch = async () => {
+    bCall += 1
+    if (bCall === 1) {
+      return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_70', rows_read: 120_000, tables_checked: 70, diff_count: 0 }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_120', rows_read: 90_000, tables_checked: 50, diff_count: 0 }), { status: 200 })
+  }
+  await runPgMirrorParityTask(envBudget, {
+    mode: 'daily',
+    runDate: '2026-12-21',
+    nowSeconds: CROSS_LANG_TS,
+    fetchImpl: budgetFetch,
+    scheduleContinuation: async () => {},
+  })
+  await assert.rejects(
+    () => runPgMirrorParityTask(envBudget, {
+      mode: 'daily',
+      runDate: '2026-12-21',
+      nowSeconds: CROSS_LANG_TS + 15,
+      fetchImpl: budgetFetch,
+      maxRowsReadTotal: PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+    }),
+    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=210000/,
+  )
+  const bState = JSON.parse((await kvBudget.get(pgMirrorParityStateKvKey('daily', '2026-12-21')))!) as PgMirrorParityKvState
+  assert.equal(bState.status, 'budget_exhausted')
+  assert.equal(bState.rows_read_total, 210_000)
+
+  // 4) §11-3 / §12-3: alert_dedup_scope separates daily vs weekly alert dedup keys without parsing message text
+  const kvDedup = new FakeKvNamespace()
+  const alertEnv = { KV: kvDedup as unknown as KVNamespace, DISCORD_WEBHOOK_URL: 'https://discord.example.test/hook' } as any
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response('ok', { status: 204 })) as typeof fetch
+  try {
+    await logSchedulerResult(kvDedup as unknown as KVNamespace, 'pg-mirror-parity', {
+      status: 'error',
+      summary: 'opaque failure without mode string',
+      duration_ms: 1000,
+      run_date: '2026-12-21',
+      alert_dedup_scope: 'daily',
+    }, alertEnv)
+    await logSchedulerResult(kvDedup as unknown as KVNamespace, 'pg-mirror-parity', {
+      status: 'error',
+      summary: 'opaque failure without mode string',
+      duration_ms: 1000,
+      run_date: '2026-12-21',
+      alert_dedup_scope: 'weekly',
+    }, alertEnv)
+    assert.equal(await kvDedup.get('cron:alert:pg-mirror-parity:daily:2026-12-21'), '1')
+    assert.equal(await kvDedup.get('cron:alert:pg-mirror-parity:weekly:2026-12-21'), '1')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('G8 (§12-5) & Advisory Lock: catchup throws on degraded/weekend_reload/isolated_errors and succeeds on skipped_locked', async (t) => {
+  const sqliteDb = createOpsOutboxSqliteDb()
+  t.after(() => sqliteDb.close())
+  const opsD1 = createSqliteD1Wrapper(sqliteDb)
+  const kv = new FakeKvNamespace()
+  const env = {
+    KV: kv as unknown as KVNamespace,
+    OPS_DB: opsD1,
+    MULTI_D1_ACTIVE_DOMAINS: 'ops',
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+  } as any
+
+  // Degraded response MUST throw with counts and sanitized table names (no SQL)
+  const degradedFetch: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'degraded',
+    error_class: 'needs_weekend_reload',
+    weekend_reload_required_tables: ['cohort_t', 'bad; DROP TABLE x'],
+    isolated_errors: 2,
+    rows_read: 500,
+    pending_remaining: 0,
+  }), { status: 200 })
+
+  await assert.rejects(
+    () => runPgMirrorCatchupTask(env, { nowSeconds: CROSS_LANG_TS, fetchImpl: degradedFetch }),
+    (err: Error) => {
+      assert.match(err.message, /status=degraded/)
+      assert.match(err.message, /error_class=needs_weekend_reload/)
+      assert.match(err.message, /weekend_reload=1 isolated=2 tables=cohort_t/)
+      assert.equal(err.message.includes('DROP TABLE'), false)
+      return true
+    },
+  )
+
+  // skipped_locked returns cleanly without throwing
+  const lockedFetch: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'skipped_locked',
+    error_class: 'none',
+    pending_remaining: 4,
+  }), { status: 200 })
+  const lockedSummary = await runPgMirrorCatchupTask(env, { nowSeconds: CROSS_LANG_TS, fetchImpl: lockedFetch })
+  assert.match(lockedSummary, /pg-mirror-catchup status=skipped_locked/)
 })

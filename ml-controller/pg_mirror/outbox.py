@@ -1,22 +1,22 @@
 """Cloud SQL Stage 1 (S1-4, board#788 / #581): OutboxStore interface, ops D1
 implementation, in-memory test implementation, and 30/30/45-day retention purge.
 
-SPEC & CR r2 alignments:
+SPEC & CR r3 alignments:
   - F1: Default PG control-plane schema is `sv_mirror` (never `pg_mirror`).
   - F2: `sv_mirror.applied_flush_v1.applied_at` is TEXT (`YYYY-MM-DD HH:MM:SS` UTC);
     `purge_pg_applied_flushes` binds UTC TEXT strings matching S1-3 `apply.py`.
-  - F6: Python HMAC signing/verification has a SINGLE owner (`pg_mirror.mac` from S1-3).
-    `outbox.py` delegates directly to `pg_mirror.mac` when installed, and matches its exact
-    semantics (`bytes | str`, `.strip()`, `<=256` char flush_id without CR/LF/NUL).
+  - G10 (§12-11): Python HMAC signing/verification has a SINGLE owner (`pg_mirror.mac`
+    from S1-3). `outbox.py` directly imports `pg_mirror.mac` with ZERO local fallback
+    (fail-closed if `pg_mirror.mac` is unavailable).
   - F9 / F10: `VALID_STATES` includes `dirty_recorded` and `quarantined_unknown_table`.
+  - G7 (§12-8): `list_pending` orders by `(attempts ASC, created_at ASC, flush_id ASC)`
+    so fresh 0-attempt items are never starved by retried/backed-off entries.
   - Malformed outbox rows encountered during `list_pending` are returned as quarantined
     records (never crashing an entire catch-up pass).
   - SECURITY_REVIEW S-F: never log SQL text, bound parameters, payloads, DSNs, or keys.
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -25,6 +25,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Protocol, Sequence
+
+from pg_mirror import mac as pg_mac  # type: ignore[import-not-found]  # G10 (§12-11): single owner, fail-closed
 
 logger = logging.getLogger("pg_mirror.outbox")
 
@@ -61,7 +63,6 @@ TERMINAL_STATES = frozenset({
     "quarantined_unknown_table",
 })
 
-_V1_HEX_RE = re.compile(r"^v1=([0-9a-f]{64})$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UTC_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -123,41 +124,11 @@ def _sanitize_tables(tables: Sequence[str]) -> list[str]:
     return sorted(clean)
 
 
-# ── F6: Single-owner MAC delegation to S1-3 `pg_mirror.mac` ──────────────────
-def _import_s1_3_mac() -> Any | None:
-    try:
-        from pg_mirror import mac as pg_mac  # type: ignore[import-not-found]
-        return pg_mac
-    except ImportError:
-        return None
-
-
-def _normalize_key_bytes(key: bytes | str) -> bytes:
-    if isinstance(key, bytes):
-        raw = key.strip()
-    elif isinstance(key, str):
-        raw = key.strip().encode("utf-8")
-    else:
-        raise TypeError("HMAC key must be bytes or str")
-    if not raw:
-        raise ValueError("pg_mirror_hmac_key_missing")
-    return raw
-
-
+# ── G10 (§12-11): Single-owner MAC delegation to S1-3 `pg_mirror.mac` (ZERO fallback) ─
 def normalize_hmac_keys(keys: Sequence[bytes | str | None] | None) -> tuple[bytes, ...]:
-    """Normalize key sequence (`bytes` or `str`, stripped) matching S1-3 `mac.load_hmac_keys`."""
+    """Normalize key sequence (`bytes` or `str`, stripped) via S1-3 `pg_mirror.mac`."""
     if keys is None:
-        pg_mac = _import_s1_3_mac()
-        if pg_mac is not None:
-            return tuple(pg_mac.load_hmac_keys())
-        out: list[bytes] = []
-        for var in ("PG_MIRROR_HMAC_KEY", "PG_MIRROR_HMAC_KEY_NEXT"):
-            val = (os.environ.get(var) or "").strip()
-            if val:
-                enc = val.encode("utf-8")
-                if enc not in out:
-                    out.append(enc)
-        return tuple(out)
+        return tuple(pg_mac.load_hmac_keys())
     normalized: list[bytes] = []
     for k in keys:
         if k is None:
@@ -174,19 +145,8 @@ def normalize_hmac_keys(keys: Sequence[bytes | str | None] | None) -> tuple[byte
 
 
 def compute_outbox_payload_mac(key: bytes | str, flush_id: str, parts: Sequence[str]) -> str:
-    """Delegate outbox `payload_mac` computation to S1-3 `pg_mirror.mac.compute_payload_mac` (F6)."""
-    pg_mac = _import_s1_3_mac()
-    if pg_mac is not None:
-        return str(pg_mac.compute_payload_mac(key, flush_id, parts))
-    key_bytes = _normalize_key_bytes(key)
-    _validate_flush_id(flush_id)
-    mac = hmac.new(key_bytes, digestmod=hashlib.sha256)
-    mac.update(f"{PG_MIRROR_SIG_VERSION}\n{flush_id}\n".encode("utf-8"))
-    for part in parts:
-        if not isinstance(part, str):
-            raise TypeError("Outbox payload part must be str")
-        mac.update(part.encode("utf-8"))
-    return f"{PG_MIRROR_SIG_VERSION}={mac.hexdigest()}"
+    """Delegate outbox `payload_mac` computation strictly to S1-3 `pg_mirror.mac` (G10)."""
+    return str(pg_mac.compute_payload_mac(key, flush_id, parts))
 
 
 def verify_outbox_payload_mac(
@@ -195,38 +155,14 @@ def verify_outbox_payload_mac(
     parts: Sequence[str],
     payload_mac: str | None,
 ) -> tuple[bool, str]:
-    """Delegate outbox `payload_mac` verification to S1-3 `pg_mirror.mac.verify_payload_mac` (F6).
-
-    Accepts both `bytes` (from S1-3 `mac.load_hmac_keys()`) and `str` keys, stripping
-    surrounding whitespace identically to S1-3 `mac.py`.
-    """
+    """Delegate outbox `payload_mac` verification strictly to S1-3 `pg_mirror.mac` (G10)."""
     active_keys = normalize_hmac_keys(keys)
-    pg_mac = _import_s1_3_mac()
-    if pg_mac is not None:
-        return pg_mac.verify_payload_mac(
-            flush_id=flush_id,
-            parts=parts,
-            payload_mac=payload_mac or "",
-            keys=active_keys,
-        )
-    if not active_keys:
-        return False, "hmac_key_unconfigured"
-    if not is_valid_flush_id(flush_id):
-        return False, "invalid_flush_id"
-    if not isinstance(payload_mac, str):
-        return False, "mac_mismatch"
-    try:
-        mac_ascii = payload_mac.strip().encode("ascii").decode("ascii")
-    except UnicodeEncodeError:
-        return False, "mac_mismatch"
-    if not _V1_HEX_RE.fullmatch(mac_ascii):
-        return False, "mac_mismatch"
-    provided = mac_ascii.encode("ascii")
-    for key_bytes in active_keys:
-        expected = compute_outbox_payload_mac(key_bytes, flush_id, parts).encode("ascii")
-        if hmac.compare_digest(provided, expected):
-            return True, "ok"
-    return False, "mac_mismatch"
+    return pg_mac.verify_payload_mac(
+        flush_id=flush_id,
+        parts=parts,
+        payload_mac=payload_mac or "",
+        keys=active_keys,
+    )
 
 
 def split_payload_into_parts(payload_text: str, max_part_bytes: int = MAX_PART_BYTES) -> list[str]:
@@ -495,7 +431,7 @@ class InMemoryOutboxStore(OutboxStore):
             e for e in self._headers.values()
             if e.state == "pending" and (kind is None or e.kind == kind)
         ]
-        items.sort(key=lambda e: (e.created_at, e.flush_id))
+        items.sort(key=lambda e: (e.attempts, e.created_at, e.flush_id))
         return [self.get(e.flush_id) for e in items[: max(0, limit)] if self.get(e.flush_id) is not None]
 
     def pending_payload_bytes(self) -> int:
@@ -751,7 +687,7 @@ class OpsD1OutboxStore(OutboxStore):
                        state, attempts, created_at, last_attempt_at, resolved_at
                   FROM pg_mirror_outbox_v1
                  WHERE state = 'pending' AND kind = ?
-                 ORDER BY created_at ASC, flush_id ASC
+                 ORDER BY attempts ASC, created_at ASC, flush_id ASC
                  LIMIT ?
                 """,
                 [kind, safe_limit],
@@ -764,7 +700,7 @@ class OpsD1OutboxStore(OutboxStore):
                        state, attempts, created_at, last_attempt_at, resolved_at
                   FROM pg_mirror_outbox_v1
                  WHERE state = 'pending'
-                 ORDER BY created_at ASC, flush_id ASC
+                 ORDER BY attempts ASC, created_at ASC, flush_id ASC
                  LIMIT ?
                 """,
                 [safe_limit],

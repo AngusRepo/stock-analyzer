@@ -381,6 +381,7 @@ export interface UpdateQueueMsg {
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
     | 'active8_callback_settlement'
+    | 'pg_mirror_parity_continuation'
   premarketStage?: string
   newsStocks?: Array<{
     id: number
@@ -415,6 +416,7 @@ export interface UpdateQueueMsg {
     | 'legacy-strategy-evidence-migration'
     | 'd1-evidence-scrub'
     | 'audit-json-retention'
+  parityMode?: 'daily' | 'weekly' // #788 S1-4 segmented parity continuation mode (SPEC §11-2/§12-2)
   maxAttempts?: number
   maintenanceFailureAttempt?: number // bounded audit chunk retry; same scheduler/run identity
   maintenanceTargets?: string[]

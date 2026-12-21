@@ -574,6 +574,9 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         } catch (e: any) {
           await updateTicket('error', 'scheduler_http',
             redactSchedulerRunText(e?.message ?? 'Unknown error', c.env), redactSchedulerRunText(String(e), c.env))
+          const alertDedupScope = task === 'pg-mirror-parity'
+            ? (c.req.query('mode')?.trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily')
+            : undefined
           await logSchedulerResult(
             c.env.KV,
             task,
@@ -584,6 +587,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
               run_id: runId,
               error: String(e),
               run_date: receiptRunDate(),
+              ...(alertDedupScope ? { alert_dedup_scope: alertDedupScope } : {}),
             },
             c.env as any,
           )
@@ -639,6 +643,9 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       await updateTicket('error', 'scheduler_http',
         redactSchedulerRunText(e?.message ?? 'Unknown error', c.env), redactSchedulerRunText(String(e), c.env))
         .catch((settleError) => console.error(`[admin-trigger] ${task} error settle failed:`, settleError))
+      const alertDedupScope = task === 'pg-mirror-parity'
+        ? (c.req.query('mode')?.trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily')
+        : undefined
       await logSchedulerResult(
         c.env.KV,
         task,
@@ -649,6 +656,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           run_id: syncRunId,
           error: String(e),
           run_date: receiptRunDate(),
+          ...(alertDedupScope ? { alert_dedup_scope: alertDedupScope } : {}),
         },
         c.env as any,
       ).catch((logError) => console.error(`[admin-trigger] ${task} run log write failed:`, logError))

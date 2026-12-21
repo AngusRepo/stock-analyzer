@@ -5118,6 +5118,48 @@ export async function processUpdateBatch(
     return
   }
 
+  if (msg.type === 'pg_mirror_parity_continuation') {
+    const mode = msg.parityMode === 'weekly' ? 'weekly' : 'daily'
+    const runDate = msg.triggerTime
+    const runId = msg.runId || `parity-${mode}-${runDate}`
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
+      console.log(`[Queue] Invalid pg_mirror parity continuation date ${runDate}, skipping.`)
+      return
+    }
+    const startedAt = Date.now()
+    try {
+      const { runPgMirrorParityTask } = await import('./pgMirrorTriggerTasks')
+      const summary = await runPgMirrorParityTask(env, {
+        mode,
+        runDate,
+        runId,
+        cursor: msg.cursorKey || undefined,
+      })
+      const isComplete = /\bstatus=complete\b/.test(summary)
+      await logSchedulerResult(env.KV, 'pg-mirror-parity', {
+        status: isComplete ? 'success' : 'running',
+        summary,
+        duration_ms: Date.now() - startedAt,
+        run_id: runId,
+        run_date: runDate,
+        alert_dedup_scope: mode,
+      }, env)
+    } catch (error: any) {
+      const summary = error?.message ?? String(error)
+      await logSchedulerResult(env.KV, 'pg-mirror-parity', {
+        status: 'error',
+        summary,
+        duration_ms: Date.now() - startedAt,
+        run_id: runId,
+        run_date: runDate,
+        error: String(error),
+        alert_dedup_scope: mode,
+      }, env)
+      throw error
+    }
+    return
+  }
+
   if (msg.type === 'meta_learning_shadow_closure') {
     const triggerTime = msg.triggerTime
     const runId = msg.runId || `meta-learning-shadow-${triggerTime}`

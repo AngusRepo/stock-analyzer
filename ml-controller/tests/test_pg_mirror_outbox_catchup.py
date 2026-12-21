@@ -121,7 +121,7 @@ class FakePgConnection:
               key_json TEXT,
               reason TEXT NOT NULL,
               enqueued_at TEXT NOT NULL,
-              state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+              state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
             );
             CREATE TABLE learning__append_events (
               id INTEGER PRIMARY KEY,
@@ -704,65 +704,69 @@ def test_f5_poison_always_enqueues_reconcile_and_incomplete_parts_grace(store_ki
         pg.close()
 
 
-# ── SA Ruling #3: Cross-invocation monotonic flush_seq replay order guard ─────
-def test_sa_ruling3_older_payload_never_overwrites_newer_applied_flush() -> None:
+# ── G9 (§12-4): Production default path (no flush_seq) reconverges old payload ─
+def test_g9_production_default_path_old_payload_reconverges_pg_to_d1() -> None:
+    """Production default path test (G9 / §12-4):
+    Write new value to D1 & PG -> replay older outbox payload (NO flush_seq, NO injected HWM)
+    -> post-replay table_dirty reconciles from D1 -> PG ends EQUAL to D1!
+    """
     store = InMemoryOutboxStore()
-    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
-    now_str = format_utc_ts(now)
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        old_ts = format_utc_ts(now - timedelta(minutes=5))
+        new_ts = format_utc_ts(now - timedelta(minutes=1))
 
-    # Suppose flush_seq=2 already wrote val='NEW' to PG for key ('mutable_state', '{"k":"k1"}').
-    # Now an older delayed outbox payload with flush_seq=1 (val='OLD') arrives in catch-up.
-    pg_state = {"k1": "NEW"}
-    stale_payload = json.dumps({
-        "flush_id": "f-stale-seq-1",
-        "flush_seq": 1,
-        "keys": [{"table": "mutable_state", "pk": {"k": "k1"}}],
-        "entries": [{"seq": 1, "sql": "UPDATE mutable_state SET val=? WHERE k=?", "params": ["OLD", "k1"]}],
-    })
-    newer_payload = json.dumps({
-        "flush_id": "f-fresh-seq-3",
-        "flush_seq": 3,
-        "keys": [{"table": "mutable_state", "pk": {"k": "k1"}}],
-        "entries": [{"seq": 1, "sql": "UPDATE mutable_state SET val=? WHERE k=?", "params": ["NEWEST", "k1"]}],
-    })
-    enqueue_outbox_entry(
-        store, flush_id="f-stale-seq-1", source="worker", kind="payload",
-        tables=["mutable_state"], entry_count=1, error_class="timeout",
-        created_at=format_utc_ts(now - timedelta(minutes=2)),
-        payload_text=stale_payload, hmac_key=CROSS_LANG_KEY,
-    )
-    enqueue_outbox_entry(
-        store, flush_id="f-fresh-seq-3", source="worker", kind="payload",
-        tables=["mutable_state"], entry_count=1, error_class="timeout",
-        created_at=now_str,
-        payload_text=newer_payload, hmac_key=CROSS_LANG_KEY,
-    )
+        # Both D1 (source of truth) and PG already hold the NEW value 'NEW_V2'.
+        learning_conn.execute(
+            "INSERT INTO mutable_state(k, val, updated_at) VALUES ('k1', 'NEW_V2', ?)",
+            (new_ts,),
+        )
+        learning_conn.commit()
+        pg.conn.execute(
+            "INSERT INTO learning__mutable_state(k, val, updated_at) VALUES ('k1', 'NEW_V2', ?)",
+            (new_ts,),
+        )
+        pg.conn.commit()
 
-    replayed_ids: list[str] = []
+        # Delayed older payload (NO flush_seq field!) attempts to write stale 'OLD_V1' to PG.
+        stale_payload = json.dumps({
+            "flush_id": "f-old-delayed-001",
+            "source": "worker",
+            "entries": [{"seq": 1, "sql": "UPDATE mutable_state SET val=?, updated_at=? WHERE k=?", "params": ["OLD_V1", old_ts, "k1"]}],
+        })
+        enqueue_outbox_entry(
+            store, flush_id="f-old-delayed-001", source="worker", kind="payload",
+            tables=["mutable_state"], entry_count=1, error_class="timeout",
+            created_at=old_ts, payload_text=stale_payload, hmac_key=CROSS_LANG_KEY,
+        )
 
-    def apply_sim(p: dict[str, Any]) -> dict[str, Any]:
-        replayed_ids.append(p["flush_id"])
-        val, k = p["entries"][0]["params"]
-        pg_state[k] = val
-        return {"status": "applied"}
+        def apply_sim(p: dict[str, Any]) -> dict[str, Any]:
+            val, ts, k = p["entries"][0]["params"]
+            pg.conn.execute("UPDATE learning__mutable_state SET val=?, updated_at=? WHERE k=?", (val, ts, k))
+            pg.conn.commit()
+            return {"status": "applied"}
 
-    res = catchup.run(
-        {"trigger_id": "t-order"},
-        outbox_store=store,
-        apply_fn=apply_sim,
-        hmac_keys=[CROSS_LANG_KEY],
-        table_catalog=_table_catalog(),
-        allow_no_pg_conn=True,
-        now_utc=now,
-        applied_seq_by_key={("mutable_state", '{"k":"k1"}'): 2},
-    )
-    assert res["status"] == "ok"
-    assert res["stale_payloads_skipped"] == 1
-    assert res["replayed"] == 1
-    assert replayed_ids == ["f-fresh-seq-3"], "Older flush_seq=1 MUST NOT execute and overwrite newer flush_seq=2!"
-    assert pg_state["k1"] == "NEWEST"
-    assert store.get("f-stale-seq-1").state == "reconciled"
-    assert store.get_parts("f-stale-seq-1") == []
+        res = catchup.run(
+            {"trigger_id": "t-g9-prod-default"},
+            outbox_store=store,
+            apply_fn=apply_sim,
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(),
+            now_utc=now,
+        )
+        assert res["status"] == "ok"
+        assert res["replayed"] == 1
+        assert res["table_dirty_processed"] == 1
+        assert store.get("f-old-delayed-001").state == "applied"
+        # PG MUST equal D1 ('NEW_V2'), NOT the stale value ('OLD_V1')!
+        assert pg.conn.execute("SELECT val FROM learning__mutable_state WHERE k='k1'").fetchone()[0] == "NEW_V2"
+    finally:
+        learning_conn.close()
+        pg.close()
 
 
 # ── F7 (SA ruling #1): Production RemoteLearningD1Reader stops on 1st 7429 ────
@@ -859,11 +863,12 @@ def test_f8_dual_partial_and_horizon_windows_plus_head_of_line_isolation() -> No
             table_catalog=_table_catalog(),
             now_utc=now,
         )
-        assert res["status"] == "ok"
+        assert res["status"] == "degraded"
+        assert res["error_class"] == "needs_weekend_reload"
         assert res["isolated_errors"] == 1
         assert "unindexed_table" in res["weekend_reload_required_tables"]
         assert store.get("f-hol-1-scan").state == "dirty_recorded"
-        assert store.get("f-hol-1-scan").error_class == "explain_scan_rejected"
+        assert store.get("f-hol-1-scan").error_class == "needs_weekend_reload"
         # Entry 2 converged completely despite Entry 1 failing EXPLAIN!
         assert res["table_dirty_processed"] == 1
         assert store.get("f-hol-2-ok").state == "reconciled"
@@ -1024,7 +1029,7 @@ def test_rows_read_breaker_slow_cooldown_and_trading_hours() -> None:
     now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
     pg = FakePgConnection()
     try:
-        # 2x rows_read breaker stops entire run with exit 6
+        # Global per-run rows_read cap stops entire run with exit 6 (B3); single-stmt 2x isolates table (G5).
         store_rr = InMemoryOutboxStore()
         enqueue_outbox_entry(
             store_rr, flush_id="f-rr", source="worker", kind="key_dirty",
@@ -1034,7 +1039,7 @@ def test_rows_read_breaker_slow_cooldown_and_trading_hours() -> None:
         r_rr = catchup.run(
             {}, outbox_store=store_rr, apply_fn=lambda _: {"status": "applied"},
             hmac_keys=[CROSS_LANG_KEY], pg_conn=pg, learning_reader=_StubReader("2x_rows_read"),
-            table_catalog=_table_catalog(), now_utc=now,
+            table_catalog=_table_catalog(), now_utc=now, max_rows_read_per_run=500,
         )
         assert r_rr["status"] == "stopped" and r_rr["exit_code"] == 6
 
@@ -1145,3 +1150,454 @@ def test_split_payload_and_capacity_guard() -> None:
         max_global_pending_bytes=150,
     )
     assert e1.kind == "payload" and e2.kind == "table_dirty"
+
+
+# ── G1 (§11-1) & G11 (§12-10): Strict meta parse, GuardedD1Reader result, 200 body safety
+def test_g1_and_g11_strict_meta_and_200_body_overloaded_not_7429() -> None:
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def json(self) -> Any:
+            return self._body
+
+    # G11 (probe P7): HTTP 200 success=true with row text containing "overloaded" / "sqlite_busy" / "rate limit"
+    # MUST return normally, NEVER raise D1OverloadStopError!
+    def post_row_with_overloaded(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float) -> _Resp:
+        return _Resp(200, {
+            "success": True,
+            "result": [{
+                "results": [{"id": 1, "note": "upstream overloaded, retry later; sqlite_busy; rate limit 7429"}],
+                "meta": {"rows_read": 3},
+            }],
+        })
+
+    r_parity = d1_reader.RemoteLearningD1Reader(
+        account_id="a", api_token="t", database_id="d",
+        http_post=post_row_with_overloaded, mode="parity",
+    )
+    assert r_parity.strict_meta is True
+    qres = r_parity.query("SELECT id, note FROM t", [])
+    assert qres.rows_read == 3
+    assert "overloaded" in qres.rows[0]["note"]
+
+    # G1: strict_meta=True raises rows_read_unavailable on missing meta, empty result, string/negative/bool rows_read
+    bad_envelopes = [
+        {"success": True, "result": []},
+        {"success": True, "result": [{"results": [{"id": 1}]}]},
+        {"success": True, "result": [{"results": [{"id": 1}], "meta": {}}]},
+        {"success": True, "result": [{"results": [{"id": 1}], "meta": {"rows_read": "5"}}]},
+        {"success": True, "result": [{"results": [{"id": 1}], "meta": {"rows_read": -1}}]},
+        {"success": True, "result": [{"results": [{"id": 1}], "meta": {"rows_read": True}}]},
+    ]
+    for env_body in bad_envelopes:
+        strict_r = d1_reader.RemoteLearningD1Reader(
+            account_id="a", api_token="t", database_id="d",
+            http_post=lambda *args, _b=env_body, **kw: _Resp(200, _b),
+            strict_meta=True,
+        )
+        with pytest.raises(d1_reader.CatchupError) as exc_info:
+            strict_r.query("SELECT 1", [])
+        assert exc_info.value.error_class == "rows_read_unavailable"
+
+    # Non-strict (catch-up default) falls back to len(rows)
+    lenient_r = d1_reader.RemoteLearningD1Reader(
+        account_id="a", api_token="t", database_id="d",
+        http_post=lambda *args, **kw: _Resp(200, {"success": True, "result": [{"results": [{"id": 1}, {"id": 2}]}]}),
+        mode="catchup",
+    )
+    assert lenient_r.strict_meta is False
+    assert lenient_r.query("SELECT 1", []).rows_read == 2
+
+    # G1: GuardedD1Reader.query_guarded_result returns full D1QueryResult (rows + rows_read + explain_plan)
+    learning_conn = _create_learning_sqlite()
+    try:
+        learning_conn.execute("INSERT INTO small_full VALUES (1, 'ok')")
+        learning_conn.commit()
+        guarded = d1_reader.GuardedD1Reader(reader=d1_reader.SqliteLearningD1Reader(learning_conn))
+        full_res = guarded.query_guarded_result(
+            'SELECT id, label FROM "small_full" WHERE id = ?',
+            [1],
+            table_name="small_full",
+            estimated_rows_read=5,
+            allow_small_table_scan=False,
+        )
+        assert isinstance(full_res, d1_reader.D1QueryResult)
+        assert full_res.rows == [{"id": 1, "label": "ok"}]
+        assert full_res.rows_read >= 1
+        assert len(full_res.explain_plan) >= 1
+        assert guarded.remaining_rows_read_budget() == d1_reader.DEFAULT_MAX_ROWS_READ_PER_RUN - full_res.rows_read
+    finally:
+        learning_conn.close()
+
+
+# ── G3 (§11-5 / §12-1): Out-of-window markers & weekly diff range -> needs_weekend_reload
+def test_g3_out_of_window_marker_and_weekly_diff_range_escalate_to_weekend_reload() -> None:
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        # Table `dated_full` with 35-day window (probes P2 & P2b)
+        cat = dict(_table_catalog())
+        cat["dated_full"] = catchup.TableCatchupMeta(
+            table="dated_full",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id", "trade_date", "score"),
+            keyrange_mode="date_lookback",
+            keyrange_column="trade_date",
+            keyrange_window_days=35,
+        )
+        learning_conn.executemany(
+            "INSERT INTO dated_full VALUES (?, ?, ?)",
+            [(1, "2026-11-12", 0.5), (2, "2026-12-19", 0.9)],  # d-38 and d-1
+        )
+        pg.conn.execute("INSERT INTO learning__dated_full VALUES (2, '2026-12-19', 0.9)")
+        learning_conn.commit()
+        pg.conn.commit()
+
+        # Probe P2: 40-day-old marker vs 35-day window -> MUST return needs_weekend_reload (NOT reconciled!)
+        enqueue_outbox_entry(
+            store, flush_id="f-p2-40d", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(days=40)),
+        )
+        # Probe P2b: 36-day-old KV lost marker vs 35-day window -> MUST return needs_weekend_reload!
+        enqueue_outbox_entry(
+            store, flush_id="f-p2b-36d", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(days=36)),
+        )
+        # Weekly parity reconcile_queue_v1 row with out-of-window diff_min_date (even though enqueued_at=now!)
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('dated_full', ?, 'weekly_parity_diff', ?, 'pending')",
+            (json.dumps({"diff_min_date": "2026-11-01", "diff_max_date": "2026-11-10"}), format_utc_ts(now)),
+        )
+        pg.conn.commit()
+
+        res = catchup.run(
+            {"trigger_id": "t-g3"},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+        )
+        assert res["status"] == "degraded"
+        assert res["error_class"] == "needs_weekend_reload"
+        assert "dated_full" in res["weekend_reload_required_tables"]
+        assert store.get("f-p2-40d").state == "dirty_recorded"
+        assert store.get("f-p2-40d").error_class == "needs_weekend_reload"
+        assert store.get("f-p2b-36d").state == "dirty_recorded"
+        assert pg.conn.execute("SELECT state FROM sv_mirror__reconcile_queue_v1").fetchone()[0] == "needs_weekend_reload"
+        # PG was untouched (d-38 was NOT falsely marked reconciled)
+        assert [r[0] for r in pg.conn.execute("SELECT id FROM learning__dated_full").fetchall()] == [2]
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── G4 (§11-4): Dockerfile image-layout simulation & specific error_class ─────
+def test_g4_dockerfile_image_layout_and_specific_catalog_error_classes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    # 1. Verify CatalogUnavailableError surfaces specific reason as error_class
+    with pytest.raises(catchup.CatalogUnavailableError) as exc_info:
+        catchup.load_table_catalog(
+            catchup_class_path=REPO_ROOT / "ml-controller" / "pg_mirror" / "catchup_class.json",
+            learning_schema_path=LEARNING_SCHEMA_SQL,
+            keyrange_overrides_path=tmp_path / "does_not_exist.json",
+            require_overrides=True,
+        )
+    assert exc_info.value.error_class == "catchup_keyrange_overrides_missing"
+
+    # 2. Verify `_default_catalog_paths()` no longer searches `_HERE.parent/catchup_keyrange_overrides.json`
+    fake_app = tmp_path / "app"
+    (fake_app / "pg_mirror").mkdir(parents=True)
+    (fake_app / "worker" / "domain-schemas").mkdir(parents=True)
+    (fake_app / "scripts" / "cloudsql").mkdir(parents=True)
+
+    # Mirror EXACT Dockerfile COPY layout
+    shutil.copy2(REPO_ROOT / "ml-controller" / "pg_mirror" / "catchup_class.json", fake_app / "pg_mirror" / "catchup_class.json")
+    shutil.copy2(LEARNING_SCHEMA_SQL, fake_app / "worker" / "domain-schemas" / "learning.sql")
+    overrides_src = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+    if overrides_src.is_file():
+        shutil.copy2(overrides_src, fake_app / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json")
+    else:
+        (fake_app / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json").write_text(
+            json.dumps({"tables": {"strategy_decision_log": {"window_mode": "date_lookback", "window_column": "date", "window_days": 45}}}),
+            encoding="utf-8",
+        )
+
+    # Put a decoy duplicate under pg_mirror/ and remove scripts/cloudsql copy -> MUST NOT use decoy!
+    decoy = fake_app / "pg_mirror" / "catchup_keyrange_overrides.json"
+    decoy.write_text('{"tables": {}}', encoding="utf-8")
+    monkeypatch.setattr(catchup, "_HERE", fake_app / "pg_mirror" / "catchup.py")
+    monkeypatch.delenv("PG_MIRROR_CATCHUP_CLASS_PATH", raising=False)
+    monkeypatch.delenv("PG_MIRROR_LEARNING_SCHEMA_PATH", raising=False)
+    monkeypatch.delenv("PG_MIRROR_KEYRANGE_OVERRIDES_PATH", raising=False)
+
+    c_p, s_p, o_p = catchup._default_catalog_paths()
+    assert c_p == fake_app / "pg_mirror" / "catchup_class.json"
+    assert s_p == fake_app / "worker" / "domain-schemas" / "learning.sql"
+    assert o_p == fake_app / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+    cat = catchup.load_table_catalog(require_overrides=True)
+    assert len(cat) >= 140
+    assert cat["strategy_decision_log"].keyrange_window_days == 45
+
+
+# ── G5 (§12-7): Paginated full table without keyrange + single-table isolation ─
+def test_g5_paginated_full_table_500_rows_converges_and_over_threshold_isolates() -> None:
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+
+        # Probe P4: 500-row full table without keyrange MUST reconcile cleanly (NOT trip 200-row breaker!)
+        learning_conn.executemany(
+            "INSERT INTO small_full(id, label) VALUES (?, ?)",
+            [(i, f"row_{i}") for i in range(1, 501)],
+        )
+        learning_conn.execute("INSERT INTO dated_full VALUES (10, '2026-12-19', 0.8)")
+        learning_conn.commit()
+
+        enqueue_outbox_entry(
+            store, flush_id="f-p4-500", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        r1 = catchup.run(
+            {"trigger_id": "t-g5-500"},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(), now_utc=now,
+        )
+        assert r1["status"] == "ok"
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__small_full").fetchone()[0] == 500
+
+        # Now lower `small_table_threshold=300` so 500-row `small_full` exceeds threshold:
+        # MUST isolate ONLY `small_full` as needs_weekend_reload and STILL reconcile `dated_full` after it!
+        enqueue_outbox_entry(
+            store, flush_id="f-p4-big", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(seconds=10)),
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-p4-next", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        r2 = catchup.run(
+            {"trigger_id": "t-g5-isolate"},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(), now_utc=now,
+            small_table_page_size=200, small_table_threshold=300,
+        )
+        assert r2["status"] == "degraded"
+        assert "small_full" in r2["weekend_reload_required_tables"]
+        assert store.get("f-p4-big").state == "dirty_recorded"
+        assert store.get("f-p4-next").state == "reconciled"
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__dated_full WHERE id=10").fetchone()[0] == 1
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── G6 (§12-9): Probe P3 delete race — concurrent dual-write NEVER deleted ────
+def test_g6_delete_race_concurrent_dual_write_never_deleted() -> None:
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+
+        # Start with id=1101 in both D1 & PG, plus id=9999 truly deleted in D1 (should still be deleted!)
+        learning_conn.execute("INSERT INTO dated_full VALUES (1101, '2026-12-19', 0.5)")
+        learning_conn.commit()
+        pg.conn.executemany(
+            "INSERT INTO learning__dated_full VALUES (?, ?, ?)",
+            [(1101, "2026-12-19", 0.5), (9999, "2026-12-19", 0.1)],
+        )
+        pg.conn.commit()
+
+        base_reader = d1_reader.SqliteLearningD1Reader(learning_conn)
+        race_injected = False
+
+        class _RacingReader:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return base_reader.explain(sql, params)
+
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                nonlocal race_injected
+                res = base_reader.query(sql, params)
+                # Probe P3: right after D1 range read finishes, simulate concurrent dual-write of id=2454 (D1 -> PG)!
+                if not race_injected and '"dated_full"' in sql and "ORDER BY" in sql:
+                    race_injected = True
+                    learning_conn.execute("INSERT INTO dated_full VALUES (2454, '2026-12-19', 0.99)")
+                    learning_conn.commit()
+                    pg.conn.execute("INSERT INTO learning__dated_full VALUES (2454, '2026-12-19', 0.99)")
+                    pg.conn.commit()
+                return res
+
+        enqueue_outbox_entry(
+            store, flush_id="f-p3-race", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        res = catchup.run(
+            {"trigger_id": "t-g6"},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=_RacingReader(), table_catalog=_table_catalog(), now_utc=now,
+        )
+        assert res["status"] == "ok"
+        assert race_injected is True
+        pg_ids = sorted(r[0] for r in pg.conn.execute("SELECT id FROM learning__dated_full").fetchall())
+        # 2454 (concurrent dual-write) MUST survive; 9999 (truly deleted in D1) MUST be deleted!
+        assert pg_ids == [1101, 2454], f"G6 race failure: expected [1101, 2454], got {pg_ids}"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── G7 & G8 (§12-5 / §12-8): Probe P5/P6 — 100 cohort queue no starvation, backoff + 5-attempt escalation
+def test_g7_and_g8_reconcile_queue_100_cohort_no_starvation_and_backoff_escalation() -> None:
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        cat = dict(_table_catalog())
+        cat["cohort_t"] = catchup.TableCatchupMeta(
+            table="cohort_t",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id",),
+            keyrange_mode="cohort_keyrange",
+            keyrange_column="cohort_id",
+        )
+        learning_conn.execute("INSERT INTO dated_full VALUES (77, '2026-12-19', 0.77)")
+        learning_conn.commit()
+
+        # Probe P6: 100 cohort_t rows ahead of 1 dated_full row in reconcile_queue_v1
+        for _ in range(100):
+            pg.conn.execute(
+                "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) "
+                "VALUES ('cohort_t', NULL, 'cohort_diff', ?, 'pending')",
+                (now_str,),
+            )
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('dated_full', NULL, 'diff', ?, 'pending')",
+            (now_str,),
+        )
+        pg.conn.commit()
+
+        # Pass 1 moves all 100 cohort_t rows to `needs_weekend_reload` and surfaces `status=degraded` (Probe P5)!
+        r1 = catchup.run(
+            {"trigger_id": "t-p6-1", "max_batch": 100},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now,
+        )
+        assert r1["status"] == "degraded"
+        assert r1["error_class"] == "needs_weekend_reload"
+        assert "cohort_t" in r1["weekend_reload_required_tables"]
+        assert pg.conn.execute("SELECT COUNT(*) FROM sv_mirror__reconcile_queue_v1 WHERE state='needs_weekend_reload'").fetchone()[0] == 100
+
+        # Pass 2 processes `dated_full` cleanly (zero starvation!)
+        r2 = catchup.run(
+            {"trigger_id": "t-p6-2", "max_batch": 100},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now + timedelta(seconds=10),
+        )
+        assert r2["status"] == "ok"
+        assert r2["reconcile_queue_processed"] == 1
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__dated_full WHERE id=77").fetchone()[0] == 1
+
+        # G7 outbox transient backoff & 5-attempt escalation:
+        # Inject transient PG error on `small_full` for 5 attempts -> backs off, lets fresh entry run, escalates at attempt 5!
+        learning_conn.execute("INSERT INTO small_full VALUES (1, 'ok')")
+        learning_conn.commit()
+        enqueue_outbox_entry(
+            store, flush_id="f-transient-fail", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        pg.fail_on_substring = '"small_full"'
+        t_cur = now
+        for attempt in range(1, 6):
+            res_t = catchup.run(
+                {"trigger_id": f"t-backoff-{attempt}"},
+                outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+                hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+                learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                table_catalog=cat, now_utc=t_cur,
+            )
+            assert res_t["status"] == "degraded"
+            ent = store.get("f-transient-fail")
+            assert ent.attempts == attempt
+            if attempt < 5:
+                assert ent.state == "pending"
+                # Immediate re-run during backoff window MUST skip this entry!
+                res_skip = catchup.run(
+                    {"trigger_id": f"t-skip-{attempt}"},
+                    outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+                    hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat, now_utc=t_cur + timedelta(seconds=5),
+                )
+                assert store.get("f-transient-fail").attempts == attempt
+                assert res_skip["status"] == "ok"
+            else:
+                assert ent.state == "dirty_recorded"
+                assert ent.error_class == "needs_weekend_reload"
+                assert "small_full" in res_t["weekend_reload_required_tables"]
+            t_cur = t_cur + timedelta(seconds=1000)
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── G10 (§12-11) & Advisory Lock ──────────────────────────────────────────────
+def test_g10_no_duplicate_hmac_fallback_and_advisory_lock_guard() -> None:
+    # G10: outbox.py MUST NOT retain duplicate HMAC fallback helpers
+    assert not hasattr(outbox, "_import_s1_3_mac")
+    assert not hasattr(outbox, "_normalize_key_bytes")
+    assert hasattr(outbox, "pg_mac")
+
+    # Advisory lock: skipped_locked when busy, acquires & releases cleanly when free
+    store = InMemoryOutboxStore()
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    released: list[int] = []
+    r_busy = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        advisory_lock_acquire=lambda _k: False,
+        advisory_lock_release=released.append,
+    )
+    assert r_busy["status"] == "skipped_locked"
+    assert released == []
+
+    r_ok = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        advisory_lock_acquire=lambda _k: True,
+        advisory_lock_release=released.append,
+    )
+    assert r_ok["status"] == "ok"
+    assert released == [catchup.CATCHUP_ADVISORY_LOCK_KEY]

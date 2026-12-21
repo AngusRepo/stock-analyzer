@@ -1,22 +1,33 @@
 """Shared production D1 reader & hard-gate guard for Cloud SQL Stage 1 pg_mirror.
 
-Single owner: Card #788 (S1-4, SA 12/21 ruling #1). Shared by S1-4 (`catchup.py`)
-and S1-5 (`parity.py`).
+Single owner: Card #788 (S1-4, SA 12/21 ruling #1 & SPEC §11-1). Shared by S1-4
+(`catchup.py`) and S1-5 (`parity.py`).
 
-Hard-gate guarantees (SPEC §4.2, §4.3; CR r1 F7):
+Hard-gate guarantees (SPEC §4.2, §4.3, §11-1, §12-10; CR r1 F7, CR r2 G1/G11):
   1. Zero-retry single-attempt HTTP POST to Cloudflare D1 `/query` endpoint:
      NEVER routes through `services.d1_client._post` (which retries 429/overload
-     up to 8 times / ~154s). Any HTTP 429/502/503/504 or D1 code 7429/7500/overload
+     up to 8 times / ~154s). Any HTTP 429/502/503/504 or D1 error code 7429/7500
      raises `D1OverloadStopError` immediately after 1 request.
-  2. `rows_read` always reads authoritative `meta.rows_read` from the D1 response
-     (falling back to `len(rows)` only when `meta.rows_read` is absent).
-  3. Mandatory `EXPLAIN QUERY PLAN` gate before every D1 read; rejects any plan
+  2. Strict overload detection (§12-10 / G11): ONLY inspects HTTP status codes
+     and D1 `errors` payloads when `success=false` (never scans row data on HTTP
+     200 `success=true` responses, so rows containing `"overloaded"` never trigger
+     false-positive 7429 aborts).
+  3. Strict `meta.rows_read` parse mode (§11-1 / G1): `strict_meta=True` (or
+     `mode="parity"`) fails closed with `CatchupError(error_class="rows_read_unavailable")`
+     if `result[0]` is missing, `meta` is missing, or `meta.rows_read` is not a
+     non-negative integer. Catch-up mode (`strict_meta=False`) falls back to
+     `len(rows)` when `meta.rows_read` is absent.
+  4. Mandatory `EXPLAIN QUERY PLAN` gate before every D1 read; rejects any plan
      containing a table `SCAN` (unless `allow_small_table_scan=True`) with
      `ExplainGateError` (exit_code=4).
-  4. Single-statement `rows_read > 2x estimate` and per-run `rows_read > 200,000`
-     circuit breakers (`RowsReadCircuitBreakerError`, exit_code=6).
-  5. Slow query cooldown: single-statement duration >= 5.0s sleeps 60.0s.
-  6. S-F logging discipline: never logs SQL text, bound parameters, tokens, or
+  5. Single-statement `rows_read > 2x estimate` (`breaker_scope="single_stmt"`)
+     and per-run `rows_read > 200,000` (`breaker_scope="run_cap"`) circuit
+     breakers (`RowsReadCircuitBreakerError`, exit_code=6).
+  6. `GuardedD1Reader.query_guarded_result(...)` returns full `D1QueryResult`
+     (`rows`, `rows_read`, `duration_sec`, `explain_plan`) so S1-5 parity reuses
+     the exact same guard without duplicating logic.
+  7. Slow query cooldown: single-statement duration >= 5.0s sleeps 60.0s.
+  8. S-F logging discipline: never logs SQL text, bound parameters, tokens, or
      raw D1 error payloads.
 """
 from __future__ import annotations
@@ -25,7 +36,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 logger = logging.getLogger("pg_mirror.d1_reader")
@@ -41,6 +52,7 @@ DEFAULT_SLOW_QUERY_COOLDOWN_SEC = 60.0
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _OVERLOAD_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_OVERLOAD_D1_ERROR_CODES = frozenset({7429, 7500})
 _OVERLOAD_TOKENS = (
     "7429",
     "d1 db is overloaded",
@@ -76,6 +88,16 @@ class RowsReadCircuitBreakerError(CatchupError):
     exit_code = EXIT_ROWS_READ_BREAKER
     error_class = "rows_read_breaker"
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_class: str | None = None,
+        breaker_scope: str = "run_cap",
+    ) -> None:
+        super().__init__(message, error_class=error_class)
+        self.breaker_scope = breaker_scope
+
 
 class D1OverloadStopError(CatchupError):
     exit_code = EXIT_OVERLOAD_7429
@@ -93,6 +115,29 @@ def is_overload_7429_error(exc: BaseException | str) -> bool:
     return any(tok in text for tok in _OVERLOAD_TOKENS)
 
 
+def _errors_payload_is_overload(errors: Any) -> bool:
+    """Inspect ONLY D1 `errors` field (codes 7429/7500 or overload messages, §12-10)."""
+    if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes)):
+        for item in errors:
+            if isinstance(item, Mapping):
+                code = item.get("code")
+                if isinstance(code, int) and not isinstance(code, bool) and code in _OVERLOAD_D1_ERROR_CODES:
+                    return True
+                msg = item.get("message")
+                if isinstance(msg, str) and is_overload_7429_error(msg):
+                    return True
+            elif isinstance(item, str) and is_overload_7429_error(item):
+                return True
+        return False
+    if isinstance(errors, str):
+        return is_overload_7429_error(errors)
+    return False
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def explain_plan_has_scan(plan_rows: Sequence[Mapping[str, Any]]) -> bool:
     """Detect table SCAN in SQLite EXPLAIN QUERY PLAN output (SPEC §4.2 / B2)."""
     for row in plan_rows:
@@ -107,6 +152,7 @@ class D1QueryResult:
     rows: list[dict[str, Any]]
     rows_read: int
     duration_sec: float = 0.0
+    explain_plan: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LearningD1ReaderProtocol(Protocol):
@@ -145,10 +191,13 @@ class SqliteLearningD1Reader:
 
 
 class RemoteLearningD1Reader:
-    """Zero-retry production Cloudflare D1 `/query` reader (CR r1 F7, SA ruling #1).
+    """Zero-retry production Cloudflare D1 `/query` reader (SPEC §11-1, §12-10; CR G1/G11).
 
     Sends at most 1 HTTP POST per call (NEVER retries 429/7429/overload).
-    Reads exact `meta.rows_read` from the Cloudflare D1 JSON envelope.
+    Reads exact `meta.rows_read` from the Cloudflare D1 JSON envelope:
+      - `strict_meta=True` or `mode="parity"`: missing `result[0]` / `meta.rows_read`
+        or non-(non-negative int) raises `CatchupError(error_class="rows_read_unavailable")`.
+      - `strict_meta=False` / `mode="catchup"` (default): falls back to `len(rows)`.
     """
 
     def __init__(
@@ -160,13 +209,27 @@ class RemoteLearningD1Reader:
         timeout: float = 30.0,
         env: Mapping[str, str] | None = None,
         http_post: Callable[..., Any] | None = None,
+        strict_meta: bool = False,
+        mode: str | None = None,
     ) -> None:
+        if mode is not None and mode not in ("catchup", "parity"):
+            raise ValueError(f"unsupported_d1_reader_mode:{mode}")
         self._database_id = database_id
         self._account_id = account_id
         self._api_token = api_token
         self._timeout = float(timeout)
         self._env = env
         self._http_post = http_post
+        self._mode = mode or ("parity" if strict_meta else "catchup")
+        self._strict_meta = bool(strict_meta or self._mode == "parity")
+
+    @property
+    def strict_meta(self) -> bool:
+        return self._strict_meta
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     def _source_env(self) -> Mapping[str, str]:
         return os.environ if self._env is None else self._env
@@ -215,10 +278,13 @@ class RemoteLearningD1Reader:
         elapsed = time.monotonic() - t0
 
         status_code = int(getattr(resp, "status_code", 0) or 0)
-        raw_text = str(getattr(resp, "text", "") or "")
-        if status_code in _OVERLOAD_HTTP_STATUSES or is_overload_7429_error(raw_text):
+        # G11 (§12-10): ONLY check HTTP status and non-200 error bodies; NEVER scan row data on HTTP 200!
+        if status_code in _OVERLOAD_HTTP_STATUSES:
             raise D1OverloadStopError(f"d1_overload_http_{status_code}")
         if status_code != 200:
+            raw_text = str(getattr(resp, "text", "") or "")
+            if is_overload_7429_error(raw_text):
+                raise D1OverloadStopError(f"d1_overload_http_{status_code}")
             raise CatchupError(f"d1_http_{status_code}", error_class=f"d1_http_{status_code}")
 
         try:
@@ -226,35 +292,56 @@ class RemoteLearningD1Reader:
         except Exception:
             raise CatchupError("d1_invalid_json", error_class="d1_invalid_json") from None
 
-        if not isinstance(data, dict) or not data.get("success"):
-            err_text = str(data.get("errors") if isinstance(data, dict) else "")
-            if is_overload_7429_error(err_text):
+        if not isinstance(data, dict) or data.get("success") is not True:
+            errors_payload = data.get("errors") if isinstance(data, dict) else None
+            if _errors_payload_is_overload(errors_payload):
                 raise D1OverloadStopError("d1_overload_7429")
             raise CatchupError("d1_query_unsuccessful", error_class="d1_query_unsuccessful")
+
+        results = data.get("result")
+        if isinstance(results, list) and results and isinstance(results[0], Mapping):
+            first = results[0]
+            if first.get("success") is False:
+                if _errors_payload_is_overload(first.get("errors") or data.get("errors")):
+                    raise D1OverloadStopError("d1_overload_7429")
+                raise CatchupError("d1_query_unsuccessful", error_class="d1_query_unsuccessful")
 
         return data, elapsed
 
     def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
         data, _ = self._single_post(f"EXPLAIN QUERY PLAN {sql}", params)
         results = data.get("result") or []
-        return list((results[0].get("results") or [])) if results else []
+        if not isinstance(results, list) or not results or not isinstance(results[0], Mapping):
+            return []
+        return list(results[0].get("results") or [])
 
     def query(self, sql: str, params: Sequence[Any]) -> D1QueryResult:
         data, elapsed = self._single_post(sql, params)
-        results = data.get("result") or []
-        if not results:
+        results = data.get("result")
+        if not isinstance(results, list) or not results or not isinstance(results[0], Mapping):
+            if self._strict_meta:
+                raise CatchupError("rows_read_unavailable", error_class="rows_read_unavailable")
             return D1QueryResult(rows=[], rows_read=0, duration_sec=elapsed)
         first = results[0]
-        rows = list(first.get("results") or [])
-        meta = first.get("meta") or {}
-        raw_rr = meta.get("rows_read")
-        rows_read = int(raw_rr) if raw_rr is not None else len(rows)
+        raw_rows = first.get("results")
+        rows = list(raw_rows) if isinstance(raw_rows, list) else []
+        meta = first.get("meta")
+        if self._strict_meta:
+            if not isinstance(meta, Mapping) or "rows_read" not in meta:
+                raise CatchupError("rows_read_unavailable", error_class="rows_read_unavailable")
+            raw_rr = meta.get("rows_read")
+            if not _is_non_negative_int(raw_rr):
+                raise CatchupError("rows_read_unavailable", error_class="rows_read_unavailable")
+            rows_read = int(raw_rr)
+        else:
+            raw_rr = meta.get("rows_read") if isinstance(meta, Mapping) else None
+            rows_read = int(raw_rr) if _is_non_negative_int(raw_rr) else len(rows)
         return D1QueryResult(rows=rows, rows_read=rows_read, duration_sec=elapsed)
 
 
 @dataclass
 class GuardedD1Reader:
-    """Enforces SPEC §4.2 hard gates on every learning D1 read."""
+    """Enforces SPEC §4.2 & §11-1 hard gates on every learning D1 read (shared by S1-4 & S1-5)."""
 
     reader: LearningD1ReaderProtocol
     max_rows_read_per_run: int = DEFAULT_MAX_ROWS_READ_PER_RUN
@@ -265,7 +352,10 @@ class GuardedD1Reader:
     explain_checks: int = 0
     cooldown_count: int = 0
 
-    def query_guarded(
+    def remaining_rows_read_budget(self) -> int:
+        return max(0, int(self.max_rows_read_per_run) - int(self.total_rows_read))
+
+    def query_guarded_result(
         self,
         sql: str,
         params: Sequence[Any],
@@ -273,13 +363,16 @@ class GuardedD1Reader:
         table_name: str,
         estimated_rows_read: int,
         allow_small_table_scan: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> D1QueryResult:
+        """Execute EXPLAIN-gated, budget-checked D1 read returning full `D1QueryResult` (G1 / §11-1)."""
         safe_table = _safe_ident(table_name)
         # 1. EXPLAIN gate before any query execution (SPEC §4.2 / B2).
         try:
             plan = self.reader.explain(sql, params)
         except D1OverloadStopError:
             logger.warning("[pg_mirror.d1_reader] d1_overload_7429_stop stage=explain table=%s", safe_table)
+            raise
+        except CatchupError:
             raise
         except Exception as exc:
             if is_overload_7429_error(exc):
@@ -297,25 +390,15 @@ class GuardedD1Reader:
         except D1OverloadStopError:
             logger.warning("[pg_mirror.d1_reader] d1_overload_7429_stop stage=query table=%s", safe_table)
             raise
+        except CatchupError:
+            raise
         except Exception as exc:
             if is_overload_7429_error(exc):
                 logger.warning("[pg_mirror.d1_reader] d1_overload_7429_stop stage=query table=%s", safe_table)
                 raise D1OverloadStopError("d1_overload_7429_during_query") from None
             raise
 
-        # 3. Single-statement rows_read > 2x estimate circuit breaker.
-        if estimated_rows_read > 0 and res.rows_read > estimated_rows_read * 2:
-            logger.error(
-                "[pg_mirror.d1_reader] rows_read_single_stmt_breaker table=%s rows_read=%d estimate=%d",
-                safe_table,
-                res.rows_read,
-                estimated_rows_read,
-            )
-            raise RowsReadCircuitBreakerError(
-                f"rows_read_exceeded_2x_estimate table={safe_table} rows_read={res.rows_read} estimate={estimated_rows_read}"
-            )
-
-        # 4. Per-run total rows_read cap (default 200,000).
+        # 3. Per-run total rows_read cap (default 200,000; checked BEFORE single-stmt so global cap always stops run).
         self.total_rows_read += max(0, int(res.rows_read))
         if self.total_rows_read > self.max_rows_read_per_run:
             logger.error(
@@ -325,7 +408,21 @@ class GuardedD1Reader:
                 self.max_rows_read_per_run,
             )
             raise RowsReadCircuitBreakerError(
-                f"rows_read_run_cap_exceeded total={self.total_rows_read} cap={self.max_rows_read_per_run}"
+                f"rows_read_run_cap_exceeded total={self.total_rows_read} cap={self.max_rows_read_per_run}",
+                breaker_scope="run_cap",
+            )
+
+        # 4. Single-statement rows_read > 2x estimate circuit breaker (table-isolated in catch-up, G5).
+        if estimated_rows_read > 0 and res.rows_read > estimated_rows_read * 2:
+            logger.error(
+                "[pg_mirror.d1_reader] rows_read_single_stmt_breaker table=%s rows_read=%d estimate=%d",
+                safe_table,
+                res.rows_read,
+                estimated_rows_read,
+            )
+            raise RowsReadCircuitBreakerError(
+                f"rows_read_exceeded_2x_estimate table={safe_table} rows_read={res.rows_read} estimate={estimated_rows_read}",
+                breaker_scope="single_stmt",
             )
 
         # 5. Slow query cooldown (>= 5s -> sleep 60s).
@@ -339,4 +436,27 @@ class GuardedD1Reader:
             )
             self.sleep_fn(self.slow_query_cooldown_sec)
 
-        return res.rows
+        return D1QueryResult(
+            rows=res.rows,
+            rows_read=res.rows_read,
+            duration_sec=res.duration_sec,
+            explain_plan=list(plan),
+        )
+
+    def query_guarded(
+        self,
+        sql: str,
+        params: Sequence[Any],
+        *,
+        table_name: str,
+        estimated_rows_read: int,
+        allow_small_table_scan: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Back-compatible wrapper returning rows list from `query_guarded_result`."""
+        return self.query_guarded_result(
+            sql,
+            params,
+            table_name=table_name,
+            estimated_rows_read=estimated_rows_read,
+            allow_small_table_scan=allow_small_table_scan,
+        ).rows

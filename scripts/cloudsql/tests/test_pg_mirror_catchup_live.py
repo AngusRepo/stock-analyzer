@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS sv_mirror.reconcile_queue_v1 (
   key_json TEXT,
   reason TEXT NOT NULL,
   enqueued_at TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
 );
 CREATE TABLE IF NOT EXISTS sv_mirror.parity_runs_v1 (
   run_id TEXT NOT NULL,
@@ -291,7 +291,7 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                 self.assertEqual(res["poisoned"], 1)
                 self.assertEqual(res["reconciled"], 1)
                 self.assertEqual(res["reconcile_queue_processed"], 1)
-                self.assertEqual(res["table_dirty_processed"], 2)  # live-table-dirty + F5 poison reconcile of small_full
+                self.assertEqual(res["table_dirty_processed"], 3)  # live-table-dirty + F5 poison reconcile + G9 post-replay reconcile
                 self.assertEqual(res["quarantined_unknown_tables"], 2)  # outbox + queue
                 self.assertEqual(store.get("live-unknown-tbl").state, "quarantined_unknown_table")
 
@@ -325,6 +325,82 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
 
     def test_e2e_in_memory_outbox_against_live_pg16(self) -> None:
         self._run_e2e_for_store("in_memory")
+
+    def test_live_pg16_advisory_lock_and_needs_weekend_reload(self) -> None:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        store = InMemoryOutboxStore()
+        learning_conn = sqlite3.connect(":memory:")
+        learning_conn.execute("CREATE TABLE dated_full (id INTEGER PRIMARY KEY, trade_date TEXT NOT NULL, score REAL NOT NULL)")
+        learning_conn.execute("CREATE INDEX idx_df_td ON dated_full(trade_date)")
+        learning_conn.commit()
+        cat = {
+            "cohort_live": catchup.TableCatchupMeta(
+                table="cohort_live", catchup_class="full", pk_columns=("id",), all_columns=("id",),
+                keyrange_mode="cohort_keyrange", keyrange_column="cohort_id",
+            ),
+        }
+        with self.psycopg.connect(self.dsn, autocommit=False) as lock_holder, self.psycopg.connect(self.dsn, autocommit=False) as worker_conn:
+            try:
+                self._setup_pg_schemas(worker_conn)
+                with worker_conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO sv_mirror.reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES ('cohort_live', NULL, 'cohort_diff', %s, 'pending')",
+                        (now_str,),
+                    )
+                worker_conn.commit()
+
+                # Hold advisory lock on another session -> catch-up MUST return skipped_locked!
+                with lock_holder.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(%s)", (catchup.CATCHUP_ADVISORY_LOCK_KEY,))
+                    self.assertTrue(cur.fetchone()[0])
+                lock_holder.commit()
+
+                r_locked = catchup.run(
+                    {"trigger_id": "live-lock-busy"},
+                    outbox_store=store,
+                    apply_fn=lambda _: {"status": "applied"},
+                    hmac_keys=(TEST_HMAC_KEY.encode("utf-8"),),
+                    pg_conn=worker_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat,
+                    learning_schema=self.learning_schema,
+                    now_utc=now,
+                )
+                self.assertEqual(r_locked["status"], "skipped_locked")
+
+                # Release advisory lock -> catch-up runs, marks cohort_live as `needs_weekend_reload`, returns `degraded`!
+                with lock_holder.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (catchup.CATCHUP_ADVISORY_LOCK_KEY,))
+                lock_holder.commit()
+
+                r_deg = catchup.run(
+                    {"trigger_id": "live-lock-free"},
+                    outbox_store=store,
+                    apply_fn=lambda _: {"status": "applied"},
+                    hmac_keys=(TEST_HMAC_KEY.encode("utf-8"),),
+                    pg_conn=worker_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat,
+                    learning_schema=self.learning_schema,
+                    now_utc=now,
+                )
+                self.assertEqual(r_deg["status"], "degraded")
+                self.assertEqual(r_deg["error_class"], "needs_weekend_reload")
+                self.assertIn("cohort_live", r_deg["weekend_reload_required_tables"])
+                with worker_conn.cursor() as cur:
+                    cur.execute("SELECT state FROM sv_mirror.reconcile_queue_v1 WHERE table_name = 'cohort_live'")
+                    self.assertEqual(cur.fetchone()[0], "needs_weekend_reload")
+            finally:
+                with lock_holder.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock_all()")
+                lock_holder.commit()
+                with worker_conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.learning_schema}" CASCADE')
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.mirror_schema}" CASCADE')
+                worker_conn.commit()
+                learning_conn.close()
 
 
 if __name__ == "__main__":

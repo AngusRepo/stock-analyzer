@@ -261,32 +261,77 @@ def _extract_batch_write_entries(body: Any, data: Any) -> tuple[list[dict[str, A
     return entries, ddl_tables
 
 
-def _record_routing_failure_marker(runtime: _HookRuntime, entries: Sequence[dict[str, Any]], ddl_tables: Sequence[str]) -> None:
-    """F5: write visible `unmirrored_context` table_dirty marker when routing KV read fails."""
-    tables: list[str] = list(runtime.process_tables)
-    for tbl in ddl_tables:
-        if tbl not in tables:
-            tables.append(tbl)
-    for entry in entries:
-        for tbl in pg_apply.extract_table_hints(entry.get("sql", "")):
-            if tbl not in tables:
-                tables.append(tbl)
+def _write_unmirrored_marker(
+    *,
+    writer: Callable[..., bool],
+    source: str,
+    reason: str,
+    process_tables: Sequence[str] = (),
+    touched_tables: Sequence[str] = (),
+    entry_count: int = 0,
+    flush_prefix: str = "unmirrored",
+) -> bool:
+    """Write a concrete-table `table_dirty` marker carrying an explicit `unmirrored_context:<reason>` (F11).
+
+    NEVER writes `__all_learning__` or any synthetic unknown table name that `#748` catch-up
+    would quarantine. If no concrete learning tables can be resolved (missing both S1-0
+    inventory and `learning.sql`), fails closed (logs CRITICAL and returns False without
+    emitting a broken sentinel row).
+    """
+    real_tables = pg_apply.resolve_real_learning_tables(
+        preferred=process_tables,
+        touched=touched_tables,
+        fallback_all=True,
+    )
+    error_class = f"unmirrored_context:{reason}" if reason else "unmirrored_context"
+    if not real_tables:
+        logger.critical(
+            "[pg_mirror] unmirrored_marker_fail_closed_no_catalog source=%s error_class=%s",
+            source,
+            error_class,
+        )
+        return False
     token = _IN_HOOK.set(True)
     try:
-        writer = runtime.outbox_writer or pg_apply.write_outbox_entry
-        writer(
-            flush_id=f"routing-kv-err-{uuid.uuid4().hex}",
-            source=runtime.source,
-            kind="table_dirty",
-            tables=tables or ["__all_learning__"],
-            entry_count=len(entries) + len(ddl_tables),
-            error_class="unmirrored_context",
-            payload=None,
+        return bool(
+            writer(
+                flush_id=f"{flush_prefix}-{uuid.uuid4().hex}",
+                source=source,
+                kind="table_dirty",
+                tables=real_tables,
+                entry_count=entry_count,
+                error_class=error_class,
+                payload=None,
+            )
         )
     except Exception:
-        logger.error("[pg_mirror] routing_failure_marker_write_failed source=%s", runtime.source)
+        logger.error(
+            "[pg_mirror] unmirrored_marker_write_failed source=%s error_class=%s",
+            source,
+            error_class,
+        )
+        return False
     finally:
         _IN_HOOK.reset(token)
+
+
+def _record_routing_failure_marker(runtime: _HookRuntime, entries: Sequence[dict[str, Any]], ddl_tables: Sequence[str]) -> None:
+    """F5 + F11: write visible `unmirrored_context:routing_kv_read_failed` marker with real tables."""
+    touched: list[str] = list(ddl_tables)
+    for entry in entries:
+        for tbl in pg_apply.extract_table_hints(entry.get("sql", "")):
+            if tbl not in touched:
+                touched.append(tbl)
+    writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+    _write_unmirrored_marker(
+        writer=writer,
+        source=runtime.source,
+        reason="routing_kv_read_failed",
+        process_tables=runtime.process_tables,
+        touched_tables=touched,
+        entry_count=len(entries) + len(ddl_tables),
+        flush_prefix="routing-kv-err",
+    )
 
 
 def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_tables: list[str]) -> None:
@@ -294,19 +339,25 @@ def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_t
     try:
         if ddl_tables:
             writer = runtime.outbox_writer or pg_apply.write_outbox_entry
-            writer(
-                flush_id=f"ddl-{uuid.uuid4().hex}",
-                source=runtime.source,
-                kind="table_dirty",
-                tables=ddl_tables,
-                entry_count=len(ddl_tables),
-                error_class="ddl_seen",
-                payload=None,
+            real_ddl_tables = pg_apply.resolve_real_learning_tables(
+                preferred=ddl_tables,
+                touched=runtime.process_tables,
+                fallback_all=True,
             )
+            if real_ddl_tables:
+                writer(
+                    flush_id=f"ddl-{uuid.uuid4().hex}",
+                    source=runtime.source,
+                    kind="table_dirty",
+                    tables=real_ddl_tables,
+                    entry_count=len(ddl_tables),
+                    error_class="ddl_seen",
+                    payload=None,
+                )
             logger.warning(
                 "[pg_mirror] ddl_seen source=%s tables=%s",
                 runtime.source,
-                ddl_tables,
+                list(real_ddl_tables),
             )
         if entries:
             flush_id = f"ctrl-{uuid.uuid4().hex}"
@@ -322,9 +373,43 @@ def _dispatch_mirror(runtime: _HookRuntime, entries: list[dict[str, Any]], ddl_t
                 breaker=runtime.breaker,
                 write_outbox_on_failure=True,
             )
+    except ImportError:
+        # CR r3 Suggestion 2 / F11: missing pg_mirror.translate must record visible unmirrored_context
+        # marker (never silently skip mirroring for the whole process).
+        logger.error("[pg_mirror] hook_translate_import_failed source=%s", runtime.source)
+        touched = [
+            tbl
+            for entry in entries
+            for tbl in pg_apply.extract_table_hints(entry.get("sql", ""))
+        ]
+        writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+        _write_unmirrored_marker(
+            writer=writer,
+            source=runtime.source,
+            reason="translate_import_error",
+            process_tables=runtime.process_tables,
+            touched_tables=touched,
+            entry_count=len(entries),
+            flush_prefix="translate-import-err",
+        )
     except Exception:
-        # Mirror must NEVER disrupt D1 business execution (SPEC §3.2 #4).
+        # Mirror must NEVER disrupt D1 business execution (SPEC §3.2 #4), but must stay visible.
         logger.error("[pg_mirror] hook_dispatch_failed source=%s", runtime.source)
+        touched = [
+            tbl
+            for entry in entries
+            for tbl in pg_apply.extract_table_hints(entry.get("sql", ""))
+        ]
+        writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+        _write_unmirrored_marker(
+            writer=writer,
+            source=runtime.source,
+            reason="hook_dispatch_failed",
+            process_tables=runtime.process_tables,
+            touched_tables=touched,
+            entry_count=len(entries),
+            flush_prefix="hook-dispatch-err",
+        )
     finally:
         _IN_HOOK.reset(token)
 
@@ -363,30 +448,26 @@ def install(
     writer = outbox_writer if outbox_writer is not None else (lambda **kw: pg_apply.write_outbox_entry(env=env_map, **kw))
 
     def _record_install_failure(reason: str) -> InstallResult:
+        resolved_tables = pg_apply.resolve_real_learning_tables(
+            preferred=tables_tuple,
+            fallback_all=True,
+        )
         logger.error(
-            "[pg_mirror] hook_install_failed source=%s reason=%s tables=%s",
+            "[pg_mirror] hook_install_failed source=%s reason=%s table_count=%d",
             source,
             reason,
-            list(tables_tuple),
+            len(resolved_tables),
         )
-        token = _IN_HOOK.set(True)
-        try:
-            recorded = bool(
-                writer(
-                    flush_id=f"unmirrored-{uuid.uuid4().hex}",
-                    source=source,
-                    kind="table_dirty",
-                    tables=tables_tuple or ("__all_learning__",),
-                    entry_count=0,
-                    error_class="unmirrored_context",
-                    payload=None,
-                )
-            )
-        except Exception:
-            recorded = False
-        finally:
-            _IN_HOOK.reset(token)
-        return InstallResult(installed=False, reason=reason, outbox_recorded=recorded)
+        recorded = _write_unmirrored_marker(
+            writer=writer,
+            source=source,
+            reason=reason,
+            process_tables=resolved_tables,
+            entry_count=0,
+            flush_prefix="unmirrored",
+        )
+        effective_reason = reason if resolved_tables else f"{reason}:no_real_learning_tables"
+        return InstallResult(installed=False, reason=effective_reason, outbox_recorded=recorded)
 
     with _INSTALL_LOCK:
         target_mod = d1_module

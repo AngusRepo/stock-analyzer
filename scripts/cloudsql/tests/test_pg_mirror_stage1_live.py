@@ -549,6 +549,390 @@ class TestPgMirrorStage1Live(unittest.TestCase):
         self.assertEqual(outbox_rows[-1]["error_class"], "pg_P0001")
         self.assertNotIn(sentinel, "\n".join(log_records))
 
+        # 6. SPEC §12-5: sv_mirror.reconcile_queue_v1 accepts 'needs_weekend_reload' and rejects bogus states
+        with self._connect_as_sv_controller() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sv_mirror.reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state)
+                VALUES (%s, NULL, %s, %s, %s)
+                RETURNING state
+                """,
+                ("t_apply", "window_exceeded", "2026-12-21 00:00:00", "needs_weekend_reload"),
+            )
+            self.assertEqual(cur.fetchone()[0], "needs_weekend_reload")
+            conn.commit()
+            with self.assertRaises(self.psycopg.errors.CheckViolation):
+                conn.execute(
+                    """
+                    INSERT INTO sv_mirror.reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state)
+                    VALUES (%s, NULL, %s, %s, %s)
+                    """,
+                    ("t_apply", "invalid_state", "2026-12-21 00:00:00", "bogus_state"),
+                )
+            conn.rollback()
+
+
+@pytest.mark.live_pg
+class TestPgMirrorRealTranslatorLivePG16(unittest.TestCase):
+    """F10 (CR r3): End-to-end live PG16 integration using REAL S1-1 `#749` `translate_flush_entries`
+    (`translator=None`, ZERO mock translator) and `sv_controller` against the full 145-table
+    `learning` PG16 schema + `sv_compat` + `sv_mirror` + `grants_stage1.sql`.
+
+    Must turn RED immediately if:
+      - `#749` `translate_flush_entries` stops propagating `prev_changes` across a group, OR
+      - `#749` renames `TranslationResult.table` (or changes `status`/`TranslatedStatement` contract).
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import json
+        import psycopg
+
+        cls.json = json
+        cls.psycopg = psycopg
+        cls.dsn = _require_dsn()
+        cls.test_iam_role = "sv_test_iam_f10"
+        cls.test_iam_pw = "live_test_f10_pw_123"
+
+        # Load real learning PG16 DDL in-memory via S0-1/S0-2 generators (zero /tmp writes).
+        import build_pg_ddl as bpd
+        import schema_logical as sl
+
+        logical = sl.extract_logical_from_repo("learning", rev="HEAD", repo_root=REPO_ROOT)
+        excl = bpd.load_exclusions()
+        bundle = bpd.build_domain_ddl_bundle(logical, exclusions=excl)
+
+        roles_sql = (CLOUDSQL_DIR / "roles.sql").read_text(encoding="utf-8")
+        mirror_sql = (CLOUDSQL_DIR / "pg_mirror_schema.sql").read_text(encoding="utf-8")
+        grants_sql = (CLOUDSQL_DIR / "grants_stage1.sql").read_text(encoding="utf-8")
+
+        with psycopg.connect(cls.dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+            conn.execute("DROP SCHEMA IF EXISTS learning CASCADE")
+            conn.execute("DROP SCHEMA IF EXISTS sv_compat CASCADE")
+            conn.execute(roles_sql)
+            conn.execute(
+                """
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_migration') THEN
+                    CREATE ROLE sv_migration NOLOGIN;
+                  END IF;
+                END
+                $$;
+                """
+            )
+            cur_db = conn.execute("SELECT current_database()").fetchone()[0]
+            conn.execute(f'GRANT CREATE ON DATABASE "{cur_db}" TO sv_migration')
+            conn.execute("SET ROLE sv_migration")
+            for fname in (
+                "00_schema_compat.sql",
+                "10_tables.sql",
+                "20_indexes.sql",
+                "30_foreign_keys.sql",
+                "50_identity_setval.sql",
+            ):
+                conn.execute(bundle[fname])
+            conn.execute("RESET ROLE")
+            conn.execute(mirror_sql)
+            conn.execute(grants_sql)
+            conn.execute(
+                f"""
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cls.test_iam_role}') THEN
+                    CREATE ROLE {cls.test_iam_role} LOGIN INHERIT PASSWORD '{cls.test_iam_pw}';
+                  ELSE
+                    ALTER ROLE {cls.test_iam_role} LOGIN INHERIT PASSWORD '{cls.test_iam_pw}';
+                  END IF;
+                END
+                $$;
+                """
+            )
+            conn.execute(f"GRANT sv_controller TO {cls.test_iam_role}")
+
+        captured_path = CLOUDSQL_DIR / "pg_mirror_retention_ts_captured.json"
+        if not captured_path.is_file():
+            raise AssertionError(f"F10 requires S1-1 fixture {captured_path} (stack PR #747 on #749)")
+        cls.retention_captured = json.loads(captured_path.read_text(encoding="utf-8"))
+
+    def _connect_as_sv_controller(self) -> Any:
+        info = self.psycopg.conninfo.conninfo_to_dict(self.dsn)
+        dbname = info.get("dbname", "postgres")
+        port = str(info.get("port", "5432"))
+        with self.psycopg.connect(self.dsn, autocommit=True) as admin_conn:
+            socket_dirs = admin_conn.execute("SHOW unix_socket_directories").fetchone()[0]
+        socket_dir = socket_dirs.split(",")[0].strip()
+        return pg_connect.connect(
+            env={
+                "PG_CONNECT_MODE": "unix_socket",
+                "PG_AUTH_MODE": "iam",
+                "PG_UNIX_SOCKET_DIR": socket_dir,
+                "PG_PORT": port,
+                "PG_DBNAME": dbname,
+                "PG_IAM_DB_USER": self.test_iam_role,
+                "PG_SET_ROLE": "sv_controller",
+            },
+            token_provider=lambda: self.test_iam_pw,
+        )
+
+    def test_f10_real_translator_upsert_replace_a10_unsupported_and_retention_receipt(self) -> None:
+        """F10: Real `#749` `translate_flush_entries` (`translator=None`) + `sv_controller` on PG16."""
+        breaker = pg_apply.MirrorCircuitBreaker()
+
+        # 1. UPSERT (`ON CONFLICT ... DO UPDATE` with unqualified RHS column `total_count`)
+        upsert_sql = (
+            "INSERT INTO model_accuracy "
+            "(stock_id, model_name, period, total_count, correct_count, accuracy) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(stock_id, model_name, period) DO UPDATE SET "
+            "total_count = total_count + excluded.total_count, "
+            "correct_count = correct_count + excluded.correct_count, "
+            "accuracy = excluded.accuracy"
+        )
+        r_upsert = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-upsert-1",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": upsert_sql,
+                        "params": [2330, "catboost", "30d", 10, 6, 0.6],
+                        "d1_meta": {"last_row_id": 701, "changes": 1},
+                    },
+                    {
+                        "seq": 2,
+                        "group": None,
+                        "sql": upsert_sql,
+                        "params": [2330, "catboost", "30d", 5, 4, 0.75],
+                        "d1_meta": {"last_row_id": 702, "changes": 1},
+                    },
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_upsert.status, "applied", f"UPSERT failed: {r_upsert}")
+        self.assertEqual(r_upsert.unsupported_count, 0)
+        self.assertEqual(r_upsert.mismatch_count, 0)
+
+        # 2. INSERT OR REPLACE (omitted `last_eval_json` MUST reset to NULL!)
+        r_rep_seed = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-replace-seed",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": "INSERT INTO config_lifecycle_state (id, state_json, last_eval_json, updated_at) VALUES (?, ?, ?, ?)",
+                        "params": [1, '{"v":1}', '{"eval":"old"}', "2026-12-19T00:00:00Z"],
+                        "d1_meta": {"changes": 1},
+                    }
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_rep_seed.status, "applied", f"REPLACE seed failed: {r_rep_seed}")
+
+        r_rep = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-replace-1",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": "INSERT OR REPLACE INTO config_lifecycle_state (id, state_json, updated_at) VALUES (?, ?, ?)",
+                        "params": [1, '{"v":2}', "2026-12-21T00:00:00Z"],
+                        "d1_meta": {"changes": 1},
+                    }
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_rep.status, "applied", f"INSERT OR REPLACE failed: {r_rep}")
+        self.assertEqual(r_rep.unsupported_count, 0)
+
+        # 3. A10 single-row INSERT omitting PK `id` + `%` literal via RawCursor
+        r_a10 = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-a10-1",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": "INSERT INTO predictions (stock_id, model_name, prediction_date, forecast_data) VALUES (?, ?, ?, ?)",
+                        "params": [2330, "catboost", "2026-12-21", "gain +25% vs -5%"],
+                        "d1_meta": {"last_row_id": 9001, "changes": 1},
+                    }
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_a10.status, "applied", f"A10 failed: {r_a10}")
+        self.assertEqual(r_a10.unsupported_count, 0)
+
+        # 4. Unsupported SQL -> enqueues target table ONLY into sv_mirror.reconcile_queue_v1
+        r_unsup = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-unsup-1",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": "INSERT INTO predictions (stock_id, model_name) VALUES (?, ?), (?, ?)",
+                        "params": [2330, "m1", 2317, "m2"],
+                        "d1_meta": {"changes": 2},
+                    }
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_unsup.status, "applied", f"unsupported flush failed: {r_unsup}")
+        self.assertEqual(r_unsup.unsupported_count, 1)
+        self.assertEqual(r_unsup.reconcile_enqueued, 1)
+
+        # 5. Real retention exact DELETE + `changes()` receipt in the SAME `group`, read verbatim
+        #    from `#749`'s `scripts/cloudsql/pg_mirror_retention_ts_captured.json`!
+        r_po_seed = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-po-seed",
+                "source": "controller:f10-live",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": None,
+                        "sql": (
+                            "INSERT INTO persona_opinions "
+                            "(date, symbol, trust_signal, trust_strength, trust_reason, trust_is_window_dress, "
+                            "retail_signal, retail_strength, retail_reason, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        "params": ["2026-01-15", "2330", "buy", 0.8, "old", 0, "hold", 0.2, "r1", "2026-01-15 08:00:00"],
+                        "d1_meta": {"changes": 1},
+                    },
+                    {
+                        "seq": 2,
+                        "group": None,
+                        "sql": (
+                            "INSERT INTO persona_opinions "
+                            "(date, symbol, trust_signal, trust_strength, trust_reason, trust_is_window_dress, "
+                            "retail_signal, retail_strength, retail_reason, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        "params": ["2026-12-21", "2330", "buy", 0.9, "fresh", 0, "buy", 0.7, "r2", "2026-12-21 08:00:00"],
+                        "d1_meta": {"changes": 1},
+                    },
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_po_seed.status, "applied", f"persona_opinions seed failed: {r_po_seed}")
+
+        with self._connect_as_sv_controller() as conn:
+            row = conn.execute(
+                """
+                SELECT legacy_rowid, date, symbol, trust_signal, trust_strength, trust_reason,
+                       trust_is_window_dress, retail_signal, retail_strength, retail_reason, created_at
+                  FROM learning.persona_opinions
+                 WHERE date = '2026-01-15' AND symbol = '2330'
+                """
+            ).fetchone()
+        self.assertIsNotNone(row)
+        expected_row = {
+            "__cursor_key": row[0],
+            "date": row[1],
+            "symbol": row[2],
+            "trust_signal": row[3],
+            "trust_strength": row[4],
+            "trust_reason": row[5],
+            "trust_is_window_dress": row[6],
+            "retail_signal": row[7],
+            "retail_strength": row[8],
+            "retail_reason": row[9],
+            "created_at": row[10],
+        }
+        exact_delete_sql = self.retention_captured["exact_delete_sql_by_table"]["persona_opinions"]
+        receipt_sql = self.retention_captured["receipt_insert_sql"]
+
+        r_ret = pg_apply.apply_flush(
+            {
+                "flush_id": "f10-real-retention-plus-receipt",
+                "source": "worker:retention",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "group": "retention_batch0",
+                        "sql": exact_delete_sql,
+                        "params": [self.json.dumps([expected_row]), "2026-06-01"],
+                        "d1_meta": {"changes": 1},
+                    },
+                    {
+                        "seq": 2,
+                        "group": "retention_batch0",
+                        "sql": receipt_sql,
+                        "params": ["art-f10-po-001", "a" * 64, "persona_opinions", 1, 1],
+                        "d1_meta": {"changes": 1},
+                    },
+                ],
+            },
+            conn_factory=self._connect_as_sv_controller,
+            translator=None,
+            breaker=breaker,
+        )
+        self.assertEqual(r_ret.status, "applied", f"Retention+receipt failed: {r_ret}")
+        self.assertEqual(r_ret.unsupported_count, 0, f"Receipt hit unsupported: {r_ret}")
+        self.assertEqual(r_ret.mismatch_count, 0, f"Rowcount mismatch: {r_ret}")
+        self.assertEqual(r_ret.pg_changes, 2)
+
+        # Final PG16 row-count & content assertions across ALL 5 verified tables
+        with self._connect_as_sv_controller() as conn:
+            ma_rows = conn.execute(
+                "SELECT stock_id, model_name, period, total_count, correct_count, accuracy FROM learning.model_accuracy"
+            ).fetchall()
+            self.assertEqual(ma_rows, [(2330, "catboost", "30d", 15, 10, 0.75)])
+
+            cls_rows = conn.execute(
+                "SELECT id, state_json, last_eval_json, updated_at FROM learning.config_lifecycle_state"
+            ).fetchall()
+            self.assertEqual(cls_rows, [(1, '{"v":2}', None, "2026-12-21T00:00:00Z")])
+
+            pred_rows = conn.execute(
+                "SELECT id, stock_id, prediction_date, forecast_data FROM learning.predictions ORDER BY id"
+            ).fetchall()
+            self.assertEqual(pred_rows, [(9001, 2330, "2026-12-21", "gain +25% vs -5%")])
+
+            rq_rows = conn.execute(
+                "SELECT table_name, state FROM sv_mirror.reconcile_queue_v1 ORDER BY id"
+            ).fetchall()
+            self.assertEqual(rq_rows, [("predictions", "pending")])
+
+            po_rows = conn.execute(
+                "SELECT date, symbol, trust_reason FROM learning.persona_opinions ORDER BY date"
+            ).fetchall()
+            self.assertEqual(po_rows, [("2026-12-21", "2330", "fresh")])
+
+            rec_rows = conn.execute(
+                "SELECT artifact_id, dataset_id, row_count FROM learning.learning_retention_releases_v1"
+            ).fetchall()
+            self.assertEqual(rec_rows, [("art-f10-po-001", "persona_opinions", 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

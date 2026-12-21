@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS sv_mirror.reconcile_queue_v1 (
   key_json TEXT,
   reason TEXT NOT NULL,
   enqueued_at TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_sv_mirror_reconcile_queue_v1_state_enqueued

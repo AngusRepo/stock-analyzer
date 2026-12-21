@@ -471,11 +471,14 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
     status_attr = getattr(raw, "status", None)
     if status_attr is not None:
         supported = status_attr == "ok"
+        # F10 contract: require `.table` directly on S1-1 TranslationResult objects so
+        # any upstream rename fails loudly instead of silently falling back.
+        target_attr = raw.table
     else:
         supported = bool(getattr(raw, "supported", False))
+        target_attr = getattr(raw, "table", None)
     is_ddl = bool(getattr(raw, "is_ddl", False))
     reason = getattr(raw, "reason", None)
-    target_attr = getattr(raw, "table", None)
     if isinstance(target_attr, str) and target_attr.strip():
         tables_attr: Any = (target_attr.strip(),)
     else:
@@ -640,6 +643,37 @@ def load_process_tables(
         except Exception:
             break
     return tuple(sorted({str(t).strip() for t in fallback if str(t).strip()}))
+
+
+def resolve_real_learning_tables(
+    preferred: Sequence[str] = (),
+    *,
+    touched: Sequence[str] = (),
+    fallback_all: bool = True,
+) -> tuple[str, ...]:
+    """Resolve concrete, non-sentinel learning table names for outbox `table_dirty` markers (F11).
+
+    Never emits synthetic placeholders like `__all_learning__` or `__unknown_learning__`, which
+    would be quarantined by S1-4 catch-up (`quarantined_unknown_table`). If `preferred` and
+    `touched` yield zero real table names and `fallback_all=True`, expands to the real learning
+    schema table list from `worker/domain-schemas/learning.sql`; if even that catalog is absent,
+    returns `()` so callers fail closed instead of emitting an unknown sentinel.
+    """
+    ordered: list[str] = []
+    for seq in (preferred, touched):
+        for raw in seq:
+            name = str(raw or "").strip()
+            if not name or name.startswith("__"):
+                continue
+            if name not in ordered:
+                ordered.append(name)
+    if ordered:
+        return tuple(ordered)
+    if fallback_all:
+        valid = load_valid_learning_tables()
+        if valid:
+            return tuple(sorted(valid))
+    return ()
 
 
 def _split_utf8_parts(text: str, max_bytes: int = OUTBOX_MAX_PART_BYTES) -> list[str]:

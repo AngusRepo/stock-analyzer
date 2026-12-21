@@ -524,9 +524,10 @@ def test_hook_install_failure_writes_unmirrored_context_outbox_without_crashing(
     assert r1.reason == "d1_client_transport_missing"
     assert r1.outbox_recorded is True
     assert len(outbox_records) == 1
-    assert outbox_records[0]["error_class"] == "unmirrored_context"
+    assert outbox_records[0]["error_class"] == "unmirrored_context:d1_client_transport_missing"
     assert outbox_records[0]["kind"] == "table_dirty"
     assert set(outbox_records[0]["tables"]) == {"predictions", "verify_runs"}
+    assert "__all_learning__" not in outbox_records[0]["tables"]
 
     # Case 2: missing CF_D1_LEARNING_DB_ID
     valid_d1 = types.SimpleNamespace(_post=lambda *a, **kw: {}, _post_raw=lambda *a, **kw: {})
@@ -540,7 +541,8 @@ def test_hook_install_failure_writes_unmirrored_context_outbox_without_crashing(
     assert r2.installed is False
     assert r2.reason == "learning_db_id_missing"
     assert len(outbox_records) == 2
-    assert outbox_records[1]["error_class"] == "unmirrored_context"
+    assert outbox_records[1]["error_class"] == "unmirrored_context:learning_db_id_missing"
+    assert "__all_learning__" not in outbox_records[1]["tables"]
 
 
 def _resolve_modal_mounted_paths(modal_file: Path) -> list[Path]:
@@ -1506,8 +1508,9 @@ def test_f5_and_suggestion1_routing_kv_errors_emit_marker_short_ttl_and_reads_sk
         assert len(mirrored) == 0
         assert len(outbox_records) == 1
         assert outbox_records[0]["kind"] == "table_dirty"
-        assert outbox_records[0]["error_class"] == "unmirrored_context"
+        assert outbox_records[0]["error_class"] == "unmirrored_context:routing_kv_read_failed"
         assert {"predictions", "model_accuracy"} <= set(outbox_records[0]["tables"])
+        assert "__all_learning__" not in outbox_records[0]["tables"]
 
         # 3. Within short error TTL (t=+2s): still marks dirty without hammering KV
         now[0] += 2.0
@@ -1719,3 +1722,139 @@ def test_f9_outbox_0035_sqlite_schema_accepts_dirty_recorded_and_rejects_invalid
             ("inflight-trunc-0035",),
         )
     db.close()
+
+
+# ── 9. CR r4 Fixes (SPEC §12-5, F11, Inventory Drift Lock) ───────────────────
+
+def test_spec_12_5_reconcile_queue_schema_includes_needs_weekend_reload() -> None:
+    """SPEC §12-5: sv_mirror.reconcile_queue_v1 CHECK includes 'needs_weekend_reload'."""
+    schema_sql = (REPO_ROOT / "scripts" / "cloudsql" / "pg_mirror_schema.sql").read_text(encoding="utf-8")
+    assert "'needs_weekend_reload'" in schema_sql
+    assert "CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))" in schema_sql
+
+
+def test_f11_hook_install_failure_never_writes_all_learning_and_handles_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F11 + CR r3 Suggestions 1 & 2:
+    1) hook.py contains zero `__all_learning__` sentinel strings.
+    2) hook install failure for `controller:ml-controller` resolves concrete real tables
+       (from S1-0 inventory or learning.sql), carries explicit `unmirrored_context:<reason>`,
+       and NEVER emits `__all_learning__`.
+    3) When both S1-0 inventory AND learning.sql are unavailable, hook install fails closed
+       (`outbox_recorded=False`, 0 bogus sentinel outbox rows written).
+    4) `_dispatch_mirror` catching `ImportError` (missing `pg_mirror.translate`) records a
+       visible `unmirrored_context:translate_import_error` marker with real tables.
+    5) Dockerfile and .dockerignore include `scripts/cloudsql/learning_writer_inventory.json`
+       and `worker/domain-schemas/learning.sql` so prod image resolves real process tables.
+    """
+    hook_src = (ML_CONTROLLER_DIR / "pg_mirror" / "hook.py").read_text(encoding="utf-8")
+    assert '"__all_learning__"' not in hook_src and "'__all_learning__'" not in hook_src
+
+    valid_learning = pg_apply.load_valid_learning_tables()
+    assert len(valid_learning) >= 140
+
+    # 1. Install failure without explicit process_tables -> real learning tables, explicit reason, zero __all_learning__
+    records: list[dict[str, Any]] = []
+    broken_d1 = types.SimpleNamespace(_post_renamed=lambda *a, **kw: {})
+    res_svc = pg_hook.install(
+        source="controller:ml-controller",
+        process_tables=None,
+        d1_module=broken_d1,
+        outbox_writer=lambda **kw: (records.append(kw) or True),
+        env={"CF_D1_LEARNING_DB_ID": "learning-id"},
+    )
+    assert res_svc.installed is False
+    assert res_svc.reason == "d1_client_transport_missing"
+    assert res_svc.outbox_recorded is True
+    assert len(records) == 1
+    assert records[0]["error_class"] == "unmirrored_context:d1_client_transport_missing"
+    assert len(records[0]["tables"]) > 0
+    assert "__all_learning__" not in records[0]["tables"]
+    assert all(t in valid_learning for t in records[0]["tables"]), (
+        f"Non-catalog tables emitted in install failure marker: {set(records[0]['tables']) - valid_learning}"
+    )
+
+    # 2. Fail-closed when neither S1-0 inventory nor learning.sql is available -> 0 sentinel rows written
+    fail_closed_records: list[dict[str, Any]] = []
+    monkeypatch.setattr(pg_apply, "load_process_tables", lambda *a, **kw: ())
+    monkeypatch.setattr(pg_apply, "load_valid_learning_tables", lambda: frozenset())
+    res_fc = pg_hook.install(
+        source="controller:unknown-job",
+        process_tables=None,
+        d1_module=broken_d1,
+        outbox_writer=lambda **kw: (fail_closed_records.append(kw) or True),
+        env={"CF_D1_LEARNING_DB_ID": "learning-id"},
+    )
+    assert res_fc.installed is False
+    assert res_fc.outbox_recorded is False
+    assert res_fc.reason == "d1_client_transport_missing:no_real_learning_tables"
+    assert fail_closed_records == []
+
+    # Restore real catalog for ImportError dispatch check
+    monkeypatch.undo()
+
+    # 3. CR r3 Suggestion 2: _dispatch_mirror catching ImportError records visible unmirrored_context marker
+    from services import d1_client
+
+    monkeypatch.setattr(
+        d1_client,
+        "_post",
+        lambda body, timeout=60.0, database_id=None: {
+            "success": True,
+            "result": [{"success": True, "meta": {"changes": 1, "last_row_id": 11}, "results": []}],
+        },
+    )
+    monkeypatch.setattr(
+        d1_client,
+        "_post_raw",
+        lambda body, timeout=60.0, database_id=None, max_attempts=None: {"success": True, "result": []},
+    )
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "learning-db-imp")
+    monkeypatch.setitem(sys.modules, "pg_mirror.translate", None)
+
+    imp_outbox: list[dict[str, Any]] = []
+    try:
+        r_imp = pg_hook.install(
+            source="controller:verify-v2",
+            process_tables=["predictions"],
+            d1_module=d1_client,
+            routing_provider=lambda: {"mode": "dual_write_read_d1"},
+            conn_factory=lambda: _FakePgConn(),
+            translator=None,
+            outbox_writer=lambda **kw: (imp_outbox.append(kw) or True),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-imp"},
+        )
+        assert r_imp.installed is True
+        d1_client._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [11]})
+        assert len(imp_outbox) == 1
+        assert imp_outbox[0]["kind"] == "table_dirty"
+        assert imp_outbox[0]["error_class"] == "unmirrored_context:translate_import_error"
+        assert "predictions" in imp_outbox[0]["tables"]
+        assert "__all_learning__" not in imp_outbox[0]["tables"]
+    finally:
+        pg_hook.uninstall(d1_client)
+
+    # 4. Dockerfile and .dockerignore ship S1-0 inventory & learning.sql into controller image
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert "COPY scripts/cloudsql/learning_writer_inventory.json /app/scripts/cloudsql/learning_writer_inventory.json" in dockerfile
+    assert "COPY worker/domain-schemas/learning.sql /app/worker/domain-schemas/learning.sql" in dockerfile
+    assert "!scripts/cloudsql/learning_writer_inventory.json" in dockerignore
+    assert "!worker/domain-schemas/learning.sql" in dockerignore
+
+
+def test_f11_node_fallback_tables_match_s1_0_inventory() -> None:
+    """CR r3 Suggestion 1 / F11: lock SCREENER_NODE_TABLES & S12_NODE_TABLES to S1-0 inventory."""
+    inv_path = REPO_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json"
+    assert inv_path.is_file(), f"Missing S1-0 inventory at {inv_path}"
+    doc = json.loads(inv_path.read_text(encoding="utf-8"))
+    ptl = doc["process_table_lists"]
+    assert len(set(pg_apply.SCREENER_NODE_TABLES)) == len(pg_apply.SCREENER_NODE_TABLES)
+    assert len(set(pg_apply.S12_NODE_TABLES)) == len(pg_apply.S12_NODE_TABLES)
+    assert tuple(sorted(pg_apply.SCREENER_NODE_TABLES)) == tuple(sorted(set(ptl["node:screener"]["tables"])))
+    assert tuple(sorted(pg_apply.S12_NODE_TABLES)) == tuple(sorted(set(ptl["node:s12"]["tables"])))
+    # Also verify load_process_tables returns concrete tables for controller:service
+    svc_tables = pg_apply.load_process_tables("controller:service", inventory_path=inv_path)
+    assert len(svc_tables) > 0
+    assert "__all_learning__" not in svc_tables

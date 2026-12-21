@@ -14,9 +14,13 @@ import {
   writePgMirrorParitySummary,
 } from './pgMirrorParitySummary'
 import {
-  PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+  PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
+  PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL,
+  pgMirrorParityStateKvKey,
   runPgMirrorParityTask,
+  type PgMirrorParityKvState,
 } from './pgMirrorTriggerTasks'
+import { processUpdateBatch } from './updateOrchestrator'
 import { buildSchedulerAlertDedupKey, logSchedulerResult } from './schedulerRunLogger'
 
 const TEST_HMAC_KEY = 's1-5-r3-parity-summary-test-hmac-key-32b'
@@ -34,9 +38,22 @@ class MemoryKv {
     this.putCounts.set(key, (this.putCounts.get(key) ?? 0) + 1)
   }
 
-  async get(key: string): Promise<string | null> {
+  async get(key: string, typeOrOptions?: any): Promise<any> {
     if (this.failGet) throw new Error('kv_get_boom')
-    return this.store.get(key)?.value ?? null
+    const val = this.store.get(key)?.value ?? null
+    const reqType = typeof typeOrOptions === 'string' ? typeOrOptions : typeOrOptions?.type
+    if (val !== null && reqType === 'json') {
+      return JSON.parse(val)
+    }
+    return val
+  }
+
+  async list(options?: { prefix?: string }): Promise<{ keys: Array<{ name: string }> }> {
+    const prefix = options?.prefix ?? ''
+    const keys = Array.from(this.store.keys())
+      .filter((k) => k.startsWith(prefix))
+      .map((name) => ({ name }))
+    return { keys }
   }
 }
 
@@ -257,7 +274,7 @@ test('N2 + N3: 2-segment cumulative rows_read > cap writes budget_exhausted summ
       runDate: '2026-12-26',
       nowSeconds: TEST_TS + 15,
       fetchImpl,
-      maxRowsReadTotal: PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+      maxRowsReadTotal: PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
     }),
     /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=205000/,
   )
@@ -431,4 +448,272 @@ test('N4 (§11-3/§12-3): scheduler alert dedup separates daily and weekly via a
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test('P1 (§13-1): continuation terminal diff does not rethrow, duplicate delivery preserves KV summary (diff_count=3) and maintenance stopped resumes cleanly', async () => {
+  // 1) Segment 1 partial (150k) -> Queue continuation -> Segment 2 diff (40k, diff_count=3)
+  //    Redelivery of same Queue message MUST NOT call controller again or overwrite KV summary to stopped/budget_exhausted!
+  const kv = new MemoryKv()
+  const enqueued: Array<{ msg: any; opts: any }> = []
+  const env = makeWorkerEnv(kv, enqueued)
+  let controllerCalls = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    controllerCalls += 1
+    if (controllerCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 70,
+        tables_skipped: 0,
+        tables_with_diff: 0,
+        diff_count: 0,
+        reconcile_enqueued: 0,
+        rows_read: 150_000,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'diff',
+      error_class: 'parity_diff_detected',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 75,
+      tables_skipped: 0,
+      tables_with_diff: 1,
+      diff_count: 3,
+      reconcile_enqueued: 3,
+      rows_read: 40_000,
+      diff_tables: ['predictions'],
+    }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    const s1 = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-26',
+      nowSeconds: TEST_TS,
+    })
+    assert.match(s1, /status=partial mode=daily/)
+    assert.equal(controllerCalls, 1)
+    assert.equal(enqueued.length, 1)
+    assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY) ?? 0, 0)
+
+    const contMsg = enqueued[0].msg
+    // Delivery #1 via updateOrchestrator continuation branch -> terminal diff MUST NOT rethrow!
+    await processUpdateBatch(contMsg, env, {} as any)
+    assert.equal(controllerCalls, 2)
+    assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY), 1)
+    const afterFirst = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', {
+      nowMs: Date.now() + 1000,
+    })
+    assert.equal(afterFirst.state, 'diff')
+    assert.ok(afterFirst.summary)
+    assert.equal(afterFirst.summary.diff_count, 3)
+    assert.equal(afterFirst.summary.reconcile_enqueued, 3)
+    assert.equal(afterFirst.summary.tables_checked, 145)
+    assert.equal(afterFirst.summary.rows_read, 190_000)
+    assert.deepEqual(afterFirst.summary.diff_tables, ['predictions'])
+
+    // Delivery #2 (duplicate Queue delivery of exact same message) -> pure no-op, KV summary untouched!
+    await processUpdateBatch(contMsg, env, {} as any)
+    assert.equal(controllerCalls, 2)
+    assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY), 1)
+    const afterDup = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', {
+      nowMs: Date.now() + 2000,
+    })
+    assert.equal(afterDup.state, 'diff')
+    assert.ok(afterDup.summary)
+    assert.equal(afterDup.summary.diff_count, 3)
+    assert.equal(afterDup.summary.reconcile_enqueued, 3)
+    assert.equal(afterDup.summary.rows_read, 190_000)
+    assert.notEqual(afterDup.summary.error_class, 'budget_exhausted')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 2) CR r3 Suggestion 1: Saturday maintenance window `stopped/saturday_maintenance_window` preserves cursor
+  //    in KV without rethrowing in Queue, ignores duplicate continuation, and resumes via Scheduler `resumeStopped: true`.
+  const kvMaint = new MemoryKv()
+  const enqueuedMaint: Array<{ msg: any; opts: any }> = []
+  const envMaint = makeWorkerEnv(kvMaint, enqueuedMaint)
+  let maintCalls = 0
+  const maintSeenCursors: Array<string | null> = []
+  globalThis.fetch = (async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    maintSeenCursors.push(body.cursor ?? null)
+    maintCalls += 1
+    if (maintCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 60,
+        rows_read: 200_000,
+        diff_count: 0,
+      }), { status: 200 })
+    }
+    if (maintCalls === 2) {
+      return new Response(JSON.stringify({
+        status: 'stopped',
+        error_class: 'saturday_maintenance_window',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 0,
+        rows_read: 0,
+        diff_count: 0,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 85,
+      rows_read: 500_000,
+      diff_count: 0,
+    }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    await runPgMirrorParityTask(envMaint, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS })
+    assert.equal(maintCalls, 1)
+    assert.equal(enqueuedMaint.length, 1)
+
+    // Maintenance window hits on segment 2 -> terminal stopped, NO rethrow, cursor preserved, summary = stopped
+    const maintMsg = enqueuedMaint[0].msg
+    await processUpdateBatch(maintMsg, envMaint, {} as any)
+    assert.equal(maintCalls, 2)
+    const stoppedState = JSON.parse((await kvMaint.get(pgMirrorParityStateKvKey('weekly', '2026-12-26')))!) as PgMirrorParityKvState
+    assert.equal(stoppedState.status, 'stopped')
+    assert.equal(stoppedState.cursor, 'predictions')
+    const stoppedSummary = await readPgMirrorParitySummary(kvMaint as unknown as KVNamespace, 'weekly', {
+      nowMs: Date.now() + 1000,
+    })
+    assert.equal(stoppedSummary.state, 'stopped')
+    assert.equal(stoppedSummary.summary?.error_class, 'saturday_maintenance_window')
+    const summaryPutCountAfterStop = kvMaint.putCounts.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY) ?? 0
+    assert.equal(summaryPutCountAfterStop, 1)
+
+    // Duplicate continuation during/after stopped -> pure no-op
+    await processUpdateBatch(maintMsg, envMaint, {} as any)
+    assert.equal(maintCalls, 2)
+    assert.equal(kvMaint.putCounts.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY), summaryPutCountAfterStop)
+
+    // Next Scheduler trigger (`resumeStopped: true`) resumes from `predictions` and completes KV summary as `ok`
+    const resumed = await runPgMirrorParityTask(envMaint, {
+      mode: 'weekly',
+      runDate: '2026-12-26',
+      resumeStopped: true,
+      nowSeconds: TEST_TS + 7200,
+    })
+    assert.match(resumed, /status=complete mode=weekly/)
+    assert.equal(maintCalls, 3)
+    assert.equal(maintSeenCursors[2], 'predictions')
+    const finalSummary = await readPgMirrorParitySummary(kvMaint as unknown as KVNamespace, 'weekly', {
+      nowMs: (TEST_TS + 7260) * 1000,
+    })
+    assert.equal(finalSummary.state, 'ok')
+    assert.equal(finalSummary.summary?.tables_checked, 145)
+    assert.equal(finalSummary.summary?.rows_read, 700_000)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('P2 (§13-2): daily sends 200k cap while weekly sends 10M cap so >400k predictions COUNT does not starve trailing tables', async () => {
+  // 1) Daily sends 200,000 by default and trips budget_exhausted on >200k
+  const kvDaily = new MemoryKv()
+  const envDaily = makeWorkerEnv(kvDaily)
+  const dailyPayloads: Array<Record<string, unknown>> = []
+  const dailyFetch: typeof fetch = async (_input, init) => {
+    dailyPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 10,
+      rows_read: 250_000,
+      diff_count: 0,
+    }), { status: 200 })
+  }
+  await assert.rejects(
+    () => runPgMirrorParityTask(envDaily, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: dailyFetch }),
+    /mode=daily.*status=budget_exhausted/,
+  )
+  assert.equal(dailyPayloads[0].max_rows_read_total, PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL)
+  assert.equal(dailyPayloads[0].max_rows_read_total, 200_000)
+
+  // 2) Weekly sends 10,000,000 by default: segment 1 reads predictions (>400k rows!) -> partial (NO breaker!),
+  //    segment 2 finishes tables alphabetically AFTER `predictions` and writes `pg_mirror:parity:v1:weekly`!
+  const kvWeekly = new MemoryKv()
+  const enqueuedWeekly: Array<{ msg: any; opts: any }> = []
+  const envWeekly = makeWorkerEnv(kvWeekly, enqueuedWeekly)
+  const weeklyPayloads: Array<Record<string, unknown>> = []
+  let wCall = 0
+  const weeklyFetch: typeof fetch = async (_input, init) => {
+    weeklyPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+    wCall += 1
+    if (wCall === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 80,
+        tables_skipped: 0,
+        tables_with_diff: 0,
+        diff_count: 0,
+        reconcile_enqueued: 0,
+        rows_read: 450_000, // exceeds 200k daily cap (predictions full COUNT >= 405,524 rows)
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 65, // trailing tables after `predictions` (e.g., strategy_decision_log, trade_performance)
+      tables_skipped: 0,
+      tables_with_diff: 0,
+      diff_count: 0,
+      reconcile_enqueued: 0,
+      rows_read: 350_000,
+    }), { status: 200 })
+  }
+
+  const w1 = await runPgMirrorParityTask(envWeekly, {
+    mode: 'weekly',
+    runDate: '2026-12-26',
+    nowSeconds: TEST_TS,
+    fetchImpl: weeklyFetch,
+  })
+  assert.match(w1, /status=partial mode=weekly.*next_cursor=predictions.*rows_read=450000/)
+  assert.equal(weeklyPayloads[0].max_rows_read_total, PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL)
+  assert.equal(weeklyPayloads[0].max_rows_read_total, 10_000_000)
+  assert.equal(enqueuedWeekly.length, 1)
+  assert.equal(enqueuedWeekly[0].msg.cursorKey, 'predictions')
+
+  const w2 = await runPgMirrorParityTask(envWeekly, {
+    mode: 'weekly',
+    runDate: '2026-12-26',
+    cursor: enqueuedWeekly[0].msg.cursorKey,
+    segmentIndex: enqueuedWeekly[0].msg.cursor,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 20,
+    fetchImpl: weeklyFetch,
+  })
+  assert.match(w2, /status=complete mode=weekly.*tables_checked=145.*rows_read=800000/)
+  assert.equal(weeklyPayloads[1].max_rows_read_total, 10_000_000)
+  assert.equal(weeklyPayloads[1].rows_read_so_far, 450_000)
+  assert.equal(weeklyPayloads[1].cursor, 'predictions')
+
+  const stored = kvWeekly.store.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY)
+  assert.ok(stored)
+  assert.equal(stored.ttl, PG_MIRROR_PARITY_WEEKLY_TTL_SECONDS)
+  const weeklyReadBack = await readPgMirrorParitySummary(kvWeekly as unknown as KVNamespace, 'weekly', {
+    nowMs: (TEST_TS + 60) * 1000,
+  })
+  assert.equal(weeklyReadBack.state, 'ok')
+  assert.ok(weeklyReadBack.summary)
+  assert.equal(weeklyReadBack.summary.tables_checked, 145)
+  assert.equal(weeklyReadBack.summary.rows_read, 800_000)
+  assert.equal(weeklyReadBack.summary.diff_count, 0)
 })

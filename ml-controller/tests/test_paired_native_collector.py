@@ -296,7 +296,7 @@ def test_new_pending_entry_two_arm_publication_reconciles_actual_fees_and_nav(na
         query=db.query, writer=db.writer, source_receipt=source, runner=native_runner, now=now)
     fills = closed['execution']['arms']['baseline']['fills']
     assert sum(f['side'] == 'buy' for f in fills) == 1
-    assert sum(f['commission'] for f in fills) > 0 and market.llm_calls
+    assert sum(f['commission'] for f in fills) > 0 and not market.llm_calls and not any('/debate/buy_batch' in r for r in market.routes)
     assert mature_staged_pairs(business_date='2026-09-07', query=db.query, writer=db.writer, now=now)['processed_pair_sessions'] == 1
     rows = db.query('SELECT payload_json FROM paired_nav_daily_journal_v1', [])
     journal = json.loads(rows[0]['payload_json'])

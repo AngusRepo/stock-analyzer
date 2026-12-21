@@ -38,6 +38,8 @@ const migrationTransientTables = new Set([
   'chip_data_new',
   'd1_migrations',
   'data_domain_control_revisions',
+  'debate_ab_log',
+  'debate_memory',
   'model_artifact_registry_new',
   'model_artifact_registry_oof_release_new',
   'pending_buy_debate_turns',
@@ -74,6 +76,9 @@ const domainMigrationTransientTables = new Set([
   // Card #672 (ops/0034): read/written via databaseForDataDomain(env,'ops') so dataDomainRegistry.ts
   // stays reuse; register at the next re-pin.
   'canonical_adjusted_rebase_repairs_v1',
+  // Card #755 PR-B: retired debate tables unregistered before PR-C (#756) drops them.
+  'debate_ab_log',
+  'debate_memory',
 ])
 const productionSqlFiles = [
   'schema.sql',
@@ -98,7 +103,7 @@ assert.deepEqual(
   [...migrationTransientTables].sort(),
   'every migration-created table must be explicitly owned or explicitly transient',
 )
-assert.equal(productionTableNames.length, 245, 'production schema table count changed; ownership review is required')
+assert.equal(productionTableNames.length, 243, 'production schema table count changed; ownership review is required')
 assert.equal(dataDomainForTable('pit_factor_shadow_daily_v1'), 'learning', 'PIT factor shadow has one Learning owner')
 assert.equal(dataDomainForTable('pit_residual_funnel_enrichment_runs_v1'), 'ops', 'PIT residual funnel receipts have one Ops owner')
 assert.equal(dataDomainForTable('canonical_revenue_observations_v2'), 'market', 'append-only revenue revisions require one Market owner')
@@ -181,7 +186,7 @@ for (const [domain, tables] of Object.entries(POST_CUTOVER_NATIVE_TABLES) as Arr
 
 assert.deepEqual(
   Object.fromEntries(DATA_DOMAINS.map((domain) => [domain, tablesForDataDomainShadowBackfill(domain).length])),
-  { core: 11, market: 42, learning: 74, ops: 37, execution: 4, paper: 18, research: 32 },
+  { core: 11, market: 42, learning: 74, ops: 37, execution: 4, paper: 17, research: 31 },
   'legacy shadow-backfill inventory changed; every post-cutover table requires explicit native ownership',
 )
 

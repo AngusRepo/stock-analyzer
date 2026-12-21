@@ -197,7 +197,7 @@ function fromWatchPointsJson(raw: string | null): string[] {
   }
 }
 
-function toDebateTurnsJson(turns: DebateAgentTurn[] | null | undefined): string {
+function toDebateTurnsJson(turns: DebateAgentTurn[] | null | undefined): string | null {
   const clean = Array.isArray(turns)
     ? turns
       .filter((turn) => turn && typeof turn.agent === 'string' && typeof turn.summary === 'string' && turn.summary.trim().length > 0)
@@ -210,7 +210,7 @@ function toDebateTurnsJson(turns: DebateAgentTurn[] | null | undefined): string 
         source: turn.source ?? null,
       }))
     : []
-  return JSON.stringify(clean)
+  return clean.length > 0 ? JSON.stringify(clean) : null
 }
 
 function fromDebateTurnsJson(raw: string | null | undefined): DebateAgentTurn[] {
@@ -777,7 +777,7 @@ export function pendingBuyPersistedContent(items: PendingBuy[], debateStatus: Pe
   return JSON.stringify([...items].sort((a, b) => a.symbol.localeCompare(b.symbol)).map(item => [
     item.symbol, item.name, item.signal, item.confidence, item.ml_entry_price,
     item.ml_stop_loss ?? null, item.ml_target1 ?? null, item.ml_target2 ?? null,
-    item.reason ?? '', toWatchPointsJson(item.watch_points), item.debate_verdict ?? 'PENDING',
+    item.reason ?? '', toWatchPointsJson(item.watch_points), item.debate_verdict ?? 'SKIPPED',
     item.debate_status ?? debateStatus, item.execution_status ?? 'pending', item.risk_pct ?? 0,
     item.kelly_pct ?? null, item.chip_score ?? null, item.tech_score ?? null, item.ml_score ?? null,
     item.score ?? null, item.source ?? 'morning_setup', item.original_entry ?? null, item.retry_count ?? 0,
@@ -863,7 +863,7 @@ export async function replacePendingBuyState(
           item.ml_target2 ?? null,
           item.reason ?? '',
           toWatchPointsJson(item.watch_points),
-          item.debate_verdict ?? 'PENDING',
+          item.debate_verdict ?? 'SKIPPED',
           item.debate_status ?? debateStatus,
           item.execution_status ?? 'pending',
           item.risk_pct ?? 0,

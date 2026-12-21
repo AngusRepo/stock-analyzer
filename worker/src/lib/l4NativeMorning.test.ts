@@ -10,6 +10,7 @@ import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { runNativePaperExecutionFrame } from './nativePaperExecutionFrame'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { storeL4PortfolioPlan } from './l4PortfolioPlan'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
@@ -57,7 +58,20 @@ test('native morning admits L3 HOLD with a positive L4 target and canonical exec
     assert.equal(snapshot.pendingBuys[0].symbol,'2330')
     assert.equal(snapshot.pendingBuys[0].ml_entry_price,100)
     assert.ok(snapshot.pendingBuys[0].watch_points.includes('l4_execution_reference:canonical_signal_close'))
-    assert.equal(snapshot.pendingBuys[0].debate_verdict,'PENDING')
+    assert.equal(snapshot.pendingBuys[0].debate_verdict,'SKIPPED')
+    assert.equal(snapshot.pendingBuys[0].debate_status,'skipped')
+    assert.equal(snapshot.meta?.debate_status,'skipped')
+    assert.equal(f.sqls.paper.prepare('SELECT debate_turns_json FROM pending_buy_items LIMIT 1').get()?.debate_turns_json,null)
+    let preopenFetchCalls=0
+    f.ports.fetchFrozen=async()=>{preopenFetchCalls++;throw new Error('preopen_must_not_call_network')}
+    const preopenFrame=await runNativePaperExecutionFrame({
+      ...f.ports,
+      transaction:async(execute)=>execute(),
+    },'preopen')
+    assert.equal(preopenFrame.result.stage,'preopen')
+    assert.equal(preopenFetchCalls,0)
+    assert.equal(f.sqls.paper.prepare('SELECT debate_verdict,debate_status,debate_turns_json FROM pending_buy_items LIMIT 1').get()?.debate_status,'skipped')
+    f.ports.fetchFrozen=async(input:RequestInfo|URL)=>{assert.match(String(input),/taifex/);return new Response('',{status:503})}
     f.sqls.ops.exec("UPDATE pipeline_stage_runs SET status='error' WHERE business_date='2026-09-11' AND stage='pipeline_execution'")
     await withPaperExecutionScope(f.ports,()=>setupMorningPendingBuys(f.env))
     const invalidSource=(await withPaperExecutionScope(f.ports,()=>loadPendingBuySnapshot(f.env,'2026-09-14',{allowFallbackRecent:false}))).result

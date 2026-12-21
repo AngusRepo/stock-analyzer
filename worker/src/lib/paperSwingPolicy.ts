@@ -1,6 +1,9 @@
 /** Pure candidate policy. Activation requires the versioned account/runtime adapter. */
 import type { Or15Bar } from './or15VwapEntry'
+import { openingRangeFromBars } from './paperOrRangeState'
 import { R33_ROSTER_ISOTONIC } from './paperStrategyMode'
+import { stepDownTwPriceTicks } from './twMarketRules'
+import { SWING_ENTRY_CONFIG_DEFAULTS, type ResolvedSwingEntryConfig } from './tradingConfig'
 export const SWING_POLICY_VERSION = 'or15-5m-orl8-20-v1' as const
 export const SWING_LAST_ENTRY_MINUTE_FROM_OPEN = 260 // 13:20; final signal starts 13:15.
 const MIN = 60_000
@@ -15,8 +18,61 @@ export type SwingEntryInput = {
   boughtToday: boolean; alreadyHeld: boolean; planReady: boolean; candidateAllowed: boolean;
   /** Latched opening range (paper_or_range_v1); used instead of the range recomputed from bars. */
   orRange?: { high: number; low: number };
+  /** Proven trade-free leading minute start-labels (ms) from loadSwingMinuteBars; empty = strict all-minutes. */
+  provenNoTradeMinutes?: number[];
   /** PAPER-EXEC-FILL-GAP E3: executionQuoteMaxAgeMs(cfg).signal. E1: l4EntryDeadlineMs(cfg), the authorization deadline. */
   quoteMaxAgeMs: number; entryDeadlineMs: number | null;
+  /** board#249 Part B: KV-driven swing entry structural parameters; defaults to SWING_ENTRY_CONFIG_DEFAULTS. */
+  entryConfig?: Partial<Pick<ResolvedSwingEntryConfig, 'orWindowMinutes' | 'rsThreshold' | 'atrMultiplier' | 'firstSignalStart' | 'firstSignalOffsetMinutes' | 'orTouchToleranceTicks' | 'rsBetaAdjusted' | 'backfillCutoff'>>;
+  /** board#249 Arm ②: OLS β from paperPortfolioRisk.ts:betaOf; used only when entryConfig.rsBetaAdjusted === true. */
+  beta?: number | null;
+}
+
+export type SessionFiveMinuteBlock = {
+  startMs: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  bars: SwingMinute[]
+}
+
+/**
+ * Group start-labelled bars over [open, endMs) into 5-minute blocks.
+ * Minutes absent from `bars` are allowed only when listed in `provenNoTradeMinutes`; all other absent
+ * minutes are returned in `missing`. A 5-minute block whose minutes are all proven trade-free emits no block.
+ */
+export function sessionFiveMinuteBlocks(
+  bars: Map<number, SwingMinute> | SwingMinute[],
+  provenNoTradeMinutes: Iterable<number>,
+  open: number,
+  endMs: number,
+): { missing: number[]; blocks: SessionFiveMinuteBlock[] } {
+  const byStart = bars instanceof Map ? bars : new Map(bars.map(b => [b.startMs, b]))
+  const proven = new Set(provenNoTradeMinutes)
+  const missing: number[] = []
+  const blocks: SessionFiveMinuteBlock[] = []
+  for (let blockStart = open; blockStart < endMs; blockStart += 5 * MIN) {
+    const present: SwingMinute[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const t = blockStart + i * MIN
+      if (t >= endMs) break
+      const bar = byStart.get(t)
+      if (bar) present.push(bar)
+      else if (!proven.has(t)) missing.push(t)
+    }
+    if (present.length > 0) {
+      blocks.push({
+        startMs: blockStart,
+        high: Math.max(...present.map(b => b.high)),
+        low: Math.min(...present.map(b => b.low)),
+        close: present[present.length - 1].close,
+        volume: present.reduce((sum, b) => sum + b.volume, 0),
+        bars: present,
+      })
+    }
+  }
+  return { missing, blocks }
 }
 export type SwingEntryDecision = {
   atrOnce?: import('./paperAtrOnce').AtrOnceEvidence | import('./paperSecondBreakout').SecondBreakoutEvidence;
@@ -57,11 +113,17 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   if (!Number.isFinite(input.nowMs) || !Number.isFinite(open)) return wait('swing_invalid_time')
   if (!input.planReady || !input.candidateAllowed) return wait('swing_plan_not_authorized')
   if (input.boughtToday || input.alreadyHeld) return wait('swing_existing_position_or_daily_fill')
+  const orWindowMinutes = input.entryConfig?.orWindowMinutes ?? SWING_ENTRY_CONFIG_DEFAULTS.orWindowMinutes
+  const rsThreshold = input.entryConfig?.rsThreshold ?? SWING_ENTRY_CONFIG_DEFAULTS.rsThreshold
+  const firstSignalOffsetMinutes = input.entryConfig?.firstSignalOffsetMinutes ?? SWING_ENTRY_CONFIG_DEFAULTS.firstSignalOffsetMinutes
+  const orTouchToleranceTicks = input.entryConfig?.orTouchToleranceTicks ?? SWING_ENTRY_CONFIG_DEFAULTS.orTouchToleranceTicks
+  const rsBetaAdjusted = input.entryConfig?.rsBetaAdjusted === true
   const n = Math.floor((input.nowMs-open)/(5*MIN))
   const signalMs = open+n*5*MIN
   const signalStart = signalMs-5*MIN
-  conditions.window = signalStart >= open+15*MIN && signalStart <= open+(SWING_LAST_ENTRY_MINUTE_FROM_OPEN-5)*MIN && input.nowMs-signalMs < MIN
-  if (signalStart < open+15*MIN) return wait('swing_entry_window_not_open')
+  const firstSignalStartMs = open + firstSignalOffsetMinutes * MIN
+  conditions.window = signalMs >= firstSignalStartMs && signalStart <= open+(SWING_LAST_ENTRY_MINUTE_FROM_OPEN-5)*MIN && input.nowMs-signalMs < MIN
+  if (signalMs < firstSignalStartMs) return wait('swing_entry_window_not_open')
   if (signalStart > open+(SWING_LAST_ENTRY_MINUTE_FROM_OPEN-5)*MIN) return wait('swing_entry_window_closed')
   // One minute for live scheduling/quote arrival, never catch up a stale prior bar.
   if (input.nowMs-signalMs >= MIN) return wait('swing_waiting_next_bar',{signalMs})
@@ -86,42 +148,57 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   let bars:Map<number,SwingMinute>, benchmark:Map<number,SwingMinute>
   try { bars=normalize(input.bars,input.label,open,signalMs); benchmark=normalize(input.benchmarkBars,input.label,open,signalMs) }
   catch(error) { return wait(`swing_${(error as Error).message}`) }
-  const minutes=Array.from({length:n*5},(_,i)=>bars.get(open+i*MIN))
-  conditions.bars = !minutes.some(b=>!b)
-  if (minutes.some(b=>!b)) return wait('swing_minutes_missing',{signalMs})
-  const completed=minutes as SwingMinute[]
+  const proven = input.provenNoTradeMinutes ?? []
+  const { missing, blocks } = sessionFiveMinuteBlocks(bars, proven, open, signalMs)
+  const lastBlock = blocks.at(-1)
+  const signalBlockComplete = lastBlock != null && lastBlock.startMs === signalStart && lastBlock.bars.length === 5
+  conditions.bars = missing.length === 0 && signalBlockComplete
+  if (!conditions.bars) return wait('swing_minutes_missing', { signalMs })
+  const completed = blocks.flatMap(b => b.bars)
   const benchmarkClose=benchmark.get(signalMs-MIN)?.close
   if (!positive(benchmarkClose ?? 0)) return wait('swing_benchmark_timestamp_missing',{signalMs})
   // A latched range (only ever widened) replaces the per-round recomputation, so a lagging or
   // switched bar source cannot move the breakout level or the chase limit within a session.
-  const orHigh=input.orRange?.high ?? Math.max(...completed.slice(0,15).map(b=>b.high))
-  const orLow=input.orRange?.low ?? Math.min(...completed.slice(0,15).map(b=>b.low))
-  const last=completed.slice(-5), close=last[4].close
+  const orRange = input.orRange ?? openingRangeFromBars(completed, input.tradeDate, proven, orWindowMinutes)
+  if (!orRange) {
+    conditions.bars = false
+    return wait('swing_minutes_missing', { signalMs })
+  }
+  const orHigh = orRange.high, orLow = orRange.low
+  const last = lastBlock!.bars, close = lastBlock!.close
   const volume=completed.reduce((sum,b)=>sum+b.volume,0)
   if (volume<=0) return wait('swing_volume_missing',{orHigh,orLow,signalMs})
   const exact=completed.every(b=>b.amount!=null)
   let turnover=0
   if (exact) turnover=completed.reduce((s,b)=>s+b.amount!,0)
-  else for(let i=0;i<completed.length;i+=5) {
-    const block=completed.slice(i,i+5), qty=block.reduce((s,b)=>s+b.volume,0)
-    turnover+=(Math.max(...block.map(b=>b.high))+Math.min(...block.map(b=>b.low))+block[4].close)/3*qty
+  else for (const block of blocks) {
+    turnover += (block.high + block.low + block.close) / 3 * block.volume
   }
   const vwap=turnover/volume
   if (!positive(vwap) || vwap<Math.min(...completed.map(b=>b.low))-1e-8 || vwap>Math.max(...completed.map(b=>b.high))+1e-8)
     return wait('swing_turnover_volume_units_invalid',{signalMs})
-  const relativeReturn=close/input.previousClose-benchmarkClose!/input.benchmarkPreviousClose
+  const stockReturn = close / input.previousClose - 1
+  const benchmarkReturn = benchmarkClose! / input.benchmarkPreviousClose - 1
+  const betaMissing = rsBetaAdjusted && (typeof input.beta !== 'number' || !Number.isFinite(input.beta))
+  const relativeReturn = rsBetaAdjusted
+    ? (betaMissing ? NaN : stockReturn - (input.beta as number) * benchmarkReturn)
+    : close / input.previousClose - benchmarkClose! / input.benchmarkPreviousClose
   const signalHigh=Math.max(...last.map(b=>b.high))
-  Object.assign(conditions, { or_touch: signalHigh>=orHigh, vwap: close>=vwap, relative_strength: relativeReturn>=-1e-12, opening_limit: orHigh<input.limitUp,
+  const orTouchThreshold = orTouchToleranceTicks > 0 ? stepDownTwPriceTicks(orHigh, orTouchToleranceTicks) : orHigh
+  const orTouchMet = orTouchToleranceTicks > 0 ? signalHigh >= orTouchThreshold - 1e-12 : signalHigh >= orHigh
+  const rsMet = !betaMissing && relativeReturn >= rsThreshold - 1e-12
+  Object.assign(conditions, { or_touch: orTouchMet, vwap: close>=vwap, relative_strength: rsMet, opening_limit: orHigh<input.limitUp,
     quote: positive(input.quote.price) && Number.isFinite(input.quote.observedAtMs) && input.quote.observedAtMs<=input.nowMs && input.quote.observedAtMs>=signalMs && input.nowMs-input.quote.observedAtMs<=input.quoteMaxAgeMs,
     buy_limit: positive(input.quote.price) ? input.quote.price<input.limitUp : null, chase: positive(input.quote.price) ? input.quote.price<=input.maxBuyPrice : null })
-  const detail={stockReturn:close/input.previousClose-1,benchmarkReturn:benchmarkClose!/input.benchmarkPreviousClose-1,
+  const detail={stockReturn,benchmarkReturn,
     previousClose:input.previousClose,benchmarkClose:benchmarkClose!,benchmarkPreviousClose:input.benchmarkPreviousClose,
     quoteObservedAtMs:input.quote.observedAtMs,assessedAtMs:input.nowMs,limitUp:input.limitUp,
     signalMs,orHigh,orLow,vwap,relativeReturn,ma60,signalHigh,signalClose:close,maxBuyPrice:input.maxBuyPrice,quotePrice:input.quote.price,vwapBasis:exact?'amount_volume' as const:'five_minute_typical' as const}
   if (orHigh>=input.limitUp) return wait('swing_opening_range_at_limit',detail)
-  if (Math.max(...last.map(b=>b.high))<orHigh) return wait('swing_waiting_or_touch',detail)
+  if (!orTouchMet) return wait('swing_waiting_or_touch',detail)
   if (close<vwap) return wait('swing_waiting_vwap',detail)
-  if (relativeReturn < -1e-12) return wait('swing_waiting_relative_strength',detail)
+  if (betaMissing) return wait('swing_beta_unavailable',detail)
+  if (relativeReturn < rsThreshold - 1e-12) return wait('swing_waiting_relative_strength',detail)
   if (!positive(input.quote.price) || !Number.isFinite(input.quote.observedAtMs) || input.quote.observedAtMs>input.nowMs
     || input.quote.observedAtMs<signalMs || input.nowMs-input.quote.observedAtMs>input.quoteMaxAgeMs) return wait('swing_fresh_execution_quote_missing',detail)
   if (input.quote.price>=input.limitUp) return wait('swing_buy_at_limit',detail)

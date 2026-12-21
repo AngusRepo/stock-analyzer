@@ -9,7 +9,7 @@ from scipy.optimize import Bounds, LinearConstraint, minimize
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 
 
-def refine(candidate, *, q, objective, current, matrix, lhs, rhs, bounds, deadline):
+def refine(candidate, *, q, objective, current, matrix, lhs, rhs, bounds, deadline, minima=None):
     n = len(candidate)
     active = np.flatnonzero(candidate > WEIGHT_SUPPORT)
     if not len(active) or time.monotonic() >= deadline:
@@ -31,10 +31,17 @@ def refine(candidate, *, q, objective, current, matrix, lhs, rhs, bounds, deadli
     constraints = [LinearConstraint(design[mask],lo[mask],hi[mask])
                    for mask in (equal, ~equal) if mask.any()]
     k = len(active)
+    lb = bounds.lb[columns].copy()
+    ub = bounds.ub[columns].copy()
+    if minima is not None:
+        lb[:k] = np.maximum(lb[:k], minima[active])
+        if (lb > ub).any():
+            return candidate
     quadratic = q[np.ix_(active, active)]
     linear = objective[columns]
-    initial = np.r_[candidate[active], np.maximum(candidate[active]-current[active],0),
-                    np.maximum(current[active]-candidate[active],0)]
+    init_w = np.clip(candidate[active], lb[:k], ub[:k])
+    initial = np.r_[init_w, np.maximum(init_w-current[active],0),
+                    np.maximum(current[active]-init_w,0)]
     def fun(x):
         if time.monotonic() >= deadline:
             raise TimeoutError('refinement_budget')
@@ -43,21 +50,25 @@ def refine(candidate, *, q, objective, current, matrix, lhs, rhs, bounds, deadli
         return np.r_[2*quadratic@x[:k],np.zeros(2*k)]+linear
     try:
         solved = minimize(fun,initial,jac=jac,method='SLSQP',
-            bounds=Bounds(bounds.lb[columns],bounds.ub[columns]),constraints=constraints,
+            bounds=Bounds(lb,ub),constraints=constraints,
             options={'ftol':1e-13,'maxiter':80})
     except TimeoutError:
         return candidate
     if not np.isfinite(solved.x).all():
         return candidate
-    actual = design@solved.x
-    if (np.any(actual < lo-1e-9) or np.any(actual > hi+1e-9)
-            or np.any(solved.x < bounds.lb[columns]-1e-9)
-            or np.any(solved.x > bounds.ub[columns]+1e-9)):
+    x = solved.x.copy()
+    if np.any(x < lb-1e-9) or np.any(x > ub+1e-9):
+        return candidate
+    x[:k] = np.clip(x[:k], lb[:k], ub[:k])
+    x[k:2*k] = np.maximum(x[:k]-current[active], 0)
+    x[2*k:3*k] = np.maximum(current[active]-x[:k], 0)
+    actual = design@x
+    if np.any(actual < lo-1e-9) or np.any(actual > hi+1e-9):
         return candidate
     initial_value=float(initial[:k]@quadratic@initial[:k]+linear@initial)
-    refined_value=float(solved.x[:k]@quadratic@solved.x[:k]+linear@solved.x)
+    refined_value=float(x[:k]@quadratic@x[:k]+linear@x)
     if refined_value > initial_value:
         return candidate
     result=np.zeros(n)
-    result[active]=solved.x[:k]
+    result[active]=x[:k]
     return result

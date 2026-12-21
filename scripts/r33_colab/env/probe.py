@@ -375,6 +375,12 @@ def run_probe_and_validate(
                         errors.append(
                             f"modal_env_vars_mismatch:modal_app={modal_env!r}:lock_receipt={receipt_env!r}"
                         )
+    elif receipt is not None:
+        receipt_env = receipt.get("required_env_vars")
+        if not isinstance(receipt_env, dict) or receipt_env != REQUIRED_MODAL_ENV_VARS:
+            errors.append(
+                f"lock_receipt_env_vars_mismatch:receipt={receipt_env!r}:code={REQUIRED_MODAL_ENV_VARS!r}"
+            )
 
     # 2. Python minor version match (never Colab Py 3.13)
     py_info = probe.get("python") or {}
@@ -464,8 +470,16 @@ def run_probe_and_validate(
 def compare_two_session_probes(
     report_a: Mapping[str, Any],
     report_b: Mapping[str, Any],
+    *,
+    require_vm_identity: bool = True,
 ) -> dict[str, Any]:
-    """Verify #695 acceptance criterion: two independent Colab sessions both match lock & each other."""
+    """Verify #695 acceptance criterion: two independent Colab sessions both match lock & each other.
+
+    `require_vm_identity=True` (default, fail-closed) requires both probe reports to carry
+    non-empty, distinct `gpu.uuid` and `host.boot_id` so two sessions self-prove distinct VMs.
+    Pass `require_vm_identity=False` ONLY when validating archived r1 legacy historical receipts
+    captured before `gpu.uuid`/`host.boot_id` telemetry existed.
+    """
     errors: list[str] = []
     for label, rep in (("session_1", report_a), ("session_2", report_b)):
         if rep.get("ok") is not True:
@@ -489,12 +503,18 @@ def compare_two_session_probes(
 
     gpu_uuid_a = str((pa.get("gpu") or {}).get("uuid") or "").strip() or None
     gpu_uuid_b = str((pb.get("gpu") or {}).get("uuid") or "").strip() or None
-    if gpu_uuid_a and gpu_uuid_b and gpu_uuid_a == gpu_uuid_b:
+    if not gpu_uuid_a or not gpu_uuid_b:
+        if require_vm_identity:
+            errors.append(f"missing_gpu_uuid:s1={gpu_uuid_a!r}:s2={gpu_uuid_b!r}")
+    elif gpu_uuid_a == gpu_uuid_b:
         errors.append(f"sessions_not_independent:same_gpu_uuid={gpu_uuid_a!r}")
 
     boot_id_a = str((pa.get("host") or {}).get("boot_id") or "").strip() or None
     boot_id_b = str((pb.get("host") or {}).get("boot_id") or "").strip() or None
-    if boot_id_a and boot_id_b and boot_id_a == boot_id_b:
+    if not boot_id_a or not boot_id_b:
+        if require_vm_identity:
+            errors.append(f"missing_boot_id:s1={boot_id_a!r}:s2={boot_id_b!r}")
+    elif boot_id_a == boot_id_b:
         errors.append(f"sessions_not_independent:same_boot_id={boot_id_a!r}")
 
     la_sha = (report_a.get("lock") or {}).get("sha256")

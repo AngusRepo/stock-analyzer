@@ -48,8 +48,9 @@ function boardBook(bid: number, bidPrices: number[], bidLots: number[], nowMs = 
   } as IntradayOHLC
 }
 
+const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
 const exitFill = (shares: number, books: Parameters<typeof resolvePositionExitSellFill>[1], slippageTicks = 1, extra: { limitDown?: number | null; nowMs?: number } = {}) =>
-  resolvePositionExitSellFill(shares, books, { slippageTicks, nowMs: extra.nowMs ?? MATCHED_NOW, limitDown: extra.limitDown })
+  resolvePositionExitSellFill(shares, books, { slippageTicks, sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS, nowMs: extra.nowMs ?? MATCHED_NOW, limitDown: extra.limitDown })
 
 test('2072 incident book (pre-match static odd-lot book) fills nothing', () => {
   const fill = exitFill(486, { oddLot: incidentBook2072() }, 1, { nowMs: tw('2026-11-30T09:01:18') })
@@ -169,7 +170,7 @@ test('zero-volume depth levels do not shift volumes onto other prices', () => {
   assert.equal(fill.filledShares, 486)
   assert.ok(Math.abs(fill.price! - (72.5 * 78 + 72.3 * 408) / 486) < 1e-9, 'the 450 shares sit at 72.3, not 72.4')
   const snapshot = resolveAuthoritativeSellExecutionSnapshot({
-    limitPrice: 72.3, lotType: 'odd_lot', nowMs: MATCHED_NOW,
+    limitPrice: 72.3, lotType: 'odd_lot', nowMs: MATCHED_NOW, sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS,
     observations: [{ source: 'shioaji_hub', lotType: 'odd_lot', bid: 72.5, ask: 75.6, bidPrices: [72.5, 72.4, 72.3], bidVolumes: [78, 0, 450],
       askPrices: [75.6], askVolumes: [100], volumeUnit: 'shares', sourceTime: iso(MATCHED_NOW - 100), receivedAt: iso(MATCHED_NOW - 50) }],
   })

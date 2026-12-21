@@ -122,6 +122,9 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   wide_l5_spread: '五檔價差過大',
   thin_top_ask: '賣一掛量不足',
   weak_l5_imbalance: '五檔買盤偏弱',
+  execution_book_stale_or_incomplete: '五檔報價過期或資料不完整',
+  non_shioaji_source: '非券商即時五檔來源',
+  normalize_failed: '五檔報價格式異常',
   // 自動換股：替代標的沒有券商報價或掛價不可成交。
   auto_swap_replacement_not_executable: '換股標的目前無法成交',
 }

@@ -27,6 +27,7 @@ def test_frozen_rescore_never_calls_live_controller_or_changes_frozen_prediction
     ('https://broker.fixture/order', 'POST', '{}'),
     ('https://broker.fixture.evil/quote/2330', 'GET', ''),
     ('https://controller.fixture/retrain', 'POST', '{}'),
+    ('https://controller.fixture/debate/buy_batch', 'POST', '{}'),
     ('https://broker.fixture/quote/2330?redirect=x', 'GET', ''),
     ('https://broker.fixture/snapshot/2330', 'POST', '{}'),
     ('https://broker.fixture/snapshot/2330?redirect=x', 'GET', ''),

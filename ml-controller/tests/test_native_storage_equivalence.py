@@ -108,7 +108,7 @@ def test_bootstrap_successor_preserves_current_policy_and_frozen_environment():
         variables=previous['source_context']['variables'],kv_read_policy=previous['kv_read_policy'],
         source_context=previous['source_context'])
     unknown=deepcopy(new)
-    unknown['pipeline']['debate_service.py']='0'*64
+    unknown['pipeline']['paired_native_session.py']='0'*64
     identity='native-paper-v1:'+digest(unknown)
     assert policy_execution_owner(identity)==identity
 
@@ -139,3 +139,22 @@ def test_performance_successor_keeps_exact_policy_and_tracks_cache(native_runner
     monkeypatch.setattr(Path,'read_bytes',lambda p:original(p)+(b'#changed' if p.name=='paired_nav_read_cache.py' else b''))
     raw=native_execution_identity(native_runner)
     assert policy_execution_owner(raw)==raw
+
+
+def test_native_pipeline_tuple_excludes_retired_debate_and_news_llm_modules():
+    import ast
+    sandbox = Path(__file__).parents[1] / 'services/native_paper_sandbox.py'
+    tree = ast.parse(sandbox.read_text(encoding='utf-8'))
+    tuples = [
+        [elt.value for elt in node.elts]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Tuple)
+        and len(node.elts) > 5
+        and all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.endswith('.py') for elt in node.elts)
+    ]
+    assert len(tuples) == 1
+    members = tuples[0]
+    assert len(members) > 5
+    assert not any('debate' in name for name in members), [n for n in members if 'debate' in n]
+    assert 'llm_debate_client.py' not in members
+    assert 'workers_ai_debate_budget.py' not in members

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -159,6 +160,8 @@ class VenvSetupFakeTransport(FakeColabTransport):
                     self.active_sessions.remove(session_name)
                 raise outcome
             rc, timed_out, out, err = outcome
+            if timed_out and self.clock is not None:
+                self.clock.advance(float(timeout))
             if timed_out or rc != 0:
                 self._keepalive_fail_count += 1
                 if (
@@ -405,6 +408,176 @@ class TestDetachedVenvSetupSubprocessReal:
         assert status["state"] == "failed"
         assert status["rc"] == -1
         assert "FileNotFoundError" in status["error_tail"]
+
+    def test_real_subprocess_supervisor_survives_kernel_pgrp_sighup_and_sigkill(
+        self, tmp_path: Path
+    ) -> None:
+        """F1a (kills Mb): detached supervisor survives SIGHUP + SIGKILL to parent kernel pgrp."""
+        remote_root = tmp_path / "vm_root"
+        code_dir = remote_root / "code"
+        code_dir.mkdir(parents=True, exist_ok=True)
+        marker_path = code_dir / "survived_marker.txt"
+
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, time; "
+                "time.sleep(1.5); "
+                f"pathlib.Path({str(marker_path)!r}).write_text('survived', encoding='utf-8'); "
+                "print('detached_setup_done', flush=True)"
+            ),
+        ]
+        launch_path = tmp_path / VENV_SETUP_LAUNCH_SCRIPT_FILENAME
+        launch_path.write_text(
+            _render_detached_venv_setup_script(
+                remote_root=str(remote_root),
+                cmd=cmd,
+                max_wall_s=15.0,
+            ),
+            encoding="utf-8",
+        )
+
+        # Kernel-like parent leads its own process group (`start_new_session=True`), runs
+        # `setup_venv_launch.py` in that same process group, and stays alive until killed.
+        parent_code = (
+            "import subprocess, sys, time; "
+            f"subprocess.run([sys.executable, {str(launch_path)!r}], check=True); "
+            "time.sleep(60)"
+        )
+        status_path = remote_root / VENV_SETUP_STATUS_REL
+        pid_path = remote_root / "work" / "setup_venv_launch.pid"
+        parent = subprocess.Popen(
+            [sys.executable, "-c", parent_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        sup_pid: int | None = None
+        try:
+            # Wait until supervisor has started and written `state == "running"`.
+            start_deadline = time.monotonic() + 10.0
+            running_status: dict[str, Any] | None = None
+            while time.monotonic() < start_deadline:
+                if status_path.is_file():
+                    try:
+                        parsed = json.loads(status_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("state") == "running":
+                            running_status = parsed
+                            break
+                    except json.JSONDecodeError:
+                        pass
+                time.sleep(0.02)
+            assert running_status is not None, (
+                f"supervisor did not reach running state; parent.poll()={parent.poll()}"
+            )
+            sup_pid = int(running_status["pid"])
+            assert sup_pid > 0
+
+            # Simulate Colab kernel/WebSocket death: SIGHUP then SIGKILL entire parent process group.
+            for sig in (signal.SIGHUP, signal.SIGKILL):
+                try:
+                    os.killpg(parent.pid, sig)
+                except ProcessLookupError:
+                    pass
+                if sig == signal.SIGHUP:
+                    time.sleep(0.05)
+
+            parent_rc = parent.wait(timeout=5.0)
+            assert parent_rc != 0
+
+            # Detached supervisor must survive and transition status to completed (rc=0).
+            final_status = _wait_for_terminal_status(status_path, timeout_s=10.0)
+            assert final_status["state"] == "completed"
+            assert final_status["rc"] == 0
+            assert final_status["timed_out"] is False
+            assert final_status["pid"] == sup_pid
+            assert marker_path.read_text(encoding="utf-8") == "survived"
+        finally:
+            try:
+                os.killpg(parent.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                parent.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            if sup_pid is None and pid_path.is_file():
+                try:
+                    sup_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                except Exception:
+                    sup_pid = None
+            if sup_pid is not None and sup_pid > 0:
+                for kill_fn in (os.killpg, os.kill):
+                    try:
+                        kill_fn(sup_pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+    def test_real_subprocess_unlinks_stale_completed_status_before_spawn(
+        self, tmp_path: Path
+    ) -> None:
+        """Suggestion 4 (kills Md): stale completed status file must be unlinked before spawn."""
+        remote_root = tmp_path / "vm_root"
+        (remote_root / "code").mkdir(parents=True, exist_ok=True)
+        status_path = remote_root / VENV_SETUP_STATUS_REL
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(
+            json.dumps(
+                {
+                    "state": "completed",
+                    "pid": 12345,
+                    "rc": 0,
+                    "timed_out": False,
+                    "elapsed_s": 0.1,
+                    "error_tail": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(0.5); print('stale_check_fail_rc7', file=sys.stderr); sys.exit(7)",
+        ]
+        launch_path = tmp_path / VENV_SETUP_LAUNCH_SCRIPT_FILENAME
+        launch_path.write_text(
+            _render_detached_venv_setup_script(
+                remote_root=str(remote_root),
+                cmd=cmd,
+                max_wall_s=15.0,
+            ),
+            encoding="utf-8",
+        )
+
+        proc = subprocess.run(
+            [sys.executable, str(launch_path)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        sentinel = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert sentinel["ok"] is True
+        sup_pid = int(sentinel["pid"])
+        try:
+            # Immediately after launch returns, status must reflect the new supervisor (not stale completed).
+            status = _wait_for_terminal_status(status_path, timeout_s=10.0)
+            assert status["state"] == "failed"
+            assert status["rc"] == 7
+            assert status["timed_out"] is False
+            assert status["pid"] == sup_pid
+            assert "stale_check_fail_rc7" in status["error_tail"]
+        finally:
+            for kill_fn in (os.killpg, os.kill):
+                try:
+                    kill_fn(sup_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
 
 class TestRunnerDetachedVenvSetupIntegration:
@@ -785,3 +958,85 @@ class TestRunnerDetachedVenvSetupIntegration:
         assert ("sv-vs-launch-fail", False) in transport.stop_calls
         assert transport.active_sessions == []
         assert "run_probe.py" not in transport.exec_scripts
+
+    def test_keepalive_timeout_and_transient_status_error_recover_when_vm_alive(
+        self, tmp_path: Path
+    ) -> None:
+        """F1b: keepalive `colab exec` hang/WebSocket drop + transient HTTP 502 recover -> `run_probe.py`."""
+        cfg, stage_items, sha = self._make_venv_cfg(
+            tmp_path,
+            run_key="r33-vs-ka-recover",
+            overrides={
+                "venv_setup_poll_interval_s": 15.0,
+                "venv_setup_keepalive_interval_s": 15.0,
+                "keepalive_timeout_s": 30,
+                "venv_setup_timeout_s": 900.0,
+                "status_error_session_check_threshold": 2,
+            },
+        )
+        clock = FakeClock()
+        transport = VenvSetupFakeTransport(
+            venv_status_seq=[
+                {"state": "running", "pid": 9001, "rc": None, "timed_out": False, "elapsed_s": 1.0},
+                {"state": "running", "pid": 9001, "rc": None, "timed_out": False, "elapsed_s": 15.0},
+                TransportError("transient_http_502"),
+                {"state": "running", "pid": 9001, "rc": None, "timed_out": False, "elapsed_s": 75.0},
+                {"state": "completed", "pid": 9001, "rc": 0, "timed_out": False, "elapsed_s": 90.0},
+            ],
+            keepalive_outcomes=[
+                (None, True, "", "Connection was lost."),
+                (0, False, "r33_keepalive_ok\n", ""),
+            ],
+            status_seq=[
+                {"state": "completed", "completed_tasks": ["w0"], "outbox_files": []},
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        t_start = clock.monotonic()
+        res = runner.run(
+            auth_grant=_make_grant(cfg, "g-vs-ka-recover"),
+            stage_items=stage_items,
+            session_name="sv-vs-ka-recover",
+        )
+        elapsed_sim = clock.monotonic() - t_start
+
+        assert res.status == "completed"
+        assert "run_probe.py" in transport.exec_scripts
+        assert f"launch_{cfg.run_key}.py" in transport.exec_scripts
+        assert transport.exec_scripts.index(VENV_SETUP_LAUNCH_SCRIPT_FILENAME) < transport.exec_scripts.index(
+            "run_probe.py"
+        )
+        assert transport.venv_status_downloads == 5
+        assert len(transport.keepalive_calls) == 2
+
+        # Deterministic FakeClock bound: 4 poll sleeps (4*15s) + 1 keepalive timeout (30s) = 90s << 900s.
+        expected_max_elapsed = 4 * cfg.venv_setup_poll_interval_s + float(cfg.keepalive_timeout_s)
+        assert elapsed_sim <= expected_max_elapsed
+        assert elapsed_sim < cfg.venv_setup_timeout_s
+
+        ka_events = _read_ledger_events(cfg.run_dir, "poll_keepalive")
+        poll_err_events = _read_ledger_events(cfg.run_dir, "venv_setup_poll_error")
+        completed_events = _read_ledger_events(cfg.run_dir, "venv_setup_completed")
+        session_lost_events = _read_ledger_events(cfg.run_dir, "venv_setup_session_lost")
+
+        assert len(ka_events) == 2
+        assert ka_events[0]["ok"] is False
+        assert ka_events[0]["timed_out"] is True
+        assert ka_events[0]["elapsed_s"] <= float(cfg.keepalive_timeout_s)
+        assert ka_events[1]["ok"] is True
+        assert ka_events[1]["timed_out"] is False
+        assert len(poll_err_events) == 1
+        assert poll_err_events[0]["consecutive_errors"] == 2
+        assert len(completed_events) == 1 and completed_events[0]["rc"] == 0
+        assert session_lost_events == []
+        # Streak reached threshold=2 on Poll 3, verifying list_sessions() saw VM still alive before recovering.
+        assert transport.sessions_checks >= 3

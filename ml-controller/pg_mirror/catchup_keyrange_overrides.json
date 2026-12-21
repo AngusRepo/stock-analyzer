@@ -1,0 +1,462 @@
+{
+  "schema_version": "stockvision-cloudsql-s1-0-catchup-keyrange-overrides-v1",
+  "status": "draft_pending_sa_signoff",
+  "spec_ref": "output/cloudsql-s1-stage1-20261219/SPEC.md#42-日常-catch-ups1-4",
+  "card_ref": "AngusRepo/stockvision-board#784",
+  "full_table_small_threshold_rows": 20000,
+  "notes": [
+    "Per SPEC §4.2: full-class tables with <20,000 rows may be reconciled via full-table comparison; full-class tables >=20,000 rows MUST use a bounded indexed window from this file (EXPLAIN must be SEARCH, never table SCAN) or escalate to weekend reload.",
+    "All 11 full-class learning tables >=20,000 rows (plus high-growth/cohort-scoped full tables) are included below with verified column names, supporting indexes from worker/domain-schemas/learning.sql, and exact path:line mutation evidence.",
+    "Any unbounded historical repair or retention DELETE touching dates older than window_days must use targeted key_dirty, mark-dirty --window, or weekend gap reload."
+  ],
+  "tables": {
+    "strategy_label_matrix_v4": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "signal_date",
+      "window_days": 14,
+      "supporting_indexes": [
+        "idx_strategy_label_matrix_v4_evaluable",
+        "idx_strategy_label_matrix_challenger_v2"
+      ],
+      "where_evidence": [
+        "worker/src/lib/selectionReferenceEvidence.ts:1246 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1285 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1748 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1755 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/strategyLearning.ts:5118 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:109-114 (retention DELETE by signal_date; currently code-blocked)"
+      ],
+      "unbounded_mutation_notes": "Backfill/re-materialization of historical signal_date >14d ago requires mark-dirty --window or weekend reload."
+    },
+    "strategy_decision_log": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "date",
+      "window_days": 45,
+      "supporting_indexes": [
+        "idx_strategy_decision_log_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/strategyLearning.ts:1932,2966 (INSERT daily decisions)",
+        "worker/src/lib/strategyLearning.ts:5262 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyNeutralRelabel.ts:1671,2010 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
+        "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:102-108 (45d hot-window retention DELETE by date)"
+      ],
+      "unbounded_mutation_notes": "45d matches hotRetentionDays=45; older rows are drained via retention. Historical neutral-relabel or auditJsonArchive scrubs on older dates require key_dirty or mark-dirty --window."
+    },
+    "predictions": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "prediction_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_pred_date_model_stock",
+        "idx_pred_date_stock_model_generated"
+      ],
+      "where_evidence": [
+        "ml-controller/services/recommendation_service.py:173 (DELETE WHERE prediction_date=?)",
+        "ml-controller/services/recommendation_service.py:193 (DELETE WHERE prediction_date=? AND stock_id IN ...)",
+        "ml-controller/services/recommendation_service.py:4759,4764,5373 (DELETE/INSERT daily predictions)",
+        "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:591 (UPDATE verification outcome by id across 5d-20d horizons)",
+        "worker/src/routes/other.ts:2662 (manual prediction INSERT)",
+        "ml-controller/scripts/backfill_predictions_run_contract.py:30 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
+        "ml-controller/scripts/decompact_predictions_run_contract.py:33 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:175 (retention DELETE by prediction_date)"
+      ],
+      "unbounded_mutation_notes": "35 calendar days (~25 trading sessions) covers daily generation and 20-session verify_service updates. T1 compaction scripts and retention DELETEs older than 35d must use mark-dirty --window or key_dirty."
+    },
+    "price_horizon_labels_v2": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "price_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_price_horizon_labels_v2_price_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/priceHorizonProjection.ts:942 (multi-row upsert into price_horizon_labels_v2)",
+        "worker/src/lib/priceHorizonProjection.ts:1006 (DELETE WHERE stock_id=? AND price_date=? AND horizon_days=?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:116-122 (127d retention DELETE by price_date)"
+      ],
+      "unbounded_mutation_notes": "35d covers normal multi-horizon materialization (up to 20 trading days); historical rebuilds or 127d retention drains use mark-dirty --window."
+    },
+    "canonical_selection_outcomes_v1": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "signal_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_canonical_selection_outcomes_v1_strategy_join"
+      ],
+      "where_evidence": [
+        "worker/src/lib/strategyMultiHorizonOutcomes.ts:288 (INSERT...SELECT into canonical_selection_outcomes_v1)",
+        "worker/src/lib/strategyMultiHorizonOutcomes.ts:342 (DELETE by signal_date/symbol/producer_run_id/horizon_days predicate)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:185 (archive source by signal_date)"
+      ],
+      "unbounded_mutation_notes": "35d covers multi-horizon settlement up to 20 trading days."
+    },
+    "price_horizon_labels_v1": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "price_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_price_horizon_labels_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/priceHorizonProjection.ts:624 (multi-row upsert into price_horizon_labels_v1)",
+        "worker/src/lib/priceHorizonProjection.ts:683 (DELETE WHERE price_date=? AND stock_id IN ...)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:186 (archive source by price_date)"
+      ],
+      "unbounded_mutation_notes": "35d covers daily horizon label updates; historical rebuilds require mark-dirty --window."
+    },
+    "selection_reference_snapshots_v1": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "signal_date",
+      "window_days": 14,
+      "supporting_indexes": [
+        "idx_selection_reference_v1_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/selectionReferenceEvidence.ts:641,1250,1254,1791 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearning.ts:5139 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearningCutoverContinuity.ts:282 (UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
+        "worker/src/lib/selectionReferenceRepair.ts:220,393 (repair INSERT OR IGNORE / UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:180 (archive source by signal_date)"
+      ],
+      "unbounded_mutation_notes": "Historical selectionReferenceRepair runs touching signal_date >14d ago require mark-dirty --window."
+    },
+    "meta_shadow_decisions": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback_dual_partial_index",
+      "window_column": "business_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_meta_shadow_decisions_pending",
+        "idx_meta_shadow_decisions_settled_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/metaLearningShadowDecisions.ts:133 (INSERT OR REPLACE daily shadow decision)",
+        "worker/src/lib/metaLearningShadowDecisions.ts:286,390 (UPDATE counterfactual_reward WHERE decision_id=? AND counterfactual_reward IS NULL)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:143-149 (120d retention DELETE of settled rows via idx_meta_shadow_decisions_settled_date)"
+      ],
+      "unbounded_mutation_notes": "Reconcile must query UNION of (counterfactual_reward IS NULL AND business_date >= ?) and (counterfactual_reward IS NOT NULL AND business_date >= ?) so D1 uses both partial indexes without table SCAN."
+    },
+    "canonical_selection_labels_v4": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "signal_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "PRIMARY KEY (signal_date, symbol, producer_run_id)",
+        "idx_canonical_selection_labels_v4_known"
+      ],
+      "where_evidence": [
+        "worker/src/lib/canonicalSelectionLabels.ts:373 (INSERT INTO canonical_selection_labels_v4)",
+        "worker/src/lib/canonicalSelectionLabels.ts:419 (DELETE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:184 (archive source by signal_date)"
+      ],
+      "unbounded_mutation_notes": "Composite PK leads with signal_date so signal_date >= ? is an index SEARCH."
+    },
+    "strategy_candidate_contexts": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "date",
+      "window_days": 14,
+      "supporting_indexes": [
+        "idx_strategy_candidate_contexts_date_symbol"
+      ],
+      "where_evidence": [
+        "worker/src/lib/strategyLearning.ts:1883 (INSERT OR IGNORE daily candidate contexts)",
+        "worker/src/lib/legacyStrategyEvidenceMigration.ts:247 (INSERT OR IGNORE migration backfill)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:137-142 (120d retention DELETE by date)"
+      ],
+      "unbounded_mutation_notes": "Daily writes are append-style by date; 120d retention DELETEs use mark-dirty --window or key_dirty."
+    },
+    "persona_opinions": {
+      "catchup_class": "full",
+      "scale_tier": "large_ge_20k",
+      "window_mode": "date_lookback",
+      "window_column": "date",
+      "window_days": 14,
+      "supporting_indexes": [
+        "idx_persona_opinions_date"
+      ],
+      "where_evidence": [
+        "ml-controller/services/persona_service.py:407 (INSERT daily persona opinions)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:131-136 (120d retention DELETE by date)"
+      ],
+      "unbounded_mutation_notes": "Daily writes touch current trading date; 120d retention DELETEs require mark-dirty --window."
+    },
+    "s12_replay_trade_outcomes": {
+      "catchup_class": "full",
+      "scale_tier": "medium_watch_near_20k",
+      "window_mode": "date_lookback",
+      "window_column": "trade_date",
+      "window_days": 30,
+      "supporting_indexes": [
+        "idx_s12_replay_trade_outcomes_date",
+        "idx_s12_replay_trade_outcomes_signal_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:84-91 (120d retention DELETE by trade_date; currently code-blocked)"
+      ],
+      "unbounded_mutation_notes": "Currently <20k rows (16,587 on 2026-12-20); pre-registered before crossing 20k threshold."
+    },
+    "allocator_ev_feature_snapshots": {
+      "catchup_class": "full",
+      "scale_tier": "medium_watch",
+      "window_mode": "date_lookback",
+      "window_column": "snapshot_date",
+      "window_days": 30,
+      "supporting_indexes": [
+        "idx_allocator_ev_snapshots_date"
+      ],
+      "where_evidence": [
+        "ml-controller/services/allocator_ev_feature_snapshot_backfill.py:700 (INSERT INTO allocator_ev_feature_snapshots)",
+        "ml-controller/services/allocator_ev_feature_snapshot_backfill.py:741 (DELETE FROM allocator_ev_feature_snapshots WHERE snapshot_date ...)"
+      ],
+      "unbounded_mutation_notes": "Full historical snapshot backfill touches older snapshot_date ranges; use mark-dirty --window or weekend reload."
+    },
+    "active8_oof_predictions": {
+      "catchup_class": "full",
+      "scale_tier": "cohort_scoped_large_potential",
+      "window_mode": "cohort_keyrange",
+      "window_column": "cohort_id",
+      "window_days": null,
+      "supporting_indexes": [
+        "idx_active8_oof_predictions_cohort_date"
+      ],
+      "where_evidence": [
+        "ml-controller/services/active8_oof_cohort_materializer.py:2381 (INSERT monthly cohort rows)",
+        "ml-controller/services/oof_hot_archive.py:20-24,286 (DELETE WHERE cohort_id=? in bounded chunks)"
+      ],
+      "unbounded_mutation_notes": "Always mutated by cohort_id (monthly materialization or oof_hot_archive DELETE). Reconcile by active cohort_id using idx_active8_oof_predictions_cohort_date, or escalate to weekend reload."
+    },
+    "allocator_ev_oof_snapshots": {
+      "catchup_class": "full",
+      "scale_tier": "cohort_scoped_large_potential",
+      "window_mode": "cohort_keyrange",
+      "window_column": "cohort_id",
+      "window_days": null,
+      "supporting_indexes": [
+        "idx_allocator_ev_oof_snapshots_cohort_date"
+      ],
+      "where_evidence": [
+        "ml-controller/services/active8_oof_cohort_materializer.py:2447 (INSERT monthly cohort rows)",
+        "ml-controller/services/oof_hot_archive.py:20-24,286 (DELETE WHERE cohort_id=? in bounded chunks)"
+      ],
+      "unbounded_mutation_notes": "Always mutated by cohort_id; reconcile by cohort_id or weekend reload."
+    },
+    "l4_oof_predictions": {
+      "catchup_class": "full",
+      "scale_tier": "cohort_scoped_large_potential",
+      "window_mode": "cohort_keyrange",
+      "window_column": "cohort_id",
+      "window_days": null,
+      "supporting_indexes": [
+        "idx_l4_oof_predictions_cohort_date"
+      ],
+      "where_evidence": [
+        "ml-controller/services/active8_oof_cohort_materializer.py:1540 (INSERT monthly cohort rows)",
+        "ml-controller/services/oof_hot_archive.py:20-24,286 (DELETE WHERE cohort_id=? in bounded chunks)"
+      ],
+      "unbounded_mutation_notes": "Always mutated by cohort_id; reconcile by cohort_id or weekend reload."
+    },
+    "price_horizon_label_rejections_v1": {
+      "catchup_class": "full",
+      "scale_tier": "medium_watch",
+      "window_mode": "date_lookback",
+      "window_column": "price_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_price_horizon_rejections_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/priceHorizonProjection.ts:653,672 (INSERT / DELETE by price_date)",
+        "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:273 (retention DELETE by price_date)"
+      ],
+      "unbounded_mutation_notes": "Bounded by price_date via idx_price_horizon_rejections_date."
+    },
+    "price_horizon_label_rejections_v2": {
+      "catchup_class": "full",
+      "scale_tier": "medium_watch",
+      "window_mode": "horizon_date_lookback",
+      "window_column": "price_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_price_horizon_rejections_v2_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/priceHorizonProjection.ts:975,996 (INSERT / DELETE by stock_id, price_date, horizon_days)"
+      ],
+      "unbounded_mutation_notes": "idx_price_horizon_rejections_v2_date leads with (horizon_days, price_date); query must bind horizon_days IN (...) AND price_date >= ? to stay an index SEARCH."
+    },
+    "canonical_selection_label_rejections_v4": {
+      "catchup_class": "full",
+      "scale_tier": "medium_watch",
+      "window_mode": "date_lookback",
+      "window_column": "signal_date",
+      "window_days": 35,
+      "supporting_indexes": [
+        "idx_canonical_selection_label_rejections_v4_date"
+      ],
+      "where_evidence": [
+        "worker/src/lib/canonicalSelectionLabels.ts:412,426,433 (DELETE / INSERT WHERE signal_date=? AND symbol=? AND producer_run_id=?)"
+      ],
+      "unbounded_mutation_notes": "Bounded by signal_date via idx_canonical_selection_label_rejections_v4_date."
+    },
+    "l4_opb_arm_replay_retry_v1": {
+      "catchup_class": "full",
+      "scale_tier": "small_active_queue",
+      "window_mode": "timestamp_lookback",
+      "window_column": "last_attempt_at",
+      "window_days": 14,
+      "supporting_indexes": [
+        "idx_l4_opb_arm_replay_retry_v1_attempt"
+      ],
+      "where_evidence": [
+        "ml-controller/services/l4_opb_arm_replay.py:743,749,752,757 (INSERT/DELETE by context_identity/signal_date and DELETE WHERE last_attempt_at < ?)",
+        "ml-controller/services/l4_opb_cutover_warm_start.py:1027,1030,1039,1044,1206,1394 (UPDATE/INSERT/DELETE by context_identity/signal_date)"
+      ],
+      "unbounded_mutation_notes": "Small queue table (<20k rows); pre-registered with last_attempt_at index."
+    }
+  },
+  "packaged_for_controller_image": true,
+  "small_table_static_threshold_rows": 5000,
+  "small_tables_allowlist": [
+    "active8_ensemble_artifacts_v1",
+    "active8_ensemble_pointer_v1",
+    "active8_ensemble_validation_attempts_v1",
+    "active8_oof_cohorts",
+    "active8_oof_date_eligibility",
+    "active8_oof_fold_artifacts",
+    "active8_oof_forward_extension_coverage",
+    "active8_oof_freshness_sla",
+    "active8_oof_materialized_artifact_history",
+    "active8_oof_materialized_artifacts",
+    "active8_oof_retention_ledger",
+    "adaptive_meta_policy_decisions",
+    "allocator_ev_daily_lifecycle",
+    "allocator_ev_feature_snapshot_staging",
+    "allocator_ev_snapshot_runs",
+    "canonical_selection_label_runs_v4",
+    "config_lifecycle_events",
+    "config_lifecycle_state",
+    "data_domain_control_revisions",
+    "data_domain_cutover_probe_canary",
+    "entry_model_replay_reports",
+    "expected_return_artifact_payloads",
+    "expected_return_candidate_forward_evaluations",
+    "expected_return_candidate_preoutcome_evaluations",
+    "expected_return_forward_guard_state",
+    "expected_return_owner_state_v2",
+    "expected_return_serving_forward_evaluations",
+    "expected_return_shadow_evaluation_packets",
+    "ga_optimizer_shadow_candidates_v1",
+    "ga_optimizer_shadow_daily_evidence_v1",
+    "ga_optimizer_shadow_runs_v1",
+    "ipo_shadow_batches_v1",
+    "ipo_shadow_candidates_v1",
+    "ipo_shadow_daily_evaluations_v1",
+    "ipo_shadow_predictions_v1",
+    "l4_opb_arm_replay_runs_v1",
+    "l4_opb_arm_replay_v1",
+    "l4_opb_arm_replay_v2",
+    "l4_opb_arm_replay_verdicts_v1",
+    "meta_reward_ledger",
+    "meta_shadow_cold_stats_v1",
+    "model_accuracy",
+    "model_artifact_registry",
+    "model_champion_history",
+    "model_champion_pointers",
+    "model_health_daily",
+    "model_lifecycle_events",
+    "model_lifecycle_state",
+    "paired_native_prestart_successions_v1",
+    "paired_nav_assessment_reservations_v1",
+    "paired_nav_cold_objects_v1",
+    "paired_nav_cold_views_v1",
+    "paired_nav_daily_journal_v1",
+    "paired_nav_frozen_manifests_v1",
+    "paired_nav_frozen_parts_v1",
+    "paired_nav_hot_releases_v1",
+    "paired_nav_lifecycle_closures_v1",
+    "paired_nav_nominations_v1",
+    "paired_nav_orphan_archives_v1",
+    "paired_nav_review_parts_v1",
+    "paired_nav_review_records_v1",
+    "paired_nav_unobserved_pairs_v1",
+    "parameter_candidate_events",
+    "parameter_candidate_evidence",
+    "parameter_candidate_registry",
+    "r33_roster_selection_v1",
+    "rfs_sparse_comparisons_v1",
+    "rfs_sparse_outcomes_v1",
+    "s12_exit_policy_artifacts_v1",
+    "s12_exit_policy_head_v1",
+    "s12_exit_policy_promotion_events_v1",
+    "s12_replay_cold_batches_v1",
+    "s12_replay_cold_identities_v1",
+    "s12_replay_cold_rewards_v1",
+    "s12_tw_calibration_artifacts",
+    "s12_tw_calibration_runs",
+    "selection_evidence_staging_runs_v1",
+    "selection_reference_identity_repair_runs_v1",
+    "selection_reference_repair_runs_v1",
+    "selection_reference_snapshots_staging_v1",
+    "signal_strength_bucket_daily_v1",
+    "state_space_shadow_results",
+    "state_space_v2_evaluations",
+    "state_space_v2_observations",
+    "state_space_v2_runs",
+    "stock_memories",
+    "strategy_adaptive_policy_history_v2",
+    "strategy_atomic_nav_adoptions_v1",
+    "strategy_evidence_gap_dispositions_v1",
+    "strategy_evidence_metric_snapshot_runs_v1",
+    "strategy_evidence_metric_snapshot_runs_v2",
+    "strategy_evidence_metrics_v1",
+    "strategy_evidence_owner_calibration_artifacts_v1",
+    "strategy_evidence_owner_calibration_head_v1",
+    "strategy_evidence_owner_calibration_runs_v1",
+    "strategy_evidence_rebuild_runs_v5",
+    "strategy_label_matrix_runs_v4",
+    "strategy_label_matrix_staging_v4",
+    "strategy_learning_daily_stats",
+    "strategy_learning_head",
+    "strategy_marginal_edge_dates_v4",
+    "strategy_marginal_edge_head_v4",
+    "strategy_marginal_edge_runs_v4",
+    "strategy_marginal_edge_v4",
+    "strategy_policy_state",
+    "strategy_production_policy_history_v1",
+    "strategy_redundancy_artifacts_v1",
+    "strategy_replacement_authority_v1",
+    "strategy_replacement_cutover_guards_v5",
+    "strategy_replacement_decisions_v5",
+    "strategy_reward_ledger",
+    "strategy_route_backfill_eligibility_v1",
+    "strategy_route_calibration_head_v1",
+    "strategy_route_calibration_runs_v1",
+    "strategy_route_versioned_evidence_v1",
+    "strategy_spec_registry",
+    "strategy_threshold_calibration_artifacts",
+    "strategy_threshold_calibration_runs",
+    "trade_performance"
+  ]
+}

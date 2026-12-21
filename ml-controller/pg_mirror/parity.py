@@ -31,7 +31,7 @@ import re
 import sqlite3
 import struct
 import time
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from typing import AbstractSet, Any, Callable, Iterable, Mapping, Protocol, Sequence
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -62,6 +62,9 @@ EXIT_OK = 0
 EXIT_OVERLOAD_7429 = 2
 EXIT_EXPLAIN_FAILED = 4
 EXIT_ROWS_READ_BREAKER = 6
+EXIT_ROWS_READ_UNAVAILABLE = 7
+EXIT_OVERRIDES_MISSING = 8
+MAX_DIFF_TABLES_IN_SUMMARY = 20
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -146,7 +149,9 @@ _OVERLOAD_TOKENS = (
 
 _SYSTEM_TABLES = frozenset({"sqlite_sequence", "d1_migrations", "_cf_KV"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_KEYRANGE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+# Packaged inside `ml-controller/pg_mirror/` so `Dockerfile` (`COPY ml-controller/ /app/`)
+# always ships the S1-0 overrides + static small-table catalog in production images (CR r1 F2).
+DEFAULT_KEYRANGE_OVERRIDES_PATH = Path(__file__).resolve().with_name("catchup_keyrange_overrides.json")
 DEFAULT_TYPE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "type_overrides.json"
 
 
@@ -176,6 +181,20 @@ class RowsReadCircuitBreakerError(ParityError):
 class D1OverloadStopError(ParityError):
     exit_code = EXIT_OVERLOAD_7429
     error_class = "d1_overload_7429"
+
+
+class RowsReadUnavailableError(ParityError):
+    """Fail-closed when D1 response omits authoritative `meta.rows_read` (CR r1 F1)."""
+
+    exit_code = EXIT_ROWS_READ_UNAVAILABLE
+    error_class = "rows_read_unavailable"
+
+
+class OverridesMissingError(ParityError):
+    """Fail-closed when packaged S1-0 overrides file is missing or invalid (CR r1 F2)."""
+
+    exit_code = EXIT_OVERRIDES_MISSING
+    error_class = "overrides_missing"
 
 
 # ── Identifier & error sanitizers (S-F) ──────────────────────────────────────
@@ -449,6 +468,7 @@ class ParityRunReport:
     status: str = "ok"  # 'ok' | 'diff' | 'error' | 'stopped'
     error_class: str | None = None
     exit_code: int = EXIT_OK
+    tables_total: int = 0
     tables_checked: int = 0
     tables_skipped: int = 0
     tables_with_diff: int = 0
@@ -456,10 +476,20 @@ class ParityRunReport:
     rows_read: int = 0
     reconcile_enqueued: int = 0
     explain_plans_verified: int = 0
+    complete: bool = True
+    next_cursor: str | None = None
+    elapsed_sec: float = 0.0
+    diff_tables: list[str] = field(default_factory=list)
+    skipped_tables: list[str] = field(default_factory=list)
+    weekly_diff_direction: str | None = None
     results: list[LayerResult] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Sanitized report dict safe for HTTP responses and structured audit logs (S-F)."""
+        capped_diff = self.diff_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        diff_truncated = max(0, len(self.diff_tables) - len(capped_diff))
+        capped_skipped = self.skipped_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        skipped_truncated = max(0, len(self.skipped_tables) - len(capped_skipped))
         return {
             "schema": PARITY_REPORT_SCHEMA,
             "run_id": self.run_id,
@@ -468,6 +498,7 @@ class ParityRunReport:
             "status": self.status,
             "error_class": self.error_class,
             "exit_code": self.exit_code,
+            "tables_total": self.tables_total,
             "tables_checked": self.tables_checked,
             "tables_skipped": self.tables_skipped,
             "tables_with_diff": self.tables_with_diff,
@@ -475,6 +506,14 @@ class ParityRunReport:
             "rows_read": self.rows_read,
             "reconcile_enqueued": self.reconcile_enqueued,
             "explain_plans_verified": self.explain_plans_verified,
+            "complete": self.complete,
+            "next_cursor": self.next_cursor,
+            "elapsed_sec": round(self.elapsed_sec, 3),
+            "diff_tables": capped_diff,
+            "diff_tables_truncated": diff_truncated,
+            "skipped_tables": capped_skipped,
+            "skipped_tables_truncated": skipped_truncated,
+            "weekly_diff_direction": self.weekly_diff_direction,
             "scope_note": "second_line_verification_only_markers_are_primary",
             "layers": [
                 {
@@ -526,32 +565,110 @@ class SqliteD1Reader:
         return D1QueryResult(rows=rows, rows_read=rows_read, duration_sec=dur)
 
 
+def _extract_d1_raw_rows_and_meta(data: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """Parse D1 /raw (or /query) envelope strictly requiring authoritative `meta.rows_read` (CR r1 F1)."""
+    results = data.get("result")
+    if not isinstance(results, list) or not results:
+        raise RowsReadUnavailableError("rows_read_unavailable")
+    first = results[0]
+    if not isinstance(first, Mapping):
+        raise RowsReadUnavailableError("rows_read_unavailable")
+    if first.get("success") is False:
+        raise ParityError("d1_statement_failed")
+
+    meta = first.get("meta")
+    if not isinstance(meta, Mapping):
+        raise RowsReadUnavailableError("rows_read_unavailable")
+    raw_rr = meta.get("rows_read")
+    if raw_rr is None or isinstance(raw_rr, bool) or not isinstance(raw_rr, (int, float)):
+        raise RowsReadUnavailableError("rows_read_unavailable")
+    if isinstance(raw_rr, float) and (not math.isfinite(raw_rr) or raw_rr < 0):
+        raise RowsReadUnavailableError("rows_read_unavailable")
+    rows_read = int(raw_rr)
+    if rows_read < 0:
+        raise RowsReadUnavailableError("rows_read_unavailable")
+
+    packet = first.get("results")
+    if isinstance(packet, Mapping):
+        columns = packet.get("columns")
+        raw_rows = packet.get("rows")
+        if not isinstance(columns, list) or not isinstance(raw_rows, list):
+            raise ParityError("d1_raw_shape_invalid")
+        rows = [dict(zip(columns, r)) for r in raw_rows]
+        return rows, rows_read
+    if isinstance(packet, list):
+        rows = [dict(r) if isinstance(r, Mapping) else {"detail": str(r)} for r in packet]
+        return rows, rows_read
+    if packet is None:
+        return [], rows_read
+    raise ParityError("d1_raw_shape_invalid")
+
+
 class CloudflareD1LearningReader:
-    """Production learning D1 reader backed by `services.d1_domain_client`."""
+    """Production learning D1 reader using single-shot `/raw` (`max_attempts=1`, `hydrate=False`).
 
-    def __init__(self, domain_client: Any | None = None) -> None:
-        if domain_client is None:
-            from services.d1_domain_client import D1DataDomain, DomainD1Client  # type: ignore[import-not-found]
+    CR r1 F1 invariants:
+      1. Calls `d1_client._post_raw(..., max_attempts=1)` directly — ZERO retry on 429/7429.
+      2. Strictly reads authoritative `meta.rows_read`; if missing/invalid raises
+         `RowsReadUnavailableError` (NEVER falls back to `len(rows)`).
+      3. `hydrate=False` (never expands `predictions.forecast_data` compact `REF_MARKER`
+         artifacts, ensuring 1:1 raw comparison with PG shadow rows).
+      4. Uses module-attribute access `d1_client._post_raw` (obeys S1-3 hook contract).
+    """
 
-            domain_client = DomainD1Client(D1DataDomain.LEARNING)
-        self._client = domain_client
+    def __init__(
+        self,
+        *,
+        database_id: str | None = None,
+        timeout: float = 30.0,
+        hydrate: bool = False,
+        post_raw_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> None:
+        if hydrate:
+            raise ParityError("hydrate_forbidden_in_parity")
+        self._database_id = database_id
+        self._timeout = float(timeout)
+        self._hydrate = False
+        self._post_raw_fn = post_raw_fn
+
+    def _resolve_database_id(self) -> str:
+        if self._database_id:
+            return self._database_id
+        from services.d1_domain_client import D1DataDomain, database_id_for_domain  # type: ignore[import-not-found]
+
+        return database_id_for_domain(D1DataDomain.LEARNING)
+
+    def _post_raw_once(self, sql: str, params: Sequence[Any]) -> dict[str, Any]:
+        body: dict[str, Any] = {"sql": sql}
+        if params:
+            body["params"] = list(params)
+        if self._post_raw_fn is not None:
+            return self._post_raw_fn(
+                body,
+                timeout=self._timeout,
+                database_id=self._database_id or "learning",
+                max_attempts=1,
+            )
+        from services import d1_client  # type: ignore[import-not-found]
+
+        return d1_client._post_raw(
+            body,
+            timeout=self._timeout,
+            database_id=self._resolve_database_id(),
+            max_attempts=1,
+        )
 
     def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
-        res = self._client.query(f"EXPLAIN QUERY PLAN {sql}", list(params))
-        if isinstance(res, list):
-            return [dict(r) if isinstance(r, Mapping) else {"detail": str(r)} for r in res]
-        return []
+        data = self._post_raw_once(f"EXPLAIN QUERY PLAN {sql}", params)
+        rows, _ = _extract_d1_raw_rows_and_meta(data)
+        return rows
 
     def query(self, sql: str, params: Sequence[Any]) -> D1QueryResult:
         t0 = time.monotonic()
-        if hasattr(self._client, "query_with_meta"):
-            rows, meta = self._client.query_with_meta(sql, list(params))
-            dur = time.monotonic() - t0
-            rows_read = int((meta or {}).get("rows_read") or len(rows or []))
-            return D1QueryResult(rows=list(rows or []), rows_read=rows_read, duration_sec=dur)
-        rows = self._client.query(sql, list(params)) or []
+        data = self._post_raw_once(sql, params)
         dur = time.monotonic() - t0
-        return D1QueryResult(rows=list(rows), rows_read=max(len(rows), 1), duration_sec=dur)
+        rows, rows_read = _extract_d1_raw_rows_and_meta(data)
+        return D1QueryResult(rows=rows, rows_read=rows_read, duration_sec=dur)
 
 
 class GuardedD1Reader:
@@ -591,6 +708,8 @@ class GuardedD1Reader:
         # Always run EXPLAIN QUERY PLAN before executing D1 SQL (B2).
         try:
             plan_rows = self._reader.explain(sql, params)
+        except RowsReadUnavailableError:
+            raise
         except Exception as exc:
             if is_overload_7429_error(exc):
                 raise D1OverloadStopError("d1_overload_7429") from None
@@ -608,6 +727,13 @@ class GuardedD1Reader:
 
         try:
             res = self._reader.query(sql, params)
+        except RowsReadUnavailableError:
+            logger.error(
+                "[pg_mirror.parity] rows_read_unavailable table=%s level=%s",
+                table_name,
+                level,
+            )
+            raise
         except Exception as exc:
             if is_overload_7429_error(exc):
                 logger.error(
@@ -656,20 +782,59 @@ class GuardedD1Reader:
 
 
 # ── S1-0 overrides & schema discovery ────────────────────────────────────────
-def load_keyrange_overrides(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Load S1-0 `catchup_keyrange_overrides.json` when available; gracefully returns {} if absent."""
+def _read_overrides_document(path: str | Path | None = None, *, required: bool = True) -> dict[str, Any]:
     target = Path(path) if path is not None else DEFAULT_KEYRANGE_OVERRIDES_PATH
     if not target.is_file():
+        if required:
+            raise OverridesMissingError("overrides_missing")
         return {}
-    raw = json.loads(target.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        if required:
+            raise OverridesMissingError("overrides_missing") from None
+        return {}
+    if not isinstance(raw, Mapping):
+        if required:
+            raise OverridesMissingError("overrides_missing")
+        return {}
+    return dict(raw)
+
+
+def load_keyrange_overrides(
+    path: str | Path | None = None,
+    *,
+    required: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Load packaged S1-0 `catchup_keyrange_overrides.json`; fail closed when missing/invalid (CR r1 F2)."""
+    raw = _read_overrides_document(path, required=required)
     tables = raw.get("tables") if isinstance(raw, Mapping) else None
-    if not isinstance(tables, Mapping):
+    if not isinstance(tables, Mapping) or (required and not tables):
+        if required:
+            raise OverridesMissingError("overrides_missing")
         return {}
     out: dict[str, dict[str, Any]] = {}
     for tname, cfg in tables.items():
         if isinstance(tname, str) and _IDENT_RE.fullmatch(tname) and isinstance(cfg, Mapping):
             out[tname] = dict(cfg)
+    if required and not out:
+        raise OverridesMissingError("overrides_missing")
     return out
+
+
+def load_small_tables_allowlist(
+    path: str | Path | None = None,
+    *,
+    required: bool = True,
+) -> frozenset[str]:
+    """Load static small-table allowlist for F3 (cross-checked with PG reltuples >= 0)."""
+    raw = _read_overrides_document(path, required=required)
+    items = raw.get("small_tables_allowlist") if isinstance(raw, Mapping) else None
+    if not isinstance(items, list):
+        if required:
+            raise OverridesMissingError("overrides_missing")
+        return frozenset()
+    return frozenset(str(t) for t in items if isinstance(t, str) and _IDENT_RE.fullmatch(t))
 
 
 def load_type_overrides(path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -759,6 +924,7 @@ def discover_table_specs_from_sqlite(
     conn: sqlite3.Connection,
     *,
     overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    small_tables_allowlist: AbstractSet[str] | None = None,
     estimated_rows_by_table: Mapping[str, int] | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
@@ -766,7 +932,7 @@ def discover_table_specs_from_sqlite(
     cohort_ids_by_table: Mapping[str, Sequence[str]] | None = None,
 ) -> list[TableParitySpec]:
     """Introspect a SQLite learning schema + S1-0 overrides into TableParitySpec list."""
-    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides()
+    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides(required=True)
     est_map = dict(estimated_rows_by_table or {})
     cohort_map = dict(cohort_ids_by_table or {})
 
@@ -822,7 +988,12 @@ def discover_table_specs_from_sqlite(
             leading_indexed_cols.setdefault(pk_cols[0], []).append("PRIMARY_KEY")
 
         est_rows = est_map.get(tname)
-        is_small = est_rows is not None and est_rows < small_table_threshold
+        in_small_list = True if small_tables_allowlist is None else (tname in small_tables_allowlist)
+        is_small = bool(
+            in_small_list
+            and est_rows is not None
+            and 0 <= est_rows < small_table_threshold
+        )
 
         window: WindowSpec | None = None
         if tname in ov_map:
@@ -877,20 +1048,30 @@ def discover_table_specs_from_pg(
     *,
     learning_schema: str = "learning",
     overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    small_tables_allowlist: AbstractSet[str] | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
     tables: Sequence[str] | None = None,
     cohort_ids_by_table: Mapping[str, Sequence[str]] | None = None,
 ) -> list[TableParitySpec]:
-    """Introspect PG `learning` schema catalog + reltuples + S1-0 overrides."""
+    """Introspect PG `learning` schema catalog + reltuples + S1-0 overrides (CR r1 F2/F3).
+
+    F3 invariant: PG `reltuples < 0` (unknown / never ANALYZEd) OR table absent from static
+    `small_tables_allowlist` is ALWAYS treated as a large table (`allow_small_table_scan=False`).
+    """
     _safe_ident(learning_schema)
-    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides()
+    ov_map = dict(overrides) if overrides is not None else load_keyrange_overrides(required=True)
+    small_allowlist = (
+        frozenset(small_tables_allowlist)
+        if small_tables_allowlist is not None
+        else load_small_tables_allowlist(required=True)
+    )
     cohort_map = dict(cohort_ids_by_table or {})
 
     with pg_conn.cursor() as cur:
         cur.execute(
             """
-            SELECT c.relname, GREATEST(0, c.reltuples)::bigint AS est_rows
+            SELECT c.relname, c.reltuples::double precision AS raw_reltuples
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
@@ -901,11 +1082,19 @@ def discover_table_specs_from_pg(
         table_rows = cur.fetchall()
 
         wanted = set(tables) if tables is not None else None
-        target_tables = [
-            (str(r[0]), int(r[1]))
-            for r in table_rows
-            if str(r[0]) not in _SYSTEM_TABLES and (wanted is None or str(r[0]) in wanted)
-        ]
+        target_tables: list[tuple[str, int | None]] = []
+        for r in table_rows:
+            tname = str(r[0])
+            if tname in _SYSTEM_TABLES or (wanted is not None and tname not in wanted):
+                continue
+            raw_rt = r[1]
+            # PG16 reports reltuples = -1 when never ANALYZEd; NEVER clamp to 0 (CR r1 F3)!
+            est_rows: int | None = None
+            if raw_rt is not None:
+                rt_f = float(raw_rt)
+                if math.isfinite(rt_f) and rt_f >= 0.0:
+                    est_rows = int(rt_f)
+            target_tables.append((tname, est_rows))
 
         specs: list[TableParitySpec] = []
         for tname, est_rows in target_tables:
@@ -977,7 +1166,12 @@ def discover_table_specs_from_pg(
             if not pk_cols:
                 pk_cols = ()
 
-            is_small = est_rows < small_table_threshold
+            # F3: must be BOTH in static small-table allowlist AND PG reltuples known (< threshold).
+            is_small = bool(
+                tname in small_allowlist
+                and est_rows is not None
+                and 0 <= est_rows < small_table_threshold
+            )
             window: WindowSpec | None = None
             if tname in ov_map:
                 window = _window_from_override(
@@ -1939,7 +2133,29 @@ def _fetch_window_pks(
     for where_sql, params in branches:
         if remaining <= 0:
             break
-        sql = f"SELECT {pk_sql} FROM {tbl} {where_sql} LIMIT {ph}".strip()
+        # Lead ORDER BY with the window's indexed leading column(s) so SQLite stays strictly
+        # on the window index (`SEARCH`) instead of flipping to a full PK covering-index SCAN,
+        # while keeping the ordering 100% deterministic across SQLite and PG.
+        order_cols: list[str] = []
+        if spec.window is not None and spec.window.mode == "horizon_date_lookback":
+            order_cols.append("horizon_days")
+        if spec.window is not None and spec.window.column:
+            if spec.window.column not in order_cols:
+                order_cols.append(spec.window.column)
+        for pk in spec.pk_columns:
+            if pk not in order_cols:
+                order_cols.append(pk)
+        order_parts: list[str] = []
+        for col_name in order_cols:
+            c_spec = spec.column_map.get(col_name)
+            is_text = c_spec is not None and c_spec.pg_type == "TEXT"
+            if is_text:
+                coll = "COLLATE BINARY" if dialect == "sqlite" else 'COLLATE "C"'
+                order_parts.append(f"{_q(col_name)} {coll} ASC")
+            else:
+                order_parts.append(f"{_q(col_name)} ASC")
+        order_sql = ", ".join(order_parts)
+        sql = f"SELECT {pk_sql} FROM {tbl} {where_sql} ORDER BY {order_sql} LIMIT {ph}".strip()
         full_params = (*params, remaining)
         if dialect == "sqlite":
             assert d1_reader is not None
@@ -2298,6 +2514,14 @@ def run_table_weekly(
     else:
         metrics["checksum_skipped_reason"] = "row_count_ge_200k"
 
+    diff_direction: str | None = None
+    if pg_count > d1_count:
+        diff_direction = "pg_extra"
+    elif pg_count < d1_count:
+        diff_direction = "pg_missing"
+    elif diff_count > 0:
+        diff_direction = "checksum_only"
+    metrics["diff_direction"] = diff_direction
     metrics["rows_read"] = rows_read
     return LayerResult(
         run_id=run_id,
@@ -2386,8 +2610,18 @@ def run_parity(
     write_results: bool = True,
     enqueue_reconcile: bool = True,
     enforce_maintenance_window: bool = False,
+    cursor: str | None = None,
+    max_tables: int | None = None,
+    time_budget_sec: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> ParityRunReport:
-    """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables."""
+    """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables.
+
+    Supports deterministic segmented continuation via `cursor` (exclusive table name),
+    `max_tables`, and `time_budget_sec` so Worker HTTP triggers stay safely under 90s/100s
+    per-request limits while writing progress idempotently into `sv_mirror.parity_runs_v1` (CR r1 F4).
+    """
+    t_start = clock_fn()
     norm_mode = (mode or "daily").strip().lower()
     if norm_mode not in {"daily", "weekly"}:
         raise ParityError("invalid_mode")
@@ -2403,17 +2637,34 @@ def run_parity(
         raise ParityError("invalid_run_date")
     eff_run_id = (run_id or f"parity-{norm_mode}-{eff_run_date}-{uuid.uuid4().hex[:12]}").strip()
 
-    report = ParityRunReport(run_id=eff_run_id, run_date=eff_run_date, mode=norm_mode)
+    ordered_specs = sorted(table_specs, key=lambda s: s.name)
+    report = ParityRunReport(
+        run_id=eff_run_id,
+        run_date=eff_run_date,
+        mode=norm_mode,
+        tables_total=len(ordered_specs),
+    )
 
     if norm_mode == "weekly" and enforce_maintenance_window and is_saturday_maintenance_window(now):
         report.status = "stopped"
         report.error_class = "saturday_maintenance_window"
+        report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.warning(
             "[pg_mirror.parity] weekly_deferred_maintenance run_id=%s run_date=%s",
             eff_run_id,
             eff_run_date,
         )
         return report
+
+    if cursor is not None:
+        cursor_clean = str(cursor).strip()
+        if cursor_clean:
+            _safe_ident(cursor_clean)
+            active_specs = [s for s in ordered_specs if s.name > cursor_clean]
+        else:
+            active_specs = ordered_specs
+    else:
+        active_specs = ordered_specs
 
     rows_limit = (
         int(max_rows_read_per_run)
@@ -2428,9 +2679,11 @@ def run_parity(
         sleep_fn=sleep_fn,
     )
     enqueued_ts = format_utc_ts(now)
+    weekly_directions: set[str] = set()
+    processed_in_segment = 0
 
     try:
-        for spec in table_specs:
+        for idx, spec in enumerate(active_specs):
             table_had_diff = False
             table_key_reconciled = False
             table_needs_table_reconcile = False
@@ -2506,7 +2759,7 @@ def run_parity(
             for level_name, runner in layer_runners:
                 try:
                     lres = runner()
-                except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError):
+                except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError, RowsReadUnavailableError):
                     raise
                 except Exception as exc:
                     if hasattr(pg_conn, "rollback"):
@@ -2542,6 +2795,9 @@ def run_parity(
                 if lres.status == "diff":
                     table_had_diff = True
                     report.diff_count += lres.diff_count
+                    w_dir = lres.metrics.get("diff_direction")
+                    if isinstance(w_dir, str) and w_dir:
+                        weekly_directions.add(w_dir)
                     if enqueue_reconcile and lres.reconcile_keys:
                         for item in lres.reconcile_keys:
                             enqueue_reconcile_item(
@@ -2556,7 +2812,10 @@ def run_parity(
                             table_key_reconciled = True
                     elif lres.needs_table_reconcile:
                         table_needs_table_reconcile = True
-                        table_reconcile_reason = table_reconcile_reason or f"parity_{lres.level}_diff"
+                        if lres.level == "weekly" and w_dir in {"pg_extra", "pg_missing"}:
+                            table_reconcile_reason = f"parity_weekly_{w_dir}"
+                        else:
+                            table_reconcile_reason = table_reconcile_reason or f"parity_{lres.level}_diff"
                 elif lres.status == "error" and report.error_class is None:
                     report.error_class = lres.error_class or "parity_layer_error"
 
@@ -2574,9 +2833,11 @@ def run_parity(
                 report.tables_checked += 1
             else:
                 report.tables_skipped += 1
+                report.skipped_tables.append(spec.name)
 
             if table_had_diff:
                 report.tables_with_diff += 1
+                report.diff_tables.append(spec.name)
                 if enqueue_reconcile and table_needs_table_reconcile and not table_key_reconciled:
                     enqueue_reconcile_item(
                         pg_conn,
@@ -2588,12 +2849,46 @@ def run_parity(
                     )
                     report.reconcile_enqueued += 1
 
+            processed_in_segment += 1
+            has_more = (idx + 1) < len(active_specs)
+            if has_more:
+                hit_count_cap = max_tables is not None and processed_in_segment >= int(max_tables)
+                hit_time_cap = time_budget_sec is not None and (clock_fn() - t_start) >= float(time_budget_sec)
+                if hit_count_cap or hit_time_cap:
+                    report.complete = False
+                    report.next_cursor = spec.name
+                    logger.info(
+                        "[pg_mirror.parity] segment_paused run_id=%s mode=%s processed=%d next_cursor=%s elapsed_s=%.2f",
+                        eff_run_id,
+                        norm_mode,
+                        processed_in_segment,
+                        spec.name,
+                        clock_fn() - t_start,
+                    )
+                    break
+
+    except RowsReadUnavailableError as exc:
+        report.status = "error"
+        report.error_class = exc.error_class
+        report.exit_code = exc.exit_code
+        report.rows_read = guarded_d1.total_rows_read
+        report.explain_plans_verified = guarded_d1.explain_plans_verified
+        report.elapsed_sec = max(0.0, clock_fn() - t_start)
+        logger.error(
+            "[pg_mirror.parity] rows_read_unavailable_stop run_id=%s mode=%s error_class=%s exit_code=%d",
+            eff_run_id,
+            norm_mode,
+            exc.error_class,
+            exc.exit_code,
+        )
+        return report
     except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError) as exc:
         report.status = "stopped"
         report.error_class = exc.error_class
         report.exit_code = exc.exit_code
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_plans_verified
+        report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.error(
             "[pg_mirror.parity] hard_gate_stop run_id=%s mode=%s error_class=%s exit_code=%d rows_read=%d",
             eff_run_id,
@@ -2606,6 +2901,11 @@ def run_parity(
 
     report.rows_read = guarded_d1.total_rows_read
     report.explain_plans_verified = guarded_d1.explain_plans_verified
+    report.elapsed_sec = max(0.0, clock_fn() - t_start)
+    if len(weekly_directions) == 1:
+        report.weekly_diff_direction = next(iter(weekly_directions))
+    elif len(weekly_directions) > 1:
+        report.weekly_diff_direction = "mixed"
 
     if report.error_class is not None:
         report.status = "error"
@@ -2625,15 +2925,17 @@ def run_parity(
         report.status = "ok"
 
     logger.info(
-        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s tables_checked=%d tables_skipped=%d diff_count=%d rows_read=%d explain_verified=%d",
+        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s complete=%s tables_checked=%d tables_skipped=%d diff_count=%d rows_read=%d explain_verified=%d elapsed_s=%.2f",
         eff_run_id,
         norm_mode,
         report.status,
+        report.complete,
         report.tables_checked,
         report.tables_skipped,
         report.diff_count,
         report.rows_read,
         report.explain_plans_verified,
+        report.elapsed_sec,
     )
     return report
 
@@ -2666,6 +2968,49 @@ def run(
     if tables_filter is not None and not isinstance(tables_filter, list):
         return {"status": "failed", "error_class": "invalid_tables_filter"}
 
+    cursor_raw = body.get("cursor")
+    cursor: str | None = None
+    if cursor_raw is not None and str(cursor_raw).strip():
+        cursor = str(cursor_raw).strip()
+        if not _IDENT_RE.fullmatch(cursor):
+            return {"status": "failed", "error_class": "invalid_cursor"}
+
+    max_tables: int | None = None
+    if body.get("max_tables") is not None:
+        try:
+            max_tables = int(body["max_tables"])
+            if max_tables <= 0:
+                return {"status": "failed", "error_class": "invalid_max_tables"}
+        except (TypeError, ValueError):
+            return {"status": "failed", "error_class": "invalid_max_tables"}
+
+    time_budget_sec: float | None = None
+    if body.get("time_budget_sec") is not None:
+        try:
+            time_budget_sec = float(body["time_budget_sec"])
+            if not math.isfinite(time_budget_sec) or time_budget_sec <= 0:
+                return {"status": "failed", "error_class": "invalid_time_budget_sec"}
+        except (TypeError, ValueError):
+            return {"status": "failed", "error_class": "invalid_time_budget_sec"}
+
+    # Fail-closed F2 check before opening DB connections when table_specs not injected.
+    preloaded_overrides: dict[str, dict[str, Any]] | None = None
+    preloaded_small: frozenset[str] | None = None
+    if table_specs is None:
+        try:
+            preloaded_overrides = load_keyrange_overrides(overrides_path, required=True)
+            preloaded_small = load_small_tables_allowlist(overrides_path, required=True)
+        except OverridesMissingError:
+            logger.error("[pg_mirror.parity] overrides_missing_abort mode=%s", mode)
+            return {
+                "status": "error",
+                "error_class": "overrides_missing",
+                "exit_code": EXIT_OVERRIDES_MISSING,
+                "tables_checked": 0,
+                "diff_count": 0,
+                "rows_read": 0,
+            }
+
     owned_pg_conn = False
     conn = pg_conn
     if conn is None:
@@ -2675,13 +3020,13 @@ def run(
         owned_pg_conn = True
 
     try:
-        reader = d1_reader if d1_reader is not None else CloudflareD1LearningReader()
+        reader = d1_reader if d1_reader is not None else CloudflareD1LearningReader(hydrate=False)
         specs = table_specs
         if specs is None:
-            overrides = load_keyrange_overrides(overrides_path)
             specs = discover_table_specs_from_pg(
                 conn,
-                overrides=overrides,
+                overrides=preloaded_overrides,
+                small_tables_allowlist=preloaded_small,
                 tables=[str(t) for t in tables_filter] if tables_filter else None,
             )
         report = run_parity(
@@ -2692,6 +3037,9 @@ def run(
             run_id=run_id,
             run_date=run_date,
             enforce_maintenance_window=bool(body.get("enforce_maintenance_window", False)),
+            cursor=cursor,
+            max_tables=max_tables,
+            time_budget_sec=time_budget_sec,
         )
         return report.to_dict()
     finally:

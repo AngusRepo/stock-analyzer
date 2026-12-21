@@ -495,6 +495,58 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)
 
+    def test_3_live_pg16_f3_unanalyzed_reltuples_minus_one_never_small(self) -> None:
+        """CR r1 F3 live PG16 proof: newly created tables have reltuples = -1 and MUST NOT be classified small."""
+        sqlite_conn, pg_conn = self._setup_dual_dbs()
+        try:
+            # Verify PG 16 natively has reltuples = -1 before ANALYZE!
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT c.relname, c.reltuples
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = %s AND c.relname = 'multi_type_parity'
+                    """,
+                    (self.learning_schema,),
+                )
+                row = cur.fetchone()
+            self.assertIsNotNone(row)
+            self.assertLess(float(row[1]), 0.0, "Expected fresh un-ANALYZEd PG16 table to have reltuples = -1")
+
+            # Even if multi_type_parity is in small_tables_allowlist, reltuples = -1 MUST keep allow_small_table_scan=False!
+            specs_pre = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides={},
+                small_tables_allowlist=frozenset({"multi_type_parity"}),
+            )
+            by_pre = {s.name: s for s in specs_pre}
+            self.assertIsNone(by_pre["multi_type_parity"].estimated_rows)
+            self.assertFalse(by_pre["multi_type_parity"].allow_small_table_scan)
+            self.assertFalse(by_pre["composite_pk_parity"].allow_small_table_scan)
+
+            # After ANALYZE, ONLY the allowlisted table (<20k) becomes small; unlisted stays large!
+            with pg_conn.cursor() as cur:
+                cur.execute(f'ANALYZE "{self.learning_schema}"."multi_type_parity"')
+                cur.execute(f'ANALYZE "{self.learning_schema}"."composite_pk_parity"')
+            pg_conn.commit()
+
+            specs_post = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides={},
+                small_tables_allowlist=frozenset({"multi_type_parity"}),
+            )
+            by_post = {s.name: s for s in specs_post}
+            self.assertEqual(by_post["multi_type_parity"].estimated_rows, 5)
+            self.assertTrue(by_post["multi_type_parity"].allow_small_table_scan)
+            self.assertEqual(by_post["composite_pk_parity"].estimated_rows, 4)
+            self.assertFalse(by_post["composite_pk_parity"].allow_small_table_scan)
+        finally:
+            sqlite_conn.close()
+            self._cleanup_pg_schemas(pg_conn)
+
 
 if __name__ == "__main__":
     unittest.main()

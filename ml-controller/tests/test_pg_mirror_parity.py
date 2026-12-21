@@ -956,5 +956,342 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
             pg_raw.close()
 
 
+class TestCrR1FixesF1ToF4(unittest.TestCase):
+    """Explicit regression & contract tests for CR r1 findings F1, F2, F3, and F4."""
+
+    def test_f1_d1_reader_single_shot_7429_no_retry_real_rows_read_and_no_hydrate(self) -> None:
+        from unittest import mock
+        from services import d1_client, predictions_run_contract
+
+        # 1a. Fake HTTP transport always returning 429 / 7429 -> MUST make strictly 1 HTTP call (0 retries!)
+        http_calls = 0
+
+        class _FakeResp429:
+            status_code = 429
+            text = '{"success":false,"errors":[{"code":7429,"message":"D1 DB is overloaded"}]}'
+            content = text.encode("utf-8")
+
+            def json(self) -> dict[str, Any]:
+                return json.loads(self.text)
+
+        class _FakeTransport429:
+            def post(self, *args: Any, **kwargs: Any) -> _FakeResp429:
+                nonlocal http_calls
+                http_calls += 1
+                return _FakeResp429()
+
+        with (
+            mock.patch.object(d1_client, "CF_ACCOUNT_ID", "acct-test"),
+            mock.patch.object(d1_client, "CF_API_TOKEN", "tok-test"),
+            mock.patch.object(d1_client, "httpx", _FakeTransport429()),
+            mock.patch.object(d1_client, "_sleep_before_retry") as mock_sleep,
+        ):
+            reader = parity.CloudflareD1LearningReader(database_id="db-learning-test", hydrate=False)
+            guarded = parity.GuardedD1Reader(reader)
+            with self.assertRaises(parity.D1OverloadStopError):
+                guarded.query("SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?", ("2026-12-17",))
+            self.assertEqual(http_calls, 1, "CR r1 F1: 429/7429 MUST stop after 1 HTTP attempt without retries")
+            mock_sleep.assert_not_called()
+
+        # 1b. Authoritative meta.rows_read = 1,500,000 on 1-row COUNT(*) trips B6 circuit breaker!
+        def _fake_post_raw_heavy(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            self.assertEqual(kwargs.get("max_attempts"), 1)
+            sql = str(body.get("sql") or "")
+            if sql.startswith("EXPLAIN QUERY PLAN"):
+                return {
+                    "success": True,
+                    "result": [
+                        {
+                            "success": True,
+                            "results": {
+                                "columns": ["id", "parent", "notused", "detail"],
+                                "rows": [[2, 0, 0, "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"]],
+                            },
+                            "meta": {"rows_read": 0},
+                        }
+                    ],
+                }
+            return {
+                "success": True,
+                "result": [
+                    {
+                        "success": True,
+                        "results": {"columns": ["__row_count"], "rows": [[42]]},
+                        "meta": {"rows_read": 1_500_000},
+                    }
+                ],
+            }
+
+        heavy_reader = parity.CloudflareD1LearningReader(
+            database_id="db-learning-test",
+            post_raw_fn=_fake_post_raw_heavy,
+        )
+        guarded_heavy = parity.GuardedD1Reader(heavy_reader, max_rows_read_per_run=200_000)
+        with self.assertRaises(parity.RowsReadCircuitBreakerError):
+            guarded_heavy.query("SELECT COUNT(*) AS __row_count FROM predictions WHERE prediction_date >= ?", ("2026-12-17",))
+        self.assertEqual(guarded_heavy.total_rows_read, 1_500_000)
+
+        # 1c. Missing meta.rows_read MUST fail closed (`rows_read_unavailable`), NEVER fall back to len(rows)!
+        def _fake_post_raw_no_meta(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            sql = str(body.get("sql") or "")
+            if sql.startswith("EXPLAIN QUERY PLAN"):
+                return {
+                    "success": True,
+                    "result": [
+                        {
+                            "success": True,
+                            "results": {
+                                "columns": ["id", "parent", "notused", "detail"],
+                                "rows": [[2, 0, 0, "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"]],
+                            },
+                            "meta": {"rows_read": 0},
+                        }
+                    ],
+                }
+            return {
+                "success": True,
+                "result": [{"success": True, "results": {"columns": ["id"], "rows": [[1]]}}],
+            }
+
+        no_meta_reader = parity.CloudflareD1LearningReader(
+            database_id="db-learning-test",
+            post_raw_fn=_fake_post_raw_no_meta,
+        )
+        pg_raw = _create_sample_db()
+        try:
+            spec = parity.TableParitySpec(
+                name="predictions",
+                columns=(parity.ColumnSpec("id", "BIGINT", is_pk=True, pk_pos=1), parity.ColumnSpec("prediction_date", "TEXT")),
+                pk_columns=("id",),
+                window=parity.WindowSpec(mode="date_lookback", column="prediction_date", window_days=3),
+            )
+            rep_no_meta = parity.run_parity(
+                table_specs=[spec],
+                d1_reader=no_meta_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+            )
+            self.assertEqual(rep_no_meta.status, "error")
+            self.assertEqual(rep_no_meta.error_class, "rows_read_unavailable")
+            self.assertEqual(rep_no_meta.exit_code, parity.EXIT_ROWS_READ_UNAVAILABLE)
+        finally:
+            pg_raw.close()
+
+        # 1d. Compact REF_MARKER row is returned verbatim with ZERO hydrate_rows invocation; hydrate=True rejected!
+        with self.assertRaises(parity.ParityError):
+            parity.CloudflareD1LearningReader(hydrate=True)
+
+        compact_val = '{"$rc0":"0123456789abcdef01234567"' + predictions_run_contract.REF_MARKER + '{"artifact_id":"a1","checksum":"c1"}}'
+
+        def _fake_post_raw_compact(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            return {
+                "success": True,
+                "result": [
+                    {
+                        "success": True,
+                        "results": {"columns": ["id", "forecast_data"], "rows": [[10, compact_val]]},
+                        "meta": {"rows_read": 1},
+                    }
+                ],
+            }
+
+        with mock.patch.object(
+            predictions_run_contract,
+            "hydrate_rows",
+            side_effect=AssertionError("hydrate_rows MUST NOT be called by parity reader"),
+        ):
+            compact_reader = parity.CloudflareD1LearningReader(
+                database_id="db-learning-test",
+                post_raw_fn=_fake_post_raw_compact,
+            )
+            qres = compact_reader.query("SELECT id, forecast_data FROM predictions WHERE id = ?", (10,))
+            self.assertEqual(qres.rows_read, 1)
+            self.assertEqual(qres.rows[0]["forecast_data"], compact_val)
+
+    def test_f2_packaged_overrides_covered_by_dockerfile_and_fail_closed_when_missing(self) -> None:
+        # Packaged file MUST exist and parse with all 20 overrides + static small-table allowlist.
+        ov_path = parity.DEFAULT_KEYRANGE_OVERRIDES_PATH
+        self.assertTrue(ov_path.is_file(), f"Missing packaged overrides at {ov_path}")
+        ov = parity.load_keyrange_overrides(required=True)
+        small = parity.load_small_tables_allowlist(required=True)
+        self.assertGreaterEqual(len(ov), 20)
+        self.assertGreater(len(small), 0)
+        # No large/override table may appear in static small-table allowlist!
+        self.assertEqual(set(ov.keys()) & set(small), set())
+        for must_be_large in ("predictions", "strategy_decision_log", "strategy_label_matrix_v4", "meta_shadow_decisions"):
+            self.assertNotIn(must_be_large, small)
+
+        # Contract test: Dockerfile COPY covers DEFAULT_KEYRANGE_OVERRIDES_PATH inside image.
+        dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        rel_ov = ov_path.relative_to(REPO_ROOT).as_posix()
+        covered = False
+        for line in dockerfile_text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("COPY "):
+                continue
+            tokens = stripped.split()[1:]
+            if len(tokens) < 2:
+                continue
+            for src in tokens[:-1]:
+                norm_src = src.rstrip("/")
+                if rel_ov == norm_src or rel_ov.startswith(norm_src + "/"):
+                    covered = True
+        self.assertTrue(
+            covered,
+            f"Dockerfile must COPY {rel_ov} into the controller image (CR r1 F2)",
+        )
+
+        # If S1-0 scripts/cloudsql/catchup_keyrange_overrides.json is present (merged tree), assert 100% key sync!
+        s1_0_path = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+        if s1_0_path.is_file():
+            s1_0_ov = parity.load_keyrange_overrides(s1_0_path, required=True)
+            self.assertEqual(set(ov.keys()), set(s1_0_ov.keys()))
+
+        # Missing / invalid overrides file MUST fail closed (`overrides_missing`), NEVER silently return {}!
+        missing = REPO_ROOT / "ml-controller" / "pg_mirror" / "__nonexistent_overrides__.json"
+        with self.assertRaises(parity.OverridesMissingError):
+            parity.load_keyrange_overrides(missing, required=True)
+        with self.assertRaises(parity.OverridesMissingError):
+            parity.load_small_tables_allowlist(missing, required=True)
+
+        res = parity.run(
+            {"mode": "daily", "run_date": "2026-12-20"},
+            d1_reader=parity.SqliteD1Reader(_create_sample_db()),
+            pg_conn=_PgShimConnection(_create_sample_db()),
+            overrides_path=missing,
+        )
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["error_class"], "overrides_missing")
+
+    def test_f3_unknown_pg_reltuples_minus_one_or_unlisted_table_never_marked_small(self) -> None:
+        """CR r1 F3: PG reltuples = -1 (un-ANALYZEd) or table absent from static allowlist MUST NOT allow SCAN."""
+
+        class _FakePgCatalogCursor:
+            def __init__(self, reltuples_map: dict[str, float]) -> None:
+                self._reltuples_map = reltuples_map
+                self._rows: list[tuple[Any, ...]] = []
+
+            def __enter__(self) -> _FakePgCatalogCursor:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+                if "FROM pg_class c" in sql:
+                    self._rows = [(t, rt) for t, rt in sorted(self._reltuples_map.items())]
+                elif "information_schema.columns" in sql:
+                    self._rows = [("k", "text", "NO", None), ("v", "text", "YES", None)]
+                elif "i.indisprimary" in sql:
+                    self._rows = [("k",)]
+                else:
+                    self._rows = []
+
+            def fetchall(self) -> list[tuple[Any, ...]]:
+                return list(self._rows)
+
+        class _FakePgCatalogConn:
+            def __init__(self, reltuples_map: dict[str, float]) -> None:
+                self._reltuples_map = reltuples_map
+
+            def cursor(self) -> _FakePgCatalogCursor:
+                return _FakePgCatalogCursor(self._reltuples_map)
+
+        # Case 1: un-ANALYZEd PG tables (reltuples = -1) -> ALL treated as large even if in allowlist!
+        conn_unknown = _FakePgCatalogConn({"tiny_allowlisted": -1.0, "predictions": -1.0, "new_q4_table": 5.0})
+        specs = parity.discover_table_specs_from_pg(
+            conn_unknown,
+            overrides={},
+            small_tables_allowlist=frozenset({"tiny_allowlisted"}),
+        )
+        by_name = {s.name: s for s in specs}
+        self.assertIsNone(by_name["tiny_allowlisted"].estimated_rows)
+        self.assertFalse(by_name["tiny_allowlisted"].allow_small_table_scan)
+        self.assertFalse(by_name["tiny_allowlisted"].is_small_table())
+        self.assertIsNone(by_name["predictions"].estimated_rows)
+        self.assertFalse(by_name["predictions"].allow_small_table_scan)
+        # Unlisted new Q4 table with reltuples = 5 MUST still be treated as large!
+        self.assertFalse(by_name["new_q4_table"].allow_small_table_scan)
+
+        # Case 2: After ANALYZE, only allowlisted table with 0 <= reltuples < 20_000 becomes small!
+        conn_analyzed = _FakePgCatalogConn({"tiny_allowlisted": 120.0, "grew_big": 25000.0, "new_q4_table": 5.0})
+        specs2 = parity.discover_table_specs_from_pg(
+            conn_analyzed,
+            overrides={},
+            small_tables_allowlist=frozenset({"tiny_allowlisted", "grew_big"}),
+        )
+        by_name2 = {s.name: s for s in specs2}
+        self.assertTrue(by_name2["tiny_allowlisted"].allow_small_table_scan)
+        self.assertTrue(by_name2["tiny_allowlisted"].is_small_table())
+        self.assertFalse(by_name2["grew_big"].allow_small_table_scan)
+        self.assertFalse(by_name2["new_q4_table"].allow_small_table_scan)
+
+    def test_f4_segmented_cursor_continuation_and_weekly_diff_direction(self) -> None:
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides={}, tables=["predictions", "composite_labels"]
+            )
+            # Segment 1: max_tables=1 -> processes `composite_labels` only, returns complete=False + next_cursor
+            seg1 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=parity.SqliteD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="seg-run-1",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                max_tables=1,
+            )
+            self.assertFalse(seg1.complete)
+            self.assertEqual(seg1.next_cursor, "composite_labels")
+            self.assertEqual(seg1.tables_total, 2)
+            self.assertEqual(seg1.tables_checked, 1)
+
+            # Segment 2: resume from next_cursor -> processes `predictions`, returns complete=True
+            seg2 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=parity.SqliteD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="seg-run-1",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                cursor=seg1.next_cursor,
+                max_tables=1,
+            )
+            self.assertTrue(seg2.complete)
+            self.assertIsNone(seg2.next_cursor)
+            self.assertEqual(seg2.tables_checked, 1)
+
+            # All 6 rows (2 tables x 3 layers) persisted under same run_id!
+            cnt = pg_raw.execute("SELECT COUNT(*) FROM parity_runs_v1 WHERE run_id = 'seg-run-1'").fetchone()[0]
+            self.assertEqual(cnt, 6)
+
+            # Weekly diff direction: simulate D1 drain deleting old row id=1 -> PG has extra row (`pg_extra`)
+            d1_conn.execute("DELETE FROM predictions WHERE id = 1")
+            d1_conn.commit()
+            rep_w = parity.run_parity(
+                table_specs=[s for s in specs if s.name == "predictions"],
+                d1_reader=parity.SqliteD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="seg-weekly-drain",
+                run_date="2026-12-26",
+            )
+            self.assertEqual(rep_w.status, "diff")
+            self.assertEqual(rep_w.weekly_diff_direction, "pg_extra")
+            self.assertEqual(rep_w.diff_tables, ["predictions"])
+            qreason = pg_raw.execute(
+                "SELECT reason FROM reconcile_queue_v1 WHERE table_name='predictions' ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+            self.assertEqual(qreason, "parity_weekly_pg_extra")
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+
 if __name__ == "__main__":
     unittest.main()

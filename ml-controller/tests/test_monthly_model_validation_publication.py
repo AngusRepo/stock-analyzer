@@ -81,7 +81,14 @@ def test_auto_promote_calls_model_bundle_and_reads_back(model_bundle, monkeypatc
     db.conn.execute("UPDATE model_artifact_registry SET live_gate_status='passed' WHERE training_run_id='run-new' AND model_name!='PatchTST'")
     db.conn.commit()
     monkeypatch.setattr(model_pool.discord_alert,'alert_lifecycle',lambda *a,**kw:None)
-    result=asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    from fastapi import HTTPException
+    before = state(db)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    assert exc.value.status_code == 409 and exc.value.detail == 'artifact_auto_promotion_design_disabled'
+    assert db.batches == 0 and state(db) == before
+    # Retained sync helper still preserves bundle readback invariants (Wei 12/05 #8: do not delete files/functions).
+    result=model_pool._run_artifact_registry_auto_promote_sync(model_pool.AutoPromotionRequest(confirm=True))
     assert result['promoted']==7 and result['readback_verified'] and db.batches==1
     assert result['results'][0]['promotion_scope']=='model_validation'
 
@@ -106,8 +113,8 @@ def test_real_queue_limit_cannot_hide_second_eligible_cohort(model_bundle, monke
     db.conn.commit()
     before = state(db)
     monkeypatch.setattr(model_pool.discord_alert, 'alert_lifecycle', lambda *a, **kw: None)
-    result = asyncio.run(model_pool.artifact_registry_auto_promote(
-        model_pool.AutoPromotionRequest(confirm=True, max_candidates=1)))
+    result = model_pool._run_artifact_registry_auto_promote_sync(
+        model_pool.AutoPromotionRequest(confirm=True, max_candidates=1))
     assert result['promoted'] == 0 and db.batches == 0 and state(db) == before
     assert result['results'][0]['decision'] == 'active8_exact_training_run_required'
     assert result['results'][0]['training_run_ids'] == ['run-new', 'run-other']
@@ -136,7 +143,7 @@ def test_model_queue_preview_uses_same_authority_as_publisher(model_bundle, monk
         return {'queue': []}
     monkeypatch.setattr(model_pool, 'build_promotion_queue', queue)
     model_pool._artifact_registry_promotion_queue_snapshot()
-    asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    model_pool._run_artifact_registry_auto_promote_sync(model_pool.AutoPromotionRequest(confirm=True))
     assert len(observed) == 2 and all(item['model_validation_publication'] is True for item in observed)
 
 

@@ -262,6 +262,12 @@ assert(
   'Meta-learning shadow is retired (12/13, board#656): post-verify records a skip receipt in its old slot and never enqueues shadow training',
 )
 assert(
+  postVerifyBody.includes("logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'design_disabled_r33_auto_promotion')") &&
+    !postVerifyBody.includes('runArtifactAutoPromotion') &&
+    schedulerPolicy.includes("'artifact-auto-promotion':"),
+  'Legacy nightly artifact-auto-promotion is design-disabled (12/05 #8, board#842): post-verify always logs a skip receipt while retaining schedulerPolicy definition',
+)
+assert(
   !postMarketChain.includes("logSkippedHistoricalTask(env, ctx, 'strategy-learning')"),
   'Strategy learning must run for historical reruns so strategy_decision_log can materialize replay-date family evidence',
 )

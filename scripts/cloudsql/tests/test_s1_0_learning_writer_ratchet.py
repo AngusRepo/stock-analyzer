@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -65,25 +66,50 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         )
         cls.schema_info = slw.load_learning_schema_info(REPO_ROOT)
 
-    def test_1_inventory_ratchet_passes_on_main(self) -> None:
-        res = slw.check_inventory_ratchet(REPO_ROOT)
+    def test_1_inventory_and_evidence_ratchets_pass_live_on_main(self) -> None:
+        res = slw.check_inventory_ratchet(REPO_ROOT, include_closures=True)
         self.assertTrue(res["ok"], f"Inventory ratchet failed on main: {res['errors']}")
         self.assertGreaterEqual(res["live_static_count"], 280)
-        self.assertEqual(self.inventory["summary"]["dynamic_unresolved_count"], 0)
-        self.assertEqual(self.inventory["learning_table_count"], 145)
+        self.assertEqual(res["live_inventory"]["summary"]["dynamic_unresolved_count"], 0)
+        self.assertEqual(res["live_inventory"]["learning_table_count"], 145)
 
-    def test_2_mutation_deleting_registered_writer_fails_ratchet(self) -> None:
+        ev_res = slw.check_verification_evidence_ratchet(
+            REPO_ROOT,
+            live_inventory=res["live_inventory"],
+        )
+        self.assertTrue(ev_res["ok"], f"Verification evidence ratchet failed on main: {ev_res['errors']}")
+
+    def test_2_mutation_deleting_registered_writer_or_tampering_closures_fails_ratchet(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # 2a. Deleting a registered static writer MUST fail.
             mutated = json.loads(slw.DEFAULT_INVENTORY_PATH.read_text(encoding="utf-8"))
             removed = mutated["static_writers"].pop(0)
             mut_path = Path(td) / "mutated_inventory.json"
             mut_path.write_text(json.dumps(mutated), encoding="utf-8")
 
-            res = slw.check_inventory_ratchet(REPO_ROOT, inventory_path=mut_path)
+            res = slw.check_inventory_ratchet(REPO_ROOT, inventory_path=mut_path, include_closures=True)
             self.assertFalse(res["ok"], "Deleting a registered writer MUST fail the ratchet")
             joined = "\n".join(res["errors"])
             self.assertIn(removed["file"], joined)
             self.assertIn(removed["table"], joined)
+
+            # 2b. CR F2: tampering committed `process_table_lists` MUST fail live closure check.
+            mutated_ptl = json.loads(slw.DEFAULT_INVENTORY_PATH.read_text(encoding="utf-8"))
+            mutated_ptl["process_table_lists"]["node:s12"]["tables"].pop(0)
+            ptl_path = Path(td) / "mutated_ptl_inventory.json"
+            ptl_path.write_text(json.dumps(mutated_ptl), encoding="utf-8")
+            res_ptl = slw.check_inventory_ratchet(REPO_ROOT, inventory_path=ptl_path, include_closures=True)
+            self.assertFalse(res_ptl["ok"], "Tampering process_table_lists MUST fail live ratchet")
+            self.assertIn("process_table_lists[node:s12].tables drift", "\n".join(res_ptl["errors"]))
+
+            # 2c. CR F2: tampering committed `s1_0_verification_evidence.json` MUST fail live evidence ratchet.
+            mutated_ev = json.loads(slw.DEFAULT_EVIDENCE_PATH.read_text(encoding="utf-8"))
+            mutated_ev["verifications"]["atomic_population_read_only"]["is_read_only_on_learning"] = False
+            ev_path = Path(td) / "mutated_evidence.json"
+            ev_path.write_text(json.dumps(mutated_ev), encoding="utf-8")
+            res_ev = slw.check_verification_evidence_ratchet(REPO_ROOT, evidence_path=ev_path)
+            self.assertFalse(res_ev["ok"], "Tampering verification evidence MUST fail live ratchet")
+            self.assertIn("atomic_population_read_only.is_read_only_on_learning", "\n".join(res_ev["errors"]))
 
     def test_3_mutation_adding_unregistered_static_and_dynamic_writers_fail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -95,10 +121,10 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            inv = slw.scan_learning_writers(syn, include_closures=False)
+            inv = slw.scan_learning_writers(syn, include_closures=True)
             inv_path = syn / "scripts" / "cloudsql" / "learning_writer_inventory.json"
             inv_path.write_text(json.dumps(inv), encoding="utf-8")
-            self.assertTrue(slw.check_inventory_ratchet(syn, inv_path)["ok"])
+            self.assertTrue(slw.check_inventory_ratchet(syn, inv_path, include_closures=True)["ok"])
 
             # Gitignored CI build output under ml-controller/worker-dist/ must be ignored.
             compiled_dir = syn / "ml-controller" / "worker-dist" / "src" / "lib"
@@ -107,7 +133,7 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                 "export function f(db) { return db.prepare('INSERT INTO predictions (stock_id) VALUES (?)') }\n",
                 encoding="utf-8",
             )
-            self.assertTrue(slw.check_inventory_ratchet(syn, inv_path)["ok"])
+            self.assertTrue(slw.check_inventory_ratchet(syn, inv_path, include_closures=True)["ok"])
 
             # Mutation A: add an unregistered static learning writer
             rogue = syn / "worker" / "src" / "lib" / "rogueWriter.ts"
@@ -117,12 +143,12 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            res_static = slw.check_inventory_ratchet(syn, inv_path)
+            res_static = slw.check_inventory_ratchet(syn, inv_path, include_closures=True)
             self.assertFalse(res_static["ok"])
             self.assertIn("rogueWriter.ts", "\n".join(res_static["errors"]))
             rogue.unlink()
 
-            # Mutation B: add an unregistered dynamic SQL write
+            # Mutation B: add an unregistered template-literal dynamic SQL write
             rogue_dyn = syn / "worker" / "src" / "lib" / "rogueDynamic.ts"
             rogue_dyn.write_text(
                 "export async function sneakDyn(db: D1Database, tbl: string) {\n"
@@ -130,9 +156,38 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            res_dyn = slw.check_inventory_ratchet(syn, inv_path)
+            res_dyn = slw.check_inventory_ratchet(syn, inv_path, include_closures=True)
             self.assertFalse(res_dyn["ok"])
             self.assertIn("Unresolved dynamic SQL write", "\n".join(res_dyn["errors"]))
+            rogue_dyn.unlink()
+
+            # Mutation C: string concatenation dynamic SQL write (`'DELETE FROM ' + tbl`)
+            rogue_concat = syn / "worker" / "src" / "lib" / "rogueConcat.ts"
+            rogue_concat.write_text(
+                "export async function sneakConcat(db: D1Database, tbl: string) {\n"
+                "  await db.prepare('DELETE FROM ' + tbl + ' WHERE id = ?').bind(1).run()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res_concat = slw.check_inventory_ratchet(syn, inv_path, include_closures=True)
+            self.assertFalse(res_concat["ok"])
+            self.assertIn("<concat>", "\n".join(res_concat["errors"]))
+            rogue_concat.unlink()
+
+            # Mutation D: exact (file, verb, table) site exemption MUST NOT exempt new writes in the same file.
+            rev_ts = syn / "worker" / "src" / "lib" / "dataDomainControlRevision.ts"
+            rev_ts.write_text(
+                "export async function sneakInExemptFile(db: D1Database) {\n"
+                "  await db.prepare('INSERT INTO data_domain_control_revisions (k) VALUES (?)').run()\n"
+                "  await db.prepare('UPDATE strategy_spec_registry SET status=? WHERE strategy_id=?').run()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rev_scan = slw.scan_learning_writers(syn, include_closures=False)
+            rev_rows = [r for r in rev_scan["static_writers"] if r["file"] == "worker/src/lib/dataDomainControlRevision.ts"]
+            by_tbl = {r["table"]: r["writes_learning_db"] for r in rev_rows}
+            self.assertFalse(by_tbl["data_domain_control_revisions"])
+            self.assertTrue(by_tbl["strategy_spec_registry"])
 
     def test_4_forbidden_learning_d1_exec_dump_zero_on_main_and_mutation_fails(self) -> None:
         main_hits = slw.scan_forbidden_learning_d1_methods(REPO_ROOT)
@@ -176,6 +231,31 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             )
             hits2 = slw.scan_forbidden_learning_d1_methods(syn)
             self.assertEqual({h["method"] for h in hits2}, {"exec", "dump"})
+            bad2.unlink()
+
+            # Mutation 3: destructured `const { LEARNING_DB } = env`, renamed destructuring,
+            # parameter destructuring, and TS non-null assertion `env.LEARNING_DB!.exec(`.
+            bad3 = syn / "worker" / "src" / "lib" / "badDestructureAndNonNull.ts"
+            bad3.write_text(
+                "export async function f1(env: any) {\n"
+                "  const { LEARNING_DB } = env\n"
+                "  await LEARNING_DB.exec('VACUUM')\n"
+                "}\n"
+                "export async function f2(env: any) {\n"
+                "  const { LEARNING_DB: ldb } = env\n"
+                "  return ldb!.dump()\n"
+                "}\n"
+                "export async function f3({ LEARNING_DB }: any) {\n"
+                "  return LEARNING_DB.exec('SELECT 1')\n"
+                "}\n"
+                "export async function f4(env: any) {\n"
+                "  return env.LEARNING_DB!.exec('DELETE FROM predictions')\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            hits3 = slw.scan_forbidden_learning_d1_methods(syn)
+            self.assertEqual(len(hits3), 4, f"Expected 4 destructured/non-null violations, got: {hits3}")
+            self.assertEqual({h["method"] for h in hits3}, {"exec", "dump"})
 
     def test_5_q4_learning_migration_pg_pairs_green_and_mutations_fail(self) -> None:
         res_main = slw.check_learning_migration_pg_pairs(REPO_ROOT)
@@ -238,9 +318,23 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         self.assertGreaterEqual(ddl_res["worker_alter_columns"], 6)
         self.assertEqual(ddl_res["missing_from_pg"], [])
 
-    def test_7_verification_evidence_json_complete_and_citations_exist(self) -> None:
-        vers = self.evidence["verifications"]
-        self.assertFalse(vers["modal_runtime_learning_writes"]["writes_learning_at_runtime"])
+    def test_7_verification_evidence_live_recompute_and_citations_exist(self) -> None:
+        # CR F2: assert against LIVE recomputed evidence, not just committed JSON.
+        live_ev = slw.build_verification_evidence(REPO_ROOT)
+        vers = live_ev["verifications"]
+        modal = vers["modal_runtime_learning_writes"]
+        self.assertFalse(modal["writes_learning_at_runtime"])
+        self.assertEqual(modal["writes_learning_at_runtime_confidence"], "inferred_static_only")
+        self.assertGreaterEqual(modal["mounted_scope_reachable_writer_files_count"], 16)
+        self.assertEqual(modal["services_imports_with_d1_write"], [])
+        self.assertEqual(modal["opaque_services_module_refs"], [])
+        self.assertTrue(modal["residual_risks"])
+        self.assertTrue(any("d1_client.py" in r for r in modal["residual_risks"]))
+        self.assertEqual(
+            len(modal["mounted_scope_writer_modules_audit"]),
+            modal["mounted_scope_reachable_writer_files_count"],
+        )
+
         self.assertFalse(vers["native_paper_host_learning_writes"]["writes_learning_d1"])
         self.assertTrue(vers["atomic_population_read_only"]["is_read_only_on_learning"])
         self.assertFalse(vers["atomic_population_read_only"]["escalation_to_sa_required"])
@@ -248,6 +342,10 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         self.assertTrue(vers["node_runner_ops_d1_env"]["has_ops_d1_env_in_deploy_and_node"])
         self.assertFalse(vers["controller_kv_write_client"]["has_existing_kv_write_client"])
         self.assertEqual(vers["multi_row_idless_inserts_s10_5"]["rowid_alias_multi_row_idless_sites"], [])
+        dyn_review = vers["multi_row_idless_inserts_s10_5"]["dynamic_multi_row_rowid_alias_review"]
+        self.assertTrue(
+            any(r["file"] == "worker/src/lib/dataDomainShadowBackfill.ts" and not r["omits_rowid_alias_pk"] for r in dyn_review)
+        )
 
         # Every file:line citation must reference an existing file in the repo.
         path_re = re.compile(r"((?:worker|ml-controller|ml-service|scripts|tools|deploy_ml_controller)[^\s(),]*?\.(?:ts|py|sh|sql|json)):(\d+)")
@@ -265,10 +363,45 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                     cited_count += 1
         self.assertGreaterEqual(cited_count, 20)
 
+        # CR F1 mutation: module-style `from services import writer_mod` calling a D1 writer MUST fail.
+        with tempfile.TemporaryDirectory() as td:
+            syn = _make_synthetic_repo(Path(td))
+            (syn / "ml-service" / "app").mkdir(parents=True)
+            (syn / "ml-controller" / "services").mkdir(parents=True)
+            (syn / "ml-controller" / "routers").mkdir(parents=True)
+            (syn / "ml-controller" / "routers" / "finlab.py").write_text(
+                'D1_PROXY_DOMAIN_TABLE_WHITELIST = {"ops": []}\nD1_PROXY_ALLOWED_DOMAINS = ("ops",)\n',
+                encoding="utf-8",
+            )
+            (syn / "ml-controller" / "services" / "rogue_writer.py").write_text(
+                "def do_write():\n"
+                "    d1_client.execute('INSERT INTO predictions (stock_id) VALUES (?)', ['2330'])\n",
+                encoding="utf-8",
+            )
+            (syn / "ml-service" / "app" / "caller.py").write_text(
+                "from services import rogue_writer as rw\n"
+                "def run():\n"
+                "    return rw.do_write()\n",
+                encoding="utf-8",
+            )
+            mut_modal = slw._verify_modal_runtime(
+                syn,
+                writer_files={"ml-controller/services/rogue_writer.py"},
+            )
+            self.assertTrue(
+                mut_modal["writes_learning_at_runtime"],
+                "Module-style `from services import rogue_writer` calling D1 write MUST be detected",
+            )
+            self.assertTrue(
+                any(s["symbol"] == "do_write" for s in mut_modal["services_imports_with_d1_write"]),
+                f"Expected do_write in services_imports_with_d1_write, got: {mut_modal['services_imports_with_d1_write']}",
+            )
+
     def test_8_process_table_lists_cover_worker_node_runners_and_all_application_jobs(self) -> None:
         import application_job_inventory as aji  # type: ignore[import-not-found]
 
-        ptl = self.inventory["process_table_lists"]
+        live_inv = slw.scan_learning_writers(REPO_ROOT, include_closures=True)
+        ptl = live_inv["process_table_lists"]
         self.assertIn("worker", ptl)
         self.assertGreater(len(ptl["worker"]["tables"]), 40)
         for nr in ("node:screener", "node:s12", "node:atomic", "node:native_paper"):
@@ -283,7 +416,18 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
             key = f"controller:{job_name}"
             self.assertIn(key, ptl, f"Missing process_table_lists entry for Cloud Run job {job_name}")
 
-    def test_9_retention_writers_explicitly_tagged_for_stage3(self) -> None:
+        # Dynamic sql_features audit: retentionExactRows.ts:47 must report with_cte + rowid_predicate + returning.
+        ret_exact = [
+            r for r in live_inv["dynamic_writers"]
+            if r["file"] == "worker/src/lib/retentionExactRows.ts" and r["verb"] == "DELETE FROM"
+        ]
+        self.assertEqual(len(ret_exact), 1)
+        self.assertTrue(
+            {"with_cte", "rowid_predicate", "json_funcs", "returning"}.issubset(set(ret_exact[0]["sql_features"])),
+            f"Missing expected dynamic sql_features on retentionExactRows.ts: {ret_exact[0]['sql_features']}",
+        )
+
+    def test_9_retention_writers_explicitly_tagged_and_16_tables_derived_from_source(self) -> None:
         ret = self.inventory["retention_writers"]
         files = {r["file"] for r in ret}
         for expected in (
@@ -299,31 +443,160 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         ):
             self.assertIn(expected, files, f"Missing retention tag for {expected}")
 
-    def test_10_catchup_keyrange_overrides_valid_against_learning_schema(self) -> None:
-        tables = self.overrides["tables"]
-        self.assertGreaterEqual(len(tables), 11)
-        path_re = re.compile(r"((?:worker|ml-controller|scripts|tools)/[^\s():]+):(\d+)")
-        for tbl, spec in tables.items():
-            self.assertIn(tbl, self.schema_info["tables"], f"Override table not in learning schema: {tbl}")
-            self.assertEqual(spec["catchup_class"], "full")
-            col = spec["window_column"]
-            self.assertIn(col, self.schema_info["columns_by_table"][tbl], f"Invalid window_column {tbl}.{col}")
-            self.assertTrue(spec["supporting_indexes"], f"Missing supporting_indexes for {tbl}")
-            for idx_name in spec["supporting_indexes"]:
-                if idx_name.startswith("PRIMARY KEY"):
-                    continue
-                self.assertIn(idx_name.lower(), self.schema_info["indexes_by_name"], f"Unknown index {idx_name}")
-                self.assertEqual(
-                    self.schema_info["indexes_by_name"][idx_name.lower()]["table"].lower(),
-                    tbl,
-                    f"Index {idx_name} does not belong to {tbl}",
+        # Derive the 16 exact-delete learning tables directly from retentionArchiveOnly.ts.
+        ao_src = (REPO_ROOT / "worker/src/lib/retentionArchiveOnly.ts").read_text(encoding="utf-8")
+        derived = sorted(
+            set(
+                re.findall(
+                    r"(?:tableSource|archiveOnlyTableSource)\(\s*['\"]learning['\"]\s*,\s*['\"]([a-z0-9_]+)['\"]",
+                    ao_src,
                 )
-            self.assertTrue(spec["where_evidence"], f"Missing where_evidence for {tbl}")
-            for ev in spec["where_evidence"]:
-                m = path_re.search(ev)
-                self.assertIsNotNone(m, f"where_evidence lacks path:line citation: {ev}")
-                assert m is not None
-                self.assertTrue((REPO_ROOT / m.group(1)).is_file(), f"Cited file missing: {m.group(1)}")
+            )
+        )
+        self.assertEqual(
+            derived,
+            sorted(slw.RETENTION_EXACT_DELETE_LEARNING_TABLES),
+            "RETENTION_EXACT_DELETE_LEARNING_TABLES drifted from worker/src/lib/retentionArchiveOnly.ts",
+        )
+
+    def test_10_catchup_keyrange_overrides_valid_and_zero_scan_in_sqlite_explain(self) -> None:
+        tables = self.overrides["tables"]
+        self.assertGreaterEqual(len(tables), 20)
+        path_re = re.compile(r"((?:worker|ml-controller|scripts|tools)/[^\s():]+):(\d+)")
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                (REPO_ROOT / "worker/domain-schemas/learning.sql").read_text(encoding="utf-8")
+            )
+            for tbl, spec in tables.items():
+                self.assertIn(tbl, self.schema_info["tables"], f"Override table not in learning schema: {tbl}")
+                self.assertEqual(spec["catchup_class"], "full")
+                col = spec["window_column"]
+                self.assertIn(col, self.schema_info["columns_by_table"][tbl], f"Invalid window_column {tbl}.{col}")
+                self.assertTrue(spec["supporting_indexes"], f"Missing supporting_indexes for {tbl}")
+                for idx_name in spec["supporting_indexes"]:
+                    if idx_name.startswith("PRIMARY KEY"):
+                        continue
+                    self.assertIn(idx_name.lower(), self.schema_info["indexes_by_name"], f"Unknown index {idx_name}")
+                    self.assertEqual(
+                        self.schema_info["indexes_by_name"][idx_name.lower()]["table"].lower(),
+                        tbl,
+                        f"Index {idx_name} does not belong to {tbl}",
+                    )
+                self.assertTrue(spec["where_evidence"], f"Missing where_evidence for {tbl}")
+                for ev in spec["where_evidence"]:
+                    m = path_re.search(ev)
+                    self.assertIsNotNone(m, f"where_evidence lacks path:line citation: {ev}")
+                    assert m is not None
+                    self.assertTrue((REPO_ROOT / m.group(1)).is_file(), f"Cited file missing: {m.group(1)}")
+
+                # SQLite EXPLAIN QUERY PLAN: MUST use SEARCH with 0 full-table SCANs.
+                mode = spec["window_mode"]
+                if mode == "date_lookback_dual_partial_index":
+                    sql = (
+                        f"SELECT * FROM {tbl} WHERE counterfactual_reward IS NULL AND {col} >= ? "
+                        f"UNION ALL "
+                        f"SELECT * FROM {tbl} WHERE counterfactual_reward IS NOT NULL AND {col} >= ?"
+                    )
+                    params: tuple[object, ...] = ("2026-12-01", "2026-12-01")
+                elif mode == "horizon_date_lookback":
+                    sql = f"SELECT * FROM {tbl} WHERE horizon_days IN (5, 10, 20) AND {col} >= ?"
+                    params = ("2026-12-01",)
+                elif mode == "cohort_keyrange":
+                    sql = f"SELECT * FROM {tbl} WHERE {col} = ?"
+                    params = ("cohort_test",)
+                else:
+                    sql = f"SELECT * FROM {tbl} WHERE {col} >= ?"
+                    params = ("2026-12-01",)
+                plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
+                self.assertFalse(
+                    any(step.startswith(f"SCAN {tbl}") for step in plan),
+                    f"Catchup query for {tbl} causes full table SCAN: {plan}",
+                )
+                self.assertTrue(
+                    any(step.startswith(f"SEARCH {tbl}") for step in plan),
+                    f"Catchup query for {tbl} missing index SEARCH: {plan}",
+                )
+        finally:
+            conn.close()
+
+    def test_11_pg_mirror_pg_side_sql_allowed_and_learning_d1_write_forbidden(self) -> None:
+        self.assertEqual(slw.scan_pg_mirror_forbidden_learning_d1_writes(REPO_ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            syn = _make_synthetic_repo(Path(td))
+            inv = slw.scan_learning_writers(syn, include_closures=True)
+            inv_path = syn / "scripts" / "cloudsql" / "learning_writer_inventory.json"
+            inv_path.write_text(json.dumps(inv), encoding="utf-8")
+
+            pg_dir = syn / "ml-controller" / "pg_mirror"
+            pg_dir.mkdir(parents=True)
+
+            # Valid PG-side SQL + OPS D1 write + learning D1 SELECT reader MUST pass both ratchets.
+            (pg_dir / "valid_mirror.py").write_text(
+                "def apply_pg(cur, schema, table):\n"
+                '    cur.execute(f\'INSERT INTO "{schema}"."{table}" (id) VALUES (%s)\', [1])\n'
+                '    cur.execute(f\'DELETE FROM "{schema}"."applied_flush_v1" WHERE applied_at <= %s\', ["2026-12-01"])\n'
+                "def write_ops():\n"
+                "    ops = DomainD1Client(D1DataDomain.OPS)\n"
+                '    ops.execute("INSERT OR IGNORE INTO pg_mirror_outbox_v1 (flush_id) VALUES (?)", ["f1"])\n'
+                "class LearningReader:\n"
+                "    def read(self):\n"
+                "        cli = DomainD1Client(D1DataDomain.LEARNING)\n"
+                '        return cli.query("SELECT * FROM predictions WHERE prediction_date >= ?", ["2026-12-01"])\n',
+                encoding="utf-8",
+            )
+            inv_res = slw.check_inventory_ratchet(syn, inv_path, include_closures=True)
+            self.assertTrue(inv_res["ok"], f"PG-side SQL in pg_mirror should pass inventory ratchet: {inv_res['errors']}")
+            self.assertGreaterEqual(inv_res["live_pg_mirror_pg_side_sql_count"], 2)
+            self.assertEqual(slw.scan_pg_mirror_forbidden_learning_d1_writes(syn), [])
+
+            # Mutation 1: direct learning D1 client `.execute()` -> FAIL
+            rogue = pg_dir / "rogue_d1_write.py"
+            rogue.write_text(
+                "def bad():\n"
+                '    DomainD1Client(D1DataDomain.LEARNING).execute("DELETE FROM predictions")\n',
+                encoding="utf-8",
+            )
+            v1 = slw.scan_pg_mirror_forbidden_learning_d1_writes(syn)
+            self.assertTrue(
+                any(v["kind"] == "pg_mirror_learning_d1_write_method" for v in v1),
+                f"Expected pg_mirror_learning_d1_write_method, got: {v1}",
+            )
+
+            # Mutation 2: aliased learning client `.batch_execute()` -> FAIL
+            rogue.write_text(
+                "def bad():\n"
+                "    cli = client_for_domain(D1DataDomain.LEARNING)\n"
+                '    cli.batch_execute([("DELETE FROM predictions", [])])\n',
+                encoding="utf-8",
+            )
+            v2 = slw.scan_pg_mirror_forbidden_learning_d1_writes(syn)
+            self.assertTrue(
+                any(v["kind"] == "pg_mirror_learning_d1_write_method" for v in v2),
+                f"Expected pg_mirror_learning_d1_write_method, got: {v2}",
+            )
+
+            # Mutation 3: unscoped `d1_client.execute(...)` -> FAIL
+            rogue.write_text(
+                "def bad():\n"
+                '    d1_client.execute("DELETE FROM predictions")\n',
+                encoding="utf-8",
+            )
+            v3 = slw.scan_pg_mirror_forbidden_learning_d1_writes(syn)
+            self.assertEqual(len(v3), 1)
+            self.assertEqual(v3[0]["kind"], "pg_mirror_unscoped_d1_client_write")
+
+            # Mutation 4: raw `_post` with `CF_D1_LEARNING_DB_ID` + SQL DML -> FAIL
+            rogue.write_text(
+                "def bad(env):\n"
+                '    db_id = env["CF_D1_LEARNING_DB_ID"]\n'
+                '    d1_client._post({"sql": "DELETE FROM predictions WHERE id = 1"}, database_id=db_id)\n',
+                encoding="utf-8",
+            )
+            v4 = slw.scan_pg_mirror_forbidden_learning_d1_writes(syn)
+            self.assertTrue(any(v["kind"] == "pg_mirror_learning_scope_sql_dml" for v in v4), f"Got: {v4}")
 
 
 if __name__ == "__main__":

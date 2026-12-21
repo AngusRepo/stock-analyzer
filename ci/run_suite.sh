@@ -78,8 +78,7 @@ import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
 cases = root.findall('.//testcase')
 s1_0 = [c for c in cases if 's1_0' in (c.get('classname') or '').lower() or 's1_0' in (c.get('name') or '').lower()]
-s1_1 = [c for c in cases if 's1_1' in (c.get('classname') or '').lower() or 'pg_mirror_translate' in (c.get('classname') or '').lower()]
-print(f"== cloudsql offline summary: total={len(cases)} s1_0={len(s1_0)} s1_1={len(s1_1)}")
+print(f"== cloudsql offline summary: total={len(cases)} s1_0={len(s1_0)}")
 PY
           if [ "$cs_rc" -eq 5 ]; then
             fail "controller-1: cloudsql pytest collected no tests"

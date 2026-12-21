@@ -14,7 +14,7 @@
     "static_writes_total": 290,
     "static_writes_learning_db": 285,
     "static_files_learning_db": 77,
-    "dynamic_writes_total": 38,
+    "dynamic_writes_total": 39,
     "dynamic_writes_learning_db": 14,
     "dynamic_unresolved_count": 0,
     "written_learning_tables_count": 131,
@@ -24,14 +24,17 @@
   },
   "sql_feature_summary": {
     "glob_or_like": 1,
-    "insert_or_ignore": 26,
+    "insert_or_ignore": 32,
     "insert_or_replace": 6,
     "insert_select": 28,
-    "json_funcs": 14,
-    "multi_row_values": 6,
-    "on_conflict": 92,
+    "json_funcs": 16,
+    "multi_row_values": 7,
+    "on_conflict": 94,
+    "returning": 1,
+    "rowid_predicate": 4,
     "scalar_max_min_ifnull": 8,
-    "server_clock": 113
+    "server_clock": 113,
+    "with_cte": 2
   },
   "written_learning_tables": [
     "active8_ensemble_artifacts_v1",
@@ -1420,7 +1423,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 OOF hot-row retention archival eligibility & ledger",
+      "retention_reason": "D1 OOF hot-row retention archival eligibility",
       "sql_features": [
         "on_conflict",
         "server_clock"
@@ -1438,7 +1441,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 OOF hot-row retention archival eligibility & ledger",
+      "retention_reason": "D1 OOF hot-row retention archival ledger",
       "sql_features": [
         "on_conflict",
         "server_clock"
@@ -1474,7 +1477,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE",
+      "retention_reason": "D1 paired_nav cold archival views before frozen-parts DELETE",
       "sql_features": [
         "insert_or_ignore",
         "scalar_max_min_ifnull"
@@ -1492,7 +1495,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE",
+      "retention_reason": "D1 paired_nav hot-release receipt before frozen-parts DELETE",
       "sql_features": [
         "insert_or_ignore",
         "json_funcs"
@@ -1510,7 +1513,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE",
+      "retention_reason": "D1 paired_nav cold archival frozen-parts DELETE",
       "sql_features": [
         "json_funcs"
       ],
@@ -1597,7 +1600,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 paired_nav orphan archive & frozen-parts release DELETE",
+      "retention_reason": "D1 paired_nav orphan archive frozen-parts DELETE",
       "sql_features": [
         "scalar_max_min_ifnull"
       ],
@@ -3070,6 +3073,7 @@
         "insert_select",
         "json_funcs",
         "on_conflict",
+        "rowid_predicate",
         "server_clock"
       ],
       "insert_shape": "single_row_values",
@@ -3085,7 +3089,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE",
+      "retention_reason": "D1 retention cold rollup batch header before s12_replay_trade_outcomes DELETE",
       "sql_features": [],
       "insert_shape": "single_row_values",
       "is_multi_row_insert": false,
@@ -3100,7 +3104,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE",
+      "retention_reason": "D1 retention cold rollup identities before s12_replay_trade_outcomes DELETE",
       "sql_features": [
         "insert_select",
         "json_funcs"
@@ -3118,7 +3122,7 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE",
+      "retention_reason": "D1 retention cold rollup rewards before s12_replay_trade_outcomes DELETE",
       "sql_features": [
         "insert_select",
         "json_funcs"
@@ -3136,11 +3140,12 @@
       "writes_learning_db": true,
       "non_learning_reason": null,
       "is_retention": true,
-      "retention_reason": "D1 retention cold aggregate rollup + release receipt before source DELETE",
+      "retention_reason": "D1 retention cold aggregate rollup before meta_shadow_decisions DELETE",
       "sql_features": [
         "insert_select",
         "json_funcs",
         "on_conflict",
+        "rowid_predicate",
         "server_clock"
       ],
       "insert_shape": "insert_select",
@@ -5054,6 +5059,10 @@
       "resolution_category": "research_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "glob_or_like",
+        "insert_select"
+      ],
       "evidence": "ml-controller/scripts/backfill_research_trial_ledger.py:18,112,115 -> ml-controller/services/research_trial_ledger.py:10-11 (TABLES = research_trial_sources_v1 / research_trial_runs_v1 / research_trial_observations_v1 in research domain)"
     },
     {
@@ -5067,7 +5076,25 @@
       "resolution_category": "market_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "scalar_max_min_ifnull"
+      ],
       "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810 (market domain canonical tables only)"
+    },
+    {
+      "file": "ml-controller/services/native_paper_bootstrap.py",
+      "line": 131,
+      "verb": "INSERT INTO",
+      "expr": "<concat>",
+      "context": "C1/C2",
+      "writes_learning_db": false,
+      "resolved_learning_tables": [],
+      "resolution_category": "local_sqlite_only",
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/services/native_paper_bootstrap.py:118-132 (restores frozen snapshot into private sqlite3.connect(':memory:') only, never prod learning D1)"
     },
     {
       "file": "ml-controller/services/oof_hot_archive.py",
@@ -5084,6 +5111,9 @@
       "resolution_category": "learning_retention_delete",
       "is_retention": true,
       "retention_reason": "Superseded OOF cohort hot-row deletion after GCS archive verification",
+      "sql_features": [
+        "rowid_predicate"
+      ],
       "evidence": "ml-controller/services/oof_hot_archive.py:20-24,275-294 (ARCHIVE_TABLES)"
     },
     {
@@ -5099,6 +5129,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_native_prestart.py:14,257 (TABLE = 'paired_native_prestart_successions_v1')"
     },
     {
@@ -5114,6 +5147,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": true,
       "retention_reason": "Paired NAV cold object receipt written during cold archival",
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')"
     },
     {
@@ -5129,6 +5165,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192 (TABLE = 'paired_nav_lifecycle_closures_v1')"
     },
     {
@@ -5144,6 +5183,7 @@
       "resolution_category": "learning_constant_table",
       "is_retention": true,
       "retention_reason": "Paired NAV orphan archive receipt written before frozen-parts DELETE",
+      "sql_features": [],
       "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63 (TABLE = 'paired_nav_orphan_archives_v1')"
     },
     {
@@ -5159,6 +5199,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_nav_review_store.py:21,99 (RECORDS = 'paired_nav_review_records_v1')"
     },
     {
@@ -5174,6 +5217,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_nav_review_store.py:22,101 (PARTS = 'paired_nav_review_parts_v1')"
     },
     {
@@ -5189,6 +5235,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84 (TABLE = 'paired_nav_unobserved_pairs_v1')"
     },
     {
@@ -5204,6 +5253,9 @@
       "resolution_category": "learning_constant_table",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
       "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,483 (SELECTION_TABLE = 'r33_roster_selection_v1')"
     },
     {
@@ -5217,6 +5269,7 @@
       "resolution_category": "research_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "ml-controller/services/research_trial_ledger.py:10-11,51 (research domain tables only, never learning)"
     },
     {
@@ -5230,6 +5283,9 @@
       "resolution_category": "local_sqlite_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
       "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
     },
     {
@@ -5243,6 +5299,9 @@
       "resolution_category": "local_sqlite_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
       "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
     },
     {
@@ -5256,6 +5315,7 @@
       "resolution_category": "legacy_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "tools/d1/legacy_control_plane_copy.py:1-20,40,116 (copies control plane between legacy DB and Ops DB only)"
     },
     {
@@ -5269,6 +5329,7 @@
       "resolution_category": "legacy_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "tools/d1/legacy_control_plane_copy.py:1-20,40,120 (copies control plane between legacy DB and Ops DB only)"
     },
     {
@@ -5282,6 +5343,7 @@
       "resolution_category": "market_db_only",
       "is_retention": true,
       "retention_reason": "Market domain large-trader prune tool",
+      "sql_features": [],
       "evidence": "tools/d1/mk4_large_trader_prune.py:929 (market domain table only)"
     },
     {
@@ -5295,6 +5357,9 @@
       "resolution_category": "market_db_only",
       "is_retention": true,
       "retention_reason": "Market domain large-trader prune receipt",
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "tools/d1/mk4_large_trader_prune.py:1054 (market domain table only)"
     },
     {
@@ -5308,6 +5373,7 @@
       "resolution_category": "market_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "tools/finlab_rights_adjustment.py:449 (market domain stock_prices / canonical_market_daily)"
     },
     {
@@ -5321,6 +5387,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": true,
       "retention_reason": "Ops D1 scrub queue drain (executes strictly on opsDb)",
+      "sql_features": [],
       "evidence": "worker/src/lib/artifactLifecycle.ts:34-36,531-537,597-614 (executes strictly on opsDb = databaseForDataDomain(env, 'ops'), never LEARNING_DB)"
     },
     {
@@ -5336,6 +5403,10 @@
       "resolution_category": "learning_retention_audit_scrub",
       "is_retention": true,
       "retention_reason": "D1 JSON blob scrub to R2 pointer on strategy_decision_log",
+      "sql_features": [
+        "json_funcs",
+        "with_cte"
+      ],
       "evidence": "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (AUDIT_JSON_TARGETS learning entries: strategy_decision_log; other targets are ops/paper)"
     },
     {
@@ -5355,6 +5426,10 @@
       "resolution_category": "learning_shadow_backfill",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict"
+      ],
       "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,185-206 (retired migration-era legacy->domain shadow backfill helper; parameterizable across domain tables)"
     },
     {
@@ -5374,6 +5449,7 @@
       "resolution_category": "learning_shadow_backfill",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,411-430 (retired migration-era shadow backfill stale-row prune)"
     },
     {
@@ -5387,6 +5463,7 @@
       "resolution_category": "dry_run_string_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/datasetSnapshots.ts:567-568 (pure dry_run report field `delete_sql`, never executed against any D1 database)"
     },
     {
@@ -5400,6 +5477,7 @@
       "resolution_category": "legacy_db_only",
       "is_retention": true,
       "retention_reason": "Legacy DB hot-row retirement (never touches LEARNING_DB)",
+      "sql_features": [],
       "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
     },
     {
@@ -5413,6 +5491,7 @@
       "resolution_category": "legacy_db_only",
       "is_retention": true,
       "retention_reason": "Legacy DB hot-row retirement (never touches LEARNING_DB)",
+      "sql_features": [],
       "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
     },
     {
@@ -5426,6 +5505,12 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict",
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
       "evidence": "worker/src/lib/opsChainStageState.ts:58 (ops domain chain stage state table)"
     },
     {
@@ -5439,6 +5524,9 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "worker/src/lib/opsChainStageState.ts:80 (ops domain chain stage transitions table)"
     },
     {
@@ -5452,6 +5540,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:83,87,92,94,101 (ops domain chain stage state table)"
     },
     {
@@ -5465,6 +5554,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:83,87,92,94,101 (ops domain chain stage state table)"
     },
     {
@@ -5478,6 +5568,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:83,87,92,94,101 (ops domain chain stage state table)"
     },
     {
@@ -5491,6 +5582,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:83,87,92,94,101 (ops domain chain stage state table)"
     },
     {
@@ -5504,6 +5596,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:83,87,92,94,101 (ops domain chain stage state table)"
     },
     {
@@ -5517,6 +5610,9 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
       "evidence": "worker/src/lib/opsChainStageState.ts:103 (ops domain chain stage state table)"
     },
     {
@@ -5530,6 +5626,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:108 (ops domain chain stage state table)"
     },
     {
@@ -5543,6 +5640,7 @@
       "resolution_category": "ops_db_only",
       "is_retention": false,
       "retention_reason": null,
+      "sql_features": [],
       "evidence": "worker/src/lib/opsChainStageState.ts:110 (ops domain chain stage transitions table)"
     },
     {
@@ -5573,6 +5671,12 @@
       "resolution_category": "learning_retention_delete",
       "is_retention": true,
       "retention_reason": "Primary D1 hot-window exact retention DELETE engine for gated learning datasets",
+      "sql_features": [
+        "json_funcs",
+        "returning",
+        "rowid_predicate",
+        "with_cte"
+      ],
       "evidence": "worker/src/lib/retentionExactRows.ts:9-54; called by worker/src/lib/retentionSourceRelease.ts:63,85; learning sources defined in worker/src/lib/retentionArchiveOnly.ts:175-191,273 and worker/src/lib/retentionLearningDrainGates.ts:77-150"
     },
     {
@@ -5588,6 +5692,7 @@
       "resolution_category": "learning_retention_release_receipt",
       "is_retention": true,
       "retention_reason": "D1 retention release receipt row in learning_retention_releases_v1",
+      "sql_features": [],
       "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable('learning') === 'learning_retention_releases_v1')"
     }
   ],
@@ -5630,7 +5735,7 @@
       "tables": [
         "active8_oof_date_eligibility"
       ],
-      "reason": "D1 OOF hot-row retention archival eligibility & ledger"
+      "reason": "D1 OOF hot-row retention archival eligibility"
     },
     {
       "kind": "static",
@@ -5640,7 +5745,7 @@
       "tables": [
         "active8_oof_retention_ledger"
       ],
-      "reason": "D1 OOF hot-row retention archival eligibility & ledger"
+      "reason": "D1 OOF hot-row retention archival ledger"
     },
     {
       "kind": "static",
@@ -5660,7 +5765,7 @@
       "tables": [
         "paired_nav_cold_views_v1"
       ],
-      "reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE"
+      "reason": "D1 paired_nav cold archival views before frozen-parts DELETE"
     },
     {
       "kind": "static",
@@ -5670,7 +5775,7 @@
       "tables": [
         "paired_nav_hot_releases_v1"
       ],
-      "reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE"
+      "reason": "D1 paired_nav hot-release receipt before frozen-parts DELETE"
     },
     {
       "kind": "static",
@@ -5680,7 +5785,7 @@
       "tables": [
         "paired_nav_frozen_parts_v1"
       ],
-      "reason": "D1 paired_nav cold archival & hot frozen-parts release DELETE"
+      "reason": "D1 paired_nav cold archival frozen-parts DELETE"
     },
     {
       "kind": "static",
@@ -5690,7 +5795,7 @@
       "tables": [
         "paired_nav_frozen_parts_v1"
       ],
-      "reason": "D1 paired_nav orphan archive & frozen-parts release DELETE"
+      "reason": "D1 paired_nav orphan archive frozen-parts DELETE"
     },
     {
       "kind": "static",
@@ -5720,7 +5825,7 @@
       "tables": [
         "s12_replay_cold_batches_v1"
       ],
-      "reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE"
+      "reason": "D1 retention cold rollup batch header before s12_replay_trade_outcomes DELETE"
     },
     {
       "kind": "static",
@@ -5730,7 +5835,7 @@
       "tables": [
         "s12_replay_cold_identities_v1"
       ],
-      "reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE"
+      "reason": "D1 retention cold rollup identities before s12_replay_trade_outcomes DELETE"
     },
     {
       "kind": "static",
@@ -5740,7 +5845,7 @@
       "tables": [
         "s12_replay_cold_rewards_v1"
       ],
-      "reason": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE"
+      "reason": "D1 retention cold rollup rewards before s12_replay_trade_outcomes DELETE"
     },
     {
       "kind": "static",
@@ -5750,7 +5855,7 @@
       "tables": [
         "meta_shadow_cold_stats_v1"
       ],
-      "reason": "D1 retention cold aggregate rollup + release receipt before source DELETE"
+      "reason": "D1 retention cold aggregate rollup before meta_shadow_decisions DELETE"
     },
     {
       "kind": "dynamic",
@@ -6857,6 +6962,134 @@
       "strategy_route_versioned_evidence_v1",
       "strategy_spec_registry"
     ],
-    "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code; all id-omitting INSERTs into rowid_alias tables are single-row VALUES (...), and INSERT...SELECT into rowid_alias tables explicitly supply the PK column. Contiguous rowid derivation in S1-1 is not required."
+    "dynamic_multi_row_rowid_alias_review": [
+      {
+        "file": "ml-controller/services/paired_native_prestart.py",
+        "line": 257,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{TABLE}",
+        "resolved_learning_tables": [
+          "paired_native_prestart_successions_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_native_prestart.py:14,257 (TABLE = 'paired_native_prestart_successions_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_cold.py",
+        "line": 364,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{TABLE}",
+        "resolved_learning_tables": [
+          "paired_nav_cold_objects_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_lifecycle.py",
+        "line": 192,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{TABLE}",
+        "resolved_learning_tables": [
+          "paired_nav_lifecycle_closures_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192 (TABLE = 'paired_nav_lifecycle_closures_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_orphan_archive.py",
+        "line": 63,
+        "verb": "INSERT INTO",
+        "expr": "{TABLE}",
+        "resolved_learning_tables": [
+          "paired_nav_orphan_archives_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63 (TABLE = 'paired_nav_orphan_archives_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_review_store.py",
+        "line": 99,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{RECORDS}",
+        "resolved_learning_tables": [
+          "paired_nav_review_records_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_review_store.py:21,99 (RECORDS = 'paired_nav_review_records_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_review_store.py",
+        "line": 101,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{PARTS}",
+        "resolved_learning_tables": [
+          "paired_nav_review_parts_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_review_store.py:22,101 (PARTS = 'paired_nav_review_parts_v1')"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_unobserved.py",
+        "line": 84,
+        "verb": "INSERT OR IGNORE INTO",
+        "expr": "{TABLE}",
+        "resolved_learning_tables": [
+          "paired_nav_unobserved_pairs_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84 (TABLE = 'paired_nav_unobserved_pairs_v1')"
+      },
+      {
+        "file": "ml-controller/services/r33_monthly_lifecycle.py",
+        "line": 483,
+        "verb": "INSERT INTO",
+        "expr": "{SELECTION_TABLE}",
+        "resolved_learning_tables": [
+          "r33_roster_selection_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,483 (SELECTION_TABLE = 'r33_roster_selection_v1')"
+      },
+      {
+        "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+        "line": 198,
+        "verb": "INSERT INTO",
+        "expr": "${identifier(table)}",
+        "resolved_learning_tables": [
+          "expected_return_artifact_payloads",
+          "model_champion_history",
+          "model_champion_pointers",
+          "s12_structure_snapshots",
+          "strategy_label_matrix_v4"
+        ],
+        "rowid_alias_overlap": [
+          "s12_structure_snapshots"
+        ],
+        "omits_rowid_alias_pk": false,
+        "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:178-206,1413 (upsertDomainRows always passes full table `columns` including `primaryKeys` in INSERT INTO ... (${columnSql}) VALUES ${multiValueSql} ON CONFLICT (${primaryKeys}); rowid_alias PK is explicitly supplied on every row)"
+      },
+      {
+        "file": "worker/src/lib/retentionSourceRelease.ts",
+        "line": 86,
+        "verb": "INSERT INTO",
+        "expr": "${table}",
+        "resolved_learning_tables": [
+          "learning_retention_releases_v1"
+        ],
+        "rowid_alias_overlap": [],
+        "omits_rowid_alias_pk": false,
+        "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable('learning') === 'learning_retention_releases_v1')"
+      }
+    ],
+    "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code (both static and dynamic INSERTs audited): all id-omitting static INSERTs into rowid_alias tables are single-row VALUES (...), INSERT...SELECT explicitly supplies the PK column, and dynamic multi-row INSERT in dataDomainShadowBackfill.ts:178-206 explicitly supplies all table columns including primaryKeys. Contiguous rowid derivation in S1-1 is not required."
   }
 }

@@ -5,14 +5,336 @@
   "verifications": {
     "modal_runtime_learning_writes": {
       "writes_learning_at_runtime": false,
+      "writes_learning_at_runtime_confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
       "ml_service_direct_sql_dml_hits": [],
-      "services_imports_checked_count": 78,
+      "mounted_scope_closure_files_count": 541,
+      "mounted_scope_reachable_writer_files_count": 22,
+      "mounted_scope_reachable_writer_files": [
+        "ml-controller/services/_predictions_schema.py",
+        "ml-controller/services/active8_ensemble_repository.py",
+        "ml-controller/services/active8_oof_cohort_materializer.py",
+        "ml-controller/services/dataset_snapshots.py",
+        "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+        "ml-controller/services/expected_return_serving_forward_guard.py",
+        "ml-controller/services/l4_oof_lifecycle.py",
+        "ml-controller/services/l4_opb_arm_replay.py",
+        "ml-controller/services/model_artifact_registry.py",
+        "ml-controller/services/oof_hot_archive.py",
+        "ml-controller/services/oof_retention_policy.py",
+        "ml-controller/services/paired_native_prestart.py",
+        "ml-controller/services/paired_nav_cold.py",
+        "ml-controller/services/paired_nav_journal.py",
+        "ml-controller/services/paired_nav_lifecycle.py",
+        "ml-controller/services/paired_nav_review_store.py",
+        "ml-controller/services/paired_nav_unobserved.py",
+        "ml-controller/services/persona_service.py",
+        "ml-controller/services/pit_residual_shadow_service.py",
+        "ml-controller/services/r33_monthly_lifecycle.py",
+        "ml-controller/services/recommendation_service.py",
+        "ml-controller/services/rfs_comparison_store.py"
+      ],
+      "services_imports_checked_count": 93,
+      "call_graph_reachable_symbols_count": 235,
       "services_imports_with_d1_write": [],
+      "opaque_services_module_refs": [],
+      "mounted_scope_writer_modules_audit": [
+        {
+          "file": "ml-controller/services/_predictions_schema.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/recommendation_service.py",
+            "ml-controller/services/_predictions_schema.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/recommendation_service.py -> ml-controller/services/_predictions_schema.py)"
+        },
+        {
+          "file": "ml-controller/services/active8_ensemble_repository.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/active8_ensemble_repository.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/active8_ensemble_repository.py)"
+        },
+        {
+          "file": "ml-controller/services/active8_oof_cohort_materializer.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/active8_oof_cohort_materializer.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/active8_oof_cohort_materializer.py)"
+        },
+        {
+          "file": "ml-controller/services/dataset_snapshots.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/services/dataset_snapshots.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/services/dataset_snapshots.py)"
+        },
+        {
+          "file": "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/expected_return_candidate_forward_evaluator.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/expected_return_candidate_forward_evaluator.py)"
+        },
+        {
+          "file": "ml-controller/services/expected_return_serving_forward_guard.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/expected_return_serving_forward_guard.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/expected_return_serving_forward_guard.py)"
+        },
+        {
+          "file": "ml-controller/services/l4_oof_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/services/l4_oof_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/services/l4_oof_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/l4_opb_arm_replay.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/l4_opb_arm_replay.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/l4_opb_arm_replay.py)"
+        },
+        {
+          "file": "ml-controller/services/model_artifact_registry.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/model_artifact_registry.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/model_artifact_registry.py)"
+        },
+        {
+          "file": "ml-controller/services/oof_hot_archive.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/oof_hot_archive.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/oof_hot_archive.py)"
+        },
+        {
+          "file": "ml-controller/services/oof_retention_policy.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/active8_oof_cohort_materializer.py",
+            "ml-controller/services/oof_retention_policy.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/active8_oof_cohort_materializer.py -> ml-controller/services/oof_retention_policy.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_native_prestart.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_native_prestart.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_native_prestart.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_cold.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_nav_cold.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_nav_cold.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_journal.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py"
+          ],
+          "reachable_symbols": [
+            {
+              "symbol": "_timestamp",
+              "lines": "99-103",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/serving_resolver.py:690",
+                "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
+              ]
+            },
+            {
+              "symbol": "digest",
+              "lines": "76-84",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/paired_nav_atomic_inference.py:14"
+              ]
+            }
+          ],
+          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _timestamp (L99-103), digest (L76-84); 0 D1/SQL write statements in call-graph closure"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/active8_nav_inference.py",
+            "ml-controller/services/paired_nav_strategy_bundle.py",
+            "ml-controller/services/paired_nav_native_holdings.py",
+            "ml-controller/services/paired_nav_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/active8_nav_inference.py -> ml-controller/services/paired_nav_strategy_bundle.py -> ml-controller/services/paired_nav_native_holdings.py -> ml-controller/services/paired_nav_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/active8_nav_inference.py",
+            "ml-controller/services/paired_nav_review_store.py"
+          ],
+          "reachable_symbols": [
+            {
+              "symbol": "_key",
+              "lines": "53-55",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/serving_resolver.py:690",
+                "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
+              ]
+            }
+          ],
+          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _key (L53-55); 0 D1/SQL write statements in call-graph closure"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_unobserved.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_nav_unobserved.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_nav_unobserved.py)"
+        },
+        {
+          "file": "ml-controller/services/persona_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/persona_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/persona_service.py)"
+        },
+        {
+          "file": "ml-controller/services/pit_residual_shadow_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/pit_residual_shadow_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/pit_residual_shadow_service.py)"
+        },
+        {
+          "file": "ml-controller/services/r33_monthly_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/recommendation_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/recommendation_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/recommendation_service.py)"
+        },
+        {
+          "file": "ml-controller/services/rfs_comparison_store.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/rfs_comparison_store.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/rfs_comparison_store.py)"
+        }
+      ],
+      "modal_strategy_mining_job_audit": {
+        "entrypoint": "ml-service/modal_strategy_mining_app.py:53,113,137 -> ml-controller/strategy_mining_job_main.py:25,63-78",
+        "uses_learning_domain": false,
+        "uses_research_domain_only": true,
+        "sets_worker_only_gateway_env": true
+      },
       "controller_finlab_d1_proxy_allows_learning": false,
+      "residual_risks": [
+        "ml-service/app/d1_client.py:26-32,53-98 holds CF_API_TOKEN/CF_ACCOUNT_ID/CF_D1_LEARNING_DB_ID and POSTs arbitrary SQL to `/d1/database/{db_id}/query` with NO runtime SELECT-only guard; a future bug calling query()/query_domain() with DML would not be blocked by d1_client.py itself.",
+        "ml-service/modal_app.py:148-156 and ml-service/modal_strategy_mining_app.py:50 mount the entire `ml-controller/services/` directory at `/root/services`, placing learning writer modules on `sys.path`.",
+        "Static AST import/call-graph closure cannot formally exclude future dynamic dispatch (`importlib.import_module` with runtime variables, `getattr`, or monkeypatching); this conclusion is `【推論】` (`inferred_static_only`) and relies on CI re-running S1-0 ratchets."
+      ],
       "evidence": [
-        "ml-service/modal_app.py:150 (add_local_dir mounts ml-controller/services; static AST check confirms 0 imported symbols invoke D1 writes)",
+        "ml-service/modal_app.py:148-156 (add_local_dir mounts ml-controller/services at /root/services; mounted-scope closure audited across all reachable writer modules)",
+        "ml-service/modal_strategy_mining_app.py:50,53,113,137 (mounts strategy_mining_job_main.py with STRATEGY_MINING_D1_WORKER_ONLY=1; targets D1DataDomain.RESEARCH only)",
+        "ml-controller/strategy_mining_job_main.py:25,63-78 (uses client_for_domain(D1DataDomain.RESEARCH) only; zero LEARNING domain references)",
         "ml-service/app/paired_nav_atomic_inference.py:14 -> ml-controller/services/paired_nav_journal.py:76-84 (imports only pure sha256 helper `digest`, never D1 writers)",
-        "ml-service/app/d1_client.py:53-124 (read-only query_database/query/query_domain/query_one)",
+        "ml-service/app/serving_resolver.py:690 -> ml-controller/services/active8_nav_inference.py:101,142 -> paired_nav_journal.py:99-103 (_timestamp) & paired_nav_review_store.py:53-55 (_key) (pure helpers only, 0 D1 writes)",
+        "ml-service/app/d1_client.py:26-32,53-124 (read-only query callers today, but lacks runtime SELECT-only guard -> recorded in residual_risks)",
         "ml-service/app/serving_resolver.py:1131-1144,1196,1206 (sole learning D1 caller in ml-service; SELECT-only)",
         "ml-controller/routers/finlab.py:32-103 (D1_PROXY_DOMAIN_TABLE_WHITELIST allows only core/market/ops; learning is excluded)"
       ]
@@ -521,7 +843,135 @@
         "strategy_route_versioned_evidence_v1",
         "strategy_spec_registry"
       ],
-      "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code; all id-omitting INSERTs into rowid_alias tables are single-row VALUES (...), and INSERT...SELECT into rowid_alias tables explicitly supply the PK column. Contiguous rowid derivation in S1-1 is not required."
+      "dynamic_multi_row_rowid_alias_review": [
+        {
+          "file": "ml-controller/services/paired_native_prestart.py",
+          "line": 257,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_native_prestart_successions_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_native_prestart.py:14,257 (TABLE = 'paired_native_prestart_successions_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_cold.py",
+          "line": 364,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_cold_objects_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_lifecycle.py",
+          "line": 192,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_lifecycle_closures_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192 (TABLE = 'paired_nav_lifecycle_closures_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_orphan_archive.py",
+          "line": 63,
+          "verb": "INSERT INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_orphan_archives_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63 (TABLE = 'paired_nav_orphan_archives_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 99,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{RECORDS}",
+          "resolved_learning_tables": [
+            "paired_nav_review_records_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_review_store.py:21,99 (RECORDS = 'paired_nav_review_records_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 101,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{PARTS}",
+          "resolved_learning_tables": [
+            "paired_nav_review_parts_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_review_store.py:22,101 (PARTS = 'paired_nav_review_parts_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_unobserved.py",
+          "line": 84,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_unobserved_pairs_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84 (TABLE = 'paired_nav_unobserved_pairs_v1')"
+        },
+        {
+          "file": "ml-controller/services/r33_monthly_lifecycle.py",
+          "line": 483,
+          "verb": "INSERT INTO",
+          "expr": "{SELECTION_TABLE}",
+          "resolved_learning_tables": [
+            "r33_roster_selection_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,483 (SELECTION_TABLE = 'r33_roster_selection_v1')"
+        },
+        {
+          "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+          "line": 198,
+          "verb": "INSERT INTO",
+          "expr": "${identifier(table)}",
+          "resolved_learning_tables": [
+            "expected_return_artifact_payloads",
+            "model_champion_history",
+            "model_champion_pointers",
+            "s12_structure_snapshots",
+            "strategy_label_matrix_v4"
+          ],
+          "rowid_alias_overlap": [
+            "s12_structure_snapshots"
+          ],
+          "omits_rowid_alias_pk": false,
+          "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:178-206,1413 (upsertDomainRows always passes full table `columns` including `primaryKeys` in INSERT INTO ... (${columnSql}) VALUES ${multiValueSql} ON CONFLICT (${primaryKeys}); rowid_alias PK is explicitly supplied on every row)"
+        },
+        {
+          "file": "worker/src/lib/retentionSourceRelease.ts",
+          "line": 86,
+          "verb": "INSERT INTO",
+          "expr": "${table}",
+          "resolved_learning_tables": [
+            "learning_retention_releases_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable('learning') === 'learning_retention_releases_v1')"
+        }
+      ],
+      "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code (both static and dynamic INSERTs audited): all id-omitting static INSERTs into rowid_alias tables are single-row VALUES (...), INSERT...SELECT explicitly supplies the PK column, and dynamic multi-row INSERT in dataDomainShadowBackfill.ts:178-206 explicitly supplies all table columns including primaryKeys. Contiguous rowid derivation in S1-1 is not required."
     }
   }
 }

@@ -97,7 +97,7 @@ STATIC_OR_DYNAMIC_SQL_RE = re.compile(
     r"|REPLACE\s+INTO"
     r"|UPDATE(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?"
     r"|DELETE\s+FROM)"
-    r'\s+["`\[]?([A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|\{[^}]+\})',
+    r"""\s+(?:["`\[]?([A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|\{[^}]+\})|(['"`]\s*\+))""",
     re.IGNORECASE,
 )
 
@@ -110,23 +110,48 @@ ALTER_ADD_COL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Static writers that reference learning table names but DO NOT write to production learning D1.
-NON_LEARNING_DB_STATIC_FILES: dict[str, dict[str, Any]] = {
-    "worker/src/lib/dataDomainControlRevision.ts": {
+# Exact (file, verb, table) static sites that reference learning table names but DO NOT write to
+# production learning D1 (per-site keys, never whole-file wildcards, so new learning writes in these
+# files cannot be silently exempted).
+NON_LEARNING_DB_STATIC_SITES: dict[tuple[str, str, str], dict[str, Any]] = {
+    (
+        "worker/src/lib/dataDomainControlRevision.ts",
+        "INSERT INTO",
+        "data_domain_control_revisions",
+    ): {
         "writes_learning_db": False,
         "non_learning_reason": (
             "legacy_or_ops_control_plane: data_domain_control_revisions routes to legacy DB / ops "
             "control plane (worker/src/lib/dataDomainRegistry.ts:600-604, SPEC §2.1), never LEARNING_DB"
         ),
     },
-    "ml-controller/services/retention_prediction_projection.py": {
+    (
+        "ml-controller/services/retention_prediction_projection.py",
+        "DELETE FROM",
+        "predictions",
+    ): {
         "writes_learning_db": False,
         "non_learning_reason": (
             "local_sqlite_memory_only: operates strictly on sqlite3.connect(':memory:') "
             "(ml-controller/services/retention_prediction_projection.py:33,42,50)"
         ),
     },
-    "tools/active12_promotion_local_closure.py": {
+    (
+        "ml-controller/services/retention_prediction_projection.py",
+        "INSERT INTO",
+        "predictions",
+    ): {
+        "writes_learning_db": False,
+        "non_learning_reason": (
+            "local_sqlite_memory_only: operates strictly on sqlite3.connect(':memory:') "
+            "(ml-controller/services/retention_prediction_projection.py:33,42,50)"
+        ),
+    },
+    (
+        "tools/active12_promotion_local_closure.py",
+        "INSERT INTO",
+        "strategy_spec_registry",
+    ): {
         "writes_learning_db": False,
         "non_learning_reason": (
             "local_sqlite_closure_tool: writes only to a local temporary sqlite3 database for "
@@ -135,19 +160,73 @@ NON_LEARNING_DB_STATIC_FILES: dict[str, dict[str, Any]] = {
     },
 }
 
-# Retention-class files/sites (D1 capacity retention & cold rollup; Stage 3 split per §10-6).
-RETENTION_STATIC_FILES: dict[str, str] = {
-    "worker/src/lib/learningReleasedDateFloor.ts": "D1 retention released-date floor marker (learning_retention_releases_v1)",
-    "worker/src/lib/retentionPredictionColdStats.ts": "D1 retention cold aggregate rollup before predictions DELETE",
-    "worker/src/lib/retentionS12ReplayRelease.ts": "D1 retention cold rollup before s12_replay_trade_outcomes DELETE",
-    "worker/src/lib/retentionSourceRelease.ts": "D1 retention cold aggregate rollup + release receipt before source DELETE",
-    "ml-controller/services/oof_hot_archive.py": "D1 OOF hot-row retention archival eligibility & ledger",
-    "ml-controller/services/oof_retention_policy.py": "D1 OOF retention date eligibility",
-    "ml-controller/services/paired_nav_cold.py": "D1 paired_nav cold archival & hot frozen-parts release DELETE",
-    "ml-controller/services/paired_nav_orphan_archive.py": "D1 paired_nav orphan archive & frozen-parts release DELETE",
-}
-
+# Retention-class static sites keyed by exact (file, verb, table) for Stage 3 split (§10-6).
 RETENTION_STATIC_SITES: dict[tuple[str, str, str], str] = {
+    (
+        "worker/src/lib/learningReleasedDateFloor.ts",
+        "INSERT INTO",
+        "learning_retention_releases_v1",
+    ): "D1 retention released-date floor marker (learning_retention_releases_v1)",
+    (
+        "worker/src/lib/retentionPredictionColdStats.ts",
+        "INSERT INTO",
+        "prediction_cold_stats_v1",
+    ): "D1 retention cold aggregate rollup before predictions DELETE",
+    (
+        "worker/src/lib/retentionS12ReplayRelease.ts",
+        "INSERT INTO",
+        "s12_replay_cold_batches_v1",
+    ): "D1 retention cold rollup batch header before s12_replay_trade_outcomes DELETE",
+    (
+        "worker/src/lib/retentionS12ReplayRelease.ts",
+        "INSERT INTO",
+        "s12_replay_cold_identities_v1",
+    ): "D1 retention cold rollup identities before s12_replay_trade_outcomes DELETE",
+    (
+        "worker/src/lib/retentionS12ReplayRelease.ts",
+        "INSERT INTO",
+        "s12_replay_cold_rewards_v1",
+    ): "D1 retention cold rollup rewards before s12_replay_trade_outcomes DELETE",
+    (
+        "worker/src/lib/retentionSourceRelease.ts",
+        "INSERT INTO",
+        "meta_shadow_cold_stats_v1",
+    ): "D1 retention cold aggregate rollup before meta_shadow_decisions DELETE",
+    (
+        "ml-controller/services/oof_hot_archive.py",
+        "INSERT INTO",
+        "active8_oof_date_eligibility",
+    ): "D1 OOF hot-row retention archival eligibility",
+    (
+        "ml-controller/services/oof_hot_archive.py",
+        "INSERT INTO",
+        "active8_oof_retention_ledger",
+    ): "D1 OOF hot-row retention archival ledger",
+    (
+        "ml-controller/services/oof_retention_policy.py",
+        "INSERT INTO",
+        "active8_oof_date_eligibility",
+    ): "D1 OOF retention date eligibility",
+    (
+        "ml-controller/services/paired_nav_cold.py",
+        "INSERT OR IGNORE INTO",
+        "paired_nav_cold_views_v1",
+    ): "D1 paired_nav cold archival views before frozen-parts DELETE",
+    (
+        "ml-controller/services/paired_nav_cold.py",
+        "INSERT OR IGNORE INTO",
+        "paired_nav_hot_releases_v1",
+    ): "D1 paired_nav hot-release receipt before frozen-parts DELETE",
+    (
+        "ml-controller/services/paired_nav_cold.py",
+        "DELETE FROM",
+        "paired_nav_frozen_parts_v1",
+    ): "D1 paired_nav cold archival frozen-parts DELETE",
+    (
+        "ml-controller/services/paired_nav_orphan_archive.py",
+        "DELETE FROM",
+        "paired_nav_frozen_parts_v1",
+    ): "D1 paired_nav orphan archive frozen-parts DELETE",
     (
         "ml-controller/services/l4_opb_arm_replay.py",
         "DELETE FROM",
@@ -537,6 +616,21 @@ DYNAMIC_WRITE_RESOLUTIONS: dict[tuple[str, str, str], dict[str, Any]] = {
         "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810 (market domain canonical tables only)",
     },
     (
+        "ml-controller/services/native_paper_bootstrap.py",
+        "INSERT INTO",
+        "<concat>",
+    ): {
+        "writes_learning_db": False,
+        "resolved_learning_tables": [],
+        "resolution_category": "local_sqlite_only",
+        "is_retention": False,
+        "retention_reason": None,
+        "evidence": (
+            "ml-controller/services/native_paper_bootstrap.py:118-132 "
+            "(restores frozen snapshot into private sqlite3.connect(':memory:') only, never prod learning D1)"
+        ),
+    },
+    (
         "ml-controller/services/retention_archive.py",
         "INSERT INTO",
         "{_ident(table)}",
@@ -695,10 +789,16 @@ def _compute_ts_closure(repo_root: Path, entry_rel: str) -> set[str]:
     return set(ra.ts_closure(_read_bytes, entry_rel))
 
 
-def _compute_py_closure(repo_root: Path, entry_rel: str) -> set[str]:
+def _compute_py_closure(
+    repo_root: Path,
+    entry_rel: str,
+    *,
+    edges_cache: dict[str, list[Path]] | None = None,
+) -> set[str]:
     entry = repo_root / entry_rel
     if not entry.is_file():
         return set()
+    cache = edges_cache if edges_cache is not None else {}
     seen: set[str] = set()
     queue: deque[Path] = deque([entry])
     while queue:
@@ -707,38 +807,51 @@ def _compute_py_closure(repo_root: Path, entry_rel: str) -> set[str]:
         if rel in seen:
             continue
         seen.add(rel)
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(cur.read_text(encoding="utf-8-sig", errors="replace"), filename=str(cur))
-        except SyntaxError:
-            continue
-        for node in ast.walk(tree):
-            mods: list[str] = []
-            if isinstance(node, ast.Import):
-                mods = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                m = node.module or ""
-                if m:
-                    mods.append(m)
-                    for a in node.names:
-                        mods.append(f"{m}.{a.name}")
-            for mod in mods:
-                parts = mod.split(".")
-                for root_base in (repo_root / "ml-controller", repo_root):
-                    for n in (len(parts), len(parts) - 1):
-                        if n <= 0:
-                            continue
-                        cand = root_base.joinpath(*parts[:n]).with_suffix(".py")
-                        if cand.is_file():
-                            cand_rel = cand.relative_to(repo_root).as_posix()
-                            if cand_rel not in seen:
-                                queue.append(cand)
-                        cand_pkg = root_base.joinpath(*parts[:n], "__init__.py")
-                        if cand_pkg.is_file():
-                            pkg_rel = cand_pkg.relative_to(repo_root).as_posix()
-                            if pkg_rel not in seen:
-                                queue.append(cand_pkg)
+        if rel in cache:
+            neighbors = cache[rel]
+        else:
+            neighbors = []
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    tree = ast.parse(cur.read_text(encoding="utf-8-sig", errors="replace"), filename=str(cur))
+            except SyntaxError:
+                cache[rel] = []
+                continue
+            seen_edges: set[str] = set()
+            for node in ast.walk(tree):
+                mods: list[str] = []
+                if isinstance(node, ast.Import):
+                    mods = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    m = node.module or ""
+                    if m:
+                        mods.append(m)
+                        for a in node.names:
+                            mods.append(f"{m}.{a.name}")
+                for mod in mods:
+                    parts = mod.split(".")
+                    for root_base in (repo_root / "ml-controller", repo_root):
+                        for n in (len(parts), len(parts) - 1):
+                            if n <= 0:
+                                continue
+                            cand = root_base.joinpath(*parts[:n]).with_suffix(".py")
+                            if cand.is_file():
+                                cand_rel = cand.relative_to(repo_root).as_posix()
+                                if cand_rel not in seen_edges:
+                                    seen_edges.add(cand_rel)
+                                    neighbors.append(cand)
+                            cand_pkg = root_base.joinpath(*parts[:n], "__init__.py")
+                            if cand_pkg.is_file():
+                                pkg_rel = cand_pkg.relative_to(repo_root).as_posix()
+                                if pkg_rel not in seen_edges:
+                                    seen_edges.add(pkg_rel)
+                                    neighbors.append(cand_pkg)
+            cache[rel] = neighbors
+        for nb in neighbors:
+            nb_rel = nb.relative_to(repo_root).as_posix()
+            if nb_rel not in seen:
+                queue.append(nb)
     return seen
 
 
@@ -768,20 +881,44 @@ def _classify_context(rel: str, nr_closures: dict[str, set[str]]) -> str:
 
 
 def _extract_statement_snippet(txt: str, start: int, end: int) -> str:
-    """Extract bounded SQL literal snippet around a matched SQL write."""
+    """Extract bounded SQL literal snippet around a matched SQL write (incl. leading WITH CTE)."""
+    # Look backward within the same template/triple-quoted literal for a leading WITH CTE
+    # (e.g. `WITH expected AS (...) DELETE FROM ${table} ...`).
+    prefix = ""
+    lookback_start = max(0, start - 700)
+    before = txt[lookback_start:start]
+    best_delim_pos = -1
+    for delim in ("`", '"""', "'''"):
+        pos = before.rfind(delim)
+        if pos != -1:
+            after_delim = pos + len(delim)
+            if after_delim > best_delim_pos:
+                best_delim_pos = after_delim
+    if best_delim_pos != -1:
+        cand_prefix = before[best_delim_pos:]
+        if ";" not in cand_prefix and re.search(
+            r"\bWITH\s+(?:RECURSIVE\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\)\s*)?AS\b",
+            cand_prefix,
+            re.I,
+        ):
+            prefix = cand_prefix
+
     # Walk forward to end of enclosing template/string literal or reasonable cap.
     cap = min(len(txt), end + 1500)
     seg = txt[start:cap]
-    # Stop at common statement/string boundaries if obvious.
     for delim in ("`", '"""', "'''"):
         pos = seg.find(delim, max(1, end - start))
         if pos != -1:
-            return seg[:pos]
-    return seg[:900]
+            return prefix + seg[:pos]
+    return prefix + seg[:900]
 
 
 def _detect_sql_features(verb: str, snippet: str) -> list[str]:
     feats: list[str] = []
+    if re.search(r"\bWITH\s+(?:RECURSIVE\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\)\s*)?AS\b", snippet, re.I):
+        feats.append("with_cte")
+    if re.search(r"\browid\b", snippet, re.I):
+        feats.append("rowid_predicate")
     if re.search(r"\b(?:datetime|date|time|strftime)\s*\([^)]*'now'|\bCURRENT_TIMESTAMP\b", snippet, re.I):
         feats.append("server_clock")
     if re.search(r"\bON\s+CONFLICT\b", snippet, re.I):
@@ -882,29 +1019,62 @@ def scan_learning_writers(
                 for m in STATIC_OR_DYNAMIC_SQL_RE.finditer(txt):
                     verb = re.sub(r"\s+", " ", m.group(1).upper())
                     target = m.group(2)
+                    concat_marker = m.group(3)
+                    is_concat = concat_marker is not None
+                    is_dynamic = is_concat or bool(target and (target.startswith("$") or target.startswith("{")))
                     line = txt.count("\n", 0, m.start()) + 1
-                    seg = txt[m.end():m.end() + 140]
-                    if verb.startswith("UPDATE") and not re.search(
-                        r'^\s*["`\]]?\s*(?:AS\s+\w+\s+)?SET\b', seg, re.I | re.S
-                    ):
-                        continue
+                    seg = txt[m.end():m.end() + 180]
+                    if verb.startswith("UPDATE"):
+                        if is_concat:
+                            if not re.search(r"\bSET\b", seg, re.I):
+                                continue
+                        elif not re.search(
+                            r'^\s*["`\]]?(?:\s*\.\s*["`\[]?(?:[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|\{[^}]+\})["`\]]?)?\s*(?:AS\s+\w+\s+)?SET\b',
+                            seg,
+                            re.I | re.S,
+                        ):
+                            continue
 
-                    if target.startswith("$") or target.startswith("{"):
-                        key = (rel, verb, target)
+                    if is_dynamic:
+                        expr = "<concat>" if is_concat else str(target)
+                        snippet = _extract_statement_snippet(txt, m.start(), m.end())
+                        dyn_feats = _detect_sql_features(verb, snippet)
+                        key = (rel, verb, expr)
                         res = DYNAMIC_WRITE_RESOLUTIONS.get(key)
-                        if res is None:
+                        if res is None and rel.startswith("ml-controller/pg_mirror/"):
                             dynamic_writers.append(
                                 {
                                     "file": rel,
                                     "line": line,
                                     "verb": verb,
-                                    "expr": target,
+                                    "expr": expr,
+                                    "context": _classify_context(rel, nr_closures),
+                                    "writes_learning_db": False,
+                                    "resolved_learning_tables": [],
+                                    "resolution_category": "pg_mirror_pg_side_sql",
+                                    "is_retention": False,
+                                    "retention_reason": None,
+                                    "sql_features": dyn_feats,
+                                    "evidence": (
+                                        "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL; "
+                                        "learning D1 writes forbidden by scan_pg_mirror_forbidden_learning_d1_writes)"
+                                    ),
+                                }
+                            )
+                        elif res is None:
+                            dynamic_writers.append(
+                                {
+                                    "file": rel,
+                                    "line": line,
+                                    "verb": verb,
+                                    "expr": expr,
                                     "context": _classify_context(rel, nr_closures),
                                     "writes_learning_db": None,
                                     "resolved_learning_tables": [],
                                     "resolution_category": "UNRESOLVED",
                                     "is_retention": False,
                                     "retention_reason": None,
+                                    "sql_features": dyn_feats,
                                     "evidence": "UNRESOLVED: new dynamic SQL write must be classified in DYNAMIC_WRITE_RESOLUTIONS",
                                 }
                             )
@@ -914,18 +1084,20 @@ def scan_learning_writers(
                                     "file": rel,
                                     "line": line,
                                     "verb": verb,
-                                    "expr": target,
+                                    "expr": expr,
                                     "context": _classify_context(rel, nr_closures),
                                     "writes_learning_db": bool(res["writes_learning_db"]),
                                     "resolved_learning_tables": sorted(res["resolved_learning_tables"]),
                                     "resolution_category": res["resolution_category"],
                                     "is_retention": bool(res["is_retention"]),
                                     "retention_reason": res["retention_reason"],
+                                    "sql_features": dyn_feats,
                                     "evidence": res["evidence"],
                                 }
                             )
                         continue
 
+                    assert target is not None
                     tl = target.lower()
                     if tl not in learning_tables:
                         continue
@@ -935,11 +1107,11 @@ def scan_learning_writers(
                     is_multi, omits_ra, insert_shape = _check_multi_row_insert(
                         verb, tl, snippet, rowid_alias_tables
                     )
-                    non_learning = NON_LEARNING_DB_STATIC_FILES.get(rel)
+                    non_learning = NON_LEARNING_DB_STATIC_SITES.get((rel, verb, tl))
                     writes_learning_db = True if non_learning is None else bool(non_learning["writes_learning_db"])
                     non_learning_reason = None if non_learning is None else non_learning["non_learning_reason"]
 
-                    ret_reason = RETENTION_STATIC_FILES.get(rel) or RETENTION_STATIC_SITES.get((rel, verb, tl))
+                    ret_reason = RETENTION_STATIC_SITES.get((rel, verb, tl))
                     is_retention = ret_reason is not None
 
                     static_writers.append(
@@ -1020,8 +1192,9 @@ def scan_learning_writers(
                     "tables": static_closure_tables,
                 }
 
+        py_edges_cache: dict[str, list[Path]] = {}
         for proc_name, entry in CONTROLLER_PROCESS_ENTRYPOINTS.items():
-            py_cl = _compute_py_closure(repo_root, entry)
+            py_cl = _compute_py_closure(repo_root, entry, edges_cache=py_edges_cache)
             py_tables = sorted(t for f in py_cl for t in file_to_learning_tables.get(f, set()))
             entry_rec: dict[str, Any] = {
                 "entrypoint": entry,
@@ -1040,11 +1213,15 @@ def scan_learning_writers(
                 entry_rec["node_child_tables"] = process_table_lists["node:s12"]["tables"]
             process_table_lists[proc_name] = entry_rec
 
-    # SQL feature counts across active learning-DB static writes (§2.2).
+    # SQL feature counts across active learning-DB writes (§2.2: static + dynamic).
     feature_counts: Counter[str] = Counter()
     for row in static_writers:
         if row["writes_learning_db"]:
             for feat in row["sql_features"]:
+                feature_counts[feat] += 1
+    for row in dynamic_writers:
+        if row["writes_learning_db"]:
+            for feat in row.get("sql_features", []):
                 feature_counts[feat] += 1
 
     # Retention summary (§10-6).
@@ -1098,6 +1275,30 @@ def scan_learning_writers(
         if r["writes_learning_db"] and r["is_multi_row_insert"] and not r["omits_rowid_alias_pk"]
     ]
 
+    dynamic_multi_row_rowid_alias_review = [
+        {
+            "file": r["file"],
+            "line": r["line"],
+            "verb": r["verb"],
+            "expr": r["expr"],
+            "resolved_learning_tables": r["resolved_learning_tables"],
+            "rowid_alias_overlap": sorted(
+                t for t in r["resolved_learning_tables"] if t in rowid_alias_tables
+            ),
+            "omits_rowid_alias_pk": False,
+            "evidence": (
+                "worker/src/lib/dataDomainShadowBackfill.ts:178-206,1413 "
+                "(upsertDomainRows always passes full table `columns` including `primaryKeys` in "
+                "INSERT INTO ... (${columnSql}) VALUES ${multiValueSql} ON CONFLICT (${primaryKeys}); "
+                "rowid_alias PK is explicitly supplied on every row)"
+                if r["file"] == "worker/src/lib/dataDomainShadowBackfill.ts"
+                else r["evidence"]
+            ),
+        }
+        for r in dynamic_writers
+        if r["writes_learning_db"] and r["verb"].startswith(("INSERT", "REPLACE"))
+    ]
+
     active_static = [r for r in static_writers if r["writes_learning_db"]]
     active_dynamic = [r for r in dynamic_writers if r["writes_learning_db"]]
     written_tables = sorted(
@@ -1135,10 +1336,13 @@ def scan_learning_writers(
             "rowid_alias_multi_row_idless_sites": multi_row_rowid_alias_omitted,
             "non_rowid_alias_multi_row_sites_count": len(multi_row_non_rowid_alias),
             "non_rowid_alias_multi_row_tables": sorted({r["table"] for r in multi_row_non_rowid_alias}),
+            "dynamic_multi_row_rowid_alias_review": dynamic_multi_row_rowid_alias_review,
             "conclusion": (
-                "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code; "
-                "all id-omitting INSERTs into rowid_alias tables are single-row VALUES (...), and "
-                "INSERT...SELECT into rowid_alias tables explicitly supply the PK column. "
+                "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code "
+                "(both static and dynamic INSERTs audited): all id-omitting static INSERTs into "
+                "rowid_alias tables are single-row VALUES (...), INSERT...SELECT explicitly supplies "
+                "the PK column, and dynamic multi-row INSERT in dataDomainShadowBackfill.ts:178-206 "
+                "explicitly supplies all table columns including primaryKeys. "
                 "Contiguous rowid derivation in S1-1 is not required."
                 if not multi_row_rowid_alias_omitted
                 else f"ALERT: {len(multi_row_rowid_alias_omitted)} multi-row id-less INSERT site(s) hit rowid_alias tables"
@@ -1212,7 +1416,7 @@ def scan_forbidden_learning_d1_methods(repo_root: Path) -> list[dict[str, Any]]:
         r"|\bRestD1Database\.fromEnv\s*\(\s*['\"]CF_D1_LEARNING_DB_ID['\"]\s*\)"
         r"|\bcreateLearningMirrorD1\s*\([^)]*\)"
         r"|\bdatabaseForTable\s*\([^,]+,\s*['\"]([a-z0-9_]+)['\"][^)]*\)"
-        r")\s*\??\.\s*(exec|dump)\s*\(",
+        r")\s*(?:\?|!)?\.\s*(exec|dump)\s*\(",
         re.IGNORECASE | re.S,
     )
 
@@ -1226,6 +1430,14 @@ def scan_forbidden_learning_d1_methods(repo_root: Path) -> list[dict[str, Any]]:
         r"|databaseForTable\s*\([^,]+,\s*['\"]([a-z0-9_]+)['\"]"
         r")",
         re.S,
+    )
+
+    destructure_learning_re = re.compile(
+        r"(?:\b(?:const|let|var)\s*|\(\s*)\{([^}]*\bLEARNING_DB\b[^}]*)\}",
+        re.S,
+    )
+    destructure_binding_re = re.compile(
+        r"\bLEARNING_DB\b(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?"
     )
 
     d1_param_re = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*D1Database\b")
@@ -1262,13 +1474,20 @@ def scan_forbidden_learning_d1_methods(repo_root: Path) -> list[dict[str, Any]]:
                 }
             )
 
-        # 2. Aliased learning D1 bindings (`const db = databaseForDataDomain(env, 'learning')`).
+        # 2. Aliased / destructured learning D1 bindings (`const db = ...`, `const { LEARNING_DB } = env`,
+        # `const { LEARNING_DB: ldb } = env`, or `({ LEARNING_DB }: Env)`).
         learning_vars: set[str] = set()
         for m in assign_learning_re.finditer(cleaned):
             tbl_arg = m.group(2)
             if tbl_arg and tbl_arg.lower() not in learning_tables:
                 continue
             learning_vars.add(m.group(1))
+        for dm in destructure_learning_re.finditer(cleaned):
+            inner = dm.group(1)
+            bm = destructure_binding_re.search(inner)
+            if bm:
+                alias = bm.group(1) or "LEARNING_DB"
+                learning_vars.add(alias)
 
         # 3. `D1Database`-typed parameters in files that reference learning tables or LEARNING_DB.
         touches_learning = bool(
@@ -1287,10 +1506,10 @@ def scan_forbidden_learning_d1_methods(repo_root: Path) -> list[dict[str, Any]]:
         if not learning_vars:
             continue
 
-        # Check calls `<var>.exec(` or `<var>.dump(` (making sure it's not a property of another object
-        # and not a RegExp literal).
+        # Check calls `<var>.exec(` or `<var>.dump(` (including `?.` and TS non-null `!.`,
+        # making sure it's not a property of another object and not a RegExp literal).
         var_alt = "|".join(re.escape(v) for v in sorted(learning_vars))
-        call_re = re.compile(rf"(?<![.\w$])({var_alt})\s*\??\.\s*(exec|dump)\s*\(")
+        call_re = re.compile(rf"(?<![.\w$])({var_alt})\s*(?:\?|!)?\.\s*(exec|dump)\s*\(")
         for m in call_re.finditer(cleaned):
             var_name = m.group(1)
             method = m.group(2).lower()
@@ -1311,6 +1530,205 @@ def scan_forbidden_learning_d1_methods(repo_root: Path) -> list[dict[str, Any]]:
     for v in violations:
         dedup[(v["file"], v["line"], v["method"])] = v
     return sorted(dedup.values(), key=lambda x: (x["file"], x["line"], x["method"]))
+
+
+_PG_MIRROR_D1_WRITE_METHODS: frozenset[str] = frozenset(
+    {
+        "execute",
+        "batch_execute",
+        "atomic_batch_execute",
+        "batch",
+        "_raw_batch_execute",
+        "exec",
+        "write",
+    }
+)
+_PG_MIRROR_SQL_DML_RE = re.compile(
+    r"\b(?:INSERT(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+INTO"
+    r"|REPLACE\s+INTO"
+    r"|DELETE\s+FROM"
+    r"|UPDATE(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+\S+\s+SET)\b",
+    re.IGNORECASE,
+)
+
+
+def _ast_is_learning_domain_client_ctor(node: ast.AST) -> bool:
+    """True when `node` constructs/fetches a LEARNING-domain D1 client."""
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+    if fn_name not in {"DomainD1Client", "client_for_domain"}:
+        return False
+    for arg in list(node.args) + [kw.value for kw in node.keywords]:
+        if isinstance(arg, ast.Attribute) and arg.attr == "LEARNING":
+            return True
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.lower() == "learning":
+            return True
+    return False
+
+
+def _ast_expr_target_key(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return f"{node.value.id}.{node.attr}"
+    return None
+
+
+def _ast_non_docstring_strings(node: ast.AST) -> list[tuple[int, str]]:
+    """Collect string constants and f-string literal fragments inside `node`, skipping docstrings."""
+    doc_nodes: set[int] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                sub.body
+                and isinstance(sub.body[0], ast.Expr)
+                and isinstance(sub.body[0].value, ast.Constant)
+                and isinstance(sub.body[0].value.value, str)
+            ):
+                doc_nodes.add(id(sub.body[0].value))
+    out: list[tuple[int, str]] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.JoinedStr):
+            parts = [
+                v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else " <expr> "
+                for v in sub.values
+            ]
+            out.append((getattr(sub, "lineno", 0), "".join(parts)))
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_nodes:
+            out.append((getattr(sub, "lineno", 0), sub.value))
+    return out
+
+
+def scan_pg_mirror_forbidden_learning_d1_writes(repo_root: Path) -> list[dict[str, Any]]:
+    """Fail-closed ratchet (CR F3): forbid any learning D1 write under `ml-controller/pg_mirror/`.
+
+    `ml-controller/pg_mirror/` executes PG-side mirror/apply/catchup/parity SQL and OPS D1 outbox
+    writes, and may perform SELECT/EXPLAIN reads against learning D1, but MUST NEVER write to
+    learning D1. This ratchet inspects Python AST across all non-test `.py` files under
+    `ml-controller/pg_mirror/` and flags:
+      1. Any write method (`.execute`, `.batch_execute`, `.atomic_batch_execute`, `.batch`,
+         `._raw_batch_execute`, `.exec`, `.write`) called directly or via an alias/`self.<attr>` on
+         `DomainD1Client(D1DataDomain.LEARNING)` / `client_for_domain(D1DataDomain.LEARNING)`.
+      2. Any unscoped `d1_client.execute` / `d1_client.batch_execute` / `d1_client.atomic_batch_execute`
+         / `d1_client._raw_batch_execute` call (OPS writes must use explicit OPS client or `_ops_d1_post`).
+      3. Any function or class that references `CF_D1_LEARNING_DB_ID` or `D1DataDomain.LEARNING`
+         AND contains non-docstring SQL DML strings (preventing raw `_post` / HTTP DML writes to learning D1).
+    """
+    pg_mirror_dir = repo_root / "ml-controller" / "pg_mirror"
+    if not pg_mirror_dir.is_dir():
+        return []
+
+    violations: list[dict[str, Any]] = []
+    for p in sorted(pg_mirror_dir.rglob("*.py")):
+        rel = p.relative_to(repo_root).as_posix()
+        if SKIP_PATH_RE.search(rel):
+            continue
+        raw = p.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(raw, filename=str(p))
+        except SyntaxError as exc:
+            violations.append(
+                {
+                    "file": rel,
+                    "line": exc.lineno or 1,
+                    "kind": "pg_mirror_syntax_error",
+                    "detail": f"Cannot AST-verify {rel}: {exc.msg}",
+                }
+            )
+            continue
+
+        # Collect variables / `self.<attr>` bound to a LEARNING-domain D1 client.
+        learning_client_vars: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _ast_is_learning_domain_client_ctor(node.value):
+                for tgt in node.targets:
+                    k = _ast_expr_target_key(tgt)
+                    if k:
+                        learning_client_vars.add(k)
+            elif isinstance(node, ast.AnnAssign) and node.value and _ast_is_learning_domain_client_ctor(node.value):
+                k = _ast_expr_target_key(node.target)
+                if k:
+                    learning_client_vars.add(k)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            method = node.func.attr
+            recv = node.func.value
+            line = getattr(node, "lineno", 1)
+
+            # 1a. Direct chained call: DomainD1Client(D1DataDomain.LEARNING).execute(...)
+            if method in _PG_MIRROR_D1_WRITE_METHODS and _ast_is_learning_domain_client_ctor(recv):
+                violations.append(
+                    {
+                        "file": rel,
+                        "line": line,
+                        "kind": "pg_mirror_learning_d1_write_method",
+                        "detail": f"Direct write method `.{method}()` on learning D1 client",
+                    }
+                )
+            # 1b. Aliased / attribute learning client call: learning_client.execute(...)
+            recv_key = _ast_expr_target_key(recv)
+            if method in _PG_MIRROR_D1_WRITE_METHODS and recv_key and recv_key in learning_client_vars:
+                violations.append(
+                    {
+                        "file": rel,
+                        "line": line,
+                        "kind": "pg_mirror_learning_d1_write_method",
+                        "detail": f"Write method `.{method}()` on learning D1 client `{recv_key}`",
+                    }
+                )
+            # 2. Unscoped d1_client.execute / batch_execute / atomic_batch_execute
+            if (
+                method in {"execute", "batch_execute", "atomic_batch_execute", "_raw_batch_execute"}
+                and isinstance(recv, ast.Name)
+                and recv.id == "d1_client"
+            ):
+                violations.append(
+                    {
+                        "file": rel,
+                        "line": line,
+                        "kind": "pg_mirror_unscoped_d1_client_write",
+                        "detail": f"Unscoped `d1_client.{method}()` forbidden in ml-controller/pg_mirror/",
+                    }
+                )
+
+        # 3. Class / top-level function scope mixing learning DB reference with SQL DML strings.
+        for scope in tree.body:
+            if not isinstance(scope, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            refs_learning = False
+            calls_transport = False
+            for sub in ast.walk(scope):
+                if isinstance(sub, ast.Constant) and sub.value == "CF_D1_LEARNING_DB_ID":
+                    refs_learning = True
+                elif isinstance(sub, ast.Attribute) and sub.attr == "LEARNING":
+                    refs_learning = True
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    if sub.func.attr in {"_post", "_post_raw", "post"} | _PG_MIRROR_D1_WRITE_METHODS:
+                        calls_transport = True
+            if not (refs_learning and calls_transport):
+                continue
+            for lineno, sval in _ast_non_docstring_strings(scope):
+                if _PG_MIRROR_SQL_DML_RE.search(sval):
+                    violations.append(
+                        {
+                            "file": rel,
+                            "line": lineno or getattr(scope, "lineno", 1),
+                            "kind": "pg_mirror_learning_scope_sql_dml",
+                            "detail": (
+                                f"Scope `{scope.name}` references learning D1 and contains SQL DML "
+                                f"(`{re.sub(r'\\s+', ' ', sval)[:80]}`)"
+                            ),
+                        }
+                    )
+
+    violations.sort(key=lambda v: (v["file"], v["line"], v["kind"]))
+    return violations
 
 
 def _strip_sql_comments(sql: str) -> str:
@@ -1435,8 +1853,10 @@ def check_learning_migration_pg_pairs(
 def check_inventory_ratchet(
     repo_root: Path,
     inventory_path: Path | None = None,
+    *,
+    include_closures: bool = True,
 ) -> dict[str, Any]:
-    """Compare live scan against committed `learning_writer_inventory.json` (fail-closed)."""
+    """Compare live scan (including process closures) against committed `learning_writer_inventory.json`."""
     ipath = inventory_path or (repo_root / "scripts/cloudsql/learning_writer_inventory.json")
     if not ipath.is_file():
         return {"ok": False, "errors": [f"Missing learning writer inventory: {ipath}"]}
@@ -1448,7 +1868,7 @@ def check_inventory_ratchet(
             "errors": [f"Inventory schema_version mismatch: {committed.get('schema_version')}"],
         }
 
-    live = scan_learning_writers(repo_root, include_closures=False)
+    live = scan_learning_writers(repo_root, include_closures=include_closures)
     errors: list[str] = []
 
     # 1. Static writers multiset ratchet: fail if live has ANY writer not registered (or more occurrences).
@@ -1464,13 +1884,22 @@ def check_inventory_ratchet(
             )
 
     # 2. Dynamic writers multiset ratchet + zero unresolved allowed.
+    # PG-side mirror SQL under `ml-controller/pg_mirror/` is governed by the fail-closed
+    # `scan_pg_mirror_forbidden_learning_d1_writes` ratchet so S1-1/S1-3/S1-4/S1-5 do not need
+    # to edit S1-0's inventory JSON on every PG SQL string.
     for row in live["dynamic_writers"]:
         if row["resolution_category"] == "UNRESOLVED":
             errors.append(
                 f"Unresolved dynamic SQL write: {row['file']}:{row['line']} {row['verb']} {row['expr']}"
             )
-    live_dyn = Counter((r["file"], r["verb"], r["expr"]) for r in live["dynamic_writers"])
-    reg_dyn = Counter((r["file"], r["verb"], r["expr"]) for r in committed.get("dynamic_writers", []))
+    live_dyn_checked = [
+        r for r in live["dynamic_writers"] if r["resolution_category"] != "pg_mirror_pg_side_sql"
+    ]
+    reg_dyn_checked = [
+        r for r in committed.get("dynamic_writers", []) if r.get("resolution_category") != "pg_mirror_pg_side_sql"
+    ]
+    live_dyn = Counter((r["file"], r["verb"], r["expr"]) for r in live_dyn_checked)
+    reg_dyn = Counter((r["file"], r["verb"], r["expr"]) for r in reg_dyn_checked)
     for key, live_cnt in sorted(live_dyn.items()):
         reg_cnt = reg_dyn.get(key, 0)
         if live_cnt > reg_cnt:
@@ -1479,6 +1908,46 @@ def check_inventory_ratchet(
                 f"(live={live_cnt}, registered={reg_cnt})"
             )
 
+    # 3. Live `process_table_lists` ratchet (CR F2): recomputed closures must match committed JSON.
+    if include_closures:
+        live_ptl = live.get("process_table_lists") or {}
+        reg_ptl = committed.get("process_table_lists") or {}
+        if not reg_ptl:
+            errors.append("Committed inventory missing `process_table_lists`")
+        else:
+            for proc_name, live_rec in sorted(live_ptl.items()):
+                reg_rec = reg_ptl.get(proc_name)
+                if not isinstance(reg_rec, dict):
+                    errors.append(f"process_table_lists missing process `{proc_name}` in committed inventory")
+                    continue
+                if bool(live_rec.get("runtime_learning_writes_possible")) != bool(
+                    reg_rec.get("runtime_learning_writes_possible")
+                ):
+                    errors.append(
+                        f"process_table_lists[{proc_name}].runtime_learning_writes_possible drift: "
+                        f"live={live_rec.get('runtime_learning_writes_possible')} "
+                        f"committed={reg_rec.get('runtime_learning_writes_possible')}"
+                    )
+                live_tbls = set(live_rec.get("tables") or [])
+                reg_tbls = set(reg_rec.get("tables") or [])
+                if live_tbls != reg_tbls:
+                    added = sorted(live_tbls - reg_tbls)
+                    removed = sorted(reg_tbls - live_tbls)
+                    errors.append(
+                        f"process_table_lists[{proc_name}].tables drift: added={added} removed={removed}"
+                    )
+                if "node_child_tables" in live_rec or "node_child_tables" in reg_rec:
+                    live_child = set(live_rec.get("node_child_tables") or [])
+                    reg_child = set(reg_rec.get("node_child_tables") or [])
+                    if live_child != reg_child:
+                        errors.append(
+                            f"process_table_lists[{proc_name}].node_child_tables drift: "
+                            f"added={sorted(live_child - reg_child)} removed={sorted(reg_child - live_child)}"
+                        )
+            extra_committed = sorted(set(reg_ptl.keys()) - set(live_ptl.keys()))
+            if extra_committed:
+                errors.append(f"process_table_lists has stale unknown process(es): {extra_committed}")
+
     return {
         "ok": len(errors) == 0,
         "errors": errors,
@@ -1486,6 +1955,118 @@ def check_inventory_ratchet(
         "registered_static_count": len(committed.get("static_writers", [])),
         "live_dynamic_count": len(live["dynamic_writers"]),
         "registered_dynamic_count": len(committed.get("dynamic_writers", [])),
+        "live_pg_mirror_pg_side_sql_count": sum(
+            1 for r in live["dynamic_writers"] if r["resolution_category"] == "pg_mirror_pg_side_sql"
+        ),
+        "live_inventory": live,
+    }
+
+
+def check_verification_evidence_ratchet(
+    repo_root: Path,
+    evidence_path: Path | None = None,
+    *,
+    live_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recompute all 7 verification items live and enforce both invariants & committed JSON parity (CR F2)."""
+    epath = evidence_path or (repo_root / "scripts/cloudsql/s1_0_verification_evidence.json")
+    if not epath.is_file():
+        return {"ok": False, "errors": [f"Missing verification evidence JSON: {epath}"]}
+
+    committed = json.loads(epath.read_text(encoding="utf-8"))
+    if committed.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+        return {
+            "ok": False,
+            "errors": [f"Evidence schema_version mismatch: {committed.get('schema_version')}"],
+        }
+
+    live = build_verification_evidence(repo_root, inventory=live_inventory)
+    lv = live["verifications"]
+    cv = committed.get("verifications") or {}
+    errors: list[str] = []
+
+    # 1. Hard safety invariants (fail even if someone tampered with committed JSON to match a broken live state).
+    if lv["modal_runtime_learning_writes"]["writes_learning_at_runtime"]:
+        errors.append("Live invariant failed: modal_runtime_learning_writes.writes_learning_at_runtime is True")
+    if lv["native_paper_host_learning_writes"]["writes_learning_d1"]:
+        errors.append("Live invariant failed: native_paper_host_learning_writes.writes_learning_d1 is True")
+    if not lv["atomic_population_read_only"]["is_read_only_on_learning"]:
+        errors.append("Live invariant failed: atomic_population_read_only.is_read_only_on_learning is False")
+    if lv["atomic_population_read_only"]["binds_learning_db"]:
+        errors.append("Live invariant failed: atomic_population_read_only.binds_learning_db is True")
+    if not lv["runtime_ddl_in_pg_ddl"]["all_present_in_pg_ddl"]:
+        errors.append("Live invariant failed: runtime_ddl_in_pg_ddl.all_present_in_pg_ddl is False")
+    if not lv["node_runner_ops_d1_env"]["has_ops_d1_env_in_deploy_and_node"]:
+        errors.append("Live invariant failed: node_runner_ops_d1_env.has_ops_d1_env_in_deploy_and_node is False")
+    if lv["multi_row_idless_inserts_s10_5"]["rowid_alias_multi_row_idless_sites"]:
+        errors.append("Live invariant failed: multi_row_idless_inserts_s10_5 found rowid_alias multi-row id-less INSERTs")
+
+    # 2. Parity between live recomputed fields and committed `s1_0_verification_evidence.json`.
+    def _cmp(section: str, field: str) -> None:
+        l_val = lv.get(section, {}).get(field)
+        c_val = cv.get(section, {}).get(field)
+        if l_val != c_val:
+            errors.append(f"Evidence drift at {section}.{field}: live={l_val!r} committed={c_val!r}")
+
+    for field in (
+        "writes_learning_at_runtime",
+        "writes_learning_at_runtime_confidence",
+        "ml_service_direct_sql_dml_hits",
+        "services_imports_with_d1_write",
+        "opaque_services_module_refs",
+        "controller_finlab_d1_proxy_allows_learning",
+        "mounted_scope_reachable_writer_files",
+    ):
+        _cmp("modal_runtime_learning_writes", field)
+
+    # Compare per-module modal audit summary (file + reachable symbol names & write flags).
+    def _modal_audit_sig(block: dict[str, Any]) -> list[tuple[str, list[tuple[str, bool]]]]:
+        return [
+            (
+                item["file"],
+                [(s["symbol"], bool(s["has_d1_or_sql_write"])) for s in item.get("reachable_symbols", [])],
+            )
+            for item in block.get("mounted_scope_writer_modules_audit", [])
+        ]
+
+    if _modal_audit_sig(lv["modal_runtime_learning_writes"]) != _modal_audit_sig(
+        cv.get("modal_runtime_learning_writes", {})
+    ):
+        errors.append("Evidence drift at modal_runtime_learning_writes.mounted_scope_writer_modules_audit")
+
+    _cmp("native_paper_host_learning_writes", "writes_learning_d1")
+    for field in ("is_read_only_on_learning", "binds_learning_db", "escalation_to_sa_required"):
+        _cmp("atomic_population_read_only", field)
+    for field in ("all_present_in_pg_ddl", "missing_from_pg"):
+        _cmp("runtime_ddl_in_pg_ddl", field)
+
+    live_ddl_set = {
+        (o["file"], o["ddl_kind"], o["object_name"])
+        for o in lv["runtime_ddl_in_pg_ddl"].get("objects", [])
+    }
+    comm_ddl_set = {
+        (o["file"], o["ddl_kind"], o["object_name"])
+        for o in cv.get("runtime_ddl_in_pg_ddl", {}).get("objects", [])
+    }
+    if live_ddl_set != comm_ddl_set:
+        errors.append(
+            f"Evidence drift at runtime_ddl_in_pg_ddl.objects: "
+            f"added={sorted(live_ddl_set - comm_ddl_set)} removed={sorted(comm_ddl_set - live_ddl_set)}"
+        )
+
+    _cmp("node_runner_ops_d1_env", "has_ops_d1_env_in_deploy_and_node")
+    _cmp("controller_kv_write_client", "has_existing_kv_write_client")
+    for field in (
+        "rowid_alias_tables",
+        "rowid_alias_multi_row_idless_sites",
+        "non_rowid_alias_multi_row_tables",
+    ):
+        _cmp("multi_row_idless_inserts_s10_5", field)
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "live_evidence": live,
     }
 
 
@@ -1601,76 +2182,535 @@ def verify_runtime_ddl_in_pg_ddl(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def _verify_modal_runtime(repo_root: Path) -> dict[str, Any]:
-    """Verify via AST whether ml-service calls any learning-writing function in ml-controller/services."""
+_MODAL_D1_OR_SQL_WRITE_RE = re.compile(
+    r"\b(?:d1_client|d1_domain_client|DomainD1Client|client_for_domain"
+    r"|INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?\s+\S+\s+SET"
+    r"|DELETE\s+FROM|REPLACE\s+INTO)\b",
+    re.IGNORECASE,
+)
+
+
+def _resolve_modal_py_module(repo_root: Path, mod: str, current_file: Path, level: int = 0) -> Path | None:
+    """Resolve a Python import within Modal's mounted sys.path roots."""
+    if level > 0:
+        base_dir = current_file.parent
+        for _ in range(level - 1):
+            base_dir = base_dir.parent
+        parts = [p for p in mod.split(".") if p] if mod else []
+        cand_py = base_dir.joinpath(*parts).with_suffix(".py") if parts else None
+        if cand_py and cand_py.is_file():
+            return cand_py
+        cand_pkg = base_dir.joinpath(*parts, "__init__.py")
+        if cand_pkg.is_file():
+            return cand_pkg
+        return None
+
+    parts = [p for p in mod.split(".") if p]
+    if not parts:
+        return None
+    # Modal mounts: ml-service/app -> /root/app, ml-controller/services -> /root/services,
+    # tools -> /root/tools, ml-controller/strategy_mining_job_main.py -> /root/strategy_mining_job_main.py
+    roots = (
+        repo_root / "ml-service",
+        repo_root / "ml-controller",
+        repo_root,
+    )
+    for root_base in roots:
+        cand_py = root_base.joinpath(*parts).with_suffix(".py")
+        if cand_py.is_file():
+            return cand_py
+        cand_pkg = root_base.joinpath(*parts, "__init__.py")
+        if cand_pkg.is_file():
+            return cand_pkg
+    return None
+
+
+def _parse_py_module_ast(path: Path) -> tuple[ast.Module | None, list[str]]:
+    src = path.read_text(encoding="utf-8-sig", errors="replace")
+    lines = src.splitlines()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(src, filename=str(path))
+    except SyntaxError:
+        return None, lines
+    return tree, lines
+
+
+def _collect_module_attr_uses(tree: ast.AST, alias_name: str) -> tuple[set[str], list[int]]:
+    """Collect `<alias_name>.<attr>` attribute accesses and flag opaque uses (e.g. `getattr(alias, ...)`)."""
+    attrs: set[str] = set()
+    opaque_lines: list[int] = []
+
+    parent_map: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == alias_name and isinstance(node.ctx, ast.Load):
+            parent = parent_map.get(id(node))
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                attrs.add(parent.attr)
+            else:
+                opaque_lines.append(getattr(node, "lineno", 1))
+    return attrs, sorted(set(opaque_lines))
+
+
+def _verify_modal_runtime(
+    repo_root: Path,
+    writer_files: set[str] | None = None,
+) -> dict[str, Any]:
+    """Verify via mounted-scope import closure & function-level AST call graph whether Modal writes learning D1.
+
+    Addresses CR F1:
+      - Handles BOTH `from services.X import Y` AND module-style `from services import X [as alias]`
+        / `import services.X [as alias]` (never skipping `node.module == "services"`).
+      - Computes the full mounted-scope file import closure across Modal mounts (`ml-service/`,
+        `ml-controller/services/`, `tools/`, `ml-controller/strategy_mining_job_main.py`).
+      - Traces a transitive function-level AST call graph from every `ml-service/` -> `services/`
+        entrypoint and audits EVERY reachable learning writer module with exact `path:line` evidence.
+      - Explicitly marks runtime conclusion as `inferred_static_only` (`【推論】`) and enumerates
+        residual risks (`ml-service/app/d1_client.py` lacks a SELECT guard, `/root/services` mounts
+        writer modules on `sys.path`, dynamic dispatch cannot be excluded by static AST alone).
+    """
+    if writer_files is None:
+        inv_tmp = scan_learning_writers(repo_root, include_closures=False)
+        writer_files = {
+            r["file"] for r in inv_tmp["static_writers"] if r["writes_learning_db"]
+        } | {
+            r["file"] for r in inv_tmp["dynamic_writers"] if r["writes_learning_db"]
+        }
+
     ml_service_dir = repo_root / "ml-service"
     ml_service_files = sorted(
         p for p in ml_service_dir.rglob("*.py")
         if not SKIP_PATH_RE.search(p.relative_to(repo_root).as_posix())
     )
     direct_dml: list[str] = []
+
+    # Cache parsed ASTs and source lines per file.
+    ast_cache: dict[str, tuple[ast.Module | None, list[str]]] = {}
+
+    def _get_ast(rel_path: str) -> tuple[ast.Module | None, list[str]]:
+        if rel_path not in ast_cache:
+            full = repo_root / rel_path
+            if full.is_file():
+                ast_cache[rel_path] = _parse_py_module_ast(full)
+            else:
+                ast_cache[rel_path] = (None, [])
+        return ast_cache[rel_path]
+
+    # 1. Full mounted-scope file-level BFS import closure starting from all `ml-service/**/*.py`.
+    file_chains: dict[str, list[str]] = {}
+    queue: deque[tuple[Path, list[str]]] = deque()
+    for p in ml_service_files:
+        rel = p.relative_to(repo_root).as_posix()
+        file_chains[rel] = [rel]
+        queue.append((p, [rel]))
+        txt = p.read_text(encoding="utf-8-sig", errors="replace")
+        for i, line in enumerate(txt.splitlines(), 1):
+            if re.search(
+                r"\b(INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b",
+                line,
+                re.I,
+            ):
+                direct_dml.append(f"{rel}:{i}")
+
+    while queue:
+        cur_path, chain = queue.popleft()
+        cur_rel = cur_path.relative_to(repo_root).as_posix()
+        tree, _ = _get_ast(cur_rel)
+        if tree is None:
+            continue
+        targets: list[Path] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    resolved = _resolve_modal_py_module(repo_root, alias.name, cur_path, level=0)
+                    if resolved:
+                        targets.append(resolved)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod:
+                    resolved = _resolve_modal_py_module(repo_root, mod, cur_path, level=node.level)
+                    if resolved:
+                        targets.append(resolved)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_mod = f"{mod}.{alias.name}" if mod else alias.name
+                    resolved_sub = _resolve_modal_py_module(repo_root, sub_mod, cur_path, level=node.level)
+                    if resolved_sub:
+                        targets.append(resolved_sub)
+            elif isinstance(node, ast.Call):
+                # Also follow static `importlib.import_module("strategy_mining_job_main")`!
+                fn = node.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    resolved_dyn = _resolve_modal_py_module(repo_root, node.args[0].value, cur_path, level=0)
+                    if resolved_dyn:
+                        targets.append(resolved_dyn)
+        for tgt in targets:
+            tgt_rel = tgt.relative_to(repo_root).as_posix()
+            if tgt_rel not in file_chains and not SKIP_PATH_RE.search(tgt_rel):
+                new_chain = chain + [tgt_rel]
+                file_chains[tgt_rel] = new_chain
+                queue.append((tgt, new_chain))
+
+    mounted_scope_reachable_writer_files = sorted(f for f in file_chains if f in writer_files)
+
+    # 2. Extract ALL `ml-service/` -> `ml-controller/services/` entrypoints (both `from services.X import Y`
+    #    AND `from services import X [as alias]` / `import services.X [as alias]`).
     imported_services: list[dict[str, Any]] = []
+    opaque_module_refs: list[dict[str, Any]] = []
+    seed_symbols: list[tuple[str, str, list[str]]] = []  # (target_rel, symbol_name, call_chain)
 
     for p in ml_service_files:
         rel = p.relative_to(repo_root).as_posix()
-        txt = p.read_text(encoding="utf-8-sig", errors="replace")
-        for i, line in enumerate(txt.splitlines(), 1):
-            if re.search(r"\b(INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b", line, re.I):
-                direct_dml.append(f"{rel}:{i}")
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(txt, filename=str(p))
-        except SyntaxError:
+        tree, _ = _get_ast(rel)
+        if tree is None:
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module and (
                 node.module == "services" or node.module.startswith("services.")
             ):
-                for alias in node.names:
-                    sub = alias.name if node.module == "services" else node.module.split(".")[1]
+                if node.module == "services":
+                    for alias in node.names:
+                        sub = alias.name
+                        local_name = alias.asname or alias.name
+                        target_rel = f"ml-controller/services/{sub}.py"
+                        if not (repo_root / target_rel).is_file():
+                            continue
+                        attrs, opaque_lines = _collect_module_attr_uses(tree, local_name)
+                        for oline in opaque_lines:
+                            opaque_module_refs.append(
+                                {
+                                    "caller": f"{rel}:{oline}",
+                                    "module": f"services.{sub}",
+                                    "alias": local_name,
+                                    "target_file": target_rel,
+                                }
+                            )
+                        for attr in sorted(attrs):
+                            caller_ref = f"{rel}:{node.lineno} ({local_name}.{attr})"
+                            seed_symbols.append((target_rel, attr, [caller_ref]))
+                            imported_services.append(
+                                {
+                                    "caller": f"{rel}:{node.lineno}",
+                                    "import_style": "from_services_module",
+                                    "module": f"services.{sub}",
+                                    "symbol": attr,
+                                    "target_file": target_rel,
+                                }
+                            )
+                else:
+                    sub = node.module.split(".")[1]
                     target_rel = f"ml-controller/services/{sub}.py"
-                    target_path = repo_root / target_rel
-                    sym_d1_write = False
-                    if target_path.is_file() and node.module != "services":
-                        tsrc = target_path.read_text(encoding="utf-8-sig", errors="replace")
-                        ttree = ast.parse(tsrc, filename=str(target_path))
-                        tlines = tsrc.splitlines()
-                        for tnode in ttree.body:
-                            if isinstance(tnode, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and tnode.name == alias.name:
-                                seg = "\n".join(tlines[tnode.lineno - 1:tnode.end_lineno])
-                                if re.search(
-                                    r"\b(d1_client|d1_domain_client|DomainD1Client|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|REPLACE\s+INTO)\b",
-                                    seg,
-                                    re.I,
-                                ):
-                                    sym_d1_write = True
-                    imported_services.append(
-                        {
-                            "caller": f"{rel}:{node.lineno}",
-                            "module": node.module,
-                            "symbol": alias.name,
-                            "target_file": target_rel,
-                            "symbol_writes_d1": sym_d1_write,
-                        }
-                    )
+                    if not (repo_root / target_rel).is_file():
+                        continue
+                    for alias in node.names:
+                        if alias.name == "*":
+                            opaque_module_refs.append(
+                                {
+                                    "caller": f"{rel}:{node.lineno}",
+                                    "module": node.module,
+                                    "alias": "*",
+                                    "target_file": target_rel,
+                                }
+                            )
+                            continue
+                        caller_ref = f"{rel}:{node.lineno}"
+                        seed_symbols.append((target_rel, alias.name, [caller_ref]))
+                        imported_services.append(
+                            {
+                                "caller": caller_ref,
+                                "import_style": "from_services_symbol",
+                                "module": node.module,
+                                "symbol": alias.name,
+                                "target_file": target_rel,
+                            }
+                        )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if not alias.name.startswith("services."):
+                        continue
+                    sub = alias.name.split(".")[1]
+                    target_rel = f"ml-controller/services/{sub}.py"
+                    if not (repo_root / target_rel).is_file():
+                        continue
+                    local_name = alias.asname or alias.name
+                    if "." not in local_name:
+                        attrs, opaque_lines = _collect_module_attr_uses(tree, local_name)
+                        for oline in opaque_lines:
+                            opaque_module_refs.append(
+                                {
+                                    "caller": f"{rel}:{oline}",
+                                    "module": alias.name,
+                                    "alias": local_name,
+                                    "target_file": target_rel,
+                                }
+                            )
+                        for attr in sorted(attrs):
+                            caller_ref = f"{rel}:{node.lineno} ({local_name}.{attr})"
+                            seed_symbols.append((target_rel, attr, [caller_ref]))
+                            imported_services.append(
+                                {
+                                    "caller": f"{rel}:{node.lineno}",
+                                    "import_style": "import_services_module",
+                                    "module": alias.name,
+                                    "symbol": attr,
+                                    "target_file": target_rel,
+                                }
+                            )
+
+    # 3. Transitive function-level AST call-graph closure across `ml-controller/services/`.
+    def _index_module_defs_and_imports(
+        rel_path: str,
+    ) -> tuple[
+        dict[str, ast.AST],
+        dict[str, tuple[str, str]],
+        dict[str, str],
+    ]:
+        tree, _ = _get_ast(rel_path)
+        defs: dict[str, ast.AST] = {}
+        sym_imports: dict[str, tuple[str, str]] = {}  # local_name -> (target_rel, orig_sym)
+        mod_imports: dict[str, str] = {}  # local_mod_alias -> target_rel
+        if tree is None:
+            return defs, sym_imports, mod_imports
+        cur_path = repo_root / rel_path
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs[node.name] = node
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "services":
+                    for a in node.names:
+                        cand = _resolve_modal_py_module(repo_root, f"services.{a.name}", cur_path, level=0)
+                        if cand:
+                            mod_imports[a.asname or a.name] = cand.relative_to(repo_root).as_posix()
+                elif mod or node.level > 0:
+                    resolved_mod = _resolve_modal_py_module(repo_root, mod, cur_path, level=node.level)
+                    for a in node.names:
+                        if a.name == "*":
+                            continue
+                        sub_mod = f"{mod}.{a.name}" if mod else a.name
+                        resolved_sub = _resolve_modal_py_module(repo_root, sub_mod, cur_path, level=node.level)
+                        if resolved_sub:
+                            mod_imports[a.asname or a.name] = resolved_sub.relative_to(repo_root).as_posix()
+                        elif resolved_mod:
+                            sym_imports[a.asname or a.name] = (
+                                resolved_mod.relative_to(repo_root).as_posix(),
+                                a.name,
+                            )
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    resolved = _resolve_modal_py_module(repo_root, a.name, cur_path, level=0)
+                    if resolved:
+                        mod_imports[a.asname or a.name.split(".")[0]] = resolved.relative_to(repo_root).as_posix()
+        return defs, sym_imports, mod_imports
+
+    mod_index_cache: dict[str, tuple[dict[str, ast.AST], dict[str, tuple[str, str]], dict[str, str]]] = {}
+
+    def _get_mod_index(rel_path: str):
+        if rel_path not in mod_index_cache:
+            mod_index_cache[rel_path] = _index_module_defs_and_imports(rel_path)
+        return mod_index_cache[rel_path]
+
+    reachable_sym_info: dict[tuple[str, str], dict[str, Any]] = {}
+    sym_queue: deque[tuple[str, str, list[str]]] = deque()
+    for target_rel, sym_name, chain in seed_symbols:
+        key = (target_rel, sym_name)
+        if key not in reachable_sym_info:
+            sym_queue.append((target_rel, sym_name, chain))
+
+    while sym_queue:
+        rel_path, sym_name, chain = sym_queue.popleft()
+        key = (rel_path, sym_name)
+        if key in reachable_sym_info:
+            continue
+        defs, sym_imports, mod_imports = _get_mod_index(rel_path)
+        node = defs.get(sym_name)
+        if node is None:
+            # Could be a re-exported symbol from another module!
+            if sym_name in sym_imports:
+                next_rel, next_sym = sym_imports[sym_name]
+                if (next_rel, next_sym) not in reachable_sym_info:
+                    sym_queue.append((next_rel, next_sym, chain + [f"{rel_path}::{sym_name}"]))
+            reachable_sym_info[key] = {
+                "file": rel_path,
+                "symbol": sym_name,
+                "lines": None,
+                "kind": "constant_or_reexport",
+                "has_d1_or_sql_write": False,
+                "call_chain": chain,
+            }
+            continue
+
+        _, lines = _get_ast(rel_path)
+        start_ln = getattr(node, "lineno", 1)
+        end_ln = getattr(node, "end_lineno", start_ln)
+        seg = "\n".join(lines[start_ln - 1:end_ln])
+        has_write = bool(_MODAL_D1_OR_SQL_WRITE_RE.search(seg))
+
+        reachable_sym_info[key] = {
+            "file": rel_path,
+            "symbol": sym_name,
+            "lines": f"{start_ln}-{end_ln}",
+            "kind": type(node).__name__,
+            "has_d1_or_sql_write": has_write,
+            "call_chain": chain,
+        }
+
+        # Follow outgoing calls & attribute references inside this function/class body.
+        next_chain = chain + [f"{rel_path}:{start_ln} ({sym_name})"]
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name):
+                    callee = sub.func.id
+                    if callee in defs and (rel_path, callee) not in reachable_sym_info:
+                        sym_queue.append((rel_path, callee, next_chain))
+                    elif callee in sym_imports:
+                        t_rel, t_sym = sym_imports[callee]
+                        if (t_rel, t_sym) not in reachable_sym_info:
+                            sym_queue.append((t_rel, t_sym, next_chain))
+                elif isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                    mod_alias = sub.func.value.id
+                    attr_name = sub.func.attr
+                    if mod_alias in mod_imports:
+                        t_rel = mod_imports[mod_alias]
+                        if (t_rel, attr_name) not in reachable_sym_info:
+                            sym_queue.append((t_rel, attr_name, next_chain))
+            elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                # Also follow first-class function references (e.g. callbacks passed to helpers).
+                ref = sub.id
+                if ref != sym_name and ref in defs and (rel_path, ref) not in reachable_sym_info:
+                    sym_queue.append((rel_path, ref, next_chain))
+                elif ref in sym_imports:
+                    t_rel, t_sym = sym_imports[ref]
+                    if (t_rel, t_sym) not in reachable_sym_info:
+                        sym_queue.append((t_rel, t_sym, next_chain))
+
+    # Attach transitive write flag back to each direct `imported_services` entry.
+    reachable_write_symbols = sorted(
+        (info for info in reachable_sym_info.values() if info["has_d1_or_sql_write"]),
+        key=lambda x: (x["file"], x["symbol"]),
+    )
+    # Build per-module audit for ALL mounted-scope reachable learning writer modules.
+    writer_modules_audit: list[dict[str, Any]] = []
+    for wf in mounted_scope_reachable_writer_files:
+        syms = sorted(
+            (
+                {
+                    "symbol": info["symbol"],
+                    "lines": info["lines"],
+                    "kind": info["kind"],
+                    "has_d1_or_sql_write": info["has_d1_or_sql_write"],
+                    "call_chain": info["call_chain"],
+                }
+                for (f, _s), info in reachable_sym_info.items()
+                if f == wf
+            ),
+            key=lambda x: x["symbol"],
+        )
+        chain = file_chains[wf]
+        if not syms:
+            reason = (
+                f"0 reachable functions from ml-service entrypoints (imported only via uncalled sibling "
+                f"function/module in import chain {' -> '.join(chain)})"
+            )
+        elif all(not s["has_d1_or_sql_write"] for s in syms):
+            names = ", ".join(f"{s['symbol']} (L{s['lines']})" for s in syms)
+            reason = (
+                f"Only pure non-D1 helper symbol(s) reachable from ml-service: {names}; "
+                f"0 D1/SQL write statements in call-graph closure"
+            )
+        else:
+            bad = [s["symbol"] for s in syms if s["has_d1_or_sql_write"]]
+            reason = f"ALERT: reachable symbol(s) reference D1/SQL writes: {bad}"
+        writer_modules_audit.append(
+            {
+                "file": wf,
+                "import_chain": chain,
+                "reachable_symbols": syms,
+                "guarded_or_unreached_reason": reason,
+            }
+        )
+
+    # Audit `ml-controller/strategy_mining_job_main.py` (mounted by `ml-service/modal_strategy_mining_app.py:53,137`).
+    sm_path = repo_root / "ml-controller/strategy_mining_job_main.py"
+    sm_src = sm_path.read_text(encoding="utf-8-sig", errors="replace") if sm_path.is_file() else ""
+    sm_uses_learning_domain = bool(
+        re.search(r"D1DataDomain\.LEARNING|CF_D1_LEARNING_DB_ID", sm_src)
+    )
+    sm_uses_research_only = "D1DataDomain.RESEARCH" in sm_src and not sm_uses_learning_domain
 
     # Confirm D1 proxy in ml-controller/routers/finlab.py excludes `learning` domain.
-    finlab_src = (repo_root / "ml-controller/routers/finlab.py").read_text(encoding="utf-8-sig")
+    finlab_path = repo_root / "ml-controller/routers/finlab.py"
+    finlab_src = finlab_path.read_text(encoding="utf-8-sig") if finlab_path.is_file() else ""
     wl_match = re.search(r"D1_PROXY_DOMAIN_TABLE_WHITELIST\b[\s\S]*?D1_PROXY_ALLOWED_DOMAINS", finlab_src)
     finlab_allows_learning = bool(wl_match and '"learning"' in wl_match.group(0))
 
-    writes_found = bool(direct_dml or any(x["symbol_writes_d1"] for x in imported_services) or finlab_allows_learning)
+    writes_found = bool(
+        direct_dml
+        or reachable_write_symbols
+        or opaque_module_refs
+        or sm_uses_learning_domain
+        or finlab_allows_learning
+    )
     return {
         "writes_learning_at_runtime": writes_found,
+        "writes_learning_at_runtime_confidence": "inferred_static_only",
+        "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
         "ml_service_direct_sql_dml_hits": direct_dml,
+        "mounted_scope_closure_files_count": len(file_chains),
+        "mounted_scope_reachable_writer_files_count": len(mounted_scope_reachable_writer_files),
+        "mounted_scope_reachable_writer_files": mounted_scope_reachable_writer_files,
         "services_imports_checked_count": len(imported_services),
-        "services_imports_with_d1_write": [x for x in imported_services if x["symbol_writes_d1"]],
+        "call_graph_reachable_symbols_count": len(reachable_sym_info),
+        "services_imports_with_d1_write": reachable_write_symbols,
+        "opaque_services_module_refs": opaque_module_refs,
+        "mounted_scope_writer_modules_audit": writer_modules_audit,
+        "modal_strategy_mining_job_audit": {
+            "entrypoint": "ml-service/modal_strategy_mining_app.py:53,113,137 -> ml-controller/strategy_mining_job_main.py:25,63-78",
+            "uses_learning_domain": sm_uses_learning_domain,
+            "uses_research_domain_only": sm_uses_research_only,
+            "sets_worker_only_gateway_env": "STRATEGY_MINING_D1_WORKER_ONLY" in (
+                (repo_root / "ml-service/modal_strategy_mining_app.py").read_text(encoding="utf-8-sig")
+                if (repo_root / "ml-service/modal_strategy_mining_app.py").is_file()
+                else ""
+            ),
+        },
         "controller_finlab_d1_proxy_allows_learning": finlab_allows_learning,
+        "residual_risks": [
+            (
+                "ml-service/app/d1_client.py:26-32,53-98 holds CF_API_TOKEN/CF_ACCOUNT_ID/CF_D1_LEARNING_DB_ID "
+                "and POSTs arbitrary SQL to `/d1/database/{db_id}/query` with NO runtime SELECT-only guard; "
+                "a future bug calling query()/query_domain() with DML would not be blocked by d1_client.py itself."
+            ),
+            (
+                "ml-service/modal_app.py:148-156 and ml-service/modal_strategy_mining_app.py:50 mount the entire "
+                "`ml-controller/services/` directory at `/root/services`, placing learning writer modules on `sys.path`."
+            ),
+            (
+                "Static AST import/call-graph closure cannot formally exclude future dynamic dispatch "
+                "(`importlib.import_module` with runtime variables, `getattr`, or monkeypatching); "
+                "this conclusion is `【推論】` (`inferred_static_only`) and relies on CI re-running S1-0 ratchets."
+            ),
+        ],
         "evidence": [
-            "ml-service/modal_app.py:150 (add_local_dir mounts ml-controller/services; static AST check confirms 0 imported symbols invoke D1 writes)",
+            "ml-service/modal_app.py:148-156 (add_local_dir mounts ml-controller/services at /root/services; mounted-scope closure audited across all reachable writer modules)",
+            "ml-service/modal_strategy_mining_app.py:50,53,113,137 (mounts strategy_mining_job_main.py with STRATEGY_MINING_D1_WORKER_ONLY=1; targets D1DataDomain.RESEARCH only)",
+            "ml-controller/strategy_mining_job_main.py:25,63-78 (uses client_for_domain(D1DataDomain.RESEARCH) only; zero LEARNING domain references)",
             "ml-service/app/paired_nav_atomic_inference.py:14 -> ml-controller/services/paired_nav_journal.py:76-84 (imports only pure sha256 helper `digest`, never D1 writers)",
-            "ml-service/app/d1_client.py:53-124 (read-only query_database/query/query_domain/query_one)",
+            "ml-service/app/serving_resolver.py:690 -> ml-controller/services/active8_nav_inference.py:101,142 -> paired_nav_journal.py:99-103 (_timestamp) & paired_nav_review_store.py:53-55 (_key) (pure helpers only, 0 D1 writes)",
+            "ml-service/app/d1_client.py:26-32,53-124 (read-only query callers today, but lacks runtime SELECT-only guard -> recorded in residual_risks)",
             "ml-service/app/serving_resolver.py:1131-1144,1196,1206 (sole learning D1 caller in ml-service; SELECT-only)",
             "ml-controller/routers/finlab.py:32-103 (D1_PROXY_DOMAIN_TABLE_WHITELIST allows only core/market/ops; learning is excluded)",
         ],
@@ -1681,7 +2721,12 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
     """Assemble S1-0 verification evidence JSON with exact path:line citations."""
     inv = inventory or scan_learning_writers(repo_root, include_closures=True)
     runtime_ddl = verify_runtime_ddl_in_pg_ddl(repo_root)
-    modal_ver = _verify_modal_runtime(repo_root)
+    writer_files = {
+        r["file"] for r in inv["static_writers"] if r["writes_learning_db"]
+    } | {
+        r["file"] for r in inv["dynamic_writers"] if r["writes_learning_db"]
+    }
+    modal_ver = _verify_modal_runtime(repo_root, writer_files=writer_files)
 
     # Atomic population verification (live code assertions).
     atomic_src = (repo_root / "worker/src/node-runner/atomicPopulationJobMain.ts").read_text(encoding="utf-8")
@@ -1822,13 +2867,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check or not args.write:
         all_errors: list[str] = []
-        inv_res = check_inventory_ratchet(repo_root, inventory_path)
+        inv_res = check_inventory_ratchet(repo_root, inventory_path, include_closures=True)
         all_errors.extend(inv_res.get("errors", []))
+
+        ev_res = check_verification_evidence_ratchet(
+            repo_root,
+            evidence_path,
+            live_inventory=inv_res.get("live_inventory"),
+        )
+        all_errors.extend(ev_res.get("errors", []))
 
         exec_dump = scan_forbidden_learning_d1_methods(repo_root)
         for v in exec_dump:
             all_errors.append(
                 f"Forbidden learning D1 method `.{v['method']}(`: {v['file']}:{v['line']} ({v['kind']})"
+            )
+
+        pg_mirror_d1 = scan_pg_mirror_forbidden_learning_d1_writes(repo_root)
+        for v in pg_mirror_d1:
+            all_errors.append(
+                f"Forbidden learning D1 write in ml-controller/pg_mirror/: {v['file']}:{v['line']} ({v['kind']}: {v['detail']})"
             )
 
         mig_res = check_learning_migration_pg_pairs(repo_root, manifest_path)
@@ -1847,8 +2905,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(
             f"OK: S1-0 ratchets passed (static={inv_res['live_static_count']}, "
-            f"dynamic={inv_res['live_dynamic_count']}, forbidden_exec_dump=0, "
-            f"d1_migrations={mig_res['d1_migration_count']}, runtime_ddl={ddl_res['total_runtime_ddl_statements']})"
+            f"dynamic={inv_res['live_dynamic_count']}, "
+            f"pg_mirror_pg_sql={inv_res.get('live_pg_mirror_pg_side_sql_count', 0)}, "
+            f"forbidden_exec_dump=0, pg_mirror_learning_d1_writes=0, "
+            f"evidence_verified=7/7, d1_migrations={mig_res['d1_migration_count']}, "
+            f"runtime_ddl={ddl_res['total_runtime_ddl_statements']})"
         )
     return 0
 

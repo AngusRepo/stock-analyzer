@@ -14,12 +14,13 @@
  * 2. Spool file path comes from `PG_MIRROR_SPOOL`, enforced mode `0600`, and MUST NOT
  *    reside inside `ATOMIC_CHECKPOINT_DIR`.
  * 3. Hard 256 MiB cap (`NODE_SPOOL_MAX_BYTES`): exceeding stops spooling immediately
- *    and writes an ops D1 `table_dirty` (`error_class='spool_overflow'`) marker.
+ *    and writes an ops D1 `table_dirty` (`error_class='budget'`, reason `spool_overflow`) marker.
  * 4. Node child never holds `PG_MIRROR_HMAC_KEY`, so node NEVER writes `kind='payload'`
- *    to ops outbox — only unsigned markers (`inflight`, `spool_overflow`, `ddl_seen`,
- *    `unmirrored_context`, `spool_unavailable`, `spool_write_error`).
- * 5. Logs emit ONLY counts, table counts, `flush_id`, `source`, `error_class`, and byte
- *    counters — zero SQL text, zero bind parameters, zero credentials (S-F).
+ *    to ops outbox — only unsigned markers using canonical SPEC §3.6 `error_class` values
+ *    (`inflight`, `budget`, `ddl_seen`, `unmirrored_context`).
+ * 5. Spool-disabled markers are deduplicated once per job run to protect REST 429 quota (CR r1 S4).
+ * 6. Logs emit ONLY counts, table counts, `flush_id`, `source`, `error_class`, `reason`,
+ *    and byte counters — zero SQL text, zero bind parameters, zero credentials (S-F).
  */
 
 import * as fs from 'node:fs'
@@ -30,9 +31,9 @@ import {
   createEmptyLearningMirrorMetrics,
   createLearningMirrorD1,
   LearningMirrorRecorder,
-  sanitizePgMirrorTableNames,
   utf8ByteLength,
   writeOpsOutboxRecord,
+  type CanonicalOutboxErrorClass,
   type LearningMirrorFlushPayload,
   type LearningMirrorLogger,
   type LearningMirrorMetrics,
@@ -41,6 +42,7 @@ import {
   type OpsOutboxWriterOptions,
 } from './learningMirrorRecorder'
 import { resolveLearningMirrorRouting, type LearningMirrorEnv } from './learningMirrorRouting'
+import { sanitizePgMirrorTableNames } from './pgMirrorSign'
 
 export const NODE_SPOOL_MAX_BYTES = 256 * 1024 * 1024 // 256 MiB (SPEC §3.3 #3, §10-3)
 
@@ -104,6 +106,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   const maxSpoolBytes = Math.max(1, options.maxSpoolBytes ?? NODE_SPOOL_MAX_BYTES)
   const jobTables = sanitizePgMirrorTableNames(options.jobTables)
   const effectiveJobTables = jobTables.length > 0 ? jobTables : ['__unknown_learning__']
+  const jobTableSet = new Set(effectiveJobTables)
   const logger = options.logger ?? console
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   const now = options.now ?? Date.now
@@ -112,6 +115,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
     opsDb: options.opsDb ?? null,
     kv: options.kv ?? null,
     hmacKey: null, // Node child never holds PG_MIRROR_HMAC_KEY (SPEC §3.6, §10-3).
+    fallbackContextTables: effectiveJobTables,
     now,
     logger,
     metrics,
@@ -121,6 +125,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   let overflowed = false
   let spoolDisabled = false
   let spoolDisableReason: string | null = null
+  let spoolDisabledMarkerWritten = false // CR r1 S4: deduplicate once per job run.
   let inflightFlushId: string | null = null
   const unmirroredMarked = new Set<string>()
 
@@ -144,14 +149,18 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
     }
   }
 
+  function intersectWithJobTables(tables: readonly string[]): string[] {
+    const matched = sanitizePgMirrorTableNames(tables).filter((t) => jobTableSet.has(t))
+    return matched.length > 0 ? matched : effectiveJobTables
+  }
+
   async function writeDirtyMarker(
     prefix: string,
     tables: readonly string[],
-    errorClass: string,
+    errorClass: CanonicalOutboxErrorClass,
     entryCount: number,
   ): Promise<boolean> {
-    const clean = sanitizePgMirrorTableNames(tables)
-    const effective = clean.length > 0 ? clean : effectiveJobTables
+    const effective = intersectWithJobTables(tables)
     const flushId = makeMarkerFlushId(prefix)
     const res = await writeOpsOutboxRecord(
       {
@@ -200,7 +209,8 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
 
       if (spoolDisabled) {
         logger.warn(
-          `[pg_mirror] node_spool_disabled flush_id=${flushId} source=${source} reason=${spoolDisableReason ?? 'unknown'}`,
+          `[pg_mirror] node_spool_disabled flush_id=${flushId} source=${source} ` +
+          `error_class=unmirrored_context reason=${spoolDisableReason ?? 'spool_unavailable'}`,
         )
         return flushId
       }
@@ -213,9 +223,10 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       const headerBytes = utf8ByteLength(headerLine)
       if (bytesWritten + headerBytes > maxSpoolBytes) {
         overflowed = true
-        await writeDirtyMarker(`overflow:${source}`, effectiveJobTables, 'spool_overflow', 0)
+        await writeDirtyMarker(`overflow:${source}`, effectiveJobTables, 'budget', 0)
         logger.warn(
-          `[pg_mirror] node_spool_overflow source=${source} bytes_written=${bytesWritten} max_bytes=${maxSpoolBytes}`,
+          `[pg_mirror] node_spool_overflow source=${source} error_class=budget reason=spool_overflow ` +
+          `bytes_written=${bytesWritten} max_bytes=${maxSpoolBytes}`,
         )
         return flushId
       }
@@ -226,9 +237,15 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       } catch {
         spoolDisabled = true
         spoolDisableReason = 'spool_write_error'
-        await writeDirtyMarker(`spoolerr:${source}`, effectiveJobTables, 'spool_write_error', 0)
+        spoolDisabledMarkerWritten = await writeDirtyMarker(
+          `spoolerr:${source}`,
+          effectiveJobTables,
+          'unmirrored_context',
+          0,
+        )
         logger.error(
-          `[pg_mirror] node_spool_write_failed flush_id=${flushId} source=${source} phase=inflight`,
+          `[pg_mirror] node_spool_write_failed flush_id=${flushId} source=${source} ` +
+          `error_class=unmirrored_context reason=spool_write_error phase=inflight`,
         )
       }
       return flushId
@@ -238,24 +255,33 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       payload: LearningMirrorFlushPayload,
       context: { tables: string[]; useBudgetMarker: boolean },
     ): Promise<LearningMirrorSinkResult> {
-      const touchedTables = sanitizePgMirrorTableNames([...effectiveJobTables, ...context.tables])
+      const touchedTables = intersectWithJobTables([...effectiveJobTables, ...context.tables])
 
       if (overflowed) {
-        // Already capped at 256 MiB and marked table_dirty; stop spooling.
-        return { ok: false, status: 'outbox', errorClass: 'spool_overflow', alreadyPersisted: true }
+        // Already capped at 256 MiB and marked table_dirty (error_class=budget); stop spooling.
+        return { ok: false, status: 'outbox', errorClass: 'budget', alreadyPersisted: true }
       }
 
       if (spoolDisabled) {
+        if (spoolDisabledMarkerWritten) {
+          return { ok: false, status: 'outbox', errorClass: 'unmirrored_context', alreadyPersisted: true }
+        }
         const persisted = await writeDirtyMarker(
           `spoolunavail:${source}`,
           touchedTables,
-          spoolDisableReason ?? 'spool_unavailable',
+          'unmirrored_context',
           payload.entries.length,
+        )
+        spoolDisabledMarkerWritten = persisted
+        logger.warn(
+          `[pg_mirror] node_spool_disabled flush_id=${payload.flush_id} source=${source} ` +
+          `error_class=unmirrored_context reason=${spoolDisableReason ?? 'spool_unavailable'} ` +
+          `table_count=${touchedTables.length}`,
         )
         return {
           ok: false,
           status: 'outbox',
-          errorClass: spoolDisableReason ?? 'spool_unavailable',
+          errorClass: 'unmirrored_context',
           alreadyPersisted: persisted,
         }
       }
@@ -268,18 +294,18 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
         const persisted = await writeDirtyMarker(
           `overflow:${source}`,
           touchedTables,
-          'spool_overflow',
+          'budget',
           payload.entries.length,
         )
         logger.warn(
           `[pg_mirror] node_spool_overflow flush_id=${payload.flush_id} source=${source} ` +
-          `bytes_written=${bytesWritten} next_bytes=${lineBytes} max_bytes=${maxSpoolBytes} ` +
-          `table_count=${touchedTables.length}`,
+          `error_class=budget reason=spool_overflow bytes_written=${bytesWritten} ` +
+          `next_bytes=${lineBytes} max_bytes=${maxSpoolBytes} table_count=${touchedTables.length}`,
         )
         return {
           ok: false,
           status: 'outbox',
-          errorClass: 'spool_overflow',
+          errorClass: 'budget',
           alreadyPersisted: persisted,
         }
       }
@@ -295,17 +321,19 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
         const persisted = await writeDirtyMarker(
           `spoolerr:${source}`,
           touchedTables,
-          'spool_write_error',
+          'unmirrored_context',
           payload.entries.length,
         )
+        spoolDisabledMarkerWritten = persisted
         logger.error(
           `[pg_mirror] node_spool_write_failed flush_id=${payload.flush_id} source=${source} ` +
+          `error_class=unmirrored_context reason=spool_write_error ` +
           `entry_count=${payload.entries.length} table_count=${touchedTables.length}`,
         )
         return {
           ok: false,
           status: 'outbox',
-          errorClass: 'spool_write_error',
+          errorClass: 'unmirrored_context',
           alreadyPersisted: persisted,
         }
       }
@@ -313,7 +341,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
 
     async onDdlSeen(tables): Promise<void> {
       metrics.ddlSeenCount += 1
-      const effective = tables.length > 0 ? tables : ['__ddl_learning__']
+      const effective = intersectWithJobTables(tables)
       await writeDirtyMarker(`ddl:${source}`, effective, 'ddl_seen', 1)
       logger.warn(
         `[pg_mirror] ddl_seen source=${source} table_count=${effective.length}`,
@@ -325,7 +353,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       const cleanMethod = String(methodName || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 48)
       if (unmirroredMarked.has(cleanMethod)) return
       unmirroredMarked.add(cleanMethod)
-      const effective = tables.length > 0 ? tables : effectiveJobTables
+      const effective = intersectWithJobTables(tables)
       await writeDirtyMarker(`unmirrored:${source}:${cleanMethod}`, effective, 'unmirrored_context', 0)
       logger.warn(
         `[pg_mirror] unmirrored_context source=${source} method=${cleanMethod} table_count=${effective.length}`,

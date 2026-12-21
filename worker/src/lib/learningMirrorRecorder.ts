@@ -2,20 +2,14 @@
  * Cloud SQL Stage 1 (S1-2, board#786 / #581):
  * Learning D1 write recorder, D1Database proxy, Worker HTTP apply sink,
  * ops D1 outbox writer, KV lost fallback marker, waitUntil budget protection,
- * circuit breaker, and Atomic detection-mode proxy.
+ * circuit breaker, and fail-closed Atomic read-only detection guard.
  *
  * Contracts aligned with:
  * - SPEC §3.1–§3.7, §3.9b, §3.10, §5, §8 S1-2
  * - SECURITY_REVIEW §10-2, §10-3, §10-7, S-A, S-F
  * - S1-3 (`ml-controller/pg_mirror/mac.py`, `apply.py`, `routers/pg_mirror_ops.py`)
- * - S1-4 (`worker/src/lib/pgMirrorSign.ts`, `worker/domain-migrations/ops/0035_pg_mirror_outbox.sql`)
- *
- * Merge-order alignment (`S1-4 -> S1-2`):
- * The HMAC request signing, outbox `payload_mac`, and KV lost-key helpers below
- * implement the exact byte-for-byte wire contract of S1-4 `worker/src/lib/pgMirrorSign.ts`
- * so this PR compiles and passes CI independently on `main` prior to S1-4 merge.
- * Once S1-4 merges to `main`, replace the local signing section with direct imports
- * from `./pgMirrorSign` (zero API or wire-format change).
+ * - S1-4 (`worker/src/lib/pgMirrorSign.ts` — single owner of HMAC signing,
+ *   outbox `payload_mac`, KV lost-marker key/value helpers, and table sanitizer)
  */
 
 import type { Bindings } from '../types'
@@ -25,16 +19,16 @@ import {
   WORKER_LEARNING_WRITE_TABLES,
   type LearningMirrorEnv,
 } from './learningMirrorRouting'
+import {
+  buildPgMirrorLostKvKey,
+  buildPgMirrorRequestHeaders,
+  computePgMirrorPayloadMac,
+  PG_MIRROR_LOST_TTL_SECONDS,
+  sanitizePgMirrorTableNames,
+  serializePgMirrorLostValue,
+} from './pgMirrorSign'
 
-// ── Wire contract constants (exact match to S1-4 pgMirrorSign.ts & S1-3 mac.py) ──
-
-export const PG_MIRROR_SIG_HEADER = 'X-PG-Mirror-Sig'
-export const PG_MIRROR_TS_HEADER = 'X-PG-Mirror-Ts'
-export const PG_MIRROR_FLUSH_ID_HEADER = 'X-PG-Mirror-Flush-Id'
-export const PG_MIRROR_SIG_VERSION = 'v1'
-
-export const PG_MIRROR_LOST_KEY_PREFIX = 'pg_mirror:lost:'
-export const PG_MIRROR_LOST_TTL_SECONDS = 35 * 86_400
+// ── Recorder & transport budget constants (SPEC §3.2–§3.6, §5 C1) ────────────
 
 export const DEFAULT_BUFFER_MAX_ENTRIES = 200
 export const DEFAULT_BUFFER_MAX_BYTES = 2 * 1024 * 1024 // 2 MiB (SPEC §3.2 #3)
@@ -49,115 +43,26 @@ export const DEFAULT_INVOCATION_BUDGET_MS = 15_000 // 15 s total mirror budget (
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3 // 3 consecutive failures (SPEC §3.2 #5)
 export const DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = 5 * 60_000 // 5 min open (SPEC §3.2 #5)
 
+/** Canonical SPEC §3.6 `error_class` values (SA ruling: never invent unlisted values in code). */
+export type CanonicalOutboxErrorClass =
+  | 'connect'
+  | 'timeout'
+  | `http_${number}`
+  | `pg_${string}`
+  | 'translate_unsupported'
+  | 'ddl_seen'
+  | 'budget'
+  | 'breaker_open'
+  | 'unmirrored_context'
+  | 'inflight'
+  | 'mac_mismatch'
+  | 'kv_lost'
+
 const VALID_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
-const VALID_FLUSH_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/
-const HEX_64_RE = /^[0-9a-f]{64}$/
 const textEncoder = new TextEncoder()
-
-// ── Byte-exact S1-4 pgMirrorSign.ts compatible helpers ────────────────────────
-
-function toUtf8Bytes(input: string | Uint8Array): Uint8Array<ArrayBuffer> {
-  if (typeof input === 'string') return textEncoder.encode(input)
-  const copy = new Uint8Array(input.byteLength)
-  copy.set(input)
-  return copy
-}
-
-function bytesToLowerHex(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 1) {
-    out += bytes[i].toString(16).padStart(2, '0')
-  }
-  return out
-}
 
 export function utf8ByteLength(value: string): number {
   return textEncoder.encode(value).byteLength
-}
-
-export async function sha256Hex(data: string | Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', toUtf8Bytes(data))
-  return bytesToLowerHex(new Uint8Array(digest))
-}
-
-export async function hmacSha256Hex(key: string, message: string | Uint8Array): Promise<string> {
-  if (!key) throw new Error('pg_mirror_hmac_key_missing')
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    textEncoder.encode(key),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  )
-  const sig = await crypto.subtle.sign('HMAC', cryptoKey, toUtf8Bytes(message))
-  return bytesToLowerHex(new Uint8Array(sig))
-}
-
-export function buildPgMirrorCanonicalRequestMessage(
-  ts: number | string,
-  flushId: string,
-  bodySha256: string,
-): string {
-  const tsStr = String(ts).trim()
-  if (!/^\d{1,16}$/.test(tsStr)) throw new Error('pg_mirror_invalid_ts')
-  if (!flushId || !VALID_FLUSH_ID_RE.test(flushId)) throw new Error('pg_mirror_invalid_flush_id')
-  if (!HEX_64_RE.test(bodySha256)) throw new Error('pg_mirror_invalid_body_sha256')
-  return `${PG_MIRROR_SIG_VERSION}\n${tsStr}\n${flushId}\n${bodySha256}`
-}
-
-export async function buildPgMirrorRequestHeaders(params: {
-  key: string
-  flushId: string
-  body: string | Uint8Array
-  ts?: number
-  extraHeaders?: Record<string, string>
-}): Promise<Record<string, string>> {
-  const ts = String(Math.floor(params.ts ?? Date.now() / 1000))
-  const bodySha256 = await sha256Hex(params.body)
-  const canonical = buildPgMirrorCanonicalRequestMessage(ts, params.flushId, bodySha256)
-  const sigHex = await hmacSha256Hex(params.key, canonical)
-  return {
-    'Content-Type': 'application/json',
-    ...(params.extraHeaders ?? {}),
-    [PG_MIRROR_SIG_HEADER]: `${PG_MIRROR_SIG_VERSION}=${sigHex}`,
-    [PG_MIRROR_TS_HEADER]: ts,
-    [PG_MIRROR_FLUSH_ID_HEADER]: params.flushId,
-  }
-}
-
-export async function computePgMirrorPayloadMac(
-  key: string,
-  flushId: string,
-  parts: readonly string[],
-): Promise<string> {
-  if (!key) throw new Error('pg_mirror_hmac_key_missing')
-  if (!flushId || !VALID_FLUSH_ID_RE.test(flushId)) throw new Error('pg_mirror_invalid_flush_id')
-  const canonical = `${PG_MIRROR_SIG_VERSION}\n${flushId}\n${parts.join('')}`
-  const hex = await hmacSha256Hex(key, canonical)
-  return `${PG_MIRROR_SIG_VERSION}=${hex}`
-}
-
-export function sanitizePgMirrorTableNames(tables: readonly unknown[]): string[] {
-  const seen = new Set<string>()
-  for (const item of tables) {
-    if (typeof item !== 'string') continue
-    const trimmed = item.trim()
-    if (VALID_IDENTIFIER_RE.test(trimmed)) seen.add(trimmed)
-  }
-  return [...seen].sort()
-}
-
-export function buildPgMirrorLostKvKey(
-  dateYyyymmdd: string,
-  uuid = crypto.randomUUID().replaceAll('-', ''),
-): string {
-  if (!/^\d{8}$/.test(dateYyyymmdd)) throw new Error('pg_mirror_invalid_lost_date')
-  if (!/^[A-Za-z0-9_-]{8,64}$/.test(uuid)) throw new Error('pg_mirror_invalid_lost_uuid')
-  return `${PG_MIRROR_LOST_KEY_PREFIX}${dateYyyymmdd}:${uuid}`
-}
-
-export function serializePgMirrorLostValue(tables: readonly string[]): string {
-  return JSON.stringify(sanitizePgMirrorTableNames(tables))
 }
 
 export function utcNowSqlTimestamp(nowMs = Date.now()): string {
@@ -175,15 +80,15 @@ function generateFlushId(prefix: string): string {
   return `${cleanPrefix}:${id}`.slice(0, 128)
 }
 
-// ── SQL classification & parameter normalization ──────────────────────────────
+// ── SQL classification & first-verb target table extraction (CR r1 F2) ───────
 
 export type LearningSqlKind = 'read' | 'write' | 'ddl'
 
 const DML_VERBS = new Set(['insert', 'update', 'delete', 'replace'])
 const DDL_VERBS = new Set(['create', 'alter', 'drop'])
 
-function stripLeadingSqlComments(sql: string): string {
-  let i = 0
+function skipSqlWhitespaceAndComments(sql: string, start: number): number {
+  let i = start
   const n = sql.length
   while (i < n) {
     const ch = sql[i]
@@ -198,44 +103,55 @@ function stripLeadingSqlComments(sql: string): string {
     }
     if (ch === '/' && sql[i + 1] === '*') {
       const end = sql.indexOf('*/', i + 2)
-      if (end < 0) return ''
+      if (end < 0) return n
       i = end + 2
       continue
     }
     break
   }
-  return sql.slice(i)
+  return i
+}
+
+interface MainSqlVerbLocation {
+  kind: LearningSqlKind
+  verb: string
+  /** Slice of `sql` strictly after the main statement verb. */
+  afterVerb: string
 }
 
 /**
- * Determine whether a SQL statement is a DML write, DDL, or read using its
- * first effective SQL token (supporting `WITH ... INSERT/UPDATE/DELETE/REPLACE`).
+ * Locate the single effective main statement verb (skipping leading comments and
+ * top-level `WITH ...` CTE definitions) without ever scanning into `ON CONFLICT
+ * DO UPDATE SET`, `SELECT ... FROM`, or string literals / trigger bodies.
  */
-export function classifyLearningSql(sql: string): LearningSqlKind {
-  if (typeof sql !== 'string') return 'read'
-  const stripped = stripLeadingSqlComments(sql)
-  if (!stripped) return 'read'
-  const firstMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(stripped)
-  if (!firstMatch) return 'read'
-  const first = firstMatch[0].toLowerCase()
-  if (DML_VERBS.has(first)) return 'write'
-  if (DDL_VERBS.has(first)) return 'ddl'
-  if (first !== 'with') return 'read'
+function locateMainSqlVerb(sql: string): MainSqlVerbLocation {
+  if (typeof sql !== 'string') return { kind: 'read', verb: '', afterVerb: '' }
+  const start = skipSqlWhitespaceAndComments(sql, 0)
+  if (start >= sql.length) return { kind: 'read', verb: '', afterVerb: '' }
 
-  // Scan past top-level CTE definitions to locate the main statement verb.
+  const firstMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(start))
+  if (!firstMatch) return { kind: 'read', verb: '', afterVerb: '' }
+
+  const first = firstMatch[0].toLowerCase()
+  const afterFirst = sql.slice(start + first.length)
+  if (DML_VERBS.has(first)) return { kind: 'write', verb: first, afterVerb: afterFirst }
+  if (DDL_VERBS.has(first)) return { kind: 'ddl', verb: first, afterVerb: afterFirst }
+  if (first !== 'with') return { kind: 'read', verb: first, afterVerb: afterFirst }
+
+  // Scan past top-level CTE definitions to find the single main verb at depth 0.
   let depth = 0
   let inSingle = false
   let inDouble = false
   let inBacktick = false
   let inBracket = false
-  let i = first.length
-  const n = stripped.length
+  let i = start + first.length
+  const n = sql.length
 
   while (i < n) {
-    const ch = stripped[i]
+    const ch = sql[i]
     if (inSingle) {
       if (ch === "'") {
-        if (stripped[i + 1] === "'") { i += 2; continue }
+        if (sql[i + 1] === "'") { i += 2; continue }
         inSingle = false
       }
       i += 1
@@ -243,7 +159,7 @@ export function classifyLearningSql(sql: string): LearningSqlKind {
     }
     if (inDouble) {
       if (ch === '"') {
-        if (stripped[i + 1] === '"') { i += 2; continue }
+        if (sql[i + 1] === '"') { i += 2; continue }
         inDouble = false
       }
       i += 1
@@ -251,7 +167,7 @@ export function classifyLearningSql(sql: string): LearningSqlKind {
     }
     if (inBacktick) {
       if (ch === '`') {
-        if (stripped[i + 1] === '`') { i += 2; continue }
+        if (sql[i + 1] === '`') { i += 2; continue }
         inBacktick = false
       }
       i += 1
@@ -266,62 +182,227 @@ export function classifyLearningSql(sql: string): LearningSqlKind {
     if (ch === '"') { inDouble = true; i += 1; continue }
     if (ch === '`') { inBacktick = true; i += 1; continue }
     if (ch === '[') { inBracket = true; i += 1; continue }
-    if (ch === '-' && stripped[i + 1] === '-') {
-      const nl = stripped.indexOf('\n', i + 2)
+    if (ch === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i + 2)
       i = nl < 0 ? n : nl + 1
       continue
     }
-    if (ch === '/' && stripped[i + 1] === '*') {
-      const end = stripped.indexOf('*/', i + 2)
+    if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2)
       i = end < 0 ? n : end + 2
       continue
     }
     if (ch === '(') { depth += 1; i += 1; continue }
     if (ch === ')') { depth = Math.max(0, depth - 1); i += 1; continue }
     if (depth === 0 && /[A-Za-z_]/.test(ch)) {
-      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(stripped.slice(i))
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(i))
       if (m) {
         const word = m[0].toLowerCase()
-        if (DML_VERBS.has(word)) return 'write'
-        if (word === 'select') return 'read'
+        if (DML_VERBS.has(word)) {
+          return { kind: 'write', verb: word, afterVerb: sql.slice(i + word.length) }
+        }
+        if (word === 'select') {
+          return { kind: 'read', verb: word, afterVerb: sql.slice(i + word.length) }
+        }
         i += word.length
         continue
       }
     }
     i += 1
   }
-  return 'read'
+  return { kind: 'read', verb: 'with', afterVerb: '' }
 }
 
-const DML_TABLE_HINT_RE =
-  /\b(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?|DELETE\s+FROM)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi
+/**
+ * Determine whether a SQL statement is a DML write, DDL, or read using its
+ * first effective SQL token (supporting `WITH ... INSERT/UPDATE/DELETE/REPLACE`).
+ */
+export function classifyLearningSql(sql: string): LearningSqlKind {
+  return locateMainSqlVerb(sql).kind
+}
 
-const DDL_TABLE_HINT_RE =
-  /\b(?:CREATE\s+(?:TEMP(?:ORARY)?\s+)?(?:TABLE|UNIQUE\s+INDEX|INDEX)(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX)(?:\s+IF\s+EXISTS)?)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+ON\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?/gi
+interface SqlToken {
+  text: string
+  quoted: boolean
+  end: number
+}
 
-export function extractLearningTableHints(sql: string): string[] {
-  if (typeof sql !== 'string' || !sql) return []
-  const stripped = stripLeadingSqlComments(sql)
-  const found: string[] = []
-  const add = (candidate: string | undefined): void => {
-    if (!candidate) return
-    if (!VALID_IDENTIFIER_RE.test(candidate)) return
-    if (!found.includes(candidate)) found.push(candidate)
-  }
-
-  DML_TABLE_HINT_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = DML_TABLE_HINT_RE.exec(stripped)) !== null) {
-    add(match[1])
-  }
-  if (found.length === 0) {
-    DDL_TABLE_HINT_RE.lastIndex = 0
-    while ((match = DDL_TABLE_HINT_RE.exec(stripped)) !== null) {
-      add(match[2] ?? match[1])
+function readNextSqlToken(sql: string, start: number): SqlToken | null {
+  const i = skipSqlWhitespaceAndComments(sql, start)
+  if (i >= sql.length) return null
+  const ch = sql[i]
+  if (ch === '"' || ch === '`') {
+    let j = i + 1
+    let out = ''
+    while (j < sql.length) {
+      if (sql[j] === ch) {
+        if (sql[j + 1] === ch) {
+          out += ch
+          j += 2
+          continue
+        }
+        return { text: out, quoted: true, end: j + 1 }
+      }
+      out += sql[j]
+      j += 1
     }
+    return null
   }
-  return found
+  if (ch === '[') {
+    const close = sql.indexOf(']', i + 1)
+    if (close < 0) return null
+    return { text: sql.slice(i + 1, close), quoted: true, end: close + 1 }
+  }
+  if (/[A-Za-z_]/.test(ch)) {
+    const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(i))
+    if (!m) return null
+    return { text: m[0], quoted: false, end: i + m[0].length }
+  }
+  return { text: ch, quoted: false, end: i + 1 }
 }
+
+/** Read `<ident>` or `<schema>.<ident>`, returning the unqualified table identifier. */
+function readTableIdentifier(sql: string, start: number): { name: string; end: number } | null {
+  const first = readNextSqlToken(sql, start)
+  if (!first || !VALID_IDENTIFIER_RE.test(first.text)) return null
+  const dotPos = skipSqlWhitespaceAndComments(sql, first.end)
+  if (sql[dotPos] === '.') {
+    const second = readNextSqlToken(sql, dotPos + 1)
+    if (!second || !VALID_IDENTIFIER_RE.test(second.text)) return null
+    return { name: second.text, end: second.end }
+  }
+  return { name: first.text, end: first.end }
+}
+
+/**
+ * Extract the target table name strictly from the position immediately following
+ * the first effective statement verb (CR r1 F2):
+ * - Never scans past the target identifier, so `ON CONFLICT ... DO UPDATE SET`,
+ *   `INSERT ... SELECT ... FROM other`, string literals, and trigger bodies can
+ *   never produce false table names such as `"SET"`.
+ * - When `allowedTables` is supplied, intersects with the allowlist so only
+ *   known learning tables in that context are returned.
+ */
+export function extractLearningTableHints(
+  sql: string,
+  allowedTables?: ReadonlySet<string> | readonly string[],
+): string[] {
+  const loc = locateMainSqlVerb(sql)
+  if (loc.kind === 'read' || !loc.afterVerb) return []
+
+  const rest = loc.afterVerb
+  let pos = 0
+  let extracted: string | null = null
+
+  if (loc.verb === 'insert') {
+    const tok = readNextSqlToken(rest, pos)
+    if (!tok) return []
+    const lower = tok.text.toLowerCase()
+    if (!tok.quoted && lower === 'or') {
+      const action = readNextSqlToken(rest, tok.end)
+      if (!action) return []
+      const intoTok = readNextSqlToken(rest, action.end)
+      if (!intoTok || intoTok.quoted || intoTok.text.toLowerCase() !== 'into') return []
+      pos = intoTok.end
+    } else if (!tok.quoted && lower === 'into') {
+      pos = tok.end
+    } else {
+      return []
+    }
+    extracted = readTableIdentifier(rest, pos)?.name ?? null
+  } else if (loc.verb === 'replace') {
+    const intoTok = readNextSqlToken(rest, pos)
+    if (!intoTok || intoTok.quoted || intoTok.text.toLowerCase() !== 'into') return []
+    extracted = readTableIdentifier(rest, intoTok.end)?.name ?? null
+  } else if (loc.verb === 'update') {
+    const tok = readNextSqlToken(rest, pos)
+    if (!tok) return []
+    if (!tok.quoted && tok.text.toLowerCase() === 'or') {
+      const action = readNextSqlToken(rest, tok.end)
+      if (!action) return []
+      extracted = readTableIdentifier(rest, action.end)?.name ?? null
+    } else {
+      extracted = readTableIdentifier(rest, pos)?.name ?? null
+    }
+  } else if (loc.verb === 'delete') {
+    const fromTok = readNextSqlToken(rest, pos)
+    if (!fromTok || fromTok.quoted || fromTok.text.toLowerCase() !== 'from') return []
+    extracted = readTableIdentifier(rest, fromTok.end)?.name ?? null
+  } else if (loc.verb === 'alter') {
+    const tableTok = readNextSqlToken(rest, pos)
+    if (!tableTok || tableTok.quoted || tableTok.text.toLowerCase() !== 'table') return []
+    extracted = readTableIdentifier(rest, tableTok.end)?.name ?? null
+  } else if (loc.verb === 'create') {
+    let tok = readNextSqlToken(rest, pos)
+    if (tok && !tok.quoted && (tok.text.toLowerCase() === 'temp' || tok.text.toLowerCase() === 'temporary' || tok.text.toLowerCase() === 'unique')) {
+      pos = tok.end
+      tok = readNextSqlToken(rest, pos)
+    }
+    if (!tok || tok.quoted) return []
+    const objType = tok.text.toLowerCase()
+    pos = tok.end
+    // Optional IF NOT EXISTS
+    const maybeIf = readNextSqlToken(rest, pos)
+    if (maybeIf && !maybeIf.quoted && maybeIf.text.toLowerCase() === 'if') {
+      const maybeNot = readNextSqlToken(rest, maybeIf.end)
+      const maybeExists = maybeNot ? readNextSqlToken(rest, maybeNot.end) : null
+      if (maybeNot && maybeExists && maybeNot.text.toLowerCase() === 'not' && maybeExists.text.toLowerCase() === 'exists') {
+        pos = maybeExists.end
+      }
+    }
+    if (objType === 'table') {
+      extracted = readTableIdentifier(rest, pos)?.name ?? null
+    } else if (objType === 'index') {
+      const idxName = readTableIdentifier(rest, pos)
+      if (idxName) {
+        const onTok = readNextSqlToken(rest, idxName.end)
+        if (onTok && !onTok.quoted && onTok.text.toLowerCase() === 'on') {
+          extracted = readTableIdentifier(rest, onTok.end)?.name ?? null
+        }
+      }
+    }
+  } else if (loc.verb === 'drop') {
+    const objTok = readNextSqlToken(rest, pos)
+    if (!objTok || objTok.quoted) return []
+    const objType = objTok.text.toLowerCase()
+    if (objType !== 'table' && objType !== 'index') return []
+    pos = objTok.end
+    const maybeIf = readNextSqlToken(rest, pos)
+    if (maybeIf && !maybeIf.quoted && maybeIf.text.toLowerCase() === 'if') {
+      const maybeExists = readNextSqlToken(rest, maybeIf.end)
+      if (maybeExists && !maybeExists.quoted && maybeExists.text.toLowerCase() === 'exists') {
+        pos = maybeExists.end
+      }
+    }
+    extracted = readTableIdentifier(rest, pos)?.name ?? null
+  }
+
+  if (!extracted || !VALID_IDENTIFIER_RE.test(extracted)) return []
+
+  if (allowedTables) {
+    const allowSet =
+      allowedTables instanceof Set ? allowedTables : new Set<string>(allowedTables)
+    return allowSet.has(extracted) ? [extracted] : []
+  }
+  return [extracted]
+}
+
+function resolveEffectiveMarkerTables(
+  candidateTables: readonly string[],
+  fallbackContextTables: readonly string[],
+): string[] {
+  const allowSet =
+    fallbackContextTables.length > 0 ? new Set(sanitizePgMirrorTableNames(fallbackContextTables)) : null
+  const cleanCandidates = sanitizePgMirrorTableNames(candidateTables)
+  if (allowSet && allowSet.size > 0) {
+    const matched = cleanCandidates.filter((t) => allowSet.has(t))
+    if (matched.length > 0) return matched
+    return [...allowSet].sort()
+  }
+  return cleanCandidates.length > 0 ? cleanCandidates : ['__unknown_learning__']
+}
+
+// ── Parameter normalization (SPEC §3.3, S1-3 apply.py) ───────────────────────
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
@@ -396,7 +477,7 @@ export interface LearningMirrorFlushPayload {
 export interface LearningMirrorSinkResult {
   ok: boolean
   status?: 'applied' | 'duplicate' | 'spooled' | 'outbox' | 'failed'
-  errorClass?: string | null
+  errorClass?: CanonicalOutboxErrorClass | null
   /** True when the sink already durably persisted an outbox/KV fallback record. */
   alreadyPersisted?: boolean
 }
@@ -488,7 +569,7 @@ export interface WriteOutboxInput {
   kind: 'payload' | 'table_dirty' | 'key_dirty'
   tables: readonly string[]
   entryCount: number
-  errorClass: string
+  errorClass: CanonicalOutboxErrorClass
   payload?: LearningMirrorFlushPayload | null
   keys?: readonly Record<string, unknown>[] | null
 }
@@ -497,6 +578,7 @@ export interface OpsOutboxWriterOptions {
   opsDb?: D1Database | null
   kv?: KVNamespace | null
   hmacKey?: string | null
+  fallbackContextTables?: readonly string[]
   maxPartBytes?: number
   maxInvocationPayloadBytes?: number
   globalPendingCapBytes?: number
@@ -505,12 +587,14 @@ export interface OpsOutboxWriterOptions {
   metrics?: LearningMirrorMetrics
   /** Tracks cumulative payload bytes written in this invocation for the 8 MiB cap. */
   invocationPayloadBytesCounter?: { total: number }
+  /** Per-invocation cached global pending payload byte estimate (CR r1 S1). */
+  invocationPendingBytesCache?: { fetched: boolean; bytes: number | null }
 }
 
 async function writeKvLostFallbackMarker(
   kv: KVNamespace | null | undefined,
   tables: readonly string[],
-  context: { flushId: string; source: string; errorClass: string },
+  context: { flushId: string; source: string; errorClass: CanonicalOutboxErrorClass },
   options: { now?: () => number; logger?: LearningMirrorLogger; metrics?: LearningMirrorMetrics },
 ): Promise<boolean> {
   const logger = options.logger ?? console
@@ -547,7 +631,12 @@ async function writeKvLostFallbackMarker(
   }
 }
 
-async function estimateGlobalPendingOutboxBytes(opsDb: D1Database): Promise<number | null> {
+async function estimateGlobalPendingOutboxBytes(
+  opsDb: D1Database,
+  cache?: { fetched: boolean; bytes: number | null },
+): Promise<number | null> {
+  if (cache?.fetched) return cache.bytes
+  let result: number | null = null
   try {
     const row = await opsDb.prepare(
       `SELECT COALESCE(SUM(LENGTH(CAST(p.payload_text AS BLOB))), 0) AS total_bytes
@@ -556,16 +645,23 @@ async function estimateGlobalPendingOutboxBytes(opsDb: D1Database): Promise<numb
         WHERE o.state = 'pending'`,
     ).first<{ total_bytes?: number | string | null }>()
     const total = Number(row?.total_bytes ?? 0)
-    return Number.isFinite(total) ? total : 0
+    result = Number.isFinite(total) ? total : null
   } catch {
-    return null
+    result = null
   }
+  if (cache) {
+    cache.fetched = true
+    cache.bytes = result
+  }
+  return result
 }
 
 /**
  * Persist an outbox row (and signed parts when `kind='payload'`) to ops D1.
- * On ANY ops D1 failure, immediately falls back to KV `pg_mirror:lost:*` marker
- * without retrying D1 or throwing (SPEC §3.2 #6, SECURITY_REVIEW §10-7).
+ * - Uses S1-4 `pgMirrorSign.ts` for `payload_mac`, table sanitization, and KV lost keys (F1).
+ * - Global pending bytes scan is cached once per invocation and fails closed to `table_dirty`
+ *   if the estimate fails (CR r1 S1).
+ * - On ANY ops D1 failure, immediately falls back to KV `pg_mirror:lost:*` without retrying D1.
  */
 export async function writeOpsOutboxRecord(
   input: WriteOutboxInput,
@@ -577,8 +673,10 @@ export async function writeOpsOutboxRecord(
   const maxInvPayloadBytes = options.maxInvocationPayloadBytes ?? OUTBOX_MAX_INVOCATION_PAYLOAD_BYTES
   const globalPendingCapBytes = options.globalPendingCapBytes ?? OUTBOX_GLOBAL_PENDING_CAP_BYTES
 
-  const cleanTables = sanitizePgMirrorTableNames(input.tables)
-  const effectiveTables = cleanTables.length > 0 ? cleanTables : ['__unknown_learning__']
+  const effectiveTables = resolveEffectiveMarkerTables(
+    input.tables,
+    options.fallbackContextTables ?? [],
+  )
   let effectiveKind: WriteOutboxInput['kind'] = input.kind
   let parts: string[] = []
   let payloadMac: string | null = null
@@ -595,14 +693,20 @@ export async function writeOpsOutboxRecord(
       if (payloadBytes > maxInvPayloadBytes || invUsed + payloadBytes > maxInvPayloadBytes) {
         effectiveKind = 'table_dirty'
       } else {
-        const pendingBytes = options.opsDb ? await estimateGlobalPendingOutboxBytes(options.opsDb) : null
-        if (pendingBytes !== null && pendingBytes + payloadBytes > globalPendingCapBytes) {
+        const pendingBytes = options.opsDb
+          ? await estimateGlobalPendingOutboxBytes(options.opsDb, options.invocationPendingBytesCache)
+          : null
+        // CR r1 S1: fail-closed when pending bytes cannot be estimated (treat as over 200 MiB cap).
+        if (pendingBytes === null || pendingBytes + payloadBytes > globalPendingCapBytes) {
           effectiveKind = 'table_dirty'
         } else {
           parts = splitUtf8Parts(serialized, maxPartBytes)
           payloadMac = await computePgMirrorPayloadMac(key, input.flushId, parts)
           if (options.invocationPayloadBytesCounter) {
             options.invocationPayloadBytesCounter.total += payloadBytes
+          }
+          if (options.invocationPendingBytesCache && options.invocationPendingBytesCache.bytes !== null) {
+            options.invocationPendingBytesCache.bytes += payloadBytes
           }
         }
       }
@@ -787,7 +891,7 @@ function resolveOpsDbSafe(env: LearningMirrorEnv): D1Database | null {
   }
 }
 
-function isRetryableHttpError(errorClass: string): boolean {
+function isRetryableHttpError(errorClass: CanonicalOutboxErrorClass): boolean {
   if (errorClass === 'timeout' || errorClass === 'connect') return true
   if (errorClass.startsWith('http_5')) return true
   if (errorClass === 'http_429') return true
@@ -813,7 +917,8 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   const contextTables = options.contextTables ?? WORKER_LEARNING_WRITE_TABLES
 
   const invocationPayloadBytesCounter = { total: 0 }
-  let invocationDegradedToOutbox = false
+  const invocationPendingBytesCache = { fetched: false, bytes: null as number | null }
+  let invocationDegradedErrorClass: CanonicalOutboxErrorClass | null = null
   let invocationMirrorElapsedMs = 0
   const breakerMarkedTablesThisInvocation = new Set<string>()
   const unmirroredMarkedThisInvocation = new Set<string>()
@@ -822,6 +927,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
     opsDb,
     kv,
     hmacKey,
+    fallbackContextTables: contextTables,
     maxPartBytes: options.maxPartBytes,
     maxInvocationPayloadBytes: options.maxInvocationPayloadBytes,
     globalPendingCapBytes: options.globalPendingCapBytes,
@@ -829,6 +935,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
     logger,
     metrics,
     invocationPayloadBytesCounter,
+    invocationPendingBytesCache,
   }
 
   async function emitAlert(event: string, safeSummary: string): Promise<void> {
@@ -844,7 +951,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
     flushId: string,
     bodyText: string,
     timeoutMs: number,
-  ): Promise<{ ok: boolean; status?: 'applied' | 'duplicate'; errorClass: string | null }> {
+  ): Promise<{ ok: boolean; status?: 'applied' | 'duplicate'; errorClass: CanonicalOutboxErrorClass | null }> {
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
@@ -881,7 +988,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
 
       // Drain/cancel body without reading or logging its contents.
       await response.body?.cancel?.().catch(() => undefined)
-      return { ok: false, errorClass: `http_${response.status}` }
+      return { ok: false, errorClass: `http_${response.status}` as CanonicalOutboxErrorClass }
     } catch {
       return { ok: false, errorClass: timedOut ? 'timeout' : 'connect' }
     } finally {
@@ -892,8 +999,9 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   async function persistFallbackOutbox(
     payload: LearningMirrorFlushPayload,
     tables: readonly string[],
-    errorClass: string,
+    errorClass: CanonicalOutboxErrorClass,
     kind: 'payload' | 'table_dirty',
+    reasonTag?: string,
   ): Promise<LearningMirrorSinkResult> {
     const res = await writeOpsOutboxRecord(
       {
@@ -908,14 +1016,15 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       outboxWriterOpts,
     )
     const persisted = res.persistedToOutbox || res.persistedToKv
+    const reasonPart = reasonTag ? ` reason=${reasonTag}` : ''
     logger.warn(
       `[pg_mirror] flush_fallback_outbox flush_id=${payload.flush_id} source=${source} ` +
-      `kind=${res.effectiveKind} error_class=${errorClass} entry_count=${payload.entries.length} ` +
+      `kind=${res.effectiveKind} error_class=${errorClass}${reasonPart} entry_count=${payload.entries.length} ` +
       `persisted=${persisted}`,
     )
     await emitAlert(
       'outbox_fallback',
-      `flush_id=${payload.flush_id} source=${source} kind=${res.effectiveKind} error_class=${errorClass} entry_count=${payload.entries.length}`,
+      `flush_id=${payload.flush_id} source=${source} kind=${res.effectiveKind} error_class=${errorClass}${reasonPart} entry_count=${payload.entries.length}`,
     )
     return {
       ok: false,
@@ -927,8 +1036,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
 
   return {
     async sendFlush(payload, context): Promise<LearningMirrorSinkResult> {
-      const tables = sanitizePgMirrorTableNames(context.tables)
-      const effectiveTables = tables.length > 0 ? tables : ['__unknown_learning__']
+      const effectiveTables = resolveEffectiveMarkerTables(context.tables, contextTables)
 
       // SPEC §3.3 (M5 waitUntil 30s budget): write-ahead budget marker before starting flush.
       let budgetMarkerFlushId: string | null = null
@@ -960,7 +1068,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       // 1. Circuit breaker open -> skip HTTP, write deduplicated table_dirty per table per invocation.
       if (breaker.isOpen()) {
         metrics.breakerSkippedFlushes += 1
-        invocationDegradedToOutbox = true
+        invocationDegradedErrorClass ??= 'breaker_open'
         const unmarkedTables = effectiveTables.filter((t) => !breakerMarkedTablesThisInvocation.has(t))
         if (unmarkedTables.length === 0) {
           await resolveBudgetMarkerIfNeeded(true)
@@ -991,9 +1099,16 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         return { ok: false, status: 'outbox', errorClass: 'breaker_open', alreadyPersisted: allPersisted }
       }
 
-      // 2. Invocation already degraded after an earlier failure -> preserve order via outbox.
-      if (invocationDegradedToOutbox) {
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'prior_flush_failed', 'payload')
+      // 2. Invocation already degraded after an earlier failure -> preserve order via outbox
+      //    reusing the canonical SPEC §3.6 error_class of the triggering failure (SA ruling).
+      if (invocationDegradedErrorClass !== null) {
+        const res = await persistFallbackOutbox(
+          payload,
+          effectiveTables,
+          invocationDegradedErrorClass,
+          'payload',
+          'order_preserved',
+        )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
@@ -1001,22 +1116,34 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       // 3. Per-invocation 15s mirror budget exceeded -> write outbox directly.
       if (invocationMirrorElapsedMs >= invocationBudgetMs) {
         metrics.budgetExceededFlushes += 1
-        invocationDegradedToOutbox = true
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'budget', 'payload')
+        invocationDegradedErrorClass = 'budget'
+        const res = await persistFallbackOutbox(payload, effectiveTables, 'budget', 'payload', 'invocation_budget')
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
 
-      // 4. Config / request size pre-checks.
+      // 4. Config / request size pre-checks (canonical SPEC §3.6 error_class values only).
       if (!controllerUrl) {
-        invocationDegradedToOutbox = true
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'controller_url_missing', 'payload')
+        invocationDegradedErrorClass = 'connect'
+        const res = await persistFallbackOutbox(
+          payload,
+          effectiveTables,
+          'connect',
+          'payload',
+          'controller_url_missing',
+        )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
       if (!hmacKey) {
-        invocationDegradedToOutbox = true
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'hmac_key_missing', 'table_dirty')
+        invocationDegradedErrorClass = 'mac_mismatch'
+        const res = await persistFallbackOutbox(
+          payload,
+          effectiveTables,
+          'mac_mismatch',
+          'table_dirty',
+          'hmac_key_missing',
+        )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
@@ -1024,8 +1151,14 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       const bodyText = JSON.stringify(payload)
       const bodyBytes = utf8ByteLength(bodyText)
       if (bodyBytes > APPLY_REQUEST_MAX_BYTES) {
-        invocationDegradedToOutbox = true
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'payload_too_large', 'payload')
+        invocationDegradedErrorClass = 'budget'
+        const res = await persistFallbackOutbox(
+          payload,
+          effectiveTables,
+          'budget',
+          'payload',
+          'payload_too_large',
+        )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
@@ -1071,9 +1204,9 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         return { ok: true, status: attemptRes.status ?? 'applied', errorClass: null }
       }
 
-      const finalErrorClass = attemptRes.errorClass ?? 'connect'
+      const finalErrorClass: CanonicalOutboxErrorClass = attemptRes.errorClass ?? 'connect'
       breaker.recordFailure()
-      invocationDegradedToOutbox = true
+      invocationDegradedErrorClass = finalErrorClass
       const fallbackRes = await persistFallbackOutbox(payload, effectiveTables, finalErrorClass, 'payload')
       await resolveBudgetMarkerIfNeeded(Boolean(fallbackRes.alreadyPersisted))
       return fallbackRes
@@ -1081,7 +1214,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
 
     async onDdlSeen(tables): Promise<void> {
       metrics.ddlSeenCount += 1
-      const effectiveTables = tables.length > 0 ? tables : ['__ddl_learning__']
+      const effectiveTables = resolveEffectiveMarkerTables(tables, contextTables)
       const flushId = generateFlushId(`ddl:${source}`)
       await writeOpsOutboxRecord(
         {
@@ -1096,9 +1229,9 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         outboxWriterOpts,
       )
       logger.warn(
-        `[pg_mirror] ddl_seen flush_id=${flushId} source=${source} tables=${JSON.stringify(effectiveTables)}`,
+        `[pg_mirror] ddl_seen flush_id=${flushId} source=${source} table_count=${effectiveTables.length}`,
       )
-      await emitAlert('ddl_seen', `flush_id=${flushId} source=${source} tables=${effectiveTables.join(',')}`)
+      await emitAlert('ddl_seen', `flush_id=${flushId} source=${source} table_count=${effectiveTables.length}`)
     },
 
     async onUnmirroredContext(methodName, tables): Promise<void> {
@@ -1106,7 +1239,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       const cleanMethod = String(methodName || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 48)
       if (unmirroredMarkedThisInvocation.has(cleanMethod)) return
       unmirroredMarkedThisInvocation.add(cleanMethod)
-      const effectiveTables = tables.length > 0 ? tables : contextTables
+      const effectiveTables = resolveEffectiveMarkerTables(tables, contextTables)
       const flushId = generateFlushId(`unmirrored:${source}:${cleanMethod}`)
       await writeOpsOutboxRecord(
         {
@@ -1149,6 +1282,7 @@ export class LearningMirrorRecorder {
   private readonly source: string
   private readonly sink: LearningMirrorSink
   private readonly contextTables: readonly string[]
+  private readonly contextTableSet: ReadonlySet<string>
   private readonly executionCtx: Pick<ExecutionContext, 'waitUntil'> | null
   private readonly maxBufferEntries: number
   private readonly maxBufferBytes: number
@@ -1160,6 +1294,7 @@ export class LearningMirrorRecorder {
   private buffer: LearningMirrorEntry[] = []
   private bufferBytes = 0
   private bufferTables = new Set<string>()
+  private bufferHasUnmatchedTable = false
   private flushChain: Promise<void> = Promise.resolve()
   private invocationFinished = false
   private backgroundFlushScheduled = false
@@ -1168,6 +1303,7 @@ export class LearningMirrorRecorder {
     this.source = options.source
     this.sink = options.sink
     this.contextTables = options.contextTables ?? WORKER_LEARNING_WRITE_TABLES
+    this.contextTableSet = new Set(sanitizePgMirrorTableNames(this.contextTables))
     this.executionCtx = options.executionCtx ?? null
     this.maxBufferEntries = Math.max(1, options.maxBufferEntries ?? DEFAULT_BUFFER_MAX_ENTRIES)
     this.maxBufferBytes = Math.max(256, options.maxBufferBytes ?? DEFAULT_BUFFER_MAX_BYTES)
@@ -1205,8 +1341,14 @@ export class LearningMirrorRecorder {
     this.buffer.push(entry)
     this.bufferBytes += approxBytes
     this.metrics.recordedWrites += 1
-    for (const table of extractLearningTableHints(sql)) {
-      this.bufferTables.add(table)
+    const matched = extractLearningTableHints(sql, this.contextTableSet)
+    if (matched.length === 0) {
+      // CR r1 F2: unparseable or out-of-allowlist write falls back to full context table list.
+      this.bufferHasUnmatchedTable = true
+    } else {
+      for (const table of matched) {
+        this.bufferTables.add(table)
+      }
     }
   }
 
@@ -1237,7 +1379,10 @@ export class LearningMirrorRecorder {
     const kind = classifyLearningSql(sql)
     if (kind === 'read') return
     if (kind === 'ddl') {
-      const tables = extractLearningTableHints(sql)
+      const tables = resolveEffectiveMarkerTables(
+        extractLearningTableHints(sql, this.contextTableSet),
+        this.contextTables,
+      )
       if (this.sink.onDdlSeen) {
         const p = this.flushChain.then(() => this.sink.onDdlSeen!(tables))
         this.flushChain = p.catch(() => undefined)
@@ -1254,13 +1399,19 @@ export class LearningMirrorRecorder {
     const groupId = ++this.group
     let addedWrite = false
     const ddlTables: string[] = []
+    let sawUnmatchedDdl = false
 
     for (const item of items) {
       const kind = classifyLearningSql(item.sql)
       if (kind === 'read') continue
       if (kind === 'ddl') {
-        for (const t of extractLearningTableHints(item.sql)) {
-          if (!ddlTables.includes(t)) ddlTables.push(t)
+        const hints = extractLearningTableHints(item.sql, this.contextTableSet)
+        if (hints.length === 0) {
+          sawUnmatchedDdl = true
+        } else {
+          for (const t of hints) {
+            if (!ddlTables.includes(t)) ddlTables.push(t)
+          }
         }
         continue
       }
@@ -1268,8 +1419,11 @@ export class LearningMirrorRecorder {
       addedWrite = true
     }
 
-    if (ddlTables.length > 0 && this.sink.onDdlSeen) {
-      const p = this.flushChain.then(() => this.sink.onDdlSeen!(ddlTables))
+    if ((ddlTables.length > 0 || sawUnmatchedDdl) && this.sink.onDdlSeen) {
+      const resolvedDdlTables = sawUnmatchedDdl
+        ? [...this.contextTables]
+        : resolveEffectiveMarkerTables(ddlTables, this.contextTables)
+      const p = this.flushChain.then(() => this.sink.onDdlSeen!(resolvedDdlTables))
       this.flushChain = p.catch(() => undefined)
       this.scheduleBackgroundWork(this.flushChain)
     }
@@ -1294,10 +1448,13 @@ export class LearningMirrorRecorder {
     const run = async (): Promise<void> => {
       while (this.buffer.length > 0) {
         const entries = this.buffer
-        const tables = [...this.bufferTables]
+        const tables = this.bufferHasUnmatchedTable
+          ? [...this.contextTables]
+          : resolveEffectiveMarkerTables([...this.bufferTables], this.contextTables)
         this.buffer = []
         this.bufferBytes = 0
         this.bufferTables = new Set<string>()
+        this.bufferHasUnmatchedTable = false
 
         const payload: LearningMirrorFlushPayload = {
           flush_id: generateFlushId(this.source),
@@ -1706,9 +1863,9 @@ export async function withWorkerLearningMirror<TEnv extends LearningMirrorEnv, T
   }
 }
 
-// ── W3 Atomic detection mode (SPEC §3.3, SECURITY_REVIEW §10-3: ZERO spool) ──
+// ── W3 Atomic fail-closed read-only detection guard (CR r1 F3 / SA ruling) ───
 
-export interface AtomicLearningDetectionOptions {
+export interface AtomicReadOnlyDetectionOptions {
   source?: string
   kv?: KVNamespace | null
   now?: () => number
@@ -1717,101 +1874,109 @@ export interface AtomicLearningDetectionOptions {
   onAlert?: (safeLine: string) => void | Promise<void>
 }
 
-export interface AtomicLearningDetectionHandle {
+export interface AtomicReadOnlyDetectionHandle {
   db: D1Database
   metrics: LearningMirrorMetrics
+  recordViolation: (reason: string, sql?: string) => void
   flushPendingMarkers: () => Promise<void>
 }
 
 /**
- * Detection-only proxy for `atomicPopulationJobMain.ts` (SPEC §3.3, SECURITY_REVIEW §10-3):
- * - NEVER spools to disk (zero filesystem I/O, ignores `PG_MIRROR_SPOOL`).
- * - Reads pass through untouched.
- * - Any unexpected learning write (DML, DDL, or unknown method) executes on D1 unchanged
- *   and immediately writes an ops outbox `table_dirty` (`error_class='unmirrored_context'`,
- *   NO payload, NO payload_mac) via `opsDb` (with KV lost fallback if ops fails) + safe alert.
+ * Fail-closed read-only detection guard for `atomicPopulationJobMain.ts`
+ * (SPEC §3.3, SECURITY_REVIEW §10-3, CR r1 F3 SA ruling):
+ * - Preserves `atomic_population_read_only` (`binds_learning_db = false`,
+ *   `is_read_only_on_learning = true`): NEVER binds `LEARNING_DB` and NEVER
+ *   executes any write on D1.
+ * - ZERO filesystem spooling.
+ * - Any non-SELECT `prepare(sql)` or disallowed method (`batch`, `exec`, `dump`,
+ *   etc.) schedules an ops D1 outbox `table_dirty` (`error_class='unmirrored_context'`,
+ *   `source='node:atomic'`, no payload, `payload_mac=NULL`) + safe stderr alert,
+ *   and synchronously throws `Error('atomic_population_read_only')`.
  */
-export function createAtomicLearningDetectionD1(
-  learningDb: D1Database,
-  opsDb: D1Database | null | undefined,
-  options: AtomicLearningDetectionOptions = {},
-): AtomicLearningDetectionHandle {
+export function createAtomicReadOnlyDetectionD1(
+  opsDb: D1Database,
+  options: AtomicReadOnlyDetectionOptions = {},
+): AtomicReadOnlyDetectionHandle {
   const source = options.source ?? 'node:atomic'
   const logger = options.logger ?? console
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   const now = options.now ?? Date.now
+  const pendingMarkers: Promise<void>[] = []
+
   const outboxOpts: OpsOutboxWriterOptions = {
-    opsDb: opsDb ?? null,
+    opsDb,
     kv: options.kv ?? null,
     hmacKey: null, // Atomic node never holds HMAC key and never writes payloads.
+    fallbackContextTables: WORKER_LEARNING_WRITE_TABLES,
     now,
     logger,
     metrics,
   }
 
-  const recordUnexpectedWrite = async (
-    reason: string,
-    tables: readonly string[],
-    entryCount: number,
-  ): Promise<void> => {
+  const recordViolation = (reason: string, sql?: string): void => {
     metrics.unmirroredContextCount += 1
-    const cleanTables = sanitizePgMirrorTableNames(tables)
-    const effectiveTables = cleanTables.length > 0 ? cleanTables : ['__atomic_unexpected_learning__']
+    const extracted = sql ? extractLearningTableHints(sql, WORKER_LEARNING_WRITE_TABLES) : []
+    const effectiveTables = resolveEffectiveMarkerTables(extracted, WORKER_LEARNING_WRITE_TABLES)
     const flushId = generateFlushId(`atomic:${reason}`)
-    await writeOpsOutboxRecord(
-      {
-        flushId,
-        source,
-        kind: 'table_dirty',
-        tables: effectiveTables,
-        entryCount,
-        errorClass: 'unmirrored_context',
-        payload: null,
-      },
-      outboxOpts,
-    )
     const alertLine =
-      `[pg_mirror] atomic_unexpected_learning_write flush_id=${flushId} source=${source} ` +
-      `reason=${reason} entry_count=${entryCount} tables=${JSON.stringify(effectiveTables)}`
+      `[pg_mirror] atomic_read_only_violation flush_id=${flushId} source=${source} ` +
+      `reason=${reason} table_count=${effectiveTables.length}`
     logger.error(alertLine)
-    try {
-      await options.onAlert?.(alertLine)
-    } catch {
-      // Alert failure must never disrupt atomic replay.
-    }
+
+    const task = (async () => {
+      await writeOpsOutboxRecord(
+        {
+          flushId,
+          source,
+          kind: 'table_dirty',
+          tables: effectiveTables,
+          entryCount: 0,
+          errorClass: 'unmirrored_context',
+          payload: null,
+        },
+        outboxOpts,
+      )
+      try {
+        await options.onAlert?.(alertLine)
+      } catch {
+        // Alert failure must never mask atomic_population_read_only.
+      }
+    })().catch(() => undefined)
+    pendingMarkers.push(task)
   }
 
-  const sink: LearningMirrorSink = {
-    async sendFlush(payload, context): Promise<LearningMirrorSinkResult> {
-      await recordUnexpectedWrite('write', context.tables, payload.entries.length)
-      return { ok: true, status: 'outbox', errorClass: 'unmirrored_context', alreadyPersisted: true }
-    },
-    async onDdlSeen(tables): Promise<void> {
-      metrics.ddlSeenCount += 1
-      await recordUnexpectedWrite('ddl', tables, 1)
-    },
-    async onUnmirroredContext(methodName, tables): Promise<void> {
-      const cleanMethod = String(methodName || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 40)
-      await recordUnexpectedWrite(`method_${cleanMethod}`, tables, 0)
+  const guardTarget = {
+    prepare(sql: string) {
+      if (!/^\s*SELECT\b/i.test(sql)) {
+        recordViolation('non_select_prepare', sql)
+        throw new Error('atomic_population_read_only')
+      }
+      return opsDb.prepare(sql)
     },
   }
 
-  const recorder = new LearningMirrorRecorder({
-    source,
-    sink,
-    contextTables: ['__atomic_unexpected_learning__'],
-    // Flush immediately on the very first unexpected write so detection never buffers silently.
-    maxBufferEntries: 1,
-    maxBufferBytes: 1,
-    logger,
-    metrics,
+  const db = new Proxy(guardTarget as unknown as D1Database, {
+    get(target, prop) {
+      if (prop === 'prepare') return target.prepare
+      if (SAFE_NON_METHOD_PROPS.has(prop) || typeof prop === 'symbol') {
+        return Reflect.get(target, prop, target)
+      }
+      const cleanMethod = String(prop).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 40)
+      return () => {
+        recordViolation(`method_${cleanMethod}`)
+        throw new Error('atomic_population_read_only')
+      }
+    },
   })
 
   return {
-    db: createLearningMirrorD1(learningDb, recorder),
+    db,
     metrics,
+    recordViolation,
     flushPendingMarkers: async () => {
-      await recorder.finishInvocation()
+      if (pendingMarkers.length === 0) return
+      const snapshot = pendingMarkers.splice(0, pendingMarkers.length)
+      await Promise.allSettled(snapshot)
     },
   }
 }

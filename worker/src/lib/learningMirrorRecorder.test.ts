@@ -3,12 +3,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import test from 'node:test'
+import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
-  buildPgMirrorLostKvKey,
-  buildPgMirrorRequestHeaders,
   classifyLearningSql,
-  computePgMirrorPayloadMac,
-  createAtomicLearningDetectionD1,
+  createAtomicReadOnlyDetectionD1,
   createEmptyLearningMirrorMetrics,
   createLearningMirrorD1,
   createWorkerHttpMirrorSink,
@@ -16,11 +14,6 @@ import {
   LearningMirrorRecorder,
   MirrorCircuitBreaker,
   normalizeLearningMirrorParam,
-  PG_MIRROR_FLUSH_ID_HEADER,
-  PG_MIRROR_LOST_KEY_PREFIX,
-  PG_MIRROR_LOST_TTL_SECONDS,
-  PG_MIRROR_SIG_HEADER,
-  PG_MIRROR_TS_HEADER,
   splitUtf8Parts,
   withWorkerLearningMirror,
   writeOpsOutboxRecord,
@@ -41,6 +34,21 @@ import {
   resolveLearningMirrorRouting,
   WORKER_LEARNING_WRITE_TABLES,
 } from './learningMirrorRouting'
+import {
+  buildPgMirrorLostKvKey,
+  parsePgMirrorLostKvKey,
+  parsePgMirrorLostValue,
+  PG_MIRROR_FLUSH_ID_HEADER,
+  PG_MIRROR_LOST_KEY_PREFIX,
+  PG_MIRROR_LOST_TTL_SECONDS,
+  PG_MIRROR_SIG_HEADER,
+  PG_MIRROR_TS_HEADER,
+  verifyPgMirrorPayloadMac,
+  verifyPgMirrorRequest,
+} from './pgMirrorSign'
+
+const CANONICAL_SPEC_ERROR_CLASS_RE =
+  /^(?:connect|timeout|http_\d{3}|pg_[A-Za-z0-9_]+|translate_unsupported|ddl_seen|budget|breaker_open|unmirrored_context|inflight|mac_mismatch|kv_lost)$/
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -107,18 +115,36 @@ function createFakeKv(initial: Record<string, string> = {}) {
   }
 }
 
-function createFakeOpsD1(options: { failAll?: boolean; pendingBytes?: number; onEvent?: (ev: string) => void } = {}) {
+function createFakeOpsD1(options: {
+  failAll?: boolean
+  failPendingEstimate?: boolean
+  pendingBytes?: number
+  onEvent?: (ev: string) => void
+} = {}) {
   const outboxRows = new Map<string, OutboxRow>()
   const outboxParts: OutboxPartRow[] = []
   let failAll = options.failAll ?? false
+  let failPendingEstimate = options.failPendingEstimate ?? false
   let pendingBytes = options.pendingBytes ?? 0
+  let pendingEstimateCalls = 0
+  let selectCalls = 0
 
   const execSql = (sql: string, params: unknown[]) => {
-    if (failAll) throw new Error('ops_d1_simulated_overload_7429')
     const normalized = sql.replace(/\s+/g, ' ').trim()
     if (normalized.startsWith('SELECT COALESCE(SUM(LENGTH(')) {
+      pendingEstimateCalls += 1
+      if (failAll || failPendingEstimate) throw new Error('ops_d1_pending_estimate_error')
       return {
         results: [{ total_bytes: pendingBytes }],
+        success: true,
+        meta: { changes: 0, last_row_id: 0 },
+      }
+    }
+    if (failAll) throw new Error('ops_d1_simulated_overload_7429')
+    if (/^SELECT\b/i.test(normalized)) {
+      selectCalls += 1
+      return {
+        results: [{ ok: 1 }],
         success: true,
         meta: { changes: 0, last_row_id: 0 },
       }
@@ -136,6 +162,11 @@ function createFakeOpsD1(options: { failAll?: boolean; pendingBytes?: number; on
         error_class,
         created_at,
       ] = params as [string, string, string, string, string | null, number, number, string | null, string, string]
+      assert.match(
+        error_class,
+        CANONICAL_SPEC_ERROR_CLASS_RE,
+        `Non-SPEC §3.6 error_class written to outbox: ${error_class}`,
+      )
       options.onEvent?.(`ops_outbox_insert:${error_class}:${kind}`)
       if (!outboxRows.has(flush_id)) {
         outboxRows.set(flush_id, {
@@ -209,7 +240,9 @@ function createFakeOpsD1(options: { failAll?: boolean; pendingBytes?: number; on
     db,
     outboxRows,
     outboxParts,
+    getCounts: () => ({ pendingEstimateCalls, selectCalls }),
     setFailAll: (v: boolean) => { failAll = v },
+    setFailPendingEstimate: (v: boolean) => { failPendingEstimate = v },
     setPendingBytes: (v: number) => { pendingBytes = v },
   }
 }
@@ -342,14 +375,12 @@ test('routing switch: missing, invalid JSON, future mode, or KV failure all fail
   assert.equal(valid.releaseRef, 'abc1234')
 
   const fakeKv = createFakeKv()
-  // Missing key -> d1_only, warns once even if called twice
   const r1 = await resolveLearningMirrorRouting({ KV: fakeKv.kv }, { logger })
   const r2 = await resolveLearningMirrorRouting({ KV: fakeKv.kv }, { logger })
   assert.equal(r1.enabled, false)
   assert.equal(r2.enabled, false)
   assert.equal(lines.filter((l) => l.includes('reason=missing')).length, 1)
 
-  // KV read failure -> fail-safe d1_only, never throws
   fakeKv.setFailGet(true)
   const r3 = await resolveLearningMirrorRouting({ KV: fakeKv.kv }, { logger })
   assert.equal(r3.mode, 'd1_only')
@@ -398,9 +429,9 @@ test('routing switch: d1_only creates ZERO proxy and performs ZERO mirror action
   assert.equal(fakeKv.getCounts().getCalls, 1, 'routing KV must be read exactly once per invocation')
 })
 
-// ── 2. Bit-for-bit D1 behavioral equivalence (OFF vs ON) ─────────────────────
+// ── 2. Bit-for-bit D1 behavioral equivalence (OFF vs ON) + S3 (.first/.raw) ──
 
-test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON', async () => {
+test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON (incl. .first/.raw null meta)', async () => {
   async function runWorkload(db: D1Database) {
     const out: unknown[] = []
     out.push(await db.prepare('SELECT * FROM predictions WHERE id = ?').bind(1).all())
@@ -428,11 +459,9 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON'
     return out
   }
 
-  // Run 1: Recorder OFF
   const d1Off = createFakeLearningD1()
   const resultsOff = await runWorkload(d1Off.db)
 
-  // Run 2: Recorder ON
   const d1On = createFakeLearningD1()
   const flushedPayloads: LearningMirrorFlushPayload[] = []
   const recorder = new LearningMirrorRecorder({
@@ -451,7 +480,6 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON'
   assert.deepEqual(resultsOn, resultsOff, 'D1 return values and errors must be bit-for-bit identical')
   assert.deepEqual(d1On.calls, d1Off.calls, 'underlying D1 call sequence must be bit-for-bit identical')
 
-  // Verify recorded entries: 7 writes (excluding SELECTs and the failed D1 write!)
   assert.equal(flushedPayloads.length, 1)
   const entries = flushedPayloads[0].entries
   assert.equal(entries.length, 7)
@@ -460,6 +488,9 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON'
   // Batch items share the same group id
   assert.equal(entries[4].group, entries[5].group)
   assert.notEqual(entries[3].group, entries[4].group)
+  // S3: .first() and .raw() writes record null d1_meta (never fabricate a fake last_row_id -> controller routes to reconcile)
+  assert.deepEqual(entries[2].d1_meta, { changes: null, last_row_id: null })
+  assert.deepEqual(entries[3].d1_meta, { changes: null, last_row_id: null })
   // Parameter normalization verified
   assert.deepEqual(entries[0].params, ['2330', 1, 1.5])
   assert.deepEqual(entries[2].params, [null, 1]) // NaN -> null
@@ -467,7 +498,9 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON'
   assert.deepEqual(entries[5].params, [{ __pg_mirror_type__: 'float', value: 'Infinity' }, 10])
 })
 
-test('parameter normalization & SQL classifier handle edge cases accurately', () => {
+// ── 3. F2 table hint parser: UPSERT DO UPDATE SET, WITH, INSERT SELECT, trigger body ─
+
+test('F2 table hint extraction never extracts SET from ON CONFLICT DO UPDATE SET or non-target tables', async () => {
   assert.equal(normalizeLearningMirrorParam(true), 1)
   assert.equal(normalizeLearningMirrorParam(false), 0)
   assert.equal(normalizeLearningMirrorParam(Number.NaN), null)
@@ -489,16 +522,101 @@ test('parameter normalization & SQL classifier handle edge cases accurately', ()
   assert.equal(classifyLearningSql('REPLACE INTO predictions VALUES (1)'), 'write')
   assert.equal(classifyLearningSql('CREATE TABLE IF NOT EXISTS strategy_spec_registry (id INT)'), 'ddl')
   assert.equal(classifyLearningSql('ALTER TABLE strategy_spec_registry ADD COLUMN x TEXT'), 'ddl')
-  assert.deepEqual(extractLearningTableHints('INSERT OR IGNORE INTO "predictions" (id) VALUES (1)'), ['predictions'])
-  assert.deepEqual(extractLearningTableHints('CREATE INDEX IF NOT EXISTS idx_x ON strategy_spec_registry(id)'), [
-    'strategy_spec_registry',
-  ])
+
+  // F2 Case 1: Real UPSERT with ON CONFLICT (...) DO UPDATE SET -> strictly ['predictions'], NEVER 'SET'
+  const upsertSql = `
+    INSERT INTO predictions (date, symbol, score)
+    VALUES (?, ?, ?)
+    ON CONFLICT(date, symbol) DO UPDATE SET
+      score = excluded.score,
+      updated_at = datetime('now')
+  `
+  const upsertTables = extractLearningTableHints(upsertSql, WORKER_LEARNING_WRITE_TABLES)
+  assert.deepEqual(upsertTables, ['predictions'])
+  assert.equal(upsertTables.includes('SET'), false)
+
+  // F2 Case 2: WITH ... INSERT ... SELECT ... FROM other ON CONFLICT DO UPDATE SET
+  const cteUpsertSql = `
+    WITH src AS (SELECT id, score FROM persona_opinions WHERE score > 0)
+    INSERT INTO strategy_decision_log (id, score)
+    SELECT id, score FROM src
+    ON CONFLICT(id) DO UPDATE SET score = excluded.score
+  `
+  assert.deepEqual(
+    extractLearningTableHints(cteUpsertSql, WORKER_LEARNING_WRITE_TABLES),
+    ['strategy_decision_log'],
+  )
+
+  // F2 Case 3: INSERT ... SELECT ... FROM other_table (must NOT include source table 'predictions')
+  const insertSelectSql = `
+    INSERT OR IGNORE INTO "persona_opinions" (id, body)
+    SELECT id, 'UPDATE fake SET x = 1' FROM predictions
+  `
+  assert.deepEqual(
+    extractLearningTableHints(insertSelectSql, WORKER_LEARNING_WRITE_TABLES),
+    ['persona_opinions'],
+  )
+
+  // F2 Case 4: Trigger body / SQL inside string literal must NEVER leak false tables
+  const triggerLiteralSql = `
+    INSERT INTO predictions (note)
+    VALUES ('CREATE TRIGGER trg AFTER INSERT ON fake_tbl BEGIN UPDATE bad_tbl SET a = 1; END')
+  `
+  assert.deepEqual(
+    extractLearningTableHints(triggerLiteralSql, WORKER_LEARNING_WRITE_TABLES),
+    ['predictions'],
+  )
+
+  // F2 Case 5: DDL index extracts table after ON
+  assert.deepEqual(
+    extractLearningTableHints('CREATE INDEX IF NOT EXISTS idx_x ON strategy_spec_registry(id)', WORKER_LEARNING_WRITE_TABLES),
+    ['strategy_spec_registry'],
+  )
+
+  // F2 Case 6: Out-of-allowlist table name returns [] -> recorder falls back to full context table list
+  assert.deepEqual(
+    extractLearningTableHints('INSERT INTO totally_unknown_table (id) VALUES (1)', WORKER_LEARNING_WRITE_TABLES),
+    [],
+  )
+
+  // End-to-end F2 verification: UPSERT + ops D1 overload -> KV lost marker contains ONLY ['predictions'] (NO 'SET')
+  const learning = createFakeLearningD1()
+  const opsDown = createFakeOpsD1({ failAll: true })
+  const kv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }),
+  })
+  await withWorkerLearningMirror(
+    {
+      KV: kv.kv,
+      LEARNING_DB: learning.db,
+      OPS_DB: opsDown.db,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-f2-upsert-kv-marker-32b',
+    },
+    null,
+    async (env) => {
+      await env.LEARNING_DB!.prepare(upsertSql).bind('2026-12-30', '2330', 0.9).run()
+    },
+    {
+      retryDelayMs: 1,
+      sleep: async () => undefined,
+      fetchImpl: (async () => new Response('{}', { status: 503 })) as typeof fetch,
+    },
+  )
+  const lostEntries = [...kv.store.entries()].filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+  assert.equal(lostEntries.length, 1)
+  const lostTables = parsePgMirrorLostValue(lostEntries[0][1].value)
+  assert.deepEqual(lostTables, ['predictions'])
+  assert.equal(lostTables.includes('SET'), false, 'KV lost marker must NEVER include SQL keyword SET')
 })
 
-// ── 3. Worker HTTP signing, re-signed retry, outbox MAC, breaker, ordering ───
+// ── 4. F1 + S7: Worker HTTP signing verified via S1-4 pgMirrorSign.ts ────────
 
-test('Worker HTTP sink signs X-PG-Mirror-Sig, re-signs on retry with new ts & same flush_id', async () => {
-  const hmacKey = 'unit-test-hmac-key-0123456789abcdef0123456789abcdef'
+test('F1/S7: Worker HTTP sink uses S1-4 pgMirrorSign.ts, trims HMAC key, and re-signs on retry', async () => {
+  const rawKey = 'unit-test-hmac-key-0123456789abcdef0123456789abcdef'
+  const keyWithTrailingNewline = `${rawKey}\n` // S7 M4: Secret Manager trailing newline
   const ops = createFakeOpsD1()
   const kv = createFakeKv()
   const metrics = createEmptyLearningMirrorMetrics()
@@ -509,8 +627,8 @@ test('Worker HTTP sink signs X-PG-Mirror-Sig, re-signs on retry with new ts & sa
     env: {
       KV: kv.kv,
       OPS_DB: ops.db,
-      ML_CONTROLLER_URL: 'https://controller.internal',
-      PG_MIRROR_HMAC_KEY: hmacKey,
+      ML_CONTROLLER_URL: 'https://controller.internal///',
+      PG_MIRROR_HMAC_KEY: keyWithTrailingNewline,
     },
     opsDb: ops.db,
     breaker: new MirrorCircuitBreaker(3, 300_000, () => nowMs),
@@ -540,7 +658,6 @@ test('Worker HTTP sink signs X-PG-Mirror-Sig, re-signs on retry with new ts & sa
   assert.equal(receivedRequests.length, 2)
   assert.equal(receivedRequests[0].url, 'https://controller.internal/internal/pg-mirror/learning/apply')
 
-  // Verify retry re-signed with fresh timestamp and identical flush_id
   const h1 = receivedRequests[0].headers
   const h2 = receivedRequests[1].headers
   assert.equal(h1[PG_MIRROR_FLUSH_ID_HEADER], 'worker:flush-retry-001')
@@ -548,18 +665,22 @@ test('Worker HTTP sink signs X-PG-Mirror-Sig, re-signs on retry with new ts & sa
   assert.notEqual(h1[PG_MIRROR_TS_HEADER], h2[PG_MIRROR_TS_HEADER], 'retry must use fresh timestamp')
   assert.notEqual(h1[PG_MIRROR_SIG_HEADER], h2[PG_MIRROR_SIG_HEADER], 'retry must re-sign with fresh timestamp')
 
-  // Verify header matches canonical S1-4/S1-3 signing contract byte-for-byte
-  const expectedH2 = await buildPgMirrorRequestHeaders({
-    key: hmacKey,
-    flushId: 'worker:flush-retry-001',
-    body: receivedRequests[1].body,
-    ts: Number(h2[PG_MIRROR_TS_HEADER]),
-  })
-  assert.equal(h2[PG_MIRROR_SIG_HEADER], expectedH2[PG_MIRROR_SIG_HEADER])
+  // F1: verify both attempts directly via S1-4 pgMirrorSign.ts `verifyPgMirrorRequest` with trimmed key
+  for (const req of receivedRequests) {
+    const verifyRes = await verifyPgMirrorRequest({
+      keys: [rawKey],
+      headerValue: req.headers[PG_MIRROR_SIG_HEADER],
+      ts: req.headers[PG_MIRROR_TS_HEADER],
+      flushId: req.headers[PG_MIRROR_FLUSH_ID_HEADER],
+      body: req.body,
+      nowSeconds: Math.floor(nowMs / 1000),
+    })
+    assert.deepEqual(verifyRes, { ok: true })
+  }
   assert.equal(ops.outboxRows.size, 0)
 })
 
-test('Worker HTTP failure falls back to signed ops outbox with payload_mac and preserves order for subsequent flushes', async () => {
+test('Worker HTTP failure falls back to signed ops outbox verified by pgMirrorSign.ts and preserves order', async () => {
   const hmacKey = 'unit-test-hmac-key-outbox-mac-verification-32bytes'
   const ops = createFakeOpsD1()
   const kv = createFakeKv()
@@ -572,7 +693,7 @@ test('Worker HTTP failure falls back to signed ops outbox with payload_mac and p
       KV: kv.kv,
       OPS_DB: ops.db,
       ML_CONTROLLER_URL: 'https://controller.internal',
-      PG_MIRROR_HMAC_KEY: hmacKey,
+      PG_MIRROR_HMAC_KEY: `${hmacKey}\n`,
     },
     opsDb: ops.db,
     breaker,
@@ -598,31 +719,49 @@ test('Worker HTTP failure falls back to signed ops outbox with payload_mac and p
   const r1 = await sink.sendFlush(p1, { tables: ['predictions'], useBudgetMarker: false })
   assert.equal(r1.ok, false)
   assert.equal(r1.status, 'outbox')
+  assert.equal(r1.errorClass, 'http_500')
   assert.equal(fetchCalls, 2, '1 initial attempt + 1 retry')
 
-  // Second flush in same invocation goes directly to outbox to preserve order (0 additional fetch calls!)
+  // Second flush skips HTTP to preserve order, reusing canonical SPEC §3.6 error_class ('http_500')
   const r2 = await sink.sendFlush(p2, { tables: ['predictions'], useBudgetMarker: false })
   assert.equal(r2.ok, false)
-  assert.equal(r2.errorClass, 'prior_flush_failed')
+  assert.equal(r2.errorClass, 'http_500')
   assert.equal(fetchCalls, 2, 'subsequent flush after failure must skip HTTP to preserve order')
+  // S1: pending bytes estimate queried at most ONCE per invocation across multiple outbox writes
+  assert.equal(ops.getCounts().pendingEstimateCalls, 1, 'S1: pending bytes must be estimated once per invocation')
 
-  // Verify outbox rows & valid payload_mac
+  // Verify outbox rows & payload_mac via S1-4 pgMirrorSign.ts `verifyPgMirrorPayloadMac`
   assert.equal(ops.outboxRows.size, 2)
   const row1 = ops.outboxRows.get('worker:ord-1')!
   assert.equal(row1.kind, 'payload')
   assert.equal(row1.payload_parts, 1)
   const parts1 = ops.outboxParts.filter((p) => p.flush_id === 'worker:ord-1').map((p) => p.payload_text)
-  const expectedMac1 = await computePgMirrorPayloadMac(hmacKey, 'worker:ord-1', parts1)
-  assert.equal(row1.payload_mac, expectedMac1)
+  const macVerify = await verifyPgMirrorPayloadMac({
+    keys: [hmacKey],
+    flushId: 'worker:ord-1',
+    parts: parts1,
+    payloadMac: row1.payload_mac,
+  })
+  assert.deepEqual(macVerify, { ok: true })
   assert.deepEqual(JSON.parse(parts1.join('')), p1)
 })
 
-test('circuit breaker opens after 3 consecutive failures, deduplicates table_dirty per invocation, and closes after 5 min', async () => {
+test('S7: default MirrorCircuitBreaker opens strictly at 3 consecutive failures, deduplicates table_dirty, and closes after 5 min', async () => {
+  // S7 M3: exercise DEFAULT constructor threshold (= 3, NOT hardcoded in test)
+  const defaultBreaker = new MirrorCircuitBreaker()
+  assert.equal(defaultBreaker.isOpen(), false)
+  assert.equal(defaultBreaker.recordFailure(), false)
+  assert.equal(defaultBreaker.isOpen(), false)
+  assert.equal(defaultBreaker.recordFailure(), false)
+  assert.equal(defaultBreaker.isOpen(), false)
+  assert.equal(defaultBreaker.recordFailure(), true, 'default circuit breaker must trip on 3rd consecutive failure')
+  assert.equal(defaultBreaker.isOpen(), true)
+
   const hmacKey = 'unit-test-hmac-key-circuit-breaker-32bytes-secret'
   const ops = createFakeOpsD1()
   const kv = createFakeKv()
   let nowMs = 1_767_100_000_000
-  const breaker = new MirrorCircuitBreaker(3, 300_000, () => nowMs)
+  const breaker = new MirrorCircuitBreaker(undefined, undefined, () => nowMs)
   let httpShouldFail = true
   let fetchCalls = 0
 
@@ -645,7 +784,6 @@ test('circuit breaker opens after 3 consecutive failures, deduplicates table_dir
       }) as typeof fetch,
     })
 
-  // 3 separate invocations fail -> trips breaker
   for (let i = 1; i <= 3; i += 1) {
     await makeSink().sendFlush(
       { flush_id: `worker:trip-${i}`, source: 'worker', entries: [{ seq: 1, group: 1, sql: 'INSERT INTO predictions VALUES (1)', params: [], d1_meta: { changes: 1, last_row_id: 1 } }] },
@@ -654,7 +792,6 @@ test('circuit breaker opens after 3 consecutive failures, deduplicates table_dir
   }
   assert.equal(breaker.isOpen(), true)
 
-  // 4th invocation while breaker open: skips HTTP and deduplicates table_dirty per table per invocation
   const fetchBeforeOpen = fetchCalls
   const openSink = makeSink()
   await openSink.sendFlush(
@@ -670,7 +807,6 @@ test('circuit breaker opens after 3 consecutive failures, deduplicates table_dir
   assert.equal(breakerRows.length, 1, 'breaker_open table_dirty must be deduplicated to 1 row per table per invocation')
   assert.equal(breakerRows[0].kind, 'table_dirty')
 
-  // Advance 5 minutes -> breaker closes and HTTP resumes
   nowMs += 300_001
   httpShouldFail = false
   const recovered = await makeSink().sendFlush(
@@ -681,7 +817,7 @@ test('circuit breaker opens after 3 consecutive failures, deduplicates table_dir
   assert.equal(breaker.isOpen(), false)
 })
 
-// ── 4. Unrecognized method pass-through + unmirrored_context (§10-2) ─────────
+// ── 5. Unrecognized method pass-through + unmirrored_context (§10-2) ─────────
 
 test('exec, dump, and unrecognized D1/session methods pass through transparently AND record unmirrored_context', async () => {
   const learning = createFakeLearningD1()
@@ -718,7 +854,7 @@ test('exec, dump, and unrecognized D1/session methods pass through transparently
   await recorder.finishInvocation()
 
   const unmirroredRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'unmirrored_context')
-  assert.equal(unmirroredRows.length, 4, 'exec, dump, futureMethod, and session.unknownSessionMethod must each mark unmirrored_context')
+  assert.equal(unmirroredRows.length, 4)
   for (const row of unmirroredRows) {
     assert.equal(row.kind, 'table_dirty')
     assert.equal(row.payload_parts, 0)
@@ -728,7 +864,7 @@ test('exec, dump, and unrecognized D1/session methods pass through transparently
   }
 })
 
-// ── 5. waitUntil background writes & budget marker (SPEC §3.3 M5) ────────────
+// ── 6. waitUntil background writes & budget marker (SPEC §3.3 M5) ────────────
 
 test('waitUntil writes schedule ctx.waitUntil(flush) with write-ahead budget marker resolved on success', async () => {
   const hmacKey = 'unit-test-hmac-key-waituntil-budget-32bytes-secret'
@@ -759,7 +895,6 @@ test('waitUntil writes schedule ctx.waitUntil(flush) with write-ahead budget mar
     ctx,
     async (effectiveEnv) => {
       capturedDb = effectiveEnv.LEARNING_DB!
-      // Main invocation returns cleanly before background write runs
     },
     {
       metrics,
@@ -767,7 +902,6 @@ test('waitUntil writes schedule ctx.waitUntil(flush) with write-ahead budget mar
     },
   )
 
-  // Background write happens AFTER main invocation finished (inside waitUntil)
   await capturedDb!.prepare('UPDATE strategy_spec_registry SET status = ? WHERE id = ?').bind('active', 1).run()
   assert.ok(waitUntilPromises.length >= 1, 'post-invocation write must schedule ctx.waitUntil(flush)')
   await Promise.all(waitUntilPromises)
@@ -777,7 +911,7 @@ test('waitUntil writes schedule ctx.waitUntil(flush) with write-ahead budget mar
   assert.equal(metrics.budgetMarkersResolved, 1)
   const budgetRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'budget')
   assert.equal(budgetRows.length, 1)
-  assert.equal(budgetRows[0].state, 'applied', 'budget marker must be resolved to applied after flush succeeds')
+  assert.equal(budgetRows[0].state, 'applied')
   assert.deepEqual(JSON.parse(budgetRows[0].tables_json), ['strategy_spec_registry'])
 })
 
@@ -799,7 +933,6 @@ test('waitUntil budget marker stays pending if flush never completes (simulating
     })) as typeof fetch,
   })
 
-  // Start flush with budget marker enabled, yield a microtask so write-ahead marker lands
   void sink.sendFlush(
     {
       flush_id: 'worker:waituntil-killed',
@@ -812,13 +945,13 @@ test('waitUntil budget marker stays pending if flush never completes (simulating
 
   const budgetRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'budget')
   assert.equal(budgetRows.length, 1)
-  assert.equal(budgetRows[0].state, 'pending', 'pending budget marker must already exist in ops D1 before HTTP completes')
+  assert.equal(budgetRows[0].state, 'pending')
   assert.deepEqual(JSON.parse(budgetRows[0].tables_json), ['model_artifact_registry'])
 })
 
-// ── 6. Outbox write failure -> KV pg_mirror:lost:* fallback (§3.2 #6, §10-7) ─
+// ── 7. Outbox failure -> KV lost fallback + S1 fail-closed pending estimate ──
 
-test('outbox write failure writes KV pg_mirror:lost:<yyyymmdd>:<uuid> with table names only and 35d TTL', async () => {
+test('outbox write failure writes KV pg_mirror:lost:* and S1 pending-estimate failure fails closed to table_dirty', async () => {
   const ops = createFakeOpsD1({ failAll: true })
   const kv = createFakeKv()
   const metrics = createEmptyLearningMirrorMetrics()
@@ -852,13 +985,36 @@ test('outbox write failure writes KV pg_mirror:lost:<yyyymmdd>:<uuid> with table
   assert.equal(metrics.kvLostMarkerWrites, 1)
   assert.equal(kv.store.size, 1)
   const [[kvKey, kvEntry]] = [...kv.store.entries()]
-  assert.match(kvKey, /^pg_mirror:lost:20261230:[A-Za-z0-9_-]{8,64}$/)
+  assert.ok(parsePgMirrorLostKvKey(kvKey) !== null, 'KV key must parse via pgMirrorSign.parsePgMirrorLostKvKey')
   assert.equal(kvEntry.ttl, PG_MIRROR_LOST_TTL_SECONDS)
-  assert.deepEqual(JSON.parse(kvEntry.value), ['predictions', 'strategy_decision_log'])
+  assert.deepEqual(parsePgMirrorLostValue(kvEntry.value), ['predictions', 'strategy_decision_log'])
   assert.equal(kvEntry.value.includes('SECRET_VAL'), false, 'KV lost marker must contain table names ONLY')
 
-  // Verify 8 MiB invocation cap & 200 MiB global pending cap downgrade payload -> table_dirty
+  // S1: pending bytes estimate failure fails closed -> downgrades payload to table_dirty
   ops.setFailAll(false)
+  ops.setFailPendingEstimate(true)
+  const failClosedRes = await writeOpsOutboxRecord(
+    {
+      flushId: 'worker:s1-fail-closed',
+      source: 'worker',
+      kind: 'payload',
+      tables: ['predictions'],
+      entryCount: 1,
+      errorClass: 'timeout',
+      payload: {
+        flush_id: 'worker:s1-fail-closed',
+        source: 'worker',
+        entries: [{ seq: 1, group: 1, sql: 'INSERT INTO predictions VALUES (1)', params: [], d1_meta: { changes: 1, last_row_id: 1 } }],
+      },
+    },
+    { opsDb: ops.db, kv: kv.kv, hmacKey: 'test-hmac-key-kv-fallback-32bytes', now: () => nowMs },
+  )
+  assert.equal(failClosedRes.effectiveKind, 'table_dirty')
+  assert.equal(ops.outboxRows.get('worker:s1-fail-closed')?.kind, 'table_dirty')
+  assert.equal(ops.outboxRows.get('worker:s1-fail-closed')?.payload_parts, 0)
+
+  // 200 MiB global pending cap downgrades payload -> table_dirty
+  ops.setFailPendingEstimate(false)
   ops.setPendingBytes(200 * 1024 * 1024)
   const capped = await writeOpsOutboxRecord(
     {
@@ -878,18 +1034,16 @@ test('outbox write failure writes KV pg_mirror:lost:<yyyymmdd>:<uuid> with table
   )
   assert.equal(capped.effectiveKind, 'table_dirty')
   assert.equal(ops.outboxRows.get('worker:cap-1')?.kind, 'table_dirty')
-  assert.equal(ops.outboxRows.get('worker:cap-1')?.payload_parts, 0)
 
-  // Verify UTF-8 part splitter splits cleanly
   const parts = splitUtf8Parts('繁體中文測試abc'.repeat(20), 64)
   assert.ok(parts.length > 1)
   assert.equal(parts.join(''), '繁體中文測試abc'.repeat(20))
   assert.ok(buildPgMirrorLostKvKey('20261230').startsWith(PG_MIRROR_LOST_KEY_PREFIX))
 })
 
-// ── 7. Node-runner spool: inflight BEFORE first D1 write, 0600, 256 MiB cap ─
+// ── 8. Node-runner spool: inflight BEFORE first D1 write, 0600, 256 MiB, S4 ──
 
-test('node-runner spool writes inflight marker BEFORE first D1 write, enforces 0600, and stops at 256 MiB cap', async () => {
+test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 256 MiB cap, and deduplicates disabled marker (S4)', async () => {
   assert.equal(NODE_SPOOL_MAX_BYTES, 256 * 1024 * 1024)
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-spool-test-'))
@@ -921,24 +1075,22 @@ test('node-runner spool writes inflight marker BEFORE first D1 write, enforces 0
       },
     )
 
-    // 1. Inflight marker MUST precede the very first learning D1 write!
     const inflightIdx = timeline.indexOf('ops_outbox_insert:inflight:table_dirty')
     const firstWriteIdx = timeline.indexOf('learning_d1:run:INSERT')
     assert.ok(inflightIdx >= 0, 'inflight marker must be written to ops D1')
     assert.ok(firstWriteIdx > inflightIdx, `inflight marker (${inflightIdx}) must precede first learning D1 write (${firstWriteIdx})`)
 
-    // 2. Spool file mode is 0600 and lines match S1-3 apply_spool_file JSONL schema
     const mode = fs.statSync(spoolPath).mode & 0o777
     assert.equal(mode, 0o600)
     const lines = fs.readFileSync(spoolPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.equal(lines.length, 2)
     assert.equal(lines[0].event, 'inflight')
     assert.equal(ops.outboxRows.get(lines[0].flush_id)?.error_class, 'inflight')
-    assert.equal(ops.outboxRows.get(lines[0].flush_id)?.payload_mac, null, 'node child must never write payload_mac')
+    assert.equal(ops.outboxRows.get(lines[0].flush_id)?.payload_mac, null)
     assert.equal(lines[1].source, 'node:screener')
     assert.equal(lines[1].entries.length, 1)
 
-    // 3. 256 MiB cap behavior (tested with tight maxSpoolBytes): stops spooling + writes table_dirty
+    // 256 MiB cap behavior: stops spooling + writes table_dirty with canonical error_class='budget'
     const capSpoolPath = path.join(tmpDir, 'capped.jsonl')
     const capOps = createFakeOpsD1()
     const capSink = createNodeSpoolMirrorSink({
@@ -969,14 +1121,14 @@ test('node-runner spool writes inflight marker BEFORE first D1 write, enforces 0
       useBudgetMarker: false,
     })
     assert.equal(overflowRes.ok, false)
-    assert.equal(overflowRes.errorClass, 'spool_overflow')
+    assert.equal(overflowRes.errorClass, 'budget')
     assert.equal(capSink.isOverflowed(), true)
     assert.equal(fs.statSync(capSpoolPath).size, sizeAfterInflight, 'oversized batch must NOT be appended to spool')
-    const overflowRows = [...capOps.outboxRows.values()].filter((r) => r.error_class === 'spool_overflow')
+    const overflowRows = [...capOps.outboxRows.values()].filter((r) => r.error_class === 'budget')
     assert.equal(overflowRows.length, 1)
     assert.equal(overflowRows[0].kind, 'table_dirty')
 
-    // 4. Rejects spool path inside ATOMIC_CHECKPOINT_DIR (SECURITY_REVIEW §10-3)
+    // Rejects spool path inside ATOMIC_CHECKPOINT_DIR AND deduplicates disabled marker once per run (S4)
     const checkpointDir = path.join(tmpDir, 'atomic-ckpt')
     fs.mkdirSync(checkpointDir, { recursive: true })
     const forbiddenSpool = path.join(checkpointDir, 'forbidden.jsonl')
@@ -985,65 +1137,101 @@ test('node-runner spool writes inflight marker BEFORE first D1 write, enforces 0
       source: 'node:screener',
       spoolPath: forbiddenSpool,
       atomicCheckpointDir: checkpointDir,
-      jobTables: ['predictions'],
+      jobTables: ['strategy_decision_log'],
       opsDb: ckptOps.db,
       kv: kv.kv,
     })
     await ckptSink.writeInflightMarker('ckpt-guard')
     await ckptSink.sendFlush(
-      { flush_id: 'node:screener:ckpt', source: 'node:screener', entries: [{ seq: 1, group: 1, sql: 'INSERT INTO predictions VALUES (1)', params: [], d1_meta: { changes: 1, last_row_id: 1 } }] },
-      { tables: ['predictions'], useBudgetMarker: false },
+      { flush_id: 'node:screener:ckpt-1', source: 'node:screener', entries: [{ seq: 1, group: 1, sql: 'INSERT INTO strategy_decision_log VALUES (1)', params: [], d1_meta: { changes: 1, last_row_id: 1 } }] },
+      { tables: ['strategy_decision_log'], useBudgetMarker: false },
+    )
+    await ckptSink.sendFlush(
+      { flush_id: 'node:screener:ckpt-2', source: 'node:screener', entries: [{ seq: 2, group: 2, sql: 'INSERT INTO strategy_decision_log VALUES (2)', params: [], d1_meta: { changes: 1, last_row_id: 2 } }] },
+      { tables: ['strategy_decision_log'], useBudgetMarker: false },
     )
     assert.equal(fs.existsSync(forbiddenSpool), false, 'must NEVER create spool file inside ATOMIC_CHECKPOINT_DIR')
-    assert.ok([...ckptOps.outboxRows.values()].some((r) => r.error_class === 'spool_inside_atomic_checkpoint_dir'))
+    const disabledRows = [...ckptOps.outboxRows.values()].filter((r) => r.error_class === 'unmirrored_context')
+    assert.equal(disabledRows.length, 1, 'S4: spool-disabled table_dirty marker must be written at most once per run')
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
 
-// ── 8. Atomic detection mode (0 spool, marks unmirrored_context on write) ────
+// ── 9. F3: Fail-closed Atomic read-only detection guard (0 learning binding, 0 spool) ─
 
-test('atomic detection mode writes 0 spool files and records unmirrored_context on unexpected learning write', async () => {
+test('F3: atomic read-only detection guard throws atomic_population_read_only, executes 0 writes, writes 0 spool, and records unmirrored_context', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-atomic-test-'))
   const decoySpool = path.join(tmpDir, 'must-not-exist.jsonl')
   const prevSpoolEnv = process.env.PG_MIRROR_SPOOL
   process.env.PG_MIRROR_SPOOL = decoySpool
 
   try {
-    const learning = createFakeLearningD1()
     const ops = createFakeOpsD1()
     const alerts: string[] = []
     const { logger } = createCapturingLogger()
 
-    const detection = createAtomicLearningDetectionD1(learning.db, ops.db, {
+    const detection = createAtomicReadOnlyDetectionD1(ops.db, {
       source: 'node:atomic',
       logger,
       onAlert: (line) => { alerts.push(line) },
     })
 
-    // Reads are completely silent
-    await detection.db.prepare('SELECT * FROM predictions WHERE id = ?').bind(1).all()
+    // Atomic env shape: strictly NO LEARNING_DB binding (preserves S1-0 atomic_population_read_only)
+    const atomicEnv = {
+      DB: detection.db,
+      OPS_DB: detection.db,
+      MULTI_D1_ACTIVE_DOMAINS: 'ops',
+      MULTI_D1_STRICT: 'true',
+    } as any
+
+    // Verify learning domain cannot obtain a writable binding:
+    // - shadowDatabaseForDataDomain returns null (no LEARNING_DB binding)
+    // - databaseForDataDomain(atomicEnv, 'learning') resolves to read-only DB and any write throws atomic_population_read_only
+    assert.equal(shadowDatabaseForDataDomain(atomicEnv, 'learning'), null)
+    const routedLearningDb = databaseForDataDomain(atomicEnv, 'learning')
+    assert.equal(routedLearningDb, detection.db)
+    assert.throws(
+      () => routedLearningDb.prepare('INSERT INTO predictions (id) VALUES (?)'),
+      /atomic_population_read_only/,
+    )
+    await detection.flushPendingMarkers()
+    assert.equal(ops.outboxRows.size, 1)
+    assert.equal([...ops.outboxRows.values()][0].error_class, 'unmirrored_context')
+    assert.deepEqual(JSON.parse([...ops.outboxRows.values()][0].tables_json), ['predictions'])
+    ops.outboxRows.clear()
+    alerts.length = 0
+
+    // SELECT passes through cleanly with 0 outbox markers and 0 alerts
+    const selectRes = await detection.db.prepare('SELECT 1 AS ok').all()
+    assert.equal(selectRes.success, true)
+    assert.equal(ops.getCounts().selectCalls, 1)
     assert.equal(ops.outboxRows.size, 0)
     assert.equal(alerts.length, 0)
 
-    // Unexpected write executes on D1 unchanged, writes 0 spool, writes ops outbox unmirrored_context + alert
-    const writeRes = await detection.db
-      .prepare('INSERT INTO strategy_decision_log (id, note) VALUES (?, ?)')
-      .bind(7, 'atomic-write')
-      .run()
-    assert.equal(writeRes.success, true)
+    // Non-SELECT learning write throws atomic_population_read_only (fail-closed!) AND writes unmirrored_context marker
+    assert.throws(
+      () => detection.db.prepare('INSERT INTO strategy_decision_log (id, note) VALUES (?, ?)'),
+      /atomic_population_read_only/,
+    )
+    // exec() also throws atomic_population_read_only AND records unmirrored_context
+    assert.throws(
+      () => (detection.db as any).exec('DELETE FROM predictions'),
+      /atomic_population_read_only/,
+    )
     await detection.flushPendingMarkers()
 
     assert.equal(fs.existsSync(decoySpool), false, 'atomic detection mode must NEVER create or write spool files')
-    assert.equal(ops.outboxRows.size, 1)
-    const [row] = [...ops.outboxRows.values()]
-    assert.equal(row.source, 'node:atomic')
-    assert.equal(row.kind, 'table_dirty')
-    assert.equal(row.error_class, 'unmirrored_context')
-    assert.equal(row.payload_parts, 0)
-    assert.equal(row.payload_mac, null)
-    assert.deepEqual(JSON.parse(row.tables_json), ['strategy_decision_log'])
-    assert.equal(alerts.length, 1)
+    assert.equal(ops.outboxRows.size, 2)
+    const rows = [...ops.outboxRows.values()]
+    assert.equal(rows[0].source, 'node:atomic')
+    assert.equal(rows[0].kind, 'table_dirty')
+    assert.equal(rows[0].error_class, 'unmirrored_context')
+    assert.equal(rows[0].payload_parts, 0)
+    assert.equal(rows[0].payload_mac, null)
+    assert.deepEqual(JSON.parse(rows[0].tables_json), ['strategy_decision_log'])
+    assert.equal(rows[1].error_class, 'unmirrored_context')
+    assert.equal(alerts.length, 2)
   } finally {
     if (prevSpoolEnv === undefined) delete process.env.PG_MIRROR_SPOOL
     else process.env.PG_MIRROR_SPOOL = prevSpoolEnv
@@ -1051,7 +1239,7 @@ test('atomic detection mode writes 0 spool files and records unmirrored_context 
   }
 })
 
-// ── 9. Sentinel log leak test (SPEC §3.9b, SECURITY_REVIEW S-F) ──────────────
+// ── 10. Sentinel log leak test (SPEC §3.9b, SECURITY_REVIEW S-F) ─────────────
 
 test('sentinel log test: zero SQL text, zero bind params, zero response body, zero HMAC key in all logs/alerts/KV', async () => {
   const SENTINEL_PARAM = '__SENTINEL_9f3_PARAM_LEAK_CHECK__'
@@ -1067,7 +1255,6 @@ test('sentinel log test: zero SQL text, zero bind params, zero response body, ze
     error: (m) => capturedLogs.push(m),
   }
 
-  // Path A: Worker HTTP apply 500 + ops D1 overload -> KV fallback + DDL + exec unmirrored
   const learning = createFakeLearningD1()
   const ops = createFakeOpsD1({ failAll: true })
   const kv = createFakeKv({
@@ -1104,13 +1291,12 @@ test('sentinel log test: zero SQL text, zero bind params, zero response body, ze
     },
   )
 
-  // Path B: Node-runner spool overflow & write error
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-sentinel-'))
   try {
     const spoolSink = createNodeSpoolMirrorSink({
       source: 'node:screener',
       spoolPath: path.join(tmpDir, 'cap.jsonl'),
-      jobTables: ['config_lifecycle_state'],
+      jobTables: ['strategy_decision_log'],
       opsDb: ops.db,
       kv: kv.kv,
       maxSpoolBytes: 100,
@@ -1123,28 +1309,28 @@ test('sentinel log test: zero SQL text, zero bind params, zero response body, ze
         entries: [{
           seq: 1,
           group: 1,
-          sql: `UPDATE config_lifecycle_state SET state_json = ? WHERE tag = '${SENTINEL_SQL_LIT}'`,
+          sql: `UPDATE strategy_decision_log SET note = ? WHERE tag = '${SENTINEL_SQL_LIT}'`,
           params: [SENTINEL_PARAM],
           d1_meta: { changes: 1, last_row_id: 0 },
         }],
       },
-      { tables: ['config_lifecycle_state'], useBudgetMarker: false },
+      { tables: ['strategy_decision_log'], useBudgetMarker: false },
     )
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 
-  // Path C: Atomic detection mode unexpected write
-  const atomicDet = createAtomicLearningDetectionD1(learning.db, ops.db, {
+  // Atomic read-only detection violation must not leak SQL/sentinel into stderr/alerts/KV
+  const atomicDet = createAtomicReadOnlyDetectionD1(ops.db, {
     source: 'node:atomic',
     kv: kv.kv,
     logger,
     onAlert: (line) => { capturedAlerts.push(line) },
   })
-  await atomicDet.db
-    .prepare(`INSERT INTO config_lifecycle_state (state_json) VALUES (?) -- ${SENTINEL_SQL_LIT}`)
-    .bind(SENTINEL_PARAM)
-    .run()
+  assert.throws(
+    () => atomicDet.db.prepare(`INSERT INTO config_lifecycle_state (state_json) VALUES ('${SENTINEL_PARAM}') -- ${SENTINEL_SQL_LIT}`),
+    /atomic_population_read_only/,
+  )
   await atomicDet.flushPendingMarkers()
 
   const allOutputs = [
@@ -1165,13 +1351,19 @@ test('sentinel log test: zero SQL text, zero bind params, zero response body, ze
   }
 })
 
-// ── 10. Entrypoint wiring contract tests ─────────────────────────────────────
+// ── 11. Entrypoint wiring & F1/F3 single-owner contract tests ────────────────
 
-test('Worker index.ts and node-runner job mains wire S1-2 recorder & detection mode per SPEC §3.3', () => {
+test('F1/F3 contract: recorder imports S1-4 pgMirrorSign.ts, index.ts/node-runner wire correctly, atomic never binds LEARNING_DB', () => {
+  const recorderSrc = fs.readFileSync(new URL('./learningMirrorRecorder.ts', import.meta.url), 'utf8')
   const indexSrc = fs.readFileSync(new URL('../index.ts', import.meta.url), 'utf8')
   const screenerSrc = fs.readFileSync(new URL('../node-runner/screenerJobMain.ts', import.meta.url), 'utf8')
   const s12Src = fs.readFileSync(new URL('../node-runner/s12StructureBatchJobMain.ts', import.meta.url), 'utf8')
   const atomicSrc = fs.readFileSync(new URL('../node-runner/atomicPopulationJobMain.ts', import.meta.url), 'utf8')
+
+  // F1: learningMirrorRecorder.ts imports from S1-4 pgMirrorSign.ts and has zero duplicate HMAC implementation
+  assert.ok(recorderSrc.includes("from './pgMirrorSign'"))
+  assert.equal(recorderSrc.includes('crypto.subtle.importKey'), false, 'HMAC signing must live solely in pgMirrorSign.ts')
+  assert.equal(recorderSrc.includes('crypto.subtle.digest'), false, 'SHA-256 helper must live solely in pgMirrorSign.ts')
 
   // Worker index.ts wraps all 3 entrypoints before withOpsRuntimeScope
   assert.equal((indexSrc.match(/withWorkerLearningMirror\(/g) ?? []).length, 3)
@@ -1183,14 +1375,18 @@ test('Worker index.ts and node-runner job mains wire S1-2 recorder & detection m
   assert.ok(s12Src.includes('withNodeSpoolLearningMirror'))
   assert.ok(s12Src.includes("source: 'node:s12'"))
 
-  // Atomic uses detection mode ONLY (zero spool import or PG_MIRROR_SPOOL reference)
-  assert.ok(atomicSrc.includes('createAtomicLearningDetectionD1'))
+  // F3: atomicPopulationJobMain.ts preserves S1-0 atomic_population_read_only invariant (0 LEARNING_DB, 0 spool)
+  assert.ok(atomicSrc.includes('createAtomicReadOnlyDetectionD1'))
+  assert.ok(atomicSrc.includes('atomic_population_read_only'))
+  assert.ok(atomicSrc.includes('/^\\s*SELECT\\b/i'))
+  assert.equal(atomicSrc.includes('LEARNING_DB'), false, 'atomic must NEVER bind or reference LEARNING_DB')
+  assert.equal(atomicSrc.includes('CF_D1_LEARNING_DB_ID'), false, 'atomic must NEVER reference CF_D1_LEARNING_DB_ID')
   assert.equal(atomicSrc.includes('learningMirrorNodeSpool'), false)
   assert.equal(atomicSrc.includes('withNodeSpoolLearningMirror'), false)
   assert.equal(atomicSrc.includes('PG_MIRROR_SPOOL'), false)
 })
 
-// ── 11. Buffer thresholds, 15s invocation budget, and runtime DDL ────────────
+// ── 12. Buffer thresholds, 15s invocation budget, and runtime DDL ────────────
 
 test('buffer auto-flushes at 200 entries or 2 MiB threshold, runtime DDL emits ddl_seen without HTTP apply', async () => {
   const sentFlushes: LearningMirrorFlushPayload[] = []
@@ -1213,11 +1409,9 @@ test('buffer auto-flushes at 200 entries or 2 MiB threshold, runtime DDL emits d
   })
   const db = createLearningMirrorD1(learning.db, recorder)
 
-  // Runtime DDL executes on D1 unchanged, emits ddl_seen, NOT sent as DML flush
   const ddlRes = await db.prepare('CREATE TABLE IF NOT EXISTS strategy_spec_registry (id INTEGER)').run()
   assert.equal(ddlRes.success, true)
 
-  // 205 writes trigger auto-flush at 200, then final 5 on finishInvocation
   for (let i = 1; i <= 205; i += 1) {
     await db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
   }
@@ -1251,7 +1445,6 @@ test('Worker invocation 15s mirror budget exhaustion falls back directly to outb
     metrics,
     fetchImpl: (async () => {
       fetchCalls += 1
-      // Simulate slow apply taking 15.1 seconds on first flush
       nowMs += 15_100
       return new Response(JSON.stringify({ status: 'applied' }), { status: 200 })
     }) as typeof fetch,
@@ -1264,7 +1457,6 @@ test('Worker invocation 15s mirror budget exhaustion falls back directly to outb
   assert.equal(r1.ok, true)
   assert.equal(fetchCalls, 1)
 
-  // Second flush sees elapsed >= 15_000ms -> skips HTTP and writes signed outbox with error_class='budget'
   const r2 = await sink.sendFlush(
     { flush_id: 'worker:b2', source: 'worker', entries: [{ seq: 2, group: 2, sql: 'INSERT INTO predictions VALUES (2)', params: [], d1_meta: { changes: 1, last_row_id: 2 } }] },
     { tables: ['predictions'], useBudgetMarker: false },

@@ -1,6 +1,6 @@
 {
   "schema_version": "r4-gate-policy-v2",
-  "status": "draft_pending_freeze",
+  "status": "frozen",
   "supersedes": {
     "schema_version": "r4-gate-policy-v1",
     "policy_sha256": "ed51ca2c4a73d184d84db0039b0b3e8cd38f1ce8c85f70ce6ae04d33ee4fae20",
@@ -22,7 +22,7 @@
     "record_only_identity_fields": [
       "grant_key"
     ],
-    "count_floor": null
+    "count_floor": "2026-12-21"
   },
   "d12_replay": {
     "receipt_schema": "d12-replay-receipt-v1",
@@ -101,7 +101,8 @@
   "freshness": "as_of is the latest trading day on or before the Taiwan date of generated_at",
   "calendar": {
     "official_closures": [
-      "2026-12-25"
+      "2026-12-25",
+      "2027-01-01"
     ],
     "note": "TWSE published market closures covering the gate window; filled from the TWSE announcement when Wei freezes this policy. Evidence may only add ad hoc closures (e.g. typhoon) that Wei confirmed one by one."
   }

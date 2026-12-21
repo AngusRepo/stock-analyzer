@@ -5127,21 +5127,25 @@ export async function processUpdateBatch(
       return
     }
     const startedAt = Date.now()
+    const { isPgMirrorParityTerminalError, runPgMirrorParityTask } = await import('./pgMirrorTriggerTasks')
     try {
-      const { runPgMirrorParityTask } = await import('./pgMirrorTriggerTasks')
       const summary = await runPgMirrorParityTask(env, {
         mode,
         runDate,
         runId,
         cursor: msg.cursorKey || undefined,
+        segmentIndex: typeof msg.cursor === 'number' && Number.isFinite(msg.cursor) && msg.cursor > 0 ? msg.cursor : undefined,
+        fromContinuation: true,
       })
       const isComplete = /\bstatus=complete\b/.test(summary)
+      const isTerminalErrorNoop = /\bnoop=1\b/.test(summary) && /\bstatus=(diff|budget_exhausted|stopped)\b/.test(summary)
       await logSchedulerResult(env.KV, 'pg-mirror-parity', {
-        status: isComplete ? 'success' : 'running',
+        status: isComplete ? 'success' : isTerminalErrorNoop ? 'error' : 'running',
         summary,
         duration_ms: Date.now() - startedAt,
         run_id: runId,
         run_date: runDate,
+        ...(isTerminalErrorNoop ? { error: summary } : {}),
         alert_dedup_scope: mode,
       }, env)
     } catch (error: any) {
@@ -5155,7 +5159,12 @@ export async function processUpdateBatch(
         error: String(error),
         alert_dedup_scope: mode,
       }, env)
-      throw error
+      // SPEC §13-1 (CR r3 H1): Terminal outcomes (diff, budget_exhausted, stopped, non-retryable 4xx)
+      // MUST log & alert without rethrowing, so UPDATE_QUEUE never redelivers 8x and corrupts totals.
+      // Only transient errors (timeout, network_error, HTTP 5xx/429, continuation_dispatch_failed) rethrow.
+      if (!isPgMirrorParityTerminalError(error)) {
+        throw error
+      }
     }
     return
   }

@@ -45,6 +45,8 @@ export type Bindings = {
   ML_CONTROLLER_SECRET?: string
   // Dedicated HMAC-SHA256 signing key for Cloud SQL Stage 1 pg-mirror endpoints & outbox MAC (SPEC §3.4/§3.6/§3.9).
   PG_MIRROR_HMAC_KEY?: string
+  // Optional weekly parity rows_read cap override (SPEC §13-2: learning mirror total_rows * 1.5, capped at 10,000,000).
+  PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ?: string
   // Dedicated private broker execution gateway. Secrets must be configured as
   // Cloudflare secrets, never plaintext wrangler vars.
   EXECUTION_GATEWAY_URL?: string

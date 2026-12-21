@@ -22,8 +22,12 @@ import {
 } from './pgMirrorSign'
 import {
   drainKvLostMarkersToOutbox,
+  isPgMirrorParityTerminalError,
+  PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
   PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+  PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL,
   pgMirrorParityStateKvKey,
+  resolvePgMirrorParityMaxRowsReadTotal,
   resolvePgMirrorParityMode,
   runPgMirrorCatchupTask,
   runPgMirrorParityTask,
@@ -31,6 +35,7 @@ import {
   type PgMirrorParityKvState,
 } from './pgMirrorTriggerTasks'
 import { logSchedulerResult } from './schedulerRunLogger'
+import { processUpdateBatch } from './updateOrchestrator'
 
 const WORKER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -664,7 +669,7 @@ test('G8 (§12-5) & Advisory Lock: catchup throws on degraded/weekend_reload/iso
     },
   )
 
-  // skipped_locked returns cleanly without throwing
+  // skipped_locked & skipped_reload_in_progress (§13-5) both return cleanly without throwing
   const lockedFetch: typeof fetch = async () => new Response(JSON.stringify({
     status: 'skipped_locked',
     error_class: 'none',
@@ -672,4 +677,262 @@ test('G8 (§12-5) & Advisory Lock: catchup throws on degraded/weekend_reload/iso
   }), { status: 200 })
   const lockedSummary = await runPgMirrorCatchupTask(env, { nowSeconds: CROSS_LANG_TS, fetchImpl: lockedFetch })
   assert.match(lockedSummary, /pg-mirror-catchup status=skipped_locked/)
+
+  const reloadFetch: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'skipped_reload_in_progress',
+    error_class: 'none',
+    pending_remaining: 4,
+  }), { status: 200 })
+  const reloadSummary = await runPgMirrorCatchupTask(env, { nowSeconds: CROSS_LANG_TS, fetchImpl: reloadFetch })
+  assert.match(reloadSummary, /pg-mirror-catchup status=skipped_reload_in_progress/)
+})
+
+test('H1 (§13-1): parity continuation does NOT rethrow terminal states, is idempotent on duplicate delivery, and DOES rethrow transient 503/timeout', async () => {
+  // 1) Segment 1 partial (150k) -> Queue continuation -> Segment 2 diff (40k, 3 diffs)
+  //    MUST NOT rethrow from processUpdateBatch, MUST log error, and duplicate delivery MUST be a no-op!
+  const kv = new FakeKvNamespace()
+  const enqueued: Array<{ msg: any; opts?: any }> = []
+  const env = {
+    KV: kv as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+    UPDATE_QUEUE: {
+      send: async (msg: any, opts?: any) => {
+        enqueued.push({ msg, opts })
+      },
+    },
+  } as any
+
+  let fetchCalls = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    fetchCalls += 1
+    if (fetchCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        next_cursor: 'tbl_70',
+        rows_read: 150_000,
+        tables_checked: 70,
+        diff_count: 0,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'diff',
+      next_cursor: null,
+      rows_read: 40_000,
+      tables_checked: 75,
+      diff_count: 3,
+      error_class: 'parity_diff_detected',
+    }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    // Seg 1 (Scheduler trigger)
+    const s1 = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-22',
+      nowSeconds: CROSS_LANG_TS,
+    })
+    assert.match(s1, /status=partial mode=daily/)
+    assert.equal(fetchCalls, 1)
+    assert.equal(enqueued.length, 1)
+    const contMsg = enqueued[0].msg
+    assert.equal(contMsg.type, 'pg_mirror_parity_continuation')
+    assert.equal(contMsg.cursor, 2)
+    assert.equal(contMsg.cursorKey, 'tbl_70')
+
+    // Seg 2 (Queue delivery #1): returns diff -> MUST NOT rethrow!
+    await processUpdateBatch(contMsg, env, {} as any)
+    assert.equal(fetchCalls, 2)
+    const stateAfterFirst = JSON.parse((await kv.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+    assert.equal(stateAfterFirst.status, 'diff')
+    assert.equal(stateAfterFirst.diff_count_total, 3)
+    assert.equal(stateAfterFirst.rows_read_total, 190_000)
+    assert.equal(stateAfterFirst.tables_checked_total, 145)
+
+    // Seg 2 (Duplicate Queue delivery #2): MUST be pure no-op — 0 extra controller calls, counts & status unchanged!
+    await processUpdateBatch(contMsg, env, {} as any)
+    assert.equal(fetchCalls, 2)
+    const stateAfterDup = JSON.parse((await kv.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+    assert.equal(stateAfterDup.status, 'diff')
+    assert.equal(stateAfterDup.diff_count_total, 3)
+    assert.equal(stateAfterDup.rows_read_total, 190_000)
+    assert.equal(stateAfterDup.tables_checked_total, 145)
+
+    // Verify scheduler log recorded error for diff
+    const logKeys = (await kv.list({ prefix: 'cron:log:pg-mirror-parity:' })).keys
+    assert.ok(logKeys.length >= 1, 'expected cron:log:pg-mirror-parity:<date> to be written')
+    const logRaw = await kv.get(logKeys[0].name)
+    assert.ok(logRaw)
+    assert.match(logRaw, /"status":"error"/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 2) Duplicate delivery of an already-completed partial segment cursor while status is still 'running' -> no-op!
+  const kvRunning = new FakeKvNamespace()
+  const envRunning = { ...env, KV: kvRunning as unknown as KVNamespace }
+  let runCalls = 0
+  const runningFetch: typeof fetch = async () => {
+    runCalls += 1
+    return new Response(JSON.stringify({
+      status: 'partial',
+      next_cursor: runCalls === 1 ? 'tbl_50' : 'tbl_100',
+      rows_read: 20_000,
+      tables_checked: 50,
+      diff_count: 0,
+    }), { status: 200 })
+  }
+  await runPgMirrorParityTask(envRunning, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: runningFetch, scheduleContinuation: async () => {} })
+  await runPgMirrorParityTask(envRunning, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS + 5, cursor: 'tbl_50', segmentIndex: 2, fromContinuation: true, fetchImpl: runningFetch, scheduleContinuation: async () => {} })
+  assert.equal(runCalls, 2)
+  // Duplicate delivery of segment 2 (cursor 'tbl_50', segmentIndex 2) MUST no-op!
+  const dupPartial = await runPgMirrorParityTask(envRunning, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS + 10, cursor: 'tbl_50', segmentIndex: 2, fromContinuation: true, fetchImpl: runningFetch, scheduleContinuation: async () => {} })
+  assert.match(dupPartial, /status=running.*noop=1/)
+  assert.equal(runCalls, 2)
+
+  // 3) Saturday maintenance window `stopped/saturday_maintenance_window`:
+  //    Queue continuation does NOT rethrow, duplicate continuation no-ops,
+  //    and subsequent Scheduler trigger (`resumeStopped: true`) resumes from preserved cursor!
+  const kvStopped = new FakeKvNamespace()
+  const envStopped = { ...env, KV: kvStopped as unknown as KVNamespace }
+  let stopCalls = 0
+  const seenCursors: Array<string | null> = []
+  globalThis.fetch = (async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    seenCursors.push(body.cursor ?? null)
+    stopCalls += 1
+    if (stopCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'stopped',
+        next_cursor: 'tbl_90',
+        rows_read: 50_000,
+        tables_checked: 40,
+        diff_count: 0,
+        error_class: 'saturday_maintenance_window',
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'complete',
+      next_cursor: null,
+      rows_read: 60_000,
+      tables_checked: 105,
+      diff_count: 0,
+    }), { status: 200 })
+  }) as typeof fetch
+  try {
+    const stopMsg = {
+      type: 'pg_mirror_parity_continuation',
+      cursor: 2,
+      cursorKey: 'tbl_50',
+      triggerTime: '2026-12-26',
+      runId: 'parity-weekly-2026-12-26',
+      parityMode: 'weekly',
+    } as any
+    // Delivery #1 -> stopped/saturday_maintenance_window -> NO rethrow!
+    await processUpdateBatch(stopMsg, envStopped, {} as any)
+    assert.equal(stopCalls, 1)
+    const stoppedKv = JSON.parse((await kvStopped.get(pgMirrorParityStateKvKey('weekly', '2026-12-26')))!) as PgMirrorParityKvState
+    assert.equal(stoppedKv.status, 'stopped')
+    assert.equal(stoppedKv.cursor, 'tbl_90')
+    assert.equal(stoppedKv.error_class, 'saturday_maintenance_window')
+
+    // Delivery #2 (duplicate continuation) -> NO-OP!
+    await processUpdateBatch(stopMsg, envStopped, {} as any)
+    assert.equal(stopCalls, 1)
+
+    // Post-maintenance Scheduler trigger (`resumeStopped: true`) -> resumes from `tbl_90` and completes!
+    const resumed = await runPgMirrorParityTask(envStopped, {
+      mode: 'weekly',
+      runDate: '2026-12-26',
+      resumeStopped: true,
+      nowSeconds: CROSS_LANG_TS + 7200,
+    })
+    assert.match(resumed, /status=complete mode=weekly/)
+    assert.equal(stopCalls, 2)
+    assert.equal(seenCursors[1], 'tbl_90')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 4) Transient HTTP 503 and TimeoutError MUST still rethrow in processUpdateBatch so UPDATE_QUEUE retries!
+  for (const modeCase of ['http503', 'timeout'] as const) {
+    const kvTransient = new FakeKvNamespace()
+    const envTransient = { ...env, KV: kvTransient as unknown as KVNamespace }
+    globalThis.fetch = (async () => {
+      if (modeCase === 'http503') {
+        return new Response(JSON.stringify({ status: 'error', error_class: 'controller_overloaded' }), { status: 503 })
+      }
+      const err = new Error('timed out')
+      err.name = 'TimeoutError'
+      throw err
+    }) as typeof fetch
+    try {
+      await assert.rejects(
+        () => processUpdateBatch(
+          {
+            type: 'pg_mirror_parity_continuation',
+            cursor: 2,
+            cursorKey: 'tbl_30',
+            triggerTime: '2026-12-22',
+            runId: `parity-transient-${modeCase}`,
+            parityMode: 'daily',
+          } as any,
+          envTransient,
+          {} as any,
+        ),
+        (err: unknown) => {
+          assert.equal(isPgMirrorParityTerminalError(err), false)
+          return true
+        },
+      )
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  }
+})
+
+test('H2 (§13-2): daily parity sends max_rows_read_total=200000 while weekly sends 10000000 (env-overridable, capped at 10M)', async () => {
+  const seenPayloads: Array<Record<string, unknown>> = []
+  const captureFetch: typeof fetch = async (_input, init) => {
+    seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+    return new Response(JSON.stringify({
+      status: 'complete',
+      next_cursor: null,
+      rows_read: 405_524, // predictions full COUNT(*) size — MUST NOT trip weekly budget!
+      tables_checked: 145,
+      diff_count: 0,
+    }), { status: 200 })
+  }
+
+  // 1) Daily default -> 200,000
+  const envDaily = {
+    KV: new FakeKvNamespace() as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+  } as any
+  await assert.rejects(
+    () => runPgMirrorParityTask(envDaily, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: captureFetch }),
+    /status=budget_exhausted/,
+  )
+  assert.equal(seenPayloads[0].mode, 'daily')
+  assert.equal(seenPayloads[0].max_rows_read_total, PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL)
+  assert.equal(seenPayloads[0].max_rows_read_total, 200_000)
+
+  // 2) Weekly default -> 10,000,000 (405,524-row predictions table completes cleanly!)
+  const envWeekly = {
+    KV: new FakeKvNamespace() as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+  } as any
+  const weeklySummary = await runPgMirrorParityTask(envWeekly, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: CROSS_LANG_TS, fetchImpl: captureFetch })
+  assert.match(weeklySummary, /status=complete mode=weekly.*rows_read=405524/)
+  assert.equal(seenPayloads[1].mode, 'weekly')
+  assert.equal(seenPayloads[1].max_rows_read_total, PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL)
+  assert.equal(seenPayloads[1].max_rows_read_total, 10_000_000)
+
+  // 3) Weekly env override (M1-c total_rows * 1.5) respected and capped at 10,000,000
+  assert.equal(resolvePgMirrorParityMaxRowsReadTotal('weekly', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '3500000' }), 3_500_000)
+  assert.equal(resolvePgMirrorParityMaxRowsReadTotal('weekly', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '99999999' }), 10_000_000)
+  assert.equal(resolvePgMirrorParityMaxRowsReadTotal('daily', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '3500000' }), 200_000)
 })

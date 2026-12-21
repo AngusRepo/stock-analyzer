@@ -102,6 +102,7 @@ POISON_RECONCILE_PREFIX = "poison_reconcile:"
 REPLAY_RECONCILE_PREFIX = "replay_reconcile:"
 RQ_RETRY_TRACKER_PREFIX = "rq_retry:"
 CATCHUP_ADVISORY_LOCK_KEY = 5810014
+RELOAD_LEASE_KV_KEY = "pg_mirror:reload_lease:v1:learning"
 
 # F4-5: Job timeout ceilings from `deploy_ml_controller.sh` + 600s safety buffer.
 INFLIGHT_TIMEOUT_BUFFER_SECONDS = 600
@@ -151,14 +152,67 @@ def _replay_reconcile_flush_id(orig_flush_id: str) -> str:
     return f"{REPLAY_RECONCILE_PREFIX}{digest}"
 
 
-def is_tw_trading_hours(now_utc: datetime) -> bool:
-    """True during TW trading hours (Mon-Fri 06:30-13:30 Asia/Taipei; SPEC §4.2)."""
+def is_tw_trading_hours(
+    now_utc: datetime,
+    *,
+    read_holiday: Callable[[str], str | None] | None = None,
+) -> bool:
+    """True during TW trading hours (Mon-Fri 06:30-13:30 Asia/Taipei, excluding KV holiday:YYYY-MM-DD; SPEC §4.2 & §13-4)."""
     utc_dt = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
     tw_dt = utc_dt.astimezone(TW_TZ)
     if tw_dt.weekday() >= 5:  # Sat=5, Sun=6
         return False
     minute_of_day = tw_dt.hour * 60 + tw_dt.minute
-    return (6 * 60 + 30) <= minute_of_day < (13 * 60 + 30)
+    if not ((6 * 60 + 30) <= minute_of_day < (13 * 60 + 30)):
+        return False
+    tw_date = tw_dt.date().isoformat()
+    try:
+        from services import tw_trading_calendar  # type: ignore[import-not-found]
+        return bool(tw_trading_calendar.is_trading_day(tw_date, read_holiday=read_holiday))
+    except Exception as exc:
+        # Direct injectable fallback when `services.tw_trading_calendar` is not importable
+        if read_holiday is not None:
+            try:
+                val = read_holiday(f"holiday:{tw_date}")
+                if val is not None and not isinstance(val, str):
+                    raise ValueError("tw_trading_calendar_holiday_value_invalid")
+                return not bool(val)
+            except Exception as inner_exc:
+                logger.warning(
+                    "[pg_mirror.catchup] holiday_lookup_failed_conservative_defer date=%s error_type=%s",
+                    tw_date,
+                    type(inner_exc).__name__,
+                )
+                return True
+        logger.warning(
+            "[pg_mirror.catchup] holiday_lookup_failed_conservative_defer date=%s error_type=%s",
+            tw_date,
+            type(exc).__name__,
+        )
+        return True
+
+
+def _check_reload_lease(
+    *,
+    is_reload_in_progress: Callable[[], bool] | None = None,
+    read_reload_lease: Callable[[str], str | None] | None = None,
+) -> bool:
+    """Check whether gap reload holds the reload lease (SPEC §13-5). Fail-open to False on KV transport errors."""
+    if is_reload_in_progress is not None:
+        try:
+            return bool(is_reload_in_progress())
+        except Exception:
+            return False
+    if read_reload_lease is not None:
+        try:
+            return bool(read_reload_lease(RELOAD_LEASE_KV_KEY))
+        except Exception:
+            return False
+    try:
+        from services import kv_client  # type: ignore[import-not-found]
+        return bool(kv_client.get(RELOAD_LEASE_KV_KEY, strict=False))
+    except Exception:
+        return False
 
 
 # ── Table metadata & repo-backed fail-closed catalog loader (F3, F8, Sugg #5) ─
@@ -1311,6 +1365,9 @@ def run_catchup(
     advisory_lock_key: int | None = CATCHUP_ADVISORY_LOCK_KEY,
     advisory_lock_acquire: Callable[[int], bool] | None = None,
     advisory_lock_release: Callable[[int], None] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+    is_reload_in_progress: Callable[[], bool] | None = None,
+    read_reload_lease: Callable[[str], str | None] | None = None,
 ) -> CatchupRunResult:
     """Execute one bounded catch-up pass returning structured `CatchupRunResult`."""
     now = now_utc or datetime.now(timezone.utc)
@@ -1324,24 +1381,46 @@ def run_catchup(
     normalized_keys = normalize_hmac_keys(hmac_keys)
     poison_origin_map: dict[str, str] = {}
 
-    # Advisory lock guard to prevent overlapping catch-up invocations (CR r2 Suggestion 2).
+    # SPEC §13-5: If gap reload lease is explicitly active, yield cleanly without raising.
+    if (is_reload_in_progress is not None or read_reload_lease is not None) and _check_reload_lease(
+        is_reload_in_progress=is_reload_in_progress,
+        read_reload_lease=read_reload_lease,
+    ):
+        result.status = "skipped_reload_in_progress"
+        result.error_class = "none"
+        result.exit_code = 0
+        result.pending_remaining = outbox_store.count_pending()
+        logger.info("[pg_mirror.catchup] skipped_reload_in_progress lease_active=1")
+        return result
+
+    # Advisory lock guard to prevent overlapping catch-up / gap-reload invocations (CR r2 Sugg 2, SPEC §13-5).
     lock_held = False
     if advisory_lock_key is not None:
         if advisory_lock_acquire is not None:
             if not advisory_lock_acquire(advisory_lock_key):
-                result.status = "skipped_locked"
+                reload_active = _check_reload_lease(
+                    is_reload_in_progress=is_reload_in_progress,
+                    read_reload_lease=read_reload_lease,
+                )
+                result.status = "skipped_reload_in_progress" if reload_active else "skipped_locked"
                 result.error_class = "none"
+                result.exit_code = 0
                 result.pending_remaining = outbox_store.count_pending()
-                logger.info("[pg_mirror.catchup] skipped_locked lock_key=%d", advisory_lock_key)
+                logger.info("[pg_mirror.catchup] %s lock_key=%d", result.status, advisory_lock_key)
                 return result
             lock_held = True
         elif pg_conn is not None:
             proceed, lock_held = _pg_try_advisory_lock(pg_conn, advisory_lock_key)
             if not proceed:
-                result.status = "skipped_locked"
+                reload_active = _check_reload_lease(
+                    is_reload_in_progress=is_reload_in_progress,
+                    read_reload_lease=read_reload_lease,
+                )
+                result.status = "skipped_reload_in_progress" if reload_active else "skipped_locked"
                 result.error_class = "none"
+                result.exit_code = 0
                 result.pending_remaining = outbox_store.count_pending()
-                logger.info("[pg_mirror.catchup] skipped_locked lock_key=%d", advisory_lock_key)
+                logger.info("[pg_mirror.catchup] %s lock_key=%d", result.status, advisory_lock_key)
                 return result
 
     try:
@@ -1374,6 +1453,7 @@ def run_catchup(
             pg_applied_flush_retention_days=pg_applied_flush_retention_days,
             parts_in_progress_grace_seconds=parts_in_progress_grace_seconds,
             inflight_timeout_overrides=inflight_timeout_overrides,
+            read_holiday=read_holiday,
         )
     finally:
         if lock_held and advisory_lock_key is not None:
@@ -1453,6 +1533,7 @@ def _run_catchup_locked(
     pg_applied_flush_retention_days: int,
     parts_in_progress_grace_seconds: int,
     inflight_timeout_overrides: Mapping[str, int] | None,
+    read_holiday: Callable[[str], str | None] | None = None,
 ) -> CatchupRunResult:
     # ── Step 0: Retention purge (F1, F2) ──────────────────────────────────────
     purge_stats = outbox_store.purge(
@@ -1641,8 +1722,8 @@ def _run_catchup_locked(
                     apply_err_class,
                 )
 
-    # ── Trading hours gate: never read learning D1 during 06:30-13:30 TW ──────
-    if is_tw_trading_hours(now):
+    # ── Trading hours gate: never read learning D1 during 06:30-13:30 TW trading days (SPEC §13-4) ──
+    if is_tw_trading_hours(now, read_holiday=read_holiday):
         result.trading_hours_deferred = True
         result.pending_remaining = outbox_store.count_pending()
         logger.info(
@@ -1937,6 +2018,7 @@ def _run_catchup_locked(
                 continue
 
             all_known_reconciled = True
+            reconciled_tables_in_entry = 0
             needs_weekend_tables: list[str] = []
             transient_error_class: str | None = None
             transient_tables: list[str] = []
@@ -1953,7 +2035,9 @@ def _run_catchup_locked(
                         small_table_page_size=small_table_page_size,
                         small_table_threshold=small_table_threshold,
                     )
-                    if outcome != "reconciled":
+                    if outcome == "reconciled":
+                        reconciled_tables_in_entry += 1
+                    else:
                         all_known_reconciled = False
                         if tname not in needs_weekend_tables:
                             needs_weekend_tables.append(tname)
@@ -2043,6 +2127,8 @@ def _run_catchup_locked(
                     last_attempt_at=now_str,
                     resolved_at=now_str,
                 )
+                if reconciled_tables_in_entry > 0:
+                    result.table_dirty_processed += 1
             else:
                 # G7 (§12-8): Transient PG failure -> exponential backoff up to `queue_max_attempts` (5),
                 # then escalate to terminal `dirty_recorded` / `needs_weekend_reload` + alert!

@@ -166,7 +166,7 @@ export function buildAdminGcpTriggerTaskMap(
     'pg-mirror-parity': async () => {
       const { resolvePgMirrorParityMode, runPgMirrorParityTask } = await import('./pgMirrorTriggerTasks')
       const mode = resolvePgMirrorParityMode(c.req.query('mode'))
-      return runPgMirrorParityTask(c.env, { mode, runDate: requestedRunDate() })
+      return runPgMirrorParityTask(c.env, { mode, runDate: requestedRunDate(), resumeStopped: true })
     },
     'weekly-drift-retrain': async () => {
       const runDate = requestedRunDate() || twToday()

@@ -1601,3 +1601,224 @@ def test_g10_no_duplicate_hmac_fallback_and_advisory_lock_guard() -> None:
     )
     assert r_ok["status"] == "ok"
     assert released == [catchup.CATCHUP_ADVISORY_LOCK_KEY]
+
+
+# ── H3 (#747 F11): Hook Install Failure Marker -> SQLite OpsD1OutboxStore -> Catch-up ─
+def test_h3_hook_install_failure_unregistered_job_marker_handled_by_catchup() -> None:
+    """CR r3 H3 / #747 F11:
+    Real `pg_mirror.hook.install()` failure for an unregistered job MUST expand to all real
+    learning tables (NEVER `__all_learning__`), persist in SQLite `OpsD1OutboxStore`, and be
+    handled by `run_catchup` with `quarantined_unknown_tables == 0`, `table_dirty_processed >= 1`,
+    and exact table-set equality with `load_table_catalog()`.
+    """
+    import types
+    from pg_mirror import hook as pg_hook
+
+    store, ops_conn = _make_store("ops_sqlite")
+    assert ops_conn is not None
+    catalog = catchup.load_table_catalog()
+    assert len(catalog) >= 145
+
+    written_flush_ids: list[str] = []
+
+    def sqlite_outbox_writer(
+        *,
+        flush_id: str,
+        source: str,
+        kind: str,
+        tables: list[str] | tuple[str, ...],
+        error_class: str,
+        payload: Any = None,
+        entry_count: int = 0,
+        env: Any = None,
+        **kwargs: Any,
+    ) -> bool:
+        enqueue_outbox_entry(
+            store,
+            flush_id=flush_id,
+            source=source,
+            kind=kind,
+            tables=list(tables),
+            entry_count=entry_count,
+            error_class=error_class,
+            payload_text=json.dumps(payload) if payload is not None else None,
+            hmac_key=CROSS_LANG_KEY if kind == "payload" else None,
+            created_at="2026-12-20 14:00:00",
+        )
+        written_flush_ids.append(flush_id)
+        return True
+
+    broken_d1_mod = types.SimpleNamespace()  # Missing _post and _post_raw -> triggers install failure
+    try:
+        install_res = pg_hook.install(
+            source="controller:unregistered-job-test",
+            d1_module=broken_d1_mod,
+            outbox_writer=sqlite_outbox_writer,
+            env={"CF_D1_LEARNING_DB_ID": "test-learning-db"},
+        )
+        assert install_res.installed is False
+        assert install_res.outbox_recorded is True
+        assert len(written_flush_ids) == 1
+
+        marker_fid = written_flush_ids[0]
+        marker_entry = store.get(marker_fid)
+        assert marker_entry is not None
+        assert marker_entry.kind == "table_dirty"
+        assert marker_entry.error_class.startswith("unmirrored_context")
+        assert "__all_learning__" not in marker_entry.tables
+        assert len(marker_entry.tables) == len(catalog)
+        assert set(marker_entry.tables) == set(catalog.keys())
+
+        # Lightweight full-catalog D1 reader & PG conn so real `run_catchup` reconciles all 145 tables cleanly
+        class _EmptyCatalogD1Reader:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return [{"detail": "SEARCH t USING INDEX idx_synth"}]
+
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                return d1_reader.D1QueryResult(rows=[], rows_read=0)
+
+        class _NoopPgCursor:
+            def __enter__(self) -> "_NoopPgCursor":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                self._sql = sql
+
+            def fetchone(self) -> Any:
+                if "pg_try_advisory_lock" in getattr(self, "_sql", ""):
+                    return (True,)
+                if "MAX(" in getattr(self, "_sql", ""):
+                    return (0,)
+                return (0,)
+
+            def fetchall(self) -> list[Any]:
+                return []
+
+            @property
+            def rowcount(self) -> int:
+                return 0
+
+        class _NoopPgConn:
+            def cursor(self) -> _NoopPgCursor:
+                return _NoopPgCursor()
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+        res = catchup.run_catchup(
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=_NoopPgConn(),
+            learning_reader=_EmptyCatalogD1Reader(),
+            table_catalog=catalog,
+            now_utc=datetime(2026, 12, 20, 14, 30, 0, tzinfo=timezone.utc),
+        )
+        assert res.quarantined_unknown_tables == 0
+        assert res.table_dirty_processed >= 1
+        final_entry = store.get(marker_fid)
+        assert final_entry is not None
+        assert final_entry.state != "quarantined_unknown_table"
+    finally:
+        pg_hook.uninstall(broken_d1_mod)
+        ops_conn.close()
+
+
+# ── SPEC §13-4 (Holiday KV / TW Calendar) & §13-5 (Gap Reload Lease Yield) ───
+def test_s13_4_holiday_kv_allows_jan1_catchup_and_defers_regular_trading_day() -> None:
+    holidays = {"holiday:2027-01-01": "開國紀念日"}
+
+    def fake_read_holiday(key: str) -> str | None:
+        return holidays.get(key)
+
+    # 2027-01-01 10:00 TW (Friday, New Year's Day holiday) -> NOT trading hours!
+    jan1_10am_tw = datetime(2027, 1, 1, 2, 0, 0, tzinfo=timezone.utc)
+    assert catchup.is_tw_trading_hours(jan1_10am_tw, read_holiday=fake_read_holiday) is False
+
+    # 2027-01-04 10:00 TW (Monday, regular trading day) -> IS trading hours!
+    jan4_10am_tw = datetime(2027, 1, 4, 2, 0, 0, tzinfo=timezone.utc)
+    assert catchup.is_tw_trading_hours(jan4_10am_tw, read_holiday=fake_read_holiday) is True
+
+    # End-to-end catchup pass on 2027-01-01 10:00 TW MUST NOT defer D1 reconcile!
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        learning_conn.execute("INSERT INTO small_full VALUES (1, 'jan1_holiday_val')")
+        learning_conn.commit()
+        enqueue_outbox_entry(
+            store, flush_id="f-jan1-td", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at="2027-01-01 01:55:00",
+        )
+        res_holiday = catchup.run_catchup(
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(),
+            now_utc=jan1_10am_tw,
+            read_holiday=fake_read_holiday,
+        )
+        assert res_holiday.trading_hours_deferred is False
+        assert res_holiday.table_dirty_processed == 1
+        assert pg.conn.execute("SELECT label FROM learning__small_full WHERE id=1").fetchone() == ("jan1_holiday_val",)
+
+        # Regular weekday 2027-01-04 10:00 TW MUST defer D1 reconcile!
+        enqueue_outbox_entry(
+            store, flush_id="f-jan4-td", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at="2027-01-04 01:55:00",
+        )
+        res_trading = catchup.run_catchup(
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(),
+            now_utc=jan4_10am_tw,
+            read_holiday=fake_read_holiday,
+        )
+        assert res_trading.trading_hours_deferred is True
+        assert res_trading.table_dirty_processed == 0
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_s13_5_gap_reload_lease_yields_skipped_reload_in_progress_without_raising() -> None:
+    store = InMemoryOutboxStore()
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    released: list[int] = []
+
+    # 1) Advisory lock 5810014 held by gap reload + reload lease active -> skipped_reload_in_progress, exit_code=0
+    r_reload_lock = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        advisory_lock_acquire=lambda _k: False,
+        advisory_lock_release=released.append,
+        read_reload_lease=lambda key: "gap_reload:active" if key == catchup.RELOAD_LEASE_KV_KEY else None,
+    )
+    assert r_reload_lock["status"] == "skipped_reload_in_progress"
+    assert r_reload_lock["error_class"] == "none"
+    assert r_reload_lock["exit_code"] == 0
+    assert released == []
+
+    # 2) Explicit is_reload_in_progress callback -> yields skipped_reload_in_progress before touching PG
+    r_lease_only = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        is_reload_in_progress=lambda: True,
+    )
+    assert r_lease_only["status"] == "skipped_reload_in_progress"
+    assert r_lease_only["exit_code"] == 0

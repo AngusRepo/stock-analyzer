@@ -166,6 +166,16 @@ DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
 DEFAULT_KEEPALIVE_TIMEOUT_S = 30
 KEEPALIVE_SCRIPT_FILENAME = "keepalive.py"
 
+# Detached C1 pinned venv setup defaults (`board#818`): prevent Jupyter WebSocket
+# transient disconnect / colab-cli 1200s hang during silent `uv` installs.
+DEFAULT_VENV_SETUP_LAUNCH_TIMEOUT_S = 120
+DEFAULT_VENV_SETUP_POLL_INTERVAL_S = 15.0
+DEFAULT_VENV_SETUP_TIMEOUT_S = 900.0
+DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S = 60.0
+VENV_SETUP_STATUS_REL = "work/setup_venv_status.json"
+VENV_SETUP_LOG_REL = "work/setup_venv.log"
+VENV_SETUP_LAUNCH_SCRIPT_FILENAME = "setup_venv_launch.py"
+
 
 class RunnerError(RuntimeError):
     """Base redacted runner error."""
@@ -413,6 +423,10 @@ class RunnerConfig:
     terminal_download_retry_delay_s: float = DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S
     keepalive_enabled: bool = True
     keepalive_timeout_s: int = DEFAULT_KEEPALIVE_TIMEOUT_S
+    venv_setup_launch_timeout_s: float = float(DEFAULT_VENV_SETUP_LAUNCH_TIMEOUT_S)
+    venv_setup_poll_interval_s: float = float(DEFAULT_VENV_SETUP_POLL_INTERVAL_S)
+    venv_setup_timeout_s: float = float(DEFAULT_VENV_SETUP_TIMEOUT_S)
+    venv_setup_keepalive_interval_s: float = float(DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S)
 
     @property
     def run_dir(self) -> Path:
@@ -1356,6 +1370,207 @@ def _render_detached_launcher_script(
         "        stdin=subprocess.DEVNULL, stdout=s_out, stderr=subprocess.STDOUT, start_new_session=True\n"
         "    )\n"
         "print(json.dumps({'ok': True, 'run_key': RUN_KEY, 'supervisor_pid': sup.pid, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
+        "sys.exit(0)\n"
+    )
+
+
+def _render_detached_venv_setup_script(
+    *,
+    remote_root: str,
+    cmd: Sequence[str],
+    max_wall_s: float = DEFAULT_VENV_SETUP_TIMEOUT_S,
+    startup_wait_s: float = 5.0,
+) -> str:
+    """Render VM script that launches a SIGHUP/setsid detached supervisor for pinned venv setup (`board#818`).
+
+    Guarantees:
+    - Detached via `start_new_session=True` (`setsid`) + `SIGHUP` ignored + stdio redirected,
+      so Jupyter WebSocket transient drops never interrupt `uv`/pip builds or hang `colab exec`.
+    - Streams stdout & stderr directly to `<remote_root>/work/setup_venv.log` (no `capture_output` buffering).
+    - Atomically writes `<remote_root>/work/setup_venv_status.json` (`state="running"`) BEFORE
+      spawning `cmd`, and ALWAYS atomically writes terminal status (`completed` / `failed`) in `finally`.
+    - Enforces VM-side `max_wall_s` timeout, killing the entire child process group (`rc=124`, `timed_out=True`).
+    - Launcher waits briefly (`startup_wait_s`) for `setup_venv_status.json` to appear to confirm
+      the supervisor started, then prints JSON sentinel `{"ok": true, "pid": ..., "status_path": ..., "log_path": ...}`
+      and exits `0` in < 1s.
+    """
+    cmd_list = [str(part) for part in cmd]
+    if not cmd_list:
+        raise PinnedVenvError("venv_setup_command_empty")
+    wall_s = max(0.1, float(max_wall_s))
+    wait_s = max(0.1, float(startup_wait_s))
+    return (
+        "import json, os, subprocess, sys, time\n"
+        f"ROOT = {json.dumps(remote_root)}\n"
+        f"CMD = {json.dumps(cmd_list)}\n"
+        f"MAX_WALL_S = {wall_s!r}\n"
+        f"STARTUP_WAIT_S = {wait_s!r}\n"
+        f"STATUS_REL = {json.dumps(VENV_SETUP_STATUS_REL)}\n"
+        f"LOG_REL = {json.dumps(VENV_SETUP_LOG_REL)}\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "os.makedirs(work_dir, exist_ok=True)\n"
+        "status_path = os.path.join(ROOT, STATUS_REL)\n"
+        "log_path = os.path.join(ROOT, LOG_REL)\n"
+        "os.makedirs(os.path.dirname(status_path), exist_ok=True)\n"
+        "os.makedirs(os.path.dirname(log_path), exist_ok=True)\n"
+        "try:\n"
+        "    os.unlink(status_path)\n"
+        "except FileNotFoundError:\n"
+        "    pass\n"
+        "supervisor_path = os.path.join(work_dir, 'setup_venv_supervisor.py')\n"
+        "supervisor_code = '''\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "from datetime import datetime, timezone\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        "ROOT = sys.argv[1]\n"
+        "CMD = json.loads(sys.argv[2])\n"
+        "MAX_WALL_S = float(sys.argv[3])\n"
+        "STATUS_REL = sys.argv[4]\n"
+        "LOG_REL = sys.argv[5]\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "code_dir = os.path.join(ROOT, 'code')\n"
+        "status_path = os.path.join(ROOT, STATUS_REL)\n"
+        "log_path = os.path.join(ROOT, LOG_REL)\n"
+        "pid_path = os.path.join(work_dir, 'setup_venv_launch.pid')\n"
+        "def _write_atomic_text(path, text):\n"
+        "    tmp = path + '.tmp'\n"
+        "    with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(text)\n"
+        "        fh.flush()\n"
+        "        os.fsync(fh.fileno())\n"
+        "    os.replace(tmp, path)\n"
+        "def _write_status(payload):\n"
+        "    _write_atomic_text(status_path, json.dumps(payload, sort_keys=True))\n"
+        "def _read_log_tail(max_chars=2000):\n"
+        "    try:\n"
+        "        with open(log_path, 'rb') as fh:\n"
+        "            fh.seek(0, os.SEEK_END)\n"
+        "            size = fh.tell()\n"
+        "            fh.seek(max(0, size - 16384), os.SEEK_SET)\n"
+        "            data = fh.read()\n"
+        "        return data.decode('utf-8', errors='replace')[-max_chars:]\n"
+        "    except Exception:\n"
+        "        return ''\n"
+        "t0 = time.monotonic()\n"
+        "started_iso = datetime.now(timezone.utc).isoformat()\n"
+        "cmd_argv0 = str(CMD[0]) if CMD else ''\n"
+        "_write_atomic_text(pid_path, str(os.getpid()))\n"
+        "_write_status({\n"
+        "    'state': 'running',\n"
+        "    'pid': os.getpid(),\n"
+        "    'started_at_utc': started_iso,\n"
+        "    'cmd_argv0': cmd_argv0,\n"
+        "    'rc': None,\n"
+        "    'timed_out': False,\n"
+        "    'elapsed_s': 0.0,\n"
+        "})\n"
+        "rc = -1\n"
+        "timed_out = False\n"
+        "exc_detail = ''\n"
+        "log_fh = None\n"
+        "try:\n"
+        "    log_fh = open(log_path, 'wb', buffering=0)\n"
+        "    proc = subprocess.Popen(\n"
+        "        CMD,\n"
+        "        cwd=code_dir,\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=log_fh,\n"
+        "        stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "    while True:\n"
+        "        remaining = MAX_WALL_S - (time.monotonic() - t0)\n"
+        "        if remaining <= 0.0:\n"
+        "            timed_out = True\n"
+        "            try:\n"
+        "                os.killpg(proc.pid, signal.SIGKILL)\n"
+        "            except Exception:\n"
+        "                try:\n"
+        "                    proc.kill()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            try:\n"
+        "                proc.wait(timeout=5.0)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            rc = 124\n"
+        "            break\n"
+        "        try:\n"
+        "            rc = proc.wait(timeout=min(1.0, remaining))\n"
+        "            break\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            continue\n"
+        "except Exception as exc:\n"
+        "    exc_detail = f'{type(exc).__name__}:{exc}'\n"
+        "    rc = -1\n"
+        "    if log_fh is not None:\n"
+        "        try:\n"
+        "            log_fh.write((exc_detail + chr(10)).encode('utf-8', errors='replace'))\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "finally:\n"
+        "    if log_fh is not None:\n"
+        "        try:\n"
+        "            log_fh.close()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    elapsed_s = round(max(0.0, time.monotonic() - t0), 3)\n"
+        "    finished_iso = datetime.now(timezone.utc).isoformat()\n"
+        "    final_state = 'completed' if (rc == 0 and not timed_out and not exc_detail) else 'failed'\n"
+        "    error_tail = ''\n"
+        "    if final_state != 'completed':\n"
+        "        tail = _read_log_tail(2000)\n"
+        "        if exc_detail and exc_detail not in tail:\n"
+        "            tail = (tail + chr(10) + exc_detail).strip()[-2000:]\n"
+        "        error_tail = tail\n"
+        "    _write_status({\n"
+        "        'state': final_state,\n"
+        "        'pid': os.getpid(),\n"
+        "        'started_at_utc': started_iso,\n"
+        "        'finished_at_utc': finished_iso,\n"
+        "        'cmd_argv0': cmd_argv0,\n"
+        "        'rc': rc,\n"
+        "        'timed_out': timed_out,\n"
+        "        'elapsed_s': elapsed_s,\n"
+        "        'error_tail': error_tail,\n"
+        "    })\n"
+        "'''\n"
+        "with open(supervisor_path, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(supervisor_code)\n"
+        "sup_log_path = os.path.join(work_dir, 'setup_venv_supervisor.log')\n"
+        "with open(sup_log_path, 'w', encoding='utf-8') as s_out:\n"
+        "    sup = subprocess.Popen(\n"
+        "        [sys.executable, supervisor_path, ROOT, json.dumps(CMD), str(MAX_WALL_S), STATUS_REL, LOG_REL],\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=s_out,\n"
+        "        stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "deadline = time.monotonic() + STARTUP_WAIT_S\n"
+        "ready = False\n"
+        "while time.monotonic() < deadline:\n"
+        "    if os.path.isfile(status_path):\n"
+        "        try:\n"
+        "            with open(status_path, 'r', encoding='utf-8') as sf:\n"
+        "                parsed = json.load(sf)\n"
+        "            if isinstance(parsed, dict) and parsed.get('state') in ('running', 'completed', 'failed'):\n"
+        "                ready = True\n"
+        "                break\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if sup.poll() is not None and not os.path.isfile(status_path):\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "if not ready:\n"
+        "    err_msg = ''\n"
+        "    try:\n"
+        "        with open(sup_log_path, 'r', encoding='utf-8', errors='replace') as lf:\n"
+        "            err_msg = lf.read()[-1000:]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    print(f'setup_venv_supervisor_failed_to_start:rc={sup.poll()}:{err_msg}', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'ok': True, 'pid': sup.pid, 'status_path': status_path, 'log_path': log_path}), flush=True)\n"
         "sys.exit(0)\n"
     )
 
@@ -2763,6 +2978,267 @@ class R33ColabRunner:
             )
         return ok
 
+    def _run_detached_venv_setup(
+        self,
+        *,
+        session_name: str,
+        remote_root: str,
+        venv_setup_command: Sequence[str],
+    ) -> dict[str, Any]:
+        """Launch C1 pinned venv setup in detached background mode and poll until terminal (`board#818`)."""
+        remote_root_clean = remote_root.rstrip("/")
+        remote_status_path = f"{remote_root_clean}/{VENV_SETUP_STATUS_REL}"
+        remote_log_path = f"{remote_root_clean}/{VENV_SETUP_LOG_REL}"
+
+        # Step A: Render and launch detached supervisor (< 1s `colab exec`, immune to WebSocket drops).
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        setup_script = self.config.stage_dir / VENV_SETUP_LAUNCH_SCRIPT_FILENAME
+        setup_script.write_text(
+            _render_detached_venv_setup_script(
+                remote_root=remote_root_clean,
+                cmd=venv_setup_command,
+                max_wall_s=self.config.venv_setup_timeout_s,
+            ),
+            encoding="utf-8",
+        )
+        launch_timeout_s = max(
+            1.0,
+            min(float(self.config.venv_setup_launch_timeout_s), float(self.transport.cli_timeout_s)),
+        )
+        try:
+            s_rc, s_to, s_out, s_err = self.transport.exec_script(
+                session_name,
+                setup_script,
+                timeout=launch_timeout_s,
+            )
+        except Exception as exc:
+            detail = _redact_secrets(
+                f"{type(exc).__name__}:{exc}",
+                extra_secrets=self._extra_secrets,
+            )[-800:]
+            raise PinnedVenvError(
+                f"vm_venv_setup_launch_failed:rc=None:timed_out=False:{detail}"
+            ) from exc
+
+        sentinel = _parse_last_json_obj(s_out)
+        if s_to or s_rc != 0 or not (sentinel and sentinel.get("ok") is True):
+            detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
+            raise PinnedVenvError(
+                f"vm_venv_setup_launch_failed:rc={s_rc}:timed_out={s_to}:{detail}"
+            )
+
+        append_ledger_event(
+            self.config.run_dir,
+            "venv_setup_launched",
+            {
+                "session_name": session_name,
+                "pid": sentinel.get("pid"),
+                "status_path": remote_status_path,
+                "log_path": remote_log_path,
+                "timeout_s": float(self.config.venv_setup_timeout_s),
+            },
+            extra_secrets=self._extra_secrets,
+        )
+
+        # Step B: Poll remote `setup_venv_status.json` with keepalive and session-lost fail-fast.
+        return self._poll_venv_setup(
+            session_name=session_name,
+            remote_status_path=remote_status_path,
+            remote_log_path=remote_log_path,
+        )
+
+    def _poll_venv_setup(
+        self,
+        *,
+        session_name: str,
+        remote_status_path: str,
+        remote_log_path: str,
+    ) -> dict[str, Any]:
+        """Poll detached `setup_venv_status.json` until completed/failed/timeout or session_lost (`board#818`)."""
+        poll_interval_s = max(0.05, float(self.config.venv_setup_poll_interval_s))
+        setup_timeout_s = max(0.1, float(self.config.venv_setup_timeout_s))
+        keepalive_interval_s = max(0.1, float(self.config.venv_setup_keepalive_interval_s))
+        err_threshold = max(1, int(self.config.status_error_session_check_threshold))
+
+        local_status_path = self.config.run_dir / "setup_venv_status.json"
+        local_log_path = self.config.run_dir / "setup_venv.log"
+        start_mono = self.monotonic_fn()
+        last_keepalive_mono = start_mono
+        consecutive_errors = 0
+        poll_count = 0
+
+        def _fetch_log_tail_best_effort() -> str:
+            try:
+                self.transport.download_file(session_name, remote_log_path, local_log_path)
+                if local_log_path.is_file():
+                    return local_log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            except Exception as exc:
+                self._log(f"venv_setup_log_download_skipped:{type(exc).__name__}:{exc}")
+            return ""
+
+        def _check_session_lost_on_error_streak(*, error_source: str) -> None:
+            if consecutive_errors < err_threshold:
+                return
+            try:
+                live_sessions = self.transport.list_sessions()
+            except Exception as sess_exc:
+                self._log(
+                    f"venv_setup_session_liveness_check_error:{error_source}"
+                    f":{type(sess_exc).__name__}:{sess_exc}"
+                )
+                return
+            if session_name not in live_sessions:
+                msg = (
+                    f"vm_venv_setup_session_lost:{session_name}"
+                    f":source={error_source}:consecutive_errors={consecutive_errors}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_session_lost",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "active_sessions": live_sessions,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                self._emit_alert(
+                    code="session_lost",
+                    message=msg,
+                    session_name=session_name,
+                    details={
+                        "phase": "venv_setup",
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "active_sessions": live_sessions,
+                    },
+                )
+                raise PinnedVenvError(
+                    _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                )
+
+        while True:
+            poll_count += 1
+            download_ok = False
+            status_payload: dict[str, Any] | None = None
+            try:
+                self.transport.download_file(session_name, remote_status_path, local_status_path)
+                parsed = json.loads(local_status_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    raise TransportError("venv_setup_status_not_an_object")
+                parsed_state = str(parsed.get("state") or "").strip()
+                if parsed_state not in ("running", "completed", "failed"):
+                    raise TransportError(f"venv_setup_status_unexpected_state:{parsed_state}")
+                status_payload = parsed
+                download_ok = True
+            except Exception as exc:
+                consecutive_errors += 1
+                self._log(
+                    f"venv_setup_status_transient_error:poll={poll_count}"
+                    f":streak={consecutive_errors}:{type(exc).__name__}:{exc}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_poll_error",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "source": "status_download",
+                        "consecutive_errors": consecutive_errors,
+                        "error": f"{type(exc).__name__}:{exc}",
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                _check_session_lost_on_error_streak(error_source="status_download")
+
+            if download_ok and status_payload is not None:
+                state = str(status_payload.get("state") or "").strip()
+                rc = status_payload.get("rc")
+                timed_out_flag = bool(status_payload.get("timed_out", False))
+                rc_is_zero = isinstance(rc, int) and not isinstance(rc, bool) and rc == 0
+
+                if state == "completed" and rc_is_zero and not timed_out_flag:
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "venv_setup_completed",
+                        {
+                            "poll": poll_count,
+                            "session_name": session_name,
+                            "rc": 0,
+                            "elapsed_s": status_payload.get("elapsed_s"),
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return status_payload
+
+                if state == "failed" or (state == "completed" and (not rc_is_zero or timed_out_flag)):
+                    raw_detail = str(status_payload.get("error_tail") or "").strip()
+                    if not raw_detail:
+                        raw_detail = _fetch_log_tail_best_effort()
+                    detail = _redact_secrets(raw_detail, extra_secrets=self._extra_secrets)[-800:]
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "venv_setup_failed",
+                        {
+                            "poll": poll_count,
+                            "session_name": session_name,
+                            "state": state,
+                            "rc": rc,
+                            "timed_out": timed_out_flag,
+                            "elapsed_s": status_payload.get("elapsed_s"),
+                            "detail": detail,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    raise PinnedVenvError(
+                        f"vm_venv_setup_failed:rc={rc}:timed_out={timed_out_flag}:{detail}"
+                    )
+
+                # state == "running": run periodic Jupyter kernel keepalive if enabled & due.
+                keepalive_ok = True
+                now_mono = self.monotonic_fn()
+                if (
+                    self.config.keepalive_enabled
+                    and (now_mono - last_keepalive_mono) >= keepalive_interval_s
+                ):
+                    keepalive_ok = self._run_poll_keepalive(
+                        session_name=session_name,
+                        poll_count=poll_count,
+                    )
+                    last_keepalive_mono = self.monotonic_fn()
+                    if not keepalive_ok:
+                        consecutive_errors += 1
+                        _check_session_lost_on_error_streak(error_source="kernel_keepalive")
+
+                if keepalive_ok:
+                    consecutive_errors = 0
+
+            now_mono = self.monotonic_fn()
+            elapsed_s = max(0.0, now_mono - start_mono)
+            remaining_s = setup_timeout_s - elapsed_s
+            if remaining_s <= 0.0:
+                raw_tail = _fetch_log_tail_best_effort()
+                detail = _redact_secrets(raw_tail, extra_secrets=self._extra_secrets)[-800:]
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_timeout",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "elapsed_s": round(elapsed_s, 3),
+                        "timeout_s": setup_timeout_s,
+                        "detail": detail,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                raise PinnedVenvError(
+                    f"vm_venv_setup_failed:rc=None:timed_out=True:{detail}"
+                )
+
+            self.sleep_fn(min(poll_interval_s, remaining_s))
+
     def _fetch_and_verify_execution_receipt(
         self,
         *,
@@ -3681,6 +4157,7 @@ class R33ColabRunner:
 
         # From this point forward, a Colab VM exists: ANY failure MUST run `colab stop` + verify empty.
         launched = False
+        pre_launch_session_lost = False
         try:
             self.heartbeat_writer.write(
                 cohort_id=self.config.cohort_id,
@@ -3736,25 +4213,13 @@ class R33ColabRunner:
                 detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
                 raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
 
-            # 8b. Optional C1 pinned venv build step (when venv_setup_command is configured).
+            # 8b. Optional C1 pinned venv build step (detached background + status polling, `board#818`).
             if self.config.venv_setup_command:
-                setup_script = self.config.stage_dir / "setup_venv.py"
-                setup_script.write_text(
-                    "import json, subprocess, sys\n"
-                    f"CMD = {json.dumps(list(self.config.venv_setup_command))}\n"
-                    f"CWD = {json.dumps(remote_root + '/code')}\n"
-                    "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
-                    "if proc.stdout: print(proc.stdout)\n"
-                    "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
-                    "sys.exit(proc.returncode)\n",
-                    encoding="utf-8",
+                self._run_detached_venv_setup(
+                    session_name=session_name,
+                    remote_root=remote_root,
+                    venv_setup_command=self.config.venv_setup_command,
                 )
-                s_rc, s_to, s_out, s_err = self.transport.exec_script(
-                    session_name, setup_script, timeout=self.transport.cli_timeout_s
-                )
-                if s_to or s_rc != 0:
-                    detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
-                    raise PinnedVenvError(f"vm_venv_setup_failed:rc={s_rc}:timed_out={s_to}:{detail}")
 
             # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
             probe_script = self.config.stage_dir / "run_probe.py"
@@ -3801,11 +4266,18 @@ class R33ColabRunner:
                 raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
 
             launched = True
+        except PinnedVenvError as exc:
+            if "vm_venv_setup_session_lost:" in str(exc):
+                pre_launch_session_lost = True
+            raise
         finally:
             if not launched:
                 post_usage_pre: ColabUsageSnapshot | None = None
                 try:
-                    _, _, post_usage_pre = self._stop_and_verify_cleanup(session_name)
+                    _, _, post_usage_pre = self._stop_and_verify_cleanup(
+                        session_name,
+                        ignore_not_found=pre_launch_session_lost,
+                    )
                 except Exception as cleanup_err:
                     self._log(f"pre_launch_cleanup_error:{cleanup_err}")
                     raise

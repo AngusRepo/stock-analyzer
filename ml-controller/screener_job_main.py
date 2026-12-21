@@ -185,6 +185,10 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
         pg_mirror_apply.apply_spool_file(
             spool_path,
             source="node:screener",
+            job_tables=pg_mirror_apply.load_process_tables(
+                "node:screener",
+                fallback=pg_mirror_apply.SCREENER_NODE_TABLES,
+            ),
             spool_dir=spool_dir,
             cleanup=True,
         )

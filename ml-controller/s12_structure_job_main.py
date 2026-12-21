@@ -60,6 +60,10 @@ def _run_node(run_date: str, run_id: str, source: str) -> dict:
         pg_mirror_apply.apply_spool_file(
             spool_path,
             source="node:s12",
+            job_tables=pg_mirror_apply.load_process_tables(
+                "node:s12",
+                fallback=pg_mirror_apply.S12_NODE_TABLES,
+            ),
             spool_dir=spool_dir,
             cleanup=True,
         )

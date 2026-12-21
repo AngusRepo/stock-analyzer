@@ -78,8 +78,9 @@ def _make_ops_client() -> TestClient:
 
 
 class _FakePgCursor:
-    def __init__(self, conn: "_FakePgConn") -> None:
+    def __init__(self, conn: "_FakePgConn", *, raw: bool = False) -> None:
         self._conn = conn
+        self._raw = raw
         self.rowcount = 0
         self._next_fetchone: Any = None
 
@@ -90,7 +91,12 @@ class _FakePgCursor:
         return None
 
     def execute(self, sql: str, params: Any = None) -> None:
-        self._conn.executed.append((sql, list(params) if params is not None else []))
+        entry = (sql, list(params) if params is not None else [])
+        self._conn.executed.append(entry)
+        if self._raw:
+            self._conn.raw_executed.append(entry)
+        else:
+            self._conn.control_executed.append(entry)
         self._next_fetchone = None
         self.rowcount = 0
         if "SELECT current_user" in sql:
@@ -131,12 +137,17 @@ class _FakePgConn:
         self.fail_on_execute = fail_on_execute
         self.rowcount_override = rowcount_override
         self.executed: list[tuple[str, list[Any]]] = []
+        self.control_executed: list[tuple[str, list[Any]]] = []
+        self.raw_executed: list[tuple[str, list[Any]]] = []
         self.committed = False
         self.rolled_back = False
         self.closed = False
 
     def cursor(self) -> _FakePgCursor:
-        return _FakePgCursor(self)
+        return _FakePgCursor(self, raw=False)
+
+    def raw_cursor(self) -> _FakePgCursor:
+        return _FakePgCursor(self, raw=True)
 
     def commit(self) -> None:
         self.committed = True
@@ -532,13 +543,198 @@ def test_hook_install_failure_writes_unmirrored_context_outbox_without_crashing(
     assert outbox_records[1]["error_class"] == "unmirrored_context"
 
 
-def test_services_and_modal_never_import_pg_mirror() -> None:
+def _resolve_modal_mounted_paths(modal_file: Path) -> list[Path]:
+    """Dynamically parse add_local_dir / add_local_file calls from a ml-service/modal_*.py file."""
+    tree = ast.parse(modal_file.read_text(encoding="utf-8-sig"), filename=modal_file.name)
+    service_dir = modal_file.resolve().parent
+    repo_root = service_dir.parent
+
+    # Evaluate simple module-level Path assignments (without importing modal SDK).
+    env: dict[str, Any] = {
+        "__file__": str(modal_file.resolve()),
+        "Path": Path,
+        "SERVICE_DIR": service_dir,
+        "REPO_ROOT": repo_root,
+        "_LOCAL_SOURCE_ROOT": service_dir,
+        "_LOCAL_REPO_ROOT": repo_root,
+    }
+
+    def _eval_path_expr(node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left = _eval_path_expr(node.left)
+            right = _eval_path_expr(node.right)
+            if isinstance(left, Path) and isinstance(right, str):
+                return left / right
+        if isinstance(node, ast.Subscript):
+            val = _eval_path_expr(node.value)
+            idx = _eval_path_expr(node.slice)
+            if isinstance(val, (list, tuple)) and isinstance(idx, int):
+                return val[idx]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [_eval_path_expr(elt) for elt in node.elts]
+        if isinstance(node, ast.IfExp):
+            # Prefer repo-root / ml-controller path when exists
+            body_val = _eval_path_expr(node.body)
+            orelse_val = _eval_path_expr(node.orelse)
+            if isinstance(body_val, Path) and body_val.exists():
+                return body_val
+            return orelse_val
+        if isinstance(node, ast.Attribute):
+            base = _eval_path_expr(node.value)
+            if isinstance(base, Path) and node.attr == "parent":
+                return base.parent
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "str" and node.args:
+                return _eval_path_expr(node.args[0])
+            if isinstance(node.func, ast.Name) and node.func.id == "Path" and node.args:
+                arg = _eval_path_expr(node.args[0])
+                if isinstance(arg, (str, Path)):
+                    return Path(arg)
+            if isinstance(node.func, ast.Name) and node.func.id == "next" and len(node.args) >= 2:
+                return _eval_path_expr(node.args[1])
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
+                base = _eval_path_expr(node.func.value)
+                if isinstance(base, Path):
+                    return base.resolve()
+        return None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if name in env:
+                continue
+            evaluated = _eval_path_expr(stmt.value)
+            if evaluated is not None:
+                env[name] = evaluated
+
+    mounted: list[Path] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"add_local_dir", "add_local_file"}
+            and node.args
+        ):
+            resolved = _eval_path_expr(node.args[0])
+            if isinstance(resolved, str):
+                resolved = Path(resolved)
+            if isinstance(resolved, Path):
+                mounted.append(resolved.resolve())
+    return mounted
+
+
+def _ast_has_unguarded_pg_mirror_import(py_file: Path) -> list[str]:
+    """Return any pg_mirror import in py_file not guarded by an `if` checking CLOUD_RUN_JOB."""
+    text = py_file.read_text(encoding="utf-8-sig")
+    if "pg_mirror" not in text:
+        return []
+    tree = ast.parse(text, filename=str(py_file))
+    violations: list[str] = []
+
+    def _is_cloud_run_job_guard(test: ast.AST) -> bool:
+        return "CLOUD_RUN_JOB" in ast.unparse(test)
+
+    def _visit(node: ast.AST, guarded: bool) -> None:
+        if isinstance(node, ast.If):
+            branch_guarded = guarded or _is_cloud_run_job_guard(node.test)
+            for child in node.body:
+                _visit(child, branch_guarded)
+            for child in node.orelse:
+                _visit(child, guarded)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pg_mirror" or alias.name.startswith("pg_mirror."):
+                    if not guarded:
+                        violations.append(f"{py_file.name}:{node.lineno}: unguarded import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "pg_mirror" or mod.startswith("pg_mirror."):
+                if not guarded:
+                    violations.append(f"{py_file.name}:{node.lineno}: unguarded from {mod} import ...")
+        for child in ast.iter_child_nodes(node):
+            _visit(child, guarded)
+
+    _visit(tree, guarded=False)
+    return violations
+
+
+def test_services_and_all_modal_mounted_files_never_import_pg_mirror_unguarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4: Dynamically parse ALL ml-service/modal_*.py add_local_dir/add_local_file mounts.
+
+    - `services/` and `ml-service/` must contain zero `pg_mirror` references.
+    - Every Python file mounted into any Modal image (including `strategy_mining_job_main.py`)
+      must never import `pg_mirror` without a `CLOUD_RUN_JOB` guard.
+    - Runtime smoke: calling `strategy_mining_job_main.main()` with `CLOUD_RUN_JOB` unset and
+      `pg_mirror` blocked in `sys.modules` must succeed without `ModuleNotFoundError`.
+    """
     for root_dir in (ML_CONTROLLER_DIR / "services", REPO_ROOT / "ml-service"):
         for py_file in sorted(root_dir.rglob("*.py")):
             if "tests/" in py_file.as_posix():
                 continue
             text = py_file.read_text(encoding="utf-8", errors="replace")
             assert "pg_mirror" not in text, f"Forbidden pg_mirror reference in {py_file}"
+
+    modal_files = sorted((REPO_ROOT / "ml-service").glob("modal_*.py"))
+    assert len(modal_files) >= 2, "Expected modal_app.py and modal_strategy_mining_app.py"
+
+    mounted_py_files: set[Path] = set()
+    mounted_strategy_mining = False
+    for mf in modal_files:
+        mounts = _resolve_modal_mounted_paths(mf)
+        assert mounts, f"Failed to parse add_local_* mounts in {mf.name}"
+        for mp in mounts:
+            assert mp.name != "pg_mirror", f"Modal image must not mount pg_mirror: {mf.name}"
+            if mp.is_file() and mp.suffix == ".py":
+                mounted_py_files.add(mp)
+                if mp.name == "strategy_mining_job_main.py":
+                    mounted_strategy_mining = True
+            elif mp.is_dir():
+                for sub in mp.rglob("*.py"):
+                    if "tests/" not in sub.as_posix() and ".venv/" not in sub.as_posix():
+                        mounted_py_files.add(sub.resolve())
+
+    assert mounted_strategy_mining, "Expected strategy_mining_job_main.py in parsed Modal mounts"
+    violations: list[str] = []
+    for py_file in sorted(mounted_py_files):
+        violations.extend(_ast_has_unguarded_pg_mirror_import(py_file))
+    assert violations == [], f"Modal-mounted files have unguarded pg_mirror imports: {violations}"
+
+    # Runtime execution test simulating Modal container (no pg_mirror package, CLOUD_RUN_JOB unset).
+    import strategy_mining_job_main
+
+    monkeypatch.delenv("CLOUD_RUN_JOB", raising=False)
+    monkeypatch.setenv("STRATEGY_MINING_CANARY", "1")
+    monkeypatch.setattr(strategy_mining_job_main, "_run_strategy_mining", lambda: 0)
+    monkeypatch.setitem(sys.modules, "pg_mirror", None)
+    monkeypatch.setitem(sys.modules, "pg_mirror.hook", None)
+    assert strategy_mining_job_main.main() == 0
+
+    # Caller-side Modal unmirrored marker helper writes table_dirty when tables exist & dual-write active.
+    modal_outbox: list[dict[str, Any]] = []
+    assert pg_hook.record_unmirrored_modal_dispatch(
+        "controller:strategy-mining-research",
+        process_tables=[],
+        routing_provider=lambda: {"mode": "dual_write_read_d1"},
+        outbox_writer=lambda **kw: (modal_outbox.append(kw) or True),
+    ) is False
+    assert modal_outbox == []
+    assert pg_hook.record_unmirrored_modal_dispatch(
+        "controller:strategy-mining-research",
+        process_tables=["predictions"],
+        routing_provider=lambda: {"mode": "dual_write_read_d1"},
+        outbox_writer=lambda **kw: (modal_outbox.append(kw) or True),
+    ) is True
+    assert len(modal_outbox) == 1
+    assert modal_outbox[0]["kind"] == "table_dirty"
+    assert modal_outbox[0]["error_class"] == "unmirrored_context"
+    assert modal_outbox[0]["tables"] == ("predictions",)
 
 
 # ── 4. Node-runner Spool, Permissions, Truncation, & Child Env Denylist ──────
@@ -590,8 +786,10 @@ def test_spool_permissions_checkpoint_exclusion_truncation_and_cleanup(tmp_path:
         assert stats["applied_flushes"] == 1
         assert stats["truncated"] is True
         assert stats["inflight_resolved"] is True
+        assert stats["inflight_state"] == "dirty_recorded"
         assert any(row["kind"] == "table_dirty" and row["error_class"] == "spool_truncated" for row in outbox_rows)
-        assert marked_states == [("inflight-1", "applied")]
+        # F3: truncation MUST mark inflight as dirty_recorded, NEVER applied!
+        assert marked_states == [("inflight-1", "dirty_recorded")]
         assert not spool_path.exists()
         assert not spool_dir.exists()
     finally:
@@ -901,3 +1099,370 @@ def test_p12_secret_scan_new_rules_catch_sig_literal_and_scram_verifier(tmp_path
     assert _run_scan("leak_scram.txt", "ALTER ROLE x PASSWORD 'SCRAM-SHA-256" + "$4096:salt$key:stored';\n") != 0
     # Negative: placeholder doc passes scan
     assert _run_scan("safe_doc.txt", "X-PG-Mirror-Sig: v1=<hex>\n") == 0
+
+
+# ── 7. CR r2 Fixes (F1, F2, F3, F5 + Suggestion 1) ───────────────────────────
+
+def test_f1_s1_1_translate_dml_contract_and_loud_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F1: _default_translate imports translate_dml directly (no getattr guessing, no silent downgrade)."""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _S11TranslatedStatement:
+        sql: str
+        params: tuple[Any, ...]
+
+    @dataclass(frozen=True)
+    class _S11TranslationResult:
+        status: str
+        statements: tuple[_S11TranslatedStatement, ...] = ()
+        table: str | None = None
+        tables: tuple[str, ...] = ()
+        reason: str | None = None
+
+    # 1. Exact S1-1 (#749) TranslationResult adaptation (status='ok' & status='unsupported')
+    ok_res = pg_apply._coerce_translation_result(
+        _S11TranslationResult(
+            status="ok",
+            statements=(
+                _S11TranslatedStatement(
+                    sql="INSERT INTO learning.predictions (id, note) VALUES ($1, $2)",
+                    params=(77, "100% ok"),
+                ),
+            ),
+            table="predictions",
+            tables=("predictions",),
+        ),
+        "INSERT INTO predictions (id, note) VALUES (?, ?)",
+    )
+    assert ok_res.supported is True
+    assert ok_res.statements == (("INSERT INTO learning.predictions (id, note) VALUES ($1, $2)", (77, "100% ok")),)
+    assert ok_res.tables == ("predictions",)
+
+    unsup_res = pg_apply._coerce_translation_result(
+        _S11TranslationResult(
+            status="unsupported",
+            statements=(),
+            table="predictions",
+            tables=("predictions",),
+            reason="multi_row_idless_insert",
+        ),
+        "INSERT INTO predictions (note) VALUES (?), (?)",
+    )
+    assert unsup_res.supported is False
+    assert unsup_res.reason == "multi_row_idless_insert"
+    assert unsup_res.tables == ("predictions",)
+
+    # 2. Keyword-only d1_meta contract via real module binding in sys.modules
+    seen_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _fake_translate_dml(sql: str, params: Any = (), *, d1_meta: dict[str, Any] | None = None):
+        seen_calls.append((sql, tuple(params), dict(d1_meta or {})))
+        return _S11TranslationResult(
+            status="ok",
+            statements=(_S11TranslatedStatement("INSERT INTO learning.predictions (id) VALUES ($1)", (99,)),),
+            table="predictions",
+            tables=("predictions",),
+        )
+
+    fake_translate_mod = types.ModuleType("pg_mirror.translate")
+    fake_translate_mod.translate_dml = _fake_translate_dml  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pg_mirror.translate", fake_translate_mod)
+    fake_conn = _FakePgConn()
+    res = pg_apply.apply_flush(
+        {
+            "flush_id": "f1-ok",
+            "source": "controller:test",
+            "entries": [{"seq": 1, "sql": "INSERT INTO predictions (id) VALUES (?)", "params": [99], "d1_meta": {"last_row_id": 99}}],
+        },
+        conn_factory=lambda: fake_conn,
+        translator=None,
+        breaker=pg_apply.MirrorCircuitBreaker(),
+    )
+    assert res.status == "applied"
+    assert len(seen_calls) == 1
+    assert seen_calls[0][2] == {"last_row_id": 99}
+
+    # 3. Missing pg_mirror.translate MUST raise ImportError loudly (never silent downgrade to unsupported)
+    monkeypatch.setitem(sys.modules, "pg_mirror.translate", None)
+    with pytest.raises(ImportError):
+        pg_apply.apply_flush(
+            {
+                "flush_id": "f1-missing",
+                "source": "controller:test",
+                "entries": [{"seq": 1, "sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1], "d1_meta": {}}],
+            },
+            conn_factory=lambda: _FakePgConn(),
+            translator=None,
+            breaker=pg_apply.MirrorCircuitBreaker(),
+        )
+
+
+def test_f2_raw_cursor_isolates_dollar_n_dml_from_control_plane_percent_s() -> None:
+    """F2: translated $1..$n SQL executes strictly on RawCursor; control SQL uses standard cursor."""
+    fake_conn = _FakePgConn()
+    res = pg_apply.apply_flush(
+        {
+            "flush_id": "f2-raw-1",
+            "source": "controller:test",
+            "entries": [
+                {
+                    "seq": 1,
+                    "sql": "INSERT INTO predictions (id, note) VALUES (?, ?)",
+                    "params": [42, "gain 50% vs 10%"],
+                    "d1_meta": {"changes": 1},
+                }
+            ],
+        },
+        conn_factory=lambda: fake_conn,
+        translator=lambda sql, params, meta: pg_apply.TranslationResult(
+            supported=True,
+            statements=(("INSERT INTO learning.predictions (id, note) VALUES ($1, $2) -- 100% raw", tuple(params)),),
+            tables=("predictions",),
+        ),
+        breaker=pg_apply.MirrorCircuitBreaker(),
+    )
+    assert res.status == "applied"
+    assert len(fake_conn.raw_executed) == 1
+    assert "$1, $2" in fake_conn.raw_executed[0][0]
+    assert "100% raw" in fake_conn.raw_executed[0][0]
+    assert fake_conn.raw_executed[0][1] == [42, "gain 50% vs 10%"]
+    # Control-plane SQL stays on standard %s cursor
+    assert any("sv_mirror.applied_flush_v1" in sql and "%s" in sql for sql, _ in fake_conn.control_executed)
+    assert all("sv_mirror.applied_flush_v1" not in sql for sql, _ in fake_conn.raw_executed)
+
+
+def test_f3_spool_outbox_failure_leaves_inflight_unresolved_and_overflow_marks_dirty_recorded(
+    tmp_path: Path,
+) -> None:
+    """F3:
+    1) PG failure + ops D1 outbox failure -> ApplyResult.outbox_written=False & inflight stays pending (catches M3!).
+    2) Spool overflow -> writes spool_overflow table_dirty with job_tables & marks inflight dirty_recorded (never applied).
+    """
+    # Scenario 1: PG fails AND ops D1 outbox write fails -> inflight MUST NOT be marked applied or dirty_recorded!
+    spool_fail = tmp_path / "spool_fail.ndjson"
+    spool_fail.write_text(
+        json.dumps({"event": "inflight", "flush_id": "inflight-loss-1", "tables": ["predictions"]}) + "\n"
+        + json.dumps({
+            "flush_id": "flush-loss-1",
+            "source": "node:screener",
+            "entries": [{"seq": 1, "sql": "INSERT INTO predictions VALUES (?)", "params": [1], "d1_meta": {"changes": 1}}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    marked_fail: list[tuple[str, str]] = []
+    stats_fail = pg_apply.apply_spool_file(
+        spool_fail,
+        source="node:screener",
+        job_tables=["predictions"],
+        conn_factory=lambda: (_ for _ in ()).throw(pg_connect.PgMirrorConnectError("connect")),
+        outbox_writer=lambda **kw: False,
+        outbox_marker=lambda fid, **kw: (marked_fail.append((fid, kw["state"])) or True),
+        breaker=pg_apply.MirrorCircuitBreaker(),
+        cleanup=False,
+    )
+    assert stats_fail["failed_flushes"] == 1
+    assert stats_fail["outbox_failures"] == 1
+    assert stats_fail["inflight_resolved"] is False
+    assert stats_fail["inflight_state"] == "pending"
+    assert marked_fail == []
+
+    # Scenario 2: Spool overflow -> table_dirty carries job_tables AND inflight marked dirty_recorded (NEVER applied)
+    spool_over = tmp_path / "spool_over.ndjson"
+    spool_over.write_text(
+        json.dumps({"event": "inflight", "flush_id": "inflight-over-1"}) + "\n"
+        + json.dumps({
+            "flush_id": "flush-over-1",
+            "source": "node:screener",
+            "entries": [{"seq": 1, "sql": "INSERT INTO predictions VALUES (?)", "params": ["x" * 200], "d1_meta": {}}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    over_outbox: list[dict[str, Any]] = []
+    over_marked: list[tuple[str, str]] = []
+    stats_over = pg_apply.apply_spool_file(
+        spool_over,
+        source="node:screener",
+        job_tables=["predictions", "strategy_decision_log"],
+        max_bytes=100,
+        conn_factory=lambda: _FakePgConn(),
+        outbox_writer=lambda **kw: (over_outbox.append(kw) or True),
+        outbox_marker=lambda fid, **kw: (over_marked.append((fid, kw["state"])) or True),
+        breaker=pg_apply.MirrorCircuitBreaker(),
+        cleanup=False,
+    )
+    assert stats_over["overflow"] is True
+    assert stats_over["inflight_resolved"] is True
+    assert stats_over["inflight_state"] == "dirty_recorded"
+    assert over_marked == [("inflight-over-1", "dirty_recorded")]
+    assert any(
+        row["error_class"] == "spool_overflow"
+        and set(row["tables"]) == {"predictions", "strategy_decision_log"}
+        for row in over_outbox
+    )
+
+
+def test_f3_screener_and_s12_pass_s1_0_job_tables_to_apply_spool_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """F3: screener_job_main & s12_structure_job_main pass S1-0 process tables (never __unknown_learning__)."""
+    import s12_structure_job_main
+    import screener_job_main
+
+    fake_screener = tmp_path / "screenerJobMain.js"
+    fake_screener.write_text("// stub\n", encoding="utf-8")
+    fake_s12 = tmp_path / "s12StructureBatchJobMain.js"
+    fake_s12.write_text("// stub\n", encoding="utf-8")
+    monkeypatch.setenv("SCREENER_NODE_ENTRYPOINT", str(fake_screener))
+    monkeypatch.setenv("S12_STRUCTURE_NODE_ENTRYPOINT", str(fake_s12))
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _spy_apply_spool(spool_path, *, source, job_tables=None, **kw):
+        captured_calls.append({"source": source, "job_tables": tuple(job_tables or ())})
+        pg_apply.cleanup_spool(kw.get("spool_dir"), spool_path)
+        return {"applied_flushes": 0}
+
+    monkeypatch.setattr(pg_apply, "apply_spool_file", _spy_apply_spool)
+
+    def _fake_node_run(cmd, **kw):
+        if "screenerJobMain.js" in " ".join(str(c) for c in cmd):
+            out = '{"task":"screener","status":"ok"}\n'
+        else:
+            out = '{"task":"s12-structure-batch","status":"success"}\n'
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_node_run)
+
+    screener_job_main._run_node_screener("2026-12-20", "run-f3-1")
+    s12_structure_job_main._run_node("2026-12-20", "run-f3-2", "historical_shadow")
+
+    assert len(captured_calls) == 2
+    scr_call, s12_call = captured_calls
+    assert scr_call["source"] == "node:screener"
+    assert len(scr_call["job_tables"]) >= 30
+    assert "strategy_decision_log" in scr_call["job_tables"]
+    assert "__unknown_learning__" not in scr_call["job_tables"]
+
+    assert s12_call["source"] == "node:s12"
+    assert len(s12_call["job_tables"]) >= 10
+    assert "s12_structure_snapshots" in s12_call["job_tables"]
+    assert "__unknown_learning__" not in s12_call["job_tables"]
+
+
+def test_f5_and_suggestion1_routing_kv_errors_emit_marker_short_ttl_and_reads_skip_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F5 + Suggestion 1:
+    - SELECT reads make 0 KV routing calls.
+    - KV missing (None) / d1_only emits 0 markers.
+    - KV read error retries, writes `unmirrored_context` table_dirty marker, does NOT pin d1_only
+      for the entire job run (short error TTL), and resumes mirroring once KV recovers.
+    """
+    from services import d1_client
+
+    monkeypatch.setattr(
+        d1_client,
+        "_post",
+        lambda body, timeout=60.0, database_id=None: {
+            "success": True,
+            "result": [{"success": True, "meta": {"changes": 1, "last_row_id": 5}, "results": []}],
+        },
+    )
+    monkeypatch.setattr(
+        d1_client,
+        "_post_raw",
+        lambda body, timeout=60.0, database_id=None, max_attempts=None: {"success": True, "result": []},
+    )
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "learning-db-f5")
+
+    now = [1000.0]
+    kv_calls = [0]
+    kv_behavior: list[Any] = [
+        RuntimeError("kv_503"),
+        RuntimeError("kv_503"),
+        RuntimeError("kv_503"),  # 1 initial + 2 retries -> all fail
+        {"mode": "dual_write_read_d1"},  # recovered after error TTL!
+    ]
+
+    def _provider() -> Any:
+        kv_calls[0] += 1
+        item = kv_behavior.pop(0) if kv_behavior else {"mode": "dual_write_read_d1"}
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    outbox_records: list[dict[str, Any]] = []
+    mirrored: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        pg_apply,
+        "apply_flush",
+        lambda payload, **kw: (
+            mirrored.append(payload)
+            or pg_apply.ApplyResult(status="applied", flush_id=payload["flush_id"], entry_count=1)
+        ),
+    )
+
+    try:
+        res = pg_hook.install(
+            source="controller:pipeline-v2",
+            process_tables=["predictions", "model_accuracy"],
+            d1_module=d1_client,
+            routing_provider=_provider,
+            outbox_writer=lambda **kw: (outbox_records.append(kw) or True),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-f5"},
+            pin_per_run=True,
+            routing_error_ttl_seconds=5.0,
+            routing_max_retries=2,
+            routing_retry_delay_seconds=0.0,
+            routing_clock=lambda: now[0],
+        )
+        assert res.installed is True
+
+        # 1. Suggestion 1: SELECT read makes 0 KV calls and 0 outbox markers
+        d1_client._post({"sql": "SELECT * FROM predictions", "params": []})
+        assert kv_calls[0] == 0
+        assert outbox_records == []
+
+        # 2. F5: First write hits KV error (retried 1 + 2 = 3 times) -> writes unmirrored_context marker
+        d1_client._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]})
+        assert kv_calls[0] == 3
+        assert len(mirrored) == 0
+        assert len(outbox_records) == 1
+        assert outbox_records[0]["kind"] == "table_dirty"
+        assert outbox_records[0]["error_class"] == "unmirrored_context"
+        assert {"predictions", "model_accuracy"} <= set(outbox_records[0]["tables"])
+
+        # 3. Within short error TTL (t=+2s): still marks dirty without hammering KV
+        now[0] += 2.0
+        d1_client._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [2]})
+        assert kv_calls[0] == 3
+        assert len(mirrored) == 0
+        assert len(outbox_records) == 2
+
+        # 4. After short error TTL expires (t=+6s): retries KV despite pin_per_run=True and resumes dual-write!
+        now[0] += 4.0
+        d1_client._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [3]})
+        assert kv_calls[0] == 4
+        assert len(mirrored) == 1
+        assert len(outbox_records) == 2
+    finally:
+        pg_hook.uninstall(d1_client)
+
+    # 5. Distinguish missing KV key (None) / d1_only from error -> ZERO markers emitted!
+    none_outbox: list[dict[str, Any]] = []
+    try:
+        pg_hook.install(
+            source="controller:verify-v2",
+            process_tables=["predictions"],
+            d1_module=d1_client,
+            routing_provider=lambda: None,
+            outbox_writer=lambda **kw: (none_outbox.append(kw) or True),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-f5"},
+            pin_per_run=True,
+        )
+        d1_client._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [4]})
+        assert none_outbox == []
+    finally:
+        pg_hook.uninstall(d1_client)

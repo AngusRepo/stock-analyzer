@@ -70,24 +70,55 @@ def _require_dsn() -> str:
     return dsn
 
 
-def _simple_translator(sql: str, params: list[Any], d1_meta: dict[str, Any] | None = None) -> pg_apply.TranslationResult:
-    """Minimal deterministic translator for live S1-3 apply tests (S1-1 owns full translator)."""
+class _SimpleTranslatedStatement:
+    def __init__(self, sql: str, params: tuple[Any, ...]) -> None:
+        self.sql = sql
+        self.params = params
+
+
+class _SimpleTranslationResult:
+    def __init__(
+        self,
+        status: str,
+        statements: tuple[_SimpleTranslatedStatement, ...],
+        table: str | None,
+        tables: tuple[str, ...],
+        reason: str | None = None,
+    ) -> None:
+        self.status = status
+        self.statements = statements
+        self.table = table
+        self.tables = tables
+        self.reason = reason
+
+
+def _simple_translator(sql: str, params: list[Any], *, d1_meta: dict[str, Any] | None = None) -> _SimpleTranslationResult:
+    """Minimal deterministic `$1..$n` translator matching S1-1 `translate_dml` contract."""
     s = sql.strip()
     if s.upper().startswith("UNSUPPORTED"):
-        return pg_apply.TranslationResult(
-            supported=False,
+        return _SimpleTranslationResult(
+            status="unsupported",
+            statements=(),
+            table="t_apply",
             tables=("t_apply",),
             reason="translate_unsupported",
         )
-    # Replace SQLite `?` placeholders with psycopg `%s` and qualify known test tables.
-    pg_sql = s.replace("?", "%s")
+    # Convert SQLite `?` placeholders to native PG `$1..$n` (exercising psycopg.RawCursor!)
+    parts = s.split("?")
+    out_chunks = [parts[0]]
+    for idx, chunk in enumerate(parts[1:], 1):
+        out_chunks.append(f"${idx}")
+        out_chunks.append(chunk)
+    pg_sql = "".join(out_chunks)
     for tbl in ("t_apply", "t_lock", "t_immutable"):
         pg_sql = pg_sql.replace(f" {tbl}", f" learning.{tbl}")
-    tables = pg_apply.extract_table_hints(s)
-    return pg_apply.TranslationResult(
-        supported=True,
-        statements=((pg_sql, tuple(params)),),
-        tables=tables or ("t_apply",),
+    tables = pg_apply.extract_table_hints(s) or ("t_apply",)
+    return _SimpleTranslationResult(
+        status="ok",
+        statements=(_SimpleTranslatedStatement(pg_sql, tuple(params)),),
+        table=tables[0],
+        tables=tables,
+        reason=None,
     )
 
 
@@ -183,27 +214,20 @@ class TestPgMirrorStage1Live(unittest.TestCase):
             conn.execute(GRANTS_STAGE1_SQL.read_text(encoding="utf-8"))
             conn.execute(GRANTS_STAGE1_SQL.read_text(encoding="utf-8"))
 
-            # Create simulated IAM login user (NOINHERIT -> tests SET ROLE sv_controller)
+            # Suggestion 5: Cloud SQL IAM DB users default to INHERIT (rolinherit=true);
+            # do NOT manually GRANT CONNECT to the IAM role — prove it inherits CONNECT
+            # strictly from `GRANT CONNECT ON DATABASE ... TO sv_controller` in grants_stage1.sql!
             conn.execute(
                 f"""
                 DO $$
                 BEGIN
                   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{cls.test_iam_role}') THEN
-                    CREATE ROLE {cls.test_iam_role} LOGIN NOINHERIT PASSWORD '{cls.test_iam_pw}';
+                    CREATE ROLE {cls.test_iam_role} LOGIN INHERIT PASSWORD '{cls.test_iam_pw}';
                   ELSE
-                    ALTER ROLE {cls.test_iam_role} LOGIN NOINHERIT PASSWORD '{cls.test_iam_pw}';
+                    ALTER ROLE {cls.test_iam_role} LOGIN INHERIT PASSWORD '{cls.test_iam_pw}';
                   END IF;
                 END $$;
                 GRANT sv_controller TO {cls.test_iam_role};
-                """
-            )
-            conn.execute(
-                f"""
-                DO $$
-                DECLARE v_db text := current_database();
-                BEGIN
-                  EXECUTE format('GRANT CONNECT ON DATABASE %I TO {cls.test_iam_role}', v_db);
-                END $$;
                 """
             )
 

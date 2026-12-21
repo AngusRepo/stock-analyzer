@@ -89,6 +89,7 @@ class ApplyResult:
     mismatch_count: int = 0
     unsupported_count: int = 0
     reconcile_enqueued: int = 0
+    outbox_written: bool | None = None
 
     def to_http_response(self) -> dict[str, Any]:
         """Minimal HTTP response body per SPEC §3.4 & SECURITY_REVIEW S-A."""
@@ -296,20 +297,34 @@ def classify_pg_error(exc: BaseException) -> str:
     return "pg_error"
 
 
+def _extract_statement_pair(item: Any) -> tuple[str, tuple[Any, ...]]:
+    """Extract `(sql, tuple(params))` from S1-1 `TranslatedStatement` or a 2-tuple."""
+    if hasattr(item, "sql") and hasattr(item, "params"):
+        return str(item.sql), tuple(item.params or ())
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        return str(item[0]), tuple(item[1] or ())
+    raise TypeError(f"Unsupported translated statement shape: {type(item).__name__}")
+
+
 def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
-    """Adapt S1-1 translator outputs (TranslationResult, dataclass, or dict) cleanly."""
+    """Adapt S1-1 `pg_mirror.translate.TranslationResult` (status='ok'|'unsupported',
+    statements=tuple[TranslatedStatement, ...], table, tables, reason) cleanly."""
     if isinstance(raw, TranslationResult):
         return raw
     if isinstance(raw, dict):
-        supported = bool(raw.get("supported", raw.get("ok", False)))
+        if "status" in raw:
+            supported = raw.get("status") == "ok"
+        else:
+            supported = bool(raw.get("supported", raw.get("ok", False)))
         is_ddl = bool(raw.get("is_ddl", False))
         reason = raw.get("reason") or raw.get("error_class")
-        tables = tuple(str(t) for t in (raw.get("tables") or extract_table_hints(sql)))
+        tables_raw = raw.get("tables")
+        if not tables_raw and raw.get("table"):
+            tables_raw = (raw["table"],)
+        tables = tuple(str(t) for t in (tables_raw or extract_table_hints(sql)))
         pks = tuple(raw.get("primary_keys") or ())
-        stmts_raw = raw.get("statements")
-        if stmts_raw is None and raw.get("pg_sql"):
-            stmts_raw = [(raw["pg_sql"], raw.get("pg_params", raw.get("params", ())))]
-        stmts = tuple((str(s), tuple(p or ())) for s, p in (stmts_raw or ()))
+        stmts_raw = raw.get("statements") or ()
+        stmts = tuple(_extract_statement_pair(item) for item in stmts_raw)
         return TranslationResult(
             supported=supported and bool(stmts),
             statements=stmts,
@@ -318,20 +333,22 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
             reason=str(reason) if reason else None,
             is_ddl=is_ddl,
         )
-    # Generic object / dataclass from S1-1 `pg_mirror.translate`
-    supported = bool(getattr(raw, "supported", getattr(raw, "ok", False)))
+    # S1-1 `pg_mirror.translate.TranslationResult`: status ('ok'|'unsupported'),
+    # statements (tuple[TranslatedStatement]), table, tables, reason.
+    status_attr = getattr(raw, "status", None)
+    if status_attr is not None:
+        supported = status_attr == "ok"
+    else:
+        supported = bool(getattr(raw, "supported", False))
     is_ddl = bool(getattr(raw, "is_ddl", False))
-    reason = getattr(raw, "reason", None) or getattr(raw, "error_class", None)
+    reason = getattr(raw, "reason", None)
     tables_attr = getattr(raw, "tables", None)
     if not tables_attr and getattr(raw, "table", None):
         tables_attr = (getattr(raw, "table"),)
     tables = tuple(str(t) for t in (tables_attr or extract_table_hints(sql)))
     pks = tuple(getattr(raw, "primary_keys", None) or ())
-    stmts_raw = getattr(raw, "statements", None)
-    if stmts_raw is None and getattr(raw, "pg_sql", None):
-        pg_params = getattr(raw, "pg_params", getattr(raw, "params", ()))
-        stmts_raw = [(getattr(raw, "pg_sql"), pg_params)]
-    stmts = tuple((str(s), tuple(p or ())) for s, p in (stmts_raw or ()))
+    stmts_raw = getattr(raw, "statements", None) or ()
+    stmts = tuple(_extract_statement_pair(item) for item in stmts_raw)
     return TranslationResult(
         supported=supported and bool(stmts),
         statements=stmts,
@@ -342,33 +359,136 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
     )
 
 
-def _default_translate(sql: str, params: list[Any], d1_meta: dict[str, Any] | None = None) -> TranslationResult:
-    """Lazy bridge to S1-1 `pg_mirror.translate`; fails closed if S1-1 is not merged yet."""
-    try:
-        from pg_mirror import translate as translate_mod  # type: ignore[import-not-found]
-    except ImportError:
-        return TranslationResult(
-            supported=False,
-            tables=extract_table_hints(sql),
-            reason="translate_module_unavailable",
-        )
+def _default_translate(sql: str, params: list[Any], *, d1_meta: dict[str, Any] | None = None) -> TranslationResult:
+    """Direct bridge to S1-1 `pg_mirror.translate.translate_dml` (F1).
 
-    fn = (
-        getattr(translate_mod, "translate_statement", None)
-        or getattr(translate_mod, "translate_sql", None)
-        or getattr(translate_mod, "translate", None)
-    )
-    if not callable(fn):
-        return TranslationResult(
-            supported=False,
-            tables=extract_table_hints(sql),
-            reason="translate_entrypoint_missing",
-        )
-    try:
-        res = fn(sql, params, d1_meta or {})
-    except TypeError:
-        res = fn(sql, params)
+    Never guesses attribute names via `getattr` and never silently downgrades a
+    missing `pg_mirror.translate` module into `unsupported` — ImportError propagates.
+    """
+    from pg_mirror.translate import translate_dml  # type: ignore[import-not-found]
+
+    res = translate_dml(sql, params, d1_meta=d1_meta or {})
     return _coerce_translation_result(res, sql)
+
+
+def _open_raw_cursor(conn: Any) -> Any:
+    """Open a psycopg.RawCursor for `$1..$n` translated DML statements (F2).
+
+    Control-plane SQL (`sv_mirror.applied_flush_v1`, `sv_mirror.reconcile_queue_v1`)
+    stays on the standard `%s` cursor so placeholder formats never collide.
+    """
+    raw_factory = getattr(conn, "raw_cursor", None)
+    if callable(raw_factory):
+        return raw_factory()
+    try:
+        import psycopg  # type: ignore[import-not-found]
+    except ImportError:
+        psycopg = None
+    if psycopg is not None and isinstance(conn, psycopg.Connection):
+        return psycopg.RawCursor(conn)
+    return conn.cursor()
+
+
+# Fallback process table lists aligned with S1-0 `scripts/cloudsql/learning_writer_inventory.json`.
+SCREENER_NODE_TABLES: tuple[str, ...] = (
+    "canonical_selection_label_rejections_v4",
+    "canonical_selection_label_runs_v4",
+    "canonical_selection_labels_v4",
+    "dataset_snapshots",
+    "learning_retention_releases_v1",
+    "price_horizon_label_rejections_v1",
+    "price_horizon_label_rejections_v2",
+    "price_horizon_labels_v1",
+    "price_horizon_labels_v2",
+    "selection_evidence_staging_runs_v1",
+    "selection_reference_snapshots_staging_v1",
+    "selection_reference_snapshots_v1",
+    "strategy_adaptive_policy_history_v2",
+    "strategy_candidate_contexts",
+    "strategy_decision_log",
+    "strategy_evidence_metric_snapshot_rows_v2",
+    "strategy_evidence_metric_snapshot_runs_v2",
+    "strategy_evidence_metrics_v1",
+    "strategy_evidence_owner_calibration_artifacts_v1",
+    "strategy_evidence_owner_calibration_head_v1",
+    "strategy_evidence_owner_calibration_runs_v1",
+    "strategy_evidence_rebuild_runs_v5",
+    "strategy_label_matrix_runs_v4",
+    "strategy_label_matrix_staging_v4",
+    "strategy_label_matrix_v4",
+    "strategy_learning_daily_stats",
+    "strategy_learning_head",
+    "strategy_marginal_edge_dates_v4",
+    "strategy_marginal_edge_head_v4",
+    "strategy_marginal_edge_runs_v4",
+    "strategy_marginal_edge_v4",
+    "strategy_policy_state",
+    "strategy_production_policy_history_v1",
+    "strategy_redundancy_artifacts_v1",
+    "strategy_replacement_cutover_guards_v5",
+    "strategy_replacement_decisions_v5",
+    "strategy_reward_ledger",
+    "strategy_route_backfill_eligibility_v1",
+    "strategy_route_calibration_head_v1",
+    "strategy_route_calibration_runs_v1",
+    "strategy_spec_registry",
+)
+
+S12_NODE_TABLES: tuple[str, ...] = (
+    "canonical_selection_label_rejections_v4",
+    "canonical_selection_label_runs_v4",
+    "canonical_selection_labels_v4",
+    "dataset_snapshots",
+    "price_horizon_label_rejections_v1",
+    "price_horizon_label_rejections_v2",
+    "price_horizon_labels_v1",
+    "price_horizon_labels_v2",
+    "s12_structure_snapshots",
+    "s12_tw_calibration_artifacts",
+    "s12_tw_calibration_runs",
+    "selection_evidence_staging_runs_v1",
+    "selection_reference_snapshots_staging_v1",
+    "selection_reference_snapshots_v1",
+    "strategy_label_matrix_runs_v4",
+    "strategy_label_matrix_staging_v4",
+    "strategy_label_matrix_v4",
+)
+
+
+def load_process_tables(
+    process_key: str,
+    *,
+    fallback: Sequence[str] = (),
+    inventory_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Load deduplicated learning table names for `process_key` from S1-0 inventory if present."""
+    candidates: list[Path] = []
+    if inventory_path is not None:
+        candidates.append(inventory_path)
+    else:
+        here = Path(__file__).resolve()
+        candidates.extend(
+            [
+                here.parents[2] / "scripts" / "cloudsql" / "learning_writer_inventory.json",
+                here.parents[1] / "scripts" / "cloudsql" / "learning_writer_inventory.json",
+                Path("/app/scripts/cloudsql/learning_writer_inventory.json"),
+            ]
+        )
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            entry = (doc.get("process_table_lists") or {}).get(process_key)
+            if isinstance(entry, dict):
+                tables = entry.get("tables")
+                if isinstance(tables, list):
+                    dedup = tuple(sorted({str(t).strip() for t in tables if str(t).strip()}))
+                    if dedup:
+                        return dedup
+        except Exception:
+            break
+    return tuple(sorted({str(t).strip() for t in fallback if str(t).strip()}))
 
 
 def _split_utf8_parts(text: str, max_bytes: int = OUTBOX_MAX_PART_BYTES) -> list[str]:
@@ -506,8 +626,8 @@ def mark_outbox_state(
     env: Mapping[str, str] | None = None,
     d1_post: Callable[[str, list[Any]], Any] | None = None,
 ) -> bool:
-    """Update an existing outbox marker state (e.g. W3 `inflight` -> `applied`)."""
-    if state not in {"applied", "reconciled", "poison"}:
+    """Update an existing outbox marker state (e.g. W3 `inflight` -> `applied` | `dirty_recorded`)."""
+    if state not in {"applied", "dirty_recorded", "reconciled", "poison"}:
         raise ValueError(f"Unsupported outbox terminal state: {state}")
     poster = d1_post if d1_post is not None else (lambda s, p: _ops_d1_post(s, p, env=env))
     try:
@@ -597,21 +717,25 @@ def apply_flush(
             entry_count,
             touched_tables,
         )
+        outbox_ok: bool | None = None
         if write_outbox_on_failure:
-            writer(
-                flush_id=flush_id,
-                source=source,
-                kind="table_dirty",
-                tables=touched_tables,
-                entry_count=entry_count,
-                error_class="breaker_open",
-                payload=None,
+            outbox_ok = bool(
+                writer(
+                    flush_id=flush_id,
+                    source=source,
+                    kind="table_dirty",
+                    tables=touched_tables,
+                    entry_count=entry_count,
+                    error_class="breaker_open",
+                    payload=None,
+                )
             )
         return ApplyResult(
             status="failed",
             flush_id=flush_id,
             error_class="breaker_open",
             entry_count=entry_count,
+            outbox_written=outbox_ok,
         )
 
     connector = conn_factory if conn_factory is not None else (lambda: pg_connect.connect(env=env))
@@ -627,7 +751,7 @@ def apply_flush(
         reconcile_enqueued = 0
         applied_at = utc_now_text()
 
-        with conn.cursor() as cur:
+        with conn.cursor() as cur, _open_raw_cursor(conn) as raw_cur:
             cur.execute("SET LOCAL statement_timeout = '10s'")
             cur.execute("SET LOCAL lock_timeout = '2s'")
 
@@ -683,10 +807,14 @@ def apply_flush(
                         reconcile_enqueued += 1
                     continue
 
-                translated = _coerce_translation_result(
-                    translate_fn(sql, norm_params, d1_meta),
-                    sql,
-                )
+                if translator is None:
+                    raw_translated = translate_fn(sql, norm_params, d1_meta=d1_meta)
+                else:
+                    try:
+                        raw_translated = translate_fn(sql, norm_params, d1_meta=d1_meta)
+                    except TypeError:
+                        raw_translated = translate_fn(sql, norm_params, d1_meta)
+                translated = _coerce_translation_result(raw_translated, sql)
                 if translated.is_ddl or not translated.supported:
                     unsupported_count += 1
                     reason = "ddl_seen" if translated.is_ddl else (translated.reason or "translate_unsupported")
@@ -705,8 +833,9 @@ def apply_flush(
 
                 entry_pg_changes = 0
                 for stmt_sql, stmt_params in translated.statements:
-                    cur.execute(stmt_sql, list(stmt_params))
-                    rc = cur.rowcount if isinstance(cur.rowcount, int) and cur.rowcount >= 0 else 0
+                    # F2: Translated DML uses native PG `$1..$n` placeholders via psycopg.RawCursor.
+                    raw_cur.execute(stmt_sql, list(stmt_params))
+                    rc = raw_cur.rowcount if isinstance(raw_cur.rowcount, int) and raw_cur.rowcount >= 0 else 0
                     # For multi-statement translations (e.g. OR REPLACE -> DELETE + INSERT),
                     # the final DML statement's rowcount represents the inserted/affected rows.
                     entry_pg_changes = rc
@@ -782,6 +911,14 @@ def apply_flush(
             unsupported_count=unsupported_count,
             reconcile_enqueued=reconcile_enqueued,
         )
+    except ImportError:
+        # F1: Missing `pg_mirror.translate` must fail loudly instead of silently downgrading.
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     except Exception as exc:
         if conn is not None:
             try:
@@ -800,21 +937,25 @@ def apply_flush(
             tripped,
             touched_tables,
         )
+        outbox_ok = None
         if write_outbox_on_failure:
-            writer(
-                flush_id=flush_id,
-                source=source,
-                kind="payload",
-                tables=touched_tables,
-                entry_count=entry_count,
-                error_class=error_class,
-                payload={"flush_id": flush_id, "source": source, "entries": entries},
+            outbox_ok = bool(
+                writer(
+                    flush_id=flush_id,
+                    source=source,
+                    kind="payload",
+                    tables=touched_tables,
+                    entry_count=entry_count,
+                    error_class=error_class,
+                    payload={"flush_id": flush_id, "source": source, "entries": entries},
+                )
             )
         return ApplyResult(
             status="failed",
             flush_id=flush_id,
             error_class=error_class,
             entry_count=entry_count,
+            outbox_written=outbox_ok,
         )
     finally:
         if conn is not None:
@@ -920,6 +1061,7 @@ def apply_spool_file(
         "applied_flushes": 0,
         "duplicate_flushes": 0,
         "failed_flushes": 0,
+        "outbox_failures": 0,
         "truncated": False,
         "overflow": False,
         "bytes_read": 0,
@@ -1057,9 +1199,20 @@ def apply_spool_file(
                     stats["duplicate_flushes"] += 1
                 else:
                     stats["failed_flushes"] += 1
+                    # F3: if PG failed AND outbox write failed, this flush was NOT durably handled!
+                    if result.outbox_written is not True:
+                        stats["outbox_failures"] += 1
+                        all_durably_handled = False
 
         if observed_inflight_id and all_durably_handled:
-            stats["inflight_resolved"] = bool(marker(observed_inflight_id, state="applied"))
+            # F3: truncation or overflow MUST mark `dirty_recorded`, NEVER `applied`.
+            target_state = "dirty_recorded" if (stats["truncated"] or stats["overflow"]) else "applied"
+            resolved = bool(marker(observed_inflight_id, state=target_state))
+            stats["inflight_resolved"] = resolved
+            stats["inflight_state"] = target_state if resolved else "pending"
+        elif observed_inflight_id:
+            stats["inflight_resolved"] = False
+            stats["inflight_state"] = "pending"
     except Exception:
         logger.error("[pg_mirror] spool_apply_unexpected_error source=%s", source)
         writer(
@@ -1071,6 +1224,8 @@ def apply_spool_file(
             error_class="spool_error",
             payload=None,
         )
+        stats["inflight_resolved"] = False
+        stats["inflight_state"] = "pending"
     finally:
         if cleanup:
             cleanup_spool(spool_dir or spool_path.parent, spool_path)

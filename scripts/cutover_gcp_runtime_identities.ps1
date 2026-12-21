@@ -169,6 +169,105 @@ function Assert-LiveSecretCoverage {
   Write-Host "[preflight] live Secret references are covered by the IAM contract"
 }
 
+function Format-GcloudConditionArg([object]$Condition) {
+  $expr = [string]$Condition.expression
+  $title = [string]$Condition.title
+  $desc = [string]$Condition.description
+  if (-not $expr -or -not $title) {
+    throw "Cloud SQL IAM condition requires non-empty expression and title"
+  }
+  $parts = @("expression=$expr", "title=$title")
+  if ($desc) { $parts += "description=$desc" }
+  $joined = $parts -join ""
+  foreach ($delim in @("|", ";", "~")) {
+    if ($joined.IndexOf($delim) -lt 0) {
+      return "^$delim^" + ($parts -join $delim)
+    }
+  }
+  throw "Unable to choose safe delimiter for gcloud --condition argument"
+}
+
+function Assert-CloudSqlBindingsAndForbiddenRoles {
+  $hasCloudSql = $null -ne $contract.cloudsql_iam_bindings
+  $hasForbidden = $null -ne $contract.forbidden_project_roles
+  if (-not $hasCloudSql -and -not $hasForbidden) { return }
+
+  if (-not $Apply) {
+    Write-Host "[dry-run] gcloud projects get-iam-policy $project --format=json (readback verification)"
+    if ($hasCloudSql) {
+      $cs = $contract.cloudsql_iam_bindings
+      foreach ($alias in @($cs.service_accounts)) {
+        $member = "serviceAccount:$(Get-ServiceAccount ([string]$alias))"
+        $rolesList = (@($cs.roles) | ForEach-Object { [string]$_ }) -join ", "
+        Write-Host "[dry-run] verify cloudsql_iam_bindings readback: $alias ($member) has [$rolesList] with condition title=$([string]$cs.condition.title) expression=$([string]$cs.condition.expression)"
+      }
+    }
+    if ($hasForbidden) {
+      foreach ($entry in $contract.forbidden_project_roles.PSObject.Properties) {
+        $alias = [string]$entry.Name
+        $member = "serviceAccount:$(Get-ServiceAccount $alias)"
+        $forbiddenList = (@($entry.Value) | ForEach-Object { [string]$_ }) -join ", "
+        Write-Host "[dry-run] verify forbidden_project_roles absent: $alias ($member) must not hold [$forbiddenList]"
+      }
+    }
+    return
+  }
+
+  $policyJson = & gcloud projects get-iam-policy $project --format=json
+  if ($LASTEXITCODE -ne 0) { throw "Failed to read back project IAM policy for $project" }
+  $policy = $policyJson | ConvertFrom-Json
+  $bindings = @($policy.bindings)
+  $errors = @()
+
+  if ($hasCloudSql) {
+    $cs = $contract.cloudsql_iam_bindings
+    $expectedExpr = [string]$cs.condition.expression
+    $expectedTitle = [string]$cs.condition.title
+    foreach ($alias in @($cs.service_accounts)) {
+      $member = "serviceAccount:$(Get-ServiceAccount ([string]$alias))"
+      foreach ($role in @($cs.roles)) {
+        $roleStr = [string]$role
+        $matched = @(
+          $bindings | Where-Object {
+            ([string]$_.role -eq $roleStr) -and
+            ($member -in @($_.members)) -and
+            ($null -ne $_.condition) -and
+            ([string]$_.condition.expression -eq $expectedExpr) -and
+            ([string]$_.condition.title -eq $expectedTitle)
+          }
+        )
+        if ($matched.Count -eq 0) {
+          $errors += "missing conditional Cloud SQL binding: $alias ($member) role=$roleStr condition_title=$expectedTitle"
+        }
+      }
+    }
+  }
+
+  if ($hasForbidden) {
+    foreach ($entry in $contract.forbidden_project_roles.PSObject.Properties) {
+      $alias = [string]$entry.Name
+      $member = "serviceAccount:$(Get-ServiceAccount $alias)"
+      foreach ($role in @($entry.Value)) {
+        $roleStr = [string]$role
+        $violating = @(
+          $bindings | Where-Object {
+            ([string]$_.role -eq $roleStr) -and
+            ($member -in @($_.members))
+          }
+        )
+        if ($violating.Count -gt 0) {
+          $errors += "forbidden_project_roles violation: $alias ($member) holds $roleStr"
+        }
+      }
+    }
+  }
+
+  if ($errors.Count -gt 0) {
+    throw "Project IAM readback verification failed:`n$($errors -join "`n")"
+  }
+  Write-Host "[iam-readback] verified Cloud SQL conditional bindings and zero forbidden_project_roles on $project"
+}
+
 if ($Apply) {
   Assert-LiveSecretCoverage
 }
@@ -189,6 +288,23 @@ foreach ($entry in $contract.project_roles.PSObject.Properties) {
     )
   }
 }
+
+if ($null -ne $contract.cloudsql_iam_bindings) {
+  $cs = $contract.cloudsql_iam_bindings
+  $conditionArg = Format-GcloudConditionArg $cs.condition
+  foreach ($alias in @($cs.service_accounts)) {
+    $member = "serviceAccount:$(Get-ServiceAccount ([string]$alias))"
+    foreach ($role in @($cs.roles)) {
+      Invoke-Gcloud @(
+        "projects", "add-iam-policy-binding", $project,
+        "--member=$member", "--role=$([string]$role)",
+        "--condition=$conditionArg", "--quiet"
+      )
+    }
+  }
+}
+
+Assert-CloudSqlBindingsAndForbiddenRoles
 
 foreach ($entry in $contract.secret_access.PSObject.Properties) {
   $member = "serviceAccount:$(Get-ServiceAccount $entry.Name)"

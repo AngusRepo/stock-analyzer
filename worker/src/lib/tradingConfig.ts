@@ -2210,13 +2210,17 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
   return { values, missingFields, errors, warnings, ok: errors.length === 0 }
 }
 
-/** board#802 (Wei 12/21 AQ, A2): trading:config.position.l4Rotation (omitted from DEFAULT_TRADING_CONFIG). */
+/** board#802 (Wei 12/21 AQ, A2 + v1.2/v1.3 R2/R3): trading:config.position.l4Rotation (omitted from DEFAULT_TRADING_CONFIG). */
 export interface L4RotationConfig {
   pooledFallback?: boolean
+  simtradeLookbackMinutes?: number
+  consecutiveAttentionDays?: number
 }
 
 export interface ResolvedL4RotationConfig {
   pooledFallback: boolean
+  simtradeLookbackMinutes: number
+  consecutiveAttentionDays: number
 }
 
 export interface L4RotationConfigResolution {
@@ -2226,13 +2230,24 @@ export interface L4RotationConfigResolution {
 
 export const L4_ROTATION_CONFIG_DEFAULTS: Readonly<ResolvedL4RotationConfig> = Object.freeze({
   pooledFallback: false,
+  simtradeLookbackMinutes: 15,
+  consecutiveAttentionDays: 2,
 })
 
-const L4_ROTATION_CONFIG_KEYS = new Set<string>(['pooledFallback'])
+export const L4_ROTATION_CONFIG_BOUNDS = Object.freeze({
+  simtradeLookbackMinutes: [1, 120] as readonly [number, number],
+  consecutiveAttentionDays: [1, 10] as readonly [number, number],
+})
+
+const L4_ROTATION_CONFIG_KEYS = new Set<string>([
+  'pooledFallback',
+  'simtradeLookbackMinutes',
+  'consecutiveAttentionDays',
+])
 
 /**
- * board#802 (A2): per-field resolution of trading:config.position.l4Rotation.
- * Absent or invalid fields degrade only that field to pooledFallback=false with warning;
+ * board#802 (A2 + R2/R3): per-field resolution of trading:config.position.l4Rotation.
+ * Absent or invalid fields degrade only that field to conservative defaults with warning;
  * never fails validateTradingConfig or blocks unrelated trading.
  */
 export function resolveL4RotationConfig(config?: Pick<TradingConfig, 'position'> | null): L4RotationConfigResolution {
@@ -2260,6 +2275,38 @@ export function resolveL4RotationConfig(config?: Pick<TradingConfig, 'position'>
       warnings.push({ field: 'position.l4Rotation.pooledFallback', reason: 'must be boolean; degraded to false' })
     } else {
       values.pooledFallback = obj.pooledFallback
+    }
+  }
+  if (obj.simtradeLookbackMinutes !== undefined) {
+    if (
+      typeof obj.simtradeLookbackMinutes !== 'number'
+      || !Number.isSafeInteger(obj.simtradeLookbackMinutes)
+      || obj.simtradeLookbackMinutes < L4_ROTATION_CONFIG_BOUNDS.simtradeLookbackMinutes[0]
+      || obj.simtradeLookbackMinutes > L4_ROTATION_CONFIG_BOUNDS.simtradeLookbackMinutes[1]
+    ) {
+      values.simtradeLookbackMinutes = L4_ROTATION_CONFIG_DEFAULTS.simtradeLookbackMinutes
+      warnings.push({
+        field: 'position.l4Rotation.simtradeLookbackMinutes',
+        reason: 'must be an integer in [1, 120]; degraded to 15',
+      })
+    } else {
+      values.simtradeLookbackMinutes = obj.simtradeLookbackMinutes
+    }
+  }
+  if (obj.consecutiveAttentionDays !== undefined) {
+    if (
+      typeof obj.consecutiveAttentionDays !== 'number'
+      || !Number.isSafeInteger(obj.consecutiveAttentionDays)
+      || obj.consecutiveAttentionDays < L4_ROTATION_CONFIG_BOUNDS.consecutiveAttentionDays[0]
+      || obj.consecutiveAttentionDays > L4_ROTATION_CONFIG_BOUNDS.consecutiveAttentionDays[1]
+    ) {
+      values.consecutiveAttentionDays = L4_ROTATION_CONFIG_DEFAULTS.consecutiveAttentionDays
+      warnings.push({
+        field: 'position.l4Rotation.consecutiveAttentionDays',
+        reason: 'must be an integer in [1, 10]; degraded to 2',
+      })
+    } else {
+      values.consecutiveAttentionDays = obj.consecutiveAttentionDays
     }
   }
   return { values, warnings }

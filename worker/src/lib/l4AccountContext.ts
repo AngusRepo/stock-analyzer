@@ -18,7 +18,11 @@ import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 
 /** Use the same legal share, settlement and corporate-action owners as Paper. */
-export async function captureL4AccountContext(env: Bindings, signalDate: string) {
+export async function captureL4AccountContext(
+  env: Bindings,
+  signalDate: string,
+  options?: { includeUnfillableFeedback?: boolean },
+) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) throw new Error('l4_account_date_invalid')
   if (![twToday(),await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
   const cfg=await getTradingConfig(env.KV)
@@ -137,7 +141,7 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
     console.warn('[L4AccountContext] invalid position.l4UnfillableFeedback fields degraded:', unfillableCfg.warnings)
   }
   const heldSymbolSet = new Set(positions.map(row => row.symbol))
-  const unfillableBlocked = unfillableCfg.values.enabled
+  const unfillableBlocked = options?.includeUnfillableFeedback !== false && unfillableCfg.values.enabled
     ? (await listUnfillableBuys(env, signalDate, unfillableCfg.values, heldSymbolSet)).blocked
     : []
   return { execution_policy:env.PAPER_INTRADAY_ENTRY_OWNER ?? 'legacy',schema_version: 'l4-account-context-v1', account_id: 1, signal_date: signalDate,

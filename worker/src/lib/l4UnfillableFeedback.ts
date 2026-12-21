@@ -1,15 +1,23 @@
 /**
- * board#802 (Wei 12/21 AQ, option B): EOD unfillable-buy feedback into L4 account context `forbidden_buys`.
+ * board#802 (Wei 12/21 AQ, option B + v1.3 B expansion + CR F6/F8/S2):
+ * EOD unfillable-buy feedback into L4 account context `forbidden_buys`.
  *
  * When a symbol is selected as a new-buy (or add-on) target in `l4_portfolio_plans_v1` for
  * `consecutiveSessions` consecutive trading days, receives zero buy fills on those execution days,
- * and records at least one market-structure `intraday_technical_decision` defer reason on each of
- * those days (excluding infra/book/proxy/pacing-only days and zero-event days), it is placed in
- * `forbidden_buys` for `blockSessions` trading days.
+ * and on each execution day:
+ * - Either its dominant (highest-count) non-pacing defer reason is in `NO_ROD_CANCELLED_REQUIRED_REASONS`
+ *   (`market_in_call_auction`, `l4_hard_risk_veto`, `swing_fresh_execution_quote_missing` — v1.3,
+ *   no `rod_cancelled` event required),
+ * - Or it has a `pending_buy` `status='cancelled', reason='rod_cancelled'` event AND its dominant
+ *   non-pacing defer reason belongs to `MARKET_STRUCTURE_UNFILLABLE_REASONS` (SPEC §3B / F8),
+ * then it is placed in `forbidden_buys` for `blockSessions` trading days.
  *
  * Invariants:
  * - Currently held symbols (`heldSymbols`) are NEVER returned in `blocked`.
  * - A buy fill after the trigger run clears the block immediately.
+ * - Infra-dominant days (e.g. 300x `or15_market_data_unavailable` vs 1x `swing_atr_waiting_first_signal`)
+ *   and zero-event days NEVER count as unfillable.
+ * - At most 1 `l4_unfillable_feedback` audit event is written per `(account_id, trade_date)` session (S2).
  * - D1 read errors fail-open: return `blocked: []` and emit a best-effort warning event.
  * - Every SQL query hits a covering/leading index (0 table SCAN under EXPLAIN QUERY PLAN).
  */
@@ -20,9 +28,21 @@ import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import type { ResolvedL4UnfillableFeedbackConfig } from './tradingConfig'
 
 /**
- * Market-structure entry defer reasons (symbol price/trend/momentum/chase prevented entry).
- * Only days with >= 1 event in this explicit set count as an unfillable trading session.
- * Every reason below is pinned to its emitting source `path:line`:
+ * v1.3 B expansion (CR F6): call-auction / disposition / hard-veto / missing-fresh-quote reasons
+ * that count as unfillable WITHOUT requiring a `rod_cancelled` event:
+ * - `market_in_call_auction`: worker/src/lib/paperEntryTasks.ts:830
+ * - `l4_hard_risk_veto`: worker/src/lib/paperEntryTasks.ts:1838
+ * - `swing_fresh_execution_quote_missing`: worker/src/lib/paperSwingPolicy.ts:203, paperSecondBreakout.ts:126,185,230
+ */
+export const NO_ROD_CANCELLED_REQUIRED_REASONS: ReadonlySet<string> = new Set([
+  'market_in_call_auction',
+  'l4_hard_risk_veto',
+  'swing_fresh_execution_quote_missing',
+])
+
+/**
+ * Market-structure entry defer reasons (symbol price/trend/momentum/chase/call-auction/veto prevented entry).
+ * Includes the 3 v1.3 no-rod-cancelled reasons above plus standard swing/OR15 market-structure reasons:
  * - `swing_atr_waiting_first_signal`: worker/src/lib/paperAtrOnce.ts:48
  * - `swing_atr_day_veto`: worker/src/lib/paperAtrOnce.ts:46
  * - `swing_second_breakout_waiting`: worker/src/lib/paperSecondBreakout.ts:57
@@ -34,6 +54,9 @@ import type { ResolvedL4UnfillableFeedbackConfig } from './tradingConfig'
  * - `swing_chase_limit`: worker/src/lib/paperSwingPolicy.ts:205, paperSecondBreakout.ts:126,187,232, paperEntryTasks.ts:2270
  * - `swing_recovery_expired`: worker/src/lib/paperSecondBreakout.ts:125,229
  * - `swing_recovery_not_observed_live`: worker/src/lib/paperSwingAssessment.ts:115,258
+ * - `market_in_call_auction`: worker/src/lib/paperEntryTasks.ts:830 (v1.3, no rod_cancelled required)
+ * - `l4_hard_risk_veto`: worker/src/lib/paperEntryTasks.ts:1838 (v1.3, no rod_cancelled required)
+ * - `swing_fresh_execution_quote_missing`: worker/src/lib/paperSwingPolicy.ts:203 (v1.3, no rod_cancelled required)
  * - `or15_quote_below_breakout_or_vwap`: worker/src/lib/paperEntryTasks.ts:2124
  * - `or15_limit_above_structure_max_buy`: worker/src/lib/paperEntryTasks.ts:2275
  * - `or15_fill_below_structural_stop`: worker/src/lib/paperEntryTasks.ts:2507
@@ -54,6 +77,9 @@ export const MARKET_STRUCTURE_UNFILLABLE_REASONS: ReadonlySet<string> = new Set(
   'swing_chase_limit',
   'swing_recovery_expired',
   'swing_recovery_not_observed_live',
+  'market_in_call_auction',
+  'l4_hard_risk_veto',
+  'swing_fresh_execution_quote_missing',
   'or15_quote_below_breakout_or_vwap',
   'or15_limit_above_structure_max_buy',
   'or15_fill_below_structural_stop',
@@ -64,15 +90,28 @@ export const MARKET_STRUCTURE_UNFILLABLE_REASONS: ReadonlySet<string> = new Set(
 ])
 
 /**
- * Infra, broker/book, data-gap, config, risk-guard, and clock-pacing reasons that MUST NOT
+ * Clock-pacing and non-defer informational reasons ignored when determining a day's dominant
+ * defer reason (SPEC §3B: "當天出現最多的非節拍 defer 理由").
+ */
+export const PACING_AND_INFO_IGNORED_REASONS: ReadonlySet<string> = new Set([
+  'swing_entry_window_not_open',
+  'swing_entry_window_closed',
+  'swing_waiting_next_bar',
+  'intraday_technical_pass',
+  'paper_order_created',
+  'l4_target_remaining',
+  'l4_in_plan_first_signal_backfill',
+  'rod_cancelled',
+])
+
+/**
+ * Infra, broker/book, data-gap, config, and account-level risk reasons that MUST NOT
  * count as market-structure unfillability (documented explicitly alongside their emitting paths).
  * - `or15_market_data_unavailable`: paperSwingAssessment.ts:314, paperEntryTasks.ts:396,1632,1722
  * - `execution_book_unavailable`: paperEntryTasks.ts:1775,1788,3427
  * - `execution_book_stale_or_incomplete`: paperEntryTasks.ts:2318
  * - `l4_odd_lot_book_not_ready`: paperEntryTasks.ts:1860,3423
  * - `l4_board_lot_book_not_ready`: paperEntryTasks.ts:3423
- * - `market_in_call_auction`: paperEntryTasks.ts:830
- * - `swing_fresh_execution_quote_missing`: paperSwingPolicy.ts:203, paperSecondBreakout.ts:126,185,230
  * - `swing_opening_range_unverified`: paperSwingAssessment.ts:183
  * - `swing_minutes_missing`: paperSwingPolicy.ts:156,165
  * - `swing_volume_missing`: paperSwingPolicy.ts:170
@@ -87,17 +126,12 @@ export const MARKET_STRUCTURE_UNFILLABLE_REASONS: ReadonlySet<string> = new Set(
  * - `swing_entry_config_invalid`: paperSwingAssessment.ts:86
  * - `swing_invalid_time`: paperSwingPolicy.ts:113
  * - `swing_deadline_authorization_unavailable`: paperSwingAssessment.ts:296
- * - `swing_entry_window_not_open`: paperSwingPolicy.ts:126, paperSwingAssessment.ts:140
- * - `swing_entry_window_closed`: paperSwingPolicy.ts:127, paperSwingAssessment.ts:140
- * - `swing_waiting_next_bar`: paperSwingPolicy.ts:129, paperSwingAssessment.ts:140
  * - `swing_plan_not_authorized`: paperSwingPolicy.ts:114, paperSecondBreakout.ts:125,157,228
  * - `swing_existing_position_or_daily_fill`: paperSwingPolicy.ts:115, paperSecondBreakout.ts:158
  * - `or15_market_risk_guard`: paperEntryTasks.ts:2123
- * - `l4_hard_risk_veto`: paperEntryTasks.ts:1838
  * - `l4_original_entry_price_or_deadline`: paperEntryTasks.ts:2573
  * - `swing_next_bar_submission_missed`: paperEntryTasks.ts:2181
  * - `execution_shadow_guard_blocked`: paperEntryTasks.ts:2747
- * - `l4_in_plan_first_signal_backfill`: paperEntryTasks.ts:1261
  */
 export const INFRA_OR_NON_MARKET_REASONS: ReadonlySet<string> = new Set([
   'or15_market_data_unavailable',
@@ -105,8 +139,6 @@ export const INFRA_OR_NON_MARKET_REASONS: ReadonlySet<string> = new Set([
   'execution_book_stale_or_incomplete',
   'l4_odd_lot_book_not_ready',
   'l4_board_lot_book_not_ready',
-  'market_in_call_auction',
-  'swing_fresh_execution_quote_missing',
   'swing_opening_range_unverified',
   'swing_minutes_missing',
   'swing_volume_missing',
@@ -121,17 +153,12 @@ export const INFRA_OR_NON_MARKET_REASONS: ReadonlySet<string> = new Set([
   'swing_entry_config_invalid',
   'swing_invalid_time',
   'swing_deadline_authorization_unavailable',
-  'swing_entry_window_not_open',
-  'swing_entry_window_closed',
-  'swing_waiting_next_bar',
   'swing_plan_not_authorized',
   'swing_existing_position_or_daily_fill',
   'or15_market_risk_guard',
-  'l4_hard_risk_veto',
   'l4_original_entry_price_or_deadline',
   'swing_next_bar_submission_missed',
   'execution_shadow_guard_blocked',
-  'l4_in_plan_first_signal_backfill',
 ])
 
 export function isMarketStructureUnfillableReason(reason: string | null | undefined): boolean {
@@ -143,6 +170,7 @@ export interface UnfillableBuyDetail {
   consecutiveUnfilled: number
   triggeredOnExecDate: string
   unfilledExecDates: string[]
+  dominantReasonByDate: Record<string, string>
   marketReasons: Record<string, number>
 }
 
@@ -173,6 +201,23 @@ export const UNFILLABLE_FEEDBACK_EVENTS_SQL = `
   FROM paper_execution_events
   WHERE account_id = ? AND event_type = 'intraday_technical_decision' AND trade_date >= ? AND trade_date <= ?
   GROUP BY trade_date, symbol, reason
+`.trim()
+
+/** Indexed query for pending_buy rod_cancelled + l4_hard_risk_veto events (hits idx_paper_execution_events_account_type_date). */
+export const UNFILLABLE_FEEDBACK_PENDING_EVENTS_SQL = `
+  SELECT trade_date, symbol, status, reason, COUNT(*) AS cnt
+  FROM paper_execution_events
+  WHERE account_id = ? AND event_type = 'pending_buy' AND trade_date >= ? AND trade_date <= ?
+    AND ((status = 'cancelled' AND reason = 'rod_cancelled') OR reason = 'l4_hard_risk_veto')
+  GROUP BY trade_date, symbol, status, reason
+`.trim()
+
+/** Indexed per-session dedupe probe (S2: at most 1 l4_unfillable_feedback event per trade_date). */
+export const UNFILLABLE_FEEDBACK_EXISTING_EVENT_SQL = `
+  SELECT id
+  FROM paper_execution_events
+  WHERE account_id = ? AND event_type = 'l4_unfillable_feedback' AND trade_date = ?
+  LIMIT 1
 `.trim()
 
 const TW_OFFSET_MS = 8 * 3600_000
@@ -218,6 +263,38 @@ export async function listRecentTradingDays(
   return days.reverse()
 }
 
+/**
+ * Pick the dominant (highest-count) non-pacing defer reason for a symbol on one execution day.
+ * Ties conservatively prefer non-market-structure reasons over market-structure reasons,
+ * then ASCII ascending for determinism.
+ */
+export function dominantNonPacingDeferReason(rawReasons: Record<string, number> | undefined): {
+  reason: string
+  count: number
+} | null {
+  if (!rawReasons) return null
+  let bestReason: string | null = null
+  let bestCount = 0
+  let bestIsMarket = false
+  for (const [reason, rawCount] of Object.entries(rawReasons)) {
+    const count = Number(rawCount)
+    if (!Number.isFinite(count) || count <= 0) continue
+    if (PACING_AND_INFO_IGNORED_REASONS.has(reason)) continue
+    const isMarket = isMarketStructureUnfillableReason(reason)
+    if (
+      bestReason == null
+      || count > bestCount
+      || (count === bestCount && bestIsMarket && !isMarket)
+      || (count === bestCount && bestIsMarket === isMarket && reason < bestReason)
+    ) {
+      bestReason = reason
+      bestCount = count
+      bestIsMarket = isMarket
+    }
+  }
+  return bestReason == null ? null : { reason: bestReason, count: bestCount }
+}
+
 export interface UnfillableFeedbackRecordsInput {
   /** ASC trading days ending at signalDate; length >= consecutiveSessions + blockSessions. */
   tradingDays: string[]
@@ -225,8 +302,15 @@ export interface UnfillableFeedbackRecordsInput {
   newBuyTargetsByPlanDate: Map<string, Set<string>>
   /** Execution `trade_date` (TW) -> symbols with at least one confirmed buy fill. */
   filledByExecDate: Map<string, Set<string>>
-  /** Execution `trade_date` -> symbol -> `{ [reason]: count }` from `intraday_technical_decision`. */
+  /** Execution `trade_date` -> symbol -> `{ [reason]: count }` from `intraday_technical_decision` (+ `l4_hard_risk_veto`). */
   reasonsByExecDateSymbol: Map<string, Map<string, Record<string, number>>>
+  /**
+   * Execution `trade_date` -> symbols with `pending_buy` `status='cancelled', reason='rod_cancelled'`.
+   * Required by SPEC §3B / F8 for standard market-structure reasons; NOT required for v1.3
+   * `NO_ROD_CANCELLED_REQUIRED_REASONS` (`market_in_call_auction`, `l4_hard_risk_veto`,
+   * `swing_fresh_execution_quote_missing`).
+   */
+  rodCancelledByExecDate: Map<string, Set<string>>
   cfg: Pick<ResolvedL4UnfillableFeedbackConfig, 'consecutiveSessions' | 'blockSessions'>
   heldSymbols?: ReadonlySet<string>
 }
@@ -237,11 +321,19 @@ export interface UnfillableFeedbackRecordsInput {
  * Given `tradingDays = [d_0, d_1, ..., d_W]` (ASC, `W = consecutiveSessions + blockSessions - 1`,
  * `d_W = signalDate`), each session `j ∈ [1..W]` pairs `planDate = d_{j-1}` with `execDate = d_j`.
  * A symbol triggers on `execDate = d_j` when sessions `j - consecutiveSessions + 1 .. j` are all
- * targeted, unfilled, and have >= 1 market-structure defer reason. It stays blocked on `signalDate = d_W`
- * iff `W - j < blockSessions`, no subsequent buy fill occurred on `(j..W]`, and it is not currently held.
+ * targeted, unfilled, and satisfy the dominant-reason + rod_cancelled rule (SPEC §3B + v1.3 F6/F8).
+ * It stays blocked on `signalDate = d_W` iff `W - j < blockSessions`, no subsequent buy fill
+ * occurred on `(j..W]`, and it is not currently held.
  */
 export function computeUnfillableBuysFromRecords(input: UnfillableFeedbackRecordsInput): UnfillableBuysResult {
-  const { tradingDays, newBuyTargetsByPlanDate, filledByExecDate, reasonsByExecDateSymbol, cfg } = input
+  const {
+    tradingDays,
+    newBuyTargetsByPlanDate,
+    filledByExecDate,
+    reasonsByExecDateSymbol,
+    rodCancelledByExecDate,
+    cfg,
+  } = input
   const held = input.heldSymbols ?? new Set<string>()
   const consecutive = Math.max(1, Math.floor(cfg.consecutiveSessions))
   const blockSessions = Math.max(1, Math.floor(cfg.blockSessions))
@@ -263,6 +355,7 @@ export function computeUnfillableBuysFromRecords(input: UnfillableFeedbackRecord
     type DayState = 'filled' | 'unfilled_market' | 'other'
     const states: DayState[] = new Array(W + 1).fill('other')
     const marketReasonsByIdx = new Map<number, Record<string, number>>()
+    const dominantByIdx = new Map<number, string>()
 
     for (let j = 1; j <= W; j += 1) {
       const planDate = tradingDays[j - 1]
@@ -276,29 +369,29 @@ export function computeUnfillableBuysFromRecords(input: UnfillableFeedbackRecord
         continue
       }
       const rawReasons = reasonsByExecDateSymbol.get(execDate)?.get(sym)
-      if (!rawReasons) {
+      const dominant = dominantNonPacingDeferReason(rawReasons)
+      if (!dominant || !isMarketStructureUnfillableReason(dominant.reason)) {
+        states[j] = 'other'
+        continue
+      }
+      const exemptFromRod = NO_ROD_CANCELLED_REQUIRED_REASONS.has(dominant.reason)
+      const hasRodCancelled = rodCancelledByExecDate.get(execDate)?.has(sym) === true
+      if (!exemptFromRod && !hasRodCancelled) {
         states[j] = 'other'
         continue
       }
       const marketCounts: Record<string, number> = {}
-      let marketTotal = 0
-      for (const [reason, count] of Object.entries(rawReasons)) {
+      for (const [reason, count] of Object.entries(rawReasons ?? {})) {
         const n = Number(count)
         if (Number.isFinite(n) && n > 0 && isMarketStructureUnfillableReason(reason)) {
           marketCounts[reason] = (marketCounts[reason] ?? 0) + n
-          marketTotal += n
         }
       }
-      if (marketTotal > 0) {
-        states[j] = 'unfilled_market'
-        marketReasonsByIdx.set(j, marketCounts)
-      } else {
-        states[j] = 'other'
-      }
+      states[j] = 'unfilled_market'
+      marketReasonsByIdx.set(j, marketCounts)
+      dominantByIdx.set(j, dominant.reason)
     }
 
-    // Find the latest trigger index j within the active block window (W - j < blockSessions)
-    // that ends a consecutive run of >= `consecutive` unfilled_market sessions, with no later fill.
     let bestTriggerIdx = -1
     let bestRunLen = 0
     let runLen = 0
@@ -331,9 +424,13 @@ export function computeUnfillableBuysFromRecords(input: UnfillableFeedbackRecord
 
     const startIdx = bestTriggerIdx - bestRunLen + 1
     const unfilledExecDates: string[] = []
+    const dominantReasonByDate: Record<string, string> = {}
     const combinedReasons: Record<string, number> = {}
     for (let idx = startIdx; idx <= bestTriggerIdx; idx += 1) {
-      unfilledExecDates.push(tradingDays[idx])
+      const execDate = tradingDays[idx]
+      unfilledExecDates.push(execDate)
+      const dom = dominantByIdx.get(idx)
+      if (dom) dominantReasonByDate[execDate] = dom
       const dayReasons = marketReasonsByIdx.get(idx) ?? {}
       for (const [reason, count] of Object.entries(dayReasons)) {
         combinedReasons[reason] = (combinedReasons[reason] ?? 0) + count
@@ -344,6 +441,7 @@ export function computeUnfillableBuysFromRecords(input: UnfillableFeedbackRecord
       consecutiveUnfilled: bestRunLen,
       triggeredOnExecDate: tradingDays[bestTriggerIdx],
       unfilledExecDates,
+      dominantReasonByDate,
       marketReasons: combinedReasons,
     })
   }
@@ -373,7 +471,7 @@ function extractNewBuyTargetsFromPlanPayload(payloadJson: string): Set<string> {
 
 /**
  * Query D1 (indexed reads only) to list symbols blocked by consecutive market-structure unfillable buys
- * for `signalDate`. Emits one `l4_unfillable_feedback` audit event per invocation.
+ * for `signalDate`. Emits at most one `l4_unfillable_feedback` audit event per session (S2).
  *
  * Fail-open on any D1 read failure: returns `{ blocked: [], ... }` and emits a warning event so the
  * daily L4 account capture / optimizer pipeline is never interrupted.
@@ -395,13 +493,12 @@ export async function listUnfillableBuys(
     const maxPlanDate = tradingDays[tradingDays.length - 2]
     const minExecDate = tradingDays[1]
     const maxExecDate = tradingDays[tradingDays.length - 1]
-    // Taiwan [minExecDate 00:00+08, nextDay(maxExecDate) 00:00+08) in SQLite UTC format.
     const ordersStartUtc = `${shiftCalendarDate(minExecDate, -1)} 16:00:00`
     const ordersEndUtc = `${maxExecDate} 16:00:00`
 
     const db = paperDomainDatabase(env)
     const accountId = paperAccountId()
-    const [plansRes, ordersRes, eventsRes] = await Promise.all([
+    const [plansRes, ordersRes, eventsRes, pendingEventsRes, existingEvent] = await Promise.all([
       db.prepare(UNFILLABLE_FEEDBACK_PLANS_SQL)
         .bind(accountId, minPlanDate, maxPlanDate)
         .all<{ signal_date: string; plan_id: string; payload_json: string; created_at: string }>(),
@@ -411,6 +508,12 @@ export async function listUnfillableBuys(
       db.prepare(UNFILLABLE_FEEDBACK_EVENTS_SQL)
         .bind(accountId, minExecDate, maxExecDate)
         .all<{ trade_date: string; symbol: string | null; reason: string | null; cnt: number }>(),
+      db.prepare(UNFILLABLE_FEEDBACK_PENDING_EVENTS_SQL)
+        .bind(accountId, minExecDate, maxExecDate)
+        .all<{ trade_date: string; symbol: string | null; status: string | null; reason: string | null; cnt: number }>(),
+      db.prepare(UNFILLABLE_FEEDBACK_EXISTING_EVENT_SQL)
+        .bind(accountId, signalDate)
+        .first<{ id: number }>(),
     ])
 
     const newBuyTargetsByPlanDate = new Map<string, Set<string>>()
@@ -435,19 +538,38 @@ export async function listUnfillableBuys(
     }
 
     const reasonsByExecDateSymbol = new Map<string, Map<string, Record<string, number>>>()
-    for (const row of eventsRes.results ?? []) {
-      if (!row.symbol || !row.reason) continue
-      let bySym = reasonsByExecDateSymbol.get(row.trade_date)
+    const addReasonCount = (tradeDate: string, symbol: string, reason: string, cnt: number) => {
+      let bySym = reasonsByExecDateSymbol.get(tradeDate)
       if (!bySym) {
         bySym = new Map<string, Record<string, number>>()
-        reasonsByExecDateSymbol.set(row.trade_date, bySym)
+        reasonsByExecDateSymbol.set(tradeDate, bySym)
       }
-      let counts = bySym.get(row.symbol)
+      let counts = bySym.get(symbol)
       if (!counts) {
         counts = {}
-        bySym.set(row.symbol, counts)
+        bySym.set(symbol, counts)
       }
-      counts[row.reason] = (counts[row.reason] ?? 0) + Number(row.cnt ?? 0)
+      counts[reason] = (counts[reason] ?? 0) + cnt
+    }
+
+    for (const row of eventsRes.results ?? []) {
+      if (!row.symbol || !row.reason) continue
+      addReasonCount(row.trade_date, row.symbol, row.reason, Number(row.cnt ?? 0))
+    }
+
+    const rodCancelledByExecDate = new Map<string, Set<string>>()
+    for (const row of pendingEventsRes.results ?? []) {
+      if (!row.symbol || !row.reason) continue
+      if (row.status === 'cancelled' && row.reason === 'rod_cancelled') {
+        let set = rodCancelledByExecDate.get(row.trade_date)
+        if (!set) {
+          set = new Set<string>()
+          rodCancelledByExecDate.set(row.trade_date, set)
+        }
+        set.add(row.symbol)
+      } else if (row.reason === 'l4_hard_risk_veto') {
+        addReasonCount(row.trade_date, row.symbol, 'l4_hard_risk_veto', Number(row.cnt ?? 0))
+      }
     }
 
     const result = computeUnfillableBuysFromRecords({
@@ -455,32 +577,35 @@ export async function listUnfillableBuys(
       newBuyTargetsByPlanDate,
       filledByExecDate,
       reasonsByExecDateSymbol,
+      rodCancelledByExecDate,
       cfg,
       heldSymbols,
     })
 
-    await recordPaperExecutionEvent(env, {
-      tradeDate: signalDate,
-      side: 'buy',
-      eventType: 'l4_unfillable_feedback',
-      status: result.blocked.length > 0 ? 'blocked' : 'clear',
-      reason: result.blocked.length > 0 ? 'l4_unfillable_buys_blocked' : 'l4_unfillable_buys_none',
-      source: 'l4_unfillable_feedback_v1',
-      detail: {
-        signal_date: signalDate,
-        blocked: result.blocked,
-        details: result.details,
-        held_skipped: result.heldSkipped,
-        window_trading_days: result.windowTradingDays,
-        config: {
-          enabled: cfg.enabled,
-          consecutiveSessions: cfg.consecutiveSessions,
-          blockSessions: cfg.blockSessions,
+    if (!existingEvent) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate: signalDate,
+        side: 'buy',
+        eventType: 'l4_unfillable_feedback',
+        status: result.blocked.length > 0 ? 'blocked' : 'clear',
+        reason: result.blocked.length > 0 ? 'l4_unfillable_buys_blocked' : 'l4_unfillable_buys_none',
+        source: 'l4_unfillable_feedback_v1',
+        detail: {
+          signal_date: signalDate,
+          blocked: result.blocked,
+          details: result.details,
+          held_skipped: result.heldSkipped,
+          window_trading_days: result.windowTradingDays,
+          config: {
+            enabled: cfg.enabled,
+            consecutiveSessions: cfg.consecutiveSessions,
+            blockSessions: cfg.blockSessions,
+          },
         },
-      },
-    }).catch((err) => {
-      console.warn(`[L4UnfillableFeedback] audit event write failed: ${String(err)}`)
-    })
+      }).catch((err) => {
+        console.warn(`[L4UnfillableFeedback] audit event write failed: ${String(err)}`)
+      })
+    }
 
     return result
   } catch (error) {

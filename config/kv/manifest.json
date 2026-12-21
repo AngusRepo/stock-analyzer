@@ -330,15 +330,17 @@
         },
         "position.l4Rotation": {
           "owner": "trading:config",
-          "type": "object{pooledFallback?:boolean}",
-          "range": "pooledFallback boolean",
+          "type": "object{pooledFallback?:boolean, simtradeLookbackMinutes?:int, consecutiveAttentionDays?:int}",
+          "range": "pooledFallback boolean; simtradeLookbackMinutes int [1, 120]; consecutiveAttentionDays int [1, 10]",
           "default": {
-            "pooledFallback": false
+            "pooledFallback": false,
+            "simtradeLookbackMinutes": 15,
+            "consecutiveAttentionDays": 2
           },
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:L4_ROTATION_CONFIG_DEFAULTS",
           "optuna": false,
-          "note": "board#802 (Wei 12/21 AQ, A2): enables same-plan pooled confirmed-fill fallback in checkL4RotationGate when a conditional exit rule's primary bound leg has coverage < 1. Default OFF in code and deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to pooledFallback=false with warning without failing validateTradingConfig. Not in any Optuna search space."
+          "note": "board#802 (Wei 12/21 AQ, A2 + v1.2/v1.3 R2/R3): pooledFallback enables same-plan pooled confirmed-fill fallback in checkL4RotationGate (default OFF in code); simtradeLookbackMinutes bounds recent simtrade/call-auction readiness exclusion (default 15m); consecutiveAttentionDays excludes stocks with >= N consecutive attention trading days from rotation legs (default 2). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
         },
         "position.l4UnfillableFeedback": {
           "owner": "trading:config",

@@ -1,5 +1,5 @@
 // CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS (Wei 12/02 (b)): the 12/7 R33 cutover applies
-// tools/r33_cutover_config_changes_20261207.json to trading:config (ml-controller r33_switch.apply_config_changes).
+// tools/archive/r33_cutover_config_changes_20261207.json to trading:config (ml-controller r33_switch.apply_config_changes).
 // The Worker side: the merged config the cutover grants must be what this Worker merges and accepts.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -8,7 +8,7 @@ import { buildChampionTradingConfig, validateTradingConfig } from './tradingConf
 import { evaluateBoundedLosses } from './riskChecks/p5Losses'
 import { withSwingExit } from './swingExitConfig.testSupport'
 
-const changes = JSON.parse(readFileSync(new URL('../../../tools/r33_cutover_config_changes_20261207.json', import.meta.url), 'utf8'))
+const changes = JSON.parse(readFileSync(new URL('../../../tools/archive/r33_cutover_config_changes_20261207.json', import.meta.url), 'utf8'))
 const LOSS_GUARD = changes.set['trading:config.circuit.lossGuard']
 const RETIRED = ['liquidityLowVolume', 'extremeVolSkipConfidenceMin']
 // The live trading:config stores both retired knobs at their old defaults (prod KV read 12/02).

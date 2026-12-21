@@ -10,10 +10,10 @@
 #     - F2: fully idempotent/resumable `create` (--async + wait + skip existing
 #           secret version/instance) + standalone `set-admin-password` with
 #           operation DONE polling
-#     - F3: zero fail-open in G9 `readback` (locked spec constants, edition,
-#           retainedBackups=7, single /32 authorizedNetwork, active/upcoming
-#           first-Saturday deny coverage, safe `update-deny-period`, DB+role
-#           readback in `create-db` and `readback-db`)
+#     - F3: zero fail-open in G9/W-2 `readback` (locked spec constants, edition,
+#           retainedBackups=7, authorizedNetworks=[], connectorEnforcement=REQUIRED,
+#           active/upcoming first-Saturday deny coverage, safe `update-deny-period`,
+#           DB+role readback in `create-db` and `readback-db`)
 #     - F4: project ID resolved before first cloud call for stderr redaction;
 #           all psycopg errors sanitized (0 IP/password leaks); Secret Manager +
 #           NUL-delimited stdin pipe (0 bash 3.2 heredoc disk writes, 0 DSN argv)
@@ -32,7 +32,7 @@
 #
 # Usage:
 #   ./cloudsql_formal_runbook.sh plan                                         # default, 0 cloud calls
-#   CONFIRM_RUN=1 FORMAL_AUTHORIZED_IP=<ip/32> ./cloudsql_formal_runbook.sh create
+#   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh create                         # W-2: authorizedNetworks=[] & connectorEnforcement=REQUIRED (no /32)
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh set-admin-password
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh readback
 #   CONFIRM_RUN=1 APPLY_ROLES=1 ./cloudsql_formal_runbook.sh create-db
@@ -685,9 +685,12 @@ fi
 
 case "$ACTION" in
   create)
+    if [[ -n "${FORMAL_AUTHORIZED_IP:-}" ]]; then
+      echo "REFUSED: Re-adding /32 or any IP via FORMAL_AUTHORIZED_IP is strictly forbidden in create (W-2 / SECURITY_REVIEW S-C). Unset FORMAL_AUTHORIZED_IP; create enforces connectorEnforcement=${CONNECTOR_ENFORCEMENT} with authorizedNetworks=[]." >&2
+      exit 1
+    fi
     validate_backup_location "$BACKUP_LOCATION"
     validate_deny_dates "$DENY_START_DATE" "$DENY_END_DATE"
-    AUTHORIZED_NET="$(validate_authorized_ip "${FORMAL_AUTHORIZED_IP:-}")"
     ensure_redact_project
 
     echo "[1/4] Ensuring Cloud SQL Admin API (sqladmin.googleapis.com) is enabled..."
@@ -755,7 +758,7 @@ case "$ACTION" in
         --deny-maintenance-period-end-date="$DENY_END_DATE" \
         --deny-maintenance-period-time="$DENY_TIME" \
         --ssl-mode="$SSL_MODE" \
-        --authorized-networks="$AUTHORIZED_NET" \
+        --connector-enforcement="$CONNECTOR_ENFORCEMENT" \
         --insights-config-query-insights-enabled \
         --database-flags="$DB_FLAGS" \
         --deletion-protection \

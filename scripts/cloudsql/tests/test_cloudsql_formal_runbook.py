@@ -249,8 +249,9 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
             _make_mock_gcloud(tdp, log_path)
-            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "FORMAL_AUTHORIZED_IP": "198.51.100.42"}
+            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}"}
             env.pop("CONFIRM_RUN", None)
+            env.pop("FORMAL_AUTHORIZED_IP", None)
             proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("REFUSED", proc.stderr)
@@ -299,12 +300,12 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
                     "CONFIRM_RUN": "1",
-                    "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "DENY_START_DATE": "2027-01-02",
                     "DENY_END_DATE": "2027-01-04",
                     "WAIT_POLL_SEC": "0.05",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
+                env.pop("FORMAL_AUTHORIZED_IP", None)
                 env.pop("PROJECT_ID", None)
                 env.pop("CLOUDSDK_CORE_PROJECT", None)
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
@@ -346,7 +347,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--deny-maintenance-period-end-date=2027-01-04",
                     "--deny-maintenance-period-time=00:00:00",
                     "--ssl-mode=ENCRYPTED_ONLY",
-                    "--authorized-networks=198.51.100.42/32",
+                    "--connector-enforcement=REQUIRED",
                     "--insights-config-query-insights-enabled",
                     "--database-flags=log_min_duration_statement=1000,timezone=UTC",
                     "--deletion-protection",
@@ -355,6 +356,11 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--verbosity=error",
                 ):
                     self.assertIn(flag, c_argv, f"Missing flag {flag!r} in {c_argv}")
+                # F7 / W-2: create MUST NEVER pass --authorized-networks (no /32!)
+                self.assertFalse(
+                    any(a.startswith("--authorized-networks") for a in c_argv),
+                    f"F7 violation: create MUST NOT pass --authorized-networks: {c_argv}",
+                )
 
                 self.assertEqual(len(recorded_puts), 1)
                 pw_sent = recorded_puts[0]["body"].get("password", "")
@@ -403,9 +409,9 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
                     "CONFIRM_RUN": "1",
-                    "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
+                env.pop("FORMAL_AUTHORIZED_IP", None)
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
                 calls = _read_calls(log_path)
@@ -478,27 +484,30 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{tdp}:{os.environ['PATH']}",
                 "CONFIRM_RUN": "1",
-                "FORMAL_AUTHORIZED_IP": "198.51.100.42",
             }
+            env.pop("FORMAL_AUTHORIZED_IP", None)
             proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertNotIn("secret-proj-777", proc.stderr)
             self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "create"]], [])
 
-    def test_create_rejects_open_cidr_and_single_region_backup(self) -> None:
+    def test_create_rejects_any_authorized_ip_and_single_region_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
             _make_mock_gcloud(tdp, log_path)
             base_env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
 
-            for bad_ip in ("0.0.0.0/0", "198.51.100.42/32,198.51.100.43/32", "198.51.100.0/24", ""):
+            # F7 / W-2: ANY FORMAL_AUTHORIZED_IP (including /32) MUST be refused in create!
+            for bad_ip in ("198.51.100.42", "198.51.100.42/32", "0.0.0.0/0", "198.51.100.42/32,198.51.100.43/32", "198.51.100.0/24"):
                 env = {**base_env, "FORMAL_AUTHORIZED_IP": bad_ip}
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertNotEqual(proc.returncode, 0, f"Should reject FORMAL_AUTHORIZED_IP={bad_ip!r}")
+                self.assertIn("REFUSED", proc.stderr)
             self.assertEqual(_read_calls(log_path), [])
 
-            env_bad_bkp = {**base_env, "FORMAL_AUTHORIZED_IP": "198.51.100.42", "FORMAL_BACKUP_LOCATION": "asia-east1"}
+            env_bad_bkp = {**base_env, "FORMAL_BACKUP_LOCATION": "asia-east1"}
+            env_bad_bkp.pop("FORMAL_AUTHORIZED_IP", None)
             proc2 = subprocess.run([str(RUNBOOK), "create"], env=env_bad_bkp, capture_output=True, text=True)
             self.assertNotEqual(proc2.returncode, 0)
             self.assertIn("cross-region", proc2.stderr)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6): Activation, Kill Switch, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r2): Activation, Kill Switch, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
@@ -21,22 +21,28 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW
      `config/kv/manifest.json` digest PR; read back the digest before 12/30.
 
 3. Initial Activation Sequence (12/30, M1-c after Wei go in 19:00-21:30 TW quiet window):
-   a) Enable dual-write with the 12/20 import + G1-G11 verification receipt:
+   a) Enable dual-write with the 12/20 import + G1-G11 verification receipt and
+      prod logical schema (verifies 100% learning table coverage, 0 PG applied
+      flushes, and 0 prior PG `__kill_switch__` events):
         pg_mirror_activate.py enable --release-ref <sha> \\
+          --logical-schema <prod_learning.json> \\
           --receipt <import_g1_g11_receipt.json> --initial-activation --execute
    b) Verify KV readback:
         pg_mirror_activate.py readback --expect-mode dual_write_read_d1
    c) Drain >= 65 s (KV propagation <= 60 s + negative cache drain >= 65 s):
         pg_mirror_activate.py drain --seconds 65 --expect-mode dual_write_read_d1
-   d) Run canary flush and verify `pg_mirror.applied_flush_v1` == 1 row for the
-      canary flush_id and `pg_mirror_outbox_v1` == 0 rows for the canary:
+   d) Run canary flush (signed via S1-3 `ml-controller/pg_mirror/mac.py`) and
+      verify `sv_mirror.applied_flush_v1` == 1 row for the canary flush_id and
+      `pg_mirror_outbox_v1` == 0 rows for the canary:
         pg_mirror_activate.py canary --apply-url <controller_apply_url> --execute
 
 4. Kill Switch & Rollback Sequence (D5, SPEC §3.7, SECURITY_REVIEW S-G):
-   a) Flip KV to `d1_only` immediately (0 deployments required, D1 unaffected):
+   a) Flip KV to `d1_only` immediately AND record `__kill_switch__` in PG
+      `sv_mirror.parity_runs_v1` (0 deployments required, D1 unaffected):
         pg_mirror_activate.py kill --release-ref <sha> --reason "<reason>" --execute
-   b) Drain >= 65 s and verify readback == `d1_only` + 0 mirror writes after kill:
-        pg_mirror_activate.py drain --seconds 65 --expect-mode d1_only
+   b) Drain >= 65 s and observe post-drain window verifying 0 non-canary mirror writes:
+        pg_mirror_activate.py drain --seconds 65 --observe-seconds 15 \\
+          --expect-mode d1_only --check-pg
    c) **MANDATORY E-7 RULES (SECURITY_REVIEW S-G)**:
       - **Rule E-7.1 (Same-Day GCS + Manifest PR)**: On the SAME day as `kill`,
         upload the new `d1_only` routing JSON to the private GCS config store and
@@ -48,18 +54,26 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW
         `dual_write_read_d1`). This is an explicit exception to the generic E-7
         drift restore rule: only write `d1_only` or leave untouched and alert.
         Writing `dual_write_read_d1` without gap reload would silently diverge PG.
-      - **Rule E-7.3 (Mandatory Post-Kill Re-Enable Receipt Gate)**: Re-enabling
-        MUST go through `pg_mirror_activate.py enable`, which strictly verifies a
-        `gap_reload` or `reconcile` receipt with `completed_at > last_kill_at` and
-        `diff_count == 0` (fail-closed exit != 0 otherwise; no override flag).
+      - **Rule E-7.3 (Mandatory Post-Kill Full-Coverage Receipt Gate)**: Re-enabling
+        MUST go through `pg_mirror_activate.py enable --logical-schema <prod_learning.json>`,
+        which strictly verifies a `gap_reload` or `reconcile` receipt with:
+          * `completed_at > last_kill_at` (strictly greater)
+          * `diff_count == 0`
+          * ALL non-excluded learning tables covered (`expected_tables <= receipt.tables_reloaded`)
+          * PG `sv_mirror.parity_runs_v1` `run_id` cross-check when PG DSN is connected
+        Missing, partial, or stale receipts exit non-zero with zero override escape hatch.
+        `--initial-activation` is strictly forbidden once any flush or kill exists in PG.
    d) Priority: use kill switch first; code rollback only if necessary. PITR is
       reserved strictly for PG-side corruption and executed only by M1-c human
       account (never runtime SAs, per SECURITY_REVIEW S-H).
 
-5. Manual T1 Writes / Backfill Migrations (SPEC §3.10):
+5. Manual T1 Writes / Backfill Migrations (SPEC §3.10, F6):
    - After any manual `tools/` or `wrangler` write to learning D1, immediately mark
      affected table(s) dirty so catch-up reconciles them:
-       pg_mirror_activate.py mark-dirty --table <t1[,t2...]> [--window <start..end>] --execute
+       pg_mirror_activate.py mark-dirty --table <t1[,t2...]> --execute
+   - `--window` is NOT supported in Stage 1 S1-6 (ops outbox schema has no window
+     column) and is rejected fail-closed; use `gap_reload_learning.py --tables ...`
+     for historical backfill outside catch-up's keyrange window.
 
 6. Credential & Logging Hygiene (E1, SECURITY_REVIEW S-F):
    - Never pass PG DSN, passwords, CF API tokens, or `PG_MIRROR_HMAC_KEY` in argv.
@@ -70,8 +84,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
@@ -79,13 +91,14 @@ import re
 import sqlite3
 import sys
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -122,7 +135,7 @@ class ActivateError(RuntimeError):
 
 
 class ReceiptGateError(ActivateError):
-    """Fail-closed post-kill receipt gate violation (SPEC §3.7 / S-G)."""
+    """Fail-closed post-kill / coverage receipt gate violation (SPEC §3.7 / S-G / F4)."""
 
     exit_code: int = EXIT_REFUSED
 
@@ -155,11 +168,7 @@ def validate_release_ref(release_ref: str) -> str:
 
 
 def parse_routing_value(raw: Any) -> dict[str, Any]:
-    """Parse KV `db:routing:v1:learning` with SPEC §3.7 fail-safe semantics.
-
-    Missing, unparseable, or unknown modes (including Stage 2+ modes) MUST evaluate to
-    effective_mode='d1_only' with a warning.
-    """
+    """Parse KV `db:routing:v1:learning` with SPEC §3.7 fail-safe semantics."""
     if raw is None:
         return {
             "effective_mode": MODE_D1_ONLY,
@@ -211,14 +220,40 @@ def parse_routing_value(raw: Any) -> dict[str, Any]:
     }
 
 
-def sign_pg_mirror_request(key: str, ts: int, flush_id: str, body_bytes: bytes) -> str:
-    """Compute SPEC §3.4 `X-PG-Mirror-Sig: v1=<hex>` header value."""
-    if not key:
-        raise ActivateError("REFUSED: PG_MIRROR_HMAC_KEY is empty or unset")
-    body_sha = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"v1\n{ts}\n{flush_id}\n{body_sha}".encode("utf-8")
-    digest = hmac.new(key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-    return f"v1={digest}"
+def _load_pg_mirror_mac() -> Any:
+    """F8: Import canonical HMAC signer from S1-3 `ml-controller/pg_mirror/mac.py` (single owner)."""
+    ml_ctrl = str(REPO_ROOT / "ml-controller")
+    if ml_ctrl not in sys.path:
+        sys.path.insert(0, ml_ctrl)
+    try:
+        from pg_mirror import mac as pg_mac  # type: ignore
+    except ImportError as exc:
+        raise ActivateError(
+            "REFUSED: S1-3 `ml-controller/pg_mirror/mac.py` is required for signed HTTP canary "
+            f"(single HMAC owner; import failed: {exc})"
+        ) from None
+    return pg_mac
+
+
+def expected_learning_tables_from_schema(
+    logical_schema: dict[str, Any],
+    *,
+    exclusions: dict[str, Any] | None = None,
+) -> set[str]:
+    """Return the exact set of non-excluded `learning` table names from a v2 logical schema."""
+    lpd.validate_logical_schema_v2(logical_schema)
+    domain = str(logical_schema["domain"])
+    if domain != "learning":
+        raise ReceiptGateError(f"REFUSED: Logical schema domain={domain!r} != 'learning'")
+    excl = exclusions if exclusions is not None else lpd.DEFAULT_EXCLUSIONS
+    tables = {
+        str(t["name"])
+        for t in logical_schema["tables"]
+        if not lpd._is_excluded_table(domain, str(t["name"]), excl)
+    }
+    if not tables:
+        raise ReceiptGateError("REFUSED: Logical schema has 0 non-excluded learning tables")
+    return tables
 
 
 # ---------------------------------------------------------------------------
@@ -500,18 +535,39 @@ class CloudflareRestOpsOutboxAdapter:
 # ---------------------------------------------------------------------------
 # PG Helper Queries (DSN gated via grl.validate_safe_pg_dsn; lazy psycopg import)
 # ---------------------------------------------------------------------------
-def _pg_query_receipt_and_kill_history(pg_dsn: str) -> tuple[dt.datetime | None, dict[str, Any] | None]:
-    """Query PG `sv_mirror.parity_runs_v1` for latest kill event and latest valid reload/reconcile receipt."""
+def _pg_query_receipt_and_kill_history(
+    pg_dsn: str,
+) -> tuple[dt.datetime | None, dict[str, Any] | None, dict[str, dict[str, Any]], int, int]:
+    """Query PG `sv_mirror` for kill history, receipts by run_id, applied_flush_v1 count, and kill row count.
+
+    Filters `parity_runs_v1` to `table_name IN ('__gap_reload__', '__reconcile__', '__kill_switch__')`
+    so daily parity rows are never scanned (CR r1 suggestion #2).
+    """
     grl.validate_safe_pg_dsn(pg_dsn)
     import psycopg  # type: ignore
 
     latest_kill: dt.datetime | None = None
     latest_receipt: dict[str, Any] | None = None
     latest_receipt_ts: dt.datetime | None = None
+    receipts_by_run_id: dict[str, dict[str, Any]] = {}
+    applied_flush_count = 0
+    kill_row_count = 0
     m_schema = grl._safe_ident(MIRROR_SCHEMA)
 
     with psycopg.connect(pg_dsn) as conn:
         with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'applied_flush_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is not None:
+                cur.execute(f"SELECT COUNT(*) FROM {m_schema}.applied_flush_v1")
+                applied_flush_count = int(cur.fetchone()[0])
+
             cur.execute(
                 """
                 SELECT 1
@@ -521,28 +577,34 @@ def _pg_query_receipt_and_kill_history(pg_dsn: str) -> tuple[dt.datetime | None,
                 (MIRROR_SCHEMA,),
             )
             if cur.fetchone() is None:
-                return None, None
+                return None, None, {}, applied_flush_count, 0
 
             cur.execute(
                 f"""
                 SELECT run_id, run_date, table_name, level, metrics_json, diff_count, status
                   FROM {m_schema}.parity_runs_v1
+                 WHERE table_name IN ('__gap_reload__', '__reconcile__', '__kill_switch__')
                  ORDER BY run_date DESC, run_id DESC
                 """
             )
-            for run_id, run_date, table_name, level, metrics_raw, diff_count, status in cur.fetchall():
+            for run_id, _run_date, table_name, _level, metrics_raw, diff_count, status in cur.fetchall():
                 metrics = json.loads(metrics_raw) if isinstance(metrics_raw, str) else (metrics_raw or {})
                 if not isinstance(metrics, dict):
                     continue
                 tname = str(table_name or "").strip()
                 ev_type = str(metrics.get("event") or "").strip().lower()
                 rtype = str(metrics.get("receipt_type") or "").strip().lower()
+                if not rtype and tname == "__reconcile__":
+                    rtype = "reconcile"
+                elif not rtype and tname == "__gap_reload__":
+                    rtype = "gap_reload"
                 st = str(status or "").strip().upper()
                 ts_raw = metrics.get("completed_at") or metrics.get("killed_at")
                 if not ts_raw:
                     continue
                 ts = parse_utc_ts(ts_raw, field_name=f"parity_runs_v1[{run_id}]")
                 if tname == "__kill_switch__" or ev_type == "kill_switch":
+                    kill_row_count += 1
                     if latest_kill is None or ts > latest_kill:
                         latest_kill = ts
                 elif (
@@ -550,21 +612,28 @@ def _pg_query_receipt_and_kill_history(pg_dsn: str) -> tuple[dt.datetime | None,
                     and st in VALID_RECEIPT_STATUSES
                     and int(diff_count or 0) == 0
                 ):
+                    raw_tbls = metrics.get("tables_reloaded") or metrics.get("tables_reconciled")
+                    tbl_list = [str(t) for t in raw_tbls] if isinstance(raw_tbls, list) else []
+                    rec_obj = {
+                        "receipt_type": rtype,
+                        "domain": "learning",
+                        "run_id": str(run_id),
+                        "completed_at": ts.isoformat().replace("+00:00", "Z"),
+                        "diff_count": 0,
+                        "status": st,
+                        "tables_reloaded": tbl_list,
+                        "tables_sha256": metrics.get("tables_sha256"),
+                        "source": f"{MIRROR_SCHEMA}.parity_runs_v1",
+                    }
+                    receipts_by_run_id[str(run_id)] = rec_obj
                     if latest_receipt_ts is None or ts > latest_receipt_ts:
                         latest_receipt_ts = ts
-                        latest_receipt = {
-                            "receipt_type": rtype,
-                            "domain": "learning",
-                            "run_id": str(run_id),
-                            "completed_at": ts.isoformat().replace("+00:00", "Z"),
-                            "diff_count": 0,
-                            "status": st,
-                            "source": f"{MIRROR_SCHEMA}.parity_runs_v1",
-                        }
-    return latest_kill, latest_receipt
+                        latest_receipt = rec_obj
+    return latest_kill, latest_receipt, receipts_by_run_id, applied_flush_count, kill_row_count
 
 
 def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reason: str) -> bool:
+    """F4b: Persist `__kill_switch__` event in PG `sv_mirror.parity_runs_v1` (fail-closed if table absent)."""
     grl.validate_safe_pg_dsn(pg_dsn)
     import psycopg  # type: ignore
 
@@ -580,7 +649,10 @@ def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reas
                 (MIRROR_SCHEMA,),
             )
             if cur.fetchone() is None:
-                return False
+                raise ActivateError(
+                    f"KILL_PG_RECORD_FAIL: {MIRROR_SCHEMA}.parity_runs_v1 missing (KV flipped to d1_only, "
+                    "but PG __kill_switch__ could not be recorded)"
+                )
             run_id = f"kill-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
             cur.execute(
                 f"""
@@ -609,7 +681,12 @@ def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reas
     return True
 
 
-def _pg_readback_applied_flush(pg_dsn: str, *, flush_id: str | None = None) -> dict[str, Any]:
+def _pg_readback_applied_flush(
+    pg_dsn: str,
+    *,
+    flush_id: str | None = None,
+    exclude_canary: bool = False,
+) -> dict[str, Any]:
     grl.validate_safe_pg_dsn(pg_dsn)
     import psycopg  # type: ignore
 
@@ -624,7 +701,10 @@ def _pg_readback_applied_flush(pg_dsn: str, *, flush_id: str | None = None) -> d
                 exact_count = int(cur.fetchone()[0])
             else:
                 exact_count = None
-            cur.execute(f"SELECT COUNT(*) FROM {m_schema}.applied_flush_v1")
+            if exclude_canary:
+                cur.execute(f"SELECT COUNT(*) FROM {m_schema}.applied_flush_v1 WHERE source <> 'canary'")
+            else:
+                cur.execute(f"SELECT COUNT(*) FROM {m_schema}.applied_flush_v1")
             total_count = int(cur.fetchone()[0])
             return {"flush_id": flush_id, "exact_count": exact_count, "total_applied_flushes": total_count}
 
@@ -649,19 +729,24 @@ def _pg_insert_local_canary(pg_dsn: str, *, flush_id: str, applied_at: str) -> N
 
 
 # ---------------------------------------------------------------------------
-# Hard Receipt Verification Gate (SPEC §3.7 / SECURITY_REVIEW S-G)
+# F4: Hard Receipt Verification Gate (SPEC §3.7 / SECURITY_REVIEW S-G / F4a + F4b)
 # ---------------------------------------------------------------------------
 def _validate_receipt_payload(
     receipt: dict[str, Any],
     *,
+    expected_tables: set[str],
     has_prior_kill: bool,
     last_kill_at: dt.datetime | None,
     allow_initial_activation: bool,
+    pg_receipts_by_run_id: dict[str, dict[str, Any]] | None = None,
+    from_file_with_pg: bool = False,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Validate receipt structure, status, diff_count==0, and strict completed_at > last_kill_at."""
+    """Validate receipt structure, full-table coverage (F4a), PG run_id match, diff_count==0, and timestamp > last_kill_at."""
     if not isinstance(receipt, dict):
         raise ReceiptGateError("REFUSED: Receipt must be a JSON object")
+    if not expected_tables:
+        raise ReceiptGateError("REFUSED: expected_tables must be non-empty for coverage verification (F4a)")
 
     domain = str(receipt.get("domain") or "").strip().lower()
     if domain != "learning":
@@ -686,9 +771,33 @@ def _validate_receipt_payload(
     if status not in VALID_RECEIPT_STATUSES:
         raise ReceiptGateError(f"REFUSED: Receipt status={status!r} is not passing ({sorted(VALID_RECEIPT_STATUSES)})")
 
-    diff_count = receipt.get("diff_count", 0)
-    if isinstance(diff_count, bool) or not isinstance(diff_count, int) or diff_count != 0:
-        raise ReceiptGateError(f"REFUSED: Receipt diff_count={diff_count!r} must be exactly 0")
+    diff_count = receipt.get("diff_count")
+    if diff_count is None or isinstance(diff_count, bool) or not isinstance(diff_count, int) or diff_count != 0:
+        raise ReceiptGateError(f"REFUSED: Receipt diff_count={diff_count!r} must be explicitly 0")
+
+    # F4a: Verify full coverage of all non-excluded learning tables!
+    raw_tables = (
+        receipt.get("tables_reloaded")
+        if receipt.get("tables_reloaded") is not None
+        else receipt.get("tables_reconciled")
+        if receipt.get("tables_reconciled") is not None
+        else receipt.get("tables_loaded")
+    )
+    if not isinstance(raw_tables, list) or not raw_tables:
+        raise ReceiptGateError(
+            "REFUSED: Receipt missing non-empty tables_reloaded/tables_reconciled/tables_loaded list (F4a)"
+        )
+    covered_tables = {str(t) for t in raw_tables if isinstance(t, str) and t.strip()}
+    missing_tables = sorted(expected_tables - covered_tables)
+    if missing_tables:
+        raise ReceiptGateError(
+            f"REFUSED: Incomplete receipt coverage (F4a) — missing {len(missing_tables)} of "
+            f"{len(expected_tables)} learning table(s): {missing_tables[:10]}"
+        )
+    computed_sha = grl.compute_tables_sha256(covered_tables)
+    claimed_sha = receipt.get("tables_sha256")
+    if claimed_sha is not None and str(claimed_sha).lower() != computed_sha.lower():
+        raise ReceiptGateError("REFUSED: Receipt tables_sha256 does not match tables_reloaded list")
 
     completed_ts = parse_utc_ts(receipt.get("completed_at"), field_name="receipt.completed_at")
     now_dt = now_fn().astimezone(dt.timezone.utc)
@@ -704,10 +813,33 @@ def _validate_receipt_payload(
             f"<= last_kill_at ({last_kill_at.isoformat()}). Run gap_reload_learning.py or reconcile AFTER kill first."
         )
 
+    # F4a: When PG is connected and receipt came from a local file (non-initial), cross-check run_id in PG!
+    run_id = str(receipt.get("run_id") or "").strip()
+    pg_cross_checked = False
+    if from_file_with_pg and rtype in VALID_POST_KILL_RECEIPT_TYPES:
+        if not run_id:
+            raise ReceiptGateError("REFUSED: File receipt missing run_id for PG parity_runs_v1 cross-check (F4a)")
+        if pg_receipts_by_run_id is None or run_id not in pg_receipts_by_run_id:
+            raise ReceiptGateError(
+                f"REFUSED: Receipt run_id={run_id!r} not found as diff_count=0/ok in PG {MIRROR_SCHEMA}.parity_runs_v1 (F4a)"
+            )
+        pg_rec = pg_receipts_by_run_id[run_id]
+        pg_sha = pg_rec.get("tables_sha256")
+        if pg_sha and str(pg_sha).lower() != computed_sha.lower():
+            raise ReceiptGateError(
+                f"REFUSED: Receipt run_id={run_id!r} tables_sha256 mismatches PG {MIRROR_SCHEMA}.parity_runs_v1"
+            )
+        pg_cross_checked = True
+
     return {
         "receipt_type": rtype,
+        "run_id": run_id or None,
         "status": status,
         "diff_count": 0,
+        "tables_covered": len(covered_tables),
+        "tables_expected": len(expected_tables),
+        "tables_sha256": computed_sha,
+        "pg_cross_checked": pg_cross_checked,
         "completed_at": completed_ts.isoformat().replace("+00:00", "Z"),
         "last_kill_at": last_kill_at.isoformat().replace("+00:00", "Z") if last_kill_at else None,
     }
@@ -735,8 +867,6 @@ def resolve_last_kill_timestamp(
     has_explicit_kill = bool(explicit_kills)
     candidates = list(explicit_kills)
 
-    # Also treat current KV d1_only updated_at as a kill floor unless this is an explicit first-ever bootstrap
-    # with ZERO recorded kill events in ledger/PG/CLI!
     parsed_kv = parse_routing_value(kv_raw)
     if parsed_kv["valid"] and parsed_kv["raw_mode"] == MODE_D1_ONLY and parsed_kv.get("updated_at"):
         if has_explicit_kill or not allow_initial_activation:
@@ -753,6 +883,9 @@ def cmd_enable(
     *,
     kv: KVStore,
     release_ref: str,
+    expected_tables: Iterable[str] | None = None,
+    logical_schema: dict[str, Any] | None = None,
+    exclusions: dict[str, Any] | None = None,
     receipt_path: Path | None = None,
     ledger: FileStateLedger | None = None,
     pg_dsn: str | None = None,
@@ -760,14 +893,29 @@ def cmd_enable(
     allow_initial_activation: bool = False,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing the receipt gate."""
+    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing F4a+F4b receipt gates."""
     sha = validate_release_ref(release_ref)
+
+    if expected_tables is not None:
+        req_tables = {str(t).strip() for t in expected_tables if str(t).strip()}
+    elif logical_schema is not None:
+        req_tables = expected_learning_tables_from_schema(logical_schema, exclusions=exclusions)
+    else:
+        raise ReceiptGateError(
+            "REFUSED: enable requires --logical-schema (or expected_tables) to verify full learning table coverage (F4a)"
+        )
+    if not req_tables:
+        raise ReceiptGateError("REFUSED: expected learning table set cannot be empty (F4a)")
+
     kv_raw = kv.get_json(ROUTING_KV_KEY)
 
     pg_kill: dt.datetime | None = None
     pg_receipt: dict[str, Any] | None = None
+    pg_receipts_map: dict[str, dict[str, Any]] | None = None
+    pg_applied_count = 0
+    pg_kill_count = 0
     if pg_dsn:
-        pg_kill, pg_receipt = _pg_query_receipt_and_kill_history(pg_dsn)
+        pg_kill, pg_receipt, pg_receipts_map, pg_applied_count, pg_kill_count = _pg_query_receipt_and_kill_history(pg_dsn)
 
     has_explicit_kill, last_kill_at = resolve_last_kill_timestamp(
         kv_raw=kv_raw,
@@ -777,13 +925,26 @@ def cmd_enable(
         allow_initial_activation=allow_initial_activation,
     )
 
-    if allow_initial_activation and has_explicit_kill:
-        raise ReceiptGateError(
-            "REFUSED: --initial-activation cannot be used after a kill event has been recorded; "
-            "provide a post-kill gap_reload or reconcile receipt."
-        )
+    # F4b: --initial-activation MUST prove via PG that mirror was NEVER enabled (applied_flush_v1==0) and NEVER killed!
+    if allow_initial_activation:
+        if has_explicit_kill or pg_kill_count > 0:
+            raise ReceiptGateError(
+                "REFUSED: --initial-activation cannot be used after a kill event has been recorded (F4b); "
+                "provide a post-kill full-coverage gap_reload or reconcile receipt."
+            )
+        if not pg_dsn:
+            raise ReceiptGateError(
+                "REFUSED: --initial-activation requires PG_DSN / CLOUDSQL_TEST_PG_DSN to prove "
+                f"{MIRROR_SCHEMA}.applied_flush_v1 == 0 and 0 __kill_switch__ events (F4b)"
+            )
+        if pg_applied_count != 0:
+            raise ReceiptGateError(
+                f"REFUSED: --initial-activation blocked because {MIRROR_SCHEMA}.applied_flush_v1 already has "
+                f"{pg_applied_count} row(s) (mirror was previously activated; F4b)"
+            )
 
     receipt_obj: dict[str, Any] | None = None
+    from_file = False
     if receipt_path is not None:
         if not receipt_path.is_file():
             raise ReceiptGateError(f"REFUSED: Receipt file not found: {receipt_path}")
@@ -791,19 +952,23 @@ def cmd_enable(
             receipt_obj = json.loads(receipt_path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise ReceiptGateError(f"REFUSED: Failed to parse receipt JSON ({type(exc).__name__})") from None
+        from_file = True
     elif pg_receipt is not None:
         receipt_obj = pg_receipt
     else:
         raise ReceiptGateError(
             "REFUSED: Cannot enable dual_write_read_d1 without a verified gap_reload or reconcile receipt "
-            "(supply --receipt <path> or PG pg_mirror.parity_runs_v1 record)"
+            f"(supply --receipt <path> or PG {MIRROR_SCHEMA}.parity_runs_v1 record)"
         )
 
     verified = _validate_receipt_payload(
         receipt_obj,
+        expected_tables=req_tables,
         has_prior_kill=has_explicit_kill,
         last_kill_at=last_kill_at,
         allow_initial_activation=allow_initial_activation,
+        pg_receipts_by_run_id=pg_receipts_map,
+        from_file_with_pg=(from_file and bool(pg_dsn)),
         now_fn=now_fn,
     )
 
@@ -815,7 +980,6 @@ def cmd_enable(
     }
     kv.put_json(ROUTING_KV_KEY, new_val)
 
-    # Mandatory immediate readback
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
     if not rb["valid"] or rb["effective_mode"] != MODE_DUAL_WRITE:
         raise ActivateError(f"ENABLE_READBACK_FAIL: expected {MODE_DUAL_WRITE!r}, got {rb!r}")
@@ -846,9 +1010,10 @@ def cmd_kill(
     reason: str = "operator_kill_switch",
     ledger: FileStateLedger | None = None,
     pg_dsn: str | None = None,
+    require_pg_record: bool = True,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Flip `db:routing:v1:learning` to `d1_only`, record kill timestamp, and verify readback."""
+    """Flip `db:routing:v1:learning` to `d1_only`, record `__kill_switch__` in PG (F4b), and verify readback."""
     sha = validate_release_ref(release_ref)
     now_iso = utc_now_iso(now_fn)
     new_val = {
@@ -856,6 +1021,7 @@ def cmd_kill(
         "updated_at": now_iso,
         "release_ref": sha,
     }
+    # Step 1: Flip KV to d1_only FIRST so emergency stop takes effect even if PG recording subsequently fails!
     kv.put_json(ROUTING_KV_KEY, new_val)
 
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
@@ -872,9 +1038,15 @@ def cmd_kill(
             }
         )
 
+    # Step 2 (F4b): Record __kill_switch__ in PG sv_mirror.parity_runs_v1; fail closed if required & unavailable!
     recorded_pg = False
     if pg_dsn:
         recorded_pg = _pg_record_kill_event(pg_dsn, killed_at=now_iso, release_ref=sha, reason=reason)
+    elif require_pg_record:
+        raise ActivateError(
+            f"KILL_PG_RECORD_FAIL: KV {ROUTING_KV_KEY} flipped to d1_only, but PG_DSN / CLOUDSQL_TEST_PG_DSN "
+            f"is unset so {MIRROR_SCHEMA}.parity_runs_v1 __kill_switch__ was NOT recorded (F4b)"
+        )
 
     return {
         "action": "kill",
@@ -885,7 +1057,7 @@ def cmd_kill(
         "e7_action_required": (
             "E-7 S-G: Upload d1_only value to private GCS and open config/kv/manifest.json digest PR TODAY. "
             "NEVER restore dual_write_read_d1 on drift; re-enable ONLY via pg_mirror_activate.py enable "
-            "after a post-kill gap_reload or reconcile receipt."
+            "with --logical-schema after a post-kill full-coverage gap_reload or reconcile receipt."
         ),
     }
 
@@ -894,14 +1066,15 @@ def cmd_drain(
     *,
     kv: KVStore,
     seconds: float = DEFAULT_DRAIN_SECONDS,
+    observe_seconds: float = 0.0,
     expect_mode: str | None = None,
     is_live_kv: bool = False,
     pg_dsn: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Wait >= 65 s for KV propagation + negative cache drain, then verify KV readback."""
-    if seconds < 0:
-        raise ActivateError(f"REFUSED: --seconds must be >= 0, got {seconds}")
+    """Wait >= 65 s for KV propagation + negative cache drain, then optionally observe post-drain PG writes."""
+    if seconds < 0 or observe_seconds < 0:
+        raise ActivateError(f"REFUSED: --seconds and --observe-seconds must be >= 0")
     if is_live_kv and seconds < MIN_PROD_DRAIN_SECONDS:
         raise ActivateError(
             f"REFUSED: Live KV drain requires >= {MIN_PROD_DRAIN_SECONDS}s (KV propagation <=60s + negative cache drain), "
@@ -923,12 +1096,30 @@ def cmd_drain(
     after_flushes = _pg_readback_applied_flush(pg_dsn)["total_applied_flushes"] if pg_dsn else None
     mirror_delta = (after_flushes - before_flushes) if (before_flushes is not None and after_flushes is not None) else None
 
+    # CR r1 suggestion #3: Post-drain observation window fails closed if non-canary mirror writes still arrive on d1_only!
+    post_drain_delta: int | None = None
+    if observe_seconds > 0:
+        if pg_dsn:
+            obs_start = _pg_readback_applied_flush(pg_dsn, exclude_canary=True)["total_applied_flushes"]
+            sleep_fn(observe_seconds)
+            obs_end = _pg_readback_applied_flush(pg_dsn, exclude_canary=True)["total_applied_flushes"]
+            post_drain_delta = obs_end - obs_start
+            if expect_mode == MODE_D1_ONLY and post_drain_delta > 0:
+                raise ActivateError(
+                    f"DRAIN_OBSERVE_FAIL: {post_drain_delta} non-canary mirror flush(es) arrived during "
+                    f"{observe_seconds}s post-drain observation window while mode=d1_only"
+                )
+        else:
+            sleep_fn(observe_seconds)
+
     return {
         "action": "drain",
         "status": "DRAIN_OK",
         "drained_seconds": seconds,
+        "observed_seconds": observe_seconds,
         "readback": rb,
         "mirror_flushes_during_drain": mirror_delta,
+        "post_drain_non_canary_flushes": post_drain_delta,
     }
 
 
@@ -970,10 +1161,11 @@ def cmd_canary(
     hmac_key: str | None = None,
     local_canary_apply: bool = False,
     require_zero_total_pending: bool = False,
+    signer: Callable[..., str] | None = None,
     opener: Callable[..., Any] | None = None,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Send a signed canary flush and read back applied_flush_v1==1 and outbox==0."""
+    """Send a signed canary flush (via S1-3 `pg_mirror.mac.sign_request`, F8) and verify applied_flush_v1==1 & outbox==0."""
     grl.validate_safe_pg_dsn(pg_dsn)
 
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
@@ -1003,16 +1195,27 @@ def cmd_canary(
         }
         body_bytes = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
         ts_sec = int(now_dt.timestamp())
-        sig = sign_pg_mirror_request(key_val, ts_sec, flush_id, body_bytes)
+
+        # F8: Delegate HMAC signing to S1-3 `pg_mirror.mac` (single owner; zero duplicate HMAC logic!)
+        if signer is not None:
+            sig = signer(key_val, ts=ts_sec, flush_id=flush_id, body=body_bytes)
+            sig_hdr, ts_hdr, fid_hdr = "X-PG-Mirror-Sig", "X-PG-Mirror-Ts", "X-PG-Mirror-Flush-Id"
+        else:
+            pg_mac = _load_pg_mirror_mac()
+            sig = pg_mac.sign_request(key_val, ts=ts_sec, flush_id=flush_id, body=body_bytes)
+            sig_hdr = pg_mac.SIG_HEADER
+            ts_hdr = pg_mac.TS_HEADER
+            fid_hdr = pg_mac.FLUSH_ID_HEADER
+
         req = urllib.request.Request(
             apply_url,
             data=body_bytes,
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "X-PG-Mirror-Sig": sig,
-                "X-PG-Mirror-Ts": str(ts_sec),
-                "X-PG-Mirror-Flush-Id": flush_id,
+                sig_hdr: sig,
+                ts_hdr: str(ts_sec),
+                fid_hdr: flush_id,
             },
         )
         open_fn = opener or urllib.request.urlopen
@@ -1022,7 +1225,6 @@ def cmd_canary(
                 resp_raw = resp.read().decode("utf-8", errors="replace")
                 if http_status < 200 or http_status >= 300:
                     raise ActivateError(f"Canary apply HTTP {http_status}")
-                # Do NOT log raw response body (SPEC §3.3 / S-A)
                 parsed_resp = json.loads(resp_raw) if resp_raw.strip() else {}
                 apply_status = str(parsed_resp.get("status") or "unknown")
                 if apply_status not in ("applied", "duplicate"):
@@ -1034,15 +1236,13 @@ def cmd_canary(
         except Exception as exc:
             raise ActivateError(f"Canary apply failed ({type(exc).__name__})") from None
 
-    # Readback 1: PG pg_mirror.applied_flush_v1 MUST have exact 1 row for this canary flush_id!
     pg_rb = _pg_readback_applied_flush(pg_dsn, flush_id=flush_id)
     if pg_rb["exact_count"] != 1:
         raise ActivateError(
-            f"CANARY_READBACK_FAIL: expected 1 row in pg_mirror.applied_flush_v1 for {flush_id}, "
+            f"CANARY_READBACK_FAIL: expected 1 row in {MIRROR_SCHEMA}.applied_flush_v1 for {flush_id}, "
             f"got {pg_rb['exact_count']}"
         )
 
-    # Readback 2: Ops D1 pg_mirror_outbox_v1 MUST have 0 rows for this canary flush_id!
     canary_outbox_rows = 0
     total_pending = None
     if ops_outbox is not None:
@@ -1077,7 +1277,19 @@ def cmd_mark_dirty(
     logical_schema: dict[str, Any] | None = None,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Insert a `table_dirty` marker into ops D1 `pg_mirror_outbox_v1` and verify readback (SPEC §3.10)."""
+    """Insert a `table_dirty` marker into ops D1 `pg_mirror_outbox_v1` and verify readback (SPEC §3.10).
+
+    F6 (SA ruling #2): `--window` is NOT supported in Stage 1 S1-6 (ops outbox schema has no window column)
+    and MUST fail closed (exit 2) rather than silently discarding the window!
+    """
+    if window is not None:
+        err = ActivateError(
+            "REFUSED: --window is not supported in Stage 1 S1-6 (pg_mirror_outbox_v1 has no window column; "
+            "refusing to silently discard --window). Use gap_reload_learning.py --tables for historical backfill."
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
     cleaned = [t.strip() for t in tables if t.strip()]
     if not cleaned:
         raise ActivateError("REFUSED: mark-dirty requires at least one --table name")
@@ -1091,9 +1303,6 @@ def cmd_mark_dirty(
         unknown = sorted(set(cleaned) - known)
         if unknown:
             raise ActivateError(f"REFUSED: Unknown learning table(s) not in logical schema: {unknown}")
-
-    if window is not None and not re.fullmatch(r"[0-9A-Za-z:_.,T+-]{1,80}", window.strip()):
-        raise ActivateError(f"REFUSED: Invalid --window format {window!r}")
 
     now_dt = now_fn().astimezone(dt.timezone.utc)
     flush_id = f"mark-dirty-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1115,7 +1324,6 @@ def cmd_mark_dirty(
         "status": "MARK_DIRTY_OK",
         "flush_id": flush_id,
         "tables": cleaned,
-        "window": window,
         "created_at": created_at,
         "outbox_state": row["state"],
     }
@@ -1152,7 +1360,7 @@ def _build_ops_outbox(args: argparse.Namespace, *, required: bool = False) -> Op
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Card #790 (S1-6) Cloud SQL Stage 1 learning mirror activation / kill / drain / readback / canary / mark-dirty CLI."
+        description="Card #790 (S1-6 r2) Cloud SQL Stage 1 learning mirror activation / kill / drain / readback / canary / mark-dirty CLI."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1161,34 +1369,37 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--state-file", type=Path, default=None, help="Local JSON ledger file tracking kill/enable events.")
         p.add_argument("--ops-sqlite", type=Path, default=None, help="Local SQLite ops outbox DB path.")
 
-    p_en = sub.add_parser("enable", help="Flip db:routing:v1:learning to dual_write_read_d1 (REQUIRES post-kill receipt).")
+    p_en = sub.add_parser("enable", help="Flip db:routing:v1:learning to dual_write_read_d1 (REQUIRES full-coverage post-kill receipt).")
     _add_common(p_en)
     p_en.add_argument("--release-ref", required=True, help="7-40 hex git SHA.")
+    p_en.add_argument("--logical-schema", type=Path, required=True, help="Learning v2 logical schema JSON (F4a full-table coverage check).")
+    p_en.add_argument("--exclusions", type=Path, default=None)
     p_en.add_argument("--receipt", type=Path, default=None, help="Path to gap_reload / reconcile / initial_load receipt JSON.")
     p_en.add_argument("--last-kill-at", default=None, help="Optional explicit last kill UTC timestamp.")
-    p_en.add_argument("--initial-activation", action="store_true", help="Permit initial_load_g1_g11 ONLY before any kill.")
-    p_en.add_argument("--use-pg-receipt", action="store_true", help="Read PG pg_mirror.parity_runs_v1 for kill/receipt history.")
+    p_en.add_argument("--initial-activation", action="store_true", help="Permit initial_load_g1_g11 ONLY when PG has 0 flushes and 0 kills.")
+    p_en.add_argument("--use-pg-receipt", action="store_true", help="Read PG sv_mirror.parity_runs_v1 for kill/receipt history.")
     p_en.add_argument("--execute", action="store_true", help="Required for live Cloudflare KV mutation.")
 
-    p_kill = sub.add_parser("kill", help="Kill switch: flip db:routing:v1:learning to d1_only.")
+    p_kill = sub.add_parser("kill", help="Kill switch: flip db:routing:v1:learning to d1_only and record __kill_switch__ in PG.")
     _add_common(p_kill)
     p_kill.add_argument("--release-ref", required=True, help="7-40 hex git SHA.")
     p_kill.add_argument("--reason", default="operator_kill_switch")
-    p_kill.add_argument("--record-pg", action="store_true", help="Also record kill_switch event in PG pg_mirror.parity_runs_v1.")
+    p_kill.add_argument("--allow-no-pg-for-local-test", action="store_true", help="Local offline test only (when PG is absent).")
     p_kill.add_argument("--execute", action="store_true", help="Required for live Cloudflare KV mutation.")
 
-    p_drain = sub.add_parser("drain", help="Wait >= 65s for KV propagation + negative cache drain, then readback.")
+    p_drain = sub.add_parser("drain", help="Wait >= 65s for KV propagation + negative cache drain, then readback & observe.")
     _add_common(p_drain)
     p_drain.add_argument("--seconds", type=float, default=DEFAULT_DRAIN_SECONDS)
+    p_drain.add_argument("--observe-seconds", type=float, default=0.0, help="Post-drain observation window (fails if non-canary writes arrive on d1_only).")
     p_drain.add_argument("--expect-mode", default=None, choices=sorted(ALLOWED_ROUTING_MODES))
-    p_drain.add_argument("--check-pg", action="store_true", help="Also check PG applied_flush_v1 delta during drain.")
+    p_drain.add_argument("--check-pg", action="store_true", help="Also check PG applied_flush_v1 delta during/after drain.")
 
     p_rb = sub.add_parser("readback", help="Read back db:routing:v1:learning + optional PG/outbox stats.")
     _add_common(p_rb)
     p_rb.add_argument("--expect-mode", default=None, choices=sorted(ALLOWED_ROUTING_MODES))
     p_rb.add_argument("--check-pg", action="store_true")
 
-    p_can = sub.add_parser("canary", help="Send signed canary flush and verify applied_flush_v1==1 & outbox==0.")
+    p_can = sub.add_parser("canary", help="Send S1-3 HMAC-signed canary flush and verify applied_flush_v1==1 & outbox==0.")
     _add_common(p_can)
     p_can.add_argument("--apply-url", default=None, help="Controller /internal/pg-mirror/learning/apply URL.")
     p_can.add_argument("--local-canary-apply", action="store_true", help="Local PG drill mode (inserts canary directly).")
@@ -1198,7 +1409,7 @@ def main(argv: list[str] | None = None) -> int:
     p_md = sub.add_parser("mark-dirty", help="Record manual table_dirty in ops pg_mirror_outbox_v1 (SPEC §3.10).")
     _add_common(p_md)
     p_md.add_argument("--table", required=True, action="append", help="Table name (repeatable or comma-separated).")
-    p_md.add_argument("--window", default=None, help="Optional affected date/key window note.")
+    p_md.add_argument("--window", default=None, help="Unsupported in Stage 1 S1-6 (rejected fail-closed per F6).")
     p_md.add_argument("--source", default="manual:mark-dirty")
     p_md.add_argument("--logical-schema", type=Path, default=None, help="Optional learning logical schema to validate table names.")
     p_md.add_argument("--execute", action="store_true", help="Required for live ops D1 mutation.")
@@ -1212,10 +1423,17 @@ def main(argv: list[str] | None = None) -> int:
             if is_live and not args.execute:
                 raise ActivateError("REFUSED: Live KV enable requires --execute")
             ledger = FileStateLedger(args.state_file) if args.state_file else None
-            use_dsn = pg_dsn if (args.use_pg_receipt and pg_dsn) else None
+            lschema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
+            excl = json.loads(args.exclusions.read_text(encoding="utf-8")) if (args.exclusions and args.exclusions.is_file()) else None
+            # Connect to PG whenever PG_DSN / CLOUDSQL_TEST_PG_DSN is set (or --use-pg-receipt / --initial-activation)
+            use_dsn = pg_dsn or None
+            if args.use_pg_receipt and not use_dsn:
+                raise ReceiptGateError("REFUSED: --use-pg-receipt requires PG_DSN or CLOUDSQL_TEST_PG_DSN")
             res = cmd_enable(
                 kv=kv,
                 release_ref=args.release_ref,
+                logical_schema=lschema,
+                exclusions=excl,
                 receipt_path=args.receipt,
                 ledger=ledger,
                 pg_dsn=use_dsn,
@@ -1226,14 +1444,16 @@ def main(argv: list[str] | None = None) -> int:
             kv, is_live = _build_kv(args)
             if is_live and not args.execute:
                 raise ActivateError("REFUSED: Live KV kill requires --execute")
+            if is_live and args.allow_no_pg_for_local_test:
+                raise ActivateError("REFUSED: --allow-no-pg-for-local-test is forbidden in live KV mode")
             ledger = FileStateLedger(args.state_file) if args.state_file else None
-            use_dsn = pg_dsn if (args.record_pg and pg_dsn) else None
             res = cmd_kill(
                 kv=kv,
                 release_ref=args.release_ref,
                 reason=args.reason,
                 ledger=ledger,
-                pg_dsn=use_dsn,
+                pg_dsn=pg_dsn or None,
+                require_pg_record=(is_live or not args.allow_no_pg_for_local_test),
             )
         elif args.command == "drain":
             kv, is_live = _build_kv(args)
@@ -1241,6 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_drain(
                 kv=kv,
                 seconds=args.seconds,
+                observe_seconds=args.observe_seconds,
                 expect_mode=args.expect_mode,
                 is_live_kv=is_live,
                 pg_dsn=use_dsn,

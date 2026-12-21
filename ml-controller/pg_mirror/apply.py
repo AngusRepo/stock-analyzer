@@ -951,6 +951,7 @@ def apply_flush(
                     prepared_dml_entries.append(
                         {
                             "seq": entry.get("seq", idx + 1),
+                            "group": entry.get("group"),
                             "sql": sql,
                             "params": norm_params,
                             "d1_meta": dict(entry.get("d1_meta") or {}),

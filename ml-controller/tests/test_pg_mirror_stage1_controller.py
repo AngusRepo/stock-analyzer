@@ -1220,18 +1220,21 @@ def test_f1_f7_s1_1_translate_flush_entries_contract_target_table_and_loud_impor
             "entries": [
                 {
                     "seq": 2,
+                    "group": "batch0",
                     "sql": "INSERT INTO learning_retention_releases_v1 (deleted_rows) VALUES (changes())",
                     "params": [],
                     "d1_meta": {"changes": 1},
                 },
                 {
                     "seq": 1,
+                    "group": "batch0",
                     "sql": "DELETE FROM predictions WHERE id = ?",
                     "params": [99],
                     "d1_meta": {"changes": 1},
                 },
                 {
                     "seq": 3,
+                    "group": None,
                     "sql": "UNSUPPORTED INSERT INTO meta_shadow_cold_stats_v1 SELECT * FROM meta_shadow_decisions",
                     "params": [],
                     "d1_meta": {"changes": 0},
@@ -1247,6 +1250,7 @@ def test_f1_f7_s1_1_translate_flush_entries_contract_target_table_and_loud_impor
     assert res.reconcile_enqueued == 1
     assert len(seen_groups) == 1
     assert [e["seq"] for e in seen_groups[0]] == [1, 2, 3]
+    assert [e["group"] for e in seen_groups[0]] == ["batch0", "batch0", None]
     # Verify reconcile_queue_v1 ONLY received `meta_shadow_cold_stats_v1`, never `meta_shadow_decisions`.
     reconcile_inserts = [
         params for sql, params in fake_conn.control_executed if "sv_mirror.reconcile_queue_v1" in sql

@@ -2038,9 +2038,15 @@ class R33ColabRunner:
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
         """Acquire an L4 Colab VM enforcing Wei D9×D5 (SPEC §9), Wei 12/16 AQ F1, and S1/S3 guards.
 
-        Rules (Wei 2026-12-16 AQ):
+        Rules (Wei 2026-12-16 AQ & Card #804):
         - Never falls back to A100 or Modal.
-        - Pre-flight: if ANY active session exists on account, emit alert, NEVER stop it, and abort.
+        - Pre-flight (Card #804 direction):
+          * If OUR OWN `session_name` is already active on account, emit alert and fail closed
+            (`SessionCleanupError`) without stopping any session.
+          * If unrelated foreign session(s) (e.g. colab-mining research VMs) are already running,
+            emit explicit alert (`foreign_session_detected_preflight`) + ledger event so Wei can
+            decide whether to stop the research VM, NEVER stop them, and DO NOT abort monthly
+            training; snapshot them in `pre_create_snapshot` and continue acquiring our L4 VM.
         - Records `pending_session` (including pre-create session snapshot & usage baseline) in
           `session_state.json` BEFORE `colab new` (S1/F1/F3).
         - Calls `colab new -s <session_name> --gpu L4` inside `try`:
@@ -2056,19 +2062,59 @@ class R33ColabRunner:
             immediately consumes the grant (0 automatic retries per D5), inspects `colab sessions`
             to stop ONLY own/new-`[?]` orphan (F1/S1), and re-raises.
         """
-        # Pre-flight: confirm clean baseline usage & no lingering sessions before attempting allocation.
+        # Pre-flight (Card #804 / Wei 12/16 AQ):
+        # - Fail closed ONLY if our own `session_name` is already alive (duplicate name collision).
+        # - If foreign session(s) (e.g. research VM) are already running, warn + log + record ledger
+        #   event so Wei can decide whether to stop the research VM, NEVER stop them, and continue
+        #   monthly training without aborting.
         pre_entries = self.transport.list_session_entries()
-        pre_sessions = [e.identifier for e in pre_entries]
-        if pre_sessions:
-            msg = f"pre_create_active_sessions_exist:{pre_sessions}"
+        pre_sessions = [
+            ident
+            for ident in (str(e.identifier or "").strip() for e in pre_entries)
+            if ident
+        ]
+        own_existing = [s for s in pre_sessions if s == session_name]
+        foreign_sessions = [s for s in pre_sessions if s != session_name]
+        if own_existing:
+            msg = f"own_session_already_active_preflight:{own_existing}"
+            self._emit_alert(
+                code="own_session_already_active_preflight",
+                message=msg,
+                session_name=session_name,
+                details={
+                    "own_sessions": own_existing,
+                    "foreign_sessions": foreign_sessions,
+                    "active_sessions": pre_sessions,
+                },
+            )
+            raise SessionCleanupError(
+                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+            )
+        if foreign_sessions:
+            msg = (
+                f"pre_create_foreign_sessions_running_continuing:{foreign_sessions}"
+                " (monthly training continues; Wei decides whether to stop foreign VM)"
+            )
             self._emit_alert(
                 code="foreign_session_detected_preflight",
                 message=msg,
                 session_name=session_name,
-                details={"active_sessions": pre_sessions},
+                details={
+                    "foreign_sessions": foreign_sessions,
+                    "active_sessions": pre_sessions,
+                    "action": "warn_and_continue",
+                },
             )
-            raise SessionCleanupError(
-                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+            self._log(f"foreign_session_detected_preflight_continuing:{foreign_sessions}")
+            append_ledger_event(
+                self.config.run_dir,
+                "foreign_session_detected_preflight",
+                {
+                    "session_name": session_name,
+                    "foreign_sessions": foreign_sessions,
+                    "action": "warn_and_continue",
+                },
+                extra_secrets=self._extra_secrets,
             )
         pre_create_snapshot: frozenset[str] = frozenset(pre_sessions)
         usage_baseline: ColabUsageSnapshot | None = None

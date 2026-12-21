@@ -53,6 +53,7 @@ from pg_mirror import (  # noqa: E402
     load_learning_schema,
     normalize_param,
     translate_dml,
+    translate_flush_entries,
 )
 
 _UTC_SEC_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
@@ -161,24 +162,82 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                 self.assertIn(key, ov)
                 self.assertTrue(ov[key], f"Override missing non-empty {key}: {ov}")
 
-    def test_builder_supports_s1_0_inventory_json_input(self) -> None:
+    def test_f3_builder_s1_0_inventory_static_writers_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # 1. Valid S1-0 schema (`static_writers` with `writes_learning_db` filter + `dynamic_writers`)
             inv_path = Path(td) / "learning_writer_inventory.json"
             inv_path.write_text(
                 json.dumps(
                     {
-                        "rows": [
-                            {"file": "worker/src/lib/dataDomainWriterEpoch.ts", "line": 226, "verb": "INSERT INTO", "table": "data_domain_cutover_probe_canary"},
-                            {"file": "worker/src/lib/datasetSnapshots.ts", "line": 243, "verb": "INSERT OR REPLACE INTO", "table": "dataset_snapshots"},
-                        ]
+                        "schema_version": "stockvision-cloudsql-s1-0-writer-inventory-v1",
+                        "static_writers": [
+                            {
+                                "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+                                "line": 226,
+                                "verb": "INSERT INTO",
+                                "table": "data_domain_cutover_probe_canary",
+                                "writes_learning_db": True,
+                            },
+                            {
+                                "file": "worker/src/lib/datasetSnapshots.ts",
+                                "line": 243,
+                                "verb": "INSERT OR REPLACE INTO",
+                                "table": "dataset_snapshots",
+                                "writes_learning_db": True,
+                            },
+                            {
+                                "file": "nonexistent/should_be_ignored_because_not_learning.py",
+                                "line": 1,
+                                "verb": "INSERT INTO",
+                                "table": "predictions",
+                                "writes_learning_db": False,
+                            },
+                        ],
+                        "dynamic_writers": [
+                            {"file": "worker/src/lib/retentionExactRows.ts", "writes_learning_db": True},
+                            {"file": "ml-controller/scripts/other.py", "writes_learning_db": False},
+                        ],
                     }
                 ),
                 encoding="utf-8",
             )
             cov = corpus_builder.measure_static_coverage(REPO_ROOT, self.schema, inventory_path=inv_path)
             self.assertEqual(cov["source"], "s1_0_inventory")
+            self.assertEqual(cov["inventory_static_writer_count"], 2)
+            self.assertEqual(cov["inventory_dynamic_writer_count"], 2)
+            self.assertEqual(cov["inventory_learning_dynamic_writer_count"], 1)
             self.assertGreaterEqual(cov["total_static_statements"], 5)
             self.assertEqual(cov["translatable_rate"], 1.0)
+            self.assertIn("unextracted_dynamic_fragments", cov)
+
+            # 2. F3 fail-closed: legacy `rows`/`writers` schema without `static_writers` MUST raise ValueError
+            #    (NEVER silently fall back to appendix_a_static_scan!)
+            bad_inv = Path(td) / "bad_inventory.json"
+            bad_inv.write_text(
+                json.dumps(
+                    {
+                        "rows": [
+                            {"file": "worker/src/lib/dataDomainWriterEpoch.ts", "line": 226, "table": "data_domain_cutover_probe_canary"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                corpus_builder.measure_static_coverage(REPO_ROOT, self.schema, inventory_path=bad_inv)
+
+            # 3. F3 fail-closed: explicit missing inventory path MUST raise FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                corpus_builder.measure_static_coverage(
+                    REPO_ROOT, self.schema, inventory_path=Path(td) / "does_not_exist.json"
+                )
+
+            # 4. F3 fail-closed: require_inventory=True on a repo root without inventory MUST raise FileNotFoundError
+            if not (REPO_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json").is_file():
+                with self.assertRaises(FileNotFoundError):
+                    corpus_builder.measure_static_coverage(
+                        REPO_ROOT, self.schema, inventory_path=None, require_inventory=True
+                    )
 
     def test_all_golden_corpus_cases_translate_and_match_sqlite_expected_rows(self) -> None:
         categories_seen: set[str] = set()
@@ -335,7 +394,9 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         )
         self.assertEqual(r_meta.status, "unsupported")
         self.assertEqual(r_meta.table, "meta_shadow_cold_stats_v1")
-        self.assertIn("meta_shadow_decisions", r_meta.tables)
+        # Suggestion 2: write-target table ONLY in `tables`; read-only source stays in `read_tables`
+        self.assertEqual(r_meta.tables, ("meta_shadow_cold_stats_v1",))
+        self.assertEqual(r_meta.read_tables, ("meta_shadow_decisions",))
 
         r_chg = translate_dml(
             "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
@@ -347,6 +408,94 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         self.assertEqual(r_chg.status, "unsupported")
         self.assertEqual(r_chg.reason, "missing_d1_prev_changes")
         self.assertEqual(r_chg.table, "learning_retention_releases_v1")
+        self.assertEqual(r_chg.tables, ("learning_retention_releases_v1",))
+
+    def test_f1_on_conflict_do_update_qualifies_unqualified_target_columns(self) -> None:
+        # CR r2 F1 minimal repros: bare column names in DO UPDATE SET rhs & WHERE must become learning.<t>.<col>
+        repros = [
+            (
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(date, symbol) DO UPDATE SET trust_strength = trust_strength + excluded.trust_strength",
+                ["2026-05-01", "2330", "bull", 0.2],
+                "learning.persona_opinions.trust_strength",
+            ),
+            (
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(date, symbol) DO UPDATE SET trust_strength = COALESCE(trust_strength, excluded.trust_strength)",
+                ["2026-05-01", "2330", "bull", 0.2],
+                "COALESCE(learning.persona_opinions.trust_strength, EXCLUDED.trust_strength)",
+            ),
+            (
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(date, symbol) DO UPDATE SET trust_signal = excluded.trust_signal WHERE trust_strength IS NULL",
+                ["2026-05-01", "2330", "bull", 0.2],
+                "WHERE learning.persona_opinions.trust_strength IS NULL",
+            ),
+        ]
+        for sql, params, expected_frag in repros:
+            res = translate_dml(sql, params, schema=self.schema)
+            self.assertEqual(res.status, "ok", f"F1 repro failed: {res.reason}")
+            self.assertIn(expected_frag, res.statements[0].sql)
+
+    def test_f2_translate_flush_entries_group_prev_changes_propagation_and_reset(self) -> None:
+        captured = corpus_builder._load_captured_retention_ts_sql(REPO_ROOT)
+        receipt_sql = captured["receipt_insert_sql"]
+        pred_cold_sql = captured["prediction_cold_stats_sql"]
+        meta_cold_sql = captured["meta_shadow_cold_stats_sql"]
+        pred_del_case = next(c for c in self.corpus["cases"] if c["id"] == "retention_exact_delete_predictions")
+        meta_del_case = next(c for c in self.corpus["cases"] if c["id"] == "retention_exact_delete_meta_shadow_decisions")
+
+        # 1. Real 3-statement predictions drain batch in one group -> ALL 3 ok, receipt inherits prev_changes=1 from DELETE
+        entries_pred = [
+            {"seq": 1, "group": "batch-pred-1", "sql": pred_cold_sql, "params": ["[10]"], "d1_meta": {"changes": 1, "last_row_id": 0}},
+            {"seq": 2, "group": "batch-pred-1", "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 1, "last_row_id": 0}},
+            {"seq": 3, "group": "batch-pred-1", "sql": receipt_sql, "params": ["art-1", "chk-1", "predictions", 1, 1], "d1_meta": {"changes": 1, "last_row_id": 1}},
+        ]
+        out_pred = translate_flush_entries(entries_pred, schema=self.schema)
+        self.assertEqual([r.status for r in out_pred], ["ok", "ok", "ok"])
+        # Receipt bound prev_changes=1 from entry 2
+        self.assertEqual(out_pred[2].statements[0].params[3], 1)
+
+        # 2. Cross-group boundary & ungrouped (group=None) MUST clear prev_changes -> receipt fails closed!
+        entries_reset = [
+            {"seq": 1, "group": "g1", "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 2, "last_row_id": 0}},
+            {"seq": 2, "group": "g2", "sql": receipt_sql, "params": ["art-2", "chk-2", "predictions", 2, 2], "d1_meta": {"changes": 1}},
+            {"seq": 3, "group": None, "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 2, "last_row_id": 0}},
+            {"seq": 4, "group": None, "sql": receipt_sql, "params": ["art-3", "chk-3", "predictions", 2, 2], "d1_meta": {"changes": 1}},
+        ]
+        out_reset = translate_flush_entries(entries_reset, schema=self.schema)
+        self.assertEqual(out_reset[0].status, "ok")
+        self.assertEqual(out_reset[1].status, "unsupported")
+        self.assertEqual(out_reset[1].reason, "missing_d1_prev_changes")
+        self.assertEqual(out_reset[2].status, "ok")
+        self.assertEqual(out_reset[3].status, "unsupported")
+        self.assertEqual(out_reset[3].reason, "missing_d1_prev_changes")
+
+        # 3. meta_shadow batch: Entry 0 unsupported (write-target only!), Entry 1 ok, Entry 2 receipt ok inheriting changes=1
+        entries_meta = [
+            {"seq": 1, "group": "batch-meta-1", "sql": meta_cold_sql, "params": ["[1]"], "d1_meta": {"changes": 1}},
+            {"seq": 2, "group": "batch-meta-1", "sql": meta_del_case["input_sql"], "params": meta_del_case["input_params"], "d1_meta": {"changes": 1}},
+            {"seq": 3, "group": "batch-meta-1", "sql": receipt_sql, "params": ["art-m", "chk-m", "meta_shadow_decisions", 1, 1], "d1_meta": {"changes": 1}},
+        ]
+        out_meta = translate_flush_entries(entries_meta, schema=self.schema)
+        self.assertEqual(out_meta[0].status, "unsupported")
+        self.assertEqual(out_meta[0].tables, ("meta_shadow_cold_stats_v1",))
+        self.assertEqual(out_meta[0].read_tables, ("meta_shadow_decisions",))
+        self.assertEqual(out_meta[1].status, "ok")
+        self.assertEqual(out_meta[2].status, "ok")
+
+    def test_suggestion_3_changes_restricted_to_receipt_guard(self) -> None:
+        # Even when d1_meta provides prev_changes, arbitrary DML using changes() MUST fail closed!
+        r = translate_dml(
+            "UPDATE predictions SET actual_price = changes() WHERE id = ?",
+            [1],
+            d1_meta={"prev_changes": 5},
+            schema=self.schema,
+        )
+        self.assertEqual(r.status, "unsupported")
+        self.assertEqual(r.reason, "changes_outside_receipt_guard")
+        self.assertEqual(r.table, "predictions")
+        self.assertEqual(r.tables, ("predictions",))
 
     def test_security_injection_vectors_100_percent_unsupported_never_raise(self) -> None:
         inj_cases = [c for c in self.corpus["cases"] if c["category"] == "injection_reject"]
@@ -709,3 +858,138 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
         by_id = {r["probe_id"]: r["payload"] for r in p3}
         self.assertEqual(by_id["bs1"], "matched_bs")
         self.assertEqual(by_id["bs2"], "dirSub_Item")
+
+    def test_8_f1_pg16_prepare_gate_all_corpus_and_static_ok_statements(self) -> None:
+        """F1 PG PREPARE gate: EVERY `ok` statement from both the golden corpus (including
+        verbatim TS retention & 41-column cold stats SQL) AND the full static writer scan
+        MUST successfully `PREPARE` in PostgreSQL 16 (catches 42702 ambiguous columns, type
+        mismatches, invalid syntax, etc.)."""
+        corpus_ok_stmts: list[tuple[str, str]] = []
+        for case in self.corpus["cases"]:
+            if case["expected_status"] != "ok":
+                continue
+            live_res = translate_dml(
+                case["input_sql"],
+                case["input_params"],
+                d1_meta=case.get("d1_meta"),
+                schema=self.schema,
+            )
+            self.assertEqual(live_res.status, "ok", f"[PREPARE gate] {case['id']} failed translate: {live_res.reason}")
+            for idx, st in enumerate(live_res.statements):
+                corpus_ok_stmts.append((f"corpus:{case['id']}[{idx}]", st.sql))
+
+        _, static_items, _, _ = corpus_builder.collect_static_dml_statements(REPO_ROOT, self.schema)
+        static_ok_stmts: list[tuple[str, str]] = []
+        for item in static_items:
+            no_str = re.sub(r"'(?:''|[^'])*'", "''", item["sql"])
+            nparams = len(re.findall(r"\?\d*", no_str))
+            res = translate_dml(
+                item["sql"],
+                [1] * nparams,
+                d1_meta={"last_row_id": 1, "changes": 1},
+                schema=self.schema,
+            )
+            if res.status == "ok":
+                for idx, st in enumerate(res.statements):
+                    static_ok_stmts.append((f"static:{item['file']}:{item['line']}[{idx}]", st.sql))
+
+        self.assertGreaterEqual(len(corpus_ok_stmts), 45)
+        self.assertGreaterEqual(len(static_ok_stmts), 190)
+
+        failures: list[str] = []
+        with self.psycopg.connect(self.dsn, autocommit=True) as pconn:
+            with pconn.cursor() as cur:
+                for i, (label, pg_sql) in enumerate(corpus_ok_stmts + static_ok_stmts):
+                    pname = f"sv_prep_{i}"
+                    try:
+                        cur.execute(f"PREPARE {pname} AS {pg_sql}")
+                        cur.execute(f"DEALLOCATE {pname}")
+                    except Exception as exc:
+                        failures.append(f"{label}: {type(exc).__name__} ({getattr(exc, 'sqlstate', None)}): {exc}")
+        self.assertEqual(
+            failures,
+            [],
+            f"PG16 PREPARE gate failed on {len(failures)} statement(s):\n" + "\n".join(failures[:10]),
+        )
+
+    def test_9_f2_translate_flush_entries_predictions_drain_batch_pg16(self) -> None:
+        """F2 + F1 live PG16 dual-run: execute a real 3-statement predictions drain batch
+        (41-column cold stats -> exact retention DELETE -> receipt INSERT with changes())
+        through `translate_flush_entries` and assert exact parity across all 3 tables."""
+        captured = corpus_builder._load_captured_retention_ts_sql(REPO_ROOT)
+        pred_del_case = next(c for c in self.corpus["cases"] if c["id"] == "retention_exact_delete_predictions")
+        rows_json = pred_del_case["input_params"][0]
+        cutoff = pred_del_case["input_params"][1]
+        deleted_row_id = json.loads(rows_json)[0]["__cursor_key"]
+
+        batch_entries = [
+            {
+                "seq": 1,
+                "group": "drain-pred-batch-1",
+                "sql": captured["prediction_cold_stats_sql"],
+                "params": [json.dumps([deleted_row_id])],
+                "d1_meta": {"changes": 1, "last_row_id": 0},
+            },
+            {
+                "seq": 2,
+                "group": "drain-pred-batch-1",
+                "sql": pred_del_case["input_sql"],
+                "params": [rows_json, cutoff],
+                "d1_meta": {"changes": 1, "last_row_id": 0},
+            },
+            {
+                "seq": 3,
+                "group": "drain-pred-batch-1",
+                "sql": captured["receipt_insert_sql"],
+                "params": ["art-pred-drain-1", "sha256:" + "b" * 64, "predictions", 1, 1],
+                "d1_meta": {"changes": 1, "last_row_id": 1},
+            },
+        ]
+
+        # 1. SQLite execution
+        scon = sqlite3.connect(":memory:")
+        scon.row_factory = sqlite3.Row
+        try:
+            scon.executescript(self.learning_sql)
+            for st in pred_del_case["setup_sqlite_sql"]:
+                scon.execute(st["sql"], [_decode_for_sqlite(p) for p in st.get("params", [])])
+            for e in batch_entries:
+                scon.execute(e["sql"], [_decode_for_sqlite(p) for p in e["params"]])
+            sq_pred = [dict(r) for r in scon.execute("SELECT * FROM predictions ORDER BY id").fetchall()]
+            sq_cold = [dict(r) for r in scon.execute("SELECT * FROM prediction_cold_stats_v1 ORDER BY stock_id, model_name").fetchall()]
+            sq_rec = [dict(r) for r in scon.execute("SELECT * FROM learning_retention_releases_v1 ORDER BY artifact_id").fetchall()]
+        finally:
+            scon.close()
+
+        # 2. PG16 execution via translate_flush_entries
+        translated = translate_flush_entries(batch_entries, schema=self.schema)
+        self.assertEqual([r.status for r in translated], ["ok", "ok", "ok"])
+
+        with self.psycopg.connect(self.dsn) as pconn:
+            with pconn.cursor() as cur:
+                for tbl in ("predictions", "prediction_cold_stats_v1", "learning_retention_releases_v1"):
+                    cur.execute(f"TRUNCATE TABLE learning.{tbl} RESTART IDENTITY CASCADE")
+            with self.psycopg.RawCursor(pconn) as rcur:
+                for st in pred_del_case["setup_sqlite_sql"]:
+                    sres = translate_dml(st["sql"], st.get("params", []), schema=self.schema)
+                    self.assertEqual(sres.status, "ok")
+                    for stmt in sres.statements:
+                        rcur.execute(stmt.sql, stmt.params)
+                for tres in translated:
+                    for stmt in tres.statements:
+                        rcur.execute(stmt.sql, stmt.params)
+            with pconn.cursor(row_factory=self.psycopg.rows.dict_row) as cur:
+                cur.execute("SELECT * FROM learning.predictions ORDER BY id")
+                pg_pred = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
+                cur.execute("SELECT * FROM learning.prediction_cold_stats_v1 ORDER BY stock_id, model_name")
+                pg_cold = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
+                cur.execute("SELECT * FROM learning.learning_retention_releases_v1 ORDER BY artifact_id")
+                pg_rec = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
+            pconn.rollback()
+
+        _assert_rows_parity(self, "f2_drain_predictions", sq_pred, pg_pred, [])
+        _assert_rows_parity(self, "f2_drain_prediction_cold_stats", sq_cold, pg_cold, ["updated_at"])
+        _assert_rows_parity(self, "f2_drain_receipt", sq_rec, pg_rec, ["released_at"])
+        self.assertEqual(len(pg_pred), 1)
+        self.assertEqual(len(pg_cold), 1)
+        self.assertEqual(pg_rec[0]["row_count"], 1)

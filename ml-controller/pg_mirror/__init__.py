@@ -1,7 +1,7 @@
 """Stage 1 Cloud SQL learning-domain PG mirror package (S1-1 translator).
 
 Public API exported for S1-3 apply(), S1-4 catch-up, and tests:
-  - translate_dml
+  - translate_dml, translate_flush_entries
   - TranslationResult, TranslatedStatement
   - LearningSchemaCatalog, TableSchema, ColumnSchema, UniqueConstraint
   - load_learning_schema, default_learning_schema
@@ -23,6 +23,7 @@ from pg_mirror.translate import (
     load_learning_schema,
     normalize_param,
     translate_dml,
+    translate_flush_entries,
 )
 
 __all__ = [
@@ -38,4 +39,5 @@ __all__ = [
     "load_learning_schema",
     "normalize_param",
     "translate_dml",
+    "translate_flush_entries",
 ]

@@ -43,6 +43,8 @@ from pg_mirror.translate import (  # noqa: E402
 CORPUS_SCHEMA_VERSION = "stockvision-pg-mirror-corpus-v1"
 DEFAULT_OUT_PATH = Path(__file__).resolve().parent / "pg_mirror_golden_corpus.json"
 DEFAULT_INVENTORY_PATH = Path(__file__).resolve().parent / "learning_writer_inventory.json"
+DEFAULT_CAPTURED_TS_PATH = Path(__file__).resolve().parent / "pg_mirror_retention_ts_captured.json"
+CAPTURE_TS_SCRIPT_PATH = Path(__file__).resolve().parent / "capture_retention_ts_sql.ts"
 
 _SCAN_DIRS: tuple[str, ...] = ("worker/src", "ml-controller", "tools")
 _SKIP_PATH_RE = re.compile(
@@ -52,8 +54,10 @@ _VERB_PAT = re.compile(
     r"^\s*(?:WITH\b.*?)?(INSERT(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE | re.DOTALL,
 )
+# Comment-aware TS/JS string lexer: skips // line comments and /* ... */ block comments
+# so apostrophes inside comments never swallow subsequent template literals.
 _TS_STR_PAT = re.compile(
-    r"`((?:\\.|[^`\\])*)`|'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\"",
+    r"//[^\n]*|/\*.*?\*/|`((?:\\.|[^`\\])*)`|'((?:\\.|[^'\\\n])*)'|\"((?:\\.|[^\"\\\n])*)\"",
     re.DOTALL,
 )
 
@@ -123,12 +127,16 @@ def _extract_python_static_sql(path: Path, tables: frozenset[str]) -> tuple[list
 
 
 def _extract_ts_static_sql(path: Path, tables: frozenset[str]) -> tuple[list[dict[str, Any]], int]:
-    """Extract pure static SQL DML string literals from a TS/JS/MJS file."""
+    """Extract pure static SQL DML string literals from a TS/JS/MJS file (comment-aware)."""
     txt = path.read_text(encoding="utf-8", errors="ignore")
     static_rows: list[dict[str, Any]] = []
     dynamic_count = 0
     for m in _TS_STR_PAT.finditer(txt):
-        s = next(g for g in m.groups() if g is not None).strip()
+        raw = next((g for g in m.groups() if g is not None), None)
+        if raw is None:
+            # Matched // or /* */ comment
+            continue
+        s = raw.strip()
         vm = _VERB_PAT.search(s)
         if not vm:
             continue
@@ -146,37 +154,91 @@ def _extract_ts_static_sql(path: Path, tables: frozenset[str]) -> tuple[list[dic
     return static_rows, dynamic_count
 
 
-def measure_static_coverage(
+def collect_static_dml_statements(
     repo_root: Path,
     schema: LearningSchemaCatalog,
     *,
     inventory_path: Path | None = None,
-) -> dict[str, Any]:
-    """Measure static translatability over Appendix A / S1-0 writer inventory."""
+    require_inventory: bool = False,
+) -> tuple[str, list[dict[str, Any]], int, dict[str, Any]]:
+    """Collect pure static DML statements over S1-0 inventory (fail-closed) or Appendix A scope.
+
+    F3 contract:
+      - If `inventory_path` is explicitly provided, it MUST exist and contain a non-empty
+        `static_writers` list (filtering `writes_learning_db == True`). Any missing file or
+        schema mismatch raises immediately (never silently falls back to `appendix_a_static_scan`).
+      - If `inventory_path` is None, checks `<repo_root>/scripts/cloudsql/learning_writer_inventory.json`.
+        If that file exists, parses it strictly fail-closed; if absent and `require_inventory=True`,
+        raises `FileNotFoundError`.
+    """
     tables = schema.table_names
     source_mode = "appendix_a_static_scan"
     target_files: list[Path] = []
-    inventory_dynamic_count: int | None = None
+    inv_meta: dict[str, Any] = {}
 
-    if inventory_path is not None and inventory_path.is_file():
-        inv = json.loads(inventory_path.read_text(encoding="utf-8"))
-        inv_rows = inv.get("rows") or inv.get("writers") or []
-        inv_dyn = inv.get("dynamic_writers") or inv.get("dynamic") or []
-        if isinstance(inv_dyn, list):
-            inventory_dynamic_count = len(inv_dyn)
+    effective_inv: Path | None = inventory_path
+    explicit_inv = inventory_path is not None
+    if effective_inv is None:
+        default_cand = repo_root / "scripts" / "cloudsql" / "learning_writer_inventory.json"
+        if default_cand.is_file():
+            effective_inv = default_cand
+        elif require_inventory:
+            raise FileNotFoundError(
+                f"s1_0_inventory_missing: {default_cand} not found (require_inventory=True)"
+            )
+
+    learning_static_entries: list[dict[str, Any]] = []
+    if effective_inv is not None:
+        if not effective_inv.is_file():
+            raise FileNotFoundError(f"s1_0_inventory_missing: {effective_inv}")
+        inv = json.loads(effective_inv.read_text(encoding="utf-8"))
+        if not isinstance(inv, dict) or not isinstance(inv.get("static_writers"), list) or not inv["static_writers"]:
+            raise ValueError(
+                f"s1_0_inventory_invalid_schema: {effective_inv} must contain non-empty 'static_writers' list "
+                f"(explicit={explicit_inv}; refusing silent fallback to appendix_a_static_scan)"
+            )
+        learning_static_entries = [
+            row
+            for row in inv["static_writers"]
+            if isinstance(row, dict) and row.get("writes_learning_db") is True
+        ]
+        if not learning_static_entries:
+            raise ValueError(
+                f"s1_0_inventory_empty_learning_writers: {effective_inv} has 0 static_writers with writes_learning_db==True"
+            )
+        inv_dyn = inv.get("dynamic_writers")
+        if not isinstance(inv_dyn, list):
+            raise ValueError(
+                f"s1_0_inventory_invalid_schema: {effective_inv} missing 'dynamic_writers' list"
+            )
+        learning_dyn_count = sum(
+            1 for r in inv_dyn if isinstance(r, dict) and r.get("writes_learning_db") is True
+        )
+        inv_meta["inventory_static_writer_count"] = len(learning_static_entries)
+        inv_meta["inventory_dynamic_writer_count"] = len(inv_dyn)
+        inv_meta["inventory_learning_dynamic_writer_count"] = learning_dyn_count
+
         seen_rel: set[str] = set()
-        for row in inv_rows:
-            rel = row.get("file") if isinstance(row, dict) else None
-            if isinstance(rel, str) and rel not in seen_rel:
-                cand = repo_root / rel
-                if cand.is_file():
-                    seen_rel.add(rel)
-                    target_files.append(cand)
-        if target_files:
-            source_mode = "s1_0_inventory"
-            target_files.sort()
-
-    if not target_files:
+        missing_files: list[str] = []
+        for row in learning_static_entries:
+            rel = row.get("file")
+            if not isinstance(rel, str) or not rel:
+                raise ValueError(f"s1_0_inventory_invalid_entry: missing 'file' in static_writers entry {row!r}")
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            cand = repo_root / rel
+            if not cand.is_file():
+                missing_files.append(rel)
+            else:
+                target_files.append(cand)
+        if missing_files:
+            raise FileNotFoundError(
+                f"s1_0_inventory_missing_source_files: {missing_files[:5]} (total={len(missing_files)})"
+            )
+        target_files.sort()
+        source_mode = "s1_0_inventory"
+    else:
         for d in _SCAN_DIRS:
             root_d = repo_root / d
             if not root_d.is_dir():
@@ -192,11 +254,9 @@ def measure_static_coverage(
                     target_files.append(p)
         target_files.sort()
 
-    total_static = 0
-    translatable = 0
+    extracted_items: list[dict[str, Any]] = []
+    extracted_by_file: dict[str, list[dict[str, Any]]] = {}
     dynamic_templates = 0
-    overrides: list[dict[str, Any]] = []
-
     for path in target_files:
         rel = path.relative_to(repo_root).as_posix()
         if path.suffix == ".py":
@@ -205,35 +265,88 @@ def measure_static_coverage(
             rows, dyn = _extract_ts_static_sql(path, tables)
         dynamic_templates += dyn
         for item in rows:
-            total_static += 1
-            no_str = re.sub(r"'(?:''|[^'])*'", "''", item["sql"])
-            nparams = len(re.findall(r"\?\d*", no_str))
-            dummy_params = [1] * nparams
-            res = translate_dml(
-                item["sql"],
-                dummy_params,
-                d1_meta={"last_row_id": 1, "changes": 1},
-                schema=schema,
-            )
-            if res.status == "ok":
-                translatable += 1
+            rec = {"file": rel, **item}
+            extracted_items.append(rec)
+            extracted_by_file.setdefault(rel, []).append(rec)
+
+    if source_mode == "s1_0_inventory":
+        unextracted: list[dict[str, Any]] = []
+        matched_count = 0
+        for sw in learning_static_entries:
+            rel = sw["file"]
+            tbl = str(sw.get("table", "")).lower()
+            ln = int(sw.get("line", 0))
+            cands = extracted_by_file.get(rel, [])
+            if any(c["table"] == tbl and abs(int(c["line"]) - ln) <= 6 for c in cands):
+                matched_count += 1
             else:
-                reason = res.reason or "unsupported"
-                disposition = (
-                    "known_dirty_catchup_keyrange"
-                    if reason in ("function_not_whitelisted", "forbidden_identifier", "missing_d1_prev_changes")
-                    else "dynamic_fragment_excluded"
-                )
-                overrides.append(
+                unextracted.append(
                     {
                         "file": rel,
-                        "line": item["line"],
-                        "verb": item["verb"],
-                        "table": item["table"],
-                        "reason": reason,
-                        "disposition": disposition,
+                        "line": ln,
+                        "verb": sw.get("verb", ""),
+                        "table": tbl,
+                        "insert_shape": sw.get("insert_shape"),
+                        "reason": "dynamic_interpolated_sql_template",
                     }
                 )
+        unextracted.sort(key=lambda x: (x["file"], x["line"], x["table"]))
+        inv_meta["inventory_extracted_count"] = matched_count
+        inv_meta["inventory_unextracted_dynamic_count"] = len(unextracted)
+        inv_meta["unextracted_dynamic_fragments"] = unextracted
+
+    return source_mode, extracted_items, dynamic_templates, inv_meta
+
+
+def measure_static_coverage(
+    repo_root: Path,
+    schema: LearningSchemaCatalog,
+    *,
+    inventory_path: Path | None = None,
+    require_inventory: bool = False,
+) -> dict[str, Any]:
+    """Measure static translatability over S1-0 inventory (fail-closed) or Appendix A."""
+    source_mode, extracted_items, dynamic_templates, inv_meta = collect_static_dml_statements(
+        repo_root,
+        schema,
+        inventory_path=inventory_path,
+        require_inventory=require_inventory,
+    )
+
+    total_static = 0
+    translatable = 0
+    overrides: list[dict[str, Any]] = []
+
+    for item in extracted_items:
+        total_static += 1
+        no_str = re.sub(r"'(?:''|[^'])*'", "''", item["sql"])
+        nparams = len(re.findall(r"\?\d*", no_str))
+        dummy_params = [1] * nparams
+        res = translate_dml(
+            item["sql"],
+            dummy_params,
+            d1_meta={"last_row_id": 1, "changes": 1},
+            schema=schema,
+        )
+        if res.status == "ok":
+            translatable += 1
+        else:
+            reason = res.reason or "unsupported"
+            disposition = (
+                "known_dirty_catchup_keyrange"
+                if reason in ("function_not_whitelisted", "forbidden_identifier", "missing_d1_prev_changes")
+                else "dynamic_fragment_excluded"
+            )
+            overrides.append(
+                {
+                    "file": item["file"],
+                    "line": item["line"],
+                    "verb": item["verb"],
+                    "table": item["table"],
+                    "reason": reason,
+                    "disposition": disposition,
+                }
+            )
 
     overrides.sort(key=lambda x: (x["file"], x["line"], x["table"]))
     rate = round(translatable / total_static, 4) if total_static > 0 else 0.0
@@ -246,8 +359,7 @@ def measure_static_coverage(
         "dynamic_template_count": dynamic_templates,
         "overrides": overrides,
     }
-    if inventory_dynamic_count is not None:
-        out["inventory_dynamic_writer_count"] = inventory_dynamic_count
+    out.update(inv_meta)
     return out
 
 
@@ -359,6 +471,7 @@ def _build_single_case(
         "expected_reason": res.reason,
         "expected_table": res.table,
         "expected_tables": list(res.tables),
+        "expected_read_tables": list(res.read_tables),
         "expected_injected_identity": res.injected_identity,
         "expected_pg_statements": expected_pg_statements,
         "verify_table": verify_table,
@@ -368,37 +481,25 @@ def _build_single_case(
     }
 
 
-def _build_exact_retention_delete_sql(
-    table: str,
-    columns: list[str],
-    date_col: str,
-    eligibility_sql: str,
-) -> str:
-    """Reproduce worker/src/lib/retentionExactRows.ts:39-50 buildExactRetentionDelete verbatim."""
-    qtbl = f'"{table}"'
-    matches = " AND ".join(
-        f'{qtbl}."{col}" IS json_extract(expected.value, \'$.{col}\')'
-        for col in sorted(columns)
-    )
-    return (
-        f"WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), "
-        f"matched AS MATERIALIZED ("
-        f"SELECT {qtbl}.rowid AS row_key FROM {qtbl} JOIN expected "
-        f"ON {qtbl}.rowid=json_extract(expected.value, '$.__cursor_key') "
-        f"WHERE {matches} AND {table}.{date_col} < ? AND ({eligibility_sql})"
-        f") "
-        f"DELETE FROM {qtbl} "
-        f"WHERE rowid IN (SELECT row_key FROM matched) "
-        f"AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected) "
-        f"RETURNING rowid AS deleted_key"
-    )
+def _load_captured_retention_ts_sql(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Load verbatim TypeScript-generated retention & companion SQL (captured by
+    `capture_retention_ts_sql.ts`, verified byte-for-byte in CI by `tools/pg_mirror_retention_corpus.test.ts`)."""
+    path = repo_root / "scripts" / "cloudsql" / "pg_mirror_retention_ts_captured.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"missing_captured_ts_retention_sql: {path} (run capture_retention_ts_sql.ts)"
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != "stockvision-pg-mirror-retention-ts-captured-v1":
+        raise ValueError(f"unexpected_captured_ts_schema_version: {data.get('schema_version')!r}")
+    return data
 
 
 def _make_retention_case_for_table(
     *,
     table: str,
     date_col: str,
-    eligibility_sql: str,
+    captured_sql: str,
     cutoff_date: str,
     row_to_delete: dict[str, Any],
     row_to_keep: dict[str, Any],
@@ -409,7 +510,8 @@ def _make_retention_case_for_table(
     case_id_override: str | None = None,
     description_override: str | None = None,
 ) -> dict[str, Any]:
-    """Seed two rows in SQLite, snapshot Row 1 (+optional Row 2) into rowsJson, build corpus case."""
+    """Seed two rows in SQLite, snapshot Row 1 (+optional Row 2) into rowsJson, and feed
+    the verbatim TS-captured `buildExactRetentionDelete` SQL into the corpus case."""
     tschema = schema.tables[table]
     setup_stmts: list[dict[str, Any]] = list(extra_setup or [])
 
@@ -451,15 +553,14 @@ def _make_retention_case_for_table(
         row_payload_2.update(tamper_expected)
         expected_batch.append(row_payload_2)
 
-    sql = _build_exact_retention_delete_sql(table, col_names, date_col, eligibility_sql)
     rows_json = json.dumps(expected_batch, separators=(",", ":"))
     return _build_single_case(
         case_id=case_id_override or f"retention_exact_delete_{table}",
         category="retention_exact_delete",
         description=description_override
-        or f"F1: buildExactRetentionDelete PK-based PG translation + count guard for {table} (date={date_col})",
+        or f"F1: verbatim TS buildExactRetentionDelete PK-based PG translation + count guard for {table} (date={date_col})",
         setup_sqlite_sql=setup_stmts,
-        input_sql=sql,
+        input_sql=captured_sql,
         input_params=[rows_json, cutoff_date],
         verify_table=table,
         verify_order_by=list(tschema.pk_columns),
@@ -1652,12 +1753,15 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         },
     ]
 
+    captured_ts = _load_captured_retention_ts_sql(REPO_ROOT)
+    exact_sql_map: dict[str, str] = captured_ts["exact_delete_sql_by_table"]
+
     for spec in retention_specs:
         cases.append(
             _make_retention_case_for_table(
                 table=spec["table"],
                 date_col=spec["date_col"],
-                eligibility_sql=spec["eligibility_sql"],
+                captured_sql=exact_sql_map[spec["table"]],
                 cutoff_date=cutoff,
                 row_to_delete=spec["row_to_delete"],
                 row_to_keep=spec["row_to_keep"],
@@ -1671,7 +1775,7 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         _make_retention_case_for_table(
             table="strategy_decision_log",
             date_col="date",
-            eligibility_sql="1=1",
+            captured_sql=exact_sql_map["strategy_decision_log"],
             cutoff_date=cutoff,
             row_to_delete={
                 "decision_id": "dec-m1", "date": "2026-05-01", "symbol": "2330",
@@ -1694,12 +1798,12 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         )
     )
 
-    # F1 batch companion #1: receipt INSERT using changes() via d1_meta['prev_changes']
+    # F1 batch companion #1: verbatim TS receipt INSERT using changes() via d1_meta['prev_changes']
     cases.append(
         _build_case(
             case_id="retention_receipt_changes_translated",
             category="retention_batch_companion",
-            description="F1 batch companion: retention receipt INSERT translates changes() via d1_meta.prev_changes",
+            description="F1 batch companion: verbatim TS retention receipt INSERT translates changes() via d1_meta.prev_changes",
             setup_sqlite_sql=[
                 {
                     "sql": (
@@ -1717,10 +1821,7 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
                     "params": ["learning"],
                 },
             ],
-            input_sql=(
-                "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
-                "VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)"
-            ),
+            input_sql=captured_ts["receipt_insert_sql"],
             input_params=["art-ret-1", "chk-ret-1", "predictions", 2, 2],
             d1_meta={"changes": 1, "prev_changes": 2},
             verify_table="learning_retention_releases_v1",
@@ -1734,11 +1835,8 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         _build_case(
             case_id="retention_receipt_changes_missing_meta_unsupported",
             category="retention_batch_companion",
-            description="F1 batch companion: changes() without d1_meta.prev_changes fails closed with table populated",
-            input_sql=(
-                "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
-                "VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)"
-            ),
+            description="F1 batch companion: verbatim TS receipt changes() without d1_meta.prev_changes fails closed with table populated",
+            input_sql=captured_ts["receipt_insert_sql"],
             input_params=["art-ret-2", "chk-ret-2", "predictions", 2, 2],
             d1_meta=None,
             expected_status="unsupported",
@@ -1747,65 +1845,119 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         )
     )
 
-    # F1 batch companion #2: prediction_cold_stats_v1 rollup using predictions.rowid alias + ABS + json_each
+    # F1 batch companion #2: verbatim TS 41-column predictionColdStatsStatement (exercises ON CONFLICT DO UPDATE unqualified column qualification!)
     cases.append(
         _build_case(
             case_id="retention_prediction_cold_stats_rollup",
             category="retention_batch_companion",
-            description="F1 batch companion: prediction_cold_stats_v1 translates predictions.rowid->id, ABS(), and json_each IN cast",
+            description=(
+                "F1 batch companion: verbatim TS 41-column predictionColdStatsStatement with existing row conflict "
+                "(verifies ON CONFLICT DO UPDATE unqualified target column qualification, predictions.rowid->id, ABS(), MAX/MIN)"
+            ),
             setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO prediction_cold_stats_v1 "
+                        "(stock_id, model_name, d_total, d_correct, d_err_sum, d_err_n, t_total, t_wins, "
+                        "t_pnl_sum, t_max, t_min, archived_rows, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        2330, "lgbm", 3, 2, 0.04, 2, 2, 1, 0.03, 0.04, None, 3, "2026-12-19 00:00:00",
+                    ],
+                },
                 {
                     "sql": (
                         "INSERT INTO predictions "
                         "(id, stock_id, model_name, prediction_date, direction_correct, price_error_pct, "
-                        "trade_pnl_pct, trade_outcome, generated_at, created_at) VALUES "
-                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        "market_risk_level, actual_return_pct, trade_pnl_pct, trade_pnl_r, trade_outcome, "
+                        "max_favorable_pct, max_adverse_pct, verification_label_schema_version, "
+                        "verification_label_end_date, verification_label_known_date, generated_at, created_at) VALUES "
+                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), "
+                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
                     "params": [
-                        10, 2330, "lgbm", "2026-05-01", 1, 0.02, 0.05, "hit_target1", ts_old, ts_old,
-                        11, 2330, "lgbm", "2026-05-02", 0, 0.03, -0.04, "hit_stop", ts_old, ts_old,
+                        10, 2330, "lgbm", "2026-05-01", 1, 0.02, "green", 0.06, 0.05, 1.5, "hit_target1",
+                        0.08, -0.01, "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
+                        "2026-05-08", "2026-05-09", ts_old, ts_old,
+                        11, 2330, "lgbm", "2026-05-02", 0, 0.03, "red", -0.05, -0.04, -1.0, "hit_stop",
+                        0.01, -0.06, "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
+                        "2026-05-01", "2026-05-02", ts_old, ts_old,
                     ],
-                }
+                },
             ],
-            input_sql=(
-                "INSERT INTO prediction_cold_stats_v1 "
-                "(stock_id, model_name, d_total, d_correct, d_gross_loss, t_total, t_max, archived_rows, updated_at) "
-                "SELECT p.stock_id, p.model_name, "
-                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), "
-                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), "
-                "SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN 1 ELSE 0 END), "
-                "MAX(p.trade_pnl_pct), COUNT(*), '2026-12-20 00:00:00' "
-                "FROM predictions p WHERE p.rowid IN (SELECT value FROM json_each(?)) "
-                "GROUP BY p.stock_id, p.model_name "
-                "ON CONFLICT(stock_id, model_name) DO UPDATE SET "
-                "d_total = prediction_cold_stats_v1.d_total + excluded.d_total, "
-                "archived_rows = prediction_cold_stats_v1.archived_rows + excluded.archived_rows, "
-                "updated_at = excluded.updated_at"
-            ),
+            input_sql=captured_ts["prediction_cold_stats_sql"],
             input_params=[json.dumps([10, 11])],
             verify_table="prediction_cold_stats_v1",
             verify_order_by=["stock_id", "model_name"],
+            clock_columns=["updated_at"],
             schema=schema,
         )
     )
 
-    # F1 batch companion #3: meta_shadow_cold_stats_v1 (non-rowid-alias meta_shadow_decisions.rowid) -> explicit override with table populated
+    # F1 batch companion #3: verbatim TS meta_shadow_cold_stats_v1 override (write-target table ONLY in tables; source in read_tables)
     cases.append(
         _build_case(
             case_id="retention_meta_shadow_cold_stats_override",
             category="retention_batch_companion",
-            description="F1 batch companion override: meta_shadow_decisions bare rowid fails closed with table & tables populated (known_dirty_catchup_keyrange)",
-            input_sql=(
-                "INSERT INTO meta_shadow_cold_stats_v1 "
-                "(policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at) "
-                "SELECT policy_id, COUNT(*), COUNT(counterfactual_reward), COALESCE(SUM(counterfactual_reward), 0), "
-                "MAX(created_at), CURRENT_TIMESTAMP FROM meta_shadow_decisions "
-                "WHERE rowid IN (SELECT value FROM json_each(?)) GROUP BY policy_id"
-            ),
+            description="F1 batch companion override + Suggestion 2: verbatim TS meta_shadow_cold_stats_v1 fails closed with write-target table only in tables",
+            input_sql=captured_ts["meta_shadow_cold_stats_sql"],
             input_params=[json.dumps([1, 2])],
             expected_status="unsupported",
             expected_reason="forbidden_identifier",
+            schema=schema,
+        )
+    )
+
+    # F1 batch companion #4: verbatim TS raiseReleasedDateFloorStatement (strategy_decision_log / price_horizon_labels_v2)
+    cases.append(
+        _build_case(
+            case_id="retention_released_date_floor_insert",
+            category="retention_batch_companion",
+            description="F1 batch companion: verbatim TS raiseReleasedDateFloorStatement INSERT...SELECT WHERE NOT EXISTS",
+            input_sql=captured_ts["released_date_floor_sql_by_table"]["strategy_decision_log"],
+            input_params=[
+                "released-floor:strategy_decision_log:2026-06-01",
+                "sha256:" + "a" * 64,
+                "strategy_decision_log:released_floor",
+                1,
+                "strategy_decision_log:released_floor",
+                "released-floor:strategy_decision_log:2026-06-01",
+            ],
+            verify_table="learning_retention_releases_v1",
+            verify_order_by=["artifact_id"],
+            clock_columns=["released_at"],
+            schema=schema,
+        )
+    )
+
+    # F1 regression cases: ON CONFLICT DO UPDATE unqualified column in SET rhs, COALESCE, and DO UPDATE WHERE (PG 42702)
+    cases.append(
+        _build_case(
+            case_id="f1_on_conflict_unqualified_rhs_and_where",
+            category="on_conflict_qualify",
+            description="F1: ON CONFLICT DO UPDATE qualifies bare target columns in SET rhs (arithmetic + COALESCE) and DO UPDATE WHERE to prevent PG 42702",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO persona_opinions "
+                        "(date, symbol, trust_signal, trust_strength, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)"
+                    ),
+                    "params": ["2026-05-01", "2330", "bull", 0.4, "2026-05-01 00:00:00"],
+                }
+            ],
+            input_sql=(
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, created_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(date, symbol) DO UPDATE SET "
+                "trust_strength = COALESCE(trust_strength, 0.0) + excluded.trust_strength, "
+                "trust_signal = excluded.trust_signal "
+                "WHERE trust_strength IS NOT NULL AND trust_strength < 1.0"
+            ),
+            input_params=["2026-05-01", "2330", "strong_bull", 0.3, "2026-05-01 00:00:00"],
+            verify_table="persona_opinions",
+            verify_order_by=["date", "symbol"],
             schema=schema,
         )
     )
@@ -1868,6 +2020,7 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         ("unsup_rowid_ref", "DELETE FROM data_domain_cutover_probe_canary WHERE rowid = ?", [1], "forbidden_identifier"),
         ("unsup_json_patch", "UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, ?) WHERE date = ?", ['{}', '2026-12-20'], "function_not_whitelisted"),
         ("unsup_union_in_insert_select", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'a','learning','x','t' UNION SELECT 'b','learning','y','t'", [], "compound_select_unsupported"),
+        ("unsup_changes_outside_receipt_guard", "UPDATE predictions SET actual_price = changes() WHERE id = ?", [1], "changes_outside_receipt_guard"),
         ("unsup_empty_sql", "   ", [], "empty_sql"),
     ]
     for cid, isql, iparams, ereason in unsupported_cases:
@@ -1891,14 +2044,17 @@ def build_corpus_document(
     repo_root: Path = REPO_ROOT,
     *,
     inventory_path: Path | None = None,
+    require_inventory: bool = False,
     schema: LearningSchemaCatalog | None = None,
 ) -> dict[str, Any]:
     cat = schema if schema is not None else default_learning_schema()
     learning_sql = (repo_root / "worker" / "domain-schemas" / "learning.sql").read_text(encoding="utf-8")
-    inv = inventory_path if inventory_path is not None else (
-        DEFAULT_INVENTORY_PATH if DEFAULT_INVENTORY_PATH.is_file() else None
+    coverage = measure_static_coverage(
+        repo_root,
+        cat,
+        inventory_path=inventory_path,
+        require_inventory=require_inventory,
     )
-    coverage = measure_static_coverage(repo_root, cat, inventory_path=inv)
     cases = build_golden_cases(cat, learning_sql)
     return {
         "schema_version": CORPUS_SCHEMA_VERSION,
@@ -1912,12 +2068,17 @@ def build_corpus_document(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build S1-1 language-independent PG mirror golden corpus JSON.")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
-    parser.add_argument("--inventory", type=Path, default=None, help="Optional S1-0 learning_writer_inventory.json path")
+    parser.add_argument("--inventory", type=Path, default=None, help="Optional S1-0 learning_writer_inventory.json path (fail-closed if given)")
+    parser.add_argument("--require-inventory", action="store_true", help="Fail closed if S1-0 learning_writer_inventory.json is absent")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     parser.add_argument("--check", action="store_true", help="Exit non-zero if --out differs from freshly built corpus")
     args = parser.parse_args(argv)
 
-    doc = build_corpus_document(repo_root=args.repo_root, inventory_path=args.inventory)
+    doc = build_corpus_document(
+        repo_root=args.repo_root,
+        inventory_path=args.inventory,
+        require_inventory=args.require_inventory,
+    )
     rendered = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
     if args.check:

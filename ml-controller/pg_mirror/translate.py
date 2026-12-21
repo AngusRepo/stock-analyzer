@@ -208,6 +208,7 @@ class TranslationResult:
     tables: tuple[str, ...]
     reason: str | None = None
     injected_identity: bool = False
+    read_tables: tuple[str, ...] = ()
 
 
 class _UnsupportedSQL(Exception):
@@ -882,6 +883,7 @@ class _Scope:
         self.qualifiers: dict[str, str] = {}
         self.has_json_each: bool = False
         self.excluded_table: TableSchema | None = None
+        self.qualify_unqualified_target: str | None = None
 
     def add_table(self, table: TableSchema, alias: str | None, target_schema: str) -> None:
         cols = {c.name: c.pg_type for c in table.columns}
@@ -933,13 +935,19 @@ class _Scope:
         if c == _SQLITE_PSEUDO_ROWID:
             rowid_tables = [t for t in self.tables.values() if t.rowid_alias_col is not None]
             if len(rowid_tables) == 1 and len(self.tables) == 1:
-                return rowid_tables[0].rowid_alias_col, "BIGINT"  # type: ignore[return-value]
+                col_name = rowid_tables[0].rowid_alias_col
+                assert col_name is not None
+                if self.qualify_unqualified_target is not None:
+                    return f"{self.qualify_unqualified_target}.{col_name}", "BIGINT"
+                return col_name, "BIGINT"
         _reject_forbidden_ident(c)
         matches: list[tuple[str, str]] = []
         for src_key, cols in self.sources.items():
             if c in cols:
                 matches.append((src_key, cols[c]))
         if len(matches) == 1:
+            if self.qualify_unqualified_target is not None:
+                return f"{self.qualify_unqualified_target}.{c}", matches[0][1]
             return c, matches[0][1]
         if len(matches) > 1:
             # Ambiguous column name across joined sources; allow unqualified only if all types match
@@ -1017,6 +1025,7 @@ class _Parser:
         self.primary_table: str | None = None
         self.injected_identity: bool = False
         self._json_each_seq = 0
+        self._in_receipt_changes_guard: bool = False
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self.pos + offset
@@ -1781,6 +1790,14 @@ class _Parser:
         self._expect_kw("ON")
         self._expect_kw("CONFLICT")
 
+        # F1: Inside ON CONFLICT (...) WHERE / DO UPDATE SET rhs / DO UPDATE WHERE,
+        # SQLite resolves unqualified columns to the target row, whereas PostgreSQL rejects
+        # them as 42702 ambiguous against EXCLUDED. Always qualify them as `learning.<t>.<col>`.
+        conflict_scope = _Scope()
+        conflict_scope.add_table(table, None, self.target_schema)
+        conflict_scope.excluded_table = table
+        conflict_scope.qualify_unqualified_target = f"{self.target_schema}.{table.name}"
+
         target_sql = ""
         if self._match_punc("("):
             target_cols: list[str] = []
@@ -1792,7 +1809,7 @@ class _Parser:
             self._expect_punc(")")
             target_sql = f"({', '.join(target_cols)})"
             if self._match_kw("WHERE"):
-                wexpr = self._parse_expr(scope, expected_type=None, in_select=False)
+                wexpr = self._parse_expr(conflict_scope, expected_type=None, in_select=False)
                 target_sql += f" WHERE {wexpr.sql}"
 
         self._expect_kw("DO")
@@ -1807,14 +1824,14 @@ class _Parser:
             if not (self._peek().kind == "OP" and self._peek().value == "="):
                 raise _UnsupportedSQL("expected_equals_in_set", table=table.name)
             self._advance()
-            rhs = self._parse_expr(scope, expected_type=col.pg_type, in_select=False)
+            rhs = self._parse_expr(conflict_scope, expected_type=col.pg_type, in_select=False)
             assignments.append(f"{col.name} = {_cast_expr_sql(rhs, col.pg_type, self.params)}")
             if not self._match_punc(","):
                 break
 
         where_sql = ""
         if self._match_kw("WHERE"):
-            wexpr = self._parse_expr(scope, expected_type=None, in_select=False)
+            wexpr = self._parse_expr(conflict_scope, expected_type=None, in_select=False)
             where_sql = f" WHERE {wexpr.sql}"
 
         part = f"ON CONFLICT {target_sql} DO UPDATE SET {', '.join(assignments)}{where_sql}"
@@ -2661,8 +2678,31 @@ class _Parser:
 
         raise _UnsupportedSQL("unexpected_expression_token")
 
+    def _is_receipt_changes_case_guard(self) -> bool:
+        """Check whether the upcoming tokens (right after `CASE`) match the exact retention
+        release receipt shape: `WHEN changes() = ? THEN ? ELSE -1 END`."""
+        if self.primary_table != "learning_retention_releases_v1":
+            return False
+        t = [self._peek(i) for i in range(12)]
+        # WHEN changes ( ) = ? THEN ? ELSE - 1 END
+        return (
+            t[0].kind == "WORD" and t[0].upper == "WHEN"
+            and t[1].kind == "WORD" and t[1].upper == "CHANGES"
+            and t[2].kind == "PUNC" and t[2].value == "("
+            and t[3].kind == "PUNC" and t[3].value == ")"
+            and t[4].kind == "OP" and t[4].value == "="
+            and t[5].kind == "PARAM"
+            and t[6].kind == "WORD" and t[6].upper == "THEN"
+            and t[7].kind == "PARAM"
+            and t[8].kind == "WORD" and t[8].upper == "ELSE"
+            and t[9].kind == "OP" and t[9].value == "-"
+            and t[10].kind == "NUMBER" and t[10].value == "1"
+            and t[11].kind == "WORD" and t[11].upper == "END"
+        )
+
     def _parse_case(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
         self._expect_kw("CASE")
+        is_receipt_guard = self._is_receipt_changes_case_guard()
         parts: list[str] = ["CASE"]
         base_type: str | None = None
         if not (self._peek().kind == "WORD" and self._peek().upper == "WHEN"):
@@ -2674,7 +2714,12 @@ class _Parser:
         when_count = 0
         while self._match_kw("WHEN"):
             when_count += 1
-            cond = self._parse_expr(scope, expected_type=base_type, in_select=in_select)
+            prev_guard = self._in_receipt_changes_guard
+            self._in_receipt_changes_guard = is_receipt_guard and when_count == 1
+            try:
+                cond = self._parse_expr(scope, expected_type=base_type, in_select=in_select)
+            finally:
+                self._in_receipt_changes_guard = prev_guard
             self._expect_kw("THEN")
             then_expr = self._parse_expr(scope, expected_type=expected_type, in_select=in_select)
             if result_type is None and then_expr.pg_type is not None:
@@ -2844,6 +2889,8 @@ class _Parser:
         if fn == "changes":
             if len(args) != 0 or distinct_arg:
                 raise _UnsupportedSQL("invalid_function_arity")
+            if not self._in_receipt_changes_guard:
+                raise _UnsupportedSQL("changes_outside_receipt_guard", table=self.primary_table)
             prev = self.d1_meta.get("prev_changes") if isinstance(self.d1_meta, Mapping) else None
             if isinstance(prev, bool) or not isinstance(prev, int) or prev < 0:
                 raise _UnsupportedSQL("missing_d1_prev_changes", table=self.primary_table)
@@ -3095,25 +3142,27 @@ def translate_dml(
         exc_table: str | None,
         exc_tables: tuple[str, ...],
         reason: str,
-    ) -> tuple[str | None, tuple[str, ...]]:
+    ) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
         # Never attribute schema-prefixed injections (e.g. public.predictions) to a learning table
         if reason in ("schema_prefix_not_allowed", "table_not_whitelisted", "invalid_target_schema"):
-            return exc_table, exc_tables
+            return exc_table, exc_tables, ()
         tbl = exc_table or (parser.primary_table if parser is not None else None)
-        tbls_list: list[str] = list(exc_tables)
+        all_refs: list[str] = list(exc_tables)
         if parser is not None:
             for t in parser.referenced_tables:
-                if t not in tbls_list:
-                    tbls_list.append(t)
+                if t not in all_refs:
+                    all_refs.append(t)
         hint_primary, hint_all = _extract_hint_tables(sql, catalog)
         if tbl is None:
             tbl = hint_primary
         for t in hint_all:
-            if t not in tbls_list:
-                tbls_list.append(t)
-        if tbl is not None and tbl not in tbls_list:
-            tbls_list.insert(0, tbl)
-        return tbl, tuple(tbls_list)
+            if t not in all_refs:
+                all_refs.append(t)
+        # Suggestion 2: `tables` holds ONLY write-target tables so S1-3 reconcile never enqueues
+        # read-only source tables (e.g. `meta_shadow_decisions` on `meta_shadow_cold_stats_v1`).
+        write_tables: tuple[str, ...] = (tbl,) if tbl is not None else ()
+        read_tables: tuple[str, ...] = tuple(t for t in all_refs if t != tbl)
+        return tbl, write_tables, read_tables
 
     try:
         tokens = _tokenize_sql(sql)
@@ -3125,29 +3174,111 @@ def translate_dml(
             d1_meta=d1_meta,
         )
         stmts = parser.parse()
+        write_tables = (parser.primary_table,) if parser.primary_table is not None else ()
+        read_tables = tuple(t for t in parser.referenced_tables if t != parser.primary_table)
         return TranslationResult(
             status="ok",
             statements=tuple(stmts),
             table=parser.primary_table,
-            tables=tuple(parser.referenced_tables),
+            tables=write_tables,
             reason=None,
             injected_identity=parser.injected_identity,
+            read_tables=read_tables,
         )
     except _UnsupportedSQL as exc:
-        tbl, tbls = _resolve_unsupported_tables(exc.table, exc.tables, exc.reason)
+        tbl, tbls, rtbls = _resolve_unsupported_tables(exc.table, exc.tables, exc.reason)
         return TranslationResult(
             status="unsupported",
             statements=(),
             table=tbl,
             tables=tbls,
             reason=exc.reason,
+            read_tables=rtbls,
         )
     except Exception:
-        tbl, tbls = _resolve_unsupported_tables(None, (), "internal_parse_error")
+        tbl, tbls, rtbls = _resolve_unsupported_tables(None, (), "internal_parse_error")
         return TranslationResult(
             status="unsupported",
             statements=(),
             table=tbl,
             tables=tbls,
             reason="internal_parse_error",
+            read_tables=rtbls,
         )
+
+
+def translate_flush_entries(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    schema: LearningSchemaCatalog | None = None,
+    target_schema: str = "learning",
+) -> list[TranslationResult]:
+    """Translate a sequence of recorded flush entries (F2 group-level entrypoint).
+
+    Walks `entries` in order (`{seq, group, sql, params, d1_meta: {changes, last_row_id}}`).
+    Within the same non-None `group`, automatically propagates the preceding statement's
+    `d1_meta['changes']` into the next statement's `d1_meta['prev_changes']` so SQLite
+    batch-local `changes()` (e.g. `learning_retention_releases_v1` receipt) translates
+    faithfully without requiring callers to assemble cross-statement state. Clears
+    `prev_changes` across group boundaries or when `group is None`.
+
+    Returns a 1-to-1 `list[TranslationResult]` aligned with `entries`.
+    """
+    catalog = schema if schema is not None else default_learning_schema()
+    results: list[TranslationResult] = []
+    prev_group: Any = None
+    prev_changes: int | None = None
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            prev_group = None
+            prev_changes = None
+            results.append(
+                TranslationResult(
+                    status="unsupported",
+                    statements=(),
+                    table=None,
+                    tables=(),
+                    reason="invalid_entry",
+                )
+            )
+            continue
+
+        group = entry.get("group")
+        if group == "":
+            group = None
+        sql = entry.get("sql", "")
+        params = entry.get("params")
+        if params is None:
+            params = ()
+        raw_meta = entry.get("d1_meta")
+        meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+
+        if group is not None and group == prev_group and prev_changes is not None:
+            if "prev_changes" not in meta or meta["prev_changes"] is None:
+                meta["prev_changes"] = prev_changes
+        else:
+            meta.pop("prev_changes", None)
+
+        res = translate_dml(
+            sql,
+            params,
+            d1_meta=meta,
+            schema=catalog,
+            target_schema=target_schema,
+        )
+        results.append(res)
+
+        if group is None:
+            prev_group = None
+            prev_changes = None
+        else:
+            cur_changes = meta.get("changes")
+            if isinstance(cur_changes, int) and not isinstance(cur_changes, bool) and cur_changes >= 0:
+                prev_group = group
+                prev_changes = cur_changes
+            else:
+                prev_group = group
+                prev_changes = None
+
+    return results

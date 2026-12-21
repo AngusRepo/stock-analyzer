@@ -1365,6 +1365,7 @@ def run_catchup(
     advisory_lock_key: int | None = CATCHUP_ADVISORY_LOCK_KEY,
     advisory_lock_acquire: Callable[[int], bool] | None = None,
     advisory_lock_release: Callable[[int], None] | None = None,
+    skip_advisory_lock: bool = False,
     read_holiday: Callable[[str], str | None] | None = None,
     is_reload_in_progress: Callable[[], bool] | None = None,
     read_reload_lease: Callable[[str], str | None] | None = None,
@@ -1381,10 +1382,15 @@ def run_catchup(
     normalized_keys = normalize_hmac_keys(hmac_keys)
     poison_origin_map: dict[str, str] = {}
 
-    # SPEC §13-5: If gap reload lease is explicitly active, yield cleanly without raising.
-    if (is_reload_in_progress is not None or read_reload_lease is not None) and _check_reload_lease(
-        is_reload_in_progress=is_reload_in_progress,
-        read_reload_lease=read_reload_lease,
+    # SPEC §13-5: If gap reload lease is explicitly active (and caller is NOT gap reload's internal
+    # tail pass with `skip_advisory_lock=True`), yield cleanly without raising.
+    if (
+        not skip_advisory_lock
+        and (is_reload_in_progress is not None or read_reload_lease is not None)
+        and _check_reload_lease(
+            is_reload_in_progress=is_reload_in_progress,
+            read_reload_lease=read_reload_lease,
+        )
     ):
         result.status = "skipped_reload_in_progress"
         result.error_class = "none"
@@ -1394,8 +1400,9 @@ def run_catchup(
         return result
 
     # Advisory lock guard to prevent overlapping catch-up / gap-reload invocations (CR r2 Sugg 2, SPEC §13-5).
+    # Internal tail passes called by gap reload while holding lock 5810014 pass `skip_advisory_lock=True`.
     lock_held = False
-    if advisory_lock_key is not None:
+    if not skip_advisory_lock and advisory_lock_key is not None:
         if advisory_lock_acquire is not None:
             if not advisory_lock_acquire(advisory_lock_key):
                 reload_active = _check_reload_lease(
@@ -2247,6 +2254,7 @@ def run(
     table_catalog: Mapping[str, TableCatchupMeta] | None = deps.pop("table_catalog", None)
     require_overrides = bool(deps.pop("require_overrides", True))
     mirror_schema = str(deps.pop("mirror_schema", DEFAULT_MIRROR_SCHEMA))
+    skip_advisory_lock = bool(deps.pop("skip_advisory_lock", body.get("skip_advisory_lock", False)))
 
     # Production fail-closed HMAC key loading (F3, F6).
     resolved_keys = normalize_hmac_keys(hmac_keys)
@@ -2320,6 +2328,7 @@ def run(
             table_catalog=table_catalog,
             mirror_schema=mirror_schema,
             max_batch=max_batch,
+            skip_advisory_lock=skip_advisory_lock,
             **deps,
         )
         return res.to_summary_dict()

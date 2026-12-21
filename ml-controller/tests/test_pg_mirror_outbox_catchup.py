@@ -1822,3 +1822,29 @@ def test_s13_5_gap_reload_lease_yields_skipped_reload_in_progress_without_raisin
     )
     assert r_lease_only["status"] == "skipped_reload_in_progress"
     assert r_lease_only["exit_code"] == 0
+
+    # 3) #751 gap reload internal tail pass passes skip_advisory_lock=True (via payload or kwarg)
+    #    while holding lock 5810014 -> runs cleanly without yielding or releasing caller's lock!
+    r_tail_payload = catchup.run(
+        {"skip_advisory_lock": True},
+        outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        advisory_lock_acquire=lambda _k: False,
+        advisory_lock_release=released.append,
+        is_reload_in_progress=lambda: True,
+    )
+    assert r_tail_payload["status"] == "ok"
+    assert released == []
+
+    r_tail_kwarg = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], table_catalog=_table_catalog(),
+        allow_no_pg_conn=True, now_utc=now,
+        advisory_lock_acquire=lambda _k: False,
+        advisory_lock_release=released.append,
+        is_reload_in_progress=lambda: True,
+        skip_advisory_lock=True,
+    )
+    assert r_tail_kwarg["status"] == "ok"
+    assert released == []

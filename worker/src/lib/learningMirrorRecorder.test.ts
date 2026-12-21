@@ -1214,15 +1214,24 @@ test('F3: atomic read-only detection guard throws atomic_population_read_only, e
       () => detection.db.prepare('INSERT INTO strategy_decision_log (id, note) VALUES (?, ?)'),
       /atomic_population_read_only/,
     )
-    // exec() also throws atomic_population_read_only AND records unmirrored_context
+    // SPEC §11-11 (probe E): ops-table write & disallowed methods use S1-0 atomic inventory ([] = 0 learning tables),
+    // NEVER Worker's 80-table list and NEVER bogus unknown table markers.
+    assert.throws(
+      () => detection.db.prepare("INSERT INTO scheduler_run_log (task) VALUES ('atomic')"),
+      /atomic_population_read_only/,
+    )
     assert.throws(
       () => (detection.db as any).exec('DELETE FROM predictions'),
+      /atomic_population_read_only/,
+    )
+    assert.throws(
+      () => (detection.db as any).batch([]),
       /atomic_population_read_only/,
     )
     await detection.flushPendingMarkers()
 
     assert.equal(fs.existsSync(decoySpool), false, 'atomic detection mode must NEVER create or write spool files')
-    assert.equal(ops.outboxRows.size, 2)
+    assert.equal(ops.outboxRows.size, 4)
     const rows = [...ops.outboxRows.values()]
     assert.equal(rows[0].source, 'node:atomic')
     assert.equal(rows[0].kind, 'table_dirty')
@@ -1230,8 +1239,16 @@ test('F3: atomic read-only detection guard throws atomic_population_read_only, e
     assert.equal(rows[0].payload_parts, 0)
     assert.equal(rows[0].payload_mac, null)
     assert.deepEqual(JSON.parse(rows[0].tables_json), ['strategy_decision_log'])
+
+    // Ops table violation -> tables_json is strictly [] (0 learning tables, NOT 80 Worker tables!)
     assert.equal(rows[1].error_class, 'unmirrored_context')
-    assert.equal(alerts.length, 2)
+    assert.deepEqual(JSON.parse(rows[1].tables_json), [])
+    // exec() / batch() -> tables_json is strictly [] (S1-0 NODE_ATOMIC_LEARNING_WRITE_TABLES)
+    assert.equal(rows[2].error_class, 'unmirrored_context')
+    assert.deepEqual(JSON.parse(rows[2].tables_json), [])
+    assert.equal(rows[3].error_class, 'unmirrored_context')
+    assert.deepEqual(JSON.parse(rows[3].tables_json), [])
+    assert.equal(alerts.length, 4)
   } finally {
     if (prevSpoolEnv === undefined) delete process.env.PG_MIRROR_SPOOL
     else process.env.PG_MIRROR_SPOOL = prevSpoolEnv
@@ -1467,4 +1484,92 @@ test('Worker invocation 15s mirror budget exhaustion falls back directly to outb
   assert.equal(metrics.budgetExceededFlushes, 1)
   assert.equal(ops.outboxRows.get('worker:b2')?.error_class, 'budget')
   assert.equal(ops.outboxRows.get('worker:b2')?.kind, 'payload')
+})
+
+// ── 13. R1 (§11-10) & S-b: missing HMAC key / controller URL -> unmirrored_context ─
+
+test('R1 (§11-10) & S-b: missing PG_MIRROR_HMAC_KEY or ML_CONTROLLER_URL writes unmirrored_context (never mac_mismatch)', async () => {
+  // Case 1 (R1 / §11-10): missing HMAC key -> table_dirty + error_class='unmirrored_context' (NEVER 'mac_mismatch')
+  const opsMissingKey = createFakeOpsD1()
+  const kv = createFakeKv()
+  const { logger: keyLogger, lines: keyLogs } = createCapturingLogger()
+  let fetchCalled = 0
+  const sinkMissingKey = createWorkerHttpMirrorSink({
+    env: {
+      KV: kv.kv,
+      OPS_DB: opsMissingKey.db,
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: '',
+    },
+    opsDb: opsMissingKey.db,
+    logger: keyLogger,
+    fetchImpl: (async () => {
+      fetchCalled += 1
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch,
+  })
+
+  const r1 = await sinkMissingKey.sendFlush(
+    {
+      flush_id: 'worker:nokey-1',
+      source: 'worker',
+      entries: [{ seq: 1, group: 1, sql: 'INSERT INTO predictions (id) VALUES (1)', params: [], d1_meta: { changes: 1, last_row_id: 1 } }],
+    },
+    { tables: ['predictions'], useBudgetMarker: false },
+  )
+  const r2 = await sinkMissingKey.sendFlush(
+    {
+      flush_id: 'worker:nokey-2',
+      source: 'worker',
+      entries: [{ seq: 2, group: 2, sql: 'INSERT INTO persona_opinions (id) VALUES (2)', params: [], d1_meta: { changes: 1, last_row_id: 2 } }],
+    },
+    { tables: ['persona_opinions'], useBudgetMarker: false },
+  )
+  assert.equal(fetchCalled, 0)
+  assert.equal(r1.ok, false)
+  assert.equal(r1.errorClass, 'unmirrored_context')
+  assert.notEqual(r1.errorClass, 'mac_mismatch')
+  assert.equal(r2.errorClass, 'unmirrored_context')
+  assert.notEqual(r2.errorClass, 'mac_mismatch')
+
+  const row1 = opsMissingKey.outboxRows.get('worker:nokey-1')!
+  const row2 = opsMissingKey.outboxRows.get('worker:nokey-2')!
+  assert.equal(row1.kind, 'table_dirty')
+  assert.equal(row1.error_class, 'unmirrored_context')
+  assert.notEqual(row1.error_class, 'mac_mismatch')
+  assert.equal(row2.error_class, 'unmirrored_context')
+  assert.ok(keyLogs.some((l) => l.includes('reason=hmac_key_missing')))
+
+  // Case 2 (S-b): missing ML_CONTROLLER_URL -> signed payload outbox + error_class='unmirrored_context'
+  const opsMissingUrl = createFakeOpsD1()
+  const { logger: urlLogger, lines: urlLogs } = createCapturingLogger()
+  const sinkMissingUrl = createWorkerHttpMirrorSink({
+    env: {
+      KV: kv.kv,
+      OPS_DB: opsMissingUrl.db,
+      ML_CONTROLLER_URL: '',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-missing-url-32bytes-valid',
+    },
+    opsDb: opsMissingUrl.db,
+    logger: urlLogger,
+    fetchImpl: (async () => {
+      fetchCalled += 1
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch,
+  })
+  const rUrl = await sinkMissingUrl.sendFlush(
+    {
+      flush_id: 'worker:nourl-1',
+      source: 'worker',
+      entries: [{ seq: 1, group: 1, sql: 'INSERT INTO predictions (id) VALUES (3)', params: [], d1_meta: { changes: 1, last_row_id: 3 } }],
+    },
+    { tables: ['predictions'], useBudgetMarker: false },
+  )
+  assert.equal(fetchCalled, 0)
+  assert.equal(rUrl.ok, false)
+  assert.equal(rUrl.errorClass, 'unmirrored_context')
+  const urlRow = opsMissingUrl.outboxRows.get('worker:nourl-1')!
+  assert.equal(urlRow.kind, 'payload')
+  assert.equal(urlRow.error_class, 'unmirrored_context')
+  assert.ok(urlLogs.some((l) => l.includes('reason=controller_url_missing')))
 })

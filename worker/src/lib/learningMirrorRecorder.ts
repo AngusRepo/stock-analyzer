@@ -15,6 +15,7 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import {
+  NODE_ATOMIC_LEARNING_WRITE_TABLES,
   resolveLearningMirrorRouting,
   WORKER_LEARNING_WRITE_TABLES,
   type LearningMirrorEnv,
@@ -390,6 +391,7 @@ export function extractLearningTableHints(
 function resolveEffectiveMarkerTables(
   candidateTables: readonly string[],
   fallbackContextTables: readonly string[],
+  allowEmpty = false,
 ): string[] {
   const allowSet =
     fallbackContextTables.length > 0 ? new Set(sanitizePgMirrorTableNames(fallbackContextTables)) : null
@@ -399,7 +401,8 @@ function resolveEffectiveMarkerTables(
     if (matched.length > 0) return matched
     return [...allowSet].sort()
   }
-  return cleanCandidates.length > 0 ? cleanCandidates : ['__unknown_learning__']
+  if (cleanCandidates.length > 0) return cleanCandidates
+  return allowEmpty ? [] : ['__unknown_learning__']
 }
 
 // ── Parameter normalization (SPEC §3.3, S1-3 apply.py) ───────────────────────
@@ -579,6 +582,8 @@ export interface OpsOutboxWriterOptions {
   kv?: KVNamespace | null
   hmacKey?: string | null
   fallbackContextTables?: readonly string[]
+  /** Allow an empty `tables_json = '[]'` when a context's S1-0 inventory has 0 learning tables (SPEC §11-11). */
+  allowEmptyTables?: boolean
   maxPartBytes?: number
   maxInvocationPayloadBytes?: number
   globalPendingCapBytes?: number
@@ -595,12 +600,13 @@ async function writeKvLostFallbackMarker(
   kv: KVNamespace | null | undefined,
   tables: readonly string[],
   context: { flushId: string; source: string; errorClass: CanonicalOutboxErrorClass },
-  options: { now?: () => number; logger?: LearningMirrorLogger; metrics?: LearningMirrorMetrics },
+  options: { now?: () => number; logger?: LearningMirrorLogger; metrics?: LearningMirrorMetrics; allowEmptyTables?: boolean },
 ): Promise<boolean> {
   const logger = options.logger ?? console
   const nowMs = (options.now ?? Date.now)()
   const cleanTables = sanitizePgMirrorTableNames(tables)
-  const effectiveTables = cleanTables.length > 0 ? cleanTables : ['__unknown_learning__']
+  const effectiveTables =
+    cleanTables.length > 0 ? cleanTables : options.allowEmptyTables ? [] : ['__unknown_learning__']
 
   if (!kv || typeof kv.put !== 'function') {
     if (options.metrics) options.metrics.kvLostMarkerFailures += 1
@@ -676,6 +682,7 @@ export async function writeOpsOutboxRecord(
   const effectiveTables = resolveEffectiveMarkerTables(
     input.tables,
     options.fallbackContextTables ?? [],
+    options.allowEmptyTables === true,
   )
   let effectiveKind: WriteOutboxInput['kind'] = input.kind
   let parts: string[] = []
@@ -726,7 +733,7 @@ export async function writeOpsOutboxRecord(
       options.kv,
       effectiveTables,
       { flushId: input.flushId, source: input.source, errorClass: input.errorClass },
-      { now: options.now, logger, metrics: options.metrics },
+      { now: options.now, logger, metrics: options.metrics, allowEmptyTables: options.allowEmptyTables },
     )
     return { persistedToOutbox: false, persistedToKv: kvOk, effectiveKind }
   }
@@ -784,7 +791,7 @@ export async function writeOpsOutboxRecord(
       options.kv,
       effectiveTables,
       { flushId: input.flushId, source: input.source, errorClass: input.errorClass },
-      { now: options.now, logger, metrics: options.metrics },
+      { now: options.now, logger, metrics: options.metrics, allowEmptyTables: options.allowEmptyTables },
     )
     return { persistedToOutbox: false, persistedToKv: kvOk, effectiveKind }
   }
@@ -1122,13 +1129,15 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         return res
       }
 
-      // 4. Config / request size pre-checks (canonical SPEC §3.6 error_class values only).
+      // 4. Config / request size pre-checks (canonical SPEC §3.6 & §11-10 error_class values only).
+      // Missing configuration (controller URL or HMAC key) maps to `unmirrored_context`;
+      // `mac_mismatch` is strictly reserved for HMAC verification failure (SPEC §11-10).
       if (!controllerUrl) {
-        invocationDegradedErrorClass = 'connect'
+        invocationDegradedErrorClass = 'unmirrored_context'
         const res = await persistFallbackOutbox(
           payload,
           effectiveTables,
-          'connect',
+          'unmirrored_context',
           'payload',
           'controller_url_missing',
         )
@@ -1136,11 +1145,11 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         return res
       }
       if (!hmacKey) {
-        invocationDegradedErrorClass = 'mac_mismatch'
+        invocationDegradedErrorClass = 'unmirrored_context'
         const res = await persistFallbackOutbox(
           payload,
           effectiveTables,
-          'mac_mismatch',
+          'unmirrored_context',
           'table_dirty',
           'hmac_key_missing',
         )
@@ -1907,7 +1916,8 @@ export function createAtomicReadOnlyDetectionD1(
     opsDb,
     kv: options.kv ?? null,
     hmacKey: null, // Atomic node never holds HMAC key and never writes payloads.
-    fallbackContextTables: WORKER_LEARNING_WRITE_TABLES,
+    fallbackContextTables: NODE_ATOMIC_LEARNING_WRITE_TABLES, // SPEC §11-11: S1-0 inventory (atomic = 0 tables)
+    allowEmptyTables: true,
     now,
     logger,
     metrics,
@@ -1915,8 +1925,12 @@ export function createAtomicReadOnlyDetectionD1(
 
   const recordViolation = (reason: string, sql?: string): void => {
     metrics.unmirroredContextCount += 1
+    // SPEC §11-11: if SQL explicitly targets a known learning table, record that table;
+    // otherwise use S1-0 atomic inventory (`NODE_ATOMIC_LEARNING_WRITE_TABLES` = []) so
+    // non-learning/ops violations never trigger spurious 80-table learning reconciles.
     const extracted = sql ? extractLearningTableHints(sql, WORKER_LEARNING_WRITE_TABLES) : []
-    const effectiveTables = resolveEffectiveMarkerTables(extracted, WORKER_LEARNING_WRITE_TABLES)
+    const effectiveTables =
+      extracted.length > 0 ? extracted : [...NODE_ATOMIC_LEARNING_WRITE_TABLES]
     const flushId = generateFlushId(`atomic:${reason}`)
     const alertLine =
       `[pg_mirror] atomic_read_only_violation flush_id=${flushId} source=${source} ` +

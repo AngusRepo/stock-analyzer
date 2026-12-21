@@ -63,10 +63,24 @@ BEGIN
   REVOKE ALL ON SCHEMA sv_mirror FROM sv_controller;
   GRANT USAGE ON SCHEMA learning, sv_mirror TO sv_controller;
 
-  -- 4. learning: strictly DML (SELECT, INSERT, UPDATE, DELETE) — NO TRUNCATE/TRIGGER/REFERENCES
+  -- 3b. sv_compat (S0-2 SQLite compatibility functions referenced by learning DEFAULT/CHECK/DML):
+  --     Strictly USAGE + EXECUTE only (no CREATE, no table privileges).
+  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'sv_compat') THEN
+    REVOKE CREATE ON SCHEMA sv_compat FROM PUBLIC;
+    REVOKE ALL ON SCHEMA sv_compat FROM sv_controller;
+    GRANT USAGE ON SCHEMA sv_compat TO sv_controller;
+    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO sv_controller;
+  END IF;
+
+  -- 4. learning: strictly DML (SELECT, INSERT, UPDATE, DELETE) + sequence USAGE/SELECT
+  --    for IDENTITY / legacy_rowid sequences — NO TRUNCATE/TRIGGER/REFERENCES/DDL
   REVOKE ALL ON ALL TABLES IN SCHEMA learning FROM PUBLIC;
   REVOKE ALL ON ALL TABLES IN SCHEMA learning FROM sv_controller;
   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA learning TO sv_controller;
+
+  REVOKE ALL ON ALL SEQUENCES IN SCHEMA learning FROM PUBLIC;
+  REVOKE ALL ON ALL SEQUENCES IN SCHEMA learning FROM sv_controller;
+  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA learning TO sv_controller;
 
   -- 5. sv_mirror: DML on tables + USAGE/SELECT on identity sequences
   REVOKE ALL ON ALL TABLES IN SCHEMA sv_mirror FROM PUBLIC;
@@ -88,6 +102,18 @@ BEGIN
   );
   EXECUTE format(
     'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA learning GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sv_controller',
+    v_owner
+  );
+  EXECUTE format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA learning REVOKE ALL ON SEQUENCES FROM PUBLIC',
+    v_owner
+  );
+  EXECUTE format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA learning REVOKE ALL ON SEQUENCES FROM sv_controller',
+    v_owner
+  );
+  EXECUTE format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA learning GRANT USAGE, SELECT ON SEQUENCES TO sv_controller',
     v_owner
   );
 

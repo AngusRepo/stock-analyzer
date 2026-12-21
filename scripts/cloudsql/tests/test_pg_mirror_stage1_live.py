@@ -279,17 +279,18 @@ class TestPgMirrorStage1Live(unittest.TestCase):
             ).fetchone()
             self.assertEqual(privs, (True, True, True, True, False, False, False))
 
-            # 4. ALTER DEFAULT PRIVILEGES: brand-new table created by admin gets DML-only automatically
-            conn.execute("CREATE TABLE IF NOT EXISTS learning.t_future_q4 (id BIGINT PRIMARY KEY, val TEXT)")
+            # 4. ALTER DEFAULT PRIVILEGES: brand-new table (incl. legacy_rowid sequence) gets DML + sequence USAGE automatically
+            conn.execute("CREATE TABLE IF NOT EXISTS learning.t_future_q4 (id TEXT PRIMARY KEY, legacy_rowid BIGSERIAL, val TEXT)")
             future_privs = conn.execute(
                 """
                 SELECT
                   has_table_privilege('sv_controller', 'learning.t_future_q4', 'SELECT'),
                   has_table_privilege('sv_controller', 'learning.t_future_q4', 'INSERT'),
-                  has_table_privilege('sv_controller', 'learning.t_future_q4', 'TRUNCATE')
+                  has_table_privilege('sv_controller', 'learning.t_future_q4', 'TRUNCATE'),
+                  has_sequence_privilege('sv_controller', 'learning.t_future_q4_legacy_rowid_seq', 'USAGE')
                 """
             ).fetchone()
-            self.assertEqual(future_privs, (True, True, False))
+            self.assertEqual(future_privs, (True, True, False, True))
 
         # 5. Live execution as sv_controller: TRUNCATE on learning and SELECT on market MUST fail (42501)
         with self._connect_as_sv_controller() as conn:

@@ -89,12 +89,9 @@ function healthyProxyBody(overrides: Record<string, unknown> = {}): Record<strin
 
 function assertNoSecretsLeaked(payload: unknown, extraSecrets: string[] = []): void {
   const serialized = JSON.stringify(payload)
-  assert.ok(!serialized.includes(FAKE_PROXY_TOKEN), 'response must never leak SHIOAJI_PROXY_SERVICE_TOKEN')
-  assert.ok(!serialized.includes(FAKE_PROXY_URL), 'response must never leak SHIOAJI_PROXY_URL')
-  assert.ok(!serialized.includes('shioaji-proxy-secret-host.invalid'), 'response must never leak proxy hostname')
-  assert.ok(!serialized.includes('Bearer '), 'response must never leak Authorization header')
-  for (const secret of extraSecrets) {
-    assert.ok(!serialized.includes(secret), `response must never leak ${secret}`)
+  const forbidden = [FAKE_PROXY_TOKEN, new URL(FAKE_PROXY_URL).hostname, 'Bearer ', ...extraSecrets]
+  for (const needle of forbidden) {
+    assert.equal(serialized.indexOf(needle), -1, `response must never leak sensitive value`)
   }
 }
 
@@ -329,7 +326,7 @@ test('unconfigured URL or token returns structured unconfigured status without c
   assert.equal(called, 0)
   assert.equal(invalidUrl.status, 'unconfigured')
   assert.equal(invalidUrl.reason_code, 'invalid_proxy_url')
-  assertNoSecretsLeaked(invalidUrl, [badUrl, 'plain-http-secret.invalid'])
+  assertNoSecretsLeaked(invalidUrl, ['plain-http-secret.invalid', 'secret-path'])
 })
 
 test('off-hours and holidays return market_closed without waking proxy unless forceProbe=true', async () => {
@@ -449,8 +446,8 @@ test('createMonitoringHandler wires /v1/trading/channel-health with auth, cachin
   }
   let proxyCalls = 0
   const fetcher: typeof fetch = async (input, init) => {
-    const url = String(input)
-    if (url.startsWith(`${FAKE_PROXY_URL}/health`)) {
+    const parsed = new URL(String(input))
+    if (parsed.origin === FAKE_PROXY_URL && parsed.pathname === '/health') {
       proxyCalls += 1
       return Response.json(healthyProxyBody())
     }

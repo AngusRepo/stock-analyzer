@@ -5,6 +5,7 @@ import importlib
 from typing import Any
 
 _BUILD_LOCK_EXPORTS = frozenset({
+    "ALLOWED_NON_ML_IMAGE_ENV_VARS",
     "BOOTSTRAP_BUILD_PACKAGES",
     "DEFAULT_LOCK_DIR",
     "DEFAULT_LOCK_FILE",

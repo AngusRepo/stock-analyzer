@@ -209,6 +209,56 @@ def test_mutated_modal_app_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(build_lock.LockError, match="modal_image_id_mismatch"):
         build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_img)
 
+    # (f) #779 N1: Extra .env() chained on `image = (dependency_image ...)` -> LockError
+    image_tail = '    .add_local_dir(str(_LOCAL_APP_DIR), remote_path="/root/app")  # must be last\n)'
+    assert image_tail in base_src
+    mod_image_chain_env = tmp_path / "modal_app_image_chain_env.py"
+    mod_image_chain_env.write_text(
+        base_src.replace(
+            image_tail,
+            '    .add_local_dir(str(_LOCAL_APP_DIR), remote_path="/root/app")  # must be last\n'
+            '    .env({"OMP_NUM_THREADS": "1"})\n'
+            ')',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.extract_modal_app_env(mod_image_chain_env.read_text(encoding="utf-8"))
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_image_chain_env)
+
+    # (g) #779 N1: Smuggling extra key or mutating whitelisted `tabpack_image` .env() -> LockError
+    tabpack_env_line = "    .env({'STOCKVISION_TABPACK_ROOT': '/opt/tabpack'})"
+    assert tabpack_env_line in base_src
+    mod_tabpack_extra = tmp_path / "modal_app_tabpack_extra.py"
+    mod_tabpack_extra.write_text(
+        base_src.replace(
+            tabpack_env_line,
+            "    .env({'STOCKVISION_TABPACK_ROOT': '/opt/tabpack', 'OMP_NUM_THREADS': '1'})",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(build_lock.LockError, match="modal_app_whitelisted_env_mismatch"):
+        build_lock.extract_modal_app_env(mod_tabpack_extra.read_text(encoding="utf-8"))
+    with pytest.raises(build_lock.LockError, match="modal_app_whitelisted_env_mismatch"):
+        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_tabpack_extra)
+
+    mod_tabpack_dup = tmp_path / "modal_app_tabpack_dup.py"
+    mod_tabpack_dup.write_text(
+        base_src.replace(
+            tabpack_env_line,
+            tabpack_env_line + "\n    .env({'OMP_NUM_THREADS': '1'})",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(build_lock.LockError, match="modal_app_duplicate_whitelisted_env_call|modal_app_whitelisted_env_mismatch"):
+        build_lock.extract_modal_app_env(mod_tabpack_dup.read_text(encoding="utf-8"))
+    with pytest.raises(build_lock.LockError, match="modal_app_duplicate_whitelisted_env_call|modal_app_whitelisted_env_mismatch"):
+        build_lock.verify_lock_receipt_against_modal_app(LOCK_DIR, mod_tabpack_dup)
+
 
 def test_probe_rejects_mutated_modal_app_env(tmp_path: Path) -> None:
     """Test 4: `probe.run_probe_and_validate(..., modal_app_path=mutated)` returns ok=False with modal_env_vars_mismatch."""
@@ -228,6 +278,11 @@ def test_probe_rejects_mutated_modal_app_env(tmp_path: Path) -> None:
     )
     assert ok_res.ok is True
 
+    image_tail = '    .add_local_dir(str(_LOCAL_APP_DIR), remote_path="/root/app")  # must be last\n)'
+    tabpack_env_line = "    .env({'STOCKVISION_TABPACK_ROOT': '/opt/tabpack'})"
+    assert image_tail in base_src
+    assert tabpack_env_line in base_src
+
     mutations = {
         "modified_value": base_src.replace(
             '"TORCH_FLOAT32_MATMUL_PRECISION": "high"',
@@ -238,6 +293,18 @@ def test_probe_rejects_mutated_modal_app_env(tmp_path: Path) -> None:
         "extra_key": base_src.replace(
             '        "PYTHONHASHSEED": "42",\n',
             '        "PYTHONHASHSEED": "42",\n        "EXTRA_KEY": "1",\n',
+            1,
+        ),
+        "image_chain_extra_env": base_src.replace(
+            image_tail,
+            '    .add_local_dir(str(_LOCAL_APP_DIR), remote_path="/root/app")  # must be last\n'
+            '    .env({"OMP_NUM_THREADS": "1"})\n'
+            ')',
+            1,
+        ),
+        "tabpack_extra_key": base_src.replace(
+            tabpack_env_line,
+            "    .env({'STOCKVISION_TABPACK_ROOT': '/opt/tabpack', 'OMP_NUM_THREADS': '1'})",
             1,
         ),
     }
@@ -259,3 +326,30 @@ def test_probe_rejects_mutated_modal_app_env(tmp_path: Path) -> None:
             assert any("modal_env_vars_mismatch" in e for e in res.errors), (
                 f"{name}: expected modal_env_vars_mismatch in {res.errors}"
             )
+
+
+def test_probe_rejects_mismatched_lock_receipt_env_against_live_modal_app(tmp_path: Path) -> None:
+    """Test 5 (#728 r2 N2): mutated `lock_receipt.json` `required_env_vars` fails closed in probe path."""
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    good_probe = _make_minimal_probe_payload(lock_pkgs)
+    base_receipt = json.loads(LOCK_RECEIPT_FILE.read_text(encoding="utf-8"))
+
+    bad_receipt = dict(base_receipt)
+    bad_receipt["required_env_vars"] = {
+        **build_lock.REQUIRED_MODAL_ENV_VARS,
+        "OMP_NUM_THREADS": "1",
+    }
+    bad_receipt_path = tmp_path / "lock_receipt_bad_env.json"
+    bad_receipt_path.write_text(json.dumps(bad_receipt), encoding="utf-8")
+
+    res = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=good_probe,
+        lock_receipt_path=bad_receipt_path,
+        lock_sha256_path=LOCK_SHA_FILE,
+        modal_app_path=MODAL_APP_PATH,
+        require_gpu=True,
+        require_env_vars=True,
+    )
+    assert res.ok is False
+    assert any("modal_env_vars_mismatch" in e and "lock_receipt=" in e for e in res.errors)

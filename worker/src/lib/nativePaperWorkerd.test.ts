@@ -8,6 +8,7 @@ test('native execution scope also works in real local workerd with the deployed 
     import { runNativePaperExecutionFrame } from './src/lib/nativePaperExecutionFrame'
     import { paperAccountId } from './src/lib/paperExecutionScope'
     export default { async fetch(request, env) {
+      await env.PRIVATE_DB.exec('CREATE TABLE paper_accounts(id INTEGER PRIMARY KEY); INSERT INTO paper_accounts VALUES(2),(3); CREATE TABLE paper_orders(id INTEGER,account_id INTEGER,symbol TEXT,side TEXT,shares REAL,price REAL,commission REAL,tax REAL,note TEXT,created_at TEXT);')
       const output = await Promise.all([2,3].map(accountId => {
         const environment = { DB: env.PRIVATE_DB, KV: {} }
         return runNativePaperExecutionFrame({ environment, accountId,
@@ -24,8 +25,6 @@ test('native execution scope also works in real local workerd with the deployed 
     compatibilityDate: '2024-07-01', compatibilityFlags: ['nodejs_compat'],
     d1Databases: ['PRIVATE_DB'], d1Persist: false })
   try {
-    const db = await mf.getD1Database('PRIVATE_DB')
-    await db.exec('CREATE TABLE paper_accounts(id INTEGER PRIMARY KEY); INSERT INTO paper_accounts VALUES(2),(3); CREATE TABLE paper_orders(id INTEGER,account_id INTEGER,symbol TEXT,side TEXT,shares REAL,price REAL,commission REAL,tax REAL,note TEXT,created_at TEXT);')
     const response = await mf.dispatchFetch('http://localhost/native-scope')
     assert.equal(response.status, 200, await response.clone().text())
     assert.deepEqual(await response.json(), { accounts: [2, 3], credits: [0, 0], after: 1 })

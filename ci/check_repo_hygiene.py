@@ -122,6 +122,30 @@ PROHIBITION_BEFORE_WRANGLER_RE = re.compile(
 # Audits path extractor for contract/test whitelist derivation.
 AUDIT_PATH_REF_RE = re.compile(r"""["'`](audits/[A-Za-z0-9._/\-]+)["'`]""")
 
+# Miniflare synchronous proxy guard (board#67): forbid Node-side proxy binding access
+# (SynchronousFetcher -> Atomics.wait -> assert(message?.id === id) under CI contention).
+# Note: `createLocalBindings` (node:sqlite) intentionally keeps drop-in `.getD1Database(`
+# method names without importing Miniflare; we flag Miniflare/workerd proxy usages and
+# `getPlatformProxy(` without breaking the 32 node:sqlite unit test files.
+ALLOWED_MINIFLARE_PROXY_FILES: set[str] = set()
+MINIFLARE_PROXY_METHOD_RE = re.compile(r"\.(getD1Database|getKVNamespace|getR2Bucket)\s*\(")
+MINIFLARE_PLATFORM_PROXY_RE = re.compile(r"\bgetPlatformProxy\s*\(")
+MINIFLARE_MF_FIELD_PROXY_RE = re.compile(r"\.mf\.(getD1Database|getKVNamespace|getR2Bucket)\s*\(")
+MINIFLARE_IMPORT_OR_CTOR_RE = re.compile(
+    r"""(?:from\s+['"]miniflare['"]|\b(?:import|require)\s*\(\s*['"]miniflare['"]\s*\)|\bnew\s+Miniflare\s*\()"""
+)
+WORKERD_HELPER_CALL_RE = re.compile(r"\b(?:createWorkerdBindings|startFixture)\s*\(")
+LOCAL_BINDINGS_REF_RE = re.compile(r"\bcreateLocalBindings\b")
+WORKERD_DESTRUCTURED_MF_RE = re.compile(
+    r"\b(?:const|let|var)\s*\{[^}]*\bmf(?:\s*:\s*([A-Za-z_$][\w$]*))?[^}]*\}\s*=\s*(?:await\s+)?(?:createWorkerdBindings|startFixture)\s*\("
+)
+WORKERD_ASSIGNED_VAR_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:createWorkerdBindings|startFixture)\s*\("
+)
+TS_TOKEN_RE = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`"""
+)
+
 WALK_SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -483,6 +507,72 @@ def check_modal_adhoc_scripts(
     return findings
 
 
+def _strip_ts_comments(text: str) -> str:
+    """Replace // and /* */ comments with spaces while keeping string/template literals intact."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith(("//", "/*")):
+            return " "
+        return tok
+
+    return TS_TOKEN_RE.sub(_repl, text)
+
+
+def _is_miniflare_proxy_target(rel: str) -> bool:
+    if rel.startswith("worker/src/") and (rel.endswith(".test.ts") or rel.endswith(".testSupport.ts")):
+        return True
+    if rel.startswith("tools/") and rel.endswith(".test.ts"):
+        return True
+    return False
+
+
+def check_miniflare_sync_proxy(root: Path, scoped_files: list[str]) -> list[str]:
+    """Forbid Node-side Miniflare synchronous proxy calls in worker/tools tests (board#67)."""
+    findings: list[str] = []
+    guidance = (
+        "use createLocalBindings (node:sqlite, no real D1 meta) "
+        "or createWorkerdBindings (dispatchFetch, real D1 meta/EXPLAIN)"
+    )
+
+    for rel in scoped_files:
+        if not _is_miniflare_proxy_target(rel) or rel in ALLOWED_MINIFLARE_PROXY_FILES:
+            continue
+        code = _strip_ts_comments(_read_text(root / rel))
+        hit_tokens: list[str] = []
+
+        if MINIFLARE_PLATFORM_PROXY_RE.search(code):
+            hit_tokens.append("getPlatformProxy(")
+
+        for m in MINIFLARE_MF_FIELD_PROXY_RE.finditer(code):
+            hit_tokens.append(f".{m.group(1)}(")
+
+        if MINIFLARE_IMPORT_OR_CTOR_RE.search(code):
+            for m in MINIFLARE_PROXY_METHOD_RE.finditer(code):
+                hit_tokens.append(f".{m.group(1)}(")
+
+        if WORKERD_HELPER_CALL_RE.search(code):
+            if not LOCAL_BINDINGS_REF_RE.search(code):
+                for m in MINIFLARE_PROXY_METHOD_RE.finditer(code):
+                    hit_tokens.append(f".{m.group(1)}(")
+            else:
+                workerd_vars: set[str] = set()
+                for m in WORKERD_DESTRUCTURED_MF_RE.finditer(code):
+                    workerd_vars.add(m.group(1) or "mf")
+                for m in WORKERD_ASSIGNED_VAR_RE.finditer(code):
+                    workerd_vars.add(m.group(1))
+                for var in sorted(workerd_vars):
+                    pat = re.compile(
+                        rf"\b{re.escape(var)}(?:\.mf)?\.(getD1Database|getKVNamespace|getR2Bucket)\s*\("
+                    )
+                    for m in pat.finditer(code):
+                        hit_tokens.append(f".{m.group(1)}(")
+
+        for tok in sorted(set(hit_tokens)):
+            findings.append(f"miniflare-sync-proxy: {rel} calls {tok}; {guidance}")
+
+    return findings
+
+
 def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list[str], int]:
     all_files = list_repo_files(root)
     diff_mode = base_ref is not None
@@ -495,6 +585,7 @@ def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list
     findings.extend(check_d1_migration_contract(root, all_files, scoped_files))
     findings.extend(check_kv_and_deploy_guards(root, scoped_files))
     findings.extend(check_modal_adhoc_scripts(root, scoped_files, diff_mode=diff_mode))
+    findings.extend(check_miniflare_sync_proxy(root, scoped_files))
     return sorted(set(findings)), len(scoped_files)
 
 

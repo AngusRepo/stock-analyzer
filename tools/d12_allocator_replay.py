@@ -40,6 +40,8 @@ EXIT_OK = 0
 EXIT_FAIL_CLOSED = 2
 EXIT_ABORTED = 3
 FROM_POLICY_LOOKBACK_DAYS = 10
+MAX_REPRODUCTION_ERROR = 1e-9
+ARM_ABSENT_IN_NEW_SET = 'arm_absent_in_new_set'
 
 SIGNAL_DATES_SQL = (
     'SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
@@ -465,8 +467,9 @@ def _na_day(
     phase: str | None = None,
     row: dict[str, Any] | None = None,
     stored: dict[str, Any] | None = None,
+    from_reproduction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         'signal_date': signal_date,
         'entry_date': entry_date,
         'phase': phase,
@@ -475,6 +478,9 @@ def _na_day(
         'stored_arm_id': (stored.get('opb') or {}).get('arm_id') if isinstance(stored, dict) else None,
         'not_applicable': _format_na(reason),
     }
+    if from_reproduction is not None:
+        out['from_reproduction'] = from_reproduction
+    return out
 
 
 def _arm_ids_of(policy: dict[str, Any]) -> set[str]:
@@ -630,7 +636,27 @@ def replay_pair_for_date(
         reason = to_report.get('reason') or to_report.get('status') or 'not_replayed'
         return _na_day(signal_date, reason, entry_date=entry_date, phase=phase, row=row, stored=stored)
     if to_state['forced_arm_absent']:
-        return _na_day(signal_date, 'forced_arm_absent:to', entry_date=entry_date, phase=phase, row=row, stored=stored)
+        stored_weights = dict((stored or {}).get('weights') or {})
+        stored_pid = (stored or {}).get('policy_identity')
+        from_repro_err: float | None = None
+        if stored_pid == from_policy_identity:
+            from_w = from_state['weights'] if from_state['status'] == 'plan' else {}
+            from_repro_err = _weights_linf(from_w, stored_weights)
+        from_repro_diag = {
+            'status': from_state['status'],
+            'error': from_state['error'],
+            'seconds': from_state['seconds'],
+            'reproduction_error': from_repro_err,
+        }
+        return _na_day(
+            signal_date,
+            ARM_ABSENT_IN_NEW_SET,
+            entry_date=entry_date,
+            phase=phase,
+            row=row,
+            stored=stored,
+            from_reproduction=from_repro_diag,
+        )
 
     stored_weights = dict((stored or {}).get('weights') or {})
     stored_pid = (stored or {}).get('policy_identity')
@@ -741,6 +767,29 @@ def _select_dates(
     return sorted(selected_desc), older_desc
 
 
+def _collect_from_reproduction(
+    days_out: list[dict[str, Any]],
+    from_policy_identity: str,
+) -> tuple[list[float], list[float], list[tuple[str, Any, float]]]:
+    """Return (compared_repro_errs, na_diag_repro_errs, na_repro_failures)."""
+    compared_errs: list[float] = []
+    na_diag_errs: list[float] = []
+    na_failures: list[tuple[str, Any, float]] = []
+    for row in days_out:
+        if row.get('not_applicable') is None:
+            if row.get('stored_policy_identity') == from_policy_identity:
+                from_w = row['from']['weights'] if row['from']['status'] == 'plan' else {}
+                compared_errs.append(_weights_linf(from_w, row.get('stored_weights') or {}))
+            continue
+        diag = row.get('from_reproduction')
+        if isinstance(diag, dict) and diag.get('reproduction_error') is not None:
+            err = float(diag['reproduction_error'])
+            na_diag_errs.append(err)
+            if diag.get('status') != 'plan' or err > MAX_REPRODUCTION_ERROR:
+                na_failures.append((str(row.get('signal_date')), diag.get('status'), err))
+    return compared_errs, na_diag_errs, na_failures
+
+
 def _build_summary(
     days_out: list[dict[str, Any]],
     *,
@@ -751,7 +800,6 @@ def _build_summary(
     na_counts: dict[str, int] = {}
     compared = 0
     from_plan = from_refused = to_plan = to_refused = 0
-    from_repro_errs: list[float] = []
     to_repro_errs: list[float] = []
 
     for row in days_out:
@@ -768,11 +816,11 @@ def _build_summary(
             to_plan += 1
         else:
             to_refused += 1
-        if row.get('stored_policy_identity') == from_policy_identity:
-            from_w = row['from']['weights'] if row['from']['status'] == 'plan' else {}
-            from_repro_errs.append(_weights_linf(from_w, row.get('stored_weights') or {}))
         if row.get('to_reproduction_error') is not None:
             to_repro_errs.append(float(row['to_reproduction_error']))
+
+    compared_errs, na_diag_errs, _ = _collect_from_reproduction(days_out, from_policy_identity)
+    from_repro_errs = compared_errs + na_diag_errs
 
     return {
         'days': len(days_out),
@@ -780,6 +828,8 @@ def _build_summary(
         'not_applicable': na_counts,
         'from': {'plan': from_plan, 'refused': from_refused},
         'to': {'plan': to_plan, 'refused': to_refused},
+        'from_reproduction_days': len(from_repro_errs),
+        'from_reproduction_na_days': len(na_diag_errs),
         'max_from_reproduction_error': max(from_repro_errs) if from_repro_errs else None,
         'max_to_reproduction_error': max(to_repro_errs) if to_repro_errs else None,
         'seconds': run_meta['seconds'],
@@ -967,17 +1017,23 @@ def main(
                 )
             )
 
+        compared_repro, na_diag_repro, na_repro_failures = _collect_from_reproduction(
+            days_out, from_id['allocator_identity']
+        )
         if aborted is None:
-            has_repro = any(
-                d.get('not_applicable') is None and d.get('stored_policy_identity') == from_id['allocator_identity']
-                for d in days_out
-            )
-            if not has_repro:
+            if na_repro_failures:
+                details = ', '.join(f'{d}(status={st},err={err:.3e})' for d, st, err in na_repro_failures)
+                raise FailClosedError(
+                    'from_reproduction_exceeded',
+                    f'from-arm reproduction failed on arm_absent_in_new_set day(s): {details}',
+                )
+            if not compared_repro and not na_diag_repro:
                 raise FailClosedError(
                     'no_reproduction_day',
-                    'no compared day with stored_policy_identity == from.allocator_identity',
+                    'no compared or arm_absent_in_new_set day with stored_policy_identity == from.allocator_identity',
                 )
 
+        all_repro = compared_repro + na_diag_repro
         code_sha, tool_git_sha, tool_sha_source = _resolve_git_metadata(args.tool_git_sha)
         run_meta: dict[str, Any] = {
             'started_at': start_now.astimezone(TW).isoformat(timespec='seconds'),
@@ -987,6 +1043,14 @@ def main(
             'rows_returned': rows_returned,
             'allow_post_change': bool(args.allow_post_change),
             'aborted': aborted,
+            'from_reproduction': {
+                'days': len(all_repro),
+                'compared_days': len(compared_repro),
+                'na_diagnostic_days': len(na_diag_repro),
+                'max_error': max(all_repro) if all_repro else None,
+                'threshold': MAX_REPRODUCTION_ERROR,
+                'within_threshold': (max(all_repro) <= MAX_REPRODUCTION_ERROR) if all_repro else False,
+            },
         }
         if tool_sha_source and tool_sha_source != 'origin_main':
             run_meta['tool_git_sha_source'] = tool_sha_source

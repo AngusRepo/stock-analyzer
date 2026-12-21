@@ -57,8 +57,10 @@ def _load_live_consumer(tmp_path: Path):
                 ['git', '-C', str(REPO), 'show', f'origin/live/r17-r21:{git_path}'],
                 stderr=subprocess.DEVNULL,
             )
+            fixture_bytes = (LIVE_FIXTURE_DIR / fname).read_bytes()
+            assert content == fixture_bytes, f'live fixture drift detected for {fname}'
             (dst / fname).write_bytes(content)
-        except Exception:
+        except subprocess.CalledProcessError:
             used_git = False
             break
     if not used_git:
@@ -71,13 +73,21 @@ def _load_live_consumer(tmp_path: Path):
     return receipt_mod, receipt_mod.gate, dst / 'r4_gate_policy_v2.json'
 
 
-def _make_world(tmp_path: Path, *, to_changes: dict | None = None, to_opb: dict | None = None):
-    """Build realistic v2 policies, valid production grant chain, and release manifests."""
+def _make_world(
+    tmp_path: Path,
+    *,
+    to_changes: dict | None = None,
+    to_opb: dict | None = None,
+    from_opb: dict | None = None,
+):
+    """Build realistic v2/v3 policies, valid production grant chain, and release manifests."""
     tool = _tool()
     recs, base_with_runtime, history = v2_fixture()
     base_runtime = deepcopy(base_with_runtime['runtime'])
     from_policy = {k: deepcopy(v) for k, v in base_with_runtime.items() if k != 'runtime'}
     l3_obj = from_policy['artifact']['l3_identity']
+    if from_opb is not None:
+        from_policy['opb'] = deepcopy(from_opb)
     from_pid = distribution_policy_identity(from_policy, l3_obj)
     from_policy['opb']['approved_policy_identity'] = from_pid
 
@@ -533,7 +543,9 @@ def test_not_applicable_l3_mismatch_forced_arm_absent_and_context_mismatch(tmp_p
     by_day = {d['signal_date']: d for d in data['days']}
     assert by_day['2026-12-06']['not_applicable'] == 'not_applicable:l3_mismatch'
     assert by_day['2026-12-07']['not_applicable'] == 'not_applicable:context_mismatch'
-    assert by_day['2026-12-09']['not_applicable'] == 'not_applicable:forced_arm_absent:to'
+    assert by_day['2026-12-09']['not_applicable'] == 'not_applicable:arm_absent_in_new_set'
+    assert by_day['2026-12-09']['from_reproduction']['status'] == 'plan'
+    assert by_day['2026-12-09']['from_reproduction']['reproduction_error'] == 0.0
     for na_day in ('2026-12-06', '2026-12-07', '2026-12-09'):
         assert 'from' not in by_day[na_day] and 'to' not in by_day[na_day] and 'stored_weights' not in by_day[na_day]
     assert by_day['2026-12-08']['not_applicable'] is None
@@ -946,3 +958,294 @@ def test_end_to_end_with_live_d12_receipt_build_and_r4_gate_check(tmp_path):
     assert recomputed['max_reproduction_error'] == 0.0
     assert recomputed['plan_refusal_mismatches'] == 0
     assert gate._verify_allocator_replay(replay, thresh, world['from_pid']) is None
+
+
+# ---- CR r1 Required Fix F1 + SA Ruling A + CR Suggestions (M2, M3, M4) ----
+
+def test_entry_date_equals_effective_paper_day_boundary(tmp_path):
+    """F1 (kills mutant M3): entry < effective_paper_day is pre_change; entry == effective_paper_day is post_change."""
+    tool = _tool()
+    world = _make_world(tmp_path)
+
+    # 12/07 -> entry 12/08 (< 12/09, pre_change); 12/08 -> entry 12/09 (== 12/09, post_change!)
+    p_07, s_07 = _solve_day(world, world['from_policy'], '2026-12-07')
+    p_08, s_08 = _solve_day(world, world['to_policy'], '2026-12-08')
+
+    paper = FakePaperDb({
+        '2026-12-07': [_plan_row('p7', 's7', '2026-12-07T22:00:00Z', p_07)],
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+    })
+    market = FakeMarketDb({'2026-12-07': '2026-12-08', '2026-12-08': '2026-12-09'})
+    snapshots = {'s7': s_07, 's8': s_08}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+
+    # Default run: entry == effective_paper_day (2026-12-09) MUST be excluded (only 12/07 emitted)
+    out_pre = tmp_path / 'boundary_pre.json'
+    rc = tool.main(
+        _base_argv(world, out_pre, effective_paper_day='2026-12-09'),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == 0
+    pre_data = json.loads(out_pre.read_text(encoding='utf-8'))
+    assert [d['signal_date'] for d in pre_data['days']] == ['2026-12-07']
+    assert pre_data['days'][0]['phase'] == 'pre_change'
+
+    # Diagnostic run with --allow-post-change: 12/08 included and labeled phase='post_change'
+    out_post = tmp_path / 'boundary_post.json'
+    rc = tool.main(
+        _base_argv(world, out_post, effective_paper_day='2026-12-09', extra=['--allow-post-change']),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == 0
+    post_data = json.loads(out_post.read_text(encoding='utf-8'))
+    assert [d['signal_date'] for d in post_data['days']] == ['2026-12-07', '2026-12-08']
+    d07, d08 = post_data['days']
+    assert d07['entry_date'] == '2026-12-08' and d07['phase'] == 'pre_change'
+    assert d08['entry_date'] == '2026-12-09' and d08['phase'] == 'post_change'
+    assert d08['to_reproduction_error'] == 0.0
+
+
+def _v3_opb_block(arms: list[dict]) -> dict:
+    return {
+        'schema_version': 'l4-opb-selection-arms-v3',
+        'enabled': True,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20.0,
+        'reward': 'exposure_normalized_market_neutral_daily_v1',
+        'family_error_rate': 0.05,
+        'critical_value_simulations': 1000,
+        'hac_lag_sessions': 4,
+        'min_exposure_ratio': 0.5,
+        'market_proxy': '0050',
+        'inert_counterfactual': {'enabled': False, 'reference_exposure_cap': None, 'reference_name_cap': None},
+        'cutover_warm_start': {'enabled': False, 'max_observations': 0},
+        'arms': arms,
+    }
+
+
+def test_all_pre_change_days_arm_absent_in_new_set_preserves_from_repro_and_builds_receipt(tmp_path, capsys):
+    """SA Ruling A: all 3 pre-change days (12/08-12/10) hitting alpha_tilt NA still exit 0, preserve from-arm
+    reproduction <= 1e-9 diagnostics, emit not_applicable:arm_absent_in_new_set, and build a live receipt."""
+    tool = _tool()
+    from_opb = {
+        'schema_version': 'l4-opb-relative-arms-v2',
+        'enabled': True,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20.0,
+        'arms': [
+            {'id': 'base'},
+            {'id': 'alpha_tilt', 'exposure_fraction': 0.8, 'name_fraction': 0.8},
+        ],
+    }
+    to_opb = _v3_opb_block([
+        {'id': 'base'},
+        {'id': 'ridge', 'l2_penalty': 0.1},
+        {'id': 'l2_0p04', 'l2_penalty': 0.04},
+    ])
+    world = _make_world(tmp_path, from_opb=from_opb, to_opb=to_opb)
+
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', forced_arm='alpha_tilt', nav=1_000_000)
+    p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', forced_arm='alpha_tilt', nav=980_000)
+    p_10, s_10 = _solve_day(world, world['from_policy'], '2026-12-10', forced_arm='alpha_tilt', nav=960_000)
+    for p in (p_08, p_09, p_10):
+        assert p['opb']['arm_id'] == 'alpha_tilt'
+
+    paper = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09)],
+        '2026-12-10': [_plan_row('p10', 's10', '2026-12-10T22:00:00Z', p_10)],
+    })
+    market = FakeMarketDb({'2026-12-08': '2026-12-09', '2026-12-09': '2026-12-10', '2026-12-10': '2026-12-11'})
+    snapshots = {'s8': s_08, 's9': s_09, 's10': s_10}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+
+    day_pairs_path = tmp_path / 'day_pairs_b.json'
+    tool_sha = 'b' * 40
+    rc = tool.main(
+        _base_argv(world, day_pairs_path, effective_paper_day='2026-12-14', extra=['--tool-git-sha', tool_sha]),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == 0, 'Must NOT exit 2 (no_reproduction_day) when all days are verified arm_absent_in_new_set'
+    assert day_pairs_path.exists()
+
+    data = json.loads(day_pairs_path.read_text(encoding='utf-8'))
+    assert [d['signal_date'] for d in data['days']] == ['2026-12-08', '2026-12-09', '2026-12-10']
+    for row in data['days']:
+        assert row['not_applicable'] == 'not_applicable:arm_absent_in_new_set'
+        assert 'from' not in row and 'to' not in row and 'stored_weights' not in row
+        assert row['from_reproduction']['status'] == 'plan'
+        assert row['from_reproduction']['error'] is None
+        assert row['from_reproduction']['reproduction_error'] == 0.0
+    assert data['run']['from_reproduction'] == {
+        'days': 3,
+        'compared_days': 0,
+        'na_diagnostic_days': 3,
+        'max_error': 0.0,
+        'threshold': 1e-9,
+        'within_threshold': True,
+    }
+
+    summary_line = capsys.readouterr().out.strip()
+    summary = json.loads(summary_line)
+    assert summary['days'] == 3 and summary['compared'] == 0
+    assert summary['not_applicable'] == {'not_applicable:arm_absent_in_new_set': 3}
+    assert summary['from_reproduction_days'] == 3 and summary['from_reproduction_na_days'] == 3
+    assert summary['max_from_reproduction_error'] == 0.0
+    for sym in ('A', 'B', 'C'):
+        assert f'"{sym}"' not in summary_line
+
+    # Live d12_receipt.py build succeeds on this day_pairs file, recording days_compared=0 + NA reason
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    receipt_out = tmp_path / 'receipt_b.json'
+    build_rc = receipt_mod.main([
+        'build',
+        '--day-pairs', str(day_pairs_path),
+        '--tool', tool.TOOL_PATH,
+        '--tool-git-sha', tool_sha,
+        '--from-identity', str(world['from_id_path']),
+        '--to-identity', str(world['to_id_path']),
+        '--grant-key', GRANT_KEY,
+        '--main-sha', 'c' * 40,
+        '--effective-paper-day', '2026-12-14',
+        '--policy', str(policy_path),
+        '--out', str(receipt_out),
+    ])
+    assert build_rc == 0
+    built = json.loads(receipt_out.read_text(encoding='utf-8'))
+    replay = built['receipt']['replays'][0]
+    assert replay['day_pairs_sha256'] == gate.sha256_of(data)
+    assert replay['metrics']['days_compared'] == 0
+    assert replay['metrics']['plan_refusal_mismatches'] == 0
+    assert all(d['status'] == 'not_applicable:arm_absent_in_new_set' for d in replay['days'])
+
+
+def test_arm_absent_in_new_set_from_reproduction_exceeded_fails_closed(tmp_path, capsys):
+    """SA Ruling A fail-closed: if from-arm reproduction > 1e-9 or refused on an arm_absent_in_new_set day, exit 2."""
+    tool = _tool()
+    from_opb = {
+        'schema_version': 'l4-opb-relative-arms-v2',
+        'enabled': True,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20.0,
+        'arms': [
+            {'id': 'base'},
+            {'id': 'alpha_tilt', 'exposure_fraction': 0.8, 'name_fraction': 0.8},
+        ],
+    }
+    to_opb = _v3_opb_block([
+        {'id': 'base'},
+        {'id': 'ridge', 'l2_penalty': 0.1},
+        {'id': 'l2_0p04', 'l2_penalty': 0.04},
+    ])
+    world = _make_world(tmp_path, from_opb=from_opb, to_opb=to_opb)
+
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', forced_arm='alpha_tilt')
+    p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', forced_arm='alpha_tilt')
+    # Drift stored weights on 12/09 by 1e-5 (> 1e-9 threshold)
+    p_09_drifted = deepcopy(p_09)
+    first_sym = next(iter(p_09_drifted['weights']))
+    p_09_drifted['weights'][first_sym] = float(p_09_drifted['weights'][first_sym]) + 1e-5
+
+    paper = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09_drifted)],
+    })
+    market = FakeMarketDb({'2026-12-08': '2026-12-09', '2026-12-09': '2026-12-10'})
+    snapshots = {'s8': s_08, 's9': s_09}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+
+    # Case 1: reproduction error 1e-5 > 1e-9 -> fail-closed exit 2, no file written
+    out_path = tmp_path / 'should_not_exist.json'
+    rc = tool.main(
+        _base_argv(world, out_path, effective_paper_day='2026-12-14'),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == tool.EXIT_FAIL_CLOSED
+    assert 'from_reproduction_exceeded' in capsys.readouterr().err
+    assert not out_path.exists()
+
+    # Case 2: from arm refused on an arm_absent_in_new_set day -> fail-closed exit 2, no file written
+    paper_clean = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+    })
+    rc2 = tool.main(
+        _base_argv(world, out_path, effective_paper_day='2026-12-14'),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper_clean, 'learning': FakeLearningDb(snapshots), 'market': market},
+        run_fn=lambda *a, **kw: (_ for _ in ()).throw(ValueError('solver_failed')),
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc2 == tool.EXIT_FAIL_CLOSED
+    assert 'from_reproduction_exceeded' in capsys.readouterr().err
+    assert not out_path.exists()
+
+
+def test_per_day_from_identity_mismatch_fails_closed(tmp_path, capsys):
+    """CR Suggestion 1 (kills mutant M4): stored==from day whose frozen snapshot recomputes different identity fails closed."""
+    tool = _tool()
+    world = _make_world(tmp_path)
+
+    from_file = tmp_path / 'valid_from.json'
+    from_file.write_text(json.dumps(world['from_policy']), encoding='utf-8')
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08')
+    # Tamper frozen snapshot policy so its recomputed identity differs from stored_policy_identity (== from_pid)
+    s_08['payload']['content']['inputs']['alpha_policy']['l4Distribution']['constraints']['risk_aversion'] = 77.0
+
+    snapshots = {'s8': s_08}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+    out_path = tmp_path / 'out.json'
+    rc = tool.main(
+        _base_argv(world, out_path, extra=['--from-policy', str(from_file)]),
+        clock=lambda: SAFE_CLOCK,
+        clients={
+            'paper': FakePaperDb({'2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)]}),
+            'learning': FakeLearningDb(snapshots),
+            'market': FakeMarketDb({'2026-12-08': '2026-12-09'}),
+        },
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == tool.EXIT_FAIL_CLOSED
+    assert 'from_policy_identity_mismatch' in capsys.readouterr().err
+    assert not out_path.exists()
+
+
+def test_default_selection_stops_on_l3_mismatch(tmp_path):
+    """CR Suggestion 2 (kills mutant M2): default date selection stops scanning older days as soon as L3 differs."""
+    tool = _tool()
+    world = _make_world(tmp_path)
+
+    other_l3 = {**world['l3_obj'], 'cohort_id': 'cohort-OLD'}
+    p_06, s_06 = _solve_day(world, world['from_policy'], '2026-12-06')
+    p_07, s_07 = _solve_day(world, world['from_policy'], '2026-12-07')
+    p_07['l3_identity'] = other_l3
+    s_07['payload']['content']['inputs']['alpha_policy']['l4Distribution']['runtime']['l3_identity'] = other_l3
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08')
+
+    paper = FakePaperDb({
+        '2026-12-06': [_plan_row('p6', 's6', '2026-12-06T22:00:00Z', p_06)],
+        '2026-12-07': [_plan_row('p7', 's7', '2026-12-07T22:00:00Z', p_07)],
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+    })
+    market = FakeMarketDb({'2026-12-06': '2026-12-07', '2026-12-07': '2026-12-08', '2026-12-08': '2026-12-09'})
+    snapshots = {'s6': s_06, 's7': s_07, 's8': s_08}
+    read_snapshot, snap_calls = _make_read_snapshot(snapshots)
+
+    out_path = tmp_path / 'stop_l3.json'
+    rc = tool.main(
+        _base_argv(world, out_path, effective_paper_day='2026-12-14'),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == 0
+    data = json.loads(out_path.read_text(encoding='utf-8'))
+    assert [d['signal_date'] for d in data['days']] == ['2026-12-08']
+    assert 's6' not in snap_calls and 's7' not in snap_calls

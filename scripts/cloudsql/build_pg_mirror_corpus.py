@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""S1-1 (Card #785): Build language-independent JSON golden corpus & Appendix A static coverage report.
+"""S1-1 (Card #785): Build language-independent JSON golden corpus & live S1-0 static coverage helper.
 
-Reads S1-0 `learning_writer_inventory.json` if available (via `--inventory` or default path
-`scripts/cloudsql/learning_writer_inventory.json`), or falls back cleanly to scanning the
-Appendix A repository scope (`worker/src`, `ml-controller`, `tools`) using
-`worker/domain-schemas/learning.sql`.
+Outputs a deterministic, language-independent JSON golden corpus (`stockvision-pg-mirror-corpus-v1`)
+containing ONLY stable golden cases (`schema_version`, `target_schema`, `case_count`, `cases`) so
+future PRs that legitimately update S1-0 `learning_writer_inventory.json` never break S1-1 golden
+corpus checks (CR r3 F4).
 
-Outputs a deterministic, language-independent JSON document (`stockvision-pg-mirror-corpus-v1`)
-containing:
-  - `static_coverage`: Appendix A static DML translatability rate (target >= 90%) + `overrides`
-    listing every static SQL statement that intentionally returns `unsupported`.
-  - `cases`: comprehensive executable & negative cases covering A3, A8, A9, A10, ON CONFLICT,
-    INSERT ... SELECT, JSON helpers, LIKE/GLOB regex escaping, all §10-4 injection vectors, and
-    unsupported grammar constructs, with expected PostgreSQL `$1..$n` SQL, bound parameters, and
-    expected post-execution table rows.
+Live static coverage (`measure_static_coverage` / `collect_static_dml_statements`) reads S1-0
+`scripts/cloudsql/learning_writer_inventory.json` (`static_writers` with `writes_learning_db == True`)
+and is strictly fail-closed: missing file or schema mismatch ALWAYS raises (CR r3 F5; zero fallback
+to ad-hoc directory scanning).
 """
 from __future__ import annotations
 
@@ -46,10 +42,6 @@ DEFAULT_INVENTORY_PATH = Path(__file__).resolve().parent / "learning_writer_inve
 DEFAULT_CAPTURED_TS_PATH = Path(__file__).resolve().parent / "pg_mirror_retention_ts_captured.json"
 CAPTURE_TS_SCRIPT_PATH = Path(__file__).resolve().parent / "capture_retention_ts_sql.ts"
 
-_SCAN_DIRS: tuple[str, ...] = ("worker/src", "ml-controller", "tools")
-_SKIP_PATH_RE = re.compile(
-    r"(\.test\.|/tests?/|_test\.py$|/test_|/fixtures/|/__tests__/|domain-migrations|/migrations/|\.d\.ts$|\.testSupport\.ts$|(^|/)worker-dist/|(^|/)node_modules/|(^|/)dist/|(^|/)__pycache__/)"
-)
 _VERB_PAT = re.compile(
     r"^\s*(?:WITH\b.*?)?(INSERT(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE | re.DOTALL,
@@ -159,100 +151,78 @@ def collect_static_dml_statements(
     schema: LearningSchemaCatalog,
     *,
     inventory_path: Path | None = None,
-    require_inventory: bool = False,
 ) -> tuple[str, list[dict[str, Any]], int, dict[str, Any]]:
-    """Collect pure static DML statements over S1-0 inventory (fail-closed) or Appendix A scope.
+    """Collect pure static DML statements strictly from S1-0 `learning_writer_inventory.json`.
 
-    F3 contract:
-      - If `inventory_path` is explicitly provided, it MUST exist and contain a non-empty
-        `static_writers` list (filtering `writes_learning_db == True`). Any missing file or
-        schema mismatch raises immediately (never silently falls back to `appendix_a_static_scan`).
-      - If `inventory_path` is None, checks `<repo_root>/scripts/cloudsql/learning_writer_inventory.json`.
-        If that file exists, parses it strictly fail-closed; if absent and `require_inventory=True`,
-        raises `FileNotFoundError`.
+    F3 / F5 fail-closed contract (zero fallback to ad-hoc directory scanning):
+      - Resolves `inventory_path` if provided, otherwise `<repo_root>/scripts/cloudsql/learning_writer_inventory.json`.
+      - If the file does not exist -> raises `FileNotFoundError`.
+      - If the JSON lacks a non-empty `static_writers` list, has 0 entries with
+        `writes_learning_db == True`, or lacks `dynamic_writers` -> raises `ValueError`.
+      - If any referenced source file is missing -> raises `FileNotFoundError`.
     """
     tables = schema.table_names
-    source_mode = "appendix_a_static_scan"
-    target_files: list[Path] = []
-    inv_meta: dict[str, Any] = {}
-
-    effective_inv: Path | None = inventory_path
-    explicit_inv = inventory_path is not None
-    if effective_inv is None:
-        default_cand = repo_root / "scripts" / "cloudsql" / "learning_writer_inventory.json"
-        if default_cand.is_file():
-            effective_inv = default_cand
-        elif require_inventory:
-            raise FileNotFoundError(
-                f"s1_0_inventory_missing: {default_cand} not found (require_inventory=True)"
-            )
-
-    learning_static_entries: list[dict[str, Any]] = []
-    if effective_inv is not None:
-        if not effective_inv.is_file():
-            raise FileNotFoundError(f"s1_0_inventory_missing: {effective_inv}")
-        inv = json.loads(effective_inv.read_text(encoding="utf-8"))
-        if not isinstance(inv, dict) or not isinstance(inv.get("static_writers"), list) or not inv["static_writers"]:
-            raise ValueError(
-                f"s1_0_inventory_invalid_schema: {effective_inv} must contain non-empty 'static_writers' list "
-                f"(explicit={explicit_inv}; refusing silent fallback to appendix_a_static_scan)"
-            )
-        learning_static_entries = [
-            row
-            for row in inv["static_writers"]
-            if isinstance(row, dict) and row.get("writes_learning_db") is True
-        ]
-        if not learning_static_entries:
-            raise ValueError(
-                f"s1_0_inventory_empty_learning_writers: {effective_inv} has 0 static_writers with writes_learning_db==True"
-            )
-        inv_dyn = inv.get("dynamic_writers")
-        if not isinstance(inv_dyn, list):
-            raise ValueError(
-                f"s1_0_inventory_invalid_schema: {effective_inv} missing 'dynamic_writers' list"
-            )
-        learning_dyn_count = sum(
-            1 for r in inv_dyn if isinstance(r, dict) and r.get("writes_learning_db") is True
+    effective_inv = (
+        inventory_path
+        if inventory_path is not None
+        else (repo_root / "scripts" / "cloudsql" / "learning_writer_inventory.json")
+    )
+    if not effective_inv.is_file():
+        raise FileNotFoundError(
+            f"s1_0_inventory_missing: {effective_inv} not found (fail-closed; no fallback)"
         )
-        inv_meta["inventory_static_writer_count"] = len(learning_static_entries)
-        inv_meta["inventory_dynamic_writer_count"] = len(inv_dyn)
-        inv_meta["inventory_learning_dynamic_writer_count"] = learning_dyn_count
 
-        seen_rel: set[str] = set()
-        missing_files: list[str] = []
-        for row in learning_static_entries:
-            rel = row.get("file")
-            if not isinstance(rel, str) or not rel:
-                raise ValueError(f"s1_0_inventory_invalid_entry: missing 'file' in static_writers entry {row!r}")
-            if rel in seen_rel:
-                continue
-            seen_rel.add(rel)
-            cand = repo_root / rel
-            if not cand.is_file():
-                missing_files.append(rel)
-            else:
-                target_files.append(cand)
-        if missing_files:
-            raise FileNotFoundError(
-                f"s1_0_inventory_missing_source_files: {missing_files[:5]} (total={len(missing_files)})"
-            )
-        target_files.sort()
-        source_mode = "s1_0_inventory"
-    else:
-        for d in _SCAN_DIRS:
-            root_d = repo_root / d
-            if not root_d.is_dir():
-                continue
-            for base, _, files in os.walk(root_d):
-                for fname in sorted(files):
-                    p = Path(base) / fname
-                    rel = p.relative_to(repo_root).as_posix()
-                    if not fname.endswith((".ts", ".py", ".mjs", ".js")):
-                        continue
-                    if _SKIP_PATH_RE.search(rel):
-                        continue
-                    target_files.append(p)
-        target_files.sort()
+    inv = json.loads(effective_inv.read_text(encoding="utf-8"))
+    if not isinstance(inv, dict) or not isinstance(inv.get("static_writers"), list) or not inv["static_writers"]:
+        raise ValueError(
+            f"s1_0_inventory_invalid_schema: {effective_inv} must contain non-empty 'static_writers' list "
+            "(fail-closed; no fallback)"
+        )
+    learning_static_entries = [
+        row
+        for row in inv["static_writers"]
+        if isinstance(row, dict) and row.get("writes_learning_db") is True
+    ]
+    if not learning_static_entries:
+        raise ValueError(
+            f"s1_0_inventory_empty_learning_writers: {effective_inv} has 0 static_writers with writes_learning_db==True"
+        )
+    inv_dyn = inv.get("dynamic_writers")
+    if not isinstance(inv_dyn, list):
+        raise ValueError(
+            f"s1_0_inventory_invalid_schema: {effective_inv} missing 'dynamic_writers' list"
+        )
+
+    learning_dyn_count = sum(
+        1 for r in inv_dyn if isinstance(r, dict) and r.get("writes_learning_db") is True
+    )
+    inv_meta: dict[str, Any] = {
+        "inventory_static_writer_count": len(learning_static_entries),
+        "inventory_dynamic_writer_count": len(inv_dyn),
+        "inventory_learning_dynamic_writer_count": learning_dyn_count,
+    }
+
+    target_files: list[Path] = []
+    seen_rel: set[str] = set()
+    missing_files: list[str] = []
+    for row in learning_static_entries:
+        rel = row.get("file")
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"s1_0_inventory_invalid_entry: missing 'file' in static_writers entry {row!r}")
+        if rel in seen_rel:
+            continue
+        seen_rel.add(rel)
+        cand = repo_root / rel
+        if not cand.is_file():
+            missing_files.append(rel)
+        else:
+            target_files.append(cand)
+    if missing_files:
+        raise FileNotFoundError(
+            f"s1_0_inventory_missing_source_files: {missing_files[:5]} (total={len(missing_files)})"
+        )
+    target_files.sort()
+    source_mode = "s1_0_inventory"
 
     extracted_items: list[dict[str, Any]] = []
     extracted_by_file: dict[str, list[dict[str, Any]]] = {}
@@ -269,31 +239,30 @@ def collect_static_dml_statements(
             extracted_items.append(rec)
             extracted_by_file.setdefault(rel, []).append(rec)
 
-    if source_mode == "s1_0_inventory":
-        unextracted: list[dict[str, Any]] = []
-        matched_count = 0
-        for sw in learning_static_entries:
-            rel = sw["file"]
-            tbl = str(sw.get("table", "")).lower()
-            ln = int(sw.get("line", 0))
-            cands = extracted_by_file.get(rel, [])
-            if any(c["table"] == tbl and abs(int(c["line"]) - ln) <= 6 for c in cands):
-                matched_count += 1
-            else:
-                unextracted.append(
-                    {
-                        "file": rel,
-                        "line": ln,
-                        "verb": sw.get("verb", ""),
-                        "table": tbl,
-                        "insert_shape": sw.get("insert_shape"),
-                        "reason": "dynamic_interpolated_sql_template",
-                    }
-                )
-        unextracted.sort(key=lambda x: (x["file"], x["line"], x["table"]))
-        inv_meta["inventory_extracted_count"] = matched_count
-        inv_meta["inventory_unextracted_dynamic_count"] = len(unextracted)
-        inv_meta["unextracted_dynamic_fragments"] = unextracted
+    unextracted: list[dict[str, Any]] = []
+    matched_count = 0
+    for sw in learning_static_entries:
+        rel = sw["file"]
+        tbl = str(sw.get("table", "")).lower()
+        ln = int(sw.get("line", 0))
+        cands = extracted_by_file.get(rel, [])
+        if any(c["table"] == tbl and abs(int(c["line"]) - ln) <= 6 for c in cands):
+            matched_count += 1
+        else:
+            unextracted.append(
+                {
+                    "file": rel,
+                    "line": ln,
+                    "verb": sw.get("verb", ""),
+                    "table": tbl,
+                    "insert_shape": sw.get("insert_shape"),
+                    "reason": "dynamic_interpolated_sql_template",
+                }
+            )
+    unextracted.sort(key=lambda x: (x["file"], x["line"], x["table"]))
+    inv_meta["inventory_extracted_count"] = matched_count
+    inv_meta["inventory_unextracted_dynamic_count"] = len(unextracted)
+    inv_meta["unextracted_dynamic_fragments"] = unextracted
 
     return source_mode, extracted_items, dynamic_templates, inv_meta
 
@@ -303,14 +272,12 @@ def measure_static_coverage(
     schema: LearningSchemaCatalog,
     *,
     inventory_path: Path | None = None,
-    require_inventory: bool = False,
 ) -> dict[str, Any]:
-    """Measure static translatability over S1-0 inventory (fail-closed) or Appendix A."""
+    """Measure live static translatability strictly over S1-0 inventory (fail-closed)."""
     source_mode, extracted_items, dynamic_templates, inv_meta = collect_static_dml_statements(
         repo_root,
         schema,
         inventory_path=inventory_path,
-        require_inventory=require_inventory,
     )
 
     total_static = 0
@@ -2043,23 +2010,19 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
 def build_corpus_document(
     repo_root: Path = REPO_ROOT,
     *,
-    inventory_path: Path | None = None,
-    require_inventory: bool = False,
     schema: LearningSchemaCatalog | None = None,
 ) -> dict[str, Any]:
+    """Build the deterministic golden corpus JSON containing ONLY stable golden cases (CR r3 F4).
+
+    Repo-wide S1-0 static coverage statistics are computed live at test/CLI time via
+    `measure_static_coverage(...)` and are intentionally NOT stored in the committed golden file.
+    """
     cat = schema if schema is not None else default_learning_schema()
     learning_sql = (repo_root / "worker" / "domain-schemas" / "learning.sql").read_text(encoding="utf-8")
-    coverage = measure_static_coverage(
-        repo_root,
-        cat,
-        inventory_path=inventory_path,
-        require_inventory=require_inventory,
-    )
     cases = build_golden_cases(cat, learning_sql)
     return {
         "schema_version": CORPUS_SCHEMA_VERSION,
         "target_schema": "learning",
-        "static_coverage": coverage,
         "case_count": len(cases),
         "cases": cases,
     }
@@ -2068,40 +2031,36 @@ def build_corpus_document(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build S1-1 language-independent PG mirror golden corpus JSON.")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
-    parser.add_argument("--inventory", type=Path, default=None, help="Optional S1-0 learning_writer_inventory.json path (fail-closed if given)")
-    parser.add_argument("--require-inventory", action="store_true", help="Fail closed if S1-0 learning_writer_inventory.json is absent")
+    parser.add_argument("--inventory", type=Path, default=None, help="S1-0 learning_writer_inventory.json path (for --coverage-report)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
-    parser.add_argument("--check", action="store_true", help="Exit non-zero if --out differs from freshly built corpus")
+    parser.add_argument("--coverage-report", type=Path, default=None, help="Optional untracked output path for live S1-0 static coverage report JSON (fail-closed)")
+    parser.add_argument("--check", action="store_true", help="Exit non-zero if --out differs from freshly built golden corpus")
     args = parser.parse_args(argv)
 
-    doc = build_corpus_document(
-        repo_root=args.repo_root,
-        inventory_path=args.inventory,
-        require_inventory=args.require_inventory,
-    )
+    cat = default_learning_schema()
+    doc = build_corpus_document(repo_root=args.repo_root, schema=cat)
     rendered = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+    if args.coverage_report is not None:
+        cov = measure_static_coverage(args.repo_root, cat, inventory_path=args.inventory)
+        args.coverage_report.parent.mkdir(parents=True, exist_ok=True)
+        args.coverage_report.write_text(json.dumps(cov, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        sys.stdout.write(
+            f"Wrote coverage report {args.coverage_report} (source={cov['source']}, "
+            f"static_translatable={cov['translatable_count']}/{cov['total_static_statements']} "
+            f"={cov['translatable_rate']:.2%}, overrides={cov['unsupported_count']})\n"
+        )
 
     if args.check:
         if not args.out.is_file() or args.out.read_text(encoding="utf-8") != rendered:
             sys.stderr.write(f"ERROR: golden corpus {args.out} is out of date; re-run build_pg_mirror_corpus.py\n")
             return 1
-        sys.stdout.write(
-            f"OK: {args.out} up-to-date (cases={doc['case_count']}, "
-            f"static_translatable={doc['static_coverage']['translatable_count']}/"
-            f"{doc['static_coverage']['total_static_statements']} "
-            f"={doc['static_coverage']['translatable_rate']:.2%})\n"
-        )
+        sys.stdout.write(f"OK: {args.out} up-to-date (cases={doc['case_count']})\n")
         return 0
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(rendered, encoding="utf-8")
-    sys.stdout.write(
-        f"Wrote {args.out} (cases={doc['case_count']}, "
-        f"static_translatable={doc['static_coverage']['translatable_count']}/"
-        f"{doc['static_coverage']['total_static_statements']} "
-        f"={doc['static_coverage']['translatable_rate']:.2%}, "
-        f"overrides={doc['static_coverage']['unsupported_count']})\n"
-    )
+    sys.stdout.write(f"Wrote {args.out} (cases={doc['case_count']})\n")
     return 0
 
 

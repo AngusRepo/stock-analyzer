@@ -5,18 +5,18 @@
  * TypeScript output of `buildExactRetentionDelete`, `predictionColdStatsStatement`,
  * `releaseArchivedRows`, and `raiseReleasedDateFloorStatement`.
  *
- * Any change to Worker retention SQL immediately fails this test until re-captured
- * and re-verified against the PG16 translator corpus.
+ * Lives under `worker/src/lib/` (CR r3 Suggestion 1) so edits to this test do not
+ * trigger Modal `add_local_dir` deployments under `tools/`.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { captureRetentionTsSql } from '../scripts/cloudsql/capture_retention_ts_sql'
+import { captureRetentionTsSql } from '../../../scripts/cloudsql/capture_retention_ts_sql'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = resolve(__dirname, '..')
+const REPO_ROOT = resolve(__dirname, '../../..')
 
 interface CorpusCase {
   id: string

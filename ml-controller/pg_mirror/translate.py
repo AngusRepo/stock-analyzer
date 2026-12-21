@@ -3215,6 +3215,9 @@ def translate_flush_entries(
 ) -> list[TranslationResult]:
     """Translate a sequence of recorded flush entries (F2 group-level entrypoint).
 
+    Precondition: callers MUST supply `entries` already sorted in ascending `seq` execution
+    order (this function preserves caller order and returns a 1-to-1 aligned `list[TranslationResult]`).
+
     Walks `entries` in order (`{seq, group, sql, params, d1_meta: {changes, last_row_id}}`).
     Within the same non-None `group`, automatically propagates the preceding statement's
     `d1_meta['changes']` into the next statement's `d1_meta['prev_changes']` so SQLite
@@ -3228,6 +3231,7 @@ def translate_flush_entries(
     results: list[TranslationResult] = []
     prev_group: Any = None
     prev_changes: int | None = None
+    prev_seq: int | None = None
 
     for entry in entries:
         if not isinstance(entry, Mapping):
@@ -3243,6 +3247,16 @@ def translate_flush_entries(
                 )
             )
             continue
+
+        seq = entry.get("seq")
+        if seq is not None:
+            if isinstance(seq, bool) or not isinstance(seq, int):
+                raise ValueError("flush_entries_seq_invalid_type")
+            if prev_seq is not None and seq <= prev_seq:
+                raise ValueError(
+                    f"flush_entries_seq_not_strictly_ascending: got {seq} after {prev_seq}"
+                )
+            prev_seq = seq
 
         group = entry.get("group")
         if group == "":

@@ -136,33 +136,48 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         cls.learning_sql = LEARNING_SCHEMA_PATH.read_text(encoding="utf-8")
         cls.corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
 
-    def test_corpus_file_matches_builder_and_meets_static_coverage_gate(self) -> None:
+    def test_corpus_file_matches_builder_cases_only_f4(self) -> None:
         fresh = corpus_builder.build_corpus_document(repo_root=REPO_ROOT, schema=self.schema)
         self.assertEqual(fresh["schema_version"], "stockvision-pg-mirror-corpus-v1")
+        # CR r3 F4: committed golden corpus contains ONLY stable cases (zero repo-state stats/line numbers)
+        self.assertEqual(
+            set(self.corpus.keys()),
+            {"schema_version", "target_schema", "case_count", "cases"},
+            "pg_mirror_golden_corpus.json must not store mutable repo-state static_coverage fields (F4)",
+        )
+        self.assertNotIn("static_coverage", self.corpus)
         self.assertEqual(
             self.corpus,
             fresh,
             "pg_mirror_golden_corpus.json is stale; regenerate via scripts/cloudsql/build_pg_mirror_corpus.py",
         )
-        cov = fresh["static_coverage"]
+
+    def test_repo_s1_0_inventory_static_coverage_gate_f4_f5(self) -> None:
+        # CR r3 F4 + F5: compute static coverage live from S1-0 learning_writer_inventory.json (strictly fail-closed)
+        cov = corpus_builder.measure_static_coverage(REPO_ROOT, self.schema)
+        self.assertEqual(cov["source"], "s1_0_inventory")
         self.assertGreaterEqual(
             cov["total_static_statements"],
             150,
-            f"Expected >=150 Appendix A static DML statements, got {cov['total_static_statements']}",
+            f"Expected >=150 S1-0 static DML statements, got {cov['total_static_statements']}",
         )
         self.assertGreaterEqual(
             cov["translatable_rate"],
             0.90,
-            f"Appendix A static translatability {cov['translatable_rate']:.2%} < 90% target; overrides={cov['overrides']}",
+            f"S1-0 static translatability {cov['translatable_rate']:.2%} < 90% target; overrides={cov['overrides']}",
         )
         self.assertEqual(cov["translatable_count"] + cov["unsupported_count"], cov["total_static_statements"])
-        # Every override entry must have complete audit metadata
+        self.assertEqual(
+            cov["inventory_extracted_count"] + cov["inventory_unextracted_dynamic_count"],
+            cov["inventory_static_writer_count"],
+            "Every S1-0 writes_learning_db==True static writer must be accounted for as extracted or unextracted dynamic",
+        )
         for ov in cov["overrides"]:
-            for key in ("file", "line", "verb", "table", "reason"):
+            for key in ("file", "line", "verb", "table", "reason", "disposition"):
                 self.assertIn(key, ov)
                 self.assertTrue(ov[key], f"Override missing non-empty {key}: {ov}")
 
-    def test_f3_builder_s1_0_inventory_static_writers_and_fail_closed(self) -> None:
+    def test_f3_f5_builder_s1_0_inventory_static_writers_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # 1. Valid S1-0 schema (`static_writers` with `writes_learning_db` filter + `dynamic_writers`)
             inv_path = Path(td) / "learning_writer_inventory.json"
@@ -206,12 +221,15 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
             self.assertEqual(cov["inventory_static_writer_count"], 2)
             self.assertEqual(cov["inventory_dynamic_writer_count"], 2)
             self.assertEqual(cov["inventory_learning_dynamic_writer_count"], 1)
+            self.assertEqual(
+                cov["inventory_extracted_count"] + cov["inventory_unextracted_dynamic_count"],
+                2,
+            )
             self.assertGreaterEqual(cov["total_static_statements"], 5)
             self.assertEqual(cov["translatable_rate"], 1.0)
             self.assertIn("unextracted_dynamic_fragments", cov)
 
             # 2. F3 fail-closed: legacy `rows`/`writers` schema without `static_writers` MUST raise ValueError
-            #    (NEVER silently fall back to appendix_a_static_scan!)
             bad_inv = Path(td) / "bad_inventory.json"
             bad_inv.write_text(
                 json.dumps(
@@ -232,12 +250,14 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                     REPO_ROOT, self.schema, inventory_path=Path(td) / "does_not_exist.json"
                 )
 
-            # 4. F3 fail-closed: require_inventory=True on a repo root without inventory MUST raise FileNotFoundError
-            if not (REPO_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json").is_file():
-                with self.assertRaises(FileNotFoundError):
-                    corpus_builder.measure_static_coverage(
-                        REPO_ROOT, self.schema, inventory_path=None, require_inventory=True
-                    )
+            # 4. F5 fail-closed (ALWAYS runs even after #746 merges): default repo root missing
+            #    `scripts/cloudsql/learning_writer_inventory.json` MUST raise FileNotFoundError (zero fallback!)
+            empty_repo = Path(td) / "repo_without_inventory"
+            (empty_repo / "scripts" / "cloudsql").mkdir(parents=True)
+            with self.assertRaises(FileNotFoundError):
+                corpus_builder.collect_static_dml_statements(empty_repo, self.schema)
+            with self.assertRaises(FileNotFoundError):
+                corpus_builder.measure_static_coverage(empty_repo, self.schema)
 
     def test_all_golden_corpus_cases_translate_and_match_sqlite_expected_rows(self) -> None:
         categories_seen: set[str] = set()
@@ -483,6 +503,24 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         self.assertEqual(out_meta[0].read_tables, ("meta_shadow_decisions",))
         self.assertEqual(out_meta[1].status, "ok")
         self.assertEqual(out_meta[2].status, "ok")
+
+        # 4. CR r3 Suggestion 2: out-of-order or duplicate `seq` MUST raise ValueError (strictly ascending required)
+        with self.assertRaises(ValueError):
+            translate_flush_entries(
+                [
+                    {"seq": 2, "group": "g1", "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 1}},
+                    {"seq": 1, "group": "g1", "sql": receipt_sql, "params": ["a", "c", "predictions", 1, 1], "d1_meta": {"changes": 1}},
+                ],
+                schema=self.schema,
+            )
+        with self.assertRaises(ValueError):
+            translate_flush_entries(
+                [
+                    {"seq": 1, "group": "g1", "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 1}},
+                    {"seq": 1, "group": "g1", "sql": receipt_sql, "params": ["a", "c", "predictions", 1, 1], "d1_meta": {"changes": 1}},
+                ],
+                schema=self.schema,
+            )
 
     def test_suggestion_3_changes_restricted_to_receipt_guard(self) -> None:
         # Even when d1_meta provides prev_changes, arbitrary DML using changes() MUST fail closed!

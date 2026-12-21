@@ -48,11 +48,14 @@ import {
 } from './l4UnfillableFeedback'
 import { captureL4AccountContext } from './l4AccountContext'
 import {
+  OFFICIAL_RESTRICTION_SOURCES,
   OFFICIAL_SOURCE_FAILURE_BACKOFF_MS,
   loadConsecutiveAttentionSymbols,
   loadTradingRestrictionSet,
+  refreshOfficialTradingRestrictions,
   refreshPremarketTpexDisposition,
 } from './tradingRestrictions'
+import { officialTradingRestrictionsRefreshComplete } from './updateOrchestrator'
 import { requestL4Replan } from './l4Replan'
 import { executePaperSellBatch } from './paperSellTransaction'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
@@ -1155,7 +1158,7 @@ test('F11 (SA ruling): failed official sources back off for 5m negative cache, w
   }
 
   try {
-    // 1. 09:05: first failure -> fetches TPEX once, writes 1 warning event.
+    // 1. 09:05: first failure -> fetches TPEX once, writes 1 warning event; readiness remains false (S10).
     f.ports.nowMs = at('09:05:00')
     await withPaperExecutionScope(f.ports, () => loadTradingRestrictionSet(f.env, tradeDate, {
       refreshOfficialIfStale: true, refreshTtlMs: 30 * 60_000,
@@ -1165,6 +1168,16 @@ test('F11 (SA ruling): failed official sources back off for 5m negative cache, w
       f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_failed'").get()!.n,
       1,
     )
+    {
+      const rawRefresh = f.kvs.get('market:trading_restrictions:refresh_status')
+      const refreshObj = rawRefresh ? JSON.parse(rawRefresh) : null
+      const checkedAt = f.kvs.get('market:trading_restrictions:checked_at') ?? null
+      assert.equal(
+        officialTradingRestrictionsRefreshComplete(refreshObj, checkedAt, tradeDate),
+        false,
+        'S10: officialTradingRestrictionsRefreshComplete must stay false after refresh failure',
+      )
+    }
 
     // 2. 09:06 (+1m < 5m backoff): negative cache MUST skip HTTP fetch and write 0 new warnings!
     f.ports.nowMs = at('09:06:00')
@@ -1213,6 +1226,78 @@ test('F11 (SA ruling): failed official sources back off for 5m negative cache, w
       f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='official_restrictions_refresh_recovered'").get()!.n,
       1,
     )
+  } finally {
+    f.close()
+  }
+})
+
+test('F12 (CR r3 regression killer): partial-source refresh must NOT promote prior-day success to today success; full 6-source refresh marks complete', async () => {
+  const f = l4NativeFixture()
+  const prevDay = '2026-12-18'
+  const today = '2026-12-21'
+  f.ports.nowMs = Date.parse('2026-12-21T08:35:00+08:00')
+  f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('tpex')) return Response.json([])
+    if (url.includes('announcement/notice')) {
+      return Response.json({
+        stat: 'OK',
+        fields: ['證券代號', '證券名稱', '日期', '注意交易資訊'],
+        data: [['2330', '台積電', '115.12.21', '注意']],
+      })
+    }
+    return Response.json({ stat: '很抱歉，沒有符合條件的資料!' })
+  }
+  const readReadiness = () => {
+    const raw = f.kvs.get('market:trading_restrictions:refresh_status')
+    const refresh = raw ? JSON.parse(raw) : null
+    const checkedAt = f.kvs.get('market:trading_restrictions:checked_at') ?? null
+    return {
+      refresh,
+      checkedAt,
+      complete: officialTradingRestrictionsRefreshComplete(refresh, checkedAt, today),
+    }
+  }
+  try {
+    // Seed yesterday's completed full refresh status.
+    f.kvs.set(
+      'market:trading_restrictions:refresh_status',
+      JSON.stringify({
+        status: 'success',
+        trade_date: prevDay,
+        checked_at: '2026-12-18T11:00:00.000Z',
+        source_dates: Object.fromEntries(OFFICIAL_RESTRICTION_SOURCES.map((s) => [s, prevDay])),
+      }),
+    )
+    f.kvs.set('market:trading_restrictions:checked_at', '2026-12-18T11:00:00.000Z')
+
+    // 1. Partial 1-source refresh today MUST write status='partial' & trade_date=today -> readiness MUST be false!
+    await withPaperExecutionScope(f.ports, () => refreshOfficialTradingRestrictions(f.env, today, {
+      sources: ['official.tpex_punish'],
+    }))
+    const afterPartial = readReadiness()
+    assert.equal(afterPartial.refresh?.status, 'partial', 'partial refresh must NOT promote prior-day success to today success (kills F12)')
+    assert.equal(afterPartial.refresh?.trade_date, today)
+    assert.equal(afterPartial.complete, false, 'officialTradingRestrictionsRefreshComplete must be false after 1-source refresh')
+
+    // 2. Full 6-source refresh (via explicit requestedSet covering all 6 sources) -> status='success' & readiness=true!
+    f.ports.nowMs = Date.parse('2026-12-21T19:00:00+08:00')
+    await withPaperExecutionScope(f.ports, () => refreshOfficialTradingRestrictions(f.env, today, {
+      sources: [...OFFICIAL_RESTRICTION_SOURCES],
+    }))
+    const afterAll6 = readReadiness()
+    assert.equal(afterAll6.refresh?.status, 'success')
+    assert.equal(afterAll6.refresh?.trade_date, today)
+    assert.equal(afterAll6.complete, true, 'officialTradingRestrictionsRefreshComplete must be true after all 6 sources succeed')
+
+    // 3. Subsequent same-day partial refresh after today already succeeded preserves today's success!
+    f.ports.nowMs = Date.parse('2026-12-21T19:05:00+08:00')
+    await withPaperExecutionScope(f.ports, () => refreshOfficialTradingRestrictions(f.env, today, {
+      sources: ['official.tpex_punish'],
+    }))
+    const afterSameDayPartial = readReadiness()
+    assert.equal(afterSameDayPartial.refresh?.status, 'success')
+    assert.equal(afterSameDayPartial.complete, true)
   } finally {
     f.close()
   }
@@ -1520,6 +1605,28 @@ test('T2 + S2 (D1 E2E, single-event-per-session dedupe, morning skip, fail-open,
     }
     const warnRows = f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE event_type='l4_unfillable_feedback' AND status='warning'").all()
     assert.equal(warnRows.length, 1)
+
+    // S9 (M23 killer): warning row MUST NOT consume the session dedupe slot!
+    // Clear events, emit 1 fail-open warning first, then run a healthy evaluation -> must have 2 rows (1 warning + 1 non-warning)!
+    f.sqls.paper.prepare("DELETE FROM paper_execution_events WHERE event_type='l4_unfillable_feedback'").run()
+    ;(f.env.PAPER_DB as any).prepare = (sql: string) => {
+      if (sql.includes('INSERT INTO paper_execution_events')) return origPrepare(sql)
+      throw new Error('simulated_d1_timeout_before_healthy')
+    }
+    try {
+      await withPaperExecutionScope(f.ports, () => listUnfillableBuys(
+        f.env, signalDate, { enabled: true, consecutiveSessions: 2, blockSessions: 3 },
+      ))
+    } finally {
+      ;(f.env.PAPER_DB as any).prepare = origPrepare
+    }
+    await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, signalDate))
+    const allAfterWarnThenOk = f.sqls.paper.prepare(
+      "SELECT status FROM paper_execution_events WHERE event_type='l4_unfillable_feedback' ORDER BY id",
+    ).all() as Array<{ status: string }>
+    assert.equal(allAfterWarnThenOk.length, 2, 'warning event must not block subsequent healthy l4_unfillable_feedback event (kills M23)')
+    assert.equal(allAfterWarnThenOk[0].status, 'warning')
+    assert.notEqual(allAfterWarnThenOk[1].status, 'warning')
   } finally {
     f.close()
   }

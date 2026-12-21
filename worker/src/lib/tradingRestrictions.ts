@@ -672,6 +672,9 @@ export async function refreshOfficialTradingRestrictions(
   }
 
   const checkedAt = nowIso
+  const allOfficialSourcesRequested = requestedSet
+    ? OFFICIAL_RESTRICTION_SOURCES.every((source) => requestedSet.has(source))
+    : true
   const nextStatus = requestedSet
     ? (priorStatus?.status === 'success' && priorStatus.trade_date === tradeDate
         ? {
@@ -683,7 +686,7 @@ export async function refreshOfficialTradingRestrictions(
             checked_at: checkedAt,
           }
         : {
-            status: priorStatus?.status ?? 'partial',
+            status: allOfficialSourcesRequested ? 'success' : 'partial',
             trade_date: tradeDate,
             source_counts: counts,
             source_dates: mergedSourceDates,

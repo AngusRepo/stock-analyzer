@@ -1283,9 +1283,14 @@ export async function pollIntradayStopLoss(
   } catch {
     console.warn('[L4Target] target unavailable; holding risk exits remain active')
   }
-  const intradayForbiddenBuys = applicableL4Plan
-    ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
-    : undefined
+  let intradayForbiddenBuysPromise: Promise<Set<string>> | null = null
+  const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
+    if (!applicableL4Plan) return undefined
+    if (!intradayForbiddenBuysPromise) {
+      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
+    }
+    return intradayForbiddenBuysPromise
+  }
   let l4CurrentNav: number | null = null
   let intradayDeRiskPlan: PortfolioDeRiskPlan | null = null
   let p9Triggered = false
@@ -1442,7 +1447,9 @@ export async function pollIntradayStopLoss(
       currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
       positions, prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
       cfg, risk: effectivePortfolioRisk,
-      forbiddenBuys: intradayForbiddenBuys,
+      forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
+        ? await getIntradayForbiddenBuys()
+        : undefined,
     })
     const exitResolution = resolvePositionExit({
       positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,

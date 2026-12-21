@@ -447,6 +447,8 @@ class ImmutableRunRecord:
     idle_alert_seconds: int = IDLE_ALERT_SECONDS
     created_at: str = ""
     schema_version: str = RUN_RECORD_SCHEMA_VERSION
+    stage_bucket_receipt: Mapping[str, Any] | None = None
+    allowed_outbox_prefixes_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not str(self.run_key or "").strip():
@@ -466,6 +468,8 @@ class ImmutableRunRecord:
             _validate_hex64(self.env_tree_sha256, "env_tree_sha256")
         if self.shim_tar_sha256 is not None:
             _validate_hex64(self.shim_tar_sha256, "shim_tar_sha256")
+        if self.allowed_outbox_prefixes_sha256 is not None:
+            _validate_hex64(self.allowed_outbox_prefixes_sha256, "allowed_outbox_prefixes_sha256")
         if not str(self.image_id or "").strip():
             raise ValueError("invalid_image_id")
         if not math.isfinite(float(self.stage_cu_cap)) or float(self.stage_cu_cap) <= 0.0:
@@ -504,6 +508,12 @@ class ImmutableRunRecord:
             tar_sha = self.shim_tar_sha256.lower().removeprefix("sha256:")
             payload["shim_tar_sha256"] = tar_sha
             frozen_versions["shim_tar_sha256"] = tar_sha
+        if self.stage_bucket_receipt is not None:
+            payload["stage_bucket_receipt"] = dict(self.stage_bucket_receipt)
+        if self.allowed_outbox_prefixes_sha256 is not None:
+            allowlist_sha = self.allowed_outbox_prefixes_sha256.lower().removeprefix("sha256:")
+            payload["allowed_outbox_prefixes_sha256"] = allowlist_sha
+            frozen_versions["allowed_outbox_prefixes_sha256"] = allowlist_sha
         payload["frozen_versions"] = frozen_versions
         return payload
 
@@ -514,6 +524,8 @@ class ImmutableRunRecord:
         try:
             raw_env_sha = data.get("env_tree_sha256")
             raw_shim_tar_sha = data.get("shim_tar_sha256")
+            raw_stage_receipt = data.get("stage_bucket_receipt")
+            raw_allowlist_sha = data.get("allowed_outbox_prefixes_sha256")
             return cls(
                 schema_version=str(data.get("schema_version") or RUN_RECORD_SCHEMA_VERSION),
                 run_key=str(data["run_key"]),
@@ -532,6 +544,12 @@ class ImmutableRunRecord:
                 max_vm_wall_s=int(data.get("max_vm_wall_s", MAX_VM_WALL_S)),
                 idle_alert_seconds=int(data.get("idle_alert_seconds", IDLE_ALERT_SECONDS)),
                 created_at=str(data.get("created_at") or ""),
+                stage_bucket_receipt=(
+                    dict(raw_stage_receipt) if isinstance(raw_stage_receipt, Mapping) else None
+                ),
+                allowed_outbox_prefixes_sha256=(
+                    str(raw_allowlist_sha) if raw_allowlist_sha is not None else None
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise RunRecordCorruptError(f"run_json_invalid:{exc}") from exc
@@ -576,6 +594,14 @@ def write_or_verify_run_json(
                 drifted.append(
                     f"{field_name}:frozen={getattr(existing, field_name)}!=current={getattr(candidate, field_name)}"
                 )
+        if (
+            existing.allowed_outbox_prefixes_sha256 is not None
+            and existing.allowed_outbox_prefixes_sha256 != candidate.allowed_outbox_prefixes_sha256
+        ):
+            drifted.append(
+                f"allowed_outbox_prefixes_sha256:frozen={existing.allowed_outbox_prefixes_sha256}"
+                f"!=current={candidate.allowed_outbox_prefixes_sha256}"
+            )
         if drifted:
             raise FrozenVersionDriftError(
                 _redact_secrets(f"run_version_freeze_drift:{';'.join(drifted)}")

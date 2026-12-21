@@ -39,6 +39,8 @@ for p in (str(CLOUDSQL_DIR), str(ML_CONTROLLER_DIR)):
         sys.path.insert(0, p)
 
 import pg_catalog_diff as pcd  # noqa: E402
+from pg_mirror import catchup as pg_catchup  # noqa: E402
+from pg_mirror import d1_reader as pg_d1_reader  # noqa: E402
 from pg_mirror import parity  # noqa: E402
 
 
@@ -117,7 +119,9 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
                   key_json TEXT,
                   reason TEXT NOT NULL,
                   enqueued_at TEXT NOT NULL,
-                  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+                  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload')),
+                  attempts INTEGER NOT NULL DEFAULT 0,
+                  last_attempt_at TEXT
                 );
                 CREATE TABLE "{self.learning_schema}"."multi_type_parity" (
                   id BIGINT PRIMARY KEY,
@@ -278,7 +282,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual([s.name for s in specs], ["composite_pk_parity", "multi_type_parity"])
 
             # 1a. Direct bit-for-bit checksum comparison on SQLite vs PG 16 (multi-page keyset!)
-            guarded = parity.GuardedD1Reader(parity.SqliteD1Reader(sqlite_conn), max_rows_read_per_run=100_000)
+            guarded = parity.GuardedD1Reader(pg_d1_reader.SqliteLearningD1Reader(sqlite_conn), max_rows_read_per_run=100_000)
             for spec in specs:
                 d1_ck = parity.compute_sqlite_table_checksum(guarded, spec, page_size=2)
                 pg_ck = parity.compute_pg_table_checksum(
@@ -296,7 +300,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             now_utc = datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc)
             rep_daily = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="live-daily-1",
@@ -312,7 +316,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             # 1c. Full weekly COUNT + checksum run against real PG 16
             rep_weekly = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="weekly",
                 run_id="live-weekly-1",
@@ -371,7 +375,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             pg_conn.commit()
             rep_19 = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="live-clock-19",
@@ -392,7 +396,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             pg_conn.commit()
             rep_21 = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="live-clock-21",
@@ -422,7 +426,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             pg_conn.commit()
             rep_nan = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="live-nan",
@@ -441,7 +445,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
 
             rep_nan_w = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="weekly",
                 run_id="live-nan-weekly",
@@ -464,7 +468,7 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             pg_conn.commit()
             rep_mut = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(sqlite_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="live-cell-and-row",
@@ -543,6 +547,120 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertTrue(by_post["multi_type_parity"].allow_small_table_scan)
             self.assertEqual(by_post["composite_pk_parity"].estimated_rows, 4)
             self.assertFalse(by_post["composite_pk_parity"].allow_small_table_scan)
+        finally:
+            sqlite_conn.close()
+            self._cleanup_pg_schemas(pg_conn)
+
+    def test_4_live_pg16_spec12_1_weekly_drain_diff_date_range_escalates_catchup_to_weekend_reload(self) -> None:
+        """SPEC §11-5 / §12-1 live PG16 E2E: drained 130d-old rows -> weekly enqueues diff_date_range -> #748 marks needs_weekend_reload."""
+        sqlite_conn, pg_conn = self._setup_dual_dbs()
+        try:
+            # Insert an old row from 2026-08-10 (138 days before 2026-12-26, strictly outside 35d window)
+            old_row = (
+                100,
+                "2026-08-10",
+                "2330",
+                10,
+                0.75,
+                "drained old row",
+                "{}",
+                b"\x01",
+                "2026-08-10 05:00:00",
+                "2026-08-10 05:00:00+00:00",
+            )
+            sqlite_conn.execute("INSERT INTO multi_type_parity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", old_row)
+            sqlite_conn.commit()
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.learning_schema}"."multi_type_parity" '
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    old_row,
+                )
+            pg_conn.commit()
+
+            # Simulate D1 retention drain deleting the 2026-08-10 row ONLY in D1 (PG still holds it -> pg_extra)
+            sqlite_conn.execute("DELETE FROM multi_type_parity WHERE id = 100")
+            sqlite_conn.commit()
+
+            overrides = {
+                "multi_type_parity": {
+                    "catchup_class": "full",
+                    "scale_tier": "large_ge_20k",
+                    "window_mode": "date_lookback",
+                    "window_column": "signal_date",
+                    "window_days": 35,
+                }
+            }
+            specs = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides=overrides,
+                tables=["multi_type_parity"],
+            )
+            sat_0830_tw = datetime(2026, 12, 26, 0, 30, 0, tzinfo=timezone.utc)
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="weekly",
+                run_id="live-weekly-drain-e2e",
+                run_date="2026-12-26",
+                now_utc=sat_0830_tw,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep.status, "diff")
+            self.assertEqual(rep.weekly_diff_direction, "pg_extra")
+            self.assertEqual(rep.results[0].metrics["diff_min_date"], "2026-08-10")
+            self.assertEqual(rep.results[0].metrics["diff_max_date"], "2026-08-10")
+
+            # Verify reconcile_queue_v1 row carries diff_min_date/diff_max_date
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'SELECT id, key_json, reason, state FROM "{self.mirror_schema}"."reconcile_queue_v1" '
+                    "WHERE table_name = 'multi_type_parity' ORDER BY id DESC LIMIT 1"
+                )
+                qid, key_json, reason, state = cur.fetchone()
+            self.assertEqual(state, "pending")
+            self.assertEqual(reason, "parity_weekly_pg_extra")
+            key_obj = json.loads(key_json)
+            self.assertEqual(key_obj["diff_min_date"], "2026-08-10")
+
+            # Now run `#748` catchup._reconcile_table_dirty with the queued diff_date_range -> MUST escalate to needs_weekend_reload!
+            diff_range = pg_catchup._extract_diff_date_range(key_obj, reason)
+            self.assertEqual(diff_range, ("2026-08-10", "2026-08-10"))
+            meta = pg_catchup.TableCatchupMeta(
+                table="multi_type_parity",
+                pk_columns=("id",),
+                all_columns=(
+                    "id", "signal_date", "symbol", "qty", "score",
+                    "label_text", "payload_json", "raw_blob", "updated_at", "event_ts",
+                ),
+                catchup_class="full",
+                keyrange_mode="date_lookback",
+                keyrange_column="signal_date",
+                keyrange_window_days=35,
+            )
+            guarded = pg_d1_reader.GuardedD1Reader(pg_d1_reader.SqliteLearningD1Reader(sqlite_conn))
+            outcome = pg_catchup._reconcile_table_dirty(
+                guarded_d1=guarded,
+                pg_conn=pg_conn,
+                learning_schema=self.learning_schema,
+                meta=meta,
+                marked_at_utc=sat_0830_tw,
+                now_utc=sat_0830_tw,
+                diff_date_range=diff_range,
+            )
+            self.assertEqual(outcome, "needs_weekend_reload")
+            pg_catchup.pg_mark_reconcile_queue_state(
+                pg_conn, [qid], state="needs_weekend_reload", mirror_schema=self.mirror_schema
+            )
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'SELECT state FROM "{self.mirror_schema}"."reconcile_queue_v1" WHERE id = %s',
+                    (qid,),
+                )
+                self.assertEqual(cur.fetchone()[0], "needs_weekend_reload")
         finally:
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)

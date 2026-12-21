@@ -1,15 +1,15 @@
 /**
- * Cloud SQL Stage 1 (S1-5, board#789 / #581, CR r1 F4 & F5):
- * Worker-side KV parity summary writer, fail-closed parser/reader (for board#808
- * monitoring Worker), and segmented continuation runner.
+ * Cloud SQL Stage 1 (S1-5, board#789 / #581, CR r1 F4/F5 & CR r2 N2/S2):
+ * Worker-side KV parity summary writer and fail-closed parser/reader (for board#808
+ * monitoring Worker), invoked directly from `#748` `runPgMirrorParityTask`.
  *
  * Security & scope invariants (CR r1 F5, SECURITY_REVIEW §10-8 & S-F):
  * - Keys: `pg_mirror:parity:v1:daily` (TTL 36h = 129600s) and
  *   `pg_mirror:parity:v1:weekly` (TTL 8d = 691200s). Strictly outside `pg_mirror:lost:*`.
  * - Strictly allowlisted JSON schema (v1): NEVER stores SQL, PK values, DSNs, hostnames,
  *   secrets, tokens, or raw error strings.
- * - Written on EVERY outcome (`ok`, `diff`, `error`, `stopped`, including HTTP errors &
- *   timeouts) so stale `ok` never lingers until TTL expiry.
+ * - Written on EVERY terminal outcome (`ok`, `diff`, `error`, `stopped`, including HTTP
+ *   errors, budget_exhausted, & timeouts) so stale `ok` never lingers until TTL expiry.
  * - KV write failure logs a sanitized warning only and NEVER alters task return/throw.
  * - Fail-closed reader returns `state: 'unknown'` on missing key, corrupt JSON, wrong
  *   `schema_version`, invalid status/error_class, or stale `finished_at`
@@ -150,12 +150,23 @@ function sanitizeStatus(raw: string | null | undefined): PgMirrorParitySummarySt
   return 'error'
 }
 
-function sanitizeDirection(raw: unknown): PgMirrorWeeklyDiffDirection | null {
+export function sanitizeWeeklyDiffDirection(raw: unknown): PgMirrorWeeklyDiffDirection | null {
   if (typeof raw !== 'string') return null
   const norm = raw.trim().toLowerCase()
   return VALID_DIRECTIONS.has(norm as PgMirrorWeeklyDiffDirection)
     ? (norm as PgMirrorWeeklyDiffDirection)
     : null
+}
+
+export function mergeWeeklyDiffDirection(
+  prev: PgMirrorWeeklyDiffDirection | null | undefined,
+  nextRaw: unknown,
+): PgMirrorWeeklyDiffDirection | null {
+  const p = prev ? sanitizeWeeklyDiffDirection(prev) : null
+  const n = sanitizeWeeklyDiffDirection(nextRaw)
+  if (!p) return n
+  if (!n) return p
+  return p === n ? p : 'mixed'
 }
 
 /**
@@ -204,7 +215,7 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
     diff_tables_truncated: diffList.truncated,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
-    weekly_diff_direction: mode === 'weekly' ? sanitizeDirection(input.weekly_diff_direction) : null,
+    weekly_diff_direction: mode === 'weekly' ? sanitizeWeeklyDiffDirection(input.weekly_diff_direction) : null,
   }
 }
 
@@ -332,7 +343,7 @@ export function parsePgMirrorParitySummary(
     diff_tables_truncated: obj.diff_tables_truncated as number,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
-    weekly_diff_direction: sanitizeDirection(obj.weekly_diff_direction),
+    weekly_diff_direction: sanitizeWeeklyDiffDirection(obj.weekly_diff_direction),
   }
   return { state: summary.status, reason: null, summary }
 }
@@ -353,173 +364,5 @@ export async function readPgMirrorParitySummary(
     return parsePgMirrorParitySummary(raw, expectedMode, options)
   } catch {
     return { state: 'unknown', reason: 'kv_read_failed', summary: null }
-  }
-}
-
-export interface ParitySegmentCallResponse {
-  statusCode: number
-  ok: boolean
-  parsed: Record<string, unknown> | null
-}
-
-/**
- * Execute segmented parity calls (`cursor` -> `next_cursor` -> `complete: true`)
- * so every HTTP request stays well within CF Worker / edge timeouts (CR r1 F4),
- * and ALWAYS persist the aggregated KV parity summary in `finally` (CR r1 F5).
- */
-export async function runPgMirrorParitySegmentsWithSummary(params: {
-  kv: Pick<KVNamespace, 'put'> | null | undefined
-  mode: PgMirrorParityMode
-  runId: string
-  runDate?: string
-  timeBudgetSecPerSegment?: number
-  maxSegments?: number
-  nowMs?: () => number
-  callSegment: (segmentPayload: Record<string, unknown>, segmentIndex: number) => Promise<ParitySegmentCallResponse>
-}): Promise<{ summary: PgMirrorParitySummaryV1; segmentsExecuted: number; complete: boolean; lastHttpStatus: number }> {
-  const nowFn = params.nowMs ?? (() => Date.now())
-  const maxSegments = Math.max(1, Math.min(params.maxSegments ?? 30, 100))
-  const timeBudget = params.timeBudgetSecPerSegment ?? 45
-
-  let cursor: string | undefined
-  let complete = false
-  let segmentsExecuted = 0
-  let lastHttpStatus = 200
-
-  let aggStatus: PgMirrorParitySummaryStatus = 'ok'
-  let aggErrorClass: string | null = null
-  let tablesChecked = 0
-  let tablesSkipped = 0
-  let tablesWithDiff = 0
-  let diffCount = 0
-  let reconcileEnqueued = 0
-  let rowsRead = 0
-  const diffTables: string[] = []
-  let diffTablesTruncated = 0
-  const skippedTables: string[] = []
-  let skippedTablesTruncated = 0
-  const directions = new Set<PgMirrorWeeklyDiffDirection>()
-
-  let finalSummary: PgMirrorParitySummaryV1 | null = null
-
-  try {
-    while (segmentsExecuted < maxSegments) {
-      const segPayload: Record<string, unknown> = {
-        trigger_id: params.runId,
-        domain: 'learning',
-        mode: params.mode,
-        time_budget_sec: timeBudget,
-        ...(params.runDate ? { run_date: params.runDate } : {}),
-        ...(cursor ? { cursor } : {}),
-      }
-      let resp: ParitySegmentCallResponse
-      try {
-        resp = await params.callSegment(segPayload, segmentsExecuted)
-      } catch (err) {
-        lastHttpStatus = 0
-        aggStatus = 'error'
-        const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || /timeout/i.test(err.message))
-        aggErrorClass = isTimeout ? 'timeout' : 'network_error'
-        break
-      }
-
-      segmentsExecuted += 1
-      lastHttpStatus = resp.statusCode
-      const parsed = resp.parsed
-
-      tablesChecked += safeNonNegativeInt(parsed?.tables_checked)
-      tablesSkipped += safeNonNegativeInt(parsed?.tables_skipped)
-      tablesWithDiff += safeNonNegativeInt(parsed?.tables_with_diff)
-      diffCount += safeNonNegativeInt(parsed?.diff_count)
-      reconcileEnqueued += safeNonNegativeInt(parsed?.reconcile_enqueued)
-      rowsRead += safeNonNegativeInt(parsed?.rows_read)
-
-      if (Array.isArray(parsed?.diff_tables)) {
-        for (const t of parsed.diff_tables) {
-          if (typeof t === 'string') diffTables.push(t)
-        }
-      }
-      diffTablesTruncated += safeNonNegativeInt(parsed?.diff_tables_truncated)
-
-      if (Array.isArray(parsed?.skipped_tables)) {
-        for (const t of parsed.skipped_tables) {
-          if (typeof t === 'string') skippedTables.push(t)
-        }
-      }
-      skippedTablesTruncated += safeNonNegativeInt(parsed?.skipped_tables_truncated)
-
-      const segDir = sanitizeDirection(parsed?.weekly_diff_direction)
-      if (segDir) directions.add(segDir)
-
-      const segStatusRaw = typeof parsed?.status === 'string' ? parsed.status.trim().toLowerCase() : ''
-      const segErr = sanitizeParityErrorClass(parsed?.error_class)
-
-      if (!resp.ok) {
-        aggStatus = 'error'
-        aggErrorClass = segErr ?? `http_${resp.statusCode}`
-        break
-      }
-      if (segStatusRaw === 'stopped') {
-        aggStatus = 'stopped'
-        aggErrorClass = segErr ?? 'stopped'
-        break
-      }
-      if (segStatusRaw === 'error' || segStatusRaw === 'failed') {
-        aggStatus = 'error'
-        aggErrorClass = segErr ?? 'controller_error'
-        break
-      }
-      if (segStatusRaw === 'diff' || safeNonNegativeInt(parsed?.diff_count) > 0) {
-        aggStatus = 'diff'
-        aggErrorClass = segErr ?? 'parity_diff_detected'
-      }
-
-      const segComplete = parsed?.complete !== false
-      const nextCur = typeof parsed?.next_cursor === 'string' ? parsed.next_cursor.trim() : ''
-      if (segComplete || !nextCur) {
-        complete = true
-        break
-      }
-      cursor = nextCur
-    }
-
-    if (!complete && aggStatus === 'ok') {
-      aggStatus = 'stopped'
-      aggErrorClass = 'max_segments_exceeded'
-    }
-  } finally {
-    let aggDirection: PgMirrorWeeklyDiffDirection | null = null
-    if (directions.size === 1) {
-      aggDirection = Array.from(directions)[0]
-    } else if (directions.size > 1) {
-      aggDirection = 'mixed'
-    }
-    const { summary } = await writePgMirrorParitySummary(params.kv, {
-      mode: params.mode,
-      run_id: params.runId,
-      run_date: params.runDate,
-      nowMs: nowFn(),
-      status: aggStatus,
-      error_class: aggErrorClass,
-      tables_checked: tablesChecked,
-      tables_skipped: tablesSkipped,
-      tables_with_diff: tablesWithDiff,
-      diff_count: diffCount,
-      reconcile_enqueued: reconcileEnqueued,
-      rows_read: rowsRead,
-      diff_tables: diffTables,
-      diff_tables_truncated: diffTablesTruncated,
-      skipped_tables: skippedTables,
-      skipped_tables_truncated: skippedTablesTruncated,
-      weekly_diff_direction: aggDirection,
-    })
-    finalSummary = summary
-  }
-
-  return {
-    summary: finalSummary!,
-    segmentsExecuted,
-    complete,
-    lastHttpStatus,
   }
 }

@@ -11,8 +11,9 @@ Security contracts (SPEC §3.4, §4.2, §4.3; SECURITY_REVIEW S-A, S-F, S-K):
   - Reads raw request body and validates manually so FastAPI NEVER emits a
     default 422 echoing `input` (SQL/parameters) back to callers.
   - Hard 4 MiB request size limit (below Cloud Run 32 MiB cap, C6).
-  - Response bodies contain strictly `{status, error_class}` — zero SQL, zero
-    bind parameters, zero DSNs, zero raw PG error strings.
+  - Response bodies contain strictly allowlisted sanitized fields (`{status, error_class}`
+    for apply/catchup; plus cursor, counts, and table names for parity per SPEC §11-2) —
+    zero SQL, zero bind parameters, zero DSNs, zero raw PG error strings.
 """
 from __future__ import annotations
 
@@ -258,11 +259,30 @@ async def trigger_learning_parity(
             content={"status": "failed", "error_class": err_cls},
         )
     if isinstance(result, dict):
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": str(result.get("status") or "ok"),
-                "error_class": result.get("error_class"),
-            },
-        )
+        # Forward strictly allowlisted S-F safe parity summary & cursor fields (SPEC §11-2 / CR r2 N2).
+        content: dict[str, Any] = {
+            "status": str(result.get("status") or "ok"),
+            "error_class": result.get("error_class"),
+        }
+        for key in (
+            "run_id",
+            "run_date",
+            "mode",
+            "complete",
+            "next_cursor",
+            "tables_checked",
+            "tables_skipped",
+            "tables_with_diff",
+            "diff_count",
+            "reconcile_enqueued",
+            "rows_read",
+            "diff_tables",
+            "diff_tables_truncated",
+            "skipped_tables",
+            "skipped_tables_truncated",
+            "weekly_diff_direction",
+        ):
+            if key in result:
+                content[key] = result[key]
+        return JSONResponse(status_code=200, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})

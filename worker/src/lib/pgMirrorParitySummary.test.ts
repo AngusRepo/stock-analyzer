@@ -1,36 +1,55 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  PG_MIRROR_PARITY_DAILY_FRESHNESS_MS,
   PG_MIRROR_PARITY_DAILY_TTL_SECONDS,
   PG_MIRROR_PARITY_MAX_DIFF_TABLES,
   PG_MIRROR_PARITY_SUMMARY_DAILY_KEY,
   PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION,
   PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY,
-  PG_MIRROR_PARITY_WEEKLY_FRESHNESS_MS,
   PG_MIRROR_PARITY_WEEKLY_TTL_SECONDS,
   buildPgMirrorParitySummary,
   parsePgMirrorParitySummary,
   pgMirrorParitySummaryKey,
   readPgMirrorParitySummary,
-  runPgMirrorParitySegmentsWithSummary,
   writePgMirrorParitySummary,
 } from './pgMirrorParitySummary'
-import { buildSchedulerAlertDedupKey } from './schedulerRunLogger'
+import {
+  PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+  runPgMirrorParityTask,
+} from './pgMirrorTriggerTasks'
+import { buildSchedulerAlertDedupKey, logSchedulerResult } from './schedulerRunLogger'
+
+const TEST_HMAC_KEY = 's1-5-r3-parity-summary-test-hmac-key-32b'
+const TEST_TS = 1798245000 // 2026-12-26T00:30:00Z (Sat 08:30 TW)
 
 class MemoryKv {
   readonly store = new Map<string, { value: string; ttl?: number }>()
+  readonly putCounts = new Map<string, number>()
   failPut = false
   failGet = false
 
   async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
     if (this.failPut) throw new Error('kv_put_boom_secret_token_xyz')
     this.store.set(key, { value, ttl: options?.expirationTtl })
+    this.putCounts.set(key, (this.putCounts.get(key) ?? 0) + 1)
   }
 
   async get(key: string): Promise<string | null> {
     if (this.failGet) throw new Error('kv_get_boom')
     return this.store.get(key)?.value ?? null
+  }
+}
+
+function makeWorkerEnv(kv: MemoryKv, enqueued: Array<{ msg: any; opts: any }> = []): any {
+  return {
+    KV: kv as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: TEST_HMAC_KEY,
+    UPDATE_QUEUE: {
+      send: async (msg: any, opts?: any) => {
+        enqueued.push({ msg, opts })
+      },
+    },
   }
 }
 
@@ -44,102 +63,260 @@ test('F5: keys stay outside pg_mirror:lost:* and daily/weekly have separate keys
   assert.equal(PG_MIRROR_PARITY_WEEKLY_TTL_SECONDS, 691_200)
 })
 
-test('F5: ok, diff, error, and timeout outcomes all write allowlisted v1 JSON to KV', async () => {
+test('N2 (§11-2/§12-2) + F5: runPgMirrorParityTask 3-segment completion writes KV summary once with exact TTL', async () => {
   const kv = new MemoryKv()
-  const nowMs = Date.parse('2026-12-26T00:35:00.000Z') // 2026-12-26 08:35 TW
+  const enqueued: Array<{ msg: any; opts: any }> = []
+  const env = makeWorkerEnv(kv, enqueued)
+  const seenPayloads: Array<Record<string, unknown>> = []
+  let callIdx = 0
 
-  // 1. ok
-  const resOk = await runPgMirrorParitySegmentsWithSummary({
-    kv,
-    mode: 'daily',
-    runId: 'parity-daily-ok1',
-    runDate: '2026-12-26',
-    nowMs: () => nowMs,
-    callSegment: async () => ({
-      statusCode: 200,
-      ok: true,
-      parsed: {
-        status: 'ok',
-        error_class: null,
-        tables_checked: 145,
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'meta_shadow_decisions',
+        tables_checked: 50,
+        tables_skipped: 1,
+        skipped_tables: ['orphan_table_a'],
+        tables_with_diff: 0,
+        diff_count: 0,
+        reconcile_enqueued: 0,
+        rows_read: 30_000,
+      }), { status: 200 })
+    }
+    if (callIdx === 2) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 50,
         tables_skipped: 0,
         tables_with_diff: 0,
         diff_count: 0,
         reconcile_enqueued: 0,
-        rows_read: 12345,
-        complete: true,
-      },
-    }),
-  })
-  assert.equal(resOk.summary.status, 'ok')
-  assert.equal(resOk.summary.error_class, null)
-  const storedDaily = kv.store.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY)
-  assert.ok(storedDaily)
-  assert.equal(storedDaily.ttl, PG_MIRROR_PARITY_DAILY_TTL_SECONDS)
-  const parsedDaily = JSON.parse(storedDaily.value)
-  assert.equal(parsedDaily.schema_version, PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION)
-  assert.equal(parsedDaily.tables_checked, 145)
-  assert.equal(parsedDaily.rows_read, 12345)
+        rows_read: 40_000,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 45,
+      tables_skipped: 0,
+      tables_with_diff: 0,
+      diff_count: 0,
+      reconcile_enqueued: 0,
+      rows_read: 25_000,
+    }), { status: 200 })
+  }
 
-  // 2. diff (weekly)
-  const resDiff = await runPgMirrorParitySegmentsWithSummary({
-    kv,
+  // Segment 1 -> partial (does NOT write final summary KV yet)
+  const s1 = await runPgMirrorParityTask(env, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl })
+  assert.match(s1, /status=partial mode=weekly/)
+  assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY) ?? 0, 0)
+
+  // Segment 2 -> partial (carries cumulative rows_read_so_far=30000 and alert_dedup_scope=weekly)
+  const s2 = await runPgMirrorParityTask(env, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS + 15, fetchImpl })
+  assert.match(s2, /status=partial mode=weekly/)
+  assert.equal(seenPayloads[1].cursor, 'meta_shadow_decisions')
+  assert.equal(seenPayloads[1].rows_read_so_far, 30_000)
+  assert.equal(seenPayloads[1].alert_dedup_scope, 'weekly')
+  assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY) ?? 0, 0)
+
+  // Segment 3 -> complete -> writes KV summary EXACTLY ONCE
+  const s3 = await runPgMirrorParityTask(env, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS + 30, fetchImpl })
+  assert.match(s3, /status=complete mode=weekly/)
+  assert.equal(seenPayloads[2].cursor, 'predictions')
+  assert.equal(seenPayloads[2].rows_read_so_far, 70_000)
+  assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY), 1)
+
+  const stored = kv.store.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY)
+  assert.ok(stored)
+  assert.equal(stored.ttl, PG_MIRROR_PARITY_WEEKLY_TTL_SECONDS)
+  const readBack = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'weekly', { nowMs: (TEST_TS + 60) * 1000 })
+  assert.equal(readBack.state, 'ok')
+  assert.ok(readBack.summary)
+  assert.equal(readBack.summary.schema_version, PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION)
+  assert.equal(readBack.summary.tables_checked, 145)
+  assert.equal(readBack.summary.tables_skipped, 1)
+  assert.deepEqual(readBack.summary.skipped_tables, ['orphan_table_a'])
+  assert.equal(readBack.summary.rows_read, 95_000)
+  assert.equal(readBack.summary.diff_count, 0)
+  assert.equal(readBack.summary.error_class, null)
+})
+
+test('N2 + N4: segment 2 timeout writes error/timeout KV summary, throws with mode=weekly, and dedup key contains :weekly:', async () => {
+  const kv = new MemoryKv()
+  const env = makeWorkerEnv(kv)
+  let callIdx = 0
+  const fetchImpl: typeof fetch = async () => {
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 30,
+        rows_read: 12_000,
+        diff_count: 0,
+      }), { status: 200 })
+    }
+    const err = new Error('The operation was aborted due to timeout')
+    err.name = 'TimeoutError'
+    throw err
+  }
+
+  await runPgMirrorParityTask(env, {
     mode: 'weekly',
-    runId: 'parity-weekly-diff1',
     runDate: '2026-12-26',
-    nowMs: () => nowMs,
-    callSegment: async () => ({
-      statusCode: 200,
-      ok: true,
-      parsed: {
-        status: 'diff',
-        error_class: 'parity_diff_detected',
-        tables_checked: 145,
-        tables_skipped: 0,
+    nowSeconds: TEST_TS,
+    fetchImpl,
+  })
+
+  let caughtMsg = ''
+  await assert.rejects(
+    async () => {
+      try {
+        await runPgMirrorParityTask(env, {
+          mode: 'weekly',
+          runDate: '2026-12-26',
+          nowSeconds: TEST_TS + 20,
+          fetchImpl,
+        })
+      } catch (e: any) {
+        caughtMsg = e?.message ?? String(e)
+        throw e
+      }
+    },
+    /mode=weekly.*error_class=timeout/,
+  )
+
+  const readBack = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'weekly', { nowMs: (TEST_TS + 30) * 1000 })
+  assert.equal(readBack.state, 'error')
+  assert.ok(readBack.summary)
+  assert.equal(readBack.summary.error_class, 'timeout')
+  assert.equal(readBack.summary.tables_checked, 30)
+  assert.equal(readBack.summary.rows_read, 12_000)
+
+  // N4: timeout error dedup key carries :weekly: both via structured scope and fallback message match
+  const keyExplicit = buildSchedulerAlertDedupKey('pg-mirror-parity', '2026-12-26', {
+    scopeOnlyEnv: false,
+    isCritical: false,
+    error: caughtMsg,
+    alertDedupScope: 'weekly',
+  })
+  const keyFromMsg = buildSchedulerAlertDedupKey('pg-mirror-parity', '2026-12-26', {
+    scopeOnlyEnv: false,
+    isCritical: false,
+    error: caughtMsg,
+  })
+  assert.equal(keyExplicit, 'cron:alert:pg-mirror-parity:weekly:2026-12-26')
+  assert.equal(keyFromMsg, 'cron:alert:pg-mirror-parity:weekly:2026-12-26')
+})
+
+test('N2 + N3: 2-segment cumulative rows_read > cap writes budget_exhausted summary (stopped) and throws', async () => {
+  const kv = new MemoryKv()
+  const env = makeWorkerEnv(kv)
+  let callIdx = 0
+  const fetchImpl: typeof fetch = async () => {
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 60,
+        rows_read: 120_000,
+        diff_count: 0,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'budget_exhausted',
+      error_class: 'budget_exhausted',
+      complete: false,
+      next_cursor: 'strategy_decision_log',
+      tables_checked: 20,
+      rows_read: 85_000,
+      diff_count: 0,
+    }), { status: 200 })
+  }
+
+  await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    nowSeconds: TEST_TS,
+    fetchImpl,
+  })
+
+  await assert.rejects(
+    () => runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-26',
+      nowSeconds: TEST_TS + 15,
+      fetchImpl,
+      maxRowsReadTotal: PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
+    }),
+    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=205000/,
+  )
+
+  const readBack = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 30) * 1000 })
+  assert.equal(readBack.state, 'stopped')
+  assert.ok(readBack.summary)
+  assert.equal(readBack.summary.error_class, 'budget_exhausted')
+  assert.equal(readBack.summary.rows_read, 205_000)
+  assert.equal(readBack.summary.tables_checked, 80)
+  assert.equal(kv.store.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY)?.ttl, PG_MIRROR_PARITY_DAILY_TTL_SECONDS)
+})
+
+test('N2 + F5: weekly diff across segments writes diff summary (pg_extra + diff_tables) and throws with mode=weekly', async () => {
+  const kv = new MemoryKv()
+  const env = makeWorkerEnv(kv)
+  let callIdx = 0
+  const fetchImpl: typeof fetch = async () => {
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 50,
         tables_with_diff: 1,
         diff_count: 1,
         reconcile_enqueued: 1,
-        rows_read: 55000,
+        rows_read: 25_000,
         diff_tables: ['predictions'],
         weekly_diff_direction: 'pg_extra',
-        complete: true,
-      },
-    }),
-  })
-  assert.equal(resDiff.summary.status, 'diff')
-  assert.deepEqual(resDiff.summary.diff_tables, ['predictions'])
-  assert.equal(resDiff.summary.weekly_diff_direction, 'pg_extra')
-  assert.equal(kv.store.get(PG_MIRROR_PARITY_SUMMARY_WEEKLY_KEY)?.ttl, PG_MIRROR_PARITY_WEEKLY_TTL_SECONDS)
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 95,
+      tables_with_diff: 0,
+      diff_count: 0,
+      reconcile_enqueued: 0,
+      rows_read: 30_000,
+    }), { status: 200 })
+  }
 
-  // 3. HTTP error
-  const resErr = await runPgMirrorParitySegmentsWithSummary({
-    kv,
-    mode: 'daily',
-    runId: 'parity-daily-http502',
-    runDate: '2026-12-26',
-    nowMs: () => nowMs,
-    callSegment: async () => ({ statusCode: 502, ok: false, parsed: null }),
-  })
-  assert.equal(resErr.summary.status, 'error')
-  assert.equal(resErr.summary.error_class, 'http_502')
-  assert.equal(JSON.parse(kv.store.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY)!.value).error_class, 'http_502')
+  await runPgMirrorParityTask(env, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl })
+  await assert.rejects(
+    () => runPgMirrorParityTask(env, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: TEST_TS + 10, fetchImpl }),
+    /mode=weekly.*status=diff.*error_class=parity_diff_detected/,
+  )
 
-  // 4. Timeout
-  const resTimeout = await runPgMirrorParitySegmentsWithSummary({
-    kv,
-    mode: 'daily',
-    runId: 'parity-daily-timeout',
-    runDate: '2026-12-26',
-    nowMs: () => nowMs,
-    callSegment: async () => {
-      const err = new Error('The operation was aborted due to timeout')
-      err.name = 'TimeoutError'
-      throw err
-    },
-  })
-  assert.equal(resTimeout.summary.status, 'error')
-  assert.equal(resTimeout.summary.error_class, 'timeout')
-  assert.equal(JSON.parse(kv.store.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY)!.value).error_class, 'timeout')
+  const readBack = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'weekly', { nowMs: (TEST_TS + 20) * 1000 })
+  assert.equal(readBack.state, 'diff')
+  assert.ok(readBack.summary)
+  assert.deepEqual(readBack.summary.diff_tables, ['predictions'])
+  assert.equal(readBack.summary.weekly_diff_direction, 'pg_extra')
+  assert.equal(readBack.summary.tables_checked, 145)
+  assert.equal(readBack.summary.tables_with_diff, 1)
+  assert.equal(readBack.summary.reconcile_enqueued, 1)
 })
 
 test('F5: secret/token-shaped error strings and invalid table names never leak into KV, and >20 diff_tables truncates', async () => {
@@ -178,16 +355,16 @@ test('F5: KV put failure logs warning only and never throws', async () => {
   assert.equal(res.summary.status, 'ok')
 })
 
-test('F5: fail-closed reader returns unknown on missing, corrupt, wrong schema, bad status, or stale entry', async () => {
+test('F5 + S2: fail-closed reader enforces literal freshness boundaries (daily 25h ok / 27h stale; weekly 7d+5h ok / 7d+7h stale)', async () => {
   const kv = new MemoryKv()
   const baseMs = Date.parse('2026-12-26T00:00:00.000Z')
+  const HOUR_MS = 3_600_000
 
-  // Missing
+  // Missing / corrupt / bad schema / bad status
   assert.equal((await readPgMirrorParitySummary(kv, 'daily', { nowMs: baseMs })).state, 'unknown')
-  // Corrupt JSON
   assert.equal(parsePgMirrorParitySummary('{not-json', 'daily', { nowMs: baseMs }).state, 'unknown')
-  // Wrong schema_version
-  const valid = buildPgMirrorParitySummary({
+
+  const validDaily = buildPgMirrorParitySummary({
     mode: 'daily',
     run_id: 'r1',
     run_date: '2026-12-26',
@@ -195,28 +372,21 @@ test('F5: fail-closed reader returns unknown on missing, corrupt, wrong schema, 
     status: 'ok',
   })
   assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify({ ...valid, schema_version: 2 }), 'daily', { nowMs: baseMs }).state,
+    parsePgMirrorParitySummary(JSON.stringify({ ...validDaily, schema_version: 2 }), 'daily', { nowMs: baseMs }).state,
     'unknown',
   )
-  // Invalid status
   assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify({ ...valid, status: 'bogus' }), 'daily', { nowMs: baseMs }).state,
+    parsePgMirrorParitySummary(JSON.stringify({ ...validDaily, status: 'bogus' }), 'daily', { nowMs: baseMs }).state,
     'unknown',
   )
-  // Fresh daily (25h59m) -> ok; stale daily (26h01m) -> unknown
-  assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify(valid), 'daily', {
-      nowMs: baseMs + PG_MIRROR_PARITY_DAILY_FRESHNESS_MS - 60_000,
-    }).state,
-    'ok',
-  )
-  assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify(valid), 'daily', {
-      nowMs: baseMs + PG_MIRROR_PARITY_DAILY_FRESHNESS_MS + 60_000,
-    }).state,
-    'unknown',
-  )
-  // Weekly freshness (7d+6h)
+
+  // S2 literal boundary assertions (kills CR M4 mutation 26h -> 96h)
+  const daily25h = parsePgMirrorParitySummary(JSON.stringify(validDaily), 'daily', { nowMs: baseMs + 25 * HOUR_MS })
+  assert.equal(daily25h.state, 'ok')
+  const daily27h = parsePgMirrorParitySummary(JSON.stringify(validDaily), 'daily', { nowMs: baseMs + 27 * HOUR_MS })
+  assert.equal(daily27h.state, 'unknown')
+  assert.equal(daily27h.reason, 'stale')
+
   const validWeekly = buildPgMirrorParitySummary({
     mode: 'weekly',
     run_id: 'w1',
@@ -225,109 +395,40 @@ test('F5: fail-closed reader returns unknown on missing, corrupt, wrong schema, 
     status: 'diff',
     error_class: 'parity_diff_detected',
   })
-  assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify(validWeekly), 'weekly', {
-      nowMs: baseMs + PG_MIRROR_PARITY_WEEKLY_FRESHNESS_MS - 60_000,
-    }).state,
-    'diff',
-  )
-  assert.equal(
-    parsePgMirrorParitySummary(JSON.stringify(validWeekly), 'weekly', {
-      nowMs: baseMs + PG_MIRROR_PARITY_WEEKLY_FRESHNESS_MS + 60_000,
-    }).state,
-    'unknown',
-  )
+  const weekly7d5h = parsePgMirrorParitySummary(JSON.stringify(validWeekly), 'weekly', {
+    nowMs: baseMs + (7 * 24 + 5) * HOUR_MS,
+  })
+  assert.equal(weekly7d5h.state, 'diff')
+  const weekly7d7h = parsePgMirrorParitySummary(JSON.stringify(validWeekly), 'weekly', {
+    nowMs: baseMs + (7 * 24 + 7) * HOUR_MS,
+  })
+  assert.equal(weekly7d7h.state, 'unknown')
+  assert.equal(weekly7d7h.reason, 'stale')
 })
 
-test('F4: segmented continuation loops cursor -> next_cursor -> complete and aggregates counts', async () => {
+test('N4 (§11-3/§12-3): scheduler alert dedup separates daily and weekly via alert_dedup_scope even on opaque timeout errors', async () => {
   const kv = new MemoryKv()
-  const seenCursors: Array<string | undefined> = []
-  const res = await runPgMirrorParitySegmentsWithSummary({
-    kv,
-    mode: 'daily',
-    runId: 'parity-seg-1',
-    runDate: '2026-12-26',
-    timeBudgetSecPerSegment: 40,
-    callSegment: async (payload, idx) => {
-      seenCursors.push(payload.cursor as string | undefined)
-      if (idx === 0) {
-        return {
-          statusCode: 200,
-          ok: true,
-          parsed: {
-            status: 'ok',
-            tables_checked: 50,
-            tables_skipped: 1,
-            rows_read: 4000,
-            complete: false,
-            next_cursor: 'meta_shadow_decisions',
-          },
-        }
-      }
-      if (idx === 1) {
-        return {
-          statusCode: 200,
-          ok: true,
-          parsed: {
-            status: 'diff',
-            error_class: 'parity_diff_detected',
-            tables_checked: 50,
-            tables_with_diff: 1,
-            diff_count: 2,
-            reconcile_enqueued: 2,
-            rows_read: 6000,
-            diff_tables: ['predictions'],
-            complete: false,
-            next_cursor: 'predictions',
-          },
-        }
-      }
-      return {
-        statusCode: 200,
-        ok: true,
-        parsed: {
-          status: 'ok',
-          tables_checked: 45,
-          rows_read: 3000,
-          complete: true,
-          next_cursor: null,
-        },
-      }
-    },
-  })
-
-  assert.deepEqual(seenCursors, [undefined, 'meta_shadow_decisions', 'predictions'])
-  assert.equal(res.segmentsExecuted, 3)
-  assert.equal(res.complete, true)
-  assert.equal(res.summary.status, 'diff')
-  assert.equal(res.summary.tables_checked, 145)
-  assert.equal(res.summary.tables_skipped, 1)
-  assert.equal(res.summary.tables_with_diff, 1)
-  assert.equal(res.summary.diff_count, 2)
-  assert.equal(res.summary.rows_read, 13000)
-  assert.deepEqual(res.summary.diff_tables, ['predictions'])
-})
-
-test('F4: scheduler alert dedup key separates pg-mirror-parity daily and weekly on Saturday', () => {
-  const dailyKey = buildSchedulerAlertDedupKey('pg-mirror-parity', '2026-12-26', {
-    scopeOnlyEnv: false,
-    isCritical: false,
-    error: 'failed: pg-mirror-parity mode=daily trigger_id=t1 status=diff error_class=parity_diff_detected',
-  })
-  const weeklyKey = buildSchedulerAlertDedupKey('pg-mirror-parity', '2026-12-26', {
-    scopeOnlyEnv: false,
-    isCritical: false,
-    error: 'failed: pg-mirror-parity mode=weekly trigger_id=t2 status=diff error_class=parity_diff_detected',
-  })
-  assert.equal(dailyKey, 'cron:alert:pg-mirror-parity:daily:2026-12-26')
-  assert.equal(weeklyKey, 'cron:alert:pg-mirror-parity:weekly:2026-12-26')
-  assert.notEqual(dailyKey, weeklyKey)
-
-  // Unrelated tasks retain legacy dedup key format
-  const otherKey = buildSchedulerAlertDedupKey('pg-mirror-catchup', '2026-12-26', {
-    scopeOnlyEnv: false,
-    isCritical: false,
-    summary: 'failed',
-  })
-  assert.equal(otherKey, 'cron:alert:pg-mirror-catchup:2026-12-26')
+  const alertEnv = { KV: kv as unknown as KVNamespace, DISCORD_WEBHOOK_URL: 'https://discord.example.test/hook' } as any
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response('ok', { status: 204 })) as typeof fetch
+  try {
+    await logSchedulerResult(kv as unknown as KVNamespace, 'pg-mirror-parity', {
+      status: 'error',
+      summary: 'failed: /internal/pg-mirror/learning/parity error_class=timeout',
+      duration_ms: 15_000,
+      run_date: '2026-12-26',
+      alert_dedup_scope: 'daily',
+    }, alertEnv)
+    await logSchedulerResult(kv as unknown as KVNamespace, 'pg-mirror-parity', {
+      status: 'error',
+      summary: 'failed: /internal/pg-mirror/learning/parity error_class=timeout',
+      duration_ms: 15_000,
+      run_date: '2026-12-26',
+      alert_dedup_scope: 'weekly',
+    }, alertEnv)
+    assert.equal(await kv.get('cron:alert:pg-mirror-parity:daily:2026-12-26'), '1')
+    assert.equal(await kv.get('cron:alert:pg-mirror-parity:weekly:2026-12-26'), '1')
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })

@@ -34,6 +34,8 @@ REPO_ROOT = ML_CONTROLLER_DIR.parent
 if str(ML_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(ML_CONTROLLER_DIR))
 
+from pg_mirror import catchup as pg_catchup  # noqa: E402
+from pg_mirror import d1_reader as pg_d1_reader  # noqa: E402
 from pg_mirror import parity  # noqa: E402
 
 LEARNING_SCHEMA_SQL_PATH = REPO_ROOT / "worker" / "domain-schemas" / "learning.sql"
@@ -254,7 +256,7 @@ class TestPgMirrorParityDailyAndMutations(unittest.TestCase):
         self.d1_conn = _create_sample_db()
         self.pg_raw = _create_sample_db()
         self.pg_conn = _PgShimConnection(self.pg_raw)
-        self.d1_reader = parity.SqliteD1Reader(self.d1_conn)
+        self.d1_reader = pg_d1_reader.SqliteLearningD1Reader(self.d1_conn)
         self.now_utc = datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc)
         self.specs = parity.discover_table_specs_from_sqlite(
             self.d1_conn,
@@ -551,7 +553,7 @@ class TestPgMirrorParityWeeklyAndChecksum(unittest.TestCase):
         d1_conn = _create_sample_db()
         pg_raw = _create_sample_db()
         try:
-            d1_reader = parity.GuardedD1Reader(parity.SqliteD1Reader(d1_conn), max_rows_read_per_run=100_000)
+            d1_reader = parity.GuardedD1Reader(pg_d1_reader.SqliteLearningD1Reader(d1_conn), max_rows_read_per_run=100_000)
             pg_conn = _PgShimConnection(pg_raw)
             specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides={}, tables=["predictions", "composite_labels"])
 
@@ -611,17 +613,27 @@ class TestPgMirrorParityWeeklyAndChecksum(unittest.TestCase):
         d1_conn = _create_sample_db()
         pg_raw = _create_sample_db()
         try:
+            # CR r2 S1: weekly mode defaults to enforcing Saturday maintenance window even when omitted!
             rep = parity.run_parity(
                 table_specs=[],
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="weekly",
                 run_date="2026-12-26",
                 now_utc=sat_in,
-                enforce_maintenance_window=True,
             )
             self.assertEqual(rep.status, "stopped")
             self.assertEqual(rep.error_class, "saturday_maintenance_window")
+
+            rep_router = parity.run(
+                {"mode": "weekly", "run_date": "2026-12-26"},
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=[],
+                now_utc=sat_in,
+            )
+            self.assertEqual(rep_router["status"], "stopped")
+            self.assertEqual(rep_router["error_class"], "saturday_maintenance_window")
         finally:
             d1_conn.close()
             pg_raw.close()
@@ -710,7 +722,7 @@ class TestExplainGateAndRealLearningSchema(unittest.TestCase):
             # Every single daily L0/L1/L2 query MUST pass GuardedD1Reader's strict EXPLAIN gate (0 SCAN)!
             rep = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="daily",
                 run_id="real-schema-explain-gate",
@@ -743,7 +755,7 @@ class TestExplainGateAndRealLearningSchema(unittest.TestCase):
             )
             rep = parity.run_parity(
                 table_specs=[bad_spec],
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="daily",
                 run_id="bad-scan-test",
@@ -781,7 +793,7 @@ class TestExplainGateAndRealLearningSchema(unittest.TestCase):
             )
             rep = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="daily",
                 run_id="small-vs-large",
@@ -837,24 +849,52 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
     def test_slow_query_cooldown_and_rows_read_circuit_breaker(self) -> None:
         sleeps: list[float] = []
 
-        class _SlowHeavyReader:
+        class _SlowOkReader:
             def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
                 return [{"detail": "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"}]
 
             def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
-                return parity.D1QueryResult(rows=[{"__row_count": 1}], rows_read=500, duration_sec=6.2)
+                return parity.D1QueryResult(rows=[{"__row_count": 1}], rows_read=100, duration_sec=6.2)
 
-        guarded = parity.GuardedD1Reader(
-            _SlowHeavyReader(),
+        guarded_slow = parity.GuardedD1Reader(
+            _SlowOkReader(),
+            max_rows_read_per_run=400,
+            slow_query_threshold_sec=5.0,
+            slow_query_cooldown_sec=60.0,
+            sleep_fn=sleeps.append,
+        )
+        res = guarded_slow.query_guarded_result(
+            "SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?",
+            ("2026-12-17",),
+            table_name="predictions",
+            estimated_rows_read=0,
+        )
+        self.assertEqual(res.rows_read, 100)
+        self.assertEqual(sleeps, [60.0])
+
+        class _HeavyReader:
+            def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+                return [{"detail": "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"}]
+
+            def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                return parity.D1QueryResult(rows=[{"__row_count": 1}], rows_read=500, duration_sec=0.2)
+
+        guarded_heavy = parity.GuardedD1Reader(
+            _HeavyReader(),
             max_rows_read_per_run=400,
             slow_query_threshold_sec=5.0,
             slow_query_cooldown_sec=60.0,
             sleep_fn=sleeps.append,
         )
         with self.assertRaises(parity.RowsReadCircuitBreakerError) as ctx:
-            guarded.query("SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?", ("2026-12-17",))
+            guarded_heavy.query_guarded_result(
+                "SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?",
+                ("2026-12-17",),
+                table_name="predictions",
+                estimated_rows_read=0,
+            )
         self.assertEqual(ctx.exception.exit_code, parity.EXIT_ROWS_READ_BREAKER)
-        self.assertEqual(sleeps, [60.0])
+        self.assertEqual(ctx.exception.breaker_scope, "run_cap")
 
     def test_compliance_section_10_8_no_forbidden_recovery_claims(self) -> None:
         """SECURITY_REVIEW §10-8: source, logs, and report must NEVER claim parity recovers lost writes."""
@@ -894,7 +934,7 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
             # Path 1: diff on sentinel cell value
             rep = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="sentinel-diff",
@@ -911,7 +951,7 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
             )
             rep_err = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=pg_conn,
                 mode="daily",
                 run_id="sentinel-err",
@@ -936,7 +976,7 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
             specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides={}, tables=["predictions"])
             res = parity.run(
                 {"trigger_id": "parity-daily-trig1", "domain": "learning", "mode": "daily", "run_date": "2026-12-20"},
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 table_specs=specs,
             )
@@ -957,105 +997,126 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
 
 
 class TestCrR1FixesF1ToF4(unittest.TestCase):
-    """Explicit regression & contract tests for CR r1 findings F1, F2, F3, and F4."""
+    """Explicit regression & contract tests for CR r1 F1-F4 and CR r2 N1, N3, N5, §11/§12, S1, S3."""
 
-    def test_f1_d1_reader_single_shot_7429_no_retry_real_rows_read_and_no_hydrate(self) -> None:
+    def test_n1_f1_shared_d1_reader_single_shot_7429_real_rows_read_and_no_hydrate(self) -> None:
         from unittest import mock
-        from services import d1_client, predictions_run_contract
+        from services import predictions_run_contract
 
-        # 1a. Fake HTTP transport always returning 429 / 7429 -> MUST make strictly 1 HTTP call (0 retries!)
-        http_calls = 0
+        # N1 (§11-1): parity.py MUST share `#748` `pg_mirror.d1_reader` (zero duplicate reader/errors!)
+        self.assertIs(parity.GuardedD1Reader, pg_d1_reader.GuardedD1Reader)
+        self.assertIs(parity.RemoteLearningD1Reader, pg_d1_reader.RemoteLearningD1Reader)
+        self.assertIs(parity.SqliteLearningD1Reader, pg_d1_reader.SqliteLearningD1Reader)
+        self.assertIs(parity.ExplainGateError, pg_d1_reader.ExplainGateError)
+        self.assertIs(parity.RowsReadCircuitBreakerError, pg_d1_reader.RowsReadCircuitBreakerError)
+        self.assertIs(parity.D1OverloadStopError, pg_d1_reader.D1OverloadStopError)
+        self.assertFalse(hasattr(parity, "CloudflareD1LearningReader"))
+        self.assertFalse(hasattr(parity, "SqliteD1Reader"))
 
-        class _FakeResp429:
-            status_code = 429
-            text = '{"success":false,"errors":[{"code":7429,"message":"D1 DB is overloaded"}]}'
-            content = text.encode("utf-8")
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
 
             def json(self) -> dict[str, Any]:
-                return json.loads(self.text)
+                return self._payload
 
-        class _FakeTransport429:
-            def post(self, *args: Any, **kwargs: Any) -> _FakeResp429:
-                nonlocal http_calls
-                http_calls += 1
-                return _FakeResp429()
+        # 1a. HTTP 429 / 7429 -> strictly 1 HTTP POST (0 retries!)
+        http_calls = 0
 
-        with (
-            mock.patch.object(d1_client, "CF_ACCOUNT_ID", "acct-test"),
-            mock.patch.object(d1_client, "CF_API_TOKEN", "tok-test"),
-            mock.patch.object(d1_client, "httpx", _FakeTransport429()),
-            mock.patch.object(d1_client, "_sleep_before_retry") as mock_sleep,
-        ):
-            reader = parity.CloudflareD1LearningReader(database_id="db-learning-test", hydrate=False)
-            guarded = parity.GuardedD1Reader(reader)
-            with self.assertRaises(parity.D1OverloadStopError):
-                guarded.query("SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?", ("2026-12-17",))
-            self.assertEqual(http_calls, 1, "CR r1 F1: 429/7429 MUST stop after 1 HTTP attempt without retries")
-            mock_sleep.assert_not_called()
+        def _post_429(url: str, **kwargs: Any) -> _FakeResp:
+            nonlocal http_calls
+            http_calls += 1
+            return _FakeResp(429, {"success": False, "errors": [{"code": 7429, "message": "D1 DB is overloaded"}]})
+
+        reader_429 = pg_d1_reader.RemoteLearningD1Reader(
+            account_id="acct-test",
+            api_token="tok-test",
+            database_id="db-learning-test",
+            mode="parity",
+            http_post=_post_429,
+        )
+        guarded_429 = pg_d1_reader.GuardedD1Reader(reader_429)
+        with self.assertRaises(pg_d1_reader.D1OverloadStopError):
+            guarded_429.query_guarded_result(
+                "SELECT COUNT(*) FROM predictions WHERE prediction_date >= ?",
+                ("2026-12-17",),
+                table_name="predictions",
+                estimated_rows_read=0,
+            )
+        self.assertEqual(http_calls, 1, "F1/N1: 429/7429 MUST stop after 1 HTTP attempt without retries")
 
         # 1b. Authoritative meta.rows_read = 1,500,000 on 1-row COUNT(*) trips B6 circuit breaker!
-        def _fake_post_raw_heavy(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-            self.assertEqual(kwargs.get("max_attempts"), 1)
-            sql = str(body.get("sql") or "")
+        def _post_heavy(url: str, *, json: dict[str, Any], **kwargs: Any) -> _FakeResp:
+            sql = str(json.get("sql") or "")
             if sql.startswith("EXPLAIN QUERY PLAN"):
-                return {
-                    "success": True,
-                    "result": [
-                        {
-                            "success": True,
-                            "results": {
-                                "columns": ["id", "parent", "notused", "detail"],
-                                "rows": [[2, 0, 0, "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"]],
-                            },
-                            "meta": {"rows_read": 0},
-                        }
-                    ],
-                }
-            return {
-                "success": True,
-                "result": [
+                return _FakeResp(
+                    200,
                     {
                         "success": True,
-                        "results": {"columns": ["__row_count"], "rows": [[42]]},
-                        "meta": {"rows_read": 1_500_000},
-                    }
-                ],
-            }
+                        "result": [
+                            {
+                                "success": True,
+                                "results": [{"detail": "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"}],
+                                "meta": {"rows_read": 0},
+                            }
+                        ],
+                    },
+                )
+            return _FakeResp(
+                200,
+                {
+                    "success": True,
+                    "result": [{"success": True, "results": [{"__row_count": 42}], "meta": {"rows_read": 1_500_000}}],
+                },
+            )
 
-        heavy_reader = parity.CloudflareD1LearningReader(
+        heavy_reader = pg_d1_reader.RemoteLearningD1Reader(
+            account_id="acct-test",
+            api_token="tok-test",
             database_id="db-learning-test",
-            post_raw_fn=_fake_post_raw_heavy,
+            mode="parity",
+            http_post=_post_heavy,
         )
-        guarded_heavy = parity.GuardedD1Reader(heavy_reader, max_rows_read_per_run=200_000)
-        with self.assertRaises(parity.RowsReadCircuitBreakerError):
-            guarded_heavy.query("SELECT COUNT(*) AS __row_count FROM predictions WHERE prediction_date >= ?", ("2026-12-17",))
+        guarded_heavy = pg_d1_reader.GuardedD1Reader(heavy_reader, max_rows_read_per_run=200_000)
+        with self.assertRaises(pg_d1_reader.RowsReadCircuitBreakerError):
+            guarded_heavy.query_guarded_result(
+                "SELECT COUNT(*) AS __row_count FROM predictions WHERE prediction_date >= ?",
+                ("2026-12-17",),
+                table_name="predictions",
+                estimated_rows_read=0,
+            )
         self.assertEqual(guarded_heavy.total_rows_read, 1_500_000)
 
-        # 1c. Missing meta.rows_read MUST fail closed (`rows_read_unavailable`), NEVER fall back to len(rows)!
-        def _fake_post_raw_no_meta(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-            sql = str(body.get("sql") or "")
+        # 1c. Missing meta.rows_read in parity mode MUST fail closed (`rows_read_unavailable`), NEVER fall back to len(rows)!
+        def _post_no_meta(url: str, *, json: dict[str, Any], **kwargs: Any) -> _FakeResp:
+            sql = str(json.get("sql") or "")
             if sql.startswith("EXPLAIN QUERY PLAN"):
-                return {
-                    "success": True,
-                    "result": [
-                        {
-                            "success": True,
-                            "results": {
-                                "columns": ["id", "parent", "notused", "detail"],
-                                "rows": [[2, 0, 0, "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"]],
-                            },
-                            "meta": {"rows_read": 0},
-                        }
-                    ],
-                }
-            return {
-                "success": True,
-                "result": [{"success": True, "results": {"columns": ["id"], "rows": [[1]]}}],
-            }
+                return _FakeResp(
+                    200,
+                    {
+                        "success": True,
+                        "result": [
+                            {
+                                "success": True,
+                                "results": [{"detail": "SEARCH predictions USING INDEX idx_predictions_date (prediction_date>?)"}],
+                                "meta": {"rows_read": 0},
+                            }
+                        ],
+                    },
+                )
+            return _FakeResp(
+                200,
+                {"success": True, "result": [{"success": True, "results": [{"id": 1}]}]},
+            )
 
-        no_meta_reader = parity.CloudflareD1LearningReader(
+        no_meta_reader = pg_d1_reader.RemoteLearningD1Reader(
+            account_id="acct-test",
+            api_token="tok-test",
             database_id="db-learning-test",
-            post_raw_fn=_fake_post_raw_no_meta,
+            mode="parity",
+            http_post=_post_no_meta,
         )
         pg_raw = _create_sample_db()
         try:
@@ -1078,77 +1139,94 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
         finally:
             pg_raw.close()
 
-        # 1d. Compact REF_MARKER row is returned verbatim with ZERO hydrate_rows invocation; hydrate=True rejected!
-        with self.assertRaises(parity.ParityError):
-            parity.CloudflareD1LearningReader(hydrate=True)
-
+        # 1d. Compact REF_MARKER row is returned verbatim from `/query` with ZERO hydrate_rows invocation!
         compact_val = '{"$rc0":"0123456789abcdef01234567"' + predictions_run_contract.REF_MARKER + '{"artifact_id":"a1","checksum":"c1"}}'
 
-        def _fake_post_raw_compact(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-            return {
-                "success": True,
-                "result": [
-                    {
-                        "success": True,
-                        "results": {"columns": ["id", "forecast_data"], "rows": [[10, compact_val]]},
-                        "meta": {"rows_read": 1},
-                    }
-                ],
-            }
+        def _post_compact(url: str, **kwargs: Any) -> _FakeResp:
+            return _FakeResp(
+                200,
+                {
+                    "success": True,
+                    "result": [
+                        {
+                            "success": True,
+                            "results": [{"id": 10, "forecast_data": compact_val}],
+                            "meta": {"rows_read": 1},
+                        }
+                    ],
+                },
+            )
 
         with mock.patch.object(
             predictions_run_contract,
             "hydrate_rows",
             side_effect=AssertionError("hydrate_rows MUST NOT be called by parity reader"),
         ):
-            compact_reader = parity.CloudflareD1LearningReader(
+            compact_reader = pg_d1_reader.RemoteLearningD1Reader(
+                account_id="acct-test",
+                api_token="tok-test",
                 database_id="db-learning-test",
-                post_raw_fn=_fake_post_raw_compact,
+                mode="parity",
+                http_post=_post_compact,
             )
             qres = compact_reader.query("SELECT id, forecast_data FROM predictions WHERE id = ?", (10,))
             self.assertEqual(qres.rows_read, 1)
             self.assertEqual(qres.rows[0]["forecast_data"], compact_val)
 
-    def test_f2_packaged_overrides_covered_by_dockerfile_and_fail_closed_when_missing(self) -> None:
-        # Packaged file MUST exist and parse with all 20 overrides + static small-table allowlist.
-        ov_path = parity.DEFAULT_KEYRANGE_OVERRIDES_PATH
-        self.assertTrue(ov_path.is_file(), f"Missing packaged overrides at {ov_path}")
+    def test_n5_f2_single_owner_s1_0_overrides_no_duplicate_copy_and_fail_closed(self) -> None:
+        # N5 (§11-4): duplicate copy in ml-controller/pg_mirror/catchup_keyrange_overrides.json MUST NOT exist!
+        dup_path = ML_CONTROLLER_DIR / "pg_mirror" / "catchup_keyrange_overrides.json"
+        self.assertFalse(dup_path.exists(), f"Duplicate overrides copy must be deleted per SPEC §11-4: {dup_path}")
+
+        # Single owner S1-0 file MUST exist and match parity.load_keyrange_overrides() value-for-value (kills CR M1!)
+        s1_0_path = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+        self.assertTrue(s1_0_path.is_file(), f"Missing canonical S1-0 overrides at {s1_0_path}")
+        s1_0_raw = json.loads(s1_0_path.read_text(encoding="utf-8"))
         ov = parity.load_keyrange_overrides(required=True)
-        small = parity.load_small_tables_allowlist(required=True)
+        self.assertEqual(ov, s1_0_raw["tables"], "parity must load S1-0 overrides verbatim (values + keys)")
         self.assertGreaterEqual(len(ov), 20)
+
+        # Verify TableParitySpec preserves S1-0 window_days (35 for predictions) while daily branches clamp to 3d!
+        d1_conn = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["predictions"])
+            self.assertEqual(specs[0].window.window_days, s1_0_raw["tables"]["predictions"]["window_days"])
+        finally:
+            d1_conn.close()
+
+        # Small-tables allowlist lives in its own file with S3 provenance & zero overlap with S1-0 overrides!
+        small_path = parity.DEFAULT_SMALL_TABLES_ALLOWLIST_PATH
+        self.assertTrue(small_path.is_file(), f"Missing small_tables_allowlist.json at {small_path}")
+        small_doc = json.loads(small_path.read_text(encoding="utf-8"))
+        self.assertIn("provenance", small_doc)
+        self.assertEqual(small_doc.get("small_table_static_threshold_rows"), 5000)
+        small = parity.load_small_tables_allowlist(required=True)
         self.assertGreater(len(small), 0)
-        # No large/override table may appear in static small-table allowlist!
         self.assertEqual(set(ov.keys()) & set(small), set())
         for must_be_large in ("predictions", "strategy_decision_log", "strategy_label_matrix_v4", "meta_shadow_decisions"):
             self.assertNotIn(must_be_large, small)
 
-        # Contract test: Dockerfile COPY covers DEFAULT_KEYRANGE_OVERRIDES_PATH inside image.
+        # Contract test: Dockerfile COPY covers BOTH S1-0 overrides AND small_tables_allowlist.json!
         dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-        rel_ov = ov_path.relative_to(REPO_ROOT).as_posix()
-        covered = False
-        for line in dockerfile_text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("COPY "):
-                continue
-            tokens = stripped.split()[1:]
-            if len(tokens) < 2:
-                continue
-            for src in tokens[:-1]:
-                norm_src = src.rstrip("/")
-                if rel_ov == norm_src or rel_ov.startswith(norm_src + "/"):
-                    covered = True
-        self.assertTrue(
-            covered,
-            f"Dockerfile must COPY {rel_ov} into the controller image (CR r1 F2)",
-        )
+        for required_rel in (
+            "scripts/cloudsql/catchup_keyrange_overrides.json",
+            "ml-controller/pg_mirror/small_tables_allowlist.json",
+        ):
+            covered = False
+            for line in dockerfile_text.splitlines():
+                stripped = line.strip()
+                if not stripped.startswith("COPY "):
+                    continue
+                tokens = stripped.split()[1:]
+                if len(tokens) < 2:
+                    continue
+                for src in tokens[:-1]:
+                    norm_src = src.rstrip("/")
+                    if required_rel == norm_src or required_rel.startswith(norm_src + "/"):
+                        covered = True
+            self.assertTrue(covered, f"Dockerfile must COPY {required_rel} into the controller image (N5)")
 
-        # If S1-0 scripts/cloudsql/catchup_keyrange_overrides.json is present (merged tree), assert 100% key sync!
-        s1_0_path = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
-        if s1_0_path.is_file():
-            s1_0_ov = parity.load_keyrange_overrides(s1_0_path, required=True)
-            self.assertEqual(set(ov.keys()), set(s1_0_ov.keys()))
-
-        # Missing / invalid overrides file MUST fail closed (`overrides_missing`), NEVER silently return {}!
+        # Missing / invalid overrides or allowlist MUST fail closed (`overrides_missing`), NEVER silently return {}!
         missing = REPO_ROOT / "ml-controller" / "pg_mirror" / "__nonexistent_overrides__.json"
         with self.assertRaises(parity.OverridesMissingError):
             parity.load_keyrange_overrides(missing, required=True)
@@ -1157,7 +1235,7 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
 
         res = parity.run(
             {"mode": "daily", "run_date": "2026-12-20"},
-            d1_reader=parity.SqliteD1Reader(_create_sample_db()),
+            d1_reader=pg_d1_reader.SqliteLearningD1Reader(_create_sample_db()),
             pg_conn=_PgShimConnection(_create_sample_db()),
             overrides_path=missing,
         )
@@ -1237,7 +1315,7 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
             # Segment 1: max_tables=1 -> processes `composite_labels` only, returns complete=False + next_cursor
             seg1 = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="daily",
                 run_id="seg-run-1",
@@ -1246,6 +1324,7 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
                 max_tables=1,
             )
             self.assertFalse(seg1.complete)
+            self.assertEqual(seg1.status, "partial")
             self.assertEqual(seg1.next_cursor, "composite_labels")
             self.assertEqual(seg1.tables_total, 2)
             self.assertEqual(seg1.tables_checked, 1)
@@ -1253,7 +1332,7 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
             # Segment 2: resume from next_cursor -> processes `predictions`, returns complete=True
             seg2 = parity.run_parity(
                 table_specs=specs,
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="daily",
                 run_id="seg-run-1",
@@ -1263,6 +1342,7 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
                 max_tables=1,
             )
             self.assertTrue(seg2.complete)
+            self.assertEqual(seg2.status, "ok")
             self.assertIsNone(seg2.next_cursor)
             self.assertEqual(seg2.tables_checked, 1)
 
@@ -1270,27 +1350,243 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
             cnt = pg_raw.execute("SELECT COUNT(*) FROM parity_runs_v1 WHERE run_id = 'seg-run-1'").fetchone()[0]
             self.assertEqual(cnt, 6)
 
-            # Weekly diff direction: simulate D1 drain deleting old row id=1 -> PG has extra row (`pg_extra`)
+            # Weekly diff direction & §11-5/§12-1 diff_date_range: simulate D1 drain deleting old row id=1
             d1_conn.execute("DELETE FROM predictions WHERE id = 1")
             d1_conn.commit()
             rep_w = parity.run_parity(
                 table_specs=[s for s in specs if s.name == "predictions"],
-                d1_reader=parity.SqliteD1Reader(d1_conn),
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
                 pg_conn=_PgShimConnection(pg_raw),
                 mode="weekly",
                 run_id="seg-weekly-drain",
                 run_date="2026-12-26",
+                now_utc=datetime(2026, 12, 26, 0, 30, 0, tzinfo=timezone.utc),
             )
             self.assertEqual(rep_w.status, "diff")
             self.assertEqual(rep_w.weekly_diff_direction, "pg_extra")
             self.assertEqual(rep_w.diff_tables, ["predictions"])
-            qreason = pg_raw.execute(
-                "SELECT reason FROM reconcile_queue_v1 WHERE table_name='predictions' ORDER BY id DESC LIMIT 1"
-            ).fetchone()[0]
-            self.assertEqual(qreason, "parity_weekly_pg_extra")
+            qrow = pg_raw.execute(
+                "SELECT key_json, reason FROM reconcile_queue_v1 WHERE table_name='predictions' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(qrow[1], "parity_weekly_pg_extra")
+            key_obj = json.loads(qrow[0])
+            self.assertEqual(key_obj["diff_min_date"], "2026-12-10")
+            self.assertEqual(key_obj["diff_max_date"], "2026-12-10")
+            # Confirm `#748` `_extract_diff_date_range` parses our queued JSON cleanly!
+            self.assertEqual(
+                pg_catchup._extract_diff_date_range(key_obj, qrow[1]),
+                ("2026-12-10", "2026-12-10"),
+            )
         finally:
             d1_conn.close()
             pg_raw.close()
+
+    def test_n3_cumulative_rows_read_budget_stops_segment_2_and_validates_inputs(self) -> None:
+        """CR r2 N3 (§11-2): cumulative rows_read across segments stops segment 2 with status='budget_exhausted'."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides={}, tables=["predictions", "composite_labels"]
+            )
+
+            class _WeightedSqliteReader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection, per_query_rr: int) -> None:
+                    super().__init__(conn)
+                    self._per_query_rr = per_query_rr
+                    self.query_calls = 0
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.query_calls += 1
+                    res = super().query(sql, params)
+                    return parity.D1QueryResult(
+                        rows=res.rows,
+                        rows_read=self._per_query_rr,
+                        duration_sec=res.duration_sec,
+                    )
+
+            # Each daily table does L0 (1) + L1 (1) + L2 (2-3) = 4-5 queries.
+            # With per_query_rr=30_000 -> seg1 (composite_labels) reads ~150_000 <= 200_000 -> partial!
+            r1_reader = _WeightedSqliteReader(d1_conn, per_query_rr=30_000)
+            seg1 = parity.run(
+                {
+                    "mode": "daily",
+                    "run_date": "2026-12-20",
+                    "max_tables": 1,
+                    "rows_read_so_far": 0,
+                    "max_rows_read_total": 200_000,
+                },
+                d1_reader=r1_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=specs,
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(seg1["status"], "partial")
+            self.assertFalse(seg1["complete"])
+            self.assertEqual(seg1["next_cursor"], "composite_labels")
+            self.assertGreater(seg1["rows_read"], 100_000)
+            self.assertLessEqual(seg1["rows_read"], 200_000)
+
+            # Segment 2 passes cumulative `rows_read_so_far` from Segment 1 -> remaining budget < 100k -> stops immediately!
+            r2_reader = _WeightedSqliteReader(d1_conn, per_query_rr=30_000)
+            seg2 = parity.run(
+                {
+                    "mode": "daily",
+                    "run_date": "2026-12-20",
+                    "cursor": seg1["next_cursor"],
+                    "max_tables": 1,
+                    "rows_read_so_far": seg1["rows_read"],
+                    "max_rows_read_total": 200_000,
+                },
+                d1_reader=r2_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=specs,
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(seg2["status"], "budget_exhausted")
+            self.assertEqual(seg2["error_class"], "budget_exhausted")
+            self.assertEqual(seg2["exit_code"], parity.EXIT_ROWS_READ_BREAKER)
+            self.assertFalse(seg2["complete"])
+
+            # Preflight: rows_read_so_far already at cap -> 0 D1 queries executed!
+            r3_reader = _WeightedSqliteReader(d1_conn, per_query_rr=30_000)
+            seg3 = parity.run(
+                {
+                    "mode": "daily",
+                    "run_date": "2026-12-20",
+                    "rows_read_so_far": 200_000,
+                    "max_rows_read_total": 200_000,
+                },
+                d1_reader=r3_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=specs,
+            )
+            self.assertEqual(seg3["status"], "budget_exhausted")
+            self.assertEqual(r3_reader.query_calls, 0)
+
+            # Invalid / negative rows_read_so_far or max_rows_read_total -> fail closed
+            for bad in (-1, "not_an_int", True):
+                res_bad = parity.run({"mode": "daily", "rows_read_so_far": bad})
+                self.assertEqual(res_bad, {"status": "failed", "error_class": "invalid_rows_read_so_far"})
+            for bad_cap in (0, -100, False, "abc"):
+                res_bad_cap = parity.run({"mode": "daily", "max_rows_read_total": bad_cap})
+                self.assertEqual(res_bad_cap, {"status": "failed", "error_class": "invalid_max_rows_read_total"})
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_spec12_1_weekly_large_table_diff_date_range_skips_checksum_still_enqueues_dates(self) -> None:
+        """SPEC §11-5 / §12-1: even on >=200k tables (checksum skipped), weekly COUNT diff records diff_date_range."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            # Insert an old drained row (130 days ago) in PG only
+            pg_raw.execute(
+                "INSERT INTO predictions (id, prediction_date, symbol, score, payload_json, raw_blob, updated_at) "
+                "VALUES (99, '2026-08-10', '2330', 0.5, '{}', NULL, '2026-08-10 05:00:00')"
+            )
+            pg_raw.commit()
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["predictions"])
+            # Force checksum_eligible=False by setting weekly_checksum_max_rows=2 (< 6 rows)
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="weekly-large-dr",
+                run_date="2026-12-26",
+                now_utc=datetime(2026, 12, 26, 0, 30, 0, tzinfo=timezone.utc),
+                weekly_checksum_max_rows=2,
+            )
+            self.assertEqual(rep.status, "diff")
+            self.assertFalse(rep.results[0].metrics["checksum_eligible"])
+            self.assertEqual(rep.results[0].metrics["diff_min_date"], "2026-08-10")
+            qrow = pg_raw.execute(
+                "SELECT key_json, reason FROM reconcile_queue_v1 WHERE table_name='predictions' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(qrow[1], "parity_weekly_pg_extra")
+            key_obj = json.loads(qrow[0])
+            self.assertEqual(key_obj["diff_min_date"], "2026-08-10")
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_n2_router_parity_endpoint_forwards_allowlisted_fields_and_strips_sentinels(self) -> None:
+        """Router `/internal/pg-mirror/learning/parity` forwards cursor/counts/summary fields and strips raw data."""
+        from unittest import mock
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import time as _time
+        from pg_mirror import mac as pg_mac
+        from routers import pg_mirror_ops
+
+        app = FastAPI()
+        app.include_router(pg_mirror_ops.router)
+        client = TestClient(app)
+        key = "router-parity-test-hmac-key-32bytes"
+        sentinel = "__SENTINEL_PARITY_ROUTER_LEAK__"
+
+        raw_body = json.dumps(
+            {
+                "trigger_id": "parity-weekly-r1",
+                "domain": "learning",
+                "mode": "weekly",
+                "run_date": "2026-12-26",
+                "cursor": None,
+                "time_budget_sec": 240,
+                "rows_read_so_far": 0,
+                "max_rows_read_total": 200_000,
+                "alert_dedup_scope": "weekly",
+            }
+        ).encode("utf-8")
+        ts = str(int(_time.time()))
+        sig = pg_mac.sign_request(key, ts=ts, flush_id="parity-weekly-r1", body=raw_body)
+
+        fake_result = {
+            "status": "partial",
+            "error_class": None,
+            "run_id": "parity-weekly-r1",
+            "run_date": "2026-12-26",
+            "mode": "weekly",
+            "complete": False,
+            "next_cursor": "predictions",
+            "tables_checked": 40,
+            "tables_skipped": 1,
+            "tables_with_diff": 1,
+            "diff_count": 1,
+            "reconcile_enqueued": 1,
+            "rows_read": 35_000,
+            "diff_tables": ["predictions"],
+            "diff_tables_truncated": 0,
+            "skipped_tables": ["orphan_tbl"],
+            "skipped_tables_truncated": 0,
+            "weekly_diff_direction": "pg_extra",
+            "raw_sql_forbidden": sentinel,
+        }
+        with (
+            mock.patch.dict("os.environ", {"PG_MIRROR_HMAC_KEY": key}),
+            mock.patch.object(parity, "run", return_value=fake_result),
+        ):
+            resp = client.post(
+                "/internal/pg-mirror/learning/parity",
+                content=raw_body,
+                headers={
+                    "Content-Type": "application/json",
+                    pg_mac.SIG_HEADER: sig,
+                    pg_mac.TS_HEADER: ts,
+                    pg_mac.FLUSH_ID_HEADER: "parity-weekly-r1",
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["next_cursor"], "predictions")
+        self.assertEqual(body["rows_read"], 35_000)
+        self.assertEqual(body["tables_checked"], 40)
+        self.assertEqual(body["diff_tables"], ["predictions"])
+        self.assertEqual(body["weekly_diff_direction"], "pg_extra")
+        self.assertNotIn("raw_sql_forbidden", body)
+        self.assertNotIn(sentinel, resp.text)
 
 
 if __name__ == "__main__":

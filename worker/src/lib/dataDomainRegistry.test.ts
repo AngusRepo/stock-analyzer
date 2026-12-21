@@ -270,10 +270,18 @@ const domainNativeLearningTables = [
   'state_space_v2_observations',
   'state_space_v2_evaluations',
   'pit_factor_shadow_daily_v1',
+  'r33_auto_promotion_v1',
 ]
 assert(domainNativeLearningTables.every((table) => tablesForDataDomain('learning').includes(table)))
 assert(domainNativeLearningTables.every((table) => tablesForDataDomainRouteReady('learning').includes(table)))
 assert(domainNativeLearningTables.every((table) => !tablesForDataDomainShadowBackfill('learning').includes(table)))
+assert.deepEqual(tableOwnershipMetadata('r33_auto_promotion_v1'), {
+  table: 'r33_auto_promotion_v1',
+  domain: 'learning',
+  disposition: 'full_scalar',
+  route_ready: true,
+  shadow_ready: false,
+})
 assert(!tablesForDataDomainShadowBackfill('market').includes('canonical_revenue_observations_v2'))
 assert(tablesForDataDomain('market').includes('market_regime_state_history_v1'))
 assert(tablesForDataDomainRouteReady('market').includes('market_regime_state_history_v1'))
@@ -338,6 +346,7 @@ const learningActiveEnv = {
 }
 assert.equal(databaseForDataDomain(learningActiveEnv, 'learning'), learning)
 assert.equal(databaseForTable(learningActiveEnv, 'paired_nav_unobserved_pairs_v1'), learning)
+assert.equal(databaseForTable(learningActiveEnv, 'r33_auto_promotion_v1'), learning)
 assert.equal(databaseForDataDomain(learningActiveEnv, 'market'), legacy)
 const paperDb = { kind: 'paper' } as unknown as D1Database
 const paperActiveEnv = {

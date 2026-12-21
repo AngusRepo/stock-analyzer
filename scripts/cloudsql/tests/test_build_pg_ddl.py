@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_pg_ddl as bpd  # noqa: E402
 import pg_catalog_diff as pcd  # noqa: E402
+import schema_logical as sl  # noqa: E402
 import sqlite_expr_to_pg as sep  # noqa: E402
 
 LOGICAL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/logical_repo")
@@ -446,6 +447,80 @@ class TestBuildPgDdl(unittest.TestCase):
             rc = pcd.main(["--domain", "learning", "--logical", str(LOGICAL_DIR / "learning.json")])
         self.assertEqual(rc, 1)
         self.assertIn("CLOUDSQL_TEST_PG_DSN", err.getvalue())
+
+    def test_learning_repo_schema_emits_r33_auto_promotion_v1_and_matches_pg_migration(self) -> None:
+        """Board #837: learning.r33_auto_promotion_v1 syncs cleanly to PG 16 DDL and paired Q4 migration."""
+        import sqlite3
+
+        repo_root = Path(__file__).resolve().parents[3]
+        learning_sql = repo_root / "worker/domain-schemas/learning.sql"
+        self.assertTrue(learning_sql.is_file(), f"missing {learning_sql}")
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(learning_sql.read_text(encoding="utf-8"))
+            logical = sl._extract_logical_from_conn(
+                con, domain="learning", source="repo@working-tree", captured_at="2026-12-22T00:00:00Z"
+            )
+        finally:
+            con.close()
+
+        matching = [t for t in logical["tables"] if t["name"] == "r33_auto_promotion_v1"]
+        self.assertEqual(len(matching), 1)
+        tbl = matching[0]
+        self.assertEqual(
+            [c["name"] for c in tbl["columns"]],
+            [
+                "cohort_id",
+                "status",
+                "decision_checksum",
+                "packet_checksum",
+                "receipt_checksum",
+                "degradation_status",
+                "degradation_receipt_checksum",
+                "policy_checksum",
+                "hold_reason",
+                "created_at",
+                "updated_at",
+            ],
+        )
+        self.assertEqual(tbl["columns"][0]["notnull"], True)
+        self.assertEqual(tbl["columns"][0]["pk_pos"], 1)
+        self.assertEqual(tbl["fks"], [])
+        self.assertEqual([i for i in logical["indexes"] if i["table"] == "r33_auto_promotion_v1"], [])
+
+        bundle = bpd.build_domain_ddl_bundle(logical)
+        self.assertIn('CREATE TABLE "learning"."r33_auto_promotion_v1" (', bundle["10_tables.sql"])
+        self.assertIn('CREATE SEQUENCE IF NOT EXISTS "learning"."r33_auto_promotion_v1_legacy_rowid_seq";', bundle["10_tables.sql"])
+        expected_uidx = (
+            'CREATE UNIQUE INDEX IF NOT EXISTS "r33_auto_promotion_v1_legacy_rowid_uidx" '
+            'ON "learning"."r33_auto_promotion_v1" ("legacy_rowid");'
+        )
+        self.assertIn(expected_uidx, bundle["20_indexes.sql"])
+
+        pg_mig = repo_root / "scripts/cloudsql/pg_migrations/learning/0087_r33_auto_promotion.sql"
+        self.assertTrue(pg_mig.is_file(), f"missing paired PG migration {pg_mig}")
+        pg_text = pg_mig.read_text(encoding="utf-8")
+        self.assertIn('CREATE TABLE IF NOT EXISTS "learning"."r33_auto_promotion_v1" (', pg_text)
+        self.assertIn(expected_uidx, pg_text)
+        # Extract exact table block from build_pg_ddl and verify parity (modulo IF NOT EXISTS on CREATE TABLE)
+        start = bundle["10_tables.sql"].index('CREATE SEQUENCE IF NOT EXISTS "learning"."r33_auto_promotion_v1_legacy_rowid_seq";')
+        end = bundle["10_tables.sql"].index(
+            'ALTER SEQUENCE "learning"."r33_auto_promotion_v1_legacy_rowid_seq" OWNED BY "learning"."r33_auto_promotion_v1"."legacy_rowid";',
+            start,
+        ) + len('ALTER SEQUENCE "learning"."r33_auto_promotion_v1_legacy_rowid_seq" OWNED BY "learning"."r33_auto_promotion_v1"."legacy_rowid";')
+        expected_block = (
+            bundle["10_tables.sql"][start:end].replace(
+                'CREATE TABLE "learning"."r33_auto_promotion_v1"',
+                'CREATE TABLE IF NOT EXISTS "learning"."r33_auto_promotion_v1"',
+                1,
+            )
+            + "\n"
+            + expected_uidx
+        )
+        pg_non_comment = "\n".join(
+            line for line in pg_text.splitlines() if line.strip() and not line.strip().startswith("--")
+        )
+        self.assertEqual(pg_non_comment, expected_block)
 
 
 if __name__ == "__main__":

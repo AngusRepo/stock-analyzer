@@ -1,0 +1,29 @@
+{
+  "schema_version": "r33-auto-promotion-policy-v1",
+  "approved_by": "Wei",
+  "approved_at": "2026-12-21T23:00:00Z",
+  "source_reference": "audits/ml-auto-promotion-20261205/progress.md:51-61; output/ml-auto-promotion-impl-20261221/SPEC.md#13",
+  "scope": "paper",
+  "first_auto_cohort": "2027-02",
+  "min_prior_cohorts_retained": 2,
+  "thresholds": {
+    "l3_monthly_nonregression": {
+      "hac_level": 0.9,
+      "min_upper_bound": 0.0,
+      "min_paired_days": 20
+    },
+    "research_retention": {
+      "bh_q": 0.1,
+      "hac_level": 0.9,
+      "min_paired_days": 20
+    }
+  },
+  "h2": {
+    "max_wait_trading_days": 3,
+    "inconclusive_action": "notify_and_recheck_next_trading_day",
+    "attributable_failure_action": "rollback"
+  },
+  "lock": {
+    "lease_seconds": 900
+  }
+}

@@ -1,0 +1,274 @@
+"""Shared KV I/O, bounded edge-cache readback, and Worker-compatible config snapshot helpers.
+
+Moved from ``tools/r33_cutover_switch.py`` (SPEC §5 P2, board#838) so both the manual cutover CLI
+and the Cloud Run auto-promotion engine share identical KV write/readback and snapshot-hashing
+behavior without depending on ``tools/activate_l4_policy.py`` or ``tools/release/runtime_context.py``.
+
+Snapshot hashing is implemented in pure Python matching ``worker/src/lib/tradingConfig.ts``
+(``canonicalJson`` + ``hashConfig``) and ``tools/activate_l4_policy.py`` (``SNAPSHOT_HASH_JS``)
+so ``ml-controller`` produces byte-compatible snapshot IDs without spawning a subprocess.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+import time
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+import urllib.request
+
+try:
+    import httpx
+except ModuleNotFoundError:  # allow pure unit tests without httpx
+    httpx = None
+
+KV_ENDPOINT = (
+    "https://api.cloudflare.com/client/v4/accounts/{account}"
+    "/storage/kv/namespaces/{namespace}/values/"
+)
+KV_READBACK_WINDOW_SECONDS = 90
+KV_READBACK_INTERVAL_SECONDS = 5
+
+AUTO_PROMOTION_MODE_KEY = "ml:r33:auto_promotion:mode"
+VALID_AUTO_PROMOTION_MODES = frozenset({"off", "dry_run", "on"})
+
+SNAPSHOT_INDEX_KEY = "trading:config:snapshot_index"
+SNAPSHOT_MAX_ENTRIES = 100
+
+
+def _cf_kv_env() -> tuple[str, str, str]:
+    account = str(os.environ.get("CF_ACCOUNT_ID") or "").strip()
+    namespace = str(os.environ.get("CF_KV_NAMESPACE_ID") or "").strip()
+    token = str(os.environ.get("CF_API_TOKEN") or "").strip()
+    missing = [
+        name
+        for name, val in (
+            ("CF_ACCOUNT_ID", account),
+            ("CF_KV_NAMESPACE_ID", namespace),
+            ("CF_API_TOKEN", token),
+        )
+        if not val
+    ]
+    if missing:
+        raise RuntimeError(f"kv_env_missing:{','.join(missing)}")
+    return account, namespace, token
+
+
+def kv_read(key: str) -> Any:
+    """Strict JSON KV read via ``services.kv_client``."""
+    from services import kv_client
+
+    return kv_client.get_json(key, default=None, strict=True)
+
+
+def kv_read_raw(key: str) -> str | None:
+    """Strict raw-text KV read via ``services.kv_client``."""
+    from services import kv_client
+
+    return kv_client.get(key, strict=True)
+
+
+def parse_auto_promotion_mode(raw: Any) -> str:
+    """Normalize ``ml:r33:auto_promotion:mode`` fail-closed to ``off|dry_run|on``.
+
+    Missing, non-string, JSON non-string, or unrecognized values all map to ``off``
+    (SPEC §5 P2 / §6). Accepts either plain string (``on``) or JSON-quoted string (``"on"``).
+    """
+    if not isinstance(raw, str):
+        return "off"
+    stripped = raw.strip()
+    if stripped in VALID_AUTO_PROMOTION_MODES:
+        return stripped
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return "off"
+        if isinstance(parsed, str) and parsed.strip() in VALID_AUTO_PROMOTION_MODES:
+            return parsed.strip()
+    return "off"
+
+
+def read_auto_promotion_mode(*, read_raw: Callable[[str], Any] | None = None) -> str:
+    """Read and validate ``ml:r33:auto_promotion:mode`` fail-closed."""
+    reader = read_raw or kv_read_raw
+    return parse_auto_promotion_mode(reader(AUTO_PROMOTION_MODE_KEY))
+
+
+def kv_readback_eventually(
+    key: str,
+    value: Any,
+    *,
+    read: Callable[[str], Any] | None = None,
+    window: float = KV_READBACK_WINDOW_SECONDS,
+    interval: float = KV_READBACK_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """True once ``key`` reads back as ``value`` within ``window`` seconds.
+
+    Cloudflare KV REST reads can remain edge-cached for up to ~60s after a prior read of the
+    same key, so every cutover write retries readback up to ``window`` before failing closed.
+    """
+    reader = read or kv_read
+    deadline = clock() + window
+    while True:
+        if reader(key) == value:
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(interval)
+
+
+def _http_kv_request(
+    url: str,
+    *,
+    method: str,
+    token: str,
+    body: Any,
+    timeout: float,
+) -> tuple[int, dict[str, Any]]:
+    headers = {"Authorization": f"Bearer {token}"}
+    payload_bytes: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        payload_bytes = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+    if httpx is not None:
+        resp = httpx.request(method, url, headers=headers, content=payload_bytes, timeout=timeout)
+        try:
+            parsed = resp.json() if resp.text else {}
+        except ValueError:
+            parsed = {}
+        return resp.status_code, parsed if isinstance(parsed, dict) else {}
+
+    req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+    except HTTPError as exc:
+        raw_text = exc.read().decode("utf-8", errors="replace")
+        status = int(exc.code)
+    except URLError as exc:
+        raise RuntimeError(f"kv_write_transport_failed:{exc}") from exc
+    try:
+        parsed = json.loads(raw_text) if raw_text else {}
+    except ValueError:
+        parsed = {}
+    return status, parsed if isinstance(parsed, dict) else {}
+
+
+def kv_write(
+    key: str,
+    value: Any,
+    *,
+    read: Callable[[str], Any] | None = None,
+    timeout: float = 30.0,
+    readback_window: float = KV_READBACK_WINDOW_SECONDS,
+    readback_interval: float = KV_READBACK_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """PUT (or DELETE when ``value is None``) to Cloudflare KV, then verify bounded readback."""
+    account, namespace, token = _cf_kv_env()
+    url = KV_ENDPOINT.format(account=account, namespace=namespace) + quote(key, safe="")
+    method = "DELETE" if value is None else "PUT"
+    status, body = _http_kv_request(url, method=method, token=token, body=value, timeout=timeout)
+    if status != 200 or not body.get("success"):
+        raise RuntimeError("kv_write_failed:" + key)
+    if not kv_readback_eventually(
+        key,
+        value,
+        read=read or kv_read,
+        window=readback_window,
+        interval=readback_interval,
+        clock=clock,
+        sleep=sleep,
+    ):
+        raise RuntimeError("kv_readback_failed:" + key)
+
+
+def _canonical_js_number(value: int | float) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError(f"non_finite_snapshot_number:{value}")
+    if value == 0.0:
+        return "0"
+    if value.is_integer() and abs(value) < 1e21:
+        return str(int(value))
+    return json.dumps(value, allow_nan=False)
+
+
+def canonical_snapshot_json(value: Any) -> str:
+    """Pure-Python canonical JSON matching ``worker/src/lib/tradingConfig.ts:canonicalJson``."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _canonical_js_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(canonical_snapshot_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value.keys())
+        return (
+            "{"
+            + ",".join(
+                json.dumps(str(k), ensure_ascii=False) + ":" + canonical_snapshot_json(value[k])
+                for k in keys
+            )
+            + "}"
+        )
+    raise TypeError(f"unsupported_snapshot_json_type:{type(value).__name__}")
+
+
+def snapshot_config_hash(value: Any) -> str:
+    """8-hex-char SHA-256 content hash matching ``worker/src/lib/tradingConfig.ts:hashConfig``."""
+    canonical = canonical_snapshot_json(value)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+
+def snapshot_config(
+    before: Any,
+    after: Any,
+    source: str,
+    *,
+    kv_read_fn: Callable[[str], Any] | None = None,
+    kv_write_fn: Callable[[str, Any], None] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> str:
+    """Write a Worker-compatible ``trading:config:snapshot:<ISO>:<hash8>`` record + index entry."""
+    reader = kv_read_fn or kv_read
+    writer = kv_write_fn or kv_write
+    now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    at = now.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    old_hash = snapshot_config_hash(before)
+    new_hash = snapshot_config_hash(after)
+    snapshot_id = f"trading:config:snapshot:{at}:{new_hash}"
+    meta = {"source": source, "push_id": source, "prev_hash": old_hash, "new_hash": new_hash}
+    snapshot = {"config": after, "meta": meta, "pushed_at": at}
+    entries = reader(SNAPSHOT_INDEX_KEY) or []
+    if not isinstance(entries, list):
+        entries = []
+    writer(snapshot_id, snapshot)
+    entry = {
+        "id": snapshot_id,
+        "pushed_at": at,
+        "source": source,
+        "push_id": source,
+        "hash": new_hash,
+        "prev_hash": old_hash,
+        "bytes": len(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")),
+    }
+    writer(SNAPSHOT_INDEX_KEY, [entry, *entries][:SNAPSHOT_MAX_ENTRIES])
+    return snapshot_id

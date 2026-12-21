@@ -39,6 +39,16 @@ REQUIRED_MODAL_ENV_VARS: dict[str, str] = {
     "TORCH_FLOAT32_MATMUL_PRECISION": "high",
 }
 
+# Separate non-ML Modal images explicitly whitelisted to call `.env({...})` in
+# `ml-service/modal_app.py`. Any other `.env(...)` call anywhere in `modal_app.py`
+# (e.g., an extra `.env(...)` chained on `image = (dependency_image ...)` or extra
+# keys smuggled into `tabpack_image`) fails closed.
+ALLOWED_NON_ML_IMAGE_ENV_VARS: dict[str, dict[str, str]] = {
+    "tabpack_image": {
+        "STOCKVISION_TABPACK_ROOT": "/opt/tabpack",
+    },
+}
+
 # Hardcoded in code per #695 SPEC: ONLY non-runtime packaging/bootstrap tools may differ
 # between Modal image freeze and Colab venv freeze; zero ML/CUDA/numerical packages allowed.
 NON_RUNTIME_PACKAGE_WHITELIST: frozenset[str] = frozenset({
@@ -196,51 +206,114 @@ def _is_chained_on_image_from_id(node: ast.AST) -> bool:
     return False
 
 
-def extract_modal_app_env(modal_app_source: str) -> dict[str, str]:
-    """AST-extract the `.env({...})` dict literal chained after `Image.from_id(...)` (fail-closed).
+def _parse_env_call_dict(node: ast.Call, *, allow_splat: bool) -> dict[str, str]:
+    dict_node: ast.AST | None = None
+    if len(node.args) == 1 and not node.keywords:
+        dict_node = node.args[0]
+    elif not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "vars":
+        dict_node = node.keywords[0].value
+    else:
+        raise LockError("modal_app_env_invalid_signature")
 
-    Skips `**` dict splats (e.g. `**_RELEASE_PROVENANCE_ENV`). Fails closed on any
-    non-literal key or value, duplicate key, missing/empty `.env({...})`, or
-    conflicting `.env({...})` calls chained on `Image.from_id(...)`.
+    if not isinstance(dict_node, ast.Dict):
+        raise LockError("modal_app_env_non_dict_literal")
+
+    env_map: dict[str, str] = {}
+    for key_node, val_node in zip(dict_node.keys, dict_node.values):
+        if key_node is None:
+            if not allow_splat:
+                raise LockError("modal_app_env_splat_not_allowed")
+            continue
+        if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+            raise LockError("modal_app_env_non_literal_key")
+        if not (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)):
+            raise LockError(f"modal_app_env_non_literal_value:{key_node.value}")
+        if key_node.value in env_map:
+            raise LockError(f"modal_app_env_duplicate_key:{key_node.value}")
+        env_map[key_node.value] = val_node.value
+    return env_map
+
+
+def _collect_whitelisted_non_ml_env_nodes(tree: ast.Module) -> dict[int, str]:
+    """Map AST node id -> target image name for top-level whitelisted image `.env(...)` calls."""
+    allowed_nodes: dict[int, str] = {}
+    for stmt in tree.body:
+        target_name: str | None = None
+        expr: ast.AST | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name = stmt.targets[0].id
+            expr = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            target_name = stmt.target.id
+            expr = stmt.value
+        if target_name in ALLOWED_NON_ML_IMAGE_ENV_VARS and expr is not None:
+            cur: ast.AST | None = expr
+            while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                if cur.func.attr == "env":
+                    allowed_nodes[id(cur)] = target_name
+                cur = cur.func.value
+    return allowed_nodes
+
+
+def extract_modal_app_env(modal_app_source: str) -> dict[str, str]:
+    """AST-extract and audit ALL `.env(...)` calls in `ml-service/modal_app.py` (fail-closed).
+
+    Only two call sites are permitted in the entire module:
+    1. `.env({...})` chained directly on `Image.from_id(...)` (`dependency_image`),
+       which may include `**` dict splats (e.g. `**_RELEASE_PROVENANCE_ENV`).
+    2. Top-level whitelisted non-ML images in `ALLOWED_NON_ML_IMAGE_ENV_VARS`
+       (currently `tabpack_image` with exact `{'STOCKVISION_TABPACK_ROOT': '/opt/tabpack'}`
+       and no `**` splat).
+
+    Any other `.env(...)` call anywhere in the file (such as an extra `.env({...})`
+    chained on `image = (dependency_image ...)`), any modified/extra key on a whitelisted
+    image, or any non-literal/duplicate/missing/ambiguous env dict fails closed with `LockError`.
     """
     try:
         tree = ast.parse(modal_app_source)
     except SyntaxError as exc:
         raise LockError(f"modal_app_syntax_error:{exc}") from exc
 
+    allowed_non_ml_nodes = _collect_whitelisted_non_ml_env_nodes(tree)
+    seen_non_ml_owners: set[str] = set()
     found: list[dict[str, str]] = []
     for node in ast.walk(tree):
         if (
             not isinstance(node, ast.Call)
             or not isinstance(node.func, ast.Attribute)
             or node.func.attr != "env"
-            or not _is_chained_on_image_from_id(node.func.value)
         ):
             continue
 
-        dict_node: ast.AST | None = None
-        if len(node.args) == 1 and not node.keywords:
-            dict_node = node.args[0]
-        elif not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "vars":
-            dict_node = node.keywords[0].value
-        else:
-            raise LockError("modal_app_env_invalid_signature")
+        if _is_chained_on_image_from_id(node.func.value):
+            found.append(_parse_env_call_dict(node, allow_splat=True))
+            continue
 
-        if not isinstance(dict_node, ast.Dict):
-            raise LockError("modal_app_env_non_dict_literal")
+        owner = allowed_non_ml_nodes.get(id(node))
+        if owner is not None:
+            if owner in seen_non_ml_owners:
+                raise LockError(
+                    f"modal_app_duplicate_whitelisted_env_call:target={owner}:line={node.lineno}"
+                )
+            seen_non_ml_owners.add(owner)
+            actual_env = _parse_env_call_dict(node, allow_splat=False)
+            expected_env = ALLOWED_NON_ML_IMAGE_ENV_VARS[owner]
+            if actual_env != expected_env:
+                raise LockError(
+                    f"modal_app_whitelisted_env_mismatch:target={owner}:"
+                    f"actual={actual_env!r}:expected={expected_env!r}"
+                )
+            continue
 
-        env_map: dict[str, str] = {}
-        for key_node, val_node in zip(dict_node.keys, dict_node.values):
-            if key_node is None:
-                continue
-            if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
-                raise LockError("modal_app_env_non_literal_key")
-            if not (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)):
-                raise LockError(f"modal_app_env_non_literal_value:{key_node.value}")
-            if key_node.value in env_map:
-                raise LockError(f"modal_app_env_duplicate_key:{key_node.value}")
-            env_map[key_node.value] = val_node.value
-        found.append(env_map)
+        raise LockError(f"modal_app_unexpected_env_call:line={node.lineno}")
 
     if not found:
         raise LockError("modal_app_env_not_found")

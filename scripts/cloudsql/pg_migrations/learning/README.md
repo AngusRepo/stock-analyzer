@@ -16,3 +16,4 @@ Per `output/cloudsql-s1-stage1-20261219/SPEC.md` §3.10 & §9a Q4 (Wei 2026-12-1
 - **Destructive changes** (drop column, drop table): M1-c applies D1 first, then PG.
 - **Data backfill migrations**: after applying, run `pg_mirror_activate.py mark-dirty --table ...` and reconcile.
 - **Permissions**: new tables in schema `learning` automatically receive DML grants for `sv_controller` via `ALTER DEFAULT PRIVILEGES` (`grants_stage1.sql`); never hand-run `GRANT` on individual tables.
+- **S1-1 Golden Corpus Maintenance (SPEC §13-8)**: 改到 corpus 用到的表或翻譯規則的 PR，由該 PR 作者在同一 PR 重跑 `build_pg_mirror_corpus.py`（未改到 corpus 所涉表結構或翻譯規則的 PR，僅需更新 S1-0 inventory，不需重產 `scripts/cloudsql/pg_mirror_golden_corpus.json`）。

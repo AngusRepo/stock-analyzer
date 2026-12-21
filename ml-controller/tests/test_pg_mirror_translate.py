@@ -179,25 +179,80 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
 
     def test_f3_f5_builder_s1_0_inventory_static_writers_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # 1. Valid S1-0 schema (`static_writers` with `writes_learning_db` filter + `dynamic_writers`)
-            inv_path = Path(td) / "learning_writer_inventory.json"
+            # 1. F6(b): Self-contained temporary fixture repo root (never coupled to real business files).
+            fixture_repo = Path(td) / "fixture_repo"
+            ts_rel = "worker/src/lib/sampleWriter.ts"
+            py_rel = "ml-controller/services/sample_writer.py"
+            ts_file = fixture_repo / ts_rel
+            py_file = fixture_repo / py_rel
+            ts_file.parent.mkdir(parents=True, exist_ok=True)
+            py_file.parent.mkdir(parents=True, exist_ok=True)
+
+            ts_file.write_text(
+                "\n".join(
+                    [
+                        "export async function writeSamples(db: any) {",
+                        "  await db.prepare(`INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)`).bind('p1', 'learning', 'v', '2026-12-20').run()",
+                        "  await db.prepare(`DELETE FROM data_domain_cutover_probe_canary WHERE probe_id = ?`).bind('p1').run()",
+                        "  await db.prepare(`UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, ?) WHERE date = ?`).bind('{}', '2026-12-20').run()",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            py_file.write_text(
+                "\n".join(
+                    [
+                        "def write_py_samples(db, cols_sql):",
+                        "    db.execute('DELETE FROM dataset_snapshots WHERE snapshot_id = ?', ('s1',))",
+                        "    db.execute(f'INSERT INTO data_domain_cutover_probe_canary ({cols_sql}) VALUES (?)', ('p2',))",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            inv_path = fixture_repo / "scripts" / "cloudsql" / "learning_writer_inventory.json"
+            inv_path.parent.mkdir(parents=True, exist_ok=True)
             inv_path.write_text(
                 json.dumps(
                     {
                         "schema_version": "stockvision-cloudsql-s1-0-writer-inventory-v1",
                         "static_writers": [
                             {
-                                "file": "worker/src/lib/dataDomainWriterEpoch.ts",
-                                "line": 226,
+                                "file": ts_rel,
+                                "line": 2,
                                 "verb": "INSERT INTO",
                                 "table": "data_domain_cutover_probe_canary",
                                 "writes_learning_db": True,
                             },
                             {
-                                "file": "worker/src/lib/datasetSnapshots.ts",
-                                "line": 243,
-                                "verb": "INSERT OR REPLACE INTO",
+                                "file": ts_rel,
+                                "line": 3,
+                                "verb": "DELETE FROM",
+                                "table": "data_domain_cutover_probe_canary",
+                                "writes_learning_db": True,
+                            },
+                            {
+                                "file": ts_rel,
+                                "line": 4,
+                                "verb": "UPDATE",
+                                "table": "strategy_decision_log",
+                                "writes_learning_db": True,
+                            },
+                            {
+                                "file": py_rel,
+                                "line": 2,
+                                "verb": "DELETE FROM",
                                 "table": "dataset_snapshots",
+                                "writes_learning_db": True,
+                            },
+                            {
+                                "file": py_rel,
+                                "line": 3,
+                                "verb": "INSERT INTO",
+                                "table": "data_domain_cutover_probe_canary",
                                 "writes_learning_db": True,
                             },
                             {
@@ -209,25 +264,31 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                             },
                         ],
                         "dynamic_writers": [
-                            {"file": "worker/src/lib/retentionExactRows.ts", "writes_learning_db": True},
+                            {"file": ts_rel, "writes_learning_db": True},
                             {"file": "ml-controller/scripts/other.py", "writes_learning_db": False},
                         ],
                     }
                 ),
                 encoding="utf-8",
             )
-            cov = corpus_builder.measure_static_coverage(REPO_ROOT, self.schema, inventory_path=inv_path)
+            cov = corpus_builder.measure_static_coverage(fixture_repo, self.schema)
             self.assertEqual(cov["source"], "s1_0_inventory")
-            self.assertEqual(cov["inventory_static_writer_count"], 2)
+            self.assertEqual(cov["inventory_static_writer_count"], 5)
             self.assertEqual(cov["inventory_dynamic_writer_count"], 2)
             self.assertEqual(cov["inventory_learning_dynamic_writer_count"], 1)
-            self.assertEqual(
-                cov["inventory_extracted_count"] + cov["inventory_unextracted_dynamic_count"],
-                2,
-            )
-            self.assertGreaterEqual(cov["total_static_statements"], 5)
-            self.assertEqual(cov["translatable_rate"], 1.0)
-            self.assertIn("unextracted_dynamic_fragments", cov)
+            self.assertEqual(cov["total_static_statements"], 4)
+            self.assertEqual(cov["translatable_count"], 3)
+            self.assertEqual(cov["unsupported_count"], 1)
+            self.assertEqual(cov["translatable_rate"], 0.75)
+            self.assertEqual(cov["inventory_extracted_count"], 4)
+            self.assertEqual(cov["inventory_unextracted_dynamic_count"], 1)
+            self.assertEqual(len(cov["overrides"]), 1)
+            self.assertEqual(cov["overrides"][0]["file"], ts_rel)
+            self.assertEqual(cov["overrides"][0]["table"], "strategy_decision_log")
+            self.assertEqual(cov["overrides"][0]["reason"], "function_not_whitelisted")
+            self.assertEqual(cov["overrides"][0]["disposition"], "known_dirty_catchup_keyrange")
+            self.assertEqual(len(cov["unextracted_dynamic_fragments"]), 1)
+            self.assertEqual(cov["unextracted_dynamic_fragments"][0]["file"], py_rel)
 
             # 2. F3 fail-closed: legacy `rows`/`writers` schema without `static_writers` MUST raise ValueError
             bad_inv = Path(td) / "bad_inventory.json"
@@ -235,19 +296,19 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                 json.dumps(
                     {
                         "rows": [
-                            {"file": "worker/src/lib/dataDomainWriterEpoch.ts", "line": 226, "table": "data_domain_cutover_probe_canary"},
+                            {"file": ts_rel, "line": 2, "table": "data_domain_cutover_probe_canary"},
                         ]
                     }
                 ),
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
-                corpus_builder.measure_static_coverage(REPO_ROOT, self.schema, inventory_path=bad_inv)
+                corpus_builder.measure_static_coverage(fixture_repo, self.schema, inventory_path=bad_inv)
 
             # 3. F3 fail-closed: explicit missing inventory path MUST raise FileNotFoundError
             with self.assertRaises(FileNotFoundError):
                 corpus_builder.measure_static_coverage(
-                    REPO_ROOT, self.schema, inventory_path=Path(td) / "does_not_exist.json"
+                    fixture_repo, self.schema, inventory_path=Path(td) / "does_not_exist.json"
                 )
 
             # 4. F5 fail-closed (ALWAYS runs even after #746 merges): default repo root missing
@@ -656,8 +717,10 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            base_cat = load_learning_schema(LEARNING_SCHEMA_PATH)
             cat = load_learning_schema(LEARNING_SCHEMA_PATH, type_overrides_path=ov)
-            self.assertEqual(len(cat.tables), 145)
+            self.assertGreater(len(cat.tables), 0)
+            self.assertEqual(set(cat.tables), set(base_cat.tables))
             self.assertEqual(len(cat.type_overrides), 1)
 
     def test_allowed_functions_excludes_dangerous_pg_functions(self) -> None:
@@ -707,7 +770,7 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
         cls.learning_sql = LEARNING_SCHEMA_PATH.read_text(encoding="utf-8")
         cls.corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
 
-        # Build PG 16 DDL directly from repo worker/domain-schemas/learning.sql so all 145 tables match 1:1
+        # Build PG 16 DDL directly from repo worker/domain-schemas/learning.sql so all learning tables match 1:1
         logical = sl.extract_logical_from_repo("learning", rev="HEAD", repo_root=REPO_ROOT)
         excl = bpd.load_exclusions()
         bundle = bpd.build_domain_ddl_bundle(logical, exclusions=excl)

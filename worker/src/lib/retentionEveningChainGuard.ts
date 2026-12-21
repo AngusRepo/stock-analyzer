@@ -1,13 +1,19 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES } from './pipelineL3SealAcceptance'
 import { loadLatestSchedulerRootTicket, type SchedulerExecutionTicketRow } from './schedulerExecutionTickets'
 
 /**
- * F6 (Card #631 PR-1, Claude SA decision):
+ * F6 (Card #631 PR-1) + Card #815 Defect 2 (Claude SA decision):
  * New PR-1 retention jobs (P-1/C-1 audit-json targets, P-2/O-1/MK-6a hot-window policies,
- * and new PR-1 learning_lineage_v1 datasets) MUST check that the active evening-chain
- * physical_root ticket is closed before performing retention writes, avoiding D1 overload
+ * and new PR-1 learning_lineage_v1 datasets) MUST wait until the active evening-chain's
+ * overnight required DAG stages (read dynamically from `pipelineL3SealAcceptance.ts`) have
+ * reached evening-terminal state before performing retention writes, avoiding D1 overload
  * and screener_core_replay sqlite_sequence races.
+ *
+ * The evening-chain `physical_root` ticket intentionally remains `triggered` until D+1 afternoon
+ * (~14:40–14:50 TW, after `postclose-research-dispatch` closes research stages), so the guard
+ * checks `pipeline_stage_runs` stage completion rather than `physical_root` closure.
  */
 
 export const EVENING_CHAIN_GUARDED_AUDIT_TARGETS = new Set<string>([
@@ -30,7 +36,24 @@ export const EVENING_CHAIN_GUARDED_LEARNING_DATASETS = new Set<string>([
   'meta_shadow_decisions',
 ])
 
-const CLOSED_EVENING_CHAIN_STATUSES = new Set<string>(['success', 'skipped'])
+const TERMINAL_EVENING_STAGE_STATUSES = new Set<string>(['success', 'error', 'skipped', 'blocked'])
+
+/**
+ * Primary-key lookup on `pipeline_stage_runs(business_date, stage)` for the evening-chain
+ * overnight required stages defined in `pipelineL3SealAcceptance.ts`.
+ * Expected EXPLAIN: SEARCH pipeline_stage_runs USING INDEX sqlite_autoindex_pipeline_stage_runs_1 (business_date=? AND stage=?)
+ */
+export const EVENING_CHAIN_STAGE_GUARD_SQL = `SELECT stage, status, last_error, canonical_run_id
+  FROM pipeline_stage_runs
+ WHERE business_date = ?
+   AND stage IN (${EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.map(() => '?').join(', ')})`
+
+type EveningStageRow = {
+  stage: string
+  status: string
+  last_error: string | null
+  canonical_run_id: string | null
+}
 
 export type EveningChainRetentionGuardResult = {
   allowed: boolean
@@ -38,6 +61,8 @@ export type EveningChainRetentionGuardResult = {
   reason: string
   eveningChainTicketId: string | null
   eveningChainStatus: string | null
+  requiredStages?: readonly string[]
+  incompleteStages?: string[]
 }
 
 function shiftIsoDate(dateStr: string, days: number): string {
@@ -47,6 +72,17 @@ function shiftIsoDate(dateStr: string, days: number): string {
 
 function isoWeekday(dateStr: string): number {
   return new Date(`${dateStr}T00:00:00.000Z`).getUTCDay() // 0=Sun, 6=Sat
+}
+
+function isStageEveningTerminal(stage: string, row: EveningStageRow | undefined): boolean {
+  if (!row) return false
+  if (TERMINAL_EVENING_STAGE_STATUSES.has(row.status)) return true
+  // L3 seal parks `pipeline_execution` in `waiting` / `awaiting_premarket` once evening compute stops
+  // (`l3_sealed=true cloud_compute_stopped=true`), waiting for next trading morning's premarket L4.
+  if (stage === 'pipeline_execution' && row.status === 'waiting' && row.last_error === 'awaiting_premarket') {
+    return true
+  }
+  return false
 }
 
 /**
@@ -93,40 +129,60 @@ export async function checkEveningChainClosedForRetention(
   const weekday = isoWeekday(resolved.chainDate)
   const isWeekend = weekday === 0 || weekday === 6
 
-  let ticket: SchedulerExecutionTicketRow | null = null
+  let stageRows: EveningStageRow[] = []
   try {
-    ticket = await loadLatestSchedulerRootTicket(opsDb, {
-      schedulerJobId: 'evening-chain',
-      businessDate: resolved.chainDate,
-    })
+    const query = await opsDb
+      .prepare(EVENING_CHAIN_STAGE_GUARD_SQL)
+      .bind(resolved.chainDate, ...EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES)
+      .all<EveningStageRow>()
+    stageRows = query.results ?? []
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    // Fail closed if ops ticket table cannot be read.
+    // Fail closed if ops stage table cannot be read.
     return {
       allowed: false,
       chainBusinessDate: resolved.chainDate,
-      reason: `evening_chain_ticket_read_failed:${message.slice(0, 120)}`,
+      reason: `evening_chain_stage_read_failed:${message.slice(0, 120)}`,
       eveningChainTicketId: null,
       eveningChainStatus: null,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
     }
   }
 
-  if (ticket) {
-    if (CLOSED_EVENING_CHAIN_STATUSES.has(ticket.status)) {
+  if (stageRows.length > 0) {
+    const stageByName = new Map(stageRows.map((row) => [row.stage, row]))
+    const incompleteStages: string[] = []
+    for (const stage of EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES) {
+      const row = stageByName.get(stage)
+      if (!isStageEveningTerminal(stage, row)) {
+        incompleteStages.push(`${stage}:${row?.status ?? 'missing'}`)
+      }
+    }
+    const pipelineRow = stageByName.get('pipeline_execution')
+    const pipelineState = pipelineRow
+      ? (pipelineRow.status === 'waiting' && pipelineRow.last_error === 'awaiting_premarket'
+        ? 'awaiting_premarket'
+        : pipelineRow.status)
+      : null
+    if (incompleteStages.length === 0) {
       return {
         allowed: true,
         chainBusinessDate: resolved.chainDate,
-        reason: `evening_chain_closed:${ticket.status}`,
-        eveningChainTicketId: ticket.ticket_id,
-        eveningChainStatus: ticket.status,
+        reason: `evening_chain_stages_terminal:${pipelineState ?? 'terminal'}`,
+        eveningChainTicketId: null,
+        eveningChainStatus: pipelineState,
+        requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+        incompleteStages: [],
       }
     }
     return {
       allowed: false,
       chainBusinessDate: resolved.chainDate,
-      reason: `evening_chain_not_closed:${ticket.status}`,
-      eveningChainTicketId: ticket.ticket_id,
-      eveningChainStatus: ticket.status,
+      reason: `evening_chain_stages_incomplete:${incompleteStages.join(',')}`,
+      eveningChainTicketId: null,
+      eveningChainStatus: pipelineState,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+      incompleteStages,
     }
   }
 
@@ -137,6 +193,40 @@ export async function checkEveningChainClosedForRetention(
       reason: 'weekend_no_evening_chain',
       eveningChainTicketId: null,
       eveningChainStatus: null,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+      incompleteStages: [],
+    }
+  }
+
+  // No evening stage rows exist for this weekday: check whether the evening-chain ticket was
+  // explicitly skipped (e.g., TW market holiday). Read errors fail closed inside the overnight window.
+  let ticket: SchedulerExecutionTicketRow | null = null
+  try {
+    ticket = await loadLatestSchedulerRootTicket(opsDb, {
+      schedulerJobId: 'evening-chain',
+      businessDate: resolved.chainDate,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return {
+      allowed: false,
+      chainBusinessDate: resolved.chainDate,
+      reason: `evening_chain_ticket_read_failed:${message.slice(0, 120)}`,
+      eveningChainTicketId: null,
+      eveningChainStatus: null,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+    }
+  }
+
+  if (ticket?.status === 'skipped') {
+    return {
+      allowed: true,
+      chainBusinessDate: resolved.chainDate,
+      reason: 'evening_chain_skipped',
+      eveningChainTicketId: ticket.ticket_id,
+      eveningChainStatus: ticket.status,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+      incompleteStages: [],
     }
   }
 
@@ -145,18 +235,22 @@ export async function checkEveningChainClosedForRetention(
     return {
       allowed: false,
       chainBusinessDate: resolved.chainDate,
-      reason: 'evening_chain_ticket_missing',
-      eveningChainTicketId: null,
-      eveningChainStatus: null,
+      reason: 'evening_chain_stages_missing',
+      eveningChainTicketId: ticket?.ticket_id ?? null,
+      eveningChainStatus: ticket?.status ?? null,
+      requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+      incompleteStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.map((stage) => `${stage}:missing`),
     }
   }
 
   return {
     allowed: true,
     chainBusinessDate: resolved.chainDate,
-    reason: 'outside_evening_chain_window_no_ticket',
-    eveningChainTicketId: null,
-    eveningChainStatus: null,
+    reason: 'outside_evening_chain_window_no_stages',
+    eveningChainTicketId: ticket?.ticket_id ?? null,
+    eveningChainStatus: ticket?.status ?? null,
+    requiredStages: EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES,
+    incompleteStages: [],
   }
 }
 
@@ -176,6 +270,7 @@ export async function recordDeferredRetentionReceipt(
     chain_business_date: input.guard.chainBusinessDate,
     evening_chain_ticket_id: input.guard.eveningChainTicketId,
     evening_chain_status: input.guard.eveningChainStatus,
+    ...(input.guard.incompleteStages?.length ? { incomplete_stages: input.guard.incompleteStages } : {}),
   })
   const summary = `deferred:${input.guard.reason}`
   try {

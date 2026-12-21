@@ -49,7 +49,7 @@ test('N13: an R33 roster may hold servable market-conditioner challengers after 
   // Wei 2026-12-06 & Card #713-D4: an explicit allow-list (same list as alpha_model_roster.R33_CHALLENGER_MODELS).
   assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, [
     'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
-    'TabM_MKT9', 'ExtraTrees_MKT18', 'LightGBM_NOETF',
+    'TabM_MKT9', 'ExtraTrees_MKT18', 'ExtraTrees_MKT16O', 'ExtraTrees_MKT18O', 'LightGBM_NOETF',
     'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
   ])
   // Retired (no longer trained or served) and the former OOF-only mkt18 slots: never an R33 roster name.
@@ -57,7 +57,9 @@ test('N13: an R33 roster may hold servable market-conditioner challengers after 
     assert.equal(isR33AlphaModelOrder([retired]),false)
     assert.equal(isR33AlphaModelOrder(['LightGBM',retired]),false)
   }
-  assert.equal(isR33AlphaModelOrder(['LightGBM','TabM_MKT9','ExtraTrees_MKT18','LightGBM_NOETF']),true)
+  assert.equal(isR33AlphaModelOrder(['LightGBM','TabM_MKT9','ExtraTrees_MKT18','ExtraTrees_MKT16O','ExtraTrees_MKT18O','LightGBM_NOETF']),true)
+  assert.deepEqual(validateAlphaModelOrder(['LightGBM','ExtraTrees_MKT16O','ExtraTrees_MKT18O']),['LightGBM','ExtraTrees_MKT16O','ExtraTrees_MKT18O'])
+  assert.equal(isR33AlphaModelOrder(['ExtraTrees_MKT18O','ExtraTrees_MKT16O']),false)
   assert.equal(isR33AlphaModelOrder(['LightGBM_NOETF','ExtraTrees_MKT18']),false)
   const roster=['LightGBM','TabM','GNN','ExtraTrees_MKT9','TabM_MKT9']
   assert.equal(isR33AlphaModelOrder(roster),true)

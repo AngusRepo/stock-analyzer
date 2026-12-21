@@ -31,7 +31,7 @@ def test_the_trimmed_aliases_are_never_trained_candidates_or_servable():
     assert set(roster.R33_RETIRED_CHALLENGER_SLOTS.values()) == set(RETIRED)
     assert roster.R33_CHALLENGER_MODELS == (
         "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16",
-        "TabM_MKT9", "ExtraTrees_MKT18", "LightGBM_NOETF",
+        "TabM_MKT9", "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O", "LightGBM_NOETF",
         "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
     )
     from services.active8_release_model_profiles import challenger_profiles

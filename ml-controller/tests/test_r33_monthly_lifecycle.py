@@ -1245,7 +1245,8 @@ def test_checks_sealed_for_another_roster_never_admit_this_one(monkeypatch):
     assert calls["dispatch"] == []
 
 
-ALIASES = ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9", "ExtraTrees_MKT18")
+ALIASES = ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
+           "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O")
 
 
 def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sealed(monkeypatch):

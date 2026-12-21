@@ -470,6 +470,8 @@ const DIRECT_ALPHA_VOTE_MODEL_NAMES = [
   'ExtraTrees_MKT16',
   'TabM_MKT9',
   'ExtraTrees_MKT18',
+  'ExtraTrees_MKT16O',
+  'ExtraTrees_MKT18O',
   'LightGBM_NOETF',
   'LightGBM_NOTECH',
   'LightGBM_CHIPFUND',

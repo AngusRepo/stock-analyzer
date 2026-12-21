@@ -3,6 +3,7 @@ import {
   runModelIcFullCheck,
   runWeeklyAudit,
   runActive8OofLifecycle,
+  runR33AutoPromotion,
   runPaperActivePostmarketPromotion,
   runFinLabV4Backfill,
   runFinLabTaxonomyRefresh,
@@ -94,6 +95,14 @@ export function buildAdminGcpTriggerTaskMap(
     },
     'active8-oof-weekly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'weekly', schedulerContext),
     'active8-oof-monthly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'monthly', schedulerContext),
+    'r33-auto-promotion': async () => {
+      const assumeLiveCohort = c.req.query('assume_live_cohort')?.trim() || undefined
+      return runR33AutoPromotion(
+        c.env,
+        requestedRunDate(),
+        assumeLiveCohort ? { rehearsal: { assume_live_cohort: assumeLiveCohort } } : {},
+      )
+    },
     'meta-learning-shadow': async () => {
       const runDate = requestedRunDate() || twToday()
       const runId = `meta-learning-shadow-${runDate}-${Date.now()}`

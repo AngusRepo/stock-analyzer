@@ -131,6 +131,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'active8-oof-lifecycle': { kind: 'research', holidayGated: false, description: 'manual cadence-compatible immutable purged OOF lifecycle' },
   'active8-oof-weekly': { kind: 'research', holidayGated: false, description: 'weekly deterministic Active-8 purged OOF cohort generation' },
   'active8-oof-monthly': { kind: 'research', holidayGated: false, description: 'monthly canonical immutable OOF cohort, full-fit release, validation, and promotion lifecycle' },
+  'r33-auto-promotion': { kind: 'trading_day', holidayGated: true, description: 'weekday TW 20:30 R33 automated cohort promotion, H0/H1/H2 health checks, and automatic rollback (post-pipeline-chain, pre-evening-chain)' },
   'l4-alpha-ev-refresh': { kind: 'research', holidayGated: false, description: 'weekly production-gated L4 alpha EV artifact refresh' },
   'allocator-ev-fusion-refresh': { kind: 'research', holidayGated: false, description: 'weekly production-gated allocator EV fusion artifact refresh' },
   'monthly-opb-arm-prior-refresh': { kind: 'research', holidayGated: false, description: 'monthly production-gated OPB counterfactual arm-prior refresh' },

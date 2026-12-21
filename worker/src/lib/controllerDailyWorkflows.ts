@@ -1,4 +1,5 @@
 import type { Bindings } from '../types'
+import { twToday } from './dateUtils'
 import { paperExecutionNow } from './paperExecutionScope'
 import { isTwHoliday, nextTwTradingDate } from './schedulerPolicy'
 import { reusableHmmState } from './hmmLifecycle'
@@ -573,4 +574,256 @@ export async function runPaperActivePostmarketPromotion(env: Bindings, runDate?:
     `evaluated=${Number(report.evaluated_count ?? 0)}`,
     `persisted candidates=${persisted.candidates} metrics=${persisted.dailyMetrics} audits=${persisted.auditEvents}`,
   ].join(' ')
+}
+
+export type R33AutoPromotionNotification = 'none' | 'alert' | 'critical'
+
+export interface R33AutoPromotionOutcome {
+  rawStatus: string
+  normalizedStatus: string
+  schedulerStatus: 'success' | 'skipped' | 'error'
+  notification: R33AutoPromotionNotification
+  cohortId: string | null
+  mode: string | null
+  reason: string | null
+  summary: string
+}
+
+export interface R33AutoPromotionOptions {
+  rehearsal?: {
+    assume_live_cohort: string
+  }
+}
+
+const R33_AUTO_PROMO_NON_ALERT_SKIP_STATUSES = new Set([
+  'off',
+  'noop',
+  'no_op',
+  'idle',
+  'no_candidate',
+  'up_to_date',
+  'already_decided',
+])
+
+const R33_AUTO_PROMO_NON_ALERT_SUCCESS_STATUSES = new Set([
+  'verified',
+  'dry_run',
+  'applied_unverified',
+  'applied',
+])
+
+const R33_AUTO_PROMO_CRITICAL_STATUSES = new Set([
+  'rollback_failed',
+  'critical',
+])
+
+const R33_AUTO_PROMO_ALERT_STATUSES = new Set([
+  'hold',
+  'held',
+  'rollback',
+  'rolled_back',
+  'rolling_back',
+  'inconclusive',
+  'halted_by_kill_switch',
+  'drift',
+  'fail_attributable',
+  'error',
+  'failed',
+])
+
+function safeR33Token(value: unknown, fallback = 'none'): string {
+  const cleaned = String(value ?? '').trim().replace(/[^A-Za-z0-9.:_-]/g, '_').slice(0, 80)
+  return cleaned || fallback
+}
+
+function safeNonAlertToken(value: unknown, fallback = 'none'): string {
+  const token = safeR33Token(value, fallback)
+  return classifySchedulerSummary(`r33-auto-promotion ${token}`) === 'success' ? token : 'redacted'
+}
+
+function extractR33Reason(data: Record<string, unknown>, rawStatus: string): string | null {
+  for (const key of ['hold_reason', 'reason', 'error', 'detail']) {
+    const val = data[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  if (rawStatus.toLowerCase().startsWith('hold:') && rawStatus.length > 5) {
+    return rawStatus.slice(5).trim() || null
+  }
+  return null
+}
+
+/**
+ * Pure status classifier for controller `POST /r33/auto_promotion/run` responses (SPEC §4, §5 P3 AP-7b).
+ *
+ * - `verified` / `off` / `dry_run` / `applied_unverified` / `wait` / `noop`: no operator alert.
+ * - `hold` / `rollback` / `inconclusive` / `halted_by_kill_switch` / unknown: alert (`status=error`).
+ * - `rollback_failed` / `critical`: critical alert (`status=error severity=critical`).
+ */
+export function classifyR33AutoPromotionOutcome(
+  data: Record<string, unknown> | null | undefined,
+  asOf: string,
+): R33AutoPromotionOutcome {
+  const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  const rawStatus = typeof payload.status === 'string' ? payload.status.trim() : ''
+  const lower = rawStatus.toLowerCase()
+  const cohortId = typeof payload.cohort_id === 'string' && payload.cohort_id.trim()
+    ? payload.cohort_id.trim()
+    : null
+  const mode = typeof payload.mode === 'string' && payload.mode.trim()
+    ? payload.mode.trim()
+    : null
+  const reason = extractR33Reason(payload, rawStatus)
+  const isCriticalSeverity = String(payload.severity ?? '').trim().toLowerCase() === 'critical'
+
+  if (lower === 'wait') {
+    const safeCohort = safeNonAlertToken(cohortId, 'none')
+    const safeMode = safeNonAlertToken(mode, 'unknown')
+    // Daily sync poll completed cleanly with no action yet; settle ticket as terminal `skipped`
+    // (sync HTTP tickets cannot transition `running -> queued`, which `status=waiting` maps to).
+    const summary = `status=skipped r33-auto-promotion outcome=wait cohort=${safeCohort} mode=${safeMode} as_of=${asOf}`
+    return {
+      rawStatus,
+      normalizedStatus: 'wait',
+      schedulerStatus: 'skipped',
+      notification: 'none',
+      cohortId,
+      mode,
+      reason,
+      summary: classifySchedulerSummary(summary) === 'skipped'
+        ? summary
+        : `status=skipped r33-auto-promotion outcome=wait as_of=${asOf}`,
+    }
+  }
+
+  if (R33_AUTO_PROMO_NON_ALERT_SKIP_STATUSES.has(lower)) {
+    const safeOutcome = safeNonAlertToken(lower, 'off')
+    const safeMode = safeNonAlertToken(mode ?? (lower === 'off' ? 'off' : 'unknown'), 'off')
+    const summary = `status=skipped r33-auto-promotion outcome=${safeOutcome} mode=${safeMode} as_of=${asOf}`
+    return {
+      rawStatus,
+      normalizedStatus: lower,
+      schedulerStatus: 'skipped',
+      notification: 'none',
+      cohortId,
+      mode: mode ?? (lower === 'off' ? 'off' : null),
+      reason,
+      summary: classifySchedulerSummary(summary) === 'skipped'
+        ? summary
+        : `status=skipped r33-auto-promotion outcome=${safeOutcome} as_of=${asOf}`,
+    }
+  }
+
+  if (R33_AUTO_PROMO_NON_ALERT_SUCCESS_STATUSES.has(lower)) {
+    const safeOutcome = safeNonAlertToken(lower, 'verified')
+    const safeCohort = safeNonAlertToken(cohortId, 'none')
+    const safeMode = safeNonAlertToken(mode ?? (lower === 'dry_run' ? 'dry_run' : 'on'), 'on')
+    const summary = `r33-auto-promotion outcome=${safeOutcome} cohort=${safeCohort} mode=${safeMode} as_of=${asOf}`
+    return {
+      rawStatus,
+      normalizedStatus: lower,
+      schedulerStatus: 'success',
+      notification: 'none',
+      cohortId,
+      mode,
+      reason,
+      summary: classifySchedulerSummary(summary) === 'success'
+        ? summary
+        : `r33-auto-promotion outcome=${safeOutcome} as_of=${asOf}`,
+    }
+  }
+
+  const isHoldPrefix = lower.startsWith('hold:')
+  const normalizedStatus = isHoldPrefix
+    ? 'hold'
+    : R33_AUTO_PROMO_CRITICAL_STATUSES.has(lower) || R33_AUTO_PROMO_ALERT_STATUSES.has(lower)
+      ? lower
+      : 'unknown_status'
+  const notification: R33AutoPromotionNotification =
+    R33_AUTO_PROMO_CRITICAL_STATUSES.has(normalizedStatus) || isCriticalSeverity
+      ? 'critical'
+      : 'alert'
+  const safeOutcome = safeR33Token(normalizedStatus, 'unknown_status')
+  const safeCohort = safeR33Token(cohortId, 'none')
+  const safeMode = safeR33Token(mode, 'unknown')
+  const safeReason = safeR33Token(
+    reason ?? (normalizedStatus === 'unknown_status' ? (rawStatus || 'missing_status') : 'unspecified'),
+    'unspecified',
+  )
+  const severityPart = notification === 'critical' ? ' severity=critical' : ''
+  const summary = `r33-auto-promotion status=error${severityPart} outcome=${safeOutcome} cohort=${safeCohort} mode=${safeMode} as_of=${asOf} reason=${safeReason}`
+
+  return {
+    rawStatus,
+    normalizedStatus,
+    schedulerStatus: 'error',
+    notification,
+    cohortId,
+    mode,
+    reason,
+    summary,
+  }
+}
+
+/**
+ * Worker admin task `r33-auto-promotion` (Card #843 / SPEC §4, §5 P3 AP-7b).
+ * Calls controller `POST /r33/auto_promotion/run`.
+ *
+ * Alerting outcomes (`hold`, `rollback`, `rollback_failed`, `inconclusive`, `critical`,
+ * `halted_by_kill_switch`, unknown status, or HTTP/transport failure) throw so
+ * `adminTriggerRoutes` settles the ticket as `error` and invokes `logSchedulerResult(..., c.env)`
+ * (`schedulerRunLogger.ts:420-432` -> `operatorAlert.ts`).
+ * Non-alert outcomes (`verified`, `off`, `dry_run`, `applied_unverified`, `wait`, `noop`)
+ * return a clean summary without triggering operator alerts.
+ */
+export async function runR33AutoPromotion(
+  env: Bindings,
+  asOf?: string,
+  options: R33AutoPromotionOptions = {},
+): Promise<string> {
+  requireController(env)
+  if (asOf && !/^\d{4}-\d{2}-\d{2}$/.test(asOf)) {
+    throw new Error(`r33-auto-promotion status=error outcome=invalid_as_of as_of=${safeR33Token(asOf)}`)
+  }
+  const resolvedAsOf = asOf ?? twToday()
+  const jsonBody: Record<string, unknown> = { as_of: resolvedAsOf }
+  if (options.rehearsal?.assume_live_cohort) {
+    jsonBody.rehearsal = { assume_live_cohort: options.rehearsal.assume_live_cohort }
+  }
+
+  let res: Response
+  try {
+    res = await controllerFetch(env, '/r33/auto_promotion/run', {
+      method: 'POST',
+      headers: opsCorrelationHeaders(),
+      jsonBody,
+      timeoutMs: 240_000,
+    })
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    throw new Error(`r33-auto-promotion status=error outcome=controller_unreachable as_of=${resolvedAsOf} reason=${safeR33Token(msg)}`)
+  }
+
+  const text = await res.text().catch(() => '')
+  if (!res.ok) {
+    throw new Error(
+      `r33-auto-promotion status=error outcome=controller_http_${res.status} as_of=${resolvedAsOf} reason=${safeR33Token(text.slice(0, 200), 'http_error')}`,
+    )
+  }
+
+  let data: Record<string, unknown>
+  try {
+    const parsed = text ? JSON.parse(text) : null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('non_object_json')
+    }
+    data = parsed as Record<string, unknown>
+  } catch {
+    throw new Error(`r33-auto-promotion status=error outcome=controller_invalid_json as_of=${resolvedAsOf}`)
+  }
+
+  const outcome = classifyR33AutoPromotionOutcome(data, resolvedAsOf)
+  if (outcome.notification !== 'none') {
+    throw new Error(outcome.summary)
+  }
+  return outcome.summary
 }

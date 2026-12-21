@@ -118,6 +118,7 @@ const TASK_NAMES: Record<string, string> = {
   'active8-oof-daily': 'Active-8 OOF Daily Materialize',
   'active8-oof-weekly': 'Active-8 OOF Weekly Cohort',
   'active8-oof-monthly': 'Active-8 OOF Monthly Cohort',
+  'r33-auto-promotion': 'R33 Auto Promotion',
   'weekly-cleanup': 'Weekly Cleanup',
   'external-evidence': 'External Evidence',
   'weekly-backtest': 'Weekly Backtest/MC',

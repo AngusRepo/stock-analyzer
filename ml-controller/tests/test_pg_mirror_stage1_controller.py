@@ -1103,8 +1103,12 @@ def test_p12_secret_scan_new_rules_catch_sig_literal_and_scram_verifier(tmp_path
 
 # ── 7. CR r2 Fixes (F1, F2, F3, F5 + Suggestion 1) ───────────────────────────
 
-def test_f1_s1_1_translate_dml_contract_and_loud_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """F1: _default_translate imports translate_dml directly (no getattr guessing, no silent downgrade)."""
+def test_f1_f7_s1_1_translate_flush_entries_contract_target_table_and_loud_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1 + F7: apply_flush invokes `#749` `translate_flush_entries(entries)` as a group,
+    attributes unsupported reconcile strictly to write target `table` (not pure-read sources),
+    and propagates ImportError loudly if `pg_mirror.translate` is missing."""
     from dataclasses import dataclass
 
     @dataclass(frozen=True)
@@ -1139,49 +1143,116 @@ def test_f1_s1_1_translate_dml_contract_and_loud_import_error(monkeypatch: pytes
     assert ok_res.statements == (("INSERT INTO learning.predictions (id, note) VALUES ($1, $2)", (77, "100% ok")),)
     assert ok_res.tables == ("predictions",)
 
+    # #749 Suggestion 2: pure-read source table `meta_shadow_decisions` must NOT be attributed
+    # when `table` identifies the sole write target `meta_shadow_cold_stats_v1`.
     unsup_res = pg_apply._coerce_translation_result(
         _S11TranslationResult(
             status="unsupported",
             statements=(),
-            table="predictions",
-            tables=("predictions",),
-            reason="multi_row_idless_insert",
+            table="meta_shadow_cold_stats_v1",
+            tables=("meta_shadow_cold_stats_v1", "meta_shadow_decisions"),
+            reason="unsupported_insert_select",
         ),
-        "INSERT INTO predictions (note) VALUES (?), (?)",
+        "INSERT INTO meta_shadow_cold_stats_v1 SELECT * FROM meta_shadow_decisions",
     )
     assert unsup_res.supported is False
-    assert unsup_res.reason == "multi_row_idless_insert"
-    assert unsup_res.tables == ("predictions",)
+    assert unsup_res.reason == "unsupported_insert_select"
+    assert unsup_res.tables == ("meta_shadow_cold_stats_v1",)
 
-    # 2. Keyword-only d1_meta contract via real module binding in sys.modules
-    seen_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    # 2. Group `translate_flush_entries(entries)` contract via real module binding in sys.modules
+    #    (verifies seq ordering, multi-entry group invocation, prev_changes flow, and target-only reconcile).
+    seen_groups: list[list[dict[str, Any]]] = []
 
-    def _fake_translate_dml(sql: str, params: Any = (), *, d1_meta: dict[str, Any] | None = None):
-        seen_calls.append((sql, tuple(params), dict(d1_meta or {})))
-        return _S11TranslationResult(
-            status="ok",
-            statements=(_S11TranslatedStatement("INSERT INTO learning.predictions (id) VALUES ($1)", (99,)),),
-            table="predictions",
-            tables=("predictions",),
-        )
+    def _fake_translate_flush_entries(entries, *, schema=None, target_schema="learning"):
+        seen_groups.append([dict(e) for e in entries])
+        out = []
+        prev_changes = None
+        for item in entries:
+            sql = item["sql"]
+            if "UNSUPPORTED" in sql:
+                out.append(
+                    _S11TranslationResult(
+                        status="unsupported",
+                        statements=(),
+                        table="meta_shadow_cold_stats_v1",
+                        tables=("meta_shadow_cold_stats_v1", "meta_shadow_decisions"),
+                        reason="unsupported_test",
+                    )
+                )
+            elif "changes()" in sql:
+                assert prev_changes == 1, f"expected prev_changes=1 from prior entry, got {prev_changes}"
+                out.append(
+                    _S11TranslationResult(
+                        status="ok",
+                        statements=(
+                            _S11TranslatedStatement(
+                                "INSERT INTO learning.learning_retention_releases_v1 (deleted_rows) VALUES ($1)",
+                                (prev_changes,),
+                            ),
+                        ),
+                        table="learning_retention_releases_v1",
+                        tables=("learning_retention_releases_v1",),
+                    )
+                )
+            else:
+                out.append(
+                    _S11TranslationResult(
+                        status="ok",
+                        statements=(
+                            _S11TranslatedStatement("DELETE FROM learning.predictions WHERE id = $1", (99,)),
+                        ),
+                        table="predictions",
+                        tables=("predictions",),
+                    )
+                )
+            meta = item.get("d1_meta") or {}
+            prev_changes = meta.get("changes")
+        return out
 
     fake_translate_mod = types.ModuleType("pg_mirror.translate")
-    fake_translate_mod.translate_dml = _fake_translate_dml  # type: ignore[attr-defined]
+    fake_translate_mod.translate_flush_entries = _fake_translate_flush_entries  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "pg_mirror.translate", fake_translate_mod)
     fake_conn = _FakePgConn()
     res = pg_apply.apply_flush(
         {
-            "flush_id": "f1-ok",
+            "flush_id": "f7-group-ok",
             "source": "controller:test",
-            "entries": [{"seq": 1, "sql": "INSERT INTO predictions (id) VALUES (?)", "params": [99], "d1_meta": {"last_row_id": 99}}],
+            "entries": [
+                {
+                    "seq": 2,
+                    "sql": "INSERT INTO learning_retention_releases_v1 (deleted_rows) VALUES (changes())",
+                    "params": [],
+                    "d1_meta": {"changes": 1},
+                },
+                {
+                    "seq": 1,
+                    "sql": "DELETE FROM predictions WHERE id = ?",
+                    "params": [99],
+                    "d1_meta": {"changes": 1},
+                },
+                {
+                    "seq": 3,
+                    "sql": "UNSUPPORTED INSERT INTO meta_shadow_cold_stats_v1 SELECT * FROM meta_shadow_decisions",
+                    "params": [],
+                    "d1_meta": {"changes": 0},
+                },
+            ],
         },
         conn_factory=lambda: fake_conn,
         translator=None,
         breaker=pg_apply.MirrorCircuitBreaker(),
     )
     assert res.status == "applied"
-    assert len(seen_calls) == 1
-    assert seen_calls[0][2] == {"last_row_id": 99}
+    assert res.unsupported_count == 1
+    assert res.reconcile_enqueued == 1
+    assert len(seen_groups) == 1
+    assert [e["seq"] for e in seen_groups[0]] == [1, 2, 3]
+    # Verify reconcile_queue_v1 ONLY received `meta_shadow_cold_stats_v1`, never `meta_shadow_decisions`.
+    reconcile_inserts = [
+        params for sql, params in fake_conn.control_executed if "sv_mirror.reconcile_queue_v1" in sql
+    ]
+    assert len(reconcile_inserts) == 1
+    assert reconcile_inserts[0][0] == "meta_shadow_cold_stats_v1"
 
     # 3. Missing pg_mirror.translate MUST raise ImportError loudly (never silent downgrade to unsupported)
     monkeypatch.setitem(sys.modules, "pg_mirror.translate", None)
@@ -1466,3 +1537,181 @@ def test_f5_and_suggestion1_routing_kv_errors_emit_marker_short_ttl_and_reads_sk
         assert none_outbox == []
     finally:
         pg_hook.uninstall(d1_client)
+
+
+# ── 8. CR r3 Fixes (F7, F8, F9) ──────────────────────────────────────────────
+
+def test_f8_extract_table_hints_never_parses_upsert_do_update_set_or_non_learning_tables() -> None:
+    """F8: extract_table_hints extracts ONLY the top-level DML/DDL target intersected with valid learning tables."""
+    valid_tables = pg_apply.load_valid_learning_tables()
+    assert len(valid_tables) >= 140
+    assert "model_accuracy" in valid_tables
+    assert "predictions" in valid_tables
+    assert "set" not in valid_tables
+
+    # Real UPSERT with ON CONFLICT ... DO UPDATE SET (previously leaked 'SET'!)
+    upsert_sql = (
+        "INSERT INTO model_accuracy "
+        "(stock_id, model_name, period, total_count, correct_count, accuracy) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(stock_id, model_name, period) DO UPDATE SET "
+        "total_count = excluded.total_count, "
+        "correct_count = excluded.correct_count, "
+        "accuracy = excluded.accuracy"
+    )
+    hints = pg_apply.extract_table_hints(upsert_sql)
+    assert hints == ("model_accuracy",)
+    assert "SET" not in hints and "set" not in hints
+
+    # Multi-line UPSERT with leading comment and quoted identifier
+    upsert_2 = (
+        "-- update policy state\n"
+        'INSERT INTO "strategy_policy_state" (id, state_json) VALUES (?, ?) '
+        "ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json"
+    )
+    assert pg_apply.extract_table_hints(upsert_2) == ("strategy_policy_state",)
+
+    # CTE exact-retention DELETE -> returns only target table `predictions`
+    cte_delete = (
+        'WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), '
+        'matched AS MATERIALIZED (SELECT "predictions".rowid AS row_key FROM "predictions" JOIN expected '
+        'ON "predictions".rowid = json_extract(expected.value, \'$.__cursor_key\')) '
+        'DELETE FROM "predictions" WHERE rowid IN (SELECT row_key FROM matched)'
+    )
+    assert pg_apply.extract_table_hints(cte_delete) == ("predictions",)
+
+    # INSERT ... SELECT FROM source -> returns ONLY write target, never pure-read source
+    insert_select = (
+        "INSERT INTO meta_shadow_cold_stats_v1 (stock_id, score) "
+        "SELECT stock_id, score FROM meta_shadow_decisions WHERE date = ?"
+    )
+    assert pg_apply.extract_table_hints(insert_select) == ("meta_shadow_cold_stats_v1",)
+
+    # Non-learning table is filtered out by intersection with learning.sql table set
+    assert pg_apply.extract_table_hints("INSERT INTO not_a_real_learning_table (id) VALUES (?)") == ()
+    assert pg_apply.extract_table_hints("UPDATE SET foo = 1") == ()
+
+
+def test_f9_outbox_0035_sqlite_schema_accepts_dirty_recorded_and_rejects_invalid_state(
+    tmp_path: Path,
+) -> None:
+    """F9: Execute real ops D1 `0035_pg_mirror_outbox.sql` DDL in sqlite3 and verify spool
+    truncation & overflow write `state='dirty_recorded'` cleanly against the CHECK constraint."""
+    import sqlite3
+
+    migration_file = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+    if migration_file.is_file():
+        ddl_sql = migration_file.read_text(encoding="utf-8")
+    else:
+        # Standalone fallback aligned verbatim with #748 r2 `0035_pg_mirror_outbox.sql`
+        ddl_sql = """
+        CREATE TABLE IF NOT EXISTS pg_mirror_outbox_v1 (
+          flush_id TEXT PRIMARY KEY,
+          domain TEXT NOT NULL CHECK (domain = 'learning'),
+          source TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('payload', 'table_dirty', 'key_dirty')),
+          tables_json TEXT NOT NULL,
+          keys_json TEXT,
+          entry_count INTEGER NOT NULL,
+          payload_parts INTEGER NOT NULL DEFAULT 0,
+          payload_mac TEXT,
+          error_class TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'applied', 'dirty_recorded', 'reconciled', 'poison')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          last_attempt_at TEXT,
+          resolved_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS pg_mirror_outbox_parts_v1 (
+          flush_id TEXT NOT NULL,
+          part_no INTEGER NOT NULL,
+          payload_text TEXT NOT NULL,
+          PRIMARY KEY (flush_id, part_no)
+        );
+        """
+
+    db = sqlite3.connect(":memory:")
+    db.executescript(ddl_sql)
+
+    def _sqlite_d1_post(sql: str, params: list[Any]) -> dict[str, Any]:
+        cur = db.execute(sql, params)
+        db.commit()
+        return {"success": True, "result": [{"success": True, "meta": {"changes": cur.rowcount}}]}
+
+    # Seed inflight pending marker row (written by node-runner before learning writes)
+    for fid in ("inflight-trunc-0035", "inflight-over-0035"):
+        assert pg_apply.write_outbox_entry(
+            flush_id=fid,
+            source="node:screener",
+            kind="table_dirty",
+            tables=["strategy_decision_log"],
+            entry_count=0,
+            error_class="node_inflight",
+            payload=None,
+            d1_post=_sqlite_d1_post,
+        ) is True
+
+    # 1. Spool truncation -> real SQLite write of spool_truncated + UPDATE state='dirty_recorded'
+    trunc_spool = tmp_path / "trunc_0035.ndjson"
+    trunc_spool.write_text(
+        json.dumps({"event": "inflight", "flush_id": "inflight-trunc-0035", "tables": ["strategy_decision_log"]}) + "\n"
+        + '{"flush_id":"partial-cut","entries":[{"sql":"INSERT INTO strategy_decision_log',
+        encoding="utf-8",
+    )
+    st_trunc = pg_apply.apply_spool_file(
+        trunc_spool,
+        source="node:screener",
+        job_tables=["strategy_decision_log"],
+        conn_factory=lambda: _FakePgConn(),
+        outbox_writer=lambda **kw: pg_apply.write_outbox_entry(d1_post=_sqlite_d1_post, **kw),
+        outbox_marker=lambda fid, **kw: pg_apply.mark_outbox_state(fid, d1_post=_sqlite_d1_post, **kw),
+        breaker=pg_apply.MirrorCircuitBreaker(),
+        cleanup=False,
+    )
+    assert st_trunc["truncated"] is True
+    assert st_trunc["inflight_resolved"] is True
+    assert st_trunc["inflight_state"] == "dirty_recorded"
+    row_trunc = db.execute(
+        "SELECT state, resolved_at FROM pg_mirror_outbox_v1 WHERE flush_id = ?",
+        ("inflight-trunc-0035",),
+    ).fetchone()
+    assert row_trunc is not None and row_trunc[0] == "dirty_recorded" and row_trunc[1] is not None
+
+    # 2. Spool overflow -> real SQLite write of spool_overflow + UPDATE state='dirty_recorded'
+    over_spool = tmp_path / "over_0035.ndjson"
+    over_spool.write_text(
+        json.dumps({"event": "inflight", "flush_id": "inflight-over-0035"}) + "\n"
+        + json.dumps({
+            "flush_id": "over-flush-1",
+            "source": "node:screener",
+            "entries": [{"seq": 1, "sql": "INSERT INTO strategy_decision_log VALUES (?)", "params": ["x" * 200]}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    st_over = pg_apply.apply_spool_file(
+        over_spool,
+        source="node:screener",
+        job_tables=["strategy_decision_log"],
+        max_bytes=120,
+        conn_factory=lambda: _FakePgConn(),
+        outbox_writer=lambda **kw: pg_apply.write_outbox_entry(d1_post=_sqlite_d1_post, **kw),
+        outbox_marker=lambda fid, **kw: pg_apply.mark_outbox_state(fid, d1_post=_sqlite_d1_post, **kw),
+        breaker=pg_apply.MirrorCircuitBreaker(),
+        cleanup=False,
+    )
+    assert st_over["overflow"] is True
+    assert st_over["inflight_resolved"] is True
+    assert st_over["inflight_state"] == "dirty_recorded"
+    row_over = db.execute(
+        "SELECT state, resolved_at FROM pg_mirror_outbox_v1 WHERE flush_id = ?",
+        ("inflight-over-0035",),
+    ).fetchone()
+    assert row_over is not None and row_over[0] == "dirty_recorded" and row_over[1] is not None
+
+    # 3. Verify CHECK constraint actually rejects bogus state values
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute(
+            "UPDATE pg_mirror_outbox_v1 SET state = 'bogus_state' WHERE flush_id = ?",
+            ("inflight-trunc-0035",),
+        )
+    db.close()

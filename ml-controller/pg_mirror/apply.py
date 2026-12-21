@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import functools
 import json
 import logging
 import math
@@ -58,10 +59,44 @@ _LEADING_COMMENT_RE = re.compile(
     r"^(?:\s+|--[^\r\n]*(?:\r?\n|$)|/\*.*?\*/)+",
     re.DOTALL,
 )
-_TABLE_HINT_RE = re.compile(
-    r"\b(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?|DELETE\s+FROM)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
+_TOP_LEVEL_DML_TABLE_RE = re.compile(
+    r"^(?:"
+    r"INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO"
+    r"|REPLACE\s+INTO"
+    r"|UPDATE(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?"
+    r"|DELETE\s+FROM"
+    r")\s+(?:[\"`\[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?\s*\.\s*)?[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
     re.IGNORECASE,
 )
+_TOP_LEVEL_DDL_TABLE_RE = re.compile(
+    r"^(?:CREATE|ALTER|DROP)\s+(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|TRIGGER|INDEX)\s+"
+    r"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"
+    r"(?:[\"`\[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?\s*\.\s*)?[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+_CREATE_TABLE_NAME_RE = re.compile(
+    r"\bCREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+_SQL_TABLE_HINT_DENYLIST = frozenset({
+    "set",
+    "select",
+    "values",
+    "where",
+    "from",
+    "into",
+    "do",
+    "nothing",
+    "conflict",
+    "or",
+    "on",
+    "as",
+    "by",
+    "table",
+    "index",
+    "trigger",
+    "view",
+})
 _DDL_VERBS = frozenset({"create", "alter", "drop"})
 _DML_VERBS = frozenset({"insert", "update", "delete", "replace"})
 
@@ -239,17 +274,111 @@ def classify_sql_verb(sql: str) -> tuple[bool, bool]:
     return False, False
 
 
-def extract_table_hints(sql: str) -> tuple[str, ...]:
-    """Best-effort safe table name hint used solely for dirty-table fallback markers."""
+@functools.lru_cache(maxsize=1)
+def load_valid_learning_tables() -> frozenset[str]:
+    """Load the authoritative lowercase set of learning-domain tables from learning.sql (F8)."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "worker" / "domain-schemas" / "learning.sql",
+        here.parents[1] / "worker" / "domain-schemas" / "learning.sql",
+        Path("/app/worker/domain-schemas/learning.sql"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+                names = {m.group(1).lower() for m in _CREATE_TABLE_NAME_RE.finditer(text)}
+                if names:
+                    return frozenset(names)
+            except Exception:
+                continue
+    return frozenset()
+
+
+def _advance_to_main_statement(sql: str) -> str:
+    """Return SQL sliced at the top-level DML/DDL statement verb (skipping leading comments & WITH CTEs)."""
+    stripped = _LEADING_COMMENT_RE.sub("", sql).lstrip()
+    if not stripped:
+        return ""
+    first_m = re.match(r"^[A-Za-z]+", stripped)
+    if not first_m:
+        return ""
+    first_kw = first_m.group(0).lower()
+    if first_kw != "with":
+        return stripped
+
+    # Scan past top-level WITH [RECURSIVE] CTE bodies (depth 0 keywords only).
+    n = len(stripped)
+    i = first_m.end()
+    depth = 0
+    while i < n:
+        ch = stripped[i]
+        if ch == "-" and i + 1 < n and stripped[i + 1] == "-":
+            nl = stripped.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and stripped[i + 1] == "*":
+            end = stripped.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                if stripped[i] == quote:
+                    if i + 1 < n and stripped[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", stripped[i:])
+            if m:
+                word = m.group(0).lower()
+                if word in _DML_VERBS or word in _DDL_VERBS:
+                    return stripped[i:]
+                if word == "select":
+                    return ""
+                i += len(word)
+                continue
+        i += 1
+    return ""
+
+
+def extract_table_hints(
+    sql: str,
+    *,
+    valid_tables: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Extract ONLY the top-level DML/DDL target table name intersected with valid learning tables (F8).
+
+    Never scans into `ON CONFLICT ... DO UPDATE SET ...` or `SELECT ... FROM ...` subqueries.
+    """
     if not isinstance(sql, str):
         return ()
-    cleaned = _LEADING_COMMENT_RE.sub("", sql)
-    found: list[str] = []
-    for match in _TABLE_HINT_RE.finditer(cleaned):
-        name = match.group(1)
-        if name and name not in found:
-            found.append(name)
-    return tuple(found)
+    main_clause = _advance_to_main_statement(sql)
+    if not main_clause:
+        return ()
+    match = _TOP_LEVEL_DML_TABLE_RE.match(main_clause) or _TOP_LEVEL_DDL_TABLE_RE.match(main_clause)
+    if not match:
+        return ()
+    name = match.group(1)
+    if not name or name.lower() in _SQL_TABLE_HINT_DENYLIST:
+        return ()
+    allowed = load_valid_learning_tables() if valid_tables is None else valid_tables
+    if allowed and name.lower() not in allowed:
+        return ()
+    return (name,)
 
 
 def normalize_param(value: Any) -> Any:
@@ -318,9 +447,13 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
             supported = bool(raw.get("supported", raw.get("ok", False)))
         is_ddl = bool(raw.get("is_ddl", False))
         reason = raw.get("reason") or raw.get("error_class")
-        tables_raw = raw.get("tables")
-        if not tables_raw and raw.get("table"):
-            tables_raw = (raw["table"],)
+        # F7 / #749 Suggestion 2: prefer `table` (sole write target) so pure-read source tables
+        # in `tables` are never mis-attributed into `sv_mirror.reconcile_queue_v1`.
+        target_tbl = raw.get("table")
+        if isinstance(target_tbl, str) and target_tbl.strip():
+            tables_raw: Any = (target_tbl.strip(),)
+        else:
+            tables_raw = raw.get("tables")
         tables = tuple(str(t) for t in (tables_raw or extract_table_hints(sql)))
         pks = tuple(raw.get("primary_keys") or ())
         stmts_raw = raw.get("statements") or ()
@@ -342,9 +475,11 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
         supported = bool(getattr(raw, "supported", False))
     is_ddl = bool(getattr(raw, "is_ddl", False))
     reason = getattr(raw, "reason", None)
-    tables_attr = getattr(raw, "tables", None)
-    if not tables_attr and getattr(raw, "table", None):
-        tables_attr = (getattr(raw, "table"),)
+    target_attr = getattr(raw, "table", None)
+    if isinstance(target_attr, str) and target_attr.strip():
+        tables_attr: Any = (target_attr.strip(),)
+    else:
+        tables_attr = getattr(raw, "tables", None)
     tables = tuple(str(t) for t in (tables_attr or extract_table_hints(sql)))
     pks = tuple(getattr(raw, "primary_keys", None) or ())
     stmts_raw = getattr(raw, "statements", None) or ()
@@ -360,15 +495,31 @@ def _coerce_translation_result(raw: Any, sql: str) -> TranslationResult:
 
 
 def _default_translate(sql: str, params: list[Any], *, d1_meta: dict[str, Any] | None = None) -> TranslationResult:
-    """Direct bridge to S1-1 `pg_mirror.translate.translate_dml` (F1).
-
-    Never guesses attribute names via `getattr` and never silently downgrades a
-    missing `pg_mirror.translate` module into `unsupported` — ImportError propagates.
-    """
+    """Single-statement bridge to S1-1 `pg_mirror.translate.translate_dml` (F1)."""
     from pg_mirror.translate import translate_dml  # type: ignore[import-not-found]
 
     res = translate_dml(sql, params, d1_meta=d1_meta or {})
     return _coerce_translation_result(res, sql)
+
+
+def _default_translate_flush_entries(entries: Sequence[Mapping[str, Any]]) -> list[TranslationResult]:
+    """Direct group bridge to S1-1 `pg_mirror.translate.translate_flush_entries` (F7).
+
+    Passes the ordered flush entries as a single group so `#749` propagates
+    `d1_meta.prev_changes` across consecutive statements (e.g. retention exact-delete
+    followed by a receipt statement using SQLite `changes()`). Never guesses via
+    `getattr` and never silently downgrades missing `pg_mirror.translate` — ImportError
+    propagates loudly.
+    """
+    from pg_mirror.translate import translate_flush_entries  # type: ignore[import-not-found]
+
+    raw_results = translate_flush_entries(entries)
+    if len(raw_results) != len(entries):
+        raise RuntimeError(f"translate_flush_entries_length_mismatch:{len(raw_results)}!={len(entries)}")
+    return [
+        _coerce_translation_result(raw, str(entry.get("sql", "")))
+        for raw, entry in zip(raw_results, entries)
+    ]
 
 
 def _open_raw_cursor(conn: Any) -> Any:
@@ -681,6 +832,7 @@ def apply_flush(
     *,
     conn_factory: Callable[[], Any] | None = None,
     translator: Callable[..., Any] | None = None,
+    entries_translator: Callable[[Sequence[Mapping[str, Any]]], Sequence[Any]] | None = None,
     outbox_writer: Callable[..., bool] | None = None,
     breaker: MirrorCircuitBreaker | None = None,
     write_outbox_on_failure: bool = True,
@@ -739,7 +891,6 @@ def apply_flush(
         )
 
     connector = conn_factory if conn_factory is not None else (lambda: pg_connect.connect(env=env))
-    translate_fn = translator if translator is not None else _default_translate
 
     conn: Any = None
     try:
@@ -782,17 +933,63 @@ def apply_flush(
                     entry_count=entry_count,
                 )
 
-            for entry in entries:
+            # F7: Pre-normalize DML entries and translate as a single ordered flush group via
+            # `#749` `translate_flush_entries(entries)` so `d1_meta.prev_changes` propagates
+            # across statements in the same flush (e.g. exact retention DELETE + receipt).
+            prepared_dml_indices: list[int] = []
+            prepared_dml_entries: list[dict[str, Any]] = []
+            ddl_flags: list[bool] = []
+            norm_params_list: list[list[Any]] = []
+            for idx, entry in enumerate(entries):
                 sql = entry["sql"]
-                raw_params = entry.get("params") or []
-                norm_params = [normalize_param(v) for v in raw_params]
+                norm_params = [normalize_param(v) for v in (entry.get("params") or [])]
+                norm_params_list.append(norm_params)
+                _, is_ddl = classify_sql_verb(sql)
+                ddl_flags.append(is_ddl)
+                if not is_ddl:
+                    prepared_dml_indices.append(idx)
+                    prepared_dml_entries.append(
+                        {
+                            "seq": entry.get("seq", idx + 1),
+                            "sql": sql,
+                            "params": norm_params,
+                            "d1_meta": dict(entry.get("d1_meta") or {}),
+                        }
+                    )
+
+            translated_by_idx: dict[int, TranslationResult] = {}
+            if prepared_dml_entries:
+                if entries_translator is not None:
+                    raw_batch = entries_translator(prepared_dml_entries)
+                    if len(raw_batch) != len(prepared_dml_entries):
+                        raise RuntimeError(
+                            f"entries_translator_length_mismatch:{len(raw_batch)}!={len(prepared_dml_entries)}"
+                        )
+                    batch_results = [
+                        _coerce_translation_result(raw, item["sql"])
+                        for raw, item in zip(raw_batch, prepared_dml_entries)
+                    ]
+                elif translator is None:
+                    batch_results = _default_translate_flush_entries(prepared_dml_entries)
+                else:
+                    batch_results = []
+                    for item in prepared_dml_entries:
+                        try:
+                            raw_one = translator(item["sql"], item["params"], d1_meta=item["d1_meta"])
+                        except TypeError:
+                            raw_one = translator(item["sql"], item["params"], item["d1_meta"])
+                        batch_results.append(_coerce_translation_result(raw_one, item["sql"]))
+                for idx, tr in zip(prepared_dml_indices, batch_results):
+                    translated_by_idx[idx] = tr
+
+            for idx, entry in enumerate(entries):
+                sql = entry["sql"]
                 d1_meta = entry.get("d1_meta") or {}
                 d1_entry_changes = d1_meta.get("changes")
                 if isinstance(d1_entry_changes, int) and not isinstance(d1_entry_changes, bool):
                     d1_changes_total += max(0, d1_entry_changes)
 
-                _, is_ddl = classify_sql_verb(sql)
-                if is_ddl:
+                if ddl_flags[idx]:
                     unsupported_count += 1
                     tables_for_entry = extract_table_hints(sql) or ("__ddl_learning__",)
                     for tbl in tables_for_entry:
@@ -807,14 +1004,7 @@ def apply_flush(
                         reconcile_enqueued += 1
                     continue
 
-                if translator is None:
-                    raw_translated = translate_fn(sql, norm_params, d1_meta=d1_meta)
-                else:
-                    try:
-                        raw_translated = translate_fn(sql, norm_params, d1_meta=d1_meta)
-                    except TypeError:
-                        raw_translated = translate_fn(sql, norm_params, d1_meta)
-                translated = _coerce_translation_result(raw_translated, sql)
+                translated = translated_by_idx[idx]
                 if translated.is_ddl or not translated.supported:
                     unsupported_count += 1
                     reason = "ddl_seen" if translated.is_ddl else (translated.reason or "translate_unsupported")

@@ -119,7 +119,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'mops-openapi-archive', name: 'MOPS OpenAPI Daily Archive', schedule: 'Daily 00:40', cron: '40 16 * * *', group: 'daily' },
   { id: 'pg-mirror-catchup', name: 'PG Mirror Outbox Catch-up', schedule: 'Every 15m', cron: '*/15 * * * *', group: 'daily' },
   { id: 'pg-mirror-parity', name: 'PG Mirror Parity Check', schedule: 'Daily 05:00 + Sat 08:30 weekly', cron: '0 21 * * * + 30 0 * * 6', group: 'daily' },
-  { id: 'regime-shadow-v4-daily', name: 'HMM v4 Shadow Daily', schedule: 'Weekdays 20:20', cron: '20 12 * * 1-5', group: 'daily' },
+  { id: 'regime-shadow-v4-daily', name: 'HMM v4 Shadow Daily', schedule: 'Weekdays 23:20', cron: '20 15 * * 1-5', group: 'daily' },
   { id: 'audit-json-retention', name: 'Audit JSON Retention', schedule: 'Daily 01:00-06:45 / 15m', cron: '*/15 17-22 * * *', group: 'daily' },
   { id: 'orphan-reachability-gc', name: 'Orphan Reachability GC', schedule: 'Daily 03:20', cron: '20 19 * * *', group: 'daily' },
   { id: 'storage-health-check', name: 'Storage Health Check', schedule: 'Daily 06:45', cron: '45 22 * * *', group: 'daily' },

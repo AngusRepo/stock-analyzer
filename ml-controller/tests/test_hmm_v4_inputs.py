@@ -141,3 +141,11 @@ def test_load_v4_env_and_explain_query_plan_use_search_zero_scan():
     env = load_v4_env(days[-1], market_client=client, min_sessions=60)
     assert env["session_count"] == 60
     assert env["requested_run_date"] == days[-1]
+
+
+def test_market_d1_proxy_is_query_only():
+    from services.hmm_v4_inputs import MARKET
+
+    assert hasattr(MARKET, "query")
+    assert not hasattr(MARKET, "execute")
+    assert not hasattr(MARKET, "batch_execute")

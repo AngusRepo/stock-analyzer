@@ -336,6 +336,16 @@ def test_t3_infer_endpoint_rejects_retrain_and_trained_after_as_of(monkeypatch):
     assert exc_pit.value.status_code == 409
     assert "TRAINED_AFTER_AS_OF" in exc_pit.value.detail
 
+    # CR r1 Must-Fix 2: backfill past run_date=D when trained_at=D+3 and now=D+5 -> 409
+    # even if caller passes inference_as_of=D+5 (service caps cutoff at run_date T23:59:59+08:00)
+    past_env = _synthetic_taiex_env(620, end_date="2026-12-18")  # D = 2026-12-18, model trained_at = 2026-12-21 (D+3)
+    now_d_plus_5 = datetime(2026, 12, 23, 12, 20, tzinfo=timezone.utc)
+    past_env["inference_as_of"] = now_d_plus_5.isoformat()
+    with pytest.raises(HTTPException) as exc_backfill_pit:
+        compute_shadow_v4_infer("v4d", past_env, bucket=bucket, clock=lambda: now_d_plus_5)
+    assert exc_backfill_pit.value.status_code == 409
+    assert "TRAINED_AFTER_AS_OF" in exc_backfill_pit.value.detail
+
     # FastAPI HTTP endpoint test (with auth token)
     monkeypatch.setenv("ML_SERVICE_SECRET", "test-secret-token")
     monkeypatch.setattr("app.regime_v4.compute_shadow_v4_infer", lambda c, m, force_retrain=False: compute_shadow_v4_infer(c, m, force_retrain=force_retrain, bucket=bucket, clock=lambda: NOW))
@@ -381,6 +391,26 @@ def test_t4_missing_or_mismatched_policy_is_noop():
     res_bad_hash = maintain_shadow_v4(payload, bucket=bucket, clock=lambda: NOW)
     assert res_bad_hash["status"] == "noop" and res_bad_hash["training_calls"] == 0
     assert bucket.writes == []
+
+
+def test_t4_policy_gate3_enforce_override_fails_closed_during_shadow():
+    """CR r1 Must-Fix 4 / SA ruling: GCS policy setting gate3_min_agreement or non-record_only fails closed."""
+    from app.hmm_shadow_maintenance import validate_shadow_policy
+
+    env = _synthetic_taiex_env(620)
+    payload = {"mode": "live", "candidates": ["v4d"], "market_env": env, "required_until": (NOW + timedelta(days=1)).isoformat()}
+
+    for bad_extra in ({"gate3_min_agreement": 0.90}, {"gate3_min_agreement": None}, {"gate3_mode": "enforce"}):
+        pol = _valid_shadow_policy(bad_extra)
+        ok, reason = validate_shadow_policy(pol, candidates=("v4d",))
+        assert ok is False
+        assert reason == "policy_gate3_enforce_forbidden_during_shadow"
+
+        bucket = FakeBucket()
+        bucket.seed_json(SHADOW_POLICY_PATH, pol)
+        with pytest.raises(ValueError, match="HMM_SHADOW_V4_POLICY_GATE3_ENFORCE_FORBIDDEN_DURING_SHADOW"):
+            maintain_shadow_v4(payload, bucket=bucket, clock=lambda: NOW)
+        assert bucket.writes == []
 
 
 def test_t4_admission_writes_only_under_shadow_prefix_and_never_market_regime():

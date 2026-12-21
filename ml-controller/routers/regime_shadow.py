@@ -17,7 +17,7 @@ Strictly isolated from v2 serving:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import math
@@ -49,6 +49,10 @@ SHADOW_REFRESH_AFTER_DAYS = 28
 SHADOW_MAX_AGE_DAYS = 35
 SHADOW_MAX_ATTEMPTS = 2
 REGIME_LABELS = ("bull_market", "volatile", "sideways", "bear_market")
+OFFICIAL_HOLIDAY_SCHEDULE_SOURCES = frozenset({
+    "twse.openapi.holidaySchedule",
+    "twse.rwd.holidaySchedule",
+})
 
 
 class ShadowV4RunRequest(BaseModel):
@@ -136,6 +140,8 @@ def _shadow_policy_enabled(policy: Any, candidates: tuple[str, ...]) -> bool:
         or policy.get("refresh_after_days") != SHADOW_REFRESH_AFTER_DAYS
         or policy.get("max_age_days") != SHADOW_MAX_AGE_DAYS
         or policy.get("max_attempts_per_input") != SHADOW_MAX_ATTEMPTS
+        or "gate3_min_agreement" in policy
+        or policy.get("gate3_mode") not in (None, "record_only")
     ):
         return False
     contracts = policy.get("contracts")
@@ -261,7 +267,7 @@ def _load_previous_hysteresis_state(
             status_code=409,
             detail=f"HMM_SHADOW_SEED_DATE_MISMATCH:{candidate}:{seed_doc.get('seed_date')}!={prev_session_date}",
         )
-    if seed_doc.get("shadow_contract_hash") not in (None, contract_hash):
+    if seed_doc.get("shadow_contract_hash") != contract_hash:
         raise HTTPException(
             status_code=409,
             detail=f"HMM_SHADOW_SEED_CONTRACT_MISMATCH:{candidate}",
@@ -311,6 +317,56 @@ async def _call_ml_service_infer(candidate: str, market_env: dict[str, Any]) -> 
     return resp.json()
 
 
+def _default_kv_read(key: str) -> str | None:
+    from services import kv_client
+
+    return kv_client.get(key, strict=True)
+
+
+def _confirm_non_trading_day(
+    run_date: str,
+    *,
+    kv_read: Callable[[str], str | None] | None = None,
+) -> tuple[bool, str]:
+    """Confirm whether a date missing from `market_trading_sessions` is a known non-trading day.
+
+    - Weekends (Sat/Sun) are confirmed non-trading days (`reason="weekend"`).
+    - Weekdays require explicit confirmation from the authoritative TWSE holiday calendar in KV
+      (`holiday:<date>` or `market:twse_holiday_schedule:v2:<year>`).
+    - If a weekday is neither in `market_trading_sessions` nor confirmed as a holiday,
+      returns `(False, "calendar_missing")` so the caller fails closed.
+    """
+    target = date.fromisoformat(run_date)
+    if target.weekday() >= 5:
+        return True, "weekend"
+
+    reader = kv_read or _default_kv_read
+    try:
+        override = reader(f"holiday:{run_date}")
+        if override:
+            return True, "holiday_kv"
+        raw_schedule = reader(f"market:twse_holiday_schedule:v2:{target.year}")
+        if raw_schedule:
+            packet = json.loads(raw_schedule)
+            if (
+                isinstance(packet, dict)
+                and packet.get("schemaVersion") == "twse-holiday-schedule-v2"
+                and packet.get("source") in OFFICIAL_HOLIDAY_SCHEDULE_SOURCES
+                and isinstance(packet.get("dates"), list)
+                and run_date in packet["dates"]
+            ):
+                return True, "twse_schedule"
+    except Exception as exc:
+        logger.warning(
+            "[regime_shadow] calendar_missing holiday lookup failed for %s: %s",
+            run_date,
+            exc,
+        )
+        return False, "calendar_missing"
+
+    return False, "calendar_missing"
+
+
 async def run_shadow_v4(
     run_date: str,
     *,
@@ -320,6 +376,7 @@ async def run_shadow_v4(
     infer_fn: Callable[[str, dict[str, Any]], Any] | None = None,
     spawn_fn: Callable[[dict[str, Any]], Any] | None = None,
     clock: Callable[[], datetime] | None = None,
+    kv_read: Callable[[str], str | None] | None = None,
     min_sessions: int = 500,
 ) -> dict[str, Any]:
     """Execute one daily HMM v4 shadow run (GCS-only, zero KV/D1/serving writes)."""
@@ -337,8 +394,23 @@ async def run_shadow_v4(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not trading:
+        is_closed, closed_reason = await asyncio.to_thread(
+            _confirm_non_trading_day,
+            run_date,
+            kv_read=kv_read,
+        )
+        if not is_closed:
+            logger.error(
+                "[regime_shadow] calendar_missing: weekday run_date=%s absent from market_trading_sessions and unconfirmed as holiday",
+                run_date,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=f"HMM_V4_SESSION_NOT_READY:calendar_missing:{run_date}",
+            )
         return {
             "status": "skipped_non_trading_day",
+            "reason": closed_reason,
             "run_date": run_date,
             "candidates": {},
             "maintenance": "skipped",
@@ -355,7 +427,9 @@ async def run_shadow_v4(
         logger.warning("[regime_shadow] input validation failed for %s: %s", run_date, exc)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    env["inference_as_of"] = now.astimezone(TW_TZ).isoformat()
+    run_date_eod = datetime.fromisoformat(f"{run_date}T23:59:59+08:00").astimezone(timezone.utc)
+    effective_as_of = min(now.astimezone(timezone.utc), run_date_eod)
+    env["inference_as_of"] = effective_as_of.astimezone(TW_TZ).isoformat()
     if len(env["dates"]) < 2:
         raise HTTPException(status_code=422, detail="HMM_V4_PRICE_GAP:no_previous_session")
     prev_session_date = env["dates"][-2]
@@ -400,6 +474,20 @@ async def run_shadow_v4(
         contract = get_shadow_contract(cand)
         c_hash = shadow_contract_hash(cand)
         infer_res = await infer_callable(cand, env)
+        model_trained_at = (infer_res.get("model") or {}).get("trained_at")
+        if model_trained_at:
+            try:
+                trained_ts = _parse_ts(model_trained_at)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"HMM_V4_TRAINED_AT_INVALID:{cand}",
+                ) from exc
+            if trained_ts > effective_as_of:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"HMM_V4_MODEL_TRAINED_AFTER_AS_OF:{cand}",
+                )
         posterior = infer_res["posterior"]
 
         prev_eff, prev_pending, prev_confirm, seed_checksum = await asyncio.to_thread(

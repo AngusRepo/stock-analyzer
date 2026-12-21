@@ -268,6 +268,13 @@ DESERIALIZATION_ALLOWLIST: list[dict[str, Any]] = [
         "producer": "modal",
     },
     {
+        "path": "ml-service/app/hmm_shadow_maintenance.py",
+        "function": "maintain_shadow_v4",
+        "call": "joblib.load",
+        "reason": "Reads Modal maintain_shadow_hmm_v4 artifact market_regime_shadow_v4/<cand>/versions/*/model.joblib after sha256 verification",
+        "producer": "modal",
+    },
+    {
         "path": "ml-service/app/oof_forward_extension.py",
         "function": "_load_forward_rows",
         "call": "np.load(allow_pickle=True)",
@@ -294,6 +301,13 @@ DESERIALIZATION_ALLOWLIST: list[dict[str, Any]] = [
         "function": "RegimeDetector.load_from_gcs",
         "call": "joblib.load",
         "reason": "Reads Modal-produced hmm_detector.joblib (M7 blocks Colab upload)",
+        "producer": "modal",
+    },
+    {
+        "path": "ml-service/app/regime_v4.py",
+        "function": "load_shadow_v4_from_gcs",
+        "call": "joblib.load",
+        "reason": "Reads Modal maintain_shadow_hmm_v4 artifact market_regime_shadow_v4/<cand>/versions/*/model.joblib after sha256 verification",
         "producer": "modal",
     },
     {

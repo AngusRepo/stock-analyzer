@@ -15,7 +15,17 @@ from typing import Any, Sequence
 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
 from services.hmm_input_contract import SOURCE, checksum
 
-MARKET = client_proxy_for_domain(D1DataDomain.MARKET)
+class _QueryOnlyD1Client:
+    """Read-only wrapper exposing only `.query()` so shadow inputs cannot write D1."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        return self._inner.query(sql, params)
+
+
+MARKET = _QueryOnlyD1Client(client_proxy_for_domain(D1DataDomain.MARKET))
 
 V4_TRAIN_START = "2020-05-04"
 V4_DEFAULT_MIN_SESSIONS = 500

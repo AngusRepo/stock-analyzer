@@ -108,6 +108,8 @@ def validate_shadow_policy(
         return False, "policy_max_age_days_mismatch"
     if policy.get("max_attempts_per_input") != SHADOW_MAX_ATTEMPTS:
         return False, "policy_max_attempts_mismatch"
+    if "gate3_min_agreement" in policy or policy.get("gate3_mode") not in (None, "record_only"):
+        return False, "policy_gate3_enforce_forbidden_during_shadow"
     contracts = policy.get("contracts")
     if not isinstance(contracts, dict):
         return False, "policy_contracts_missing"
@@ -338,6 +340,8 @@ def maintain_shadow_v4(
     policy, _ = _read_json(bkt, SHADOW_POLICY_PATH)
     policy_ok, policy_reason = validate_shadow_policy(policy, candidates=requested_candidates)
     if not policy_ok:
+        if policy_reason == "policy_gate3_enforce_forbidden_during_shadow":
+            raise ValueError("HMM_SHADOW_V4_POLICY_GATE3_ENFORCE_FORBIDDEN_DURING_SHADOW")
         return {
             "status": "noop",
             "reason": policy_reason,
@@ -366,7 +370,7 @@ def maintain_shadow_v4(
     except PreconditionFailed:
         return {"status": "running", "training_calls": 0, "candidates": {}}
 
-    gate3_override = policy.get("gate3_min_agreement")
+    # Gate 3 is strictly hardcoded record_only during shadow (Wei Q3 / SA ruling).
     training_calls = 0
     results: dict[str, Any] = {}
 
@@ -435,7 +439,7 @@ def maintain_shadow_v4(
                     valid_feats,
                     contract,
                     old_fitted=old_fitted,
-                    gate3_min_agreement=gate3_override,
+                    gate3_min_agreement=None,
                 )
 
                 if not gates["passed"]:
@@ -492,7 +496,7 @@ def maintain_shadow_v4(
                     valid_feats,
                     contract,
                     old_fitted=old_fitted,
-                    gate3_min_agreement=gate3_override,
+                    gate3_min_agreement=None,
                 )
                 if not restored_gates["passed"]:
                     raise ValueError("HMM_SHADOW_V4_RESTORED_GATE_FAILED")

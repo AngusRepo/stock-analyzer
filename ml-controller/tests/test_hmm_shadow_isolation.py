@@ -14,6 +14,7 @@ import ast
 import hashlib
 from pathlib import Path
 import re
+import subprocess
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,7 +40,8 @@ ALLOWED_MARKER_FILES = frozenset({
     "ml-controller/main.py",
     # S6: scheduler manifest
     "infra/gcp-scheduler-jobs.json",
-    # S7 & shadow unit tests
+    # S7 & shadow unit tests + deserialization allowlist contract
+    "ml-controller/tests/test_colab_no_pickle_contract.py",
     "ml-controller/tests/test_hmm_shadow_isolation.py",
     "ml-controller/tests/test_hmm_v4_inputs.py",
     "ml-controller/tests/test_regime_shadow_router.py",
@@ -69,9 +71,14 @@ FORBIDDEN_SERVING_IMPORTS = frozenset({
 
 
 def _iter_repo_code_files() -> list[Path]:
+    """Enumerate git-tracked code files only (never untracked build artifacts like worker-dist/)."""
+    raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT)
     out: list[Path] = []
-    for path in REPO_ROOT.rglob("*"):
-        if any(part in SKIP_DIRS for part in path.parts):
+    for entry in raw.decode("utf-8", errors="ignore").split("\0"):
+        if not entry:
+            continue
+        path = REPO_ROOT / entry
+        if any(part in SKIP_DIRS for part in path.relative_to(REPO_ROOT).parts):
             continue
         if path.is_file() and path.suffix in CODE_SUFFIXES:
             out.append(path)

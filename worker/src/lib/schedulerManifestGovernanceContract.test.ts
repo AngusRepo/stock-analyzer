@@ -97,7 +97,7 @@ assert(!manifest.jobs.some(job => board742RetiredRoots.includes(job.id)), 'board
 // 74 roots (2026-12-25, board#32 / PR #454): + tw-news-ingest-evening, tw-news-ingest-premarket, tw-news-official-daily (three logical tasks: tw-news-ingest, tw-news-ingest-premarket, tw-news-official-daily).
 // 73 roots (2026-12-26 train, board#626): retired legacy-learning-deletion-readiness -> deleteJobIds (Worker registrations & dead inspector removed);
 // active8-oof-monthly pins query oof_producer=colab while staying PAUSED.
-// 74 roots (2026-12-21, board#733): + regime-shadow-v4-daily (paused TW 20:20 Mon-Fri HMM v4 shadow dual-run, GCS-only).
+// 74 roots (2026-12-21, board#733): + regime-shadow-v4-daily (paused TW 23:20 Mon-Fri post-evening-chain HMM v4 shadow dual-run, GCS-only).
 assert(manifest.deleteJobIds.includes('legacy-learning-deletion-readiness'), 'board#626 retired legacy-learning-deletion-readiness must be an explicit deletion target')
 assert(!manifest.jobs.some(job => job.id === 'legacy-learning-deletion-readiness' || job.task === 'legacy-learning-deletion-readiness'),
   'board#626 retired legacy-learning-deletion-readiness must not be scheduled')

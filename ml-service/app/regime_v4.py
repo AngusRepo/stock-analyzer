@@ -431,15 +431,21 @@ def compute_shadow_v4_infer(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     now = (clock or (lambda: datetime.now(timezone.utc)))()
-    raw_asof = market_env.get("inference_as_of") or (
-        str(market_env["requested_run_date"]) + "T23:59:59+08:00"
+    run_date_eod = _parse_tz_timestamp(
+        str(market_env["requested_run_date"]) + "T23:59:59+08:00",
+        "HMM_V4_AS_OF_INVALID",
     )
-    try:
-        cutoff = _parse_tz_timestamp(raw_asof, "HMM_V4_AS_OF_INVALID")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if cutoff > now:
-        raise HTTPException(status_code=400, detail="HMM_V4_AS_OF_FUTURE")
+    raw_asof = market_env.get("inference_as_of")
+    if raw_asof:
+        try:
+            requested_cutoff = _parse_tz_timestamp(raw_asof, "HMM_V4_AS_OF_INVALID")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if requested_cutoff > now:
+            raise HTTPException(status_code=400, detail="HMM_V4_AS_OF_FUTURE")
+        cutoff = min(requested_cutoff, run_date_eod)
+    else:
+        cutoff = min(now, run_date_eod)
 
     try:
         fitted, metadata = load_shadow_v4_from_gcs(cand, bucket=bucket)

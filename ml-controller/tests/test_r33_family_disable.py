@@ -405,17 +405,23 @@ def test_wei_1220_aq1_master_disable_only_disables_base_family_and_challenger_en
     assert "MASTER_RESID3" in plan_a["release_models"]
 
     # (b) R33_FAMILY_DISABLED=MASTER + R33_OOF_CHALLENGER_MODELS excluding master_resid3 -> absent from all 3
-    ten_slots = [
-        slot
-        for slot in R33_CHALLENGER_SLOTS
-        if slot not in R33_RETIRED_CHALLENGER_SLOTS and slot != "master_resid3"
-    ]
-    assert len(ten_slots) == 10 and "master_resid3" not in ten_slots
-    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(ten_slots))
+    active_slots = [slot for slot in R33_CHALLENGER_SLOTS if slot not in R33_RETIRED_CHALLENGER_SLOTS]
+    non_master_slots = [slot for slot in active_slots if slot != "master_resid3"]
+    assert len(non_master_slots) == len(active_slots) - 1 and "master_resid3" not in non_master_slots
+    assert {"et_mkt16o", "et_mkt18o"} <= set(non_master_slots)
+    # Fail-closed runbook drift guard (PR #755 r2 F2): docs/R33_MONTHLY_LIFECYCLE.md explicit list must match roster.
+    import re
+    from pathlib import Path
+    runbook_text = (Path(__file__).resolve().parents[2] / "docs" / "R33_MONTHLY_LIFECYCLE.md").read_text(encoding="utf-8")
+    m_runbook = re.search(r"`(lgbm_mkt0,[a-z0-9_,]+)`", runbook_text)
+    assert m_runbook is not None, "runbook explicit R33_OOF_CHALLENGER_MODELS slot list missing"
+    runbook_slots = m_runbook.group(1).split(",")
+    assert set(runbook_slots) == set(non_master_slots) and runbook_slots == non_master_slots
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(non_master_slots))
 
     # 1. Fold challenger request explicitly excludes master_resid3
     fold_slots_b = wf._r33_challenger_models()
-    assert fold_slots_b == ten_slots
+    assert fold_slots_b == non_master_slots
     assert "master_resid3" not in fold_slots_b
     # 2. Selection / release evidence: with no MASTER_RESID3 OOF trained, real release_evidence_gaps rejects it
     # (in production r33_monthly_lifecycle.py:1017 gates selection BEFORE full-fit dispatch, so MASTER_RESID3 cannot enter S)
@@ -423,7 +429,7 @@ def test_wei_1220_aq1_master_disable_only_disables_base_family_and_challenger_en
     monkeypatch.undo()
     monkeypatch.setattr(wf, "build_oof_full_fit_feature_consensus", lambda manifest: {"status": "ready"})
     monkeypatch.setenv("R33_FAMILY_DISABLED", "MASTER")
-    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(ten_slots))
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(non_master_slots))
     from services.r33_roster_selection import release_evidence_gaps
     gaps_b = release_evidence_gaps(manifest=manifest_b, models=("LightGBM", "MASTER_RESID3"), min_folds=5)
     assert "MASTER_RESID3" in gaps_b

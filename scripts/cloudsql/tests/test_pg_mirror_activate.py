@@ -182,9 +182,16 @@ def _mock_pg_enable_patches(
     pg_applied_count: int = 0,
     pg_kill_count: int = 0,
     pending_reconcile_queue: int = 0,
+    active_reload_pending: dict[str, Any] | None = None,
 ):
     """Context manager stacking PG mocks for offline cmd_enable unit tests."""
     from contextlib import ExitStack
+
+    pending_box = {"val": active_reload_pending}
+
+    def _clear_pending(*_args: Any, **_kwargs: Any) -> str:
+        pending_box["val"] = None
+        return "post-kill-cleared-mock"
 
     stack = ExitStack()
     stack.enter_context(
@@ -203,6 +210,15 @@ def _mock_pg_enable_patches(
     )
     stack.enter_context(
         mock.patch.object(pma, "_pg_count_pending_reconcile_queue", return_value=pending_reconcile_queue)
+    )
+    stack.enter_context(
+        mock.patch.object(pma, "_pg_query_active_reload_pending", side_effect=lambda *_a, **_kw: pending_box["val"])
+    )
+    stack.enter_context(
+        mock.patch.object(pma, "_pg_record_reload_pending", return_value="post-kill-pending-mock")
+    )
+    stack.enter_context(
+        mock.patch.object(pma, "_pg_clear_reload_pending", side_effect=_clear_pending)
     )
     return stack
 
@@ -433,10 +449,50 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             self.assertEqual(kill_res["status"], "KILL_OK")
             self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_D1_ONLY)
 
-            # 3. Stale receipt BEFORE kill -> REFUSED
+            # 3. K1 Step 1: enable --post-kill opens dual_write_read_d1 and writes reload_pending!
+            # First prove bypassing --post-kill (active_reload_pending=None after kill) is REFUSED!
+            fresh_obj = _make_receipt(receipt_type="gap_reload", completed_at="2026-12-30T12:05:00Z", status="GAP_RELOAD_OK", run_id="gap-ok-7")
+            fresh_rec = _write_json(tdp / "fresh_gap.json", fresh_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-ok-7": fresh_obj}, active_reload_pending=None):
+                with self.assertRaises(pma.ReceiptGateError) as cm_k1_skip:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=fresh_rec,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("--post-kill", str(cm_k1_skip.exception))
+
+            enable_post_kill_dt = dt.datetime(2026, 12, 30, 12, 1, 0, tzinfo=dt.timezone.utc)
+            with _mock_pg_enable_patches(pg_kill_count=1):
+                pk_res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    ledger=ledger,
+                    pg_dsn=local_dsn,
+                    post_kill=True,
+                    now_fn=lambda: enable_post_kill_dt,
+                )
+            self.assertEqual(pk_res["status"], "ENABLE_POST_KILL_PENDING")
+            self.assertTrue(pk_res["reload_pending"])
+            self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_DUAL_WRITE)
+
+            active_pending = {
+                "run_id": "post-kill-pending-mock",
+                "enable_at": "2026-12-30T12:01:00Z",
+                "enable_at_dt": enable_post_kill_dt,
+                "last_kill_at": "2026-12-30T12:00:00Z",
+                "release_ref": FAKE_SHA,
+            }
+
+            # 3b. Stale receipt BEFORE kill -> REFUSED
             stale_before_obj = _make_receipt(completed_at="2026-12-30T11:59:59Z", run_id="r-stale-1")
             stale_before = _write_json(tdp / "stale_before.json", stale_before_obj)
-            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-1": stale_before_obj}):
+            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-1": stale_before_obj}, active_reload_pending=active_pending):
                 with self.assertRaises(pma.ReceiptGateError):
                     pma.cmd_enable(
                         kv=kv,
@@ -445,13 +501,14 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                         receipt_path=stale_before,
                         ledger=ledger,
                         pg_dsn=local_dsn,
+                        complete_post_kill=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
-            # 4. Equal timestamp receipt -> REFUSED (must be strictly >)
+            # 4. Equal timestamp receipt (<= kill / <= enable_at) -> REFUSED (must be strictly >)
             stale_eq_obj = _make_receipt(completed_at="2026-12-30T12:00:00Z", run_id="r-stale-eq")
             stale_eq = _write_json(tdp / "stale_eq.json", stale_eq_obj)
-            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-eq": stale_eq_obj}):
+            with _mock_pg_enable_patches(pg_receipts_map={"r-stale-eq": stale_eq_obj}, active_reload_pending=active_pending):
                 with self.assertRaises(pma.ReceiptGateError):
                     pma.cmd_enable(
                         kv=kv,
@@ -460,6 +517,7 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                         receipt_path=stale_eq,
                         ledger=ledger,
                         pg_dsn=local_dsn,
+                        complete_post_kill=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
@@ -520,7 +578,7 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             ):
                 with self.subTest(bad=bad_name):
                     p = _write_json(tdp / f"{bad_name}.json", bad_payload)
-                    with _mock_pg_enable_patches():
+                    with _mock_pg_enable_patches(active_reload_pending=active_pending):
                         with self.assertRaises(pma.ReceiptGateError):
                             pma.cmd_enable(
                                 kv=kv,
@@ -529,13 +587,12 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                                 receipt_path=p,
                                 ledger=ledger,
                                 pg_dsn=local_dsn,
+                                complete_post_kill=True,
                                 now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                             )
 
-            # 7. Fresh full-coverage gap_reload receipt (> kill) cross-checked in PG -> ALLOWED!
-            fresh_obj = _make_receipt(receipt_type="gap_reload", completed_at="2026-12-30T12:05:00Z", status="GAP_RELOAD_OK", run_id="gap-ok-7")
-            fresh_rec = _write_json(tdp / "fresh_gap.json", fresh_obj)
-            with _mock_pg_enable_patches(pg_receipts_map={"gap-ok-7": fresh_obj}):
+            # 7. Fresh full-coverage gap_reload receipt (> enable_at) cross-checked in PG -> clears reload_pending & ALLOWED!
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-ok-7": fresh_obj}, active_reload_pending=active_pending):
                 res_ok = pma.cmd_enable(
                     kv=kv,
                     release_ref=FAKE_SHA,
@@ -543,12 +600,68 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
                     receipt_path=fresh_rec,
                     ledger=ledger,
                     pg_dsn=local_dsn,
+                    complete_post_kill=True,
                     now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                 )
             self.assertEqual(res_ok["status"], "ENABLE_OK")
+            self.assertFalse(res_ok["reload_pending"])
+            self.assertTrue(res_ok["post_kill_recovery_completed"])
             self.assertTrue(res_ok["receipt_verified"]["pg_cross_checked"])
             self.assertEqual(res_ok["receipt_verified"]["tables_covered"], len(SAMPLE_TABLES))
             self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_DUAL_WRITE)
+
+    def test_sugg3_live_enable_requires_ops_outbox_fail_closed(self) -> None:
+        """CR r3 Suggestion #3: Live enable MUST fail closed when ops outbox store is missing (never default to 0)."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            kv = pma.FileKVStore(tdp / "kv.json")
+            lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
+            fresh_obj = _make_receipt(receipt_type="gap_reload", completed_at="2026-12-30T12:05:00Z", run_id="gap-live-1")
+            fresh_rec = _write_json(tdp / "live_gap.json", fresh_obj)
+
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-live-1": fresh_obj}):
+                with self.assertRaises(pma.ReceiptGateError) as cm:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=fresh_rec,
+                        pg_dsn=local_dsn,
+                        ops_outbox=None,
+                        is_live_kv=True,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("ops D1 outbox store", str(cm.exception))
+
+            # CLI live enable (no --kv-file, with --execute, missing CF_D1_OPS_DB_ID) -> exits non-zero!
+            schema_file = _write_json(tdp / "learning.json", lschema)
+            env_live = {
+                **{k: v for k, v in os.environ.items() if k not in ("CF_D1_OPS_DB_ID", "PG_DSN", "CLOUDSQL_TEST_PG_DSN")},
+                "PG_DSN": local_dsn,
+                "CF_ACCOUNT_ID": "a" * 32,
+                "CF_KV_NAMESPACE_ID": "b" * 32,
+                "CF_API_TOKEN": "tok",
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ACTIVATE_SCRIPT),
+                    "enable",
+                    "--logical-schema",
+                    str(schema_file),
+                    "--release-ref",
+                    FAKE_SHA,
+                    "--receipt",
+                    str(fresh_rec),
+                    "--execute",
+                ],
+                env=env_live,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CF_D1_OPS_DB_ID", proc.stderr)
 
     def test_n4_spec_11_8_pre_enable_catchup_drains_pending_dirty_before_enable(self) -> None:
         """SPEC §11-8: enable fails closed if pending dirty/outbox rows remain undrained; drains via catchup_runner."""
@@ -941,7 +1054,19 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                     )
                 self.assertIn("DRAIN_OBSERVE_FAIL", str(cm_obs.exception))
 
-                # 6. F4(a): Partial 1-table PG receipt MUST NOT unlock enable!
+                # 6. K1 Step 1: enable --post-kill turns on dual_write_read_d1 + marks reload_pending in PG!
+                pk_res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    pg_dsn=dsn,
+                    post_kill=True,
+                    now_fn=_fixed_clock("2026-12-30T12:02:00Z"),
+                )
+                self.assertEqual(pk_res["status"], "ENABLE_POST_KILL_PENDING")
+                self.assertTrue(pk_res["reload_pending"])
+
+                # 6b. F4(a): Partial 1-table PG receipt MUST NOT clear reload_pending!
                 with psycopg.connect(dsn) as conn:
                     with conn.cursor() as cur:
                         cur.execute(
@@ -954,6 +1079,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "receipt_type": "gap_reload",
+                                        "started_at": "2026-12-30T12:02:30Z",
                                         "completed_at": "2026-12-30T12:03:00Z",
                                         "tables_reloaded": ["predictions"],
                                         "tables_sha256": grl.compute_tables_sha256(["predictions"]),
@@ -968,6 +1094,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                         release_ref=FAKE_SHA,
                         logical_schema=lschema,
                         pg_dsn=dsn,
+                        complete_post_kill=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
@@ -983,6 +1110,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                         logical_schema=lschema,
                         receipt_path=forged_file,
                         pg_dsn=dsn,
+                        complete_post_kill=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
                 self.assertIn("not found", str(cm_forged.exception))
@@ -1008,10 +1136,11 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                         logical_schema=lschema,
                         receipt_path=b3_reconcile,
                         pg_dsn=dsn,
+                        complete_post_kill=True,
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
-                # 8. Valid full-coverage post-kill receipt in PG -> enable succeeds (both PG-only & file cross-checked)!
+                # 8. Valid full-coverage post-kill receipt in PG (> enable_at) -> clears reload_pending & enable succeeds!
                 full_sha = grl.compute_tables_sha256(SAMPLE_TABLES)
                 with psycopg.connect(dsn) as conn:
                     with conn.cursor() as cur:
@@ -1025,6 +1154,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "receipt_type": "gap_reload",
+                                        "started_at": "2026-12-30T12:03:00Z",
                                         "completed_at": "2026-12-30T12:05:00Z",
                                         "tables_reloaded": SAMPLE_TABLES,
                                         "tables_sha256": full_sha,
@@ -1044,9 +1174,12 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                     logical_schema=lschema,
                     receipt_path=matching_file,
                     pg_dsn=dsn,
+                    complete_post_kill=True,
                     now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                 )
                 self.assertEqual(en_res["status"], "ENABLE_OK")
+                self.assertFalse(en_res["reload_pending"])
+                self.assertTrue(en_res["post_kill_recovery_completed"])
                 self.assertTrue(en_res["receipt_verified"]["pg_cross_checked"])
                 self.assertEqual(en_res["receipt_verified"]["tables_covered"], len(SAMPLE_TABLES))
         finally:
@@ -1055,6 +1188,228 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
             with psycopg.connect(dsn, autocommit=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_k1_live_pg_post_kill_two_step_recovery_captures_d1_write_and_blocks_d1_only_bypass(self) -> None:
+        """K1 (SPEC §13-3): End-to-end live PG16 acceptance test.
+
+        1) Negative K1: kill -> gap_reload under d1_only (bypassing --post-kill) -> D1 write dropped ->
+           calling `enable` directly MUST fail closed (KV stays d1_only)!
+        2) Positive K1: kill -> `enable --post-kill` (KV=dual_write_read_d1 + PG reload_pending written) ->
+           pre-enable_at receipt rejected -> run gap_reload under capture while a concurrent D1+mirror write
+           inserts a new row -> `enable --complete-post-kill` verifies receipt (> enable_at) and clears
+           `reload_pending` -> PG has the new row and `readback` shows `reload_pending=None`!
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+        import sqlite3
+
+        schema_name = "learning_k1_post_kill_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261222",
+            "tables": [
+                {
+                    "name": "persona_opinions",
+                    "without_rowid": False,
+                    "rowid_alias": None,
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "date", "decl_type": "TEXT", "pk_pos": 1, "notnull": True},
+                        {"name": "symbol", "decl_type": "TEXT", "pk_pos": 2, "notnull": True},
+                        {"name": "trust_strength", "decl_type": "REAL", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "k1.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute(
+                "CREATE TABLE persona_opinions (date TEXT NOT NULL, symbol TEXT NOT NULL, trust_strength REAL, PRIMARY KEY (date, symbol))"
+            )
+            sc.execute("INSERT INTO persona_opinions VALUES ('2026-12-22', '2330', 0.80)")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+                    cur.execute(
+                        """
+                        CREATE SCHEMA sv_mirror;
+                        CREATE TABLE sv_mirror.applied_flush_v1 (
+                          flush_id TEXT PRIMARY KEY,
+                          source TEXT NOT NULL,
+                          entry_count INTEGER NOT NULL CHECK (entry_count >= 0),
+                          d1_changes INTEGER NOT NULL DEFAULT 0 CHECK (d1_changes >= 0),
+                          pg_changes INTEGER NOT NULL DEFAULT 0 CHECK (pg_changes >= 0),
+                          mismatch_count INTEGER NOT NULL DEFAULT 0 CHECK (mismatch_count >= 0),
+                          applied_at TEXT NOT NULL
+                        );
+                        CREATE TABLE sv_mirror.reconcile_queue_v1 (
+                          id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                          table_name TEXT NOT NULL,
+                          key_json TEXT,
+                          reason TEXT NOT NULL,
+                          enqueued_at TEXT NOT NULL,
+                          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+                        );
+                        CREATE TABLE sv_mirror.parity_runs_v1 (
+                          run_id TEXT NOT NULL,
+                          run_date TEXT NOT NULL,
+                          table_name TEXT NOT NULL,
+                          level TEXT NOT NULL CHECK (level IN ('L0', 'L1', 'L2', 'weekly')),
+                          metrics_json TEXT NOT NULL,
+                          diff_count INTEGER NOT NULL DEFAULT 0 CHECK (diff_count >= 0),
+                          status TEXT NOT NULL CHECK (status IN ('ok', 'diff', 'error', 'skipped')),
+                          PRIMARY KEY (run_id, table_name, level)
+                        );
+                        """
+                    )
+                    cur.execute(
+                        f"""
+                        CREATE TABLE "{schema_name}".persona_opinions (
+                          date TEXT NOT NULL,
+                          symbol TEXT NOT NULL,
+                          trust_strength DOUBLE PRECISION,
+                          legacy_rowid BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+                          PRIMARY KEY (date, symbol)
+                        );
+                        """
+                    )
+
+            kv = pma.FileKVStore(tdp / "kv.json")
+            try:
+                base_t = dt.datetime.now(dt.timezone.utc)
+                kill_t = base_t - dt.timedelta(seconds=20)
+                d1_only_reload_t = base_t - dt.timedelta(seconds=15)
+                post_kill_enable_t = base_t - dt.timedelta(seconds=10)
+
+                # 1. Kill (flips KV=d1_only + records __kill_switch__ in PG)
+                pma.cmd_kill(kv=kv, release_ref=FAKE_SHA, pg_dsn=dsn, now_fn=lambda: kill_t)
+
+                # 2. Negative K1: Operator mistakenly runs gap_reload while STILL in d1_only (omitting --post-kill),
+                #    then a D1 write arrives unmirrored -> calling `enable` directly MUST FAIL CLOSED!
+                rcpt_d1_only = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_d1_only",
+                    schema_name=schema_name,
+                    local_mode=True,
+                    utc_now_fn=lambda: d1_only_reload_t,
+                )
+                rcpt_d1_only_p = _write_json(tdp / "rcpt_d1_only.json", rcpt_d1_only)
+                with self.assertRaises(pma.ReceiptGateError) as cm_bypass:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=rcpt_d1_only_p,
+                        pg_dsn=dsn,
+                        schema_name=schema_name,
+                    )
+                self.assertIn("--post-kill", str(cm_bypass.exception))
+                self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_D1_ONLY)
+
+                # 3. Positive K1 Step 1: `enable --post-kill` flips KV=dual_write_read_d1 & writes PG reload_pending!
+                pk_res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    pg_dsn=dsn,
+                    schema_name=schema_name,
+                    post_kill=True,
+                    now_fn=lambda: post_kill_enable_t,
+                )
+                self.assertEqual(pk_res["status"], "ENABLE_POST_KILL_PENDING")
+                self.assertTrue(pk_res["reload_pending"])
+                self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_DUAL_WRITE)
+
+                rb_pending = pma.cmd_readback(kv=kv, pg_dsn=dsn, schema_name=schema_name)
+                self.assertIsNotNone(rb_pending["reload_pending"])
+
+                # 3b. Pre-enable_at receipt (from step 2!) MUST BE REJECTED by --complete-post-kill!
+                with self.assertRaises(pma.ReceiptGateError) as cm_stale_pk:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=rcpt_d1_only_p,
+                        pg_dsn=dsn,
+                        schema_name=schema_name,
+                        complete_post_kill=True,
+                    )
+                self.assertIn("enable_at", str(cm_stale_pk.exception))
+
+                # 4. Positive K1 Step 2: Now routing is dual_write_read_d1! Run gap_reload under capture while
+                #    a new D1 row ('2026-12-22', '2454', 0.91) is written & mirrored to PG!
+                def _dual_write_during_capture(tname: str) -> None:
+                    if tname == "persona_opinions":
+                        c = sqlite3.connect(str(src_sqlite))
+                        c.execute("INSERT INTO persona_opinions VALUES ('2026-12-22', '2454', 0.91)")
+                        c.commit()
+                        c.close()
+                        with psycopg.connect(dsn) as pgc:
+                            with pgc.cursor() as cur:
+                                cur.execute(
+                                    f'INSERT INTO "{schema_name}".persona_opinions '
+                                    "(date, symbol, trust_strength, legacy_rowid) VALUES ('2026-12-22', '2454', 0.91, 2)"
+                                )
+                            pgc.commit()
+
+                rcpt_post = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_post_kill",
+                    schema_name=schema_name,
+                    local_mode=True,
+                    on_before_copy=_dual_write_during_capture,
+                )
+                self.assertEqual(rcpt_post["status"], "GAP_RELOAD_OK")
+                self.assertEqual(rcpt_post["diff_count"], 0)
+                rcpt_post_p = _write_json(tdp / "rcpt_post.json", rcpt_post)
+
+                # 5. Positive K1 Step 3: `enable --complete-post-kill` verifies receipt (> enable_at) & clears reload_pending!
+                done_res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    receipt_path=rcpt_post_p,
+                    pg_dsn=dsn,
+                    schema_name=schema_name,
+                    complete_post_kill=True,
+                )
+                self.assertEqual(done_res["status"], "ENABLE_OK")
+                self.assertFalse(done_res["reload_pending"])
+                self.assertTrue(done_res["post_kill_recovery_completed"])
+
+                # 6. Verify PG has the newly written row AND reload_pending is cleared in readback!
+                rb_done = pma.cmd_readback(kv=kv, pg_dsn=dsn, schema_name=schema_name)
+                self.assertIsNone(rb_done["reload_pending"])
+                self.assertEqual(rb_done["routing"]["effective_mode"], pma.MODE_DUAL_WRITE)
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f'SELECT date, symbol, trust_strength FROM "{schema_name}".persona_opinions ORDER BY symbol'
+                        )
+                        self.assertEqual(
+                            cur.fetchall(),
+                            [("2026-12-22", "2330", 0.8), ("2026-12-22", "2454", 0.91)],
+                        )
+            finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
 
 
 if __name__ == "__main__":

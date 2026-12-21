@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r2): Activation, Kill Switch, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r4): Activation, Kill Switch, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
-OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW S-G)
+OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, S-G)
 ==============================================================================
 
 1. Routing KV Contract (SPEC §3.7, D2):
@@ -23,7 +23,8 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW
 3. Initial Activation Sequence (12/30, M1-c after Wei go in 19:00-21:30 TW quiet window):
    a) Enable dual-write with the 12/20 import + G1-G11 verification receipt and
       prod logical schema (verifies 100% learning table coverage, 0 PG applied
-      flushes, and 0 prior PG `__kill_switch__` events):
+      flushes, 0 prior PG `__kill_switch__` events, 0 lingering capture triggers,
+      and 0 pending ops outbox items):
         pg_mirror_activate.py enable --release-ref <sha> \\
           --logical-schema <prod_learning.json> \\
           --receipt <import_g1_g11_receipt.json> --initial-activation --execute
@@ -36,14 +37,14 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW
       `pg_mirror_outbox_v1` == 0 rows for the canary:
         pg_mirror_activate.py canary --apply-url <controller_apply_url> --execute
 
-4. Kill Switch & Rollback Sequence (D5, SPEC §3.7, SECURITY_REVIEW S-G):
+4. Kill Switch & Rollback Sequence (D5, SPEC §3.7, §13-3 K1, SECURITY_REVIEW S-G):
    a) Flip KV to `d1_only` immediately AND record `__kill_switch__` in PG
       `sv_mirror.parity_runs_v1` (0 deployments required, D1 unaffected):
         pg_mirror_activate.py kill --release-ref <sha> --reason "<reason>" --execute
    b) Drain >= 65 s and observe post-drain window verifying 0 non-canary mirror writes:
         pg_mirror_activate.py drain --seconds 65 --observe-seconds 15 \\
           --expect-mode d1_only --check-pg
-   c) **MANDATORY E-7 RULES (SECURITY_REVIEW S-G)**:
+   c) **MANDATORY E-7 RULES (SECURITY_REVIEW S-G & SPEC §13-3 K1)**:
       - **Rule E-7.1 (Same-Day GCS + Manifest PR)**: On the SAME day as `kill`,
         upload the new `d1_only` routing JSON to the private GCS config store and
         open a `config/kv/manifest.json` digest PR so nightly `kv-config-drift`
@@ -54,14 +55,27 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, SECURITY_REVIEW
         `dual_write_read_d1`). This is an explicit exception to the generic E-7
         drift restore rule: only write `d1_only` or leave untouched and alert.
         Writing `dual_write_read_d1` without gap reload would silently diverge PG.
-      - **Rule E-7.3 (Mandatory Post-Kill Full-Coverage Receipt Gate)**: Re-enabling
-        MUST go through `pg_mirror_activate.py enable --logical-schema <prod_learning.json>`,
-        which strictly verifies a `gap_reload` or `reconcile` receipt with:
-          * `completed_at > last_kill_at` (strictly greater)
-          * `diff_count == 0`
-          * ALL non-excluded learning tables covered (`expected_tables <= receipt.tables_reloaded`)
-          * PG `sv_mirror.parity_runs_v1` `run_id` cross-check when PG DSN is connected
-        Missing, partial, or stale receipts exit non-zero with zero override escape hatch.
+      - **Rule E-7.3 (Mandatory K1 Post-Kill Two-Step Recovery, SPEC §13-3 / §11-6 / §13-7)**:
+        Re-enabling after `kill` mirrors initial activation so ZERO D1 writes are
+        dropped between COPY and enable (Stage 1 never reads PG, so temporary PG
+        divergence during reload does not affect trading):
+          1) Step 1 — Turn on dual-write + mark `reload_pending` in PG:
+               pg_mirror_activate.py enable --post-kill --release-ref <sha> \\
+                 --logical-schema <prod_learning.json> --execute
+          2) Step 2 — Drain >= 65 s (`dual_write_read_d1` active across CF edge),
+             then run `gap_reload_learning.py` under PG capture triggers (holds
+             PG advisory lock `5810014` per SPEC §13-5 so `#748` catch-up backs off).
+          3) Step 3 — Verify receipt & clear `reload_pending` (in Stage 1, "reconcile
+             receipt" in CLAUDE.md refers to the PG-verified `gap_reload` receipt, §13-7):
+               pg_mirror_activate.py enable --complete-post-kill --release-ref <sha> \\
+                 --logical-schema <prod_learning.json> --receipt <receipt.json> --execute
+             Strictly verifies:
+               * `started_at >= enable_at` and `completed_at > enable_at` (post-kill enable)
+               * `diff_count == 0`, 100% learning table coverage, PG `parity_runs_v1` cross-check
+               * 0 lingering `sv_gc_trg_%` capture triggers (§11-7)
+               * 0 pending `reconcile_queue_v1` & ops outbox rows (§11-8)
+        Running `gap_reload` while still in `d1_only` and calling `enable` directly
+        without `--post-kill` is REFUSED fail-closed (K1).
         `--initial-activation` is strictly forbidden once any flush or kill exists in PG.
    d) Priority: use kill switch first; code rollback only if necessary. PITR is
       reserved strictly for PG-side corruption and executed only by M1-c human
@@ -565,6 +579,7 @@ def _pg_query_receipt_and_kill_history(
                         "receipt_type": rtype,
                         "domain": "learning",
                         "run_id": str(run_id),
+                        "started_at": metrics.get("started_at"),
                         "completed_at": ts.isoformat().replace("+00:00", "Z"),
                         "diff_count": 0,
                         "status": st,
@@ -578,6 +593,173 @@ def _pg_query_receipt_and_kill_history(
                         latest_receipt_ts = ts
                         latest_receipt = rec_obj
     return latest_kill, latest_receipt, receipts_by_run_id, applied_flush_count, kill_row_count
+
+
+def _pg_query_active_reload_pending(pg_dsn: str) -> dict[str, Any] | None:
+    """K1 (SPEC §13-3): Return active `reload_pending` marker from PG `sv_mirror.parity_runs_v1`, or None."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    latest_pending: dict[str, Any] | None = None
+    latest_pending_ts: dt.datetime | None = None
+    latest_cleared_ts: dt.datetime | None = None
+    latest_kill_ts: dt.datetime | None = None
+
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'parity_runs_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is None:
+                return None
+            cur.execute(
+                f"""
+                SELECT run_id, metrics_json, status
+                  FROM {m_schema}.parity_runs_v1
+                 WHERE table_name IN ('__reload_pending__', '__kill_switch__')
+                 ORDER BY run_date DESC, run_id DESC
+                """
+            )
+            for run_id, metrics_raw, _status in cur.fetchall():
+                metrics = json.loads(metrics_raw) if isinstance(metrics_raw, str) else (metrics_raw or {})
+                if not isinstance(metrics, dict):
+                    continue
+                ev = str(metrics.get("event") or "").strip().lower()
+                if ev == "reload_pending" and metrics.get("enable_at"):
+                    ts = parse_utc_ts(metrics["enable_at"], field_name=f"reload_pending[{run_id}].enable_at")
+                    if latest_pending_ts is None or ts > latest_pending_ts:
+                        latest_pending_ts = ts
+                        latest_pending = {
+                            "run_id": str(run_id),
+                            "enable_at": ts.isoformat().replace("+00:00", "Z"),
+                            "enable_at_dt": ts,
+                            "last_kill_at": metrics.get("last_kill_at"),
+                            "release_ref": metrics.get("release_ref"),
+                        }
+                elif ev == "reload_pending_cleared" and metrics.get("cleared_at"):
+                    ts = parse_utc_ts(metrics["cleared_at"], field_name=f"reload_pending_cleared[{run_id}].cleared_at")
+                    if latest_cleared_ts is None or ts > latest_cleared_ts:
+                        latest_cleared_ts = ts
+                elif ev == "kill_switch" and metrics.get("killed_at"):
+                    ts = parse_utc_ts(metrics["killed_at"], field_name=f"kill_switch[{run_id}].killed_at")
+                    if latest_kill_ts is None or ts > latest_kill_ts:
+                        latest_kill_ts = ts
+
+    if latest_pending is None or latest_pending_ts is None:
+        return None
+    if latest_cleared_ts is not None and latest_cleared_ts >= latest_pending_ts:
+        return None
+    if latest_kill_ts is not None and latest_kill_ts >= latest_pending_ts:
+        return None
+    return latest_pending
+
+
+def _pg_record_reload_pending(
+    pg_dsn: str,
+    *,
+    enable_at: str,
+    last_kill_at: str | None,
+    release_ref: str,
+) -> str:
+    """K1 (SPEC §13-3): Persist `reload_pending` marker in PG `sv_mirror.parity_runs_v1`."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'parity_runs_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is None:
+                raise ReceiptGateError(
+                    f"REFUSED: {MIRROR_SCHEMA}.parity_runs_v1 missing; cannot record reload_pending (K1 / SPEC §13-3)"
+                )
+            run_id = f"post-kill-pending-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+            cur.execute(
+                f"""
+                INSERT INTO {m_schema}.parity_runs_v1
+                  (run_id, run_date, table_name, level, metrics_json, diff_count, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    run_id,
+                    enable_at[:10],
+                    "__reload_pending__",
+                    "L0",
+                    json.dumps(
+                        {
+                            "event": "reload_pending",
+                            "state": "pending",
+                            "enable_at": enable_at,
+                            "last_kill_at": last_kill_at,
+                            "release_ref": release_ref,
+                        },
+                        separators=(",", ":"),
+                    ),
+                    0,
+                    "skipped",
+                ),
+            )
+        conn.commit()
+    return run_id
+
+
+def _pg_clear_reload_pending(
+    pg_dsn: str,
+    *,
+    cleared_at: str,
+    enable_at: str,
+    receipt_run_id: str,
+    release_ref: str,
+) -> str:
+    """K1 (SPEC §13-3): Clear active `reload_pending` marker in PG `sv_mirror.parity_runs_v1` after verified gap_reload."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            run_id = f"post-kill-cleared-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+            cur.execute(
+                f"""
+                INSERT INTO {m_schema}.parity_runs_v1
+                  (run_id, run_date, table_name, level, metrics_json, diff_count, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    run_id,
+                    cleared_at[:10],
+                    "__reload_pending__",
+                    "L0",
+                    json.dumps(
+                        {
+                            "event": "reload_pending_cleared",
+                            "state": "cleared",
+                            "cleared_at": cleared_at,
+                            "enable_at": enable_at,
+                            "receipt_run_id": receipt_run_id,
+                            "release_ref": release_ref,
+                        },
+                        separators=(",", ":"),
+                    ),
+                    0,
+                    "ok",
+                ),
+            )
+        conn.commit()
+    return run_id
 
 
 def _pg_record_kill_event(pg_dsn: str, *, killed_at: str, release_ref: str, reason: str) -> bool:
@@ -688,9 +870,10 @@ def _validate_receipt_payload(
     allow_initial_activation: bool,
     pg_receipts_by_run_id: dict[str, dict[str, Any]] | None = None,
     from_file_with_pg: bool = False,
+    min_enable_at: dt.datetime | None = None,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Validate receipt structure, full-table coverage (F4a), PG run_id match, diff_count==0, and timestamp > last_kill_at."""
+    """Validate receipt structure, full-table coverage (F4a), PG run_id match, diff_count==0, and timestamp > last_kill_at / enable_at (K1)."""
     if not isinstance(receipt, dict):
         raise ReceiptGateError("REFUSED: Receipt must be a JSON object")
     if not expected_tables:
@@ -759,6 +942,22 @@ def _validate_receipt_payload(
             f"<= last_kill_at ({last_kill_at.isoformat()}). Run gap_reload_learning.py AFTER kill first."
         )
 
+    # HARD K1 GATE (SPEC §13-3): Post-kill gap reload MUST complete strictly AFTER `enable --post-kill` enable_at
+    # (and start at/after enable_at when started_at is present) so dual-write capture was active!
+    if min_enable_at is not None:
+        if completed_ts <= min_enable_at:
+            raise ReceiptGateError(
+                f"REFUSED: Receipt completed_at ({completed_ts.isoformat()}) <= post-kill enable_at "
+                f"({min_enable_at.isoformat()}). Run gap_reload_learning.py AFTER `enable --post-kill` (K1 / SPEC §13-3)."
+            )
+        if receipt.get("started_at"):
+            started_ts = parse_utc_ts(receipt["started_at"], field_name="receipt.started_at")
+            if started_ts < min_enable_at:
+                raise ReceiptGateError(
+                    f"REFUSED: Receipt started_at ({started_ts.isoformat()}) < post-kill enable_at "
+                    f"({min_enable_at.isoformat()}). gap_reload must start AFTER `enable --post-kill` (K1 / SPEC §13-3)."
+                )
+
     # N3 / F4a (SPEC §11-6): Every gap_reload receipt MUST be cross-checked against PG parity_runs_v1!
     run_id = str(receipt.get("run_id") or "").strip()
     pg_cross_checked = False
@@ -786,6 +985,17 @@ def _validate_receipt_payload(
             raise ReceiptGateError(
                 f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= last_kill_at ({last_kill_at.isoformat()})"
             )
+        if min_enable_at is not None:
+            if pg_ts <= min_enable_at:
+                raise ReceiptGateError(
+                    f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= post-kill enable_at ({min_enable_at.isoformat()})"
+                )
+            if pg_rec.get("started_at"):
+                pg_started = parse_utc_ts(pg_rec["started_at"], field_name=f"pg_parity_runs[{run_id}].started_at")
+                if pg_started < min_enable_at:
+                    raise ReceiptGateError(
+                        f"REFUSED: PG parity_runs_v1 started_at ({pg_started.isoformat()}) < post-kill enable_at ({min_enable_at.isoformat()})"
+                    )
         pg_cross_checked = True
 
     return {
@@ -852,10 +1062,30 @@ def cmd_enable(
     schema_name: str = "learning",
     explicit_last_kill_at: str | None = None,
     allow_initial_activation: bool = False,
+    post_kill: bool = False,
+    complete_post_kill: bool = False,
+    is_live_kv: bool = False,
     now_fn: Callable[[], dt.datetime] = utc_now,
 ) -> dict[str, Any]:
-    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing N2/N3/F4/§11-8 gates."""
+    """Flip `db:routing:v1:learning` to `dual_write_read_d1` ONLY after passing N2/N3/F4/K1/§11-8 gates.
+
+    K1 (SPEC §13-3) two-step post-kill recovery:
+      1) `post_kill=True` (`--post-kill`): verifies prior kill + 0 lingering capture triggers,
+         writes `reload_pending` (with `enable_at`) to PG `sv_mirror.parity_runs_v1`, and flips KV
+         to `dual_write_read_d1` so all subsequent D1 writes mirror and trigger capture during reload.
+      2) `complete_post_kill=True` (`--complete-post-kill`, or `enable` while `reload_pending` is active):
+         verifies `gap_reload` receipt (`started_at >= enable_at`, `completed_at > enable_at`,
+         `diff_count == 0`, 100% table coverage, PG cross-check, 0 pending dirty/outbox) and clears
+         `reload_pending` in PG.
+      Attempting to bypass `--post-kill` after a kill (running `gap_reload` while still in `d1_only`
+      and calling `enable` directly) fails closed (K1).
+    """
     sha = validate_release_ref(release_ref)
+
+    if sum(1 for flag in (allow_initial_activation, post_kill, complete_post_kill) if flag) > 1:
+        raise ReceiptGateError(
+            "REFUSED: --initial-activation, --post-kill, and --complete-post-kill are mutually exclusive"
+        )
 
     if expected_tables is not None:
         req_tables = {str(t).strip() for t in expected_tables if str(t).strip()}
@@ -882,7 +1112,9 @@ def cmd_enable(
         raise ReceiptGateError(str(exc)) from None
 
     kv_raw = kv.get_json(ROUTING_KV_KEY)
+    parsed_kv = parse_routing_value(kv_raw)
     pg_kill, pg_receipt, pg_receipts_map, pg_applied_count, pg_kill_count = _pg_query_receipt_and_kill_history(pg_dsn)
+    active_pending = _pg_query_active_reload_pending(pg_dsn)
 
     has_explicit_kill, last_kill_at = resolve_last_kill_timestamp(
         kv_raw=kv_raw,
@@ -892,18 +1124,104 @@ def cmd_enable(
         allow_initial_activation=allow_initial_activation,
     )
 
+    # K1 Step 1 (`enable --post-kill`, SPEC §13-3): flip routing to dual_write_read_d1 + write reload_pending!
+    if post_kill:
+        if not (has_explicit_kill or pg_kill_count > 0):
+            raise ReceiptGateError(
+                "REFUSED: --post-kill requires a recorded prior kill event (in PG __kill_switch__ or ledger); "
+                "use --initial-activation for first-ever enable."
+            )
+        now_iso = utc_now_iso(now_fn)
+        last_kill_iso = last_kill_at.isoformat().replace("+00:00", "Z") if last_kill_at else None
+        # Write reload_pending to PG FIRST so parity/enable never see dual_write_read_d1 without reload_pending!
+        pending_run_id = _pg_record_reload_pending(
+            pg_dsn,
+            enable_at=now_iso,
+            last_kill_at=last_kill_iso,
+            release_ref=sha,
+        )
+        new_val = {
+            "mode": MODE_DUAL_WRITE,
+            "updated_at": now_iso,
+            "release_ref": sha,
+        }
+        kv.put_json(ROUTING_KV_KEY, new_val)
+        rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
+        if not rb["valid"] or rb["effective_mode"] != MODE_DUAL_WRITE:
+            raise ActivateError(f"ENABLE_POST_KILL_READBACK_FAIL: expected {MODE_DUAL_WRITE!r}, got {rb!r}")
+
+        if ledger is not None:
+            ledger.append_event(
+                {
+                    "action": "enable_post_kill",
+                    "timestamp": now_iso,
+                    "release_ref": sha,
+                    "pending_run_id": pending_run_id,
+                    "reload_pending": True,
+                }
+            )
+        return {
+            "action": "enable",
+            "status": "ENABLE_POST_KILL_PENDING",
+            "kv_key": ROUTING_KV_KEY,
+            "value": new_val,
+            "reload_pending": True,
+            "enable_at": now_iso,
+            "pending_run_id": pending_run_id,
+            "last_kill_at": last_kill_iso,
+            "next_step": (
+                "Drain >= 65s, run gap_reload_learning.py under capture (holds advisory lock 5810014), "
+                "then run `pg_mirror_activate.py enable --complete-post-kill --logical-schema ... --receipt ...` "
+                "to verify receipt (completed_at > enable_at) and clear reload_pending."
+            ),
+        }
+
+    # CR r3 Suggestion #3: Live enable MUST ALWAYS check ops D1 outbox (never silently treat missing ops env as 0)!
+    if is_live_kv and ops_outbox is None:
+        raise ReceiptGateError(
+            "REFUSED: Live enable requires ops D1 outbox store to verify 0 pending outbox entries "
+            "(set CF_ACCOUNT_ID + CF_D1_OPS_DB_ID + CF_API_TOKEN)"
+        )
+
     # F4b: --initial-activation MUST prove via PG that mirror was NEVER enabled (applied_flush_v1==0) and NEVER killed!
     if allow_initial_activation:
         if has_explicit_kill or pg_kill_count > 0:
             raise ReceiptGateError(
                 "REFUSED: --initial-activation cannot be used after a kill event has been recorded (F4b); "
-                "provide a post-kill full-coverage gap_reload receipt."
+                "use the K1 two-step sequence: `enable --post-kill` -> gap_reload -> `enable --complete-post-kill`."
             )
         if pg_applied_count != 0:
             raise ReceiptGateError(
                 f"REFUSED: --initial-activation blocked because {MIRROR_SCHEMA}.applied_flush_v1 already has "
                 f"{pg_applied_count} row(s) (mirror was previously activated; F4b)"
             )
+
+    if complete_post_kill and active_pending is None:
+        raise ReceiptGateError(
+            "REFUSED: --complete-post-kill requires an active `reload_pending` marker written by "
+            "`pg_mirror_activate.py enable --post-kill` (K1 / SPEC §13-3)"
+        )
+
+    # K1 HARD GATE (SPEC §13-3): After ANY kill, operator MUST have run `enable --post-kill` first
+    # (turning on dual_write_read_d1 + marking reload_pending) BEFORE running gap_reload!
+    # Running gap_reload while still in d1_only drops writes between COPY and enable -> REFUSED!
+    min_enable_at: dt.datetime | None = None
+    if not allow_initial_activation and (has_explicit_kill or pg_kill_count > 0):
+        if active_pending is None:
+            raise ReceiptGateError(
+                "REFUSED: Post-kill recovery MUST follow K1 two-step sequence (SPEC §13-3): "
+                "first run `pg_mirror_activate.py enable --post-kill` to enable dual_write_read_d1 and write "
+                "`reload_pending`, then run `gap_reload_learning.py` under capture, then run "
+                "`pg_mirror_activate.py enable --complete-post-kill` (running gap_reload while in d1_only drops writes)."
+            )
+        if parsed_kv["effective_mode"] != MODE_DUAL_WRITE:
+            raise ReceiptGateError(
+                f"REFUSED: Cannot complete post-kill recovery while KV effective_mode={parsed_kv['effective_mode']!r} != "
+                f"{MODE_DUAL_WRITE!r} (K1 / SPEC §13-3)"
+            )
+        min_enable_at = active_pending["enable_at_dt"]
+    elif active_pending is not None:
+        min_enable_at = active_pending["enable_at_dt"]
 
     receipt_obj: dict[str, Any] | None = None
     from_file = False
@@ -926,15 +1244,16 @@ def cmd_enable(
     verified = _validate_receipt_payload(
         receipt_obj,
         expected_tables=req_tables,
-        has_prior_kill=has_explicit_kill,
+        has_prior_kill=(has_explicit_kill or pg_kill_count > 0),
         last_kill_at=last_kill_at,
         allow_initial_activation=allow_initial_activation,
         pg_receipts_by_run_id=pg_receipts_map,
         from_file_with_pg=from_file,
+        min_enable_at=min_enable_at,
         now_fn=now_fn,
     )
 
-    # SPEC §11-8: Drain any reload->enable dirty rows via #748 catch-up before flipping KV!
+    # SPEC §11-8: Drain any reload->enable dirty rows via #748 catch-up before completing enable!
     pre_enable_catchup_rows = 0
     pending_pg_q = _pg_count_pending_reconcile_queue(pg_dsn)
     pending_outbox = ops_outbox.count_pending() if ops_outbox is not None else 0
@@ -982,6 +1301,19 @@ def cmd_enable(
     verified["pre_enable_catchup_rows"] = pre_enable_catchup_rows
 
     now_iso = utc_now_iso(now_fn)
+    cleared_run_id: str | None = None
+    if active_pending is not None:
+        cleared_run_id = _pg_clear_reload_pending(
+            pg_dsn,
+            cleared_at=now_iso,
+            enable_at=active_pending["enable_at"],
+            receipt_run_id=str(verified.get("run_id") or ""),
+            release_ref=sha,
+        )
+        # Fail-closed readback verifying reload_pending is truly cleared!
+        if _pg_query_active_reload_pending(pg_dsn) is not None:
+            raise ActivateError("POST_KILL_CLEAR_READBACK_FAIL: reload_pending is still active in PG after clear")
+
     new_val = {
         "mode": MODE_DUAL_WRITE,
         "updated_at": now_iso,
@@ -1000,6 +1332,7 @@ def cmd_enable(
                 "timestamp": now_iso,
                 "release_ref": sha,
                 "receipt_verified": verified,
+                "reload_pending_cleared_run_id": cleared_run_id,
             }
         )
 
@@ -1010,6 +1343,9 @@ def cmd_enable(
         "value": new_val,
         "receipt_verified": verified,
         "pre_enable_catchup_rows": pre_enable_catchup_rows,
+        "reload_pending": False,
+        "post_kill_recovery_completed": active_pending is not None,
+        "reload_pending_cleared_run_id": cleared_run_id,
     }
 
 
@@ -1153,10 +1489,19 @@ def cmd_readback(
 
     capture_check = None
     pg_stats = None
+    reload_pending = None
     if pg_dsn:
         # N2 (SPEC §11-7): Fail closed if ANY lingering sv_gc_trg_% trigger or sv_gc_fn_% function exists!
         capture_check = _pg_check_no_lingering_capture_triggers(pg_dsn, schema=schema_name)
         pg_stats = _pg_readback_applied_flush(pg_dsn)
+        raw_pending = _pg_query_active_reload_pending(pg_dsn)
+        if raw_pending is not None:
+            reload_pending = {
+                "run_id": raw_pending["run_id"],
+                "enable_at": raw_pending["enable_at"],
+                "last_kill_at": raw_pending.get("last_kill_at"),
+                "release_ref": raw_pending.get("release_ref"),
+            }
     outbox_pending = ops_outbox.count_pending() if ops_outbox is not None else None
     return {
         "action": "readback",
@@ -1165,6 +1510,7 @@ def cmd_readback(
         "routing": rb,
         "pg_applied_flush": pg_stats,
         "pg_capture_check": capture_check,
+        "reload_pending": reload_pending,
         "ops_outbox_pending": outbox_pending,
     }
 
@@ -1407,8 +1753,18 @@ def main(argv: list[str] | None = None) -> int:
     p_en.add_argument("--receipt", type=Path, default=None, help="Path to gap_reload / initial_load receipt JSON (cross-checked in PG).")
     p_en.add_argument("--last-kill-at", default=None, help="Optional explicit last kill UTC timestamp.")
     p_en.add_argument("--initial-activation", action="store_true", help="Permit initial_load_g1_g11 ONLY when PG has 0 flushes and 0 kills.")
+    p_en.add_argument(
+        "--post-kill",
+        action="store_true",
+        help="K1 (SPEC §13-3) Step 1: flip KV to dual_write_read_d1 and mark reload_pending in PG before running gap_reload under capture.",
+    )
+    p_en.add_argument(
+        "--complete-post-kill",
+        action="store_true",
+        help="K1 (SPEC §13-3) Step 3: verify post-enable gap_reload receipt (completed_at > enable_at) and clear reload_pending in PG.",
+    )
     p_en.add_argument("--use-pg-receipt", action="store_true", help="Read PG sv_mirror.parity_runs_v1 for kill/receipt history.")
-    p_en.add_argument("--run-catchup", action="store_true", help="SPEC §11-8: Run #748 catch-up to drain reload->enable dirty rows before flipping KV.")
+    p_en.add_argument("--run-catchup", action="store_true", help="SPEC §11-8: Run #748 catch-up to drain reload->enable dirty rows before completing enable.")
     p_en.add_argument("--execute", action="store_true", help="Required for live Cloudflare KV mutation.")
 
     p_kill = sub.add_parser("kill", help="Kill switch: flip db:routing:v1:learning to d1_only and record __kill_switch__ in PG.")
@@ -1457,7 +1813,9 @@ def main(argv: list[str] | None = None) -> int:
             lschema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
             excl = json.loads(args.exclusions.read_text(encoding="utf-8")) if (args.exclusions and args.exclusions.is_file()) else None
             use_dsn = pg_dsn or None
-            ops = _build_ops_outbox(args, required=bool(args.run_catchup), local_mode=not is_live)
+            # CR r3 Suggestion #3: Live enable (non---post-kill) MUST ALWAYS inspect ops outbox (never silently default to 0)!
+            require_ops = bool(args.run_catchup) or (is_live and not args.post_kill)
+            ops = _build_ops_outbox(args, required=require_ops, local_mode=not is_live)
             catchup_runner = None
             if args.run_catchup:
                 if not use_dsn or ops is None:
@@ -1475,6 +1833,9 @@ def main(argv: list[str] | None = None) -> int:
                 catchup_runner=catchup_runner,
                 explicit_last_kill_at=args.last_kill_at,
                 allow_initial_activation=args.initial_activation,
+                post_kill=args.post_kill,
+                complete_post_kill=args.complete_post_kill,
+                is_live_kv=is_live,
             )
         elif args.command == "kill":
             kv, is_live = _build_kv(args)

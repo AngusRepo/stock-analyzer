@@ -717,11 +717,23 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 )
             )
 
-            # Simulate kill BEFORE reload so we test end-to-end post-kill receipt unlock!
+            # Simulate K1 post-kill flow: kill -> enable --post-kill (sets dual_write_read_d1 + reload_pending) -> gap_reload -> complete!
             kv = pma.FileKVStore(kv_file)
             ledger = pma.FileStateLedger(ledger_file)
-            kill_ts = now_utc - dt.timedelta(seconds=5)
+            kill_ts = now_utc - dt.timedelta(seconds=10)
+            post_kill_ts = now_utc - dt.timedelta(seconds=5)
             pma.cmd_kill(kv=kv, release_ref="5b8902aa66ee927c", ledger=ledger, pg_dsn=dsn, now_fn=lambda: kill_ts)
+            pk_en = pma.cmd_enable(
+                kv=kv,
+                release_ref="5b8902aa66ee927c",
+                logical_schema=_sample_logical_schema(),
+                ledger=ledger,
+                pg_dsn=dsn,
+                schema_name=schema_name,
+                post_kill=True,
+                now_fn=lambda: post_kill_ts,
+            )
+            self.assertEqual(pk_en["status"], "ENABLE_POST_KILL_PENDING")
 
             # F1 REAL MIRROR SIMULATION (NO fake outbox row!):
             # After export finishes & BEFORE TRUNCATE+COPY, mutate D1 AND apply the exact DML directly to PG
@@ -818,7 +830,7 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 self.assertEqual(ops_store.get("old-dirty-1").state, "reconciled")  # type: ignore[union-attr]
                 self.assertEqual(ops_store.get("inflight-job-1").state, "pending")  # type: ignore[union-attr]
 
-                # Verify emitted full-coverage receipt unlocks post-kill enable!
+                # Verify emitted full-coverage receipt completes K1 post-kill recovery & clears reload_pending!
                 rcpt_p = tdp / "gap_receipt.json"
                 rcpt_p.write_text(json.dumps(receipt), encoding="utf-8")
                 en_res = pma.cmd_enable(
@@ -829,8 +841,11 @@ class TestGapReloadLivePG16(unittest.TestCase):
                     ledger=ledger,
                     pg_dsn=dsn,
                     schema_name=schema_name,
+                    complete_post_kill=True,
                 )
                 self.assertEqual(en_res["status"], "ENABLE_OK")
+                self.assertFalse(en_res["reload_pending"])
+                self.assertTrue(en_res["post_kill_recovery_completed"])
                 self.assertTrue(en_res["receipt_verified"]["pg_cross_checked"])
             finally:
                 with psycopg.connect(dsn, autocommit=True) as conn:
@@ -1451,6 +1466,106 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 )
                 self.assertEqual(en_ok["status"], "ENABLE_OK")
             finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_spec_13_5_live_pg_advisory_lock_5810014_blocks_concurrent_catchup_and_releases(self) -> None:
+        """SPEC §13-5: gap_reload holds pg_try_advisory_lock(5810014) during execution and releases after.
+
+        - While gap_reload runs (`on_before_copy`), a second PG connection calling `pg_try_advisory_lock(5810014)`
+          MUST get `False` (causing concurrent #748 catch-up to return `skipped_reload_in_progress`).
+        - After gap_reload finishes, a second connection MUST get `True`.
+        - Conversely, if another session already holds lock `5810014`, `run_gap_reload` fails closed (exit 2).
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+
+        schema_name = "learning_s135_lock_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261222",
+            "tables": [
+                {
+                    "name": "t_lock",
+                    "without_rowid": False,
+                    "rowid_alias": "id",
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "id", "decl_type": "INTEGER", "pk_pos": 1, "notnull": True},
+                        {"name": "v", "decl_type": "TEXT", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "lock.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute("CREATE TABLE t_lock (id INTEGER PRIMARY KEY, v TEXT)")
+            sc.execute("INSERT INTO t_lock VALUES (1, 'a')")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(f'CREATE TABLE "{schema_name}".t_lock (id BIGINT PRIMARY KEY, v TEXT)')
+
+            other_conn = psycopg.connect(dsn, autocommit=True)
+            during_reload_try_results: list[bool] = []
+
+            def _probe_lock_during_reload(_tname: str) -> None:
+                with other_conn.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                    got = bool(cur.fetchone()[0])
+                    during_reload_try_results.append(got)
+                    if got:
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+
+            try:
+                rcpt = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_lock_ok",
+                    schema_name=schema_name,
+                    local_mode=True,
+                    on_before_copy=_probe_lock_during_reload,
+                )
+                self.assertEqual(rcpt["status"], "GAP_RELOAD_OK")
+                self.assertEqual(during_reload_try_results, [False], "Second connection MUST NOT acquire lock 5810014 during reload!")
+
+                # After reload finishes, lock 5810014 MUST be released -> second connection gets True!
+                with other_conn.cursor() as cur:
+                    cur.execute("SELECT pg_try_advisory_lock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                    self.assertTrue(bool(cur.fetchone()[0]), "Lock 5810014 MUST be released after reload finishes!")
+
+                # While other_conn holds 5810014, run_gap_reload MUST fail closed with EXIT_REFUSED!
+                with self.assertRaises(grl.GapReloadError) as cm_busy:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "w_lock_busy",
+                        schema_name=schema_name,
+                        local_mode=True,
+                    )
+                self.assertEqual(cm_busy.exception.exit_code, grl.EXIT_REFUSED)
+                self.assertIn("5810014", str(cm_busy.exception))
+            finally:
+                try:
+                    with other_conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                except Exception:
+                    pass
+                other_conn.close()
                 with psycopg.connect(dsn, autocommit=True) as conn:
                     with conn.cursor() as cur:
                         cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')

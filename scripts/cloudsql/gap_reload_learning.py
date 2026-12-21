@@ -93,6 +93,7 @@ MIRROR_SCHEMA = "sv_mirror"
 APPROVED_HOLIDAY_WINDOWS: frozenset[str] = frozenset({"2027-01-01"})
 DEFAULT_INFLIGHT_TIMEOUT_SEC = 3600
 DEFAULT_MAX_ROWS_READ_BUDGET = 5_000_000
+GAP_RELOAD_ADVISORY_LOCK_KEY = 5810014  # SPEC §13-5: shared with #748 catchup.py CATCHUP_ADVISORY_LOCK_KEY
 CAPTURE_TRIGGER_PREFIX = "sv_gc_trg_"
 CAPTURE_FUNCTION_PREFIX = "sv_gc_fn_"
 MAX_CATCHUP_TAIL_PASSES = 4
@@ -827,9 +828,15 @@ def build_production_catchup_runner(
     hmac_keys: Sequence[bytes | str] | None = None,
     table_catalog: Mapping[str, Any] | None = None,
     require_overrides: bool = True,
+    skip_advisory_lock: bool = False,
     now_utc_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """N4 / SPEC §11-8: Build production `catchup_runner` delegating to `#748` `pg_mirror.catchup.run`."""
+    """N4 / SPEC §11-8 / §13-5: Build production `catchup_runner` delegating to `#748` `pg_mirror.catchup.run`.
+
+    When invoked from inside `gap_reload_learning.py` (which already holds PG advisory lock
+    `5810014` on its dedicated lock connection per SPEC §13-5), set `skip_advisory_lock=True`
+    so the tail pass executes under the already-held lock without self-skipping.
+    """
     validate_safe_pg_dsn(dsn)
     pg_catchup = _load_pg_mirror_catchup()
     pg_mac = _load_pg_mirror_mac()
@@ -861,6 +868,8 @@ def build_production_catchup_runner(
                 "mirror_schema": MIRROR_SCHEMA,
                 "require_overrides": require_overrides,
             }
+            if skip_advisory_lock:
+                extra_deps["advisory_lock_key"] = None
             if table_catalog is not None:
                 extra_deps["table_catalog"] = table_catalog
             if now_utc_fn is not None:
@@ -2239,6 +2248,7 @@ def _record_receipt_in_pg(conn: Any, receipt: dict[str, Any]) -> bool:
                 json.dumps(
                     {
                         "receipt_type": "gap_reload",
+                        "started_at": receipt["started_at"],
                         "completed_at": receipt["completed_at"],
                         "tables_reloaded": receipt["tables_reloaded"],
                         "tables_sha256": receipt["tables_sha256"],
@@ -2387,7 +2397,24 @@ def run_gap_reload(
     reloaded_order: list[str] = []
     tracker = OutboxTableTracker()
 
+    # SPEC §13-5: Hold dedicated PG session advisory lock 5810014 for the entire gap reload so
+    # concurrent #748 pg-mirror-catchup jobs back off (`skipped_reload_in_progress`) and never race.
+    lock_conn = None
+    lock_held = False
     try:
+        lock_conn = psycopg.connect(dsn, autocommit=True)
+        with lock_conn.cursor() as lcur:
+            lcur.execute("SELECT pg_try_advisory_lock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
+            lrow = lcur.fetchone()
+            lock_held = bool(lrow[0]) if lrow else False
+        if not lock_held:
+            err = GapReloadError(
+                f"REFUSED: Could not acquire PG advisory lock {GAP_RELOAD_ADVISORY_LOCK_KEY} — "
+                "another gap_reload or #748 pg-mirror-catchup invocation is currently in progress (SPEC §13-5)"
+            )
+            err.exit_code = EXIT_REFUSED
+            raise err
+
         with psycopg.connect(dsn) as conn:
             with conn.cursor() as cur:
                 if formal_target:
@@ -2594,6 +2621,18 @@ def run_gap_reload(
         raise
     except Exception as exc:
         raise GapReloadError(lpd.format_safe_pg_error(exc, dsn=dsn)) from None
+    finally:
+        if lock_conn is not None:
+            if lock_held:
+                try:
+                    with lock_conn.cursor() as lcur:
+                        lcur.execute("SELECT pg_advisory_unlock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                except Exception:
+                    pass
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2717,6 +2756,7 @@ def main(argv: list[str] | None = None) -> int:
                         ops_store=ops_store,
                         source_sqlite=args.source_sqlite,
                         schema_name=args.schema_name,
+                        skip_advisory_lock=True,
                     )
                 except GapReloadError:
                     # Local drill without #748 installed yet: tail pass still fails closed if payload/table_dirty appears
@@ -2737,12 +2777,13 @@ def main(argv: list[str] | None = None) -> int:
                 database_id=os.environ.get("CF_D1_OPS_DB_ID", "").strip(),
                 api_token=(os.environ.get("CF_API_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip(),
             )
-            # N4 / SPEC §11-8: Production CLI ALWAYS wires #748 pg_mirror.catchup.run!
+            # N4 / SPEC §11-8 / §13-5: Production CLI ALWAYS wires #748 pg_mirror.catchup.run (under our held lock 5810014)!
             catchup_runner = build_production_catchup_runner(
                 dsn=dsn,
                 ops_store=ops_store,
                 source_sqlite=None,
                 schema_name=args.schema_name,
+                skip_advisory_lock=True,
             )
 
         receipt = run_gap_reload(

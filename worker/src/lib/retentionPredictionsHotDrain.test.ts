@@ -260,9 +260,9 @@ test('the predictions drain job is pinned to predictions; the all-policy preflig
   // L-3a: pinned to predictions, so a decision_log gate set to active cannot make this job delete it.
   assert.equal(query.get('datasets'), 'predictions')
   assert.equal(query.get('pilot'), null)
-  // Enabled 2026-12-01 after the pilot, paused again on 2026-12-02 until the predictions hot backfill runs; the manifest
-  // records PAUSED so a scheduler Sync cannot resume it (the 12/3 Sync did, with the ENABLED default). Resume by flipping it.
-  assert.equal(job.desiredState, 'PAUSED')
+  // Enabled 2026-12-01 after the pilot, paused 2026-12-02 for the predictions hot backfill, enabled again 2026-12-21
+  // (board#23) after the board#21 hot restamp verified bad=0. The manifest states it so a scheduler Sync keeps live state.
+  assert.equal(job.desiredState, 'ENABLED')
   assert.ok(Number(query.get('budget_ms')) <= 120_000 && Number(query.get('max_rounds')) <= 10)
   assert.equal(job.attemptDeadline, '300s')
   assert.equal(job.timeZone ?? scheduler.timeZone, 'UTC')
@@ -298,7 +298,7 @@ test('the predictions drain job is pinned to predictions; the all-policy preflig
   }
 })
 
-test('L-3a decision_log drain jobs: paused, pinned to strategy_decision_log, clear of the predictions passes and the no-touch windows', () => {
+test('L-3a decision_log drain jobs: enabled, pinned to strategy_decision_log, clear of the predictions passes and the no-touch windows', () => {
   const scheduler = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
   const wrangler = readFileSync('wrangler.toml', 'utf8')
   const roundsCap = Number(/^RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX = "(\d+)"$/m.exec(wrangler)?.[1])
@@ -320,7 +320,8 @@ test('L-3a decision_log drain jobs: paused, pinned to strategy_decision_log, cle
   for (const id of ['retention-hot-window-drain-decision-log']) {
     const job = byId(id)
     const query = new URLSearchParams(job.query)
-    assert.equal(job.desiredState, 'PAUSED', id)
+    // Resumed 2026-12-20 after the board#581 learning Stage 0b export (board#496).
+    assert.equal(job.desiredState, 'ENABLED', id)
     assert.equal(job.task, 'retention-hot-window-drain')
     assert.equal(query.get('policies'), 'learning_lineage_v1')
     assert.equal(query.get('datasets'), 'strategy_decision_log')

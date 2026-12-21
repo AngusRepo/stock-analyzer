@@ -156,10 +156,14 @@ def measure_static_coverage(
     tables = schema.table_names
     source_mode = "appendix_a_static_scan"
     target_files: list[Path] = []
+    inventory_dynamic_count: int | None = None
 
     if inventory_path is not None and inventory_path.is_file():
         inv = json.loads(inventory_path.read_text(encoding="utf-8"))
         inv_rows = inv.get("rows") or inv.get("writers") or []
+        inv_dyn = inv.get("dynamic_writers") or inv.get("dynamic") or []
+        if isinstance(inv_dyn, list):
+            inventory_dynamic_count = len(inv_dyn)
         seen_rel: set[str] = set()
         for row in inv_rows:
             rel = row.get("file") if isinstance(row, dict) else None
@@ -214,19 +218,26 @@ def measure_static_coverage(
             if res.status == "ok":
                 translatable += 1
             else:
+                reason = res.reason or "unsupported"
+                disposition = (
+                    "known_dirty_catchup_keyrange"
+                    if reason in ("function_not_whitelisted", "forbidden_identifier", "missing_d1_prev_changes")
+                    else "dynamic_fragment_excluded"
+                )
                 overrides.append(
                     {
                         "file": rel,
                         "line": item["line"],
                         "verb": item["verb"],
                         "table": item["table"],
-                        "reason": res.reason or "unsupported",
+                        "reason": reason,
+                        "disposition": disposition,
                     }
                 )
 
     overrides.sort(key=lambda x: (x["file"], x["line"], x["table"]))
     rate = round(translatable / total_static, 4) if total_static > 0 else 0.0
-    return {
+    out: dict[str, Any] = {
         "source": source_mode,
         "total_static_statements": total_static,
         "translatable_count": translatable,
@@ -235,6 +246,9 @@ def measure_static_coverage(
         "dynamic_template_count": dynamic_templates,
         "overrides": overrides,
     }
+    if inventory_dynamic_count is not None:
+        out["inventory_dynamic_writer_count"] = inventory_dynamic_count
+    return out
 
 
 def _sqlite_param(val: Any) -> Any:
@@ -344,6 +358,7 @@ def _build_single_case(
         "expected_status": res.status,
         "expected_reason": res.reason,
         "expected_table": res.table,
+        "expected_tables": list(res.tables),
         "expected_injected_identity": res.injected_identity,
         "expected_pg_statements": expected_pg_statements,
         "verify_table": verify_table,
@@ -351,6 +366,106 @@ def _build_single_case(
         "clock_columns": clock_columns or [],
         "expected_rows": expected_rows,
     }
+
+
+def _build_exact_retention_delete_sql(
+    table: str,
+    columns: list[str],
+    date_col: str,
+    eligibility_sql: str,
+) -> str:
+    """Reproduce worker/src/lib/retentionExactRows.ts:39-50 buildExactRetentionDelete verbatim."""
+    qtbl = f'"{table}"'
+    matches = " AND ".join(
+        f'{qtbl}."{col}" IS json_extract(expected.value, \'$.{col}\')'
+        for col in sorted(columns)
+    )
+    return (
+        f"WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), "
+        f"matched AS MATERIALIZED ("
+        f"SELECT {qtbl}.rowid AS row_key FROM {qtbl} JOIN expected "
+        f"ON {qtbl}.rowid=json_extract(expected.value, '$.__cursor_key') "
+        f"WHERE {matches} AND {table}.{date_col} < ? AND ({eligibility_sql})"
+        f") "
+        f"DELETE FROM {qtbl} "
+        f"WHERE rowid IN (SELECT row_key FROM matched) "
+        f"AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected) "
+        f"RETURNING rowid AS deleted_key"
+    )
+
+
+def _make_retention_case_for_table(
+    *,
+    table: str,
+    date_col: str,
+    eligibility_sql: str,
+    cutoff_date: str,
+    row_to_delete: dict[str, Any],
+    row_to_keep: dict[str, Any],
+    schema: LearningSchemaCatalog,
+    learning_sql: str,
+    extra_setup: list[dict[str, Any]] | None = None,
+    tamper_expected: dict[str, Any] | None = None,
+    case_id_override: str | None = None,
+    description_override: str | None = None,
+) -> dict[str, Any]:
+    """Seed two rows in SQLite, snapshot Row 1 (+optional Row 2) into rowsJson, build corpus case."""
+    tschema = schema.tables[table]
+    setup_stmts: list[dict[str, Any]] = list(extra_setup or [])
+
+    def _ins(row_dict: dict[str, Any]) -> dict[str, Any]:
+        cols = list(row_dict.keys())
+        placeholders = ", ".join("?" for _ in cols)
+        return {
+            "sql": f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})",
+            "params": [row_dict[c] for c in cols],
+        }
+
+    setup_stmts.append(_ins(row_to_delete))
+    setup_stmts.append(_ins(row_to_keep))
+
+    # Execute setup in memory to read back exact full row column set (including DDL defaults)
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    try:
+        con.executescript(learning_sql)
+        for st in setup_stmts:
+            con.execute(st["sql"], [_sqlite_param(p) for p in st["params"]])
+        snap_rows = con.execute(f"SELECT rowid AS __cursor_key, * FROM {table} ORDER BY rowid").fetchall()
+        first = dict(snap_rows[0])
+        second = dict(snap_rows[1])
+    finally:
+        con.close()
+
+    # Build rowsJson exactly as buildExactRetentionDelete / buildBoundedRetentionSelect do
+    col_names = sorted(k for k in first.keys() if k not in ("__cursor_key", "__archive_date"))
+    row_payload_1 = {"__cursor_key": first["__cursor_key"], "__archive_date": str(first[date_col])[:10]}
+    for c in col_names:
+        row_payload_1[c] = first[c]
+
+    expected_batch = [row_payload_1]
+    if tamper_expected is not None:
+        row_payload_2 = {"__cursor_key": second["__cursor_key"], "__archive_date": str(second[date_col])[:10]}
+        for c in col_names:
+            row_payload_2[c] = second[c]
+        row_payload_2.update(tamper_expected)
+        expected_batch.append(row_payload_2)
+
+    sql = _build_exact_retention_delete_sql(table, col_names, date_col, eligibility_sql)
+    rows_json = json.dumps(expected_batch, separators=(",", ":"))
+    return _build_single_case(
+        case_id=case_id_override or f"retention_exact_delete_{table}",
+        category="retention_exact_delete",
+        description=description_override
+        or f"F1: buildExactRetentionDelete PK-based PG translation + count guard for {table} (date={date_col})",
+        setup_sqlite_sql=setup_stmts,
+        input_sql=sql,
+        input_params=[rows_json, cutoff_date],
+        verify_table=table,
+        verify_order_by=list(tschema.pk_columns),
+        schema=schema,
+        learning_sql=learning_sql,
+    )
 
 
 def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list[dict[str, Any]]:
@@ -1164,6 +1279,533 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
             input_params=["d1", "d3"],
             verify_table="data_domain_cutover_probe_canary",
             verify_order_by=["probe_id"],
+            schema=schema,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # CR r1 Low-Risk Suggestions (1: MAX/MIN NULL, 2: json_extract float->BIGINT, 3: LIKE backslash)
+    # ------------------------------------------------------------------
+    cases.append(
+        _build_case(
+            case_id="a8_scalar_max_min_null_propagation",
+            category="a8_types",
+            description="Suggestion 1: SQLite scalar MAX(NULL, x) and MIN(NULL, x) both propagate NULL identically in PG16",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO model_accuracy "
+                        "(id, stock_id, model_name, period, total_count, correct_count, accuracy, "
+                        "avg_price_error, accuracy_in_low_risk, accuracy_in_high_risk, last_updated) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    "params": [401, 2330, "null_minmax", "2026-12", 10, 5, 0.5, None, None, 0.4, "2026-12-20 00:00:00"],
+                }
+            ],
+            input_sql=(
+                "UPDATE model_accuracy "
+                "SET avg_price_error = MAX(avg_price_error, ?), "
+                "accuracy_in_low_risk = MIN(accuracy_in_low_risk, ?), "
+                "accuracy_in_high_risk = MAX(accuracy_in_high_risk, ?) "
+                "WHERE id = ?"
+            ),
+            input_params=[0.25, 0.9, 0.75, 401],
+            verify_table="model_accuracy",
+            verify_order_by=["id"],
+            schema=schema,
+        )
+    )
+
+    cases.append(
+        _build_case(
+            case_id="a8_json_extract_float_cast_to_bigint_trunc",
+            category="a8_types",
+            description="Suggestion 2: CAST(json_extract(value, '$.total') AS INTEGER) on float 12.9 truncates to 12 in both SQLite and PG16",
+            input_sql=(
+                "INSERT INTO model_accuracy "
+                "(id, stock_id, model_name, period, total_count, correct_count, accuracy, last_updated) "
+                "SELECT CAST(json_extract(value, '$.id') AS INTEGER), "
+                "CAST(json_extract(value, '$.sid') AS INTEGER), "
+                "json_extract(value, '$.m'), '2026-12', "
+                "CAST(json_extract(value, '$.total') AS INTEGER), "
+                "json_extract(value, '$.ok'), 0.5, '2026-12-20 00:00:00' "
+                "FROM json_each(?)"
+            ),
+            input_params=[json.dumps([{"id": 402, "sid": 2330, "m": "trunc_test", "total": 12.9, "ok": 7.0}])],
+            verify_table="model_accuracy",
+            verify_order_by=["id"],
+            schema=schema,
+        )
+    )
+
+    cases.append(
+        _build_case(
+            case_id="glob_like_backslash_literal_parity",
+            category="glob_like",
+            description="Suggestion 3: LIKE without ESCAPE emits ILIKE ... ESCAPE '' so literal backslash matches identically to SQLite",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO data_domain_cutover_probe_canary "
+                        "(probe_id, domain, payload, updated_at) VALUES "
+                        "(?, ?, ?, ?), (?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        "bs1", "learning", "dir\\Sub_Item", "2026-12-20 00:00:00",
+                        "bs2", "learning", "dirSub_Item", "2026-12-20 00:00:00",
+                    ],
+                }
+            ],
+            input_sql=(
+                "UPDATE data_domain_cutover_probe_canary "
+                "SET payload = ? WHERE payload LIKE ?"
+            ),
+            input_params=["matched_bs", "DIR\\sub%"],
+            verify_table="data_domain_cutover_probe_canary",
+            verify_order_by=["probe_id"],
+            schema=schema,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # F1 (SA 12/21): Exact Retention DELETE for ALL 16 learning tables + count-mismatch + batch companions
+    # ------------------------------------------------------------------
+    cutoff = "2026-06-01"
+    ts_old = "2026-05-01 00:00:00"
+    ts_new = "2026-12-15 00:00:00"
+    ds_elig = (
+        "dataset_snapshots.status IN ('ready','failed','expired') AND ("
+        "(+dataset_snapshots.access_tier='report' AND dataset_snapshots.primary_store='r2' "
+        "AND dataset_snapshots.kind LIKE '%!_run!_report' ESCAPE '!') OR "
+        "(+dataset_snapshots.access_tier='serving' AND dataset_snapshots.primary_store='d1' "
+        "AND dataset_snapshots.kind LIKE '%!_hot!_window' ESCAPE '!'))"
+    )
+    s12_struct_elig = (
+        "s12_structure_snapshots.source NOT IN "
+        "('s12_intraday_structure','s12_holding_defense','s12_intraday_structure_v1')"
+    )
+    cand_ctx_elig = (
+        "NOT EXISTS (SELECT 1 FROM strategy_decision_log d "
+        "WHERE d.context_id = strategy_candidate_contexts.context_id)"
+    )
+
+    retention_specs: list[dict[str, Any]] = [
+        {
+            "table": "canonical_selection_labels_v4",
+            "date_col": "signal_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "signal_date": "2026-05-01", "symbol": "2330", "label_schema_version": "v4",
+                "producer_run_id": "run-old", "entry_date": "2026-05-04", "exit_date": "2026-05-08",
+                "outcome_known_date": "2026-05-08", "entry_raw_open": 100.0, "exit_raw_close": 105.0,
+                "entry_adjustment_factor": 1.0, "exit_adjustment_factor": 1.0, "gross_return": 0.05,
+                "transaction_cost_bps": 15.0, "absolute_return_net": 0.0485, "benchmark_return_net": 0.01,
+                "benchmark_scope": "market", "residual_return_net": 0.0385, "cross_section_rank": 0.8,
+                "adjustment_source": "finlab", "reference_contract_version": "rc-v1", "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "signal_date": "2026-12-10", "symbol": "2330", "label_schema_version": "v4",
+                "producer_run_id": "run-new", "entry_date": "2026-12-11", "exit_date": "2026-12-17",
+                "outcome_known_date": "2026-12-17", "entry_raw_open": 110.0, "exit_raw_close": 112.0,
+                "entry_adjustment_factor": 1.0, "exit_adjustment_factor": 1.0, "gross_return": 0.018,
+                "transaction_cost_bps": 15.0, "absolute_return_net": 0.0165, "benchmark_return_net": 0.005,
+                "benchmark_scope": "market", "residual_return_net": 0.0115, "cross_section_rank": 0.6,
+                "adjustment_source": "finlab", "reference_contract_version": "rc-v1", "created_at": ts_new,
+            },
+        },
+        {
+            "table": "canonical_selection_outcomes_v1",
+            "date_col": "signal_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "signal_date": "2026-05-01", "symbol": "2330", "producer_run_id": "run-old",
+                "horizon_days": 5, "label_schema_version": "v1", "entry_date": "2026-05-04",
+                "exit_date": "2026-05-08", "outcome_known_date": "2026-05-08", "gross_return": 0.04,
+                "transaction_cost_bps": 15.0, "absolute_return_net": 0.0385, "benchmark_return_net": 0.01,
+                "benchmark_scope": "sector", "residual_return_net": 0.0285, "cross_section_rank": 0.7,
+                "adjustment_source": "finlab", "reference_contract_version": "rc-v1", "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "signal_date": "2026-12-10", "symbol": "2330", "producer_run_id": "run-new",
+                "horizon_days": 5, "label_schema_version": "v1", "entry_date": "2026-12-11",
+                "exit_date": "2026-12-17", "outcome_known_date": "2026-12-17", "gross_return": 0.02,
+                "transaction_cost_bps": 15.0, "absolute_return_net": 0.0185, "benchmark_return_net": 0.01,
+                "benchmark_scope": "sector", "residual_return_net": 0.0085, "cross_section_rank": 0.5,
+                "adjustment_source": "finlab", "reference_contract_version": "rc-v1", "created_at": ts_new,
+            },
+        },
+        {
+            "table": "dataset_snapshots",
+            "date_col": "business_date",
+            "eligibility_sql": ds_elig,
+            "row_to_delete": {
+                "snapshot_id": "ds-old", "kind": "intraday_check_run_report", "business_date": "2026-05-01",
+                "schema_version": "v1", "row_count": 10, "checksum": "chk-old", "primary_store": "r2",
+                "access_tier": "report", "r2_key": "r2/old", "producer_run_id": "run-old",
+                "status": "ready", "created_at": ts_old, "updated_at": ts_old,
+            },
+            "row_to_keep": {
+                "snapshot_id": "ds-keep-compute", "kind": "d1_cold_archive", "business_date": "2026-05-01",
+                "schema_version": "v1", "row_count": 10, "checksum": "chk-keep", "primary_store": "r2",
+                "access_tier": "compute", "r2_key": "r2/keep", "producer_run_id": "run-keep",
+                "status": "ready", "created_at": ts_old, "updated_at": ts_old,
+            },
+        },
+        {
+            "table": "meta_shadow_decisions",
+            "date_col": "business_date",
+            "eligibility_sql": "meta_shadow_decisions.counterfactual_reward IS NOT NULL",
+            "row_to_delete": {
+                "decision_id": "msd-old", "policy_id": "pol-1", "business_date": "2026-05-01",
+                "symbol": "2330", "arm_id": "arm-a", "counterfactual_reward": 0.02, "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "decision_id": "msd-pending", "policy_id": "pol-1", "business_date": "2026-05-01",
+                "symbol": "2330", "arm_id": "arm-a", "counterfactual_reward": None, "created_at": ts_old,
+            },
+        },
+        {
+            "table": "persona_opinions",
+            "date_col": "date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {"date": "2026-05-01", "symbol": "2330", "created_at": ts_old},
+            "row_to_keep": {"date": "2026-12-10", "symbol": "2330", "created_at": ts_new},
+        },
+        {
+            "table": "pit_factor_shadow_daily_v1",
+            "date_col": "signal_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "signal_date": "2026-05-01", "symbol": "2330", "industry": "semi",
+                "taxonomy_snapshot_date": "2026-05-01", "taxonomy_checksum": "chk-1",
+                "residual_momentum_rank": 0.75, "research_base_score": 1.0,
+                "research_shadow_score": 1.1, "factor_contract_version": "fc-v1",
+                "created_at": ts_old, "updated_at": ts_old,
+            },
+            "row_to_keep": {
+                "signal_date": "2026-12-10", "symbol": "2330", "industry": "semi",
+                "taxonomy_snapshot_date": "2026-12-10", "taxonomy_checksum": "chk-2",
+                "residual_momentum_rank": 0.55, "research_base_score": 0.9,
+                "research_shadow_score": 0.95, "factor_contract_version": "fc-v1",
+                "created_at": ts_new, "updated_at": ts_new,
+            },
+        },
+        {
+            "table": "predictions",
+            "date_col": "prediction_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "id": 1, "stock_id": 2330, "model_name": "lgbm", "prediction_date": "2026-05-01",
+                "generated_at": ts_old, "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "id": 2, "stock_id": 2330, "model_name": "lgbm", "prediction_date": "2026-12-10",
+                "generated_at": ts_new, "created_at": ts_new,
+            },
+        },
+        {
+            "table": "price_horizon_label_rejections_v1",
+            "date_col": "price_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "stock_id": 2330, "price_date": "2026-05-01", "entry_date": "2026-05-04",
+                "exit_date": "2026-05-08", "rejection_reason": "no_bar", "source": "proj",
+                "projection_version": "pv1", "updated_at": ts_old,
+            },
+            "row_to_keep": {
+                "stock_id": 2330, "price_date": "2026-12-10", "entry_date": "2026-12-11",
+                "exit_date": "2026-12-17", "rejection_reason": "no_bar", "source": "proj",
+                "projection_version": "pv1", "updated_at": ts_new,
+            },
+        },
+        {
+            "table": "price_horizon_labels_v1",
+            "date_col": "price_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "stock_id": 2330, "price_date": "2026-05-01", "entry_date": "2026-05-04",
+                "entry_raw_open": 100.0, "entry_adjustment_factor": 1.0, "exit_date": "2026-05-08",
+                "exit_raw_close": 102.0, "exit_adjustment_factor": 1.0, "outcome_known_date": "2026-05-08",
+                "source": "proj", "projection_version": "pv1", "materialized_at": ts_old,
+            },
+            "row_to_keep": {
+                "stock_id": 2330, "price_date": "2026-12-10", "entry_date": "2026-12-11",
+                "entry_raw_open": 110.0, "entry_adjustment_factor": 1.0, "exit_date": "2026-12-17",
+                "exit_raw_close": 111.0, "exit_adjustment_factor": 1.0, "outcome_known_date": "2026-12-17",
+                "source": "proj", "projection_version": "pv1", "materialized_at": ts_new,
+            },
+        },
+        {
+            "table": "price_horizon_labels_v2",
+            "date_col": "price_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "stock_id": 2330, "price_date": "2026-05-01", "horizon_days": 5,
+                "entry_date": "2026-05-04", "entry_raw_open": 100.0, "entry_adjustment_factor": 1.0,
+                "exit_date": "2026-05-08", "exit_raw_close": 102.0, "exit_adjustment_factor": 1.0,
+                "outcome_known_date": "2026-05-08", "source": "proj", "projection_version": "pv2",
+                "materialized_at": ts_old,
+            },
+            "row_to_keep": {
+                "stock_id": 2330, "price_date": "2026-12-10", "horizon_days": 5,
+                "entry_date": "2026-12-11", "entry_raw_open": 110.0, "entry_adjustment_factor": 1.0,
+                "exit_date": "2026-12-17", "exit_raw_close": 111.0, "exit_adjustment_factor": 1.0,
+                "outcome_known_date": "2026-12-17", "source": "proj", "projection_version": "pv2",
+                "materialized_at": ts_new,
+            },
+        },
+        {
+            "table": "s12_replay_trade_outcomes",
+            "date_col": "trade_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "id": 1, "symbol": "2330", "trade_date": "2026-05-01", "setup_id": "su-1",
+                "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "id": 2, "symbol": "2330", "trade_date": "2026-12-10", "setup_id": "su-2",
+                "created_at": ts_new,
+            },
+        },
+        {
+            "table": "s12_structure_snapshots",
+            "date_col": "trade_date",
+            "eligibility_sql": s12_struct_elig,
+            "row_to_delete": {
+                "id": 1, "trade_date": "2026-05-01", "symbol": "2330",
+                "source": "s12_batch_backfill", "created_at": ts_old, "updated_at": ts_old,
+            },
+            "row_to_keep": {
+                "id": 2, "trade_date": "2026-05-01", "symbol": "2330",
+                "source": "s12_intraday_structure_v1", "created_at": ts_old, "updated_at": ts_old,
+            },
+        },
+        {
+            "table": "selection_reference_snapshots_v1",
+            "date_col": "signal_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "signal_date": "2026-05-01", "symbol": "2330", "producer_run_id": "run-old",
+                "hard_gate_passed": 1, "hard_gate_reason": "ok", "feature_available": 1,
+                "strategy_labeled": 1, "strategy_selected": 1, "selection_stage": "final",
+                "strategy_registry_checksum": "chk-1", "feature_contract_version": "fc-1",
+                "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "signal_date": "2026-12-10", "symbol": "2330", "producer_run_id": "run-new",
+                "hard_gate_passed": 1, "hard_gate_reason": "ok", "feature_available": 1,
+                "strategy_labeled": 1, "strategy_selected": 1, "selection_stage": "final",
+                "strategy_registry_checksum": "chk-2", "feature_contract_version": "fc-1",
+                "created_at": ts_new,
+            },
+        },
+        {
+            "table": "strategy_candidate_contexts",
+            "date_col": "date",
+            "eligibility_sql": cand_ctx_elig,
+            "row_to_delete": {
+                "context_id": "ctx-old-unreferenced", "date": "2026-05-01", "symbol": "2330",
+                "context_hash": "h-old", "artifact_id": "art-1", "r2_key": "r2/ctx1",
+                "checksum": "chk-1", "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "context_id": "ctx-new", "date": "2026-12-10", "symbol": "2330",
+                "context_hash": "h-new", "artifact_id": "art-2", "r2_key": "r2/ctx2",
+                "checksum": "chk-2", "created_at": ts_new,
+            },
+        },
+        {
+            "table": "strategy_decision_log",
+            "date_col": "date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "decision_id": "dec-old", "date": "2026-05-01", "symbol": "2330",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "reason_code": "matched", "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "decision_id": "dec-new", "date": "2026-12-10", "symbol": "2330",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "reason_code": "matched", "created_at": ts_new,
+            },
+        },
+        {
+            "table": "strategy_label_matrix_v4",
+            "date_col": "signal_date",
+            "eligibility_sql": "1=1",
+            "row_to_delete": {
+                "signal_date": "2026-05-01", "symbol": "2330", "producer_run_id": "run-old",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "family_id": "f1", "production_owner": 1, "strategy_hit": 1,
+                "weak_label": 0.5, "affinity": 0.8, "position_weight": 0.1, "overlap": 0.0,
+                "labeler_version": "lv1", "strategy_registry_checksum": "chk-1",
+                "reference_contract_version": "rc-1", "created_at": ts_old,
+            },
+            "row_to_keep": {
+                "signal_date": "2026-12-10", "symbol": "2330", "producer_run_id": "run-new",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "family_id": "f1", "production_owner": 1, "strategy_hit": 1,
+                "weak_label": 0.6, "affinity": 0.9, "position_weight": 0.1, "overlap": 0.0,
+                "labeler_version": "lv1", "strategy_registry_checksum": "chk-2",
+                "reference_contract_version": "rc-1", "created_at": ts_new,
+            },
+        },
+    ]
+
+    for spec in retention_specs:
+        cases.append(
+            _make_retention_case_for_table(
+                table=spec["table"],
+                date_col=spec["date_col"],
+                eligibility_sql=spec["eligibility_sql"],
+                cutoff_date=cutoff,
+                row_to_delete=spec["row_to_delete"],
+                row_to_keep=spec["row_to_keep"],
+                schema=schema,
+                learning_sql=learning_sql,
+            )
+        )
+
+    # F1 count-mismatch 0-row guard case: 2 rows in expected, 1 concurrently mutated -> 0 rows deleted on both SQLite & PG16!
+    cases.append(
+        _make_retention_case_for_table(
+            table="strategy_decision_log",
+            date_col="date",
+            eligibility_sql="1=1",
+            cutoff_date=cutoff,
+            row_to_delete={
+                "decision_id": "dec-m1", "date": "2026-05-01", "symbol": "2330",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "reason_code": "matched", "created_at": ts_old,
+            },
+            row_to_keep={
+                "decision_id": "dec-m2", "date": "2026-05-02", "symbol": "2317",
+                "strategy_id": "s1", "strategy_version": "v1", "strategy_status": "active",
+                "alpha_bucket": "b1", "reason_code": "live_edited_reason", "created_at": ts_old,
+            },
+            tamper_expected={"reason_code": "stale_expected_reason"},
+            case_id_override="retention_exact_delete_count_mismatch_zero_rows",
+            description_override=(
+                "F1 count-guard critical: when 1 of 2 expected rows has a mismatched column value, "
+                "(SELECT COUNT(*) FROM matched) != (SELECT COUNT(*) FROM expected) -> BOTH SQLite and PG16 delete 0 rows"
+            ),
+            schema=schema,
+            learning_sql=learning_sql,
+        )
+    )
+
+    # F1 batch companion #1: receipt INSERT using changes() via d1_meta['prev_changes']
+    cases.append(
+        _build_case(
+            case_id="retention_receipt_changes_translated",
+            category="retention_batch_companion",
+            description="F1 batch companion: retention receipt INSERT translates changes() via d1_meta.prev_changes",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO data_domain_cutover_probe_canary "
+                        "(probe_id, domain, payload, updated_at) VALUES "
+                        "(?, ?, ?, ?), (?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        "ch1", "learning", "x", "2026-12-20 00:00:00",
+                        "ch2", "learning", "y", "2026-12-20 00:00:00",
+                    ],
+                },
+                {
+                    "sql": "DELETE FROM data_domain_cutover_probe_canary WHERE domain = ?",
+                    "params": ["learning"],
+                },
+            ],
+            input_sql=(
+                "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
+                "VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)"
+            ),
+            input_params=["art-ret-1", "chk-ret-1", "predictions", 2, 2],
+            d1_meta={"changes": 1, "prev_changes": 2},
+            verify_table="learning_retention_releases_v1",
+            verify_order_by=["artifact_id"],
+            clock_columns=["released_at"],
+            schema=schema,
+        )
+    )
+
+    cases.append(
+        _build_case(
+            case_id="retention_receipt_changes_missing_meta_unsupported",
+            category="retention_batch_companion",
+            description="F1 batch companion: changes() without d1_meta.prev_changes fails closed with table populated",
+            input_sql=(
+                "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
+                "VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)"
+            ),
+            input_params=["art-ret-2", "chk-ret-2", "predictions", 2, 2],
+            d1_meta=None,
+            expected_status="unsupported",
+            expected_reason="missing_d1_prev_changes",
+            schema=schema,
+        )
+    )
+
+    # F1 batch companion #2: prediction_cold_stats_v1 rollup using predictions.rowid alias + ABS + json_each
+    cases.append(
+        _build_case(
+            case_id="retention_prediction_cold_stats_rollup",
+            category="retention_batch_companion",
+            description="F1 batch companion: prediction_cold_stats_v1 translates predictions.rowid->id, ABS(), and json_each IN cast",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO predictions "
+                        "(id, stock_id, model_name, prediction_date, direction_correct, price_error_pct, "
+                        "trade_pnl_pct, trade_outcome, generated_at, created_at) VALUES "
+                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        10, 2330, "lgbm", "2026-05-01", 1, 0.02, 0.05, "hit_target1", ts_old, ts_old,
+                        11, 2330, "lgbm", "2026-05-02", 0, 0.03, -0.04, "hit_stop", ts_old, ts_old,
+                    ],
+                }
+            ],
+            input_sql=(
+                "INSERT INTO prediction_cold_stats_v1 "
+                "(stock_id, model_name, d_total, d_correct, d_gross_loss, t_total, t_max, archived_rows, updated_at) "
+                "SELECT p.stock_id, p.model_name, "
+                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), "
+                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), "
+                "SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN 1 ELSE 0 END), "
+                "MAX(p.trade_pnl_pct), COUNT(*), '2026-12-20 00:00:00' "
+                "FROM predictions p WHERE p.rowid IN (SELECT value FROM json_each(?)) "
+                "GROUP BY p.stock_id, p.model_name "
+                "ON CONFLICT(stock_id, model_name) DO UPDATE SET "
+                "d_total = prediction_cold_stats_v1.d_total + excluded.d_total, "
+                "archived_rows = prediction_cold_stats_v1.archived_rows + excluded.archived_rows, "
+                "updated_at = excluded.updated_at"
+            ),
+            input_params=[json.dumps([10, 11])],
+            verify_table="prediction_cold_stats_v1",
+            verify_order_by=["stock_id", "model_name"],
+            schema=schema,
+        )
+    )
+
+    # F1 batch companion #3: meta_shadow_cold_stats_v1 (non-rowid-alias meta_shadow_decisions.rowid) -> explicit override with table populated
+    cases.append(
+        _build_case(
+            case_id="retention_meta_shadow_cold_stats_override",
+            category="retention_batch_companion",
+            description="F1 batch companion override: meta_shadow_decisions bare rowid fails closed with table & tables populated (known_dirty_catchup_keyrange)",
+            input_sql=(
+                "INSERT INTO meta_shadow_cold_stats_v1 "
+                "(policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at) "
+                "SELECT policy_id, COUNT(*), COUNT(counterfactual_reward), COALESCE(SUM(counterfactual_reward), 0), "
+                "MAX(created_at), CURRENT_TIMESTAMP FROM meta_shadow_decisions "
+                "WHERE rowid IN (SELECT value FROM json_each(?)) GROUP BY policy_id"
+            ),
+            input_params=[json.dumps([1, 2])],
+            expected_status="unsupported",
+            expected_reason="forbidden_identifier",
             schema=schema,
         )
     )

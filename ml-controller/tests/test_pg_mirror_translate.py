@@ -242,8 +242,111 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                     finally:
                         con.close()
 
-        for req_cat in ("a3_or_ignore", "a3_or_replace", "a8_types", "a9_clock_tz", "a10_identity", "glob_like", "injection_reject", "unsupported_syntax"):
+        for req_cat in (
+            "a3_or_ignore",
+            "a3_or_replace",
+            "a8_types",
+            "a9_clock_tz",
+            "a10_identity",
+            "glob_like",
+            "retention_exact_delete",
+            "retention_batch_companion",
+            "injection_reject",
+            "unsupported_syntax",
+        ):
             self.assertIn(req_cat, categories_seen, f"Missing required corpus category: {req_cat}")
+
+    def test_f1_retention_exact_delete_16_tables_and_unsupported_table_attribution(self) -> None:
+        expected_16 = {
+            "canonical_selection_labels_v4",
+            "canonical_selection_outcomes_v1",
+            "dataset_snapshots",
+            "meta_shadow_decisions",
+            "persona_opinions",
+            "pit_factor_shadow_daily_v1",
+            "predictions",
+            "price_horizon_label_rejections_v1",
+            "price_horizon_labels_v1",
+            "price_horizon_labels_v2",
+            "s12_replay_trade_outcomes",
+            "s12_structure_snapshots",
+            "selection_reference_snapshots_v1",
+            "strategy_candidate_contexts",
+            "strategy_decision_log",
+            "strategy_label_matrix_v4",
+        }
+        ret_cases = [c for c in self.corpus["cases"] if c["category"] == "retention_exact_delete"]
+        covered_tables = {c["verify_table"] for c in ret_cases if c["id"].startswith("retention_exact_delete_") and c["id"] != "retention_exact_delete_count_mismatch_zero_rows"}
+        self.assertEqual(covered_tables, expected_16)
+
+        # Every retention exact delete PG SQL must retain the count guard and never emit bare rowid
+        for c in ret_cases:
+            self.assertEqual(c["expected_status"], "ok")
+            pg_sql = c["expected_pg_statements"][0]["sql"]
+            self.assertIn("(SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)", pg_sql)
+            self.assertNotIn("rowid", pg_sql.lower())
+
+        # Arbitrary WITH CTEs and malformed retention CTEs MUST remain unsupported (never loosely allowed)
+        for bad_with in (
+            "WITH c AS (SELECT 1) DELETE FROM predictions",
+            "WITH expected AS (SELECT 1) DELETE FROM predictions WHERE id = 1",
+            "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), "
+            "matched AS MATERIALIZED (SELECT \"predictions\".rowid AS row_key FROM \"predictions\" JOIN expected "
+            "ON \"predictions\".rowid=json_extract(expected.value, '$.__cursor_key') "
+            "WHERE \"predictions\".\"id\" IS json_extract(expected.value, '$.id') AND predictions.prediction_date < ? AND (1=1)) "
+            "DELETE FROM \"predictions\" WHERE rowid IN (SELECT row_key FROM matched)",
+        ):
+            r = translate_dml(bad_with, ["[]", "2026-06-01"] if "?" in bad_with else [], schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"Arbitrary/unguarded WITH CTE slipped through: {bad_with}")
+            self.assertEqual(r.table, "predictions")
+            self.assertIn("predictions", r.tables)
+
+        # CR F1 #6: Every unsupported result targeting an unqualified learning table MUST populate table & tables
+        for case in self.corpus["cases"]:
+            if case["expected_status"] != "unsupported":
+                continue
+            res = translate_dml(
+                case["input_sql"],
+                case["input_params"],
+                d1_meta=case.get("d1_meta"),
+                schema=self.schema,
+            )
+            self.assertEqual(res.table, case["expected_table"], f"[{case['id']}] table mismatch")
+            self.assertEqual(list(res.tables), case["expected_tables"], f"[{case['id']}] tables mismatch")
+            if case["expected_table"] is not None:
+                self.assertIn(case["expected_table"], res.tables, f"[{case['id']}] table missing from tables")
+
+        # Spot-check specific critical unsupported cases carry exact table attribution for S1-3/S1-4 reconcile
+        r_patch = translate_dml(
+            "UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, ?) WHERE date = ?",
+            ["{}", "2026-12-20"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_patch.status, "unsupported")
+        self.assertEqual(r_patch.table, "strategy_decision_log")
+        self.assertEqual(r_patch.tables, ("strategy_decision_log",))
+
+        r_meta = translate_dml(
+            "INSERT INTO meta_shadow_cold_stats_v1 (policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at) "
+            "SELECT policy_id, COUNT(*), COUNT(counterfactual_reward), COALESCE(SUM(counterfactual_reward), 0), MAX(created_at), CURRENT_TIMESTAMP "
+            "FROM meta_shadow_decisions WHERE rowid IN (SELECT value FROM json_each(?)) GROUP BY policy_id",
+            ["[1]"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_meta.status, "unsupported")
+        self.assertEqual(r_meta.table, "meta_shadow_cold_stats_v1")
+        self.assertIn("meta_shadow_decisions", r_meta.tables)
+
+        r_chg = translate_dml(
+            "INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
+            "VALUES (?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+            ["a1", "c1", "predictions", 2, 2],
+            d1_meta=None,
+            schema=self.schema,
+        )
+        self.assertEqual(r_chg.status, "unsupported")
+        self.assertEqual(r_chg.reason, "missing_d1_prev_changes")
+        self.assertEqual(r_chg.table, "learning_retention_releases_v1")
 
     def test_security_injection_vectors_100_percent_unsupported_never_raise(self) -> None:
         inj_cases = [c for c in self.corpus["cases"] if c["category"] == "injection_reject"]
@@ -457,9 +560,16 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
             scon.close()
 
         # 2. Translate & execute on local PG 16 inside a single transaction using psycopg.RawCursor ($1..$n)
+        tables_to_clear: list[str] = [table]
+        for st in case["setup_sqlite_sql"]:
+            sprobe = translate_dml(st["sql"], st.get("params", []), schema=self.schema)
+            if sprobe.table and sprobe.table not in tables_to_clear:
+                tables_to_clear.append(sprobe.table)
+
         with self.psycopg.connect(self.dsn) as pconn:
             with pconn.cursor(row_factory=self.psycopg.rows.dict_row) as cur:
-                cur.execute(f"TRUNCATE TABLE learning.{table} RESTART IDENTITY CASCADE")
+                for tclear in tables_to_clear:
+                    cur.execute(f"TRUNCATE TABLE learning.{tclear} RESTART IDENTITY CASCADE")
             with self.psycopg.RawCursor(pconn) as rcur:
                 for st in case["setup_sqlite_sql"]:
                     sres = translate_dml(st["sql"], st.get("params", []), schema=self.schema)
@@ -558,3 +668,44 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
         # Post-holiday first trading day (2027-01-04 08:30 TW == 00:30 UTC)
         self.assertEqual(by_id["post-hol"]["payload"], "2027-01-04")
         self.assertEqual(by_id["post-hol"]["updated_at"], "2027-01-04 00:30:00")
+
+    def test_6_f1_all_16_retention_tables_exact_delete_and_count_mismatch_zero_rows_pg16(self) -> None:
+        ret_cases = [c for c in self.corpus["cases"] if c["category"] == "retention_exact_delete"]
+        single_table_cases = [c for c in ret_cases if c["id"] != "retention_exact_delete_count_mismatch_zero_rows"]
+        self.assertEqual(len(single_table_cases), 16)
+        for case in single_table_cases:
+            sqlite_rows, pg_rows = self._run_dual_case(case)
+            _assert_rows_parity(self, case["id"], sqlite_rows, pg_rows, case.get("clock_columns", []))
+            # Exactly 1 old eligible row deleted, 1 newer/ineligible row preserved on BOTH SQLite and PG16
+            self.assertEqual(len(pg_rows), 1, f"[{case['id']}] expected 1 surviving row, got {len(pg_rows)}")
+
+        # Count-mismatch 0-row guard: BOTH SQLite and PG16 must delete 0 rows (both rows survive)
+        cm_case = next(c for c in ret_cases if c["id"] == "retention_exact_delete_count_mismatch_zero_rows")
+        sqlite_rows, pg_rows = self._run_dual_case(cm_case)
+        _assert_rows_parity(self, cm_case["id"], sqlite_rows, pg_rows, [])
+        self.assertEqual(len(pg_rows), 2, "Count-mismatch guard failed: PG16 must delete 0 rows when count mismatches")
+        self.assertEqual([r["decision_id"] for r in pg_rows], ["dec-m1", "dec-m2"])
+
+    def test_7_suggestions_max_min_null_json_trunc_like_backslash_pg16(self) -> None:
+        # Suggestion 1: scalar MAX/MIN NULL propagation
+        c1 = next(c for c in self.corpus["cases"] if c["id"] == "a8_scalar_max_min_null_propagation")
+        s1, p1 = self._run_dual_case(c1)
+        _assert_rows_parity(self, c1["id"], s1, p1, [])
+        self.assertIsNone(p1[0]["avg_price_error"])
+        self.assertIsNone(p1[0]["accuracy_in_low_risk"])
+        self.assertAlmostEqual(p1[0]["accuracy_in_high_risk"], 0.75)
+
+        # Suggestion 2: CAST(json_extract(...) AS INTEGER) truncates float 12.9 -> 12 without 22P02
+        c2 = next(c for c in self.corpus["cases"] if c["id"] == "a8_json_extract_float_cast_to_bigint_trunc")
+        s2, p2 = self._run_dual_case(c2)
+        _assert_rows_parity(self, c2["id"], s2, p2, [])
+        self.assertEqual(p2[0]["total_count"], 12)
+        self.assertEqual(p2[0]["correct_count"], 7)
+
+        # Suggestion 3: LIKE without ESCAPE emits ILIKE ... ESCAPE '' (literal backslash matches)
+        c3 = next(c for c in self.corpus["cases"] if c["id"] == "glob_like_backslash_literal_parity")
+        s3, p3 = self._run_dual_case(c3)
+        _assert_rows_parity(self, c3["id"], s3, p3, [])
+        by_id = {r["probe_id"]: r["payload"] for r in p3}
+        self.assertEqual(by_id["bs1"], "matched_bs")
+        self.assertEqual(by_id["bs2"], "dirSub_Item")

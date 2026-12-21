@@ -95,7 +95,9 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "least",
         "count",
         "sum",
+        "abs",
         "round",
+        "changes",
         "datetime",
         "date",
         "strftime",
@@ -874,6 +876,8 @@ class _Scope:
         self.parent = parent
         # alias/table lower -> dict[col_lower, pg_type]
         self.sources: dict[str, dict[str, str]] = {}
+        # alias/table lower -> TableSchema (only for real learning tables, not json_each)
+        self.tables: dict[str, TableSchema] = {}
         # alias -> canonical rendered qualifier (e.g. 'learning.predictions' or 'p' or '_je')
         self.qualifiers: dict[str, str] = {}
         self.has_json_each: bool = False
@@ -884,9 +888,11 @@ class _Scope:
         if alias:
             key = alias.lower()
             self.sources[key] = cols
+            self.tables[key] = table
             self.qualifiers[key] = key
         else:
             self.sources[table.name] = cols
+            self.tables[table.name] = table
             self.qualifiers[table.name] = f"{target_schema}.{table.name}"
 
     def add_json_each(self, alias: str) -> None:
@@ -899,6 +905,10 @@ class _Scope:
         q = qualifier.lower()
         c = col.lower()
         _reject_forbidden_ident(q)
+        if c == _SQLITE_PSEUDO_ROWID and q in self.tables:
+            tschema = self.tables[q]
+            if tschema.rowid_alias_col is not None:
+                return f"{self.qualifiers[q]}.{tschema.rowid_alias_col}", "BIGINT"
         _reject_forbidden_ident(c)
         if q == "excluded":
             cur: _Scope | None = self
@@ -920,6 +930,10 @@ class _Scope:
 
     def resolve_unqualified(self, col: str) -> tuple[str, str]:
         c = col.lower()
+        if c == _SQLITE_PSEUDO_ROWID:
+            rowid_tables = [t for t in self.tables.values() if t.rowid_alias_col is not None]
+            if len(rowid_tables) == 1 and len(self.tables) == 1:
+                return rowid_tables[0].rowid_alias_col, "BIGINT"  # type: ignore[return-value]
         _reject_forbidden_ident(c)
         matches: list[tuple[str, str]] = []
         for src_key, cols in self.sources.items():
@@ -966,11 +980,11 @@ def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) ->
     if expr.pg_type == target_pg_type:
         return expr.sql
     if expr.is_json_extract and target_pg_type == "BIGINT":
-        return f"(({expr.sql})::numeric)::bigint"
+        return f"trunc(({expr.sql})::numeric)::bigint"
     if expr.is_json_extract and target_pg_type == "DOUBLE PRECISION":
         return f"({expr.sql})::double precision"
     if expr.pg_type == "TEXT" and target_pg_type == "BIGINT":
-        return f"(({expr.sql})::numeric)::bigint"
+        return f"trunc(({expr.sql})::numeric)::bigint"
     if expr.pg_type == "TEXT" and target_pg_type == "DOUBLE PRECISION":
         return f"({expr.sql})::double precision"
     if expr.pg_type == "BOOLEAN" and target_pg_type == "BIGINT":
@@ -1109,6 +1123,8 @@ class _Parser:
             stmts = self._parse_update()
         elif tok.upper == "DELETE":
             stmts = self._parse_delete()
+        elif tok.upper == "WITH":
+            stmts = self._parse_exact_retention_delete()
         else:
             raise _UnsupportedSQL("unsupported_statement")
 
@@ -1117,6 +1133,272 @@ class _Parser:
         if self.params.consumed_count != self.params.input_count:
             raise _UnsupportedSQL("param_count_mismatch")
         return stmts
+
+    # ------------------------------------------------------------------
+    # Exact Retention Delete CTE (worker/src/lib/retentionExactRows.ts)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _jsonb_field_cast_sql(col_name: str, pg_type: str, table_name: str) -> str:
+        quoted = _quote_pg_string(col_name)
+        extract = f"(expected.value ->> {quoted})"
+        if pg_type == "TEXT":
+            return extract
+        if pg_type == "BIGINT":
+            return f"trunc(({extract})::numeric)::bigint"
+        if pg_type == "DOUBLE PRECISION":
+            return f"({extract})::double precision"
+        raise _UnsupportedSQL("retention_unsupported_column_type", table=table_name)
+
+    def _expect_word_ci(self, expected_lower: str, reason: str = "unsupported_statement") -> _Token:
+        tok = self._peek()
+        if tok.kind in ("WORD", "QIDENT") and tok.value.lower() == expected_lower:
+            return self._advance()
+        raise _UnsupportedSQL(reason, table=self.primary_table)
+
+    def _parse_exact_retention_delete(self) -> list[TranslatedStatement]:
+        """Strictly parse ONLY the fixed `buildExactRetentionDelete` CTE shape (SA 12/21 F1).
+
+        Input shape (`worker/src/lib/retentionExactRows.ts:39-50`):
+          WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)),
+               matched AS MATERIALIZED (
+                 SELECT "t".rowid AS row_key FROM "t" JOIN expected
+                   ON "t".rowid = json_extract(expected.value, '$.__cursor_key')
+                  WHERE "t"."c1" IS json_extract(expected.value, '$.c1') ...
+                    AND <date_expr> < ?
+                    AND (<eligibility_expr>)
+               )
+          DELETE FROM "t"
+           WHERE rowid IN (SELECT row_key FROM matched)
+             AND (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)
+          [RETURNING rowid AS deleted_key]
+
+        Every other `WITH` CTE fails closed as `unsupported_statement`.
+        """
+        # 1. WITH expected AS [MATERIALIZED] (SELECT value FROM json_each(?)),
+        self._expect_kw("WITH")
+        self._expect_word_ci("expected")
+        self._expect_kw("AS")
+        self._match_kw("MATERIALIZED")
+        self._expect_punc("(")
+        self._expect_kw("SELECT")
+        self._expect_word_ci("value")
+        self._expect_kw("FROM")
+        self._expect_word_ci("json_each")
+        self._expect_punc("(")
+        rows_param_tok = self._peek()
+        if rows_param_tok.kind != "PARAM":
+            raise _UnsupportedSQL("unsupported_statement")
+        self._advance()
+        rows_slot, _ = self.params.bind_token(rows_param_tok.value, "TEXT")
+        self._expect_punc(")")
+        self._expect_punc(")")
+        self._expect_punc(",")
+
+        # 2. matched AS [MATERIALIZED] (
+        self._expect_word_ci("matched")
+        self._expect_kw("AS")
+        self._match_kw("MATERIALIZED")
+        self._expect_punc("(")
+
+        # 3. SELECT "t".rowid AS row_key FROM "t" JOIN expected
+        #      ON "t".rowid = json_extract(expected.value, '$.__cursor_key')
+        self._expect_kw("SELECT")
+        sel_tbl_tok = self._read_ident_raw()
+        self._expect_punc(".")
+        self._expect_word_ci(_SQLITE_PSEUDO_ROWID)
+        self._expect_kw("AS")
+        self._expect_word_ci("row_key")
+        self._expect_kw("FROM")
+        table = self._parse_whitelisted_table()
+        if sel_tbl_tok.value.lower() != table.name:
+            raise _UnsupportedSQL("retention_table_mismatch", table=table.name)
+        self.primary_table = table.name
+        if not table.pk_columns:
+            raise _UnsupportedSQL("retention_missing_pk", table=table.name)
+
+        self._expect_kw("JOIN")
+        self._expect_word_ci("expected")
+        self._expect_kw("ON")
+        on_tbl_tok = self._read_ident_raw()
+        if on_tbl_tok.value.lower() != table.name:
+            raise _UnsupportedSQL("retention_table_mismatch", table=table.name)
+        self._expect_punc(".")
+        self._expect_word_ci(_SQLITE_PSEUDO_ROWID)
+        op_tok = self._advance()
+        if not (op_tok.kind == "OP" and op_tok.value in ("=", "==")):
+            raise _UnsupportedSQL("unsupported_statement", table=table.name)
+        self._expect_word_ci("json_extract")
+        self._expect_punc("(")
+        self._expect_word_ci("expected")
+        self._expect_punc(".")
+        self._expect_word_ci("value")
+        self._expect_punc(",")
+        cursor_path_tok = self._peek()
+        if cursor_path_tok.kind != "STRING" or cursor_path_tok.value != "$.__cursor_key":
+            raise _UnsupportedSQL("unsupported_statement", table=table.name)
+        self._advance()
+        self._expect_punc(")")
+
+        # 4. WHERE <col matches> AND <date_expr> < ? AND (<eligibility_expr>)
+        self._expect_kw("WHERE")
+        matched_cols: list[ColumnSchema] = []
+        matched_col_names: set[str] = set()
+        col_match_sqls: list[str] = []
+
+        while True:
+            # Check if the upcoming conjunct is `t.col IS json_extract(expected.value, '$.col')`
+            if self._is_retention_col_match(table.name):
+                tbl_tok = self._read_ident_raw()
+                if tbl_tok.value.lower() != table.name:
+                    raise _UnsupportedSQL("retention_table_mismatch", table=table.name)
+                self._expect_punc(".")
+                col = self._parse_column_name_for_table(table)
+                self._expect_kw("IS")
+                self._expect_word_ci("json_extract")
+                self._expect_punc("(")
+                self._expect_word_ci("expected")
+                self._expect_punc(".")
+                self._expect_word_ci("value")
+                self._expect_punc(",")
+                jpath_tok = self._advance()
+                if jpath_tok.kind != "STRING" or jpath_tok.value != f"$.{col.name}":
+                    raise _UnsupportedSQL("retention_column_path_mismatch", table=table.name)
+                self._expect_punc(")")
+                rhs_cast = self._jsonb_field_cast_sql(col.name, col.pg_type, table.name)
+                col_match_sqls.append(
+                    f"{self.target_schema}.{table.name}.{col.name} IS NOT DISTINCT FROM {rhs_cast}"
+                )
+                matched_cols.append(col)
+                matched_col_names.add(col.name)
+                self._expect_kw("AND")
+                continue
+            break
+
+        if not matched_cols:
+            raise _UnsupportedSQL("retention_empty_column_matches", table=table.name)
+
+        # Parse `<date_expr> < ?` and `AND (<eligibility_expr>)` with normal whitelisted scope
+        scope = _Scope()
+        scope.add_table(table, None, self.target_schema)
+        date_cmp = self._parse_comparison(scope, expected_type=None, in_select=True)
+        self._expect_kw("AND")
+        self._expect_punc("(")
+        elig_expr = self._parse_expr(scope, expected_type=None, in_select=True)
+        self._expect_punc(")")
+        self._expect_punc(")")  # closes matched CTE
+
+        # 5. DELETE FROM "t" WHERE rowid IN (SELECT row_key FROM matched)
+        #    AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected)
+        #    [RETURNING rowid AS deleted_key]
+        self._expect_kw("DELETE")
+        self._expect_kw("FROM")
+        del_table = self._parse_whitelisted_table()
+        if del_table.name != table.name:
+            raise _UnsupportedSQL("retention_table_mismatch", table=table.name)
+        self._expect_kw("WHERE")
+        self._expect_word_ci(_SQLITE_PSEUDO_ROWID)
+        self._expect_kw("IN")
+        self._expect_punc("(")
+        self._expect_kw("SELECT")
+        self._expect_word_ci("row_key")
+        self._expect_kw("FROM")
+        self._expect_word_ci("matched")
+        self._expect_punc(")")
+        self._expect_kw("AND")
+
+        # Count guard: (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)
+        self._expect_punc("(")
+        self._expect_kw("SELECT")
+        self._expect_word_ci("count")
+        self._expect_punc("(")
+        star1 = self._advance()
+        if not (star1.kind == "OP" and star1.value == "*"):
+            raise _UnsupportedSQL("unsupported_statement", table=table.name)
+        self._expect_punc(")")
+        self._expect_kw("FROM")
+        self._expect_word_ci("matched")
+        self._expect_punc(")")
+        eq_tok = self._advance()
+        if not (eq_tok.kind == "OP" and eq_tok.value in ("=", "==")):
+            raise _UnsupportedSQL("unsupported_statement", table=table.name)
+        self._expect_punc("(")
+        self._expect_kw("SELECT")
+        self._expect_word_ci("count")
+        self._expect_punc("(")
+        star2 = self._advance()
+        if not (star2.kind == "OP" and star2.value == "*"):
+            raise _UnsupportedSQL("unsupported_statement", table=table.name)
+        self._expect_punc(")")
+        self._expect_kw("FROM")
+        self._expect_word_ci("expected")
+        self._expect_punc(")")
+
+        has_returning = False
+        if self._match_kw("RETURNING"):
+            self._expect_word_ci(_SQLITE_PSEUDO_ROWID)
+            if self._match_kw("AS"):
+                self._expect_word_ci("deleted_key")
+            has_returning = True
+
+        # 6. Render PK-based PG 16 DELETE preserving exact column matching + count guard
+        qual_tbl = f"{self.target_schema}.{table.name}"
+        if table.rowid_alias_col is not None:
+            id_col = table.rowid_alias_col
+            pk_select_sql = f"{qual_tbl}.{id_col}"
+            pk_join_sql = (
+                f"{qual_tbl}.{id_col} = "
+                f"trunc((expected.value ->> '__cursor_key')::numeric)::bigint"
+            )
+            pk_in_lhs = f"({qual_tbl}.{id_col})"
+            pk_in_sel = id_col
+            returning_sql = f" RETURNING {id_col} AS deleted_key" if has_returning else ""
+        else:
+            missing_pk = [pk for pk in table.pk_columns if pk not in matched_col_names]
+            if missing_pk:
+                raise _UnsupportedSQL("retention_missing_pk_columns", table=table.name)
+            pk_select_sql = ", ".join(f"{qual_tbl}.{pk}" for pk in table.pk_columns)
+            pk_join_parts = [
+                f"{qual_tbl}.{pk} = {self._jsonb_field_cast_sql(pk, table.columns_by_name[pk].pg_type, table.name)}"
+                for pk in table.pk_columns
+            ]
+            pk_join_sql = " AND ".join(pk_join_parts)
+            pk_in_lhs = "(" + ", ".join(f"{qual_tbl}.{pk}" for pk in table.pk_columns) + ")"
+            pk_in_sel = ", ".join(table.pk_columns)
+            returning_sql = ""
+
+        where_parts = [*col_match_sqls, date_cmp.sql, f"({elig_expr.sql})"]
+        pg_sql = (
+            f"WITH expected AS (SELECT value FROM jsonb_array_elements((${rows_slot}::text)::jsonb)), "
+            f"matched AS ("
+            f"SELECT {pk_select_sql} FROM {qual_tbl} JOIN expected ON {pk_join_sql} "
+            f"WHERE {' AND '.join(where_parts)}"
+            f") "
+            f"DELETE FROM {qual_tbl} "
+            f"WHERE {pk_in_lhs} IN (SELECT {pk_in_sel} FROM matched) "
+            f"AND (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)"
+            f"{returning_sql}"
+        )
+        return [TranslatedStatement(sql=pg_sql, params=self.params.finalize_check())]
+
+    def _is_retention_col_match(self, table_name: str) -> bool:
+        """Lookahead for exact `<table>.<col> IS json_extract(expected.value, '$.<col>')` conjunct."""
+        t0 = self._peek(0)
+        t1 = self._peek(1)
+        t2 = self._peek(2)
+        t3 = self._peek(3)
+        t4 = self._peek(4)
+        return (
+            t0.kind in ("WORD", "QIDENT")
+            and t0.value.lower() == table_name
+            and t1.kind == "PUNC"
+            and t1.value == "."
+            and t2.kind in ("WORD", "QIDENT")
+            and t3.kind == "WORD"
+            and t3.upper == "IS"
+            and t4.kind == "WORD"
+            and t4.upper == "JSON_EXTRACT"
+        )
 
     # ------------------------------------------------------------------
     # INSERT / INSERT OR IGNORE / INSERT OR REPLACE / REPLACE INTO
@@ -2105,7 +2387,8 @@ class _Parser:
         if self._match_kw("IN"):
             self._expect_punc("(")
             if self._peek().kind == "WORD" and self._peek().upper == "SELECT":
-                sub_sql = self._parse_select(parent_scope=scope)
+                target_types = [left.pg_type] if left.pg_type is not None else None
+                sub_sql = self._parse_select(parent_scope=scope, target_col_types=target_types)
                 self._expect_punc(")")
                 op = "NOT IN" if negated else "IN"
                 return _Expr(sql=f"{left.sql} {op} ({sub_sql})", pg_type="BOOLEAN", is_boolean=True)
@@ -2135,10 +2418,12 @@ class _Parser:
         if self._match_kw("LIKE"):
             pat = self._parse_additive(scope, expected_type="TEXT", in_select=in_select)
             pat_sql = _cast_expr_sql(pat, "TEXT", self.params)
-            esc_sql = ""
             if self._match_kw("ESCAPE"):
                 esc = self._parse_additive(scope, expected_type="TEXT", in_select=in_select)
                 esc_sql = f" ESCAPE {_cast_expr_sql(esc, 'TEXT', self.params)}"
+            else:
+                # SQLite LIKE has no default escape character, whereas PG ILIKE defaults to '\'
+                esc_sql = " ESCAPE ''"
             op = "NOT ILIKE" if negated else "ILIKE"
             lsql = _cast_expr_sql(left, "TEXT", self.params) if left.is_param else left.sql
             return _Expr(sql=f"{lsql} {op} {pat_sql}{esc_sql}", pg_type="BOOLEAN", is_boolean=True)
@@ -2427,6 +2712,8 @@ class _Parser:
         if pg_target is None:
             raise _UnsupportedSQL("unsupported_cast_type")
         self._expect_punc(")")
+        if pg_target == "BIGINT" and (inner.is_json_extract or inner.pg_type in ("TEXT", "DOUBLE PRECISION")):
+            return _Expr(sql=f"trunc(({inner.sql})::numeric)::bigint", pg_type="BIGINT")
         return _Expr(sql=f"CAST({inner.sql} AS {pg_target})", pg_type=pg_target)
 
     # ------------------------------------------------------------------
@@ -2532,7 +2819,36 @@ class _Parser:
                 _cast_expr_sql(a, inferred, self.params) if inferred else a.sql
                 for a in args
             ]
+            # SQLite scalar MAX(a,b)/MIN(a,b) propagates NULL (returns NULL if ANY arg is NULL),
+            # whereas PG GREATEST/LEAST ignores NULL. Guard nullable args to preserve exact parity.
+            if fn in ("max", "min"):
+                if any(a.is_null_literal for a in args):
+                    return _Expr(sql="NULL", pg_type=inferred, is_null_literal=True)
+                null_checks = [
+                    f"{rsql} IS NULL"
+                    for a, rsql in zip(args, rendered_args)
+                    if a.raw_number is None and a.raw_string is None
+                ]
+                if null_checks:
+                    return _Expr(
+                        sql=f"(CASE WHEN ({' OR '.join(null_checks)}) THEN NULL ELSE {pg_fn}({', '.join(rendered_args)}) END)",
+                        pg_type=inferred,
+                    )
             return _Expr(sql=f"{pg_fn}({', '.join(rendered_args)})", pg_type=inferred)
+
+        if fn == "abs":
+            if len(args) != 1 or distinct_arg:
+                raise _UnsupportedSQL("invalid_function_arity")
+            return _Expr(sql=f"ABS({args[0].sql})", pg_type=args[0].pg_type or "DOUBLE PRECISION")
+
+        if fn == "changes":
+            if len(args) != 0 or distinct_arg:
+                raise _UnsupportedSQL("invalid_function_arity")
+            prev = self.d1_meta.get("prev_changes") if isinstance(self.d1_meta, Mapping) else None
+            if isinstance(prev, bool) or not isinstance(prev, int) or prev < 0:
+                raise _UnsupportedSQL("missing_d1_prev_changes", table=self.primary_table)
+            slot = self.params.bind_literal_value(prev, "BIGINT")
+            return _Expr(sql=f"${slot}::bigint", pg_type="BIGINT", is_param=True, param_slot=slot)
 
         if fn == "count":
             if len(args) != 1:
@@ -2708,6 +3024,37 @@ class _Parser:
 # ---------------------------------------------------------------------------
 
 
+_HINT_DML_TABLE_RE = re.compile(
+    r"(?<!\.)\b(?:INSERT(?:\s+OR\s+(?:REPLACE|IGNORE|ABORT|FAIL|ROLLBACK))?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|FROM|JOIN)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?(?!\s*\.)",
+    re.IGNORECASE,
+)
+
+
+def _extract_hint_tables(sql: Any, catalog: LearningSchemaCatalog) -> tuple[str | None, tuple[str, ...]]:
+    """Best-effort whitelisted learning table extraction for `unsupported` results (CR F1 #6).
+
+    Strictly filters against `catalog.tables` (never returns non-whitelisted or attacker strings,
+    and ignores schema-qualified tokens like `public.predictions` or `learning.predictions`).
+    """
+    if not isinstance(sql, str) or not sql:
+        return None, ()
+    # Strip single-quoted string literals so table names inside data values are never misread
+    cleaned = re.sub(r"'(?:''|[^'])*'", "''", sql)
+    primary: str | None = None
+    found: list[str] = []
+    for m in _HINT_DML_TABLE_RE.finditer(cleaned):
+        cand = m.group(1).lower()
+        if cand in catalog.tables:
+            if cand not in found:
+                found.append(cand)
+            kw = m.group(0).lstrip().upper()
+            if primary is None and kw.startswith(("INSERT", "REPLACE", "UPDATE", "DELETE")):
+                primary = cand
+    if primary is None and found:
+        primary = found[0]
+    return primary, tuple(found)
+
+
 def translate_dml(
     sql: str,
     params: Sequence[Any] = (),
@@ -2742,6 +3089,31 @@ def translate_dml(
         )
 
     catalog = schema if schema is not None else default_learning_schema()
+    parser: _Parser | None = None
+
+    def _resolve_unsupported_tables(
+        exc_table: str | None,
+        exc_tables: tuple[str, ...],
+        reason: str,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        # Never attribute schema-prefixed injections (e.g. public.predictions) to a learning table
+        if reason in ("schema_prefix_not_allowed", "table_not_whitelisted", "invalid_target_schema"):
+            return exc_table, exc_tables
+        tbl = exc_table or (parser.primary_table if parser is not None else None)
+        tbls_list: list[str] = list(exc_tables)
+        if parser is not None:
+            for t in parser.referenced_tables:
+                if t not in tbls_list:
+                    tbls_list.append(t)
+        hint_primary, hint_all = _extract_hint_tables(sql, catalog)
+        if tbl is None:
+            tbl = hint_primary
+        for t in hint_all:
+            if t not in tbls_list:
+                tbls_list.append(t)
+        if tbl is not None and tbl not in tbls_list:
+            tbls_list.insert(0, tbl)
+        return tbl, tuple(tbls_list)
 
     try:
         tokens = _tokenize_sql(sql)
@@ -2762,18 +3134,20 @@ def translate_dml(
             injected_identity=parser.injected_identity,
         )
     except _UnsupportedSQL as exc:
+        tbl, tbls = _resolve_unsupported_tables(exc.table, exc.tables, exc.reason)
         return TranslationResult(
             status="unsupported",
             statements=(),
-            table=exc.table,
-            tables=exc.tables,
+            table=tbl,
+            tables=tbls,
             reason=exc.reason,
         )
     except Exception:
+        tbl, tbls = _resolve_unsupported_tables(None, (), "internal_parse_error")
         return TranslationResult(
             status="unsupported",
             statements=(),
-            table=None,
-            tables=(),
+            table=tbl,
+            tables=tbls,
             reason="internal_parse_error",
         )

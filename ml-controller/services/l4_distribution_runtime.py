@@ -13,7 +13,7 @@ from services.l4_l3_baseline import native_baseline, attach_baseline
 from services.similarity_evidence import ledoit_wolf_covariance
 from services.l4_numeric_contract import DAILY_VOL_FLOOR, MIN_RETURN_OBSERVATIONS, WEIGHT_SUPPORT
 from services.l4_opb_selection import (POLICY_SCHEMA, arm_policies, context_identity, decision_inputs_digest, is_v2,
-    is_v3, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
+    is_v3, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
 
 PLAN_SCHEMA = 'l4-portfolio-plan-v1'
 
@@ -293,7 +293,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             constraints['exposure_cap']=min(constraints['exposure_cap'],finite(hard['exposure_cap'],'risk_exposure'))
             constraints['name_cap']=min(constraints['name_cap'],finite(hard['name_cap'],'risk_name'))
             constraints['max_positions']=min(constraints['max_positions'] or len(symbols),int(hard['max_positions']))
-            constraints['min_weight']=max(constraints['min_weight'],finite(hard['min_trade_value'],'min_trade')/nav)
+            constraints['min_weight']=max(constraints['min_weight'],min_weight_for_value(hard['min_trade_value'],nav))
             constraints.update(account['fees'])
     from services.l4_dated_risk import is_dated_risk,estimate_risk
     dated_risk=None

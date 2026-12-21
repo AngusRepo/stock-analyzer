@@ -289,7 +289,6 @@ const EXTENDED_PRODUCTION_TABLE_OWNERSHIP: readonly TableOwnershipMetadata[] = [
 
   { table: 'risk_audit_log', domain: 'execution', disposition: 'active_window', route_ready: true, shadow_ready: true },
 
-  { table: 'debate_memory', domain: 'paper', disposition: 'active_window', route_ready: true, shadow_ready: true },
   { table: 'decision_logs', domain: 'paper', disposition: 'active_window', route_ready: true, shadow_ready: true },
   { table: 'exit_shadow_log', domain: 'paper', disposition: 'active_window', route_ready: true, shadow_ready: true },
   { table: 'pending_buy_filter_audit', domain: 'paper', disposition: 'active_window', route_ready: true, shadow_ready: true },
@@ -299,7 +298,6 @@ const EXTENDED_PRODUCTION_TABLE_OWNERSHIP: readonly TableOwnershipMetadata[] = [
 
   { table: 'active_strategy_backtest_results', domain: 'research', disposition: 'compact_projection', route_ready: true, shadow_ready: true },
   { table: 'backtest_results', domain: 'research', disposition: 'compact_projection', route_ready: true, shadow_ready: true },
-  { table: 'debate_ab_log', domain: 'research', disposition: 'active_window', route_ready: true, shadow_ready: true },
   { table: 'monte_carlo_results', domain: 'research', disposition: 'compact_projection', route_ready: true, shadow_ready: true },
   { table: 'pbo_results', domain: 'research', disposition: 'compact_projection', route_ready: true, shadow_ready: true },
   { table: 'pbo_attempt_receipts', domain: 'research', disposition: 'compact_projection', route_ready: true, shadow_ready: false },

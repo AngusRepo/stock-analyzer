@@ -8,11 +8,16 @@ import * as path from 'node:path'
 const root = process.cwd()
 const simRoom = fs.readFileSync(path.join(root, 'src', 'components', 'simroom', 'SimRoom.tsx'), 'utf8')
 const assessor = fs.readFileSync(path.join(root, '..', 'worker', 'src', 'lib', 'paperSwingAssessment.ts'), 'utf8')
+const tradingConfig = fs.readFileSync(path.join(root, '..', 'worker', 'src', 'lib', 'tradingConfig.ts'), 'utf8')
 
 test('ORH pending deadline is after the Worker entry window opens', () => {
-  const window = assessor.match(/sinceOpen<(\d+)\*60000\?'swing_entry_window_not_open'/)
-  assert.ok(window, 'paperSwingAssessment entry-window guard not found')
-  const openMinutes = 9 * 60 + Number(window![1])
+  assert.ok(
+    assessor.includes("sinceOpen<firstSignalOffsetMs?'swing_entry_window_not_open'"),
+    'paperSwingAssessment entry-window guard not found',
+  )
+  const defaultOffset = tradingConfig.match(/firstSignalOffsetMinutes:\s*(\d+)/)
+  assert.ok(defaultOffset, 'SWING_ENTRY_CONFIG_DEFAULTS.firstSignalOffsetMinutes not found')
+  const openMinutes = 9 * 60 + Number(defaultOffset![1])
   const deadline = simRoom.match(/const ORH_LATCH_DEADLINE_MINUTES = 9 \* 60 \+ (\d+)/)
   assert.ok(deadline, 'ORH_LATCH_DEADLINE_MINUTES not found')
   const deadlineMinutes = 9 * 60 + Number(deadline![1])

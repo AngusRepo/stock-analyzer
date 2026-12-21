@@ -71,8 +71,8 @@ const paperRoute = readFileSync('src/routes/paper.ts', 'utf8')
   assert(
     !morningSetupQuery.includes('LIMIT ?') &&
       !pendingBuyOrchestrator.includes('if (pendingBuys.length >= pendingBuyLimit) break') &&
-      pendingBuyOrchestrator.includes("debate_pool_policy: 'all_l4_sparse_buy_signals'"),
-    'morning setup must send every L4 sparse final BUY signal into debate instead of pre-capping the debate pool',
+      !pendingBuyOrchestrator.includes('debate_pool_policy'),
+    'morning setup must not pre-cap L4 sparse final BUY signals or retain retired debate pool policy',
   )
   assert(
     !morningSetupQuery.includes('WHERE dr.date = ?\n         AND dr.confidence >= ?\n         AND COALESCE(dr.eligible_for_pending_buy, 1) = 1'),
@@ -96,10 +96,10 @@ const paperRoute = readFileSync('src/routes/paper.ts', 'utf8')
     'morning setup must keep ML watch evidence out of executable pending buys',
   )
   assert(
-    pendingBuyOrchestrator.includes('export async function recordAdvisoryDebateResults(') &&
+    !pendingBuyOrchestrator.includes('recordAdvisoryDebateResults(') &&
       !pendingBuyOrchestrator.includes('debate_retry_pending') &&
       !pendingBuyOrchestrator.includes('debate_failed_closed'),
-    'debate is advisory (9519f01b6): outages are recorded as observations and never retry-gate or terminal-skip pending buys',
+    'retired LLM debate must not retry-gate, terminal-skip, or record advisory debate results on pending buys',
   )
   assert(
     !morningSetupQuery.includes('ORDER BY dr.score DESC'),
@@ -145,10 +145,9 @@ const paperRoute = readFileSync('src/routes/paper.ts', 'utf8')
     pendingBuyOrchestrator.includes("action: 'ALPHA_RISK_DEBATE_REQUIRED'") &&
       pendingBuyOrchestrator.includes("reason_code: 'ALPHA_RISK_OVERLAY_DEBATE_REQUIRED'") &&
       pendingBuyOrchestrator.includes('alpha_risk_overlay:skip=true') &&
-      pendingBuyOrchestrator.includes('formatDebateWatchPoints(item.watch_points)') &&
       !pendingBuyOrchestrator.includes("action: 'ALPHA_SKIP'") &&
       !pendingBuyOrchestrator.includes("incAudit(filterAudit, 'alpha_skip')"),
-    'alpha risk overlay skip must become debate-required evidence, not a hard reject before debate',
+    'alpha risk overlay skip must remain recorded as soft risk evidence, not a hard reject',
   )
   assert(
     pendingBuyOrchestrator.includes('formatEntryPriceModelV2WatchPoint(buildEntryPriceModelV2FromOhlcvPlan(ohlcvEntryPlan))'),
@@ -332,10 +331,10 @@ const paperRoute = readFileSync('src/routes/paper.ts', 'utf8')
       paperEntryTasks.includes('finalScore: scoreV2.finalScore'),
     'paper entry decision log should persist canonical Score V2 payload into decision_logs.score_components',
   )
-  for (const legacyProjection of ['chip_score', 'tech_score', 'ml_score', 'total_score', 'chip_pct', 'tech_pct', 'ml_pct']) {
+  for (const legacyProjection of ['chip_score', 'tech_score', 'ml_score', 'total_score', 'chip_pct', 'tech_pct', 'ml_pct', 'debate_verdict', 'debate_summary']) {
     assert(
       !decisionLogInsert.includes(legacyProjection),
-      `paper entry decision log insert must not write legacy projection ${legacyProjection}`,
+      `paper entry decision log insert must not write legacy/retired field ${legacyProjection}`,
     )
   }
   assert(

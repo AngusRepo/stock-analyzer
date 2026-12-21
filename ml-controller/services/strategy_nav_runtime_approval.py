@@ -28,6 +28,29 @@ def restore_retired_variables(after, retired):
     return after
 
 
+# Worker frozen KV keys a source release may retire: key -> the exact value the prior grant pins.
+# ml:config.debate_max_rounds: #724 (board#755) removed the native LLM debate runtime, and the
+# Worker's native source context (nativePaperSourceContext.ts POLICY_KEYS) no longer reads it.
+RETIRED_FROZEN_KV = {'ml:config.debate_max_rounds': None}
+
+
+def retired_frozen_kv(before, after):
+    """The frozen KV retirements `after` makes against `before`: each listed key pinned at its exact
+    value before and absent after."""
+    prior = before['native_execution_policy'].get('frozen_kv') or {}
+    current = after['native_execution_policy'].get('frozen_kv') or {}
+    return {key: value for key, value in RETIRED_FROZEN_KV.items()
+            if key in prior and prior[key] == value and key not in current}
+
+
+def restore_retired_frozen_kv(after, retired):
+    """`after` with the declared frozen KV retirements put back, for the exact before/after comparison."""
+    current = after['native_execution_policy'].setdefault('frozen_kv', {})
+    for key, value in retired.items():
+        current[key] = value
+    return after
+
+
 def _release_manifest():
     return json.loads(Path(__file__).with_name('strategy_nav_source_release.json').read_text(encoding='utf-8'))
 
@@ -76,6 +99,12 @@ def validate_source_release(approval, admission, *, now):
         if not isinstance(retired, dict) or not retired or retired != retired_variables(before, after):
             raise fail()
         restore_retired_variables(after, retired)
+    retired_kv = manifest.get('retired_frozen_kv')
+    if retired_kv is not None:
+        # Same rule for frozen KV keys the release's Worker no longer reads.
+        if not isinstance(retired_kv, dict) or not retired_kv or retired_kv != retired_frozen_kv(before, after):
+            raise fail()
+        restore_retired_frozen_kv(after, retired_kv)
     change = approval.get('approved_l4_execution_policy_change')
     if change is not None:
         from services.l4_policy_activation import SCHEMAS, manifest_chain, named_chain, validate_activation_chain

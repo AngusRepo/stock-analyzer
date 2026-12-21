@@ -136,6 +136,7 @@ SOURCE_MANIFEST_ALLOWED_KEYS = frozenset({
     'execution_owner_version',
     'review',
     'retired_execution_variables',
+    'retired_frozen_kv',
     'policy_activations',
 })
 
@@ -704,6 +705,12 @@ def validate_manifests(
             raise SnapshotError('manifest_field_not_allowed:source.retired_execution_variables')
     elif 'retired_execution_variables' in new_source:
         raise SnapshotError('manifest_field_not_allowed:source.retired_execution_variables')
+    # Same rule for retired_frozen_kv.
+    if 'retired_frozen_kv' in head_source:
+        if new_source.get('retired_frozen_kv') != head_source['retired_frozen_kv']:
+            raise SnapshotError('manifest_field_not_allowed:source.retired_frozen_kv')
+    elif 'retired_frozen_kv' in new_source:
+        raise SnapshotError('manifest_field_not_allowed:source.retired_frozen_kv')
 
     # design.md §2.4:246: policy_activations must match B's SHA-256-verified policy chain verbatim.
     if expected_policy_activations is None:

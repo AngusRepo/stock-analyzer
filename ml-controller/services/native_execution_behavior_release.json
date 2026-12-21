@@ -1,11 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:7c731d0215b989f2b661f34321d450de6d04da9b0e6da740be16ffe30366219a",
+  "execution_owner_version": "native-paper-v1:016454133014e0d7f8d0d5f8324d162ee1848ffc24f4cae5800ca31a21eddf11",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/17 AQ「go：照順序全上 (Recommended)」(new-grant #699 risk_config 單一 owner＋#696 退役 4 支 scheduler)",
+  "authorization": "Wei 12/20 AQ「今晚修＋再跑 new-grant (Recommended)」(new-grant train-20261220b-ng: retire frozen KV ml:config.debate_max_rounds after #724; carries #714 swingEntry 9 defaults P1)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261217-ng"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261220b-ng",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:train-20261220b-ng-p1"
+  ]
 }

@@ -28,7 +28,7 @@ def packet(owner='ensemble'):
         'model_predictions': common, 'model_predictions_checksum': digest(common),
         'model_prediction_arms': models, 'model_prediction_arms_checksum': digest(models),
         'variables': variables, 'source_context': {'variables': variables,
-            'frozen_kv': {'ml:config.debate_max_rounds': '2'}},
+            'frozen_kv': {'ml:config': '{}'}},
         'configuration': {'trading_config': {'intraday': {}, 'position': {'maxPositions': 5}}}, 'session_date': '2026-09-07'}
     if owner == 'atomic_strategy':
         shared = models['baseline']['model_identity']

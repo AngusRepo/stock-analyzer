@@ -2,6 +2,17 @@ import { paperExecutionNow } from './paperExecutionScope'
 import { getTwTickSize, normalizeTwLimitPrice, type TwOrderLotType } from './twMarketRules'
 import { executionBookTimingAges, twDateAt, type ExecutionBookTimingReceipt } from './executionBookTiming'
 
+export interface AuthoritativeSourceMaxAgeMs {
+  boardLot: number
+  oddLot: number
+}
+
+/**
+ * Shioaji stream heartbeat age ceiling (ms) for `quote_session_static_book` liveness checks.
+ * Distinct from `l5OddLot` exchange source age (`trading:config.position.executionQuoteMaxAgeMs.l5OddLot`).
+ */
+export const STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
+
 export interface ExecutionBookObservation {
   source: 'shioaji_hub' | 'finlab_l5'
   lotType: TwOrderLotType
@@ -59,7 +70,11 @@ function stableSnapshotId(parts: Array<string | number | null | undefined>): str
   return `aes-${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
 
-function normalizeObservation(observation: ExecutionBookObservation, nowMs: number): ExecutionBookObservation {
+function normalizeObservation(
+  observation: ExecutionBookObservation,
+  nowMs: number,
+  sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs,
+): ExecutionBookObservation {
   const normalizePrices = (values: number[] | undefined): number[] => (values ?? [])
     .map((value) => positive(value))
     .filter((value): value is number => value != null)
@@ -97,7 +112,7 @@ function normalizeObservation(observation: ExecutionBookObservation, nowMs: numb
     bidVolumes: bidVolumes.length > 0 ? bidVolumes : bidVolume == null ? [] : [bidVolume],
     askVolumes: askVolumes.length > 0 ? askVolumes : askVolume == null ? [] : [askVolume],
     volumeUnit: observation.volumeUnit ?? (observation.lotType === 'board_lot' ? 'lots' : 'shares'),
-    ageMs: normalizedAge(observation, nowMs),
+    ageMs: normalizedAge(observation, nowMs, sourceMaxAgeMs),
   }
 }
 
@@ -141,7 +156,11 @@ function positive(value: unknown): number | null {
   return Number.isFinite(number) && number > 0 ? number : null
 }
 
-function normalizedAge(observation: ExecutionBookObservation, nowMs: number): number | null {
+function normalizedAge(
+  observation: ExecutionBookObservation,
+  nowMs: number,
+  sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs,
+): number | null {
   const ages: number[] = []
   if (!Number.isFinite(nowMs)) return null
   if (observation.ageMs != null) {
@@ -156,7 +175,8 @@ function normalizedAge(observation: ExecutionBookObservation, nowMs: number): nu
     const sourceTime = Date.parse(observation.sourceTime)
     const confirmedAt = Date.parse(observation.receivedAt)
     const sourceAge = nowMs - sourceTime
-    const maxSourceAge = observation.lotType === 'odd_lot' ? 10_000 : 3_000
+    const maxSourceAge = observation.lotType === 'odd_lot' ? sourceMaxAgeMs.oddLot : sourceMaxAgeMs.boardLot
+    if (!Number.isFinite(maxSourceAge) || maxSourceAge <= 0) return null
     if (observation.timingReceipt) {
       const timing = executionBookTimingAges(observation.timingReceipt, nowMs)
       if (!timing || !Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
@@ -167,7 +187,7 @@ function normalizedAge(observation: ExecutionBookObservation, nowMs: number): nu
         || (observation.confirmationMode === 'quote_session_static_book'
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs) || observation.streamHeartbeatAgeMs < 0
-            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > 10_000))) return null
+            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
       return timing.quoteAgeMs
     }
     if (!Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
@@ -176,7 +196,7 @@ function normalizedAge(observation: ExecutionBookObservation, nowMs: number): nu
         || (observation.confirmationMode === 'quote_session_static_book'
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs)
-            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > 10_000))
+            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > STREAM_HEARTBEAT_MAX_AGE_MS))
         || confirmedAt > nowMs
         || confirmedAt < sourceTime) return null
     return Math.max(...ages, nowMs - confirmedAt)
@@ -196,6 +216,7 @@ export function resolveAuthoritativeBuyExecutionSnapshot(input: {
   limitPrice: number
   lotType: TwOrderLotType
   observations: Array<ExecutionBookObservation | null | undefined>
+  sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs
   maxAgeMs?: number
   maxDisagreementTicks?: number
   nowMs?: number
@@ -206,7 +227,7 @@ export function resolveAuthoritativeBuyExecutionSnapshot(input: {
   const limitPrice = normalizeTwLimitPrice(input.limitPrice, 'buy')
   const observations = input.observations
     .filter((observation): observation is ExecutionBookObservation => observation != null)
-    .map((observation) => normalizeObservation(observation, nowMs))
+    .map((observation) => normalizeObservation(observation, nowMs, input.sourceMaxAgeMs))
   const matchingLot = observations.filter((observation) => observation.lotType === input.lotType)
   const fresh = matchingLot.filter((observation) => {
     const bid = positive(observation.bid)
@@ -303,6 +324,7 @@ export function resolveAuthoritativeSellExecutionSnapshot(input: {
   limitPrice: number
   lotType: TwOrderLotType
   observations: Array<ExecutionBookObservation | null | undefined>
+  sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs
   maxAgeMs?: number
   maxDisagreementTicks?: number
   nowMs?: number
@@ -313,7 +335,7 @@ export function resolveAuthoritativeSellExecutionSnapshot(input: {
   const limitPrice = normalizeTwLimitPrice(input.limitPrice, 'sell')
   const observations = input.observations
     .filter((observation): observation is ExecutionBookObservation => observation != null)
-    .map((observation) => normalizeObservation(observation, nowMs))
+    .map((observation) => normalizeObservation(observation, nowMs, input.sourceMaxAgeMs))
   const matchingLot = observations.filter((observation) => observation.lotType === input.lotType)
   const fresh = matchingLot.filter((observation) => {
     const bid = positive(observation.bid)

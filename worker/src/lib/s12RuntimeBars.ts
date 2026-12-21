@@ -1315,6 +1315,25 @@ function hasOr15OpeningBars(bars: IntradayRollingBar[], tradeDate: string): bool
   return Array.from({ length: 15 }, (_, index) => minutes.has(firstMs + index * 60_000)).every(Boolean)
 }
 
+function dropNonPositiveVolumeResearchBars(bars: IntradayRollingBar[], symbol: string, tradeDate: string): IntradayRollingBar[] {
+  const kept: IntradayRollingBar[] = []
+  let droppedCount = 0
+  let firstDroppedMs = Infinity
+  for (const bar of bars) {
+    if (Number.isFinite(bar.volume) && bar.volume > 0) {
+      kept.push(bar)
+    } else {
+      droppedCount += 1
+      if (Number.isFinite(bar.startMs) && bar.startMs < firstDroppedMs) firstDroppedMs = bar.startMs
+    }
+  }
+  if (droppedCount > 0) {
+    const firstHhmm = twHhmm(Number.isFinite(firstDroppedMs) ? firstDroppedMs : null) ?? 'unknown'
+    console.warn(`[OR15] dropped ${droppedCount} zero-volume research bar(s) for ${symbol} ${tradeDate} (first=${firstHhmm})`)
+  }
+  return kept
+}
+
 export async function loadOr15ResearchSessionBars(
   env: Bindings,
   symbol: string,
@@ -1334,7 +1353,9 @@ export async function loadOr15ResearchSessionBars(
     try {
       const entry = JSON.parse(cached) as { minute?: number; label?: string; bars?: IntradayRollingBar[] }
       // An untagged entry predates start labels; reading it would shift its bars a minute late.
-      if (entry?.minute === minute && entry.label === 'start' && Array.isArray(entry.bars)) return entry.bars
+      if (entry?.minute === minute && entry.label === 'start' && Array.isArray(entry.bars)) {
+        return dropNonPositiveVolumeResearchBars(entry.bars, symbol, tradeDate)
+      }
     } catch {
       // A malformed cache entry must not prevent a fresh, authoritative read.
     }
@@ -1345,11 +1366,12 @@ export async function loadOr15ResearchSessionBars(
   )
   if (!response.ok) throw new Error(`or15_research_http_${response.status}`)
   const payload = await response.json() as { data?: S12KbarRow[] }
-  const bars = (Array.isArray(payload.data) ? payload.data : [])
+  const rawBars = (Array.isArray(payload.data) ? payload.data : [])
     .map(s12ResearchKbarRowToBar)
     .filter((bar): bar is IntradayRollingBar => bar != null)
     .filter((bar) => twDateText(bar.startMs) === tradeDate && isTwSessionTime(bar.startMs))
     .sort((a, b) => a.startMs - b.startMs)
+  const bars = dropNonPositiveVolumeResearchBars(rawBars, symbol, tradeDate)
   await env.KV.put(cacheKey, JSON.stringify({ minute, label: 'start', bars }), { expirationTtl: 90 })
   return bars
 }
@@ -1404,6 +1426,8 @@ export interface SwingBarDiagnostics {
   research_last: string | null
   /** KBAR-NOTRADE-1208: missing minutes filled as zero-volume bars (streaming kept); 0 when none filled. */
   filled_no_trade_minutes: number
+  /** Proven trade-free leading minutes before the first stream trade bar (omitted from bars, never patched). */
+  no_trade_leading_n: number
   /** Why a stream with missing minutes was not filled (minutes patched from research); null when no fill was needed or it was accepted. */
   fill_rejected_reason: string | null
   /** Proxy bar-store restore boundary (bars before it were restored after a proxy restart); null when none. */
@@ -1487,7 +1511,7 @@ function assessNoTradeProof(remote: Awaited<ReturnType<typeof fetchS12ShioajiKba
   if (!Number.isFinite(completedBefore) || completedBefore < completeUntil) return fail('proxy_behind')
   if (c.truncatedBars !== 0) return fail('bars_truncated')
   const bars = remote.bars
-  if (!bars.length || missing[0] < bars[0].startMs) return fail('leading_gap')
+  if (!bars.length) return fail('stream_no_bars')
   const volume = bars.reduce((sum, bar) => sum + bar.volume, 0) + (c.pendingVolume ?? NaN)
   if (c.lastTickTotalVolume == null || volume !== c.lastTickTotalVolume) return fail('volume_mismatch')
   // Volume proves nothing was lost only up to the last trade tick. A minute after it cannot be told apart from a
@@ -1583,6 +1607,7 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
     research_last: null,
     restored_until: twHhmm(Number.isFinite(restoredUntilMs) ? restoredUntilMs : null),
     filled_no_trade_minutes: 0,
+    no_trade_leading_n: 0,
     fill_rejected_reason: proof && 'reason' in proof ? proof.reason : null,
     research_whole_day_reason: diagnosticText(wholeDayReason, 40),
     partial_minutes: partial.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!),
@@ -1593,15 +1618,21 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
   }
   if(diagnosticsSink) diagnosticsSink.current=diagnostics
   if(wholeDayReason == null) {
-    if(proof == null) return {bars,source:'streaming_start_label',error:null,subscribedAt}
+    if(proof == null) return {bars,source:'streaming_start_label',error:null,subscribedAt,provenNoTradeMinutes:[] as number[]}
     const flatBefore = proofFlatBefore!
     const firstBarMs = Math.min(...bars.map(b=>b.startMs))
+    // Leading minutes before the first real trade bar are proven trade-free only under the full continuity proof
+    // (proof.ok or flatBefore); they emit no bar and never read research.
+    const provenNoTradeMinutes = missing.filter(t => t < firstBarMs && t < flatBefore)
+    const provenLeadingSet = new Set(provenNoTradeMinutes)
+    diagnostics.no_trade_leading_n = provenNoTradeMinutes.length
     const flat = (t: number) => t<flatBefore && t>firstBarMs
     // A proven stream lost nothing, so its partial-looking minutes are complete.
     const partialToPatch = proof.ok ? [] : partial
+    const missingToPatch = missing.filter(t => !provenLeadingSet.has(t))
     // Continuity not proven for some minutes: patch only those minutes, one by one, from research.
     const researchByTime=new Map<number, IntradayRollingBar>()
-    if(missing.some(t=>!flat(t)) || partialToPatch.length) {
+    if(missingToPatch.some(t=>!flat(t)) || partialToPatch.length) {
       try {
         const research = await loadOr15ResearchSessionBars(env,symbol,tradeDate)
         for(const b of research) researchByTime.set(b.startMs,b)
@@ -1611,7 +1642,7 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
         diagnostics.patch_error=streamFetchErrorClass(error)
       }
     }
-    const patched=patchMissingMinutes(bars,missing,partialToPatch,t=>flat(t) ? 'flat' : researchByTime.get(t) ?? null,
+    const patched=patchMissingMinutes(bars,missingToPatch,partialToPatch,t=>flat(t) ? 'flat' : researchByTime.get(t) ?? null,
       t=>researchByTime.get(t))
     diagnostics.filled_no_trade_minutes=patched.flat.length
     diagnostics.patched_n=patched.research.length
@@ -1621,14 +1652,14 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
     // since 09:24 at 10:35) must not be assessed as if complete. Research that loads but lacks a minute is used as is.
     if((diagnostics.patch_error || diagnostics.research_n === 0) && patched.unpatched.length)
       throw new Error(`swing_bars_patch_unavailable:${diagnostics.patch_error ?? 'research_empty'}`)
-    return {bars:patched.bars,source:'streaming_start_label',error:null,subscribedAt}
+    return {bars:patched.bars,source:'streaming_start_label',error:null,subscribedAt,provenNoTradeMinutes}
   }
   // Research bars arrive start-labelled (converted once at the research boundary).
   // Never infer the label from whether a missing opening minute happens to exist.
   const history=await loadOr15ResearchSessionBars(env,symbol,tradeDate)
   diagnostics.research_n=history.length
   diagnostics.research_last=twHhmm(history[history.length - 1]?.startMs)
-  return {bars:history,source:'research_start_label',error:null,subscribedAt}
+  return {bars:history,source:'research_start_label',error:null,subscribedAt,provenNoTradeMinutes:[] as number[]}
 }
 
 export async function loadOr15AuthoritativeMinuteBars(

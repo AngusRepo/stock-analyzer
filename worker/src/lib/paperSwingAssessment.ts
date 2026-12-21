@@ -18,6 +18,8 @@ import { planIdFromWatchPoints } from './l4PortfolioPlan'
 import { loadMarketPriceHistoryBySymbols, loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
+import { SWING_ENTRY_CONFIG_DEFAULTS, type SwingEntryConfigResolution } from './tradingConfig'
+import { adjustedReturns, BETA_BENCHMARK_SYMBOL, betaOf, PORTFOLIO_PRICE_SQL, type PriceRow } from './paperPortfolioRisk'
 
 export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null
   /** KBAR-DIAG-1208: set only on rounds that read the symbol's minute bars. */
@@ -30,12 +32,64 @@ type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan
 // PAPER-EXEC-FILL-GAP: execution.entryDeadlineMs = l4EntryDeadlineMs(cfg) (E1), execution.quoteMaxAgeMs =
 // executionQuoteMaxAgeMs(cfg).signal (E3); both read once from trading:config by the caller.
 export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
-  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number; secondWaitingDeadlineFill?: boolean },
+  execution: {
+    entryDeadlineMs: number
+    quoteMaxAgeMs: number
+    secondWaitingDeadlineFill?: boolean
+    swingEntry?: SwingEntryConfigResolution
+    /** board#249 Arm ②: trading:risk_config.position.{correlationWindow,minCorrelationOverlap} for betaOf when rsBetaAdjusted=true. */
+    betaRiskLimits?: { correlationWindow?: number; minCorrelationOverlap?: number }
+  },
   continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
-  return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
+  let benchmarkBetaReturns: Promise<Map<string, number>> | undefined
+  // board#249 Part C(d) & Arm ①: memoize readL4PortfolioPlan per assessor tick to avoid N concurrent 1.3 MB D1 reads.
+  let activePlanPromise: Promise<L4ExecutionPlan | null> | undefined
+  const getActivePlan = () => (dailyPlanOwner(env) ? (activePlanPromise ??= readL4PortfolioPlan(env)) : Promise.resolve(null))
+  const swingEntryConfig = execution.swingEntry
+  const entryValues = swingEntryConfig?.values ?? SWING_ENTRY_CONFIG_DEFAULTS
+  async function loadSymbolBeta(symbol: string, previousSession: string): Promise<number | null> {
+    const window = execution.betaRiskLimits?.correlationWindow
+    const minOverlap = execution.betaRiskLimits?.minCorrelationOverlap
+    if (!Number.isSafeInteger(window) || (window as number) <= 0 || !Number.isSafeInteger(minOverlap) || (minOverlap as number) <= 0) {
+      return null
+    }
+    const marketDb = databaseForDataDomain(env, 'market')
+    const limit = (window as number) + 1
+    benchmarkBetaReturns ??= marketDb.prepare(PORTFOLIO_PRICE_SQL)
+      .bind(JSON.stringify([BETA_BENCHMARK_SYMBOL]), previousSession, limit)
+      .all<PriceRow>()
+      .then((res) => adjustedReturns(res.results ?? []))
+      .catch(() => new Map<string, number>())
+    const [benchRet, symRes] = await Promise.all([
+      benchmarkBetaReturns,
+      marketDb.prepare(PORTFOLIO_PRICE_SQL)
+        .bind(JSON.stringify([symbol]), previousSession, limit)
+        .all<PriceRow>()
+        .catch(() => ({ results: [] as PriceRow[] })),
+    ])
+    if (benchRet.size === 0) return null
+    return betaOf(adjustedReturns(symRes.results ?? []), benchRet, window as number, minOverlap as number).beta
+  }
+  return async (
+    pending: PendingBuy,
+    price: number,
+    currentOhlc?: IntradayOHLC | null,
+    options?: { noLatch?: boolean },
+  ): Promise<SwingAssessmentReceipt> => {
+    const noLatch = options?.noLatch === true
     let barError: string | null = null
     const barDiagnostics: { current: SwingBarDiagnostics | null } = { current: null }
+    if (swingEntryConfig && !swingEntryConfig.ok) {
+      const configError = `swing_entry_config_invalid:${swingEntryConfig.errors.map(e => `${e.field}(${e.reason})`).join('; ')}`
+      return {
+        assessment: { action: 'defer', reason: 'swing_entry_config_invalid', policy: SWING_POLICY_VERSION, conditions: { window: false } },
+        barSource: 'unavailable',
+        barError: configError,
+        barDiagnostics: null,
+        deadlineFill: { eligible: false, reason: 'swing_entry_config_invalid' },
+      }
+    }
     try {
         const useSecond=secondBreakoutEnabled(today)
         const db=paperDomainDatabase(env), account=paperAccountId()
@@ -49,7 +103,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow(),execution.entryDeadlineMs)
         if(savedSecond?.status==='passed' && !lateAuthorization) {
           const observedAtMs=intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())
-          const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+          const plan=await getActivePlan()
           // L4-FILL-WINDOW-EXTEND: past the recovery window only an L4 continuation after a first fill may proceed;
           // its ledger is read only then, with the plan already read here.
           const continuationUntilMs=continuationUntil && plan?.execution_review && savedSecond.authorization
@@ -66,7 +120,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         if(execution.secondWaitingDeadlineFill!==false && savedSecond?.status==='weak_waiting' && savedSecond.deadlineAuthorization
           && nowMs>=savedSecond.deadlineAuthorization.signalMs! && nowMs<savedSecond.deadlineAuthorization.submitUntilMs!) {
           const observedAtMs=intradayQuoteObservedAtMs(currentOhlc,nowMs)
-          const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+          const plan=await getActivePlan()
           const pendingPlanId=planIdFromWatchPoints(pending.watch_points)
           const planWantsSymbol=Boolean(pendingPlanId) && (!plan?.execution_review
             || (pendingPlanId===plan.plan_id && Number(plan.execution_review.weights?.[pending.symbol] ?? 0)>0))
@@ -76,12 +130,14 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             deadlineFill:{eligible:recovered.action==='pass',reason:recovered.reason}}
         }
         const sinceOpen=paperExecutionNow()-Date.parse(today+'T09:00:00+08:00')
+        const firstSignalOffsetMs=entryValues.firstSignalOffsetMinutes*60000
+        const orWindowMs=entryValues.orWindowMinutes*60000
         // PAPER-EXEC-FILL-GAP E1: the bar-minute bypass covers the original 30-minute recovery only; a late authorization
         // after that (up to the entry deadline) waits for the bar minute, so each latched symbol re-reads bars once per 5 minutes.
         const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)
-        if(!lateBypass && (sinceOpen<20*60000 || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
+        if(!lateBypass && (sinceOpen<firstSignalOffsetMs || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
           if(!inDeadlineMinute || savedSecond?.status!=='weak_waiting' || !Number.isFinite(savedSecond.firstSignalMs)) {
-            const reason=sinceOpen<20*60000?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
+            const reason=sinceOpen<firstSignalOffsetMs?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
             let assessment:SwingEntryDecision={action:'defer',reason,policy:SWING_POLICY_VERSION,conditions:{window:false}}
             const atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
             if(atr) assessment=applyAtrOnce(assessment,atr)
@@ -94,18 +150,31 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           .then(([bars,closes])=>({bars,closes}))
         const [minute,benchmark,previousSession]=await Promise.all([loadSwingMinuteBars(env,pending.symbol,today,barDiagnostics),
           swingBenchmark,getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,today)])
-        // ENTRY-BARS-1203: the first complete 09:00-09:14 range seen at/after 09:15 is latched; later
+        // ENTRY-BARS-1203: the first complete opening range seen at/after open+orWindowMinutes is latched; later
         // rounds may only widen it (each change is a recorded revision). Decisions use the latch.
         // Streaming bars that started after 09:00:00 missed the opening auction: the range then comes
         // from research bars, or is not latched this round (never from the incomplete stream).
-        const observed=paperExecutionNow()>=Date.parse(today+'T09:15:00+08:00')
-          ? await openingRangeObservation(minute,today,()=>loadOr15ResearchSessionBars(env,pending.symbol,today))
+        const openMs=Date.parse(today+'T09:00:00+08:00')
+        const observed=paperExecutionNow()>=openMs+orWindowMs
+          ? await openingRangeObservation(minute,today,()=>loadOr15ResearchSessionBars(env,pending.symbol,today),entryValues.orWindowMinutes)
           : {skip:'before_0915'}
         const computedRange='range' in observed ? {...observed.range,source:observed.source} : null
         let orLatch:OrRangeLatch|null, orChange:OrRangeChange|'not_latched'='unchanged'
         if('range' in observed) {
-          ({latch:orLatch,change:orChange}=await latchOrRange(db,account,today,pending.symbol,{orHigh:observed.range.high,
-            orLow:observed.range.low,source:observed.source,atMs:paperExecutionNow(),subscribedAt:observed.subscribedAt}))
+          if (noLatch) {
+            orLatch = await readOrRange(db,account,today,pending.symbol) ?? {
+              orHigh: observed.range.high,
+              orLow: observed.range.low,
+              source: observed.source,
+              latchedMs: paperExecutionNow(),
+              subscribedAt: observed.subscribedAt,
+              revisions: [],
+            }
+            orChange = 'not_latched'
+          } else {
+            ({latch:orLatch,change:orChange}=await latchOrRange(db,account,today,pending.symbol,{orHigh:observed.range.high,
+              orLow:observed.range.low,source:observed.source,atMs:paperExecutionNow(),subscribedAt:observed.subscribedAt}))
+          }
         } else orLatch=await readOrRange(db,account,today,pending.symbol)
         if(!orLatch) orChange='not_latched'
         // A stream that missed the open with no research fallback and no latch has no trustworthy
@@ -115,12 +184,13 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             orRangeSkip:observed.skip,orRangeChange:'not_latched',orRangeComputed:null},barSource:minute.source,barError:null,
             barDiagnostics:barDiagnostics.current}
         }
-        const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=Date.parse(today+'T09:00:00+08:00')
-          && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
+        const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=openMs
+          && b.startMs<openMs+orWindowMs).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
-        const activePlan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+        const activePlan=await getActivePlan()
         const pendingPlanId=planIdFromWatchPoints(pending.watch_points)
+        const symbolBeta = entryValues.rsBetaAdjusted ? await loadSymbolBeta(pending.symbol, previousSession) : undefined
         const swingInput={tradeDate:today,nowMs:paperExecutionNow(),label:'start' as const,bars:minute.bars,
           benchmarkBars:benchmark.bars.bars,previousClose:reference,
           benchmarkPreviousClose:Number(benchmark.closes.find(r=>r.date===previousSession)?.close),
@@ -130,7 +200,10 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           boughtToday:false,alreadyHeld:false,planReady:Boolean(activePlan?.execution_review),
           candidateAllowed:Boolean(pendingPlanId),
           orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined,
-          quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs}
+          provenNoTradeMinutes:minute.provenNoTradeMinutes,
+          quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs,
+          entryConfig:entryValues,
+          ...(entryValues.rsBetaAdjusted ? { beta: symbolBeta } : {})}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {
@@ -165,12 +238,20 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           // An unknown first signal may only be repaired at the same timestamp.
           if(atr?.firstSignalMs && candidate.firstSignalMs!==atr.firstSignalMs)
             throw new Error('swing_atr_first_signal_conflict')
-          atr=candidate.policy===SECOND_BREAKOUT_POLICY
-            ? await latchSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,candidate))
-            : await latchAtrOnce(db,account,today,pending.symbol,candidate)
+          if (noLatch) {
+            atr = candidate.policy === SECOND_BREAKOUT_POLICY
+              ? authorizeSecondBreakout(swingInput, candidate)
+              : candidate
+          } else {
+            atr=candidate.policy===SECOND_BREAKOUT_POLICY
+              ? await latchSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,candidate))
+              : await latchAtrOnce(db,account,today,pending.symbol,candidate)
+          }
         }
-        if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY)
-          atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs,execution.entryDeadlineMs)
+        if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY) {
+          if(!noLatch) atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs,execution.entryDeadlineMs)
+          else atr=authorizeSecondBreakout(swingInput,atr)
+        }
         assessment=applyAtrOnce(assessment,atr!)
         if(atr!.policy===SECOND_BREAKOUT_POLICY && atr!.status==='passed') {
           assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence,{nowMs:swingInput.nowMs,price,observedAtMs:swingInput.quote.observedAtMs,planReady:swingInput.planReady,candidateAllowed:swingInput.candidateAllowed,quoteMaxAgeMs:execution.quoteMaxAgeMs})
@@ -205,12 +286,16 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           } else {
             const candidateAuth = authorizeSecondWaitingDeadline({ ...swingInput, candidateAllowed: planWantsSymbol }, deadlineEvidence)
             if (candidateAuth.action === 'pass') {
-              atr = await latchDeadlineAuthorization(db, account, today, pending.symbol, candidateAuth)
-              assessment = recoverSecondWaitingDeadline(atr as SecondBreakoutEvidence, {
-                nowMs: swingInput.nowMs, price, observedAtMs: swingInput.quote.observedAtMs,
-                planReady: swingInput.planReady, candidateAllowed: planWantsSymbol, quoteMaxAgeMs: execution.quoteMaxAgeMs,
-              }) ?? { ...assessment, action: 'defer', reason: 'swing_deadline_authorization_unavailable' }
-              deadlineFill = { eligible: assessment.action === 'pass', reason: assessment.reason }
+              if (noLatch) {
+                deadlineFill = { eligible: true, reason: candidateAuth.reason }
+              } else {
+                atr = await latchDeadlineAuthorization(db, account, today, pending.symbol, candidateAuth)
+                assessment = recoverSecondWaitingDeadline(atr as SecondBreakoutEvidence, {
+                  nowMs: swingInput.nowMs, price, observedAtMs: swingInput.quote.observedAtMs,
+                  planReady: swingInput.planReady, candidateAllowed: planWantsSymbol, quoteMaxAgeMs: execution.quoteMaxAgeMs,
+                }) ?? { ...assessment, action: 'defer', reason: 'swing_deadline_authorization_unavailable' }
+                deadlineFill = { eligible: assessment.action === 'pass', reason: assessment.reason }
+              }
             } else {
               assessment = candidateAuth
               deadlineFill = { eligible: false, reason: candidateAuth.reason }

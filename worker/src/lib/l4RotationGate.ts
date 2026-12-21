@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
-import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, type TradingConfig } from './tradingConfig'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -8,7 +8,8 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { swingExecutionAuthorization } from './paperSwingExecution'
-import { batchGetExecutionOrderbooks,batchGetIntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,type IntradayOHLC } from './paperIntradayData'
+import { executionBookQuoteAgeMs,executionBookSourceFromLotType,type ExecutionBookSource } from './executionBookTiming'
 import { shioajiBookObservation } from './paperExecutionBook'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
@@ -23,7 +24,61 @@ import { riskNameCap } from './riskPositionSizing'
 import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryContinuation'
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
 
-export interface RotationCandidateEvidence {grossCredit:number;preparedGross:number;validUntilMs?:number}
+export type RotationSkipStage =
+  | 'replacement_entry_not_allowed'
+  | 'kill_switch'
+  | 'no_pending_candidate'
+  | 'already_held_no_continuation'
+  | 'position_or_order_cap'
+  | 'sector_cap'
+  | 'board_book_unavailable'
+  | 'board_book_unavailable_odd_lot_fallback_failed'
+  | 'odd_lot_book_unavailable'
+  | 'no_entry_authorization'
+  | 'authorization_expired'
+  | 'below_min_position_value'
+  | 'above_max_buy_price'
+  | 'zero_target_shares'
+  | 'board_snapshot_not_ready'
+  | 'odd_lot_snapshot_not_ready'
+  | 'correlation_blocked'
+  | 'order_validation_rejected'
+  | 'board_fresh_book_unavailable'
+  | 'odd_lot_fresh_book_unavailable'
+  | 'board_fresh_snapshot_not_ready'
+  | 'odd_lot_fresh_snapshot_not_ready'
+  | 'no_matchable_depth'
+
+export interface RotationCandidateEvidence {
+  grossCredit:number
+  preparedGross:number
+  validUntilMs?:number
+  book_source?:ExecutionBookSource|null
+  signal_book_source?:ExecutionBookSource|null
+  quote_age_ms?:number|null
+  skip_stage?:RotationSkipStage|null
+}
+export function summarizeRotationGateBookTelemetry(
+  evidence?: Record<string, RotationCandidateEvidence>,
+): {
+  book_source: ExecutionBookSource | null
+  signal_book_source: ExecutionBookSource | null
+  quote_age_ms: number | null
+  skip_stage: RotationSkipStage | null
+} {
+  if (!evidence) return { book_source: null, signal_book_source: null, quote_age_ms: null, skip_stage: null }
+  const entries = Object.values(evidence)
+  const observed = entries.filter((e) => e.book_source != null)
+  const sources = [...new Set(observed.map((e) => e.book_source!))]
+  const signalSources = [...new Set(entries.map((e) => e.signal_book_source).filter((s): s is ExecutionBookSource => s != null))]
+  const skipStages = [...new Set(entries.map((e) => e.skip_stage).filter((s): s is RotationSkipStage => s != null))]
+  return {
+    book_source: sources.length === 1 ? sources[0] : null,
+    signal_book_source: signalSources.length === 1 ? signalSources[0] : null,
+    quote_age_ms: observed.length === 1 ? (observed[0].quote_age_ms ?? null) : null,
+    skip_stage: skipStages.length === 1 ? skipStages[0] : null,
+  }
+}
 /** Fraction in [0, 1] of sealed rotation credits covered by confirmed fills plus unexpired prepared buys. */
 export function rotationCreditCoverage(
   credits:Array<{symbol:string;credit_start:number;credit_end:number}>,
@@ -66,25 +121,46 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const holding=input.positions.find(p=>p.symbol===replacement && p.entry_date===date)
     // Credits disappear if the replacement has since exited. Price appreciation is not a fill.
     const retained=Math.min(qty,Number(holding?.shares ?? 0))
-    evidence[replacement]={grossCredit:qty>0?gross*retained/qty:0,preparedGross:0}
+    evidence[replacement]={
+      grossCredit:qty>0?gross*retained/qty:0,
+      preparedGross:0,
+      book_source:null,
+      signal_book_source:null,
+      quote_age_ms:null,
+      skip_stage:null,
+    }
     const auth=fills.length?parsePaperOrderNote(fills[0].note).entry_authorization as {id:string;requestedShares:number;maxPrice:number}|undefined:null
     // A completed entry (its whole target, or a target capped short by budget or caps) earns the allowance.
     if(auth && retained===qty && (qty===auth.requestedShares || await readL4EntryCappedCompletion(env,date,replacement,auth.id,qty)))
       evidence[replacement].grossCredit+=Number(auth.maxPrice) // One legal-share rounding allowance, once per leg.
   }
+  const markUnfilledSkip=(stage:RotationSkipStage)=>{
+    for(const replacement of targets){
+      const maxEnd=Math.max(...rule.credits!.filter(c=>c.symbol===replacement).map(c=>c.credit_end))
+      if(evidence[replacement].grossCredit<maxEnd)evidence[replacement].skip_stage=stage
+    }
+  }
   const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
   if(filledCoverage>=1-1e-9)return {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
-  if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1')return {satisfied:false,coverage:filledCoverage,reason:'replacement_entry_not_allowed',evidence}
+  if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){
+    markUnfilledSkip('replacement_entry_not_allowed')
+    return {satisfied:false,coverage:filledCoverage,reason:'replacement_entry_not_allowed',evidence}
+  }
   const riskCfg=await getRiskConfig(env.KV)
-  if(riskCfg.system.killSwitch)return {satisfied:false,coverage:filledCoverage,reason:'kill_switch',evidence}
+  if(riskCfg.system.killSwitch){
+    markUnfilledSkip('kill_switch')
+    return {satisfied:false,coverage:filledCoverage,reason:'kill_switch',evidence}
+  }
   const pending=(await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})).pendingBuys
   // L4-FILL-WINDOW-EXTEND: a held replacement's continuation keeps the deadline fixed at its first fill.
   const continuationDeadlines=new Map<string,number>()
   // PAPER-EXEC-FILL-GAP E3: the same chase cap, entry deadline and quote ages as the entry path. Both assessors latch
   // one shared second-breakout authorization, so a different cap here would set that day's maxBuyPrice for both.
-  const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg)
+  const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg),swingEntry=resolveSwingEntryConfig(cfg)
   const assessor=createSwingEntryAssessor(env,date,cfg.position.strongBreakoutMaxEntryChasePct,
-    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async pending=>continuationDeadlines.get(pending.symbol)??null)
+    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,swingEntry,
+      betaRiskLimits:{correlationWindow:riskCfg.position.correlationWindow,minCorrelationOverlap:riskCfg.position.minCorrelationOverlap}},
+    async pending=>continuationDeadlines.get(pending.symbol)??null)
   const after=input.positions.map(p=>({...p,shares:Number(p.shares)-(p.symbol===symbol?input.reduceShares:0)})).filter(p=>p.shares>0)
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
@@ -110,16 +186,17 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const sectors=new Map(stocks.results.map(p=>[p.symbol,p.sector??'UNKNOWN']))
   let deadline=Infinity
   for(const replacement of targets) {
-    if(evidence[replacement].grossCredit>=Math.max(...rule.credits!.filter(c=>c.symbol===replacement).map(c=>c.credit_end)))continue
+    const recordSkip=(stage:RotationSkipStage|null)=>{evidence[replacement].skip_stage=stage}
+    if(evidence[replacement].grossCredit>=Math.max(...rule.credits!.filter(c=>c.symbol===replacement).map(c=>c.credit_end))){recordSkip(null);continue}
     const candidate=pending.find(p=>p.symbol===replacement && p.watch_points.includes('l4_plan:'+plan.plan_id))
-    if(!candidate || (plan.execution_review.weights[replacement] ?? 0)<=0)continue
+    if(!candidate || (plan.execution_review.weights[replacement] ?? 0)<=0){recordSkip('no_pending_candidate');continue}
     const held=after.find(p=>p.symbol===replacement)
     const continuation=held?await readL4EntryContinuation(env,date,replacement,plan.plan_id,plan.execution_review.checksum):null
-    if(held && !continuation)continue
+    if(held && !continuation){recordSkip('already_held_no_continuation');continue}
     if(continuation && continuation.remainingShares>0)continuationDeadlines.set(replacement,continuation.continuationUntilMs)
-    if(!held && (after.length>=Math.min(cfg.position.maxPositions,plan.constraints.max_positions??Infinity) || entryCount>=riskCfg.order.maxDailyBuyOrders))continue
+    if(!held && (after.length>=Math.min(cfg.position.maxPositions,plan.constraints.max_positions??Infinity) || entryCount>=riskCfg.order.maxDailyBuyOrders)){recordSkip('position_or_order_cap');continue}
     const sector=sectors.get(replacement)??'UNKNOWN'
-    if(!held && after.filter(p=>(sectors.get(p.symbol)??'UNKNOWN')===sector).length>=riskCfg.position.maxPerSector)continue
+    if(!held && after.filter(p=>(sectors.get(p.symbol)??'UNKNOWN')===sector).length>=riskCfg.position.maxPerSector){recordSkip('sector_cap');continue}
     const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
       .map(g=>g.effective_cap*nav-after.filter(p=>g.symbols.includes(p.symbol)).reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0))
     // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top,
@@ -146,56 +223,94 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     //   whole-lot leg (#240(b)). If sized < 1,000 shares (or if board-lot is unavailable for a genuinely < 1,000-share leg),
     //   evaluate and re-size strictly on the odd-lot book (#240(a)); never relabel a board-lot quote for an odd-lot leg
     //   or execute a >= 1,000-share target on an odd-lot book.
+    const recordBookEvidence=(lot:'board_lot'|'odd_lot',bookObs:IntradayOHLC|undefined,explicitAgeMs?:number|null)=>{
+      evidence[replacement].book_source=executionBookSourceFromLotType(lot)
+      evidence[replacement].quote_age_ms=explicitAgeMs!==undefined?explicitAgeMs:executionBookQuoteAgeMs(bookObs,paperExecutionNow())
+    }
+    const recordSignalBookSource=(obs:IntradayOHLC|undefined)=>{
+      evidence[replacement].signal_book_source=executionBookSourceFromLotType(obs?.lotType)
+    }
     const oddLotOnly=continuation!=null && continuation.remainingShares<1000
     let lotType:'board_lot'|'odd_lot'=oddLotOnly?'odd_lot':'board_lot'
     let signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType,requireBrokerQuote:true})).get(replacement)
+    recordSignalBookSource(signalBook)
     let book=signalBook && signalBook.ask!=null && signalBook.last>0 ? await readExecBook(lotType) : undefined
+    recordBookEvidence(lotType,book)
     if(!oddLotOnly && !book) {
       lotType='odd_lot'
       signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
-      if(!signalBook || signalBook.ask==null || signalBook.last<=0)continue
+      recordSignalBookSource(signalBook)
+      if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       book=await readExecBook('odd_lot')
-      if(!book)continue
+      recordBookEvidence('odd_lot',book)
+      if(!book){recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       const probe=rawSharesForBook(book)
-      if((!held && probe.budget<cfg.position.minPositionValue) || probe.quantity<1 || probe.quantity>=1000)continue
+      if((!held && probe.budget<cfg.position.minPositionValue) || probe.quantity<1 || probe.quantity>=1000){
+        recordSkip(!held && probe.budget<cfg.position.minPositionValue?'below_min_position_value':probe.quantity<1?'zero_target_shares':'board_book_unavailable')
+        continue
+      }
     }
-    if(!signalBook || signalBook.ask==null || signalBook.last<=0 || !book)continue
+    // Only oddLotOnly can reach here without a book; !oddLotOnly && !book always entered the fallback above.
+    if(!signalBook || signalBook.ask==null || signalBook.last<=0 || !book){
+      recordSkip('odd_lot_book_unavailable')
+      continue
+    }
     const assessment=(await assessor(candidate,signalBook.last,signalBook)).assessment,auth=swingExecutionAuthorization(assessment)
-    if(!auth || paperExecutionNow()>=(continuation?.continuationUntilMs??auth.submitUntilMs))continue
+    if(!auth || paperExecutionNow()>=(continuation?.continuationUntilMs??auth.submitUntilMs)){
+      recordSkip(!auth?'no_entry_authorization':'authorization_expired')
+      continue
+    }
     let {budget,quantity}=rawSharesForBook(book)
-    if(!held && budget<cfg.position.minPositionValue)continue
+    if(!held && budget<cfg.position.minPositionValue){recordSkip('below_min_position_value');continue}
     if(lotType==='board_lot' && quantity<1000) {
       lotType='odd_lot'
       book=await readExecBook('odd_lot')
-      if(!book)continue
+      recordBookEvidence('odd_lot',book)
+      if(!book){recordSkip('odd_lot_book_unavailable');continue}
       ;({budget,quantity}=rawSharesForBook(book))
     }
-    if(book.ask==null || book.ask>auth.maxBuyPrice)continue
-    if(!held && budget<cfg.position.minPositionValue)continue
+    if(book.ask==null || book.ask>auth.maxBuyPrice){recordSkip('above_max_buy_price');continue}
+    if(!held && budget<cfg.position.minPositionValue){recordSkip('below_min_position_value');continue}
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
-    if(quantity<1)continue
+    if(quantity<1){recordSkip('zero_target_shares');continue}
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
+    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot}
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
-      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(book)]})
-    if(snapshot.status!=='ready')continue
+      maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(book)]})
+    if(snapshot.status==='ready' && snapshot.ageMs!=null)recordBookEvidence(lotType,book,snapshot.ageMs)
+    if(snapshot.status!=='ready'){
+      recordSkip(lotType==='odd_lot'?'odd_lot_snapshot_not_ready':'board_snapshot_not_ready')
+      continue
+    }
     const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
-      priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked')continue
+      priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
     const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
     // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
     const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:snapshot.ask,
       avgVolume20d:avg.length?avg.reduce((n,r)=>n+Number(r.volume),0)/avg.length:null,
       sizingAuthorization:{owner:'sparse_allocator',authorizedValue:budget,portfolioValue:nav}},riskCfg)
-    if(!validation.approved)continue
+    if(!validation.approved){recordSkip('order_validation_rejected');continue}
     quantity=Math.min(quantity,validation.adjustedOrder?.shares??quantity)
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
-    if(quantity<1)continue
+    if(quantity<1){recordSkip('zero_target_shares');continue}
     const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType})).get(replacement)
-    if(!fresh)continue
+    const freshLotMatches=fresh!=null && (fresh.lotType??'board_lot')===lotType
+    recordBookEvidence(lotType,freshLotMatches?fresh:undefined)
+    if(!fresh){
+      recordSkip(lotType==='odd_lot'?'odd_lot_fresh_book_unavailable':'board_fresh_book_unavailable')
+      continue
+    }
     const current=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
-      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(fresh)]})
-    if(current.status!=='ready')continue
+      maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(fresh)]})
+    if(current.status==='ready' && current.ageMs!=null)recordBookEvidence(lotType,fresh,current.ageMs)
+    if(current.status!=='ready'){
+      recordSkip(!freshLotMatches
+        ? (lotType==='odd_lot'?'odd_lot_fresh_book_unavailable':'board_fresh_book_unavailable')
+        : (lotType==='odd_lot'?'odd_lot_fresh_snapshot_not_ready':'board_fresh_snapshot_not_ready'))
+      continue
+    }
     const depth=matchPaperOrderAgainstAuthoritativeDepth({snapshot:current,requestedShares:quantity,limitPrice})
     const expires=Math.min(continuation?.continuationUntilMs??auth.submitUntilMs,
       paperExecutionNow()+current.maxAgeMs-(current.ageMs??current.maxAgeMs))
@@ -204,12 +319,15 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     // Reserve every prepared leg against the same simulated post-sale account.
     // Independent checks must not spend the same cash, exposure or sector slot.
     if(depth.filledShares>0 && depth.averageFillPrice!=null) {
+      recordSkip(null)
       const value=evidence[replacement].preparedGross,fee=Math.max(cfg.fees.minCommission,value*cfg.fees.commission)
       available-=value+fee;spent+=value+fee;nav-=fee
       simulationPrices.set(replacement,depth.averageFillPrice)
       if(held)held.shares+=depth.filledShares
       else {after.push({symbol:replacement,shares:depth.filledShares,entry_date:date});entryCount++}
       afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
+    } else {
+      recordSkip('no_matchable_depth')
     }
   }
   const coverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())

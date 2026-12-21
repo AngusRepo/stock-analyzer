@@ -16,7 +16,7 @@ export interface ScreenerSeedRow {
   name: string
   sector: string
   industry: string
-  chipScore: number
+  chipScore: number | null
   techScore: number
   momentumScore: number
   seedScore: number
@@ -102,10 +102,17 @@ export function normalizeScreenerSeedCandidate(candidate: ScreenerSeedCandidateI
   const industry = rawIndustry || sector || DEFAULT_CLASSIFICATION
   if (!rawIndustry) issues.push('industry_missing')
 
-  const chipScore = scoreComponent(candidate.chip_score, 0, 40, 'chip_score_non_finite', issues)
+  // Explicit chip_score === null represents a masked institutional/broker chip lane (Board #38 PR-2):
+  // persist SQL NULL in daily_recommendations.chip_score without emitting chip_score_non_finite.
+  // Other non-finite values (undefined, NaN, Infinity, non-numeric) still clamp to 0 and record chip_score_non_finite.
+  const chipScore: number | null = candidate.chip_score === null
+    ? null
+    : scoreComponent(candidate.chip_score, 0, 40, 'chip_score_non_finite', issues)
   const techScore = scoreComponent(candidate.tech_score, 0, 30, 'tech_score_non_finite', issues)
   const momentumScore = scoreComponent(candidate.momentum_score, 0, 20, 'momentum_score_non_finite', issues)
-  const seedScore = Math.round(clamp(chipScore + techScore + momentumScore, 0, 100) * 10) / 10
+  // Legacy seedScore stays on the 0-90 additive seed scale (chip treated as 0 when masked);
+  // canonical renormalized total & coverage live in score_components (Score V2 payload).
+  const seedScore = Math.round(clamp((chipScore ?? 0) + techScore + momentumScore, 0, 100) * 10) / 10
   const reason = cleanText(candidate.reason) || DEFAULT_REASON
   const scoreComponents = normalizeScoreComponents(candidate.score_components, issues)
 

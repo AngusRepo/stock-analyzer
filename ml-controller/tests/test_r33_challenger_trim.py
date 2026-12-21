@@ -235,4 +235,4 @@ def test_the_sealed_december_bundle_prepares_a_cutover():
     packet = r33_switch.prepare(**inputs)
     assert packet["roster"]["model_order"] == list(DECEMBER) == packet["ensemble"]["model_order"]
     r33_switch.seal(packet)
-    r33_switch.validate_packet(packet, now=inputs["now"])
+    r33_switch.validate_packet(packet, now=inputs["now"], nonregression_thresholds=inputs["nonregression_thresholds"])

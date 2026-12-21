@@ -25,14 +25,15 @@ declined (--no-config-changes); a malformed one refuses prepare. Before the kv-c
 must serve the deployed controller source's Worker unit (deploy_units provenance); otherwise nothing is
 written. The kv-config dry-run shows the same check (worker_check) and exits non-zero when it would block.
 
-Non-regression guard (#641 / Wei 12/05 & 12/11 AQ): whenever a cutover changes cohorts, prepare reads
+Non-regression guard (#641 / #841 / Wei 12/05 & 12/21 Q3): whenever a cutover changes cohorts, prepare reads
 the fixed write-once receipt at r33/auto_promotion/<bundle cohort>/nonregression_series.json before
-rebuilding the serving table, verifies --nonregression-sha256 plus cohort and bundle bindings, requires
-n >= 20 paired days per series, and recomputes every series's HAC90 upper bound. Any upper bound < 0
-writes --out/nonregression.json, prints the summary, and exits non-zero with zero cloud writes and no
-packet.json (no override/bypass flag). Same-cohort recalibration refuses --nonregression-sha256.
-activate re-verifies the stored receipt text on every forward step; rollback skips this check for old
-packets.
+rebuilding the serving table, loads thresholds (hac_level, min_upper_bound, min_paired_days) from
+--policy (default ml-controller/services/r33_auto_promotion_policy.json; never hardcoded), verifies
+--nonregression-sha256 plus cohort and bundle bindings, and recomputes every series's HAC upper bound.
+Any upper bound < min_upper_bound writes --out/nonregression.json, prints the summary, and exits non-zero
+with zero cloud writes and no packet.json (no override/bypass flag). Same-cohort recalibration refuses
+--nonregression-sha256. activate re-verifies the stored receipt text against the policy thresholds on
+every forward step; rollback skips this check for old packets.
 """
 from __future__ import annotations
 
@@ -295,6 +296,22 @@ def _require_worker_serves(source_sha):
     return check['live_worker_sha']
 
 
+def _load_nonregression_thresholds(args):
+    """Fail-closed read of non-regression thresholds from --policy or default policy file."""
+    from services.r33_degradation_check import DEFAULT_AUTO_PROMOTION_POLICY_PATH, load_l3_policy_thresholds
+    policy_path = getattr(args, 'policy', None) or DEFAULT_AUTO_PROMOTION_POLICY_PATH
+    path = Path(policy_path)
+    if not path.is_file():
+        raise RuntimeError(f'r33_switch:nonregression_policy_missing:{path}')
+    try:
+        thresholds, _ = load_l3_policy_thresholds(path)
+    except Exception as exc:
+        raise RuntimeError(f'r33_switch:nonregression_policy_invalid:{path}:{exc}') from exc
+    if thresholds is None:
+        raise RuntimeError(f'r33_switch:nonregression_policy_missing:{path}')
+    return thresholds
+
+
 def prepare(args):
     _require_clean_checkout()
     from runtime_context import load_environment
@@ -332,7 +349,9 @@ def prepare(args):
         bucket.blob(bundle['oof_checks']['path']).download_as_bytes(), bundle)
     nonregression_sha256 = getattr(args, 'nonregression_sha256', None)
     nonregression_raw = None
+    nonregression_thresholds = None
     if pointers[0]['cohort_id'] != bundle['cohort_id']:
+        nonregression_thresholds = _load_nonregression_thresholds(args)
         if not (isinstance(nonregression_sha256, str) and len(nonregression_sha256) == 64
                 and all(ch in '0123456789abcdef' for ch in nonregression_sha256)):
             raise RuntimeError('r33_switch:nonregression_sha256_required')
@@ -352,6 +371,9 @@ def prepare(args):
             cohort_id=bundle['cohort_id'],
             bundle_sha256=bundle_sha256,
             roster=sorted(bundle['artifacts']),
+            hac_level=nonregression_thresholds['hac_level'],
+            min_upper=nonregression_thresholds['min_upper_bound'],
+            min_paired_days=nonregression_thresholds['min_paired_days'],
         )
         _save(out / 'nonregression.json', nr_record, exclusive=True)
         print(json.dumps({
@@ -419,7 +441,8 @@ def prepare(args):
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
         config_changes=config_changes, nonregression_receipt=nonregression_raw,
-        nonregression_sha256=nonregression_sha256, probability_table=probability_table)
+        nonregression_sha256=nonregression_sha256, nonregression_thresholds=nonregression_thresholds,
+        probability_table=probability_table)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']
@@ -554,7 +577,13 @@ def activate(args, *, undo):
     out = args.out.resolve()
     packet = json.loads((out / 'packet.json').read_text())
     from services.paired_nav_journal import digest
-    r33_switch.validate_packet(packet, now=datetime.now(timezone.utc), rollback=undo)
+    nonregression_thresholds = None
+    if not undo and packet['baseline_pointer']['cohort_id'] != packet['ensemble']['cohort_id']:
+        nonregression_thresholds = _load_nonregression_thresholds(args)
+    r33_switch.validate_packet(
+        packet, now=datetime.now(timezone.utc), rollback=undo,
+        nonregression_thresholds=nonregression_thresholds,
+    )
     # Forward steps need the controller the packet was prepared against. A rollback only
     # restores the recorded `before` values, so it stays available across a new release.
     if not undo:
@@ -683,6 +712,8 @@ def main():
                         help='prepare, same cohort only: Wei approval of the estimator swap (r33-recalibration-approval-v1)')
     parser.add_argument('--nonregression-sha256',
                         help='64 hex；換 cohort 時必填，值來自 Wei go cutover 那題 AQ')
+    parser.add_argument('--policy', type=Path, default=None,
+                        help='non-regression 門檻 policy JSON 路徑（預設 ml-controller/services/r33_auto_promotion_policy.json）')
     parser.add_argument('--config-changes', type=Path,
                         help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/archive/r33_cutover_config_changes_20261207.json)')
     parser.add_argument('--no-config-changes', action='store_true',

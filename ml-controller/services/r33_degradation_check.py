@@ -1,16 +1,18 @@
 """R33 monthly non-regression series producer (l3_monthly_nonregression).
 
-Produces the paired daily OOF series payload consumed by tools/live/d12_receipt.py
-build-l3 (ADDENDUM-20261211 §C) plus sidecar diagnostics and provenance.
+Produces the paired daily OOF series payload consumed by r33_switch.check_nonregression_receipt
+and the auto-promotion engine (and compatible with Live R4 D-12 build-l3) plus sidecar
+diagnostics and provenance.
 
 Design invariants:
 - Reuses existing lifecycle scoring primitives without modifying them:
   pool_score_table, crossfit_expected_excess, entry_limit_up_rows, _hac_bounds,
   validated_round_trip_cost, and r33_research_ab.score_pair's common-key single-model
   alignment for recipe comparisons.
-- Never hardcodes trading costs, HAC levels, min_paired_days, or bucket names.
+- Never hardcodes trading costs, HAC levels, min_paired_days, min_upper_bound, or bucket names.
   Cost comes from the cohort's sealed oof_checks.json gate_cost receipt; policy
-  thresholds come from explicit parameters or r4_gate_policy_v2.json.
+  thresholds come from explicit parameters or the policy file (r33_auto_promotion_policy.json
+  or r4_gate_policy_v2.json).
 - series.json carries ONLY the ADDENDUM §C keys (no `metrics`, no provenance keys).
 """
 from __future__ import annotations
@@ -36,6 +38,8 @@ SCHEMA = "r33-l3-nonregression-series-v1"
 DIAGNOSTICS_SCHEMA = "r33-l3-nonregression-diagnostics-v1"
 PROVENANCE_SCHEMA = "r33-l3-nonregression-provenance-v1"
 KIND = "l3_monthly_nonregression"
+AUTO_PROMOTION_PREFIX = "r33/auto_promotion"
+DEFAULT_AUTO_PROMOTION_POLICY_PATH = Path(__file__).resolve().parent / "r33_auto_promotion_policy.json"
 NEUTRALIZER_COLUMNS: tuple[str, ...] = ("return_5d", "l1_return20d", "BETA_60")
 MIN_RESIDUAL_IC_POOL_ROWS = 6
 MIN_RESIDUAL_STD = 1e-12
@@ -81,32 +85,115 @@ def hac_upper_bound(values: list[float] | np.ndarray, *, level: float) -> float:
     return float(upper)
 
 
-def load_l3_policy_thresholds(policy_path: str | Path | None) -> tuple[dict[str, Any] | None, str | None]:
-    """Read l3_monthly_nonregression thresholds from r4_gate_policy_v2.json when provided.
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant:{token}")
 
+
+def _validate_threshold_block(block: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(block, dict):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    has_min_upper_bound = "min_upper_bound" in block
+    has_min_upper = "min_upper" in block
+    if not (
+        "min_paired_days" in block
+        and "hac_level" in block
+        and (has_min_upper_bound or has_min_upper)
+    ):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    raw_days = block["min_paired_days"]
+    raw_hac = block["hac_level"]
+    if has_min_upper_bound and has_min_upper:
+        a = block["min_upper_bound"]
+        b = block["min_upper"]
+        if (
+            isinstance(a, bool)
+            or isinstance(b, bool)
+            or not isinstance(a, (int, float))
+            or not isinstance(b, (int, float))
+            or not (math.isfinite(float(a)) and math.isfinite(float(b)))
+            or float(a) != float(b)
+        ):
+            raise ValueError(f"policy_invalid_{KIND}_thresholds")
+        raw_upper = a
+    else:
+        raw_upper = block["min_upper_bound"] if has_min_upper_bound else block["min_upper"]
+
+    if (
+        isinstance(raw_days, bool)
+        or not isinstance(raw_days, int)
+        or isinstance(raw_hac, bool)
+        or not isinstance(raw_hac, (int, float))
+        or isinstance(raw_upper, bool)
+        or not isinstance(raw_upper, (int, float))
+    ):
+        raise ValueError(f"policy_invalid_{KIND}_thresholds")
+    min_days = int(raw_days)
+    min_upper = float(raw_upper)
+    hac_level = float(raw_hac)
+    if min_days < 2 or not math.isfinite(min_upper) or not (0.0 < hac_level < 1.0):
+        raise ValueError(f"policy_invalid_{KIND}_thresholds")
+    return {
+        "min_paired_days": min_days,
+        "min_upper_bound": min_upper,
+        "hac_level": hac_level,
+    }
+
+
+def extract_nonregression_thresholds(policy: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed extraction of non-regression thresholds from a policy dict (zero defaults).
+
+    Supports:
+    - r33-auto-promotion-policy-v1:
+      thresholds.l3_monthly_nonregression, thresholds.nonregression, or flat thresholds
+    - r4-gate-policy-v2:
+      d12_replay.thresholds.l3_monthly_nonregression
+    - flat threshold block: {hac_level, min_upper_bound|min_upper, min_paired_days}
+    """
+    if not isinstance(policy, dict):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+
+    candidates: list[dict[str, Any]] = []
+    thresholds = policy.get("thresholds")
+    if isinstance(thresholds, dict):
+        sub_l3 = thresholds.get(KIND)
+        sub_nr = thresholds.get("nonregression")
+        if isinstance(sub_l3, dict):
+            candidates.append(_validate_threshold_block(sub_l3))
+        if isinstance(sub_nr, dict):
+            candidates.append(_validate_threshold_block(sub_nr))
+        if not isinstance(sub_l3, dict) and not isinstance(sub_nr, dict):
+            if any(k in thresholds for k in ("min_paired_days", "hac_level", "min_upper_bound", "min_upper")):
+                candidates.append(_validate_threshold_block(thresholds))
+
+    d12_block = ((policy.get("d12_replay") or {}).get("thresholds") or {}).get(KIND)
+    if isinstance(d12_block, dict):
+        candidates.append(_validate_threshold_block(d12_block))
+
+    if not candidates and any(k in policy for k in ("min_paired_days", "hac_level", "min_upper_bound", "min_upper")):
+        candidates.append(_validate_threshold_block(policy))
+
+    if not candidates:
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    first = candidates[0]
+    for other in candidates[1:]:
+        if other != first:
+            raise ValueError(f"policy_ambiguous_{KIND}_thresholds")
+    return dict(first)
+
+
+def load_l3_policy_thresholds(policy_path: str | Path | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Read l3_monthly_nonregression thresholds from a policy JSON file when provided.
+
+    Supports r33_auto_promotion_policy.json (r33-auto-promotion-policy-v1) and
+    r4_gate_policy_v2.json (d12_replay.thresholds.l3_monthly_nonregression).
     Returns (thresholds_dict, file_sha256) or (None, None) when policy_path is None.
     """
     if policy_path is None:
         return None, None
     path = Path(policy_path)
     raw = path.read_bytes()
-    doc = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
-    block = ((doc.get("d12_replay") or {}).get("thresholds") or {}).get(KIND)
-    if not isinstance(block, dict):
-        raise ValueError(f"policy_missing_{KIND}_thresholds")
-    min_days = int(block["min_paired_days"])
-    min_upper = float(block["min_upper_bound"])
-    hac_level = float(block["hac_level"])
-    if min_days < 2 or not math.isfinite(min_upper) or not (0.0 < hac_level < 1.0):
-        raise ValueError(f"policy_invalid_{KIND}_thresholds")
-    return (
-        {
-            "min_paired_days": min_days,
-            "min_upper_bound": min_upper,
-            "hac_level": hac_level,
-        },
-        _sha256_bytes(raw),
-    )
+    doc = json.loads(raw.decode("utf-8").lstrip("\ufeff"), parse_constant=_reject_json_constant)
+    return extract_nonregression_thresholds(doc), _sha256_bytes(raw)
 
 
 def extract_gate_round_trip_cost(oof_checks: dict[str, Any]) -> tuple[float, dict[str, Any]]:
@@ -561,7 +648,7 @@ def diagnostics(
     if recipe_series_count == 0:
         out_notes.append(
             "zero_recipe_series: all new roster members lack prior OOF; "
-            "verify_d12_receipt will fail-closed with receipt_invalid:kind_missing:recipe"
+            "recipe check exempt (no_prior_oof per Wei 12/05 #15); composition check still gates cutover"
         )
     if not policy_evaluated:
         out_notes.append("policy_thresholds_not_provided: hac90_upper and would_block_cutover not evaluated")
@@ -644,18 +731,24 @@ def build_series(
     if new_manifest is not None or prev_manifest is not None:
         semantic_receipt = assert_compatible_oof_semantics(new_manifest, prev_manifest)
 
-    # Check label horizon compatibility across both OOF frames when non-empty.
+    # Check prior OOF presence (Wei 12/05 #15: missing prior OOF is fail-closed).
+    if prev_oof is None or prev_oof.height == 0:
+        raise ValueError("prior_oof_missing")
+    prev_present = _models_present_in_oof(prev_oof)
+    if not prev_present:
+        raise ValueError("prior_oof_missing")
+
+    # Check label horizon compatibility across both OOF frames.
     new_horizon, _ = measured_horizon(
         new_oof["prediction_date"].to_numpy().astype(str),
         new_oof["label_known_date"].to_numpy().astype(str),
     )
-    if prev_oof.height > 0:
-        prev_horizon, _ = measured_horizon(
-            prev_oof["prediction_date"].to_numpy().astype(str),
-            prev_oof["label_known_date"].to_numpy().astype(str),
-        )
-        if prev_horizon != new_horizon:
-            raise ValueError(f"oof_label_horizon_mismatch:{new_horizon}!={prev_horizon}")
+    prev_horizon, _ = measured_horizon(
+        prev_oof["prediction_date"].to_numpy().astype(str),
+        prev_oof["label_known_date"].to_numpy().astype(str),
+    )
+    if prev_horizon != new_horizon:
+        raise ValueError(f"oof_label_horizon_mismatch:{new_horizon}!={prev_horizon}")
 
     new_present = _models_present_in_oof(new_oof)
     missing_serving = [m for m in serving_roster if m not in new_present]
@@ -664,8 +757,6 @@ def build_series(
     missing_new = [m for m in new_roster if m not in new_present]
     if missing_new:
         raise ValueError("new_member_untrained:" + ",".join(missing_new))
-
-    prev_present = _models_present_in_oof(prev_oof)
 
     series_items: list[dict[str, Any]] = []
     drop_details: dict[tuple[str, str | None, str], dict[str, Any]] = {}
@@ -943,4 +1034,302 @@ def load_pool_from_json(
         "rows": int(sum(len(s) for s in pool.values())),
         "membership_sha256": membership_sha,
         "file_sha256": _sha256_bytes(raw),
+    }
+
+
+def _read_gcs_json(bucket: Any, path: str) -> tuple[Any, str]:
+    raw = bucket.blob(path).download_as_bytes()
+    return json.loads(raw.decode("utf-8").lstrip("\ufeff")), _sha256_bytes(raw)
+
+
+def _load_serving_model_order(
+    serving_snapshot: Any,
+    *,
+    bucket: Any,
+    prev_cohort: str,
+    storage_client: Any = None,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Resolve serving model_order from an in-memory snapshot, local JSON, GCS URI/path, or 'prev-bundle'."""
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    if isinstance(serving_snapshot, (dict, list, tuple)):
+        raw_canonical = json.dumps(
+            serving_snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        return extract_serving_model_order(serving_snapshot), {
+            "source": "in_memory_snapshot",
+            "sha256": _sha256_bytes(raw_canonical),
+        }
+
+    if isinstance(serving_snapshot, Path):
+        raw = serving_snapshot.read_bytes()
+        payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+        return extract_serving_model_order(payload), {
+            "source": f"file:{serving_snapshot}",
+            "sha256": _sha256_bytes(raw),
+        }
+
+    if not isinstance(serving_snapshot, str) or not serving_snapshot.strip():
+        raise ValueError("serving_snapshot_invalid")
+
+    source = serving_snapshot
+    if source == "prev-bundle":
+        blob_path = f"{BUNDLE_PREFIX}/{prev_cohort}/bundle.json"
+        payload, sha = _read_gcs_json(bucket, blob_path)
+        return extract_serving_model_order(payload), {"source": f"gcs:{blob_path}", "sha256": sha}
+
+    if source.startswith("gs://"):
+        without_scheme = source[len("gs://") :]
+        parts = without_scheme.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"invalid_gcs_uri:{source}")
+        target_bucket_name, blob_path = parts
+        if getattr(bucket, "name", None) == target_bucket_name:
+            target_bucket = bucket
+        elif storage_client is not None:
+            target_bucket = storage_client.bucket(target_bucket_name)
+        else:
+            from google.cloud import storage
+
+            target_bucket = storage.Client().bucket(target_bucket_name)
+        payload, sha = _read_gcs_json(target_bucket, blob_path)
+        return extract_serving_model_order(payload), {"source": source, "sha256": sha}
+
+    local_path = Path(source)
+    if local_path.is_file():
+        raw = local_path.read_bytes()
+        payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+        return extract_serving_model_order(payload), {"source": f"file:{local_path}", "sha256": _sha256_bytes(raw)}
+
+    payload, sha = _read_gcs_json(bucket, source.lstrip("/"))
+    return extract_serving_model_order(payload), {"source": f"gcs:{source.lstrip('/')}", "sha256": sha}
+
+
+def _load_cohort_oof(
+    bucket: Any,
+    bundle: dict[str, Any],
+) -> tuple[dict[str, Any], Any, Any, dict[str, Any]]:
+    from services.active8_oof_cohort_materializer import load_oof_prediction_rows, load_verified_oof_manifest
+    from services.r33_monthly_lifecycle import load_raw_open_close, oof_frame
+    from services.r33_oof_checks import entry_limit_up_rows
+    from services.r33_roster_selection import candidate_oof
+
+    manifest, _ = load_verified_oof_manifest(
+        bundle["manifest_path"], bucket=bucket, require_formal_lineage=True
+    )
+    preds = load_oof_prediction_rows(manifest, bucket=bucket)
+    dates = sorted({str(row["prediction_date"])[:10] for row in preds})
+    if not dates:
+        raise ValueError(f"cohort_oof_empty:{bundle.get('cohort_id')}")
+    prices, price_receipt = load_raw_open_close(
+        bucket, manifest["sequence_gcs_prefix"], start=dates[0]
+    )
+    family = oof_frame(preds, entry_limit_up_rows(prices))
+    oof, _, _ = candidate_oof(manifest, bucket=bucket, family=family)
+    return manifest, oof, prices, price_receipt
+
+
+def _resolve_policy_thresholds(
+    policy: dict[str, Any] | str | Path | None,
+    *,
+    allow_none: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    if policy is None:
+        if allow_none:
+            return None, None, None
+        raise ValueError("nonregression_policy_required")
+    if isinstance(policy, (str, Path)):
+        thresholds, sha = load_l3_policy_thresholds(policy)
+        return thresholds, sha, str(policy)
+    if isinstance(policy, dict):
+        thresholds = extract_nonregression_thresholds(policy)
+        return thresholds, canonical_checksum(policy), None
+    raise ValueError("nonregression_policy_invalid")
+
+
+def build_for_cohort(
+    new_cohort: str,
+    prior_cohort: str,
+    serving_snapshot: Any,
+    *,
+    gcs: Any,
+    policy: dict[str, Any] | str | Path | None,
+    pool_by_date: dict[str, set[str]] | None = None,
+    pool_json_path: str | Path | None = None,
+    ops_query: Any = None,
+    storage_client: Any = None,
+    cohort_loader: Any = None,
+    allow_unevaluated_policy: bool = False,
+) -> dict[str, Any]:
+    """Service entrypoint to build l3_monthly_nonregression series and diagnostics for a cohort.
+
+    Shared by the auto-promotion engine and the thin CLI wrapper build_l3_nonregression_series.py.
+    Fail-closed on missing prior cohort artifacts/OOF, missing policy thresholds, cost mismatches,
+    pool membership sha mismatch, or semantic version mismatch.
+    """
+    from services.r33_calibration_job import load_l2_pool
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    new_id = str(new_cohort or "").strip()
+    prior_id = str(prior_cohort or "").strip()
+    if not new_id:
+        raise ValueError("new_cohort_required")
+    if not prior_id:
+        raise ValueError("prior_oof_missing:prior_cohort_required")
+    if gcs is None:
+        raise ValueError("gcs_bucket_required")
+
+    l3_policy, policy_sha, policy_path_str = _resolve_policy_thresholds(
+        policy, allow_none=allow_unevaluated_policy
+    )
+
+    new_prefix = f"{BUNDLE_PREFIX}/{new_id}"
+    prev_prefix = f"{BUNDLE_PREFIX}/{prior_id}"
+
+    new_bundle, new_bundle_sha = _read_gcs_json(gcs, f"{new_prefix}/bundle.json")
+    try:
+        prev_bundle, prev_bundle_sha = _read_gcs_json(gcs, f"{prev_prefix}/bundle.json")
+    except Exception as exc:
+        raise ValueError(f"prior_oof_missing:bundle_unreadable:{prev_prefix}/bundle.json") from exc
+    new_oof_checks, new_oof_checks_sha = _read_gcs_json(gcs, f"{new_prefix}/oof_checks.json")
+    new_selection, new_selection_sha = _read_gcs_json(gcs, f"{new_prefix}/roster_selection.json")
+
+    round_trip_cost, gate_cost_receipt = extract_gate_round_trip_cost(new_oof_checks)
+    if (
+        new_oof_checks.get("manifest_checksum")
+        and new_bundle.get("manifest_checksum")
+        and new_oof_checks["manifest_checksum"] != new_bundle["manifest_checksum"]
+    ):
+        raise ValueError("new_oof_checks_bundle_manifest_mismatch")
+    new_models = extract_serving_model_order(new_selection)
+    if (new_bundle.get("calibration") or {}).get("model_order"):
+        bundle_models = extract_serving_model_order(new_bundle)
+        if bundle_models != new_models:
+            raise ValueError("new_bundle_roster_selection_mismatch")
+    serving_models, serving_source_receipt = _load_serving_model_order(
+        serving_snapshot,
+        bucket=gcs,
+        prev_cohort=prior_id,
+        storage_client=storage_client,
+    )
+
+    loader = cohort_loader or _load_cohort_oof
+    new_manifest, new_oof, new_prices, new_price_receipt = loader(gcs, new_bundle)
+    try:
+        prev_manifest, prev_oof, prev_prices, prev_price_receipt = loader(gcs, prev_bundle)
+    except ValueError as exc:
+        if "prior_oof_missing" in str(exc):
+            raise
+        raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+    except Exception as exc:
+        raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+
+    if prev_oof is None or prev_oof.height == 0:
+        raise ValueError(f"prior_oof_missing:{prior_id}")
+
+    new_dates = sorted(set(new_oof["prediction_date"].to_numpy().astype(str)))
+    prev_dates = sorted(set(prev_oof["prediction_date"].to_numpy().astype(str)))
+    if not new_dates:
+        raise ValueError(f"cohort_oof_empty:{new_id}")
+    if not prev_dates:
+        raise ValueError(f"prior_oof_missing:{prior_id}")
+    all_dates = sorted(set(new_dates) | set(prev_dates))
+    oof_end = new_dates[-1]
+
+    sealed_pool_sha = ((new_oof_checks.get("pool") or {}).get("membership_sha256")) or (
+        ((new_bundle.get("calibration") or {}).get("inputs") or {}).get("pool") or {}
+    ).get("membership_sha256")
+
+    if pool_by_date is not None:
+        pool_map = {str(d)[:10]: {str(s) for s in syms} for d, syms in pool_by_date.items()}
+        pool_receipt: dict[str, Any] = {
+            "source": "in_memory_pool",
+            "days": len(pool_map),
+            "rows": int(sum(len(s) for s in pool_map.values())),
+            "membership_sha256": canonical_checksum({d: sorted(s) for d, s in sorted(pool_map.items())}),
+        }
+    elif pool_json_path is not None:
+        pool_map, pool_receipt = load_pool_from_json(pool_json_path)
+    else:
+        if ops_query is None:
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+
+            ops_query = client_proxy_for_domain(D1DataDomain.OPS).query
+        pool_map, pool_receipt = load_l2_pool(ops_query, start=all_dates[0], end=all_dates[-1])
+
+    # Verify the new cohort's date slice matches its sealed pool membership sha256 when available.
+    if sealed_pool_sha:
+        new_slice = {d: sorted(pool_map[d]) for d in sorted(pool_map) if new_dates[0] <= d <= new_dates[-1]}
+        actual_new_sha = canonical_checksum(new_slice)
+        if actual_new_sha != sealed_pool_sha:
+            raise ValueError(f"pool_membership_sha256_mismatch:{actual_new_sha}!={sealed_pool_sha}")
+
+    new_factors, new_prep_receipt = load_prep_neutralizer_factors(
+        gcs, new_manifest["prep_gcs_prefix"], dates=set(new_dates)
+    )
+    prev_factors, prev_prep_receipt = load_prep_neutralizer_factors(
+        gcs, prev_manifest["prep_gcs_prefix"], dates=set(prev_dates)
+    )
+
+    arm_eval_new = price_derived_neutralizers(new_prices) if new_prices is not None and new_prices.height else None
+    arm_eval_prev = price_derived_neutralizers(prev_prices) if prev_prices is not None and prev_prices.height else None
+
+    series_payload, diag_payload = build_series(
+        cohort_id=new_id,
+        lifecycle_receipt_sha256=new_bundle_sha,
+        new_oof=new_oof,
+        prev_oof=prev_oof,
+        new_models=new_models,
+        serving_models=serving_models,
+        pool_by_date=pool_map,
+        new_factors=new_factors,
+        prev_factors=prev_factors,
+        round_trip_cost=round_trip_cost,
+        new_manifest=new_manifest,
+        prev_manifest=prev_manifest,
+        arm_eval_new_factors=arm_eval_new,
+        arm_eval_prev_factors=arm_eval_prev,
+        hac_level=l3_policy["hac_level"] if l3_policy else None,
+        min_paired_days=l3_policy["min_paired_days"] if l3_policy else None,
+        min_upper_bound=l3_policy["min_upper_bound"] if l3_policy else None,
+    )
+
+    return {
+        "series": series_payload,
+        "diagnostics": diag_payload,
+        "new_cohort_id": new_id,
+        "prev_cohort_id": prior_id,
+        "lifecycle_receipt_sha256": new_bundle_sha,
+        "new_bundle_sha256": new_bundle_sha,
+        "prev_bundle_sha256": prev_bundle_sha,
+        "oof_end": oof_end,
+        "new_oof_date_range": [new_dates[0], new_dates[-1]],
+        "prev_oof_date_range": [prev_dates[0], prev_dates[-1]],
+        "new_models": list(new_models),
+        "serving_models": list(serving_models),
+        "serving_model_order_source": serving_source_receipt,
+        "gate_cost_receipt": gate_cost_receipt,
+        "inputs": {
+            "new_bundle_path": f"{new_prefix}/bundle.json",
+            "new_bundle_sha256": new_bundle_sha,
+            "prev_bundle_path": f"{prev_prefix}/bundle.json",
+            "prev_bundle_sha256": prev_bundle_sha,
+            "new_oof_checks_path": f"{new_prefix}/oof_checks.json",
+            "new_oof_checks_sha256": new_oof_checks_sha,
+            "new_roster_selection_path": f"{new_prefix}/roster_selection.json",
+            "new_roster_selection_sha256": new_selection_sha,
+            "new_manifest_checksum": new_manifest.get("manifest_checksum"),
+            "prev_manifest_checksum": prev_manifest.get("manifest_checksum"),
+            "new_prep": new_prep_receipt,
+            "prev_prep": prev_prep_receipt,
+            "new_prices": new_price_receipt,
+            "prev_prices": prev_price_receipt,
+            "pool": pool_receipt,
+            "policy_path": policy_path_str,
+            "policy_sha256": policy_sha,
+        },
+        "policy_thresholds": l3_policy,
+        "policy_sha256": policy_sha,
+        "would_block_cutover": diag_payload.get("would_block_cutover"),
+        "blocking_series": diag_payload.get("blocking_series", []),
     }

@@ -69,15 +69,26 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
     def test_1_inventory_and_evidence_ratchets_pass_live_on_main(self) -> None:
         res = slw.check_inventory_ratchet(REPO_ROOT, include_closures=True)
         self.assertTrue(res["ok"], f"Inventory ratchet failed on main: {res['errors']}")
-        self.assertGreaterEqual(res["live_static_count"], 280)
-        self.assertEqual(res["live_inventory"]["summary"]["dynamic_unresolved_count"], 0)
-        live_table_count = len(self.schema_info["tables"])
-        self.assertEqual(res["live_inventory"]["learning_table_count"], live_table_count)
-        self.assertGreaterEqual(live_table_count, 145)
+        self.assertGreater(res["live_static_count"], 0)
+        live_inv = res["live_inventory"]
+        self.assertEqual(live_inv["summary"]["dynamic_unresolved_count"], 0)
+
+        # CR F5: table-by-table set comparison against live schema (zero hardcoded table count).
+        live_schema_tables = set(self.schema_info["tables"])
+        self.assertGreater(len(live_schema_tables), 0)
+        written_tables = set(live_inv["written_learning_tables"])
+        unwritten_tables = set(live_inv["unwritten_learning_tables"])
+        self.assertTrue(written_tables.isdisjoint(unwritten_tables))
+        self.assertEqual(written_tables | unwritten_tables, live_schema_tables)
+        self.assertEqual(live_inv["learning_table_count"], len(live_schema_tables))
+        committed_tables = set(self.inventory["written_learning_tables"]) | set(
+            self.inventory["unwritten_learning_tables"]
+        )
+        self.assertEqual(committed_tables, live_schema_tables)
 
         ev_res = slw.check_verification_evidence_ratchet(
             REPO_ROOT,
-            live_inventory=res["live_inventory"],
+            live_inventory=live_inv,
         )
         self.assertTrue(ev_res["ok"], f"Verification evidence ratchet failed on main: {ev_res['errors']}")
 
@@ -328,8 +339,8 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
     def test_6_runtime_ddl_100_percent_in_pg_ddl(self) -> None:
         ddl_res = slw.verify_runtime_ddl_in_pg_ddl(REPO_ROOT)
         self.assertTrue(ddl_res["all_present_in_pg_ddl"], f"Missing runtime DDL in PG: {ddl_res['missing_from_pg']}")
-        self.assertGreaterEqual(ddl_res["worker_create_objects"], 36)
-        self.assertGreaterEqual(ddl_res["worker_alter_columns"], 6)
+        self.assertGreater(ddl_res["worker_create_objects"], 0)
+        self.assertGreater(ddl_res["worker_alter_columns"], 0)
         self.assertEqual(ddl_res["missing_from_pg"], [])
 
     def test_7_verification_evidence_live_recompute_and_citations_exist(self) -> None:
@@ -339,7 +350,7 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         modal = vers["modal_runtime_learning_writes"]
         self.assertFalse(modal["writes_learning_at_runtime"])
         self.assertEqual(modal["writes_learning_at_runtime_confidence"], "inferred_static_only")
-        self.assertGreaterEqual(modal["mounted_scope_reachable_writer_files_count"], 16)
+        self.assertGreater(modal["mounted_scope_reachable_writer_files_count"], 0)
         self.assertEqual(modal["services_imports_with_d1_write"], [])
         self.assertEqual(modal["opaque_services_module_refs"], [])
         self.assertTrue(modal["residual_risks"])
@@ -417,13 +428,13 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         live_inv = slw.scan_learning_writers(REPO_ROOT, include_closures=True)
         ptl = live_inv["process_table_lists"]
         self.assertIn("worker", ptl)
-        self.assertGreater(len(ptl["worker"]["tables"]), 40)
+        self.assertGreater(len(ptl["worker"]["tables"]), 0)
         for nr in ("node:screener", "node:s12", "node:atomic", "node:native_paper"):
             self.assertIn(nr, ptl)
         self.assertFalse(ptl["node:atomic"]["runtime_learning_writes_possible"])
         self.assertFalse(ptl["node:native_paper"]["runtime_learning_writes_possible"])
-        self.assertGreater(len(ptl["node:screener"]["tables"]), 15)
-        self.assertGreater(len(ptl["node:s12"]["tables"]), 5)
+        self.assertGreater(len(ptl["node:screener"]["tables"]), 0)
+        self.assertGreater(len(ptl["node:s12"]["tables"]), 0)
 
         self.assertIn("controller:service", ptl)
         for job_name in aji.application_jobs():

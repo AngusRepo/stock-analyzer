@@ -1,10 +1,12 @@
 // node --test infra/grafana/build/b1dePanels.test.mjs
 // Verifies #800-B1 (Card #807), #800-D (Card #810), and #800-E (Card #811) against SPEC §2, §5, §6 & Wei AQ 6, 7, 13:
 // - B1 (#807): sv-resources Cloud SQL row uses existing Cloud Monitoring datasource (bg59sppgm7v9cb), covers
-//   up (ALIGN_FRACTION_TRUE), CPU/RAM/disk utilization, and network/connections; STOPPED / no-data renders 「未運轉」
-//   without red errors; excludes outbox/routing/parity (#808 B2); mock.mjs exercises both running and STOPPED states.
-// - D (#810): sv-model removes exact 5 Paper panels duplicated by /bot, preserves monthly selection exam (6 panels)
-//   and #221 signal buckets (2 panels), keeps 4 desktop pages, and packs cleanly (74 -> 64, zero overlaps, zero holes).
+//   up (INT64, ALIGN_MAX — never ALIGN_FRACTION_TRUE), CPU/RAM/disk utilization, and postgresql/num_backends
+//   (REDUCE_SUM — never MySQL-only network/connections); STOPPED / no-data renders 「未運轉」 without red errors;
+//   excludes outbox/routing/parity (#808 B2); mock.mjs exercises both running and STOPPED states.
+// - D (#810): sv-model removes exact 5 Paper panels duplicated by /bot, guards against silently dropping panels from
+//   model5(), preserves monthly selection exam (6 panels) and #221 signal buckets (2 panels), keeps 4 desktop pages,
+//   and packs cleanly (74 -> 64, zero overlaps, zero holes).
 // - E (#811): sv-mobile merges the two duplicate-endpoint pairs (/v1/chain/state and /v1/chain/alerts), adds
 //   「昨日 GCP 實費」 (gross/net/credit BigQuery) and 「今日封存」 (/v1/policy/seal), keeps single-column w=24 layout.
 // - Layout invariant: zero gridPos overlaps across all 5 live dashboards (and no collapsible row panels).
@@ -13,6 +15,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { assertNoUnplacedModelPanels, MODEL_PAPER_DROPPED } from './build.mjs'
 import { mockResponses } from './mock.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -41,12 +44,14 @@ test('#807 B1: sv-resources Cloud SQL row uses Cloud Monitoring bg59sppgm7v9cb a
     assert.equal(p.fieldConfig.defaults.noValue, '未運轉', `${p.title} must show 「未運轉」 on no data`)
   }
 
-  // BOOL metric database/up MUST use ALIGN_FRACTION_TRUE (not ALIGN_MAX)
+  // INT64 GAUGE metric database/up MUST use ALIGN_MAX + REDUCE_MAX (never BOOL-only ALIGN_FRACTION_TRUE)
   for (const p of [status, uptime]) {
     const tsl = p.targets[0].timeSeriesList
     assert.ok(tsl.filters.includes('cloudsql_database'))
     assert.ok(tsl.filters.includes('cloudsql.googleapis.com/database/up'))
-    assert.equal(tsl.perSeriesAligner, 'ALIGN_FRACTION_TRUE')
+    assert.equal(tsl.perSeriesAligner, 'ALIGN_MAX')
+    assert.notEqual(tsl.perSeriesAligner, 'ALIGN_FRACTION_TRUE', `${p.title} must not use BOOL-only ALIGN_FRACTION_TRUE on INT64 database/up`)
+    assert.equal(tsl.crossSeriesReducer, 'REDUCE_MAX')
   }
 
   // Current status stat uses short window (15m) and maps 0 / null+nan / empty to grey 「未運轉」, >=0.5 to 「運轉中」
@@ -69,13 +74,21 @@ test('#807 B1: sv-resources Cloud SQL row uses Cloud Monitoring bg59sppgm7v9cb a
   assert.equal(util.fieldConfig.defaults.unit, 'percentunit')
   assert.equal(util.fieldConfig.defaults.custom.spanNulls, false)
 
-  // Connections metric
-  assert.ok(conn.targets[0].timeSeriesList.filters.includes('cloudsql.googleapis.com/database/network/connections'))
+  // PostgreSQL connections metric (num_backends + REDUCE_SUM; never MySQL/SQL Server-only network/connections)
+  const connTsl = conn.targets[0].timeSeriesList
+  assert.ok(connTsl.filters.includes('cloudsql_database'))
+  assert.ok(connTsl.filters.includes('cloudsql.googleapis.com/database/postgresql/num_backends'))
+  assert.equal(connTsl.filters.includes('cloudsql.googleapis.com/database/network/connections'), false, 'PostgreSQL must not use MySQL/SQL Server network/connections')
+  assert.ok(['ALIGN_MAX', 'ALIGN_MEAN'].includes(connTsl.perSeriesAligner))
+  assert.equal(connTsl.crossSeriesReducer, 'REDUCE_SUM', 'PostgreSQL num_backends must sum across databases with REDUCE_SUM')
+  assert.match(conn.description, /PostgreSQL 連線數/)
   assert.equal(conn.fieldConfig.defaults.custom.spanNulls, false)
 
-  // Strictly no outbox / routing / parity in #807 B1 (belongs to #808 B2)
+  // Strictly no outbox / routing / parity in #807 B1 (belongs to #808 B2) and no forbidden aligner/metric anywhere on sv-resources
   const raw = JSON.stringify(resources)
   assert.equal(/pg_mirror|outbox|db:routing|parity_runs/i.test(raw), false, 'B1 must not include #808 B2 outbox/routing/parity')
+  assert.equal(raw.includes('ALIGN_FRACTION_TRUE'), false, 'sv-resources must not contain ALIGN_FRACTION_TRUE')
+  assert.equal(raw.includes('database/network/connections'), false, 'sv-resources must not contain MySQL-only network/connections')
 })
 
 test('#807 B1: mock.mjs Cloud SQL fixtures exercise both running (up=1) and STOPPED (up=0 / null) states', () => {
@@ -126,6 +139,17 @@ test('#810 D: sv-model removes exact 5 Paper panels, preserves monthly selection
   assert.equal(maxY, 64)
   const totalArea = model.panels.reduce((sum, p) => sum + p.gridPos.w * p.gridPos.h, 0)
   assert.equal(totalArea, 24 * maxY, 'sv-model should have zero empty grid holes')
+})
+
+test('#810 D: model6 guard throws if any model5 panel is neither in MODEL_PAPER_DROPPED nor placed', () => {
+  assert.deepEqual([...MODEL_PAPER_DROPPED].sort(), ['Paper NAV 與加權指數', 'Paper 報酬', '回撤', '相對加權指數'])
+  const p1 = { title: 'OPB' }
+  const p2 = { title: '回撤' }
+  assert.doesNotThrow(() => assertNoUnplacedModelPanels([p1], [p1]))
+  assert.throws(
+    () => assertNoUnplacedModelPanels([p1, p2], [p1]),
+    /unplaced panel\(s\) from model5.*回撤/,
+  )
 })
 
 test('#811 E: sv-mobile merges duplicate endpoints and adds 今日封存 + 昨日 GCP 實費 (gross/net)', () => {

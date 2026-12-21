@@ -1109,12 +1109,13 @@ const CSQL_UP = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type'
 const CSQL_CPU = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/cpu/utilization']
 const CSQL_MEM = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/memory/utilization']
 const CSQL_DISK = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/disk/utilization']
-const CSQL_CONN = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/network/connections']
+const CSQL_CONN = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/postgresql/num_backends']
 
 function cloudSqlPanels(q, mode, y) {
   const real = mode !== 'fixture'
+  const csqlLive = (...args) => marked(gcpSeries(...args), { standIn: true })
   const statusTarget = real
-    ? gcpSeries('A', CSQL_UP, null, 'ALIGN_FRACTION_TRUE', '+300s', '狀態', 'REDUCE_MAX')
+    ? csqlLive('A', CSQL_UP, null, 'ALIGN_MAX', '+300s', '狀態', 'REDUCE_MAX')
     : q('mock:cloud-sql-status', { root: 'rows', columns: [T('time', 'time'), N('up', '狀態')] })
   const status = { type: 'stat', title: 'Cloud SQL 實例', gridPos: gp(0, y, 6, 4), datasource: statusTarget.datasource, targets: [statusTarget],
     timeFrom: '15m', hideTimeOverride: true,
@@ -1129,16 +1130,16 @@ function cloudSqlPanels(q, mode, y) {
         { type: 'special', options: { match: 'empty', result: { text: '未運轉', color: C.idle, index: 3 } } },
       ] }, overrides: [] } }
   const upTarget = real
-    ? gcpSeries('A', CSQL_UP, null, 'ALIGN_FRACTION_TRUE', '+3600s', 'Cloud SQL', 'REDUCE_MAX')
+    ? csqlLive('A', CSQL_UP, null, 'ALIGN_MAX', '+3600s', 'Cloud SQL', 'REDUCE_MAX')
     : q('mock:cloud-sql-up', { root: 'rows', columns: [T('time', 'time'), N('up', 'Cloud SQL')] })
   const uptime = Object.assign(gcpStates('Cloud SQL 運轉時段', upTarget, 0, y + 4, 6, 4, {
     on: '運轉中', off: '未運轉', empty: '未運轉',
     desc: '所選時間內 Cloud SQL 實例每小時是否運轉：藍＝運轉中、灰＝未運轉；整段停機時顯示「未運轉」。' }), { datasource: upTarget.datasource })
   const utilTargets = real
     ? [
-      gcpSeries('A', CSQL_CPU, null, 'ALIGN_MEAN', '+3600s', 'CPU', 'REDUCE_MAX'),
-      gcpSeries('B', CSQL_MEM, null, 'ALIGN_MEAN', '+3600s', 'RAM', 'REDUCE_MAX'),
-      gcpSeries('C', CSQL_DISK, null, 'ALIGN_MEAN', '+3600s', '磁碟', 'REDUCE_MAX'),
+      csqlLive('A', CSQL_CPU, null, 'ALIGN_MEAN', '+3600s', 'CPU', 'REDUCE_MAX'),
+      csqlLive('B', CSQL_MEM, null, 'ALIGN_MEAN', '+3600s', 'RAM', 'REDUCE_MAX'),
+      csqlLive('C', CSQL_DISK, null, 'ALIGN_MEAN', '+3600s', '磁碟', 'REDUCE_MAX'),
     ]
     : [
       q('mock:cloud-sql-utilization', { root: 'rows', columns: [T('time', 'time'), N('cpu', 'CPU')], refId: 'A' }),
@@ -1152,11 +1153,11 @@ function cloudSqlPanels(q, mode, y) {
       matcher: { id: 'byName', options: name }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })),
   }), { gridPos: gp(6, y, 10, 8), datasource: utilTargets[0].datasource })
   const connTarget = real
-    ? gcpSeries('A', CSQL_CONN, null, 'ALIGN_MAX', '+3600s', '連線數', 'REDUCE_SUM')
+    ? csqlLive('A', CSQL_CONN, null, 'ALIGN_MAX', '+3600s', '連線數', 'REDUCE_SUM')
     : q('mock:cloud-sql-connections', { root: 'rows', columns: [T('time', 'time'), N('connections', '連線數')] })
   const conn = Object.assign(gcpTimeseries('Cloud SQL 連線數', [connTarget], {
     unit: 'none', dec: 0, legend: 'list', calcs: ['lastNotNull', 'max'], stack: false, empty: '未運轉', spanNulls: false,
-    desc: 'Cloud SQL 實例每小時最高資料庫連線數（Cloud Monitoring）；實例停機（STOPPED）沒有指標時顯示「未運轉」。',
+    desc: 'Cloud SQL 實例每小時最高 PostgreSQL 連線數（Cloud Monitoring，跨資料庫加總）；實例停機（STOPPED）沒有指標時顯示「未運轉」。',
     overrides: [{ matcher: { id: 'byName', options: '連線數' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: COOL.service } }] }],
   }), { gridPos: gp(16, y, 8, 8), datasource: connTarget.datasource })
   return [status, uptime, util, conn]
@@ -1638,7 +1639,16 @@ function dataSources6(q, y) {
 }
 
 /** Panels removed from ④ sv-model (#810 D, Wei AQ 7): the 5 Paper panels duplicated by /bot (PaperTradePerformanceChart + DrawdownCheckPanel). */
-const MODEL_PAPER_DROPPED = new Set(['Paper 報酬', '相對加權指數', '回撤', 'Paper NAV 與加權指數'])
+export const MODEL_PAPER_DROPPED = new Set(['Paper 報酬', '相對加權指數', '回撤', 'Paper NAV 與加權指數'])
+
+/** Guard against silently dropping panels from model5() when model6() lays out panels explicitly. */
+export function assertNoUnplacedModelPanels(expectedPanels, placedPanels) {
+  const placed = new Set(placedPanels)
+  const unplaced = expectedPanels.filter((panel) => !placed.has(panel))
+  if (unplaced.length) {
+    throw new Error(`④ model6: unplaced panel(s) from model5 (add to layout or MODEL_PAPER_DROPPED): ${unplaced.map((p) => p.title || '(sparkline)').join(', ')}`)
+  }
+}
 
 function model6(q) {
   const raw = model5(q).flat()
@@ -1692,9 +1702,11 @@ function model6(q) {
   byTitle('證據累積（距 20 日門檻）').gridPos = gp(12, 22, 12, 4)
   const roster = rosterSelection6(q, 26)
   const bucketY = Math.max(...roster.map((panel) => panel.gridPos.y + panel.gridPos.h))
-  return [ledger, seal, guard, sealDays, byTitle('OPB'), byTitle('模型'), armDays, serving, opbBars,
+  const out = [ledger, seal, guard, sealDays, byTitle('OPB'), byTitle('模型'), armDays, serving, opbBars,
     byTitle('模型名冊'), byTitle('訓練與研究 Job（每天）'), byTitle('KV 設定漂移（7 天）'), byTitle('證據累積（距 20 日門檻）'),
     ...roster, ...signalBuckets6(q, bucketY)]
+  assertNoUnplacedModelPanels(panels, out)
+  return out
 }
 
 /** The monthly roster selection (r33_roster_selection_v1, learning 0076): every candidate (the families and the
@@ -2046,7 +2058,7 @@ function buildPreview({ version, pages }) {
  * A Worker route over mock.mjs in the fixture is the live query over other data: compared in full. */
 function comparable(board) {
   const strip = (target) => {
-    if (target.datasource?.type === BIGQUERY_DS.type || target.datasource?.uid === CF_DS.uid || target.datasource?.type === GCP_DS.type || target.standIn) return { refId: target.refId }
+    if (target.datasource?.type === BIGQUERY_DS.type || target.datasource?.uid === CF_DS.uid || target.standIn) return { refId: target.refId }
     const { datasource, source, url, url_options, data, ...rest } = target
     return rest
   }
@@ -2067,35 +2079,37 @@ const codeWordHits = (board, where) => board.panels.flatMap((panel) => [panel.ti
 const keptBoards = () => [join(here, '..', 'dashboards'), join(here, '..', 'dashboards', 'fixture'), join(here, '..', 'preview-live')]
   .filter((dir) => existsSync(dir)).flatMap((dir) => readdirSync(dir).filter((name) => name.endsWith('.json')).map((name) => join(dir, name)))
 
-const args = process.argv.slice(2)
-if (args.includes('--check')) {
-  const live = build('live'); const fixture = build('fixture')
-  const raw = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
-    .flatMap((board) => rawHits(board, `${mode} ${board.uid}`))),
-    ...keptBoards().flatMap((file) => rawHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
-  if (raw.length) { console.error(`raw error text shown (use error_brief; regenerate the JSON):\n${raw.join('\n')}`); process.exit(1) }
-  const words = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
-    .flatMap((board) => codeWordHits(board, `${mode} ${board.uid}`))),
-    ...keptBoards().flatMap((file) => codeWordHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
-  if (words.length) { console.error(`code names in a panel title or description (say it in words; regenerate the JSON):\n${words.join('\n')}`); process.exit(1) }
-  // The live JSON in git is what gets published: it must be this build's output. Preview builds carry mock timestamps, so only live.
-  const stale = live.filter((board) => { const file = join(here, '..', 'dashboards', `${board.uid}.json`)
-    return !existsSync(file) || readFileSync(file, 'utf8') !== `${JSON.stringify(board, null, 1)}\n` }).map((board) => board.uid)
-  if (stale.length) { console.error(`dashboards/*.json is not this build's output (run --mode live): ${stale.join(', ')}`); process.exit(1) }
-  const differing = live.filter((board, i) => comparable(board) !== comparable(fixture[i])).map((board) => board.uid)
-  if (differing.length) { console.error(`live and fixture panels differ: ${differing.join(', ')}`); process.exit(1) }
-  const planned = fixture.map((board, i) => `${board.uid} +${board.panels.length - live[i].panels.length}`).join(', ')
-  console.log(`${live.length} dashboards: live and fixture differ only in the query source (planned panels, fixture only: ${planned})`)
-} else {
-  const mode = args[args.indexOf('--mode') + 1]
-  const preview = mode in PREVIEWS || mode === 'preview5live' || mode === 'preview6live'
-  if (!(['live', 'fixture'].includes(mode) || preview) || (preview && !args.includes('--out'))) {
-    console.error('usage: build.mjs --mode live|fixture | --mode preview|preview5|preview5live|preview6live --out <dir> | --check'); process.exit(2)
-  }
-  const out = preview ? args[args.indexOf('--out') + 1] : join(here, '..', 'dashboards', mode === 'fixture' ? 'fixture' : '')
-  mkdirSync(out, { recursive: true })
-  for (const board of build(mode)) {
-    writeFileSync(join(out, `${board.uid}.json`), `${JSON.stringify(board, null, 1)}\n`)
-    console.log(`${mode}: ${board.uid} (${board.panels.length} panels)`)
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2)
+  if (args.includes('--check')) {
+    const live = build('live'); const fixture = build('fixture')
+    const raw = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
+      .flatMap((board) => rawHits(board, `${mode} ${board.uid}`))),
+      ...keptBoards().flatMap((file) => rawHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
+    if (raw.length) { console.error(`raw error text shown (use error_brief; regenerate the JSON):\n${raw.join('\n')}`); process.exit(1) }
+    const words = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
+      .flatMap((board) => codeWordHits(board, `${mode} ${board.uid}`))),
+      ...keptBoards().flatMap((file) => codeWordHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
+    if (words.length) { console.error(`code names in a panel title or description (say it in words; regenerate the JSON):\n${words.join('\n')}`); process.exit(1) }
+    // The live JSON in git is what gets published: it must be this build's output. Preview builds carry mock timestamps, so only live.
+    const stale = live.filter((board) => { const file = join(here, '..', 'dashboards', `${board.uid}.json`)
+      return !existsSync(file) || readFileSync(file, 'utf8') !== `${JSON.stringify(board, null, 1)}\n` }).map((board) => board.uid)
+    if (stale.length) { console.error(`dashboards/*.json is not this build's output (run --mode live): ${stale.join(', ')}`); process.exit(1) }
+    const differing = live.filter((board, i) => comparable(board) !== comparable(fixture[i])).map((board) => board.uid)
+    if (differing.length) { console.error(`live and fixture panels differ: ${differing.join(', ')}`); process.exit(1) }
+    const planned = fixture.map((board, i) => `${board.uid} +${board.panels.length - live[i].panels.length}`).join(', ')
+    console.log(`${live.length} dashboards: live and fixture differ only in the query source (planned panels, fixture only: ${planned})`)
+  } else {
+    const mode = args[args.indexOf('--mode') + 1]
+    const preview = mode in PREVIEWS || mode === 'preview5live' || mode === 'preview6live'
+    if (!(['live', 'fixture'].includes(mode) || preview) || (preview && !args.includes('--out'))) {
+      console.error('usage: build.mjs --mode live|fixture | --mode preview|preview5|preview5live|preview6live --out <dir> | --check'); process.exit(2)
+    }
+    const out = preview ? args[args.indexOf('--out') + 1] : join(here, '..', 'dashboards', mode === 'fixture' ? 'fixture' : '')
+    mkdirSync(out, { recursive: true })
+    for (const board of build(mode)) {
+      writeFileSync(join(out, `${board.uid}.json`), `${JSON.stringify(board, null, 1)}\n`)
+      console.log(`${mode}: ${board.uid} (${board.panels.length} panels)`)
+    }
   }
 }

@@ -2194,7 +2194,7 @@
        "cloudsql.googleapis.com/database/up"
       ],
       "crossSeriesReducer": "REDUCE_MAX",
-      "perSeriesAligner": "ALIGN_FRACTION_TRUE",
+      "perSeriesAligner": "ALIGN_MAX",
       "alignmentPeriod": "+300s",
       "groupBys": []
      },
@@ -2328,7 +2328,7 @@
        "cloudsql.googleapis.com/database/up"
       ],
       "crossSeriesReducer": "REDUCE_MAX",
-      "perSeriesAligner": "ALIGN_FRACTION_TRUE",
+      "perSeriesAligner": "ALIGN_MAX",
       "alignmentPeriod": "+3600s",
       "groupBys": []
      },
@@ -2575,7 +2575,7 @@
   {
    "type": "timeseries",
    "title": "Cloud SQL 連線數",
-   "description": "Cloud SQL 實例每小時最高資料庫連線數（Cloud Monitoring）；實例停機（STOPPED）沒有指標時顯示「未運轉」。",
+   "description": "Cloud SQL 實例每小時最高 PostgreSQL 連線數（Cloud Monitoring，跨資料庫加總）；實例停機（STOPPED）沒有指標時顯示「未運轉」。",
    "datasource": {
     "type": "stackdriver",
     "uid": "bg59sppgm7v9cb"
@@ -2597,7 +2597,7 @@
        "AND",
        "metric.type",
        "=",
-       "cloudsql.googleapis.com/database/network/connections"
+       "cloudsql.googleapis.com/database/postgresql/num_backends"
       ],
       "crossSeriesReducer": "REDUCE_SUM",
       "perSeriesAligner": "ALIGN_MAX",

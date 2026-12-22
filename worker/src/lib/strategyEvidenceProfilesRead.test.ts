@@ -15,8 +15,11 @@ import {
   LATEST_METRIC_V1_ROWS_SQL,
   LATEST_METRIC_V1_RUNS_ALL_SQL,
   LATEST_METRIC_V1_RUNS_SINCE_SQL,
+  LATEST_METRIC_V2_MAX_DATE_SQL,
+  LATEST_METRIC_V2_PREV_DATE_SQL,
   LATEST_METRIC_V2_ROWS_SQL,
   LATEST_METRIC_V2_RUN_SQL,
+  LATEST_METRIC_V2_RUNS_FOR_DATE_SQL,
   OUTCOME_HORIZON_COUNT_SQL,
   OUTCOME_HORIZON_PRESENCE_PROBE_SQL,
   readLatestAuthorityBridgeMetricRows,
@@ -34,6 +37,7 @@ import { workerErrorResponse } from './workerErrorResponse'
 import { resetWorkerReadCacheMemory, workerReadCacheKey } from './workerReadCache'
 
 const OPS_SCHEMA = readFileSync('domain-schemas/ops.sql', 'utf8')
+const LEARNING_SCHEMA = readFileSync('domain-schemas/learning.sql', 'utf8')
 
 function buildMigratedLearningSqlite(): DatabaseSync {
   const sql = new DatabaseSync(':memory:')
@@ -412,39 +416,181 @@ test('3.2 E2 equivalence: multi-date, same-day revisions, v1+v2 mix, empty run, 
   assert.equal(sameDayV2Wins.rows[0].strategy_id, 's_v2_new')
 })
 
-test('3.3 EXPLAIN QUERY PLAN: all 7 SQLs verified (0 SCAN on outcomes, rows_v2, range-bound runs_v1; v1 fallback plans documented)', () => {
-  const sql = buildMigratedLearningSqlite()
-  const planText = (query: string, params: unknown[]) =>
+test('3.3 EXPLAIN QUERY PLAN: v2 run picker & all hot SQLs verified (0 SCAN, 0 TEMP B-TREE on runs_v2/rows_v2 under both migrations and learning.sql)', () => {
+  const migratedSql = buildMigratedLearningSqlite()
+  const snapshotSql = new DatabaseSync(':memory:')
+  snapshotSql.exec(LEARNING_SCHEMA)
+
+  const planText = (sql: DatabaseSync, query: string, params: unknown[]) =>
     (sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(params as any[])) as Array<{ detail: string }>)
       .map((r) => r.detail)
       .join('\n')
 
-  const e1Count = planText(OUTCOME_HORIZON_COUNT_SQL, [5])
-  assert.match(e1Count, /SEARCH canonical_selection_outcomes_v1 USING COVERING INDEX idx_canonical_selection_outcomes_v1_known \(horizon_days=\?\)/)
-  assert.doesNotMatch(e1Count, /\bSCAN\b/)
+  for (const [label, sql] of [['migrations', migratedSql], ['learning.sql', snapshotSql]] as const) {
+    const e1Count = planText(sql, OUTCOME_HORIZON_COUNT_SQL, [5])
+    assert.match(e1Count, /SEARCH canonical_selection_outcomes_v1 USING COVERING INDEX idx_canonical_selection_outcomes_v1_known \(horizon_days=\?\)/, label)
+    assert.doesNotMatch(e1Count, /\bSCAN\b/, label)
 
-  const e1Probe = planText(OUTCOME_HORIZON_PRESENCE_PROBE_SQL, [5])
-  assert.match(e1Probe, /SEARCH canonical_selection_outcomes_v1 USING COVERING INDEX idx_canonical_selection_outcomes_v1_known \(horizon_days=\?\)/)
-  assert.doesNotMatch(e1Probe, /\bSCAN\b/)
+    const e1Probe = planText(sql, OUTCOME_HORIZON_PRESENCE_PROBE_SQL, [5])
+    assert.match(e1Probe, /SEARCH canonical_selection_outcomes_v1 USING COVERING INDEX idx_canonical_selection_outcomes_v1_known \(horizon_days=\?\)/, label)
+    assert.doesNotMatch(e1Probe, /\bSCAN\b/, label)
 
-  // runs_v2 is a small metadata table (n=68 on 11/25 audit); rows_v2 uses PK SEARCH inside EXISTS.
-  const e2v2Pick = planText(LATEST_METRIC_V2_RUN_SQL, [STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
-  assert.match(e2v2Pick, /SEARCH m EXISTS USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/)
+    // Card #817: v2 run picker MUST use index seek (0 SCAN, 0 TEMP B-TREE) on runs_v2 and rows_v2.
+    const e2v2Pick = planText(sql, LATEST_METRIC_V2_RUN_SQL, [
+      STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION,
+      STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION,
+    ])
+    assert.match(e2v2Pick, /SEARCH s USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2 \(outcome_as_of_date=\? AND definition_version=\? AND source_mode=\?\)/, label)
+    assert.match(e2v2Pick, /SEARCH r USING COVERING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2/, label)
+    assert.match(e2v2Pick, /SEARCH m EXISTS USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)|SEARCH m USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/, label)
+    assert.doesNotMatch(e2v2Pick, /\bSCAN\b/, `${label} fast-path v2 run picker must not SCAN:\n${e2v2Pick}`)
+    assert.doesNotMatch(e2v2Pick, /TEMP B-TREE/, `${label} fast-path v2 run picker must not use TEMP B-TREE:\n${e2v2Pick}`)
 
-  const e2v2Rows = planText(LATEST_METRIC_V2_ROWS_SQL, ['run-1', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
-  assert.match(e2v2Rows, /SEARCH m USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/)
-  assert.doesNotMatch(e2v2Rows, /\bSCAN\b/)
+    const e2v2MaxDate = planText(sql, LATEST_METRIC_V2_MAX_DATE_SQL, [])
+    assert.match(e2v2MaxDate, /SEARCH s USING COVERING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2/, label)
+    assert.doesNotMatch(e2v2MaxDate, /\bSCAN\b/, `${label} max-date seek must not SCAN:\n${e2v2MaxDate}`)
+    assert.doesNotMatch(e2v2MaxDate, /TEMP B-TREE/, `${label} max-date seek must not use TEMP B-TREE:\n${e2v2MaxDate}`)
 
-  const e2v1Range = planText(LATEST_METRIC_V1_RUNS_SINCE_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
-  assert.match(e2v1Range, /SEARCH s USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v1_2/)
-  assert.doesNotMatch(e2v1Range, /\bSCAN\b/)
+    const e2v2PrevDate = planText(sql, LATEST_METRIC_V2_PREV_DATE_SQL, ['2026-12-11'])
+    assert.match(e2v2PrevDate, /SEARCH s USING COVERING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2 \(outcome_as_of_date<\?\)/, label)
+    assert.doesNotMatch(e2v2PrevDate, /\bSCAN\b/, `${label} prev-date seek must not SCAN:\n${e2v2PrevDate}`)
+    assert.doesNotMatch(e2v2PrevDate, /TEMP B-TREE/, `${label} prev-date seek must not use TEMP B-TREE:\n${e2v2PrevDate}`)
 
-  // F3(a) C2 accepted fallback plans: only executed when v2 has 0 winners (v1 frozen since 2026-08-19, n=4,030).
-  const e2v1RunsAll = planText(LATEST_METRIC_V1_RUNS_ALL_SQL, [STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
-  assert.match(e2v1RunsAll, /SCAN s USING INDEX idx_strategy_evidence_metric_snapshot_runs_date/)
+    const e2v2ForDate = planText(sql, LATEST_METRIC_V2_RUNS_FOR_DATE_SQL, [
+      '2026-12-11',
+      STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION,
+      STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION,
+    ])
+    assert.match(e2v2ForDate, /SEARCH s USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2 \(outcome_as_of_date=\? AND definition_version=\? AND source_mode=\?\)/, label)
+    assert.match(e2v2ForDate, /SEARCH m EXISTS USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)|SEARCH m USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/, label)
+    assert.doesNotMatch(e2v2ForDate, /\bSCAN\b/, `${label} date-bound v2 run picker must not SCAN:\n${e2v2ForDate}`)
+    assert.doesNotMatch(e2v2ForDate, /TEMP B-TREE/, `${label} date-bound v2 run picker must not use TEMP B-TREE:\n${e2v2ForDate}`)
 
-  const e2v1Rows = planText(LATEST_METRIC_V1_ROWS_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
-  assert.match(e2v1Rows, /SCAN strategy_evidence_metrics_v1 USING INDEX idx_strategy_evidence_metrics_v1_strategy/)
+    const e2v2Rows = planText(sql, LATEST_METRIC_V2_ROWS_SQL, ['run-1', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+    assert.match(e2v2Rows, /SEARCH m USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/, label)
+    assert.doesNotMatch(e2v2Rows, /\bSCAN\b/, label)
+
+    const e2v1Range = planText(sql, LATEST_METRIC_V1_RUNS_SINCE_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+    assert.match(e2v1Range, /SEARCH s USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v1_2/, label)
+    assert.doesNotMatch(e2v1Range, /\bSCAN\b/, label)
+
+    // F3(a) C2 accepted fallback plans: only executed when v2 has 0 winners (v1 frozen since 2026-08-19, n=4,030).
+    const e2v1RunsAll = planText(sql, LATEST_METRIC_V1_RUNS_ALL_SQL, [STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+    assert.match(e2v1RunsAll, /SCAN s USING INDEX idx_strategy_evidence_metric_snapshot_runs_date/, label)
+
+    const e2v1Rows = planText(sql, LATEST_METRIC_V1_ROWS_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+    assert.match(e2v1Rows, /SCAN strategy_evidence_metrics_v1 USING INDEX idx_strategy_evidence_metrics_v1_strategy/, label)
+  }
+})
+
+test('3.3b Card #817 E2 run-picker: empty table, fast-path 1-query seek, mixed timestamps, fallback step-back, and prod-scale <=1% scan cost vs legacy', async () => {
+  const sql = new DatabaseSync(':memory:')
+  sql.exec(LEARNING_SCHEMA)
+  const learning = wrapSqliteD1(sql)
+  const def = STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION
+
+  // 1) Empty tables -> [] matching legacy
+  const emptyActual = await readLatestAuthorityBridgeMetricRows(learning.db, def)
+  const emptyExpected = await legacyMetricQuery(learning.db, def)
+  assert.equal(emptyActual.degraded, false)
+  assert.deepEqual(emptyActual.rows, emptyExpected)
+  assert.equal(emptyActual.rows.length, 0)
+
+  // 2) Prod-scale fixture: 60 old v3 runs x 260 rows (15,600 rows) + 30 v4 runs x 4 rows,
+  //    plus same-day revisions with mixed ISO-Z / SQLite datetime formats and tie-breaking by snapshot_run_id.
+  const insRun = sql.prepare(`
+    INSERT INTO strategy_evidence_metric_snapshot_runs_v2 (
+      snapshot_run_id, outcome_as_of_date, definition_version, source_mode, publication_scope,
+      materialization_source, status, profile_count, observation_count, metric_row_count,
+      ready_row_count, payload_checksum, created_at
+    ) VALUES (?, ?, ?, ?, ?, 'fixture', 'ready', 1, 30, ?, ?, ?, ?)
+  `)
+  const insRow = sql.prepare(`
+    INSERT INTO strategy_evidence_metric_snapshot_rows_v2 (snapshot_run_id, row_index, row_json)
+    VALUES (?, ?, ?)
+  `)
+  sql.exec('BEGIN')
+  for (let i = 0; i < 60; i++) {
+    const month = 7 + Math.floor(i / 28)
+    const day = (i % 28) + 1
+    const date = `2026-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+    const runId = `v3:${date}:daily`
+    insRun.run(runId, date, 'strategy-evidence-metrics-v3', 'authority_bridge', 'daily', 260, 260, 'a'.repeat(64), `${date} 15:00:00`)
+    for (let r = 0; r < 260; r++) {
+      insRow.run(runId, r, JSON.stringify(makeMetricRow({
+        strategyId: `s_${String(r).padStart(3, '0')}`,
+        metricName: 'avg_alpha',
+        value: 0.01,
+        date,
+        definition: 'strategy-evidence-metrics-v3',
+      })))
+    }
+  }
+  for (let i = 0; i < 30; i++) {
+    const month = 11 + Math.floor(i / 28)
+    const day = (i % 28) + 1
+    const date = `2026-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+    const runId = `v4:${date}:rev1`
+    insRun.run(runId, date, def, 'authority_bridge', 'daily:rev1', 2, 2, 'b'.repeat(64), `${date} 15:00:00`)
+    insRow.run(runId, 0, JSON.stringify(makeMetricRow({ strategyId: 's_b', metricName: 'hit_rate', value: 0.1 + i * 0.001, date, definition: def })))
+    insRow.run(runId, 1, JSON.stringify(makeMetricRow({ strategyId: 's_a', metricName: 'avg_alpha', value: 0.2 + i * 0.001, date, definition: def })))
+  }
+  // Same latest date (2026-12-02): add ISO-Z timestamp revision (16:00:00Z > 15:00:00) AND identical-timestamp higher snapshot_run_id tie-breaker
+  insRun.run('v4:2026-12-02:rev2a', '2026-12-02', def, 'authority_bridge', 'daily:rev2a', 2, 2, 'c'.repeat(64), '2026-12-02T16:00:00Z')
+  insRow.run('v4:2026-12-02:rev2a', 0, JSON.stringify(makeMetricRow({ strategyId: 's_b', metricName: 'hit_rate', value: 0.71, date: '2026-12-02', definition: def })))
+  insRow.run('v4:2026-12-02:rev2a', 1, JSON.stringify(makeMetricRow({ strategyId: 's_a', metricName: 'avg_alpha', value: 0.72, date: '2026-12-02', definition: def })))
+  insRun.run('v4:2026-12-02:rev2z', '2026-12-02', def, 'authority_bridge', 'daily:rev2z', 2, 2, 'd'.repeat(64), '2026-12-02 16:00:00')
+  insRow.run('v4:2026-12-02:rev2z', 0, JSON.stringify(makeMetricRow({ strategyId: 's_b', metricName: 'hit_rate', value: 0.81, date: '2026-12-02', definition: def })))
+  insRow.run('v4:2026-12-02:rev2z', 1, JSON.stringify(makeMetricRow({ strategyId: 's_a', metricName: 'avg_alpha', value: 0.82, date: '2026-12-02', definition: def })))
+  sql.exec('COMMIT')
+
+  // Verify EXPLAIN stays 0 SCAN + 0 TEMP B-TREE even after ANALYZE (populated sqlite_stat1)
+  sql.exec('ANALYZE')
+  for (const [q, params] of [
+    [LATEST_METRIC_V2_RUN_SQL, [def, def]],
+    [LATEST_METRIC_V2_MAX_DATE_SQL, []],
+    [LATEST_METRIC_V2_PREV_DATE_SQL, ['2026-12-02']],
+    [LATEST_METRIC_V2_RUNS_FOR_DATE_SQL, ['2026-12-02', def, def]],
+  ] as const) {
+    const plan = (sql.prepare(`EXPLAIN QUERY PLAN ${q}`).all(...params) as Array<{ detail: string }>)
+      .map((r) => r.detail)
+      .join('\n')
+    assert.doesNotMatch(plan, /\bSCAN\b/, `post-ANALYZE plan must not SCAN:\n${plan}`)
+    assert.doesNotMatch(plan, /TEMP B-TREE/, `post-ANALYZE plan must not use TEMP B-TREE:\n${plan}`)
+  }
+
+  // Fast path: 1 single runs_v2 query, exact match with legacyMetricQuery, tie-breaker picks rev2z
+  learning.clearPrepared()
+  const fastActual = await readLatestAuthorityBridgeMetricRows(learning.db, def)
+  const runsV2QueriesFast = learning.prepared.filter((q) => q.includes('strategy_evidence_metric_snapshot_runs_v2'))
+  assert.equal(runsV2QueriesFast.length, 1, 'steady-state fast path must execute exactly 1 runs_v2 query')
+  const fastExpected = await legacyMetricQuery(learning.db, def)
+  assert.equal(fastActual.degraded, false)
+  assert.deepEqual(fastActual.rows, fastExpected)
+  assert.equal(fastActual.rows[0].metric_value, 0.82)
+  assert.equal(fastActual.rows[1].metric_value, 0.81)
+
+  // Fallback step-back path: insert newer dates that are ineligible (empty v4, other-def, learning_target)
+  insRun.run('v4:2026-12-03:empty', '2026-12-03', def, 'authority_bridge', 'daily:empty', 0, 0, 'e'.repeat(64), '2026-12-03 15:00:00')
+  insRun.run('v3:2026-12-04:other', '2026-12-04', 'strategy-evidence-metrics-v3', 'authority_bridge', 'daily:other', 1, 1, 'f'.repeat(64), '2026-12-04 15:00:00')
+  insRow.run('v3:2026-12-04:other', 0, JSON.stringify(makeMetricRow({ strategyId: 's_x', metricName: 'hit_rate', value: 0.99, date: '2026-12-04', definition: 'strategy-evidence-metrics-v3' })))
+  insRun.run('v4:2026-12-05:target', '2026-12-05', def, 'learning_target', 'daily:target', 1, 1, '1'.repeat(64), '2026-12-05 15:00:00')
+  insRow.run('v4:2026-12-05:target', 0, JSON.stringify(makeMetricRow({ strategyId: 's_t', metricName: 'hit_rate', value: 0.99, date: '2026-12-05', definition: def })))
+
+  const stepBackActual = await readLatestAuthorityBridgeMetricRows(learning.db, def)
+  const stepBackExpected = await legacyMetricQuery(learning.db, def)
+  assert.equal(stepBackActual.degraded, false)
+  assert.deepEqual(stepBackActual.rows, stepBackExpected)
+  assert.equal(stepBackActual.rows[0].outcome_as_of_date, '2026-12-02')
+  assert.equal(stepBackActual.rows[0].metric_value, 0.82)
+
+  // Exhausted v2 fallback (querying a definition_version absent from all v2 runs) -> cleanly returns [] matching legacy
+  const absentDef = 'strategy-evidence-metrics-v99-nonexistent'
+  const absentActual = await readLatestAuthorityBridgeMetricRows(learning.db, absentDef)
+  const absentExpected = await legacyMetricQuery(learning.db, absentDef)
+  assert.equal(absentActual.degraded, false)
+  assert.deepEqual(absentActual.rows, absentExpected)
+  assert.equal(absentActual.rows.length, 0)
 })
 
 test('3.4 stale helper unit: fresh=1 never returns stale; logs stale_fallback warn; enforces 24h TTL & cross-day key; waitUntil non-blocking', async () => {

@@ -274,12 +274,14 @@ def ts_closure(read, entry: str) -> set[str]:
 
 def native_identity_inputs(blobs: GitBlobs, rev: str, bundle: bool) -> set[str]:
     """Repo paths native_execution_identity() hashes at rev (the inputs of the identity delta in
-    new_grant): private host, rescore router, pipeline members and, with bundle, the native
-    Paper bundle's source graph."""
+    new_grant): private host, optional legacy rescore router, pipeline members and, with bundle,
+    the native Paper bundle's source graph."""
     host = blobs.read(rev, NATIVE_HOST)
     if host is None:
         raise RuntimeError('native_host_missing:' + rev)
-    inputs = {NATIVE_HOST, NATIVE_RESCORE}
+    inputs = {NATIVE_HOST}
+    if b'routers/intraday.py' in host:
+        inputs.add(NATIVE_RESCORE)
     inputs |= {'ml-controller/services/' + name for name in native_pipeline_members(host.decode('utf-8'))}
     if bundle:
         inputs |= ts_closure(lambda path: blobs.read(rev, path), NATIVE_ENTRY)
@@ -470,12 +472,16 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
     old_parts = deepcopy(parts)
     old_parts['bundle'] = sha(prior_bundle)
     # The live owner is rebuilt from the live tree's own pipeline list, so members this release
-    # adds are absent and members it removes (an approved deletion, e.g. #724) keep their live bytes.
+    # adds are absent and members it removes (an approved deletion, e.g. #724 / #821) keep their live bytes.
+    live_sandbox = git(source, 'show', f'{expected_live}:ml-controller/services/native_paper_sandbox.py', raw=True)
     old_parts['pipeline'] = {
         name: sha(git(source, 'show', f'{expected_live}:ml-controller/services/{name}', raw=True))
-        for name in live_native_pipeline_names(git(source, 'show', f'{expected_live}:ml-controller/services/native_paper_sandbox.py', raw=True))}
-    old_parts['private_host'] = sha(git(source, 'show', f'{expected_live}:ml-controller/services/native_paper_sandbox.py', raw=True))
-    old_parts['rescore'] = sha(git(source, 'show', f'{expected_live}:ml-controller/routers/intraday.py', raw=True))
+        for name in live_native_pipeline_names(live_sandbox)}
+    old_parts['private_host'] = sha(live_sandbox)
+    if b'routers/intraday.py' in live_sandbox:
+        old_parts['rescore'] = sha(git(source, 'show', f'{expected_live}:ml-controller/routers/intraday.py', raw=True))
+    else:
+        old_parts.pop('rescore', None)
     live_behavior = json.loads(git(source, 'show', f'{expected_live}:{MANIFEST_PATHS[0]}', raw=True))
     if 'native-paper-v1:' + digest(old_parts) != live_behavior['execution_owner_version']:
         raise RuntimeError('existing_linux_bundle_does_not_prove_live_native_owner')

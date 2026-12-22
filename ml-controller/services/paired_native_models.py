@@ -161,44 +161,14 @@ def validate_prediction_carry(previous, current):
         raise ValueError('paired_native_carry_atomic_definition_changed')
 
 
-class ModelScopedReader:
-    """Keep artifact lineage in the durable read key, even for equal outputs."""
-    def __init__(self, capability, model_identity, input_identity=None):
-        self.capability = capability
-        self.model_identity = deepcopy(model_identity)
-        self.input_identity = deepcopy(input_identity)
-
-    @property
-    def source_identity(self):
-        return {**self.capability.source_identity, 'model_identity': self.model_identity,
-                **({'input_identity': self.input_identity} if self.input_identity is not None else {})}
-
-    def read_native(self, request, frame):
-        from routers.intraday import RescoreRequest
-        import math
-        if request.get('url') != self.capability.controller_url + '/intraday/rescore':
-            raise ValueError('paired_native_model_read_not_rescore')
-        parsed = RescoreRequest.model_validate_json(request['body'])
-        for position in parsed.positions:
-            prediction = self.capability.predictions.get(position.symbol)
-            if not isinstance(prediction, dict):
-                raise ValueError('paired_native_arm_prediction_missing')
-            confidence = prediction.get('direction_accuracy')
-            signal = prediction.get('signal_raw') or prediction.get('trade_signal')
-            if (type(confidence) not in (int, float) or not math.isfinite(confidence)
-                    or not 0 <= confidence <= 1 or not isinstance(signal, str) or not signal.strip()):
-                raise ValueError('paired_native_arm_prediction_invalid')
-        return self.capability.read_native(request, frame)
-
-
 class PairedModelCapture:
     """Host-only dispatch: Node cannot choose its arm or another model.
 
-    Only pure frozen ML rescore goes to per-arm readers. Quotes, SQL, corporate
-    actions and other source reads go to the same immutable common capture.
+    Quotes, SQL, corporate actions and other source reads go to the same
+    immutable common capture. Per-arm /intraday/rescore was retired (board#821).
     """
-    def __init__(self, common, models: dict, rescore_url: str):
-        self.common, self.models, self.rescore_url = common, models, rescore_url
+    def __init__(self, common):
+        self.common = common
 
     def for_arm(self, arm):
         if arm not in ARMS:
@@ -206,9 +176,6 @@ class PairedModelCapture:
         return _ArmModelCapture(self, arm)
 
     def read(self, operation, request, frame):
-        # Unscoped use may share market data, never choose baseline for ML.
-        if operation == 'frozen_fetch' and request.get('url') == self.rescore_url:
-            raise ValueError('paired_native_rescore_arm_required')
         return self.common.read(operation, request, frame)
 
 
@@ -217,17 +184,15 @@ class _ArmModelCapture:
         self.owner, self.arm = owner, arm
 
     def read(self, operation, request, frame):
-        if operation == 'frozen_fetch' and request.get('url') == self.owner.rescore_url:
-            return self.owner.models[self.arm].read(operation, request, frame)
         return self.owner.common.read(operation, request, frame)
 
 
 def validate_model_frame(packet: dict, arm: str, frame: dict) -> None:
-    """Reconcile recorded pure inference with the sealed arm before publication.
+    """Reconcile sealed arm identity for dual-input frames before publication.
 
-    A self-consistent transcript/state checksum alone cannot prove that the
-    challenger used its own model. Recompute only the deterministic rescore;
-    never acquire new prices, fit a model, or call a live endpoint during replay.
+    New frames never call retired /intraday/rescore. Archived legacy receipts
+    containing /intraday/rescore transcript records still have their sealed
+    arm/model/config identity verified without invoking the retired scorer.
     """
     if packet.get('owner') not in DUAL_INPUT_OWNERS:
         return
@@ -240,15 +205,8 @@ def validate_model_frame(packet: dict, arm: str, frame: dict) -> None:
                if (record.get('request') or {}).get('url') == controller + '/intraday/rescore']
     if not records:
         return
-    from services.native_paper_read_capabilities import NativeReadCapabilities
-    def forbidden(*args, **kwargs):
-        raise RuntimeError('paired_native_model_replay_external_read_forbidden')
     from services.paired_nav_strategy_bundle import arm_configuration
-    trading_config=arm_configuration(packet['configuration'],arm,signal_date=packet['session_date'])
-    capability = NativeReadCapabilities(broker_url='', broker_token='', controller_url=controller,
-        trading_config=trading_config, predictions=model['predictions'],
-        session_date=packet['session_date'], transport=forbidden, kv_read=forbidden)
-    reader = ModelScopedReader(capability, model['model_identity'], model.get('input_identity'))
+    trading_config = arm_configuration(packet['configuration'], arm, signal_date=packet['session_date'])
     for record in records:
         request = record.get('request') or {}
         identity = record.get('identity') or {}
@@ -262,5 +220,3 @@ def validate_model_frame(packet: dict, arm: str, frame: dict) -> None:
                 or context.get('trading_config_checksum') != digest(trading_config)
                 or context.get('session_date') != packet['session_date']):
             raise ValueError('paired_native_model_transcript_identity_mismatch')
-        if record.get('response') != reader.read_native(request, frame):
-            raise ValueError('paired_native_model_transcript_result_mismatch')

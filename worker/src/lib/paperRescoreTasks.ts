@@ -1,21 +1,150 @@
 import type { Bindings } from '../types'
 import { batchGetIntradayOHLC } from './paperIntradayData'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { paperAccountId, paperExecutionNow, paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
-export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr: string) {
-  const { getTradingConfig } = await import('./tradingConfig')
-  const cfg = await getTradingConfig(env.KV)
-  if (!cfg.intraday.rescoreEnabled) return 'SKIP: rescoreEnabled=false'
+import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
+import { readSwingState } from './paperSwingLifecycle'
+import { closureMemo, swingExitView } from './paperSwingExitView'
+import { applySwingDecay, swingDecayEvidence, swingDecayExitOpenMs } from './paperSwingPolicy'
+import { activatedPlan } from './paperSwingRuntime'
 
-  const controllerUrl = env.ML_CONTROLLER_URL
-  if (!controllerUrl) return 'SKIP: no ML_CONTROLLER_URL'
+export type IntradayExitAlertStatus = 'EXIT_PENDING' | 'EHAT_NEGATIVE' | 'HOLD' | 'NO_DATA'
+
+export interface IntradayExitAlertItem {
+  symbol: string
+  status: IntradayExitAlertStatus
+  current_price: number | null
+  stop_price: number | null
+  /** Fractional drop from current_price to stop_price: (current - stop) / current. */
+  stop_distance_pct: number | null
+  sessions_held: number | null
+  max_hold_sessions: number | null
+  ehat: number | null
+  signal_date: string | null
+  pending_exit: { reason: string; not_before_ms: number } | null
+  exit_reason: string | null
+  earliest_exit_ms: number | null
+  no_data_reason: string | null
+  same_day: boolean
+  execution_policy: 'observe_only'
+}
+
+export interface IntradayExitAlertSummary {
+  total: number
+  EXIT_PENDING: number
+  EHAT_NEGATIVE: number
+  HOLD: number
+  NO_DATA: number
+}
+
+export interface IntradayExitAlertEvaluation {
+  skipped?: 'rescore_disabled' | 'market_closed' | 'no_open_positions'
+  items: IntradayExitAlertItem[]
+  summary: IntradayExitAlertSummary
+}
+
+interface AlertStateRecord {
+  status: IntradayExitAlertStatus
+  exit_reason: string | null
+  updated_at: string
+  execution_policy: 'observe_only'
+}
+
+const SLOT_LABELS: Record<string, string> = {
+  '0 2 * * 1-5': '10:00',
+  '0 3 * * 1-5': '11:00',
+  '0 4 * * 1-5': '12:00',
+  '30 4 * * 1-5': '12:30',
+}
+
+function addCalendarDays(date: string, deltaDays: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + deltaDays * 86_400_000).toISOString().slice(0, 10)
+}
+
+async function previousTradingSession(today: string, closed: (date: string) => Promise<boolean>): Promise<string | null> {
+  for (let offset = 1; offset <= 20; offset += 1) {
+    const candidate = addCalendarDays(today, -offset)
+    if (!(await closed(candidate))) return candidate
+  }
+  return null
+}
+
+function formatTwTime(ms: number | null): string {
+  if (ms == null || !Number.isFinite(ms)) return '無資料'
+  const tw = new Date(ms + 8 * 3600_000)
+  return `${tw.toISOString().slice(0, 10)} ${tw.toISOString().slice(11, 16)} TW`
+}
+
+function formatStopDistance(pct: number | null): string {
+  if (pct == null || !Number.isFinite(pct)) return '無資料'
+  return `${(pct * 100).toFixed(2)}%`
+}
+
+function formatHoldDays(held: number | null, max: number | null): string {
+  if (held == null || max == null) return '無資料'
+  return `${held}/${max} 天`
+}
+
+function formatEhat(ehat: number | null): string {
+  if (ehat == null || !Number.isFinite(ehat)) return '無資料'
+  return `${(ehat * 100).toFixed(2)}%`
+}
+
+function baseItem(symbol: string): IntradayExitAlertItem {
+  return {
+    symbol,
+    status: 'NO_DATA',
+    current_price: null,
+    stop_price: null,
+    stop_distance_pct: null,
+    sessions_held: null,
+    max_hold_sessions: null,
+    ehat: null,
+    signal_date: null,
+    pending_exit: null,
+    exit_reason: null,
+    earliest_exit_ms: null,
+    no_data_reason: null,
+    same_day: false,
+    execution_policy: 'observe_only',
+  }
+}
+
+function summarizeItems(items: IntradayExitAlertItem[]): IntradayExitAlertSummary {
+  const summary: IntradayExitAlertSummary = {
+    total: items.length,
+    EXIT_PENDING: 0,
+    EHAT_NEGATIVE: 0,
+    HOLD: 0,
+    NO_DATA: 0,
+  }
+  for (const item of items) summary[item.status] += 1
+  return summary
+}
+
+/** Pure read-only evaluation of held positions against actual swing exit rules (observe-only). */
+export async function evaluateIntradayExitAlerts(
+  env: Bindings,
+  twTodayStr: string,
+  cfg?: Awaited<ReturnType<typeof import('./tradingConfig')['getTradingConfig']>>,
+): Promise<IntradayExitAlertEvaluation> {
+  const resolvedCfg = cfg ?? await (await import('./tradingConfig')).getTradingConfig(env.KV)
+  if (!resolvedCfg.intraday.rescoreEnabled) {
+    return { skipped: 'rescore_disabled', items: [], summary: summarizeItems([]) }
+  }
+
+  const closed = closureMemo(env.KV)
+  if (await closed(twTodayStr)) {
+    return { skipped: 'market_closed', items: [], summary: summarizeItems([]) }
+  }
 
   const { results: positions } = await paperDomainDatabase(env).prepare(`
     SELECT symbol, name, shares, avg_cost, entry_price, entry_date,
-           initial_stop, trailing_stop, tp1_price, tp1_hit
+           initial_stop, trailing_stop, tp1_price, tp1_hit, trade_lifecycle_json
     FROM paper_positions WHERE account_id=? AND shares>0
   `).bind(paperAccountId()).all<any>()
-  if (!positions || positions.length === 0) return 'No open positions'
+  if (!positions || positions.length === 0) {
+    return { skipped: 'no_open_positions', items: [], summary: summarizeItems([]) }
+  }
 
   const symbols = positions.map((p: any) => p.symbol)
   const quoteMap = await batchGetIntradayOHLC(symbols, {
@@ -23,86 +152,229 @@ export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr
     PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
     requireBrokerQuote: true,
   })
-  if (quoteMap.size === 0) return 'No intraday prices available'
 
-  const prevDay = new Date(paperExecutionNow() + 8 * 3600_000 - 86400_000).toISOString().slice(0, 10)
-  const warnHistoryMap: Record<string, any> = {}
+  const nowMs = paperExecutionNow()
+  const signalDate = await previousTradingSession(twTodayStr, closed)
+  const planCache = new Map<string, ReturnType<typeof activatedPlan>>()
+  const loadActivatedPlan = (date: string) => {
+    if (!planCache.has(date)) planCache.set(date, activatedPlan(env, date))
+    return planCache.get(date)!
+  }
+
+  const items: IntradayExitAlertItem[] = []
   for (const position of positions) {
-    const todayWarn = await env.KV.get(`intraday:warn:${position.symbol}:${twTodayStr}`, 'json')
-    const prevWarn = await env.KV.get(`intraday:warn:${position.symbol}:${prevDay}`, 'json')
-    if (todayWarn || prevWarn) {
-      warnHistoryMap[position.symbol] = {
-        today: todayWarn,
-        prev_day: prevWarn,
-        consecutive_warns: ((todayWarn as any)?.count ?? 0) + ((prevWarn as any)?.count ?? 0),
+    const item = baseItem(position.symbol)
+    const rawLast = quoteMap.get(position.symbol)?.last
+    const currentPrice = typeof rawLast === 'number' && Number.isFinite(rawLast) && rawLast > 0 ? rawLast : null
+    item.current_price = currentPrice
+
+    let state: ReturnType<typeof readSwingState>
+    try {
+      state = readSwingState(position.trade_lifecycle_json)
+    } catch (error) {
+      item.no_data_reason = String(error instanceof Error ? error.message : error)
+      items.push(item)
+      continue
+    }
+    if (!state) {
+      item.no_data_reason = 'swing_state_missing'
+      items.push(item)
+      continue
+    }
+
+    const view = await swingExitView(state, resolvedCfg, twTodayStr, closed)
+    if ('error' in view) {
+      item.no_data_reason = view.error
+      items.push(item)
+      continue
+    }
+
+    item.stop_price = view.stop_price
+    item.stop_distance_pct = currentPrice != null ? (currentPrice - view.stop_price) / currentPrice : null
+    item.sessions_held = view.sessions_held
+    item.max_hold_sessions = view.max_hold_sessions
+    item.same_day = state.entryDate === twTodayStr
+
+    // 1. Existing durable pending_exit always surfaces as EXIT_PENDING.
+    if (view.pending_exit) {
+      item.status = 'EXIT_PENDING'
+      item.pending_exit = view.pending_exit
+      item.exit_reason = view.pending_exit.reason
+      item.earliest_exit_ms = view.pending_exit.not_before_ms
+      items.push(item)
+      continue
+    }
+
+    // 2. Missing live quote cannot evaluate stop distance or hard-stop breach.
+    if (currentPrice == null) {
+      item.status = 'NO_DATA'
+      item.no_data_reason = 'quote_missing'
+      items.push(item)
+      continue
+    }
+
+    // 3. Hard stop breached right now (same rule as assessSwingExit: price <= entryPrice * hardStopMultiplier).
+    if (currentPrice <= view.stop_price) {
+      item.status = 'EXIT_PENDING'
+      item.exit_reason = 'swing_hard_stop_8'
+      item.earliest_exit_ms = nowMs
+      item.pending_exit = { reason: 'swing_hard_stop_8', not_before_ms: nowMs }
+      items.push(item)
+      continue
+    }
+
+    // 4. Holding-session count missing -> NO_DATA.
+    if (view.sessions_held == null) {
+      item.status = 'NO_DATA'
+      item.no_data_reason = 'sessions_held_missing'
+      items.push(item)
+      continue
+    }
+
+    // 5. Max hold sessions reached (same rule as assessSwingExit: age >= maxHoldSessions).
+    if (view.sessions_held >= view.max_hold_sessions) {
+      const expiryMs = view.sessions_held > view.max_hold_sessions
+        ? nowMs
+        : Date.parse(`${twTodayStr}T13:24:00+08:00`)
+      item.status = 'EXIT_PENDING'
+      item.exit_reason = 'swing_20_sessions'
+      item.earliest_exit_ms = expiryMs
+      item.pending_exit = { reason: 'swing_20_sessions', not_before_ms: expiryMs }
+      items.push(item)
+      continue
+    }
+
+    // 6. R33 decay exit check: reads latest activated plan via activatedPlan + swingDecayEvidence.
+    if (view.mode === 'r33_decay') {
+      if (!signalDate) {
+        item.status = 'NO_DATA'
+        item.no_data_reason = 'signal_date_missing'
+        items.push(item)
+        continue
+      }
+      // Same-day entry: paperSwingRuntime only runs decay check when signalDate >= state.entryDate.
+      if (signalDate < state.entryDate) {
+        item.status = 'HOLD'
+        items.push(item)
+        continue
+      }
+
+      const found = await loadActivatedPlan(signalDate)
+      if (!found) {
+        item.status = 'NO_DATA'
+        item.no_data_reason = 'ehat_plan_missing'
+        items.push(item)
+        continue
+      }
+      if ('ambiguous' in found) {
+        item.status = 'NO_DATA'
+        item.no_data_reason = 'ehat_plan_ambiguous'
+        items.push(item)
+        continue
+      }
+
+      const evidence = swingDecayEvidence(found.plan, position.symbol, signalDate)
+      if ('skip' in evidence) {
+        item.status = 'NO_DATA'
+        item.signal_date = signalDate
+        item.no_data_reason = evidence.skip
+        items.push(item)
+        continue
+      }
+
+      item.ehat = evidence.ehat
+      item.signal_date = signalDate
+      const decayed = applySwingDecay(state, evidence, {
+        signalDate,
+        openMs: swingDecayExitOpenMs(twTodayStr),
+      })
+      if (decayed.pendingExit?.reason === 'swing_ehat_decay') {
+        item.status = 'EHAT_NEGATIVE'
+        item.exit_reason = decayed.pendingExit.reason
+        item.earliest_exit_ms = decayed.pendingExit.notBeforeMs
+        items.push(item)
+        continue
       }
     }
+
+    item.status = 'HOLD'
+    items.push(item)
   }
 
-  const positionInputs = positions.map((position: any) => ({
-    symbol: position.symbol,
-    shares: position.shares,
-    entry_price: position.entry_price ?? position.avg_cost,
-    entry_date: position.entry_date ?? '2000-01-01',
-    current_price: quoteMap.get(position.symbol)?.last ?? position.entry_price ?? position.avg_cost,
-    ml_confidence: null,
-    warn_history: warnHistoryMap[position.symbol] ?? null,
-  }))
+  return { items, summary: summarizeItems(items) }
+}
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (env.ML_CONTROLLER_SECRET) headers['X-Controller-Token'] = env.ML_CONTROLLER_SECRET
+export function formatIntradayExitAlertSummary(summary: IntradayExitAlertSummary): string {
+  return `${summary.total} positions: ${summary.EXIT_PENDING} EXIT_PENDING, ${summary.EHAT_NEGATIVE} EHAT_NEGATIVE, ${summary.HOLD} HOLD, ${summary.NO_DATA} NO_DATA`
+}
 
-  const res = await paperExecutionFetch(`${controllerUrl}/intraday/rescore`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ positions: positionInputs, today: twTodayStr }),
-    signal: AbortSignal.timeout(60_000),
-  })
-  if (!res.ok) throw new Error(`ml-controller /intraday/rescore HTTP ${res.status}`)
+function formatDiscordAlertLine(item: IntradayExitAlertItem): string {
+  if (item.status === 'EXIT_PENDING') {
+    return `待出場 ${item.symbol}：原因 ${item.exit_reason ?? 'unknown'}｜最早出場 ${formatTwTime(item.earliest_exit_ms)}｜距停損 ${formatStopDistance(item.stop_distance_pct)}｜持有 ${formatHoldDays(item.sessions_held, item.max_hold_sessions)}`
+  }
+  return `Ê 轉負 ${item.symbol}：最新 Ê ${formatEhat(item.ehat)}｜距停損 ${formatStopDistance(item.stop_distance_pct)}｜持有 ${formatHoldDays(item.sessions_held, item.max_hold_sessions)}`
+}
 
-  const result = await res.json() as any
-  const exitSignals: any[] = []
-  const warnSignals: any[] = []
+export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr: string): Promise<string> {
+  const { getTradingConfig } = await import('./tradingConfig')
+  const cfg = await getTradingConfig(env.KV)
+  const evaluation = await evaluateIntradayExitAlerts(env, twTodayStr, cfg)
 
-  for (const row of result.results ?? []) {
-    if (row.action !== 'EXIT') continue
+  if (evaluation.skipped === 'rescore_disabled') return 'SKIP: rescoreEnabled=false'
+  if (evaluation.skipped === 'market_closed') return 'SKIP: market_closed'
+  if (evaluation.skipped === 'no_open_positions') return 'No open positions'
 
-    const cooldownKey = `intraday:rescore-cooldown:${row.symbol}:${twTodayStr}`
+  const cooldownTtl = Math.max(60, Math.round((cfg.intraday.rescoreCooldownMin ?? 60) * 60))
+  const nowIso = paperExecutionDate().toISOString()
+  const notifyItems: IntradayExitAlertItem[] = []
+
+  for (const item of evaluation.items) {
+    // NO_DATA: never emit warning, never increment counters, never mutate alert state.
+    if (item.status === 'NO_DATA') continue
+
+    const stateKey = `intraday:rescore:state:${item.symbol}:${twTodayStr}`
+    const cooldownKey = `intraday:rescore-cooldown:${item.symbol}:${twTodayStr}`
+    const prev = await env.KV.get(stateKey, 'json') as AlertStateRecord | null
+
+    if (item.status === 'HOLD') {
+      if (prev?.status !== 'HOLD') {
+        const record: AlertStateRecord = {
+          status: 'HOLD',
+          exit_reason: null,
+          updated_at: nowIso,
+          execution_policy: 'observe_only',
+        }
+        await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
+      }
+      continue
+    }
+
+    const statusChanged = prev?.status !== item.status
+      || (item.status === 'EXIT_PENDING' && (prev?.exit_reason ?? null) !== (item.exit_reason ?? null))
+    if (!statusChanged) continue
     if (await env.KV.get(cooldownKey)) continue
 
-    exitSignals.push(row)
-    await env.KV.put(cooldownKey, paperExecutionDate().toISOString(), { expirationTtl: cfg.intraday.rescoreCooldownMin * 60 })
+    notifyItems.push(item)
+    await env.KV.put(cooldownKey, nowIso, { expirationTtl: cooldownTtl })
+    const record: AlertStateRecord = {
+      status: item.status,
+      exit_reason: item.exit_reason,
+      updated_at: nowIso,
+      execution_policy: 'observe_only',
+    }
+    await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
   }
 
-  warnSignals.push(...(result.results ?? []).filter((row: any) => row.action === 'WARN'))
-  const cautionSignals = [...exitSignals, ...warnSignals]
-  for (const signal of cautionSignals) {
-    const warnKey = `intraday:warn:${signal.symbol}:${twTodayStr}`
-    const existing = await env.KV.get(warnKey, 'json') as { count: number; first_conf: number } | null
-    await env.KV.put(
-      warnKey,
-      JSON.stringify({
-        count: (existing?.count ?? 0) + 1,
-        first_conf: existing?.first_conf ?? signal.adjusted_confidence,
-        last_conf: signal.adjusted_confidence,
-        last_at: paperExecutionDate().toISOString(),
-        last_action: signal.action,
-        execution_policy: 'observe_only',
-      }),
-      { expirationTtl: 172800 },
-    )
-  }
-
-  if ((exitSignals.length > 0 || warnSignals.length > 0) && (env as any).DISCORD_WEBHOOK_URL) {
+  if (notifyItems.length > 0 && (env as any).DISCORD_WEBHOOK_URL) {
     const { sendDiscordNotification } = await import('./notify')
-    const slot = ({ '0 2 * * 1-5': '10:00', '0 3 * * 1-5': '11:00', '0 4 * * 1-5': '12:00', '30 4 * * 1-5': '12:30' } as Record<string, string>)[cron]
+    const slot = SLOT_LABELS[cron]
     const lines = [
-      `ML Re-score (${slot ?? cron})`,
-      ...exitSignals.map((signal: any) => `EXIT_SIGNAL only: ${signal.symbol} conf ${signal.original_confidence.toFixed(3)} -> ${signal.adjusted_confidence.toFixed(3)}; no auto-sell, exit owner remains TP/Stop policy`),
-      ...warnSignals.map((warn: any) => `WARN: ${warn.symbol} conf ${warn.original_confidence.toFixed(3)} -> ${warn.adjusted_confidence.toFixed(3)} (${warn.is_same_day ? 'same-day' : 'overnight'})`),
+      `出場規則檢查 (${slot ?? cron})`,
+      ...notifyItems.map(formatDiscordAlertLine),
+      `摘要（共 ${evaluation.summary.total} 檔）：待出場 ${evaluation.summary.EXIT_PENDING}、Ê 轉負 ${evaluation.summary.EHAT_NEGATIVE}、續抱 ${evaluation.summary.HOLD}、無資料 ${evaluation.summary.NO_DATA}`,
     ]
     await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, lines.join('\n'))
   }
 
-  return `${result.summary?.total ?? 0} positions: 0 auto EXIT, ${exitSignals.length} EXIT_SIGNAL, ${warnSignals.length} WARN, ${(result.summary?.hold ?? 0)} HOLD`
+  return formatIntradayExitAlertSummary(evaluation.summary)
 }

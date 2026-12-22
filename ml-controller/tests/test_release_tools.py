@@ -448,7 +448,7 @@ def git(repo, *args):
 NATIVE_HOST_SOURCE = '''
 def native_execution_identity():
     pipeline = ('m1.py', 'm2.py', 'm3.py', 'm4.py', 'm5.py', 'm6.py')
-    return pipeline
+    return {'pipeline': pipeline, 'rescore': 'routers/intraday.py'}
 '''
 
 

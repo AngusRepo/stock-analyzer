@@ -1,6 +1,6 @@
 """Model isolation tests use synthetic predictions, never investment results."""
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import sqlite3
 
@@ -44,10 +44,33 @@ def packet(owner='ensemble'):
     return result
 
 
-def request():
-    return {'url': 'https://controller.fixture/intraday/rescore', 'method': 'POST',
-        'body': json.dumps({'today': '2026-09-07', 'positions': [{'symbol': '2330', 'shares': 100,
-            'entry_date': '2026-09-01', 'entry_price': 100, 'current_price': 100}]})}
+def legacy_archived_rescore_record(p, arm, frame=FRAME):
+    from services.paired_native_rescore_carry import rescore_prediction_arms
+    from services.paired_nav_strategy_bundle import arm_configuration
+    model = rescore_prediction_arms(p)[arm]
+    trading_config = arm_configuration(p['configuration'], arm, signal_date=p['session_date'])
+    req = {'url': 'https://controller.fixture/intraday/rescore', 'method': 'POST',
+           'body': json.dumps({'today': p['session_date'], 'positions': [{'symbol': '2330', 'shares': 100,
+               'entry_date': '2026-09-01', 'entry_price': 100, 'current_price': 100}]})}
+    source_context = {
+        'model_identity': deepcopy(model['model_identity']),
+        'predictions_checksum': digest(model['predictions']),
+        'trading_config_checksum': digest(trading_config),
+        'session_date': p['session_date'],
+    }
+    if 'input_identity' in model:
+        source_context['input_identity'] = deepcopy(model['input_identity'])
+    return {
+        'request': req,
+        'response': {'status': 200, 'body': json.dumps({'results': []}), 'headers': {'content-type': 'application/json'}},
+        'identity': {
+            'operation': 'frozen_fetch',
+            'request': req,
+            'frame_id': frame['input_id'],
+            'observed_at': frame['observed_at'],
+            'source_context': source_context,
+        },
+    }
 
 
 def capture(p, objects, clock=lambda: NOW, transport=None, domain_queries=None):
@@ -58,31 +81,20 @@ def capture(p, objects, clock=lambda: NOW, transport=None, domain_queries=None):
         clock=clock, transport=transport or forbidden)
 
 
-def outcome(record):
-    return json.loads(record['response']['body'])['results'][0]
-
-
 @pytest.mark.parametrize('owner', ['ensemble', 'atomic_strategy'])
-def test_actual_rescore_uses_each_frozen_model_and_durable_retry_after_deadline(owner):
+def test_retired_rescore_route_is_forbidden_and_unknown_arm_rejected(owner):
     original = packet(owner)
     before = deepcopy(original)
-    objects = ImmutableNativeObjects(Bucket())
-    first = capture(original, objects)
-    a = first.for_arm('baseline').read('frozen_fetch', request(), FRAME)
-    b = first.for_arm('candidate').read('frozen_fetch', request(), FRAME)
-    assert outcome(a)['original_confidence'] == .9 and outcome(a)['action'] == 'HOLD'
-    assert outcome(b)['original_confidence'] == .3 and outcome(b)['action'] == 'EXIT'
-    assert a['identity'] != b['identity']
-    assert a['identity']['source_context']['model_identity']['artifact_checksum'] == 'b' * 64
-    assert b['identity']['source_context']['model_identity'] == original['model_prediction_arms']['candidate']['model_identity']
-    second = capture(original, objects, clock=lambda: NOW + timedelta(days=2))
-    assert second.for_arm('baseline').read('frozen_fetch', request(), FRAME) == a
-    assert second.for_arm('candidate').read('frozen_fetch', request(), FRAME) == b
-    assert original == before
-    with pytest.raises(ValueError, match='rescore_arm_required'):
-        first.read('frozen_fetch', request(), FRAME)
+    source = capture(original, ImmutableNativeObjects(Bucket()))
+    legacy_req = {'url': 'https://controller.fixture/intraday/rescore', 'method': 'POST', 'body': '{}'}
+    with pytest.raises(ValueError, match='native_source_http_route_forbidden'):
+        source.read('frozen_fetch', legacy_req, FRAME)
+    for arm in ('baseline', 'candidate'):
+        with pytest.raises(ValueError, match='native_source_http_route_forbidden'):
+            source.for_arm(arm).read('frozen_fetch', legacy_req, FRAME)
     with pytest.raises(ValueError, match='unknown_model_arm'):
-        first.for_arm('production')
+        source.for_arm('production')
+    assert original == before
 
 
 @pytest.mark.parametrize('owner', ['ensemble', 'atomic_strategy'])
@@ -100,17 +112,6 @@ def test_identical_market_request_is_shared_even_though_ml_models_differ(owner):
     assert a == b and len(calls) == 1
 
 
-def test_equal_predictions_still_bind_distinct_artifacts():
-    p = packet()
-    p['model_prediction_arms']['candidate']['predictions'] = deepcopy(p['model_predictions'])
-    p['model_prediction_arms_checksum'] = digest(p['model_prediction_arms'])
-    source = capture(p, ImmutableNativeObjects(Bucket()))
-    a = source.for_arm('baseline').read('frozen_fetch', request(), FRAME)
-    b = source.for_arm('candidate').read('frozen_fetch', request(), FRAME)
-    assert a['response'] == b['response']
-    assert a['identity'] != b['identity']
-
-
 @pytest.mark.parametrize('mutation,reason', [
     (lambda p: p.pop('model_prediction_arms'), 'arm_predictions_required'),
     (lambda p: p['model_prediction_arms'].pop('candidate'), 'model_arms_invalid'),
@@ -123,25 +124,6 @@ def test_missing_or_mislabeled_arm_cannot_fall_back_to_incumbent(mutation, reaso
     mutation(p)
     with pytest.raises(ValueError, match=reason):
         prediction_arms(p)
-
-
-@pytest.mark.parametrize('confidence', [None, True, -.1, 1.1, '0.3'])
-def test_model_comparison_does_not_fabricate_half_confidence_for_bad_evidence(confidence):
-    p = packet()
-    p['model_prediction_arms']['candidate']['predictions']['2330']['direction_accuracy'] = confidence
-    p['model_prediction_arms_checksum'] = digest(p['model_prediction_arms'])
-    source = capture(p, ImmutableNativeObjects(Bucket()))
-    with pytest.raises(ValueError, match='arm_prediction_invalid'):
-        source.for_arm('candidate').read('frozen_fetch', request(), FRAME)
-
-
-def test_zero_is_a_real_confidence_not_a_missing_half_confidence():
-    p = packet()
-    p['model_prediction_arms']['candidate']['predictions']['2330']['direction_accuracy'] = 0.
-    p['model_prediction_arms_checksum'] = digest(p['model_prediction_arms'])
-    result = capture(p, ImmutableNativeObjects(Bucket())).for_arm('candidate').read('frozen_fetch', request(), FRAME)
-    assert outcome(result)['original_confidence'] == 0
-    assert outcome(result)['action'] == 'EXIT'
 
 
 def test_parent_must_bind_the_complete_model_pair_before_execution():
@@ -162,17 +144,24 @@ def test_ev_only_legacy_pair_keeps_shared_ml_and_cannot_gain_a_second_model():
     p.pop('model_prediction_arms_checksum')
     arms = prediction_arms(p)
     assert arms['baseline'] == arms['candidate']
-    source = capture(p, ImmutableNativeObjects(Bucket()))
-    assert outcome(source.read('frozen_fetch', request(), FRAME))['original_confidence'] == .9
+    calls = []
+    class Response:
+        status_code, text, headers = 200, '{"close":100}', {}
+    def transport(*args, **kwargs):
+        calls.append(args)
+        return Response()
+    source = capture(p, ImmutableNativeObjects(Bucket()), transport=transport)
+    quote = {'url': 'https://broker.fixture/quote/2330', 'method': 'GET', 'body': ''}
+    assert source.read('frozen_fetch', quote, FRAME)['response']['status'] == 200
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('owner', ['ensemble', 'atomic_strategy'])
-def test_actual_worker_native_rescore_writes_only_the_correct_arms_private_warning_and_replays(native_runner, owner):
+def test_actual_worker_native_rescore_frame_is_observe_only_noop_and_replays_identically(native_runner, owner):
     from services.native_paper_sandbox import run_native_paper_frames
     from services.paired_native_runtime import KV_READ_POLICY
     p = packet(owner)
     p['configuration']['trading_config']['intraday']['rescoreEnabled'] = True
-    # The Worker requires the swing exit stop and age in KV in every mode (no Worker default).
     p['configuration']['trading_config']['exit'] = {'swingHardStopPct': -.08, 'swingMaxHoldSessions': 20}
     raw = base_state()
     with sqlite3.connect(':memory:') as db:
@@ -181,17 +170,10 @@ def test_actual_worker_native_rescore_writes_only_the_correct_arms_private_warni
         db.execute("INSERT INTO _native_private_kv VALUES('trading:config',?,NULL,NULL)",
             [json.dumps(p['configuration']['trading_config'])])
         raw = '\n'.join(db.iterdump())
-    market_calls = []
-    class Response:
-        status_code, headers = 200, {}
-        text = json.dumps({'data': {'2330': {'last': 100, 'close': 100, 'source_time': NOW.isoformat(),
-            'quote_age_ms': 0, 'source_age_ms': 0, 'total_volume': 100000}}})
-    def transport(method, url, **kwargs):
-        assert url.startswith('https://broker.fixture/')
-        market_calls.append(url)
-        return Response()
+    def forbidden_transport(method, url, **kwargs):
+        raise AssertionError(f'native rescore no-op must not perform external HTTP: {method} {url}')
     objects = ImmutableNativeObjects(Bucket())
-    source = capture(p, objects, transport=transport)
+    source = capture(p, objects, transport=forbidden_transport)
     frame = {**FRAME, 'cron': '0 2 * * 1-5'}
     input_frame = {**frame, 'capture_kv_reads': True, 'kv_read_policy': KV_READ_POLICY}
     outputs = {}
@@ -200,40 +182,31 @@ def test_actual_worker_native_rescore_writes_only_the_correct_arms_private_warni
             account_id=2, variables=p['variables'], frames=[frame], frame_inputs={frame['input_id']: input_frame},
             runner=native_runner, capture_source=source.for_arm(arm))
         validate_model_frame(p, arm, outputs[arm]['captured_inputs'][frame['input_id']])
-        # Restart using only the exact captured inputs, with no model/network reader.
         replay = run_native_paper_frames(state_sql=raw, state_checksum=checksum(raw),
             account_id=2, variables=p['variables'], frames=[frame],
             frame_inputs=outputs[arm]['captured_inputs'], runner=native_runner)
         assert replay['state_checksum'] == outputs[arm]['state_checksum']
-    with read_state(outputs['baseline']) as db:
-        assert db.execute("SELECT value FROM _native_private_kv WHERE key='intraday:warn:2330:2026-09-07'").fetchone() is None
-    with read_state(outputs['candidate']) as db:
-        row = db.execute("SELECT value FROM _native_private_kv WHERE key='intraday:warn:2330:2026-09-07'").fetchone()
-        warning = json.loads(row[0])
-        assert warning['last_action'] == 'EXIT'
-        assert warning['last_conf'] == .3 and warning['execution_policy'] == 'observe_only'
-    assert outputs['baseline']['state_checksum'] != outputs['candidate']['state_checksum']
-    assert set(market_calls) == {'https://broker.fixture/orderbooks', 'https://broker.fixture/snapshots'}
-    assert len(market_calls) == len(set(market_calls))  # Each distinct market read is shared once.
-    # This real consumer is observe-only. Do not mislabel a warning as a fill or NAV gain.
+        with read_state(outputs[arm]) as db:
+            assert db.execute("SELECT value FROM _native_private_kv WHERE key LIKE 'intraday:warn:%'").fetchall() == []
+    assert outputs['baseline']['state_checksum'] == outputs['candidate']['state_checksum']
     assert all(out['frames'][0]['result']['orders'] == [] for out in outputs.values())
 
 
 @pytest.mark.parametrize('owner', ['ensemble', 'atomic_strategy'])
-def test_swapped_or_relabelled_other_model_result_cannot_pass_replay_reconciliation(owner):
+def test_archived_rescore_transcript_identity_still_validates_and_rejects_swapped_arm(owner):
     p = packet(owner)
-    source = capture(p, ImmutableNativeObjects(Bucket()))
-    a = source.for_arm('baseline').read('frozen_fetch', request(), FRAME)
-    b = source.for_arm('candidate').read('frozen_fetch', request(), FRAME)
+    # New frames without /intraday/rescore responses pass cleanly.
+    validate_model_frame(p, 'baseline', {**FRAME, 'responses': []})
+    validate_model_frame(p, 'candidate', {**FRAME, 'responses': []})
+    # Archived legacy frames with /intraday/rescore transcript records still validate sealed arm identity.
+    a = legacy_archived_rescore_record(p, 'baseline')
+    b = legacy_archived_rescore_record(p, 'candidate')
     validate_model_frame(p, 'baseline', {**FRAME, 'responses': [a]})
     validate_model_frame(p, 'candidate', {**FRAME, 'responses': [b]})
     with pytest.raises(ValueError, match='transcript_identity_mismatch'):
         validate_model_frame(p, 'candidate', {**FRAME, 'responses': [a]})
-    # Even coherent relabelling cannot convert the incumbent's .9/HOLD into
-    # the candidate's .3/EXIT: replay recomputes from sealed candidate inputs.
-    forged = {**deepcopy(a), 'identity': deepcopy(b['identity'])}
-    with pytest.raises(ValueError, match='transcript_result_mismatch'):
-        validate_model_frame(p, 'candidate', {**FRAME, 'responses': [forged]})
+    with pytest.raises(ValueError, match='transcript_identity_mismatch'):
+        validate_model_frame(p, 'baseline', {**FRAME, 'responses': [b]})
 
 
 @pytest.mark.parametrize('owner', ['ensemble', 'atomic_strategy'])
@@ -269,8 +242,6 @@ def test_real_native_registration_freezes_both_model_identities(native_runner, o
             variables={}, kv_read_policy={'source': ['holiday:'], 'private': ['paper:']},
             runner=native_runner, now=REGISTER_AT)
         if owner == 'atomic_strategy':
-            # A legacy hand-built model packet is no longer a complete Atomic
-            # allocation source. The real canonical-parent path has its own test.
             with pytest.raises(ValueError, match='atomic_comparison_root_missing'):
                 register_allocation_pair(**args)
             return
@@ -308,17 +279,13 @@ def test_atomic_same_model_same_output_still_records_distinct_slate_and_empty_is
     candidate['predictions'] = deepcopy(p['model_predictions'])
     candidate['input_identity']['predictions_checksum'] = digest(candidate['predictions'])
     p['model_prediction_arms_checksum'] = digest(p['model_prediction_arms'])
-    source = capture(p, ImmutableNativeObjects(Bucket()))
-    a = source.for_arm('baseline').read('frozen_fetch', request(), FRAME)
-    b = source.for_arm('candidate').read('frozen_fetch', request(), FRAME)
-    assert a['response'] == b['response'] and a['identity'] != b['identity']
-    assert a['identity']['source_context']['model_identity'] == b['identity']['source_context']['model_identity']
+    arms = prediction_arms(p)
+    assert arms['baseline']['model_identity'] == arms['candidate']['model_identity']
+    assert arms['baseline']['input_identity'] != arms['candidate']['input_identity']
     candidate['predictions'] = {}
     candidate['input_identity']['predictions_checksum'] = digest({})
     p['model_prediction_arms_checksum'] = digest(p['model_prediction_arms'])
     assert prediction_arms(p)['candidate']['predictions'] == {}
-    with pytest.raises(ValueError, match='arm_prediction_missing'):
-        capture(p, ImmutableNativeObjects(Bucket())).for_arm('candidate').read('frozen_fetch', request(), FRAME)
 
 
 def test_atomic_daily_predictions_advance_without_replacing_model_or_strategy():
@@ -344,7 +311,7 @@ def test_atomic_daily_predictions_advance_without_replacing_model_or_strategy():
     with pytest.raises(ValueError, match='carry_model_owner_changed'): validate_prediction_carry(previous, packet())
 
 
-def test_held_outside_today_pool_reuses_latest_own_signal_in_actual_native_rescore():
+def test_held_outside_today_pool_reuses_latest_own_signal_for_archived_carry_compatibility():
     from services.paired_native_rescore_carry import build_rescore_carry, rescore_prediction_arms
     previous = packet()
     current = deepcopy(previous)
@@ -363,13 +330,9 @@ def test_held_outside_today_pool_reuses_latest_own_signal_in_actual_native_resco
     assert rescore_prediction_arms(current)['candidate']['predictions']['2330']['direction_accuracy'] == .3
     clock = datetime(2026,9,8,2,tzinfo=timezone.utc)
     frame = {**FRAME, 'input_id':'2026-09-08:rescore', 'observed_at':clock.isoformat()}
-    req = request()
-    body = json.loads(req['body']);body['today']='2026-09-08';req['body']=json.dumps(body)
-    source = capture(current,ImmutableNativeObjects(Bucket()),clock=lambda:clock)
-    for arm, expected in [('baseline',.9),('candidate',.3)]:
-        response = source.for_arm(arm).read('frozen_fetch',req,frame)
-        assert outcome(response)['original_confidence'] == expected
-        validate_model_frame(current,arm,{**frame,'responses':[response]})
+    for arm in ('baseline', 'candidate'):
+        record = legacy_archived_rescore_record(current, arm, frame=frame)
+        validate_model_frame(current, arm, {**frame, 'responses': [record]})
     third = deepcopy(original);third['session_date']='2026-09-09'
     third['model_rescore_context'] = build_rescore_carry(current=third,previous=current,
         held_symbols={'baseline':['2330'],'candidate':['2330']},signal_date='2026-09-08',

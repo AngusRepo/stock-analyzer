@@ -85,7 +85,7 @@ class Release:
         # The live owner's pipeline list is parsed from the live sandbox source (train-20261219-ng).
         sandbox_src = ('def native_execution_identity(runner=None):\n'
                        "    return digest({'pipeline': {name: h(name) for name in ("
-                       + ', '.join(repr(n) for n in PIPELINE) + ',)}})\n').encode()
+                       + ', '.join(repr(n) for n in PIPELINE) + ",)}, 'rescore': h('routers/intraday.py')})\n").encode()
         files = {'ml-controller/services/native_paper_sandbox.py': sandbox_src,
                  'ml-controller/routers/intraday.py': b'rescore = 1\n',
                  **{'ml-controller/services/' + name: b'x = 1\n' for name in PIPELINE}}
@@ -1039,6 +1039,23 @@ def test_new_grant_proves_the_live_owner_when_the_release_removes_a_pipeline_mem
     (release.repo / 'ml-controller/services/m3.py').unlink()
     git(release.repo, 'commit', '-qam', 'release removes m3')
     del release.parts['pipeline']['m3.py']
+    release.parts['private_host'] = sha(released)
+    release.owner = 'native-paper-v1:' + digest(release.parts)
+    release.at('S')
+    receipt = release.run()
+    assert receipt['prior_key'] == S_KEY and receipt['live_step'] == 0
+
+
+def test_new_grant_proves_the_live_owner_when_the_release_removes_rescore_router(tmp_path, monkeypatch):
+    """board#821: deleting routers/intraday.py drops 'rescore' from new parts while proving live owner with it."""
+    release = Release(tmp_path, monkeypatch).at('S')
+    sandbox = release.repo / 'ml-controller/services/native_paper_sandbox.py'
+    released = sandbox.read_bytes().replace(b", 'rescore': h('routers/intraday.py')", b'')
+    assert released != sandbox.read_bytes()
+    sandbox.write_bytes(released)
+    (release.repo / 'ml-controller/routers/intraday.py').unlink()
+    git(release.repo, 'commit', '-qam', 'release removes retired intraday rescore router')
+    del release.parts['rescore']
     release.parts['private_host'] = sha(released)
     release.owner = 'native-paper-v1:' + digest(release.parts)
     release.at('S')

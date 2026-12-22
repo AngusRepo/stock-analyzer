@@ -227,6 +227,11 @@ test('第二批錯誤／略過變體不會講成成功，認不得的格式回 u
   assert.equal(schedulerSummaryZh('intraday-check', '{"status":"brand_new","positions":1}'), undefined)
   assert.equal(schedulerSummaryZh('weekly-readiness', 'weekly_readiness_blocked {"truncated'), undefined)
   assert.equal(schedulerSummaryZh('rescore-10', 'some other text'), undefined)
+  assert.equal(
+    schedulerSummaryZh('rescore-10', '4 positions: 1 EXIT_PENDING, 1 EHAT_NEGATIVE, 1 HOLD, 1 NO_DATA'),
+    '出場規則檢查 4 檔持股：待出場 1、Ê 轉負 1、續抱 1、無資料 1',
+  )
+  assert.equal(schedulerSummaryZh('rescore-10', 'SKIP: market_closed'), '休市日，略過出場規則檢查')
   assert.equal(schedulerSummaryZh('us-leading', '{"date":"2026-11-27","fetched_at":"x"'), undefined)
   assert.equal(schedulerSummaryZh('allocator-ev-lifecycle-watchdog', 'status=success allocator EV lifecycle window=2026-11-19..2026-11-25 dates=1 incomplete=0 dispatched=none outside_window_new=0 outside_window_known=0; 2026-11-23=ok:status:success_allocator_EV_lifecycle_brand_new_detail'), undefined)
   const kv = schedulerSummaryZh('kv-config-drift', 'kv_config_drift trading:config=match:a trading:risk_config=match:b | stored_risk_v2_drift since=2026-10-12 checked=2 skipped_pre_v2=0 failed=1 policy_changed=0')!

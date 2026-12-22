@@ -11,6 +11,7 @@ required to read those existing full-fit `.pt` files under `weights_only=True`:
 3. `numpy.dtypes.StrDType`
 
 Never add `weights_only=False` or widen `LEGACY_FULL_FIT_PT_SAFE_GLOBALS`.
+NumPy major upgrade guard: `ml-service/tests/test_torch_safe_load_numpy_guard.py` (board#740).
 """
 from __future__ import annotations
 

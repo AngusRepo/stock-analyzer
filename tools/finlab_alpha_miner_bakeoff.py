@@ -1527,6 +1527,23 @@ def _apply_monthly_mining_config(args: argparse.Namespace) -> argparse.Namespace
             setattr(args, name, defaults[name])
             applied[name] = defaults[name]
 
+    pool_contract = config.get("feature_pool_contract") if isinstance(config.get("feature_pool_contract"), dict) else {}
+    for arg_name, contract_key, default_path in (
+        ("feature_registry", "registry", UNIFIED_FEATURE_REGISTRY_PATH),
+        ("similarity_contract", "similarity_contract", FORMAL137_SIMILARITY_CONTRACT_PATH),
+        ("similarity_pairs", "similarity_pairs", FORMAL137_PAIRWISE_SIMILARITY_PATH),
+    ):
+        raw_rel = str(pool_contract.get(contract_key) or "").strip()
+        if not raw_rel:
+            continue
+        current = str(getattr(args, arg_name, "") or "").strip()
+        if not current or Path(current) == default_path:
+            resolved = Path(raw_rel)
+            if not resolved.is_absolute():
+                resolved = ROOT / resolved
+            setattr(args, arg_name, str(resolved))
+            applied[arg_name] = str(resolved)
+
     args.monthly_mining_config_applied = bool(applied)
     args.monthly_mining_config_path = str(path)
     args.monthly_mining_config_version = config.get("schema_version")

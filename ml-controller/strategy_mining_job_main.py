@@ -612,6 +612,30 @@ def _run_date() -> str:
     return _now_tw().date().isoformat()
 
 
+def _resolve_feature_pool_paths(config_path: Path | None = None) -> dict[str, Path]:
+    """Resolve pymoo registry and similarity artifacts from MONTHLY_CONFIG.feature_pool_contract."""
+    cfg_path = config_path or MONTHLY_CONFIG
+    contract: dict[str, Any] = {}
+    if cfg_path.exists():
+        cfg = _load_json(cfg_path)
+        raw_contract = cfg.get("feature_pool_contract")
+        if isinstance(raw_contract, dict):
+            contract = raw_contract
+
+    def _pick(key: str, default: Path) -> Path:
+        raw = str(contract.get(key) or "").strip()
+        if not raw:
+            return default
+        candidate = Path(raw)
+        return candidate if candidate.is_absolute() else (ROOT / candidate)
+
+    return {
+        "registry": _pick("registry", UNIFIED_REGISTRY),
+        "similarity_contract": _pick("similarity_contract", SIMILARITY_CONTRACT),
+        "similarity_pairs": _pick("similarity_pairs", SIMILARITY_PAIRS),
+    }
+
+
 def _build_args(alpha: Any, *, run_date: str, output_dir: Path) -> argparse.Namespace:
     end_date = os.environ.get("STRATEGY_MINING_END_DATE", "").strip() or run_date
     start_date = os.environ.get("STRATEGY_MINING_START_DATE", "").strip() or (
@@ -620,13 +644,14 @@ def _build_args(alpha: Any, *, run_date: str, output_dir: Path) -> argparse.Name
     # Rolling walk-forward windows come from research_protocol. Fixed windows only when asked.
     window_mode = os.environ.get("STRATEGY_MINING_WINDOW_MODE", "").strip() or "rolling"
     seed_raw = os.environ.get("STRATEGY_MINING_SEED", "").strip()
+    pool_paths = _resolve_feature_pool_paths(MONTHLY_CONFIG)
     args = argparse.Namespace(
         factor_json=str(FACTOR_JSON),
         factor_universe="unified_registry_v1",
-        feature_registry=str(UNIFIED_REGISTRY),
+        feature_registry=str(pool_paths["registry"]),
         monthly_mining_config=str(MONTHLY_CONFIG),
-        similarity_contract=str(SIMILARITY_CONTRACT),
-        similarity_pairs=str(SIMILARITY_PAIRS),
+        similarity_contract=str(pool_paths["similarity_contract"]),
+        similarity_pairs=str(pool_paths["similarity_pairs"]),
         disable_monthly_mining_config=False,
         algorithm="pymoo",
         start_date=start_date,
@@ -720,14 +745,15 @@ def _build_args(alpha: Any, *, run_date: str, output_dir: Path) -> argparse.Name
 
 
 def _assert_runtime_files() -> None:
+    pool_paths = _resolve_feature_pool_paths(MONTHLY_CONFIG)
     required = [
         ALPHA_MINER,
         FACTOR_JSON,
-        UNIFIED_REGISTRY,
+        pool_paths["registry"],
         MONTHLY_CONFIG,
         PROMOTION_CONTRACT,
-        SIMILARITY_CONTRACT,
-        SIMILARITY_PAIRS,
+        pool_paths["similarity_contract"],
+        pool_paths["similarity_pairs"],
         STRATEGY_FEATURE_REF_CONTRACT,
         ROOT / "tools" / "finlab_alphabuilders_factor_backtest.py",
         ROOT / "tools" / "finlab_strategy_spec_backtest.py",
@@ -886,10 +912,34 @@ def _insert_run(run_id: str, run_date: str, cadence: str, args: argparse.Namespa
         # An earlier attempt may have opened the holdout without leaving a ledger: this run's
         # family stays unknown (promotion-blocking) for good, a retry must not wash that out.
         started["previous_attempt_incomplete"] = True
-    registry = _load_json(UNIFIED_REGISTRY)
+    pool_paths = _resolve_feature_pool_paths(MONTHLY_CONFIG)
+    registry_path = Path(getattr(args, "feature_registry", "") or pool_paths["registry"])
+    registry = _load_json(registry_path)
+    reg_summary = registry.get("summary") if isinstance(registry.get("summary"), dict) else {}
+    reg_eligible = reg_summary.get("eligible_counts") if isinstance(reg_summary.get("eligible_counts"), dict) else {}
+    reg_roles = reg_summary.get("selector_role_counts") if isinstance(reg_summary.get("selector_role_counts"), dict) else {}
     promotion = _load_json(PROMOTION_CONTRACT)
     feature_pool = promotion.get("feature_pool_policy") or {}
     role_counts = feature_pool.get("selector_role_counts") or {}
+    feature_pool_count = int(
+        reg_eligible.get("eligible_for_alpha_mining")
+        if reg_eligible.get("eligible_for_alpha_mining") is not None
+        else (feature_pool.get("eligible_for_alpha_mining") or 0)
+    )
+    core_prior_count = int(
+        reg_summary.get("core_prior_count")
+        if reg_summary.get("core_prior_count") is not None
+        else (reg_roles.get("core_prior") if reg_roles.get("core_prior") is not None else (role_counts.get("core_prior") or 0))
+    )
+    evidence_watch_count = int(
+        reg_summary.get("evidence_watch_count")
+        if reg_summary.get("evidence_watch_count") is not None
+        else (
+            reg_roles.get("evidence_watch")
+            if reg_roles.get("evidence_watch") is not None
+            else (role_counts.get("evidence_watch") or 0)
+        )
+    )
     _d1_writer.execute(
         """
         INSERT OR REPLACE INTO strategy_mining_runs (
@@ -903,10 +953,10 @@ def _insert_run(run_id: str, run_date: str, cadence: str, args: argparse.Namespa
             run_date,
             cadence,
             "pymoo_nsga3_novelty",
-            str(registry.get("schema_version") or "unified_feature_registry_v1"),
-            int(feature_pool.get("eligible_for_alpha_mining") or 0),
-            int(role_counts.get("core_prior") or 0),
-            int(role_counts.get("evidence_watch") or 0),
+            str(registry.get("schema_version") or registry_path.stem),
+            feature_pool_count,
+            core_prior_count,
+            evidence_watch_count,
             _json_dumps(vars(args)),
             _json_dumps(started),
         ],

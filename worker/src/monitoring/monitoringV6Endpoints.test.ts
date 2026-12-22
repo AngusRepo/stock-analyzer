@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { createMonitoringHandler, OPB_TTL_S, SLOW_TTL_S, V6_ROUTES } from './index'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
+import { toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
 import { SERVING_STATE_KEY, SIGNAL_BUCKETS_SCHEME, signalBucketsReport, weightedNeweyWestHac90 } from './modelOps'
 import { EXPECTED_RETURN_SERVING_STATE_KEY } from '../lib/expectedReturnServingState'
@@ -141,7 +142,8 @@ async function seedTickets(db: D1Database) {
 before(async () => {
   fx = await startFixture()
   for (const [domain, { binding, tables }] of Object.entries(TABLES)) {
-    for (const stmt of domainDdl(domain, tables)) await fx.raw[binding].prepare(stmt).run()
+    const ddl = toSingleLineExecSql(domainDdl(domain, tables))
+    if (ddl) await fx.raw[binding].exec(`${ddl};`)
   }
   await seedRoster(fx.raw.LEARNING_DB)
   await seedSeal(fx.raw.PAPER_DB)

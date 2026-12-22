@@ -2,8 +2,8 @@
  * meta.rows_read are D1's own. Tables come from the repo schema snapshot + domain migrations; the P2 chain
  * tables from P2's migration when present, else from p2p3_contract.md. miniflare is wrangler's pinned dependency. */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { Miniflare } from 'miniflare'
 import { createMemoryKV, toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
+import { createWorkerdBindings, type WorkerdBindings } from '../lib/workerdD1.testSupport'
 import type { MonitoringEnv } from './env'
 import type { ExecutedQuery } from './readOnlyD1'
 
@@ -79,7 +79,7 @@ export function chainDdl(): string[] {
   return statements(existsSync(new URL(P2_MIGRATION, import.meta.url)) ? read(P2_MIGRATION) : CONTRACT_CHAIN_DDL)
 }
 
-export type Fixture = { mf: Miniflare; env: MonitoringEnv; raw: Record<string, D1Database>; kv: KVNamespace }
+export type Fixture = { mf: WorkerdBindings['mf']; env: MonitoringEnv; raw: Record<string, D1Database>; kv: KVNamespace }
 
 export const FIXTURE_TABLES: Record<string, { binding: string; tables: string[] }> = {
   market: { binding: 'MARKET_DB', tables: ['stock_prices', 'chip_data', 'technical_indicators', 'canonical_market_daily',
@@ -93,13 +93,12 @@ export const FIXTURE_TABLES: Record<string, { binding: string; tables: string[] 
 
 export async function startFixture(): Promise<Fixture> {
   const bindings = ['DB', 'CORE_DB', 'MARKET_DB', 'LEARNING_DB', 'OPS_DB', 'EXECUTION_DB', 'PAPER_DB', 'RESEARCH_DB']
-  const mf = new Miniflare({
-    modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }) } }',
+  const wb = createWorkerdBindings({
     d1Databases: Object.fromEntries(bindings.map((name) => [name, name.toLowerCase()])),
   })
   try {
     const raw: Record<string, D1Database> = {}
-    for (const name of bindings) raw[name] = await mf.getD1Database(name) as unknown as D1Database
+    for (const name of bindings) raw[name] = wb.getD1(name)
     for (const [domain, { binding, tables }] of Object.entries(FIXTURE_TABLES)) {
       const ddl = toSingleLineExecSql(domainDdl(domain, tables))
       if (ddl) await raw[binding].exec(`${ddl};`)
@@ -108,9 +107,9 @@ export async function startFixture(): Promise<Fixture> {
     if (chainSql) await raw.OPS_DB.exec(`${chainSql};`)
     const kv = createMemoryKV()
     const env = { ...raw, KV: kv } as unknown as MonitoringEnv
-    return { mf, env, raw, kv }
+    return { mf: wb.mf, env, raw, kv }
   } catch (error) {
-    await mf.dispose()
+    await wb.dispose()
     throw error
   }
 }

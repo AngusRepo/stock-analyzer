@@ -156,6 +156,58 @@ void (async () => {
         'cached research bars must also drop volume <= 0 rows')
       assert(warns.some((w) => w.includes('8932') && w.includes('2026-12-15') && w.includes('1') && w.includes('09:00')),
         'cached zero-volume drop must emit console.warn')
+
+      // #875: dropUntradedLeadingResearchBars drops leading 0-vol, mismatched 0-vol, and invalid volume,
+      // keeps intraday 0-vol flat bars matching previous kept close, and matches between fresh fetch and KV cache hit.
+      const t875Now = Date.parse('2026-12-22T09:25:18+08:00')
+      Date.now = () => t875Now
+      const raw875Rows = [
+        { ts: '2026-12-22T09:01:00+08:00', open: 200.0, high: 200.0, low: 200.0, close: 200.0, volume: 0 }, // leading 0-vol -> drop
+        { ts: '2026-12-22T09:02:00+08:00', open: 201.0, high: 202.0, low: 201.0, close: 201.5, volume: 12 }, // first traded -> keep
+        { ts: '2026-12-22T09:03:00+08:00', open: 201.5, high: 201.5, low: 201.5, close: 201.5, volume: 0 }, // flat at prev close -> keep
+        { ts: '2026-12-22T09:04:00+08:00', open: 201.5, high: 201.5, low: 201.5, close: 201.5, volume: 0 }, // consecutive flat -> keep
+        { ts: '2026-12-22T09:05:00+08:00', open: 202.0, high: 202.0, low: 202.0, close: 202.0, volume: 0 }, // price != prev close -> drop
+        { ts: '2026-12-22T09:06:00+08:00', open: 201.5, high: 202.0, low: 201.5, close: 201.5, volume: 0 }, // non-flat OHLC -> drop
+        { ts: '2026-12-22T09:07:00+08:00', open: 201.5, high: 201.5, low: 201.5, close: 201.5, volume: -3 }, // negative volume -> drop
+        { ts: '2026-12-22T09:08:00+08:00', open: 201.5, high: 201.5, low: 201.5, close: 201.5, volume: 0 }, // flat at last kept close (201.5) -> keep
+      ]
+      warns.length = 0
+      globalThis.fetch = async () => Response.json({ data: raw875Rows })
+      const fresh875 = await loadOr15ResearchSessionBars(env, '2912', '2026-12-22')
+      const expected875Minutes = ['2026-12-22 09:01', '2026-12-22 09:02', '2026-12-22 09:03', '2026-12-22 09:07']
+      assert(JSON.stringify(fresh875.map((r) => twText(r.startMs))) === JSON.stringify(expected875Minutes),
+        `fresh #875 filter mismatch: ${JSON.stringify(fresh875.map((r) => twText(r.startMs)))}`)
+      assert(warns.some((w) => w.includes('2912') && w.includes('2026-12-22') && w.includes('4') && w.includes('09:00')),
+        'dropped bars must emit warn with count and earliest HH:MM')
+
+      // Cache hit right after fresh fetch must return identical bars without fetching.
+      let fetched875Cache = false
+      globalThis.fetch = async () => { fetched875Cache = true; throw new Error('must_not_fetch') }
+      const cachedAfterFresh = await loadOr15ResearchSessionBars(env, '2912', '2026-12-22')
+      assert(!fetched875Cache, 'same-minute cache hit must not fetch')
+      assert(JSON.stringify(cachedAfterFresh) === JSON.stringify(fresh875),
+        'KV cache hit must equal fresh fetch result')
+
+      // Unfiltered/out-of-order pre-populated KV cache must also filter to the exact same result.
+      cache.set('paper:or15-research-session:2026-12-22:2912', JSON.stringify({
+        minute: Math.floor(t875Now / 60_000),
+        label: 'start',
+        bars: [...raw875Rows].reverse().map((r) => ({
+          startMs: Date.parse(r.ts) - 60_000,
+          open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume,
+        })),
+      }))
+      const fromUnfilteredCache = await loadOr15ResearchSessionBars(env, '2912', '2026-12-22')
+      assert(JSON.stringify(fromUnfilteredCache) === JSON.stringify(fresh875),
+        'unfiltered/unsorted KV cache entry must filter identically to fresh fetch')
+
+      // All-zero-volume session returns empty array.
+      globalThis.fetch = async () => Response.json({ data: [
+        { ts: '2026-12-22T09:01:00+08:00', open: 200, high: 200, low: 200, close: 200, volume: 0 },
+        { ts: '2026-12-22T09:02:00+08:00', open: 200, high: 200, low: 200, close: 200, volume: 0 },
+      ] })
+      const allZero = await loadOr15ResearchSessionBars(env, '9999', '2026-12-22')
+      assert(allZero.length === 0, 'all-zero-volume research bars must return empty array')
     } finally {
       console.warn = originalWarn
     }

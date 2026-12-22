@@ -43,7 +43,8 @@ assert(metricSource.includes('strategy_evidence_canonical_screener_heads_missing
 assert(metricSource.includes("r.strategy_matrix_status='ready'"))
 assert(metricSource.includes("mr.status='ready'"))
 assert(metricSource.includes('mr.persisted_cell_count=mr.expected_cell_count'))
-assert(metricSource.includes('FROM json_each(?) h'))
+assert(!metricSource.includes('FROM json_each(?) h'))
+assert(metricSource.includes('isCanonicalRunRow(canonicalRunIds, row)'))
 assert(metricSource.includes('buildStrategyFormalMatureCompatibilitySql'))
 assert(!metricSource.includes('FROM strategy_label_matrix_v4\n       WHERE strategy_hit=1 AND evaluable=1'))
 

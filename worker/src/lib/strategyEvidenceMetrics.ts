@@ -666,6 +666,14 @@ export function computeStrategyEvidenceMetricRows(
   })
 }
 
+function isCanonicalRunRow(
+  canonicalRunIds: CanonicalScreenerRunIds,
+  row: { signal_date: string; producer_run_id: string },
+): boolean {
+  return Object.prototype.hasOwnProperty.call(canonicalRunIds, row.signal_date)
+    && canonicalRunIds[row.signal_date] === row.producer_run_id
+}
+
 export async function loadObservationsAcrossDatabases(
   matrixDb: D1Database,
   outcomeDb: D1Database,
@@ -687,7 +695,7 @@ export async function loadObservationsAcrossDatabases(
     `).bind(outcomeAsOfDate, outcomeRowId).all<StrategyEvidenceOutcomeRow & { source_row_id: number }>()
     const rows = page.results ?? []
     outcomeRows.push(...rows
-      .filter((row) => canonicalRunIds[row.signal_date] === row.producer_run_id)
+      .filter((row) => isCanonicalRunRow(canonicalRunIds, row))
       .map((row) => {
         const alphaContext = regimeProjections.get(regimeProjectionKey(row.signal_date, row.symbol)) ?? null
         return { ...row, alpha_context: alphaContext, market_regime: recordedMarketRegime(alphaContext) }
@@ -702,6 +710,9 @@ export async function loadObservationsAcrossDatabases(
   const outcomesBySelection = indexStrategyEvidenceOutcomes(outcomeRows)
   let matrixRowId = 0
   for (;;) {
+    // Canonical run filtering is applied in TypeScript rather than json_each(?)
+    // so SQLite never scans the date->run virtual table once per matrix hit.
+    // Pagination termination and cursor MUST use the raw D1 rows before filtering.
     const page = await matrixDb.prepare(`
       SELECT m.rowid source_row_id, m.signal_date, m.symbol, m.producer_run_id,
              m.strategy_id, m.strategy_version, m.strategy_status, m.alpha_bucket,
@@ -724,19 +735,15 @@ export async function loadObservationsAcrossDatabases(
          AND mr.labeler_version=m.labeler_version
          AND mr.strategy_registry_checksum=m.strategy_registry_checksum
          AND mr.reference_contract_version=m.reference_contract_version
-         AND EXISTS (
-           SELECT 1 FROM json_each(?) h
-            WHERE h.key=m.signal_date AND h.value=m.producer_run_id
-         )
        ORDER BY m.rowid
        LIMIT 2000
     `).bind(
       matrixRowId,
       ...FORMAL_MATRIX_COMPATIBILITY.binds,
-      JSON.stringify(canonicalRunIds),
     ).all<StrategyEvidenceMatrixRow & { source_row_id: number }>()
     const rows = page.results ?? []
-    observations.push(...joinStrategyEvidenceObservationsFromIndex(rows, outcomesBySelection))
+    const canonicalRows = rows.filter((row) => isCanonicalRunRow(canonicalRunIds, row))
+    observations.push(...joinStrategyEvidenceObservationsFromIndex(canonicalRows, outcomesBySelection))
     if (rows.length < 2000) break
     matrixRowId = Number(rows.at(-1)!.source_row_id)
   }
@@ -758,6 +765,9 @@ export async function loadObservations(
   // join, filters and derived columns. Through the VIEW, each json_extract of
   // alpha_context became a correlated subquery over a whole snapshot date,
   // about 1.8M rows read per page; the projection now comes from one task read.
+  // Canonical run filtering is applied in TypeScript rather than json_each(?)
+  // so SQLite never scans the date->run virtual table once per matrix hit.
+  // Pagination termination and cursor MUST use the raw D1 rows before filtering.
   const matrixSource = profile
     ? 'strategy_label_matrix_v4 m INDEXED BY idx_strategy_label_matrix_v4_profile_evidence'
     : 'strategy_label_matrix_v4 m'
@@ -810,10 +820,6 @@ export async function loadObservations(
                    AND mr.reference_contract_version=r.feature_contract_version
               )
          )
-         AND EXISTS (
-           SELECT 1 FROM json_each(?) h
-            WHERE h.key=m.signal_date AND h.value=m.producer_run_id
-         )
          AND m.rowid>=? AND (m.rowid>? OR (m.rowid=? AND o.horizon_days>?))
        ORDER BY m.rowid, o.horizon_days
        LIMIT 5000
@@ -821,18 +827,19 @@ export async function loadObservations(
       ...profileParams,
       outcomeAsOfDate,
       ...FORMAL_MATRIX_COMPATIBILITY.binds,
-      JSON.stringify(canonicalRunIds),
       matrixRowId,
       matrixRowId,
       matrixRowId,
       horizonDays,
     ).all<StrategyEvidenceObservation & { matrix_row_id: number }>()
     const rows = page.results ?? []
-    output.push(...rows.map((row) => {
-      const alphaContext = projections.get(regimeProjectionKey(row.signal_date, row.symbol))
-        ?? STRATEGY_EVIDENCE_EMPTY_REGIME_PROJECTION
-      return { ...row, alpha_context: alphaContext, market_regime: recordedMarketRegime(alphaContext) }
-    }))
+    output.push(...rows
+      .filter((row) => isCanonicalRunRow(canonicalRunIds, row))
+      .map((row) => {
+        const alphaContext = projections.get(regimeProjectionKey(row.signal_date, row.symbol))
+          ?? STRATEGY_EVIDENCE_EMPTY_REGIME_PROJECTION
+        return { ...row, alpha_context: alphaContext, market_regime: recordedMarketRegime(alphaContext) }
+      }))
     if (rows.length < 5000) break
     matrixRowId = Number(rows.at(-1)!.matrix_row_id)
     horizonDays = Number(rows.at(-1)!.horizon_days)

@@ -32,10 +32,12 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable
 import uuid
 
@@ -43,13 +45,19 @@ from services import r33_switch
 from services.paired_nav_journal import _timestamp, digest
 from services.r33_cutover_io import (
     AUTO_PROMOTION_MODE_KEY,
+    KV_READBACK_INTERVAL_SECONDS,
+    KV_READBACK_WINDOW_SECONDS,
+    active_approval_readback_eventually,
     kv_read,
     kv_read_raw,
     kv_write,
+    merged_config_readback_eventually,
     parse_auto_promotion_mode,
     snapshot_config,
 )
 from services.tw_trading_calendar import is_trading_day as tw_is_trading_day
+
+logger = logging.getLogger(__name__)
 
 POLICY_SCHEMA = "r33-auto-promotion-policy-v1"
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "r33_auto_promotion_policy.json"
@@ -60,15 +68,40 @@ DRY_RUN_PREFIX = f"{AUTO_PROMOTION_PREFIX}/dry_run"
 LOCK_PATH_ON = f"{AUTO_PROMOTION_PREFIX}/_lock.json"
 LOCK_PATH_DRY_RUN = f"{DRY_RUN_PREFIX}/_lock.json"
 
+TW_TZ = timezone(timedelta(hours=8))
 MAX_TRADING_LOOKAHEAD_DAYS = 21
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _EMBEDDED_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _EMBEDDED_YM_RE = re.compile(r"\b(\d{4}-\d{2})\b")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 TERMINAL_D1_STATUSES = frozenset({"verified", "held", "rolled_back"})
 ACTIVE_D1_STATUSES = frozenset({"applying", "applied_unverified", "rolling_back", "rollback_failed"})
+# Non-terminal hold reasons that must be re-evaluated on subsequent runs (SPEC §14-2, §14-6a, F11).
+NON_TERMINAL_HOLD_REASONS = frozenset({
+    "hold:opb_warm_start_disabled",
+    "hold:controller_source_sha_missing",
+    "hold:controller_source_sha_mismatch",
+    "hold:auto_promotion_table_missing",
+})
+# Deterministic degradation errors that represent sealed-content failures (permanent hold);
+# any other exception (5xx, timeout, transport) is transient and retried on next run (SPEC §14-2, §14-10).
+_PERMANENT_DEGRADATION_ERROR_TOKENS = (
+    "prior_oof_missing",
+    "serving_member_untrained",
+    "incompatible_oof_semantics",
+    "r33_degradation",
+    "r33_nonregression",
+    "checksum",
+    "schema",
+    "cohort_mismatch",
+    "bundle_mismatch",
+    "roster_mismatch",
+)
+_VOLATILE_RECEIPT_KEYS = frozenset({"checked_at", "decided_at", "approved_at", "completed_at", "recorded_at"})
 
 
 class AutoPromotionBadRequest(ValueError):
@@ -77,6 +110,23 @@ class AutoPromotionBadRequest(ValueError):
 
 class AutoPromotionLockError(RuntimeError):
     """Raised when the GCS lease lock is currently held by another active run."""
+
+
+class LockLostError(RuntimeError):
+    """Raised when the GCS lease lock generation is no longer owned before a write (F9)."""
+
+    def __init__(self, *, step: str):
+        super().__init__(f"lock_lost:{step}")
+        self.step = step
+
+
+class ExecutionWindowClosed(RuntimeError):
+    """Raised when the execution time window closes or max_run_seconds is exceeded before a step (F13 / §14-7)."""
+
+    def __init__(self, *, step: str, reason: str):
+        super().__init__(f"{reason}:{step}")
+        self.step = step
+        self.reason = reason
 
 
 class KillSwitchHalted(RuntimeError):
@@ -112,6 +162,68 @@ def _iso_utc(dt: datetime) -> str:
 
 def _parse_iso_utc(text: str) -> datetime:
     return _timestamp(text)
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse ISO-8601 (``Z`` / offset) OR SQLite ``YYYY-MM-DD HH:MM:SS`` UTC timestamps."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        return _timestamp(s)
+    except Exception:
+        pass
+    if " " in s and "T" not in s:
+        candidate = s.replace(" ", "T", 1)
+        if not (candidate.endswith("Z") or "+" in candidate[10:] or "-" in candidate[10:]):
+            candidate += "Z"
+        try:
+            return _timestamp(candidate)
+        except Exception:
+            return None
+    return None
+
+
+def _parse_hhmm(value: Any) -> tuple[int, int]:
+    if not isinstance(value, str):
+        raise ValueError("invalid_hhmm")
+    m = _HHMM_RE.fullmatch(value.strip())
+    if not m:
+        raise ValueError(f"invalid_hhmm:{value}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _hhmm_minutes(hhmm: str) -> int:
+    h, m = _parse_hhmm(hhmm)
+    return h * 60 + m
+
+
+def _in_execution_window(now: datetime, policy: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Check TW wall-clock time against policy ``execution_window`` (F13)."""
+    ew = policy.get("execution_window")
+    if not isinstance(ew, dict):
+        return False, {"reason": "execution_window_missing"}
+    tw_now = now.astimezone(TW_TZ)
+    cur_min = tw_now.hour * 60 + tw_now.minute
+    cur_hhmm = f"{tw_now.hour:02d}:{tw_now.minute:02d}"
+    start_min = _hhmm_minutes(ew["start_hhmm"])
+    end_min = _hhmm_minutes(ew["end_hhmm"])
+    for fw in ew.get("forbidden_windows") or []:
+        f_start = _hhmm_minutes(fw["start_hhmm"])
+        f_end = _hhmm_minutes(fw["end_hhmm"])
+        if f_start <= cur_min <= f_end:
+            return False, {
+                "tw_time": cur_hhmm,
+                "window": f"{ew['start_hhmm']}-{ew['end_hhmm']}",
+                "forbidden_label": fw.get("label") or "forbidden",
+            }
+    allowed = start_min <= cur_min <= end_min
+    return allowed, {
+        "tw_time": cur_hhmm,
+        "window": f"{ew['start_hhmm']}-{ew['end_hhmm']}",
+    }
 
 
 def _is_precondition_failed(exc: Exception) -> bool:
@@ -200,6 +312,39 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     if type(lease_sec) is not int or lease_sec < 30:
         raise ValueError("auto_promotion_policy_invalid:lock.lease_seconds")
 
+    ew = policy.get("execution_window")
+    if not isinstance(ew, dict):
+        raise ValueError("auto_promotion_policy_missing:execution_window")
+    if ew.get("timezone") != "Asia/Taipei":
+        raise ValueError("auto_promotion_policy_invalid:execution_window.timezone")
+    try:
+        start_m = _hhmm_minutes(ew.get("start_hhmm"))
+        end_m = _hhmm_minutes(ew.get("end_hhmm"))
+    except ValueError as exc:
+        raise ValueError("auto_promotion_policy_invalid:execution_window.bounds") from exc
+    if start_m >= end_m:
+        raise ValueError("auto_promotion_policy_invalid:execution_window.bounds")
+    forbidden = ew.get("forbidden_windows")
+    if not isinstance(forbidden, list) or not forbidden:
+        raise ValueError("auto_promotion_policy_invalid:execution_window.forbidden_windows")
+    for fw in forbidden:
+        if not isinstance(fw, dict):
+            raise ValueError("auto_promotion_policy_invalid:execution_window.forbidden_windows")
+        try:
+            fs = _hhmm_minutes(fw.get("start_hhmm"))
+            fe = _hhmm_minutes(fw.get("end_hhmm"))
+        except ValueError as exc:
+            raise ValueError("auto_promotion_policy_invalid:execution_window.forbidden_windows") from exc
+        if fs > fe:
+            raise ValueError("auto_promotion_policy_invalid:execution_window.forbidden_windows")
+
+    runtime_cfg = policy.get("runtime")
+    if not isinstance(runtime_cfg, dict):
+        raise ValueError("auto_promotion_policy_missing:runtime")
+    max_run = runtime_cfg.get("max_run_seconds")
+    if type(max_run) is not int or max_run < 60:
+        raise ValueError("auto_promotion_policy_invalid:runtime.max_run_seconds")
+
     return policy
 
 
@@ -225,6 +370,16 @@ def next_trading_day(day: str, *, read_holiday: Callable[[str], Any] | None = No
         if tw_is_trading_day(candidate, read_holiday=read_holiday):
             return candidate
     raise ValueError("tw_trading_calendar_next_day_missing")
+
+
+def prev_trading_day(day: str, *, read_holiday: Callable[[str], Any] | None = None) -> str:
+    """Previous TW trading day strictly before ``day`` using ``holiday:YYYY-MM-DD`` KV."""
+    current = date.fromisoformat(day)
+    for offset in range(1, MAX_TRADING_LOOKAHEAD_DAYS + 1):
+        candidate = (current - timedelta(days=offset)).isoformat()
+        if tw_is_trading_day(candidate, read_holiday=read_holiday):
+            return candidate
+    raise ValueError("tw_trading_calendar_prev_day_missing")
 
 
 def count_trading_days_between(
@@ -285,26 +440,53 @@ def _is_cohort_newer(
     return candidate_cohort_id > live_cohort_id
 
 
+def _extract_cohort_month_key(cohort_id: str, archive_at: str | None = None) -> str | None:
+    """Prefer cohort_id / archive month over knowledge_cutoff_date (S4: LNY Feb cohort cutoff in Jan)."""
+    dates = _EMBEDDED_DATE_RE.findall(cohort_id)
+    if dates:
+        return dates[-1]
+    yms = _EMBEDDED_YM_RE.findall(cohort_id)
+    if yms:
+        return yms[-1]
+    if isinstance(archive_at, str):
+        parsed = _parse_utc_timestamp(archive_at)
+        if parsed is not None:
+            return parsed.astimezone(TW_TZ).date().isoformat()
+        if _ISO_DATE_RE.fullmatch(archive_at.strip()):
+            return archive_at.strip()
+        if _YEAR_MONTH_RE.fullmatch(archive_at.strip()):
+            return archive_at.strip()
+    return None
+
+
 def _cohort_meets_first_auto(
     *,
     cohort_id: str,
     knowledge_cutoff_date: str | None,
     first_auto_cohort: str,
+    archive_at: str | None = None,
 ) -> bool:
     target = first_auto_cohort.strip()
     if cohort_id == target:
         return True
-    if _YEAR_MONTH_RE.fullmatch(target):
+    # S4: compare cohort_id / seal-archive month FIRST so a Feb cohort whose cutoff
+    # fell on late Jan (Lunar New Year) is NOT mistakenly blocked as pre-2027-02.
+    cand_key = _extract_cohort_month_key(cohort_id, archive_at)
+    if cand_key is None:
         cand_key = _extract_cohort_date_key(cohort_id, knowledge_cutoff_date)
+    if _YEAR_MONTH_RE.fullmatch(target):
         if cand_key is not None and len(cand_key) >= 7:
             return cand_key[:7] >= target
         return cohort_id >= target
     if _ISO_DATE_RE.fullmatch(target):
-        cand_key = _extract_cohort_date_key(cohort_id, knowledge_cutoff_date)
         if cand_key is not None:
             return cand_key >= target if len(cand_key) == 10 else (cand_key + "-01") >= target
         return cohort_id >= target
     return cohort_id >= target
+
+
+def _strip_volatile_receipt_keys(payload: dict[str, Any], volatile_keys: frozenset[str] = _VOLATILE_RECEIPT_KEYS) -> dict[str, Any]:
+    return {k: v for k, v in payload.items() if k not in volatile_keys}
 
 
 def _write_once_json(bucket: Any, path: str, payload: dict[str, Any]) -> tuple[bytes, str]:
@@ -322,6 +504,43 @@ def _write_once_json(bucket: Any, path: str, payload: dict[str, Any]) -> tuple[b
     if existing != raw:
         raise RuntimeError(f"write_once_receipt_conflict:{path}")
     return existing, sha
+
+
+def _write_once_or_reuse_json(
+    bucket: Any,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    volatile_keys: frozenset[str] = _VOLATILE_RECEIPT_KEYS,
+) -> tuple[bytes, str]:
+    """Write JSON write-once, or reuse existing immutable receipt when only timestamp fields differ (F4)."""
+    existing_raw = _read_gcs_bytes(bucket, path)
+    if existing_raw is not None:
+        try:
+            existing_doc = json.loads(existing_raw.decode("utf-8").lstrip("\ufeff"), parse_constant=_reject_json_constant)
+        except Exception as exc:
+            raise RuntimeError(f"write_once_receipt_conflict:{path}") from exc
+        if isinstance(existing_doc, dict) and _strip_volatile_receipt_keys(existing_doc, volatile_keys) == _strip_volatile_receipt_keys(payload, volatile_keys):
+            return existing_raw, _sha256_bytes(existing_raw)
+        raise RuntimeError(f"write_once_receipt_conflict:{path}")
+
+    raw = _canonical_bytes(payload)
+    sha = _sha256_bytes(raw)
+    blob = bucket.blob(path)
+    try:
+        blob.upload_from_string(raw, content_type="application/json", if_generation_match=0)
+        return raw, sha
+    except Exception as exc:
+        if not _is_precondition_failed(exc):
+            raise
+    existing_raw = blob.download_as_bytes()
+    try:
+        existing_doc = json.loads(existing_raw.decode("utf-8").lstrip("\ufeff"), parse_constant=_reject_json_constant)
+    except Exception as exc:
+        raise RuntimeError(f"write_once_receipt_conflict:{path}") from exc
+    if isinstance(existing_doc, dict) and _strip_volatile_receipt_keys(existing_doc, volatile_keys) == _strip_volatile_receipt_keys(payload, volatile_keys):
+        return existing_raw, _sha256_bytes(existing_raw)
+    raise RuntimeError(f"write_once_receipt_conflict:{path}")
 
 
 def _read_gcs_bytes(bucket: Any, path: str) -> bytes | None:
@@ -449,6 +668,54 @@ class GcsLeaseLock:
                 return False, {"reason": "lock_contended"}
             raise
 
+    def verify_and_renew(self) -> bool:
+        """Verify this instance still owns the lock generation and extend the lease (F9).
+
+        Must be called immediately before every KV/D1 write step. Returns False if another
+        runner took over the lease or deleted the lock object (caller MUST stop without unwind).
+        """
+        if self.payload is None or self.generation is None:
+            return False
+        blob = self._bucket.blob(self._path)
+        if hasattr(blob, "reload"):
+            try:
+                blob.reload()
+            except Exception as exc:
+                if _is_not_found(exc):
+                    self.payload = None
+                    self.generation = None
+                    return False
+                raise
+        live_gen = getattr(blob, "generation", None)
+        if live_gen is not None and live_gen != self.generation:
+            self.payload = None
+            self.generation = None
+            return False
+        now = self._now_fn().astimezone(timezone.utc)
+        expires = now + timedelta(seconds=self._lease_seconds)
+        renewed = {
+            **self.payload,
+            "renewed_at": _iso_utc(now),
+            "expires_at": _iso_utc(expires),
+        }
+        raw = _canonical_bytes(renewed)
+        try:
+            blob.upload_from_string(raw, content_type="application/json", if_generation_match=self.generation)
+            if hasattr(blob, "reload"):
+                try:
+                    blob.reload()
+                except Exception:
+                    pass
+            self.generation = getattr(blob, "generation", None)
+            self.payload = renewed
+            return True
+        except Exception as exc:
+            if _is_precondition_failed(exc) or _is_not_found(exc):
+                self.payload = None
+                self.generation = None
+                return False
+            raise
+
     def release(self) -> None:
         if self.payload is None:
             return
@@ -470,184 +737,14 @@ class GcsLeaseLock:
 
 
 def _resolve_health_module():
-    """Return real AP-5 ``services.r33_auto_promotion_health`` when merged, else SPEC-interface stub."""
+    """Return real AP-5 ``services.r33_auto_promotion_health``; fail-closed if unavailable (S1)."""
     try:
         from services import r33_auto_promotion_health as mod
-
-        if all(hasattr(mod, fn) for fn in ("h0", "h1", "h2")):
-            return mod
-    except ImportError:
-        pass
-    return _HealthFallback()
-
-
-class _HealthFallback:
-    """Minimal SPEC §5 P2-H interface stub active only until AP-5 (PR #776) merges."""
-
-    @staticmethod
-    def h0(
-        *,
-        prepare_ok: bool,
-        publisher_dry_run: dict[str, Any] | None,
-        rebuilt_table_bytes: bytes | bytearray | None,
-        sealed_table_bytes: bytes | bytearray | None,
-        step_states: dict[str, str] | None,
-    ) -> dict[str, Any]:
-        reasons: list[str] = []
-        if prepare_ok is not True:
-            reasons.append("prepare_not_ok")
-        if not isinstance(publisher_dry_run, dict):
-            reasons.append("publisher_dry_run_missing")
-        else:
-            if publisher_dry_run.get("status") != "dry_run":
-                reasons.append("publisher_dry_run_status_invalid")
-            if publisher_dry_run.get("can_promote") is not True:
-                reasons.append("publisher_dry_run_cannot_promote")
-        if not isinstance(rebuilt_table_bytes, (bytes, bytearray)) or not isinstance(
-            sealed_table_bytes, (bytes, bytearray)
-        ) or not rebuilt_table_bytes or not sealed_table_bytes:
-            reasons.append("serving_table_bytes_missing")
-        elif bytes(rebuilt_table_bytes) != bytes(sealed_table_bytes):
-            reasons.append("serving_table_bytes_mismatch")
-        if not isinstance(step_states, dict) or set(step_states) != set(r33_switch.STEPS):
-            reasons.append("step_states_invalid")
-        elif any(step_states[s] != "pending" for s in r33_switch.STEPS):
-            reasons.append("step_states_not_all_pending")
-        return {
-            "status": "pass" if not reasons else "fail_attributable",
-            "reasons": reasons,
-            "evidence": {"check": "h0", "stub": True},
-        }
-
-    @staticmethod
-    def h1(
-        *,
-        step_states: dict[str, str] | None,
-        active_approval: dict[str, Any] | None,
-        packet: dict[str, Any] | None,
-        worker_merged_digest: str | None,
-        resolver_checks: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        reasons: list[str] = []
-        if not isinstance(step_states, dict) or set(step_states) != set(r33_switch.STEPS):
-            reasons.append("step_states_invalid")
-        elif any(step_states[s] != "done" for s in r33_switch.STEPS):
-            reasons.append("step_states_not_all_done")
-        if not isinstance(packet, dict):
-            reasons.append("invalid_packet")
-            return {"status": "fail_attributable", "reasons": reasons, "evidence": {"check": "h1", "stub": True}}
-        expected_approval = packet.get("approval")
-        if not isinstance(active_approval, dict) or digest(active_approval) != digest(expected_approval):
-            reasons.append("active_approval_mismatch")
-        expected_cfg_digest = digest(expected_approval["configuration"]["trading_config"])
-        if worker_merged_digest != expected_cfg_digest:
-            reasons.append("worker_merged_digest_mismatch")
-        expected_models = list(packet["ensemble"]["model_order"])
-        base_artifacts = packet["ensemble"]["base_artifacts"]
-        if not isinstance(resolver_checks, dict):
-            reasons.append("resolver_checks_missing")
-        else:
-            models_map = (
-                resolver_checks["models"]
-                if isinstance(resolver_checks.get("models"), dict)
-                else resolver_checks
-            )
-            for model in expected_models:
-                entry = models_map.get(model)
-                base = base_artifacts.get(model) or {}
-                if not isinstance(entry, dict) or entry.get("serving_eligible") is not True:
-                    reasons.append("resolver_model_not_serving_eligible")
-                    break
-                actual_id = entry.get("serving_artifact_id", entry.get("artifact_id"))
-                if actual_id != base.get("artifact_id"):
-                    reasons.append("resolver_artifact_id_mismatch")
-                    break
-                if str(entry.get("checksum") or "").lower() != str(base.get("checksum") or "").lower():
-                    reasons.append("resolver_checksum_mismatch")
-                    break
-        return {
-            "status": "pass" if not reasons else "fail_attributable",
-            "reasons": reasons,
-            "evidence": {"check": "h1", "stub": True},
-        }
-
-    @staticmethod
-    def h2(
-        *,
-        coverage_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
-        plan_head: dict[str, Any] | None,
-        packet: dict[str, Any] | None,
-        is_trading_day: bool,
-        pipeline_status: dict[str, Any] | str | None,
-        max_wait_trading_days: int | None = None,
-        waited_trading_days: int | None = None,
-    ) -> dict[str, Any]:
-        if is_trading_day is False:
-            return {"status": "wait", "reasons": ["non_trading_day"], "evidence": {"check": "h2", "stub": True}}
-        if not isinstance(packet, dict):
-            return {"status": "inconclusive", "reasons": ["invalid_packet"], "evidence": {"check": "h2", "stub": True}}
-        expected_models = list(packet["ensemble"]["model_order"])
-        expected_l3 = r33_switch.l3_identity(packet["ensemble"])
-        eff = (
-            ((packet.get("approval") or {}).get("approved_r33_cutover") or {})
-            .get("first_night", {})
-            .get("effective_signal_date")
-        )
-        cov_meta = None
-        for row in coverage_rows or []:
-            if not isinstance(row, dict):
-                continue
-            raw_meta = row.get("meta") if "meta" in row else row
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
-            if isinstance(meta, dict) and meta.get("schema_version") == "r33-serving-coverage-v1":
-                if eff is None or str(meta.get("signal_date") or "") >= eff:
-                    cov_meta = meta
-        ps = pipeline_status if isinstance(pipeline_status, dict) else {"status": pipeline_status}
-        ps_status = str(ps.get("status") or "").strip().lower()
-        exceeded = (
-            max_wait_trading_days is not None
-            and waited_trading_days is not None
-            and waited_trading_days >= max_wait_trading_days
-        )
-        if cov_meta is None:
-            if ps_status in ("failed", "error", "failure"):
-                if ps.get("attributable_to_bundle") is True:
-                    return {
-                        "status": "fail_attributable",
-                        "reasons": ["pipeline_failed_attributable"],
-                        "evidence": {"check": "h2", "stub": True},
-                    }
-                return {
-                    "status": "inconclusive",
-                    "reasons": ["pipeline_failed_unrelated"],
-                    "evidence": {"check": "h2", "stub": True},
-                }
-            if ps_status in ("", "pending", "waiting", "running", "not_started"):
-                return {
-                    "status": "inconclusive" if exceeded else "wait",
-                    "reasons": (["pipeline_not_completed", "max_wait_trading_days_exceeded"] if exceeded else ["pipeline_not_completed"]),
-                    "evidence": {"check": "h2", "stub": True},
-                }
-            return {"status": "inconclusive", "reasons": ["coverage_row_missing"], "evidence": {"check": "h2", "stub": True}}
-        reasons: list[str] = []
-        if cov_meta.get("models_fully_missing"):
-            reasons.append("models_fully_missing")
-        if cov_meta.get("day_aborted") is not False:
-            reasons.append("day_aborted")
-        if set((cov_meta.get("by_model") or {}).keys()) != set(expected_models):
-            reasons.append("by_model_keys_mismatch")
-        if set(cov_meta.get("uninformative_models") or []) & set(expected_models):
-            reasons.append("uninformative_models_in_roster")
-        plan_obj = plan_head
-        if isinstance(plan_head, dict) and isinstance(plan_head.get("payload_json"), str):
-            plan_obj = {**plan_head, **json.loads(plan_head["payload_json"])}
-        if not isinstance(plan_obj, dict) or plan_obj.get("l3_identity") != expected_l3:
-            reasons.append("plan_head_l3_identity_mismatch")
-        return {
-            "status": "pass" if not reasons else "fail_attributable",
-            "reasons": reasons,
-            "evidence": {"check": "h2", "stub": True},
-        }
+    except ImportError as exc:
+        raise RuntimeError("r33_auto_promotion:health_module_unavailable") from exc
+    if not all(hasattr(mod, fn) for fn in ("h0", "h1", "h2")):
+        raise RuntimeError("r33_auto_promotion:health_module_incomplete")
+    return mod
 
 
 def _call_r33_switch_prepare(policy: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -747,13 +844,20 @@ class AutoPromotionDeps:
     promote_reinstate: Callable[[dict[str, Any], bool], dict[str, Any]]
     rebuild_serving_table: Callable[[dict[str, Any], dict[str, Any], str, dict[str, Any] | None], tuple[dict[str, Any], dict[str, Any]]]
     resolve_serving_pool: Callable[[tuple[str, ...]], dict[str, Any]]
+    precheck_forward: Callable[..., dict[str, Any]] | None = None
+    check_worker_serves: Callable[[str], dict[str, Any]] | None = None
+    expected_deployed_sha: Callable[[], str | None] | None = None
     degradation_runner: Callable[..., dict[str, Any]] | None = None
     health_module: Any = None
-    pipeline_status_reader: Callable[[str], dict[str, Any] | str | None] | None = None
+    pipeline_status_reader: Callable[..., dict[str, Any] | str | None] | None = None
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     run_id_fn: Callable[[], str] = lambda: uuid.uuid4().hex[:12]
     controller_source_sha: Callable[[], str] = lambda: os.environ.get("STOCKVISION_SOURCE_SHA", "").strip()
     policy_path: str | Path | None = None
+    readback_window_seconds: float = KV_READBACK_WINDOW_SECONDS
+    readback_interval_seconds: float = KV_READBACK_INTERVAL_SECONDS
+    monotonic_fn: Callable[[], float] = time.monotonic
+    sleep_fn: Callable[[float], None] = time.sleep
 
 
 def _default_runtime_key() -> str:
@@ -765,6 +869,86 @@ def _default_bucket() -> Any:
     from google.cloud import storage
 
     return storage.Client().bucket(os.environ.get("GCS_BUCKET_NAME") or "stockvision-models")
+
+
+def _default_precheck_forward(
+    packet: dict[str, Any],
+    *,
+    learning_query: Callable[[str, list[Any]], list[dict[str, Any]]] | None = None,
+    expected_baseline_pointer: dict[str, Any] | None = None,
+    allow_existing_target_row: bool = False,
+) -> dict[str, Any]:
+    """Read-only pre-write publisher precheck using ``packet['ensemble_row']`` as virtual candidate (F2 / §14-3)."""
+    from services.d1_domain_client import client_for_domain
+    from services.model_artifact_registry import precheck_active8_ensemble_bundle_promotion
+
+    q = learning_query or client_for_domain("learning").query
+    row = packet["ensemble_row"]
+    registry = q(
+        "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
+        [row["training_run_id"]],
+    )
+    pointers = q("SELECT * FROM model_champion_pointers", [])
+    return precheck_active8_ensemble_bundle_promotion(
+        training_run_id=row["training_run_id"],
+        registry_rows=registry,
+        d1_pointers=pointers,
+        ensemble_row=row,
+        evaluation_business_date=packet["admission"]["business_date"],
+        paper_admission=packet["admission"],
+        runtime_approval=packet.get("approval"),
+        learning_query=q,
+        expected_baseline_pointer=expected_baseline_pointer,
+        allow_existing_target_row=allow_existing_target_row,
+    )
+
+
+def _default_check_worker_serves(source_sha: str) -> dict[str, Any]:
+    """Verify the live Worker serves this controller source SHA (F11)."""
+    import urllib.request
+
+    worker_base = os.environ.get("STOCKVISION_WORKER_URL", "").strip().rstrip("/")
+    url = (
+        f"{worker_base}/api/health"
+        if worker_base
+        else "https://stockvision-worker.angus-solo-dev.workers.dev/api/health"
+    )
+    live_sha = ""
+    error_detail: str | None = None
+    try:
+        req = urllib.request.Request(
+            url, headers={"Cache-Control": "no-cache", "User-Agent": "stockvision-r33-auto-promotion"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        candidate = ((doc.get("provenance") or {}).get("sourceSha")) if isinstance(doc, dict) else None
+        if isinstance(candidate, str) and _HEX40_RE.fullmatch(candidate.strip().lower()):
+            live_sha = candidate.strip().lower()
+        else:
+            error_detail = f"worker_source_sha_invalid:{candidate!r}"
+    except Exception as exc:
+        error_detail = f"worker_health_unreadable:{type(exc).__name__}:{exc}"
+
+    serves = bool(live_sha and source_sha and live_sha == source_sha.strip().lower())
+    if not serves and live_sha and source_sha:
+        # In local/CI checkouts with git history, allow older Worker SHA when Worker unit is unchanged.
+        try:
+            import deploy_units as _du
+
+            if _du.is_ancestor(live_sha, source_sha) and not _du.touched_units(
+                _du.git("diff", "--name-only", live_sha, source_sha).splitlines()
+            )["worker"]:
+                serves = True
+        except Exception:
+            pass
+
+    return {
+        "live_worker_sha": live_sha or "unreadable",
+        "controller_source_sha": source_sha,
+        "serves_source": serves,
+        "kv_config_blocked": not serves,
+        **({"error": error_detail} if error_detail else {}),
+    }
 
 
 def _default_promote_forward(packet: dict[str, Any], confirm: bool) -> dict[str, Any]:
@@ -802,7 +986,11 @@ def _default_promote_reinstate(packet: dict[str, Any], confirm: bool) -> dict[st
 
     fn = getattr(r33_switch, "promote_r33_reinstate", None)
     if fn is not None:
-        return fn(packet, d1_client=client_for_domain("learning"), confirm=confirm)
+        sig = inspect.signature(fn)
+        client = client_for_domain("learning")
+        if "learning_client" in sig.parameters:
+            return fn(packet, learning_client=client, confirm=confirm)
+        return fn(packet, d1_client=client, confirm=confirm)
     raise RuntimeError("r33_auto_promotion:reinstate_publisher_not_available")
 
 
@@ -826,31 +1014,112 @@ def _default_rebuild_serving_table(
     )
 
 
-def _default_pipeline_status_reader(ops_query: Callable[[str, list[Any]], list[dict[str, Any]]]):
-    def _read(as_of: str) -> dict[str, Any] | None:
+def _default_pipeline_status_reader(
+    ops_query: Callable[[str, list[Any]], list[dict[str, Any]]],
+    kv_read_fn: Callable[[str], Any] | None = None,
+):
+    """Read authoritative daily pipeline terminal receipt by ``signal_date`` (F3 / SPEC §14-4).
+
+    Checks canonical ops D1 ``pipeline_stage_runs`` (``stage='pipeline_execution'``) for the
+    target ``signal_date`` (falling back to Worker KV ``scheduler:run:pipeline:<signal_date>``).
+    NEVER infers pipeline success from ``r33-serving-coverage`` existence or ``created_at >= as_of``;
+    D1/KV read exceptions surface as ``status='unknown'`` with the error reason (never swallowed to None).
+    """
+
+    def _read(
+        target_signal_date: str,
+        *,
+        cutover_completed_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        # 1. Canonical ops D1 terminal stage receipt: pipeline_stage_runs (stage='pipeline_execution').
         try:
             rows = ops_query(
-                "SELECT level, cron_name, message, meta, created_at FROM system_logs "
-                "WHERE cron_name IN ('daily-pipeline', 'evening-chain', 'r33-serving-coverage') "
-                "AND created_at >= ? ORDER BY created_at DESC LIMIT 10",
-                [as_of],
+                "SELECT business_date, stage, canonical_run_id, status, last_error, "
+                "started_at, completed_at, updated_at "
+                "FROM pipeline_stage_runs "
+                "WHERE stage = 'pipeline_execution' AND business_date = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                [target_signal_date],
             )
-        except Exception:
-            return None
-        if not rows:
-            return {"status": "pending", "run_date": as_of}
-        for row in rows:
-            if row.get("cron_name") == "r33-serving-coverage":
-                return {"status": "success", "run_date": as_of}
-        latest = rows[0]
-        lvl = str(latest.get("level") or "").lower()
-        if lvl == "error":
+        except Exception as exc:
             return {
-                "status": "failed",
-                "run_date": as_of,
-                "error": str(latest.get("message") or ""),
+                "status": "unknown",
+                "run_date": target_signal_date,
+                "error": f"pipeline_status_d1_error:{type(exc).__name__}:{exc}",
             }
-        return {"status": "success", "run_date": as_of}
+
+        if rows:
+            row = rows[0]
+            ts = (
+                _parse_utc_timestamp(row.get("completed_at"))
+                or _parse_utc_timestamp(row.get("started_at"))
+                or _parse_utc_timestamp(row.get("updated_at"))
+            )
+            if cutover_completed_at is not None and ts is not None and ts <= cutover_completed_at:
+                return {"status": "pending", "run_date": target_signal_date, "source": "pipeline_stage_runs_pre_cutover"}
+            raw_status = str(row.get("status") or "").strip().lower()
+            if raw_status == "success":
+                return {
+                    "status": "success",
+                    "run_date": target_signal_date,
+                    "canonical_run_id": row.get("canonical_run_id"),
+                    "completed_at": row.get("completed_at"),
+                    "source": "pipeline_stage_runs",
+                }
+            if raw_status == "error":
+                return {
+                    "status": "failed",
+                    "run_date": target_signal_date,
+                    "canonical_run_id": row.get("canonical_run_id"),
+                    "error": str(row.get("last_error") or ""),
+                    "source": "pipeline_stage_runs",
+                }
+            if raw_status in ("queued", "running", "waiting"):
+                return {
+                    "status": "running",
+                    "run_date": target_signal_date,
+                    "canonical_run_id": row.get("canonical_run_id"),
+                    "source": "pipeline_stage_runs",
+                }
+            return {
+                "status": "unknown",
+                "run_date": target_signal_date,
+                "error": f"pipeline_stage_runs_unrecognized_status:{raw_status}",
+            }
+
+        # 2. Secondary terminal receipt: Worker KV scheduler:run:pipeline:<signal_date>.
+        if kv_read_fn is not None:
+            try:
+                kv_log = kv_read_fn(f"scheduler:run:pipeline:{target_signal_date}")
+            except Exception as exc:
+                return {
+                    "status": "unknown",
+                    "run_date": target_signal_date,
+                    "error": f"pipeline_status_kv_error:{type(exc).__name__}:{exc}",
+                }
+            if isinstance(kv_log, dict):
+                ts = _parse_utc_timestamp(kv_log.get("timestamp"))
+                if cutover_completed_at is not None and ts is not None and ts <= cutover_completed_at:
+                    return {"status": "pending", "run_date": target_signal_date, "source": "scheduler_kv_pre_cutover"}
+                kv_status = str(kv_log.get("status") or "").strip().lower()
+                if kv_status == "success":
+                    return {"status": "success", "run_date": target_signal_date, "source": "scheduler_kv"}
+                if kv_status in ("error", "blocked"):
+                    return {
+                        "status": "failed",
+                        "run_date": target_signal_date,
+                        "error": str(kv_log.get("error") or kv_log.get("summary") or ""),
+                        "source": "scheduler_kv",
+                    }
+                if kv_status in ("triggered", "running", "waiting"):
+                    return {"status": "running", "run_date": target_signal_date, "source": "scheduler_kv"}
+                return {
+                    "status": "unknown",
+                    "run_date": target_signal_date,
+                    "error": f"scheduler_kv_unrecognized_status:{kv_status}",
+                }
+
+        return {"status": "pending", "run_date": target_signal_date, "source": "no_terminal_receipt"}
 
     return _read
 
@@ -882,14 +1151,16 @@ def build_default_deps(*, policy_path: str | Path | None = None) -> AutoPromotio
         promote_reinstate=_default_promote_reinstate,
         rebuild_serving_table=_default_rebuild_serving_table,
         resolve_serving_pool=lambda models: resolve_serving_pool(required_models=tuple(models)),
+        precheck_forward=lambda packet, **kw: _default_precheck_forward(packet, learning_query=learning.query, **kw),
+        check_worker_serves=_default_check_worker_serves,
         degradation_runner=None,
         health_module=None,
-        pipeline_status_reader=_default_pipeline_status_reader(ops.query),
+        pipeline_status_reader=_default_pipeline_status_reader(ops.query, kv_read_fn=kv_read),
         policy_path=policy_path,
     )
 
 
-# ── D1 learning table helpers ──
+# ── D1 learning table helpers (literal table names for writer inventory scanner, SPEC §14-9) ──
 
 
 def _auto_promotion_table_exists(learning_query: Callable[[str, list[Any]], list[dict[str, Any]]]) -> bool:
@@ -907,7 +1178,7 @@ def _d1_get_cohort(
     learning_query: Callable[[str, list[Any]], list[dict[str, Any]]],
     cohort_id: str,
 ) -> dict[str, Any] | None:
-    rows = learning_query(f"SELECT * FROM {AUTO_PROMOTION_TABLE} WHERE cohort_id=?", [cohort_id])
+    rows = learning_query("SELECT * FROM r33_auto_promotion_v1 WHERE cohort_id=?", [cohort_id])
     return dict(rows[0]) if rows else None
 
 
@@ -915,7 +1186,7 @@ def _d1_find_active(
     learning_query: Callable[[str, list[Any]], list[dict[str, Any]]],
 ) -> dict[str, Any] | None:
     rows = learning_query(
-        f"SELECT * FROM {AUTO_PROMOTION_TABLE} "
+        "SELECT * FROM r33_auto_promotion_v1 "
         "WHERE status IN ('rolling_back','rollback_failed','applied_unverified','applying') "
         "ORDER BY updated_at DESC LIMIT 1",
         [],
@@ -944,7 +1215,7 @@ def _d1_upsert(
         else None
     )
     learning_execute(
-        f"INSERT INTO {AUTO_PROMOTION_TABLE} "
+        "INSERT INTO r33_auto_promotion_v1 "
         "(cohort_id, status, decision_checksum, packet_checksum, receipt_checksum, "
         "degradation_status, degradation_receipt_checksum, policy_checksum, hold_reason, "
         "created_at, updated_at) "
@@ -993,6 +1264,7 @@ def _observe_live_state(packet: dict[str, Any], deps: AutoPromotionDeps) -> dict
 
 
 def _extract_live_estimator(prior_grant: dict[str, Any], live_ensemble: dict[str, Any] | None) -> str:
+    """Resolve the live serving estimator; fail-closed if absent or unrecognized (S3)."""
     from services.r33_crossfit_serving import ESTIMATOR, HINGE_ESTIMATOR, estimator_of
 
     if isinstance(live_ensemble, dict) and isinstance(live_ensemble.get("serving_calibration"), dict):
@@ -1012,7 +1284,7 @@ def _extract_live_estimator(prior_grant: dict[str, Any], live_ensemble: dict[str
             return HINGE_ESTIMATOR
         if "crossfit_serving_table.json" in cal_path:
             return ESTIMATOR
-    return HINGE_ESTIMATOR
+    raise RuntimeError("r33_auto_promotion:live_estimator_unknown")
 
 
 def _extract_live_exit_rules(merged_config: dict[str, Any]) -> dict[str, Any]:
@@ -1079,19 +1351,129 @@ def _run_degradation_check(
     )
 
 
-def _unwind_partial_forward(packet: dict[str, Any], deps: AutoPromotionDeps) -> dict[str, Any]:
+def _merged_config_matches_eventually(
+    expected_config: dict[str, Any],
+    deps: AutoPromotionDeps,
+) -> tuple[bool, str | None]:
+    return merged_config_readback_eventually(
+        expected_config,
+        load_merged_config=deps.load_merged_config,
+        window=deps.readback_window_seconds,
+        interval=deps.readback_interval_seconds,
+        clock=deps.monotonic_fn,
+        sleep=deps.sleep_fn,
+    )
+
+
+def _active_approval_matches_eventually(
+    admission: dict[str, Any],
+    expected_approval: dict[str, Any],
+    deps: AutoPromotionDeps,
+) -> tuple[bool, dict[str, Any] | None]:
+    return active_approval_readback_eventually(
+        admission,
+        expected_approval,
+        verify_active_approval=deps.verify_active_approval,
+        window=deps.readback_window_seconds,
+        interval=deps.readback_interval_seconds,
+        clock=deps.monotonic_fn,
+        sleep=deps.sleep_fn,
+    )
+
+
+def _assert_step_boundary_safe(
+    *,
+    step: str,
+    policy: dict[str, Any],
+    deps: AutoPromotionDeps,
+    lock: GcsLeaseLock | None,
+    run_started_mono: float | None,
+) -> None:
+    """Single pre-write checkpoint (F9 lock renew, F13 time window, §14-7 budget, kill switch)."""
+    # 1. Kill-switch re-read BEFORE EVERY write (SPEC §5 P2).
+    live_mode = parse_auto_promotion_mode(deps.kv_read_raw(AUTO_PROMOTION_MODE_KEY))
+    if live_mode != "on":
+        raise KillSwitchHalted(step=step, observed_mode=live_mode)
+    # 2. Execution window guard (F13).
+    in_win, _ = _in_execution_window(deps.now_fn(), policy)
+    if not in_win:
+        raise ExecutionWindowClosed(step=step, reason="halted_outside_execution_window")
+    # 3. Runtime budget guard (§14-7).
+    max_run = int((policy.get("runtime") or {}).get("max_run_seconds") or 1500)
+    if run_started_mono is not None and (deps.monotonic_fn() - run_started_mono) >= max_run:
+        raise ExecutionWindowClosed(step=step, reason="halted_max_run_seconds_exceeded")
+    # 4. GCS lease lock generation verification & renewal (F9).
+    if lock is not None and not lock.verify_and_renew():
+        raise LockLostError(step=step)
+
+
+def _assert_worker_serves_or_raise(source_sha: str, deps: AutoPromotionDeps) -> dict[str, Any]:
+    """Verify live Worker serves controller source SHA before kv-config/grant writes (F11)."""
+    checker = deps.check_worker_serves
+    if checker is None:
+        return {"skipped": True, "controller_source_sha": source_sha, "serves_source": True, "kv_config_blocked": False}
+    check = checker(source_sha)
+    if not isinstance(check, dict) or check.get("kv_config_blocked") or check.get("serves_source") is not True:
+        live = check.get("live_worker_sha", "unknown") if isinstance(check, dict) else "invalid"
+        raise RuntimeError(f"worker_not_the_deployed_source:{live}")
+    return check
+
+
+def _validate_controller_source_sha(deps: AutoPromotionDeps) -> tuple[str | None, str | None]:
+    """Validate controller STOCKVISION_SOURCE_SHA in mode=on (F11).
+
+    Returns ``(sha, None)`` on pass, or ``(None, hold_reason)`` on fail-closed (retryable hold).
+    """
+    current_sha = str(deps.controller_source_sha() or "").strip().lower()
+    if not _HEX40_RE.fullmatch(current_sha):
+        return None, "hold:controller_source_sha_missing"
+    if deps.expected_deployed_sha is not None:
+        expected = str(deps.expected_deployed_sha() or "").strip().lower()
+        if not _HEX40_RE.fullmatch(expected) or current_sha != expected:
+            return None, "hold:controller_source_sha_mismatch"
+    return current_sha, None
+
+
+def _pointer_identity(pointer: dict[str, Any] | None) -> dict[str, Any]:
+    return {k: (pointer or {}).get(k) for k in r33_switch.IDENTITY_KEYS}
+
+
+def _unwind_partial_forward(
+    packet: dict[str, Any],
+    deps: AutoPromotionDeps,
+    *,
+    failed_step: str | None = None,
+) -> dict[str, Any]:
     """Unwind partially written forward cutover steps (uses AP-4 ``unwind_cutover_steps`` if merged)."""
     unwind_fn = getattr(r33_switch, "unwind_cutover_steps", None)
     if unwind_fn is not None:
-        return unwind_fn(
-            packet,
-            kv_read=deps.kv_read,
-            kv_write=deps.kv_write,
-            load_merged_config=deps.load_merged_config,
-            d1_query=deps.learning_query,
-            d1_execute=deps.learning_execute,
-            snapshot_config=deps.snapshot_config,
-        )
+        sig = inspect.signature(unwind_fn)
+        kwargs: dict[str, Any] = {
+            "kv_read": deps.kv_read,
+            "kv_write": deps.kv_write,
+            "load_merged_config": deps.load_merged_config,
+            "snapshot_config": deps.snapshot_config,
+        }
+        # #784 F1 compat: support both renamed learning_query/learning_execute and legacy d1_query/d1_execute.
+        if "learning_query" in sig.parameters:
+            kwargs["learning_query"] = deps.learning_query
+        elif "d1_query" in sig.parameters:
+            kwargs["d1_query"] = deps.learning_query
+        if "learning_execute" in sig.parameters:
+            kwargs["learning_execute"] = deps.learning_execute
+        elif "d1_execute" in sig.parameters:
+            kwargs["d1_execute"] = deps.learning_execute
+        if "failed_step" in sig.parameters and failed_step is not None:
+            kwargs["failed_step"] = failed_step
+        if "readback_window" in sig.parameters:
+            kwargs["readback_window"] = deps.readback_window_seconds
+        if "readback_interval" in sig.parameters:
+            kwargs["readback_interval"] = deps.readback_interval_seconds
+        if "clock" in sig.parameters:
+            kwargs["clock"] = deps.monotonic_fn
+        if "sleep" in sig.parameters:
+            kwargs["sleep"] = deps.sleep_fn
+        return unwind_fn(packet, **kwargs)
 
     # SPEC fallback when AP-4 is not yet merged on origin/main.
     steps_unwound: list[str] = []
@@ -1105,9 +1487,7 @@ def _unwind_partial_forward(packet: dict[str, Any], deps: AutoPromotionDeps) -> 
             "unwind_failed_step": "observe",
             "unwind_error": str(exc),
         }
-    candidate = {k: packet["ensemble_row"][k] for k in r33_switch.IDENTITY_KEYS}
-    current = {k: (observed["pointer"] or {}).get(k) for k in r33_switch.IDENTITY_KEYS}
-    if current == candidate:
+    if _pointer_identity(observed["pointer"]) == _pointer_identity(packet["ensemble_row"]):
         return {
             "status": "rollback_failed",
             "unwound": False,
@@ -1118,19 +1498,25 @@ def _unwind_partial_forward(packet: dict[str, Any], deps: AutoPromotionDeps) -> 
     for step in ("r33-row", "grant", "admission", "kv-config"):
         try:
             if step == "r33-row":
-                if observed["r33_row"] is not None:
+                if observed["r33_row"] is not None or failed_step == "r33-row":
                     deps.learning_execute(
                         "DELETE FROM active8_ensemble_artifacts_v1 WHERE artifact_id=? "
                         "AND state='candidate' AND production_effect=0",
                         [packet["ensemble_row"]["artifact_id"]],
                     )
+                    after = deps.learning_query(
+                        "SELECT artifact_id FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?",
+                        [packet["ensemble_row"]["artifact_id"]],
+                    )
+                    if after:
+                        raise RuntimeError("r33_row_not_removed")
                     steps_unwound.append("r33-row")
                 continue
             write = packet["writes"][step]
             live_val = deps.kv_read(write["key"])
-            if digest(live_val) == digest(write["before"]):
+            if digest(live_val) == digest(write["before"]) and step != failed_step:
                 continue
-            if digest(live_val) != digest(write["after"]):
+            if digest(live_val) != digest(write["after"]) and step != failed_step:
                 raise RuntimeError("live_value_changed_before_unwind:" + write["key"])
             restored = r33_switch.rollback_value(packet, step)
             if step == "kv-config":
@@ -1138,7 +1524,8 @@ def _unwind_partial_forward(packet: dict[str, Any], deps: AutoPromotionDeps) -> 
             deps.kv_write(write["key"], restored)
             if step == "kv-config":
                 prior_cfg = packet["approval"]["prior_runtime_approval"]["configuration"]["trading_config"]
-                if digest(deps.load_merged_config()) != digest(prior_cfg):
+                ok, _ = _merged_config_matches_eventually(prior_cfg, deps)
+                if not ok:
                     raise RuntimeError("worker_merged_config_not_the_prior_config")
             steps_unwound.append(step)
         except Exception as exc:
@@ -1260,6 +1647,76 @@ def _build_reverse_cutover_packet(
     return packet
 
 
+def _write_mutable_json(bucket: Any, path: str, payload: dict[str, Any]) -> None:
+    """Write small mutable pointer/state file (e.g. rollback/current_packet.json)."""
+    blob = bucket.blob(path)
+    blob.upload_from_string(_canonical_bytes(payload), content_type="application/json")
+
+
+def _load_or_build_rollback_packet(
+    *,
+    cohort_id: str,
+    forward_packet: dict[str, Any],
+    policy: dict[str, Any],
+    policy_checksum: str,
+    as_of: str,
+    run_id: str,
+    deps: AutoPromotionDeps,
+) -> tuple[dict[str, Any], str, bool]:
+    """Load an in-flight rollback packet ONLY if steps remain half-written; otherwise rebuild fresh (F8).
+
+    Returns ``(rollback_packet, packet_path, reused_existing)``.
+    """
+    rb_prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback"
+    state_path = f"{rb_prefix}/current_packet.json"
+    state_doc, _ = _read_gcs_json(deps.bucket, state_path)
+
+    candidate_path: str | None = None
+    if isinstance(state_doc, dict) and not state_doc.get("unwound"):
+        p = state_doc.get("packet_path")
+        if isinstance(p, str) and p.strip():
+            candidate_path = p.strip()
+    elif state_doc is None:
+        # Backward compat with legacy rollback/packet.json if already half-applied.
+        legacy_path = f"{rb_prefix}/packet.json"
+        if _read_gcs_bytes(deps.bucket, legacy_path) is not None:
+            candidate_path = legacy_path
+
+    if candidate_path is not None:
+        existing_pkt, _ = _read_gcs_json(deps.bucket, candidate_path)
+        if isinstance(existing_pkt, dict):
+            try:
+                obs = _observe_live_state(existing_pkt, deps)
+                st = r33_switch.step_states(existing_pkt, obs)
+                any_step_done = any(st.get(step) == "done" for step in r33_switch.STEPS)
+            except Exception:
+                any_step_done = False
+            if any_step_done:
+                return existing_pkt, candidate_path, True
+
+    # No half-written steps (fresh rollback OR previous attempt unwound cleanly) -> build fresh packet!
+    new_packet = _build_reverse_cutover_packet(
+        forward_packet=forward_packet,
+        policy=policy,
+        policy_checksum=policy_checksum,
+        as_of=as_of,
+        deps=deps,
+    )
+    new_path = f"{rb_prefix}/packet-{run_id}.json"
+    _write_once_json(deps.bucket, new_path, new_packet)
+    _write_mutable_json(
+        deps.bucket,
+        state_path,
+        {
+            "packet_path": new_path,
+            "packet_checksum": new_packet.get("packet_checksum"),
+            "unwound": False,
+            "updated_at": _iso_utc(deps.now_fn()),
+        },
+    )
+    return new_packet, new_path, False
+
+
 def _execute_rollback_for_cohort(
     *,
     cohort_id: str,
@@ -1270,8 +1727,35 @@ def _execute_rollback_for_cohort(
     as_of: str,
     run_id: str,
     deps: AutoPromotionDeps,
+    lock: GcsLeaseLock | None = None,
+    run_started_mono: float | None = None,
 ) -> dict[str, Any]:
     """Execute (or resume) reverse cutover to the prior R33 cohort via AP-4 ``execute_reverse_cutover``."""
+    # F13: Rollback must also avoid intraday trading and 21:40-00:10 CD/evening-chain windows.
+    in_win, win_info = _in_execution_window(deps.now_fn(), policy)
+    if not in_win:
+        return {
+            "status": "wait",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "reason": "outside_execution_window",
+            "window": win_info,
+            "policy_checksum": policy_checksum,
+        }
+
+    # F11: Validate source SHA before rollback writes.
+    current_sha, sha_hold = _validate_controller_source_sha(deps)
+    if sha_hold is not None or current_sha is None:
+        return {
+            "status": "held",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "hold_reason": sha_hold or "hold:controller_source_sha_missing",
+            "reason": sha_hold or "hold:controller_source_sha_missing",
+            "retryable": True,
+            "policy_checksum": policy_checksum,
+        }
+
     now_iso = _iso_utc(deps.now_fn())
     _d1_upsert(
         deps.learning_execute,
@@ -1282,48 +1766,67 @@ def _execute_rollback_for_cohort(
         policy_checksum=policy_checksum,
         hold_reason=trigger_reason,
     )
-    rollback_packet_path = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/packet.json"
-    rollback_packet, _ = _read_gcs_json(deps.bucket, rollback_packet_path)
-    if rollback_packet is None:
-        try:
-            rollback_packet = _build_reverse_cutover_packet(
-                forward_packet=forward_packet,
-                policy=policy,
-                policy_checksum=policy_checksum,
-                as_of=as_of,
-                deps=deps,
-            )
-            _write_once_json(deps.bucket, rollback_packet_path, rollback_packet)
-        except Exception as exc:
-            err_receipt = {
-                "status": "rollback_failed",
+
+    rb_prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback"
+    state_path = f"{rb_prefix}/current_packet.json"
+    try:
+        rollback_packet, rollback_packet_path, reused_packet = _load_or_build_rollback_packet(
+            cohort_id=cohort_id,
+            forward_packet=forward_packet,
+            policy=policy,
+            policy_checksum=policy_checksum,
+            as_of=as_of,
+            run_id=run_id,
+            deps=deps,
+        )
+    except Exception as exc:
+        err_receipt = {
+            "status": "rollback_failed",
+            "cohort_id": cohort_id,
+            "trigger_reason": trigger_reason,
+            "error": str(exc),
+            "policy_checksum": policy_checksum,
+            "recorded_at": _iso_utc(deps.now_fn()),
+        }
+        _, r_sha = _write_once_json(deps.bucket, f"{rb_prefix}/result-{run_id}.json", err_receipt)
+        _d1_upsert(
+            deps.learning_execute,
+            cohort_id=cohort_id,
+            status="rollback_failed",
+            now_iso=_iso_utc(deps.now_fn()),
+            receipt_checksum=r_sha,
+            policy_checksum=policy_checksum,
+            hold_reason=f"rollback_prepare_failed:{exc}",
+        )
+        return {
+            "status": "rollback_failed",
+            "severity": "critical",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "reason": f"rollback_prepare_failed:{exc}",
+            "trigger_reason": trigger_reason,
+            "policy_checksum": policy_checksum,
+        }
+
+    # F11: On resume of a mid-way rollback packet, verify controller source SHA has not drifted.
+    if reused_packet:
+        pkt_sha = str(rollback_packet.get("controller_source_sha") or "").strip().lower()
+        if pkt_sha and pkt_sha != current_sha:
+            halt_doc = {
+                "status": "halted_by_source_sha_mismatch",
+                "phase": "rollback",
                 "cohort_id": cohort_id,
-                "trigger_reason": trigger_reason,
-                "error": str(exc),
+                "packet_source_sha": pkt_sha,
+                "current_source_sha": current_sha,
                 "policy_checksum": policy_checksum,
                 "recorded_at": _iso_utc(deps.now_fn()),
             }
-            _, r_sha = _write_once_json(
-                deps.bucket,
-                f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/result-{run_id}.json",
-                err_receipt,
-            )
-            _d1_upsert(
-                deps.learning_execute,
-                cohort_id=cohort_id,
-                status="rollback_failed",
-                now_iso=_iso_utc(deps.now_fn()),
-                receipt_checksum=r_sha,
-                policy_checksum=policy_checksum,
-                hold_reason=f"rollback_prepare_failed:{exc}",
-            )
+            _write_once_json(deps.bucket, f"{rb_prefix}/halt-sha-{run_id}.json", halt_doc)
             return {
-                "status": "rollback_failed",
-                "severity": "critical",
+                "status": "halted_by_source_sha_mismatch",
                 "mode": "on",
                 "cohort_id": cohort_id,
-                "reason": f"rollback_prepare_failed:{exc}",
-                "trigger_reason": trigger_reason,
+                "reason": "controller_source_sha_changed_since_prepare",
                 "policy_checksum": policy_checksum,
             }
 
@@ -1338,11 +1841,7 @@ def _execute_rollback_for_cohort(
             "policy_checksum": policy_checksum,
             "recorded_at": _iso_utc(deps.now_fn()),
         }
-        _, r_sha = _write_once_json(
-            deps.bucket,
-            f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/result-{run_id}.json",
-            err_receipt,
-        )
+        _, r_sha = _write_once_json(deps.bucket, f"{rb_prefix}/result-{run_id}.json", err_receipt)
         _d1_upsert(
             deps.learning_execute,
             cohort_id=cohort_id,
@@ -1363,24 +1862,45 @@ def _execute_rollback_for_cohort(
         }
 
     def _before_rollback_step(step: str) -> None:
-        cur_mode = parse_auto_promotion_mode(deps.kv_read_raw(AUTO_PROMOTION_MODE_KEY))
-        if cur_mode != "on":
-            raise KillSwitchHalted(step=step, observed_mode=cur_mode)
+        _assert_step_boundary_safe(
+            step=step,
+            policy=policy,
+            deps=deps,
+            lock=lock,
+            run_started_mono=run_started_mono,
+        )
+        if step == "grant":
+            _assert_worker_serves_or_raise(current_sha, deps)
+
+    exec_sig = inspect.signature(exec_fn)
+    exec_kwargs: dict[str, Any] = {
+        "now": deps.now_fn().astimezone(timezone.utc),
+        "kv_read": deps.kv_read,
+        "kv_write": deps.kv_write,
+        "load_merged_config": deps.load_merged_config,
+        "verify_active_approval": deps.verify_active_approval,
+        "promote_reinstate": lambda pkt: deps.promote_reinstate(pkt, True),
+        "snapshot_config": deps.snapshot_config,
+        "read_serving_table": lambda p: _read_gcs_bytes(deps.bucket, p),
+        "before_step": _before_rollback_step,
+    }
+    if "learning_query" in exec_sig.parameters:
+        exec_kwargs["learning_query"] = deps.learning_query
+    elif "d1_query" in exec_sig.parameters:
+        exec_kwargs["d1_query"] = deps.learning_query
+    if "check_worker_serves" in exec_sig.parameters and deps.check_worker_serves is not None:
+        exec_kwargs["check_worker_serves"] = lambda: _assert_worker_serves_or_raise(current_sha, deps)
+    if "readback_window" in exec_sig.parameters:
+        exec_kwargs["readback_window"] = deps.readback_window_seconds
+    if "readback_interval" in exec_sig.parameters:
+        exec_kwargs["readback_interval"] = deps.readback_interval_seconds
+    if "clock" in exec_sig.parameters:
+        exec_kwargs["clock"] = deps.monotonic_fn
+    if "sleep" in exec_sig.parameters:
+        exec_kwargs["sleep"] = deps.sleep_fn
 
     try:
-        rb_result = exec_fn(
-            rollback_packet,
-            now=deps.now_fn().astimezone(timezone.utc),
-            kv_read=deps.kv_read,
-            kv_write=deps.kv_write,
-            load_merged_config=deps.load_merged_config,
-            verify_active_approval=deps.verify_active_approval,
-            d1_query=deps.learning_query,
-            promote_reinstate=lambda pkt: deps.promote_reinstate(pkt, True),
-            snapshot_config=deps.snapshot_config,
-            read_serving_table=lambda p: _read_gcs_bytes(deps.bucket, p),
-            before_step=_before_rollback_step,
-        )
+        rb_result = exec_fn(rollback_packet, **exec_kwargs)
     except KillSwitchHalted as halted:
         halt_doc = {
             "status": "halted_by_kill_switch",
@@ -1391,11 +1911,7 @@ def _execute_rollback_for_cohort(
             "policy_checksum": policy_checksum,
             "recorded_at": _iso_utc(deps.now_fn()),
         }
-        _write_once_json(
-            deps.bucket,
-            f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/halt-{halted.step}-{run_id}.json",
-            halt_doc,
-        )
+        _write_once_json(deps.bucket, f"{rb_prefix}/halt-{halted.step}-{run_id}.json", halt_doc)
         return {
             "status": "halted_by_kill_switch",
             "mode": halted.observed_mode,
@@ -1404,47 +1920,107 @@ def _execute_rollback_for_cohort(
             "reason": "halted_by_kill_switch",
             "policy_checksum": policy_checksum,
         }
-
-    # If execute_reverse_cutover caught KillSwitchHalted inside its try/except block, surface it cleanly.
-    if isinstance(rb_result, dict) and "halted_by_kill_switch:" in str(rb_result.get("error") or ""):
-        err_parts = str(rb_result["error"]).split(":")
-        step_name = err_parts[1] if len(err_parts) > 1 else str(rb_result.get("failed_step") or "unknown")
-        obs_mode = err_parts[2] if len(err_parts) > 2 else "off"
+    except LockLostError as lost:
+        return {
+            "status": "lock_lost",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "failed_step": lost.step,
+            "reason": "lock_lost",
+            "policy_checksum": policy_checksum,
+        }
+    except ExecutionWindowClosed as win_exc:
         halt_doc = {
-            "status": "halted_by_kill_switch",
+            "status": "wait",
             "phase": "rollback",
             "cohort_id": cohort_id,
-            "halted_before_step": step_name,
-            "observed_mode": obs_mode,
+            "halted_before_step": win_exc.step,
+            "reason": win_exc.reason,
             "policy_checksum": policy_checksum,
             "recorded_at": _iso_utc(deps.now_fn()),
         }
-        _write_once_json(
-            deps.bucket,
-            f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/halt-{step_name}-{run_id}.json",
-            halt_doc,
-        )
+        _write_once_json(deps.bucket, f"{rb_prefix}/halt-window-{win_exc.step}-{run_id}.json", halt_doc)
         return {
-            "status": "halted_by_kill_switch",
-            "mode": obs_mode,
+            "status": "wait",
+            "mode": "on",
             "cohort_id": cohort_id,
-            "halted_before_step": step_name,
-            "reason": "halted_by_kill_switch",
+            "halted_before_step": win_exc.step,
+            "reason": win_exc.reason,
             "policy_checksum": policy_checksum,
         }
+
+    # Surface boundary-stop signals if execute_reverse_cutover returned them inside rb_result.
+    if isinstance(rb_result, dict):
+        rb_status = str(rb_result.get("status") or "")
+        rb_err = str(rb_result.get("error") or "")
+        if rb_status == "halted_by_kill_switch" or "halted_by_kill_switch:" in rb_err:
+            err_parts = rb_err.split(":")
+            step_name = (
+                str(rb_result.get("halted_before_step") or "")
+                or (err_parts[1] if len(err_parts) > 1 else str(rb_result.get("failed_step") or "unknown"))
+            )
+            obs_mode = err_parts[2] if len(err_parts) > 2 else "off"
+            halt_doc = {
+                "status": "halted_by_kill_switch",
+                "phase": "rollback",
+                "cohort_id": cohort_id,
+                "halted_before_step": step_name,
+                "observed_mode": obs_mode,
+                "policy_checksum": policy_checksum,
+                "recorded_at": _iso_utc(deps.now_fn()),
+            }
+            _write_once_json(deps.bucket, f"{rb_prefix}/halt-{step_name}-{run_id}.json", halt_doc)
+            return {
+                "status": "halted_by_kill_switch",
+                "mode": obs_mode,
+                "cohort_id": cohort_id,
+                "halted_before_step": step_name,
+                "reason": "halted_by_kill_switch",
+                "policy_checksum": policy_checksum,
+            }
+        if rb_status == "lock_lost" or "lock_lost:" in rb_err:
+            return {
+                "status": "lock_lost",
+                "mode": "on",
+                "cohort_id": cohort_id,
+                "failed_step": rb_result.get("failed_step"),
+                "reason": "lock_lost",
+                "policy_checksum": policy_checksum,
+            }
+        if "halted_outside_execution_window:" in rb_err or "halted_max_run_seconds_exceeded:" in rb_err:
+            reason_tag = "halted_max_run_seconds_exceeded" if "halted_max_run_seconds_exceeded:" in rb_err else "halted_outside_execution_window"
+            return {
+                "status": "wait",
+                "mode": "on",
+                "cohort_id": cohort_id,
+                "halted_before_step": rb_result.get("failed_step"),
+                "reason": reason_tag,
+                "policy_checksum": policy_checksum,
+            }
+
+    # F8: Record whether rollback unwound cleanly (so next retry discards stale rollback packet).
+    if isinstance(rb_result, dict) and (rb_result.get("unwound") is True or rb_result.get("status") == "rolled_back"):
+        _write_mutable_json(
+            deps.bucket,
+            state_path,
+            {
+                "packet_path": rollback_packet_path,
+                "packet_checksum": rollback_packet.get("packet_checksum"),
+                "unwound": True,
+                "completed": rb_result.get("status") == "rolled_back",
+                "updated_at": _iso_utc(deps.now_fn()),
+            },
+        )
 
     receipt = {
         "cohort_id": cohort_id,
         "trigger_reason": trigger_reason,
+        "rollback_packet_path": rollback_packet_path,
         "rollback_result": rb_result,
         "policy_checksum": policy_checksum,
         "recorded_at": _iso_utc(deps.now_fn()),
     }
-    _, r_sha = _write_once_json(
-        deps.bucket,
-        f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/rollback/result-{run_id}.json",
-        receipt,
-    )
+    _, r_sha = _write_once_json(deps.bucket, f"{rb_prefix}/result-{run_id}.json", receipt)
     final_status = "rolled_back" if rb_result.get("status") == "rolled_back" else "rollback_failed"
     _d1_upsert(
         deps.learning_execute,
@@ -1481,12 +2057,46 @@ def _execute_forward_steps_and_h1(
     deps: AutoPromotionDeps,
     health_mod: Any,
     h0_result: dict[str, Any] | None = None,
+    lock: GcsLeaseLock | None = None,
+    run_started_mono: float | None = None,
 ) -> dict[str, Any]:
     """Execute (or resume) the 5 forward cutover steps in ``mode=on``, then run H1."""
     now = deps.now_fn().astimezone(timezone.utc)
     _call_r33_switch_validate_packet(packet, now=now, rollback=False, policy=policy)
     granted_cfg = packet["approval"]["configuration"]["trading_config"]
     prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
+
+    # F11: Verify controller source SHA matches the packet before continuing writes.
+    current_sha, sha_hold = _validate_controller_source_sha(deps)
+    if sha_hold is not None or current_sha is None:
+        return {
+            "status": "held",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "hold_reason": sha_hold or "hold:controller_source_sha_missing",
+            "reason": sha_hold or "hold:controller_source_sha_missing",
+            "retryable": True,
+            "policy_checksum": policy_checksum,
+        }
+    pkt_sha = str(packet.get("controller_source_sha") or "").strip().lower()
+    if pkt_sha != current_sha:
+        halt_doc = {
+            "status": "halted_by_source_sha_mismatch",
+            "phase": "forward",
+            "cohort_id": cohort_id,
+            "packet_source_sha": pkt_sha,
+            "current_source_sha": current_sha,
+            "policy_checksum": policy_checksum,
+            "recorded_at": _iso_utc(deps.now_fn()),
+        }
+        _write_once_json(deps.bucket, f"{prefix}/halt-sha-{run_id}.json", halt_doc)
+        return {
+            "status": "halted_by_source_sha_mismatch",
+            "mode": "on",
+            "cohort_id": cohort_id,
+            "reason": "controller_source_sha_changed_since_prepare",
+            "policy_checksum": policy_checksum,
+        }
 
     try:
         observed = _observe_live_state(packet, deps)
@@ -1502,6 +2112,7 @@ def _execute_forward_steps_and_h1(
             }
         raise
 
+    # Pre-write check_prior remains strict single-read fail-closed (SPEC §14-5).
     if states["kv-config"] == "pending":
         old_adm = packet["writes"]["admission"]["before"]
         r33_switch.check_prior(
@@ -1531,38 +2142,93 @@ def _execute_forward_steps_and_h1(
             raise
 
         if states[step] == "done":
+            # F7: Post-write verification on already-done step uses 90s bounded readback.
             if step == "kv-config":
-                if digest(deps.load_merged_config()) != digest(granted_cfg):
+                ok, _ = _merged_config_matches_eventually(granted_cfg, deps)
+                if not ok:
                     raise RuntimeError("worker_merged_config_not_the_granted_config")
             if step == "grant":
-                if digest(deps.verify_active_approval(packet["admission"])) != digest(packet["approval"]):
+                ok, _ = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
+                if not ok:
                     raise RuntimeError("active_grant_not_the_cutover_grant")
+            # F4/F6: Ensure step receipt exists (e.g. crash after promotion commit before writing steps/promotion.json).
+            step_path = f"{prefix}/steps/{step}.json"
+            if _read_gcs_bytes(deps.bucket, step_path) is None:
+                backfill_receipt = {
+                    "step": step,
+                    "status": "done",
+                    "cohort_id": cohort_id,
+                    "packet_checksum": packet["packet_checksum"],
+                    "policy_checksum": policy_checksum,
+                    "detail": {"recovered_from_live_state": True},
+                    "completed_at": _iso_utc(deps.now_fn()),
+                }
+                _write_once_or_reuse_json(deps.bucket, step_path, backfill_receipt)
             continue
 
-        # Kill-switch re-read BEFORE EVERY write (SPEC §5 P2).
-        live_mode = parse_auto_promotion_mode(deps.kv_read_raw(AUTO_PROMOTION_MODE_KEY))
-        if live_mode != "on":
+        # Pre-write checkpoint: kill switch + execution window + runtime budget + lock verify/renew (F9/F13/§14-7).
+        try:
+            _assert_step_boundary_safe(
+                step=step,
+                policy=policy,
+                deps=deps,
+                lock=lock,
+                run_started_mono=run_started_mono,
+            )
+        except KillSwitchHalted as halted:
             halt_receipt = {
                 "status": "halted_by_kill_switch",
                 "cohort_id": cohort_id,
                 "halted_before_step": step,
-                "observed_mode": live_mode,
+                "observed_mode": halted.observed_mode,
                 "step_states": states,
                 "steps_executed": steps_executed,
                 "policy_checksum": policy_checksum,
                 "recorded_at": _iso_utc(deps.now_fn()),
             }
-            _, halt_sha = _write_once_json(
-                deps.bucket,
-                f"{prefix}/halt-{step}-{run_id}.json",
-                halt_receipt,
-            )
+            _, halt_sha = _write_once_json(deps.bucket, f"{prefix}/halt-{step}-{run_id}.json", halt_receipt)
             return {
                 "status": "halted_by_kill_switch",
-                "mode": live_mode,
+                "mode": halted.observed_mode,
                 "cohort_id": cohort_id,
                 "halted_before_step": step,
                 "reason": "halted_by_kill_switch",
+                "step_states": states,
+                "steps_executed": steps_executed,
+                "receipt_checksum": halt_sha,
+                "policy_checksum": policy_checksum,
+            }
+        except LockLostError:
+            # F9: NEVER unwind on lock loss (another active runner may now own and mutate the cutover).
+            return {
+                "status": "lock_lost",
+                "mode": "on",
+                "cohort_id": cohort_id,
+                "failed_step": step,
+                "reason": "lock_lost",
+                "step_states": states,
+                "steps_executed": steps_executed,
+                "policy_checksum": policy_checksum,
+            }
+        except ExecutionWindowClosed as win_exc:
+            # F13 / §14-7: Stop cleanly at step boundary without unwinding.
+            halt_receipt = {
+                "status": "wait",
+                "cohort_id": cohort_id,
+                "halted_before_step": step,
+                "reason": win_exc.reason,
+                "step_states": states,
+                "steps_executed": steps_executed,
+                "policy_checksum": policy_checksum,
+                "recorded_at": _iso_utc(deps.now_fn()),
+            }
+            _, halt_sha = _write_once_json(deps.bucket, f"{prefix}/halt-window-{step}-{run_id}.json", halt_receipt)
+            return {
+                "status": "wait",
+                "mode": "on",
+                "cohort_id": cohort_id,
+                "halted_before_step": step,
+                "reason": win_exc.reason,
                 "step_states": states,
                 "steps_executed": steps_executed,
                 "receipt_checksum": halt_sha,
@@ -1574,11 +2240,14 @@ def _execute_forward_steps_and_h1(
             if step in packet["writes"]:
                 write = packet["writes"][step]
                 if step != "kv-config":
-                    if digest(deps.load_merged_config()) != digest(granted_cfg):
+                    ok, _ = _merged_config_matches_eventually(granted_cfg, deps)
+                    if not ok:
                         raise RuntimeError("worker_merged_config_not_the_granted_config")
                 if deps.kv_read(write["key"]) != write["before"]:
                     raise RuntimeError("live_state_drift:live_value_changed_before_write:" + write["key"])
                 if step == "kv-config":
+                    # F11: Worker must serve deployed controller source before kv-config write.
+                    step_detail["worker_check"] = _assert_worker_serves_or_raise(current_sha, deps)
                     step_detail["snapshot_id"] = deps.snapshot_config(
                         write["before"],
                         write["after"],
@@ -1586,22 +2255,30 @@ def _execute_forward_steps_and_h1(
                     )
                     if deps.kv_read(write["key"]) != write["before"]:
                         raise RuntimeError("live_state_drift:live_value_changed_before_write:" + write["key"])
+                if step == "grant":
+                    # F11: Re-verify Worker unit before grant write as well.
+                    step_detail["worker_check"] = _assert_worker_serves_or_raise(current_sha, deps)
                 deps.kv_write(write["key"], write["after"])
                 any_written = True
                 if step == "kv-config":
-                    if digest(deps.load_merged_config()) != digest(granted_cfg):
+                    # F7: 90s bounded readback for Worker merged config.
+                    ok, _ = _merged_config_matches_eventually(granted_cfg, deps)
+                    if not ok:
                         raise RuntimeError("worker_merged_config_not_the_granted_config")
                 if step == "grant":
-                    if digest(deps.verify_active_approval(packet["admission"])) != digest(packet["approval"]):
+                    ok, _ = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
+                    if not ok:
                         raise RuntimeError("active_grant_not_the_cutover_grant")
                 step_detail["key"] = write["key"]
                 step_detail["to_checksum"] = digest(write["after"])
             elif step == "r33-row":
                 from services.r33_crossfit_serving import table_bytes
 
-                if digest(deps.load_merged_config()) != digest(granted_cfg):
+                ok_cfg, _ = _merged_config_matches_eventually(granted_cfg, deps)
+                if not ok_cfg:
                     raise RuntimeError("worker_merged_config_not_the_granted_config")
-                if digest(deps.verify_active_approval(packet["admission"])) != digest(packet["approval"]):
+                ok_grant, _ = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
+                if not ok_grant:
                     raise RuntimeError("active_grant_not_the_cutover_grant")
                 st_path = packet["approval"]["approved_r33_cutover"]["calibration"]["serving_table_path"]
                 st_body = table_bytes(packet["serving_table"])
@@ -1626,10 +2303,18 @@ def _execute_forward_steps_and_h1(
                 step_detail["serving_table_path"] = st_path
                 step_detail["artifact_id"] = row["artifact_id"]
             elif step == "promotion":
-                if digest(deps.load_merged_config()) != digest(granted_cfg):
+                ok_cfg, _ = _merged_config_matches_eventually(granted_cfg, deps)
+                if not ok_cfg:
                     raise RuntimeError("worker_merged_config_not_the_granted_config")
-                if digest(deps.verify_active_approval(packet["admission"])) != digest(packet["approval"]):
+                ok_grant, _ = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
+                if not ok_grant:
                     raise RuntimeError("active_grant_not_the_cutover_grant")
+                # F2 / SPEC §14-3: Real publisher dry-run AFTER r33-row INSERT and BEFORE commit;
+                # failure here triggers unwind of the 4 prior steps.
+                pub_dry = deps.promote_forward(packet, False)
+                if not isinstance(pub_dry, dict) or pub_dry.get("status") != "dry_run" or pub_dry.get("can_promote") is not True:
+                    raise RuntimeError("publisher_dry_run_not_promotable:" + str(pub_dry))
+                step_detail["publisher_dry_run"] = pub_dry
                 promo = deps.promote_forward(packet, True)
                 any_written = True
                 if not isinstance(promo, dict) or promo.get("status") != "ok":
@@ -1648,7 +2333,7 @@ def _execute_forward_steps_and_h1(
                 "detail": step_detail,
                 "completed_at": _iso_utc(deps.now_fn()),
             }
-            _write_once_json(deps.bucket, f"{prefix}/steps/{step}.json", step_receipt)
+            _write_once_or_reuse_json(deps.bucket, f"{prefix}/steps/{step}.json", step_receipt)
             steps_executed.append(step)
         except Exception as exc:
             if "live_state_drift" in str(exc):
@@ -1661,9 +2346,22 @@ def _execute_forward_steps_and_h1(
                     "steps_executed": steps_executed,
                     "policy_checksum": policy_checksum,
                 }
+            # F6: If promotion already committed (e.g. crash while writing steps/promotion.json),
+            # DO NOT unwind or mark rollback_failed — stay in `applying` so next run completes receipt & runs H1!
+            if step == "promotion":
+                try:
+                    cur_obs = _observe_live_state(packet, deps)
+                    if _pointer_identity(cur_obs["pointer"]) == _pointer_identity(packet["ensemble_row"]):
+                        raise
+                except RuntimeError:
+                    raise
             # Mid-way failure after partial writes (before promotion committed): unwind in reverse order.
-            if any_written or steps_executed:
-                unwind = _unwind_partial_forward(packet, deps)
+            # Also unwind if prior steps were already written in an earlier run (e.g. promotion dry-run failed on resume).
+            had_prior_writes = any_written or bool(steps_executed) or any(
+                states.get(prev_step) == "done" for prev_step in ("kv-config", "admission", "grant", "r33-row")
+            )
+            if had_prior_writes:
+                unwind = _unwind_partial_forward(packet, deps, failed_step=step)
                 unwind_receipt = {
                     "cohort_id": cohort_id,
                     "failed_step": step,
@@ -1703,25 +2401,43 @@ def _execute_forward_steps_and_h1(
             raise
 
     # All 5 steps done -> H1 immediate post-write health check (AP-5).
-    final_states = r33_switch.step_states(packet, _observe_live_state(packet, deps))
-    active_approval = deps.verify_active_approval(packet["admission"])
-    worker_merged_digest = digest(deps.load_merged_config())
-    resolver_checks = deps.resolve_serving_pool(tuple(packet["ensemble"]["model_order"]))
-    h1_result = health_mod.h1(
-        step_states=final_states,
-        active_approval=active_approval,
-        packet=packet,
-        worker_merged_digest=worker_merged_digest,
-        resolver_checks=resolver_checks,
-    )
-    h1_receipt = {
-        **h1_result,
-        "cohort_id": cohort_id,
-        "packet_checksum": packet["packet_checksum"],
-        "policy_checksum": policy_checksum,
-        "checked_at": _iso_utc(deps.now_fn()),
-    }
-    _, h1_sha = _write_once_json(deps.bucket, f"{prefix}/health/h1.json", h1_receipt)
+    # F4: If health/h1.json already exists for this packet (crash before D1 upsert applied_unverified),
+    # reuse its immutable receipt & sha instead of raising write_once_receipt_conflict!
+    h1_path = f"{prefix}/health/h1.json"
+    existing_h1, existing_h1_sha = _read_gcs_json(deps.bucket, h1_path)
+    if (
+        isinstance(existing_h1, dict)
+        and existing_h1_sha is not None
+        and existing_h1.get("packet_checksum") == packet["packet_checksum"]
+        and existing_h1.get("status") in ("pass", "fail_attributable", "inconclusive")
+    ):
+        h1_result = {
+            "status": existing_h1["status"],
+            "reasons": list(existing_h1.get("reasons") or []),
+            "evidence": existing_h1.get("evidence") or {},
+        }
+        h1_sha = existing_h1_sha
+    else:
+        final_states = r33_switch.step_states(packet, _observe_live_state(packet, deps))
+        # F7: Bounded 90s readback before H1 so KV edge cache lag never triggers spurious H1 rollback.
+        _, active_approval = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
+        _, worker_merged_digest = _merged_config_matches_eventually(granted_cfg, deps)
+        resolver_checks = deps.resolve_serving_pool(tuple(packet["ensemble"]["model_order"]))
+        h1_result = health_mod.h1(
+            step_states=final_states,
+            active_approval=active_approval,
+            packet=packet,
+            worker_merged_digest=worker_merged_digest,
+            resolver_checks=resolver_checks,
+        )
+        h1_receipt = {
+            **h1_result,
+            "cohort_id": cohort_id,
+            "packet_checksum": packet["packet_checksum"],
+            "policy_checksum": policy_checksum,
+            "checked_at": _iso_utc(deps.now_fn()),
+        }
+        _, h1_sha = _write_once_or_reuse_json(deps.bucket, h1_path, h1_receipt)
 
     if h1_result["status"] != "pass":
         trigger = "h1_failed:" + ",".join(h1_result.get("reasons") or ["unknown"])
@@ -1734,6 +2450,8 @@ def _execute_forward_steps_and_h1(
             as_of=as_of,
             run_id=run_id,
             deps=deps,
+            lock=lock,
+            run_started_mono=run_started_mono,
         )
 
     _d1_upsert(
@@ -1759,6 +2477,75 @@ def _execute_forward_steps_and_h1(
     }
 
 
+def _resolve_cutover_completed_at(
+    *,
+    cohort_id: str,
+    packet: dict[str, Any],
+    deps: AutoPromotionDeps,
+) -> datetime | None:
+    """Resolve the UTC timestamp when forward cutover completed (for §14-6b first-night H2)."""
+    prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
+    h1_doc, _ = _read_gcs_json(deps.bucket, f"{prefix}/health/h1.json")
+    if isinstance(h1_doc, dict):
+        ts = _parse_utc_timestamp(h1_doc.get("checked_at"))
+        if ts is not None:
+            return ts
+    promo_doc, _ = _read_gcs_json(deps.bucket, f"{prefix}/steps/promotion.json")
+    if isinstance(promo_doc, dict):
+        ts = _parse_utc_timestamp(promo_doc.get("completed_at"))
+        if ts is not None:
+            return ts
+    ts = _parse_utc_timestamp((packet.get("approval") or {}).get("approved_at"))
+    return ts
+
+
+def _filter_post_cutover_coverage_rows(
+    coverage_rows: list[dict[str, Any]],
+    *,
+    cutover_completed_at: datetime | None,
+    cutover_tw_date: str | None,
+) -> list[dict[str, Any]]:
+    """Keep ONLY coverage rows produced after cutover completion (Wei 12/22 AQ §14-6b)."""
+    filtered: list[dict[str, Any]] = []
+    for row in coverage_rows:
+        if not isinstance(row, dict):
+            continue
+        ts = _parse_utc_timestamp(row.get("created_at"))
+        if cutover_completed_at is not None and ts is not None:
+            if ts > cutover_completed_at:
+                filtered.append(row)
+            continue
+        # Fallback when row has no parseable created_at: compare signal_date >= cutover_tw_date.
+        raw_meta = row.get("meta") if "meta" in row else row
+        meta = None
+        if isinstance(raw_meta, dict):
+            meta = raw_meta
+        elif isinstance(raw_meta, str):
+            try:
+                meta = json.loads(raw_meta)
+            except Exception:
+                meta = None
+        sig_date = meta.get("signal_date") if isinstance(meta, dict) else None
+        if cutover_tw_date is None or (isinstance(sig_date, str) and sig_date >= cutover_tw_date):
+            filtered.append(row)
+    return filtered
+
+
+def _call_pipeline_status_reader(
+    reader: Callable[..., Any],
+    target_signal_date: str,
+    *,
+    cutover_completed_at: datetime | None,
+) -> Any:
+    try:
+        sig = inspect.signature(reader)
+        if "cutover_completed_at" in sig.parameters:
+            return reader(target_signal_date, cutover_completed_at=cutover_completed_at)
+    except (ValueError, TypeError):
+        pass
+    return reader(target_signal_date)
+
+
 def _evaluate_h2_for_cohort(
     *,
     cohort_id: str,
@@ -1768,8 +2555,10 @@ def _evaluate_h2_for_cohort(
     policy_checksum: str,
     deps: AutoPromotionDeps,
     health_mod: Any,
+    lock: GcsLeaseLock | None = None,
+    run_started_mono: float | None = None,
 ) -> dict[str, Any]:
-    """Run H2 post-pipeline verification for an ``applied_unverified`` cohort."""
+    """Run H2 post-pipeline verification for an ``applied_unverified`` cohort (F3 / §14-4 / §14-6b)."""
     prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
     packet, _ = _read_gcs_json(deps.bucket, f"{prefix}/packet.json")
     if packet is None:
@@ -1782,20 +2571,50 @@ def _evaluate_h2_for_cohort(
         }
 
     trading_today = tw_is_trading_day(as_of, read_holiday=deps.kv_read_raw)
+    cutover_completed_at = _resolve_cutover_completed_at(cohort_id=cohort_id, packet=packet, deps=deps)
+    cutover_business_date = (packet.get("admission") or {}).get("business_date")
+    cutover_tw_date = (
+        cutover_completed_at.astimezone(TW_TZ).date().isoformat()
+        if cutover_completed_at is not None
+        else (cutover_business_date if isinstance(cutover_business_date, str) and _ISO_DATE_RE.fullmatch(cutover_business_date) else None)
+    )
     eff_date = (
         ((packet.get("approval") or {}).get("approved_r33_cutover") or {})
         .get("first_night", {})
         .get("effective_signal_date")
     )
-    waited_days = (
-        count_trading_days_between(eff_date, as_of, read_holiday=deps.kv_read_raw)
-        if isinstance(eff_date, str) and _ISO_DATE_RE.fullmatch(eff_date)
-        else 0
-    )
-    coverage_rows = deps.ops_query(
+    # Wei 12/22 AQ §14-6b: Include the first night (evening D 21:45 after D 20:30 cutover) in H2!
+    # At TW 20:30 on day as_of (e.g. D+1), evening-chain for as_of has NOT started yet (runs 21:45),
+    # so the latest due signal_date is prev_trading_day(as_of) = D (or as_of itself if now is post-evening-chain
+    # or as_of == cutover_tw_date).
+    now_tw = deps.now_fn().astimezone(TW_TZ)
+    first_night_date = cutover_tw_date or eff_date
+    if now_tw.date().isoformat() == as_of and (now_tw.hour * 60 + now_tw.minute) < (21 * 60 + 45):
+        if cutover_tw_date is not None and as_of > cutover_tw_date:
+            target_signal_date = prev_trading_day(as_of, read_holiday=deps.kv_read_raw)
+        else:
+            target_signal_date = as_of
+    else:
+        target_signal_date = as_of
+
+    # Count trading days whose evening-chain should have completed since first_night_date.
+    if first_night_date is not None and _ISO_DATE_RE.fullmatch(first_night_date):
+        if now_tw.date().isoformat() == as_of and (now_tw.hour * 60 + now_tw.minute) < (21 * 60 + 45) and as_of <= first_night_date:
+            waited_days = 0
+        else:
+            waited_days = count_trading_days_between(first_night_date, target_signal_date, read_holiday=deps.kv_read_raw)
+    else:
+        waited_days = 0
+
+    raw_coverage_rows = deps.ops_query(
         "SELECT level, cron_name, message, meta, created_at FROM system_logs "
         "WHERE cron_name = 'r33-serving-coverage' ORDER BY created_at DESC LIMIT 20",
         [],
+    )
+    coverage_rows = _filter_post_cutover_coverage_rows(
+        raw_coverage_rows,
+        cutover_completed_at=cutover_completed_at,
+        cutover_tw_date=cutover_tw_date,
     )
     plan_rows = deps.paper_query(
         "SELECT p.* FROM l4_portfolio_head_v1 h "
@@ -1805,22 +2624,44 @@ def _evaluate_h2_for_cohort(
     )
     plan_head = plan_rows[0] if plan_rows else None
     pipeline_status = (
-        deps.pipeline_status_reader(as_of) if deps.pipeline_status_reader is not None else None
+        _call_pipeline_status_reader(
+            deps.pipeline_status_reader,
+            target_signal_date,
+            cutover_completed_at=cutover_completed_at,
+        )
+        if deps.pipeline_status_reader is not None
+        else None
     )
 
-    h2_result = health_mod.h2(
-        coverage_rows=coverage_rows,
-        plan_head=plan_head,
-        packet=packet,
-        is_trading_day=trading_today,
-        pipeline_status=pipeline_status,
-        max_wait_trading_days=policy["h2"]["max_wait_trading_days"],
-        waited_trading_days=waited_days,
-    )
+    # Pass cutover_completed_at to AP-5 h2() when supported; otherwise project an in-memory view
+    # of packet with effective_signal_date = min(eff_date, first_night_date) ONLY for the H2 call
+    # (sealed packet.json keeps its original effective_signal_date per §14-6b).
+    h2_sig = inspect.signature(health_mod.h2)
+    h2_kwargs: dict[str, Any] = {
+        "coverage_rows": coverage_rows,
+        "plan_head": plan_head,
+        "is_trading_day": trading_today,
+        "pipeline_status": pipeline_status,
+        "max_wait_trading_days": policy["h2"]["max_wait_trading_days"],
+        "waited_trading_days": waited_days,
+    }
+    if "cutover_completed_at" in h2_sig.parameters:
+        h2_kwargs["packet"] = packet
+        h2_kwargs["cutover_completed_at"] = _iso_utc(cutover_completed_at) if cutover_completed_at else None
+    else:
+        h2_packet = packet
+        if first_night_date and eff_date and first_night_date < eff_date:
+            h2_packet = deepcopy(packet)
+            h2_packet["approval"]["approved_r33_cutover"]["first_night"]["effective_signal_date"] = first_night_date
+        h2_kwargs["packet"] = h2_packet
+
+    h2_result = health_mod.h2(**h2_kwargs)
     h2_receipt = {
         **h2_result,
         "cohort_id": cohort_id,
         "as_of": as_of,
+        "target_signal_date": target_signal_date,
+        "cutover_completed_at": _iso_utc(cutover_completed_at) if cutover_completed_at else None,
         "waited_trading_days": waited_days,
         "packet_checksum": packet["packet_checksum"],
         "policy_checksum": policy_checksum,
@@ -1828,7 +2669,7 @@ def _evaluate_h2_for_cohort(
     }
     h2_path = f"{prefix}/health/h2-{as_of}.json"
     try:
-        _, h2_sha = _write_once_json(deps.bucket, h2_path, h2_receipt)
+        _, h2_sha = _write_once_or_reuse_json(deps.bucket, h2_path, h2_receipt)
     except RuntimeError as exc:
         if "write_once_receipt_conflict:" not in str(exc):
             raise
@@ -1890,23 +2731,130 @@ def _evaluate_h2_for_cohort(
         as_of=as_of,
         run_id=run_id,
         deps=deps,
+        lock=lock,
+        run_started_mono=run_started_mono,
     )
 
 
 def _validate_rehearsal(rehearsal: Any, mode: str) -> dict[str, str] | None:
+    """Validate dry_run-only ``rehearsal`` payload (SPEC §14-1: ``assume_live_cohort`` and/or ``cohort_id``)."""
     if rehearsal is None:
         return None
     if mode != "dry_run":
         raise AutoPromotionBadRequest("rehearsal_only_allowed_in_dry_run")
     if not isinstance(rehearsal, dict):
         raise AutoPromotionBadRequest("rehearsal_must_be_object")
-    extra = set(rehearsal) - {"assume_live_cohort"}
+    extra = set(rehearsal) - {"assume_live_cohort", "cohort_id"}
     if extra:
         raise AutoPromotionBadRequest("rehearsal_unexpected_keys:" + ",".join(sorted(extra)))
+    out: dict[str, str] = {}
     assume = rehearsal.get("assume_live_cohort")
-    if not isinstance(assume, str) or not assume.strip():
-        raise AutoPromotionBadRequest("rehearsal_assume_live_cohort_required")
-    return {"assume_live_cohort": assume.strip()}
+    if assume is not None:
+        if not isinstance(assume, str) or not assume.strip():
+            raise AutoPromotionBadRequest("rehearsal_assume_live_cohort_invalid")
+        out["assume_live_cohort"] = assume.strip()
+    target_cid = rehearsal.get("cohort_id")
+    if target_cid is not None:
+        if not isinstance(target_cid, str) or not target_cid.strip():
+            raise AutoPromotionBadRequest("rehearsal_cohort_id_invalid")
+        out["cohort_id"] = target_cid.strip()
+    if not out:
+        raise AutoPromotionBadRequest("rehearsal_assume_live_cohort_or_cohort_id_required")
+    return out
+
+
+def _is_permanent_degradation_error(exc: Exception) -> bool:
+    """Distinguish permanent sealed-content errors from transient GCS/network/5xx errors (SPEC §14-2, §14-10)."""
+    msg = str(exc).lower()
+    if isinstance(exc, ValueError) and any(tok in msg for tok in _PERMANENT_DEGRADATION_ERROR_TOKENS):
+        return True
+    if any(
+        tok in msg
+        for tok in (
+            "prior_oof_missing",
+            "serving_member_untrained",
+            "incompatible_oof_semantics",
+            "checksum_mismatch",
+            "schema_invalid",
+        )
+    ):
+        return True
+    return False
+
+
+def _verify_min_prior_cohorts_retained(
+    *,
+    candidate_cohort_id: str,
+    candidate_cutoff: str | None,
+    effective_live_cohort: str,
+    min_prior_retained: int,
+    rehearsal_bypass: bool,
+    deps: AutoPromotionDeps,
+) -> tuple[bool, dict[str, Any]]:
+    """Enforce ``min_prior_cohorts_retained`` before prepare (S2; strictly prior cohorts only)."""
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    prior_candidates: list[str] = []
+    if effective_live_cohort and effective_live_cohort != candidate_cohort_id:
+        prior_candidates.append(effective_live_cohort)
+
+    def _is_prior(cid: str, cutoff: str | None) -> bool:
+        if not cid or cid == candidate_cohort_id or cid in prior_candidates:
+            return False
+        return _is_cohort_newer(
+            candidate_cohort_id=candidate_cohort_id,
+            candidate_cutoff=candidate_cutoff,
+            live_cohort_id=cid,
+            live_cutoff=cutoff,
+        )
+
+    # Collect prior distinct cohorts from ensemble artifacts & roster selection history.
+    try:
+        art_rows = deps.learning_query(
+            "SELECT cohort_id, knowledge_cutoff_date, created_at FROM active8_ensemble_artifacts_v1 "
+            "WHERE cohort_id IS NOT NULL AND cohort_id != ? "
+            "ORDER BY created_at DESC LIMIT 20",
+            [candidate_cohort_id],
+        )
+    except Exception:
+        art_rows = []
+    for row in art_rows:
+        cid = str(row.get("cohort_id") or "").strip()
+        if _is_prior(cid, row.get("knowledge_cutoff_date")):
+            prior_candidates.append(cid)
+
+    try:
+        sel_rows = deps.learning_query(
+            "SELECT cohort_id, knowledge_cutoff_date, created_at FROM r33_roster_selection_v1 "
+            "WHERE cohort_id != ? ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 20",
+            [candidate_cohort_id],
+        )
+    except Exception:
+        sel_rows = []
+    for row in sel_rows:
+        cid = str(row.get("cohort_id") or "").strip()
+        if _is_prior(cid, row.get("knowledge_cutoff_date")):
+            prior_candidates.append(cid)
+
+    required_count = 1 if rehearsal_bypass else min_prior_retained
+    checked = prior_candidates[: max(min_prior_retained, required_count)]
+    present: list[str] = []
+    missing: list[str] = []
+    for cid in checked:
+        raw = _read_gcs_bytes(deps.bucket, f"{BUNDLE_PREFIX}/{cid}/bundle.json")
+        if raw:
+            present.append(cid)
+        else:
+            missing.append(cid)
+
+    ok = len(present) >= required_count and not missing[:required_count]
+    return ok, {
+        "required": required_count,
+        "policy_min_prior_cohorts_retained": min_prior_retained,
+        "checked_cohorts": checked,
+        "present_cohorts": present,
+        "missing_cohorts": missing,
+    }
 
 
 def _record_hold(
@@ -1921,9 +2869,11 @@ def _record_hold(
     degradation_receipt_checksum: str | None = None,
     extra: dict[str, Any] | None = None,
     write_d1: bool = True,
+    write_decision_receipt: bool = True,
+    retryable: bool = False,
 ) -> dict[str, Any]:
     decision_sha: str | None = None
-    if prefix is not None:
+    if prefix is not None and write_decision_receipt:
         doc = {
             "status": "held",
             "mode": mode,
@@ -1935,7 +2885,7 @@ def _record_hold(
             "decided_at": _iso_utc(deps.now_fn()),
             **(extra or {}),
         }
-        _, decision_sha = _write_once_json(deps.bucket, f"{prefix}/decision.json", doc)
+        _, decision_sha = _write_once_or_reuse_json(deps.bucket, f"{prefix}/decision.json", doc)
     if mode == "on" and write_d1 and cohort_id is not None:
         _d1_upsert(
             deps.learning_execute,
@@ -1948,7 +2898,7 @@ def _record_hold(
             policy_checksum=policy_checksum,
             hold_reason=hold_reason,
         )
-    return {
+    out: dict[str, Any] = {
         "status": "held",
         "mode": mode,
         "cohort_id": cohort_id,
@@ -1960,6 +2910,9 @@ def _record_hold(
         "policy_checksum": policy_checksum,
         **(extra or {}),
     }
+    if retryable:
+        out["retryable"] = True
+    return out
 
 
 def run_auto_promotion(
@@ -1968,10 +2921,10 @@ def run_auto_promotion(
     rehearsal: dict[str, Any] | None = None,
     deps: AutoPromotionDeps | None = None,
 ) -> dict[str, Any]:
-    """Main entry point for ``POST /r33/auto_promotion/run``."""
+    """Main entry point for ``POST /r33/auto_promotion/run`` and Cloud Run Job ``r33-auto-promotion``."""
     rt = deps or build_default_deps()
     policy, policy_checksum = load_policy(rt.policy_path)
-    health_mod = rt.health_module or _resolve_health_module()
+    run_started_mono = rt.monotonic_fn()
 
     mode = parse_auto_promotion_mode(rt.kv_read_raw(AUTO_PROMOTION_MODE_KEY))
     validated_rehearsal = _validate_rehearsal(rehearsal, mode)
@@ -1985,7 +2938,9 @@ def run_auto_promotion(
             "policy_checksum": policy_checksum,
         }
 
-    resolved_as_of = as_of or rt.now_fn().astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    health_mod = rt.health_module or _resolve_health_module()
+
+    resolved_as_of = as_of or rt.now_fn().astimezone(TW_TZ).date().isoformat()
     if not _ISO_DATE_RE.fullmatch(resolved_as_of):
         raise AutoPromotionBadRequest("invalid_as_of")
 
@@ -2020,9 +2975,15 @@ def run_auto_promotion(
             policy_checksum=policy_checksum,
             deps=rt,
             health_mod=health_mod,
+            lock=lock,
+            run_started_mono=run_started_mono,
         )
     finally:
-        lock.release()
+        # S5: Lock release failure must NEVER clobber the engine's actual result or exception.
+        try:
+            lock.release()
+        except Exception as rel_exc:
+            logger.warning("[r33_auto_promotion] lock release failed (ignored): %s", rel_exc)
 
 
 def _run_under_lock(
@@ -2035,6 +2996,8 @@ def _run_under_lock(
     policy_checksum: str,
     deps: AutoPromotionDeps,
     health_mod: Any,
+    lock: GcsLeaseLock | None = None,
+    run_started_mono: float | None = None,
 ) -> dict[str, Any]:
     from services.active8_paper_admission import KEY
     from services.r33_crossfit_serving import table_bytes
@@ -2051,6 +3014,8 @@ def _run_under_lock(
                 policy_checksum=policy_checksum,
                 deps=deps,
                 write_d1=False,
+                write_decision_receipt=False,
+                retryable=True,
             )
 
         # 3. Check in-flight / pending-verification cohort first (SPEC §4 step 1).
@@ -2069,6 +3034,91 @@ def _run_under_lock(
                         "reason": "forward_packet_missing_for_rollback_resume",
                         "policy_checksum": policy_checksum,
                     }
+                # F6: Inspect live pointer BEFORE deciding reverse-cutover vs unwind retry vs H1 recovery!
+                live_obs = _observe_live_state(fwd_pkt, deps)
+                live_ptr_id = _pointer_identity(live_obs["pointer"])
+                baseline_ptr_id = _pointer_identity(fwd_pkt.get("baseline_pointer"))
+                candidate_ptr_id = _pointer_identity(fwd_pkt.get("ensemble_row"))
+
+                if live_ptr_id == baseline_ptr_id:
+                    # Promotion NEVER committed -> retry forward unwind (NOT prepare_reverse_cutover!).
+                    in_win, win_info = _in_execution_window(deps.now_fn(), policy)
+                    if not in_win:
+                        return {
+                            "status": "wait",
+                            "mode": "on",
+                            "cohort_id": active_cohort,
+                            "reason": "outside_execution_window",
+                            "window": win_info,
+                            "policy_checksum": policy_checksum,
+                        }
+                    unwind = _unwind_partial_forward(fwd_pkt, deps)
+                    unwind_receipt = {
+                        "cohort_id": active_cohort,
+                        "phase": "resume_unwind",
+                        "unwind": unwind,
+                        "policy_checksum": policy_checksum,
+                        "recorded_at": _iso_utc(deps.now_fn()),
+                    }
+                    _, u_sha = _write_once_json(
+                        deps.bucket,
+                        f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/rollback/unwind-resume-{run_id}.json",
+                        unwind_receipt,
+                    )
+                    final_status = "rolled_back" if unwind.get("status") == "rolled_back" else "rollback_failed"
+                    _d1_upsert(
+                        deps.learning_execute,
+                        cohort_id=active_cohort,
+                        status=final_status,
+                        now_iso=_iso_utc(deps.now_fn()),
+                        receipt_checksum=u_sha,
+                        policy_checksum=policy_checksum,
+                        hold_reason=(
+                            str(active.get("hold_reason") or "unwind_resumed")
+                            if final_status == "rolled_back"
+                            else str(unwind.get("unwind_error") or "unwind_resume_failed")
+                        ),
+                    )
+                    out: dict[str, Any] = {
+                        "status": final_status,
+                        "mode": "on",
+                        "cohort_id": active_cohort,
+                        "reason": (
+                            str(active.get("hold_reason") or "unwind_resumed")
+                            if final_status == "rolled_back"
+                            else str(unwind.get("unwind_error") or "unwind_resume_failed")
+                        ),
+                        "unwind": unwind,
+                        "receipt_checksum": u_sha,
+                        "policy_checksum": policy_checksum,
+                    }
+                    if final_status == "rollback_failed":
+                        out["severity"] = "critical"
+                    return out
+
+                if live_ptr_id == candidate_ptr_id:
+                    # F6: If promotion committed and all 5 steps are done, and no H1 receipt exists
+                    # (crash while writing steps/promotion.json), complete receipt & proceed to H1!
+                    h1_existing, _ = _read_gcs_json(deps.bucket, f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/health/h1.json")
+                    if h1_existing is None:
+                        try:
+                            fwd_states = r33_switch.step_states(fwd_pkt, live_obs)
+                        except RuntimeError:
+                            fwd_states = {}
+                        if fwd_states and all(fwd_states.get(s) == "done" for s in r33_switch.STEPS):
+                            return _execute_forward_steps_and_h1(
+                                cohort_id=active_cohort,
+                                packet=fwd_pkt,
+                                policy=policy,
+                                policy_checksum=policy_checksum,
+                                as_of=as_of,
+                                run_id=run_id,
+                                deps=deps,
+                                health_mod=health_mod,
+                                lock=lock,
+                                run_started_mono=run_started_mono,
+                            )
+
                 return _execute_rollback_for_cohort(
                     cohort_id=active_cohort,
                     forward_packet=fwd_pkt,
@@ -2078,6 +3128,8 @@ def _run_under_lock(
                     as_of=as_of,
                     run_id=run_id,
                     deps=deps,
+                    lock=lock,
+                    run_started_mono=run_started_mono,
                 )
             if active_status == "applied_unverified":
                 return _evaluate_h2_for_cohort(
@@ -2088,6 +3140,8 @@ def _run_under_lock(
                     policy_checksum=policy_checksum,
                     deps=deps,
                     health_mod=health_mod,
+                    lock=lock,
+                    run_started_mono=run_started_mono,
                 )
             if active_status == "applying":
                 fwd_pkt, _ = _read_gcs_json(deps.bucket, f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/packet.json")
@@ -2108,21 +3162,32 @@ def _run_under_lock(
                     run_id=run_id,
                     deps=deps,
                     health_mod=health_mod,
+                    lock=lock,
+                    run_started_mono=run_started_mono,
                 )
 
-    # 4. Evaluate latest sealed candidate cohort from r33_roster_selection_v1.
-    sel_rows = deps.learning_query(
-        "SELECT cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status, "
-        "selected_json, evidence_json, receipt_path, receipt_checksum, created_at "
-        "FROM r33_roster_selection_v1 ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 1",
-        [],
-    )
+    # 4. Evaluate candidate cohort from r33_roster_selection_v1 (or rehearsal.cohort_id per §14-1).
+    rehearsal_target_cohort = rehearsal.get("cohort_id") if rehearsal is not None else None
+    if rehearsal_target_cohort:
+        sel_rows = deps.learning_query(
+            "SELECT cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status, "
+            "selected_json, evidence_json, receipt_path, receipt_checksum, created_at "
+            "FROM r33_roster_selection_v1 WHERE cohort_id = ? ORDER BY created_at DESC LIMIT 1",
+            [rehearsal_target_cohort],
+        )
+    else:
+        sel_rows = deps.learning_query(
+            "SELECT cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status, "
+            "selected_json, evidence_json, receipt_path, receipt_checksum, created_at "
+            "FROM r33_roster_selection_v1 ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 1",
+            [],
+        )
     if not sel_rows:
         return {
             "status": "noop",
             "mode": mode,
-            "cohort_id": None,
-            "reason": "no_selection_row",
+            "cohort_id": rehearsal_target_cohort,
+            "reason": "rehearsal_cohort_not_found" if rehearsal_target_cohort else "no_selection_row",
             "policy_checksum": policy_checksum,
         }
     sel = sel_rows[0]
@@ -2132,13 +3197,48 @@ def _run_under_lock(
     if mode == "on":
         existing_row = _d1_get_cohort(deps.learning_query, cohort_id)
         if existing_row is not None and existing_row.get("status") in TERMINAL_D1_STATUSES:
+            # F5 / SPEC §14-6a: Non-terminal holds (e.g. OPB warm-start disabled, source SHA mismatch)
+            # are re-evaluated on every run instead of returning noop already_held!
+            if not (
+                existing_row.get("status") == "held"
+                and existing_row.get("hold_reason") in NON_TERMINAL_HOLD_REASONS
+            ):
+                return {
+                    "status": "noop",
+                    "mode": mode,
+                    "cohort_id": cohort_id,
+                    "reason": f"already_{existing_row['status']}",
+                    "policy_checksum": policy_checksum,
+                }
+
+        # F13: Engine enforces execution time window before starting a new cutover (0 writes outside window).
+        in_win, win_info = _in_execution_window(deps.now_fn(), policy)
+        if not in_win:
             return {
-                "status": "noop",
+                "status": "wait",
                 "mode": mode,
                 "cohort_id": cohort_id,
-                "reason": f"already_{existing_row['status']}",
+                "reason": "outside_execution_window",
+                "window": win_info,
                 "policy_checksum": policy_checksum,
             }
+
+        # F11: Controller source SHA must be valid 40-hex & match deployed source before mode=on cutover.
+        current_sha, sha_hold = _validate_controller_source_sha(deps)
+        if sha_hold is not None or current_sha is None:
+            return _record_hold(
+                mode=mode,
+                cohort_id=cohort_id,
+                hold_reason=sha_hold or "hold:controller_source_sha_missing",
+                prefix=None,
+                policy_checksum=policy_checksum,
+                deps=deps,
+                write_d1=True,
+                write_decision_receipt=False,
+                retryable=True,
+            )
+    else:
+        current_sha = str(deps.controller_source_sha() or "").strip().lower()
 
     # Gate 1: selection status == 'selected'.
     if sel.get("status") != "selected":
@@ -2152,19 +3252,39 @@ def _run_under_lock(
         )
 
     # Gate 2: GCS bundle.json sealed + readback sha consistent + manifest matches selection row.
+    # F5 / SPEC §14-2: bundle missing or not yet sealed -> WAIT (0 D1/fixed-prefix writes!), NOT permanent held!
     bundle_path = f"{BUNDLE_PREFIX}/{cohort_id}/bundle.json"
-    bundle_raw = _read_gcs_bytes(deps.bucket, bundle_path)
+    try:
+        bundle_raw = _read_gcs_bytes(deps.bucket, bundle_path)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": f"bundle_read_transient_error:{type(exc).__name__}:{exc}",
+            "retryable": True,
+            "policy_checksum": policy_checksum,
+        }
     if bundle_raw is None:
-        return _record_hold(
-            mode=mode,
-            cohort_id=cohort_id,
-            hold_reason="hold:bundle_missing",
-            prefix=prefix,
-            policy_checksum=policy_checksum,
-            deps=deps,
-        )
+        return {
+            "status": "wait",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": "bundle_not_sealed",
+            "policy_checksum": policy_checksum,
+        }
     bundle_sha256 = _sha256_bytes(bundle_raw)
-    bundle_raw_2 = _read_gcs_bytes(deps.bucket, bundle_path)
+    try:
+        bundle_raw_2 = _read_gcs_bytes(deps.bucket, bundle_path)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": f"bundle_read_transient_error:{type(exc).__name__}:{exc}",
+            "retryable": True,
+            "policy_checksum": policy_checksum,
+        }
     if bundle_raw_2 is None or _sha256_bytes(bundle_raw_2) != bundle_sha256:
         return _record_hold(
             mode=mode,
@@ -2185,11 +3305,19 @@ def _run_under_lock(
             policy_checksum=policy_checksum,
             deps=deps,
         )
+    if isinstance(bundle, dict) and bundle.get("status") != "sealed":
+        # Phase 2 selection written before Phase 3 full-fit bundle sealing completes -> wait, do NOT permanently hold!
+        return {
+            "status": "wait",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": "bundle_not_sealed",
+            "policy_checksum": policy_checksum,
+        }
     checks = bundle.get("oof_checks") if isinstance(bundle, dict) else None
     if (
         not isinstance(bundle, dict)
         or bundle.get("schema_version") != BUNDLE_SCHEMA
-        or bundle.get("status") != "sealed"
         or bundle.get("cohort_id") != cohort_id
         or bundle.get("promotion_decision") != PROMOTION_DECISION
         or not isinstance(checks, dict)
@@ -2235,10 +3363,12 @@ def _run_under_lock(
         raise RuntimeError("r33_auto_promotion:live_ensemble_row_checksum_mismatch")
 
     effective_live_cohort = (
-        rehearsal["assume_live_cohort"] if rehearsal is not None else str(pointer.get("cohort_id") or "")
+        rehearsal["assume_live_cohort"]
+        if (rehearsal is not None and rehearsal.get("assume_live_cohort"))
+        else str(pointer.get("cohort_id") or "")
     )
     effective_live_cutoff: str | None = None
-    if rehearsal is not None:
+    if rehearsal is not None and rehearsal.get("assume_live_cohort"):
         assumed_bundle, _ = _read_gcs_json(deps.bucket, f"{BUNDLE_PREFIX}/{effective_live_cohort}/bundle.json")
         if isinstance(assumed_bundle, dict):
             effective_live_cutoff = assumed_bundle.get("knowledge_cutoff_date")
@@ -2273,13 +3403,15 @@ def _run_under_lock(
             deps=deps,
         )
 
-    # Gate 5: cohort >= first_auto_cohort (bypassed only in dry_run with explicit rehearsal).
+    # Gate 5: cohort >= first_auto_cohort (S4: prefer cohort_id/archive month over cutoff date;
+    # bypassed only in dry_run with explicit rehearsal).
     first_auto = policy["first_auto_cohort"]
     first_auto_bypassed = False
     if not _cohort_meets_first_auto(
         cohort_id=cohort_id,
         knowledge_cutoff_date=cand_cutoff,
         first_auto_cohort=first_auto,
+        archive_at=bundle.get("sealed_at") or sel.get("created_at"),
     ):
         if mode == "dry_run" and rehearsal is not None:
             first_auto_bypassed = True
@@ -2293,7 +3425,7 @@ def _run_under_lock(
                 deps=deps,
             )
 
-    # Gate 6: OPB cutover_warm_start.enabled == True (Wei 12/05 #7).
+    # Gate 6: OPB cutover_warm_start.enabled == True (Wei 12/05 #7; Wei 12/22 AQ §14-6a: NON-TERMINAL!).
     raw_cfg = deps.kv_read("trading:config")
     old_admission = deps.kv_read(KEY)
     merged_cfg = deps.load_merged_config()
@@ -2303,9 +3435,32 @@ def _run_under_lock(
             mode=mode,
             cohort_id=cohort_id,
             hold_reason="hold:opb_warm_start_disabled",
+            prefix=prefix if mode == "dry_run" else None,
+            policy_checksum=policy_checksum,
+            deps=deps,
+            write_d1=(mode == "on"),
+            write_decision_receipt=(mode == "dry_run"),
+            retryable=True,
+        )
+
+    # Gate 6b (S2): Confirm min_prior_cohorts_retained prior cohort bundles still exist in GCS before prepare.
+    prior_ok, prior_info = _verify_min_prior_cohorts_retained(
+        candidate_cohort_id=cohort_id,
+        candidate_cutoff=cand_cutoff,
+        effective_live_cohort=effective_live_cohort,
+        min_prior_retained=policy["min_prior_cohorts_retained"],
+        rehearsal_bypass=(mode == "dry_run" and rehearsal is not None and first_auto_bypassed),
+        deps=deps,
+    )
+    if not prior_ok:
+        return _record_hold(
+            mode=mode,
+            cohort_id=cohort_id,
+            hold_reason="hold:min_prior_cohorts_not_retained",
             prefix=prefix,
             policy_checksum=policy_checksum,
             deps=deps,
+            extra={"prior_cohorts_retention": prior_info},
         )
 
     # Gate 7: Non-regression check via AP-6 build_for_cohort.
@@ -2325,6 +3480,16 @@ def _run_under_lock(
             deps=deps,
         )
     except Exception as exc:
+        # F5 / SPEC §14-2 / §14-10: Transient read/5xx/timeout errors must retry next run (NEVER terminal held!).
+        if not _is_permanent_degradation_error(exc):
+            return {
+                "status": "error",
+                "mode": mode,
+                "cohort_id": cohort_id,
+                "reason": f"degradation_transient_error:{type(exc).__name__}:{exc}",
+                "retryable": True,
+                "policy_checksum": policy_checksum,
+            }
         return _record_hold(
             mode=mode,
             cohort_id=cohort_id,
@@ -2352,7 +3517,7 @@ def _run_under_lock(
         "policy_checksum": policy_checksum,
         "checked_at": _iso_utc(deps.now_fn()),
     }
-    _, deg_sha = _write_once_json(deps.bucket, f"{prefix}/degradation_check.json", deg_receipt)
+    _, deg_sha = _write_once_or_reuse_json(deps.bucket, f"{prefix}/degradation_check.json", deg_receipt)
 
     try:
         nr_verified = _call_check_nonregression_receipt(
@@ -2389,7 +3554,7 @@ def _run_under_lock(
             extra={"blocking": blocking},
         )
 
-    # 5. Prepare 5-step packet via r33_switch.prepare.
+    # 5. Prepare 5-step packet via r33_switch.prepare (or reuse existing packet.json in mode=on per F4).
     prior_grant = deps.verify_active_approval(old_admission)
     if not isinstance(prior_grant, dict):
         raise RuntimeError("r33_auto_promotion:active_grant_missing")
@@ -2420,8 +3585,37 @@ def _run_under_lock(
 
     st_gcs_path = f"{BUNDLE_PREFIX}/{cohort_id}/{table_name(estimator_of(serving_table))}"
     sealed_bytes = _read_gcs_bytes(deps.bucket, st_gcs_path)
-    if sealed_bytes is None:
-        sealed_bytes = rebuilt_bytes
+    sealed_table_absent = sealed_bytes is None
+    sealed_table_extra: dict[str, Any] = {"sealed_table_absent": sealed_table_absent}
+    if sealed_table_absent:
+        # F10: Never silently compare rebuilt_bytes to itself! Verify (1) deterministic 2nd rebuild
+        # AND (2) serving_table source_calibration_checksum == bundle['calibration']['payload_checksum'].
+        serving_table_2, _ = deps.rebuild_serving_table(bundle, merged_cfg, estimator, live_serving_table)
+        rebuilt_bytes_2 = table_bytes(serving_table_2)
+        deterministic_ok = rebuilt_bytes_2 == rebuilt_bytes
+        expected_cal_cs = (bundle.get("calibration") or {}).get("payload_checksum")
+        actual_src_cs = (serving_table.get("inputs") or {}).get("source_calibration_checksum")
+        cal_checksum_ok = (
+            isinstance(expected_cal_cs, str)
+            and bool(expected_cal_cs.strip())
+            and (
+                actual_src_cs == expected_cal_cs
+                or (actual_src_cs is None and serving_table.get("payload_checksum") == expected_cal_cs)
+            )
+        )
+        sealed_table_extra.update(
+            {
+                "deterministic_rebuild_verified": deterministic_ok,
+                "source_calibration_checksum_verified": cal_checksum_ok,
+                "expected_calibration_checksum": expected_cal_cs,
+                "actual_source_calibration_checksum": actual_src_cs,
+            }
+        )
+        # Pass rebuilt_bytes_2 ONLY when both deterministic rebuild and bundle calibration checksum hold;
+        # otherwise pass empty bytes so H0 fails closed with serving_table_bytes_missing/mismatch!
+        h0_sealed_bytes = rebuilt_bytes_2 if (deterministic_ok and cal_checksum_ok) else b""
+    else:
+        h0_sealed_bytes = sealed_bytes
 
     effective_signal_date = next_trading_day(as_of, read_holiday=deps.kv_read_raw)
     source_ref = f"r33_auto_promotion_policy:{policy_checksum}"
@@ -2452,7 +3646,10 @@ def _run_under_lock(
     prepare_old_admission = old_admission
     prepare_pointer = pointer
     prepare_runtime_before = deps.kv_read(runtime_key)
-    if mode == "dry_run" and rehearsal is not None and pointer.get("cohort_id") == cohort_id:
+    rehearsal_target_already_live = (
+        mode == "dry_run" and rehearsal is not None and pointer.get("cohort_id") == cohort_id
+    )
+    if rehearsal_target_already_live:
         embedded_prior = prior_grant.get("prior_runtime_approval") if isinstance(prior_grant, dict) else None
         embedded_adm = embedded_prior.get("admission") if isinstance(embedded_prior, dict) else None
         embedded_l3 = (
@@ -2491,72 +3688,160 @@ def _run_under_lock(
                 {k: v for k, v in prepare_prior.items() if k != "approval_checksum"}
             )
             prepare_runtime_before = deepcopy(prepare_prior)
-    packet = _call_r33_switch_prepare(
-        policy,
-        raw_config=prepare_raw,
-        merged_config=prepare_merged,
-        prior=prepare_prior,
-        old_admission=prepare_old_admission,
-        pointer=prepare_pointer,
-        current_plan_id=heads[0]["plan_id"],
-        bundle=bundle,
-        bundle_path=bundle_path,
-        bundle_sha256=bundle_sha256,
-        serving_table=serving_table,
-        training_label_known_max=training_label_known_max,
-        source_evidence=source_evidence,
-        exit_rules=exit_rules,
-        business_date=as_of,
-        effective_signal_date=effective_signal_date,
-        wei_approval=wei_approval,
-        source_reference=source_ref,
-        approved_at=_iso_utc(now),
-        runtime_key=runtime_key,
-        runtime_before=prepare_runtime_before,
-        archive_uri=f"gs://{getattr(deps.bucket, 'name', 'stockvision-models')}/{bundle_path}",
-        serving_sanity=sanity,
-        oof_checks_report=oof_checks_report,
-        now=now,
-        config_changes=None,
-        nonregression_receipt=nr_raw,
-        nonregression_sha256=nr_sha,
-    )
-    packet["controller_source_sha"] = deps.controller_source_sha()
-    packet["policy_checksum"] = policy_checksum
-    r33_switch.seal(packet)
-    _, packet_sha = _write_once_json(deps.bucket, f"{prefix}/packet.json", packet)
 
-    # 6. H0 pre-write health check (AP-5).
-    observed = _observe_live_state(packet, deps)
-    if mode == "dry_run" and rehearsal is not None and observed["pointer"].get("cohort_id") == cohort_id:
-        observed = {
-            **observed,
-            "trading:config": prepare_raw,
-            KEY: prepare_old_admission,
-            runtime_key: prepare_runtime_before,
-            "pointer": prepare_pointer,
-            "r33_row": None,
+    # F4: In mode=on, if packet.json already exists from an interrupted run (crash before D1 upsert),
+    # reuse & re-validate the existing packet instead of regenerating with a new approved_at timestamp!
+    packet_path = f"{prefix}/packet.json"
+    existing_packet, existing_packet_sha = (
+        _read_gcs_json(deps.bucket, packet_path) if mode == "on" else (None, None)
+    )
+    if existing_packet is not None and existing_packet_sha is not None:
+        packet = existing_packet
+        packet_sha = existing_packet_sha
+        try:
+            _call_r33_switch_validate_packet(packet, now=now, rollback=False, policy=policy)
+        except Exception as exc:
+            return _record_hold(
+                mode=mode,
+                cohort_id=cohort_id,
+                hold_reason=f"hold:existing_packet_invalid:{exc}",
+                prefix=prefix,
+                policy_checksum=policy_checksum,
+                deps=deps,
+                degradation_status="pass",
+                degradation_receipt_checksum=deg_sha,
+            )
+        if str(packet.get("controller_source_sha") or "").strip().lower() != current_sha:
+            return {
+                "status": "halted_by_source_sha_mismatch",
+                "mode": "on",
+                "cohort_id": cohort_id,
+                "reason": "controller_source_sha_changed_since_prepare",
+                "policy_checksum": policy_checksum,
+            }
+        # Verify live values still match packet's baseline (if live drifted after packet creation -> hold).
+        try:
+            obs_existing = _observe_live_state(packet, deps)
+            st_existing = r33_switch.step_states(packet, obs_existing)
+            if st_existing["kv-config"] == "pending":
+                old_adm_pkt = packet["writes"]["admission"]["before"]
+                r33_switch.check_prior(
+                    packet["approval"]["prior_runtime_approval"],
+                    live_prior=deps.verify_active_approval(old_adm_pkt),
+                    merged_config=deps.load_merged_config(),
+                    admission=old_adm_pkt,
+                    pointer=obs_existing["pointer"],
+                )
+        except Exception as exc:
+            return _record_hold(
+                mode=mode,
+                cohort_id=cohort_id,
+                hold_reason=f"hold:live_state_changed_after_packet:{exc}",
+                prefix=prefix,
+                policy_checksum=policy_checksum,
+                deps=deps,
+                degradation_status="pass",
+                degradation_receipt_checksum=deg_sha,
+            )
+    else:
+        packet = _call_r33_switch_prepare(
+            policy,
+            raw_config=prepare_raw,
+            merged_config=prepare_merged,
+            prior=prepare_prior,
+            old_admission=prepare_old_admission,
+            pointer=prepare_pointer,
+            current_plan_id=heads[0]["plan_id"],
+            bundle=bundle,
+            bundle_path=bundle_path,
+            bundle_sha256=bundle_sha256,
+            serving_table=serving_table,
+            training_label_known_max=training_label_known_max,
+            source_evidence=source_evidence,
+            exit_rules=exit_rules,
+            business_date=as_of,
+            effective_signal_date=effective_signal_date,
+            wei_approval=wei_approval,
+            source_reference=source_ref,
+            approved_at=_iso_utc(now),
+            runtime_key=runtime_key,
+            runtime_before=prepare_runtime_before,
+            archive_uri=f"gs://{getattr(deps.bucket, 'name', 'stockvision-models')}/{bundle_path}",
+            serving_sanity=sanity,
+            oof_checks_report=oof_checks_report,
+            now=now,
+            config_changes=None,
+            nonregression_receipt=nr_raw,
+            nonregression_sha256=nr_sha,
+        )
+        packet["controller_source_sha"] = current_sha
+        packet["policy_checksum"] = policy_checksum
+        r33_switch.seal(packet)
+        _, packet_sha = _write_once_json(deps.bucket, packet_path, packet)
+
+    # 6. H0 pre-write health check (AP-5 + F2 read-only virtual-candidate publisher precheck).
+    # F4: In mode=on, reuse an already-written health/h0.json matching this packet_checksum on crash-before-D1 retry.
+    h0_path = f"{prefix}/health/h0.json"
+    existing_h0, existing_h0_sha = _read_gcs_json(deps.bucket, h0_path) if mode == "on" else (None, None)
+    if (
+        isinstance(existing_h0, dict)
+        and existing_h0_sha is not None
+        and existing_h0.get("packet_checksum") == packet["packet_checksum"]
+        and existing_h0.get("status") in ("pass", "fail_attributable", "inconclusive")
+    ):
+        h0_result_enriched = {
+            "status": existing_h0["status"],
+            "reasons": list(existing_h0.get("reasons") or []),
+            "evidence": existing_h0.get("evidence") or {},
         }
-    initial_states = r33_switch.step_states(packet, observed)
-    pub_dry = deps.promote_forward(packet, False)
-    h0_result = health_mod.h0(
-        prepare_ok=True,
-        publisher_dry_run=pub_dry,
-        rebuilt_table_bytes=rebuilt_bytes,
-        sealed_table_bytes=sealed_bytes,
-        step_states=initial_states,
-    )
-    h0_receipt = {
-        **h0_result,
-        "cohort_id": cohort_id,
-        "packet_checksum": packet["packet_checksum"],
-        "policy_checksum": policy_checksum,
-        "checked_at": _iso_utc(deps.now_fn()),
-    }
-    _, h0_sha = _write_once_json(deps.bucket, f"{prefix}/health/h0.json", h0_receipt)
+        h0_sha = existing_h0_sha
+    else:
+        observed = _observe_live_state(packet, deps)
+        if rehearsal_target_already_live:
+            observed = {
+                **observed,
+                "trading:config": prepare_raw,
+                KEY: prepare_old_admission,
+                runtime_key: prepare_runtime_before,
+                "pointer": prepare_pointer,
+                "r33_row": None,
+            }
+        initial_states = r33_switch.step_states(packet, observed)
+        if deps.precheck_forward is not None:
+            precheck_sig = inspect.signature(deps.precheck_forward)
+            precheck_kwargs: dict[str, Any] = {}
+            if "expected_baseline_pointer" in precheck_sig.parameters and rehearsal_target_already_live:
+                precheck_kwargs["expected_baseline_pointer"] = prepare_pointer
+            if "allow_existing_target_row" in precheck_sig.parameters and rehearsal_target_already_live:
+                precheck_kwargs["allow_existing_target_row"] = True
+            pub_precheck = deps.precheck_forward(packet, **precheck_kwargs)
+        else:
+            pub_precheck = _default_precheck_forward(
+                packet,
+                learning_query=deps.learning_query,
+                expected_baseline_pointer=prepare_pointer if rehearsal_target_already_live else None,
+                allow_existing_target_row=rehearsal_target_already_live,
+            )
+        h0_result = health_mod.h0(
+            prepare_ok=True,
+            publisher_dry_run=pub_precheck,
+            rebuilt_table_bytes=rebuilt_bytes,
+            sealed_table_bytes=h0_sealed_bytes,
+            step_states=initial_states,
+        )
+        h0_evidence = {**(h0_result.get("evidence") or {}), **sealed_table_extra}
+        h0_result_enriched = {**h0_result, "evidence": h0_evidence}
+        h0_receipt = {
+            **h0_result_enriched,
+            "cohort_id": cohort_id,
+            "packet_checksum": packet["packet_checksum"],
+            "policy_checksum": policy_checksum,
+            "checked_at": _iso_utc(deps.now_fn()),
+        }
+        _, h0_sha = _write_once_or_reuse_json(deps.bucket, h0_path, h0_receipt)
 
-    if h0_result["status"] != "pass":
-        reason = "hold:h0_failed:" + ",".join(h0_result.get("reasons") or ["unknown"])
+    if h0_result_enriched["status"] != "pass":
+        reason = "hold:h0_failed:" + ",".join(h0_result_enriched.get("reasons") or ["unknown"])
         return _record_hold(
             mode=mode,
             cohort_id=cohort_id,
@@ -2566,7 +3851,7 @@ def _run_under_lock(
             deps=deps,
             degradation_status="pass",
             degradation_receipt_checksum=deg_sha,
-            extra={"h0": h0_result, "packet_checksum": packet["packet_checksum"]},
+            extra={"h0": h0_result_enriched, "packet_checksum": packet["packet_checksum"]},
         )
 
     # 7. Dry-run stops here: write decision.json under dry_run prefix, ZERO fixed-prefix/D1/live writes.
@@ -2583,7 +3868,7 @@ def _run_under_lock(
             "degradation_status": "pass",
             "degradation_receipt_checksum": deg_sha,
             "nonregression_sha256": nr_sha,
-            "h0_status": h0_result["status"],
+            "h0_status": h0_result_enriched["status"],
             "h0_receipt_sha256": h0_sha,
             "policy_checksum": policy_checksum,
             "decided_at": _iso_utc(deps.now_fn()),
@@ -2598,7 +3883,7 @@ def _run_under_lock(
             "decision_checksum": decision_sha,
             "packet_checksum": packet["packet_checksum"],
             "degradation_receipt_checksum": deg_sha,
-            "h0": h0_result,
+            "h0": h0_result_enriched,
             "policy_checksum": policy_checksum,
         }
 
@@ -2613,12 +3898,12 @@ def _run_under_lock(
         "degradation_status": "pass",
         "degradation_receipt_checksum": deg_sha,
         "nonregression_sha256": nr_sha,
-        "h0_status": h0_result["status"],
+        "h0_status": h0_result_enriched["status"],
         "h0_receipt_sha256": h0_sha,
         "policy_checksum": policy_checksum,
         "decided_at": _iso_utc(deps.now_fn()),
     }
-    _, decision_sha = _write_once_json(deps.bucket, f"{prefix}/decision.json", decision_doc)
+    _, decision_sha = _write_once_or_reuse_json(deps.bucket, f"{prefix}/decision.json", decision_doc)
     _d1_upsert(
         deps.learning_execute,
         cohort_id=cohort_id,
@@ -2640,7 +3925,9 @@ def _run_under_lock(
         run_id=run_id,
         deps=deps,
         health_mod=health_mod,
-        h0_result=h0_result,
+        h0_result=h0_result_enriched,
+        lock=lock,
+        run_started_mono=run_started_mono,
     )
 
 
@@ -2662,7 +3949,7 @@ def get_auto_promotion_status(
             record = _d1_get_cohort(rt.learning_query, cohort_id)
         else:
             rows = rt.learning_query(
-                f"SELECT * FROM {AUTO_PROMOTION_TABLE} ORDER BY updated_at DESC LIMIT 10",
+                "SELECT * FROM r33_auto_promotion_v1 ORDER BY updated_at DESC LIMIT 10",
                 [],
             )
             recent = [dict(r) for r in rows]

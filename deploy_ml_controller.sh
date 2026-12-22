@@ -42,6 +42,8 @@ BACKTEST_RESEARCH_JOB_NAME="${BACKTEST_RESEARCH_JOB_NAME:-weekly-backtest-resear
 OOF_MATERIALIZE_JOB_NAME="${OOF_MATERIALIZE_JOB_NAME:-active8-oof-materialize}"
 L4_DISTRIBUTION_JOB_NAME="${L4_DISTRIBUTION_JOB_NAME:-l4-distribution-refresh}"
 L4_DISTRIBUTION_JOB_TIMEOUT="${L4_DISTRIBUTION_JOB_TIMEOUT:-3600s}"
+R33_AUTO_PROMOTION_JOB_NAME="${R33_AUTO_PROMOTION_JOB_NAME:-r33-auto-promotion}"
+R33_AUTO_PROMOTION_JOB_TIMEOUT="${R33_AUTO_PROMOTION_JOB_TIMEOUT:-1800s}"
 DATASET_SNAPSHOT_JOB_NAME="${DATASET_SNAPSHOT_JOB_NAME:-dataset-snapshot-export}"
 OPTUNA_JOB_TIMEOUT="${OPTUNA_JOB_TIMEOUT:-10800s}"
 BACKTEST_RESEARCH_JOB_TIMEOUT="${BACKTEST_RESEARCH_JOB_TIMEOUT:-3600s}"
@@ -1193,6 +1195,69 @@ sync_dataset_snapshot_job() {
   echo "Dataset snapshot job sync + pipeline/controller IAM succeeded"
   echo ""
 }
+
+sync_r33_auto_promotion_job() {
+  local env_file="$1"
+  local service_account_args=()
+  if [ -n "${VERIFY_JOB_SERVICE_ACCOUNT:-}" ]; then
+    service_account_args=(--service-account="$VERIFY_JOB_SERVICE_ACCOUNT")
+  fi
+
+  if gcloud run jobs describe "$R33_AUTO_PROMOTION_JOB_NAME" \
+      --region="$REGION" \
+      --format="value(metadata.name)" >/dev/null 2>&1; then
+    echo "=== Step 3h/4: Update Job $R33_AUTO_PROMOTION_JOB_NAME ==="
+    if ! gcloud run jobs update "$R33_AUTO_PROMOTION_JOB_NAME" \
+        --region="$REGION" \
+        --image="$NEW_IMAGE" \
+        --command=python \
+        --args=-m \
+        --args=r33_auto_promotion_job_main \
+        --cpu="${R33_AUTO_PROMOTION_JOB_CPU:-2}" \
+        --memory="${R33_AUTO_PROMOTION_JOB_MEMORY:-4Gi}" \
+        --task-timeout="$R33_AUTO_PROMOTION_JOB_TIMEOUT" \
+        --max-retries=0 \
+        "${service_account_args[@]}" \
+        --update-labels="$PROVENANCE_LABELS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
+        --env-vars-file="$env_file"; then
+      echo "R33 auto-promotion job update failed" >&2
+      exit 4
+    fi
+  else
+    echo "=== Step 3h/4: Create Job $R33_AUTO_PROMOTION_JOB_NAME ==="
+    if ! gcloud run jobs create "$R33_AUTO_PROMOTION_JOB_NAME" \
+        --region="$REGION" \
+        --image="$NEW_IMAGE" \
+        --command=python \
+        --args=-m \
+        --args=r33_auto_promotion_job_main \
+        --cpu="${R33_AUTO_PROMOTION_JOB_CPU:-2}" \
+        --memory="${R33_AUTO_PROMOTION_JOB_MEMORY:-4Gi}" \
+        --task-timeout="$R33_AUTO_PROMOTION_JOB_TIMEOUT" \
+        --max-retries=0 \
+        "${service_account_args[@]}" \
+        --labels="$PROVENANCE_LABELS" \
+        --set-secrets="$RUN_SECRET_BINDINGS" \
+        --env-vars-file="$env_file"; then
+      echo "R33 auto-promotion job create failed" >&2
+      exit 4
+    fi
+  fi
+  local controller_member="serviceAccount:${SERVICE_RUNTIME_SERVICE_ACCOUNT}"
+  for role in \
+    "projects/${GCP_PROJECT_ID}/roles/stockvisionJobOverrideRunner" \
+    "roles/run.invoker" \
+    "roles/run.viewer"; do
+    gcloud run jobs add-iam-policy-binding "$R33_AUTO_PROMOTION_JOB_NAME" \
+      --region="$REGION" \
+      --member="$controller_member" \
+      --role="$role" \
+      --quiet >/dev/null
+  done
+  echo "R33 auto-promotion job sync + controller IAM succeeded"
+  echo ""
+}
 run_preflight() {
   echo "=== Preflight: local deploy inputs ==="
   require_nonempty "GCS_BUCKET_NAME" "Example: export GCS_BUCKET_NAME=stockvision-models"
@@ -1471,6 +1536,7 @@ sync_strategy_mining_job "$STRATEGY_MINING_JOB_ENV_FILE"
 sync_oof_materialize_job "$OOF_MATERIALIZE_JOB_ENV_FILE"
 sync_l4_distribution_job "$VERIFY_JOB_ENV_FILE"
 sync_dataset_snapshot_job "$VERIFY_JOB_ENV_FILE"
+sync_r33_auto_promotion_job "$VERIFY_JOB_ENV_FILE"
 
 echo "=== Step 4/4: Verify Service and Job image match ==="
 SERVICE_IMG=$(gcloud run services describe "$SERVICE" --region="$REGION" \
@@ -1648,6 +1714,17 @@ if [ "$DATASET_SNAPSHOT_JOB_COMMAND" != "python" ] || [ "$DATASET_SNAPSHOT_JOB_A
   echo "VERIFICATION FAILED - dataset snapshot job entrypoint drift:" >&2
   echo "  command : $DATASET_SNAPSHOT_JOB_COMMAND" >&2
   echo "  args    : $DATASET_SNAPSHOT_JOB_ARGS" >&2
+  exit 5
+fi
+
+R33_AUTO_PROMOTION_JOB_IMG=$(gcloud run jobs describe "$R33_AUTO_PROMOTION_JOB_NAME" --region="$REGION" \
+  --format="value(spec.template.spec.template.spec.containers[0].image)")
+R33_AUTO_PROMOTION_JOB_COMMAND=$(gcloud run jobs describe "$R33_AUTO_PROMOTION_JOB_NAME" --region="$REGION" \
+  --format="value(spec.template.spec.template.spec.containers[0].command[0])")
+R33_AUTO_PROMOTION_JOB_ARGS=$(gcloud run jobs describe "$R33_AUTO_PROMOTION_JOB_NAME" --region="$REGION" \
+  --format="value(spec.template.spec.template.spec.containers[0].args)")
+if [ "$SERVICE_IMG" != "$R33_AUTO_PROMOTION_JOB_IMG" ] || [ "$R33_AUTO_PROMOTION_JOB_COMMAND" != "python" ] || [ "$R33_AUTO_PROMOTION_JOB_ARGS" != "-m;r33_auto_promotion_job_main" ]; then
+  echo "VERIFICATION FAILED - R33 auto-promotion job image or entrypoint differs" >&2
   exit 5
 fi
 

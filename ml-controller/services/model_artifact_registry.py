@@ -3410,6 +3410,207 @@ def _valid_paper_ranking_override(override: Any) -> bool:
     return True
 
 
+def precheck_active8_ensemble_bundle_promotion(
+    *,
+    training_run_id: str,
+    registry_rows: list[dict[str, Any]],
+    d1_pointers: list[dict[str, Any]],
+    ensemble_row: dict[str, Any],
+    evaluation_business_date: str,
+    paper_admission: dict[str, Any],
+    runtime_approval: dict[str, Any] | None = None,
+    learning_query: Any | None = None,
+    expected_baseline_pointer: dict[str, Any] | None = None,
+    allow_existing_target_row: bool = False,
+) -> dict[str, Any]:
+    """Read-only pre-write publisher precheck using ``ensemble_row`` as virtual candidate (SPEC §14-3).
+
+    Runs BEFORE any KV/D1 write (during H0 and ``dry_run``) when the candidate row has not yet been
+    inserted into ``active8_ensemble_artifacts_v1`` and KV has not yet been switched. Validates:
+      1. ``ensemble_row`` payload identity & R33 contract.
+      2. Base ``model_artifact_registry`` rows (completeness, exact artifact_id, lifecycle, structure).
+      3. Live DB registry identity, champion pointer consistency, ensemble pointer baseline identity,
+         and absence of a conflicting existing row in ``active8_ensemble_artifacts_v1``.
+      4. Paper admission & cutover runtime approval (without mutating KV or requiring KV already written).
+    Zero D1/KV writes.
+    """
+    if not isinstance(ensemble_row, dict):
+        return {"status": "blocked", "decision": "active8_ensemble_row_missing", "can_promote": False,
+                "training_run_id": training_run_id}
+    if str(ensemble_row.get("training_run_id") or "") != str(training_run_id or ""):
+        return {"status": "blocked", "decision": "active8_ensemble_training_run_mismatch", "can_promote": False,
+                "training_run_id": training_run_id}
+    if not evaluation_business_date or not isinstance(paper_admission, dict):
+        return {"status": "blocked", "decision": "active8_paper_explicit_date_and_new_admission_required",
+                "can_promote": False, "training_run_id": training_run_id}
+    try:
+        from services.paired_nav_l3_candidate import _validate_payload_identity
+        ensemble_payload = json.loads(ensemble_row["payload_json"])
+        _validate_payload_identity(ensemble_row, ensemble_payload)
+    except (ValueError, KeyError, TypeError) as exc:
+        return {"status": "blocked", "decision": str(exc), "can_promote": False, "training_run_id": training_run_id}
+
+    from services.r33_ensemble import is_r33
+    expected_observation = (
+        ensemble_payload.get("observation_artifacts")
+        if isinstance(ensemble_payload.get("observation_artifacts"), dict)
+        else {}
+    )
+    if is_r33(ensemble_payload):
+        expected_observation = {
+            name: {**(item if isinstance(item, dict) else {}), "candidate_type": "oof_full_fit_release"}
+            for name, item in expected_observation.items()
+        }
+    expected_models = set(_ensemble_model_order({**ensemble_payload, "observation_artifacts": expected_observation}))
+    base_rows = [
+        row for row in registry_rows
+        if str(row.get("candidate_type") or "") == "oof_full_fit_release"
+        and str(row.get("training_run_id") or "") == str(training_run_id or "")
+        and str(row.get("model_name") or "") in expected_models
+        and row.get("artifact_id") == (expected_observation.get(row.get("model_name")) or {}).get("artifact_id")
+    ]
+    by_model: dict[str, dict[str, Any]] = {}
+    duplicates: list[str] = []
+    for row in base_rows:
+        name = str(row.get("model_name") or "")
+        if name in by_model:
+            duplicates.append(name)
+        by_model[name] = row
+    missing = sorted(expected_models - set(by_model))
+    if missing or duplicates:
+        return {
+            "status": "blocked", "decision": "active8_bundle_incomplete", "can_promote": False,
+            "training_run_id": training_run_id, "missing_models": missing,
+            "duplicate_models": sorted(set(duplicates)),
+        }
+    expected_base = ensemble_payload.get("base_artifacts") if isinstance(ensemble_payload.get("base_artifacts"), dict) else {}
+    selected_models = ensemble_payload.get("selected_models")
+    if (
+        set(expected_observation) != expected_models
+        or not isinstance(selected_models, list)
+        or not selected_models
+        or len(selected_models) != len(set(selected_models))
+        or set(selected_models) != set(expected_base)
+        or not set(selected_models).issubset(expected_models)
+    ):
+        return {
+            "status": "blocked", "decision": "active8_ensemble_selected_model_contract_invalid",
+            "can_promote": False, "training_run_id": training_run_id,
+        }
+    release_models = sorted(selected_models)
+    blockers = [
+        blocker for model_name in sorted(expected_models)
+        if (
+            blocker := _active8_base_artifact_blocker(
+                model_name,
+                by_model[model_name],
+                expected_observation.get(model_name) or {},
+                require_individual_pass=False,
+            )
+        )
+    ]
+    from services.model_serving_resolver import _artifact_structure_block_reason
+    for model_name in release_models:
+        if by_model[model_name].get("state") not in {"offline_failed", "offline_passed", "offline_strong_pass", "production"}:
+            blockers.append(f"{model_name}:nav_candidate_lifecycle_not_adoptable")
+        structural = _artifact_structure_block_reason(
+            by_model[model_name], model_name=model_name, artifact_role="direct_alpha"
+        )
+        if structural:
+            blockers.append(f"{model_name}:{structural}")
+    if blockers:
+        return {
+            "status": "blocked", "decision": "active8_bundle_contract_invalid", "can_promote": False,
+            "training_run_id": training_run_id, "blockers": blockers,
+        }
+
+    # Verify live D1 registry / pointers / ensemble pointer against virtual candidate row.
+    query_fn = learning_query or d1_client.query
+    from services.active8_bundle_transaction import BASE_IDENTITY
+    model_names = sorted(by_model)
+    placeholders = ",".join("?" for _ in model_names)
+    live_base_rows = query_fn(
+        f"SELECT * FROM model_artifact_registry WHERE artifact_id IN ({placeholders})",
+        [by_model[name]["artifact_id"] for name in model_names],
+    )
+    live_base = {row["model_name"]: row for row in live_base_rows}
+    if len(live_base) != len(live_base_rows) or set(live_base) != set(by_model):
+        return {"status": "blocked", "decision": "active8_bundle_current_source_cardinality",
+                "can_promote": False, "training_run_id": training_run_id}
+    if any(live_base[name].get(k) != by_model[name].get(k) for name in model_names for k in BASE_IDENTITY):
+        return {"status": "blocked", "decision": "active8_bundle_current_artifact_changed",
+                "can_promote": False, "training_run_id": training_run_id}
+    if any(live_base[name].get("state") != by_model[name].get("state") for name in model_names):
+        return {"status": "blocked", "decision": "active8_bundle_current_base_lifecycle_changed",
+                "can_promote": False, "training_run_id": training_run_id}
+
+    live_pointer_rows = query_fn(
+        f"SELECT * FROM model_champion_pointers WHERE model_name IN ({placeholders})",
+        model_names,
+    )
+    live_pointers = {row["model_name"]: row for row in live_pointer_rows}
+    supplied = [p for p in d1_pointers if p.get("model_name") in by_model]
+    expected_pointers = {row["model_name"]: row for row in supplied}
+    if len(expected_pointers) != len(supplied):
+        return {"status": "blocked", "decision": "active8_bundle_current_source_cardinality",
+                "can_promote": False, "training_run_id": training_run_id}
+    if set(expected_pointers) != set(live_pointers) or any(
+        live_pointers[name].get(key) != expected_pointers[name].get(key)
+        for name in live_pointers
+        for key in ("champion_artifact_id", "champion_version")
+    ):
+        return {"status": "blocked", "decision": "active8_bundle_current_baseline_changed",
+                "can_promote": False, "training_run_id": training_run_id}
+
+    ens_pointers = query_fn("SELECT * FROM active8_ensemble_pointer_v1 WHERE singleton_id=1", [])
+    if len(ens_pointers) != 1:
+        return {"status": "blocked", "decision": "active8_ensemble_pointer_cardinality",
+                "can_promote": False, "training_run_id": training_run_id}
+    if not allow_existing_target_row:
+        existing_ens = query_fn(
+            "SELECT artifact_id, state, production_effect FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?",
+            [ensemble_row["artifact_id"]],
+        )
+        if existing_ens and (existing_ens[0].get("state") != "candidate" or existing_ens[0].get("production_effect") != 0):
+            return {"status": "blocked", "decision": "active8_bundle_current_candidate_not_adoptable",
+                    "can_promote": False, "training_run_id": training_run_id}
+
+    # Validate admission & optional runtime approval purely in-memory (KV not written yet).
+    try:
+        from services.active8_paper_admission import validate_admission, validate_runtime_approval
+        validate_admission(paper_admission, artifact=ensemble_payload)
+        if paper_admission.get("business_date") != evaluation_business_date:
+            raise ValueError("active8_paper_admission_date_mismatch")
+        if runtime_approval is not None:
+            validate_runtime_approval(runtime_approval, paper_admission)
+            if is_r33(ensemble_payload):
+                from services.r33_cutover import verify_serving
+                verify_serving(runtime_approval, paper_admission, ensemble_payload)
+    except (ValueError, RuntimeError, KeyError) as exc:
+        return {"status": "blocked", "decision": str(exc), "can_promote": False, "training_run_id": training_run_id}
+
+    baseline_ref = expected_baseline_pointer if expected_baseline_pointer is not None else ens_pointers[0]
+    baseline = (paper_admission.get("strategy_bundle") or {}).get("baseline_l3_identity") or {}
+    if any(
+        baseline_ref.get(k) != baseline.get(k)
+        for k in ("artifact_id", "cohort_id", "payload_checksum", "base_artifact_set_checksum")
+    ):
+        return {"status": "blocked", "decision": "active8_paper_baseline_changed",
+                "can_promote": False, "training_run_id": training_run_id}
+
+    return {
+        "status": "dry_run",
+        "decision": "precheck_active8_ensemble_atomic_bundle",
+        "can_promote": True,
+        "precheck": True,
+        "training_run_id": training_run_id,
+        "release_models": release_models,
+        "observation_models": sorted(expected_models),
+        "ensemble_artifact_id": ensemble_row.get("artifact_id"),
+        "validation": ensemble_payload.get("validation"),
+    }
+
+
 def run_active8_ensemble_bundle_promotion_controller(
     *,
     training_run_id: str,

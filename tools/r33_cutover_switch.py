@@ -91,7 +91,7 @@ def _snapshot_config(before, after, source):
 
 
 def _require_auto_promotion_off():
-    """Single-writer guard (SPEC §5 P2, board#838): refuse manual prepare/activate when auto-promotion != off."""
+    """Single-writer guard (SPEC §5 P2, board#838 / F12): refuse manual prepare/activate/rollback when mode != off."""
     try:
         raw = _kv_read(_cutover_io.AUTO_PROMOTION_MODE_KEY)
     except RuntimeError as exc:
@@ -101,7 +101,10 @@ def _require_auto_promotion_off():
             raise
     mode = _cutover_io.parse_auto_promotion_mode(raw)
     if mode != 'off':
-        raise SystemExit(f'r33_cutover_cli_locked_by_auto_promotion:{mode}')
+        raise SystemExit(
+            f"r33_cutover_cli_locked_by_auto_promotion:{mode} "
+            "(set ml:r33:auto_promotion:mode to 'off' first)"
+        )
 
 
 def _learning():
@@ -538,8 +541,7 @@ def activate(args, *, undo):
     _require_clean_checkout()
     from runtime_context import load_environment
     release = load_environment()
-    if not undo:
-        _require_auto_promotion_off()
+    _require_auto_promotion_off()
     from services import r33_switch
     out = args.out.resolve()
     packet = json.loads((out / 'packet.json').read_text())

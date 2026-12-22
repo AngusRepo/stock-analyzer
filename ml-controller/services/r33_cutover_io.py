@@ -124,6 +124,65 @@ def kv_readback_eventually(
         sleep(interval)
 
 
+def merged_config_readback_eventually(
+    expected_config: dict[str, Any],
+    *,
+    load_merged_config: Callable[[], dict[str, Any]],
+    window: float = KV_READBACK_WINDOW_SECONDS,
+    interval: float = KV_READBACK_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str | None]:
+    """Poll Worker-merged trading config up to ``window`` seconds until its digest matches.
+
+    Cloudflare KV edge cache can serve the pre-write config for ~60s even with ``?fresh=1``;
+    post-write checks (and H1) share this 90s bounded helper, whereas pre-write ``check_prior``
+    stays single-read fail-closed (SPEC §14-5).
+    """
+    from services.paired_nav_journal import digest
+
+    expected_digest = digest(expected_config)
+    deadline = clock() + window
+    last_digest: str | None = None
+    while True:
+        merged = load_merged_config()
+        last_digest = digest(merged)
+        if last_digest == expected_digest:
+            return True, last_digest
+        if clock() >= deadline:
+            return False, last_digest
+        sleep(interval)
+
+
+def active_approval_readback_eventually(
+    admission: dict[str, Any],
+    expected_approval: dict[str, Any],
+    *,
+    verify_active_approval: Callable[[dict[str, Any]], dict[str, Any] | None],
+    window: float = KV_READBACK_WINDOW_SECONDS,
+    interval: float = KV_READBACK_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Poll ``verify_active_approval(admission)`` up to ``window`` seconds after a grant write."""
+    from services.paired_nav_journal import digest
+
+    expected_digest = digest(expected_approval)
+    deadline = clock() + window
+    last_approval: dict[str, Any] | None = None
+    while True:
+        try:
+            current = verify_active_approval(admission)
+        except Exception:
+            current = None
+        last_approval = current if isinstance(current, dict) else None
+        if last_approval is not None and digest(last_approval) == expected_digest:
+            return True, last_approval
+        if clock() >= deadline:
+            return False, last_approval
+        sleep(interval)
+
+
 def _http_kv_request(
     url: str,
     *,

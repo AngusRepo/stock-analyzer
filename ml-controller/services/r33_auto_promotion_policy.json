@@ -25,5 +25,30 @@
   },
   "lock": {
     "lease_seconds": 900
+  },
+  "execution_window": {
+    "timezone": "Asia/Taipei",
+    "start_hhmm": "15:05",
+    "end_hhmm": "21:15",
+    "forbidden_windows": [
+      {
+        "start_hhmm": "08:45",
+        "end_hhmm": "13:35",
+        "label": "intraday_trading"
+      },
+      {
+        "start_hhmm": "21:40",
+        "end_hhmm": "23:59",
+        "label": "cd_and_evening_chain"
+      },
+      {
+        "start_hhmm": "00:00",
+        "end_hhmm": "00:10",
+        "label": "evening_chain_tail"
+      }
+    ]
+  },
+  "runtime": {
+    "max_run_seconds": 1500
   }
 }

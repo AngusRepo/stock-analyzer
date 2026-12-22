@@ -220,11 +220,12 @@ def test_warmup_offloads_modal_batch_predict_contract(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 3. POST /model_pool/artifact_registry/auto_promote
+# 3. POST /model_pool/artifact_registry/promotion_controller (_PROMOTION_CONTROLLER_LOCK)
+#    & design-disabled POST /model_pool/artifact_registry/auto_promote
 # ---------------------------------------------------------------------------
 
-def _setup_auto_promote_stubs(monkeypatch, *, sleep_sec: float = 0.0, tracker: dict | None = None):
-    def fake_list_registry(limit=1000):
+def _setup_promotion_controller_stubs(monkeypatch, *, sleep_sec: float = 0.0, tracker: dict | None = None):
+    def fake_list_registry(limit=500):
         if tracker is not None:
             with tracker["lock"]:
                 tracker["active"] += 1
@@ -240,41 +241,60 @@ def _setup_auto_promote_stubs(monkeypatch, *, sleep_sec: float = 0.0, tracker: d
 
     monkeypatch.setattr(model_pool, "list_artifact_registry", fake_list_registry)
     monkeypatch.setattr(model_pool, "list_champion_pointers", lambda: [])
-    monkeypatch.setattr(model_pool, "build_promotion_queue", lambda rows, **_k: {"queue": []})
+    monkeypatch.setattr(
+        model_pool,
+        "run_promotion_controller",
+        lambda **_k: {"status": "blocked", "can_promote": False, "decision": "not_found"},
+    )
 
 
 def test_auto_promote_offloads_blocking_d1_calls(monkeypatch):
-    _setup_auto_promote_stubs(monkeypatch, sleep_sec=LAG_SLEEP_SECONDS)
-    req = model_pool.AutoPromotionRequest(confirm=True, reason="phase2_lag_test")
+    _setup_promotion_controller_stubs(monkeypatch, sleep_sec=LAG_SLEEP_SECONDS)
+    req = model_pool.PromotionControllerRequest(artifact_id="art-1", confirm=False, reason="phase2_lag_test")
 
     async def _run():
         if hasattr(model_pool, "_PROMOTION_CONTROLLER_LOCK"):
             monkeypatch.setattr(model_pool, "_PROMOTION_CONTROLLER_LOCK", asyncio.Lock())
-        return await _measure_loop_lag(model_pool.artifact_registry_auto_promote(req))
+        return await _measure_loop_lag(model_pool.artifact_registry_promotion_controller(req))
 
     payload, max_gap = asyncio.run(_run())
-    assert payload["status"] == "ok"
-    assert payload["promoted"] == 0
+    assert payload["status"] == "blocked"
     assert max_gap < MAX_ALLOWED_TICK_GAP, f"event loop blocked for {max_gap:.3f}s"
 
 
 def test_auto_promote_serializes_concurrent_requests_with_lock(monkeypatch):
     tracker = {"active": 0, "max_active": 0, "lock": threading.Lock()}
-    _setup_auto_promote_stubs(monkeypatch, sleep_sec=0.25, tracker=tracker)
+    _setup_promotion_controller_stubs(monkeypatch, sleep_sec=0.25, tracker=tracker)
 
     async def _run():
         assert hasattr(model_pool, "_PROMOTION_CONTROLLER_LOCK"), "_PROMOTION_CONTROLLER_LOCK missing"
         monkeypatch.setattr(model_pool, "_PROMOTION_CONTROLLER_LOCK", asyncio.Lock())
-        reqs = [model_pool.AutoPromotionRequest(confirm=True, reason=f"r-{i}") for i in range(3)]
+        reqs = [
+            model_pool.PromotionControllerRequest(artifact_id=f"art-{i}", confirm=False, reason=f"r-{i}")
+            for i in range(3)
+        ]
         return await _measure_loop_lag(
-            asyncio.gather(*(model_pool.artifact_registry_auto_promote(r) for r in reqs))
+            asyncio.gather(*(model_pool.artifact_registry_promotion_controller(r) for r in reqs))
         )
 
     results, max_gap = asyncio.run(_run())
     assert len(results) == 3
-    assert all(r["status"] == "ok" for r in results)
+    assert all(r["status"] == "blocked" for r in results)
     assert tracker["max_active"] == 1, f"expected serialized execution, got max_active={tracker['max_active']}"
     assert max_gap < MAX_ALLOWED_TICK_GAP, f"event loop blocked for {max_gap:.3f}s"
+
+
+def test_auto_promote_endpoint_is_design_disabled_409(monkeypatch):
+    from fastapi import HTTPException
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("design-disabled auto_promote must not touch D1")
+
+    monkeypatch.setattr(model_pool, "list_artifact_registry", forbidden)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "artifact_auto_promotion_design_disabled"
 
 
 # ---------------------------------------------------------------------------

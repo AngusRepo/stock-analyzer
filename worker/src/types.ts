@@ -34,7 +34,8 @@ export type Bindings = {
   ML_SERVICE_URL: string
   UPDATE_QUEUE: Queue<UpdateQueueMsg>
   NEWS_QUEUE: Queue<UpdateQueueMsg>
-  ML_QUEUE?:    Queue<any>       // Phase 4 移除（Phase 3 保留 UPDATE_QUEUE 使用）
+  /** @deprecated not bound in wrangler.toml — retained because sealedPaperBindings.ts:116 references it inside the native-identity bundle (board#58 T2) */
+  ML_QUEUE?:    Queue<any>
   ENVIRONMENT: string
   // ML Controller (Cloud Run) — Phase 3 MVC
   ML_CONTROLLER_URL?: string
@@ -50,6 +51,12 @@ export type Bindings = {
   LIVE_EXECUTION_CLIENT_ENABLED?: string
   LIVE_EXECUTION_SUBMIT_GUARD_ENABLED?: string
   LIVE_TRADING_APPROVAL_SCOPE?: string
+  // Enable signed execution shadow relay packets (worker/src/lib/liveExecutionGatewayClient.ts:176, liveExecutionShadow.ts:43)
+  LIVE_EXECUTION_SHADOW_CLIENT_ENABLED?: string
+  // Block paper execution when execution shadow relay fails (worker/src/lib/liveExecutionShadow.ts:112, ml-controller/services/paired_native_runtime.py:47)
+  LIVE_EXECUTION_SHADOW_GUARD_ENABLED?: string
+  // Expected paper-parity scope for execution shadow packets (worker/src/lib/liveExecutionGatewayClient.ts:185, liveExecutionShadow.ts:66)
+  LIVE_EXECUTION_SHADOW_SCOPE?: string
   // 管理員 Email（Bootstrap 第一個 admin，透過環境變數控制，不寫在 source code）
   ADMIN_EMAIL: string
   // Resend API Key（免費 100 封/天）
@@ -123,6 +130,22 @@ export type Bindings = {
   ENTRY_MODEL_V2_OPENING_FAST_PATH_MAX_PREMIUM_PCT?: string
   PAPER_INTRADAY_ENTRY_OWNER?: string
   PAPER_DAILY_PLAN_OWNER?: string
+  // S12 intraday assist entry flag captured into native paper source context (worker/src/lib/nativePaperSourceContext.ts:5,26, ml-controller/services/active8_paper_admission.py:108)
+  S12_INTRADAY_ASSIST_ENABLED?: string
+  // S12 intraday gate mode captured into native paper source context (worker/src/lib/nativePaperSourceContext.ts:5,26, ml-controller/services/active8_paper_admission.py:109)
+  S12_INTRADAY_GATE_MODE?: string
+  // S12 intraday primary entry owner flag captured into native paper source context (worker/src/lib/nativePaperSourceContext.ts:5,26, ml-controller/services/active8_paper_admission.py:141)
+  S12_INTRADAY_PRIMARY_OWNER_ENABLED?: string
+  // Enable canonical intraday minute kbars fetch (worker/src/lib/s12RuntimeBars.ts:883)
+  S12_INTRADAY_KBARS_ENABLED?: string
+  // Base rolling bar interval in ms for S12 intraday structure (worker/src/lib/s12RuntimeBars.ts:1735)
+  S12_INTRADAY_BASE_BAR_INTERVAL_MS?: string
+  // Rolling bar lookback count for S12 intraday structure (worker/src/lib/s12RuntimeBars.ts:1736)
+  S12_INTRADAY_BAR_LOOKBACK?: string
+  // 無讀者（12/21 盤點，僅 nativePaperSourceContext.ts:5,26 前綴快照；wrangler.toml var 保留待另卡清理）
+  S12_INTRADAY_MAX_CHASE_PCT_CAP?: string
+  // Enable weekly backtest research bundle trigger (worker/src/lib/controllerResearchWorkflows.ts:1107)
+  WEEKLY_BACKTEST_RESEARCH_BUNDLE_ENABLED?: string
   // FRED API Key（HY OAS 信用利差）
   FRED_API_KEY?: string
   // Cloudflare Workers AI binding

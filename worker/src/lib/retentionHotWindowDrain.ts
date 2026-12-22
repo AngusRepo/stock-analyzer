@@ -172,7 +172,7 @@ type PolicyRow = {
 type DrainDatasetResult = {
   dataset_id: string
   source_domain: string
-  cutoff_date: string
+  cutoff_date: string | null
   candidates: number
   archived_rows: number
   deleted_rows: number
@@ -188,7 +188,7 @@ type DrainPolicyResult = {
   policy_id: RetentionHotWindowDrainPolicyId
   status: 'dry_run' | 'success' | 'error'
   cutoff_date: string
-  dataset_cutoffs: Record<string, string>
+  dataset_cutoffs: Record<string, string | null>
   scanned_rows: number
   archived_rows: number
   deleted_rows: number
@@ -407,13 +407,14 @@ async function runPolicy(
   let archivedBytes = 0
   const errors: string[] = []
   const blockedDatasets: string[] = []
-  const datasetCutoffs: Record<string, string> = {}
+  const datasetCutoffs: Record<string, string | null> = {}
 
   // Ledger writes are lazy: a pass that archives nothing and changes no cursor writes no OPS row,
   // except one compact heartbeat a UTC day (readiness wants a drain cursor updated within 2 days;
   // the storage-health closure wants a drain run within 7 days).
   const cursors = dryRun ? new Map<string, CursorState>() : await loadPolicyCursors(opsDb, policyId)
   let runStarted = false
+  let runFinished = false
   const startRun = async () => {
     if (dryRun || runStarted) return
     await beginRetentionRun(opsDb, { runId, policyId, businessDate })
@@ -421,293 +422,346 @@ async function runPolicy(
   }
   const deferred: DeferredCheckpoint[] = []
 
-  // D1-M3 + Card #631 PR-1 (C-7): gated policies drain only through an active OPS dataset gate.
-  // A failed gate read keeps every gated dataset blocked; ungated sources still run.
-  const isGatedPolicy = (GATED_DRAIN_POLICY_IDS as readonly string[]).includes(policyId)
-  let gates = new Map<string, LearningDrainGate>(), gateReadFailed = false
-  if (isGatedPolicy) {
-    try { gates = await loadPolicyDrainGates(opsDb, policyId) } catch (error) {
-      gateReadFailed = true
-      console.error('retention_policy_gate_read_failed', policyId, error instanceof Error ? error.message.slice(0, 160) : 'unknown')
-    }
-  }
-  // A dataset filter (datasets=...) leaves the other sources of the policy untouched: no candidate
-  // read, no checkpoint, no cursor change. One job per dataset keeps a gate change from making an
-  // existing job of the same policy start deleting (the predictions job pins datasets=predictions).
-  const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
-    if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
-      return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: 'dataset_requires_explicit_filter' }
-    const item = resolvePolicyDrainSource(policyId, source, gates)
-    return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
-  })
-  const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
-  for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
-    const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
-    blockedDatasets.push(source.datasetId)
-    const blockedWin = policyDatasetHotWindow(policyId, source.datasetId, Number(policy.hot_retention_days))
-    const blockedCutoff = dateOffset(businessDate, -blockedWin.days)
-    datasetCutoffs[source.datasetId] = blockedCutoff
-    datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
-      cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
-      archived_bytes: 0, artifact_id: null, checksum: null, backlog_remaining: true,
-      status: 'blocked', error: message })
-    if (!dryRun) deferred.push({ blocked: true, cursorStatus: 'running', input: {
-      runId, policyId, datasetId: `hot-drain:${source.datasetId}`, status: 'skipped',
-      backlogRemaining: true, error: message,
-      evidence: { delete_executor: false, candidate_count_known: false, dry_run: false, blocked: true, reason: message },
-    } })
-  }
-  const sessionCutoffCache = new Map<number, string>()
-  for (const { source: configured, hotRetentionDays: datasetHotDays, hotWindowUnit } of drainSources) {
-    // A gated dataset carries its own hot window & unit (days or sessions); others use the policy window.
-    // The reader floor (predictions / price_horizon_labels_v2: 120 + 7 days) still bounds calendar-day cutoffs.
-    const hotDays = datasetHotDays ?? Number(policy.hot_retention_days)
-    const unit = hotWindowUnit ?? 'days'
-    let floorCutoff: string
-    if (unit === 'sessions') {
-      let cached = sessionCutoffCache.get(hotDays)
-      if (!cached) {
-        const marketDb = databaseForDataDomain(env, 'market')
-        const effectiveDate = businessDate <= taipeiToday() ? businessDate : taipeiToday()
-        cached = await resolveSessionCutoffDate(marketDb, effectiveDate, hotDays)
-        sessionCutoffCache.set(hotDays, cached)
+  try {
+    // D1-M3 + Card #631 PR-1 (C-7): gated policies drain only through an active OPS dataset gate.
+    // A failed gate read keeps every gated dataset blocked; ungated sources still run.
+    const isGatedPolicy = (GATED_DRAIN_POLICY_IDS as readonly string[]).includes(policyId)
+    let gates = new Map<string, LearningDrainGate>(), gateReadFailed = false
+    if (isGatedPolicy) {
+      try { gates = await loadPolicyDrainGates(opsDb, policyId) } catch (error) {
+        gateReadFailed = true
+        console.error('retention_policy_gate_read_failed', policyId, error instanceof Error ? error.message.slice(0, 160) : 'unknown')
       }
-      floorCutoff = cached
-    } else {
-      floorCutoff = retentionHotDrainCutoff(businessDate, hotDays, configured.datasetId)
     }
-    datasetCutoffs[configured.datasetId] = floorCutoff
-    const sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
-    // Set between the R2 archive write and a committed delete; a failure in between leaves an orphan.
-    let unreleased: { artifact_id: string; checksum: string } | null = null
-    try {
-      const sourceCutoff = pilot
-        ? await pilotCutoff(sourceDb, retentionSourceAtCutoff(configured, floorCutoff), floorCutoff, pilot) : floorCutoff
-      const source = retentionSourceAtCutoff(configured, sourceCutoff)
-      const reconciliation = dryRun ? null : await reconcileRetentionReleases(env, sourceDb, source, policyId)
-      if (!dryRun) await retireRecentUnreleasedArchives(env, sourceDb, source, policyId)
-      const candidates = await loadCandidates(sourceDb, source, sourceCutoff, limit)
-      const rows = candidates.rows
-      const hasMore = candidates.hasMore || Boolean(reconciliation?.backlog_remaining)
-        || (pilot != null && await rowsRemainBefore(sourceDb, source, sourceCutoff, floorCutoff))
-      scannedRows += rows.length
-      if (dryRun) {
+    // A dataset filter (datasets=...) leaves the other sources of the policy untouched: no candidate
+    // read, no checkpoint, no cursor change. One job per dataset keeps a gate change from making an
+    // existing job of the same policy start deleting (the predictions job pins datasets=predictions).
+    const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
+      if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
+        return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: 'dataset_requires_explicit_filter' }
+      const item = resolvePolicyDrainSource(policyId, source, gates)
+      return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
+    })
+    const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
+    for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
+      const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
+      blockedDatasets.push(source.datasetId)
+      const blockedWin = policyDatasetHotWindow(policyId, source.datasetId, Number(policy.hot_retention_days))
+      const blockedCutoff = dateOffset(businessDate, -blockedWin.days)
+      datasetCutoffs[source.datasetId] = blockedCutoff
+      datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
+        cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
+        archived_bytes: 0, artifact_id: null, checksum: null, backlog_remaining: true,
+        status: 'blocked', error: message })
+      if (!dryRun) deferred.push({ blocked: true, cursorStatus: 'running', input: {
+        runId, policyId, datasetId: `hot-drain:${source.datasetId}`, status: 'skipped',
+        backlogRemaining: true, error: message,
+        evidence: { delete_executor: false, candidate_count_known: false, dry_run: false, blocked: true, reason: message },
+      } })
+    }
+    const sessionCutoffCache = new Map<number, string | null>()
+    for (const { source: configured, hotRetentionDays: datasetHotDays, hotWindowUnit } of drainSources) {
+      // A gated dataset carries its own hot window & unit (days or sessions); others use the policy window.
+      // The reader floor (predictions / price_horizon_labels_v2: 120 + 7 days) still bounds calendar-day cutoffs.
+      const hotDays = datasetHotDays ?? Number(policy.hot_retention_days)
+      const unit = hotWindowUnit ?? 'days'
+      let floorCutoff: string | null = null
+      let sourceDb: D1Database | null = null
+      // Set between the R2 archive write and a committed delete; a failure in between leaves an orphan.
+      let unreleased: { artifact_id: string; checksum: string } | null = null
+      try {
+        if (unit === 'sessions') {
+          if (sessionCutoffCache.has(hotDays)) {
+            floorCutoff = sessionCutoffCache.get(hotDays) ?? null
+          } else {
+            const marketDb = databaseForDataDomain(env, 'market')
+            const effectiveDate = businessDate <= taipeiToday() ? businessDate : taipeiToday()
+            floorCutoff = await resolveSessionCutoffDate(marketDb, effectiveDate, hotDays)
+            sessionCutoffCache.set(hotDays, floorCutoff)
+          }
+        } else {
+          floorCutoff = retentionHotDrainCutoff(businessDate, hotDays, configured.datasetId)
+        }
+        datasetCutoffs[configured.datasetId] = floorCutoff
+        if (floorCutoff == null) {
+          datasets.push({
+            dataset_id: configured.datasetId,
+            source_domain: configured.sourceDomain,
+            cutoff_date: null,
+            candidates: 0,
+            archived_rows: 0,
+            deleted_rows: 0,
+            archived_bytes: 0,
+            artifact_id: null,
+            checksum: null,
+            backlog_remaining: false,
+            status: dryRun ? 'dry_run' : 'skipped',
+          })
+          if (!dryRun) {
+            deferred.push({ blocked: false, cursorStatus: 'cycle_complete', input: {
+              runId,
+              policyId,
+              datasetId: `hot-drain:${configured.datasetId}`,
+              status: 'skipped',
+              deletedRows: 0,
+              backlogRemaining: false,
+              cycleComplete: true,
+              evidence: {
+                schema_version: 'd1-retention-hot-window-drain-v1',
+                delete_executor: true,
+                dry_run: false,
+                cutoff_date: null,
+                hot_window_sessions: hotDays,
+                reason: 'insufficient_trading_sessions',
+              },
+            } })
+          }
+          continue
+        }
+        sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
+        const sourceCutoff = pilot
+          ? await pilotCutoff(sourceDb, retentionSourceAtCutoff(configured, floorCutoff), floorCutoff, pilot) : floorCutoff
+        const source = retentionSourceAtCutoff(configured, sourceCutoff)
+        const reconciliation = dryRun ? null : await reconcileRetentionReleases(env, sourceDb, source, policyId)
+        if (!dryRun) await retireRecentUnreleasedArchives(env, sourceDb, source, policyId)
+        const candidates = await loadCandidates(sourceDb, source, sourceCutoff, limit)
+        const rows = candidates.rows
+        const hasMore = candidates.hasMore || Boolean(reconciliation?.backlog_remaining)
+          || (pilot != null && await rowsRemainBefore(sourceDb, source, sourceCutoff, floorCutoff))
+        scannedRows += rows.length
+        if (dryRun) {
+          datasets.push({
+            dataset_id: source.datasetId,
+            source_domain: source.sourceDomain,
+            cutoff_date: sourceCutoff,
+            candidates: rows.length,
+            archived_rows: 0,
+            deleted_rows: 0,
+            archived_bytes: 0,
+            artifact_id: null,
+            checksum: null,
+            backlog_remaining: hasMore,
+            status: 'dry_run',
+          })
+          continue
+        }
+        if (!rows.length) {
+          datasets.push({
+            dataset_id: source.datasetId,
+            source_domain: source.sourceDomain,
+            cutoff_date: sourceCutoff,
+            candidates: 0,
+            archived_rows: 0,
+            deleted_rows: 0,
+            archived_bytes: 0,
+            artifact_id: null,
+            checksum: null,
+            backlog_remaining: hasMore,
+            status: 'skipped',
+          })
+          deferred.push({ blocked: false, cursorStatus: hasMore ? 'running' : 'cycle_complete', input: {
+            runId,
+            policyId,
+            datasetId: `hot-drain:${source.datasetId}`,
+            status: 'skipped',
+            deletedRows: 0,
+            backlogRemaining: hasMore,
+            cycleComplete: !hasMore,
+            evidence: {
+              schema_version: 'd1-retention-hot-window-drain-v1',
+              delete_executor: true,
+              dry_run: false,
+              cutoff_date: sourceCutoff,
+              reason: 'no_eligible_rows',
+            },
+          } })
+          continue
+        }
+
+        const first = rows[0]
+        const last = rows[rows.length - 1]
+        const schema = await sourceDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+          .bind(source.deleteTable).first<{ sql: string }>()
+        if (!schema?.sql) throw new Error(`retention_restore_schema_missing:${source.datasetId}`)
+        if (new TextEncoder().encode(JSON.stringify({ rows, source_schema_sql: schema.sql })).length > 7 * 1024 * 1024)
+          throw new Error(`retention_archive_envelope_too_large:${source.datasetId}`)
+        const artifact = await writeEvidenceArtifact(env, {
+          domain: `retention_${policyId}_${source.datasetId}`,
+          businessDate,
+          producerRunId: `${runId}:${cleanPart(first.__archive_date)}:`
+            + `${cleanPart(first.__cursor_key)}-${cleanPart(last.__cursor_key)}`,
+          retentionClass: 'ten_year_cold_archive',
+          schemaVersion: 'd1-retention-hot-window-drain-v1',
+          rowCount: rows.length,
+          payload: {
+            schema_version: 'd1-retention-hot-window-drain-v1',
+            policy_id: policyId,
+            dataset_id: source.datasetId,
+            source_domain: source.sourceDomain,
+            cutoff_date: sourceCutoff,
+            hot_retention_days: hotDays,
+            cold_retention_days: Number(policy.cold_retention_days),
+            source_schema_sql: schema.sql,
+            row_checksum: await sha256Text(JSON.stringify(rows)),
+            coverage_start: first.__archive_date,
+            coverage_end: last.__archive_date,
+            rows,
+          },
+          metadata: {
+            policy_id: policyId,
+            dataset_id: source.datasetId,
+            source_domain: source.sourceDomain,
+            archive_before_delete: true,
+            restore_schema_version: 'sqlite-exact-rows-v1',
+            ...(source.sourceDomain === 'market' && ['stock_prices', 'technical_indicators', 'chip_data', 'margin_data', 'canonical_fundamental_features'].includes(source.datasetId)
+              ? { stock_keys: [...new Set(rows.map(row => row[source.datasetId === 'chip_data' ? 'symbol' : 'stock_id']))] } : {}),
+            // Cold predictions readers skip chunks by stock and by generated_at (latest-N reads).
+            ...(source.sourceDomain === 'learning' && source.datasetId === 'predictions' ? predictionArchiveKeys(rows) : {}),
+            coverage_start: first.__archive_date,
+            coverage_end: last.__archive_date,
+            ...(source.datasetId === 's12_replay_trade_outcomes' ? retentionReplayClockMetadata(rows) : {}),
+            exact_row_key_recheck: true,
+            delete_executor: true,
+            dry_run: false,
+          },
+        })
+        const compact = source.sourceDomain === 'learning' && source.datasetId === 's12_replay_trade_outcomes'
+          ? await prepareReplayReleaseProjection(env, rows, artifact) : undefined
+        unreleased = { artifact_id: artifact.artifact_id, checksum: artifact.checksum }
+        const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact)
+        unreleased = null
+        const backlogRemaining = hasMore
+        archivedRows += rows.length
+        deletedRows += deleted
+        await startRun()
+        const archiveBytes = Number(artifact.byte_size) + Number(compact?.projection.byte_size ?? 0)
+        archivedBytes += archiveBytes
         datasets.push({
           dataset_id: source.datasetId,
           source_domain: source.sourceDomain,
           cutoff_date: sourceCutoff,
           candidates: rows.length,
-          archived_rows: 0,
-          deleted_rows: 0,
-          archived_bytes: 0,
-          artifact_id: null,
-          checksum: null,
-          backlog_remaining: hasMore,
-          status: 'dry_run',
+          archived_rows: rows.length,
+          deleted_rows: deleted,
+          archived_bytes: archiveBytes,
+          artifact_id: artifact.artifact_id,
+          checksum: artifact.checksum,
+          backlog_remaining: backlogRemaining,
+          status: 'success',
         })
-        continue
-      }
-      if (!rows.length) {
+        await checkpointRetentionItem(opsDb, {
+          runId,
+          policyId,
+          datasetId: `hot-drain:${source.datasetId}`,
+          status: 'success',
+          scannedRows: rows.length,
+          archivedRows: rows.length,
+          deletedRows: deleted,
+          archivedBytes: archiveBytes,
+          backlogRemaining,
+          cycleComplete: !backlogRemaining,
+          evidence: {
+            schema_version: 'd1-retention-hot-window-drain-v1',
+            delete_executor: true,
+            dry_run: false,
+            artifact_id: artifact.artifact_id,
+            r2_key: artifact.r2_key,
+            checksum: artifact.checksum,
+            checksum_verified_at: artifact.checksum_verified_at,
+            ...(pilot ? { pilot_one_day: true, floor_cutoff_date: floorCutoff } : {}),
+            ...(compact ? {projection_artifact_id:compact.projection.artifact_id,projection_checksum:compact.projection.checksum,
+              projection_bytes:compact.projection.byte_size} : {}),
+            cutoff_date: sourceCutoff,
+          },
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        errors.push(`${configured.datasetId}:${message}`)
+        const orphan = unreleased && sourceDb && !dryRun
+          ? await retireUnreleasedArchive(env, sourceDb, configured, policyId, unreleased.artifact_id).catch(() => 'retire_failed')
+          : null
         datasets.push({
-          dataset_id: source.datasetId,
-          source_domain: source.sourceDomain,
-          cutoff_date: sourceCutoff,
+          dataset_id: configured.datasetId,
+          source_domain: configured.sourceDomain,
+          cutoff_date: floorCutoff,
           candidates: 0,
           archived_rows: 0,
           deleted_rows: 0,
           archived_bytes: 0,
           artifact_id: null,
           checksum: null,
-          backlog_remaining: hasMore,
-          status: 'skipped',
-        })
-        deferred.push({ blocked: false, cursorStatus: hasMore ? 'running' : 'cycle_complete', input: {
-          runId,
-          policyId,
-          datasetId: `hot-drain:${source.datasetId}`,
-          status: 'skipped',
-          deletedRows: 0,
-          backlogRemaining: hasMore,
-          cycleComplete: !hasMore,
-          evidence: {
-            schema_version: 'd1-retention-hot-window-drain-v1',
-            delete_executor: true,
-            dry_run: false,
-            cutoff_date: sourceCutoff,
-            reason: 'no_eligible_rows',
-          },
-        } })
-        continue
-      }
-
-      const first = rows[0]
-      const last = rows[rows.length - 1]
-      const schema = await sourceDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
-        .bind(source.deleteTable).first<{ sql: string }>()
-      if (!schema?.sql) throw new Error(`retention_restore_schema_missing:${source.datasetId}`)
-      if (new TextEncoder().encode(JSON.stringify({ rows, source_schema_sql: schema.sql })).length > 7 * 1024 * 1024)
-        throw new Error(`retention_archive_envelope_too_large:${source.datasetId}`)
-      const artifact = await writeEvidenceArtifact(env, {
-        domain: `retention_${policyId}_${source.datasetId}`,
-        businessDate,
-        producerRunId: `${runId}:${cleanPart(first.__archive_date)}:`
-          + `${cleanPart(first.__cursor_key)}-${cleanPart(last.__cursor_key)}`,
-        retentionClass: 'ten_year_cold_archive',
-        schemaVersion: 'd1-retention-hot-window-drain-v1',
-        rowCount: rows.length,
-        payload: {
-          schema_version: 'd1-retention-hot-window-drain-v1',
-          policy_id: policyId,
-          dataset_id: source.datasetId,
-          source_domain: source.sourceDomain,
-          cutoff_date: sourceCutoff,
-          hot_retention_days: hotDays,
-          cold_retention_days: Number(policy.cold_retention_days),
-          source_schema_sql: schema.sql,
-          row_checksum: await sha256Text(JSON.stringify(rows)),
-          coverage_start: first.__archive_date,
-          coverage_end: last.__archive_date,
-          rows,
-        },
-        metadata: {
-          policy_id: policyId,
-          dataset_id: source.datasetId,
-          source_domain: source.sourceDomain,
-          archive_before_delete: true,
-          restore_schema_version: 'sqlite-exact-rows-v1',
-          ...(source.sourceDomain === 'market' && ['stock_prices', 'technical_indicators', 'chip_data', 'margin_data', 'canonical_fundamental_features'].includes(source.datasetId)
-            ? { stock_keys: [...new Set(rows.map(row => row[source.datasetId === 'chip_data' ? 'symbol' : 'stock_id']))] } : {}),
-          // Cold predictions readers skip chunks by stock and by generated_at (latest-N reads).
-          ...(source.sourceDomain === 'learning' && source.datasetId === 'predictions' ? predictionArchiveKeys(rows) : {}),
-          coverage_start: first.__archive_date,
-          coverage_end: last.__archive_date,
-          ...(source.datasetId === 's12_replay_trade_outcomes' ? retentionReplayClockMetadata(rows) : {}),
-          exact_row_key_recheck: true,
-          delete_executor: true,
-          dry_run: false,
-        },
-      })
-      const compact = source.sourceDomain === 'learning' && source.datasetId === 's12_replay_trade_outcomes'
-        ? await prepareReplayReleaseProjection(env, rows, artifact) : undefined
-      unreleased = { artifact_id: artifact.artifact_id, checksum: artifact.checksum }
-      const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact)
-      unreleased = null
-      const backlogRemaining = hasMore
-      archivedRows += rows.length
-      deletedRows += deleted
-      await startRun()
-      const archiveBytes = Number(artifact.byte_size) + Number(compact?.projection.byte_size ?? 0)
-      archivedBytes += archiveBytes
-      datasets.push({
-        dataset_id: source.datasetId,
-        source_domain: source.sourceDomain,
-        cutoff_date: sourceCutoff,
-        candidates: rows.length,
-        archived_rows: rows.length,
-        deleted_rows: deleted,
-        archived_bytes: archiveBytes,
-        artifact_id: artifact.artifact_id,
-        checksum: artifact.checksum,
-        backlog_remaining: backlogRemaining,
-        status: 'success',
-      })
-      await checkpointRetentionItem(opsDb, {
-        runId,
-        policyId,
-        datasetId: `hot-drain:${source.datasetId}`,
-        status: 'success',
-        scannedRows: rows.length,
-        archivedRows: rows.length,
-        deletedRows: deleted,
-        archivedBytes: archiveBytes,
-        backlogRemaining,
-        cycleComplete: !backlogRemaining,
-        evidence: {
-          schema_version: 'd1-retention-hot-window-drain-v1',
-          delete_executor: true,
-          dry_run: false,
-          artifact_id: artifact.artifact_id,
-          r2_key: artifact.r2_key,
-          checksum: artifact.checksum,
-          checksum_verified_at: artifact.checksum_verified_at,
-          ...(pilot ? { pilot_one_day: true, floor_cutoff_date: floorCutoff } : {}),
-          ...(compact ? {projection_artifact_id:compact.projection.artifact_id,projection_checksum:compact.projection.checksum,
-            projection_bytes:compact.projection.byte_size} : {}),
-          cutoff_date: sourceCutoff,
-        },
-      })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      errors.push(`${configured.datasetId}:${message}`)
-      const orphan = unreleased && !dryRun
-        ? await retireUnreleasedArchive(env, sourceDb, configured, policyId, unreleased.artifact_id).catch(() => 'retire_failed')
-        : null
-      datasets.push({
-        dataset_id: configured.datasetId,
-        source_domain: configured.sourceDomain,
-        cutoff_date: floorCutoff,
-        candidates: 0,
-        archived_rows: 0,
-        deleted_rows: 0,
-        archived_bytes: 0,
-        artifact_id: null,
-        checksum: null,
-        backlog_remaining: true,
-        status: 'error',
-        error: message,
-      })
-      if (!dryRun) {
-        await startRun()
-        await checkpointRetentionItem(opsDb, {
-          runId,
-          policyId,
-          datasetId: `hot-drain:${configured.datasetId}`,
+          backlog_remaining: true,
           status: 'error',
-          deletedRows: 0,
-          backlogRemaining: true,
           error: message,
-          evidence: {
-            schema_version: 'd1-retention-hot-window-drain-v1',
-            delete_executor: true,
-            dry_run: false,
-            cutoff_date: floorCutoff,
-            // The next pass retires this archive if it is still unreleased (retireRecentUnreleasedArchives).
-            ...(unreleased ? { artifact_id: unreleased.artifact_id, checksum: unreleased.checksum, orphan } : {}),
-          },
+        })
+        if (!dryRun) {
+          await startRun()
+          await checkpointRetentionItem(opsDb, {
+            runId,
+            policyId,
+            datasetId: `hot-drain:${configured.datasetId}`,
+            status: 'error',
+            deletedRows: 0,
+            backlogRemaining: true,
+            error: message,
+            evidence: {
+              schema_version: 'd1-retention-hot-window-drain-v1',
+              delete_executor: true,
+              dry_run: false,
+              cutoff_date: floorCutoff,
+              // The next pass retires this archive if it is still unreleased (retireRecentUnreleasedArchives).
+              ...(unreleased ? { artifact_id: unreleased.artifact_id, checksum: unreleased.checksum, orphan } : {}),
+            },
+          })
+        }
+      }
+    }
+
+    if (!dryRun) {
+      const changed = deferred.filter((item) => !cursorUnchanged(cursors, item))
+      // updated_at is the ops database's UTC CURRENT_TIMESTAMP, so the day is compared there too.
+      const heartbeatDue = deferred.some((item) => !item.blocked
+        && Number(cursors.get(item.input.datasetId)?.updated_today ?? 0) !== 1)
+      if (changed.length || heartbeatDue) await startRun()
+      if (runStarted) {
+        const quietBlocked = deferred.filter((item) => item.blocked && cursorUnchanged(cursors, item))
+        for (const item of deferred) if (!quietBlocked.includes(item)) await checkpointRetentionItem(opsDb, item.input)
+        // Unchanged blocked sources share one item (it keeps their backlog visible to the closure
+        // check) and leave their cursors as they are.
+        if (quietBlocked.length) await checkpointRetentionItem(opsDb, {
+          runId, policyId, datasetId: 'hot-drain:blocked-sources', status: 'skipped', backlogRemaining: true,
+          preserveCursor: true,
+          evidence: { delete_executor: false, dry_run: false, blocked: true, reason: 'cold_reader_not_verified_unchanged',
+            datasets: quietBlocked.map((item) => item.input.datasetId.replace(/^hot-drain:/, '')) },
         })
       }
     }
-  }
-
-  if (!dryRun) {
-    const changed = deferred.filter((item) => !cursorUnchanged(cursors, item))
-    // updated_at is the ops database's UTC CURRENT_TIMESTAMP, so the day is compared there too.
-    const heartbeatDue = deferred.some((item) => !item.blocked
-      && Number(cursors.get(item.input.datasetId)?.updated_today ?? 0) !== 1)
-    if (changed.length || heartbeatDue) await startRun()
     if (runStarted) {
-      const quietBlocked = deferred.filter((item) => item.blocked && cursorUnchanged(cursors, item))
-      for (const item of deferred) if (!quietBlocked.includes(item)) await checkpointRetentionItem(opsDb, item.input)
-      // Unchanged blocked sources share one item (it keeps their backlog visible to the closure
-      // check) and leave their cursors as they are.
-      if (quietBlocked.length) await checkpointRetentionItem(opsDb, {
-        runId, policyId, datasetId: 'hot-drain:blocked-sources', status: 'skipped', backlogRemaining: true,
-        preserveCursor: true,
-        evidence: { delete_executor: false, dry_run: false, blocked: true, reason: 'cold_reader_not_verified_unchanged',
-          datasets: quietBlocked.map((item) => item.input.datasetId.replace(/^hot-drain:/, '')) },
+      await finishRetentionRun(opsDb, {
+        runId,
+        status: errors.length ? 'error' : 'success',
+        scannedRows,
+        archivedRows,
+        deletedRows,
+        archivedBytes,
+        error: errors.join('; ') || null,
       })
+      runFinished = true
     }
-  }
-  if (runStarted) {
-    await finishRetentionRun(opsDb, {
-      runId,
-      status: errors.length ? 'error' : 'success',
-      scannedRows,
-      archivedRows,
-      deletedRows,
-      archivedBytes,
-      error: errors.join('; ') || null,
-    })
+  } catch (error) {
+    if (runStarted && !runFinished) {
+      const message = error instanceof Error ? error.message : String(error)
+      await finishRetentionRun(opsDb, {
+        runId,
+        status: 'error',
+        scannedRows,
+        archivedRows,
+        deletedRows,
+        archivedBytes,
+        error: [...errors, message].filter(Boolean).join('; ') || message,
+      }).catch(() => {})
+    }
+    throw error
   }
   return {
     policy_id: policyId,

@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -123,8 +124,10 @@ def derive_allowed_outbox_prefixes_from_shim(
     prep_prefix: str = "universal",
     window_ids: Sequence[int] = (),
     model_slugs: Sequence[str] = (),
+    repo_root: Path | None = None,
+    roster: Any | None = None,
 ) -> tuple[str, ...]:
-    """Derive C3 `allowed_outbox_prefixes` from C2 shim's single source of truth (`board#781` Issue 2).
+    """Derive C3 `allowed_outbox_prefixes` from C2 shim's single source of truth (`board#781` Issue 2, `board#803`).
 
     Delegates directly to `scripts.r33_colab.shim.run_job.default_writable_prefixes` (letting
     fail-closed `ValueError` for forbidden prep prefixes or slugs propagate directly without
@@ -132,12 +135,18 @@ def derive_allowed_outbox_prefixes_from_shim(
     snapshots and `FORBIDDEN_PROD_PREFIXES` / `FORBIDDEN_PROD_EXACT_PATHS`).
     """
     shim_fn = getattr(_shim_run_job, "default_writable_prefixes", default_writable_prefixes)
+    extra_kwargs: dict[str, Any] = {}
+    if repo_root is not None:
+        extra_kwargs["repo_root"] = repo_root
+    if roster is not None:
+        extra_kwargs["roster"] = roster
     shim_prefixes = shim_fn(
         run_mode=run_mode,
         cohort_id=cohort_id,
         prep_prefix=prep_prefix,
         window_ids=window_ids,
         model_slugs=model_slugs,
+        **extra_kwargs,
     )
 
     derived: list[str] = []

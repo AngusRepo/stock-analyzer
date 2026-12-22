@@ -50,7 +50,8 @@ case "$suite" in
     # One worker per logical CPU: `auto` counts physical cores, which left half of the
     # 4-vCPU public runner idle. Tests spread individually (several 4-5 minute tests share
     # files) and idle workers steal queued ones. --durations shows the slowest tests.
-    PYTHONPATH="$(cd .. && pwd):$PWD:$(cd ../ml-service && pwd)" python -m pytest "${files[@]}" -q -p no:cacheprovider \
+    PYTHONPATH="$(cd .. && pwd):$PWD:$(cd ../ml-service && pwd)" python -m pytest "${files[@]}" \
+      -m "not live_pg" -q -p no:cacheprovider \
       --timeout=300 -n logical --dist worksteal --durations=20 \
       --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" >> "$out" || fail "controller-$shard: pytest produced no report"
@@ -58,16 +59,33 @@ case "$suite" in
     # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus Cloud SQL
     # offline tests (scripts/r33_colab/verify_publish/tests runs exclusively in the r33_colab suite).
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
-    # Cloud SQL Stage 0 offline unit tests (non-live, non-local-wrangler; S0-1 F4).
+    # Cloud SQL Stage 0 + Stage 1 (S1-0 / S1-1) offline unit & ratchet tests (non-live, non-local-wrangler).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)
       if [ "${#cs_files[@]}" -gt 0 ]; then
-        echo "== controller shard 1 cloudsql offline tests: ${#cs_files[@]} files"
+        echo "== controller shard 1 cloudsql offline tests (S0/S1-0/S1-1): ${#cs_files[@]} files"
+        cs_rc=0
         PYTHONPATH="$(cd .. && pwd):$PWD" python -m pytest "${cs_files[@]}" \
           -m "not live_pg and not local_wrangler" -q -p no:cacheprovider \
-          --timeout=120 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-cloudsql.xml" || true
-        python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-cloudsql.xml" cloudsql >> "$out" \
-          || fail "controller-1: cloudsql pytest produced no report"
+          --timeout=120 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit-cloudsql.xml" || cs_rc=$?
+        cs_ids="$RUNNER_TEMP/cloudsql-failures.txt"
+        if ! python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-cloudsql.xml" cloudsql > "$cs_ids"; then
+          fail "controller-1: cloudsql pytest produced no report"
+        else
+          cat "$cs_ids" >> "$out"
+          python - "$RUNNER_TEMP/junit-cloudsql.xml" <<'PY' || true
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+cases = root.findall('.//testcase')
+s1_0 = [c for c in cases if 's1_0' in (c.get('classname') or '').lower() or 's1_0' in (c.get('name') or '').lower()]
+print(f"== cloudsql offline summary: total={len(cases)} s1_0={len(s1_0)}")
+PY
+          if [ "$cs_rc" -eq 5 ]; then
+            fail "controller-1: cloudsql pytest collected no tests"
+          elif [ "$cs_rc" -ne 0 ] && ! grep -q '[^[:space:]]' "$cs_ids"; then
+            fail "controller-1: cloudsql pytest exited $cs_rc without failure ids"
+          fi
+        fi
       fi
     fi
     cd ../worker
@@ -105,10 +123,13 @@ case "$suite" in
     # needs CUDA, whose wheels add ~3 GB; torchvision (timm) from the same index, since PyPI's is a
     # CUDA build that cannot load next to CPU torch and breaks neuralforecast imports.
     # modal is the controller's pin, the client that deploys the app (1.6 dropped get_raw_f).
+    # pyarrow==25.0.1 aligns CI with frozen prod Modal image im-TzzLE4tqxokGP5VGtiiDC8
+    # (scripts/r33_colab/env/lock/modal_lock.txt:130; Arrow >=26 requires NumPy 2, which breaks
+    # ray.air / neuralforecast imports under numpy==1.26.4; kept CI-only pending board#774).
     { python -m pip install -q numpy==1.26.4 Cython==0.29.37 setuptools wheel &&
       python -m pip install -q --no-build-isolation scikit-learn-extra==0.3.0 numpy==1.26.4 'scipy<1.18' &&
       python -m pip install -q torch==2.14.0 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu &&
-      python -m pip install -q --prefer-binary -r ml-service/requirements.txt modal==1.4.0 \
+      python -m pip install -q --prefer-binary -r ml-service/requirements.txt pyarrow==25.0.1 modal==1.4.0 \
         pytest==9.0.3 pytest-timeout==2.4.0; } || { fail "service: dependency install"; exit 0; }
     cd ml-service
     # test_l4_tabpack_official imports upstream TabPack, which only tabpack_image's own uv venv has.

@@ -832,15 +832,10 @@ def _run_artifact_registry_auto_promote_sync(req: AutoPromotionRequest) -> dict:
 
 @router.post("/artifact_registry/auto_promote")
 async def artifact_registry_auto_promote(req: AutoPromotionRequest = AutoPromotionRequest()):
-    """Promote evidence-complete candidates through atomic D1 pointer updates."""
+    """Legacy nightly auto-promote endpoint disabled by design (Wei 2026-12-05 #8, board#842)."""
     if not req.confirm:
         raise HTTPException(status_code=400, detail="auto_promote requires confirm=true; use promotion_queue for dry-run")
-    try:
-        async with _PROMOTION_CONTROLLER_LOCK:
-            return await asyncio.to_thread(_run_artifact_registry_auto_promote_sync, req)
-    except Exception as e:
-        logger.exception("artifact auto promotion failed")
-        raise HTTPException(status_code=500, detail=f"artifact_registry auto promotion failed: {e}")
+    raise HTTPException(status_code=409, detail="artifact_auto_promotion_design_disabled")
 
 def _run_active8_bundle_promotion_controller_sync(
     req: Active8BundlePromotionControllerRequest,

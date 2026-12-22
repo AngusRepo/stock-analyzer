@@ -209,25 +209,48 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert any(a.code == "foreign_session_alive_at_teardown" for a in received_alerts)
 
     def test_preflight_detects_foreign_session_alerts_and_never_stops_it(self, tmp_path: Path) -> None:
+        """Card #804 (Wei 12/16 AQ): preflight foreign research VM warns & continues; NEVER aborts or stops it."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
         clock = FakeClock()
         received_alerts = []
+        remote_outbox = "/content/r33_colab/outbox"
+        rel_oof = f"universal/oof/{cfg.cohort_id}/w0/lightgbm.npz"
+        oof_bytes = b"card804-monthly-oof-with-foreign-vm"
         transport = FakeColabTransport(
-            list_sessions_seq=[["g5-stage1"]],
+            list_sessions_seq=[
+                ["g5-stage1"],                  # pre-flight: foreign research VM already running
+                ["g5-stage1"],                  # teardown verify after stopping own VM
+            ],
+            status_seq=[
+                {
+                    "state": "completed",
+                    "completed_tasks": ["w0:all"],
+                    "outbox_files": [{"path": rel_oof, "sha256": sha256_bytes(oof_bytes)}],
+                },
+            ],
+            remote_files={f"{remote_outbox}/{rel_oof}": oof_bytes},
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
             clock=clock,
         )
+        transport.active_sessions = ["g5-stage1"]
         runner = R33ColabRunner(
             cfg, transport, on_alert=received_alerts.append,
             sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc,
         )
-        with pytest.raises(SessionCleanupError, match="pre_create_active_sessions_exist"):
-            runner.run(auth_grant=_make_grant(cfg), stage_items=stage_items, session_name="sv-r33-pre")
-        assert transport.new_calls == []
-        assert transport.stop_calls == []
-        assert any(a.code == "foreign_session_detected_preflight" for a in received_alerts)
+        res = runner.run(auth_grant=_make_grant(cfg), stage_items=stage_items, session_name="sv-r33-pre")
+        assert res.status == "completed"
+        assert res.session_stopped is True
+        assert res.sessions_verified_empty is False
+        assert transport.new_calls == [{"session_name": "sv-r33-pre", "gpu_type": "L4"}]
+        assert [s for s, _ in transport.stop_calls] == ["sv-r33-pre"]
+        assert "g5-stage1" in transport.active_sessions
+        preflight_alerts = [a for a in received_alerts if a.code == "foreign_session_detected_preflight"]
+        assert len(preflight_alerts) == 1
+        assert preflight_alerts[0].details.get("foreign_sessions") == ["g5-stage1"]
+        assert preflight_alerts[0].details.get("action") == "warn_and_continue"
+        assert (cfg.outbox_dir / rel_oof).read_bytes() == oof_bytes
 
     def test_orphan_cleanup_stops_new_unnamed_orphan_but_never_foreign_named_or_preexisting_orphan(
         self, tmp_path: Path

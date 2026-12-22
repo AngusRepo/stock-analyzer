@@ -342,6 +342,101 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertIn("mode=full files=", cli_full.stderr)
             self.assertEqual(cli_full.stdout.strip(), "")
 
+    def test_blocks_miniflare_sync_proxy_while_allowing_local_and_workerd_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            # Clean files: node:sqlite createLocalBindings, workerdD1 createWorkerdBindings, and comments
+            _write(
+                root,
+                "worker/src/lib/okLocal.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "const mf = createLocalBindings({ d1Databases: ['DB'], kvNamespaces: ['KV'], r2Buckets: ['R2'] })\n"
+                "const db = await mf.getD1Database('DB')\n"
+                "const kv = await mf.getKVNamespace('KV')\n"
+                "const r2 = await mf.getR2Bucket('R2')\n",
+            )
+            _write(
+                root,
+                "worker/src/lib/okWorkerd.test.ts",
+                "// Never call mf.getD1Database('DB') or getPlatformProxy()\n"
+                "import { createWorkerdBindings } from './workerdD1.testSupport'\n"
+                "const wb = createWorkerdBindings({ d1Databases: ['DB'] })\n"
+                "const db = wb.getD1('DB')\n",
+            )
+            _write(
+                root,
+                "worker/src/lib/okParity.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "import { createWorkerdBindings } from './workerdD1.testSupport'\n"
+                "const realWb = createWorkerdBindings({ d1Databases: ['DB'] })\n"
+                "const localMf = createLocalBindings({ d1Databases: ['DB'] })\n"
+                "const realDb = realWb.getD1('DB')\n"
+                "const localDb = await localMf.getD1Database('DB')\n",
+            )
+            self.assertEqual(hygiene.run_all_checks(root), [])
+
+            # Forbidden: direct Miniflare proxy in test, testSupport, tools test, .mf.get*, and getPlatformProxy
+            _write(
+                root,
+                "worker/src/lib/badD1.test.ts",
+                "import { Miniflare } from 'miniflare'\n"
+                "const mf = new Miniflare({ modules: true, script: '', d1Databases: ['DB'] })\n"
+                "const db = await mf.getD1Database('DB')\n",
+            )
+            _write(
+                root,
+                "worker/src/monitoring/badSupport.testSupport.ts",
+                "import { startFixture } from './monitoringFixture.testSupport'\n"
+                "const fx = await startFixture()\n"
+                "const kv = await fx.mf.getKVNamespace('KV')\n",
+            )
+            _write(
+                root,
+                "tools/badTool.test.ts",
+                "import { Miniflare } from 'miniflare'\n"
+                "const mf = new Miniflare({ modules: true, script: '', r2Buckets: ['R2'] })\n"
+                "const r2 = await mf.getR2Bucket('R2')\n",
+            )
+            _write(
+                root,
+                "worker/src/lib/badPlatform.test.ts",
+                "import { getPlatformProxy } from 'wrangler'\n"
+                "const proxy = await getPlatformProxy()\n",
+            )
+            _write(
+                root,
+                "worker/src/lib/badDestructure.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "import { createWorkerdBindings } from './workerdD1.testSupport'\n"
+                "const { mf: realMf } = createWorkerdBindings({ d1Databases: ['DB'] })\n"
+                "const db = await realMf.getD1Database('DB')\n",
+            )
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/badD1.test.ts calls .getD1Database(", joined)
+            self.assertIn("createLocalBindings", joined)
+            self.assertIn("createWorkerdBindings", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/monitoring/badSupport.testSupport.ts calls .getKVNamespace(", joined)
+            self.assertIn("miniflare-sync-proxy: tools/badTool.test.ts calls .getR2Bucket(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/badPlatform.test.ts calls getPlatformProxy(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/badDestructure.test.ts calls .getD1Database(", joined)
+            self.assertNotIn("okLocal.test.ts", joined)
+            self.assertNotIn("okWorkerd.test.ts", joined)
+            self.assertNotIn("okParity.test.ts", joined)
+
+            # Removing the bad files returns to green
+            for bad in (
+                "worker/src/lib/badD1.test.ts",
+                "worker/src/monitoring/badSupport.testSupport.ts",
+                "tools/badTool.test.ts",
+                "worker/src/lib/badPlatform.test.ts",
+                "worker/src/lib/badDestructure.test.ts",
+            ):
+                (root / bad).unlink()
+            self.assertEqual(hygiene.run_all_checks(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

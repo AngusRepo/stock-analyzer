@@ -1026,3 +1026,155 @@ test('CR r5 F2 (§15-7) + S1: HTTP 429 rate-limit preserves cursor/skipped_reaso
   assert.equal(sum7429.summary?.error_class, 'd1_overload_7429')
   assert.equal(sum7429.summary?.acceptance, false)
 })
+
+test('CR r6 F1: vacuous daily outcome never reports ok/acceptance=true across segments, preserves vacuous_reason_counts, and parser refuses forged acceptance=true', async () => {
+  // 1) Multi-segment run where segment 1 has 1 unexpected vacuous table (partial) and segment 2 finishes ok ->
+  //    final state MUST be `vacuous`, acceptance=false, and duplicate redelivery is a clean no-op!
+  const kv = new MemoryKv()
+  const enqueued: Array<{ msg: any; opts: any }> = []
+  const env = makeWorkerEnv(kv, enqueued)
+  let callIdx = 0
+  const fetchImpl: typeof fetch = async () => {
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'mid_table',
+        tables_checked: 60,
+        tables_vacuous: 2,
+        vacuous_tables: ['empty_unexp_tbl', 'unwritten_tbl'],
+        unexpected_vacuous_tables: ['empty_unexp_tbl'],
+        expected_empty_tables: ['unwritten_tbl'],
+        vacuous_reason_counts: { window_empty_both_sides: 1, unwritten_table: 1 },
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 50_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 80,
+      tables_vacuous: 0,
+      tables_skipped: 3,
+      diff_count: 0,
+      rows_read: 40_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+
+  const s1 = await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl })
+  assert.match(s1, /status=partial/)
+  const s2 = await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 20,
+    fetchImpl,
+  })
+  assert.match(s2, /status=vacuous.*acceptance=false.*tables_vacuous=2.*unexpected_vacuous=1/)
+
+  // Duplicate delivery after terminal `vacuous` MUST no-op without calling controller or overwriting KV summary
+  const summaryPutsBefore = kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY) ?? 0
+  const dup = await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 40,
+    fetchImpl,
+  })
+  assert.match(dup, /status=vacuous.*noop=1/)
+  assert.equal(callIdx, 2)
+  assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY), summaryPutsBefore)
+
+  const sumRes = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 50) * 1000,
+  })
+  assert.equal(sumRes.state, 'vacuous')
+  assert.ok(sumRes.summary)
+  assert.equal(sumRes.summary.acceptance, false)
+  assert.equal(sumRes.summary.error_class, 'vacuous_window')
+  assert.equal(sumRes.summary.tables_checked, 140)
+  assert.equal(sumRes.summary.tables_vacuous, 2)
+  assert.deepEqual(sumRes.summary.unexpected_vacuous_tables, ['empty_unexp_tbl'])
+  assert.deepEqual(sumRes.summary.expected_empty_tables, ['unwritten_tbl'])
+  assert.deepEqual(sumRes.summary.vacuous_reason_counts, { window_empty_both_sides: 1, unwritten_table: 1 })
+
+  // Fail-closed parser refuses forged acceptance=true on `vacuous` OR on `ok` with unexpected_vacuous_tables
+  const forgedVac = parsePgMirrorParitySummary(
+    JSON.stringify({ ...sumRes.summary, acceptance: true }),
+    'daily',
+    { nowMs: (TEST_TS + 50) * 1000 },
+  )
+  assert.equal(forgedVac.state, 'vacuous')
+  assert.equal(forgedVac.summary?.acceptance, false)
+
+  const forgedOkWithUnexp = parsePgMirrorParitySummary(
+    JSON.stringify({ ...sumRes.summary, status: 'ok', error_class: null, acceptance: true }),
+    'daily',
+    { nowMs: (TEST_TS + 50) * 1000 },
+  )
+  assert.equal(forgedOkWithUnexp.state, 'ok')
+  assert.equal(forgedOkWithUnexp.summary?.acceptance, false)
+
+  // 2) Multi-segment run where ALL vacuous tables have expected_empty_reason (0 unexpected) -> status='ok', acceptance=true!
+  const kvOk = new MemoryKv()
+  const envOk = makeWorkerEnv(kvOk)
+  let okIdx = 0
+  const okFetch: typeof fetch = async () => {
+    okIdx += 1
+    if (okIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'mid_table',
+        tables_checked: 60,
+        tables_vacuous: 1,
+        vacuous_tables: ['unwritten_tbl'],
+        unexpected_vacuous_tables: [],
+        expected_empty_tables: ['unwritten_tbl'],
+        vacuous_reason_counts: { unwritten_table: 1 },
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 50_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 80,
+      tables_vacuous: 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 40_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+  await runPgMirrorParityTask(envOk, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: okFetch })
+  const okFinal = await runPgMirrorParityTask(envOk, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 20,
+    fetchImpl: okFetch,
+  })
+  assert.match(okFinal, /status=complete.*acceptance=true.*tables_vacuous=1/)
+  const okSummary = await readPgMirrorParitySummary(kvOk as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 30) * 1000,
+  })
+  assert.equal(okSummary.state, 'ok')
+  assert.equal(okSummary.summary?.acceptance, true)
+  assert.equal(okSummary.summary?.tables_vacuous, 1)
+  assert.deepEqual(okSummary.summary?.expected_empty_tables, ['unwritten_tbl'])
+})

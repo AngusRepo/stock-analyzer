@@ -67,8 +67,24 @@ CHECKSUM_ALGORITHM = "canonical-sha256-v1"
 # PG16 forbids `pg_*` user schema names (SQLSTATE 42939 ReservedName); aligned with S1-3 `pg_mirror_schema.sql`.
 DEFAULT_MIRROR_SCHEMA = "sv_mirror"
 
-# ── SPEC §4.3 / §9a Q2 / §14-8..11 / B2 / B6 / E2 defaults ───────────────────
+# ── SPEC §4.3 / §9a Q2 / §14-8..11 / B2 / B6 / E2 / CR r6 F1 defaults ───────
 DEFAULT_DAILY_WINDOW_DAYS = 3
+# CR r6 F1 (SPEC 12/22 Supplement #1 & #4): 8 late-maturing tables require a 28-day daily window
+# (10 trading days + verification + Lunar New Year buffer) when `daily_window_days` is not set in
+# S1-0 `catchup_keyrange_overrides.json`. Explicit JSON `daily_window_days` always takes precedence.
+DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS = 28
+DEFAULT_LATE_MATURING_TABLES: frozenset[str] = frozenset(
+    {
+        "price_horizon_labels_v1",
+        "price_horizon_labels_v2",
+        "price_horizon_label_rejections_v1",
+        "price_horizon_label_rejections_v2",
+        "canonical_selection_outcomes_v1",
+        "canonical_selection_labels_v4",
+        "canonical_selection_label_rejections_v4",
+        "meta_shadow_decisions",
+    }
+)
 DEFAULT_L2_SAMPLE_SIZE = 200
 DEFAULT_CLOCK_TOLERANCE_SECONDS = 2.0
 DEFAULT_SMALL_TABLE_ROW_THRESHOLD = 20_000
@@ -362,11 +378,12 @@ class ColumnSpec:
 
 @dataclass(frozen=True)
 class WindowSpec:
-    """Indexed bounded window for daily L0/L1/L2 parity (SPEC §4.3)."""
+    """Indexed bounded window for daily L0/L1/L2 parity (SPEC §4.3 / CR r6 F1)."""
 
     mode: str  # date_lookback | timestamp_lookback | date_lookback_dual_partial_index | horizon_date_lookback | cohort_keyrange | pk_range_tail | full_small_table
     column: str | None = None
     window_days: int = DEFAULT_DAILY_WINDOW_DAYS
+    daily_window_days: int | None = None
     supporting_indexes: tuple[str, ...] = ()
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
     cohort_ids: tuple[str, ...] = ()
@@ -390,6 +407,7 @@ class TableParitySpec:
     estimated_rows: int | None = None
     allow_small_table_scan: bool = False
     catchup_class: str = "full"
+    expected_empty_reason: str | None = None
 
     def __post_init__(self) -> None:
         _safe_ident(self.name)
@@ -419,7 +437,7 @@ class LayerResult:
     run_date: str
     table_name: str
     level: str  # 'L0' | 'L1' | 'L2' | 'weekly'
-    status: str  # 'ok' | 'diff' | 'error' | 'skipped'
+    status: str  # 'ok' | 'diff' | 'error' | 'skipped' | 'vacuous'
     diff_count: int
     metrics: dict[str, Any] = field(default_factory=dict)
     reconcile_keys: list[dict[str, Any]] = field(default_factory=list)
@@ -429,14 +447,23 @@ class LayerResult:
     error_class: str | None = None
 
     def to_db_tuple(self) -> tuple[str, str, str, str, str, int, str]:
+        # `sv_mirror.parity_runs_v1` enforces `CHECK (status IN ('ok','diff','error','skipped'))` (S1-3).
+        # Persist `vacuous` with DB `status='skipped'` (NEVER `'ok'`) and explicit `parity_status='vacuous'`
+        # inside `metrics_json` so zero-row daily windows never count toward passing days (CR r6 F1).
+        db_status = "skipped" if self.status == "vacuous" else self.status
+        metrics_payload = (
+            {**self.metrics, "parity_status": "vacuous", "vacuous": True}
+            if self.status == "vacuous"
+            else self.metrics
+        )
         return (
             self.run_id,
             self.run_date,
             self.table_name,
             self.level,
-            json.dumps(self.metrics, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(metrics_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
             int(max(0, self.diff_count)),
-            self.status,
+            db_status,
         )
 
 
@@ -457,11 +484,12 @@ class ParityRunReport:
     run_id: str
     run_date: str
     mode: str  # 'daily' | 'weekly'
-    status: str = "ok"  # 'ok' | 'diff' | 'error' | 'stopped'
+    status: str = "ok"  # 'ok' | 'diff' | 'vacuous' | 'error' | 'stopped' | 'partial' | 'budget_exhausted' | 'rate_limited'
     error_class: str | None = None
     exit_code: int = EXIT_OK
     tables_total: int = 0
     tables_checked: int = 0
+    tables_vacuous: int = 0
     tables_skipped: int = 0
     tables_with_diff: int = 0
     diff_count: int = 0
@@ -474,6 +502,10 @@ class ParityRunReport:
     retry_after_sec: int | None = None
     elapsed_sec: float = 0.0
     diff_tables: list[str] = field(default_factory=list)
+    vacuous_tables: list[str] = field(default_factory=list)
+    unexpected_vacuous_tables: list[str] = field(default_factory=list)
+    expected_empty_tables: list[str] = field(default_factory=list)
+    vacuous_reason_counts: dict[str, int] = field(default_factory=dict)
     skipped_tables: list[str] = field(default_factory=list)
     skipped_reason_counts: dict[str, int] = field(default_factory=dict)
     missing_tables: list[str] = field(default_factory=list)
@@ -486,6 +518,14 @@ class ParityRunReport:
         """Sanitized report dict safe for HTTP responses and structured audit logs (S-F)."""
         capped_diff = self.diff_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
         diff_truncated = max(0, len(self.diff_tables) - len(capped_diff))
+        capped_vacuous = self.vacuous_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        vacuous_truncated = max(0, len(self.vacuous_tables) - len(capped_vacuous))
+        capped_unexpected_vacuous = self.unexpected_vacuous_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        unexpected_vacuous_truncated = max(
+            0, len(self.unexpected_vacuous_tables) - len(capped_unexpected_vacuous)
+        )
+        capped_expected_empty = self.expected_empty_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        expected_empty_truncated = max(0, len(self.expected_empty_tables) - len(capped_expected_empty))
         capped_skipped = self.skipped_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
         skipped_truncated = max(0, len(self.skipped_tables) - len(capped_skipped))
         capped_missing = self.missing_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
@@ -500,6 +540,7 @@ class ParityRunReport:
             "exit_code": self.exit_code,
             "tables_total": self.tables_total,
             "tables_checked": self.tables_checked,
+            "tables_vacuous": self.tables_vacuous,
             "tables_skipped": self.tables_skipped,
             "tables_with_diff": self.tables_with_diff,
             "diff_count": self.diff_count,
@@ -513,6 +554,13 @@ class ParityRunReport:
             "elapsed_sec": round(self.elapsed_sec, 3),
             "diff_tables": capped_diff,
             "diff_tables_truncated": diff_truncated,
+            "vacuous_tables": capped_vacuous,
+            "vacuous_tables_truncated": vacuous_truncated,
+            "unexpected_vacuous_tables": capped_unexpected_vacuous,
+            "unexpected_vacuous_tables_truncated": unexpected_vacuous_truncated,
+            "expected_empty_tables": capped_expected_empty,
+            "expected_empty_tables_truncated": expected_empty_truncated,
+            "vacuous_reason_counts": dict(sorted(self.vacuous_reason_counts.items())),
             "skipped_tables": capped_skipped,
             "skipped_tables_truncated": skipped_truncated,
             "skipped_reason_counts": dict(sorted(self.skipped_reason_counts.items())),
@@ -663,6 +711,77 @@ def load_expected_learning_tables(
     return tables
 
 
+def load_unwritten_learning_tables(
+    path: str | Path | None = None,
+    *,
+    required: bool = False,
+) -> frozenset[str]:
+    """Load canonical S1-0 `unwritten_learning_tables` (legitimately empty tables, CR r6 F1)."""
+    resolved = resolve_learning_inventory_path(path)
+    raw = _read_json_mapping(resolved, required=required)
+    unwritten = raw.get("unwritten_learning_tables")
+    if not isinstance(unwritten, list):
+        if required:
+            raise OverridesMissingError("overrides_missing")
+        return frozenset()
+    return frozenset(
+        str(t)
+        for t in unwritten
+        if isinstance(t, str) and _IDENT_RE.fullmatch(t) and t not in _SYSTEM_TABLES
+    )
+
+
+def _sanitize_reason_token(raw: Any, default: str = "window_empty_both_sides") -> str:
+    if not isinstance(raw, str):
+        return default
+    norm = re.sub(r"[^a-z0-9_]", "_", raw.strip().lower()).strip("_")[:64]
+    return norm or default
+
+
+def resolve_table_daily_window_days(
+    table_name: str,
+    override_cfg: Mapping[str, Any] | None = None,
+    *,
+    default_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+) -> int:
+    """Resolve effective daily parity window for `table_name` (CR r6 F1).
+
+    Precedence:
+      1. Explicit positive integer `daily_window_days` in S1-0 `catchup_keyrange_overrides.json`.
+      2. `DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS` (28) for the 8 late-maturing tables.
+      3. `default_days` (3).
+    """
+    if isinstance(override_cfg, Mapping):
+        raw_daily = override_cfg.get("daily_window_days")
+        if isinstance(raw_daily, int) and not isinstance(raw_daily, bool) and raw_daily > 0:
+            return int(raw_daily)
+    if table_name in DEFAULT_LATE_MATURING_TABLES:
+        return DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS
+    return max(1, int(default_days))
+
+
+def _explicit_daily_window_days(
+    table_name: str,
+    override_cfg: Mapping[str, Any] | None = None,
+) -> int | None:
+    if isinstance(override_cfg, Mapping):
+        raw_daily = override_cfg.get("daily_window_days")
+        if isinstance(raw_daily, int) and not isinstance(raw_daily, bool) and raw_daily > 0:
+            return int(raw_daily)
+    if table_name in DEFAULT_LATE_MATURING_TABLES:
+        return DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS
+    return None
+
+
+def _extract_expected_empty_reason(override_cfg: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(override_cfg, Mapping):
+        return None
+    raw = override_cfg.get("expected_empty_reason")
+    if isinstance(raw, str) and raw.strip():
+        return _sanitize_reason_token(raw, "expected_empty")
+    return None
+
+
 def load_type_overrides(path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """Load Stage 0 / S1-0 `type_overrides.json` grouped by learning table name."""
     target = Path(path) if path is not None else DEFAULT_TYPE_OVERRIDES_PATH
@@ -687,6 +806,7 @@ def load_type_overrides(path: str | Path | None = None) -> dict[str, list[dict[s
 def _window_from_override(
     override_cfg: Mapping[str, Any],
     *,
+    table_name: str = "",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
     cohort_ids: Sequence[str] = (),
 ) -> WindowSpec | None:
@@ -696,11 +816,10 @@ def _window_from_override(
         return None
     raw_days = override_cfg.get("window_days")
     if isinstance(raw_days, int) and not isinstance(raw_days, bool) and raw_days > 0:
-        # Preserve S1-0 table window_days on WindowSpec; daily queries still clamp to
-        # `min(win.window_days, daily_window_days)` inside `_resolve_window_branches`.
         eff_days = raw_days
     else:
         eff_days = daily_window_days
+    table_daily_days = _explicit_daily_window_days(table_name, override_cfg)
     indexes = tuple(str(x) for x in (override_cfg.get("supporting_indexes") or []) if isinstance(x, str))
     if mode == "date_lookback_dual_partial_index":
         partial_col = str(override_cfg.get("partial_null_column") or "counterfactual_reward")
@@ -708,6 +827,7 @@ def _window_from_override(
             mode=mode,
             column=col,
             window_days=eff_days,
+            daily_window_days=table_daily_days,
             supporting_indexes=indexes,
             partial_null_column=partial_col,
         )
@@ -717,6 +837,7 @@ def _window_from_override(
             mode=mode,
             column=col,
             window_days=eff_days,
+            daily_window_days=table_daily_days,
             supporting_indexes=indexes,
             horizon_values=horizons,
         )
@@ -725,6 +846,7 @@ def _window_from_override(
             mode=mode,
             column=col,
             window_days=eff_days,
+            daily_window_days=table_daily_days,
             supporting_indexes=indexes,
             cohort_ids=tuple(str(c) for c in cohort_ids),
         )
@@ -733,6 +855,7 @@ def _window_from_override(
             mode=mode,
             column=col,
             window_days=eff_days,
+            daily_window_days=table_daily_days,
             supporting_indexes=indexes,
         )
     return None
@@ -823,10 +946,13 @@ def discover_table_specs_from_sqlite(
             and 0 <= est_rows < small_table_threshold
         )
 
+        table_ov = ov_map.get(tname)
+        table_daily_days = _explicit_daily_window_days(tname, table_ov)
         window: WindowSpec | None = None
-        if tname in ov_map:
+        if table_ov is not None:
             window = _window_from_override(
-                ov_map[tname],
+                table_ov,
+                table_name=tname,
                 daily_window_days=daily_window_days,
                 cohort_ids=cohort_map.get(tname, ()),
             )
@@ -838,6 +964,7 @@ def discover_table_specs_from_sqlite(
                         mode="timestamp_lookback",
                         column=ts_col,
                         window_days=daily_window_days,
+                        daily_window_days=table_daily_days,
                         supporting_indexes=tuple(leading_indexed_cols[ts_col]),
                     )
                     break
@@ -849,6 +976,7 @@ def discover_table_specs_from_sqlite(
                         mode="date_lookback",
                         column=dt_col,
                         window_days=daily_window_days,
+                        daily_window_days=table_daily_days,
                         supporting_indexes=tuple(leading_indexed_cols[dt_col]),
                     )
                     break
@@ -865,7 +993,8 @@ def discover_table_specs_from_sqlite(
                 clock_columns=clock_cols,
                 estimated_rows=est_rows,
                 allow_small_table_scan=is_small,
-                catchup_class=str(ov_map.get(tname, {}).get("catchup_class") or "full"),
+                catchup_class=str((table_ov or {}).get("catchup_class") or "full"),
+                expected_empty_reason=_extract_expected_empty_reason(table_ov),
             )
         )
     return specs
@@ -1000,10 +1129,13 @@ def discover_table_specs_from_pg(
                 and est_rows is not None
                 and 0 <= est_rows < small_table_threshold
             )
+            table_ov = ov_map.get(tname)
+            table_daily_days = _explicit_daily_window_days(tname, table_ov)
             window: WindowSpec | None = None
-            if tname in ov_map:
+            if table_ov is not None:
                 window = _window_from_override(
-                    ov_map[tname],
+                    table_ov,
+                    table_name=tname,
                     daily_window_days=daily_window_days,
                     cohort_ids=cohort_map.get(tname, ()),
                 )
@@ -1015,6 +1147,7 @@ def discover_table_specs_from_pg(
                             mode="timestamp_lookback",
                             column=ts_col,
                             window_days=daily_window_days,
+                            daily_window_days=table_daily_days,
                             supporting_indexes=tuple(leading_indexed_cols[ts_col]),
                         )
                         break
@@ -1026,6 +1159,7 @@ def discover_table_specs_from_pg(
                             mode="date_lookback",
                             column=dt_col,
                             window_days=daily_window_days,
+                            daily_window_days=table_daily_days,
                             supporting_indexes=tuple(leading_indexed_cols[dt_col]),
                         )
                         break
@@ -1041,13 +1175,29 @@ def discover_table_specs_from_pg(
                     clock_columns=frozenset(c.name for c in cols if c.is_clock),
                     estimated_rows=est_rows,
                     allow_small_table_scan=is_small,
-                    catchup_class=str(ov_map.get(tname, {}).get("catchup_class") or "full"),
+                    catchup_class=str((table_ov or {}).get("catchup_class") or "full"),
+                    expected_empty_reason=_extract_expected_empty_reason(table_ov),
                 )
             )
     return specs
 
 
 # ── Window predicate builders (SQLite + PG) ──────────────────────────────────
+def effective_daily_window_days(
+    spec: TableParitySpec,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+) -> int:
+    """Compute effective daily lookback days for `spec` without crushing per-table overrides (CR r6 F1)."""
+    win = spec.window
+    if win is None:
+        return max(1, int(daily_window_days))
+    if win.daily_window_days is not None and win.daily_window_days > 0:
+        return max(1, int(win.daily_window_days))
+    if spec.name in DEFAULT_LATE_MATURING_TABLES:
+        return max(int(DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS), int(daily_window_days))
+    return max(1, int(min(win.window_days, daily_window_days)))
+
+
 def _resolve_window_branches(
     spec: TableParitySpec,
     *,
@@ -1070,7 +1220,7 @@ def _resolve_window_branches(
         return [("", ())]
 
     ref_date = date.fromisoformat(run_date)
-    lookback = max(1, int(min(win.window_days, daily_window_days)))
+    lookback = effective_daily_window_days(spec, daily_window_days)
 
     if win.mode == "date_lookback":
         assert win.column is not None
@@ -1825,21 +1975,29 @@ def run_table_l0(
                 diffs.append({"metric": f"{bound}:{pk}", "reason": reason, **meta})
 
     diff_count = len(diffs)
+    eff_days = effective_daily_window_days(spec, daily_window_days)
+    is_vacuous = diff_count == 0 and int(d1_m["row_count"]) == 0 and int(pg_m["row_count"]) == 0
+    layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
+    l0_metrics: dict[str, Any] = {
+        "window_mode": spec.window.mode if spec.window else None,
+        "daily_window_days": eff_days,
+        "d1_count": d1_m["row_count"],
+        "pg_count": pg_m["row_count"],
+        "count_delta": count_delta,
+        "diff_summary": diffs,
+        "rows_read": rows_read,
+    }
+    if is_vacuous:
+        l0_metrics["vacuous"] = True
+        l0_metrics["vacuous_reason"] = spec.expected_empty_reason or "window_empty_both_sides"
     return LayerResult(
         run_id=run_id,
         run_date=run_date,
         table_name=spec.name,
         level="L0",
-        status="diff" if diff_count > 0 else "ok",
+        status=layer_status,
         diff_count=diff_count,
-        metrics={
-            "window_mode": spec.window.mode if spec.window else None,
-            "d1_count": d1_m["row_count"],
-            "pg_count": pg_m["row_count"],
-            "count_delta": count_delta,
-            "diff_summary": diffs,
-            "rows_read": rows_read,
-        },
+        metrics=l0_metrics,
         needs_table_reconcile=(diff_count > 0),
         rows_read=rows_read,
     )
@@ -2099,21 +2257,29 @@ def run_table_l1(
                     diffs.append({"column": col.name, "metric": bound, "reason": reason, **meta})
 
     diff_count = len(diffs)
+    eff_days = effective_daily_window_days(spec, daily_window_days)
+    is_vacuous = diff_count == 0 and int(d1_m["row_count"]) == 0 and int(pg_m["row_count"]) == 0
+    layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
+    l1_metrics: dict[str, Any] = {
+        "window_mode": spec.window.mode if spec.window else None,
+        "daily_window_days": eff_days,
+        "d1_pk_distinct": d1_m["pk_distinct"],
+        "pg_pk_distinct": pg_m["pk_distinct"],
+        "columns_checked": len(spec.columns),
+        "diff_summary": diffs,
+        "rows_read": rows_read,
+    }
+    if is_vacuous:
+        l1_metrics["vacuous"] = True
+        l1_metrics["vacuous_reason"] = spec.expected_empty_reason or "window_empty_both_sides"
     return LayerResult(
         run_id=run_id,
         run_date=run_date,
         table_name=spec.name,
         level="L1",
-        status="diff" if diff_count > 0 else "ok",
+        status=layer_status,
         diff_count=diff_count,
-        metrics={
-            "window_mode": spec.window.mode if spec.window else None,
-            "d1_pk_distinct": d1_m["pk_distinct"],
-            "pg_pk_distinct": pg_m["pk_distinct"],
-            "columns_checked": len(spec.columns),
-            "diff_summary": diffs,
-            "rows_read": rows_read,
-        },
+        metrics=l1_metrics,
         needs_table_reconcile=(diff_count > 0),
         rows_read=rows_read,
     )
@@ -2397,25 +2563,33 @@ def run_table_l2(
             )
 
     diff_count = missing_in_pg + extra_in_pg + cell_diff_count
+    eff_days = effective_daily_window_days(spec, daily_window_days)
+    is_vacuous = diff_count == 0 and len(d1_pks) == 0 and len(pg_pks) == 0
+    layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
+    l2_metrics: dict[str, Any] = {
+        "window_mode": spec.window.mode if spec.window else None,
+        "daily_window_days": eff_days,
+        "sample_size_cap": sample_size,
+        "sampled_rows": len(target_pks),
+        "missing_in_pg": missing_in_pg,
+        "extra_in_pg": extra_in_pg,
+        "cell_diff_count": cell_diff_count,
+        "clock_within_tolerance_count": clock_within_tol_count,
+        "column_diff_counts": column_diff_counts,
+        "reason_counts": reason_counts,
+        "rows_read": total_rr,
+    }
+    if is_vacuous:
+        l2_metrics["vacuous"] = True
+        l2_metrics["vacuous_reason"] = spec.expected_empty_reason or "window_empty_both_sides"
     return LayerResult(
         run_id=run_id,
         run_date=run_date,
         table_name=spec.name,
         level="L2",
-        status="diff" if diff_count > 0 else "ok",
+        status=layer_status,
         diff_count=diff_count,
-        metrics={
-            "window_mode": spec.window.mode if spec.window else None,
-            "sample_size_cap": sample_size,
-            "sampled_rows": len(target_pks),
-            "missing_in_pg": missing_in_pg,
-            "extra_in_pg": extra_in_pg,
-            "cell_diff_count": cell_diff_count,
-            "clock_within_tolerance_count": clock_within_tol_count,
-            "column_diff_counts": column_diff_counts,
-            "reason_counts": reason_counts,
-            "rows_read": total_rr,
-        },
+        metrics=l2_metrics,
         reconcile_keys=reconcile_keys,
         rows_read=total_rr,
     )
@@ -2758,6 +2932,7 @@ def run_parity(
     time_budget_sec: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     expected_tables: AbstractSet[str] | None = None,
+    expected_empty_reasons: Mapping[str, str] | None = None,
 ) -> ParityRunReport:
     """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables.
 
@@ -2904,6 +3079,12 @@ def run_parity(
         slow_query_cooldown_sec=slow_query_cooldown_sec,
         sleep_fn=sleep_fn,
     )
+    expected_empty_map: dict[str, str] = {}
+    if expected_empty_reasons:
+        for tname, reason in expected_empty_reasons.items():
+            if isinstance(tname, str) and _IDENT_RE.fullmatch(tname) and isinstance(reason, str) and reason.strip():
+                expected_empty_map[tname] = _sanitize_reason_token(reason, "expected_empty")
+
     enqueued_ts = format_utc_ts(now)
     weekly_directions: set[str] = set()
     processed_in_segment = 0
@@ -2917,7 +3098,9 @@ def run_parity(
             table_reconcile_reason = ""
             table_reconcile_key: dict[str, Any] | None = None
             table_checked = False
+            table_vacuous = False
             table_skip_reason: str | None = None
+            table_expected_empty_reason = expected_empty_map.get(spec.name) or spec.expected_empty_reason
 
             if norm_mode == "daily":
                 layer_runners: tuple[tuple[str, Callable[[], LayerResult]], ...] = (
@@ -3047,12 +3230,20 @@ def run_parity(
                         err_cls,
                     )
 
+                if lres.status == "vacuous":
+                    lres.metrics["vacuous"] = True
+                    lres.metrics["vacuous_reason"] = (
+                        table_expected_empty_reason or "window_empty_both_sides"
+                    )
+
                 report.results.append(lres)
                 if write_results:
                     write_parity_run_row(pg_conn, lres, mirror_schema=mirror_schema)
 
                 if lres.status in {"ok", "diff"}:
                     table_checked = True
+                elif lres.status == "vacuous":
+                    table_vacuous = True
                 if lres.status == "diff":
                     table_had_diff = True
                     report.diff_count += lres.diff_count
@@ -3104,6 +3295,16 @@ def run_parity(
 
             if table_checked:
                 report.tables_checked += 1
+            elif table_vacuous and table_skip_reason is None:
+                report.tables_vacuous += 1
+                report.vacuous_tables.append(spec.name)
+                if table_expected_empty_reason:
+                    reason_key = _sanitize_reason_token(table_expected_empty_reason, "expected_empty")
+                    report.expected_empty_tables.append(spec.name)
+                else:
+                    reason_key = "window_empty_both_sides"
+                    report.unexpected_vacuous_tables.append(spec.name)
+                report.vacuous_reason_counts[reason_key] = report.vacuous_reason_counts.get(reason_key, 0) + 1
             else:
                 report.tables_skipped += 1
                 report.skipped_tables.append(spec.name)
@@ -3249,10 +3450,6 @@ def run_parity(
         # CR r4 F3: Missing expected tables or empty discovery MUST fail closed.
         report.status = "error"
         report.error_class = "missing_tables"
-    elif report.tables_checked == 0 and (cursor_clean is None or len(active_specs) > 0):
-        # CR r4 F3: Zero tables checked MUST NEVER report `status='ok'`.
-        report.status = "error"
-        report.error_class = "zero_tables_checked"
     elif report.diff_count > 0:
         report.status = "diff"
         report.error_class = "parity_diff_detected"
@@ -3265,22 +3462,35 @@ def run_parity(
             report.diff_count,
             report.reconcile_enqueued,
         )
+    elif report.tables_checked == 0 and report.tables_vacuous > 0:
+        # CR r6 F1: All inspected tables had 0 rows on both sides — `vacuous`, NEVER `ok`!
+        report.status = "vacuous"
+        report.error_class = "vacuous_window"
+    elif report.tables_checked == 0 and (cursor_clean is None or len(active_specs) > 0):
+        # CR r4 F3: Zero tables checked MUST NEVER report `status='ok'`.
+        report.status = "error"
+        report.error_class = "zero_tables_checked"
+    elif report.unexpected_vacuous_tables:
+        # CR r6 F1: Any table unexpectedly empty in its daily window MUST NOT count as `ok` or passing day.
+        report.status = "vacuous"
+        report.error_class = "vacuous_window"
     else:
         report.status = "ok"
 
-    # CR r4 F3 & F4 (SPEC §14-5): acceptance is strictly fail-closed.
+    # CR r4 F3 & F4 (SPEC §14-5) & CR r6 F1: acceptance is strictly fail-closed.
     report.acceptance = bool(
         report.status == "ok"
         and report.complete
         and report.diff_count == 0
         and report.tables_checked > 0
+        and not report.unexpected_vacuous_tables
         and not report.missing_tables
         and report.reload_pending is None
         and report.error_class is None
     )
 
     logger.info(
-        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s complete=%s acceptance=%s reload_pending=%s tables_checked=%d tables_skipped=%d missing_tables=%d diff_count=%d rows_read=%d explain_verified=%d elapsed_s=%.2f",
+        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s complete=%s acceptance=%s reload_pending=%s tables_checked=%d tables_vacuous=%d unexpected_vacuous=%d tables_skipped=%d missing_tables=%d diff_count=%d rows_read=%d explain_verified=%d elapsed_s=%.2f",
         eff_run_id,
         norm_mode,
         report.status,
@@ -3288,6 +3498,8 @@ def run_parity(
         report.acceptance,
         report.reload_pending is not None,
         report.tables_checked,
+        report.tables_vacuous,
+        len(report.unexpected_vacuous_tables),
         report.tables_skipped,
         len(report.missing_tables),
         report.diff_count,
@@ -3413,10 +3625,17 @@ def run(
     preloaded_overrides: dict[str, dict[str, Any]] | None = None
     preloaded_small: frozenset[str] | None = None
     preloaded_expected: frozenset[str] | None = None
+    preloaded_expected_empty: dict[str, str] | None = None
     if table_specs is None:
         try:
             preloaded_overrides = load_keyrange_overrides(overrides_path, required=True)
             preloaded_small = load_small_tables_allowlist(small_tables_allowlist_path, required=True)
+            unwritten_tables = load_unwritten_learning_tables(inventory_path, required=False)
+            preloaded_expected_empty = {t: "unwritten_table" for t in unwritten_tables}
+            for tname, cfg in preloaded_overrides.items():
+                ov_reason = _extract_expected_empty_reason(cfg)
+                if ov_reason:
+                    preloaded_expected_empty[tname] = ov_reason
             if tables_filter:
                 preloaded_expected = frozenset(str(t).strip() for t in tables_filter if str(t).strip())
             else:
@@ -3470,6 +3689,7 @@ def run(
             max_tables=max_tables,
             time_budget_sec=time_budget_sec,
             expected_tables=preloaded_expected,
+            expected_empty_reasons=preloaded_expected_empty,
         )
         return report.to_dict()
     finally:

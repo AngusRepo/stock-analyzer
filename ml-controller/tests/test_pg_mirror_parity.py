@@ -720,6 +720,7 @@ class TestExplainGateAndRealLearningSchema(unittest.TestCase):
             self.assertEqual(len(specs), len(overrides))
 
             # Every single daily L0/L1/L2 query MUST pass GuardedD1Reader's strict EXPLAIN gate (0 SCAN)!
+            # Because all 9 tables are empty in this DDL-only test, CR r6 F1 reports `vacuous` (NEVER `ok`).
             rep = parity.run_parity(
                 table_specs=specs,
                 d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
@@ -729,8 +730,10 @@ class TestExplainGateAndRealLearningSchema(unittest.TestCase):
                 run_date="2026-12-20",
                 now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
             )
-            self.assertEqual(rep.status, "ok")
-            self.assertEqual(rep.tables_checked, len(overrides))
+            self.assertEqual(rep.status, "vacuous")
+            self.assertFalse(rep.acceptance)
+            self.assertEqual(rep.tables_checked, 0)
+            self.assertEqual(rep.tables_vacuous, len(overrides))
             self.assertEqual(rep.tables_skipped, 0)
             self.assertGreaterEqual(rep.explain_plans_verified, len(overrides) * 3)
         finally:
@@ -1701,10 +1704,18 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
                 now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
                 expected_tables=expected_tables,
             )
-            self.assertEqual(rep.status, "ok", f"145-table daily failed: err={rep.error_class} skipped={rep.skipped_tables}")
-            self.assertTrue(rep.acceptance)
-            self.assertEqual(rep.tables_checked + rep.tables_skipped, 145)
-            self.assertGreaterEqual(rep.tables_checked, 135)
+            # CR r6 F1: 145 empty tables in daily mode MUST report `vacuous` (NEVER `ok` / acceptance=True),
+            # while still verifying all L0/L1/L2 SQL queries pass <= 100 columns, <= 50B LIKE, and 0 SCAN!
+            self.assertEqual(
+                rep.status,
+                "vacuous",
+                f"145 empty tables daily must be vacuous: status={rep.status} err={rep.error_class} skipped={rep.skipped_tables}",
+            )
+            self.assertEqual(rep.error_class, "vacuous_window")
+            self.assertFalse(rep.acceptance)
+            self.assertEqual(rep.tables_checked, 0)
+            self.assertEqual(rep.tables_vacuous + rep.tables_skipped, 145)
+            self.assertGreaterEqual(rep.tables_vacuous, 135)
             self.assertEqual(rep.missing_tables, [])
             self.assertEqual(rep.diff_count, 0)
             self.assertGreater(rep.explain_plans_verified, 400)
@@ -2516,6 +2527,284 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
                 parity.canonicalize_cell_bytes(1.0, col_big),
                 parity.canonicalize_cell_bytes(1, col_big),
             )
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+
+class TestCrR6FixF1DailyWindowAndVacuous(unittest.TestCase):
+    """CR r6 F1 (SPEC 12/22 Supplement #1 & #4):
+    1) Per-table `daily_window_days`: 8 late-maturing tables default to 28 days (JSON override wins when set);
+       other tables remain 3 days. Corrupting 1 row 10 days ago on late-maturing tables MUST be caught!
+    2) When both D1 and PG have 0 rows inside a daily window, layer/run status MUST be `vacuous`
+       (NEVER `ok`, NEVER `acceptance=True` for unexpected empty tables or all-vacuous runs).
+    """
+
+    def test_f1_per_table_daily_window_days_28d_for_8_late_maturing_tables_and_json_override(self) -> None:
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(ddl_sql)
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(conn, overrides=ov, small_tables_allowlist=sm)
+            by_name = {s.name: s for s in specs}
+
+            expected_8 = {
+                "price_horizon_labels_v1",
+                "price_horizon_labels_v2",
+                "price_horizon_label_rejections_v1",
+                "price_horizon_label_rejections_v2",
+                "canonical_selection_outcomes_v1",
+                "canonical_selection_labels_v4",
+                "canonical_selection_label_rejections_v4",
+                "meta_shadow_decisions",
+            }
+            self.assertEqual(parity.DEFAULT_LATE_MATURING_TABLES, expected_8)
+            self.assertEqual(parity.DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS, 28)
+
+            # All 8 late-maturing tables MUST resolve effective daily window = 28 days (not crushed to 3!)
+            for tbl in sorted(expected_8):
+                spec = by_name[tbl]
+                self.assertEqual(
+                    parity.effective_daily_window_days(spec, daily_window_days=3),
+                    28,
+                    f"{tbl} must default to 28-day daily window",
+                )
+                branches = parity._resolve_window_branches(
+                    spec,
+                    run_date="2026-12-20",
+                    now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                    daily_window_days=3,
+                    dialect="sqlite",
+                )
+                self.assertIsNotNone(branches)
+                # Cutoff for 2026-12-20 minus 28 days = 2026-11-22 (NOT 2026-12-17!)
+                self.assertTrue(
+                    any("2026-11-22" in str(p) for _, params in (branches or []) for p in params),
+                    f"{tbl} branches did not use 28-day cutoff 2026-11-22: {branches}",
+                )
+
+            # Non-late-maturing tables stay 3 days!
+            self.assertEqual(parity.effective_daily_window_days(by_name["predictions"], daily_window_days=3), 3)
+
+            # Explicit JSON `daily_window_days` takes precedence over fallback!
+            custom_ov = {
+                **ov,
+                "price_horizon_labels_v2": {**ov["price_horizon_labels_v2"], "daily_window_days": 35},
+                "predictions": {
+                    "window_mode": "date_lookback",
+                    "window_column": "prediction_date",
+                    "window_days": 30,
+                    "daily_window_days": 7,
+                },
+            }
+            custom_specs = parity.discover_table_specs_from_sqlite(
+                conn,
+                overrides=custom_ov,
+                small_tables_allowlist=sm,
+                tables=["price_horizon_labels_v2", "predictions"],
+            )
+            custom_by_name = {s.name: s for s in custom_specs}
+            self.assertEqual(parity.effective_daily_window_days(custom_by_name["price_horizon_labels_v2"], 3), 35)
+            self.assertEqual(parity.effective_daily_window_days(custom_by_name["predictions"], 3), 7)
+        finally:
+            conn.close()
+
+    def test_f1_corrupt_10_days_ago_row_on_late_maturing_tables_detected_in_daily_parity(self) -> None:
+        """CR r6 F1 required test: corrupting 1 row 10 days ago on late-maturing tables
+        (`price_horizon_labels_v2`, `canonical_selection_outcomes_v1`) MUST be caught by daily parity
+        (fails immediately if reverted to 3-day window!)."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            # Seed 1 row dated 10 days before run_date=2026-12-20 (i.e. 2026-12-10) in both late-maturing tables.
+            # Notice there are ZERO rows in the last 3 days (2026-12-17..2026-12-20)!
+            ten_days_ago = "2026-12-10"
+            phl2_cols = (
+                "stock_id, horizon_days, price_date, entry_date, entry_raw_open, entry_adjustment_factor, "
+                "exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version"
+            )
+            phl2_row = (2330, 5, ten_days_ago, "2026-12-11", 100.0, 1.0, "2026-12-18", 105.0, 1.0, "2026-12-18", "test", "v2")
+            d1_conn.execute(f"INSERT INTO price_horizon_labels_v2 ({phl2_cols}) VALUES ({', '.join(['?']*12)})", phl2_row)
+            pg_raw.execute(f"INSERT INTO price_horizon_labels_v2 ({phl2_cols}) VALUES ({', '.join(['?']*12)})", phl2_row)
+            # Corrupt exit_raw_close in PG (10 days ago!)
+            pg_raw.execute(
+                "UPDATE price_horizon_labels_v2 SET exit_raw_close = 999.0 WHERE stock_id = 2330 AND horizon_days = 5 AND price_date = ?",
+                (ten_days_ago,),
+            )
+
+            cso_cols = (
+                "signal_date, symbol, producer_run_id, horizon_days, label_schema_version, "
+                "entry_date, exit_date, outcome_known_date, gross_return, transaction_cost_bps, "
+                "absolute_return_net, benchmark_return_net, benchmark_scope, residual_return_net, "
+                "cross_section_rank, adjustment_source, reference_contract_version"
+            )
+            cso_row = (
+                ten_days_ago, "2330", "run_1", 5, "canonical-strategy-selection-outcome-v1",
+                "2026-12-11", "2026-12-18", "2026-12-18", 0.05, 15.0,
+                0.0485, 0.002, "market", 0.0465,
+                0.8, "test", "rc_1",
+            )
+            d1_conn.execute(f"INSERT INTO canonical_selection_outcomes_v1 ({cso_cols}) VALUES ({', '.join(['?']*17)})", cso_row)
+            pg_raw.execute(f"INSERT INTO canonical_selection_outcomes_v1 ({cso_cols}) VALUES ({', '.join(['?']*17)})", cso_row)
+            # Corrupt absolute_return_net in PG (10 days ago!)
+            pg_raw.execute(
+                "UPDATE canonical_selection_outcomes_v1 SET absolute_return_net = -0.5 WHERE signal_date = ? AND symbol = '2330'",
+                (ten_days_ago,),
+            )
+            d1_conn.commit()
+            pg_raw.commit()
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                tables=["price_horizon_labels_v2", "canonical_selection_outcomes_v1"],
+            )
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r7-f1-10d-corrupt",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "diff")
+            self.assertFalse(rep.acceptance)
+            self.assertEqual(rep.tables_checked, 2)
+            self.assertEqual(rep.tables_vacuous, 0)
+            self.assertEqual(rep.tables_with_diff, 2)
+            self.assertEqual(sorted(rep.diff_tables), ["canonical_selection_outcomes_v1", "price_horizon_labels_v2"])
+            self.assertGreaterEqual(rep.diff_count, 2)
+            # Verify 0 SCAN EXPLAIN plans and 28-day window recorded in layer metrics
+            self.assertGreater(rep.explain_plans_verified, 0)
+            for layer_res in rep.results:
+                self.assertEqual(layer_res.metrics.get("daily_window_days"), 28)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f1_zero_rows_both_sides_is_vacuous_never_ok_and_respects_expected_empty_reason(self) -> None:
+        """CR r6 F1 required test: 0 rows on both D1 & PG inside daily window MUST be `vacuous`,
+        NEVER `ok` and NEVER `acceptance=True` (unless all empty tables have approved `expected_empty_reason`
+        AND >= 1 non-vacuous table passed)."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            # Create a second table that has 0 rows inside the 3-day window (only an old row from 60 days ago).
+            for c in (d1_conn, pg_raw):
+                c.execute(
+                    "CREATE TABLE quiet_daily_tbl ("
+                    "id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, score REAL, updated_at TEXT);"
+                )
+                c.execute("CREATE INDEX idx_quiet_daily_tbl_date ON quiet_daily_tbl(signal_date);")
+                c.execute(
+                    "INSERT INTO quiet_daily_tbl (id, signal_date, score, updated_at) "
+                    "VALUES (1, '2026-10-01', 1.25, '2026-10-01 05:00:00')"
+                )
+                c.commit()
+
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides={},
+                tables=["predictions", "quiet_daily_tbl"],
+            )
+            quiet_only = [s for s in specs if s.name == "quiet_daily_tbl"]
+
+            # 1) Single empty-window table -> ALL layers `vacuous`, run status `vacuous`, acceptance=False!
+            rep_vac = parity.run_parity(
+                table_specs=quiet_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r7-f1-vac-only",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_vac.status, "vacuous")
+            self.assertEqual(rep_vac.error_class, "vacuous_window")
+            self.assertFalse(rep_vac.acceptance)
+            self.assertEqual(rep_vac.tables_checked, 0)
+            self.assertEqual(rep_vac.tables_vacuous, 1)
+            self.assertEqual(rep_vac.vacuous_tables, ["quiet_daily_tbl"])
+            self.assertEqual(rep_vac.unexpected_vacuous_tables, ["quiet_daily_tbl"])
+            self.assertEqual(rep_vac.vacuous_reason_counts, {"window_empty_both_sides": 1})
+            for lr in rep_vac.results:
+                self.assertEqual(lr.status, "vacuous")
+                self.assertTrue(lr.metrics.get("vacuous"))
+            # DB persistence MUST NEVER write status='ok' for vacuous layers!
+            db_rows = pg_raw.execute(
+                "SELECT level, status, metrics_json FROM parity_runs_v1 WHERE run_id = 'r7-f1-vac-only'"
+            ).fetchall()
+            self.assertEqual(len(db_rows), 3)
+            for _lvl, db_status, m_json in db_rows:
+                self.assertEqual(db_status, "skipped")
+                self.assertNotEqual(db_status, "ok")
+                parsed_m = json.loads(m_json)
+                self.assertEqual(parsed_m.get("parity_status"), "vacuous")
+                self.assertTrue(parsed_m.get("vacuous"))
+
+            # 2) Mix of 1 active passing table + 1 UNEXPECTED vacuous table -> status='vacuous', acceptance=False!
+            rep_mixed_unexp = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r7-f1-mixed-unexp",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_mixed_unexp.status, "vacuous")
+            self.assertFalse(rep_mixed_unexp.acceptance)
+            self.assertEqual(rep_mixed_unexp.tables_checked, 1)
+            self.assertEqual(rep_mixed_unexp.tables_vacuous, 1)
+            self.assertEqual(rep_mixed_unexp.unexpected_vacuous_tables, ["quiet_daily_tbl"])
+
+            # 3) Same mix WITH explicit approved `expected_empty_reasons` -> status='ok', acceptance=True,
+            #    while still reporting `tables_vacuous=1`, `expected_empty_tables`, and reason count!
+            rep_mixed_exp = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r7-f1-mixed-exp",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                expected_empty_reasons={"quiet_daily_tbl": "non_trading_day_or_rare_event"},
+            )
+            self.assertEqual(rep_mixed_exp.status, "ok")
+            self.assertTrue(rep_mixed_exp.acceptance)
+            self.assertEqual(rep_mixed_exp.tables_checked, 1)
+            self.assertEqual(rep_mixed_exp.tables_vacuous, 1)
+            self.assertEqual(rep_mixed_exp.unexpected_vacuous_tables, [])
+            self.assertEqual(rep_mixed_exp.expected_empty_tables, ["quiet_daily_tbl"])
+            self.assertEqual(rep_mixed_exp.vacuous_reason_counts, {"non_trading_day_or_rare_event": 1})
+
+            # 4) Even if ALL tables have expected_empty_reasons, 0 non-vacuous tables checked -> vacuous & acceptance=False!
+            rep_all_exp_empty = parity.run_parity(
+                table_specs=quiet_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r7-f1-all-exp-empty",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                expected_empty_reasons={"quiet_daily_tbl": "unwritten_table"},
+            )
+            self.assertEqual(rep_all_exp_empty.status, "vacuous")
+            self.assertFalse(rep_all_exp_empty.acceptance)
+            self.assertEqual(rep_all_exp_empty.tables_checked, 0)
+            self.assertEqual(rep_all_exp_empty.tables_vacuous, 1)
+            self.assertEqual(rep_all_exp_empty.expected_empty_tables, ["quiet_daily_tbl"])
         finally:
             d1_conn.close()
             pg_raw.close()

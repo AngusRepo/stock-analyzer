@@ -790,6 +790,144 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)
 
+    def test_6_live_pg16_r7_f1_28d_late_maturing_and_vacuous(self) -> None:
+        """CR r6 F1 on real PostgreSQL 16 (`sv_mirror.parity_runs_v1` CHECK constraint):
+        1) Late-maturing table `price_horizon_labels_v2` detects a corrupted row 10 days ago in daily mode.
+        2) Empty-window table returns `status='vacuous'`, `acceptance=False`, and persists cleanly to
+           real PG16 `sv_mirror.parity_runs_v1` with DB `status='skipped'` (NEVER `'ok'`, 0 CheckViolation)
+           and `metrics_json.parity_status='vacuous'`.
+        """
+        sqlite_conn, pg_conn = self._setup_dual_dbs()
+        try:
+            sqlite_conn.executescript(
+                """
+                CREATE TABLE price_horizon_labels_v2 (
+                    stock_id INTEGER NOT NULL,
+                    horizon_days INTEGER NOT NULL,
+                    price_date TEXT NOT NULL,
+                    exit_raw_close REAL NOT NULL,
+                    updated_at TEXT,
+                    PRIMARY KEY (stock_id, horizon_days, price_date)
+                );
+                CREATE INDEX idx_price_horizon_labels_v2_price_date ON price_horizon_labels_v2(price_date);
+
+                CREATE TABLE quiet_live_tbl (
+                    id INTEGER PRIMARY KEY,
+                    signal_date TEXT NOT NULL,
+                    score REAL
+                );
+                CREATE INDEX idx_quiet_live_tbl_date ON quiet_live_tbl(signal_date);
+                """
+            )
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    CREATE TABLE "{self.learning_schema}"."price_horizon_labels_v2" (
+                        stock_id BIGINT NOT NULL,
+                        horizon_days BIGINT NOT NULL,
+                        price_date TEXT NOT NULL,
+                        exit_raw_close DOUBLE PRECISION NOT NULL,
+                        updated_at TEXT,
+                        PRIMARY KEY (stock_id, horizon_days, price_date)
+                    );
+                    CREATE INDEX idx_price_horizon_labels_v2_price_date ON "{self.learning_schema}"."price_horizon_labels_v2"(price_date);
+
+                    CREATE TABLE "{self.learning_schema}"."quiet_live_tbl" (
+                        id BIGINT PRIMARY KEY,
+                        signal_date TEXT NOT NULL,
+                        score DOUBLE PRECISION
+                    );
+                    CREATE INDEX idx_quiet_live_tbl_date ON "{self.learning_schema}"."quiet_live_tbl"(signal_date);
+                    """
+                )
+            # 10 days before run_date=2026-12-20 -> 2026-12-10; corrupt exit_raw_close in PG!
+            sqlite_conn.execute(
+                "INSERT INTO price_horizon_labels_v2 VALUES (2330, 5, '2026-12-10', 105.0, '2026-12-18 05:00:00')"
+            )
+            sqlite_conn.execute("INSERT INTO quiet_live_tbl VALUES (1, '2026-10-01', 1.5)")
+            sqlite_conn.commit()
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.learning_schema}"."price_horizon_labels_v2" '
+                    "VALUES (2330, 5, '2026-12-10', 999.0, '2026-12-18 05:00:00')"
+                )
+                cur.execute(
+                    f'INSERT INTO "{self.learning_schema}"."quiet_live_tbl" '
+                    "VALUES (1, '2026-10-01', 1.5)"
+                )
+            pg_conn.commit()
+
+            ov = parity.load_keyrange_overrides(required=True)
+            specs = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides={
+                    "price_horizon_labels_v2": ov["price_horizon_labels_v2"],
+                    "quiet_live_tbl": {
+                        "window_mode": "date_lookback",
+                        "window_column": "signal_date",
+                        "window_days": 3,
+                    },
+                },
+                tables=["price_horizon_labels_v2", "quiet_live_tbl"],
+            )
+            by_name = {s.name: s for s in specs}
+            self.assertEqual(parity.effective_daily_window_days(by_name["price_horizon_labels_v2"], 3), 28)
+
+            now_utc = datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc)
+
+            # A. 10-day-old corruption on price_horizon_labels_v2 caught by daily parity on live PG16!
+            rep_10d = parity.run_parity(
+                table_specs=[by_name["price_horizon_labels_v2"]],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r7-f1-10d",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_10d.status, "diff")
+            self.assertFalse(rep_10d.acceptance)
+            self.assertEqual(rep_10d.diff_tables, ["price_horizon_labels_v2"])
+            self.assertGreaterEqual(rep_10d.diff_count, 1)
+
+            # B. Empty 3-day window on quiet_live_tbl -> vacuous, acceptance=False, persists cleanly under PG16 CHECK!
+            rep_vac = parity.run_parity(
+                table_specs=[by_name["quiet_live_tbl"]],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r7-f1-vac",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_vac.status, "vacuous")
+            self.assertEqual(rep_vac.error_class, "vacuous_window")
+            self.assertFalse(rep_vac.acceptance)
+            self.assertEqual(rep_vac.tables_vacuous, 1)
+            self.assertEqual(rep_vac.unexpected_vacuous_tables, ["quiet_live_tbl"])
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'SELECT level, status, metrics_json FROM "{self.mirror_schema}"."parity_runs_v1" '
+                    "WHERE run_id = %s ORDER BY level",
+                    ("live-r7-f1-vac",),
+                )
+                pg_rows = cur.fetchall()
+            self.assertEqual(len(pg_rows), 3)
+            for _lvl, db_status, m_json in pg_rows:
+                self.assertEqual(db_status, "skipped")
+                self.assertNotEqual(db_status, "ok")
+                parsed_m = json.loads(m_json) if isinstance(m_json, str) else m_json
+                self.assertEqual(parsed_m.get("parity_status"), "vacuous")
+                self.assertTrue(parsed_m.get("vacuous"))
+        finally:
+            sqlite_conn.close()
+            self._cleanup_pg_schemas(pg_conn)
+
 
 if __name__ == "__main__":
     unittest.main()

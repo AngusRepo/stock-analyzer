@@ -17,7 +17,7 @@
  */
 
 export type PgMirrorParityMode = 'daily' | 'weekly'
-export type PgMirrorParitySummaryStatus = 'ok' | 'diff' | 'error' | 'stopped' | 'skipped_routing_off'
+export type PgMirrorParitySummaryStatus = 'ok' | 'diff' | 'vacuous' | 'error' | 'stopped' | 'skipped_routing_off'
 export type PgMirrorWeeklyDiffDirection = 'pg_extra' | 'pg_missing' | 'mixed' | 'checksum_only'
 
 export const PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION = 1 as const
@@ -34,7 +34,7 @@ const SAFE_TABLE_NAME_RE = /^[a-z0-9_]{1,64}$/
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const VALID_MODES = new Set<PgMirrorParityMode>(['daily', 'weekly'])
-const VALID_STATUSES = new Set<PgMirrorParitySummaryStatus>(['ok', 'diff', 'error', 'stopped', 'skipped_routing_off'])
+const VALID_STATUSES = new Set<PgMirrorParitySummaryStatus>(['ok', 'diff', 'vacuous', 'error', 'stopped', 'skipped_routing_off'])
 const VALID_DIRECTIONS = new Set<PgMirrorWeeklyDiffDirection>(['pg_extra', 'pg_missing', 'mixed', 'checksum_only'])
 
 export interface PgMirrorReloadPendingSummary {
@@ -55,6 +55,7 @@ export interface PgMirrorParitySummaryV1 {
   status: PgMirrorParitySummaryStatus
   error_class: string | null
   tables_checked: number
+  tables_vacuous: number
   tables_skipped: number
   tables_with_diff: number
   diff_count: number
@@ -62,6 +63,13 @@ export interface PgMirrorParitySummaryV1 {
   rows_read: number
   diff_tables: string[]
   diff_tables_truncated: number
+  vacuous_tables: string[]
+  vacuous_tables_truncated: number
+  unexpected_vacuous_tables: string[]
+  unexpected_vacuous_tables_truncated: number
+  expected_empty_tables: string[]
+  expected_empty_tables_truncated: number
+  vacuous_reason_counts: Record<string, number>
   skipped_tables: string[]
   skipped_tables_truncated: number
   skipped_reason_counts: Record<string, number>
@@ -81,6 +89,7 @@ export interface PgMirrorParitySummaryInput {
   status: string | null | undefined
   error_class?: unknown
   tables_checked?: unknown
+  tables_vacuous?: unknown
   tables_skipped?: unknown
   tables_with_diff?: unknown
   diff_count?: unknown
@@ -88,6 +97,13 @@ export interface PgMirrorParitySummaryInput {
   rows_read?: unknown
   diff_tables?: unknown
   diff_tables_truncated?: unknown
+  vacuous_tables?: unknown
+  vacuous_tables_truncated?: unknown
+  unexpected_vacuous_tables?: unknown
+  unexpected_vacuous_tables_truncated?: unknown
+  expected_empty_tables?: unknown
+  expected_empty_tables_truncated?: unknown
+  vacuous_reason_counts?: unknown
   skipped_tables?: unknown
   skipped_tables_truncated?: unknown
   skipped_reason_counts?: unknown
@@ -303,22 +319,38 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
   if ((status === 'error' || status === 'stopped') && error_class === null) {
     error_class = 'unknown_error'
   }
+  if (status === 'vacuous' && error_class === null) {
+    error_class = 'vacuous_window'
+  }
   if (status === 'ok' || status === 'skipped_routing_off') {
     error_class = null
   }
 
   const tables_checked = safeNonNegativeInt(input.tables_checked)
+  const tables_vacuous = safeNonNegativeInt(input.tables_vacuous)
   const diff_count = safeNonNegativeInt(input.diff_count)
   const diffList = sanitizeTableNameList(input.diff_tables, input.diff_tables_truncated)
+  const vacuousList = sanitizeTableNameList(input.vacuous_tables, input.vacuous_tables_truncated)
+  const unexpectedVacuousList = sanitizeTableNameList(
+    input.unexpected_vacuous_tables,
+    input.unexpected_vacuous_tables_truncated,
+  )
+  const expectedEmptyList = sanitizeTableNameList(
+    input.expected_empty_tables,
+    input.expected_empty_tables_truncated,
+  )
+  const vacuousReasonCounts = sanitizeReasonCounts(input.vacuous_reason_counts)
   const skippedList = sanitizeTableNameList(input.skipped_tables, input.skipped_tables_truncated)
   const skippedReasonCounts = sanitizeReasonCounts(input.skipped_reason_counts)
   const missingList = sanitizeTableNameList(input.missing_tables, input.missing_tables_truncated)
   const reload_pending = sanitizeReloadPending(input.reload_pending)
 
-  // CR r4 F3 & F4 (SPEC §14-5, §14-7): fail-closed acceptance gate.
+  // CR r4 F3 & F4 (SPEC §14-5, §14-7) & CR r6 F1: fail-closed acceptance gate (vacuous NEVER passes).
   const acceptance = status === 'ok'
     && diff_count === 0
     && tables_checked > 0
+    && unexpectedVacuousList.items.length === 0
+    && unexpectedVacuousList.truncated === 0
     && missingList.items.length === 0
     && missingList.truncated === 0
     && reload_pending === null
@@ -333,6 +365,7 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
     status,
     error_class,
     tables_checked,
+    tables_vacuous,
     tables_skipped: safeNonNegativeInt(input.tables_skipped),
     tables_with_diff: safeNonNegativeInt(input.tables_with_diff),
     diff_count,
@@ -340,6 +373,13 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
     rows_read: safeNonNegativeInt(input.rows_read),
     diff_tables: diffList.items,
     diff_tables_truncated: diffList.truncated,
+    vacuous_tables: vacuousList.items,
+    vacuous_tables_truncated: vacuousList.truncated,
+    unexpected_vacuous_tables: unexpectedVacuousList.items,
+    unexpected_vacuous_tables_truncated: unexpectedVacuousList.truncated,
+    expected_empty_tables: expectedEmptyList.items,
+    expected_empty_tables_truncated: expectedEmptyList.truncated,
+    vacuous_reason_counts: vacuousReasonCounts,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
     skipped_reason_counts: skippedReasonCounts,
@@ -456,6 +496,20 @@ export function parsePgMirrorParitySummary(
     }
   }
 
+  if (obj.tables_vacuous !== undefined && !isStrictNonNegativeInt(obj.tables_vacuous)) {
+    return { state: 'unknown', reason: 'invalid_tables_vacuous', summary: null }
+  }
+  const tablesVacuous = obj.tables_vacuous !== undefined ? (obj.tables_vacuous as number) : 0
+  const vacuousList = sanitizeTableNameList(obj.vacuous_tables, obj.vacuous_tables_truncated)
+  const unexpectedVacuousList = sanitizeTableNameList(
+    obj.unexpected_vacuous_tables,
+    obj.unexpected_vacuous_tables_truncated,
+  )
+  const expectedEmptyList = sanitizeTableNameList(
+    obj.expected_empty_tables,
+    obj.expected_empty_tables_truncated,
+  )
+  const vacuousReasonCounts = sanitizeReasonCounts(obj.vacuous_reason_counts)
   const skippedList = sanitizeTableNameList(obj.skipped_tables, obj.skipped_tables_truncated)
   const skippedReasonCounts = sanitizeReasonCounts(obj.skipped_reason_counts)
   const missingList = sanitizeTableNameList(obj.missing_tables, obj.missing_tables_truncated)
@@ -465,6 +519,8 @@ export function parsePgMirrorParitySummary(
   const acceptance = status === 'ok'
     && (obj.diff_count as number) === 0
     && (obj.tables_checked as number) > 0
+    && unexpectedVacuousList.items.length === 0
+    && unexpectedVacuousList.truncated === 0
     && missingList.items.length === 0
     && missingList.truncated === 0
     && reloadPending === null
@@ -478,6 +534,7 @@ export function parsePgMirrorParitySummary(
     status,
     error_class: obj.error_class as string | null,
     tables_checked: obj.tables_checked as number,
+    tables_vacuous: tablesVacuous,
     tables_skipped: obj.tables_skipped as number,
     tables_with_diff: obj.tables_with_diff as number,
     diff_count: obj.diff_count as number,
@@ -485,6 +542,13 @@ export function parsePgMirrorParitySummary(
     rows_read: obj.rows_read as number,
     diff_tables: obj.diff_tables as string[],
     diff_tables_truncated: obj.diff_tables_truncated as number,
+    vacuous_tables: vacuousList.items,
+    vacuous_tables_truncated: vacuousList.truncated,
+    unexpected_vacuous_tables: unexpectedVacuousList.items,
+    unexpected_vacuous_tables_truncated: unexpectedVacuousList.truncated,
+    expected_empty_tables: expectedEmptyList.items,
+    expected_empty_tables_truncated: expectedEmptyList.truncated,
+    vacuous_reason_counts: vacuousReasonCounts,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
     skipped_reason_counts: skippedReasonCounts,

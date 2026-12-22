@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Build or append OPB v3 ten-year prior (l4-opb-prior-v1) for KV trading:config.l4Distribution.opb.prior.
 
-SPEC §4.1 + §8 #1-#3 / CR r1 F5:
+SPEC §4.1 + §8 #1-#3 + §11 #2-#4 / CR r1 F5 / CR r3 F1:
 - Reuses live `_v3_series` filters (thin-exposure exclusion, identical-to-base delta=0,
   reward/schema contract, duplicate/conflict checks), enforces a single `context_identity`,
   and explicitly excludes `cutover_warm_start` rows.
+- Requires `min_exposure_ratio` from `--policy` (or explicit `--min-exposure-ratio`; NO default 0.5).
+- Records required `arm_reference_exposure_cap` (in `(0, 1]`, from `--policy` or explicit
+  `--arm-reference-exposure-cap`) in the prior payload and verifies it on `--append`.
+- Requires `reward` field in `{arms: ...}` ten-year JSON inputs.
 - Requires `--cutoff-date` (YYYY-MM-DD) and records `evidence_through` (the latest
   included `known_date` <= cutoff_date) in the prior payload.
-- `--append` rejects any overlapping, duplicate, or non-increasing dates (`min_date <= existing.evidence_through`).
+- `--append` rejects any overlapping, duplicate, or non-increasing dates (`min_date <= existing.evidence_through`)
+  and fails closed if any arm has insufficient new sessions (never silently drops short-day arms while
+  advancing `evidence_through`).
+- Emits exact canonical evidence bytes to `--evidence-out` whose sha256 equals `evidence_sha256`
+  for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
 - Derives Bartlett HAC `lag` strictly from the reward's holding window (NO default 4):
   - `exposure_normalized_market_neutral_daily_v1`: H = 5 -> lag = 4
   - `execution_aware_exposure_normalized_market_neutral_daily_v1`: H = exit_window (e.g. 20) -> lag = H - 1 (19)
@@ -17,19 +25,22 @@ Usage:
   # Build initial prior from per-arm daily series JSON (or replay ledger rows JSON):
   python3 tools/opb_prior.py build \
     --input replay_rows.json \
-    --reward execution_aware_exposure_normalized_market_neutral_daily_v1 \
+    --policy opb_policy.json \
     --allocator-note "ten-year-2018-2026-ot5-exec-checked" \
     --equivalent-sessions 250 \
     --exit-window 20 \
     --cutoff-date 2026-04-26 \
-    --out prior.json
+    --out prior.json \
+    --evidence-out prior-evidence.json
 
   # Monthly prepare-opb: append matured daily diffs from the previous context into existing prior:
   python3 tools/opb_prior.py build \
     --input prev_context_matured_rows.json \
+    --policy opb_policy.json \
     --append existing_prior.json \
     --cutoff-date 2027-01-31 \
-    --out next_prior.json
+    --out next_prior.json \
+    --evidence-out next-prior-evidence.json
 
 Pure local tool: never reads or writes prod KV/D1/GCS.
 """
@@ -76,6 +87,23 @@ def _canonical_json(value: Any) -> str:
 
 def _sha256_canonical(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode('utf-8')).hexdigest()
+
+
+def _validate_arm_reference_exposure_cap(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
+        raise ValueError('opb_prior_arm_reference_exposure_cap_invalid')
+    return float(value)
+
+
+def _extract_policy_opb(raw_policy: Any) -> dict[str, Any]:
+    """Extract the OPB v3 config dict from a trading:config, l4Distribution, or bare opb JSON."""
+    if not isinstance(raw_policy, dict):
+        raise ValueError('opb_prior_policy_invalid')
+    if isinstance(raw_policy.get('l4Distribution'), dict) and isinstance(raw_policy['l4Distribution'].get('opb'), dict):
+        return raw_policy['l4Distribution']['opb']
+    if isinstance(raw_policy.get('opb'), dict):
+        return raw_policy['opb']
+    return raw_policy
 
 
 def _validate_iso_date(value: Any, *, err: str) -> str:
@@ -155,8 +183,8 @@ def series_from_ledger_rows(
     *,
     reward: str,
     cutoff_date: str,
+    min_exposure_ratio: float,
     context: str | None = None,
-    min_exposure_ratio: float = 0.5,
     include_inert_counterfactual: bool = False,
     base_digest: str | None = None,
     after_date: str | None = None,
@@ -250,16 +278,19 @@ def parse_series_input(
     reward: str,
     cutoff_date: str,
     context: str | None = None,
-    min_exposure_ratio: float = 0.5,
+    min_exposure_ratio: float | None = None,
+    arm_reference_exposure_cap: float | None = None,
     include_inert_counterfactual: bool = False,
     base_digest: str | None = None,
     after_date: str | None = None,
 ) -> tuple[dict[str, tuple[list[float], list[float], list[str]]], dict[str, Any]]:
-    """Accept either a list of ledger rows OR `{arms: {<digest>: {deltas, market, dates}}}`."""
+    """Accept either a list of ledger rows OR `{reward, arms: {<digest>: {deltas, market, dates}}}`."""
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
     if after_date is not None:
         _validate_iso_date(after_date, err='opb_prior_after_date_invalid')
     if isinstance(raw, list):
+        if min_exposure_ratio is None:
+            raise ValueError('opb_prior_min_exposure_ratio_required')
         return series_from_ledger_rows(
             raw,
             reward=reward,
@@ -271,8 +302,16 @@ def parse_series_input(
             after_date=after_date,
         )
     if isinstance(raw, dict) and isinstance(raw.get('arms'), dict):
-        if 'reward' in raw and raw['reward'] != reward:
+        raw_reward = raw.get('reward')
+        if not isinstance(raw_reward, str) or not raw_reward.strip():
+            raise ValueError('opb_prior_input_reward_required')
+        if raw_reward != reward:
             raise ValueError('opb_prior_input_reward_mismatch')
+        raw_eref = None
+        if 'arm_reference_exposure_cap' in raw:
+            raw_eref = _validate_arm_reference_exposure_cap(raw['arm_reference_exposure_cap'])
+            if arm_reference_exposure_cap is not None and raw_eref != float(arm_reference_exposure_cap):
+                raise ValueError('opb_prior_input_arm_reference_exposure_cap_mismatch')
         out: dict[str, tuple[list[float], list[float], list[str]]] = {}
         for arm_digest, payload in sorted(raw['arms'].items()):
             if not isinstance(payload, dict):
@@ -294,6 +333,7 @@ def parse_series_input(
             'context_identity': raw.get('context_identity'),
             'warm_start_rows_excluded': 0,
             'max_exit_window': raw.get('exit_window'),
+            'arm_reference_exposure_cap': raw_eref,
             'rows_counted': None,
         }
         return out, meta
@@ -304,28 +344,42 @@ def build_prior(
     *,
     arm_series: dict[str, tuple[list[float], list[float], list[str]]],
     reward: str,
+    arm_reference_exposure_cap: float,
     allocator_note: str,
     equivalent_sessions: int,
     cutoff_date: str,
     lag: int | None = None,
     exit_window: int | None = None,
     base_digest: str | None = None,
-) -> dict[str, Any]:
+    return_evidence: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], bytes]:
     """Build a new validated l4-opb-prior-v1 payload from per-arm daily series."""
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    eref = _validate_arm_reference_exposure_cap(arm_reference_exposure_cap)
     derived_lag, _ = derive_hac_lag(reward=reward, exit_window=exit_window)
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
     arms_out: dict[str, dict[str, Any]] = {}
-    evidence_input: dict[str, Any] = {'mode': 'build', 'reward': reward, 'lag': use_lag, 'cutoff_date': cutoff_date, 'arms': {}}
+    short_arms: list[str] = []
+    evidence_input: dict[str, Any] = {
+        'mode': 'build',
+        'reward': reward,
+        'arm_reference_exposure_cap': eref,
+        'lag': use_lag,
+        'cutoff_date': cutoff_date,
+        'arms': {},
+    }
     latest_date: str | None = None
     for arm_digest, (deltas, market, dates) in sorted(arm_series.items()):
         if base_digest is not None and arm_digest == base_digest:
             continue
         clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
+        if not clean_dates:
+            continue
         est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
+            short_arms.append(f'{arm_digest}(n={len(deltas)},need>{use_lag + REGRESSION_PARAMETERS})')
             continue
         arms_out[arm_digest] = est
         if clean_dates and (latest_date is None or clean_dates[-1] > latest_date):
@@ -336,18 +390,23 @@ def build_prior(
             'last_date': clean_dates[-1],
             'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
         }
+    if short_arms:
+        raise ValueError('opb_prior_build_insufficient_arm_sessions:' + ','.join(short_arms))
     if latest_date is None:
         raise ValueError('opb_prior_no_evidence')
-    prior = {
+    evidence_payload = {'evidence': evidence_input, 'evidence_through': latest_date, 'arms': arms_out}
+    evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
+    prior = validate_prior({
         'schema': PRIOR_SCHEMA,
-        'evidence_sha256': _sha256_canonical({'evidence': evidence_input, 'evidence_through': latest_date, 'arms': arms_out}),
+        'evidence_sha256': hashlib.sha256(evidence_bytes).hexdigest(),
         'evidence_through': latest_date,
         'reward': reward,
+        'arm_reference_exposure_cap': eref,
         'allocator_note': allocator_note,
         'equivalent_sessions': int(equivalent_sessions),
         'arms': arms_out,
-    }
-    return validate_prior(prior)
+    })
+    return (prior, evidence_bytes) if return_evidence else prior
 
 
 def append_to_prior(
@@ -355,23 +414,34 @@ def append_to_prior(
     *,
     new_arm_series: dict[str, tuple[list[float], list[float], list[str]]],
     cutoff_date: str,
+    arm_reference_exposure_cap: float | None = None,
     lag: int | None = None,
     exit_window: int | None = None,
     allocator_note: str | None = None,
     equivalent_sessions: int | None = None,
     base_digest: str | None = None,
-) -> dict[str, Any]:
+    return_evidence: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], bytes]:
     """Precision-weight merge newly matured previous-context sessions into an existing prior.
 
-    SPEC §8 #1-#3:
+    SPEC §8 #1-#3 + §11 #2-#3:
     - Every new session date must be strictly after `existing_prior['evidence_through']`
       and <= `cutoff_date`; overlapping, duplicate, or non-increasing dates fail closed.
+    - Verifies `arm_reference_exposure_cap` matches the existing prior when provided.
+    - Fails closed if any arm has non-empty new sessions that cannot be estimated (too few
+      days or zero SE), preventing short-day arm evidence from being silently dropped when
+      `evidence_through` advances.
     - Recomputes `evidence_sha256` and advances `evidence_through`.
     - Derives `lag` strictly from the holding window (never defaults to 4).
     - Rejects an empty append (no arms with sufficient new sessions) so repeated runs fail closed.
     """
     prev = validate_prior(existing_prior)
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    prev_eref = float(prev['arm_reference_exposure_cap'])
+    if arm_reference_exposure_cap is not None:
+        req_eref = _validate_arm_reference_exposure_cap(arm_reference_exposure_cap)
+        if req_eref != prev_eref:
+            raise ValueError('opb_prior_append_arm_reference_exposure_cap_mismatch')
     prev_through = prev['evidence_through']
     if cutoff_date <= prev_through:
         raise ValueError('opb_prior_append_cutoff_not_after_evidence_through')
@@ -382,6 +452,7 @@ def append_to_prior(
 
     merged_arms: dict[str, dict[str, Any]] = deepcopy(prev['arms'])
     appended_meta: dict[str, Any] = {}
+    short_arms: list[str] = []
     latest_date: str | None = None
     for arm_digest, (deltas, market, dates) in sorted(new_arm_series.items()):
         if base_digest is not None and arm_digest == base_digest:
@@ -393,6 +464,7 @@ def append_to_prior(
             raise ValueError('opb_prior_append_date_overlap')
         est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
+            short_arms.append(f'{arm_digest}(n={len(deltas)},need>{use_lag + REGRESSION_PARAMETERS})')
             continue
         if latest_date is None or clean_dates[-1] > latest_date:
             latest_date = clean_dates[-1]
@@ -425,6 +497,8 @@ def append_to_prior(
             combined['residual_std'] = float(rs0)
         merged_arms[arm_digest] = combined
 
+    if short_arms:
+        raise ValueError('opb_prior_append_insufficient_arm_sessions:' + ','.join(short_arms))
     if not appended_meta or latest_date is None:
         raise ValueError('opb_prior_append_empty')
 
@@ -435,51 +509,84 @@ def append_to_prior(
         'evidence_through': latest_date,
         'cutoff_date': cutoff_date,
         'reward': prev['reward'],
+        'arm_reference_exposure_cap': prev_eref,
         'lag': use_lag,
         'appended': appended_meta,
         'arms': merged_arms,
     }
-    next_prior = {
+    evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
+    next_prior = validate_prior({
         'schema': PRIOR_SCHEMA,
-        'evidence_sha256': _sha256_canonical(evidence_payload),
+        'evidence_sha256': hashlib.sha256(evidence_bytes).hexdigest(),
         'evidence_through': latest_date,
         'reward': prev['reward'],
+        'arm_reference_exposure_cap': prev_eref,
         'allocator_note': allocator_note if allocator_note is not None else prev['allocator_note'],
         'equivalent_sessions': int(equivalent_sessions) if equivalent_sessions is not None else int(prev['equivalent_sessions']),
         'arms': merged_arms,
-    }
-    return validate_prior(next_prior)
+    })
+    return (next_prior, evidence_bytes) if return_evidence else next_prior
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Build or append OPB v3 prior (l4-opb-prior-v1).')
     sub = parser.add_subparsers(dest='command', required=True)
     p_build = sub.add_parser('build', help='Build a new prior or append matured sessions to an existing one.')
-    p_build.add_argument('--input', required=True, help='JSON file of ledger rows or {arms: {digest: {deltas, market, dates}}}')
+    p_build.add_argument('--input', required=True, help='JSON file of ledger rows or {reward, arms: {digest: {deltas, market, dates}}}')
+    p_build.add_argument('--policy', default=None, help='OPB v3 policy JSON (trading:config, l4Distribution, or opb block) providing min_exposure_ratio, arm_reference_exposure_cap, and reward')
     p_build.add_argument('--append', default=None, help='Existing l4-opb-prior-v1 JSON to append matured diffs into')
-    p_build.add_argument('--reward', default=None, help='Reward semantic (required unless --append is given)')
+    p_build.add_argument('--reward', default=None, help='Reward semantic (required unless --append or --policy provides it)')
+    p_build.add_argument('--arm-reference-exposure-cap', type=float, default=None, help='Reference exposure cap E_ref in (0, 1] (required unless --append or --policy provides it)')
     p_build.add_argument('--allocator-note', default=None, help='Allocator/run provenance note (required unless --append)')
     p_build.add_argument('--equivalent-sessions', type=int, default=None, help='Effective session cap for prior s0')
     p_build.add_argument('--cutoff-date', required=True, help='Required YYYY-MM-DD max known_date filter')
     p_build.add_argument('--exit-window', type=int, default=None, help='Holding window H (inferred from exec-aware ledger rows if present; 5 for exposure-normalized)')
     p_build.add_argument('--lag', type=int, default=None, help='Optional explicit Bartlett HAC lag (must match derived holding_window - 1)')
     p_build.add_argument('--context', default=None, help='Optional single context_identity assertion for ledger rows')
-    p_build.add_argument('--min-exposure-ratio', type=float, default=0.5, help='Thin-exposure filter ratio matching live _v3_series (default 0.5)')
+    p_build.add_argument('--min-exposure-ratio', type=float, default=None, help='Thin-exposure filter ratio matching live _v3_series (read from --policy or required for ledger rows; NO default)')
     p_build.add_argument('--include-inert-counterfactual', action='store_true', help='Admit counterfactual_inert rows matching live inert_counterfactual.enabled')
     p_build.add_argument('--base-digest', default=None, help='Optional base arm definition_digest to exclude (defaults to digest({}))')
-    p_build.add_argument('--out', default=None, help='Write output JSON to this path (stdout if omitted)')
+    p_build.add_argument('--out', default=None, help='Write output prior JSON to this path (stdout if omitted)')
+    p_build.add_argument('--evidence-out', default=None, help='Write canonical evidence JSON bytes (sha256 == evidence_sha256) for prepare-opb --prior-evidence')
     p_build.add_argument('--report-out', default=None, help='Optional path to write build/append report JSON (includes derived_hac_lag)')
     args = parser.parse_args(argv)
+
+    eff_reward: str | None = args.reward
+    eff_eref: float | None = (_validate_arm_reference_exposure_cap(args.arm_reference_exposure_cap)
+                              if args.arm_reference_exposure_cap is not None else None)
+    eff_min_exposure: float | None = args.min_exposure_ratio
+    if args.policy:
+        pol_opb = _extract_policy_opb(json.loads(Path(args.policy).read_text(encoding='utf-8')))
+        pol_min = pol_opb.get('min_exposure_ratio')
+        if isinstance(pol_min, bool) or not isinstance(pol_min, (int, float)) or not math.isfinite(pol_min) or not 0 < pol_min <= 1:
+            raise ValueError('opb_prior_policy_min_exposure_ratio_invalid')
+        if eff_min_exposure is not None and float(eff_min_exposure) != float(pol_min):
+            raise ValueError('opb_prior_min_exposure_ratio_policy_mismatch')
+        eff_min_exposure = float(pol_min)
+        if 'arm_reference_exposure_cap' not in pol_opb or pol_opb['arm_reference_exposure_cap'] is None:
+            raise ValueError('opb_prior_policy_arm_reference_exposure_cap_missing')
+        pol_eref = _validate_arm_reference_exposure_cap(pol_opb['arm_reference_exposure_cap'])
+        if eff_eref is not None and eff_eref != pol_eref:
+            raise ValueError('opb_prior_arm_reference_exposure_cap_policy_mismatch')
+        eff_eref = pol_eref
+        pol_reward = pol_opb.get('reward')
+        if pol_reward is not None:
+            if eff_reward is not None and eff_reward != pol_reward:
+                raise ValueError('opb_prior_reward_policy_mismatch')
+            eff_reward = str(pol_reward)
 
     raw_input = json.loads(Path(args.input).read_text(encoding='utf-8'))
     if args.append:
         existing = validate_prior(json.loads(Path(args.append).read_text(encoding='utf-8')))
-        if args.reward is not None and args.reward != existing['reward']:
+        if eff_reward is not None and eff_reward != existing['reward']:
             raise ValueError('opb_prior_append_reward_mismatch')
         reward = existing['reward']
+        if eff_eref is not None and eff_eref != float(existing['arm_reference_exposure_cap']):
+            raise ValueError('opb_prior_append_arm_reference_exposure_cap_mismatch')
         series, meta = parse_series_input(
             raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
-            min_exposure_ratio=args.min_exposure_ratio,
+            min_exposure_ratio=eff_min_exposure,
+            arm_reference_exposure_cap=eff_eref if eff_eref is not None else float(existing['arm_reference_exposure_cap']),
             include_inert_counterfactual=args.include_inert_counterfactual,
             base_digest=args.base_digest, after_date=existing['evidence_through'],
         )
@@ -487,24 +594,30 @@ def main(argv: list[str] | None = None) -> int:
         if eff_exit_window is not None and meta.get('max_exit_window') is not None and meta['max_exit_window'] > eff_exit_window:
             raise ValueError('opb_prior_exit_window_below_ledger_max')
         derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=eff_exit_window)
-        result = append_to_prior(
+        result, evidence_bytes = append_to_prior(
             existing,
             new_arm_series=series,
             cutoff_date=args.cutoff_date,
+            arm_reference_exposure_cap=eff_eref,
             lag=args.lag,
             exit_window=eff_exit_window,
             allocator_note=args.allocator_note,
             equivalent_sessions=args.equivalent_sessions,
             base_digest=args.base_digest,
+            return_evidence=True,
         )
         mode = 'append'
     else:
-        if not args.reward or not args.allocator_note or args.equivalent_sessions is None:
-            parser.error('build without --append requires --reward, --allocator-note, and --equivalent-sessions')
-        reward = args.reward
+        if not eff_reward or eff_eref is None or not args.allocator_note or args.equivalent_sessions is None:
+            parser.error(
+                'build without --append requires --reward (or --policy), --arm-reference-exposure-cap (or --policy), '
+                '--allocator-note, and --equivalent-sessions'
+            )
+        reward = eff_reward
         series, meta = parse_series_input(
             raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
-            min_exposure_ratio=args.min_exposure_ratio,
+            min_exposure_ratio=eff_min_exposure,
+            arm_reference_exposure_cap=eff_eref,
             include_inert_counterfactual=args.include_inert_counterfactual,
             base_digest=args.base_digest,
         )
@@ -512,21 +625,28 @@ def main(argv: list[str] | None = None) -> int:
         if eff_exit_window is not None and meta.get('max_exit_window') is not None and meta['max_exit_window'] > eff_exit_window:
             raise ValueError('opb_prior_exit_window_below_ledger_max')
         derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=eff_exit_window)
-        result = build_prior(
+        result, evidence_bytes = build_prior(
             arm_series=series,
             reward=reward,
+            arm_reference_exposure_cap=eff_eref,
             allocator_note=args.allocator_note,
             equivalent_sessions=args.equivalent_sessions,
             cutoff_date=args.cutoff_date,
             lag=args.lag,
             exit_window=eff_exit_window,
             base_digest=args.base_digest,
+            return_evidence=True,
         )
         mode = 'build'
+
+    if args.evidence_out:
+        Path(args.evidence_out).write_bytes(evidence_bytes)
 
     report = {
         'mode': mode,
         'reward': reward,
+        'arm_reference_exposure_cap': result['arm_reference_exposure_cap'],
+        'min_exposure_ratio': eff_min_exposure,
         'holding_window': holding_window,
         'derived_hac_lag': derived_lag,
         'cutoff_date': args.cutoff_date,

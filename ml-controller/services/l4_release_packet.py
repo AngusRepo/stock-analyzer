@@ -334,13 +334,14 @@ def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_r
 
 
 def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference,
-                              ensemble=None,score_weighting_calibrations_receipt=None):
+                              ensemble=None,score_weighting_calibrations_receipt=None,prior_evidence_bytes=None):
     """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
 
     Only trading:config is written; risk_config and every other policy field stay. The first
     link reads the live raw/merged trading:config and raw trading:risk_config; a later link (or
     one continuing packet k of a live chain) passes that packet's next_config /
     next_merged_config / next_risk_config."""
+    import hashlib
     from services.l4_policy_activation import opb_change_document
     from services.l4_opb_selection import max_per_sector_bounds
     from services.paired_nav_journal import digest as approval_digest
@@ -349,6 +350,19 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     activation,next_merged=opb_change_document(merged_config,opb=opb,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference,
         ensemble=ensemble)
+    # SPEC §11 #4: when opb.prior is present, verify the attached evidence file's sha256 matches evidence_sha256.
+    verified_prior_sha = None
+    if 'prior' in opb:
+        if prior_evidence_bytes is None:
+            raise ValueError('l4_policy_opb_prior_evidence_required')
+        if not isinstance(prior_evidence_bytes, (bytes, bytearray)) or not prior_evidence_bytes:
+            raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
+        actual_sha = hashlib.sha256(prior_evidence_bytes).hexdigest()
+        if actual_sha != opb['prior']['evidence_sha256']:
+            raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
+        verified_prior_sha = actual_sha
+    elif prior_evidence_bytes is not None:
+        raise ValueError('l4_policy_opb_prior_evidence_unexpected')
     # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.
     pos_risk = (risk_config or {}).get('position') if isinstance(risk_config, dict) else None
     if any(isinstance(arm, dict) and 'max_per_sector' in arm for arm in (opb.get('arms') or [])):
@@ -372,6 +386,8 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
     if score_weighting_calibrations_receipt is not None:
         packet['score_weighting_calibrations_receipt'] = deepcopy(score_weighting_calibrations_receipt)
+    if verified_prior_sha is not None:
+        packet['prior_evidence_sha256'] = verified_prior_sha
     return packet
 
 

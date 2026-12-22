@@ -364,6 +364,14 @@ def _next_opb_policy(l4, opb, *, ensemble=None, _cutover_verified=None):
     policy['opb'] = {**deepcopy(opb), 'migration': migration}
     validate_constraints(policy['constraints'])
     target_arms = validate_arms(policy)          # v3: validate_v3_config, then every arm
+    if 'prior' in policy['opb']:
+        from services.l4_opb_selection import arm_reference_exposure_cap
+        prior_cfg = policy['opb']['prior']
+        if prior_cfg['reward'] != policy['opb']['reward']:
+            raise _fail('opb_change_prior_reward_mismatch')
+        policy_eref = arm_reference_exposure_cap(policy['opb'])
+        if policy_eref is None or float(prior_cfg['arm_reference_exposure_cap']) != float(policy_eref):
+            raise _fail('opb_change_prior_arm_reference_exposure_cap_mismatch')
     if 'score_weighting_calibrations' in policy['opb']:
         from services.l3_equal_weight_bundle import is_r33_bundle
         from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble

@@ -110,6 +110,8 @@ const OPB_REASON_LABELS: Record<string, string> = {
   tied_paired_edge: '優勢持平',
   'prior_rejected_reward_semantic_mismatch:cold_start_base': '先驗 reward 語意不符，退回冷啟動基準',
   'prior_rejected_reward_semantic_mismatch:no_calibrated_edge': '先驗 reward 語意不符，無統計確認優勢',
+  'prior_rejected_arm_reference_exposure_cap_mismatch:cold_start_base': '先驗參考曝險上限不符，退回冷啟動基準',
+  'prior_rejected_arm_reference_exposure_cap_mismatch:no_calibrated_edge': '先驗參考曝險上限不符，無統計確認優勢',
   'prior_rejected_evidence_through_not_before_signal:cold_start_base': '先驗資料截止日未早於訊號日，退回冷啟動基準',
   'prior_rejected_evidence_through_not_before_signal:no_calibrated_edge': '先驗資料截止日未早於訊號日，無統計確認優勢',
   'prior_rejected_definition_digest_mismatch:cold_start_base': '先驗臂定義摘要不符，退回冷啟動基準',

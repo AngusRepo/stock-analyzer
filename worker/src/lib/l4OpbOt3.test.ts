@@ -110,15 +110,17 @@ function minimalPlan(overrides: Partial<L4PortfolioPlan> & Record<string, any> =
   }
 }
 
-test('l4OpbV3Error validates prior (with required evidence_through), score_weighting, calibrations, and max_per_sector', () => {
+test('l4OpbV3Error validates prior (with required evidence_through and arm_reference_exposure_cap), score_weighting, calibrations, and max_per_sector', () => {
   assert.equal(l4OpbV3Error(baseOpb()), null)
 
   const valid = baseOpb({
+    arm_reference_exposure_cap: 0.45,
     prior: {
       schema: L4_OPB_PRIOR_SCHEMA,
       evidence_sha256: HEX('c'),
       evidence_through: '2026-10-01',
       reward: L4_OPB_V3_REWARD_EXEC_AWARE,
+      arm_reference_exposure_cap: 0.45,
       allocator_note: 'ten-year-2018-2026',
       equivalent_sessions: 250,
       arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019 } },
@@ -132,10 +134,25 @@ test('l4OpbV3Error validates prior (with required evidence_through), score_weigh
   })
   assert.equal(l4OpbV3Error(valid), null)
 
-  // Prior with mismatched reward still passes structural validation so runtime fails closed with reason.
+  // Prior with mismatched reward or arm_reference_exposure_cap still passes structural validation
+  // so runtime fails closed by discarding prior + recording reason without halting buys (SPEC §11 #2).
   assert.equal(l4OpbV3Error(baseOpb({
+    arm_reference_exposure_cap: 0.45,
     prior: { ...(valid as any).prior, reward: L4_OPB_V3_REWARD },
   })), null)
+  assert.equal(l4OpbV3Error(baseOpb({
+    arm_reference_exposure_cap: 0.30,
+    prior: { ...(valid as any).prior, arm_reference_exposure_cap: 0.45 },
+  })), null)
+
+  // Missing or invalid arm_reference_exposure_cap (CR r3 F1 / SPEC §11 #2) rejected.
+  const withoutEref = { ...(valid as any).prior }
+  delete withoutEref.arm_reference_exposure_cap
+  assert.equal(l4OpbV3Error(baseOpb({ prior: withoutEref })), 'prior')
+  assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, arm_reference_exposure_cap: null } })), 'prior')
+  assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, arm_reference_exposure_cap: 0 } })), 'prior')
+  assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, arm_reference_exposure_cap: 1.1 } })), 'prior')
+  assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, arm_reference_exposure_cap: '0.45' } })), 'prior')
 
   // Missing or invalid evidence_through (SPEC §8 #1 / F5) rejected.
   const withoutThrough = { ...(valid as any).prior }

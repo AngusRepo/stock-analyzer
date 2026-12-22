@@ -283,12 +283,16 @@ V3_ARM_VALIDATORS = {'risk_aversion': _non_negative, 'l2_penalty': _non_negative
 def validate_prior(prior):
     """Validate KV trading:config.l4Distribution.opb.prior (l4-opb-prior-v1).
 
-    Structural validation only: a reward mismatch against opb.reward or an
-    `evidence_through` date not strictly before `signal_date` is intentionally
+    Structural validation only: a reward mismatch against opb.reward, an
+    `arm_reference_exposure_cap` mismatch against opb.arm_reference_exposure_cap,
+    or an `evidence_through` date not strictly before `signal_date` is intentionally
     allowed through schema validation so selection fails closed by ignoring the
     prior and recording the exact rejection reason instead of aborting the daily plan.
     """
-    required = {'schema', 'evidence_sha256', 'evidence_through', 'reward', 'allocator_note', 'equivalent_sessions', 'arms'}
+    required = {
+        'schema', 'evidence_sha256', 'evidence_through', 'reward',
+        'arm_reference_exposure_cap', 'allocator_note', 'equivalent_sessions', 'arms',
+    }
     if not isinstance(prior, dict) or set(prior) != required:
         raise ValueError('l4_distribution_opb_v3_prior_invalid')
     if prior['schema'] != PRIOR_SCHEMA:
@@ -304,6 +308,9 @@ def validate_prior(prior):
     except ValueError:
         raise ValueError('l4_distribution_opb_v3_prior_invalid') from None
     if not isinstance(prior['reward'], str) or not prior['reward'].strip():
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    eref = prior['arm_reference_exposure_cap']
+    if isinstance(eref, bool) or not isinstance(eref, (int, float)) or not math.isfinite(eref) or not 0 < eref <= 1:
         raise ValueError('l4_distribution_opb_v3_prior_invalid')
     if not isinstance(prior['allocator_note'], str) or not prior['allocator_note'].strip():
         raise ValueError('l4_distribution_opb_v3_prior_invalid')
@@ -1088,9 +1095,12 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
     after_known_date = None
     if prior_cfg is not None:
         reward_matches = (prior_cfg['reward'] == config['reward'])
+        policy_eref = arm_reference_exposure_cap(config)
+        prior_eref = float(prior_cfg['arm_reference_exposure_cap'])
+        eref_matches = (policy_eref is not None and float(policy_eref) == prior_eref)
         evidence_through = prior_cfg['evidence_through']
         evidence_through_ok = (evidence_through < signal_date)
-        prior_global_ok = bool(reward_matches and evidence_through_ok)
+        prior_global_ok = bool(reward_matches and eref_matches and evidence_through_ok)
         prior_arms_map = prior_cfg['arms'] if prior_global_ok else {}
         if prior_global_ok and any(
             arm['id'] != 'base' and arm['id'] not in unavailable and arm['definition_digest'] in prior_arms_map
@@ -1215,6 +1225,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
     prior_used = bool(prior_global_ok and matched_arms)
     prior_reason = ('applied' if prior_used
                     else 'reward_semantic_mismatch' if not reward_matches
+                    else 'arm_reference_exposure_cap_mismatch' if not eref_matches
                     else 'evidence_through_not_before_signal' if not evidence_through_ok
                     else 'all_arms_unavailable' if (unavailable and not challengers)
                     else 'definition_digest_mismatch')
@@ -1223,6 +1234,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         'evidence_sha256': prior_cfg['evidence_sha256'],
         'evidence_through': evidence_through,
         'reward': prior_cfg['reward'],
+        'arm_reference_exposure_cap': prior_eref,
         'allocator_note': prior_cfg['allocator_note'],
         'equivalent_sessions': eq_sessions,
         'used': prior_used,
@@ -1280,6 +1292,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                         'reason': ('base_arm' if arm_id == 'base'
                                    else 'arm_unavailable' if arm_id in unavailable
                                    else 'reward_semantic_mismatch' if not reward_matches
+                                   else 'arm_reference_exposure_cap_mismatch' if not eref_matches
                                    else 'evidence_through_not_before_signal' if not evidence_through_ok
                                    else 'identical_to_base' if not candidate
                                    else 'definition_digest_mismatch')}

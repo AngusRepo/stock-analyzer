@@ -205,9 +205,13 @@ def _make_predictions_and_pool(ensemble, l3_identity, *, score_weighting_calibra
     return predictions, snapshot
 
 
+_UNSET = object()
+
+
 def _make_runtime_policy(released, l3_identity, predictions, snapshot, *, arms=None, prior=None,
                          score_weighting_calibrations=None, max_per_sector=2, max_per_sector_range=None,
-                         reward=REWARD_EXPOSURE_NORMALIZED, simulations=2000):
+                         reward=REWARD_EXPOSURE_NORMALIZED, simulations=2000,
+                         arm_reference_exposure_cap=_UNSET):
     opb_cfg = {
         'schema_version': OPB_SCHEMA_V3,
         'enabled': True,
@@ -222,6 +226,11 @@ def _make_runtime_policy(released, l3_identity, predictions, snapshot, *, arms=N
         'cutover_warm_start': {'enabled': False, 'max_observations': 0},
         'arms': arms or [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}],
     }
+    if arm_reference_exposure_cap is _UNSET:
+        if prior is not None:
+            opb_cfg['arm_reference_exposure_cap'] = 0.45
+    elif arm_reference_exposure_cap is not None:
+        opb_cfg['arm_reference_exposure_cap'] = arm_reference_exposure_cap
     if prior is not None:
         opb_cfg['prior'] = prior
     if score_weighting_calibrations is not None:
@@ -420,6 +429,7 @@ def test_2_prior_only_zero_and_identical_live_days_selects_arm():
         'evidence_sha256': '1' * 64,
         'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
         'arms': {
@@ -486,6 +496,7 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
         'evidence_sha256': '2' * 64,
         'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 120,
         'arms': {
@@ -526,6 +537,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
         'evidence_sha256': '3' * 64,
         'evidence_through': '2026-09-30',
         'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
         'arms': {d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2000}},
@@ -555,29 +567,38 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     assert opb_b['prior']['used'] is True
     assert opb_b['arm_statistics']['ra_3p5']['live']['samples'] == 0
 
-    # F5: opb_prior.py --append requires --cutoff-date, derives lag from holding window, reports lag, and rejects duplicates!
+    # F5: opb_prior.py --append requires --cutoff-date, reads min_exposure_ratio & E_ref from --policy, derives lag, and rejects duplicates!
+    import hashlib
     existing_path = tmp_path / 'prior.json'
     rows_path = tmp_path / 'matured.json'
+    policy_path = tmp_path / 'policy.json'
     out_path = tmp_path / 'next_prior.json'
+    evidence_path = tmp_path / 'next_evidence.json'
     report_path = tmp_path / 'report.json'
     existing_path.write_text(json.dumps(prior), encoding='utf-8')
     rows_path.write_text(json.dumps(ledger_a), encoding='utf-8')
+    policy_path.write_text(json.dumps({'l4Distribution': {'opb': policy_a['opb']}}), encoding='utf-8')
 
     # Missing --cutoff-date fails CLI
     with pytest.raises(SystemExit):
-        opb_prior.main(['build', '--input', str(rows_path), '--append', str(existing_path)])
+        opb_prior.main(['build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(existing_path)])
 
     rc = opb_prior.main([
-        'build', '--input', str(rows_path), '--append', str(existing_path),
-        '--cutoff-date', '2026-12-01', '--out', str(out_path), '--report-out', str(report_path),
+        'build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(existing_path),
+        '--cutoff-date', '2026-12-01', '--out', str(out_path),
+        '--evidence-out', str(evidence_path), '--report-out', str(report_path),
     ])
     assert rc == 0
     appended = validate_prior(json.loads(out_path.read_text(encoding='utf-8')))
     report = json.loads(report_path.read_text(encoding='utf-8'))
     assert report['derived_hac_lag'] == 4
     assert report['holding_window'] == 5
+    assert report['arm_reference_exposure_cap'] == 0.45
+    assert report['min_exposure_ratio'] == 0.5
+    assert appended['arm_reference_exposure_cap'] == 0.45
     assert appended['evidence_through'] == '2026-11-06'
     assert appended['evidence_sha256'] != prior['evidence_sha256']
+    assert hashlib.sha256(evidence_path.read_bytes()).hexdigest() == appended['evidence_sha256']
     assert appended['arms'][d_3p5]['sessions'] == 2025
     assert appended['arms'][d_3p5]['mean'] < prior['arms'][d_3p5]['mean']
     assert digest({}) not in appended['arms']
@@ -585,7 +606,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     # Re-appending the same batch MUST be rejected (no fake SE shrinkage!)
     with pytest.raises(ValueError, match='opb_prior_append_date_overlap'):
         opb_prior.main([
-            'build', '--input', str(rows_path), '--append', str(out_path),
+            'build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(out_path),
             '--cutoff-date', '2026-12-10', '--out', str(tmp_path / 'dup.json'),
         ])
 
@@ -595,19 +616,25 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
         if r['arm_digest'] == d_3p5:
             r['arm_exposure'] = 0.01
             r['delta'] = 0.5
-    ser_thin, _ = opb_prior.series_from_ledger_rows(thin, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+    ser_thin, _ = opb_prior.series_from_ledger_rows(
+        thin, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01', min_exposure_ratio=0.5,
+    )
     assert len(ser_thin[d_3p5][0]) == 24
     assert max(ser_thin[d_3p5][0]) < 0.05
 
     # Mixed context_identity MUST fail closed
     mixed = ledger_a + [{**ledger_a[0], 'context_identity': 'other' * 8}]
     with pytest.raises(ValueError, match='opb_prior_multiple_contexts'):
-        opb_prior.series_from_ledger_rows(mixed, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+        opb_prior.series_from_ledger_rows(
+            mixed, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01', min_exposure_ratio=0.5,
+        )
 
     # cutover_warm_start rows within same context MUST be explicitly excluded
     with_warm = ledger_a + [{**r, 'signal_date': '2026-09-01', 'known_date': '2026-09-02', 'delta': 0.9, 'row_kind': ROW_CUTOVER_WARM_START}
                             for r in ledger_a[:2]]
-    ser_no_warm, meta_warm = opb_prior.series_from_ledger_rows(with_warm, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+    ser_no_warm, meta_warm = opb_prior.series_from_ledger_rows(
+        with_warm, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01', min_exposure_ratio=0.5,
+    )
     assert meta_warm['warm_start_rows_excluded'] == 2
     assert len(ser_no_warm[d_3p5][0]) == 25
     assert max(ser_no_warm[d_3p5][0]) < 0.05
@@ -620,7 +647,8 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
         opb_prior.build_prior(
             arm_series={d_3p5: (list(rng.normal(0.002, 0.001, 30)), list(rng.normal(0.0, 0.01, 30)),
                                 [f'2026-08-{i+1:02d}' for i in range(30)])},
-            reward=REWARD_EXECUTION_AWARE, allocator_note='h20', equivalent_sessions=250,
+            reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
+            allocator_note='h20', equivalent_sessions=250,
             cutoff_date='2026-09-01', exit_window=20, lag=4,
         )
 
@@ -637,7 +665,8 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
     # 5a. Reward semantic mismatch
     bad_reward_prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '4' * 64, 'evidence_through': EVIDENCE_THROUGH,
-        'reward': REWARD_EXECUTION_AWARE, 'allocator_note': 'mismatch-reward', 'equivalent_sessions': 250,
+        'reward': REWARD_EXECUTION_AWARE, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'mismatch-reward', 'equivalent_sessions': 250,
         'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_reward = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_reward_prior)
@@ -655,7 +684,8 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
     for bad_date in (DAY, '2026-12-20'):
         stale_prior = {
             'schema': PRIOR_SCHEMA, 'evidence_sha256': '6' * 64, 'evidence_through': bad_date,
-            'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'future-prior', 'equivalent_sessions': 250,
+            'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+            'allocator_note': 'future-prior', 'equivalent_sessions': 250,
             'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
         }
         p_future = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=stale_prior)
@@ -673,7 +703,8 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
     # 5c. definition_digest mismatch
     bad_digest_prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '5' * 64, 'evidence_through': EVIDENCE_THROUGH,
-        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'mismatch-digest', 'equivalent_sessions': 250,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'mismatch-digest', 'equivalent_sessions': 250,
         'arms': {digest({'risk_aversion': 9.9}): {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_digest = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_digest_prior)
@@ -793,7 +824,8 @@ def test_7_family_equal_recomputes_and_arm_scoped_fail_closed_kills_m5(monkeypat
     arms = [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}]
     prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '7' * 64, 'evidence_through': EVIDENCE_THROUGH,
-        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'f3-test', 'equivalent_sessions': 250,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'f3-test', 'equivalent_sessions': 250,
         'arms': {digest({'score_weighting': 'family_equal'}): {'mean': 0.005, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy = _make_runtime_policy(
@@ -1006,9 +1038,12 @@ def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapsh
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
     arms_s3 = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}, {'id': 'sector_3', 'max_per_sector': 3}]
     d_s3 = digest({'max_per_sector': 3})
+    import hashlib
+    s3_ev_bytes = b'{"test":"sector_cap_8"}'
     prior_s3 = {
-        'schema': PRIOR_SCHEMA, 'evidence_sha256': '8' * 64, 'evidence_through': EVIDENCE_THROUGH,
-        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250,
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': hashlib.sha256(s3_ev_bytes).hexdigest(), 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250,
         'arms': {d_s3: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
 
@@ -1055,6 +1090,7 @@ def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapsh
             raw_config=raw_cfg, merged_config=deepcopy(raw_cfg),
             risk_config={'position': {'maxPerSector': 2, 'maxPerSectorRange': [1, 3]}},
             opb=bad_opb, engineering_receipt={'ok': True}, source_reference='test-8',
+            prior_evidence_bytes=s3_ev_bytes,
         )
 
 
@@ -1101,7 +1137,8 @@ def test_9_downstream_ehat_consistent_extreme_vol_and_pipeline_node_recommend_ki
     d_fam = digest({'score_weighting': 'family_equal'})
     prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '9' * 64, 'evidence_through': EVIDENCE_THROUGH,
-        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'fam-eq-ehat-parity', 'equivalent_sessions': 250,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'fam-eq-ehat-parity', 'equivalent_sessions': 250,
         'arms': {d_fam: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy = _make_runtime_policy(
@@ -1398,6 +1435,12 @@ def test_n2_prepare_opb_cli_and_activation_reapply_reject_wrong_bundle_and_stale
     # With live ensemble or cutover_evidence -> PASSES!
     assert expected_configuration(state2, valid_act, ensemble=ens2) == (next_trading, live_risk)
     assert expected_configuration(state2, valid_act, cutover_evidence=cutover_ev2) == (next_trading, live_risk)
+    # CR r3 6th mutation killer: cutover_evidence with matching ensemble & source_payload_checksum
+    # but mismatched serving_table_checksum MUST fail closed!
+    cutover_ev_wrong_serving = deepcopy(cutover_ev2)
+    cutover_ev_wrong_serving['calibration']['serving_table_checksum'] = serving1['payload_checksum']
+    with pytest.raises(ValueError, match='opb_change_score_weighting_ensemble_mismatch'):
+        expected_configuration(state2, valid_act, cutover_evidence=cutover_ev_wrong_serving)
 
     # Forged activation document with stale fam1 + forged score_weighting_source claiming ens2's payload_checksum + OLD S1:
     forged_opb = {**opb_base, 'score_weighting_calibrations': {'family_equal': fam1}}
@@ -1481,6 +1524,7 @@ def test_spec10_no_double_count_excludes_known_date_le_evidence_through():
         'evidence_sha256': 'a' * 64,
         'evidence_through': '2026-11-11',  # Exact last known_date of the 30-day live ledger!
         'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'spec10-no-double-count',
         'equivalent_sessions': 250,
         'arms': {d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2000}},
@@ -1546,3 +1590,320 @@ def test_spec10_no_double_count_excludes_known_date_le_evidence_through():
     assert opb_mid['rows_counted']['excluded_by_prior_evidence_through'] == 20  # 10 days x 2 arms
     assert opb_mid['rows_counted'][ROW_CUTOVER_WARM_START] == 0
     assert opb_mid['rows_counted'][ROW_LIVE] == 40  # 20 days x 2 arms
+
+
+# ---------------------------------------------------------------------------
+# CR r3 F1 + SPEC §11 #2, #4: Prior arm_reference_exposure_cap binding + prepare-opb evidence sha256 verification
+# ---------------------------------------------------------------------------
+def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monkeypatch, tmp_path, capsys):
+    import hashlib
+    import types
+    import activate_l4_policy
+
+    ensemble, l3_identity, released, _ = _build_r33_fixture()
+    predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
+    arms = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    d_3p5 = digest({'risk_aversion': 3.5})
+
+    base_prior = {
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': '1' * 64,
+        'evidence_through': '2026-11-15',
+        'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'f1-eref-test',
+        'equivalent_sessions': 250,
+        'arms': {d_3p5: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
+    }
+    assert validate_prior(base_prior)['arm_reference_exposure_cap'] == 0.45
+
+    # Schema rejects missing or invalid arm_reference_exposure_cap
+    missing_eref = {k: v for k, v in base_prior.items() if k != 'arm_reference_exposure_cap'}
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_prior_invalid'):
+        validate_prior(missing_eref)
+    for bad_val in (None, 0, 0.0, -0.1, 1.01, True, False, '0.45', float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='l4_distribution_opb_v3_prior_invalid'):
+            validate_prior({**base_prior, 'arm_reference_exposure_cap': bad_val})
+
+    # Runtime Case A (exact CR r3 repro): policy E_ref=0.30 vs prior E_ref=0.45, 0 live days
+    # -> discards prior, records arm_reference_exposure_cap_mismatch, selects base cleanly (does NOT halt buys!).
+    pol_030 = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=base_prior,
+        arm_reference_exposure_cap=0.30,
+    )
+    out_030 = l4_distribution_runtime.run(
+        _make_recommendations(), deepcopy(pol_030), return_history=_make_return_history(), reward_ledger=[],
+    )
+    plan_030 = out_030[0]['_l4_portfolio_plan']
+    assert plan_030['opb']['arm_id'] == 'base'
+    assert plan_030['opb']['status'] == 'cold_start_base'
+    assert plan_030['opb']['prior']['used'] is False
+    assert plan_030['opb']['prior']['reason'] == 'arm_reference_exposure_cap_mismatch'
+    assert plan_030['opb']['prior']['arm_reference_exposure_cap'] == 0.45
+    assert plan_030['opb']['decision_reason'] == 'prior_rejected_arm_reference_exposure_cap_mismatch:cold_start_base'
+    assert plan_030['opb']['arm_statistics']['ra_3p5']['prior']['reason'] == 'arm_reference_exposure_cap_mismatch'
+
+    # Runtime Case B: policy E_ref absent (None) vs prior E_ref=0.45 -> same fail-closed rejection!
+    pol_none = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=base_prior,
+        arm_reference_exposure_cap=None,
+    )
+    _, opb_none = select_arm(
+        pol_none, arm_policies(pol_none, ENVELOPE), [],
+        identity=pol_none['opb']['approved_policy_identity'],
+        context=context_identity(pol_none, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    assert opb_none['arm_id'] == 'base'
+    assert opb_none['prior']['used'] is False
+    assert opb_none['prior']['reason'] == 'arm_reference_exposure_cap_mismatch'
+
+    # Runtime Case C: policy E_ref=0.30 vs prior E_ref=0.45 WITH 25 positive live days (all known_date <= evidence_through!)
+    # -> prior rejected, evidence_through exclusion NOT applied, selects ra_3p5 normally via live-only,
+    # and statistics equal a no-prior run bit-for-bit!
+    rng = np.random.default_rng(31415)
+    market = list(rng.normal(0.0, 0.01, 25))
+    pos_deltas = list(0.008 + rng.normal(0.0, 0.0015, 25))
+    ledger_030 = _make_ledger_rows(pol_030, l3_identity, arm_deltas={'ra_3p5': pos_deltas}, market=market)
+    assert max(r['known_date'] for r in ledger_030) <= base_prior['evidence_through']
+    _, opb_030_live = select_arm(
+        pol_030, arm_policies(pol_030, ENVELOPE), ledger_030,
+        identity=pol_030['opb']['approved_policy_identity'],
+        context=context_identity(pol_030, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    pol_030_noprior = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=None,
+        arm_reference_exposure_cap=0.30,
+    )
+    _, opb_030_ref = select_arm(
+        pol_030_noprior, arm_policies(pol_030_noprior, ENVELOPE), ledger_030,
+        identity=pol_030_noprior['opb']['approved_policy_identity'],
+        context=context_identity(pol_030_noprior, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    assert opb_030_live['arm_id'] == 'ra_3p5'
+    assert opb_030_live['status'] == 'learned_policy'
+    assert opb_030_live['decision_reason'] == 'live_only_edge'
+    assert opb_030_live['prior']['used'] is False
+    assert opb_030_live['prior']['reason'] == 'arm_reference_exposure_cap_mismatch'
+    assert 'excluded_by_prior_evidence_through' not in opb_030_live['rows_counted']
+    st_live = opb_030_live['arm_statistics']['ra_3p5']
+    st_ref = opb_030_ref['arm_statistics']['ra_3p5']
+    assert st_live['samples'] == 25 == st_ref['samples']
+    assert st_live['mean'] == st_ref['mean']
+    assert st_live['standard_error'] == st_ref['standard_error']
+    assert st_live['lower_bound'] == st_ref['lower_bound']
+
+    # prepare-opb CLI + prepare_policy_opb_packet (SPEC §11 #2 & #4):
+    # Build real prior + canonical evidence file via tools/opb_prior.py!
+    live_base = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=None,
+        arm_reference_exposure_cap=0.45,
+    )
+    live_l4 = {k: v for k, v in live_base.items() if k != 'runtime'}
+    live_l4['opb']['market_proxy'] = '0050'
+    live_l4['opb']['migration'] = {'source_policy_identity': 'a' * 64}
+    live_l4['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(live_l4, l3_identity)
+    live_trading = {'l4Distribution': live_l4}
+    live_risk = {'position': {'maxPerSector': 2}}
+
+    policy_json_path = tmp_path / 'live_policy.json'
+    policy_json_path.write_text(json.dumps(live_trading), encoding='utf-8')
+    ten_yr_input_path = tmp_path / 'ten_year_input.json'
+    ten_yr_input_path.write_text(json.dumps({
+        'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
+        'arms': {
+            d_3p5: {
+                'deltas': list(0.003 + rng.normal(0.0, 0.001, 25)),
+                'market': market,
+                'dates': [f'2026-08-{i+1:02d}' for i in range(25)],
+            },
+        },
+    }), encoding='utf-8')
+    built_prior_path = tmp_path / 'built_prior.json'
+    built_ev_path = tmp_path / 'built_evidence.json'
+    assert opb_prior.main([
+        'build', '--input', str(ten_yr_input_path), '--policy', str(policy_json_path),
+        '--allocator-note', 'f1-e2e', '--equivalent-sessions', '250',
+        '--cutoff-date', '2026-09-01', '--out', str(built_prior_path), '--evidence-out', str(built_ev_path),
+    ]) == 0
+    built_prior = json.loads(built_prior_path.read_text(encoding='utf-8'))
+    assert built_prior['arm_reference_exposure_cap'] == 0.45
+    assert hashlib.sha256(built_ev_path.read_bytes()).hexdigest() == built_prior['evidence_sha256']
+
+    opb_base = {k: v for k, v in live_l4['opb'].items() if k not in ('approved_policy_identity', 'migration')}
+    opb_with_prior = {**opb_base, 'prior': built_prior}
+    opb_prior_file = tmp_path / 'opb_with_prior.json'
+    opb_prior_file.write_text(json.dumps(opb_with_prior), encoding='utf-8')
+    opb_fake_sha_file = tmp_path / 'opb_fake_sha.json'
+    opb_fake_sha_file.write_text(json.dumps({**opb_base, 'prior': {**built_prior, 'evidence_sha256': 'f' * 64}}), encoding='utf-8')
+    opb_wrong_eref_file = tmp_path / 'opb_wrong_eref.json'
+    opb_wrong_eref_file.write_text(json.dumps({**opb_base, 'prior': {**built_prior, 'arm_reference_exposure_cap': 0.30}}), encoding='utf-8')
+    tampered_ev_path = tmp_path / 'tampered_evidence.json'
+    tampered_ev_path.write_bytes(built_ev_path.read_bytes() + b' ')
+    receipt_file = tmp_path / 'eng_receipt.json'
+    receipt_file.write_text(json.dumps({'ok': True}), encoding='utf-8')
+
+    kv_store = {'trading:config': deepcopy(live_trading), 'trading:risk_config': deepcopy(live_risk)}
+    fake_rc = types.SimpleNamespace(
+        load_environment=lambda: {'source_sha': 'abc1234'},
+        kv_get=lambda key: {'http_status': 200, 'body': deepcopy(kv_store[key])},
+        request=lambda *a, **kw: {'http_status': 200, 'body': {}},
+        gc=lambda *a, **kw: '[]',
+    )
+    monkeypatch.setitem(sys.modules, 'runtime_context', fake_rc)
+    monkeypatch.setenv('STOCKVISION_WORKER_URL', 'http://localhost:8787')
+    monkeypatch.setenv('STOCKVISION_AUTH_TOKEN', 'local-test')
+    monkeypatch.setattr('services.worker_config_client.load_active_trading_config', lambda: deepcopy(live_trading))
+
+    def _run_prepare(out_dir, opb_path, extra_args=()):
+        argv = [
+            'prepare-opb', '--workspace-root', str(ROOT), '--out', str(out_dir), '--opb-file', str(opb_path),
+            '--engineering-receipt', str(receipt_file), '--source-reference', 'test-f1',
+            *extra_args,
+        ]
+        monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', *argv])
+        activate_l4_policy.main()
+
+    # Missing --prior-evidence rejected
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_required'):
+        _run_prepare(tmp_path / 'out_no_ev', opb_prior_file)
+    # Forged 64x 'f' evidence_sha256 rejected
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_sha256_mismatch'):
+        _run_prepare(tmp_path / 'out_fake_sha', opb_fake_sha_file, ['--prior-evidence', str(built_ev_path)])
+    # 1-byte tampered evidence file rejected
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_sha256_mismatch'):
+        _run_prepare(tmp_path / 'out_tampered_ev', opb_prior_file, ['--prior-evidence', str(tampered_ev_path)])
+    # Mismatched prior.arm_reference_exposure_cap vs opb.arm_reference_exposure_cap rejected
+    with pytest.raises(ValueError, match='opb_change_prior_arm_reference_exposure_cap_mismatch'):
+        _run_prepare(tmp_path / 'out_wrong_eref', opb_wrong_eref_file, ['--prior-evidence', str(built_ev_path)])
+    # Valid prior + matching evidence file SUCCEEDS
+    capsys.readouterr()
+    out_ok = tmp_path / 'out_ok_prior'
+    _run_prepare(out_ok, opb_prior_file, ['--prior-evidence', str(built_ev_path)])
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out['status'] == 'prepared_locally'
+    assert cli_out['prior_evidence_sha256'] == built_prior['evidence_sha256']
+    chain = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert chain[0]['prior_evidence_sha256'] == built_prior['evidence_sha256']
+
+
+# ---------------------------------------------------------------------------
+# SPEC §11 #3 (CR r3 suggestions): opb_prior.py no default 0.5 exposure, short-day arm error, required reward
+# ---------------------------------------------------------------------------
+def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_reward(tmp_path):
+    ensemble, l3_identity, released, _ = _build_r33_fixture()
+    predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
+    arms = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}, {'id': 'ra_8', 'risk_aversion': 8.0}]
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    existing_prior = {
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': '1' * 64,
+        'evidence_through': '2026-09-30',
+        'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'spec11-3-test',
+        'equivalent_sessions': 250,
+        'arms': {
+            d_3p5: {'mean': 0.002, 'standard_error': 0.0003, 'sessions': 2000},
+            d_8: {'mean': 0.001, 'standard_error': 0.0003, 'sessions': 2000},
+        },
+    }
+    pol = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=existing_prior,
+        arm_reference_exposure_cap=0.45,
+    )
+    pol['opb']['min_exposure_ratio'] = 0.30
+    pol['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(pol, l3_identity)
+
+    rng = np.random.default_rng(1103)
+    market = list(rng.normal(0.0, 0.01, 25))
+    ledger = _make_ledger_rows(
+        pol, l3_identity,
+        arm_deltas={
+            'ra_3p5': list(0.003 + rng.normal(0.0, 0.001, 25)),
+            'ra_8': list(0.001 + rng.normal(0.0, 0.001, 25)),
+        },
+        market=market,
+    )
+    # Give 5 days an exposure ratio of 0.40 (above prod 0.30, below old hardcoded 0.50!)
+    ratio04_days = sorted({r['signal_date'] for r in ledger})[:5]
+    for r in ledger:
+        if r['signal_date'] in ratio04_days and r['arm_digest'] == d_3p5:
+            r['arm_exposure'] = 0.32  # 0.32 / 0.80 = 0.40
+
+    ledger_path = tmp_path / 'ledger.json'
+    prior_path = tmp_path / 'existing_prior.json'
+    policy_path = tmp_path / 'policy_030.json'
+    ledger_path.write_text(json.dumps(ledger), encoding='utf-8')
+    prior_path.write_text(json.dumps(existing_prior), encoding='utf-8')
+    policy_path.write_text(json.dumps({'l4Distribution': {'opb': pol['opb']}}), encoding='utf-8')
+
+    # 1. No hardcoded 0.5 default: omitting BOTH --policy and --min-exposure-ratio on ledger rows MUST fail closed!
+    with pytest.raises(ValueError, match='opb_prior_min_exposure_ratio_required'):
+        opb_prior.main([
+            'build', '--input', str(ledger_path), '--append', str(prior_path),
+            '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'no_min.json'),
+        ])
+    # Conflicting --min-exposure-ratio vs --policy fails closed!
+    with pytest.raises(ValueError, match='opb_prior_min_exposure_ratio_policy_mismatch'):
+        opb_prior.main([
+            'build', '--input', str(ledger_path), '--policy', str(policy_path),
+            '--min-exposure-ratio', '0.5', '--append', str(prior_path),
+            '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'conflict.json'),
+        ])
+    # Reading min_exposure_ratio=0.30 from --policy keeps ALL 25 days (including the 5 ratio=0.40 days!)
+    out_030 = tmp_path / 'appended_030.json'
+    assert opb_prior.main([
+        'build', '--input', str(ledger_path), '--policy', str(policy_path), '--append', str(prior_path),
+        '--cutoff-date', '2026-12-01', '--out', str(out_030),
+    ]) == 0
+    appended_030 = json.loads(out_030.read_text(encoding='utf-8'))
+    assert appended_030['arms'][d_3p5]['sessions'] == 2025  # all 25 days kept (not 20!)
+
+    # 2. Short-day arm in --append (ra_3p5 has 25 new days, ra_8 has only 5 new days):
+    # MUST raise error instead of silently dropping ra_8 while advancing evidence_through!
+    short_days = set(sorted({r['signal_date'] for r in ledger})[:5])
+    ledger_short_arm = [
+        r for r in ledger
+        if not (r['arm_digest'] == d_8 and r['signal_date'] not in short_days)
+    ]
+    short_path = tmp_path / 'ledger_short.json'
+    short_path.write_text(json.dumps(ledger_short_arm), encoding='utf-8')
+    with pytest.raises(ValueError, match='opb_prior_append_insufficient_arm_sessions'):
+        opb_prior.main([
+            'build', '--input', str(short_path), '--policy', str(policy_path), '--append', str(prior_path),
+            '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'short_out.json'),
+        ])
+
+    # 3. {arms: ...} 10-year input MUST require `reward`!
+    no_reward_input = {
+        'arms': {
+            d_3p5: {
+                'deltas': list(0.002 + rng.normal(0.0, 0.001, 25)),
+                'market': market,
+                'dates': [f'2026-08-{i+1:02d}' for i in range(25)],
+            },
+        },
+    }
+    with pytest.raises(ValueError, match='opb_prior_input_reward_required'):
+        opb_prior.parse_series_input(
+            no_reward_input, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-09-01',
+            arm_reference_exposure_cap=0.45,
+        )
+    # Mismatched arm_reference_exposure_cap in {arms: ...} input fails closed!
+    with pytest.raises(ValueError, match='opb_prior_input_arm_reference_exposure_cap_mismatch'):
+        opb_prior.parse_series_input(
+            {**no_reward_input, 'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.30},
+            reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-09-01', arm_reference_exposure_cap=0.45,
+        )
+    # --append with mismatched policy E_ref fails closed!
+    bad_eref_pol = deepcopy(pol['opb'])
+    bad_eref_pol['arm_reference_exposure_cap'] = 0.30
+    bad_eref_pol_path = tmp_path / 'policy_030_eref.json'
+    bad_eref_pol_path.write_text(json.dumps(bad_eref_pol), encoding='utf-8')
+    with pytest.raises(ValueError, match='opb_prior_append_arm_reference_exposure_cap_mismatch'):
+        opb_prior.main([
+            'build', '--input', str(ledger_path), '--policy', str(bad_eref_pol_path), '--append', str(prior_path),
+            '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'bad_eref.json'),
+        ])

@@ -503,6 +503,8 @@ def main():
                         help='prepare-opb: GCS path or local JSON of the sealed R33 cohort bundle for fitting score_weighting_calibrations (SPEC §4.2 / F6)')
     parser.add_argument('--r33-bucket', default='stockvision-models',
                         help='prepare-opb: GCS bucket for --r33-bundle (default stockvision-models)')
+    parser.add_argument('--prior-evidence', type=Path, default=None, metavar='EVIDENCE_FILE',
+                        help='prepare-opb: evidence file whose sha256 must match opb.prior.evidence_sha256 (required when opb.prior is present, SPEC §11 #4)')
     parser.add_argument('--to', help='source, or the 1-based grant index to step to')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--continue-from', type=Path, metavar='POLICY_CHAIN_JSON',
@@ -528,6 +530,8 @@ def main():
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     if args.r33_bundle is not None and args.command != 'prepare-opb':
         raise SystemExit('--r33-bundle goes with prepare-opb only')
+    if args.prior_evidence is not None and args.command != 'prepare-opb':
+        raise SystemExit('--prior-evidence goes with prepare-opb only')
     if args.command in ('grant', 'activate'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
@@ -850,10 +854,20 @@ def main():
             else:
                 opb['score_weighting_calibrations'] = fitted_cals
             save(out, 'score-weighting-receipt.json', sw_receipt)
+        prior_evidence_bytes = None
+        if 'prior' in opb:
+            if args.prior_evidence is None:
+                raise ValueError('l4_policy_opb_prior_evidence_required')
+            if not args.prior_evidence.is_file():
+                raise ValueError('l4_policy_opb_prior_evidence_missing')
+            prior_evidence_bytes = args.prior_evidence.read_bytes()
+        elif args.prior_evidence is not None:
+            raise SystemExit('--prior-evidence requires opb.prior in --opb-file')
         packet = prepare_policy_opb_packet(
             raw_config=base_raw, merged_config=base_merged, risk_config=base_risk, opb=opb,
             engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference,
-            ensemble=sw_ensemble, score_weighting_calibrations_receipt=sw_receipt)
+            ensemble=sw_ensemble, score_weighting_calibrations_receipt=sw_receipt,
+            prior_evidence_bytes=prior_evidence_bytes)
         if previous is None and (read('trading:config') != raw or read('trading:risk_config') != risk):
             raise RuntimeError('configuration_changed_during_prepare')
         packet['controller_source_sha'] = release['source_sha']
@@ -865,7 +879,8 @@ def main():
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'opb_schema_version': opb['schema_version'],
                           'next_policy_identity': packet['approved_policy_identity'],
-                          **({'score_weighting_calibrations_receipt': sw_receipt} if sw_receipt is not None else {})}))
+                          **({'score_weighting_calibrations_receipt': sw_receipt} if sw_receipt is not None else {}),
+                          **({'prior_evidence_sha256': packet['prior_evidence_sha256']} if 'prior_evidence_sha256' in packet else {})}))
         return
     if args.command == 'prepare-allocation':
         from services.l4_release_packet import prepare_policy_allocation_packet

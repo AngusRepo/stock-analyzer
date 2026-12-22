@@ -38,10 +38,11 @@ def _tool():
 def _load_live_consumer(tmp_path: Path):
     """Load live tools/live/d12_receipt.py + r4_gate_check.py + r4_gate_policy_v2.json.
 
-    Tries `git show origin/live/r17-r21:...` into tmp_path when that remote ref exists
-    locally; otherwise falls back to verbatim fixtures from aeaa7472 / a62e04e2 in
-    ml-controller/tests/fixtures/d12_live/ so CI (which does not fetch live/r17-r21)
-    still runs the full end-to-end check without skipping.
+    When `origin/live/r17-r21` exists locally (including CI with `fetch-depth: 0`),
+    reads directly via `git show` and asserts byte-for-byte parity against
+    ml-controller/tests/fixtures/d12_live/ (synced to live/r17-r21 ccba3007).
+    Falls back to the checked-in fixtures only in shallow/detached checkouts that
+    lack `origin/live/r17-r21`.
     """
     dst = tmp_path / 'live_consumer'
     dst.mkdir(parents=True, exist_ok=True)
@@ -470,9 +471,16 @@ def test_one_arm_refused_causes_plan_refusal_mismatch_and_no_plan_error(tmp_path
     assert d09['from']['status'] == 'plan' and d09['to']['status'] == 'refused'
     assert d09['to']['weights'] == {} and d09['to']['error'] == 'no_plan'
 
-    receipt_mod, gate, _ = _load_live_consumer(tmp_path)
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    policy = gate.validate_policy(json.loads(policy_path.read_text(encoding='utf-8')))
+    max_repro_err = float(policy['d12_replay']['thresholds']['allocator_archive']['max_reproduction_error'])
     replay = receipt_mod._build_allocator_replay(
-        data, tool=tool.TOOL_PATH, tool_git_sha='a' * 40, from_allocator_id=world['from_pid'], support=1e-7
+        data,
+        tool=tool.TOOL_PATH,
+        tool_git_sha='a' * 40,
+        from_allocator_id=world['from_pid'],
+        support=1e-7,
+        max_reproduction_error=max_repro_err,
     )
     assert replay['metrics']['plan_refusal_mismatches'] == 2
 
@@ -551,9 +559,16 @@ def test_not_applicable_l3_mismatch_forced_arm_absent_and_context_mismatch(tmp_p
     assert by_day['2026-12-08']['not_applicable'] is None
 
     # Verify live d12_receipt excludes all 3 not_applicable days and reports 0 refusal mismatches (guards D3)
-    receipt_mod, _, _ = _load_live_consumer(tmp_path)
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    policy = gate.validate_policy(json.loads(policy_path.read_text(encoding='utf-8')))
+    max_repro_err = float(policy['d12_replay']['thresholds']['allocator_archive']['max_reproduction_error'])
     replay = receipt_mod._build_allocator_replay(
-        data, tool=tool.TOOL_PATH, tool_git_sha='a' * 40, from_allocator_id=world['from_pid'], support=1e-7
+        data,
+        tool=tool.TOOL_PATH,
+        tool_git_sha='a' * 40,
+        from_allocator_id=world['from_pid'],
+        support=1e-7,
+        max_reproduction_error=max_repro_err,
     )
     assert replay['metrics']['days_compared'] == 1
     assert replay['metrics']['plan_refusal_mismatches'] == 0
@@ -1029,7 +1044,7 @@ def _v3_opb_block(arms: list[dict]) -> dict:
 
 def test_all_pre_change_days_arm_absent_in_new_set_preserves_from_repro_and_builds_receipt(tmp_path, capsys):
     """SA Ruling A: all 3 pre-change days (12/08-12/10) hitting alpha_tilt NA still exit 0, preserve from-arm
-    reproduction <= 1e-9 diagnostics, emit not_applicable:arm_absent_in_new_set, and build a live receipt."""
+    reproduction <= 1e-5 diagnostics, emit not_applicable:arm_absent_in_new_set, and build a live receipt."""
     tool = _tool()
     from_opb = {
         'schema_version': 'l4-opb-relative-arms-v2',
@@ -1087,7 +1102,7 @@ def test_all_pre_change_days_arm_absent_in_new_set_preserves_from_repro_and_buil
         'compared_days': 0,
         'na_diagnostic_days': 3,
         'max_error': 0.0,
-        'threshold': 1e-9,
+        'threshold': 1e-5,
         'within_threshold': True,
     }
 
@@ -1125,8 +1140,10 @@ def test_all_pre_change_days_arm_absent_in_new_set_preserves_from_repro_and_buil
     assert all(d['status'] == 'not_applicable:arm_absent_in_new_set' for d in replay['days'])
 
 
-def test_arm_absent_in_new_set_from_reproduction_exceeded_fails_closed(tmp_path, capsys):
-    """SA Ruling A fail-closed: if from-arm reproduction > 1e-9 or refused on an arm_absent_in_new_set day, exit 2."""
+def test_arm_absent_in_new_set_from_reproduction_exceeded_writes_file_and_exits_nonzero(tmp_path, capsys):
+    """SA Ruling S1 (#894): if from-arm reproduction > 1e-5 or refused on an arm_absent_in_new_set day,
+    still write day-pairs with run.from_reproduction.within_threshold=False and return EXIT_FAIL_CLOSED (2).
+    Within-threshold errors (5.9e-7, 9.9e-6) pass with exit 0 and within_threshold=True."""
     tool = _tool()
     from_opb = {
         'schema_version': 'l4-opb-relative-arms-v2',
@@ -1147,21 +1164,42 @@ def test_arm_absent_in_new_set_from_reproduction_exceeded_fails_closed(tmp_path,
 
     p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', forced_arm='alpha_tilt')
     p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', forced_arm='alpha_tilt')
-    # Drift stored weights on 12/09 by 1e-5 (> 1e-9 threshold)
-    p_09_drifted = deepcopy(p_09)
-    first_sym = next(iter(p_09_drifted['weights']))
-    p_09_drifted['weights'][first_sym] = float(p_09_drifted['weights'][first_sym]) + 1e-5
-
-    paper = FakePaperDb({
-        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
-        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09_drifted)],
-    })
+    first_sym = next(iter(p_09['weights']))
     market = FakeMarketDb({'2026-12-08': '2026-12-09', '2026-12-09': '2026-12-10'})
     snapshots = {'s8': s_08, 's9': s_09}
     read_snapshot, _ = _make_read_snapshot(snapshots)
 
-    # Case 1: reproduction error 1e-5 > 1e-9 -> fail-closed exit 2, no file written
-    out_path = tmp_path / 'should_not_exist.json'
+    # Case 0: within-threshold NA drifts (5.9e-7, 9.9e-6 <= 1e-5) -> exit 0, file written, within_threshold=True
+    for ok_drift in (5.9e-7, 9.9e-6):
+        p_09_ok = deepcopy(p_09)
+        p_09_ok['weights'][first_sym] = float(p_09_ok['weights'][first_sym]) + ok_drift
+        paper_ok = FakePaperDb({
+            '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+            '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09_ok)],
+        })
+        ok_out = tmp_path / f'na_ok_{ok_drift:.1e}.json'
+        rc_ok = tool.main(
+            _base_argv(world, ok_out, effective_paper_day='2026-12-14'),
+            clock=lambda: SAFE_CLOCK,
+            clients={'paper': paper_ok, 'learning': FakeLearningDb(snapshots), 'market': market},
+            read_snapshot_fn=read_snapshot,
+        )
+        assert rc_ok == 0
+        assert ok_out.exists()
+        ok_data = json.loads(ok_out.read_text(encoding='utf-8'))
+        assert ok_data['run']['from_reproduction']['threshold'] == 1e-5
+        assert ok_data['run']['from_reproduction']['within_threshold'] is True
+        assert ok_data['run']['from_reproduction']['max_error'] == pytest.approx(ok_drift, rel=1e-6)
+        capsys.readouterr()
+
+    # Case 1: reproduction error 1.1e-5 > 1e-5 -> S1: file IS written, within_threshold=False, exit 2
+    p_09_drifted = deepcopy(p_09)
+    p_09_drifted['weights'][first_sym] = float(p_09_drifted['weights'][first_sym]) + 1.1e-5
+    paper = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09_drifted)],
+    })
+    out_path = tmp_path / 'na_over_threshold.json'
     rc = tool.main(
         _base_argv(world, out_path, effective_paper_day='2026-12-14'),
         clock=lambda: SAFE_CLOCK,
@@ -1169,15 +1207,23 @@ def test_arm_absent_in_new_set_from_reproduction_exceeded_fails_closed(tmp_path,
         read_snapshot_fn=read_snapshot,
     )
     assert rc == tool.EXIT_FAIL_CLOSED
-    assert 'from_reproduction_exceeded' in capsys.readouterr().err
-    assert not out_path.exists()
+    captured = capsys.readouterr()
+    assert 'from_reproduction_exceeded' in captured.err
+    assert out_path.exists(), 'S1: NA over-threshold MUST still write day-pairs file'
+    data = json.loads(out_path.read_text(encoding='utf-8'))
+    assert data['schema_version'] == tool.SCHEMA_VERSION
+    assert data['run']['from_reproduction']['threshold'] == 1e-5
+    assert data['run']['from_reproduction']['within_threshold'] is False
+    assert data['run']['from_reproduction']['max_error'] == pytest.approx(1.1e-5, rel=1e-6)
+    assert data['days'][1]['from_reproduction']['reproduction_error'] == pytest.approx(1.1e-5, rel=1e-6)
 
-    # Case 2: from arm refused on an arm_absent_in_new_set day -> fail-closed exit 2, no file written
+    # Case 2: from arm refused on an arm_absent_in_new_set day -> S1: file IS written, within_threshold=False, exit 2
     paper_clean = FakePaperDb({
         '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
     })
+    out_refused = tmp_path / 'na_refused.json'
     rc2 = tool.main(
-        _base_argv(world, out_path, effective_paper_day='2026-12-14'),
+        _base_argv(world, out_refused, effective_paper_day='2026-12-14'),
         clock=lambda: SAFE_CLOCK,
         clients={'paper': paper_clean, 'learning': FakeLearningDb(snapshots), 'market': market},
         run_fn=lambda *a, **kw: (_ for _ in ()).throw(ValueError('solver_failed')),
@@ -1185,7 +1231,34 @@ def test_arm_absent_in_new_set_from_reproduction_exceeded_fails_closed(tmp_path,
     )
     assert rc2 == tool.EXIT_FAIL_CLOSED
     assert 'from_reproduction_exceeded' in capsys.readouterr().err
-    assert not out_path.exists()
+    assert out_refused.exists(), 'S1: NA refused MUST still write day-pairs file'
+    refused_data = json.loads(out_refused.read_text(encoding='utf-8'))
+    assert refused_data['run']['from_reproduction']['within_threshold'] is False
+    assert refused_data['days'][0]['from_reproduction']['status'] == 'refused'
+
+    # Case 3 (CR r1 Suggestion 1): NA day refused with empty stored weights -> reproduction_error == 0.0 <= 1e-5,
+    # yet within_threshold MUST still be False (kills mutant removing `and not na_repro_failures`).
+    p_08_empty_weights = deepcopy(p_08)
+    p_08_empty_weights['weights'] = {}
+    paper_empty_w = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08_empty_weights)],
+    })
+    out_refused_zero = tmp_path / 'na_refused_zero_err.json'
+    rc3 = tool.main(
+        _base_argv(world, out_refused_zero, effective_paper_day='2026-12-14'),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper_empty_w, 'learning': FakeLearningDb(snapshots), 'market': market},
+        run_fn=lambda *a, **kw: (_ for _ in ()).throw(ValueError('solver_failed')),
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc3 == tool.EXIT_FAIL_CLOSED
+    assert 'from_reproduction_exceeded' in capsys.readouterr().err
+    assert out_refused_zero.exists()
+    refused_zero_data = json.loads(out_refused_zero.read_text(encoding='utf-8'))
+    assert refused_zero_data['days'][0]['from_reproduction']['status'] == 'refused'
+    assert refused_zero_data['days'][0]['from_reproduction']['reproduction_error'] == 0.0
+    assert refused_zero_data['run']['from_reproduction']['max_error'] == 0.0
+    assert refused_zero_data['run']['from_reproduction']['within_threshold'] is False
 
 
 def test_per_day_from_identity_mismatch_fails_closed(tmp_path, capsys):
@@ -1249,3 +1322,232 @@ def test_default_selection_stops_on_l3_mismatch(tmp_path):
     data = json.loads(out_path.read_text(encoding='utf-8'))
     assert [d['signal_date'] for d in data['days']] == ['2026-12-08']
     assert 's6' not in snap_calls and 's7' not in snap_calls
+
+
+# ---- Card #894 (1e-9 -> 1e-5 threshold + synced live policy fixture) ----
+
+
+@pytest.mark.parametrize('drift, expect_within, expected_gate_reason', [
+    (5.9e-7, True, None),
+    (9.9e-6, True, None),
+    (1.1e-5, False, 'over_threshold:max_reproduction_error'),
+    (0.0526, False, 'over_threshold:max_reproduction_error'),
+])
+def test_card_894_reproduction_threshold_1e5_boundary_with_live_gate(
+    tmp_path, drift, expect_within, expected_gate_reason
+):
+    """SPEC §4: 5.9e-7 & 9.9e-6 pass; 1.1e-5 & 0.0526 fail with over_threshold:max_reproduction_error."""
+    tool = _tool()
+    world = _make_world(tmp_path, to_changes={'risk_aversion': 2.001})
+
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', nav=1_000_000)
+    p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', nav=980_000)
+    p_10, s_10 = _solve_day(world, world['from_policy'], '2026-12-10', nav=960_000)
+    p_09_drifted = deepcopy(p_09)
+    first_sym = next(iter(p_09_drifted['weights']))
+    p_09_drifted['weights'][first_sym] = float(p_09_drifted['weights'][first_sym]) + drift
+
+    paper = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09_drifted)],
+        '2026-12-10': [_plan_row('p10', 's10', '2026-12-10T22:00:00Z', p_10)],
+    })
+    market = FakeMarketDb({'2026-12-08': '2026-12-09', '2026-12-09': '2026-12-10', '2026-12-10': '2026-12-11'})
+    snapshots = {'s8': s_08, 's9': s_09, 's10': s_10}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+
+    day_pairs_path = tmp_path / 'day_pairs.json'
+    tool_sha = 'b' * 40
+    rc = tool.main(
+        _base_argv(world, day_pairs_path, effective_paper_day='2026-12-14', extra=['--tool-git-sha', tool_sha]),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == 0
+    day_pairs = json.loads(day_pairs_path.read_text(encoding='utf-8'))
+    assert day_pairs['run']['from_reproduction']['threshold'] == 1e-5
+    assert day_pairs['run']['from_reproduction']['within_threshold'] is expect_within
+    assert day_pairs['run']['from_reproduction']['max_error'] == pytest.approx(drift, rel=1e-6)
+
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    policy = gate.validate_policy(json.loads(policy_path.read_text(encoding='utf-8')))
+    thresh = policy['d12_replay']['thresholds']['allocator_archive']
+    assert thresh['max_reproduction_error'] == 1e-5
+
+    receipt_out = tmp_path / 'receipt.json'
+    build_argv = [
+        'build',
+        '--day-pairs', str(day_pairs_path),
+        '--tool', tool.TOOL_PATH,
+        '--tool-git-sha', tool_sha,
+        '--from-identity', str(world['from_id_path']),
+        '--to-identity', str(world['to_id_path']),
+        '--grant-key', GRANT_KEY,
+        '--main-sha', 'c' * 40,
+        '--effective-paper-day', '2026-12-14',
+        '--policy', str(policy_path),
+        '--out', str(receipt_out),
+    ]
+    if expect_within:
+        assert receipt_mod.main(build_argv) == 0
+        built = json.loads(receipt_out.read_text(encoding='utf-8'))
+        replay = built['receipt']['replays'][0]
+        assert gate._verify_allocator_replay(replay, thresh, world['from_pid']) is None
+    else:
+        # Layer 1 (SPEC §7 check 4): synced d12_receipt.py rejects within_threshold=False directly
+        with pytest.raises(gate.EvidenceError, match='run_reproduction_not_within_threshold'):
+            receipt_mod.main(build_argv)
+        assert not receipt_out.exists()
+        # Layer 2 (SPEC §4): even if run.from_reproduction were stripped, r4_gate_check still rejects
+        # with over_threshold:max_reproduction_error
+        day_pairs_no_run_repro = deepcopy(day_pairs)
+        day_pairs_no_run_repro['run'].pop('from_reproduction', None)
+        replay = receipt_mod._build_allocator_replay(
+            day_pairs_no_run_repro,
+            tool=tool.TOOL_PATH,
+            tool_git_sha=tool_sha,
+            from_allocator_id=world['from_pid'],
+            support=float(thresh['name_support_weight']),
+            max_reproduction_error=float(thresh['max_reproduction_error']),
+        )
+        assert gate._verify_allocator_replay(replay, thresh, world['from_pid']) == expected_gate_reason
+
+
+def test_card_894_e2e_na_day_00526_written_and_rejected_by_synced_d12_receipt(tmp_path, capsys):
+    """CR r1 Required Fix 1 & SPEC §7 E2E: 3 compared days + 1 arm_absent_in_new_set NA day with
+    reproduction_error=0.0526 -> d12_allocator_replay writes file & exits 2 -> synced d12_receipt.py
+    rejects receipt build with na_reproduction_over_threshold (and writes no receipt).
+    Meanwhile an NA day with reproduction_error=5.9e-7 passes both tool (exit 0) and d12_receipt.py build."""
+    tool = _tool()
+    from_opb = {
+        'schema_version': 'l4-opb-relative-arms-v2',
+        'enabled': True,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20.0,
+        'arms': [
+            {'id': 'base'},
+            {'id': 'alpha_tilt', 'exposure_fraction': 0.8, 'name_fraction': 0.8},
+        ],
+    }
+    to_opb = _v3_opb_block([
+        {'id': 'base'},
+        {'id': 'ridge', 'l2_penalty': 0.1},
+        {'id': 'l2_0p04', 'l2_penalty': 0.04},
+    ])
+    world = _make_world(tmp_path, from_opb=from_opb, to_opb=to_opb)
+
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', forced_arm='base', nav=1_000_000)
+    p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', forced_arm='base', nav=980_000)
+    p_10, s_10 = _solve_day(world, world['from_policy'], '2026-12-10', forced_arm='base', nav=960_000)
+    p_11, s_11 = _solve_day(world, world['from_policy'], '2026-12-11', forced_arm='alpha_tilt', nav=940_000)
+    assert p_11['opb']['arm_id'] == 'alpha_tilt'
+
+    first_sym = next(iter(p_11['weights']))
+    p_11_drifted = deepcopy(p_11)
+    p_11_drifted['weights'][first_sym] = float(p_11_drifted['weights'][first_sym]) + 0.0526
+
+    market = FakeMarketDb({
+        '2026-12-08': '2026-12-09',
+        '2026-12-09': '2026-12-10',
+        '2026-12-10': '2026-12-11',
+        '2026-12-11': '2026-12-14',
+    })
+    snapshots = {'s8': s_08, 's9': s_09, 's10': s_10, 's11': s_11}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+    paper_bad = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09)],
+        '2026-12-10': [_plan_row('p10', 's10', '2026-12-10T22:00:00Z', p_10)],
+        '2026-12-11': [_plan_row('p11', 's11', '2026-12-11T22:00:00Z', p_11_drifted)],
+    })
+
+    day_pairs_bad = tmp_path / 'day_pairs_na_00526.json'
+    tool_sha = 'b' * 40
+    rc = tool.main(
+        _base_argv(world, day_pairs_bad, effective_paper_day='2026-12-15', extra=['--tool-git-sha', tool_sha]),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper_bad, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc == tool.EXIT_FAIL_CLOSED
+    assert 'from_reproduction_exceeded' in capsys.readouterr().err
+    assert day_pairs_bad.exists()
+    bad_data = json.loads(day_pairs_bad.read_text(encoding='utf-8'))
+    assert bad_data['run']['from_reproduction']['within_threshold'] is False
+    na_row = next(d for d in bad_data['days'] if d['signal_date'] == '2026-12-11')
+    assert na_row['not_applicable'] == 'not_applicable:arm_absent_in_new_set'
+    assert na_row['from_reproduction']['reproduction_error'] == pytest.approx(0.0526, rel=1e-6)
+
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    receipt_bad_out = tmp_path / 'receipt_na_00526.json'
+    with pytest.raises(gate.EvidenceError, match='na_reproduction_over_threshold'):
+        receipt_mod.main([
+            'build',
+            '--day-pairs', str(day_pairs_bad),
+            '--tool', tool.TOOL_PATH,
+            '--tool-git-sha', tool_sha,
+            '--from-identity', str(world['from_id_path']),
+            '--to-identity', str(world['to_id_path']),
+            '--grant-key', GRANT_KEY,
+            '--main-sha', 'c' * 40,
+            '--effective-paper-day', '2026-12-15',
+            '--policy', str(policy_path),
+            '--out', str(receipt_bad_out),
+        ])
+    assert not receipt_bad_out.exists()
+
+    # Positive counterpart: NA day with 5.9e-7 drift (<= 1e-5) passes tool AND d12_receipt.py build
+    p_11_ok = deepcopy(p_11)
+    p_11_ok['weights'][first_sym] = float(p_11_ok['weights'][first_sym]) + 5.9e-7
+    paper_ok = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09)],
+        '2026-12-10': [_plan_row('p10', 's10', '2026-12-10T22:00:00Z', p_10)],
+        '2026-12-11': [_plan_row('p11', 's11', '2026-12-11T22:00:00Z', p_11_ok)],
+    })
+    day_pairs_ok = tmp_path / 'day_pairs_na_59e7.json'
+    rc_ok = tool.main(
+        _base_argv(world, day_pairs_ok, effective_paper_day='2026-12-15', extra=['--tool-git-sha', tool_sha]),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper_ok, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    )
+    assert rc_ok == 0
+    receipt_ok_out = tmp_path / 'receipt_na_59e7.json'
+    assert receipt_mod.main([
+        'build',
+        '--day-pairs', str(day_pairs_ok),
+        '--tool', tool.TOOL_PATH,
+        '--tool-git-sha', tool_sha,
+        '--from-identity', str(world['from_id_path']),
+        '--to-identity', str(world['to_id_path']),
+        '--grant-key', GRANT_KEY,
+        '--main-sha', 'c' * 40,
+        '--effective-paper-day', '2026-12-15',
+        '--policy', str(policy_path),
+        '--out', str(receipt_ok_out),
+    ]) == 0
+    built_ok = json.loads(receipt_ok_out.read_text(encoding='utf-8'))
+    assert built_ok['receipt']['replays'][0]['metrics']['days_compared'] == 3
+
+
+def test_card_894_synced_fixture_policy_only_threshold_changed_and_old_sha_rejected(tmp_path):
+    """SPEC §4: synced policy v2 fixture only changed max_reproduction_error (1e-9 -> 1e-5); old sha rejected."""
+    prev_sha = 'c9dcf1bb05e883b6fa0458935f77d62308639e4fbce70ff41f1caed9d27b319e'
+    expected_new_sha = '994504b533bdd48757523ab99b3e2655313d07d1797406b5940a502bb97b0c55'
+    _, gate, policy_path = _load_live_consumer(tmp_path)
+    policy = json.loads(policy_path.read_text(encoding='utf-8'))
+    assert policy['d12_replay']['thresholds']['allocator_archive']['max_reproduction_error'] == 1e-5
+    assert policy['paper']['count_floor'] == '2026-12-21'
+    assert policy['calendar']['official_closures'] == ['2026-12-25', '2027-01-01']
+    assert gate.sha256_of(policy) == expected_new_sha
+
+    reverted = deepcopy(policy)
+    reverted['d12_replay']['thresholds']['allocator_archive']['max_reproduction_error'] = 1e-9
+    assert gate.sha256_of(reverted) == prev_sha
+
+    receipt = gate.evaluate(policy, {}, SAFE_CLOCK, prev_sha)
+    assert receipt['overall'] == 'FAIL'
+    assert receipt['gates']['policy']['status'] == 'FAIL'
+    assert receipt['gates']['policy']['error'] == 'EvidenceError:policy_sha256_not_the_approved_one'

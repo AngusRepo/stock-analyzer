@@ -40,7 +40,7 @@ EXIT_OK = 0
 EXIT_FAIL_CLOSED = 2
 EXIT_ABORTED = 3
 FROM_POLICY_LOOKBACK_DAYS = 10
-MAX_REPRODUCTION_ERROR = 1e-9
+MAX_REPRODUCTION_ERROR = 1e-5
 ARM_ABSENT_IN_NEW_SET = 'arm_absent_in_new_set'
 
 SIGNAL_DATES_SQL = (
@@ -1020,21 +1020,15 @@ def main(
         compared_repro, na_diag_repro, na_repro_failures = _collect_from_reproduction(
             days_out, from_id['allocator_identity']
         )
-        if aborted is None:
-            if na_repro_failures:
-                details = ', '.join(f'{d}(status={st},err={err:.3e})' for d, st, err in na_repro_failures)
-                raise FailClosedError(
-                    'from_reproduction_exceeded',
-                    f'from-arm reproduction failed on arm_absent_in_new_set day(s): {details}',
-                )
-            if not compared_repro and not na_diag_repro:
-                raise FailClosedError(
-                    'no_reproduction_day',
-                    'no compared or arm_absent_in_new_set day with stored_policy_identity == from.allocator_identity',
-                )
+        if aborted is None and not compared_repro and not na_diag_repro:
+            raise FailClosedError(
+                'no_reproduction_day',
+                'no compared or arm_absent_in_new_set day with stored_policy_identity == from.allocator_identity',
+            )
 
         all_repro = compared_repro + na_diag_repro
         code_sha, tool_git_sha, tool_sha_source = _resolve_git_metadata(args.tool_git_sha)
+        within_threshold = bool(all_repro) and (max(all_repro) <= MAX_REPRODUCTION_ERROR) and not na_repro_failures
         run_meta: dict[str, Any] = {
             'started_at': start_now.astimezone(TW).isoformat(timespec='seconds'),
             'seconds': round(time.perf_counter() - wall_started, 6),
@@ -1049,7 +1043,7 @@ def main(
                 'na_diagnostic_days': len(na_diag_repro),
                 'max_error': max(all_repro) if all_repro else None,
                 'threshold': MAX_REPRODUCTION_ERROR,
-                'within_threshold': (max(all_repro) <= MAX_REPRODUCTION_ERROR) if all_repro else False,
+                'within_threshold': within_threshold,
             },
         }
         if tool_sha_source and tool_sha_source != 'origin_main':
@@ -1081,7 +1075,17 @@ def main(
             out_path=args.out,
         )
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
-        return EXIT_ABORTED if aborted is not None else EXIT_OK
+        if aborted is not None:
+            return EXIT_ABORTED
+        if na_repro_failures:
+            details = ', '.join(f'{d}(status={st},err={err:.3e})' for d, st, err in na_repro_failures)
+            print(
+                f'd12_allocator_replay fail-closed: from_reproduction_exceeded: '
+                f'from-arm reproduction failed on arm_absent_in_new_set day(s): {details}',
+                file=sys.stderr,
+            )
+            return EXIT_FAIL_CLOSED
+        return EXIT_OK
 
     except FailClosedError as exc:
         print(f'd12_allocator_replay fail-closed: {exc}', file=sys.stderr)

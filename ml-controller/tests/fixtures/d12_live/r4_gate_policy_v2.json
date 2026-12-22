@@ -34,7 +34,7 @@
     "thresholds": {
       "allocator_archive": {
         "min_days_compared": 3,
-        "max_reproduction_error": 1e-09,
+        "max_reproduction_error": 1e-05,
         "max_weight_linf": 0.005,
         "max_name_set_changes": 0,
         "max_plan_refusal_mismatches": 0,

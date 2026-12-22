@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -43,13 +44,54 @@ def _weights_map(raw: Any, label: str) -> dict[str, float]:
     return {str(k): gate._number(v, f"{label}.{k}") for k, v in obj.items()}
 
 
+def _check_na_from_reproduction(
+    row: dict[str, Any],
+    *,
+    status: str,
+    max_reproduction_error: float,
+) -> None:
+    """Enforce SPEC §7 NA-day from_reproduction checks (checks 1, 2, 3, 5)."""
+    from_repro = row.get("from_reproduction")
+    if from_repro is None:
+        if status == "not_applicable:arm_absent_in_new_set":
+            raise gate.EvidenceError("na_reproduction_missing")
+        return
+    from_repro = gate._dict(from_repro, "from_reproduction")
+    if from_repro.get("status") != "plan":
+        raise gate.EvidenceError("na_reproduction_refused")
+    err = from_repro.get("reproduction_error")
+    if (
+        isinstance(err, bool)
+        or not isinstance(err, (int, float))
+        or not math.isfinite(float(err))
+        or float(err) < 0.0
+        or float(err) > max_reproduction_error
+    ):
+        raise gate.EvidenceError("na_reproduction_over_threshold")
+
+
+def _check_run_from_reproduction(day_pairs: dict[str, Any]) -> None:
+    """Enforce SPEC §7 run.from_reproduction.within_threshold check (check 4)."""
+    run_blk = day_pairs.get("run")
+    if run_blk is None:
+        return
+    run_blk = gate._dict(run_blk, "run")
+    if "from_reproduction" not in run_blk or run_blk["from_reproduction"] is None:
+        return
+    run_repro = run_blk["from_reproduction"]
+    if not isinstance(run_repro, dict) or run_repro.get("within_threshold") is not True:
+        raise gate.EvidenceError("run_reproduction_not_within_threshold")
+
+
 def _build_allocator_replay(day_pairs: dict[str, Any], *, tool: str, tool_git_sha: str,
-                            from_allocator_id: str, support: float) -> dict[str, Any]:
+                            from_allocator_id: str, support: float,
+                            max_reproduction_error: float) -> dict[str, Any]:
     if day_pairs.get("schema_version") != "d12-allocator-day-pairs-v1":
         raise gate.EvidenceError("bad_day_pairs_schema")
     if not gate._is_git_sha(tool_git_sha):
         raise gate.EvidenceError("bad_tool_git_sha")
     gate._text(tool, "tool")
+    max_repro = gate._number(max_reproduction_error, "max_reproduction_error", minimum=0.0)
     raw_days = day_pairs.get("days")
     if not isinstance(raw_days, list) or not raw_days:
         raise gate.EvidenceError("empty_day_pairs")
@@ -62,6 +104,7 @@ def _build_allocator_replay(day_pairs: dict[str, Any], *, tool: str, tool_git_sh
         if na is not None:
             na_str = gate._text(na, "not_applicable")
             status = na_str if na_str.startswith("not_applicable:") else f"not_applicable:{na_str}"
+            _check_na_from_reproduction(row, status=status, max_reproduction_error=max_repro)
             out_days.append({"signal_date": sig_date, "status": status})
             continue
         stored_pid = row.get("stored_policy_identity")
@@ -98,6 +141,7 @@ def _build_allocator_replay(day_pairs: dict[str, Any], *, tool: str, tool_git_sh
             "names_removed": sorted(from_held - to_held),
         })
 
+    _check_run_from_reproduction(day_pairs)
     metrics = gate.d12_metrics(out_days, support, from_allocator_id=from_allocator_id)
     return {
         "kind": "allocator_archive",
@@ -245,13 +289,20 @@ def cmd_build(args: argparse.Namespace) -> int:
     policy = gate.validate_policy(_load_json(args.policy))
     body = _load_or_init_body(args, policy)
     day_pairs = _load_json(args.day_pairs)
-    support = float(policy["d12_replay"]["thresholds"]["allocator_archive"]["name_support_weight"])
+    alloc_thresh = policy["d12_replay"]["thresholds"]["allocator_archive"]
+    support = float(alloc_thresh["name_support_weight"])
+    max_repro_err = gate._number(
+        alloc_thresh["max_reproduction_error"],
+        "policy.d12_replay.thresholds.allocator_archive.max_reproduction_error",
+        minimum=0.0,
+    )
     replay = _build_allocator_replay(
         day_pairs,
         tool=args.tool,
         tool_git_sha=args.tool_git_sha,
         from_allocator_id=body["from_identity"]["allocator_identity"],
         support=support,
+        max_reproduction_error=max_repro_err,
     )
     body = _append_replay(body, replay)
     receipt_sha = gate.sha256_of(body)

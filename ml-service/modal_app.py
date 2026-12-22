@@ -131,11 +131,12 @@ def _retrain_followup_token() -> str:
         _controller_callback_token(),
     ])
 
-# Reuse the verified production dependency image (Polars 1.44.2). Code releases
-# must not resolve unrelated package upgrades. Rebuild this immutable base from
-# requirements.txt only as an explicit dependency release.
+# 在前一個 image 上疊 aiohttp、Mako；2026-12-22，board#774
+# (base im-TzzLE4tqxokGP5VGtiiDC8 + aiohttp==3.14.4, Mako==1.4.2 via --no-deps).
+# Code releases must not resolve unrelated package upgrades. Rebuild this immutable
+# base from requirements.txt only as an explicit dependency release.
 dependency_image = (
-    modal.Image.from_id("im-TzzLE4tqxokGP5VGtiiDC8")
+    modal.Image.from_id("im-Nc0Ddhj9NuFkAkm3yiDpMa")
     .env({
         "PYTHONHASHSEED": "42",
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",

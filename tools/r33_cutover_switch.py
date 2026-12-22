@@ -634,7 +634,7 @@ def main():
     parser.add_argument('--nonregression-sha256',
                         help='64 hex；換 cohort 時必填，值來自 Wei go cutover 那題 AQ')
     parser.add_argument('--config-changes', type=Path,
-                        help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/r33_cutover_config_changes_20261207.json)')
+                        help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/archive/r33_cutover_config_changes_20261207.json)')
     parser.add_argument('--no-config-changes', action='store_true',
                         help='prepare: decline a pending tools/r33_cutover_config_changes_*.json (otherwise refused)')
     parser.add_argument('--source-reference')

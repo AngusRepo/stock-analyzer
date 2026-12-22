@@ -100,9 +100,17 @@ DEFAULT_PARTS_IN_PROGRESS_GRACE_SECONDS = 300  # F5: 5m grace for header-before-
 DEFAULT_HORIZON_VALUES: tuple[int, ...] = (1, 3, 5, 10, 20)
 POISON_RECONCILE_PREFIX = "poison_reconcile:"
 REPLAY_RECONCILE_PREFIX = "replay_reconcile:"
+SOLO_LARGE_RECONCILE_PREFIX = "solo_large_reconcile:"
 RQ_RETRY_TRACKER_PREFIX = "rq_retry:"
 CATCHUP_ADVISORY_LOCK_KEY = 5810014
 RELOAD_LEASE_KV_KEY = "pg_mirror:reload_lease:v1:learning"
+ROUTING_KV_KEY = "db:routing:v1:learning"
+DUAL_WRITE_MODE = "dual_write_read_d1"
+D1_ONLY_MODE = "d1_only"
+DEFAULT_LARGE_TABLE_SOLO_MAX_ROWS_READ = 1_000_000  # SPEC §14-10
+DEFAULT_LARGE_WINDOW_ESTIMATES: dict[str, int] = {
+    "strategy_decision_log": 730_000,  # 12/20 prod 45d measurement (SPEC §14-10)
+}
 
 # F4-5: Job timeout ceilings from `deploy_ml_controller.sh` + 600s safety buffer.
 INFLIGHT_TIMEOUT_BUFFER_SECONDS = 600
@@ -150,6 +158,45 @@ def _poison_reconcile_flush_id(orig_flush_id: str) -> str:
 def _replay_reconcile_flush_id(orig_flush_id: str) -> str:
     digest = hashlib.sha256(orig_flush_id.encode("utf-8")).hexdigest()[:32]
     return f"{REPLAY_RECONCILE_PREFIX}{digest}"
+
+
+def _solo_large_reconcile_flush_id(orig_flush_id: str, table_name: str) -> str:
+    digest = hashlib.sha256(f"{orig_flush_id}:{table_name}".encode("utf-8")).hexdigest()[:32]
+    return f"{SOLO_LARGE_RECONCILE_PREFIX}{digest}"
+
+
+def _read_learning_routing_mode(
+    read_routing_kv: Callable[[str], Any] | None = None,
+) -> str:
+    """Read `db:routing:v1:learning` fail-closed (SPEC §14-7).
+
+    Returns `'dual_write_read_d1'`, `'d1_only'`, or raises on transport/JSON error.
+    Absent key (`None`) maps to `'d1_only'` (routing off).
+    """
+    if read_routing_kv is not None:
+        raw = read_routing_kv(ROUTING_KV_KEY)
+    else:
+        from services import kv_client  # type: ignore[import-not-found]
+        raw = kv_client.get(ROUTING_KV_KEY, timeout=5.0, strict=True)
+    if raw is None:
+        return D1_ONLY_MODE
+    if isinstance(raw, Mapping):
+        doc: Any = raw
+    elif isinstance(raw, str):
+        stripped = raw.lstrip("\ufeff").strip()
+        if not stripped:
+            return D1_ONLY_MODE
+        doc = json.loads(stripped)
+    else:
+        raise ValueError("routing_kv_invalid_type")
+    if not isinstance(doc, Mapping):
+        raise ValueError("routing_kv_not_object")
+    mode = str(doc.get("mode") or "").strip()
+    if mode == DUAL_WRITE_MODE:
+        return DUAL_WRITE_MODE
+    if mode == D1_ONLY_MODE or not mode:
+        return D1_ONLY_MODE
+    return mode
 
 
 def is_tw_trading_hours(
@@ -227,10 +274,18 @@ class TableCatchupMeta:
     pg_rowid_column: str | None = None        # PG column ('legacy_rowid' or integer PK alias)
     without_rowid: bool = False
     updated_at_column: str | None = None
+    updated_at_indexed: bool = True
+    updated_at_index_columns: tuple[str, ...] = ()
+    updated_at_index_descs: tuple[bool, ...] = ()
+    updated_at_index_unique: bool = False
     estimated_rows: int = 0
+    estimated_window_rows: int = 0
     keyrange_mode: str | None = None          # date_lookback | timestamp_lookback | date_lookback_dual_partial_index | horizon_date_lookback | cohort_keyrange
     keyrange_column: str | None = None
     keyrange_window_days: int | None = None
+    keyrange_index_columns: tuple[str, ...] = ()
+    keyrange_index_descs: tuple[bool, ...] = ()
+    keyrange_index_unique: bool = False
     partial_null_column: str | None = None
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
 
@@ -377,6 +432,71 @@ def load_table_catalog(
             kr_days = int(ov["window_days"]) if ov.get("window_days") is not None else None
             scale_tier = str(ov.get("scale_tier") or "")
             est_rows = 50_000 if scale_tier.startswith("large") or kr_mode == "cohort_keyrange" else 0
+            est_win_rows = int(ov.get("estimated_window_rows") or DEFAULT_LARGE_WINDOW_ESTIMATES.get(tname, 0))
+
+            # F1(a) & F1(b): Introspect actual SQLite indexes on this table so we NEVER emit
+            # unindexed updated_at SCANs or USE TEMP B-TREE keyset ORDER BYs!
+            notnull_map = {str(r[1]): bool(r[3]) for r in col_info}
+            table_indexes: list[dict[str, Any]] = []
+            for idx_row in schema_conn.execute(f'PRAGMA index_list("{tname}")').fetchall():
+                iname = str(idx_row[1])
+                is_unique = bool(idx_row[2])
+                is_partial = bool(idx_row[4])
+                idx_sql_row = schema_conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (iname,)
+                ).fetchone()
+                idx_sql_text = str(idx_sql_row[0] or "") if idx_sql_row else ""
+                xinfo = schema_conn.execute(f'PRAGMA index_xinfo("{iname}")').fetchall()
+                key_pairs = [(r[2], bool(r[3])) for r in xinfo if r[5] == 1]
+                if not key_pairs or any(c is None for c, _ in key_pairs):
+                    continue
+                idx_cols_list = [str(c) for c, _ in key_pairs]
+                idx_descs_list = [bool(d) for _, d in key_pairs]
+                table_indexes.append({
+                    "name": iname,
+                    "unique": is_unique,
+                    "partial": is_partial,
+                    "sql": idx_sql_text,
+                    "cols": idx_cols_list,
+                    "descs": idx_descs_list,
+                    "all_notnull": all(notnull_map.get(c, False) for c in idx_cols_list),
+                })
+
+            ua_matching = [
+                idx for idx in table_indexes
+                if upd_col and not idx["partial"] and idx["cols"] and idx["cols"][0] == upd_col
+            ]
+            ua_matching.sort(
+                key=lambda i: (any(i["descs"]), not i["unique"], not i["all_notnull"], len(i["cols"]))
+            )
+            upd_indexed = bool(ua_matching)
+            ua_idx_cols: tuple[str, ...] = tuple(ua_matching[0]["cols"]) if ua_matching else ()
+            ua_idx_descs: tuple[bool, ...] = tuple(ua_matching[0]["descs"]) if ua_matching else ()
+            ua_idx_unique = bool(ua_matching[0]["unique"]) if ua_matching else False
+
+            kr_idx_cols: tuple[str, ...] = ()
+            kr_idx_descs: tuple[bool, ...] = ()
+            kr_idx_unique = False
+            if kr_col and kr_mode != "cohort_keyrange":
+                prefix_cols = ["horizon_days"] if kr_mode == "horizon_date_lookback" else []
+                target_prefix = prefix_cols + [kr_col]
+                matching_idxs: list[dict[str, Any]] = []
+                for idx in table_indexes:
+                    if kr_mode == "date_lookback_dual_partial_index":
+                        if not idx["partial"] or "counterfactual_reward" not in idx["sql"]:
+                            continue
+                    elif idx["partial"]:
+                        continue
+                    if idx["cols"][: len(target_prefix)] == target_prefix:
+                        matching_idxs.append(idx)
+                matching_idxs.sort(
+                    key=lambda i: (any(i["descs"]), not i["unique"], not i["all_notnull"], len(i["cols"]))
+                )
+                if matching_idxs:
+                    best = matching_idxs[0]
+                    kr_idx_cols = tuple(best["cols"][len(prefix_cols):])
+                    kr_idx_descs = tuple(best["descs"][len(prefix_cols):])
+                    kr_idx_unique = bool(best["unique"])
 
             catalog[tname] = TableCatchupMeta(
                 table=tname,
@@ -388,10 +508,18 @@ def load_table_catalog(
                 pg_rowid_column=pg_rowid_col,
                 without_rowid=without_rowid,
                 updated_at_column=upd_col,
+                updated_at_indexed=upd_indexed,
+                updated_at_index_columns=ua_idx_cols,
+                updated_at_index_descs=ua_idx_descs,
+                updated_at_index_unique=ua_idx_unique,
                 estimated_rows=est_rows,
+                estimated_window_rows=est_win_rows,
                 keyrange_mode=kr_mode,
                 keyrange_column=kr_col,
                 keyrange_window_days=kr_days,
+                keyrange_index_columns=kr_idx_cols,
+                keyrange_index_descs=kr_idx_descs,
+                keyrange_index_unique=kr_idx_unique,
                 partial_null_column="counterfactual_reward" if kr_mode == "date_lookback_dual_partial_index" else None,
             )
     except CatalogUnavailableError:
@@ -838,6 +966,19 @@ def _reconcile_single_key(
     return "deleted"
 
 
+def _build_null_safe_eq_clause(cols: Sequence[str], vals: Sequence[Any]) -> tuple[str, list[Any]]:
+    parts: list[str] = []
+    params: list[Any] = []
+    for c, v in zip(cols, vals):
+        sc = _safe_ident(c)
+        if v is None:
+            parts.append(f'"{sc}" IS NULL')
+        else:
+            parts.append(f'"{sc}" = ?')
+            params.append(v)
+    return " AND ".join(parts), params
+
+
 def _paginate_indexed_range_d1(
     *,
     guarded_d1: GuardedD1Reader,
@@ -847,12 +988,15 @@ def _paginate_indexed_range_d1(
     prefix_where_sql: str = "",
     prefix_params: Sequence[Any] = (),
     page_size: int = DEFAULT_PAGE_SIZE,
+    index_columns: Sequence[str] | None = None,
+    index_descs: Sequence[bool] | None = None,
+    index_unique: bool = False,
 ) -> list[dict[str, Any]]:
-    """Paginate ALL rows matching `[prefix_where AND] range_col >= cutoff_val` via indexed SEARCH (F4-3).
+    """Paginate ALL rows matching `[prefix_where AND] range_col >= cutoff_val` via exact SQLite index order (F1(b), F4-3).
 
-    Uses two-phase keyset pagination (`(range_col, rowid)`) for rowid tables so duplicate
-    timestamps/dates exceeding `page_size` never drop or duplicate rows and never require OFFSET.
-    Falls back to deterministic `ORDER BY range_col, pk... LIMIT ? OFFSET ?` for WITHOUT ROWID tables.
+    Follows the actual index column order (`index_columns`, `index_descs`) so SQLite emits
+    0 `SCAN` and 0 `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` — never re-reading an entire
+    day per page! Supports unique and non-unique indexes, NULL values, and leading-DESC indexes.
     """
     safe_table = _safe_ident(meta.table)
     safe_col = _safe_ident(range_col)
@@ -860,87 +1004,226 @@ def _paginate_indexed_range_d1(
     prefix = f"{prefix_where_sql} AND " if prefix_where_sql else ""
     all_rows: list[dict[str, Any]] = []
 
-    if meta.without_rowid:
-        pk_order = ", ".join(f'"{_safe_ident(c)}" ASC' for c in meta.pk_columns)
-        order_sql = f'"{safe_col}" ASC, {pk_order}' if pk_order else f'"{safe_col}" ASC'
-        offset = 0
-        while True:
-            sql = (
-                f'SELECT {cols_sql} FROM "{safe_table}" '
-                f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ? OFFSET ?'
-            )
-            page = guarded_d1.query_guarded(
-                sql,
-                [*prefix_params, cutoff_val, page_size, offset],
-                table_name=safe_table,
-                estimated_rows_read=max(page_size, offset + page_size),
-                allow_small_table_scan=False,
-            )
-            if not page:
-                break
-            all_rows.extend(page)
-            if len(page) < page_size:
-                break
-            offset += len(page)
-        return all_rows
-
-    # Two-phase keyset on (range_col, _rowid_): 0 SCAN and 0 OFFSET waste across SQLite indexes.
-    first_sql = (
-        f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-        f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" ASC, _rowid_ ASC LIMIT ?'
+    raw_idx_cols = tuple(_safe_ident(c) for c in (index_columns or (safe_col,)))
+    if not raw_idx_cols or raw_idx_cols[0] != safe_col:
+        raw_idx_cols = (safe_col,)
+    raw_idx_descs = (
+        tuple(bool(d) for d in index_descs)
+        if (index_descs is not None and len(index_descs) == len(raw_idx_cols))
+        else (False,) * len(raw_idx_cols)
     )
-    page = guarded_d1.query_guarded(
-        first_sql,
-        [*prefix_params, cutoff_val, page_size],
-        table_name=safe_table,
-        estimated_rows_read=page_size,
-        allow_small_table_scan=False,
-    )
-    if not page:
-        return all_rows
 
-    while page:
-        for r in page:
-            all_rows.append({k: v for k, v in r.items() if k != "__sv_rowid__"})
-        if len(page) < page_size:
-            break
-        last_val = page[-1][safe_col]
-        last_rowid = int(page[-1]["__sv_rowid__"])
+    append_rowid = (not index_unique) and (not meta.without_rowid)
+    select_prefix = '_rowid_ AS "__sv_rowid__", ' if append_rowid else ""
+    order_parts = [f'"{c}" {"DESC" if d else "ASC"}' for c, d in zip(raw_idx_cols, raw_idx_descs)]
+    if append_rowid:
+        order_parts.append("_rowid_ ASC")
+    order_sql = ", ".join(order_parts)
 
-        # Phase A: drain all remaining rows sharing the exact same `last_val` with `_rowid_ > last_rowid`.
+    def _strip_rowid(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        if not append_rowid:
+            return [dict(r) for r in rows]
+        return [{k: v for k, v in r.items() if k != "__sv_rowid__"} for r in rows]
+
+    def _drain_same_tuple_rowid(last_vals: tuple[Any, ...], last_rowid: int) -> None:
+        if not append_rowid:
+            return
+        eq_sql, eq_params = _build_null_safe_eq_clause(raw_idx_cols, last_vals)
         tail_sql = (
             f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" = ? AND _rowid_ > ? ORDER BY _rowid_ ASC LIMIT ?'
+            f'WHERE {prefix}{eq_sql} AND _rowid_ > ? ORDER BY _rowid_ ASC LIMIT ?'
         )
+        cur_rid = last_rowid
         while True:
             tail_page = guarded_d1.query_guarded(
                 tail_sql,
-                [*prefix_params, last_val, last_rowid, page_size],
+                [*prefix_params, *eq_params, cur_rid, page_size],
                 table_name=safe_table,
                 estimated_rows_read=page_size,
                 allow_small_table_scan=False,
             )
             if not tail_page:
                 break
-            for r in tail_page:
-                all_rows.append({k: v for k, v in r.items() if k != "__sv_rowid__"})
-            last_rowid = int(tail_page[-1]["__sv_rowid__"])
+            all_rows.extend(_strip_rowid(tail_page))
+            cur_rid = int(tail_page[-1]["__sv_rowid__"])
             if len(tail_page) < page_size:
                 break
 
-        # Phase B: advance strictly past `last_val`.
-        next_sql = (
-            f'SELECT _rowid_ AS "__sv_rowid__", {cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" > ? ORDER BY "{safe_col}" ASC, _rowid_ ASC LIMIT ?'
+    # Case A: Leading column DESC, remaining columns ASC (e.g. s12_replay_trade_outcomes).
+    if raw_idx_descs[0] and not any(raw_idx_descs[1:]):
+        first_sql = (
+            f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ?'
         )
         page = guarded_d1.query_guarded(
-            next_sql,
-            [*prefix_params, last_val, page_size],
+            first_sql,
+            [*prefix_params, cutoff_val, page_size],
             table_name=safe_table,
             estimated_rows_read=page_size,
             allow_small_table_scan=False,
         )
+        rem_cols = raw_idx_cols[1:]
+        rem_order_parts = [f'"{c}" ASC' for c in rem_cols] + (["_rowid_ ASC"] if append_rowid else [])
+        rem_order_sql = ", ".join(rem_order_parts)
+        while page:
+            all_rows.extend(_strip_rowid(page))
+            if len(page) < page_size:
+                break
+            last_vals = tuple(page[-1][c] for c in raw_idx_cols)
+            if append_rowid:
+                _drain_same_tuple_rowid(last_vals, int(page[-1]["__sv_rowid__"]))
+            # Drain remaining rows on the exact same leading date/value in ASC order of rem_cols.
+            if rem_cols:
+                cur_rem = last_vals[1:]
+                while True:
+                    if all(v is not None for v in cur_rem):
+                        if len(rem_cols) == 1:
+                            sub_where = f'"{rem_cols[0]}" > ?'
+                            sub_params: list[Any] = [cur_rem[0]]
+                        else:
+                            rt = ", ".join(f'"{c}"' for c in rem_cols)
+                            qt = ", ".join("?" for _ in rem_cols)
+                            sub_where = f"({rt}) > ({qt})"
+                            sub_params = list(cur_rem)
+                        sub_sql = (
+                            f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                            f'WHERE {prefix}"{safe_col}" = ? AND {sub_where} ORDER BY {rem_order_sql} LIMIT ?'
+                        )
+                        sub_page = guarded_d1.query_guarded(
+                            sub_sql,
+                            [*prefix_params, last_vals[0], *sub_params, page_size],
+                            table_name=safe_table,
+                            estimated_rows_read=page_size,
+                            allow_small_table_scan=False,
+                        )
+                    else:
+                        sub_page = []
+                        for j in range(len(rem_cols) - 1, -1, -1):
+                            peq_sql, peq_params = _build_null_safe_eq_clause(rem_cols[:j], cur_rem[:j])
+                            peq_part = f"{peq_sql} AND " if peq_sql else ""
+                            cmp_sql = f'"{rem_cols[j]}" IS NOT NULL' if cur_rem[j] is None else f'"{rem_cols[j]}" > ?'
+                            cmp_params = [] if cur_rem[j] is None else [cur_rem[j]]
+                            sub_sql = (
+                                f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                                f'WHERE {prefix}"{safe_col}" = ? AND {peq_part}{cmp_sql} ORDER BY {rem_order_sql} LIMIT ?'
+                            )
+                            sub_page = guarded_d1.query_guarded(
+                                sub_sql,
+                                [*prefix_params, last_vals[0], *peq_params, *cmp_params, page_size],
+                                table_name=safe_table,
+                                estimated_rows_read=page_size,
+                                allow_small_table_scan=False,
+                            )
+                            if sub_page:
+                                break
+                    if not sub_page:
+                        break
+                    all_rows.extend(_strip_rowid(sub_page))
+                    if len(sub_page) < page_size:
+                        break
+                    cur_rem = tuple(sub_page[-1][c] for c in rem_cols)
+                    if append_rowid:
+                        _drain_same_tuple_rowid((last_vals[0], *cur_rem), int(sub_page[-1]["__sv_rowid__"]))
+            # Advance to strictly older leading date still within cutoff_val.
+            next_sql = (
+                f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                f'WHERE {prefix}"{safe_col}" >= ? AND "{safe_col}" < ? ORDER BY {order_sql} LIMIT ?'
+            )
+            page = guarded_d1.query_guarded(
+                next_sql,
+                [*prefix_params, cutoff_val, last_vals[0], page_size],
+                table_name=safe_table,
+                estimated_rows_read=page_size,
+                allow_small_table_scan=False,
+            )
+        return all_rows
 
+    # Case B: All-ASC exact index keyset (covers 16/17 real keyrange tables + indexed updated_at).
+    if not any(raw_idx_descs):
+        first_sql = (
+            f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ?'
+        )
+        page = guarded_d1.query_guarded(
+            first_sql,
+            [*prefix_params, cutoff_val, page_size],
+            table_name=safe_table,
+            estimated_rows_read=page_size,
+            allow_small_table_scan=False,
+        )
+        while page:
+            all_rows.extend(_strip_rowid(page))
+            if len(page) < page_size:
+                break
+            last_vals = tuple(page[-1][c] for c in raw_idx_cols)
+            if append_rowid:
+                _drain_same_tuple_rowid(last_vals, int(page[-1]["__sv_rowid__"]))
+
+            if all(v is not None for v in last_vals):
+                if len(raw_idx_cols) == 1:
+                    next_sql = (
+                        f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                        f'WHERE {prefix}"{safe_col}" > ? ORDER BY {order_sql} LIMIT ?'
+                    )
+                    next_params = [*prefix_params, last_vals[0], page_size]
+                else:
+                    kt = ", ".join(f'"{c}"' for c in raw_idx_cols)
+                    qt = ", ".join("?" for _ in raw_idx_cols)
+                    next_sql = (
+                        f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                        f'WHERE {prefix}({kt}) > ({qt}) ORDER BY {order_sql} LIMIT ?'
+                    )
+                    next_params = [*prefix_params, *last_vals, page_size]
+                page = guarded_d1.query_guarded(
+                    next_sql,
+                    next_params,
+                    table_name=safe_table,
+                    estimated_rows_read=page_size,
+                    allow_small_table_scan=False,
+                )
+            else:
+                # NULL-safe lexicographic advance for nullable non-PK secondary index columns
+                page = []
+                for j in range(len(raw_idx_cols) - 1, -1, -1):
+                    peq_sql, peq_params = _build_null_safe_eq_clause(raw_idx_cols[:j], last_vals[:j])
+                    peq_part = f"{peq_sql} AND " if peq_sql else ""
+                    cmp_sql = f'"{raw_idx_cols[j]}" IS NOT NULL' if last_vals[j] is None else f'"{raw_idx_cols[j]}" > ?'
+                    cmp_params = [] if last_vals[j] is None else [last_vals[j]]
+                    next_sql = (
+                        f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+                        f'WHERE {prefix}{peq_part}{cmp_sql} ORDER BY {order_sql} LIMIT ?'
+                    )
+                    page = guarded_d1.query_guarded(
+                        next_sql,
+                        [*prefix_params, *peq_params, *cmp_params, page_size],
+                        table_name=safe_table,
+                        estimated_rows_read=page_size,
+                        allow_small_table_scan=False,
+                    )
+                    if page:
+                        break
+        return all_rows
+
+    # Fallback for any exotic mixed-direction index on WITHOUT ROWID tables: deterministic OFFSET.
+    offset = 0
+    while True:
+        sql = (
+            f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
+            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ? OFFSET ?'
+        )
+        page = guarded_d1.query_guarded(
+            sql,
+            [*prefix_params, cutoff_val, page_size, offset],
+            table_name=safe_table,
+            estimated_rows_read=max(page_size, offset + page_size),
+            allow_small_table_scan=False,
+        )
+        if not page:
+            break
+        all_rows.extend(_strip_rowid(page))
+        if len(page) < page_size:
+            break
+        offset += len(page)
     return all_rows
 
 
@@ -1173,15 +1456,63 @@ def _reconcile_table_dirty(
         return "reconciled"
 
     if meta.catchup_class == "updated_at":
-        upd_col = _safe_ident(meta.updated_at_column or "updated_at")
-        cutoff = format_utc_ts(marked_at_utc - timedelta(minutes=DEFAULT_UPDATED_AT_LOOKBACK_MINUTES))
-        rows = _paginate_indexed_range_d1(
-            guarded_d1=guarded_d1,
-            meta=meta,
-            range_col=upd_col,
-            cutoff_val=cutoff,
-            page_size=page_size,
-        )
+        # CR r4 F1(a): Only use `WHERE updated_at >= ?` when an actual index leads on `updated_at_column`.
+        # The 45 unindexed small updated_at tables use indexed PK/`_rowid_` pagination (0 SCAN, §12-7);
+        # large unindexed tables (>=20k rows) escalate to `needs_weekend_reload`.
+        if meta.updated_at_indexed and meta.updated_at_column:
+            upd_col = _safe_ident(meta.updated_at_column)
+            cutoff = format_utc_ts(marked_at_utc - timedelta(minutes=DEFAULT_UPDATED_AT_LOOKBACK_MINUTES))
+            rows = _paginate_indexed_range_d1(
+                guarded_d1=guarded_d1,
+                meta=meta,
+                range_col=upd_col,
+                cutoff_val=cutoff,
+                page_size=page_size,
+                index_columns=meta.updated_at_index_columns or None,
+                index_descs=meta.updated_at_index_descs or None,
+                index_unique=meta.updated_at_index_unique,
+            )
+            if rows:
+                pg_upsert_rows(
+                    pg_conn,
+                    schema=learning_schema,
+                    table=safe_table,
+                    pk_columns=meta.pk_columns,
+                    columns=meta.all_columns,
+                    rows=rows,
+                )
+            return "reconciled"
+        if meta.estimated_rows >= small_table_threshold:
+            logger.warning(
+                "[pg_mirror.catchup] unindexed_updated_at_large_table_needs_weekend_reload table=%s estimated_rows=%d",
+                safe_table,
+                meta.estimated_rows,
+            )
+            return "needs_weekend_reload"
+        pg_pks_before = pg_fetch_all_pks(pg_conn, schema=learning_schema, table=safe_table, pk_columns=meta.pk_columns)
+        try:
+            rows, exceeded = _paginate_full_table_d1(
+                guarded_d1=guarded_d1,
+                meta=meta,
+                page_size=small_table_page_size,
+                max_rows=small_table_threshold,
+            )
+        except RowsReadCircuitBreakerError as exc:
+            if exc.breaker_scope == "single_stmt":
+                logger.warning(
+                    "[pg_mirror.catchup] unindexed_updated_at_single_stmt_breaker_weekend_reload table=%s",
+                    safe_table,
+                )
+                return "needs_weekend_reload"
+            raise
+        if exceeded:
+            logger.warning(
+                "[pg_mirror.catchup] unindexed_updated_at_exceeded_threshold_weekend_reload table=%s threshold=%d",
+                safe_table,
+                small_table_threshold,
+            )
+            return "needs_weekend_reload"
+        d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in rows}
         if rows:
             pg_upsert_rows(
                 pg_conn,
@@ -1191,6 +1522,16 @@ def _reconcile_table_dirty(
                 columns=meta.all_columns,
                 rows=rows,
             )
+        for stale_pk in pg_pks_before - d1_pks:
+            pk_map = dict(zip(meta.pk_columns, stale_pk))
+            if not _d1_pk_exists(guarded_d1, meta, pk_map):
+                pg_delete_by_pk(
+                    pg_conn,
+                    schema=learning_schema,
+                    table=safe_table,
+                    pk_columns=meta.pk_columns,
+                    pk_values=pk_map,
+                )
         return "reconciled"
 
     # catchup_class == "full"
@@ -1245,6 +1586,9 @@ def _reconcile_table_dirty(
                     prefix_where_sql=d1_prefix,
                     prefix_params=d1_prefix_params,
                     page_size=page_size,
+                    index_columns=meta.keyrange_index_columns or None,
+                    index_descs=meta.keyrange_index_descs or None,
+                    index_unique=meta.keyrange_index_unique,
                 )
                 d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in branch_rows}
                 if branch_rows:
@@ -1352,6 +1696,7 @@ def run_catchup(
     queue_max_attempts: int = DEFAULT_QUEUE_MAX_ATTEMPTS,
     queue_retry_backoff_seconds: Sequence[int] = DEFAULT_QUEUE_RETRY_BACKOFF_SECONDS,
     max_rows_read_per_run: int = DEFAULT_MAX_ROWS_READ_PER_RUN,
+    large_table_solo_max_rows_read: int = DEFAULT_LARGE_TABLE_SOLO_MAX_ROWS_READ,
     slow_query_threshold_sec: float = DEFAULT_SLOW_QUERY_THRESHOLD_SEC,
     slow_query_cooldown_sec: float = DEFAULT_SLOW_QUERY_COOLDOWN_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1367,6 +1712,7 @@ def run_catchup(
     advisory_lock_release: Callable[[int], None] | None = None,
     skip_advisory_lock: bool = False,
     read_holiday: Callable[[str], str | None] | None = None,
+    read_routing_kv: Callable[[str], Any] | None = None,
     is_reload_in_progress: Callable[[], bool] | None = None,
     read_reload_lease: Callable[[str], str | None] | None = None,
 ) -> CatchupRunResult:
@@ -1381,6 +1727,29 @@ def run_catchup(
     catalog = table_catalog or {}
     normalized_keys = normalize_hmac_keys(hmac_keys)
     poison_origin_map: dict[str, str] = {}
+
+    # SPEC §14-7: Read `db:routing:v1:learning` at the start of every pass (fail-closed!).
+    #   - `d1_only` (or absent): keep outbox intact, 0 D1 reads, 0 PG writes -> `skipped_routing_off`.
+    #   - KV read failure: do nothing, 0 D1 reads, 0 PG writes -> `failed` (`routing_kv_read_failed`) to alert.
+    #   - `dual_write_read_d1`: proceed normally.
+    try:
+        routing_mode = _read_learning_routing_mode(read_routing_kv)
+    except Exception as exc:
+        result.status = "failed"
+        result.error_class = "routing_kv_read_failed"
+        result.exit_code = 1
+        logger.error(
+            "[pg_mirror.catchup] routing_kv_read_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return result
+    if routing_mode != DUAL_WRITE_MODE:
+        result.status = "skipped_routing_off"
+        result.error_class = "none"
+        result.exit_code = 0
+        result.pending_remaining = outbox_store.count_pending()
+        logger.info("[pg_mirror.catchup] skipped_routing_off routing_mode=%s", routing_mode)
+        return result
 
     # SPEC §13-5: If gap reload lease is explicitly active (and caller is NOT gap reload's internal
     # tail pass with `skip_advisory_lock=True`), yield cleanly without raising.
@@ -1450,6 +1819,7 @@ def run_catchup(
             queue_max_attempts=max(1, int(queue_max_attempts)),
             queue_retry_backoff_seconds=queue_retry_backoff_seconds,
             max_rows_read_per_run=max_rows_read_per_run,
+            large_table_solo_max_rows_read=large_table_solo_max_rows_read,
             slow_query_threshold_sec=slow_query_threshold_sec,
             slow_query_cooldown_sec=slow_query_cooldown_sec,
             sleep_fn=sleep_fn,
@@ -1530,6 +1900,7 @@ def _run_catchup_locked(
     queue_max_attempts: int,
     queue_retry_backoff_seconds: Sequence[int],
     max_rows_read_per_run: int,
+    large_table_solo_max_rows_read: int,
     slow_query_threshold_sec: float,
     slow_query_cooldown_sec: float,
     sleep_fn: Callable[[float], None],
@@ -1751,6 +2122,7 @@ def _run_catchup_locked(
         slow_query_cooldown_sec=slow_query_cooldown_sec,
         sleep_fn=sleep_fn,
     )
+    extra_solo_rows_read = 0
 
     try:
         # ── Step 2a: Outbox `kind='key_dirty'` (G7 backoff + 5-attempt escalation) ─
@@ -2024,6 +2396,150 @@ def _run_catchup_locked(
                 )
                 continue
 
+            # SPEC §14-10: Large-window single-table solo pass (up to `large_table_solo_max_rows_read` = 1,000,000)
+            # during non-trading hours. If other tables already ran in this pass, defer so it gets a clean solo pass.
+            large_window_tables = [
+                t for t in known_tables
+                if catalog[t].estimated_window_rows > max_rows_read_per_run
+                and catalog[t].keyrange_mode != "cohort_keyrange"
+            ]
+            if len(known_tables) == 1 and len(large_window_tables) == 1 and not unknown_tables:
+                if guarded_d1.total_rows_read > 0 or extra_solo_rows_read > 0:
+                    logger.info(
+                        "[pg_mirror.catchup] large_table_deferred_for_solo_pass flush_id=%s table=%s",
+                        entry.flush_id,
+                        large_window_tables[0],
+                    )
+                    continue
+                solo_table = large_window_tables[0]
+                solo_meta = catalog[solo_table]
+                solo_cap = max(max_rows_read_per_run, int(large_table_solo_max_rows_read))
+                solo_guarded = GuardedD1Reader(
+                    reader=learning_reader,
+                    max_rows_read_per_run=solo_cap,
+                    slow_query_threshold_sec=slow_query_threshold_sec,
+                    slow_query_cooldown_sec=slow_query_cooldown_sec,
+                    sleep_fn=sleep_fn,
+                )
+                solo_reconciled = False
+                solo_needs_weekend = False
+                solo_transient_err: str | None = None
+                try:
+                    solo_outcome = _reconcile_table_dirty(
+                        guarded_d1=solo_guarded,
+                        pg_conn=pg_conn,
+                        learning_schema=learning_schema,
+                        meta=solo_meta,
+                        marked_at_utc=marked_dt,
+                        now_utc=now,
+                        small_table_page_size=small_table_page_size,
+                        small_table_threshold=small_table_threshold,
+                    )
+                    if solo_outcome == "reconciled":
+                        solo_reconciled = True
+                    else:
+                        solo_needs_weekend = True
+                except D1OverloadStopError:
+                    extra_solo_rows_read += solo_guarded.total_rows_read
+                    raise
+                except RowsReadCircuitBreakerError:
+                    _safe_rollback(pg_conn)
+                    solo_needs_weekend = True
+                except ExplainGateError:
+                    _safe_rollback(pg_conn)
+                    result.isolated_errors += 1
+                    solo_needs_weekend = True
+                    logger.error(
+                        "[pg_mirror.catchup] table_dirty_explain_isolated flush_id=%s table=%s",
+                        entry.flush_id,
+                        solo_table,
+                    )
+                except Exception as exc:
+                    _safe_rollback(pg_conn)
+                    solo_transient_err = _safe_sqlstate_class(exc)
+                    result.isolated_errors += 1
+                    logger.error(
+                        "[pg_mirror.catchup] table_dirty_pg_isolated flush_id=%s table=%s error_class=%s",
+                        entry.flush_id,
+                        solo_table,
+                        solo_transient_err,
+                    )
+                extra_solo_rows_read += solo_guarded.total_rows_read
+                if solo_reconciled:
+                    outbox_store.mark(
+                        entry.flush_id,
+                        state="reconciled",
+                        attempts=entry.attempts + 1,
+                        last_attempt_at=now_str,
+                        resolved_at=now_str,
+                        delete_parts=True,
+                    )
+                    result.table_dirty_processed += 1
+                    if entry.flush_id in poison_origin_map:
+                        outbox_store.mark(poison_origin_map[entry.flush_id], resolved_at=now_str, delete_parts=True)
+                    elif entry.flush_id.startswith(POISON_RECONCILE_PREFIX):
+                        maybe_orig = entry.flush_id[len(POISON_RECONCILE_PREFIX):]
+                        if outbox_store.get(maybe_orig) is not None:
+                            outbox_store.mark(maybe_orig, resolved_at=now_str, delete_parts=True)
+                    logger.info(
+                        "[pg_mirror.catchup] large_table_solo_reconciled flush_id=%s table=%s rows_read=%d cap=%d",
+                        entry.flush_id,
+                        solo_table,
+                        solo_guarded.total_rows_read,
+                        solo_cap,
+                    )
+                elif solo_needs_weekend:
+                    if solo_table not in result.weekend_reload_required_tables:
+                        result.weekend_reload_required_tables.append(solo_table)
+                    outbox_store.mark(
+                        entry.flush_id,
+                        state="dirty_recorded",
+                        error_class="needs_weekend_reload",
+                        attempts=entry.attempts + 1,
+                        last_attempt_at=now_str,
+                        resolved_at=now_str,
+                    )
+                else:
+                    next_attempts = entry.attempts + 1
+                    if next_attempts >= queue_max_attempts:
+                        if solo_table not in result.weekend_reload_required_tables:
+                            result.weekend_reload_required_tables.append(solo_table)
+                        outbox_store.mark(
+                            entry.flush_id,
+                            state="dirty_recorded",
+                            error_class="needs_weekend_reload",
+                            attempts=next_attempts,
+                            last_attempt_at=now_str,
+                            resolved_at=now_str,
+                        )
+                    else:
+                        outbox_store.mark(
+                            entry.flush_id,
+                            error_class=solo_transient_err or "pg_transient_error",
+                            attempts=next_attempts,
+                            last_attempt_at=now_str,
+                        )
+                # Dedicated solo pass ends after processing the large table.
+                break
+
+            # If a multi-table marker includes large-window table(s), split them into dedicated solo entries
+            # preserving `entry.created_at` so they run solo under the 1,000,000 cap on the next pass (§14-10).
+            if large_window_tables and len(known_tables) > 1:
+                for lt in large_window_tables:
+                    solo_fid = _solo_large_reconcile_flush_id(entry.flush_id, lt)
+                    if outbox_store.get(solo_fid) is None:
+                        enqueue_outbox_entry(
+                            outbox_store,
+                            flush_id=solo_fid,
+                            source=entry.source,
+                            kind="table_dirty",
+                            tables=[lt],
+                            entry_count=1,
+                            error_class=entry.error_class,
+                            created_at=entry.created_at,
+                        )
+                known_tables = [t for t in known_tables if t not in large_window_tables]
+
             all_known_reconciled = True
             reconciled_tables_in_entry = 0
             needs_weekend_tables: list[str] = []
@@ -2164,7 +2680,7 @@ def _run_catchup_locked(
         result.status = "stopped"
         result.error_class = exc.error_class
         result.exit_code = exc.exit_code
-        result.rows_read = guarded_d1.total_rows_read
+        result.rows_read = guarded_d1.total_rows_read + extra_solo_rows_read
         result.pending_remaining = outbox_store.count_pending()
         logger.error(
             "[pg_mirror.catchup] hard_gate_stop error_class=%s exit_code=%d rows_read=%d",
@@ -2174,7 +2690,7 @@ def _run_catchup_locked(
         )
         return result
 
-    result.rows_read = guarded_d1.total_rows_read
+    result.rows_read = guarded_d1.total_rows_read + extra_solo_rows_read
     result.pending_remaining = outbox_store.count_pending()
 
     # G8 (§12-5): NEVER swallow `needs_weekend_reload` or `isolated_errors` as `status='ok'`.
@@ -2255,6 +2771,7 @@ def run(
     require_overrides = bool(deps.pop("require_overrides", True))
     mirror_schema = str(deps.pop("mirror_schema", DEFAULT_MIRROR_SCHEMA))
     skip_advisory_lock = bool(deps.pop("skip_advisory_lock", body.get("skip_advisory_lock", False)))
+    read_routing_kv: Callable[[str], Any] | None = deps.pop("read_routing_kv", None)
 
     # Production fail-closed HMAC key loading (F3, F6).
     resolved_keys = normalize_hmac_keys(hmac_keys)
@@ -2277,6 +2794,24 @@ def run(
                 error_class=exc.error_class,
                 exit_code=1,
             ).to_summary_dict()
+
+    # SPEC §14-7: Read `db:routing:v1:learning` ONCE before connecting to PG or touching D1!
+    try:
+        routing_mode = _read_learning_routing_mode(read_routing_kv)
+    except Exception as exc:
+        logger.error("[pg_mirror.catchup] routing_kv_read_failed error_type=%s", type(exc).__name__)
+        return CatchupRunResult(
+            status="failed",
+            error_class="routing_kv_read_failed",
+            exit_code=1,
+        ).to_summary_dict()
+    if routing_mode != DUAL_WRITE_MODE:
+        logger.info("[pg_mirror.catchup] skipped_routing_off routing_mode=%s", routing_mode)
+        return CatchupRunResult(
+            status="skipped_routing_off",
+            error_class="none",
+            exit_code=0,
+        ).to_summary_dict()
 
     if outbox_store is None:
         outbox_store = OpsD1OutboxStore()
@@ -2329,6 +2864,7 @@ def run(
             mirror_schema=mirror_schema,
             max_batch=max_batch,
             skip_advisory_lock=skip_advisory_lock,
+            read_routing_kv=lambda _k: {"mode": routing_mode},
             **deps,
         )
         return res.to_summary_dict()

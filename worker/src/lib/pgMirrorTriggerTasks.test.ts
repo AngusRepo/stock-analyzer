@@ -60,6 +60,12 @@ const EXPECTED_PAYLOAD_MAC =
 class FakeKvNamespace {
   readonly store = new Map<string, string>()
 
+  constructor(seedRouting = true) {
+    if (seedRouting) {
+      this.store.set('db:routing:v1:learning', JSON.stringify({ mode: 'dual_write_read_d1' }))
+    }
+  }
+
   async get(key: string): Promise<string | null> {
     return this.store.get(key) ?? null
   }
@@ -576,16 +582,16 @@ test('G2 (§11-2/§12-2/§12-3): segmented parity continuation, KV cursor resume
   assert.equal(errState.error_class, 'timeout')
   assert.equal(errState.cursor, 'tbl_20')
 
-  // 3) Cumulative rows_read across 2 segments > 200,000 -> budget_exhausted + throw with mode=daily
+  // 3) Cumulative rows_read across 2 segments > 1,000,000 -> budget_exhausted + throw with mode=daily (§14-8)
   const kvBudget = new FakeKvNamespace()
   const envBudget = { ...envBase, KV: kvBudget as unknown as KVNamespace }
   let bCall = 0
   const budgetFetch: typeof fetch = async () => {
     bCall += 1
     if (bCall === 1) {
-      return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_70', rows_read: 120_000, tables_checked: 70, diff_count: 0 }), { status: 200 })
+      return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_70', rows_read: 600_000, tables_checked: 70, diff_count: 0 }), { status: 200 })
     }
-    return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_120', rows_read: 90_000, tables_checked: 50, diff_count: 0 }), { status: 200 })
+    return new Response(JSON.stringify({ status: 'partial', next_cursor: 'tbl_120', rows_read: 450_000, tables_checked: 50, diff_count: 0 }), { status: 200 })
   }
   await runPgMirrorParityTask(envBudget, {
     mode: 'daily',
@@ -602,11 +608,11 @@ test('G2 (§11-2/§12-2/§12-3): segmented parity continuation, KV cursor resume
       fetchImpl: budgetFetch,
       maxRowsReadTotal: PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL,
     }),
-    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=210000/,
+    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=1050000/,
   )
   const bState = JSON.parse((await kvBudget.get(pgMirrorParityStateKvKey('daily', '2026-12-21')))!) as PgMirrorParityKvState
   assert.equal(bState.status, 'budget_exhausted')
-  assert.equal(bState.rows_read_total, 210_000)
+  assert.equal(bState.rows_read_total, 1_050_000)
 
   // 4) §11-3 / §12-3: alert_dedup_scope separates daily vs weekly alert dedup keys without parsing message text
   const kvDedup = new FakeKvNamespace()
@@ -795,6 +801,21 @@ test('H1 (§13-1): parity continuation does NOT rethrow terminal states, is idem
   //    Queue continuation does NOT rethrow, duplicate continuation no-ops,
   //    and subsequent Scheduler trigger (`resumeStopped: true`) resumes from preserved cursor!
   const kvStopped = new FakeKvNamespace()
+  await kvStopped.put(pgMirrorParityStateKvKey('weekly', '2026-12-26'), JSON.stringify({
+    schema_version: 'pg_mirror_parity_state_v1',
+    mode: 'weekly',
+    run_date: '2026-12-26',
+    run_id: 'parity-weekly-2026-12-26',
+    status: 'running',
+    cursor: 'tbl_50',
+    segments_completed: 1,
+    completed_cursors: ['__start__'],
+    rows_read_total: 100_000,
+    tables_checked_total: 50,
+    diff_count_total: 0,
+    error_class: null,
+    updated_at: '2026-12-26 02:55:00',
+  }))
   const envStopped = { ...env, KV: kvStopped as unknown as KVNamespace }
   let stopCalls = 0
   const seenCursors: Array<string | null> = []
@@ -858,6 +879,21 @@ test('H1 (§13-1): parity continuation does NOT rethrow terminal states, is idem
   // 4) Transient HTTP 503 and TimeoutError MUST still rethrow in processUpdateBatch so UPDATE_QUEUE retries!
   for (const modeCase of ['http503', 'timeout'] as const) {
     const kvTransient = new FakeKvNamespace()
+    await kvTransient.put(pgMirrorParityStateKvKey('daily', '2026-12-22'), JSON.stringify({
+      schema_version: 'pg_mirror_parity_state_v1',
+      mode: 'daily',
+      run_date: '2026-12-22',
+      run_id: `parity-transient-${modeCase}`,
+      status: 'running',
+      cursor: 'tbl_30',
+      segments_completed: 1,
+      completed_cursors: ['__start__'],
+      rows_read_total: 50_000,
+      tables_checked_total: 30,
+      diff_count_total: 0,
+      error_class: null,
+      updated_at: '2026-12-22 02:00:00',
+    }))
     const envTransient = { ...env, KV: kvTransient as unknown as KVNamespace }
     globalThis.fetch = (async () => {
       if (modeCase === 'http503') {
@@ -892,47 +928,326 @@ test('H1 (§13-1): parity continuation does NOT rethrow terminal states, is idem
   }
 })
 
-test('H2 (§13-2): daily parity sends max_rows_read_total=200000 while weekly sends 10000000 (env-overridable, capped at 10M)', async () => {
+test('H2 (§14-8 & §14-9): daily parity sends max_rows_read_total=1000000 while weekly sends 10000000', async () => {
   const seenPayloads: Array<Record<string, unknown>> = []
   const captureFetch: typeof fetch = async (_input, init) => {
     seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
     return new Response(JSON.stringify({
       status: 'complete',
       next_cursor: null,
-      rows_read: 405_524, // predictions full COUNT(*) size — MUST NOT trip weekly budget!
+      rows_read: 526_689, // 12/20 prod daily parity rows_read (§14-8) -> MUST succeed under 1M daily cap!
       tables_checked: 145,
       diff_count: 0,
     }), { status: 200 })
   }
 
-  // 1) Daily default -> 200,000
+  // 1) Daily default -> 1,000,000 (§14-8)
   const envDaily = {
     KV: new FakeKvNamespace() as unknown as KVNamespace,
     ML_CONTROLLER_URL: 'https://controller.example.test',
     PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
   } as any
-  await assert.rejects(
-    () => runPgMirrorParityTask(envDaily, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: captureFetch }),
-    /status=budget_exhausted/,
-  )
+  const dailySummary = await runPgMirrorParityTask(envDaily, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: captureFetch })
+  assert.match(dailySummary, /status=complete mode=daily.*rows_read=526689/)
   assert.equal(seenPayloads[0].mode, 'daily')
   assert.equal(seenPayloads[0].max_rows_read_total, PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL)
-  assert.equal(seenPayloads[0].max_rows_read_total, 200_000)
+  assert.equal(seenPayloads[0].max_rows_read_total, 1_000_000)
 
-  // 2) Weekly default -> 10,000,000 (405,524-row predictions table completes cleanly!)
+  // 2) Weekly default -> 10,000,000 (§14-9)
   const envWeekly = {
     KV: new FakeKvNamespace() as unknown as KVNamespace,
     ML_CONTROLLER_URL: 'https://controller.example.test',
     PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
   } as any
   const weeklySummary = await runPgMirrorParityTask(envWeekly, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: CROSS_LANG_TS, fetchImpl: captureFetch })
-  assert.match(weeklySummary, /status=complete mode=weekly.*rows_read=405524/)
+  assert.match(weeklySummary, /status=complete mode=weekly.*rows_read=526689/)
   assert.equal(seenPayloads[1].mode, 'weekly')
   assert.equal(seenPayloads[1].max_rows_read_total, PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL)
   assert.equal(seenPayloads[1].max_rows_read_total, 10_000_000)
 
-  // 3) Weekly env override (M1-c total_rows * 1.5) respected and capped at 10,000,000
+  // 3) Weekly env override respected & capped at 10,000,000; daily ignores weekly env override
   assert.equal(resolvePgMirrorParityMaxRowsReadTotal('weekly', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '3500000' }), 3_500_000)
   assert.equal(resolvePgMirrorParityMaxRowsReadTotal('weekly', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '99999999' }), 10_000_000)
-  assert.equal(resolvePgMirrorParityMaxRowsReadTotal('daily', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '3500000' }), 200_000)
+  assert.equal(resolvePgMirrorParityMaxRowsReadTotal('daily', { PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ: '3500000' }), 1_000_000)
+})
+
+test('CR r4 F3, F4, F5 & Sugg 4: HTTP 200 status=error continues/terminates without 8x retries, dispatch failure recovers without broken chain, KV read failure fails closed, terminal+new cursor no-ops', async () => {
+  // ── F3: HTTP 200 + status=error + next_cursor continues to remaining tables & finishes as terminal error (no rethrow) ──
+  const kvF3 = new FakeKvNamespace()
+  const enqueuedF3: Array<{ msg: any; opts?: any }> = []
+  const envF3 = {
+    KV: kvF3 as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+    UPDATE_QUEUE: { send: async (msg: any, opts?: any) => { enqueuedF3.push({ msg, opts }) } },
+  } as any
+  let f3Calls = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    f3Calls += 1
+    if (f3Calls === 1) {
+      return new Response(JSON.stringify({
+        status: 'error',
+        error_class: 'd1_sql_error',
+        next_cursor: 'tbl_80',
+        rows_read: 50_000,
+        tables_checked: 80,
+        diff_count: 1,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'complete',
+      next_cursor: null,
+      rows_read: 40_000,
+      tables_checked: 65,
+      diff_count: 0,
+    }), { status: 200 })
+  }) as typeof fetch
+  try {
+    const s1 = await runPgMirrorParityTask(envF3, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS })
+    assert.match(s1, /status=partial.*had_error=1.*error_class=d1_sql_error.*continuation=enqueued/)
+    assert.equal(enqueuedF3.length, 1)
+
+    // Seg 2 runs remaining 65 tables -> finalizes as terminal 'error' (NOT 'complete'!) -> processUpdateBatch DOES NOT rethrow!
+    await processUpdateBatch(enqueuedF3[0].msg, envF3, {} as any)
+    assert.equal(f3Calls, 2)
+    const f3State = JSON.parse((await kvF3.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+    assert.equal(f3State.status, 'error')
+    assert.equal(f3State.cursor, null)
+    assert.equal(f3State.tables_checked_total, 145)
+    assert.equal(f3State.diff_count_total, 1)
+    assert.equal(f3State.error_class, 'd1_sql_error')
+
+    // Duplicate delivery of Seg 2 -> NO-OP, 0 extra calls, counts unchanged!
+    await processUpdateBatch(enqueuedF3[0].msg, envF3, {} as any)
+    assert.equal(f3Calls, 2)
+
+    // CR Suggestion 4: Terminal state + BRAND-NEW cursor still hits isTerminalAlwaysNoop (0 extra calls)!
+    const newCurNoop = await runPgMirrorParityTask(envF3, {
+      mode: 'daily',
+      runDate: '2026-12-22',
+      cursor: 'tbl_brand_new_cursor',
+      nowSeconds: CROSS_LANG_TS + 30,
+    })
+    assert.match(newCurNoop, /status=error.*noop=1/)
+    assert.equal(f3Calls, 2)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // F3b: HTTP 200 + status=error + next_cursor=null -> terminal PgMirrorParityTerminalError (no Queue retry!)
+  const kvF3b = new FakeKvNamespace()
+  const envF3b = {
+    KV: kvF3b as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+  } as any
+  await kvF3b.put(pgMirrorParityStateKvKey('daily', '2026-12-23'), JSON.stringify({
+    schema_version: 'pg_mirror_parity_state_v1',
+    mode: 'daily',
+    run_date: '2026-12-23',
+    run_id: 'r-f3b',
+    status: 'running',
+    cursor: 'tbl_90',
+    segments_completed: 1,
+    completed_cursors: ['__start__'],
+    rows_read_total: 100_000,
+    tables_checked_total: 90,
+    diff_count_total: 2,
+    error_class: null,
+    updated_at: '2026-12-23 02:00:00',
+  }))
+  let f3bCalls = 0
+  globalThis.fetch = (async () => {
+    f3bCalls += 1
+    return new Response(JSON.stringify({
+      status: 'error',
+      error_class: 'd1_sql_error',
+      next_cursor: null,
+      rows_read: 20_000,
+      tables_checked: 55,
+      diff_count: 1,
+    }), { status: 200 })
+  }) as typeof fetch
+  try {
+    const f3bMsg = {
+      type: 'pg_mirror_parity_continuation',
+      cursor: 2,
+      cursorKey: 'tbl_90',
+      triggerTime: '2026-12-23',
+      runId: 'r-f3b',
+      parityMode: 'daily',
+    } as any
+    await processUpdateBatch(f3bMsg, envF3b, {} as any)
+    assert.equal(f3bCalls, 1)
+    const f3bState = JSON.parse((await kvF3b.get(pgMirrorParityStateKvKey('daily', '2026-12-23')))!) as PgMirrorParityKvState
+    assert.equal(f3bState.status, 'error')
+    assert.equal(f3bState.diff_count_total, 3)
+    assert.equal(f3bState.tables_checked_total, 145)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // ── F4: Continuation dispatch failure once MUST NOT break the chain or re-run segment 1! ──
+  const kvF4 = new FakeKvNamespace()
+  const enqueuedF4: Array<{ msg: any; opts?: any }> = []
+  let queueAttempts = 0
+  const envF4 = {
+    KV: kvF4 as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+    UPDATE_QUEUE: {
+      send: async (msg: any, opts?: any) => {
+        queueAttempts += 1
+        if (queueAttempts === 1) throw new Error('queue_transient_503')
+        enqueuedF4.push({ msg, opts })
+      },
+    },
+  } as any
+  let f4ControllerCalls = 0
+  const f4Fetch: typeof fetch = async () => {
+    f4ControllerCalls += 1
+    return new Response(JSON.stringify({
+      status: 'partial',
+      next_cursor: 'tbl_40',
+      rows_read: 30_000,
+      tables_checked: 40,
+      diff_count: 0,
+    }), { status: 200 })
+  }
+  await assert.rejects(
+    () => runPgMirrorParityTask(envF4, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: f4Fetch }),
+    /error_class=continuation_dispatch_failed/,
+  )
+  assert.equal(f4ControllerCalls, 1)
+  assert.equal(enqueuedF4.length, 0)
+  // Retry: MUST ONLY re-dispatch `tbl_40` with 0 extra controller calls and restore status='running'!
+  const retrySummary = await runPgMirrorParityTask(envF4, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS + 10, fetchImpl: f4Fetch })
+  assert.match(retrySummary, /next_cursor=tbl_40.*continuation=enqueued_retry/)
+  assert.equal(f4ControllerCalls, 1)
+  assert.equal(enqueuedF4.length, 1)
+  assert.equal(enqueuedF4[0].msg.cursorKey, 'tbl_40')
+  assert.equal(enqueuedF4[0].msg.cursor, 2)
+  const f4State = JSON.parse((await kvF4.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+  assert.equal(f4State.status, 'running')
+
+  // ── F5: KV state read failure MUST fail-closed (NEVER zero out prior diff=3 and report complete/ok!) ──
+  const kvF5Base = new FakeKvNamespace()
+  await kvF5Base.put(pgMirrorParityStateKvKey('daily', '2026-12-22'), JSON.stringify({
+    schema_version: 'pg_mirror_parity_state_v1',
+    mode: 'daily',
+    run_date: '2026-12-22',
+    run_id: 'r-f5',
+    status: 'running',
+    cursor: 'tbl_80',
+    segments_completed: 1,
+    completed_cursors: ['__start__'],
+    rows_read_total: 80_000,
+    tables_checked_total: 80,
+    diff_count_total: 3,
+    error_class: null,
+    updated_at: '2026-12-22 02:00:00',
+  }))
+  const failingStateKv = {
+    get: async (key: string) => {
+      if (key.startsWith('pg_mirror:parity:state:')) throw new Error('kv_transient_io_error')
+      return kvF5Base.get(key)
+    },
+    put: kvF5Base.put.bind(kvF5Base),
+    delete: kvF5Base.delete.bind(kvF5Base),
+    list: kvF5Base.list.bind(kvF5Base),
+  } as unknown as KVNamespace
+  let f5ControllerCalls = 0
+  await assert.rejects(
+    () => runPgMirrorParityTask(
+      { KV: failingStateKv, ML_CONTROLLER_URL: 'https://controller.example.test', PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY } as any,
+      {
+        mode: 'daily',
+        runDate: '2026-12-22',
+        cursor: 'tbl_80',
+        segmentIndex: 2,
+        fromContinuation: true,
+        nowSeconds: CROSS_LANG_TS,
+        fetchImpl: async () => {
+          f5ControllerCalls += 1
+          return new Response(JSON.stringify({ status: 'complete', rows_read: 10_000, tables_checked: 65, diff_count: 0 }), { status: 200 })
+        },
+      },
+    ),
+    /mode=daily.*error_class=kv_state_read_failed/,
+  )
+  assert.equal(f5ControllerCalls, 0)
+
+  // F5b: Continuation with missing KV state -> throws continuation_state_missing (never resets to 0!)
+  const kvF5Missing = new FakeKvNamespace()
+  await assert.rejects(
+    () => runPgMirrorParityTask(
+      { KV: kvF5Missing as unknown as KVNamespace, ML_CONTROLLER_URL: 'https://controller.example.test', PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY } as any,
+      { mode: 'daily', runDate: '2026-12-22', cursor: 'tbl_80', segmentIndex: 2, fromContinuation: true, nowSeconds: CROSS_LANG_TS },
+    ),
+    /mode=daily.*error_class=continuation_state_missing/,
+  )
+
+  // F5c: Continuation with segmentIndex=3 while segments_completed=1 -> throws continuation_state_behind!
+  await assert.rejects(
+    () => runPgMirrorParityTask(
+      { KV: kvF5Base as unknown as KVNamespace, ML_CONTROLLER_URL: 'https://controller.example.test', PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY } as any,
+      { mode: 'daily', runDate: '2026-12-22', cursor: 'tbl_120', segmentIndex: 3, fromContinuation: true, nowSeconds: CROSS_LANG_TS },
+    ),
+    /mode=daily.*error_class=continuation_state_behind/,
+  )
+})
+
+test('SPEC §14-7: d1_only stops catch-up & parity (skipped_routing_off, acceptance=false) and KV read failure fails closed', async (t) => {
+  const sqliteDb = createOpsOutboxSqliteDb()
+  t.after(() => sqliteDb.close())
+  const opsD1 = createSqliteD1Wrapper(sqliteDb)
+
+  // 1) d1_only -> 0 controller calls, 0 KV lost drains, catch-up returns skipped_routing_off, parity returns skipped_routing_off + acceptance=false
+  const kvOff = new FakeKvNamespace(false)
+  await kvOff.put('db:routing:v1:learning', JSON.stringify({ mode: 'd1_only' }))
+  await kvOff.put('pg_mirror:lost:20261222:predictions', '2026-12-22 00:00:00')
+  let callsOff = 0
+  const countFetch: typeof fetch = async () => {
+    callsOff += 1
+    return new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+  }
+  const envOff = {
+    KV: kvOff as unknown as KVNamespace,
+    OPS_DB: opsD1,
+    MULTI_D1_ACTIVE_DOMAINS: 'ops',
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+  } as any
+
+  const cuOff = await runPgMirrorCatchupTask(envOff, { nowSeconds: CROSS_LANG_TS, fetchImpl: countFetch })
+  assert.match(cuOff, /pg-mirror-catchup status=skipped_routing_off/)
+  assert.equal(callsOff, 0)
+  // KV lost marker MUST remain untouched when routing is d1_only!
+  assert.equal(await kvOff.get('pg_mirror:lost:20261222:predictions'), '2026-12-22 00:00:00')
+
+  const paOff = await runPgMirrorParityTask(envOff, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: countFetch })
+  assert.match(paOff, /pg-mirror-parity status=skipped_routing_off mode=daily.*acceptance=false/)
+  assert.equal(callsOff, 0)
+  const paOffState = JSON.parse((await kvOff.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+  assert.equal(paOffState.status, 'skipped_routing_off')
+  assert.equal(paOffState.acceptance, false)
+
+  // 2) KV read failure -> fail-closed throw with routing_kv_read_failed (0 controller calls!)
+  const kvBroken = {
+    get: async () => { throw new Error('kv_outage') },
+    put: async () => {},
+    delete: async () => {},
+    list: async () => ({ keys: [], list_complete: true }),
+  } as unknown as KVNamespace
+  const envBroken = { ...envOff, KV: kvBroken }
+  await assert.rejects(
+    () => runPgMirrorCatchupTask(envBroken, { nowSeconds: CROSS_LANG_TS, fetchImpl: countFetch }),
+    /error_class=routing_kv_read_failed/,
+  )
+  await assert.rejects(
+    () => runPgMirrorParityTask(envBroken, { mode: 'weekly', runDate: '2026-12-26', nowSeconds: CROSS_LANG_TS, fetchImpl: countFetch }),
+    /mode=weekly.*error_class=routing_kv_read_failed/,
+  )
+  assert.equal(callsOff, 0)
 })

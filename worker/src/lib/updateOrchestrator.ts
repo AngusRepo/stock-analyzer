@@ -5138,9 +5138,10 @@ export async function processUpdateBatch(
         fromContinuation: true,
       })
       const isComplete = /\bstatus=complete\b/.test(summary)
-      const isTerminalErrorNoop = /\bnoop=1\b/.test(summary) && /\bstatus=(diff|budget_exhausted|stopped)\b/.test(summary)
+      const isSkippedRoutingOff = /\bstatus=skipped_routing_off\b/.test(summary)
+      const isTerminalErrorNoop = /\bnoop=1\b/.test(summary) && /\bstatus=(diff|budget_exhausted|stopped|error)\b/.test(summary)
       await logSchedulerResult(env.KV, 'pg-mirror-parity', {
-        status: isComplete ? 'success' : isTerminalErrorNoop ? 'error' : 'running',
+        status: isComplete ? 'success' : isSkippedRoutingOff ? 'skipped' : isTerminalErrorNoop ? 'error' : 'running',
         summary,
         duration_ms: Date.now() - startedAt,
         run_id: runId,

@@ -271,7 +271,7 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                     pg_conn.commit()
                     return {"status": "applied"}
 
-                # Call positional `run(payload)` with default `mirror_schema="sv_mirror"` (F1, F3)
+                # Call positional `run(payload)` with default `mirror_schema="sv_mirror"` (F1, F3, §14-7)
                 res = catchup.run(
                     {"trigger_id": "live-e2e-1"},
                     outbox_store=store,
@@ -282,6 +282,7 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                     table_catalog=catalog,
                     learning_schema=self.learning_schema,
                     now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
                 )
 
                 self.assertEqual(res["status"], "ok")
@@ -357,6 +358,21 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                     self.assertTrue(cur.fetchone()[0])
                 lock_holder.commit()
 
+                # SPEC §14-7: d1_only skips without touching PG
+                r_off = catchup.run(
+                    {"trigger_id": "live-routing-off"},
+                    outbox_store=store,
+                    apply_fn=lambda _: {"status": "applied"},
+                    hmac_keys=(TEST_HMAC_KEY.encode("utf-8"),),
+                    pg_conn=worker_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat,
+                    learning_schema=self.learning_schema,
+                    now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"d1_only"}',
+                )
+                self.assertEqual(r_off["status"], "skipped_routing_off")
+
                 r_locked = catchup.run(
                     {"trigger_id": "live-lock-busy"},
                     outbox_store=store,
@@ -367,6 +383,7 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                     table_catalog=cat,
                     learning_schema=self.learning_schema,
                     now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
                 )
                 self.assertEqual(r_locked["status"], "skipped_locked")
 
@@ -385,6 +402,7 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                     table_catalog=cat,
                     learning_schema=self.learning_schema,
                     now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
                 )
                 self.assertEqual(r_deg["status"], "degraded")
                 self.assertEqual(r_deg["error_class"], "needs_weekend_reload")

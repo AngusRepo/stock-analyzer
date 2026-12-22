@@ -52,16 +52,15 @@ DEFAULT_SLOW_QUERY_COOLDOWN_SEC = 60.0
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _OVERLOAD_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_OVERLOAD_D1_ERROR_CODES = frozenset({7429, 7500})
+# SPEC §14-11 (CR r4 F2): 7500 is a generic D1 SQL error (e.g., >100 columns, >50MB response, syntax),
+# NEVER an overload/stop-all signal! Only 7429 and explicit overload messages trigger D1OverloadStopError.
+_OVERLOAD_D1_ERROR_CODES = frozenset({7429})
+_SQL_ERROR_D1_CODES = frozenset({7500})
 _OVERLOAD_TOKENS = (
     "7429",
     "d1 db is overloaded",
     "overloaded",
     "requests queued for too long",
-    "code: 7500",
-    "code 7500",
-    "\"code\": 7500",
-    "\"code\":7500",
     "http 429",
     "too many requests",
     "rate limit",
@@ -104,6 +103,12 @@ class D1OverloadStopError(CatchupError):
     error_class = "d1_overload_7429"
 
 
+class D1SqlError(CatchupError):
+    """Generic D1 SQL error (e.g., code 7500); table-isolated, NEVER stops the whole pass (SPEC §14-11, F2)."""
+    exit_code = 1
+    error_class = "d1_sql_error"
+
+
 def _safe_ident(name: str) -> str:
     if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
         raise ValueError("pg_mirror_unsafe_identifier")
@@ -116,7 +121,7 @@ def is_overload_7429_error(exc: BaseException | str) -> bool:
 
 
 def _errors_payload_is_overload(errors: Any) -> bool:
-    """Inspect ONLY D1 `errors` field (codes 7429/7500 or overload messages, §12-10)."""
+    """Inspect ONLY D1 `errors` field for code 7429 or overload messages (NEVER 7500, §12-10 & §14-11)."""
     if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes)):
         for item in errors:
             if isinstance(item, Mapping):
@@ -131,6 +136,17 @@ def _errors_payload_is_overload(errors: Any) -> bool:
         return False
     if isinstance(errors, str):
         return is_overload_7429_error(errors)
+    return False
+
+
+def _errors_payload_is_sql_error(errors: Any) -> bool:
+    """Return True when D1 `errors` carries a SQL error code such as 7500 (SPEC §14-11, F2)."""
+    if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes)):
+        for item in errors:
+            if isinstance(item, Mapping):
+                code = item.get("code")
+                if isinstance(code, int) and not isinstance(code, bool) and code in _SQL_ERROR_D1_CODES:
+                    return True
     return False
 
 
@@ -285,6 +301,16 @@ class RemoteLearningD1Reader:
             raw_text = str(getattr(resp, "text", "") or "")
             if is_overload_7429_error(raw_text):
                 raise D1OverloadStopError(f"d1_overload_http_{status_code}")
+            try:
+                err_data = resp.json()
+            except Exception:
+                err_data = None
+            if isinstance(err_data, Mapping):
+                errs = err_data.get("errors")
+                if _errors_payload_is_overload(errs):
+                    raise D1OverloadStopError(f"d1_overload_http_{status_code}")
+                if _errors_payload_is_sql_error(errs):
+                    raise D1SqlError(f"d1_sql_error_http_{status_code}", error_class="d1_sql_error")
             raise CatchupError(f"d1_http_{status_code}", error_class=f"d1_http_{status_code}")
 
         try:
@@ -296,14 +322,19 @@ class RemoteLearningD1Reader:
             errors_payload = data.get("errors") if isinstance(data, dict) else None
             if _errors_payload_is_overload(errors_payload):
                 raise D1OverloadStopError("d1_overload_7429")
+            if _errors_payload_is_sql_error(errors_payload):
+                raise D1SqlError("d1_sql_error", error_class="d1_sql_error")
             raise CatchupError("d1_query_unsuccessful", error_class="d1_query_unsuccessful")
 
         results = data.get("result")
         if isinstance(results, list) and results and isinstance(results[0], Mapping):
             first = results[0]
             if first.get("success") is False:
-                if _errors_payload_is_overload(first.get("errors") or data.get("errors")):
+                errs = first.get("errors") or data.get("errors")
+                if _errors_payload_is_overload(errs):
                     raise D1OverloadStopError("d1_overload_7429")
+                if _errors_payload_is_sql_error(errs):
+                    raise D1SqlError("d1_sql_error", error_class="d1_sql_error")
                 raise CatchupError("d1_query_unsuccessful", error_class="d1_query_unsuccessful")
 
         return data, elapsed
@@ -380,6 +411,9 @@ class GuardedD1Reader:
                 raise D1OverloadStopError("d1_overload_7429_during_explain") from None
             raise
         self.explain_checks += 1
+        if not allow_small_table_scan and not plan:
+            logger.error("[pg_mirror.d1_reader] explain_gate_empty_plan_rejected table=%s", safe_table)
+            raise ExplainGateError(f"explain_plan_empty table={safe_table}", error_class="explain_plan_empty")
         if not allow_small_table_scan and explain_plan_has_scan(plan):
             logger.error("[pg_mirror.d1_reader] explain_gate_scan_rejected table=%s", safe_table)
             raise ExplainGateError(f"explain_scan_rejected table={safe_table}")

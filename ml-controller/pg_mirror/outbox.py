@@ -243,7 +243,16 @@ class OutboxStore(ABC):
 
     @abstractmethod
     def list_pending(self, limit: int = 100, *, kind: str | None = None) -> list[OutboxEntry]:
-        """List pending entries ordered by `created_at ASC, flush_id ASC`."""
+        """List pending entries ordered by `attempts ASC, created_at ASC, flush_id ASC`."""
+
+    @abstractmethod
+    def list_weekend_reload(
+        self,
+        *,
+        created_before: str | None = None,
+        limit: int = 500,
+    ) -> list[OutboxEntry]:
+        """List unresolved `state='dirty_recorded' AND error_class='needs_weekend_reload'` entries (SPEC §14-2)."""
 
     @abstractmethod
     def pending_payload_bytes(self) -> int:
@@ -434,6 +443,21 @@ class InMemoryOutboxStore(OutboxStore):
         items.sort(key=lambda e: (e.attempts, e.created_at, e.flush_id))
         return [self.get(e.flush_id) for e in items[: max(0, limit)] if self.get(e.flush_id) is not None]
 
+    def list_weekend_reload(
+        self,
+        *,
+        created_before: str | None = None,
+        limit: int = 500,
+    ) -> list[OutboxEntry]:
+        items = [
+            e for e in self._headers.values()
+            if e.state == "dirty_recorded"
+            and e.error_class == "needs_weekend_reload"
+            and (created_before is None or e.created_at <= created_before)
+        ]
+        items.sort(key=lambda e: (e.created_at, e.flush_id))
+        return [self.get(e.flush_id) for e in items[: max(0, limit)] if self.get(e.flush_id) is not None]
+
     def pending_payload_bytes(self) -> int:
         total = 0
         for fid, entry in self._headers.items():
@@ -465,6 +489,8 @@ class InMemoryOutboxStore(OutboxStore):
             entry.state = state
         if error_class is not None:
             entry.error_class = error_class
+        elif state == "reconciled" and entry.error_class == "needs_weekend_reload":
+            entry.error_class = "reconciled"
         if attempts is not None:
             entry.attempts = int(attempts)
         if last_attempt_at is not None:
@@ -507,6 +533,8 @@ class InMemoryOutboxStore(OutboxStore):
 
         for fid, entry in list(self._headers.items()):
             if entry.state not in TERMINAL_STATES:
+                continue
+            if entry.state == "dirty_recorded" and entry.error_class == "needs_weekend_reload":
                 continue
             created_dt = parse_utc_ts(entry.created_at)
             if created_dt is not None and created_dt <= header_cutoff:
@@ -707,6 +735,44 @@ class OpsD1OutboxStore(OutboxStore):
             )
         return [_row_to_entry(r) for r in rows]
 
+    def list_weekend_reload(
+        self,
+        *,
+        created_before: str | None = None,
+        limit: int = 500,
+    ) -> list[OutboxEntry]:
+        safe_limit = max(1, min(int(limit), 1000))
+        if created_before is not None:
+            rows = self._exec.query(
+                """
+                SELECT flush_id, domain, source, kind, tables_json, keys_json,
+                       entry_count, payload_parts, payload_mac, error_class,
+                       state, attempts, created_at, last_attempt_at, resolved_at
+                  FROM pg_mirror_outbox_v1
+                 WHERE state = 'dirty_recorded'
+                   AND error_class = 'needs_weekend_reload'
+                   AND created_at <= ?
+                 ORDER BY created_at ASC, flush_id ASC
+                 LIMIT ?
+                """,
+                [created_before, safe_limit],
+            )
+        else:
+            rows = self._exec.query(
+                """
+                SELECT flush_id, domain, source, kind, tables_json, keys_json,
+                       entry_count, payload_parts, payload_mac, error_class,
+                       state, attempts, created_at, last_attempt_at, resolved_at
+                  FROM pg_mirror_outbox_v1
+                 WHERE state = 'dirty_recorded'
+                   AND error_class = 'needs_weekend_reload'
+                 ORDER BY created_at ASC, flush_id ASC
+                 LIMIT ?
+                """,
+                [safe_limit],
+            )
+        return [_row_to_entry(r) for r in rows]
+
     def pending_payload_bytes(self) -> int:
         rows = self._exec.query(
             """
@@ -749,6 +815,8 @@ class OpsD1OutboxStore(OutboxStore):
         if error_class is not None:
             sets.append("error_class = ?")
             params.append(error_class)
+        elif state == "reconciled":
+            sets.append("error_class = CASE WHEN error_class = 'needs_weekend_reload' THEN 'reconciled' ELSE error_class END")
         if attempts is not None:
             sets.append("attempts = ?")
             params.append(int(attempts))
@@ -811,6 +879,7 @@ class OpsD1OutboxStore(OutboxStore):
                SELECT flush_id
                  FROM pg_mirror_outbox_v1
                 WHERE state IN ('applied', 'reconciled', 'poison', 'dirty_recorded', 'quarantined_unknown_table')
+                  AND NOT (state = 'dirty_recorded' AND error_class = 'needs_weekend_reload')
                   AND created_at <= ?
              )
             """,
@@ -822,6 +891,7 @@ class OpsD1OutboxStore(OutboxStore):
             """
             DELETE FROM pg_mirror_outbox_v1
              WHERE state IN ('applied', 'reconciled', 'poison', 'dirty_recorded', 'quarantined_unknown_table')
+               AND NOT (state = 'dirty_recorded' AND error_class = 'needs_weekend_reload')
                AND created_at <= ?
             """,
             [header_cutoff],

@@ -44,11 +44,15 @@ const DEFAULT_CONTROLLER_TIMEOUT_MS = 90_000
 export const PG_MIRROR_PARITY_DEFAULT_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_MAX_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_FETCH_BUFFER_SEC = 20
-export const PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL = 200_000
-export const PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL = 200_000
+// SPEC §14-8 & §14-9: daily parity cap = 1,000,000; weekly parity cap = 10,000,000.
+export const PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL = 1_000_000
+export const PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL = 1_000_000
 export const PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL = 10_000_000
 export const PG_MIRROR_PARITY_STATE_KV_PREFIX = 'pg_mirror:parity:state:'
 export const PG_MIRROR_PARITY_STATE_TTL_SECONDS = 7 * 86_400
+export const PG_MIRROR_ROUTING_KV_KEY = 'db:routing:v1:learning'
+export const PG_MIRROR_DUAL_WRITE_MODE = 'dual_write_read_d1'
+export const PG_MIRROR_D1_ONLY_MODE = 'd1_only'
 
 const SAFE_ERROR_CLASS_RE = /^[a-z0-9_:-]{1,64}$/i
 const SAFE_STATUS_RE = /^[a-z0-9_:-]{1,32}$/i
@@ -58,13 +62,21 @@ const MAX_COMPLETED_CURSORS_STORED = 200
 const INITIAL_CURSOR_TOKEN = '__start__'
 
 export type PgMirrorParityMode = 'daily' | 'weekly'
-export type PgMirrorParityKvStatus = 'running' | 'complete' | 'budget_exhausted' | 'diff' | 'stopped' | 'error'
+export type PgMirrorParityKvStatus =
+  | 'running'
+  | 'complete'
+  | 'budget_exhausted'
+  | 'diff'
+  | 'stopped'
+  | 'skipped_routing_off'
+  | 'error'
 
 export const PG_MIRROR_PARITY_TERMINAL_STATUSES: ReadonlySet<PgMirrorParityKvStatus> = new Set([
   'complete',
   'diff',
   'budget_exhausted',
   'stopped',
+  'skipped_routing_off',
 ])
 
 /**
@@ -107,6 +119,9 @@ export interface PgMirrorParityKvState {
   rows_read_total: number
   tables_checked_total: number
   diff_count_total: number
+  had_error?: boolean
+  first_error_class?: string | null
+  acceptance?: boolean
   error_class: string | null
   updated_at: string
 }
@@ -441,11 +456,57 @@ async function callSignedControllerMirrorEndpoint(
   return { statusCode: resp.status, ok: resp.ok, parsed }
 }
 
+/**
+ * Read `db:routing:v1:learning` fail-closed (SPEC §14-7).
+ * - Absent key (`null`) or empty string -> `'d1_only'` (routing off).
+ * - KV read exception or invalid JSON -> throws (caller MUST fail-closed and alert, never assume open).
+ */
+export async function readLearningRoutingMode(kv: KVNamespace | undefined): Promise<string> {
+  if (!kv) {
+    throw new Error('routing_kv_unconfigured')
+  }
+  const raw = await kv.get(PG_MIRROR_ROUTING_KV_KEY)
+  if (raw === null) return PG_MIRROR_D1_ONLY_MODE
+  const trimmed = raw.replace(/^\uFEFF/, '').trim()
+  if (!trimmed) return PG_MIRROR_D1_ONLY_MODE
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    throw new Error('routing_kv_invalid_json')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('routing_kv_not_object')
+  }
+  const mode = typeof (parsed as Record<string, unknown>).mode === 'string'
+    ? ((parsed as Record<string, unknown>).mode as string).trim()
+    : ''
+  if (!mode) return PG_MIRROR_D1_ONLY_MODE
+  return safeToken(mode, SAFE_STATUS_RE, PG_MIRROR_D1_ONLY_MODE)
+}
+
 export async function runPgMirrorCatchupTask(
   env: Bindings,
   options: PgMirrorTriggerOptions = {},
 ): Promise<string> {
   const triggerId = options.triggerId ?? buildTriggerId('catchup')
+
+  // SPEC §14-7: Read `db:routing:v1:learning` before draining KV lost markers or calling controller.
+  let routingMode: string
+  try {
+    routingMode = await readLearningRoutingMode(env.KV)
+  } catch {
+    throw new Error(
+      `failed: ${PG_MIRROR_CATCHUP_TASK} trigger_id=${triggerId} status=failed error_class=routing_kv_read_failed`,
+    )
+  }
+  if (routingMode !== PG_MIRROR_DUAL_WRITE_MODE) {
+    return (
+      `${PG_MIRROR_CATCHUP_TASK} status=skipped_routing_off trigger_id=${triggerId} `
+      + `routing_mode=${routingMode}`
+    )
+  }
+
   const kvDrain = await drainKvLostMarkersToOutbox(env, {
     nowUtc: options.nowUtc ?? formatUtcTimestamp(options.nowSeconds),
     maxKeys: options.maxKvLostKeys,
@@ -476,7 +537,10 @@ export async function runPgMirrorCatchupTask(
   const weekendTables = safeTableList(parsed?.weekend_reload_required_tables)
   const isolatedErrors = safeNonNegativeInt(parsed?.isolated_errors)
 
-  if (ok && (status === 'skipped_locked' || status === 'skipped_reload_in_progress')) {
+  if (
+    ok
+    && (status === 'skipped_locked' || status === 'skipped_reload_in_progress' || status === 'skipped_routing_off')
+  ) {
     return (
       `${PG_MIRROR_CATCHUP_TASK} status=${status} trigger_id=${triggerId} `
       + `kv_lost_scanned=${kvDrain.scanned} kv_lost_converted=${kvDrain.converted} kv_lost_failed=${kvDrain.failed} `
@@ -542,30 +606,42 @@ async function readParityKvState(
   key: string,
 ): Promise<PgMirrorParityKvState | null> {
   if (!kv) return null
+  // CR r4 F5: NEVER catch KV transport errors and return `null`! Returning `null` on a transient
+  // KV failure resets prior `diff_count_total` to 0 and can falsely report `complete` / `ok`.
+  const raw = await kv.get(key)
+  if (raw === null) return null
+  let parsed: unknown
   try {
-    const raw = await kv.get(key)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    const obj = parsed as Record<string, unknown>
-    if (obj.schema_version !== 'pg_mirror_parity_state_v1') return null
-    return {
-      schema_version: 'pg_mirror_parity_state_v1',
-      mode: obj.mode === 'weekly' ? 'weekly' : 'daily',
-      run_date: typeof obj.run_date === 'string' ? obj.run_date : '',
-      run_id: typeof obj.run_id === 'string' ? obj.run_id : '',
-      status: safeToken(obj.status, SAFE_STATUS_RE, 'running') as PgMirrorParityKvStatus,
-      cursor: safeCursor(obj.cursor),
-      segments_completed: safeNonNegativeInt(obj.segments_completed),
-      completed_cursors: safeCompletedCursors(obj.completed_cursors),
-      rows_read_total: safeNonNegativeInt(obj.rows_read_total),
-      tables_checked_total: safeNonNegativeInt(obj.tables_checked_total),
-      diff_count_total: safeNonNegativeInt(obj.diff_count_total),
-      error_class: typeof obj.error_class === 'string' ? safeToken(obj.error_class, SAFE_ERROR_CLASS_RE, 'error') : null,
-      updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
-    }
+    parsed = JSON.parse(raw)
   } catch {
-    return null
+    throw new Error('kv_state_corrupt')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('kv_state_corrupt')
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.schema_version !== 'pg_mirror_parity_state_v1') {
+    throw new Error('kv_state_corrupt')
+  }
+  return {
+    schema_version: 'pg_mirror_parity_state_v1',
+    mode: obj.mode === 'weekly' ? 'weekly' : 'daily',
+    run_date: typeof obj.run_date === 'string' ? obj.run_date : '',
+    run_id: typeof obj.run_id === 'string' ? obj.run_id : '',
+    status: safeToken(obj.status, SAFE_STATUS_RE, 'running') as PgMirrorParityKvStatus,
+    cursor: safeCursor(obj.cursor),
+    segments_completed: safeNonNegativeInt(obj.segments_completed),
+    completed_cursors: safeCompletedCursors(obj.completed_cursors),
+    rows_read_total: safeNonNegativeInt(obj.rows_read_total),
+    tables_checked_total: safeNonNegativeInt(obj.tables_checked_total),
+    diff_count_total: safeNonNegativeInt(obj.diff_count_total),
+    had_error: obj.had_error === true,
+    first_error_class: typeof obj.first_error_class === 'string'
+      ? safeToken(obj.first_error_class, SAFE_ERROR_CLASS_RE, 'error')
+      : null,
+    acceptance: typeof obj.acceptance === 'boolean' ? obj.acceptance : undefined,
+    error_class: typeof obj.error_class === 'string' ? safeToken(obj.error_class, SAFE_ERROR_CLASS_RE, 'error') : null,
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
   }
 }
 
@@ -638,7 +714,78 @@ export async function runPgMirrorParityTask(
   const fetchTimeoutMs = options.timeoutMs ?? (timeBudgetSec + PG_MIRROR_PARITY_FETCH_BUFFER_SEC) * 1000
   const kvKey = pgMirrorParityStateKvKey(mode, runDate)
 
-  const existing = options.forceRestart ? null : await readParityKvState(env.KV, kvKey)
+  // SPEC §14-7: Read `db:routing:v1:learning` at the start of every parity invocation (fail-closed!).
+  let routingMode: string
+  try {
+    routingMode = await readLearningRoutingMode(env.KV)
+  } catch {
+    throw new Error(
+      `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+      + `status=failed error_class=routing_kv_read_failed`,
+    )
+  }
+  if (routingMode !== PG_MIRROR_DUAL_WRITE_MODE) {
+    await writeParityKvState(env.KV, kvKey, {
+      schema_version: 'pg_mirror_parity_state_v1',
+      mode,
+      run_date: runDate,
+      run_id: options.runId ?? triggerId,
+      status: 'skipped_routing_off',
+      cursor: null,
+      segments_completed: 0,
+      completed_cursors: [],
+      rows_read_total: 0,
+      tables_checked_total: 0,
+      diff_count_total: 0,
+      had_error: false,
+      first_error_class: null,
+      acceptance: false,
+      error_class: null,
+      updated_at: nowIso,
+    })
+    return (
+      `${PG_MIRROR_PARITY_TASK} status=skipped_routing_off mode=${mode} run_date=${runDate} `
+      + `acceptance=false trigger_id=${triggerId} routing_mode=${routingMode}`
+    )
+  }
+
+  // CR r4 F5: Fail-closed on KV state read failure (transient -> rethrows for Queue retry, NEVER zeros diffs!).
+  let existing: PgMirrorParityKvState | null
+  try {
+    existing = options.forceRestart ? null : await readParityKvState(env.KV, kvKey)
+  } catch (err) {
+    const errCls = err instanceof Error && err.message === 'kv_state_corrupt'
+      ? 'kv_state_corrupt'
+      : 'kv_state_read_failed'
+    throw new Error(
+      `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+      + `error_class=${errCls}`,
+    )
+  }
+
+  // CR r4 F5: Continuation segments MUST find valid prior state matching their segment index.
+  const isContinuationCall = options.fromContinuation === true
+    || (options.segmentIndex !== undefined && Number.isFinite(options.segmentIndex) && Math.floor(options.segmentIndex) >= 2)
+  if (isContinuationCall && !options.forceRestart) {
+    if (existing === null) {
+      throw new Error(
+        `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+        + `error_class=continuation_state_missing`,
+      )
+    }
+    if (
+      options.segmentIndex !== undefined
+      && Number.isFinite(options.segmentIndex)
+      && Math.floor(options.segmentIndex) >= 2
+      && existing.segments_completed < Math.floor(options.segmentIndex) - 1
+    ) {
+      throw new Error(
+        `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+        + `error_class=continuation_state_behind segments=${existing.segments_completed} expected_min=${Math.floor(options.segmentIndex) - 1}`,
+      )
+    }
+  }
+
   const runId = options.runId ?? existing?.run_id ?? triggerId
   const startCursor = options.cursor !== undefined ? safeCursor(options.cursor) : (existing?.cursor ?? null)
   const cursorToken = startCursor ?? INITIAL_CURSOR_TOKEN
@@ -647,12 +794,58 @@ export async function runPgMirrorParityTask(
   const diffCountSoFar = existing?.diff_count_total ?? 0
   const segmentsCompleted = existing?.segments_completed ?? 0
   const priorCompletedCursors = existing?.completed_cursors ?? []
+  const priorHadError = existing?.had_error === true
+  const priorFirstErrorClass = existing?.first_error_class ?? null
 
-  // SPEC §13-1 (CR r3 H1): Idempotency gate for terminal states and duplicate (mode, run_date, cursor) deliveries.
+  // CR r4 F4: If the previous attempt completed this segment and persisted `continuation_dispatch_failed`,
+  // retry ONLY the continuation enqueue for `existing.cursor` without re-calling controller or double-counting!
+  if (
+    existing
+    && existing.status === 'error'
+    && existing.error_class === 'continuation_dispatch_failed'
+    && existing.cursor
+  ) {
+    try {
+      await dispatchParityContinuation(
+        env,
+        {
+          mode,
+          runDate,
+          cursor: existing.cursor,
+          runId,
+          rowsReadSoFar: existing.rows_read_total,
+          segmentIndex: existing.segments_completed + 1,
+        },
+        options.scheduleContinuation,
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/\bmode=(daily|weekly)\b/.test(msg)) throw err
+      throw new Error(
+        `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+        + `error_class=continuation_dispatch_failed`,
+      )
+    }
+    await writeParityKvState(env.KV, kvKey, {
+      ...existing,
+      status: 'running',
+      error_class: priorFirstErrorClass,
+      updated_at: nowIso,
+    })
+    return (
+      `${PG_MIRROR_PARITY_TASK} status=partial mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+      + `segment=${existing.segments_completed} next_cursor=${existing.cursor} `
+      + `tables_checked=${existing.tables_checked_total} diff_count=${existing.diff_count_total} `
+      + `rows_read=${existing.rows_read_total} continuation=enqueued_retry`
+    )
+  }
+
+  // SPEC §13-1 (CR r3 H1, CR r4 F3): Idempotency gate for terminal states and duplicate (mode, run_date, cursor) deliveries.
   if (existing) {
     const isTerminalAlwaysNoop = existing.status === 'complete'
       || existing.status === 'diff'
       || existing.status === 'budget_exhausted'
+      || (existing.status === 'error' && existing.cursor === null)
     const isStoppedNoop = existing.status === 'stopped'
       && (!options.resumeStopped || options.fromContinuation === true || options.cursor !== undefined)
     const isCursorAlreadyRecorded = priorCompletedCursors.includes(cursorToken)
@@ -684,6 +877,8 @@ export async function runPgMirrorParityTask(
       rows_read_total: rowsReadSoFar,
       tables_checked_total: tablesCheckedSoFar,
       diff_count_total: diffCountSoFar,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
       error_class: 'budget_exhausted',
       updated_at: nowIso,
     })
@@ -741,6 +936,8 @@ export async function runPgMirrorParityTask(
       rows_read_total: rowsReadSoFar,
       tables_checked_total: tablesCheckedSoFar,
       diff_count_total: diffCountSoFar,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
       error_class: errClass,
       updated_at: nowIso,
     })
@@ -763,6 +960,32 @@ export async function runPgMirrorParityTask(
   const nextSegments = segmentsCompleted + 1
   const nextCompletedCursors = appendCompletedCursor(priorCompletedCursors, cursorToken)
 
+  // SPEC §14-7: Controller may also return `skipped_routing_off` directly.
+  if (ok && segStatus === 'skipped_routing_off') {
+    await writeParityKvState(env.KV, kvKey, {
+      schema_version: 'pg_mirror_parity_state_v1',
+      mode,
+      run_date: runDate,
+      run_id: runId,
+      status: 'skipped_routing_off',
+      cursor: null,
+      segments_completed: segmentsCompleted,
+      completed_cursors: priorCompletedCursors,
+      rows_read_total: rowsReadTotal,
+      tables_checked_total: tablesCheckedTotal,
+      diff_count_total: diffCountTotal,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
+      acceptance: false,
+      error_class: null,
+      updated_at: nowIso,
+    })
+    return (
+      `${PG_MIRROR_PARITY_TASK} status=skipped_routing_off mode=${mode} run_date=${runDate} `
+      + `acceptance=false trigger_id=${triggerId}`
+    )
+  }
+
   // SPEC §13-1 (CR r3 H1): `stopped` (e.g. Saturday 11:00-13:00 TW maintenance window) preserves cursor for
   // the next post-maintenance Scheduler trigger without causing 8x useless Queue retries.
   if (segStatus === 'stopped') {
@@ -780,6 +1003,8 @@ export async function runPgMirrorParityTask(
       rows_read_total: rowsReadTotal,
       tables_checked_total: tablesCheckedTotal,
       diff_count_total: diffCountTotal,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
       error_class: stoppedErrorClass,
       updated_at: nowIso,
     })
@@ -809,6 +1034,8 @@ export async function runPgMirrorParityTask(
       rows_read_total: rowsReadTotal,
       tables_checked_total: tablesCheckedTotal,
       diff_count_total: diffCountTotal,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
       error_class: 'budget_exhausted',
       updated_at: nowIso,
     })
@@ -820,31 +1047,43 @@ export async function runPgMirrorParityTask(
     )
   }
 
-  const allowedSuccessStatuses = new Set(['ok', 'complete', 'partial', 'diff'])
-  if (!ok || !allowedSuccessStatuses.has(segStatus)) {
+  // Non-2xx HTTP responses: 5xx / 429 are transient (rethrow for Queue retry, preserve startCursor without advancing);
+  // 4xx (except 429) are terminal config/auth errors (do NOT retry 8x).
+  if (!ok) {
     await writeParityKvState(env.KV, kvKey, {
       schema_version: 'pg_mirror_parity_state_v1',
       mode,
       run_date: runDate,
       run_id: runId,
       status: 'error',
-      cursor: nextCursor ?? startCursor,
+      cursor: startCursor,
       segments_completed: segmentsCompleted,
       completed_cursors: priorCompletedCursors,
-      rows_read_total: rowsReadTotal,
-      tables_checked_total: tablesCheckedTotal,
-      diff_count_total: diffCountTotal,
+      rows_read_total: rowsReadSoFar,
+      tables_checked_total: tablesCheckedSoFar,
+      diff_count_total: diffCountSoFar,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
       error_class: errorClass,
       updated_at: nowIso,
     })
     const errMsg = `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
-      + `http=${statusCode} status=${segStatus} error_class=${errorClass} segments=${nextSegments} `
-      + `tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal}`
+      + `http=${statusCode} status=${segStatus} error_class=${errorClass} segments=${segmentsCompleted} `
+      + `tables_checked=${tablesCheckedSoFar} diff_count=${diffCountSoFar} rows_read=${rowsReadSoFar}`
     if (statusCode >= 400 && statusCode < 500 && statusCode !== 429) {
       throw new PgMirrorParityTerminalError(errMsg, { parityStatus: 'error', errorClass, mode })
     }
     throw new Error(errMsg)
   }
+
+  // CR r4 F3: HTTP 200 with `status=error` (or unknown non-ok status) is deterministic per-segment error,
+  // NEVER transient HTTP 5xx! Record the error: if `next_cursor` is present, continue to remaining tables
+  // and finalize as `error` at the end; if no `next_cursor`, finalize immediately as terminal `PgMirrorParityTerminalError`.
+  const allowedCleanStatuses = new Set(['ok', 'complete', 'partial', 'diff'])
+  const segHadError = !allowedCleanStatuses.has(segStatus)
+  const hadErrorTotal = priorHadError || segHadError
+  const effectiveErrorClass = priorFirstErrorClass
+    ?? (segHadError ? (errorClass !== 'none' ? errorClass : segStatus) : null)
 
   if (segStatus === 'partial' || nextCursor !== null) {
     const continuationCursor = nextCursor ?? `segment:${nextSegments}`
@@ -860,7 +1099,9 @@ export async function runPgMirrorParityTask(
       rows_read_total: rowsReadTotal,
       tables_checked_total: tablesCheckedTotal,
       diff_count_total: diffCountTotal,
-      error_class: null,
+      had_error: hadErrorTotal,
+      first_error_class: effectiveErrorClass,
+      error_class: effectiveErrorClass,
       updated_at: nowIso,
     })
     try {
@@ -890,6 +1131,8 @@ export async function runPgMirrorParityTask(
         rows_read_total: rowsReadTotal,
         tables_checked_total: tablesCheckedTotal,
         diff_count_total: diffCountTotal,
+        had_error: hadErrorTotal,
+        first_error_class: effectiveErrorClass,
         error_class: 'continuation_dispatch_failed',
         updated_at: nowIso,
       })
@@ -900,14 +1143,21 @@ export async function runPgMirrorParityTask(
         + `error_class=continuation_dispatch_failed`,
       )
     }
+    const errTag = hadErrorTotal ? ` had_error=1 error_class=${effectiveErrorClass ?? 'segment_error'}` : ''
     return (
       `${PG_MIRROR_PARITY_TASK} status=partial mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
-      + `segment=${nextSegments} next_cursor=${continuationCursor} `
+      + `segment=${nextSegments} next_cursor=${continuationCursor}${errTag} `
       + `tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal} continuation=enqueued`
     )
   }
 
-  const finalStatus: PgMirrorParityKvStatus = diffCountTotal > 0 || segStatus === 'diff' ? 'diff' : 'complete'
+  const finalStatus: PgMirrorParityKvStatus = hadErrorTotal
+    ? 'error'
+    : (diffCountTotal > 0 || segStatus === 'diff' ? 'diff' : 'complete')
+  const finalErrorClass = finalStatus === 'error'
+    ? (effectiveErrorClass ?? 'segment_error')
+    : (finalStatus === 'diff' ? 'parity_diff_detected' : null)
+
   await writeParityKvState(env.KV, kvKey, {
     schema_version: 'pg_mirror_parity_state_v1',
     mode,
@@ -920,9 +1170,20 @@ export async function runPgMirrorParityTask(
     rows_read_total: rowsReadTotal,
     tables_checked_total: tablesCheckedTotal,
     diff_count_total: diffCountTotal,
-    error_class: finalStatus === 'diff' ? 'parity_diff_detected' : null,
+    had_error: hadErrorTotal,
+    first_error_class: effectiveErrorClass,
+    error_class: finalErrorClass,
     updated_at: nowIso,
   })
+
+  if (finalStatus === 'error') {
+    throw new PgMirrorParityTerminalError(
+      `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+      + `http=${statusCode} status=error error_class=${finalErrorClass} segments=${nextSegments} `
+      + `tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal}`,
+      { parityStatus: 'error', errorClass: finalErrorClass ?? 'segment_error', mode },
+    )
+  }
 
   if (finalStatus === 'diff') {
     throw new PgMirrorParityTerminalError(

@@ -43,6 +43,25 @@ from pg_mirror.outbox import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OPS_OUTBOX_MIGRATION = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+
+
+@pytest.fixture(autouse=True)
+def _default_learning_routing_kv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default `db:routing:v1:learning` KV to `dual_write_read_d1` in offline tests.
+
+    Dedicated §14-7 tests override this explicitly to exercise `d1_only`, absent key,
+    `dual_write_read_d1`, and KV transport/JSON failures.
+    """
+    from services import kv_client
+
+    orig_get = kv_client.get
+
+    def _patched_get(key: str, *args: Any, **kwargs: Any) -> Any:
+        if key == catchup.ROUTING_KV_KEY:
+            return '{"mode":"dual_write_read_d1"}'
+        return orig_get(key, *args, **kwargs)
+
+    monkeypatch.setattr(kv_client, "get", _patched_get)
 LEARNING_SCHEMA_SQL = REPO_ROOT / "worker" / "domain-schemas" / "learning.sql"
 
 # Cross-language vector shared verbatim with worker/src/lib/pgMirrorTriggerTasks.test.ts
@@ -1848,3 +1867,514 @@ def test_s13_5_gap_reload_lease_yields_skipped_reload_in_progress_without_raisin
     )
     assert r_tail_kwarg["status"] == "ok"
     assert released == []
+
+
+# ── CR r4 F1 + SPEC §14-11: All 145 Real Learning Tables + D1 Hard Limits ─────
+def test_f1_and_s14_11_all_145_learning_tables_real_schema_d1_hard_limits() -> None:
+    """CR r4 F1(a)/(b) + SPEC §14-11:
+    Build a real SQLite DB from `worker/domain-schemas/learning.sql`, wrap it in a strict
+    D1 hard-limits emulator (<=100 result cols, <=50 MiB response, <=50B LIKE/GLOB pattern,
+    0 SCAN and 0 USE TEMP B-TREE on EVERY query), and run `_reconcile_table_dirty` across
+    ALL 145 learning tables. Also verify 1,250 same-day rows on `predictions`,
+    `strategy_decision_log`, and `s12_replay_trade_outcomes` paginate with 0 TEMP B-TREE,
+    0 duplicates, 0 missing rows, and O(page_size) rows read per page!
+    """
+    import re as _re
+
+    schema_sql = (REPO_ROOT / "worker" / "domain-schemas" / "learning.sql").read_text(encoding="utf-8")
+    sq = sqlite3.connect(":memory:")
+    sq.executescript(schema_sql)
+    catalog = catchup.load_table_catalog()
+    assert len(catalog) == 145
+
+    # F1(a) verification: 45 updated_at tables lack an updated_at index, only model_champion_pointers has one!
+    unindexed_ua = [t for t, m in catalog.items() if m.catchup_class == "updated_at" and not m.updated_at_indexed]
+    indexed_ua = [t for t, m in catalog.items() if m.catchup_class == "updated_at" and m.updated_at_indexed]
+    assert indexed_ua == ["model_champion_pointers"]
+    assert len(unindexed_ua) == 45
+
+    class _D1HardLimitsReader:
+        """Enforces real Cloudflare D1 hard limits (§14-11) + strict 0-SCAN / 0-TEMP-B-TREE plan check."""
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+            self.queries_executed = 0
+            self.max_cols_seen = 0
+
+        def _check_like_glob_50b(self, sql: str, params: Sequence[Any]) -> None:
+            # SPEC §14-11: LIKE / GLOB pattern > 50 bytes fails in D1 with code 7500!
+            upper = sql.upper()
+            if " LIKE " in upper or " GLOB " in upper:
+                for p in params:
+                    if isinstance(p, str) and len(p.encode("utf-8")) > 50:
+                        raise d1_reader.D1SqlError("LIKE or GLOB pattern too complex [code: 7500]")
+
+        def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+            self._check_like_glob_50b(sql, params)
+            cur = self._conn.execute(f"EXPLAIN QUERY PLAN {sql}", list(params))
+            cols = [d[0] for d in (cur.description or [])]
+            plan = [dict(zip(cols, r)) for r in cur.fetchall()]
+            for row in plan:
+                detail = str(row.get("detail") or "").upper()
+                assert "TEMP B-TREE" not in detail, f"F1(b) TEMP B-TREE rejected: sql={sql!r} plan={plan}"
+                assert not (_re.search(r"\bSCAN\b", detail) and not _re.search(r"\bSCAN\s+(?:SUBQUERY|CONSTANT)\b", detail)), (
+                    f"F1(a) table SCAN rejected: sql={sql!r} plan={plan}"
+                )
+            return plan
+
+        def query(self, sql: str, params: Sequence[Any]) -> d1_reader.D1QueryResult:
+            self._check_like_glob_50b(sql, params)
+            cur = self._conn.execute(sql, list(params))
+            cols = [d[0] for d in (cur.description or [])]
+            if len(cols) > 100:
+                raise d1_reader.D1SqlError("too many columns in result set [code: 7500]")
+            self.max_cols_seen = max(self.max_cols_seen, len(cols))
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            encoded = json.dumps(rows, default=str).encode("utf-8")
+            if len(encoded) > 50 * 1024 * 1024:
+                raise d1_reader.D1SqlError("response exceeded 50MB [code: 7500]")
+            self.queries_executed += 1
+            return d1_reader.D1QueryResult(rows=rows, rows_read=max(len(rows), 1))
+
+    class _NoopPgCursor:
+        def __enter__(self) -> "_NoopPgCursor":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            return None
+        def execute(self, sql: str, params: Any = None) -> None:
+            self._sql = sql
+        def fetchone(self) -> Any:
+            return (0,)
+        def fetchall(self) -> list[Any]:
+            return []
+        @property
+        def rowcount(self) -> int:
+            return 0
+
+    class _NoopPgConn:
+        def cursor(self) -> _NoopPgCursor:
+            return _NoopPgCursor()
+        def commit(self) -> None:
+            return None
+        def rollback(self) -> None:
+            return None
+
+    explicit_weekend_tables = {
+        "active8_oof_predictions",
+        "allocator_ev_oof_snapshots",
+        "l4_oof_predictions",
+    }
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    d1_lim = _D1HardLimitsReader(sq)
+    guarded = d1_reader.GuardedD1Reader(d1_lim, max_rows_read_per_run=500_000)
+    reconciled_tables: list[str] = []
+    weekend_tables: list[str] = []
+
+    try:
+        for tname, meta in sorted(catalog.items()):
+            outcome = catchup._reconcile_table_dirty(
+                guarded_d1=guarded,
+                pg_conn=_NoopPgConn(),
+                learning_schema="learning",
+                meta=meta,
+                marked_at_utc=now,
+                now_utc=now,
+            )
+            if outcome == "reconciled":
+                reconciled_tables.append(tname)
+            elif outcome == "needs_weekend_reload":
+                weekend_tables.append(tname)
+            else:
+                raise AssertionError(f"unexpected outcome={outcome} for {tname}")
+
+        assert set(weekend_tables) == explicit_weekend_tables, f"Unexpected weekend tables: {set(weekend_tables) - explicit_weekend_tables}"
+        assert len(reconciled_tables) == 142
+        assert d1_lim.max_cols_seen <= 100
+
+        # Prove F1(b) keyset pagination on 1,250 same-day rows (0 TEMP B-TREE, 0 duplicates, 0 drops!):
+        # 1) predictions (non-unique ALL-ASC index (prediction_date, model_name, stock_id))
+        pred_rows = [
+            (i + 1, 1000 + (i % 200), "2026-12-19", f"m{i % 3}")
+            for i in range(1250)
+        ]
+        sq.executemany(
+            "INSERT INTO predictions(id, stock_id, prediction_date, model_name) VALUES (?, ?, ?, ?)",
+            pred_rows,
+        )
+        # 2) strategy_decision_log (UNIQUE ALL-ASC index (date, symbol, strategy_id, strategy_version))
+        sdl_rows = [
+            (f"dec-{i:04d}", "2026-12-19", f"{1000 + i}", f"strat-{i % 5}", "v1", "active", "core", "ok")
+            for i in range(1250)
+        ]
+        sq.executemany(
+            "INSERT INTO strategy_decision_log(decision_id, date, symbol, strategy_id, strategy_version, strategy_status, alpha_bucket, reason_code) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            sdl_rows,
+        )
+        # 3) s12_replay_trade_outcomes (mixed leading-DESC index (trade_date DESC, sample_eligible ASC, symbol ASC))
+        s12_rows = [
+            ("2026-12-19" if i < 900 else "2026-12-18", f"{2000 + i}", f"setup-{i:04d}", i % 2)
+            for i in range(1250)
+        ]
+        sq.executemany(
+            "INSERT INTO s12_replay_trade_outcomes(trade_date, symbol, setup_id, sample_eligible) VALUES (?, ?, ?, ?)",
+            s12_rows,
+        )
+        sq.commit()
+
+        for tname, expected_count, pk_col, cutoff in [
+            ("predictions", 1250, "id", "2026-12-01"),
+            ("strategy_decision_log", 1250, "decision_id", "2026-12-01"),
+            ("s12_replay_trade_outcomes", 1250, "id", "2026-12-01"),
+        ]:
+            meta = catalog[tname]
+            fetched = catchup._paginate_indexed_range_d1(
+                guarded_d1=guarded,
+                meta=meta,
+                range_col=meta.keyrange_column,
+                cutoff_val=cutoff,
+                page_size=500,
+                index_columns=meta.keyrange_index_columns,
+                index_descs=meta.keyrange_index_descs,
+                index_unique=meta.keyrange_index_unique,
+            )
+            pks = [r[pk_col] for r in fetched]
+            assert len(fetched) == expected_count, f"{tname}: expected {expected_count}, got {len(fetched)}"
+            assert len(set(pks)) == expected_count, f"{tname}: duplicate PKs in paginated output!"
+
+        # Direct D1 100-column / 50B LIKE hard-limit checks raise D1SqlError (NEVER D1OverloadStopError!)
+        with pytest.raises(d1_reader.D1SqlError):
+            d1_lim.query("SELECT " + ", ".join(f"{i} AS c{i}" for i in range(101)), [])
+        with pytest.raises(d1_reader.D1SqlError):
+            d1_lim.query("SELECT 1 WHERE 'a' LIKE ?", ["x" * 51])
+    finally:
+        sq.close()
+
+
+# ── CR r4 F2 + Sugg 5: D1 Error 7500 Is Table-Isolated SQL Error, Not Overload ─
+def test_f2_d1_error_7500_is_sql_error_table_isolated_not_overload() -> None:
+    class _Resp:
+        def __init__(self, status_code: int, body: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+        def json(self) -> Any:
+            return self._body
+
+    # 1) D1 code 7500 ("too many columns in result set") on HTTP 400 or HTTP 200 success=false
+    #    MUST raise D1SqlError(error_class="d1_sql_error"), NEVER D1OverloadStopError!
+    for sc in (400, 200):
+        reader_7500 = d1_reader.RemoteLearningD1Reader(
+            account_id="a", api_token="t", database_id="d",
+            http_post=lambda *args, _sc=sc, **kw: _Resp(_sc, {
+                "success": False,
+                "errors": [{"code": 7500, "message": "too many columns in result set [code: 7500]"}],
+            }),
+        )
+        with pytest.raises(d1_reader.D1SqlError) as exc_info:
+            reader_7500.query("SELECT 1", [])
+        assert not isinstance(exc_info.value, d1_reader.D1OverloadStopError)
+        assert exc_info.value.error_class == "d1_sql_error"
+
+    # 2) Real code 7429 MUST STILL raise D1OverloadStopError!
+    reader_7429 = d1_reader.RemoteLearningD1Reader(
+        account_id="a", api_token="t", database_id="d",
+        http_post=lambda *args, **kw: _Resp(200, {
+            "success": False,
+            "errors": [{"code": 7429, "message": "D1 DB is overloaded"}],
+        }),
+    )
+    with pytest.raises(d1_reader.D1OverloadStopError):
+        reader_7429.query("SELECT 1", [])
+
+    # 3) End-to-end catch-up isolation: table 1 hits D1 code 7500 -> ONLY table 1 is isolated,
+    #    table 2 in the SAME pass STILL reconciles (whole pass is NOT stopped)!
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        learning_conn.execute("INSERT INTO small_full VALUES (77, 'survives_7500')")
+        learning_conn.commit()
+        base_r = d1_reader.SqliteLearningD1Reader(learning_conn)
+
+        class _Fail7500OnOneTable:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                if '"dated_full"' in sql:
+                    raise d1_reader.D1SqlError("too many columns in result set [code: 7500]")
+                return base_r.explain(sql, params)
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                if '"dated_full"' in sql:
+                    raise d1_reader.D1SqlError("too many columns in result set [code: 7500]")
+                return base_r.query(sql, params)
+
+        enqueue_outbox_entry(
+            store, flush_id="f-7500-bad", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(minutes=2)),
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-7500-good", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=now_str,
+        )
+        res = catchup.run(
+            {"trigger_id": "t-f2-7500"},
+            outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=_Fail7500OnOneTable(), table_catalog=_table_catalog(), now_utc=now,
+        )
+        assert res["status"] == "degraded"  # NOT "stopped" (7429)!
+        assert res["isolated_errors"] == 1
+        assert res["table_dirty_processed"] == 1
+        assert store.get("f-7500-good").state == "reconciled"
+        assert pg.conn.execute("SELECT label FROM learning__small_full WHERE id=77").fetchone() == ("survives_7500",)
+
+        # 4) CR Suggestion 5: empty explain() plan MUST fail closed with ExplainGateError!
+        class _EmptyExplainReader:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return []
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                return d1_reader.D1QueryResult(rows=[], rows_read=0)
+
+        g_empty = d1_reader.GuardedD1Reader(_EmptyExplainReader())
+        with pytest.raises(d1_reader.ExplainGateError) as e_empty:
+            g_empty.query_guarded("SELECT id FROM small_full WHERE id = ?", [1], table_name="small_full", estimated_rows_read=1)
+        assert e_empty.value.error_class == "explain_plan_empty"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── SPEC §14-7: Routing KV Gate (`d1_only` / `dual_write_read_d1` / KV fail) ──
+def test_s14_7_catchup_routing_gate_d1_only_dual_write_and_kv_failure() -> None:
+    store = InMemoryOutboxStore()
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    enqueue_outbox_entry(
+        store, flush_id="f-routing-1", source="worker", kind="table_dirty",
+        tables=["small_full"], entry_count=1, error_class="kv_lost",
+        created_at=format_utc_ts(now),
+    )
+
+    class _ExplodingReader:
+        def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+            raise AssertionError("D1 MUST NOT be queried when routing is off or KV read fails!")
+        def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+            raise AssertionError("D1 MUST NOT be queried when routing is off or KV read fails!")
+
+    class _ExplodingPg:
+        def cursor(self) -> Any:
+            raise AssertionError("PG MUST NOT be touched when routing is off or KV read fails!")
+
+    # 1) d1_only -> skipped_routing_off, outbox untouched, 0 D1 reads, 0 PG writes
+    for raw_val in ('{"mode":"d1_only"}', None):
+        r_off = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=_ExplodingPg(),
+            learning_reader=_ExplodingReader(), table_catalog=_table_catalog(),
+            now_utc=now, read_routing_kv=lambda _k, _v=raw_val: _v,
+        )
+        assert r_off["status"] == "skipped_routing_off"
+        assert r_off["exit_code"] == 0
+        assert store.get("f-routing-1").state == "pending"
+
+    # 2) KV read failure -> fail-closed `failed` / `routing_kv_read_failed`, 0 D1 reads, 0 PG writes
+    def _boom(_k: str) -> str:
+        raise RuntimeError("kv_503_down")
+
+    r_fail = catchup.run(
+        {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+        hmac_keys=[CROSS_LANG_KEY], pg_conn=_ExplodingPg(),
+        learning_reader=_ExplodingReader(), table_catalog=_table_catalog(),
+        now_utc=now, read_routing_kv=_boom,
+    )
+    assert r_fail["status"] == "failed"
+    assert r_fail["error_class"] == "routing_kv_read_failed"
+    assert r_fail["exit_code"] == 1
+    assert store.get("f-routing-1").state == "pending"
+
+    # 3) dual_write_read_d1 -> runs normally and reconciles!
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        learning_conn.execute("INSERT INTO small_full VALUES (5, 'routing_on')")
+        learning_conn.commit()
+        r_on = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(), now_utc=now,
+            read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+        )
+        assert r_on["status"] == "ok"
+        assert store.get("f-routing-1").state == "reconciled"
+        assert pg.conn.execute("SELECT label FROM learning__small_full WHERE id=5").fetchone() == ("routing_on",)
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── SPEC §14-10: Large-Window Single-Table Solo Pass (1,000,000 Cap) ──────────
+def test_s14_10_large_table_solo_pass_1m_cap() -> None:
+    store = InMemoryOutboxStore()
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        learning_conn.execute("INSERT INTO small_full VALUES (1, 'normal_t')")
+        learning_conn.execute("INSERT INTO dated_full VALUES (10, '2026-12-19', 0.8)")
+        learning_conn.commit()
+
+        cat = dict(_table_catalog())
+        # Mark `dated_full` as large-window (>200k estimated window rows, like strategy_decision_log 730k)
+        cat["dated_full"] = catchup.TableCatchupMeta(
+            table="dated_full", catchup_class="full", pk_columns=("id",),
+            all_columns=("id", "trade_date", "score"),
+            estimated_rows=50_000, estimated_window_rows=730_000,
+            keyrange_mode="date_lookback", keyrange_column="trade_date", keyrange_window_days=45,
+        )
+
+        # Synthetic reader charging 730,000 rows_read on `dated_full` (>200k regular cap, <=1M solo cap!)
+        base_r = d1_reader.SqliteLearningD1Reader(learning_conn)
+        dated_rows_charge = 730_000
+
+        class _BigWindowReader:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return base_r.explain(sql, params)
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                res = base_r.query(sql, params)
+                if '"dated_full"' in sql:
+                    # Simulate paginated 730k total rows within single-stmt 2x estimate by charging via cap test
+                    return d1_reader.D1QueryResult(rows=res.rows, rows_read=dated_rows_charge)
+                return res
+
+        enqueue_outbox_entry(
+            store, flush_id="f-small-first", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(minutes=2)),
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-large-second", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost",
+            created_at=now_str,
+        )
+
+        # Pass 1: regular table runs; large table is DEFERRED (stays pending) for its own solo pass!
+        r1 = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=_BigWindowReader(), table_catalog=cat, now_utc=now,
+            max_rows_read_per_run=200_000, large_table_solo_max_rows_read=1_000_000,
+        )
+        assert r1["status"] == "ok"
+        assert store.get("f-small-first").state == "reconciled"
+        assert store.get("f-large-second").state == "pending"
+
+        # Pass 2: solo pass runs `dated_full` under 1,000,000 cap (use realistic per-page charge <=2x estimate)
+        class _MultiPageSoloReader:
+            """Emits 3 pages (total 300k > 200k regular cap, <= 1M solo cap), each <= 2x page estimate."""
+            def __init__(self, target_total: int) -> None:
+                self._target_total = target_total
+                self._calls = 0
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return base_r.explain(sql, params)
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                res = base_r.query(sql, params)
+                if '"dated_full"' in sql:
+                    self._calls += 1
+                    # Simulate 1,000-row pages (<=2x page_size=500 estimate!)
+                    return d1_reader.D1QueryResult(rows=res.rows, rows_read=min(1000, self._target_total))
+                return res
+
+        # Use max_rows_read_per_run=400, large_table_solo_max_rows_read=1500 so 1000 rows_read > 400 regular cap
+        # AND <= 1500 solo cap -> succeeds solo!
+        cat["dated_full"] = catchup.TableCatchupMeta(
+            table="dated_full", catchup_class="full", pk_columns=("id",),
+            all_columns=("id", "trade_date", "score"),
+            estimated_rows=50_000, estimated_window_rows=1000,
+            keyrange_mode="date_lookback", keyrange_column="trade_date", keyrange_window_days=45,
+        )
+        r2 = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=_MultiPageSoloReader(1000), table_catalog=cat, now_utc=now,
+            max_rows_read_per_run=400, large_table_solo_max_rows_read=1500,
+        )
+        assert r2["status"] == "ok"
+        assert r2["rows_read"] == 1000
+        assert store.get("f-large-second").state == "reconciled"
+
+        # Pass 3: when solo table exceeds `large_table_solo_max_rows_read` (1000 > 900) -> marks needs_weekend_reload!
+        enqueue_outbox_entry(
+            store, flush_id="f-large-over-1m", source="worker", kind="table_dirty",
+            tables=["dated_full"], entry_count=1, error_class="kv_lost",
+            created_at=now_str,
+        )
+        r3 = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=_MultiPageSoloReader(1000), table_catalog=cat, now_utc=now,
+            max_rows_read_per_run=400, large_table_solo_max_rows_read=900,
+        )
+        assert r3["status"] == "degraded"
+        assert "dated_full" in r3["weekend_reload_required_tables"]
+        assert store.get("f-large-over-1m").state == "dirty_recorded"
+        assert store.get("f-large-over-1m").error_class == "needs_weekend_reload"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+# ── CR r4 Sugg 2 & 3 (§14-2): list_weekend_reload & purge exclusion ───────────
+@pytest.mark.parametrize("store_kind", ["ops_sqlite", "in_memory"])
+def test_s14_2_list_weekend_reload_and_purge_preserves_unresolved_markers(store_kind: str) -> None:
+    store, ops_conn = _make_store(store_kind)
+    try:
+        t_old = datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 15, 0, 0, 0, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)
+
+        enqueue_outbox_entry(
+            store, flush_id="f-wr-old", source="worker", kind="table_dirty",
+            tables=["predictions"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(t_old),
+        )
+        store.mark("f-wr-old", state="dirty_recorded", error_class="needs_weekend_reload", resolved_at=format_utc_ts(t_old))
+
+        enqueue_outbox_entry(
+            store, flush_id="f-wr-mid", source="worker", kind="table_dirty",
+            tables=["strategy_decision_log"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(t_mid),
+        )
+        store.mark("f-wr-mid", state="dirty_recorded", error_class="needs_weekend_reload", resolved_at=format_utc_ts(t_mid))
+
+        enqueue_outbox_entry(
+            store, flush_id="f-normal-old", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(t_old),
+        )
+        store.mark("f-normal-old", state="dirty_recorded", error_class="other_resolved", resolved_at=format_utc_ts(t_old))
+
+        # 1) purge after 82 days MUST delete f-normal-old, MUST PRESERVE unresolved needs_weekend_reload headers!
+        pstats = store.purge(t_now, header_retention_days=30)
+        assert pstats.headers_deleted == 1
+        assert store.get("f-normal-old") is None
+        assert store.get("f-wr-old") is not None
+        assert store.get("f-wr-mid") is not None
+
+        # 2) list_weekend_reload(created_before=...) lists unresolved markers accurately for #751 gap reload!
+        all_wr = store.list_weekend_reload()
+        assert [e.flush_id for e in all_wr] == ["f-wr-old", "f-wr-mid"]
+        old_wr = store.list_weekend_reload(created_before="2026-11-01 00:00:00")
+        assert [e.flush_id for e in old_wr] == ["f-wr-old"]
+
+        # 3) Marking reconciled clears `needs_weekend_reload` error_class so it no longer appears in list_weekend_reload!
+        store.mark("f-wr-old", state="reconciled", resolved_at=format_utc_ts(t_now))
+        resolved = store.get("f-wr-old")
+        assert resolved is not None and resolved.state == "reconciled" and resolved.error_class != "needs_weekend_reload"
+        assert [e.flush_id for e in store.list_weekend_reload()] == ["f-wr-mid"]
+    finally:
+        if ops_conn is not None:
+            ops_conn.close()

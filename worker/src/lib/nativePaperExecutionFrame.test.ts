@@ -38,8 +38,8 @@ function fixture() {
     CREATE TABLE paper_settlements(id INTEGER PRIMARY KEY,account_id INTEGER,order_id INTEGER,symbol TEXT,side TEXT,amount REAL,trade_date TEXT,settlement_date TEXT,settled INTEGER DEFAULT 0);
     CREATE TABLE paper_execution_events(id INTEGER PRIMARY KEY,account_id INTEGER,trade_date TEXT,symbol TEXT,side TEXT,event_type TEXT,status TEXT,reason TEXT,detail_json TEXT,order_id INTEGER,pending_run_id INTEGER,source TEXT,created_at TEXT);
     CREATE TABLE paper_daily_snapshots(account_id INTEGER,date TEXT,cash REAL,positions_value REAL,total_value REAL,pnl REAL,pnl_pct REAL,benchmark_value REAL,twii_value REAL,max_drawdown_to_date REAL,sharpe_30d REAL,sortino_30d REAL,calmar REAL,cagr REAL,created_at TEXT,PRIMARY KEY(account_id,date));
-    CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT);
-    INSERT INTO stocks VALUES(1,'2330'),(2,'0050');
+    CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT,market TEXT DEFAULT 'TWSE',listing_market TEXT);
+    INSERT INTO stocks(id,symbol,market,listing_market) VALUES(1,'2330','TWSE','TWSE'),(2,'0050','TWSE','TWSE');
     CREATE TABLE stock_prices(stock_id INTEGER,date TEXT,close REAL);
     INSERT INTO stock_prices VALUES(1,'2026-09-07',110),(2,'2026-09-07',200);
     CREATE TABLE market_risk(date TEXT,twii_close REAL);

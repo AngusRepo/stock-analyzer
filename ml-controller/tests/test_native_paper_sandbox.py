@@ -168,8 +168,8 @@ def snapshot_state():
         db.executescript("""
           INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date)
           VALUES(2,'2330','TSMC',100,100,100,'2026-09-01');
-          CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT);
-          INSERT INTO stocks VALUES(1,'2330'),(2,'0050');
+          CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT,market TEXT DEFAULT 'TWSE',listing_market TEXT);
+          INSERT INTO stocks(id,symbol,market,listing_market) VALUES(1,'2330','TWSE','TWSE'),(2,'0050','TWSE','TWSE');
           CREATE TABLE stock_prices(stock_id INTEGER,date TEXT,close REAL);
           -- every sandbox session carries its own close: the snapshot marks held positions only on the exact session close
           INSERT INTO stock_prices VALUES(1,'2026-09-07',110),(2,'2026-09-07',200),(1,'2026-09-08',110),(2,'2026-09-08',200),

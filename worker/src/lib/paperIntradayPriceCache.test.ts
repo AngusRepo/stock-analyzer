@@ -156,12 +156,33 @@ function makePositionsDb(symbols: string[]) {
   }
 }
 
+function makeCoreStocksDb(markets: Record<string, { market?: string | null; listing_market?: string | null }>) {
+  return {
+    prepare(sql: string) {
+      assert(sql.includes('COALESCE(listing_market, market)'), 'core lookup must read COALESCE(listing_market, market)')
+      return {
+        bind: (...bound: string[]) => ({
+          all: async () => ({
+            results: bound
+              .filter((symbol) => Object.prototype.hasOwnProperty.call(markets, symbol))
+              .map((symbol) => {
+                const row = markets[symbol]
+                return { symbol, market: row.listing_market ?? row.market ?? null }
+              }),
+          }),
+        }),
+      }
+    },
+  }
+}
+
 test('refreshOpenPositionPostClosePriceCache skips proxy at 13:40/14:20/18:10/18:25 TW and falls back to Yahoo', async () => {
   const tradeDate = '2026-12-10'
   const yahooTime = Date.parse(`${tradeDate}T13:30:00+08:00`) / 1000
   for (const clock of ['13:40:00', '14:20:00', '18:10:00', '18:25:00']) {
     const kv = new FakeKV()
     const db = makePositionsDb(['2330']) as unknown as D1Database
+    const coreDb = makeCoreStocksDb({ '2330': { market: 'TWSE', listing_market: 'TWSE' } }) as unknown as D1Database
     const env = {
       DB: db,
       KV: kv,
@@ -173,7 +194,7 @@ test('refreshOpenPositionPostClosePriceCache skips proxy at 13:40/14:20/18:10/18
       {
         environment: env,
         accountId: 1,
-        databases: { paper: db },
+        databases: { paper: db, core: coreDb },
         nowMs: Date.parse(`${tradeDate}T${clock}+08:00`),
         fetchFrozen: async (input) => {
           const url = String(input)
@@ -203,6 +224,7 @@ test('refreshOpenPositionPostClosePriceCache uses proxy inside broker window (10
   {
     const kv = new FakeKV()
     const db = makePositionsDb(['2330']) as unknown as D1Database
+    const coreDb = makeCoreStocksDb({ '2330': { market: 'TWSE', listing_market: 'TWSE' } }) as unknown as D1Database
     const env = {
       DB: db,
       KV: kv,
@@ -214,7 +236,7 @@ test('refreshOpenPositionPostClosePriceCache uses proxy inside broker window (10
       {
         environment: env,
         accountId: 1,
-        databases: { paper: db },
+        databases: { paper: db, core: coreDb },
         nowMs: Date.parse(`${tradeDate}T10:00:00+08:00`),
         fetchFrozen: async (input) => {
           const url = String(input)
@@ -236,6 +258,7 @@ test('refreshOpenPositionPostClosePriceCache uses proxy inside broker window (10
     const kv = new FakeKV()
     kv.store.set(`holiday:${tradeDate}`, JSON.stringify({ reason: 'typhoon' }))
     const db = makePositionsDb(['2330']) as unknown as D1Database
+    const coreDb = makeCoreStocksDb({ '2330': { market: 'TWSE', listing_market: 'TWSE' } }) as unknown as D1Database
     const env = {
       DB: db,
       KV: kv,
@@ -247,7 +270,7 @@ test('refreshOpenPositionPostClosePriceCache uses proxy inside broker window (10
       {
         environment: env,
         accountId: 1,
-        databases: { paper: db },
+        databases: { paper: db, core: coreDb },
         nowMs: Date.parse(`${tradeDate}T10:00:00+08:00`),
         fetchFrozen: async (input) => {
           const url = String(input)

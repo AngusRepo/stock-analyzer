@@ -432,3 +432,26 @@ def test_hot_parse_memo_is_byte_bounded(db, monkeypatch):
     monkeypatch.setattr(journal, '_PARSED_ENTRY_BYTES', 10)
     read_snapshot(db.query, ids[0]['snapshot_id'])
     assert ids[0]['payload_checksum'] not in journal._parsed
+
+
+def test_p9_nav_speedup_parity_script_masks_wall_clock_and_catches_data_diffs(tmp_path):
+    import importlib.util
+    import sqlite3
+    from pathlib import Path
+    script = Path(__file__).parents[2] / 'audits/p9-nav-speedup-20261221/check_parity.py'
+    spec = importlib.util.spec_from_file_location('p9_nav_check_parity', script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def make_db(path, ts, payload):
+        with sqlite3.connect(path) as conn:
+            conn.execute('CREATE TABLE paired_nav_daily_journal_v1(id INT, recorded_at TEXT, payload TEXT)')
+            conn.execute('INSERT INTO paired_nav_daily_journal_v1 VALUES(1, ?, ?)', (ts, payload))
+
+    a, b, c = tmp_path / 'a.sqlite', tmp_path / 'b.sqlite', tmp_path / 'c.sqlite'
+    make_db(a, '2026-12-22T10:00:00+00:00', '{"v":1}')
+    make_db(b, '2026-12-22T10:05:00+00:00', '{"v":1}')
+    make_db(c, '2026-12-22T10:05:00+00:00', '{"v":2}')
+    assert mod.compare_sqlite(a, b)['ok'] is True
+    diff = mod.compare_sqlite(a, c)
+    assert diff['ok'] is False and diff['diff_tables'][0]['diff_columns'] == ['payload']

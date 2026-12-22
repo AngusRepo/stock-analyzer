@@ -15,6 +15,7 @@ import {
 } from './paperIntradayPriceCache'
 import { sessionMarkDateIssues } from './paperValuationDate'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { persistDailyReview, sealDailyReview } from './paperDailyPlan'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { runDailySnapshot } from './paperWorkerTasks'
 
@@ -617,6 +618,225 @@ test('14:20 snapshot falls back to same-day 13:40 postclose:price:<symbol> cache
       assert.equal(detail.quote_failures['6199']?.yahoo_symbol, '6199.TWO')
       assert.equal(detail.quote_failures['3293']?.reason, 'http_404')
       assert.equal(detail.quote_failures['3293']?.yahoo_symbol, '3293.TWO')
+    } finally {
+      f.close()
+    }
+  }
+})
+
+async function seedPreOpenL4Plan(f: ReturnType<typeof snapshotFixture>, session: string, prevSession: string) {
+  f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+  const plan: any = {
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    account_id: 1,
+    signal_date: prevSession,
+    plan_id: 'a'.repeat(64),
+    parent_plan_id: null,
+    model_checksum: 'b'.repeat(64),
+    policy_identity: 'c'.repeat(64),
+    nav_at_decision: 1e6,
+    account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+    weights: { '1216': 0.5, '6199': 0.5 },
+    targets: {
+      '1216': { weight: 0.5, current_weight: 0.5, locked: false, expected_return_gross: 0 },
+      '6199': { weight: 0.5, current_weight: 0.5, locked: false, expected_return_gross: 0 },
+    },
+    constraints: { name_cap: 0.5, min_weight: 0, max_positions: 5, exposure_cap: 1 },
+    proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 2 },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+  }
+  f.sqls.paper.prepare(
+    'INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json,created_at) VALUES(?,1,?,?,1,?,?,?)',
+  ).run(plan.plan_id, plan.signal_date, plan.policy_identity, 'd'.repeat(64), JSON.stringify(plan), `${session} 00:00:00`)
+  f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(plan.plan_id)
+  const sealNowMs = Date.parse(`${session}T08:10:00+08:00`)
+  const review = await sealDailyReview({ plan, tradeDate: session, contextHash: 'e'.repeat(64), nowMs: sealNowMs, restrictions: [] })
+  await persistDailyReview(f.env.PAPER_DB, plan, review, sealNowMs)
+}
+
+test('14:20 fallback rejects pre-close same-day cache (13:20, 10:00, 13:29:59 TW) without writing L4 reward and accepts >= 13:30:00 TW (13:30:00, 13:30:05)', async () => {
+  const session = '2026-12-21'
+  const prevSession = '2026-12-18'
+  const closeUnix = Date.parse(`${session}T13:30:00+08:00`) / 1000
+
+  // Rejected pre-close cases: 13:20 (via 13:40 Yahoo delayed refresh), 10:00 (+08:00), and 13:29:59 boundary.
+  const preCloseCases: Array<{
+    label: string
+    seedVia1340Refresh?: boolean
+    quoteTimeUnix?: number
+    quoteTimeIso?: string
+  }> = [
+    { label: '13:20 TW via 13:40 delayed Yahoo cache', seedVia1340Refresh: true, quoteTimeUnix: Date.parse(`${session}T13:20:00+08:00`) / 1000 },
+    { label: '10:00 TW cached quote (+08:00 offset)', quoteTimeIso: `${session}T10:00:00+08:00` },
+    { label: '13:29:59 TW boundary (1s before close)', quoteTimeIso: `${session}T05:29:59.000Z` },
+  ]
+
+  for (const tc of preCloseCases) {
+    const f = snapshotFixture()
+    try {
+      await seedPreOpenL4Plan(f, session, prevSession)
+      f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(1,'1216','u','TWSE','TWSE'),(2,'6199','o','OTC','OTC'),(3,'0050','e','TWSE','TWSE')")
+      f.sqls.core.prepare("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES(?,23000,10,'green')").run(session)
+      f.sqls.market.prepare(
+        'INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(3,?,190,190,190,190,190,1000)',
+      ).run(session)
+      f.sqls.paper.exec(`
+        INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date)
+        VALUES (1,'1216','u',1000,80,80,'2026-12-21'), (1,'6199','o',1000,40,40,'2026-12-21')
+      `)
+
+      let fail6199 = false
+      f.ports.fetchFrozen = async (input: any) => {
+        const url = String(input?.url ?? input)
+        if (new URL(url).hostname === 'proxy.invalid') throw new Error('no proxy')
+        const ySym = yahooSymbolFromUrl(url)
+        if (ySym === '1216.TW') return Response.json(yahooBody(closeUnix, 82))
+        if (ySym === '6199.TWO') {
+          if (fail6199) return new Response('', { status: 429 })
+          return Response.json(yahooBody(tc.quoteTimeUnix!, 41.2))
+        }
+        return new Response('Not Found', { status: 404 })
+      }
+
+      if (tc.seedVia1340Refresh) {
+        f.ports.nowMs = Date.parse(`${session}T13:40:00+08:00`)
+        const r1340 = await withPaperExecutionScope(f.ports, () =>
+          refreshOpenPositionPostClosePriceCache(f.env, { tradeDate: session }),
+        )
+        assert.equal(r1340.result.refreshed, 2, `${tc.label}: 13:40 refresh caches quote`)
+      } else {
+        await putPostClosePrice(f.env.KV, {
+          symbol: '6199',
+          price: 41.2,
+          source: 'post_close_yahoo',
+          trade_date: session,
+          quote_time: tc.quoteTimeIso!,
+          updated_at: `${session}T05:40:00.000Z`,
+        })
+      }
+
+      fail6199 = true
+      f.ports.nowMs = Date.parse(`${session}T14:20:00+08:00`)
+      await assert.rejects(
+        withPaperExecutionScope(f.ports, () => runDailySnapshot(f.env, { date: session })),
+        /paper_snapshot_held_marks_missing/,
+        `${tc.label}: pre-close cache must be rejected`,
+      )
+
+      const events = f.sqls.paper.prepare(
+        "SELECT status, detail_json FROM paper_execution_events WHERE event_type='snapshot_audit' AND trade_date=?",
+      ).all(session) as any[]
+      assert.equal(events.some((e) => e.status === 'verified'), false, `${tc.label}: must NOT mark verified`)
+      const pending = events.filter((e) => e.status === 'pending_valuation')
+      assert.equal(pending.length, 1, `${tc.label}: must record pending_valuation`)
+      const pointer = JSON.parse(pending[0].detail_json).evidence_pointer
+      const detail = JSON.parse(f.artifacts.get(pointer.r2_key) ?? '{}').payload.detail
+      assert.equal(detail.marks['6199'], undefined, `${tc.label}: 6199 must remain unpriced`)
+      assert.equal(detail.quote_failures['6199']?.reason, 'cache_before_close', `${tc.label}: quote_failures must record cache_before_close`)
+      assert.equal(
+        f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_daily_snapshots').get()?.n,
+        0,
+        `${tc.label}: must NOT write paper_daily_snapshots`,
+      )
+      assert.equal(
+        f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM l4_policy_account_rewards_v1').get()?.n,
+        0,
+        `${tc.label}: must NOT write L4 account reward`,
+      )
+    } finally {
+      f.close()
+    }
+  }
+
+  // Accepted at-or-after-close cases: 13:30:00 boundary, 13:30:05 UTC Z (via 13:40 refresh), and 13:30:05 +08:00.
+  const postCloseCases: Array<{
+    label: string
+    seedVia1340Refresh?: boolean
+    quoteTimeUnix?: number
+    quoteTimeIso?: string
+    expectedQuoteTime: string
+  }> = [
+    {
+      label: '13:30:00 TW exact close boundary',
+      quoteTimeIso: `${session}T05:30:00.000Z`,
+      expectedQuoteTime: `${session}T05:30:00.000Z`,
+    },
+    {
+      label: '13:30:05 TW via 13:40 Yahoo refresh (UTC Z)',
+      seedVia1340Refresh: true,
+      quoteTimeUnix: Date.parse(`${session}T13:30:05+08:00`) / 1000,
+      expectedQuoteTime: `${session}T05:30:05.000Z`,
+    },
+    {
+      label: '13:30:05 TW explicit +08:00 offset',
+      quoteTimeIso: `${session}T13:30:05+08:00`,
+      expectedQuoteTime: `${session}T13:30:05+08:00`,
+    },
+  ]
+
+  for (const tc of postCloseCases) {
+    const f = snapshotFixture()
+    try {
+      await seedPreOpenL4Plan(f, session, prevSession)
+      f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(1,'1216','u','TWSE','TWSE'),(2,'6199','o','OTC','OTC'),(3,'0050','e','TWSE','TWSE')")
+      f.sqls.core.prepare("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES(?,23000,10,'green')").run(session)
+      f.sqls.market.prepare(
+        'INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(3,?,190,190,190,190,190,1000)',
+      ).run(session)
+      f.sqls.paper.exec(`
+        INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date)
+        VALUES (1,'1216','u',1000,80,80,'2026-12-21'), (1,'6199','o',1000,40,40,'2026-12-21')
+      `)
+
+      let fail6199 = false
+      f.ports.fetchFrozen = async (input: any) => {
+        const url = String(input?.url ?? input)
+        if (new URL(url).hostname === 'proxy.invalid') throw new Error('no proxy')
+        const ySym = yahooSymbolFromUrl(url)
+        if (ySym === '1216.TW') return Response.json(yahooBody(closeUnix, 82))
+        if (ySym === '6199.TWO') {
+          if (fail6199) return new Response('', { status: 429 })
+          return Response.json(yahooBody(tc.quoteTimeUnix!, 43.5))
+        }
+        return new Response('Not Found', { status: 404 })
+      }
+
+      if (tc.seedVia1340Refresh) {
+        f.ports.nowMs = Date.parse(`${session}T13:40:00+08:00`)
+        const r1340 = await withPaperExecutionScope(f.ports, () =>
+          refreshOpenPositionPostClosePriceCache(f.env, { tradeDate: session }),
+        )
+        assert.equal(r1340.result.refreshed, 2)
+      } else {
+        await putPostClosePrice(f.env.KV, {
+          symbol: '6199',
+          price: 43.5,
+          source: 'post_close_yahoo',
+          trade_date: session,
+          quote_time: tc.quoteTimeIso!,
+          updated_at: `${session}T05:40:00.000Z`,
+        })
+      }
+
+      fail6199 = true
+      f.ports.nowMs = Date.parse(`${session}T14:20:00+08:00`)
+      const snap = await withPaperExecutionScope(f.ports, () => runDailySnapshot(f.env, { date: session }))
+      assert.equal(snap.result.valuation.marks['6199'], 43.5, `${tc.label}: post-close cache must be accepted`)
+      assert.equal(snap.result.valuation.mark_evidence['6199'].source, 'post_close_yahoo_cache')
+      assert.equal(snap.result.valuation.mark_evidence['6199'].quote_time, tc.expectedQuoteTime)
+      assert.equal(snap.result.l4Reward?.status, 'recorded', `${tc.label}: L4 reward recorded for valid post-close snapshot`)
+      assert.equal(snap.result.l4Reward?.learning_eligible, true)
+      assert.equal(
+        f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM l4_policy_account_rewards_v1').get()?.n,
+        1,
+        `${tc.label}: L4 reward table has 1 row`,
+      )
+      const events = f.sqls.paper.prepare(
+        "SELECT status, reason FROM paper_execution_events WHERE event_type='snapshot_audit' AND trade_date=?",
+      ).all(session) as any[]
+      assert.equal(events.some((e) => e.status === 'verified' && e.reason === 'dated_marks_complete'), true)
+      assert.equal(events.some((e) => e.status === 'pending_valuation'), false)
     } finally {
       f.close()
     }

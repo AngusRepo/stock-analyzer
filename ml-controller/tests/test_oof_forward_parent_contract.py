@@ -203,3 +203,167 @@ def test_modal_frozen_forward_uses_same_verified_reused_source_as_controller():
     child['windows'][0]['source_manifest_checksum']='0'*64
     result=assess_fold_forward_sources(child['windows'][0],cohort_id=child['cohort_id'],bucket=bucket,manifest=child)
     assert result['ready'] is False
+
+
+def _r33_manifest(model_set: tuple[str, ...]) -> tuple[dict, set[str]]:
+    from services.formal_feature_contract import FEATURE131_SEMANTIC, R33_PROFILE
+
+    cohort_id = "r33-oof-test"
+    window_id = 4
+    version = f"{cohort_id}-w{window_id}"
+    paths: set[str] = set()
+    metrics: dict[str, dict] = {}
+    registrations: dict[str, dict] = {}
+    for model_name in model_set:
+        oof_path = f"oof/{model_name}.npz"
+        paths.add(oof_path)
+        metrics[model_name] = {
+            "status": "ready",
+            "oof_artifact": oof_path,
+            "artifact_checksum": "a" * 64,
+        }
+    for model_name in ("LightGBM", "ExtraTrees"):
+        if model_name not in model_set:
+            continue
+        artifact_path = f"frozen/{model_name}.joblib"
+        metadata_path = f"frozen/{model_name}.json"
+        paths.update((artifact_path, metadata_path))
+        registrations[model_name] = {
+            "status": "shadow_source",
+            "promotion_eligible": False,
+            "version": version,
+            "gcs_path": artifact_path,
+            "metadata_path": metadata_path,
+            "checksum": "sha256:" + "b" * 64,
+        }
+    window: dict = {
+        "window_id": window_id,
+        "model_metrics": metrics,
+        "tree_result": {"artifact_registrations": registrations},
+    }
+    for model_name in ("TabM", "GNN"):
+        if model_name not in model_set:
+            continue
+        artifact_path = f"frozen/{model_name}.pt"
+        metadata_path = f"frozen/{model_name}.json"
+        paths.update((artifact_path, metadata_path))
+        window[f"{model_name}_result"] = {
+            "status": "ok",
+            "version": version,
+            "artifact_path": artifact_path,
+            "metadata_path": metadata_path,
+            "checksum": "sha256:" + "c" * 64,
+        }
+    manifest = {
+        "schema_version": "active8-oof-cohort-manifest-v5",
+        "model_profile_schema_version": R33_PROFILE,
+        "model_set": list(model_set),
+        "status": "ready",
+        "generation_mode": "purged_oof",
+        "cohort_id": cohort_id,
+        "end_date": "2026-12-22",
+        "target_semantic_version": (
+            "next-session-canonical-adjusted-open-to-fifth-session-"
+            "canonical-adjusted-close-net-v4"
+        ),
+        "score_semantic_version": "same-market-same-date-average-tie-percentile-rank-v2",
+        "prep_manifest": {
+            "feature_semantic_version": FEATURE131_SEMANTIC,
+            "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
+            "producer_source_sha": TEST_SOURCE_SHA,
+        },
+        "windows": [window],
+    }
+    _seal(manifest)
+    return manifest, paths
+
+
+from services.alpha_model_roster import R33_MODELS
+
+
+@pytest.mark.parametrize("disabled_family", R33_MODELS)
+def test_oof_parent_contract_accepts_disabling_each_r33_family_individually(disabled_family):
+    """PR #774 r1 F1: disabling any single family among all 10 R33_MODELS (including TabM and GNN)
+    must keep _oof_forward_parent_contract, _exact_ready_oof_manifest, and _latest_ready_oof_manifest ready."""
+    from types import SimpleNamespace
+    from routers.walk_forward import _exact_ready_oof_manifest, _latest_ready_oof_manifest
+    from services.formal_feature_contract import R33_PROFILE
+
+    active_set = tuple(m for m in R33_MODELS if m != disabled_family)
+    manifest, paths = _r33_manifest(active_set)
+    manifest_path = f"walk_forward/oof_cohorts/{manifest['cohort_id']}/manifest.json"
+    manifest_json = json.dumps(manifest)
+
+    class _ManifestBucket(_Bucket):
+        def blob(self, path: str):
+            if path == manifest_path:
+                return SimpleNamespace(exists=lambda: True, download_as_text=lambda: manifest_json)
+            return super().blob(path)
+
+        def list_blobs(self, prefix: str = ""):
+            return [SimpleNamespace(name=manifest_path, download_as_text=lambda: manifest_json)]
+
+    bucket = _ManifestBucket(paths)
+    result = _oof_forward_parent_contract(bucket, manifest)
+    assert result["ready"] is True, (disabled_family, result)
+    assert result["reasons"] == []
+
+    exact_path, exact_manifest, exact_sha = _exact_ready_oof_manifest(bucket, manifest["cohort_id"])
+    assert exact_path == manifest_path
+    assert exact_manifest["model_set"] == list(active_set)
+    assert exact_sha == TEST_SOURCE_SHA
+
+    latest = _latest_ready_oof_manifest(bucket, model_profile_schema_version=R33_PROFILE)
+    assert latest is not None and latest[0] == manifest_path
+
+
+@pytest.mark.parametrize(
+    "disabled_group",
+    [
+        ("TabM", "GNN"),
+        ("LightGBM", "TabM", "GNN"),
+        ("LightGBM", "ExtraTrees", "TabM", "GNN"),
+    ],
+)
+def test_oof_parent_contract_accepts_multi_core_family_disable(disabled_group):
+    """PR #774 r1 F1: disabling TabM+GNN simultaneously (or all 4 core families) stays ready."""
+    active_set = tuple(m for m in R33_MODELS if m not in set(disabled_group))
+    manifest, paths = _r33_manifest(active_set)
+    result = _oof_forward_parent_contract(_Bucket(paths), manifest)
+    assert result["ready"] is True, (disabled_group, result)
+    assert result["reasons"] == []
+
+
+@pytest.mark.parametrize(
+    "disabled_family,missing_active,expected_reason",
+    [
+        ("TabM", "GNN", "exact_core_source_state_invalid:GNN"),
+        ("GNN", "TabM", "exact_core_source_state_invalid:TabM"),
+        ("LightGBM", "ExtraTrees", "exact_tree_source_state_invalid:ExtraTrees"),
+        ("ExtraTrees", "LightGBM", "exact_tree_source_state_invalid:LightGBM"),
+    ],
+)
+def test_oof_parent_contract_keeps_active_core_families_fail_closed(
+    disabled_family, missing_active, expected_reason
+):
+    """PR #774 r1 F1: families still present in manifest.model_set must stay strictly fail-closed
+    when their artifacts or metadata are missing."""
+    active_set = tuple(m for m in R33_MODELS if m != disabled_family)
+    manifest, paths = _r33_manifest(active_set)
+    window = manifest["windows"][0]
+    if missing_active in ("TabM", "GNN"):
+        window.pop(f"{missing_active}_result", None)
+    else:
+        window["tree_result"]["artifact_registrations"].pop(missing_active, None)
+    _seal(manifest)
+    result = _oof_forward_parent_contract(_Bucket(paths), manifest)
+    assert result["ready"] is False
+    assert expected_reason in result["reasons"]
+
+    # Also verify missing GCS blob for an active TabM/GNN family fails closed even when dict is intact.
+    if missing_active in ("TabM", "GNN"):
+        manifest2, paths2 = _r33_manifest(active_set)
+        paths2.discard(f"frozen/{missing_active}.pt")
+        result2 = _oof_forward_parent_contract(_Bucket(paths2), manifest2)
+        assert result2["ready"] is False
+        assert f"exact_core_source_artifact_missing:{missing_active}:object_missing" in result2["reasons"]

@@ -4014,6 +4014,8 @@ def _oof_forward_parent_contract(
         require_object(artifact.get("metadata_path"), f"exact_tree_source_metadata_missing:{model_name}")
 
     for model_name in ("TabM", "GNN"):
+        if model_name not in roster:
+            continue
         result = latest.get(f"{model_name}_result")
         result = result if isinstance(result, dict) else {}
         if result.get("status") != "ok":

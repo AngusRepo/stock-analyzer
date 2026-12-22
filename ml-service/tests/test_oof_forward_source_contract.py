@@ -120,3 +120,54 @@ def test_exact_fold_forward_source_contract_honors_disabled_core_families_in_req
     )
     assert bad["ready"] is False
     assert "exact_tree_source_state_invalid:ExtraTrees" in bad["reasons"]
+
+
+def test_exact_fold_forward_source_contract_tabm_gnn_individual_disable_and_sibling_fail_closed():
+    """Disabling TabM alone keeps GNN fail-closed, and disabling GNN alone keeps TabM fail-closed."""
+    from app.alpha_model_roster import R33_MODELS
+
+    for disabled, sibling in (("TabM", "GNN"), ("GNN", "TabM")):
+        window, paths = _valid_window()
+        for removed in ("XGBoost", disabled):
+            window["model_metrics"].pop(removed, None)
+            window["tree_result"]["artifact_registrations"].pop(removed, None)
+            window.pop(f"{removed}_result", None)
+        window["model_coverage"] = {
+            "requested_models": [m for m in R33_MODELS if m != disabled],
+            "active8_models": list(R33_MODELS),
+        }
+        ok = assess_fold_forward_sources(window, cohort_id="active8-oof-v6-test", bucket=_Bucket(paths))
+        assert ok["ready"] is True, (disabled, ok)
+
+        # Removing the still-active sibling fails closed
+        window.pop(f"{sibling}_result", None)
+        bad = assess_fold_forward_sources(window, cohort_id="active8-oof-v6-test", bucket=_Bucket(paths))
+        assert bad["ready"] is False
+        assert f"exact_core_source_state_invalid:{sibling}" in bad["reasons"]
+
+
+def test_orchestrator_roster_policy_accepts_r33_subsets_and_rejects_invalid():
+    from app.alpha_model_roster import R33_MODELS
+    from app.formal_feature_contract import R33_PROFILE
+    from app.oof_forward_source_contract import assess_orchestrator_roster_policy
+
+    subset = [m for m in R33_MODELS if m not in ("TabM", "GNN")]
+    ok = assess_orchestrator_roster_policy(
+        profile_schema=R33_PROFILE,
+        models=subset,
+        active8_models=list(R33_MODELS),
+    )
+    assert ok == {
+        "r33_training_subset": True,
+        "evidence_models": subset,
+        "roster_ready": True,
+    }
+
+    bad = assess_orchestrator_roster_policy(
+        profile_schema=R33_PROFILE,
+        models=[],
+        active8_models=list(R33_MODELS),
+    )
+    assert bad["r33_training_subset"] is False
+    assert bad["roster_ready"] is False
+    assert bad["evidence_models"] == list(R33_MODELS)

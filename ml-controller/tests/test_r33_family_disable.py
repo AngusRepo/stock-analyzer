@@ -804,9 +804,55 @@ def test_ty11_disabled_families_and_excluded_o_arms_shrink_rw_family_and_serving
 
 
 def test_ty11_modal_orchestrator_accepts_r33_training_subset():
-    """Verify Modal walk_forward_orchestrator does not hard-fail oof_cohort_ready when R33_FAMILY_DISABLED
-    produces a valid subset of R33_MODELS."""
+    """Verify Modal walk_forward_orchestrator roster policy accepts every valid R33_FAMILY_DISABLED
+    subset (including TabM/GNN disables and 1-family survivors) and rejects invalid/non-R33 subsets."""
     from pathlib import Path
+    from app.oof_forward_source_contract import assess_orchestrator_roster_policy
+
+    # 1. Single-family disables across all 10 R33_MODELS families (including TabM & GNN)
+    for disabled in R33_MODELS:
+        subset = [m for m in R33_MODELS if m != disabled]
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=subset,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is True
+        assert policy["roster_ready"] is True
+        assert policy["evidence_models"] == subset
+
+    # 2. Multi-family disable (TabM + GNN) and min-1 survivor
+    for subset in ([m for m in R33_MODELS if m not in {"TabM", "GNN"}], ["TimeXer"]):
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=subset,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is True
+        assert policy["roster_ready"] is True
+        assert policy["evidence_models"] == subset
+
+    # 3. Invalid subsets (empty, unknown token, out-of-order) and non-R33 partial rosters fail closed
+    for bad_models in ([], ["LightGBM", "XGBoost"], ["ExtraTrees", "LightGBM"]):
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=bad_models,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is False
+        assert policy["roster_ready"] is False
+        assert policy["evidence_models"] == list(R33_MODELS)
+
+    legacy_subset = assess_orchestrator_roster_policy(
+        profile_schema="active8-release-model-profiles-v3",
+        models=["LightGBM", "ExtraTrees"],
+        active8_models=["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"],
+    )
+    assert legacy_subset["r33_training_subset"] is False
+    assert legacy_subset["roster_ready"] is False
+
+    # 4. Confirm walk_forward_orchestrator delegates directly to assess_orchestrator_roster_policy
     src = (Path(__file__).resolve().parents[2] / "ml-service" / "modal_app.py").read_text(encoding="utf-8")
-    assert "is_r33_training_model_set(models)" in src
-    assert "r33_training_subset or list(models) == list(active8_models)" in src
+    assert "assess_orchestrator_roster_policy(" in src
+    assert 'roster_policy["evidence_models"]' in src
+    assert 'roster_policy["roster_ready"]' in src

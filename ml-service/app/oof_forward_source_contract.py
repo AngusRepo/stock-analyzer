@@ -103,3 +103,30 @@ def assess_fold_forward_sources(
         "window_id": window_id,
         "expected_version": expected_version,
     }
+
+
+def assess_orchestrator_roster_policy(
+    *,
+    profile_schema: str,
+    models: list[str] | tuple[str, ...],
+    active8_models: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Resolve Modal walk_forward_orchestrator promotion-evidence roster & cohort readiness gate.
+
+    For R33_PROFILE, any valid non-empty R33 training subset (e.g. R33_FAMILY_DISABLED) is accepted
+    and promotion evidence is computed over the requested active families only. Non-R33 profiles
+    require an exact match with active8_models.
+    """
+    from app.alpha_model_roster import is_r33_training_model_set
+    from app.formal_feature_contract import R33_PROFILE
+
+    r33_training_subset = (
+        profile_schema == R33_PROFILE
+        and is_r33_training_model_set(models)
+        and set(models) <= set(active8_models)
+    )
+    return {
+        "r33_training_subset": r33_training_subset,
+        "evidence_models": list(models) if r33_training_subset else list(active8_models),
+        "roster_ready": r33_training_subset or list(models) == list(active8_models),
+    }

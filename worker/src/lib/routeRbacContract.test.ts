@@ -130,6 +130,7 @@ const EXPLICIT_ADMIN_OR_SERVICE_ROUTES = new Set<string>([
   'GET /api/paper/bar-health',
   'GET /api/paper/drawdown-check',
   'GET /api/paper/portfolio-risk',
+  'GET /api/paper/account-risk-state',
   'GET /api/paper/gate-calibration',
   'POST /api/paper/buy',
   'POST /api/paper/sell',
@@ -415,6 +416,7 @@ test('P2 role=user exhaustive: passes home whitelist (daily view=card), returns 
       ['POST', '/api/ml/predict/1'],
       ['GET', '/api/chat/sessions'],
       ['GET', '/api/system/status'],
+      ['GET', '/api/paper/account-risk-state'],
     ]
     for (const [method, path] of explicit403) {
       const hasBody = method !== 'GET'

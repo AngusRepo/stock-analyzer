@@ -11,6 +11,7 @@ meta_layer is not written or compared: its roster fields are a descriptive echo 
 """
 from copy import deepcopy
 import math
+import time
 
 from services.paired_nav_journal import digest
 
@@ -18,6 +19,8 @@ SCHEMA = 'r33-cutover-switch-packet-v1'
 STEPS = ('kv-config', 'admission', 'grant', 'r33-row', 'promotion')
 IDENTITY_KEYS = ('artifact_id', 'cohort_id', 'payload_checksum', 'base_artifact_set_checksum')
 EXIT_FIELDS = ('swingHardStopPct', 'swingMaxHoldSessions')
+READBACK_WINDOW_SECONDS = 90
+READBACK_INTERVAL_SECONDS = 5
 CONFIG_CHANGES_SCHEMA = 'r33-cutover-config-changes-v1'
 LOSS_GUARD_PATH = 'trading:config.circuit.lossGuard'
 LOSS_GUARD_FIELDS = ('lookbackSessions', 'releaseAfterSessions', 'channel', 'minimumLossValue',
@@ -1106,28 +1109,118 @@ def rollback_step(packet, observed):
     return next((name for name in reversed(STEPS) if states[name] == 'done'), None), states
 
 
-def _observe_live_state(packet, *, kv_read, d1_query):
-    """Read live KV + D1 state for `step_states`."""
+def readback_eventually(
+    predicate,
+    *,
+    window=READBACK_WINDOW_SECONDS,
+    interval=READBACK_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    """Poll `predicate()` until truthy or `window` seconds pass (Cloudflare KV ~60s edge cache).
+
+    Shared post-write readback helper for `r33_switch` and `r33_auto_promotion` (SPEC §14.5).
+    Use ONLY for post-write readback; pre-write precondition checks (`check_prior`) must read once
+    and fail closed.
+    """
+    deadline = clock() + window
+    while True:
+        if predicate():
+            return True
+        if clock() >= deadline:
+            return False
+        remaining = deadline - clock()
+        sleep(min(interval, remaining) if remaining > 0 else interval)
+
+
+def kv_readback_eventually(
+    key,
+    expected,
+    *,
+    kv_read,
+    window=READBACK_WINDOW_SECONDS,
+    interval=READBACK_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    """Return True once `kv_read(key)` matches `expected` by canonical digest within `window` seconds."""
+    expected_digest = digest(expected)
+    return readback_eventually(
+        lambda: digest(kv_read(key)) == expected_digest,
+        window=window,
+        interval=interval,
+        clock=clock,
+        sleep=sleep,
+    )
+
+
+def _wait_merged_config(load_merged_config, expected, *, reason, window, interval, clock, sleep):
+    expected_digest = digest(expected)
+    if not readback_eventually(
+        lambda: digest(load_merged_config()) == expected_digest,
+        window=window,
+        interval=interval,
+        clock=clock,
+        sleep=sleep,
+    ):
+        raise _fail(reason)
+
+
+def _wait_active_approval(verify_active_approval, admission, expected_approval, *, reason, window, interval, clock, sleep):
+    expected_digest = digest(expected_approval)
+
+    def _matches():
+        try:
+            return digest(verify_active_approval(admission)) == expected_digest
+        except RuntimeError:
+            return False
+
+    if not readback_eventually(_matches, window=window, interval=interval, clock=clock, sleep=sleep):
+        raise _fail(reason)
+
+
+def _wait_step_states(packet, predicate, *, kv_read, learning_query, window, interval, clock, sleep):
+    captured: dict[str, str] = {}
+
+    def _check():
+        try:
+            observed = _observe_live_state(packet, kv_read=kv_read, learning_query=learning_query)
+            st = step_states(packet, observed)
+        except RuntimeError:
+            return False
+        if predicate(st):
+            captured.clear()
+            captured.update(st)
+            return True
+        return False
+
+    if not readback_eventually(_check, window=window, interval=interval, clock=clock, sleep=sleep):
+        return None
+    return captured
+
+
+def _observe_live_state(packet, *, kv_read, learning_query):
+    """Read live KV + learning D1 state for `step_states`."""
     observed = {w['key']: kv_read(w['key']) for w in packet['writes'].values()}
-    rows = d1_query('SELECT * FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?',
-                    [packet['ensemble_row']['artifact_id']])
+    rows = learning_query('SELECT * FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?',
+                          [packet['ensemble_row']['artifact_id']])
     observed['r33_row'] = rows[0] if rows else None
-    pointers = d1_query('SELECT * FROM active8_ensemble_pointer_v1 WHERE singleton_id=1', [])
+    pointers = learning_query('SELECT * FROM active8_ensemble_pointer_v1 WHERE singleton_id=1', [])
     if len(pointers) != 1:
         raise _fail('ensemble_pointer_cardinality')
     observed['pointer'] = pointers[0]
     return observed
 
 
-def promote_r33_reinstate(packet, *, d1_client, confirm=True, reason='r33_auto_promotion_rollback'):
+def promote_r33_reinstate(packet, *, learning_client, confirm=True, reason='r33_auto_promotion_rollback'):
     """Invoke the atomic publisher in `reinstate=True` mode for a reverse-cutover packet."""
     from services.model_artifact_registry import run_active8_ensemble_bundle_promotion_controller
     row = packet['ensemble_row']
-    registry = d1_client.query(
+    registry = learning_client.query(
         "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
         [row['training_run_id']],
     )
-    pointers = d1_client.query('SELECT * FROM model_champion_pointers', [])
+    pointers = learning_client.query('SELECT * FROM model_champion_pointers', [])
     result = run_active8_ensemble_bundle_promotion_controller(
         training_run_id=row['training_run_id'],
         registry_rows=registry,
@@ -1152,21 +1245,30 @@ def unwind_cutover_steps(
     kv_read,
     kv_write,
     load_merged_config,
-    d1_query,
-    d1_execute=None,
+    learning_query,
+    learning_execute=None,
     snapshot_config=None,
     restore_exit_rules=None,
+    failed_step=None,
+    readback_window=READBACK_WINDOW_SECONDS,
+    readback_interval=READBACK_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
 ):
     """Undo already-written cutover steps in exact reverse order (r33-row -> grant -> admission -> kv-config).
 
     Never deletes an archived historical row on a rollback packet (`packet['rollback'] is True`),
     and refuses to unwind once `promotion` has committed (pointer already moved).
+    When `failed_step` is provided, that step is unconditionally treated as possibly written
+    (KV PUT may have succeeded before a readback timeout while edge caches still serve the old
+    value): it writes back `before` and waits for readback confirmation, returning `unwound=False`
+    if readback does not confirm.
     Returns `{'status': 'rolled_back'|'rollback_failed', ...}`.
     """
     is_reverse_packet = packet.get('rollback') is True
     steps_unwound: list[str] = []
     try:
-        observed = _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query)
+        observed = _observe_live_state(packet, kv_read=kv_read, learning_query=learning_query)
     except Exception as exc:
         return {
             'status': 'rollback_failed', 'unwound': False, 'steps_unwound': steps_unwound,
@@ -1186,15 +1288,15 @@ def unwind_cutover_steps(
             if step == 'r33-row':
                 if is_reverse_packet:
                     continue
-                if observed['r33_row'] is not None:
-                    if d1_execute is None:
-                        raise _fail('d1_execute_required_for_candidate_unwind')
-                    d1_execute(
+                if observed['r33_row'] is not None or step == failed_step:
+                    if learning_execute is None:
+                        raise _fail('learning_execute_required_for_candidate_unwind')
+                    learning_execute(
                         "DELETE FROM active8_ensemble_artifacts_v1 WHERE artifact_id=? AND state='candidate' "
                         "AND production_effect=0",
                         [packet['ensemble_row']['artifact_id']],
                     )
-                    after_rows = d1_query(
+                    after_rows = learning_query(
                         'SELECT * FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?',
                         [packet['ensemble_row']['artifact_id']],
                     )
@@ -1205,19 +1307,35 @@ def unwind_cutover_steps(
 
             write = packet['writes'][step]
             live_val = kv_read(write['key'])
-            if digest(live_val) == digest(write['before']):
+            live_digest = digest(live_val)
+            before_digest = digest(write['before'])
+            after_digest = digest(write['after'])
+            force_restore = (step == failed_step)
+            if not force_restore and live_digest == before_digest:
                 continue
-            if digest(live_val) != digest(write['after']):
+            if live_digest not in (before_digest, after_digest):
                 raise _fail('live_value_changed_before_unwind:' + write['key'])
             restored = rollback_value(packet, step, restore_exit_rules if step == 'kv-config' else None)
             if step == 'kv-config' and snapshot_config is not None:
                 snapshot_config(write['after'], restored, 'r33_cutover_unwind_' + packet['packet_checksum'][:16])
             kv_write(write['key'], restored)
+            if not kv_readback_eventually(
+                write['key'], restored, kv_read=kv_read,
+                window=readback_window, interval=readback_interval, clock=clock, sleep=sleep,
+            ):
+                raise _fail('unwind_kv_readback_timeout:' + write['key'])
             if step == 'kv-config':
                 prior_cfg = packet['approval']['prior_runtime_approval']['configuration']['trading_config']
                 expected_merged = rollback_merged_config(prior_cfg, restore_exit_rules)
-                if digest(load_merged_config()) != digest(expected_merged):
-                    raise _fail('worker_merged_config_not_the_prior_config')
+                _wait_merged_config(
+                    load_merged_config,
+                    expected_merged,
+                    reason='worker_merged_config_not_the_prior_config',
+                    window=readback_window,
+                    interval=readback_interval,
+                    clock=clock,
+                    sleep=sleep,
+                )
             steps_unwound.append(step)
         except Exception as exc:
             return {
@@ -1225,12 +1343,22 @@ def unwind_cutover_steps(
                 'unwind_failed_step': step, 'unwind_error': str(exc), 'step_states': None,
             }
 
-    try:
-        post_states = step_states(packet, _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query))
-    except Exception as exc:
+    post_states = _wait_step_states(
+        packet,
+        lambda st: all(v == 'pending' for v in st.values()),
+        kv_read=kv_read,
+        learning_query=learning_query,
+        window=readback_window,
+        interval=readback_interval,
+        clock=clock,
+        sleep=sleep,
+    )
+    if post_states is None:
         return {
             'status': 'rollback_failed', 'unwound': False, 'steps_unwound': steps_unwound,
-            'unwind_failed_step': 'verify_post_unwind', 'unwind_error': str(exc), 'step_states': None,
+            'unwind_failed_step': 'verify_post_unwind',
+            'unwind_error': 'r33_switch:post_unwind_state_not_pending',
+            'step_states': None,
         }
     return {
         'status': 'rolled_back', 'unwound': True, 'steps_unwound': steps_unwound,
@@ -1246,29 +1374,39 @@ def execute_reverse_cutover(
     kv_write,
     load_merged_config,
     verify_active_approval,
-    d1_query,
+    learning_query,
     promote_reinstate,
     snapshot_config=None,
     read_serving_table=None,
     check_worker_serves=None,
     before_step=None,
+    readback_window=READBACK_WINDOW_SECONDS,
+    readback_interval=READBACK_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
 ):
     """Execute a 5-step reverse cutover to the prior R33 object using the same validators.
 
     - Validates the sealed rollback packet before any write.
     - Runs `kv-config -> admission -> grant -> r33-row (verify archived) -> promotion (reinstate)`.
     - Resumable from `step_states` when a prior run stopped mid-way.
-    - On mid-way failure, unwinds already-written steps in reverse order and returns
-      `status='rollback_failed'` (preserving unwind details for critical alerting and retry).
+    - When `before_step(step)` raises (e.g. kill switch turned off), stops immediately at the step
+      boundary with 0 further writes and NO unwind, returning `status='halted_by_kill_switch'`.
+    - Post-write readbacks retry within `readback_window` (default 90s / 5s) to absorb Cloudflare
+      KV edge cache lag; pre-write `check_prior` reads once and fails closed.
+    - On mid-way failure, unwinds already-written steps (and unconditionally restores the failed
+      step) in reverse order and returns `status='rollback_failed'`.
     - On full completion, returns `status='rolled_back'`.
     """
     packet_checksum = packet.get('packet_checksum') if isinstance(packet, dict) else None
+    rb_kw = dict(window=readback_window, interval=readback_interval, clock=clock, sleep=sleep)
 
     def _fail_result(*, failed_step, error, steps_completed, receipts, unwind=None, states=None):
         unwind = unwind or {}
         return {
             'status': 'rollback_failed',
             'already_completed': False,
+            'halted_before_step': None,
             'failed_step': failed_step,
             'error': str(error),
             'unwound': bool(unwind.get('unwound', False)),
@@ -1293,7 +1431,7 @@ def execute_reverse_cutover(
         return _fail_result(failed_step='validate_packet', error=exc, steps_completed=[], receipts={})
 
     try:
-        observed = _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query)
+        observed = _observe_live_state(packet, kv_read=kv_read, learning_query=learning_query)
         states = step_states(packet, observed)
     except Exception as exc:
         return _fail_result(failed_step='observe', error=exc, steps_completed=[], receipts={})
@@ -1302,6 +1440,7 @@ def execute_reverse_cutover(
         return {
             'status': 'rolled_back',
             'already_completed': True,
+            'halted_before_step': None,
             'failed_step': None,
             'error': None,
             'unwound': False,
@@ -1336,23 +1475,47 @@ def execute_reverse_cutover(
             current_step = step
             if step in ('kv-config', 'admission', 'grant') and states[step] == 'done':
                 if step == 'kv-config':
-                    if digest(load_merged_config()) != digest(granted_config):
-                        raise _fail('worker_merged_config_not_the_granted_config')
+                    _wait_merged_config(
+                        load_merged_config, granted_config,
+                        reason='worker_merged_config_not_the_granted_config', **rb_kw,
+                    )
                 if step == 'grant':
-                    if digest(verify_active_approval(packet['admission'])) != digest(packet['approval']):
-                        raise _fail('active_grant_not_the_cutover_grant')
+                    _wait_active_approval(
+                        verify_active_approval, packet['admission'], packet['approval'],
+                        reason='active_grant_not_the_cutover_grant', **rb_kw,
+                    )
                 steps_completed.append(step)
                 continue
 
             if before_step is not None:
-                before_step(step)
+                try:
+                    before_step(step)
+                except Exception as exc:
+                    return {
+                        'status': 'halted_by_kill_switch',
+                        'already_completed': False,
+                        'halted_before_step': step,
+                        'observed_mode': getattr(exc, 'observed_mode', None),
+                        'failed_step': None,
+                        'error': str(exc),
+                        'unwound': False,
+                        'steps_completed': list(steps_completed),
+                        'steps_unwound': [],
+                        'unwind_failed_step': None,
+                        'unwind_error': None,
+                        'step_states': dict(states),
+                        'packet_checksum': packet_checksum,
+                        'receipts': receipts,
+                    }
 
             if step in packet['writes']:
                 write = packet['writes'][step]
                 step_receipt = {}
                 if step != 'kv-config':
-                    if digest(load_merged_config()) != digest(granted_config):
-                        raise _fail('worker_merged_config_not_the_granted_config')
+                    _wait_merged_config(
+                        load_merged_config, granted_config,
+                        reason='worker_merged_config_not_the_granted_config', **rb_kw,
+                    )
                 if kv_read(write['key']) != write['before']:
                     raise _fail('live_value_changed_before_write:' + write['key'])
                 if step == 'kv-config':
@@ -1366,22 +1529,37 @@ def execute_reverse_cutover(
                         raise _fail('live_value_changed_before_write:' + write['key'])
                 kv_write(write['key'], write['after'])
                 if step == 'kv-config':
-                    if digest(load_merged_config()) != digest(granted_config):
-                        raise _fail('worker_merged_config_not_the_granted_config')
+                    _wait_merged_config(
+                        load_merged_config, granted_config,
+                        reason='worker_merged_config_not_the_granted_config', **rb_kw,
+                    )
                 if step == 'grant':
-                    if digest(verify_active_approval(packet['admission'])) != digest(packet['approval']):
-                        raise _fail('active_grant_not_the_cutover_grant')
-                states = step_states(packet, _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query))
-                if states[step] != 'done':
+                    _wait_active_approval(
+                        verify_active_approval, packet['admission'], packet['approval'],
+                        reason='active_grant_not_the_cutover_grant', **rb_kw,
+                    )
+                next_states = _wait_step_states(
+                    packet,
+                    lambda st, s=step: st[s] == 'done',
+                    kv_read=kv_read,
+                    learning_query=learning_query,
+                    **rb_kw,
+                )
+                if next_states is None:
                     raise _fail('step_readback_not_done:' + step)
+                states = next_states
                 receipts[step] = step_receipt
                 steps_completed.append(step)
             elif step == 'r33-row':
-                if digest(load_merged_config()) != digest(granted_config):
-                    raise _fail('worker_merged_config_not_the_granted_config')
-                if digest(verify_active_approval(packet['admission'])) != digest(packet['approval']):
-                    raise _fail('active_grant_not_the_cutover_grant')
-                live_obs = _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query)
+                _wait_merged_config(
+                    load_merged_config, granted_config,
+                    reason='worker_merged_config_not_the_granted_config', **rb_kw,
+                )
+                _wait_active_approval(
+                    verify_active_approval, packet['admission'], packet['approval'],
+                    reason='active_grant_not_the_cutover_grant', **rb_kw,
+                )
+                live_obs = _observe_live_state(packet, kv_read=kv_read, learning_query=learning_query)
                 live_row = live_obs['r33_row']
                 if (live_row is None
                         or not all(live_row.get(k) == v for k, v in packet['ensemble_row'].items())
@@ -1403,17 +1581,28 @@ def execute_reverse_cutover(
                 }
                 steps_completed.append('r33-row')
             elif step == 'promotion':
-                if digest(load_merged_config()) != digest(granted_config):
-                    raise _fail('worker_merged_config_not_the_granted_config')
-                if digest(verify_active_approval(packet['admission'])) != digest(packet['approval']):
-                    raise _fail('active_grant_not_the_cutover_grant')
+                _wait_merged_config(
+                    load_merged_config, granted_config,
+                    reason='worker_merged_config_not_the_granted_config', **rb_kw,
+                )
+                _wait_active_approval(
+                    verify_active_approval, packet['admission'], packet['approval'],
+                    reason='active_grant_not_the_cutover_grant', **rb_kw,
+                )
                 promo = promote_reinstate(packet)
                 if not isinstance(promo, dict) or promo.get('status') != 'ok' or promo.get('readback_verified') is not True:
                     decision = promo.get('decision') if isinstance(promo, dict) else 'invalid_result'
                     raise _fail('promotion_reinstate_not_committed:' + str(decision))
-                states = step_states(packet, _observe_live_state(packet, kv_read=kv_read, d1_query=d1_query))
-                if not all(states[name] == 'done' for name in STEPS):
+                final_states = _wait_step_states(
+                    packet,
+                    lambda st: all(st[name] == 'done' for name in STEPS),
+                    kv_read=kv_read,
+                    learning_query=learning_query,
+                    **rb_kw,
+                )
+                if final_states is None:
                     raise _fail('promotion_readback_incomplete')
+                states = final_states
                 receipts['promotion'] = promo
                 steps_completed.append('promotion')
     except Exception as exc:
@@ -1422,8 +1611,13 @@ def execute_reverse_cutover(
             kv_read=kv_read,
             kv_write=kv_write,
             load_merged_config=load_merged_config,
-            d1_query=d1_query,
+            learning_query=learning_query,
             snapshot_config=snapshot_config,
+            failed_step=current_step,
+            readback_window=readback_window,
+            readback_interval=readback_interval,
+            clock=clock,
+            sleep=sleep,
         )
         return _fail_result(
             failed_step=current_step,
@@ -1436,6 +1630,7 @@ def execute_reverse_cutover(
     return {
         'status': 'rolled_back',
         'already_completed': False,
+        'halted_before_step': None,
         'failed_step': None,
         'error': None,
         'unwound': False,

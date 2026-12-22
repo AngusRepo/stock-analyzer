@@ -748,13 +748,14 @@ def test_forward_then_reverse_cutover_restores_exact_d1_and_kv_state(monkeypatch
         kv_write=w['kv_write'],
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
-        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, d1_client=db),
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
         snapshot_config=lambda b, a, src: snapshots_taken.append(src) or 'snap-rev-1',
         read_serving_table=lambda path: w['serving_tables'][path],
     )
     assert result['status'] == 'rolled_back'
     assert result['already_completed'] is False
+    assert result['halted_before_step'] is None
     assert result['steps_completed'] == list(r33_switch.STEPS)
     assert result['steps_unwound'] == []
     assert result['failed_step'] is None
@@ -777,7 +778,7 @@ def test_forward_then_reverse_cutover_restores_exact_d1_and_kv_state(monkeypatch
         kv_write=lambda k, v: writes_after.append(k),
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
+        learning_query=db.query,
         promote_reinstate=lambda pkt: pytest.fail('must not re-promote when already rolled back'),
     )
     assert rerun['status'] == 'rolled_back' and rerun['already_completed'] is True
@@ -790,8 +791,8 @@ def test_forward_then_reverse_cutover_restores_exact_d1_and_kv_state(monkeypatch
 
 @pytest.mark.parametrize('fail_at,expected_unwind', [
     ('kv-config', ['kv-config']),
-    ('admission', ['kv-config']),
-    ('grant', ['admission', 'kv-config']),
+    ('admission', ['admission', 'kv-config']),
+    ('grant', ['grant', 'admission', 'kv-config']),
     ('r33-row', ['grant', 'admission', 'kv-config']),
     ('promotion', ['grant', 'admission', 'kv-config']),
 ])
@@ -807,22 +808,28 @@ def test_reverse_cutover_mid_failure_unwinds_in_reverse_order_and_returns_rollba
     kv_before = deepcopy(w['kv'])
     db_before = _full_db_state(db)
     write_log: list[tuple[str, str]] = []
-    merged_calls = {'n': 0}
+    virtual_now = [0.0]
+
+    def fake_sleep(seconds):
+        virtual_now[0] += seconds
 
     def tracking_kv_write(key, value):
-        if fail_at == 'admission' and key == active8_paper_admission.KEY:
-            raise RuntimeError('injected_admission_kv_failure')
-        if fail_at == 'grant' and key == RUNTIME_KEY:
-            raise RuntimeError('injected_grant_kv_failure')
-        write_log.append((key, 'after' if digest(value) == digest(
+        phase = 'after' if digest(value) == digest(
             next(v['after'] for v in rev_packet['writes'].values() if v['key'] == key)
-        ) else 'before'))
+        ) else 'before'
+        if phase == 'after':
+            if fail_at == 'admission' and key == active8_paper_admission.KEY:
+                raise RuntimeError('injected_admission_kv_failure')
+            if fail_at == 'grant' and key == RUNTIME_KEY:
+                raise RuntimeError('injected_grant_kv_failure')
+        write_log.append((key, phase))
         w['kv_write'](key, value)
 
+    kv_cfg_after_digest = digest(rev_packet['writes']['kv-config']['after'])
+
     def flaky_merged():
-        merged_calls['n'] += 1
-        # Call 1 is check_prior; call 2 is post-kv-config verification -> simulate Worker edge lag!
-        if fail_at == 'kv-config' and merged_calls['n'] == 2:
+        # For fail_at='kv-config', stay stale across the entire 90s post-write window until unwound.
+        if fail_at == 'kv-config' and digest(w['kv_read']('trading:config')) == kv_cfg_after_digest:
             return {'stale': True}
         return w['load_merged']()
 
@@ -834,7 +841,7 @@ def test_reverse_cutover_mid_failure_unwinds_in_reverse_order_and_returns_rollba
     def promote_fn(pkt):
         if fail_at == 'promotion':
             raise RuntimeError('injected_publisher_failure')
-        return r33_switch.promote_r33_reinstate(pkt, d1_client=db)
+        return r33_switch.promote_r33_reinstate(pkt, learning_client=db)
 
     result = r33_switch.execute_reverse_cutover(
         rev_packet,
@@ -843,15 +850,19 @@ def test_reverse_cutover_mid_failure_unwinds_in_reverse_order_and_returns_rollba
         kv_write=tracking_kv_write,
         load_merged_config=flaky_merged,
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
+        learning_query=db.query,
         promote_reinstate=promote_fn,
         read_serving_table=read_table,
+        clock=lambda: virtual_now[0],
+        sleep=fake_sleep,
     )
     assert result['status'] == 'rollback_failed'
     assert result['failed_step'] == fail_at
     assert result['unwound'] is True
     assert result['steps_unwound'] == expected_unwind
     assert result['unwind_failed_step'] is None
+    if fail_at == 'kv-config':
+        assert virtual_now[0] == r33_switch.READBACK_WINDOW_SECONDS
 
     # Live KV and D1 are cleanly back to Cohort B; Cohort A's archived row is untouched (NEVER deleted).
     assert w['kv'] == kv_before
@@ -887,7 +898,7 @@ def test_reverse_cutover_unwind_failure_returns_rollback_failed_and_can_resume_n
         kv_write=flaky_kv_write,
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
+        learning_query=db.query,
         promote_reinstate=failing_promote,
     )
     assert first['status'] == 'rollback_failed'
@@ -905,8 +916,8 @@ def test_reverse_cutover_unwind_failure_returns_rollback_failed_and_can_resume_n
         kv_write=w['kv_write'],
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
-        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, d1_client=db),
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
     )
     assert resumed['status'] == 'rolled_back'
     assert _db_snapshot_for_cohort(db, 'run-c1', w['packet_a']['ensemble_row']['artifact_id']) == w['snapshot_a_before']
@@ -931,8 +942,8 @@ def test_forward_cutover_mid_failure_unwind_deletes_candidate_row_and_restores_k
         kv_read=w['kv_read'],
         kv_write=w['kv_write'],
         load_merged_config=w['load_merged'],
-        d1_query=db.query,
-        d1_execute=lambda sql, params: (db.conn.execute(sql, params), db.conn.commit()),
+        learning_query=db.query,
+        learning_execute=lambda sql, params: (db.conn.execute(sql, params), db.conn.commit()),
     )
     assert unwind['status'] == 'rolled_back' and unwind['unwound'] is True
     assert unwind['steps_unwound'] == ['r33-row', 'grant', 'admission', 'kv-config']
@@ -955,7 +966,7 @@ def test_prepare_reverse_cutover_and_execute_fail_closed_on_invalid_inputs(monke
         kv_write=lambda k, v: writes.append(k),
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
+        learning_query=db.query,
         promote_reinstate=lambda pkt: pytest.fail('should not run'),
     )
     assert res_non_rb['status'] == 'rollback_failed'
@@ -973,7 +984,7 @@ def test_prepare_reverse_cutover_and_execute_fail_closed_on_invalid_inputs(monke
         kv_write=lambda k, v: writes.append(k),
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
+        learning_query=db.query,
         promote_reinstate=lambda pkt: pytest.fail('should not run'),
     )
     assert res_tampered['status'] == 'rollback_failed'
@@ -1073,8 +1084,8 @@ def test_superseded_plan_closure_in_reverse_cutover_all_scenarios(monkeypatch):
         kv_write=w['kv_write'],
         load_merged_config=w['load_merged'],
         verify_active_approval=w['verify_approval'],
-        d1_query=db.query,
-        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, d1_client=db),
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
     )
     assert res['status'] == 'rolled_back'
 
@@ -1162,3 +1173,369 @@ def test_superseded_plan_closure_in_reverse_cutover_all_scenarios(monkeypatch):
     ) is None
     with pytest.raises(ValueError, match='l4_daily_plan_model_changed'):
         l4_oof_lifecycle.daily_plan_closure(live_config_a, '2026-11-10', _FakePaperPlans(plan_c))
+
+
+# =============================================================================
+# 5. CR r1 Regression Tests: F2 (kill switch), F3 (readback retry), F4 (unwind failed step), S1 (row state)
+# =============================================================================
+
+@pytest.mark.parametrize('halt_at', list(r33_switch.STEPS))
+def test_reverse_cutover_kill_switch_halts_at_every_step_with_zero_writes_after_off_and_resumes(
+    monkeypatch, halt_at
+):
+    """F2: Turning kill switch off before any step halts immediately with 0 writes/no unwind, then resumes cleanly."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+
+    class _KillSwitchOff(RuntimeError):
+        def __init__(self, step):
+            self.step = step
+            self.observed_mode = 'off'
+            super().__init__(f'halted_by_kill_switch:{step}:off')
+
+    state = {'off': False}
+    writes_after_off: list[str] = []
+    promotes_after_off: list[str] = []
+
+    def tracking_kv_write(key, value):
+        if state['off']:
+            writes_after_off.append(key)
+        w['kv_write'](key, value)
+
+    def tracking_promote(pkt):
+        if state['off']:
+            promotes_after_off.append(pkt['packet_checksum'])
+        return r33_switch.promote_r33_reinstate(pkt, learning_client=db)
+
+    def before_step(step):
+        if step == halt_at:
+            state['off'] = True
+            raise _KillSwitchOff(step)
+
+    halted = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=tracking_kv_write,
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=tracking_promote,
+        before_step=before_step,
+    )
+    assert halted['status'] == 'halted_by_kill_switch'
+    assert halted['halted_before_step'] == halt_at
+    assert halted['observed_mode'] == 'off'
+    assert halted['unwound'] is False
+    assert halted['steps_unwound'] == []
+    assert halted['failed_step'] is None
+    assert isinstance(halted['step_states'], dict)
+    # Strict invariant: 0 KV writes and 0 publisher promotions after kill switch turned off.
+    assert writes_after_off == []
+    assert promotes_after_off == []
+
+    # Turn kill switch back on and resume with the exact same packet -> completes to rolled_back!
+    state['off'] = False
+    resumed = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=tracking_kv_write,
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=tracking_promote,
+        before_step=lambda step: None,
+    )
+    assert resumed['status'] == 'rolled_back'
+    assert resumed['halted_before_step'] is None
+    assert _db_snapshot_for_cohort(db, 'run-c1', w['packet_a']['ensemble_row']['artifact_id']) == w['snapshot_a_before']
+
+
+def test_readback_eventually_waits_out_edge_lag_and_times_out_at_90s():
+    """F3: Shared readback helper polls every 5s up to 90s."""
+    replies = iter([['old'], ['old'], ['old'], ['new']])
+    now, sleeps = [0.0], []
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    assert r33_switch.kv_readback_eventually(
+        'k', ['new'], kv_read=lambda key: next(replies), clock=lambda: now[0], sleep=fake_sleep
+    )
+    assert sleeps == [5, 5, 5]
+
+    now2, sleeps2 = [0.0], []
+
+    def fake_sleep2(sec):
+        sleeps2.append(sec)
+        now2[0] += sec
+
+    assert not r33_switch.kv_readback_eventually(
+        'k', ['new'], kv_read=lambda key: ['old'], clock=lambda: now2[0], sleep=fake_sleep2
+    )
+    assert now2[0] == 90
+    assert all(s == 5 for s in sleeps2)
+
+
+def test_reverse_cutover_tolerates_worker_merged_config_and_approval_edge_lag_but_check_prior_fails_fast(monkeypatch):
+    """F3: Post-write merged config & grant readbacks retry up to 90s; pre-write check_prior reads once & fails closed."""
+    # Part A: Pre-write check_prior MUST read once (0 sleeps, 0 writes) and fail closed.
+    w0 = _build_two_cohort_world(monkeypatch)
+    w0['execute_forward_b']()
+    w0['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev0 = w0['prepare_reverse_to_a']()
+    prior_reads, prior_sleeps, prior_writes = [], [], []
+
+    def stale_prior_merged():
+        prior_reads.append(1)
+        return {'stale': True}
+
+    res0 = r33_switch.execute_reverse_cutover(
+        rev0,
+        now=w0['clock']['now'],
+        kv_read=w0['kv_read'],
+        kv_write=lambda k, v: prior_writes.append(k),
+        load_merged_config=stale_prior_merged,
+        verify_active_approval=w0['verify_approval'],
+        learning_query=w0['db'].query,
+        promote_reinstate=lambda pkt: pytest.fail('should not promote'),
+        clock=lambda: 0.0,
+        sleep=lambda s: prior_sleeps.append(s),
+    )
+    assert res0['status'] == 'rollback_failed'
+    assert res0['failed_step'] == 'check_prior'
+    assert len(prior_reads) == 1
+    assert prior_sleeps == []
+    assert prior_writes == []
+
+    # Part B: Post-write Worker merged config lags 3 reads (15s) AND grant approval lags 2 reads (10s) -> succeeds!
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+
+    now, sleeps = [0.0], []
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    kv_cfg_after_digest = digest(rev_packet['writes']['kv-config']['after'])
+    grant_after_digest = digest(rev_packet['writes']['grant']['after'])
+    merged_lag = {'remaining': 3}
+    grant_lag = {'remaining': 2}
+
+    def lagging_merged():
+        if digest(w['kv_read']('trading:config')) == kv_cfg_after_digest and merged_lag['remaining'] > 0:
+            merged_lag['remaining'] -= 1
+            return {'stale': True}
+        return w['load_merged']()
+
+    def lagging_approval(admission, **kw):
+        if digest(w['kv_read'](RUNTIME_KEY)) == grant_after_digest and grant_lag['remaining'] > 0:
+            grant_lag['remaining'] -= 1
+            raise RuntimeError('active8_paper_operator_approval_missing_changed_or_revoked')
+        return w['verify_approval'](admission, **kw)
+
+    res = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=w['kv_write'],
+        load_merged_config=lagging_merged,
+        verify_active_approval=lagging_approval,
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
+        clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    assert res['status'] == 'rolled_back'
+    assert sleeps == [5, 5, 5, 5, 5]
+    assert now[0] == 25.0
+    assert _db_snapshot_for_cohort(db, 'run-c1', w['packet_a']['ensemble_row']['artifact_id']) == w['snapshot_a_before']
+
+
+def test_unwind_tolerates_worker_merged_config_edge_lag_after_kv_restore(monkeypatch):
+    """F3: Unwind post-write Worker merged config check also retries within 90s."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+
+    for step in ('kv-config', 'admission'):
+        w['kv_write'](rev_packet['writes'][step]['key'], rev_packet['writes'][step]['after'])
+
+    now, sleeps = [0.0], []
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    kv_cfg_before_digest = digest(rev_packet['writes']['kv-config']['before'])
+    unwind_lag = {'remaining': 2}
+
+    def lagging_merged():
+        if digest(w['kv_read']('trading:config')) == kv_cfg_before_digest and unwind_lag['remaining'] > 0:
+            unwind_lag['remaining'] -= 1
+            return {'stale': True}
+        return w['load_merged']()
+
+    unwind = r33_switch.unwind_cutover_steps(
+        rev_packet,
+        kv_read=w['kv_read'],
+        kv_write=w['kv_write'],
+        load_merged_config=lagging_merged,
+        learning_query=db.query,
+        clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    assert unwind['status'] == 'rolled_back' and unwind['unwound'] is True
+    assert unwind['steps_unwound'] == ['admission', 'kv-config']
+    assert sleeps == [5, 5]
+
+
+def test_unwind_unconditionally_restores_failed_step_even_when_kv_read_serves_stale_before(monkeypatch):
+    """F4: When kv_write PUTs new value then raises readback timeout while kv_read still serves stale before,
+    unwind MUST unconditionally write back `before` (not skip) so backend KV does not retain the new value."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+    kv_before = deepcopy(w['kv'])
+    adm_key = active8_paper_admission.KEY
+    adm_before = deepcopy(rev_packet['writes']['admission']['before'])
+    adm_after_digest = digest(rev_packet['writes']['admission']['after'])
+
+    edge_stale = {'admission': False}
+
+    def stale_kv_read(key):
+        if key == adm_key and edge_stale['admission']:
+            # Simulate Cloudflare edge cache still returning old `before` even though backend holds `after`.
+            return deepcopy(adm_before)
+        return w['kv_read'](key)
+
+    def put_then_timeout_kv_write(key, value):
+        # Always persist to backend store first (simulating HTTP 200 PUT).
+        w['kv_write'](key, value)
+        if key == adm_key and digest(value) == adm_after_digest:
+            edge_stale['admission'] = True
+            raise RuntimeError('kv_readback_failed:' + key)
+        if key == adm_key and digest(value) == digest(adm_before):
+            # Restoring before clears the stale condition once readback observes backend.
+            edge_stale['admission'] = False
+
+    now = [0.0]
+    res = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=stale_kv_read,
+        kv_write=put_then_timeout_kv_write,
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    assert res['status'] == 'rollback_failed'
+    assert res['failed_step'] == 'admission'
+    assert res['unwound'] is True
+    assert res['steps_unwound'] == ['admission', 'kv-config']
+    # Critical F4 check: backend KV for paper_admission MUST be restored to `before`, NOT left at `after`!
+    assert w['kv'] == kv_before
+
+
+def test_unwind_returns_unwound_false_when_kv_readback_never_confirms_restore(monkeypatch):
+    """F4: If unwind writes `before` for the failed step but readback never confirms `before`, return unwound=False."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+    adm_key = active8_paper_admission.KEY
+    adm_after = deepcopy(rev_packet['writes']['admission']['after'])
+    adm_after_digest = digest(adm_after)
+
+    stuck_after = {'active': False}
+
+    def stuck_kv_read(key):
+        if key == adm_key and stuck_after['active']:
+            return deepcopy(adm_after)
+        return w['kv_read'](key)
+
+    def flaky_kv_write(key, value):
+        w['kv_write'](key, value)
+        if key == adm_key and digest(value) == adm_after_digest:
+            stuck_after['active'] = True
+            raise RuntimeError('kv_readback_failed:' + key)
+
+    now = [0.0]
+    res = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=stuck_kv_read,
+        kv_write=flaky_kv_write,
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: r33_switch.promote_r33_reinstate(pkt, learning_client=db),
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    assert res['status'] == 'rollback_failed'
+    assert res['failed_step'] == 'admission'
+    assert res['unwound'] is False
+    assert res['unwind_failed_step'] == 'admission'
+    assert 'unwind_kv_readback_timeout' in (res['unwind_error'] or '')
+    assert now[0] == r33_switch.READBACK_WINDOW_SECONDS
+
+
+@pytest.mark.parametrize('bad_state', ['candidate', 'rejected'])
+def test_rollback_step_states_rejects_non_archived_r33_row_states(monkeypatch, bad_state):
+    """S1: Rollback step_states must mark non-archived (candidate/rejected/effect!=0) r33_row as drift."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+
+    # Also verify non-zero production_effect on an archived row in memory is rejected as drift.
+    base_obs = r33_switch._observe_live_state(rev_packet, kv_read=w['kv_read'], learning_query=db.query)
+    bad_effect_obs = {**base_obs, 'r33_row': {**base_obs['r33_row'], 'production_effect': 1}}
+    with pytest.raises(RuntimeError, match='live_state_drift:.*r33-row=drift'):
+        r33_switch.step_states(rev_packet, bad_effect_obs)
+
+    ens_a_id = rev_packet['ensemble_row']['artifact_id']
+    db.conn.execute(
+        'UPDATE active8_ensemble_artifacts_v1 SET state=?, production_effect=0 WHERE artifact_id=?',
+        [bad_state, ens_a_id],
+    )
+    db.conn.commit()
+
+    observed = r33_switch._observe_live_state(rev_packet, kv_read=w['kv_read'], learning_query=db.query)
+    with pytest.raises(RuntimeError, match='live_state_drift:.*r33-row=drift'):
+        r33_switch.step_states(rev_packet, observed)
+
+    writes = []
+    res = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=lambda k, v: writes.append(k),
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: pytest.fail('should not promote'),
+    )
+    assert res['status'] == 'rollback_failed'
+    assert res['failed_step'] == 'observe'
+    assert 'r33-row=drift' in res['error']
+    assert writes == []

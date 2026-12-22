@@ -133,8 +133,13 @@ export async function evaluateIntradayExitAlerts(
   }
 
   const closed = closureMemo(env.KV)
-  if (await closed(twTodayStr)) {
-    return { skipped: 'market_closed', items: [], summary: summarizeItems([]) }
+  let todayCalendarReadFailed = false
+  try {
+    if (await closed(twTodayStr)) {
+      return { skipped: 'market_closed', items: [], summary: summarizeItems([]) }
+    }
+  } catch {
+    todayCalendarReadFailed = true
   }
 
   const { results: positions } = await paperDomainDatabase(env).prepare(`
@@ -154,7 +159,14 @@ export async function evaluateIntradayExitAlerts(
   })
 
   const nowMs = paperExecutionNow()
-  const signalDate = await previousTradingSession(twTodayStr, closed)
+  let signalDate: string | null = null
+  if (!todayCalendarReadFailed) {
+    try {
+      signalDate = await previousTradingSession(twTodayStr, closed)
+    } catch {
+      signalDate = null
+    }
+  }
   type PlanLoadOutcome =
     | { ok: true; value: Awaited<ReturnType<typeof activatedPlan>> }
     | { ok: false }
@@ -212,6 +224,14 @@ export async function evaluateIntradayExitAlerts(
       item.pending_exit = view.pending_exit
       item.exit_reason = view.pending_exit.reason
       item.earliest_exit_ms = view.pending_exit.not_before_ms
+      items.push(item)
+      continue
+    }
+
+    // 1b. If today's market calendar read failed, non-pending holdings cannot be safely evaluated.
+    if (todayCalendarReadFailed) {
+      item.status = 'NO_DATA'
+      item.no_data_reason = 'market_calendar_read_failed'
       items.push(item)
       continue
     }

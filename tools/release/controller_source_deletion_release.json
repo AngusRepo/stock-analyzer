@@ -1,6 +1,6 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": "wei-go-20261222-delete-intraday-rescore-821",
+  "authorization": null,
   "deletions": [
     {
       "path": "ml-controller/routers/intraday.py",

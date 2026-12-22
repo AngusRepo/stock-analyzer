@@ -692,3 +692,85 @@ test('per-symbol KV read error in runIntradayRescore does not abort evaluation o
     f.close()
   }
 })
+
+test('previous trading session holiday KV read failure does not abort rescore: pending_exit still notifies and normal holding becomes NO_DATA (signal_date_missing)', async () => {
+  const f = createFixture({
+    today: '2026-12-22',
+    quotes: { '2330': { last: 105 }, '2317': { last: 102 } },
+  })
+  try {
+    f.addPosition('2330', {
+      policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+      pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+    })
+    f.addPosition('2317', { policy: SWING_POLICY_VERSION, entryDate: '2026-12-21', entryPrice: 100, entryOrLow: 98 })
+    f.addPlan('plan-1221', '2026-12-21', makeR33Plan('2026-12-21', {
+      '2330': { expected_return_gross: 0.02 },
+      '2317': { expected_return_gross: -0.02 },
+    }))
+
+    const originalGet = f.env.KV.get.bind(f.env.KV)
+    ;(f.env.KV as any).get = async (key: string, type?: string) => {
+      if (key === 'holiday:2026-12-21') {
+        throw new Error('simulated KV read error on previous trading session')
+      }
+      return originalGet(key, type as any)
+    }
+
+    const ev = await f.runScoped(() => evaluateIntradayExitAlerts(f.env, f.today, f.cfg))
+    const bySym = new Map(ev.items.map(i => [i.symbol, i]))
+    assert.equal(bySym.get('2330')!.status, 'EXIT_PENDING')
+    assert.equal(bySym.get('2317')!.status, 'NO_DATA')
+    assert.equal(bySym.get('2317')!.no_data_reason, 'signal_date_missing')
+
+    const summary = await f.runScoped(() => runIntradayRescore(f.env, '0 2 * * 1-5', f.today))
+    assert.equal(summary, '2 positions: 1 EXIT_PENDING, 0 EHAT_NEGATIVE, 0 HOLD, 1 NO_DATA')
+    assert.equal(f.discordMessages.length, 1)
+    assert.match(f.discordMessages[0], /待出場 2330/)
+    assert.doesNotMatch(f.discordMessages[0], /2317/)
+    assert.match(f.discordMessages[0], /待出場 1、Ê 轉負 0、續抱 0、無資料 1/)
+  } finally {
+    f.close()
+  }
+})
+
+test('today holiday KV read failure does not abort rescore: pending_exit still notifies and normal holding becomes NO_DATA (market_calendar_read_failed)', async () => {
+  const f = createFixture({
+    today: '2026-12-22',
+    quotes: { '2330': { last: 105 }, '2317': { last: 102 } },
+  })
+  try {
+    f.addPosition('2330', {
+      policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+      pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+    })
+    f.addPosition('2317', { policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98 })
+    f.addPlan('plan-1221', '2026-12-21', makeR33Plan('2026-12-21', {
+      '2330': { expected_return_gross: 0.02 },
+      '2317': { expected_return_gross: -0.02 },
+    }))
+
+    const originalGet = f.env.KV.get.bind(f.env.KV)
+    ;(f.env.KV as any).get = async (key: string, type?: string) => {
+      if (key === 'holiday:2026-12-22') {
+        throw new Error('simulated KV read error on today holiday key')
+      }
+      return originalGet(key, type as any)
+    }
+
+    const ev = await f.runScoped(() => evaluateIntradayExitAlerts(f.env, f.today, f.cfg))
+    const bySym = new Map(ev.items.map(i => [i.symbol, i]))
+    assert.equal(bySym.get('2330')!.status, 'EXIT_PENDING')
+    assert.equal(bySym.get('2317')!.status, 'NO_DATA')
+    assert.equal(bySym.get('2317')!.no_data_reason, 'market_calendar_read_failed')
+
+    const summary = await f.runScoped(() => runIntradayRescore(f.env, '0 2 * * 1-5', f.today))
+    assert.equal(summary, '2 positions: 1 EXIT_PENDING, 0 EHAT_NEGATIVE, 0 HOLD, 1 NO_DATA')
+    assert.equal(f.discordMessages.length, 1)
+    assert.match(f.discordMessages[0], /待出場 2330/)
+    assert.doesNotMatch(f.discordMessages[0], /2317/)
+    assert.match(f.discordMessages[0], /待出場 1、Ê 轉負 0、續抱 0、無資料 1/)
+  } finally {
+    f.close()
+  }
+})

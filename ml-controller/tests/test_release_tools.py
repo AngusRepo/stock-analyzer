@@ -2379,12 +2379,12 @@ def test_live_native_rescore_path_resolves_dynamically():
 
 
 def test_committed_source_deletion_release_manifest_passes_source_deletion_check():
-    """Verify the committed deletion manifest passes source_deletion_check with zero residual refs."""
+    """Verify the committed deletion manifest blocks unapproved deletions and passes once authorized."""
     manifest_path = ROOT / build.DELETION_MANIFEST_PATH
     raw = manifest_path.read_bytes()
     data = json.loads(raw.decode('utf-8'))
     deletions = data['deletions']
-    if not deletions or data['authorization'] is None:
+    if not deletions:
         return
     deleted_paths = [entry['path'] for entry in deletions]
     live_blobs = {entry['path']: entry['live_blob'] for entry in deletions}
@@ -2421,6 +2421,21 @@ def test_committed_source_deletion_release_manifest_passes_source_deletion_check
     if not git(ROOT, 'status', '--porcelain', '--untracked-files=no'):
         assert build.find_deleted_source_references(ROOT, 'HEAD', deleted_paths) == {}
 
+    expected_deletions = sorted(deletions, key=lambda d: d['path'])
+    if data['authorization'] is None:
+        today_tw = datetime.now(build.TW).date().isoformat()
+        with pytest.raises(RuntimeError, match='controller_source_deletion_requires_separate_review'):
+            build.source_deletion_check(deleted_paths, live_blobs, raw, referenced, today_tw)
+        fixture_auth = f"wei-go-{today_tw.replace('-', '')}-test-fixture-approval"
+        approved_raw = json.dumps({**data, 'authorization': fixture_auth}, indent=2).encode('utf-8')
+        res = build.source_deletion_check(deleted_paths, live_blobs, approved_raw, referenced, today_tw)
+        assert res == {
+            'authorization': fixture_auth,
+            'manifest_sha256': admission.sha(approved_raw),
+            'deletions': expected_deletions,
+        }
+        return
+
     auth_match = build.DEPENDENCY_AUTH_RE.fullmatch(data['authorization'])
     assert auth_match is not None
     auth_date = f'{auth_match.group(1)[:4]}-{auth_match.group(1)[4:6]}-{auth_match.group(1)[6:8]}'
@@ -2429,7 +2444,7 @@ def test_committed_source_deletion_release_manifest_passes_source_deletion_check
     assert res == {
         'authorization': data['authorization'],
         'manifest_sha256': admission.sha(raw),
-        'deletions': sorted(deletions, key=lambda d: d['path']),
+        'deletions': expected_deletions,
     }
 
 

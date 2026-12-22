@@ -217,6 +217,102 @@ export function planIdFromWatchPoints(points: unknown): string | null {
   return ids[0]
 }
 
+export interface L4ExecutionTargetValueInput {
+  plan: Pick<L4PortfolioPlan, 'nav_at_decision' | 'constraints'>
+  target: { weight: number } | null | undefined
+  nav: number
+  nameCap: number
+  hardNameCap?: number
+  minPositionValue?: number
+}
+
+/**
+ * Single owner of plan-weight -> execution target value (board#741, Wei 12/21 AQ).
+ * When the sealed plan already authorized at least `minPositionValue` at decision NAV
+ * (`target.weight + 1e-12 >= plan.constraints.min_weight` and `target.weight * plan.nav_at_decision >= minPositionValue`),
+ * floor the execution target value at `minPositionValue` if real-time single-name caps still allow it
+ * (`nameCap * nav >= minPositionValue`, and `hardNameCap * nav >= minPositionValue` when provided).
+ * Real-time account caps (E, P1/P5/P6, OPB, cash, daily limit, exposure groups) still bind on top.
+ */
+export function l4ExecutionTargetValue(input: L4ExecutionTargetValueInput): number {
+  const weight = input.target?.weight ?? 0
+  if (!amount(weight) || weight <= 0 || !amount(input.nav) || input.nav <= 0 || !amount(input.nameCap) || input.nameCap <= 0) {
+    return 0
+  }
+  const base = Math.max(0, Math.min(weight, input.nameCap) * input.nav)
+  const minVal = amount(input.minPositionValue) && input.minPositionValue > 0 ? input.minPositionValue : 0
+  if (minVal <= 0) return base
+  const planNav = input.plan.nav_at_decision
+  const minWeight = input.plan.constraints?.min_weight
+  const authorizedMin = amount(minWeight)
+    && amount(planNav) && planNav > 0
+    && weight + 1e-12 >= minWeight
+    && weight * planNav >= minVal
+  if (!authorizedMin) return base
+  const hardCapOk = input.hardNameCap === undefined
+    ? true
+    : (amount(input.hardNameCap) && input.hardNameCap >= 0 && input.hardNameCap * input.nav >= minVal)
+  const riskRoom = input.nameCap * input.nav >= minVal && hardCapOk
+  return riskRoom ? Math.max(base, minVal) : base
+}
+
+/** Resolve a symbol's execution target value and whether the plan minimum-order floor lifted it above live-NAV base. */
+export function l4ExecutionTargetForSymbol(input: {
+  plan: L4PortfolioPlan
+  symbol: string
+  nav: number
+  nameCap: number
+  hardNameCap?: number
+  minPositionValue?: number
+}): { baseTargetValue: number; targetValue: number; planMinFloor: boolean } {
+  const target = input.plan.execution_review
+    ? reviewedTarget(input.plan, input.plan.execution_review, input.symbol)
+    : input.plan.targets[input.symbol]
+  const baseTargetValue = l4ExecutionTargetValue({
+    plan: input.plan,
+    target,
+    nav: input.nav,
+    nameCap: input.nameCap,
+    hardNameCap: input.hardNameCap,
+  })
+  const targetValue = l4ExecutionTargetValue({
+    plan: input.plan,
+    target,
+    nav: input.nav,
+    nameCap: input.nameCap,
+    hardNameCap: input.hardNameCap,
+    minPositionValue: input.minPositionValue,
+  })
+  return {
+    baseTargetValue,
+    targetValue,
+    planMinFloor: Boolean(target && !target.locked && targetValue > baseTargetValue),
+  }
+}
+
+/**
+ * Minimum-order top-up (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買). A budget at or over minPositionValue
+ * whose rounding leaves an order under it is raised to the fewest shares worth minPositionValue at the price the gate
+ * measures: the limit price for a whole-lot first order (the authorized total, min_position_by_authorized_total), the
+ * best ask for an odd-lot order (fills never print below it). The raised budget is that share count at the limit price
+ * (what G5 and the sizer read), so it is at most one share over minPositionValue, plus the limit-over-ask gap on an
+ * odd lot. It never passes `headroom`; otherwise the budget is unchanged.
+ */
+export function minOrderTopUpBudget(input: { budget: number; minPositionValue: number; limitPrice: number;
+  askPrice: number | null | undefined; headroom: number }): number {
+  const { budget, minPositionValue: min, limitPrice: limit, headroom } = input
+  const ask = Number(input.askPrice)
+  if (![budget, min, limit, ask].every(Number.isFinite) || !(headroom >= 0) || min <= 0 || limit <= 0 || ask <= 0
+    || ask > limit || budget < min) return budget
+  const wholeLot = Math.floor(budget / (limit * 1000)) >= 1
+  const shares = Math.ceil(min / (wholeLot ? limit : ask))
+  if (Math.floor(budget / limit) >= shares) return budget
+  // shares x limit, nudged one ulp when the division would floor it back to shares - 1.
+  let topped = shares * limit
+  if (Math.floor(topped / limit) < shares) topped *= 1 + Number.EPSILON
+  return topped <= headroom ? topped : budget
+}
+
 /** Reconcile the same target against actual fills. Never score or replace names. */
 export function l4TargetExecutionDecision(input: {
   plan: L4PortfolioPlan; symbol: string; holdings: FiveSlotHolding[]; nav: number; cash: number;
@@ -239,7 +335,14 @@ export function l4TargetExecutionDecision(input: {
   const held = input.holdings.find(h => h.symbol === input.symbol)
   const current = held ? value(held) : 0
   const invested = input.holdings.reduce((sum, h) => sum + value(h), 0)
-  const targetValue = Math.max(0, Math.min(target?.weight ?? 0, input.nameCap) * input.nav)
+  const targetValue = l4ExecutionTargetValue({
+    plan: p,
+    target,
+    nav: input.nav,
+    nameCap: input.nameCap,
+    hardNameCap: input.hardNameCap,
+    minPositionValue: input.minPositionValue,
+  })
   const exposure = Math.min(p.constraints.exposure_cap, input.riskExposureCap)
   const free = Math.max(0, input.cash - (input.reservedCash ?? 0))
   const groupRemaining = Object.values(p.constraints.exposure_groups ?? {}).filter(group=>group.symbols.includes(input.symbol))
@@ -387,13 +490,25 @@ export async function assertL4PlanCurrentPolicy(env: Bindings, plan: L4Portfolio
 }
 
 /** Targets include held names; only a positive target gap belongs in buy debate. */
-export function l4HasTargetBuyGap(plan: L4PortfolioPlan, symbol: string, actual?:{nav:number;shares:number;price:number}): boolean {
+export function l4HasTargetBuyGap(
+  plan: L4PortfolioPlan,
+  symbol: string,
+  actual?: { nav: number; shares: number; price: number; minPositionValue?: number; nameCap?: number; hardNameCap?: number },
+): boolean {
   const target=plan.execution_review ? reviewedTarget(plan,plan.execution_review,symbol) : plan.targets[symbol]
   if (!target || target.locked) return false
   if (actual) {
     if (![actual.nav,actual.shares,actual.price].every(amount) || actual.nav<=0 || actual.price<=0
       || !Number.isSafeInteger(actual.shares) || actual.shares<0) throw new Error('l4_buy_gap_account_invalid')
-    return Math.floor(target.weight*actual.nav/actual.price)>actual.shares
+    const targetValue = l4ExecutionTargetValue({
+      plan,
+      target,
+      nav: actual.nav,
+      nameCap: actual.nameCap ?? 1,
+      hardNameCap: actual.hardNameCap,
+      minPositionValue: actual.minPositionValue,
+    })
+    return Math.floor(targetValue / actual.price) > actual.shares
   }
   return target.weight>target.current_weight+1e-7
 }

@@ -9,7 +9,7 @@ import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan
 import { selectL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
-import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDecision } from './l4PortfolioPlan'
+import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget } from './l4PortfolioPlan'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
@@ -1476,6 +1476,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     if (plan) await assertL4PlanCurrentPolicy(env,plan,cfg)
     const continuation=plan?.execution_review ? await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum) : null
+    const planTargetFloor = plan ? l4ExecutionTargetForSymbol({
+      plan, symbol: pending.symbol, nav: account.totalPortfolio,
+      nameCap: effectiveMaxPositionPct, hardNameCap: configuredMaxSingleNamePct, minPositionValue,
+    }) : null
     const decision = plan ? l4TargetExecutionDecision({
       plan, symbol: pending.symbol, holdings, nav: account.totalPortfolio, cash: account.cash,
       dailyRemaining: account.dailyRemaining, riskExposureCap: cb.targetExposurePct ?? 0,
@@ -1491,6 +1495,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       context: {
         daily_review_checksum: plan?.execution_review?.checksum ?? null,
         l4_entry_continuation: continuation,
+        plan_min_floor: planTargetFloor ? (planTargetFloor.planMinFloor ? 1 : 0) : null,
+        nav_at_decision: plan ? Math.round(plan.nav_at_decision * 100) / 100 : null,
         settled_cash: Math.round(settledCash),
         available_cash: Math.round(account.cash),
         safe_buying_power: Math.round(account.cash),
@@ -3376,28 +3382,7 @@ export function entryMinPositionGate(input: { txValue: number; minPositionValue:
   return input.l4DailyPlanFirstWholeLot && input.authorizedTotalValue >= input.minPositionValue ? 'authorized_total' : 'below_min'
 }
 
-/**
- * Minimum-order top-up (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買). A budget at or over minPositionValue
- * whose rounding leaves an order under it is raised to the fewest shares worth minPositionValue at the price the gate
- * measures: the limit price for a whole-lot first order (the authorized total, min_position_by_authorized_total), the
- * best ask for an odd-lot order (fills never print below it). The raised budget is that share count at the limit price
- * (what G5 and the sizer read), so it is at most one share over minPositionValue, plus the limit-over-ask gap on an
- * odd lot. It never passes `headroom`; otherwise the budget is unchanged.
- */
-export function minOrderTopUpBudget(input: { budget: number; minPositionValue: number; limitPrice: number;
-  askPrice: number | null | undefined; headroom: number }): number {
-  const { budget, minPositionValue: min, limitPrice: limit, headroom } = input
-  const ask = Number(input.askPrice)
-  if (![budget, min, limit, ask].every(Number.isFinite) || !(headroom >= 0) || min <= 0 || limit <= 0 || ask <= 0
-    || ask > limit || budget < min) return budget
-  const wholeLot = Math.floor(budget / (limit * 1000)) >= 1
-  const shares = Math.ceil(min / (wholeLot ? limit : ask))
-  if (Math.floor(budget / limit) >= shares) return budget
-  // shares x limit, nudged one ulp when the division would floor it back to shares - 1.
-  let topped = shares * limit
-  if (Math.floor(topped / limit) < shares) topped *= 1 + Number.EPSILON
-  return topped <= headroom ? topped : budget
-}
+export { minOrderTopUpBudget } from './l4PortfolioPlan'
 
 /**
  * An original L4 entry authorizes the L4 target, not the first order's whole lots: the most shares the

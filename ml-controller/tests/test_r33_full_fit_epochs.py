@@ -583,7 +583,7 @@ def test_controller_registration_and_candidate_registration_reject_mismatched_ep
 
 
 def test_lifecycle_pre_seal_blocks_unsealed_on_missing_epoch_and_verifies_reentry(monkeypatch):
-    from tests.test_r33_monthly_lifecycle import Bucket, Learning, Recorder, _patch_lifecycle
+    from test_r33_monthly_lifecycle import Bucket, Learning, Recorder, _patch_lifecycle
     from services.r33_monthly_lifecycle import run_r33_monthly_lifecycle
 
     manifest, store = _manifest_and_store(aliases=["ModernNCA", "MASTER", "MASTER_RESID3"])

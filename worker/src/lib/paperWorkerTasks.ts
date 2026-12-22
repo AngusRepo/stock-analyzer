@@ -5,8 +5,8 @@ import { formatDailySummary, sendDiscordNotification } from './notify'
 import { recordSellSettlement, getPrevTradingDay } from './paperMarketData'
 import { batchGetClosingMarksByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
-import { refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
-import { sessionMarkDateIssues } from './paperValuationDate'
+import { getPostClosePriceMap, refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
+import { quoteBelongsToSession, sessionMarkDateIssues } from './paperValuationDate'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote } from './paperOrderAccounting'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -65,6 +65,23 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
     finalPriceMap.set(symbol, snapshot.price)
     markQuotes.set(symbol, snapshot)
   }
+  // 14:20 fallback: if fresh post-close fetch missed a symbol and exact close is not yet in
+  // stock_prices, reuse same-session cached postclose:price:<symbol> (e.g. written at 13:40)
+  // only when its trade_date and quote_time both belong to valuationSession.
+  const missingAfterRefresh = finalSymbols.filter((symbol: string) => !finalPriceMap.has(symbol))
+  if (missingAfterRefresh.length > 0) {
+    const cachedPostClose = await getPostClosePriceMap(env.KV, missingAfterRefresh, valuationSession)
+    for (const [symbol, snapshot] of cachedPostClose) {
+      if (finalPriceMap.has(symbol)) continue
+      if (snapshot.trade_date !== valuationSession) continue
+      if (!quoteBelongsToSession(snapshot.quote_time, valuationSession)) continue
+      finalPriceMap.set(symbol, snapshot.price)
+      markQuotes.set(symbol, {
+        ...snapshot,
+        source: snapshot.source.endsWith('_cache') ? snapshot.source : `${snapshot.source}_cache`,
+      })
+    }
+  }
   const markEvidence = Object.fromEntries(finalSymbols.filter(s => finalPriceMap.has(s)).map(symbol => {
     const quote = markQuotes.get(symbol)
     // price_date comes from the row that supplied the price, never from the session we asked for.
@@ -88,7 +105,8 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
         missing_symbols: markIssues.filter(issue => issue.issue === 'missing').map(issue => issue.symbol),
         positions: Object.fromEntries((finalPos ?? []).map((p: any) => [p.symbol, p.shares])),
         marks: Object.fromEntries(finalPriceMap), mark_evidence: markEvidence,
-        rejected_quotes: Object.fromEntries(postCloseRefresh.rejected) },
+        rejected_quotes: Object.fromEntries(postCloseRefresh.rejected),
+        quote_failures: Object.fromEntries(postCloseRefresh.failures) },
       source: 'daily-snapshot',
     })
     if (dateMismatch.length) {

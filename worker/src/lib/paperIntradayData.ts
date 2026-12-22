@@ -31,11 +31,29 @@ export interface IntradayOHLC {
   lotType?: 'board_lot' | 'odd_lot'
 }
 
+export type YahooQuoteFailureReason = 'http_404' | 'http_429' | 'timeout' | 'malformed' | `http_${number}` | 'network_error'
+
+export type YahooQuoteFailure = {
+  symbol: string
+  yahooSymbol: string
+  reason: YahooQuoteFailureReason
+  status?: number
+}
+
+export type YahooFetchOptions = {
+  requestTimeoutMs?: number
+  retryDelayMs?: number
+  totalBudgetMs?: number
+}
+
 type IntradayEnv = {
   SHIOAJI_PROXY_URL?: string
   PROXY_SERVICE_TOKEN?: string
   requireBrokerQuote?: boolean
   marketDataLotType?: 'board_lot' | 'odd_lot'
+  symbolMarkets?: ReadonlyMap<string, string | null> | Readonly<Record<string, string | null | undefined>>
+  onYahooQuoteFailure?: (failure: YahooQuoteFailure) => void
+  yahooOptions?: YahooFetchOptions
   onOrderbookDiagnostic?: (symbol: string, diagnostic: string) => void
   /** Why the monitoring tick fallback (/snapshots, /quotes) had no quote for a symbol. Diagnostics only. */
   onMonitoringQuoteDiagnostic?: (symbol: string, diagnostic: string) => void
@@ -636,6 +654,54 @@ async function enrichMissingOrderbookQuotes(
 
 type YahooQuote = { price: number; quoteTime?: string }
 
+const DEFAULT_YAHOO_REQUEST_TIMEOUT_MS = 4_000
+const DEFAULT_YAHOO_RETRY_DELAY_MS = 150
+const DEFAULT_YAHOO_TOTAL_BUDGET_MS = 12_000
+const MAX_YAHOO_TRANSIENT_RETRIES = 1
+
+export function resolveYahooSymbolSuffixes(market?: string | null): readonly ('.TW' | '.TWO')[] {
+  const normalized = String(market ?? '').trim().toUpperCase()
+  if (normalized === 'TWSE') return ['.TW']
+  if (normalized === 'OTC') return ['.TWO']
+  return ['.TW', '.TWO']
+}
+
+function lookupSymbolMarket(
+  symbolMarkets: IntradayEnv['symbolMarkets'],
+  symbol: string,
+): string | null | undefined {
+  if (!symbolMarkets) return undefined
+  if (typeof (symbolMarkets as ReadonlyMap<string, string | null | undefined>).get === 'function') {
+    return (symbolMarkets as ReadonlyMap<string, string | null | undefined>).get(symbol)
+  }
+  return (symbolMarkets as Readonly<Record<string, string | null | undefined>>)[symbol]
+}
+
+function isYahooTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const name = String((error as { name?: unknown }).name ?? '')
+  return name === 'TimeoutError' || name === 'AbortError'
+}
+
+function isRetryableYahooStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599)
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /**
  * Yahoo chart meta quote. `regularMarketTime` (epoch seconds) is the quote's own time and is the only
  * date evidence kept; without it the quote stays undated so the O04 mark-date guard still refuses it.
@@ -650,32 +716,166 @@ export function parseYahooChartQuote(json: any): YahooQuote | null {
   return quoteTime ? { price, quoteTime } : { price }
 }
 
-async function fetchYahooQuote(symbol: string): Promise<YahooQuote | null> {
+type YahooSingleAttemptResult =
+  | { ok: true; quote: YahooQuote }
+  | { ok: false; reason: YahooQuoteFailureReason; status?: number; retryable: boolean }
+
+async function fetchYahooChartOnce(
+  yahooSymbol: string,
+  requestTimeoutMs: number,
+  budgetSignal: AbortSignal,
+): Promise<YahooSingleAttemptResult> {
+  if (budgetSignal.aborted) return { ok: false, reason: 'timeout', retryable: false }
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onBudgetAbort: (() => void) | undefined
+  const timeoutError = Object.assign(new Error(`yahoo_fetch_timeout_${requestTimeoutMs}ms`), { name: 'TimeoutError' })
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    const triggerTimeout = () => {
+      controller.abort(timeoutError)
+      reject(timeoutError)
+    }
+    onBudgetAbort = triggerTimeout
+    budgetSignal.addEventListener('abort', triggerTimeout, { once: true })
+    timer = setTimeout(triggerTimeout, Math.max(1, requestTimeoutMs))
+  })
+  timeoutPromise.catch(() => {})
+
   try {
-    const twSymbol = `${symbol}.TW`
-    const res = await paperExecutionFetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(twSymbol)}?interval=1m&range=1d`,
-      { headers: { 'User-Agent': 'Mozilla/5.0' } },
+    const fetchPromise = paperExecutionFetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=1m&range=1d`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: controller.signal },
     )
-    if (!res.ok) return null
-    return parseYahooChartQuote(await res.json())
-  } catch {
-    return null
+    fetchPromise.catch(() => {})
+    const res = await Promise.race([fetchPromise, timeoutPromise])
+    if (res.status === 404) {
+      return { ok: false, reason: 'http_404', status: 404, retryable: false }
+    }
+    if (res.status === 429) {
+      return { ok: false, reason: 'http_429', status: 429, retryable: true }
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        reason: `http_${res.status}`,
+        status: res.status,
+        retryable: isRetryableYahooStatus(res.status),
+      }
+    }
+    try {
+      const jsonPromise = res.json()
+      jsonPromise.catch(() => {})
+      const json = await Promise.race([jsonPromise, timeoutPromise])
+      const quote = parseYahooChartQuote(json)
+      if (!quote) return { ok: false, reason: 'malformed', retryable: false }
+      return { ok: true, quote }
+    } catch (error) {
+      if (isYahooTimeoutError(error)) return { ok: false, reason: 'timeout', retryable: true }
+      return { ok: false, reason: 'malformed', retryable: false }
+    }
+  } catch (error) {
+    if (isYahooTimeoutError(error)) return { ok: false, reason: 'timeout', retryable: true }
+    return { ok: false, reason: 'network_error', retryable: false }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onBudgetAbort) budgetSignal.removeEventListener('abort', onBudgetAbort)
   }
 }
 
-async function batchFetchYahooQuotes(symbols: string[]): Promise<Map<string, YahooQuote>> {
-  console.log(`[Price] Shioaji unavailable, using Yahoo fallback for ${symbols.length} symbols`)
-  const map = new Map<string, YahooQuote>()
-  const batchSize = 5
-  for (let i = 0; i < symbols.length; i += batchSize) {
-    const chunk = symbols.slice(i, i + batchSize)
-    const results = await Promise.allSettled(
-      chunk.map(async (symbol) => ({ symbol, quote: await fetchYahooQuote(symbol) })),
-    )
-    for (const result of results) {
-      if (result.status === 'fulfilled' && result.value.quote) map.set(result.value.symbol, result.value.quote)
+type YahooSymbolResult =
+  | { ok: true; quote: YahooQuote }
+  | { ok: false; failure: YahooQuoteFailure }
+
+async function fetchYahooQuote(
+  symbol: string,
+  market: string | null | undefined,
+  budgetSignal: AbortSignal,
+  options?: YahooFetchOptions,
+): Promise<YahooSymbolResult> {
+  const requestTimeoutMs = Math.max(1, options?.requestTimeoutMs ?? DEFAULT_YAHOO_REQUEST_TIMEOUT_MS)
+  const retryDelayMs = Math.max(0, options?.retryDelayMs ?? DEFAULT_YAHOO_RETRY_DELAY_MS)
+  const suffixes = resolveYahooSymbolSuffixes(market)
+  let retriesUsed = 0
+  let lastFailure: YahooQuoteFailure = {
+    symbol,
+    yahooSymbol: `${symbol}${suffixes[0]}`,
+    reason: 'timeout',
+  }
+
+  for (let suffixIndex = 0; suffixIndex < suffixes.length; suffixIndex += 1) {
+    const yahooSymbol = `${symbol}${suffixes[suffixIndex]}`
+    while (true) {
+      if (budgetSignal.aborted) {
+        return { ok: false, failure: { symbol, yahooSymbol, reason: 'timeout' } }
+      }
+      const attempt = await fetchYahooChartOnce(yahooSymbol, requestTimeoutMs, budgetSignal)
+      if ('quote' in attempt) return { ok: true, quote: attempt.quote }
+
+      lastFailure = {
+        symbol,
+        yahooSymbol,
+        reason: attempt.reason,
+        ...(attempt.status != null ? { status: attempt.status } : {}),
+      }
+      if (attempt.retryable && retriesUsed < MAX_YAHOO_TRANSIENT_RETRIES && !budgetSignal.aborted) {
+        retriesUsed += 1
+        if (retryDelayMs > 0) await sleepWithAbort(retryDelayMs, budgetSignal)
+        if (!budgetSignal.aborted) continue
+      }
+      break
     }
+
+    // Only try .TWO fallback when listing market was unknown and .TW returned 404.
+    if (lastFailure.reason !== 'http_404') break
+  }
+
+  return { ok: false, failure: lastFailure }
+}
+
+async function batchFetchYahooQuotes(symbols: string[], env?: IntradayEnv): Promise<Map<string, YahooQuote>> {
+  const map = new Map<string, YahooQuote>()
+  if (!symbols.length) return map
+  console.log(`[Price] Shioaji unavailable, using Yahoo fallback for ${symbols.length} symbols`)
+  const totalBudgetMs = Math.max(1, env?.yahooOptions?.totalBudgetMs ?? DEFAULT_YAHOO_TOTAL_BUDGET_MS)
+  const budgetController = new AbortController()
+  const budgetTimer = setTimeout(() => {
+    budgetController.abort(Object.assign(new Error(`yahoo_batch_timeout_${totalBudgetMs}ms`), { name: 'TimeoutError' }))
+  }, totalBudgetMs)
+  const failures: YahooQuoteFailure[] = []
+  const batchSize = 5
+  try {
+    for (let i = 0; i < symbols.length; i += batchSize) {
+      const chunk = symbols.slice(i, i + batchSize)
+      const results = await Promise.allSettled(
+        chunk.map(async (symbol) => ({
+          symbol,
+          outcome: await fetchYahooQuote(
+            symbol,
+            lookupSymbolMarket(env?.symbolMarkets, symbol),
+            budgetController.signal,
+            env?.yahooOptions,
+          ),
+        })),
+      )
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue
+        const outcome = result.value.outcome
+        if ('quote' in outcome) {
+          map.set(result.value.symbol, outcome.quote)
+        } else {
+          failures.push(outcome.failure)
+          env?.onYahooQuoteFailure?.(outcome.failure)
+        }
+      }
+    }
+  } finally {
+    clearTimeout(budgetTimer)
+  }
+  if (failures.length > 0) {
+    console.warn(
+      `[Price] Yahoo fallback failed for ${failures.length}/${symbols.length} symbols: ` +
+      failures.map((f) => `${f.symbol}(${f.yahooSymbol}):${f.reason}`).join(', '),
+    )
   }
   return map
 }
@@ -697,7 +897,7 @@ export async function batchGetIntradayOHLC(
       console.warn(`[Price] broker quote required; skip Yahoo fallback for ${symbols.length} symbols`)
       return map
     }
-    for (const [symbol, quote] of await batchFetchYahooQuotes(symbols)) map.set(symbol, yahooOHLC(quote))
+    for (const [symbol, quote] of await batchFetchYahooQuotes(symbols, env)) map.set(symbol, yahooOHLC(quote))
     return map
   }
 
@@ -782,7 +982,7 @@ export async function batchGetIntradayOHLC(
     return map
   }
 
-  for (const [symbol, quote] of await batchFetchYahooQuotes(symbols)) map.set(symbol, yahooOHLC(quote))
+  for (const [symbol, quote] of await batchFetchYahooQuotes(symbols, env)) map.set(symbol, yahooOHLC(quote))
   return map
 }
 
@@ -823,6 +1023,6 @@ export async function batchGetIntradayPrices(
     return map
   }
 
-  for (const [symbol, quote] of await batchFetchYahooQuotes(symbols)) map.set(symbol, quote.price)
+  for (const [symbol, quote] of await batchFetchYahooQuotes(symbols, env)) map.set(symbol, quote.price)
   return map
 }

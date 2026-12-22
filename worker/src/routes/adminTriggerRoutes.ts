@@ -75,6 +75,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'audit-json-retention',
   'retention-archive-only',
   'retention-hot-window-drain',
+  'retention-cold-restamp-market-risk',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration', 'legacy-hot-data-retirement', 'artifact-reconcile', 'd1-evidence-scrub', 'r2-retention-sweep',
   'orphan-reachability-gc', 'storage-health-check', 'storage-health-gate',
   'storage-integrity-audit', 'storage-capacity-report',

@@ -4,7 +4,7 @@
 > - **理由**：v1 將 `grant_key` 與三個決策身分欄位一起 hash，導致每一班 `new-grant` re-pin 都中斷 20 日計數，且 v1 要求窗口首日必須等於 `slice_a_identity`，使無收據改變後永遠無法重新累積滿 20 日。
 > - **Wei 12/10 AQ 決議**：
 >   1. **只有決策身分（`l3_identity`、`allocator_identity`、`execution_owner_version`）變了才要收據**；只換 `grant_key` 只記錄於 `grant_key_changes`，不中斷計數。
->   2. **配置器重播門檻（`allocator_archive`）**：單檔權重差 `max_weight_linf <= 0.005`、名單變化 `0`、拒單不一致 `0`、重現誤差 `<= 1e-9`、至少比較 `3` 天、`name_support_weight = 1e-7`。
+>   2. **配置器重播門檻（`allocator_archive`）**：單檔權重差 `max_weight_linf <= 0.005`、名單變化 `0`、拒單不一致 `0`、重現誤差 `<= 1e-5`（Wei 2026-12-22 AQ 自 `1e-9` 放寬，`count_floor` 2026-12-21 不變，board #894）、至少比較 `3` 天、`name_support_weight = 1e-7`。
 >   3. **執行層身分（`native_execution_attest`，Phase 3 真重播前過渡方案）**：列出 `native_identity_changes` 並附 release SHA 的 Worker（0 new fail / 0 skipped）與 controller（0 new fail）全套測試結果，放進 Wei go 上車的同一題 AQ 確認。
 >   4. **月訓換 L3（`l3_monthly_nonregression`）**：月訓防退化檢查（組成 `composition` 與配方 `recipe` 各會員之扣成本淨超額 `net_excess`、殘差 IC `residual_ic` 的 HAC90 上界均 `>= 0.0`，`min_paired_days >= 20`）通過即接續計數。
 > - **v2 凍結做法**（由 M1-c 在 Wei 核准凍結時另行 commit，依 v1 凍結規範）：

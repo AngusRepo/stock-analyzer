@@ -387,3 +387,268 @@ def test_build_rejects_duplicate_signal_date(tmp_path):
             "--policy", str(policy_path), "--out", str(out_p),
         ])
     assert not out_p.exists()
+
+
+# ---- Card #894 SPEC §7: NA-day from_reproduction checks ---------------------
+
+
+def _run_build(tmp_path: Path, day_pairs: dict, *, policy: dict | None = None, tag: str = "case"):
+    change_day = DAYS[10]
+    prev_day = (date.fromisoformat(change_day) - timedelta(days=1)).isoformat()
+    from_dec = {"l3_identity": "l3-v1", "allocator_identity": "alloc-v1", "execution_owner_version": "owner-v1"}
+    to_dec = {"l3_identity": "l3-v1", "allocator_identity": "alloc-v2", "execution_owner_version": "owner-v1"}
+    pol = POLICY if policy is None else policy
+    sub = tmp_path / tag
+    sub.mkdir(parents=True, exist_ok=True)
+    policy_path = sub / "policy.json"
+    policy_path.write_text(json.dumps(pol))
+    dp_path = sub / "day_pairs.json"
+    dp_path.write_text(json.dumps(day_pairs))
+    from_p, to_p = sub / "from.json", sub / "to.json"
+    from_p.write_text(json.dumps(from_dec))
+    to_p.write_text(json.dumps(to_dec))
+    out_p = sub / "receipt.json"
+    argv = [
+        "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
+        "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--generated-at", f"{prev_day}T16:00:00+08:00",
+        "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
+        "--policy", str(policy_path), "--out", str(out_p),
+    ]
+    return argv, out_p, policy_path, from_dec, to_dec, change_day, prev_day
+
+
+def _day_pairs_with_na(
+    na_reason: str,
+    *,
+    from_reproduction: object = ...,
+    run_from_reproduction: object = ...,
+) -> dict:
+    """3 valid compared days + 1 NA day on 2026-11-19."""
+    dp = _day_pairs()
+    na_row: dict = {
+        "signal_date": "2026-11-19",
+        "stored_plan_id": "p4",
+        "stored_policy_identity": "alloc-v1",
+        "not_applicable": na_reason,
+    }
+    if from_reproduction is not ...:
+        na_row["from_reproduction"] = from_reproduction
+    dp["days"][3] = na_row
+    if run_from_reproduction is not ...:
+        dp["run"] = {"from_reproduction": run_from_reproduction}
+    return dp
+
+
+@pytest.mark.parametrize("na_reason", ["arm_absent_in_new_set", "not_applicable:arm_absent_in_new_set"])
+@pytest.mark.parametrize("missing_mode", ["absent", "none"])
+def test_spec_s7_check1_arm_absent_missing_from_reproduction_fails(tmp_path, na_reason, missing_mode):
+    fr = ... if missing_mode == "absent" else None
+    dp = _day_pairs_with_na(na_reason, from_reproduction=fr)
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"c1_{missing_mode}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_missing"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+@pytest.mark.parametrize("bad_status", ["refused", "error", None, ""])
+def test_spec_s7_check2_na_from_reproduction_not_plan_fails(tmp_path, bad_status):
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": bad_status, "reproduction_error": 0.0},
+    )
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"c2_{bad_status}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_refused"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+@pytest.mark.parametrize("bad_err", [0.0526, 1.1e-5, None, "0.0", True, -1e-7])
+def test_spec_s7_check3_na_reproduction_error_over_threshold_or_invalid_fails(tmp_path, bad_err):
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": bad_err},
+    )
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"c3_{type(bad_err).__name__}_{bad_err}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_spec_s7_check3_na_reproduction_error_non_finite_direct_fails(non_finite):
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": non_finite},
+    )
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12._build_allocator_replay(
+            dp,
+            tool="tools/d12_allocator_replay.py",
+            tool_git_sha=TOOL_SHA,
+            from_allocator_id="alloc-v1",
+            support=1e-7,
+            max_reproduction_error=1e-5,
+        )
+
+
+def test_spec_s7_check3_three_normal_days_plus_0_0526_na_day_cannot_build_or_pass_gate(tmp_path):
+    """Exact CR r1 repro: 3 normal days + 1 arm_absent_in_new_set NA day with error 0.0526."""
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "error": None, "seconds": 0.1, "reproduction_error": 0.0526},
+        run_from_reproduction={
+            "days": 3, "compared_days": 2, "na_diagnostic_days": 1,
+            "max_error": 0.0526, "threshold": 1e-5, "within_threshold": False,
+        },
+    )
+    argv, out_p, _, from_dec, to_dec, change_day, _ = _run_build(tmp_path, dp, tag="cr_r1_repro")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+    # Without a built receipt, the allocator identity change cannot bridge G1.
+    from_full = {"grant_key": "g1", **from_dec}
+    to_full = {"grant_key": "g2", **to_dec}
+    rel_start = {
+        "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
+        "manifest_commit": FROM_SHA, "authorization": "Wei start",
+    }
+    rel_row = {
+        "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
+        "manifest_commit": MAIN_SHA, "authorization": "Wei 12/22 AQ: go",
+    }
+    ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], entry={})
+    ev["d12_replay_receipts"] = []
+    res = gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))
+    assert res["overall"] == "FAIL"
+    assert res["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+def test_spec_s7_check3_threshold_is_read_from_policy_not_hardcoded(tmp_path):
+    """Threshold comes strictly from --policy: 5.9e-7 passes 1e-5 policy, fails 1e-9 policy; 5e-5 passes 1e-4 policy."""
+    dp_59e7 = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": 5.9e-7},
+        run_from_reproduction={"within_threshold": True, "max_error": 5.9e-7, "threshold": 1e-5},
+    )
+    argv_ok, out_ok, policy_ok_p, from_dec, to_dec, change_day, prev_day = _run_build(
+        tmp_path, dp_59e7, policy=POLICY, tag="pol_1e5_ok"
+    )
+    assert d12.main(argv_ok) == 0
+    built = json.loads(out_ok.read_text())
+    assert built["receipt"]["replays"][0]["days"][3] == {
+        "signal_date": "2026-11-19",
+        "status": "not_applicable:arm_absent_in_new_set",
+    }
+    assert not _contains_key(built, "weights")
+
+    # End-to-end confirm + gate PASS for NA day with 5.9e-7 under 1e-5 policy.
+    q_p = tmp_path / "pol_1e5_ok" / "q.txt"
+    q_p.write_text(f"Approve? receipt_sha256={built['receipt_sha256']}\n")
+    rel_row = {
+        "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
+        "manifest_commit": MAIN_SHA, "authorization": "Wei 12/22 AQ: go",
+    }
+    rel_p = tmp_path / "pol_1e5_ok" / "rel.json"
+    rel_p.write_text(json.dumps(rel_row))
+    entry_p = tmp_path / "pol_1e5_ok" / "entry.json"
+    assert d12.main([
+        "confirm", "--receipt", str(out_ok), "--aq-question-file", str(q_p),
+        "--aq-answer", "go", "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_p),
+        "--policy", str(policy_ok_p), "--out", str(entry_p),
+    ]) == 0
+    from_full = {"grant_key": "g1", **from_dec}
+    to_full = {"grant_key": "g2", **to_dec}
+    rel_start = {
+        "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
+        "manifest_commit": FROM_SHA, "authorization": "Wei start",
+    }
+    ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], json.loads(entry_p.read_text()))
+    assert gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))["overall"] == "PASS"
+
+    # Tighter policy (1e-9) must reject 5.9e-7.
+    tight_policy = copy.deepcopy(POLICY)
+    tight_policy["d12_replay"]["thresholds"]["allocator_archive"]["max_reproduction_error"] = 1e-9
+    argv_tight, out_tight, *_ = _run_build(tmp_path, dp_59e7, policy=tight_policy, tag="pol_1e9_fail")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv_tight)
+    assert not out_tight.exists()
+
+    # Looser policy (1e-4) must accept 5e-5, while 1e-5 policy rejects it.
+    dp_5e5 = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": 5e-5},
+    )
+    argv_def_fail, out_def_fail, *_ = _run_build(tmp_path, dp_5e5, policy=POLICY, tag="pol_1e5_fail_5e5")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv_def_fail)
+    assert not out_def_fail.exists()
+
+    loose_policy = copy.deepcopy(POLICY)
+    loose_policy["d12_replay"]["thresholds"]["allocator_archive"]["max_reproduction_error"] = 1e-4
+    argv_loose, out_loose, *_ = _run_build(tmp_path, dp_5e5, policy=loose_policy, tag="pol_1e4_ok_5e5")
+    assert d12.main(argv_loose) == 0
+    assert out_loose.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_run_repro",
+    [
+        {"within_threshold": False, "max_error": 0.0, "threshold": 1e-5},
+        {"within_threshold": None},
+        {"within_threshold": 1},
+        {"within_threshold": "true"},
+        {"max_error": 0.0},
+        "not_an_object",
+    ],
+)
+def test_spec_s7_check4_run_from_reproduction_not_within_threshold_fails(tmp_path, bad_run_repro):
+    # All per-day checks pass cleanly so ONLY check 4 can fail this case.
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": 5.9e-7},
+        run_from_reproduction=bad_run_repro,
+    )
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"c4_{abs(hash(str(bad_run_repro)))}")
+    with pytest.raises(gate.EvidenceError, match="run_reproduction_not_within_threshold"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+def test_spec_s7_check5_other_na_reason_without_from_reproduction_unchanged_and_with_it_checked(tmp_path):
+    # 5a: l3_mismatch without from_reproduction -> passes unchanged.
+    dp_no_repro = _day_pairs_with_na("l3_mismatch")
+    argv_ok, out_ok, *_ = _run_build(tmp_path, dp_no_repro, tag="c5_l3_none")
+    assert d12.main(argv_ok) == 0
+    assert json.loads(out_ok.read_text())["receipt"]["replays"][0]["days"][3]["status"] == "not_applicable:l3_mismatch"
+
+    # 5b: l3_mismatch with valid from_reproduction -> passes.
+    dp_good_repro = _day_pairs_with_na(
+        "not_applicable:l3_mismatch",
+        from_reproduction={"status": "plan", "reproduction_error": 5.9e-7},
+    )
+    argv_good, out_good, *_ = _run_build(tmp_path, dp_good_repro, tag="c5_l3_good")
+    assert d12.main(argv_good) == 0
+    assert out_good.exists()
+
+    # 5c: l3_mismatch with refused from_reproduction -> fails check 2.
+    dp_refused = _day_pairs_with_na(
+        "l3_mismatch",
+        from_reproduction={"status": "refused", "reproduction_error": 0.0},
+    )
+    argv_ref, out_ref, *_ = _run_build(tmp_path, dp_refused, tag="c5_l3_refused")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_refused"):
+        d12.main(argv_ref)
+    assert not out_ref.exists()
+
+    # 5d: l3_mismatch with over-threshold from_reproduction -> fails check 3.
+    dp_over = _day_pairs_with_na(
+        "l3_mismatch",
+        from_reproduction={"status": "plan", "reproduction_error": 0.0526},
+    )
+    argv_over, out_over, *_ = _run_build(tmp_path, dp_over, tag="c5_l3_over")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv_over)
+    assert not out_over.exists()

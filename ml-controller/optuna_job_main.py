@@ -220,13 +220,31 @@ async def _run_weekly_backtest_bundle(run_date: str) -> dict[str, Any]:
         if tail_risk != "FULL_SAMPLE_TAIL_RISK":
             validation_blockers.append(f"monte_carlo:{source}:tail_risk={tail_risk}")
 
-    pbo = await run_pbo_analysis(
-        n_partitions=_env_int("WEEKLY_BACKTEST_PBO_PARTITIONS", 10),
-        source=os.environ.get("WEEKLY_BACKTEST_PBO_SOURCE", "backtest"),
-        expected_run_date=resolved_date,
-        persist=True,
-        evidence_scope="canonical_current",
-    )
+    pbo_source = os.environ.get("WEEKLY_BACKTEST_PBO_SOURCE", "backtest")
+    pbo_kwargs: dict[str, Any] = {}
+    pbo_fee_error: str | None = None
+    if pbo_source == "paper":
+        from services.trading_fee_rates import resolve_trading_fee_rates
+
+        try:
+            buy_fee, sell_fee = resolve_trading_fee_rates()
+        except ValueError as exc:
+            pbo_fee_error = str(exc)
+        else:
+            pbo_kwargs["buy_fee"] = buy_fee
+            pbo_kwargs["sell_fee"] = sell_fee
+
+    if pbo_fee_error is not None:
+        pbo = {"status": "failed", "error": pbo_fee_error}
+    else:
+        pbo = await run_pbo_analysis(
+            n_partitions=_env_int("WEEKLY_BACKTEST_PBO_PARTITIONS", 10),
+            source=pbo_source,
+            expected_run_date=resolved_date,
+            persist=True,
+            evidence_scope="canonical_current",
+            **pbo_kwargs,
+        )
     pbo_status = str(pbo.get("status") or "").lower() if isinstance(pbo, dict) else "invalid"
     if pbo_status == "insufficient_evidence":
         validation_blockers.append(

@@ -617,6 +617,8 @@ async def run_pbo_analysis(
     expected_run_date: str | None = None,
     persist: bool = True,
     evidence_scope: str = "canonical_current",
+    buy_fee: float | None = None,
+    sell_fee: float | None = None,
 ) -> dict:
     """
     Full PBO pipeline:
@@ -728,6 +730,8 @@ async def run_pbo_analysis(
                 }
 
         elif source == "paper":
+            if buy_fee is None or sell_fee is None:
+                raise ValueError("trading_config_fees_missing")
             logger.info("[PBO] Fetching paper_orders from D1...")
             orders = await _d1_query(
                 client,
@@ -741,15 +745,9 @@ async def run_pbo_analysis(
             if not orders:
                 return {"error": "No paper orders found", "status": "failed"}
 
-            # Reuse FIFO pairing from monte_carlo_service with fees from merged trading:config.fees
-            from services.monte_carlo_service import _validate_and_pair_orders, resolve_trading_fee_rates
+            # Reuse FIFO pairing from monte_carlo_service with caller-resolved fees
+            from services.monte_carlo_service import _validate_and_pair_orders
 
-            buy_fee, sell_fee = resolve_trading_fee_rates()
-            logger.info(
-                "[PBO] fees loaded from trading:config.fees: buy_fee=%.6f sell_fee=%.6f",
-                buy_fee,
-                sell_fee,
-            )
             pairing = _validate_and_pair_orders(orders, buy_fee=buy_fee, sell_fee=sell_fee)
             if pairing.data_quality == "DIRTY":
                 return {

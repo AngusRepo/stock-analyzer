@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from services.backtest_service import _parse_formal_signals, _run_backtest_for_stock
-from services.monte_carlo_service import resolve_trading_fee_rates
+from services.trading_fee_rates import resolve_trading_fee_rates
 
 
 def test_parse_formal_signals_requires_prediction_date_and_keeps_latest_row() -> None:

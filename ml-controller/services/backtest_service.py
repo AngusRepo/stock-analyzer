@@ -40,7 +40,7 @@ from services.research_data_access import (
 )
 from services.snapshot_parquet import read_snapshot_component
 from services.d1_domain_client import D1DataDomain, database_id_for_domain
-from services.monte_carlo_service import _validate_fee_rate, resolve_trading_fee_rates
+from services.trading_fee_rates import resolve_trading_fee_rates, validate_fee_rate
 
 logger = logging.getLogger(__name__)
 
@@ -123,8 +123,8 @@ class Position:
         Sell shares using FIFO matching. Returns list of completed trade dicts.
         Each lot consumed produces a separate trade record with true per-lot P&L.
         """
-        buy_fee = _validate_fee_rate(buy_fee, "buy_fee")
-        sell_fee = _validate_fee_rate(sell_fee, "sell_fee")
+        buy_fee = validate_fee_rate(buy_fee, "buy_fee")
+        sell_fee = validate_fee_rate(sell_fee, "sell_fee")
         trades = []
         remaining_to_sell = shares_to_sell
 
@@ -506,8 +506,8 @@ def _run_backtest_for_stock(
     Run backtest for a single stock with FIFO order matching.
     Returns list of completed trade dicts (one per lot consumed).
     """
-    buy_fee = _validate_fee_rate(buy_fee, "buy_fee")
-    sell_fee = _validate_fee_rate(sell_fee, "sell_fee")
+    buy_fee = validate_fee_rate(buy_fee, "buy_fee")
+    sell_fee = validate_fee_rate(sell_fee, "sell_fee")
     if len(prices) < 30:
         return []
 

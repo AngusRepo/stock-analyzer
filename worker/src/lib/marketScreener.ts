@@ -180,6 +180,13 @@ function today(): string {
   return tw.toISOString().slice(0, 10)
 }
 
+export function compareScreenerCandidateScoreDesc(
+  a: { score: number; symbol: string },
+  b: { score: number; symbol: string },
+): number {
+  return compareFiniteDesc(a.score, b.score, a.symbol, b.symbol)
+}
+
 function resolveScreenerRunDate(runDate?: string | null): string {
   const value = (runDate || '').trim()
   if (!value) return today()
@@ -4117,7 +4124,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // Step 2 debug: top 30 scored
   debugLog.push(`[Step 2] 多因子評分完成: ${scored.length} 檔 | 大盤 5d return=${(marketReturn5d * 100).toFixed(2)}%`)
-  const scoredSorted = [...scored].sort((a, b) => compareFiniteDesc(a.score, b.score, a.symbol, b.symbol))
+  const scoredSorted = [...scored].sort(compareScreenerCandidateScoreDesc)
   const featureEnrichedUniverse = dedupeScreenerCandidatesBySymbol(scored)
   debugLog.push(`[Step 2] Top 15 (base_score):`)
   for (const c of scoredSorted.slice(0, 15)) {
@@ -4870,13 +4877,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   // Step 4 debug
   debugLog.push(`[Step 4] 情緒面加分完成 | PTT hot concepts: ${[...hotConcepts].join(', ')}`)
   debugLog.push(`[Step 4] Theme evidence now includes PTT/news/Anue plus runtime theme_signals when available`)
-  const afterSentiment = [...scored].sort((a, b) => compareFiniteDesc(a.score, b.score, a.symbol, b.symbol))
+  const afterSentiment = [...scored].sort(compareScreenerCandidateScoreDesc)
   debugLog.push(`[Step 4] Top 10 (with sentiment):`)
   for (const c of afterSentiment.slice(0, 10)) {
     debugLog.push(`  ${c.symbol} ${c.name} ${c.industry} | total=${c.score.toFixed(1)} | ${c.reason}`)
   }
 
-  scored.sort((a, b) => compareFiniteDesc(a.score, b.score, a.symbol, b.symbol))
+  scored.sort(compareScreenerCandidateScoreDesc)
 
   // ── P2-10: 外資淨買超天數佔比（大盤層級 risk overlay）──
   // P3-11: ATR V 轉指標
@@ -5146,7 +5153,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       applyScreenerScoreCalibration(emergingScored, screenerPolicy.scoreCalibration)
       emergingResearchCandidates.push(...dedupeScreenerCandidatesBySymbol(
         annotateCandidatesWithStrategySpecs(
-          emergingScored.sort((a, b) => compareFiniteDesc(a.score, b.score, a.symbol, b.symbol)).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
+          emergingScored.sort(compareScreenerCandidateScoreDesc).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
           runtimeStrategySpecs,
           {
             evidenceMode: monthlyRevenue.evidenceMode,

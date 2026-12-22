@@ -3,13 +3,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { compareFiniteDesc } from './finiteDescCompare'
+import { compareScreenerCandidateScoreDesc } from './marketScreener'
 import {
+  buildStrategyCandidatePools,
   mergeStrategyCandidatePools,
   resolveStrategyCapacityBudget,
+  type StrategyCandidatePoolCandidate,
   type StrategyPool,
   type StrategyPoolEntry,
 } from './strategyCandidatePool'
-import { DEFAULT_STRATEGY_SPECS } from './strategySpec'
+import { DEFAULT_STRATEGY_SPECS, STRATEGY_SPEC_VERSION, type StrategySpec } from './strategySpec'
 
 test('B7 compareFiniteDesc puts finite scores descending and non-finite scores last', () => {
   const permutations = [
@@ -67,6 +70,127 @@ test('B7 compareFiniteDesc matches legacy b.score - a.score snapshot for distinc
   const newOrder = [...snapshot].sort((a, b) => compareFiniteDesc(a.score, b.score, a.symbol, b.symbol)).map((x) => x.symbol)
   assert.deepEqual(newOrder, legacyOrder)
   assert.deepEqual(newOrder, ['2454', '3008', '2330', '2317', '1101', '2881'])
+})
+
+test('B7 compareScreenerCandidateScoreDesc orders finite scores desc, tie-breaks by symbol, and puts non-finite last', () => {
+  const candidates = [
+    { symbol: '9999', score: Number.NaN },
+    { symbol: '2330', score: 70 },
+    { symbol: '1101', score: 70 },
+    { symbol: '8888', score: Number.POSITIVE_INFINITY },
+    { symbol: '2454', score: 85 },
+    { symbol: '2317', score: 70 },
+    { symbol: '7777', score: Number.NEGATIVE_INFINITY },
+  ]
+  const sorted = [...candidates].sort(compareScreenerCandidateScoreDesc)
+  assert.deepEqual(
+    sorted.map((item) => item.symbol),
+    ['2454', '1101', '2317', '2330', '7777', '8888', '9999'],
+  )
+})
+
+const BASE_RAW_SIGNALS = {
+  close: 100,
+  closeAboveMa20Pct: 0.05,
+  closeAboveMa60Pct: 0.08,
+  volumeExpansion20: 1.6,
+  return20d: 0.06,
+  foreignTrustNet5d: 500,
+  brokerNetAmount5d: 10_000_000,
+  brokerCount: 6,
+  revenueGrowthYoY: 15,
+  monthlyRevenueYoY: 15,
+  roe: 12,
+  eps: 3,
+}
+
+function makePoolCandidate(
+  symbol: string,
+  overrides: Partial<StrategyCandidatePoolCandidate> = {},
+): StrategyCandidatePoolCandidate {
+  return {
+    symbol,
+    name: symbol,
+    score: 70,
+    industry: 'semiconductor',
+    sector: 'semiconductor',
+    market_segment: 'listed',
+    restricted: false,
+    current_price: 100,
+    raw_signals: { ...BASE_RAW_SIGNALS },
+    ...overrides,
+  }
+}
+
+test('B7 buildStrategyCandidatePools sorts strict, near-miss, and empty-pool fallback branches deterministically', () => {
+  // 1) Strict match branch: tied raw signals in reverse symbol order must tie-break ascending by symbol
+  const strictSpec: StrategySpec = {
+    id: 'b7_strict_sort_spec_v1',
+    version: STRATEGY_SPEC_VERSION,
+    name: 'B7 strict sort test',
+    status: 'shadow',
+    owner: 'strategy',
+    alphaBucket: 'trend_following',
+    supportedRegimes: ['bull'],
+    thesis: 'Verify strict match sort tie-breaking.',
+    thresholds: { minCloseAboveMa20Pct: 0.02, minVolumeExpansion20: 1.2, minPrice: 10 },
+    candidatePolicy: { poolQuota: 8, costBudget: 8 },
+    riskNotes: ['test only'],
+    createdBy: 'p5_strategy_governance',
+  }
+  const strictCandidates = [
+    makePoolCandidate('2330'),
+    makePoolCandidate('2454', {
+      raw_signals: {
+        ...BASE_RAW_SIGNALS,
+        closeAboveMa20Pct: 0.12,
+        return20d: 0.15,
+      },
+    }),
+    makePoolCandidate('2317'),
+    makePoolCandidate('1101'),
+  ]
+  const [strictPool] = buildStrategyCandidatePools(strictCandidates, [strictSpec], { regime: 'bull' })
+  assert.equal(strictPool.daily_match_status, 'strict_match')
+  assert.deepEqual(
+    strictPool.candidates.map((c) => c.candidate.symbol),
+    ['2454', '1101', '2317', '2330'],
+  )
+
+  // 2) Threshold near-miss branch: no strict matches, 1 near-miss threshold (within 75%-100%), tied candidates
+  const nearMissSpec: StrategySpec = {
+    ...strictSpec,
+    id: 'b7_nearmiss_sort_spec_v1',
+    name: 'B7 near-miss sort test',
+    thresholds: { minCloseAboveMa20Pct: 0.06, minVolumeExpansion20: 1.2, minPrice: 10 },
+  }
+  const nearMissCandidates = [
+    makePoolCandidate('2330'),
+    makePoolCandidate('2317'),
+    makePoolCandidate('1101'),
+  ]
+  const [nearMissPool] = buildStrategyCandidatePools(nearMissCandidates, [nearMissSpec], { regime: 'bull' })
+  assert.equal(nearMissPool.daily_match_status, 'shadow_near_match')
+  assert.ok(nearMissPool.candidates[0]?.reason.startsWith('adaptive_near_match:'))
+  assert.deepEqual(
+    nearMissPool.candidates.map((c) => c.candidate.symbol),
+    ['1101', '2317', '2330'],
+  )
+
+  // 3) Empty-pool ranked near-match branch (non-active spec, strict=0, thresholdNearMisses=0)
+  const emptyPoolSpec: StrategySpec = {
+    ...strictSpec,
+    id: 'b7_emptypool_sort_spec_v1',
+    name: 'B7 empty-pool fallback sort test',
+    thresholds: { minCloseAboveMa20Pct: 0.5, minVolumeExpansion20: 5.0, minPrice: 10 },
+  }
+  const [emptyPool] = buildStrategyCandidatePools(nearMissCandidates, [emptyPoolSpec], { regime: 'bull' })
+  assert.equal(emptyPool.daily_match_status, 'shadow_near_match')
+  assert.equal(emptyPool.candidates[0]?.reason, 'adaptive_empty_pool_ranked_near_match')
+  assert.deepEqual(
+    emptyPool.candidates.map((c) => c.candidate.symbol),
+    ['1101', '2317', '2330'],
+  )
 })
 
 test('B7 mergeStrategyCandidatePools pushes NaN scores last and tie-breaks by symbol', () => {
@@ -146,11 +270,20 @@ test('B7 mergeStrategyCandidatePools pushes NaN scores last and tie-breaks by sy
   )
 })
 
-test('B7 marketScreener and strategyCandidatePool use compareFiniteDesc at all 8 candidate sort sites', () => {
+test('B7 marketScreener and strategyCandidatePool use finite-desc comparators at all 8 candidate sort sites', () => {
   const screener = readFileSync('src/lib/marketScreener.ts', 'utf8')
   const pool = readFileSync('src/lib/strategyCandidatePool.ts', 'utf8')
-  assert.ok(!screener.includes('b.score - a.score'), 'marketScreener.ts must not use raw b.score - a.score')
-  assert.ok(!pool.includes('b.strategy_score - a.strategy_score'), 'strategyCandidatePool.ts must not use raw b.strategy_score - a.strategy_score')
-  assert.ok(screener.includes('compareFiniteDesc('), 'marketScreener.ts must use compareFiniteDesc')
-  assert.ok(pool.includes('compareFiniteDesc('), 'strategyCandidatePool.ts must use compareFiniteDesc')
+
+  // Reject any raw subtraction comparator on .score or .strategy_score (including Number(b.score) - Number(a.score))
+  const rawScoreSortPattern = /\.sort\([^)]*\.score\b[^)]*-[^)]*\.score\b/
+  const rawStrategyScoreSortPattern = /\.sort\([^)]*\.strategy_score\b[^)]*-[^)]*\.strategy_score\b/
+  assert.ok(!rawScoreSortPattern.test(screener), 'marketScreener.ts must not use raw score subtraction in .sort()')
+  assert.ok(!rawStrategyScoreSortPattern.test(pool), 'strategyCandidatePool.ts must not use raw strategy_score subtraction in .sort()')
+
+  // Verify exact callsite counts so reverting any single site fails this test
+  const screenerSortSites = screener.match(/\.sort\(compareScreenerCandidateScoreDesc\)/g) ?? []
+  assert.equal(screenerSortSites.length, 4, `expected 4 compareScreenerCandidateScoreDesc sort sites in marketScreener.ts, found ${screenerSortSites.length}`)
+
+  const poolSortSites = pool.match(/compareFiniteDesc\(/g) ?? []
+  assert.equal(poolSortSites.length, 4, `expected 4 compareFiniteDesc sort sites in strategyCandidatePool.ts, found ${poolSortSites.length}`)
 })

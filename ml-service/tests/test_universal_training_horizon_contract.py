@@ -88,4 +88,3 @@ def test_prep_universal_batch_fails_closed_on_unsupported_label_horizon(monkeypa
 def test_resolve_supported_label_horizon_rejects_bool():
     with pytest.raises(ValueError, match=r"^universal_training_label_horizon_unsupported:True$"):
         universal_training._resolve_supported_label_horizon(True)
-

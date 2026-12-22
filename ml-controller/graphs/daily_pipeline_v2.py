@@ -15,6 +15,7 @@ Real LangGraph this time:
 from __future__ import annotations
 from services.formal_feature_contract import FEATURE131_SEMANTIC, LEGACY_SEMANTIC, PRICE131_PROFILE, metadata_feature_valid
 import asyncio
+import gc
 from services.pipeline_slate_artifacts import artifact_reads
 import hashlib
 import json
@@ -2415,6 +2416,7 @@ async def node_compute_sector_flow(state: PipelineStateV2) -> dict:
     for attempt in range(1, 4):
         try:
             summary = await asyncio.to_thread(ensure_sector_flow_daily_closure, run_date)
+            gc.collect()
             return {"sector_flow_summary": summary}
         except Exception as exc:
             last_error = exc
@@ -2438,6 +2440,7 @@ async def node_compute_pit_residual_shadow(state: PipelineStateV2) -> dict:
     logger.info("[Pipeline V2] node_compute_pit_residual_shadow")
     try:
         summary = await asyncio.to_thread(run_pit_residual_shadow, state["run_date"])
+        gc.collect()
         return {"pit_residual_shadow_summary": summary}
     except Exception as exc:
         logger.warning("[Pipeline V2] PIT residual shadow failed (non-fatal): %s", exc)
@@ -6067,4 +6070,9 @@ async def run_pipeline_v2_postclose(input_uri: str) -> dict:
     state=await resume(input_uri,nodes=[node_compute_personas,node_recommend,node_write_d1,
         node_compute_sector_flow,node_compute_pit_residual_shadow],
         merge=_merge_pipeline_state_update,postclose_only=True)
-    return _pipeline_terminal_result(state,run_date=state['run_date'],elapsed=asyncio.get_event_loop().time()-t0)
+    try:
+        return _pipeline_terminal_result(state,run_date=state['run_date'],elapsed=asyncio.get_event_loop().time()-t0)
+    finally:
+        state.clear()
+        del state
+        gc.collect()

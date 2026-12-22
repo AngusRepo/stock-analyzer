@@ -1,15 +1,27 @@
 """Durable L3 handoff and resumable morning downstream execution. No overnight process."""
 from __future__ import annotations
+import gc
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
 from contextvars import ContextVar
 from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal
 from google.cloud import storage
 from google.api_core.exceptions import NotFound, PreconditionFailed
-from services.pipeline_async_state_transport import (STATE_SCHEMA_V2, build_pipeline_payload_identity,
-    encode_pipeline_state_envelope, decode_pipeline_state_envelope)
+from services.pipeline_async_state_transport import (
+    STATE_SCHEMA_V1,
+    STATE_SCHEMA_V2,
+    STATE_SCHEMA_V3,
+    STATE_SCHEMA_V4,
+    build_pipeline_payload_identity,
+    encode_pipeline_state_envelope,
+    decode_pipeline_state_envelope,
+    validate_pipeline_payload_identity,
+)
 from services.premarket_information import build_information_delta
 from services.pipeline_slate_artifacts import artifact_reads
 
@@ -21,6 +33,267 @@ PREMARKET_RESUME_REDISPATCH_LIMIT = 3
 # Serving before the open publishes a receipt; research resumes after 13:30 on the sealed state.
 CURRENT_SERVING_PHASES=('node_compute_personas','node_recommend','node_write_d1')
 POSTCLOSE_PHASES=('node_compute_sector_flow','node_compute_pit_residual_shadow')
+_POSTCLOSE_STREAM_CHUNK_SIZE = 4 * 1024 * 1024
+# Serving-only heavy state entries never read by postclose research nodes,
+# canonical-window verification, source_hash checks, or _pipeline_terminal_result.
+_POSTCLOSE_PRUNABLE_STATE_KEYS = frozenset({
+    'payload_source_observations',
+    'pipeline_sequence_observations',
+    'timexer_feature_source',
+    'paired_nav_atomic_inputs',
+    'paired_nav_atomic_pre_l2',
+    'paired_nav_atomic_l2',
+    'paired_nav_atomic_dispatch',
+    'paired_nav_atomic_ml',
+    'paired_nav_atomic_personas',
+    'paired_nav_atomic_recommendation',
+    'paired_nav_atomic_allocation',
+    'pipeline_slate_scope',
+    'pipeline_formal_payload_ref',
+    'pipeline_shared_payload_ref',
+    'pipeline_persona_context',
+    'pipeline_recommendation_source_context',
+    'pipeline_allocator_history_context',
+    'pipeline_screener_seed_context',
+    'modal_prediction_bundle',
+    'l3_payloads',
+    'l3_predictions',
+    'active_stocks',
+    'screener_recs',
+    'final_recommendations',
+    'market_env',
+    'llm_reasons',
+    'breeze2_reason_shadow',
+    'persona_opinions',
+    'sell_filtered_diagnostics',
+})
+
+
+class _PrefixedStream:
+    """Prepend already-peeked header bytes without requiring seek() on GCS streams."""
+
+    def __init__(self, prefix_bytes: bytes, source):
+        self._prefix = prefix_bytes
+        self._pos = 0
+        self._source = source
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos < len(self._prefix):
+            if size is None or size < 0:
+                head = self._prefix[self._pos:]
+                self._pos = len(self._prefix)
+                return head + self._source.read()
+            end = min(len(self._prefix), self._pos + size)
+            head = self._prefix[self._pos:end]
+            self._pos = end
+            if len(head) < size:
+                return head + self._source.read(size - len(head))
+            return head
+        return self._source.read(size)
+
+
+def _prune_postclose_state(state: dict) -> dict:
+    """Drop serving-only bulk fields and compact payloads to symbol identity rows."""
+    for key in _POSTCLOSE_PRUNABLE_STATE_KEYS:
+        state.pop(key, None)
+    payloads = state.get('payloads')
+    if isinstance(payloads, list):
+        state['payloads'] = [
+            {k: row[k] for k in ('symbol', 'stock_id') if k in row}
+            if isinstance(row, dict) else row
+            for row in payloads
+        ]
+    return state
+
+
+def _stream_project_postclose_envelope(source, *, use_float: bool) -> dict:
+    """Stream-decode a serving/postclose checkpoint while skipping multi-GiB serving history."""
+    import ijson
+
+    envelope_meta: dict[str, str] = {}
+    state: dict = {}
+    saw_state = False
+    nesting = 0
+    root_key: str | None = None
+    in_state = False
+    state_key: str | None = None
+    builder = None
+    keys: dict[str, str] = {}
+    payload_mode: str | None = None
+    payload_rows: list | None = None
+    current_row: dict | None = None
+    row_key: str | None = None
+
+    for event, value in ijson.basic_parse(source, use_float=use_float):
+        if nesting == 0:
+            if event != 'start_map':
+                raise ValueError('pipeline_async_state_schema_invalid')
+            nesting = 1
+            continue
+
+        if not in_state:
+            if nesting == 1:
+                if event == 'end_map':
+                    nesting = 0
+                elif event == 'map_key':
+                    root_key = value
+                elif root_key == 'state':
+                    if event == 'start_map':
+                        in_state = True
+                        saw_state = True
+                        nesting = 2
+                    elif event == 'start_array':
+                        nesting = 2
+                elif root_key in ('schema_version', 'source_schema', 'history_source_schema'):
+                    if event == 'string':
+                        envelope_meta[root_key] = value
+                    elif event in ('start_map', 'start_array'):
+                        nesting = 2
+                else:
+                    if event in ('start_map', 'start_array'):
+                        nesting = 2
+            else:
+                if event in ('start_map', 'start_array'):
+                    nesting += 1
+                elif event in ('end_map', 'end_array'):
+                    nesting -= 1
+            continue
+
+        # Inside state
+        if builder is not None:
+            if event == 'map_key':
+                value = keys.setdefault(value, value)
+            elif isinstance(value, Decimal):
+                value = float(value)
+            builder.event(event, value)
+            if event in ('start_map', 'start_array'):
+                nesting += 1
+            elif event in ('end_map', 'end_array'):
+                nesting -= 1
+            if nesting == 2:
+                state[state_key] = builder.value
+                builder = None
+        elif payload_mode is not None:
+            if nesting == 3:
+                if event == 'end_array':
+                    nesting = 2
+                    state[payload_mode] = payload_rows
+                    payload_mode = None
+                    payload_rows = None
+                elif event == 'start_map':
+                    nesting = 4
+                    current_row = {}
+                    row_key = None
+                else:
+                    raise ValueError('pipeline_payload_identity_payloads_incomplete')
+            elif nesting == 4:
+                if event == 'end_map':
+                    nesting = 3
+                    payload_rows.append(current_row)
+                    current_row = None
+                    row_key = None
+                elif event == 'map_key':
+                    row_key = value
+                elif row_key in ('symbol', 'stock_id'):
+                    if event in ('start_map', 'start_array'):
+                        raise ValueError('pipeline_payload_identity_symbols_invalid')
+                    current_row[row_key] = float(value) if isinstance(value, Decimal) else value
+                else:
+                    if event in ('start_map', 'start_array'):
+                        nesting += 1
+            else:
+                if event in ('start_map', 'start_array'):
+                    nesting += 1
+                elif event in ('end_map', 'end_array'):
+                    nesting -= 1
+        elif nesting > 2:
+            if event in ('start_map', 'start_array'):
+                nesting += 1
+            elif event in ('end_map', 'end_array'):
+                nesting -= 1
+        else:
+            # nesting == 2: direct keys/values of state
+            if event == 'end_map':
+                in_state = False
+                nesting = 1
+            elif event == 'map_key':
+                state_key = value
+            elif state_key in ('payloads', 'l3_payloads'):
+                if event == 'start_array':
+                    nesting = 3
+                    payload_mode = state_key
+                    payload_rows = []
+                elif event == 'start_map':
+                    nesting = 3
+            elif state_key in _POSTCLOSE_PRUNABLE_STATE_KEYS:
+                if event in ('start_map', 'start_array'):
+                    nesting = 3
+            else:
+                if event in ('start_map', 'start_array'):
+                    builder = ijson.ObjectBuilder()
+                    builder.event(event, value)
+                    nesting = 3
+                else:
+                    state[state_key] = float(value) if isinstance(value, Decimal) else value
+
+    schema = envelope_meta.get('schema_version')
+    source_schema = envelope_meta.get('source_schema')
+    history_source = envelope_meta.get('history_source_schema')
+    schema_valid = (
+        schema in (STATE_SCHEMA_V1, STATE_SCHEMA_V2)
+        or (schema == STATE_SCHEMA_V3 and source_schema in (STATE_SCHEMA_V1, STATE_SCHEMA_V2))
+        or (
+            schema == STATE_SCHEMA_V4
+            and (
+                history_source in (STATE_SCHEMA_V1, STATE_SCHEMA_V2)
+                or (history_source == STATE_SCHEMA_V3 and source_schema in (STATE_SCHEMA_V1, STATE_SCHEMA_V2))
+            )
+        )
+    )
+    if not schema_valid:
+        raise ValueError('pipeline_async_state_schema_invalid')
+    if not saw_state:
+        raise ValueError('pipeline_async_state_missing')
+    validate_pipeline_payload_identity(state)
+    state.pop('l3_payloads', None)
+    return state
+
+
+def _read_postclose_state(blob) -> dict:
+    """Read a checkpoint for postclose_only without materializing multi-GiB serving history."""
+    from ijson.common import JSONError
+
+    def _run_pass(*, use_float: bool) -> dict:
+        if hasattr(blob, 'open') and hasattr(blob, 'reload'):
+            blob.reload()
+            with blob.open('rb', chunk_size=_POSTCLOSE_STREAM_CHUNK_SIZE,
+                           if_generation_match=blob.generation) as raw:
+                magic = raw.read(2)
+                stream = _PrefixedStream(magic, raw)
+                if magic == b'\x1f\x8b':
+                    with gzip.GzipFile(fileobj=stream, mode='rb') as gz:
+                        return _stream_project_postclose_envelope(gz, use_float=use_float)
+                return _stream_project_postclose_envelope(stream, use_float=use_float)
+        raw_bytes = blob.download_as_bytes()
+        bio = io.BytesIO(raw_bytes)
+        if raw_bytes.startswith(b'\x1f\x8b'):
+            with gzip.GzipFile(fileobj=bio, mode='rb') as gz:
+                return _stream_project_postclose_envelope(gz, use_float=use_float)
+        return _stream_project_postclose_envelope(bio, use_float=use_float)
+
+    try:
+        return _run_pass(use_float=True)
+    except JSONError as exc:
+        if any(word in str(exc).lower() for word in ('overflow', 'underflow')):
+            try:
+                return _run_pass(use_float=False)
+            except JSONError:
+                pass
+    # Legacy NaN/Infinity fallback: decode full envelope then immediately prune and collect.
+    state = decode_pipeline_state_envelope(blob.download_as_bytes())['state']
+    _prune_postclose_state(state)
+    gc.collect()
+    return state
 # node_recommend reports how far it got. Unknown progress keeps the claim ambiguous.
 _recommend_progress=ContextVar('premarket_recommend_progress',default=None)
 def recommend_progress(stage):
@@ -406,14 +679,17 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
             from services.premarket_postwrite_state import read_postwrite_state
             state=read_postwrite_state(b.blob(phase_key),receipt,phase=nodes[completed-1].__name__,
                 context_checksum=context['checksum'],payload_identity=payload_identity)
+        elif postclose_only:
+            state=_read_postclose_state(b.blob(phase_key))
         else:
             state=decode_pipeline_state_envelope(b.blob(phase_key).download_as_bytes())['state']
         if (state.get('run_date') != receipt['run_date']
                 or state.get('producer_run_id') != receipt['run_id']
                 or (state.get('premarket_context') or {}).get('checksum') != context.get('checksum')):
             raise ValueError('premarket_phase_checkpoint_identity_mismatch')
+        payload_id=None if postwrite_only else build_pipeline_payload_identity(state['payloads'])
         source_hash=receipt['source_hash'] if postwrite_only else digest({'predictions':state['predictions'],
-            'payload_identity':build_pipeline_payload_identity(state['payloads']),
+            'payload_identity':payload_id,
             'baseline':state['premarket_baseline'],'modal_bundle_checksum':state.get('modal_bundle_checksum')})
         if source_hash != receipt['source_hash'] and (
                 any(n.__name__=='node_recommend' for n in nodes[:completed])
@@ -425,10 +701,13 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
             original_predictions={symbol:{k:v for k,v in row.items() if k not in downstream}
                                   for symbol,row in state['predictions'].items()}
             source_hash=digest({'predictions':original_predictions,
-                'payload_identity':build_pipeline_payload_identity(state['payloads']),
+                'payload_identity':payload_id,
                 'baseline':state['premarket_baseline'],'modal_bundle_checksum':state.get('modal_bundle_checksum')})
+            del original_predictions
         if source_hash != receipt['source_hash']:
             raise ValueError('premarket_phase_checkpoint_source_changed')
+        if postclose_only:
+            gc.collect()
     elif not postwrite_only:
         state=load_state(receipt,client=client)
     if not completed:
@@ -461,6 +740,9 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                 from services.premarket_postwrite_state import read_postwrite_state
                 state=read_postwrite_state(blob,receipt,phase=node.__name__,
                     context_checksum=context['checksum'],payload_identity=payload_identity)
+            elif postclose_only:
+                state=_read_postclose_state(blob)
+                state['premarket_execution_scope']='postclose'
             else:
                 state=decode_pipeline_state_envelope(blob.download_as_bytes())['state']
             continue
@@ -486,6 +768,7 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                     update=await node(state)
                     progress['stage']='completed'
                     merge(state,update)
+                    del update
                 # Completion is durable only after its checkpoint is sealed.
                 # Measure serialization independently from the node's work.
                 with measured_phase(node.__name__+'.checkpoint'):
@@ -495,6 +778,9 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                     else:
                         raw=encode_pipeline_state_envelope({'schema_version':STATE_SCHEMA_V2,'state':{k:v for k,v in state.items() if k!='l3_payloads'}})
                     immutable(blob,raw,'application/gzip')
+                    del raw
+                if postclose_only:
+                    gc.collect()
                 if node.__name__ == 'node_write_d1':
                     from services.premarket_publication import record
                     record(state,client=client)

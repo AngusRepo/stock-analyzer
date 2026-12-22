@@ -44,6 +44,7 @@ const DEFAULT_CONTROLLER_TIMEOUT_MS = 90_000
 export const PG_MIRROR_PARITY_DEFAULT_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_MAX_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_FETCH_BUFFER_SEC = 20
+export const PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS = 300 // SPEC §15-7: wait 5m on HTTP 429 rate-limit
 // SPEC §14-8 & §14-9: daily parity cap = 1,000,000; weekly parity cap = 10,000,000.
 export const PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL = 1_000_000
 export const PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL = 1_000_000
@@ -149,6 +150,7 @@ export interface PgMirrorParityContinuationRequest {
   runId: string
   rowsReadSoFar: number
   segmentIndex: number
+  delaySeconds?: number
 }
 
 export interface KvLostDrainResult {
@@ -664,6 +666,7 @@ async function dispatchParityContinuation(
     return
   }
   if (env.UPDATE_QUEUE?.send) {
+    const delaySeconds = Math.max(2, Math.min(Math.floor(req.delaySeconds ?? 2), 43_200))
     await (env.UPDATE_QUEUE as Queue<any>).send(
       {
         type: 'pg_mirror_parity_continuation',
@@ -673,7 +676,7 @@ async function dispatchParityContinuation(
         runId: req.runId,
         parityMode: req.mode,
       },
-      { delaySeconds: 2 },
+      { delaySeconds },
     )
     return
   }
@@ -986,8 +989,82 @@ export async function runPgMirrorParityTask(
     )
   }
 
-  // SPEC §13-1 (CR r3 H1): `stopped` (e.g. Saturday 11:00-13:00 TW maintenance window) preserves cursor for
-  // the next post-maintenance Scheduler trigger without causing 8x useless Queue retries.
+  // SPEC §15-7 (S3): Cloudflare API HTTP 429 rate-limit is distinct from D1 DB overload (7429).
+  // Preserve cursor and schedule continuation after 5 minutes (300s) instead of terminating or restarting from scratch!
+  if (errorClass === 'd1_http_429_rate_limited') {
+    const resumeCursor = nextCursor ?? startCursor
+    const rawRetryAfter = safeNonNegativeInt(parsed?.retry_after_sec, PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS)
+    const delaySeconds = Math.max(60, Math.min(rawRetryAfter || PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS, 600))
+    const madeProgress = nextCursor !== null && nextCursor !== startCursor
+    const updatedSegments = madeProgress ? nextSegments : segmentsCompleted
+    const updatedCompletedCursors = madeProgress ? nextCompletedCursors : priorCompletedCursors
+    const targetSegmentIndex = updatedSegments + 1
+    await writeParityKvState(env.KV, kvKey, {
+      schema_version: 'pg_mirror_parity_state_v1',
+      mode,
+      run_date: runDate,
+      run_id: runId,
+      status: 'running',
+      cursor: resumeCursor,
+      segments_completed: updatedSegments,
+      completed_cursors: updatedCompletedCursors,
+      rows_read_total: rowsReadTotal,
+      tables_checked_total: tablesCheckedTotal,
+      diff_count_total: diffCountTotal,
+      had_error: priorHadError,
+      first_error_class: priorFirstErrorClass,
+      error_class: 'd1_http_429_rate_limited',
+      updated_at: nowIso,
+    })
+    try {
+      await dispatchParityContinuation(
+        env,
+        {
+          mode,
+          runDate,
+          cursor: resumeCursor ?? '',
+          runId,
+          rowsReadSoFar: rowsReadTotal,
+          segmentIndex: targetSegmentIndex,
+          delaySeconds,
+        },
+        options.scheduleContinuation,
+      )
+    } catch (err) {
+      await writeParityKvState(env.KV, kvKey, {
+        schema_version: 'pg_mirror_parity_state_v1',
+        mode,
+        run_date: runDate,
+        run_id: runId,
+        status: 'error',
+        cursor: resumeCursor,
+        segments_completed: updatedSegments,
+        completed_cursors: updatedCompletedCursors,
+        rows_read_total: rowsReadTotal,
+        tables_checked_total: tablesCheckedTotal,
+        diff_count_total: diffCountTotal,
+        had_error: priorHadError,
+        first_error_class: priorFirstErrorClass,
+        error_class: 'continuation_dispatch_failed',
+        updated_at: nowIso,
+      })
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/\bmode=(daily|weekly)\b/.test(msg)) throw err
+      throw new Error(
+        `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+        + `error_class=continuation_dispatch_failed`,
+      )
+    }
+    return (
+      `${PG_MIRROR_PARITY_TASK} status=partial mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+      + `segment=${updatedSegments} next_cursor=${resumeCursor ?? 'start'} error_class=d1_http_429_rate_limited `
+      + `tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal} `
+      + `continuation=enqueued_429_backoff delay_sec=${delaySeconds}`
+    )
+  }
+
+  // SPEC §13-1 (CR r3 H1): `stopped` (e.g. Saturday 11:00-13:00 TW maintenance window or D1 overload 7429)
+  // preserves cursor for the next post-maintenance Scheduler trigger without causing 8x useless Queue retries.
   if (segStatus === 'stopped') {
     const resumeCursor = nextCursor ?? startCursor
     const stoppedErrorClass = errorClass === 'none' ? 'stopped' : errorClass

@@ -1251,3 +1251,61 @@ test('SPEC §14-7: d1_only stops catch-up & parity (skipped_routing_off, accepta
   )
   assert.equal(callsOff, 0)
 })
+
+test('SPEC §15-7 (S3): parity HTTP 429 rate-limit preserves cursor and schedules 300s backoff distinct from 7429 overload', async () => {
+  const kv = new FakeKvNamespace()
+  const sent: Array<{ msg: any; opts?: any }> = []
+  const env = {
+    KV: kv as unknown as KVNamespace,
+    ML_CONTROLLER_URL: 'https://controller.example.test',
+    PG_MIRROR_HMAC_KEY: CROSS_LANG_KEY,
+    UPDATE_QUEUE: { send: async (msg: any, opts?: any) => { sent.push({ msg, opts }) } },
+  } as any
+
+  // 1) HTTP 429 rate-limit -> preserves cursor `tbl_55` and enqueues continuation with delaySeconds=300
+  const fetch429: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'stopped',
+    error_class: 'd1_http_429_rate_limited',
+    next_cursor: 'tbl_55',
+    rows_read: 40_000,
+    tables_checked: 55,
+    diff_count: 0,
+  }), { status: 200 })
+
+  const summary429 = await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-22',
+    nowSeconds: CROSS_LANG_TS,
+    fetchImpl: fetch429,
+  })
+  assert.match(summary429, /status=partial.*error_class=d1_http_429_rate_limited.*continuation=enqueued_429_backoff delay_sec=300/)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].msg.cursorKey, 'tbl_55')
+  assert.equal(sent[0].opts?.delaySeconds, 300)
+  const st429 = JSON.parse((await kv.get(pgMirrorParityStateKvKey('daily', '2026-12-22')))!) as PgMirrorParityKvState
+  assert.equal(st429.status, 'running')
+  assert.equal(st429.cursor, 'tbl_55')
+  assert.equal(st429.tables_checked_total, 55)
+
+  // 2) Real D1 overload 7429 -> stays terminal `stopped` (NO automatic 300s continuation!)
+  const kv7429 = new FakeKvNamespace()
+  const sent7429: Array<{ msg: any; opts?: any }> = []
+  const env7429 = {
+    ...env,
+    KV: kv7429 as unknown as KVNamespace,
+    UPDATE_QUEUE: { send: async (msg: any, opts?: any) => { sent7429.push({ msg, opts }) } },
+  } as any
+  const fetch7429: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'stopped',
+    error_class: 'd1_overload_7429',
+    next_cursor: 'tbl_55',
+    rows_read: 40_000,
+    tables_checked: 55,
+    diff_count: 0,
+  }), { status: 200 })
+  await assert.rejects(
+    () => runPgMirrorParityTask(env7429, { mode: 'daily', runDate: '2026-12-22', nowSeconds: CROSS_LANG_TS, fetchImpl: fetch7429 }),
+    (err: unknown) => isPgMirrorParityTerminalError(err) && /error_class=d1_overload_7429/.test(String(err)),
+  )
+  assert.equal(sent7429.length, 0)
+})

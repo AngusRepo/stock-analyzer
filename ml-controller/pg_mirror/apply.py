@@ -53,7 +53,9 @@ OUTBOX_MAX_PART_BYTES = 512 * 1024  # 512 KiB per part (SPEC §3.6)
 OUTBOX_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024  # 8 MiB per flush (SPEC §3.6)
 SPOOL_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB tmpfs cap (SPEC §3.3)
 MAX_RECONCILE_KEYS = 500
+MAX_DML_SCOPE_PK_BATCH = 250  # SPEC §15-2 (CR r5 F2): retention/DML PK batch ceiling
 VALID_OUTBOX_KINDS = frozenset({"payload", "table_dirty", "key_dirty"})
+_ISO_DATE_LIKE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$")
 
 _LEADING_COMMENT_RE = re.compile(
     r"^(?:\s+|--[^\r\n]*(?:\r?\n|$)|/\*.*?\*/)+",
@@ -293,6 +295,370 @@ def load_valid_learning_tables() -> frozenset[str]:
             except Exception:
                 continue
     return frozenset()
+
+
+@functools.lru_cache(maxsize=1)
+def _load_learning_table_pks() -> dict[str, tuple[str, ...]]:
+    """Load lowercase table -> PK column tuple from learning.sql for F2 DML scope extraction."""
+    import sqlite3
+
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "worker" / "domain-schemas" / "learning.sql",
+        here.parents[1] / "worker" / "domain-schemas" / "learning.sql",
+        Path("/app/worker/domain-schemas/learning.sql"),
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(path.read_text(encoding="utf-8-sig"))
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            out: dict[str, tuple[str, ...]] = {}
+            for (tname,) in tables:
+                info = conn.execute(f'PRAGMA table_info("{tname}")').fetchall()
+                pks = tuple(str(r[1]) for r in sorted((r for r in info if int(r[5] or 0) > 0), key=lambda r: int(r[5])))
+                out[str(tname).lower()] = pks
+            if out:
+                return out
+        except Exception:
+            continue
+        finally:
+            conn.close()
+    return {}
+
+
+def _is_iso_date_like(value: Any) -> bool:
+    return isinstance(value, str) and bool(_ISO_DATE_LIKE_RE.fullmatch(value.strip()))
+
+
+def _tokenize_sql_for_where(sql: str) -> tuple[str, list[tuple[int, int]]]:
+    """Return `(masked_sql, qmark_positions)` where comments/string literals are blanked to spaces
+    of equal length and `qmark_positions` lists `(start_pos, param_index)` for every `?` outside strings/comments."""
+    n = len(sql)
+    masked: list[str] = [" "] * n
+    qmarks: list[tuple[int, int]] = []
+    i = 0
+    param_idx = 0
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "?":
+            qmarks.append((i, param_idx))
+            param_idx += 1
+            masked[i] = "?"
+            i += 1
+            continue
+        masked[i] = ch
+        i += 1
+    return "".join(masked), qmarks
+
+
+def _extract_top_level_where_slice(sql: str, masked: str) -> tuple[int, int] | None:
+    """Locate the top-level WHERE body `(start, end)` of the main UPDATE/DELETE statement."""
+    main_stmt = _advance_to_main_statement(sql)
+    if not main_stmt:
+        return None
+    offset = len(sql) - len(main_stmt)
+    n = len(masked)
+    depth = 0
+    where_start: int | None = None
+    i = offset
+    while i < n:
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == ";" and depth == 0:
+            if where_start is not None:
+                return where_start, i
+            return None
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", masked[i:])
+            if m:
+                word = m.group(0).lower()
+                if where_start is None and word == "where":
+                    where_start = i + len(word)
+                elif where_start is not None and word in ("returning", "order", "limit", "group", "having"):
+                    return where_start, i
+                i += len(word)
+                continue
+        i += 1
+    if where_start is not None:
+        return where_start, n
+    return None
+
+
+def _split_top_level_and(segment_masked: str, base_offset: int) -> tuple[list[tuple[int, int]], bool]:
+    """Split a WHERE slice on top-level `AND`. Returns `(spans, has_top_level_or)`."""
+    spans: list[tuple[int, int]] = []
+    n = len(segment_masked)
+    depth = 0
+    cur_start = 0
+    i = 0
+    has_or = False
+    while i < n:
+        ch = segment_masked[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", segment_masked[i:])
+            if m:
+                word = m.group(0).lower()
+                if word == "between":
+                    # Consume the paired `AND` inside `col BETWEEN a AND b` without splitting on it.
+                    i += len(word)
+                    sub_depth = 0
+                    while i < n:
+                        sc = segment_masked[i]
+                        if sc == "(":
+                            sub_depth += 1
+                            i += 1
+                            continue
+                        if sc == ")":
+                            sub_depth = max(0, sub_depth - 1)
+                            i += 1
+                            continue
+                        if sub_depth == 0 and (sc.isalpha() or sc == "_"):
+                            sm = re.match(r"[A-Za-z_][A-Za-z0-9_]*", segment_masked[i:])
+                            if sm and sm.group(0).lower() == "and":
+                                i += len(sm.group(0))
+                                break
+                            if sm:
+                                i += len(sm.group(0))
+                                continue
+                        i += 1
+                    continue
+                if word == "and":
+                    spans.append((base_offset + cur_start, base_offset + i))
+                    cur_start = i + len(word)
+                elif word == "or":
+                    has_or = True
+                i += len(word)
+                continue
+        i += 1
+    spans.append((base_offset + cur_start, base_offset + n))
+    return spans, has_or
+
+
+def _resolve_sql_value_token(
+    raw_token: str,
+    abs_token_start: int,
+    qmark_map: Mapping[int, int],
+    norm_params: Sequence[Any],
+) -> tuple[bool, Any]:
+    tok = raw_token.strip()
+    if tok == "?":
+        pidx = qmark_map.get(abs_token_start)
+        if pidx is not None and 0 <= pidx < len(norm_params):
+            return True, norm_params[pidx]
+        return False, None
+    if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
+        return True, tok[1:-1].replace("''", "'")
+    if re.fullmatch(r"-?\d+", tok):
+        return True, int(tok)
+    if re.fullmatch(r"-?\d+\.\d+", tok):
+        return True, float(tok)
+    return False, None
+
+
+def extract_dml_reconcile_scope(
+    sql: str,
+    norm_params: Sequence[Any],
+    table_name: str,
+    *,
+    table_pks: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Extract precise PK batch (`<= 250`) or bounded date range for unsupported/mismatched UPDATE/DELETE (SPEC §15-2, F2).
+
+    Returns `(scope_dict, target_queue_state)`:
+      - Non-UPDATE/DELETE (e.g. INSERT/REPLACE): `(None, "pending")`
+      - Retention `json_each(?)` with `<= 250` PKs: `({"op": verb, "pk_batch": [...], ...}, "pending")`
+      - WHERE binds exact PK(s) `<= 250`: `({"op": verb, "pk_batch": [...]}, "pending")`
+      - WHERE binds bounded date range (`[min_date, max_date]`): `({"op": verb, "date_col": col, "min_date": ..., "max_date": ...}, "pending")`
+      - Cannot prove bounded scope (e.g. `date < ?`, `OR`, no PK/date): `({"op": verb, "unbounded": True}, "needs_weekend_reload")`
+    """
+    main_clause = _advance_to_main_statement(sql)
+    verb = first_effective_sql_token(main_clause)
+    if verb not in ("update", "delete"):
+        return None, "pending"
+
+    pks = tuple(table_pks) if table_pks is not None else _load_learning_table_pks().get(table_name.lower(), ())
+
+    # 1. Retention exact-delete pattern (`WITH expected AS ... json_each(?)`, <= 250 rows with PKs / __cursor_key).
+    if "json_each" in sql.lower():
+        for val in norm_params:
+            if not isinstance(val, str):
+                continue
+            stripped = val.strip()
+            if not stripped.startswith("["):
+                continue
+            try:
+                arr = json.loads(stripped)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(arr, list) or not arr:
+                continue
+            if len(arr) > MAX_DML_SCOPE_PK_BATCH:
+                return {"op": verb, "unbounded": True, "reason": "pk_batch_exceeded_250"}, "needs_weekend_reload"
+            if all(isinstance(item, dict) for item in arr):
+                pk_batch: list[dict[str, Any]] = []
+                archive_dates: list[str] = []
+                valid_all = True
+                for item in arr:
+                    ad = item.get("__archive_date")
+                    if _is_iso_date_like(ad):
+                        archive_dates.append(str(ad).strip())
+                    if pks and all(c in item and item[c] is not None for c in pks):
+                        pk_batch.append({c: item[c] for c in pks})
+                    elif "__cursor_key" in item and item["__cursor_key"] is not None:
+                        if len(pks) == 1 and pks[0] in ("id", "legacy_rowid"):
+                            pk_batch.append({pks[0]: item["__cursor_key"]})
+                        else:
+                            pk_batch.append({"_rowid_": item["__cursor_key"]})
+                    else:
+                        valid_all = False
+                        break
+                if valid_all and pk_batch:
+                    scope: dict[str, Any] = {"op": verb, "pk_batch": pk_batch}
+                    if archive_dates:
+                        scope["min_date"] = min(archive_dates)
+                        scope["max_date"] = max(archive_dates)
+                    return scope, "pending"
+
+    # 2. Top-level WHERE clause extraction.
+    masked, qmarks = _tokenize_sql_for_where(sql)
+    qmark_map = {pos: pidx for pos, pidx in qmarks}
+    where_slice = _extract_top_level_where_slice(sql, masked)
+    if where_slice is None:
+        return {"op": verb, "unbounded": True}, "needs_weekend_reload"
+
+    w_start, w_end = where_slice
+    conjuncts, has_or = _split_top_level_and(masked[w_start:w_end], w_start)
+    if has_or:
+        return {"op": verb, "unbounded": True}, "needs_weekend_reload"
+
+    eq_vals: dict[str, Any] = {}
+    in_vals: dict[str, list[Any]] = {}
+    date_lowers: dict[str, list[str]] = {}
+    date_uppers: dict[str, list[str]] = {}
+
+    col_prefix = r"(?:[\"`\[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?\s*\.\s*)?[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?"
+    val_pat = r"(\?|'(?:''|[^'])*'|-?\d+(?:\.\d+)?)"
+    cmp_re = re.compile(rf"^\s*{col_prefix}\s*(=|>=|<=|>|<)\s*{val_pat}\s*$", re.IGNORECASE)
+    between_re = re.compile(rf"^\s*{col_prefix}\s+BETWEEN\s+{val_pat}\s+AND\s+{val_pat}\s*$", re.IGNORECASE)
+    in_re = re.compile(rf"^\s*{col_prefix}\s+IN\s*\(([^()]+)\)\s*$", re.IGNORECASE)
+
+    for c_start, c_end in conjuncts:
+        raw_conj = sql[c_start:c_end]
+        m_cmp = cmp_re.match(raw_conj)
+        if m_cmp:
+            col = m_cmp.group(1)
+            op = m_cmp.group(2)
+            v_ok, v_val = _resolve_sql_value_token(m_cmp.group(3), c_start + m_cmp.start(3), qmark_map, norm_params)
+            if not v_ok:
+                continue
+            if op == "=":
+                eq_vals[col] = v_val
+                if _is_iso_date_like(v_val):
+                    s = str(v_val).strip()
+                    date_lowers.setdefault(col, []).append(s)
+                    date_uppers.setdefault(col, []).append(s)
+            elif op in (">=", ">") and _is_iso_date_like(v_val):
+                date_lowers.setdefault(col, []).append(str(v_val).strip())
+            elif op in ("<=", "<") and _is_iso_date_like(v_val):
+                date_uppers.setdefault(col, []).append(str(v_val).strip())
+            continue
+
+        m_btw = between_re.match(raw_conj)
+        if m_btw:
+            col = m_btw.group(1)
+            ok1, v1 = _resolve_sql_value_token(m_btw.group(2), c_start + m_btw.start(2), qmark_map, norm_params)
+            ok2, v2 = _resolve_sql_value_token(m_btw.group(3), c_start + m_btw.start(3), qmark_map, norm_params)
+            if ok1 and ok2 and _is_iso_date_like(v1) and _is_iso_date_like(v2):
+                s1, s2 = str(v1).strip(), str(v2).strip()
+                date_lowers.setdefault(col, []).append(min(s1, s2))
+                date_uppers.setdefault(col, []).append(max(s1, s2))
+            continue
+
+        m_in = in_re.match(raw_conj)
+        if m_in:
+            col = m_in.group(1)
+            inner_start = c_start + m_in.start(2)
+            inner_raw = m_in.group(2)
+            items: list[Any] = []
+            ok_all = True
+            for part_m in re.finditer(r"[^,]+", inner_raw):
+                part_text = part_m.group(0)
+                lead_ws = len(part_text) - len(part_text.lstrip())
+                v_ok, v_val = _resolve_sql_value_token(
+                    part_text.strip(),
+                    inner_start + part_m.start() + lead_ws,
+                    qmark_map,
+                    norm_params,
+                )
+                if not v_ok:
+                    ok_all = False
+                    break
+                items.append(v_val)
+            if ok_all and items:
+                if len(items) <= MAX_DML_SCOPE_PK_BATCH:
+                    in_vals[col] = items
+                if all(_is_iso_date_like(x) for x in items):
+                    ds = [str(x).strip() for x in items]
+                    date_lowers.setdefault(col, []).append(min(ds))
+                    date_uppers.setdefault(col, []).append(max(ds))
+            continue
+
+    # 2a. Check exact PK binding (equality or single-column IN <= 250).
+    if pks:
+        if all(c in eq_vals and eq_vals[c] is not None for c in pks):
+            return {"op": verb, "pk_batch": [{c: eq_vals[c] for c in pks}]}, "pending"
+        if len(pks) == 1 and pks[0] in in_vals:
+            return {"op": verb, "pk_batch": [{pks[0]: v} for v in in_vals[pks[0]] if v is not None]}, "pending"
+
+    # 2b. Check bounded date/timestamp range (BOTH min_date and max_date required!).
+    for col, lowers in date_lowers.items():
+        uppers = date_uppers.get(col)
+        if lowers and uppers:
+            min_d = max(lowers)
+            max_d = min(uppers)
+            if min_d <= max_d:
+                return {"op": verb, "date_col": col, "min_date": min_d, "max_date": max_d}, "pending"
+
+    return {"op": verb, "unbounded": True}, "needs_weekend_reload"
 
 
 def _advance_to_main_statement(sql: str) -> str:
@@ -1045,13 +1411,23 @@ def apply_flush(
                     reason = "ddl_seen" if translated.is_ddl else (translated.reason or "translate_unsupported")
                     tables_for_entry = translated.tables or extract_table_hints(sql) or ("__unknown_learning__",)
                     for tbl in tables_for_entry:
+                        scope_obj, target_state = (
+                            (None, "pending")
+                            if translated.is_ddl
+                            else extract_dml_reconcile_scope(sql, norm_params_list[idx], tbl)
+                        )
+                        scope_json = (
+                            json.dumps(scope_obj, separators=(",", ":"), ensure_ascii=False)
+                            if scope_obj is not None
+                            else None
+                        )
                         cur.execute(
                             (
                                 f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
                                 "(table_name, key_json, reason, enqueued_at, state) "
-                                "VALUES (%s, NULL, %s, %s, 'pending')"
+                                "VALUES (%s, %s, %s, %s, %s)"
                             ),
-                            (tbl, reason[:64], applied_at),
+                            (tbl, scope_json, reason[:64], applied_at, target_state),
                         )
                         reconcile_enqueued += 1
                     continue
@@ -1092,13 +1468,19 @@ def apply_flush(
                             reconcile_enqueued += 1
                     else:
                         for tbl in tables_for_entry:
+                            scope_obj, target_state = extract_dml_reconcile_scope(sql, norm_params_list[idx], tbl)
+                            scope_json = (
+                                json.dumps(scope_obj, separators=(",", ":"), ensure_ascii=False)
+                                if scope_obj is not None
+                                else None
+                            )
                             cur.execute(
                                 (
                                     f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
                                     "(table_name, key_json, reason, enqueued_at, state) "
-                                    "VALUES (%s, NULL, 'rowcount_mismatch', %s, 'pending')"
+                                    "VALUES (%s, %s, 'rowcount_mismatch', %s, %s)"
                                 ),
-                                (tbl, applied_at),
+                                (tbl, scope_json, applied_at, target_state),
                             )
                             reconcile_enqueued += 1
 

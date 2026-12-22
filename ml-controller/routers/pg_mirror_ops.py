@@ -188,13 +188,32 @@ async def trigger_learning_catchup(
             content={"status": "failed", "error_class": err_cls},
         )
     if isinstance(result, dict):
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": str(result.get("status") or "ok"),
-                "error_class": result.get("error_class"),
-            },
+        # CR r5 S1: Return S-F-safe summary counts & sanitized table names (zero SQL/params/DSNs)
+        # so Worker scheduler logs report exact pending counts and `weekend_reload_required_tables`.
+        raw_tables = result.get("weekend_reload_required_tables")
+        safe_tables = (
+            [str(t) for t in raw_tables if isinstance(t, str) and t.isidentifier()][:50]
+            if isinstance(raw_tables, list)
+            else []
         )
+        content: dict[str, Any] = {
+            "status": str(result.get("status") or "ok"),
+            "error_class": result.get("error_class"),
+            "exit_code": int(result.get("exit_code") or 0),
+            "replayed": int(result.get("replayed") or 0),
+            "replayed_duplicates": int(result.get("replayed_duplicates") or 0),
+            "reconciled": int(result.get("reconciled") or 0),
+            "reconcile_queue_processed": int(result.get("reconcile_queue_processed") or 0),
+            "table_dirty_processed": int(result.get("table_dirty_processed") or 0),
+            "poisoned": int(result.get("poisoned") or 0),
+            "quarantined_unknown_tables": int(result.get("quarantined_unknown_tables") or 0),
+            "isolated_errors": int(result.get("isolated_errors") or 0),
+            "weekend_reload_required_tables": safe_tables,
+            "rows_read": int(result.get("rows_read") or 0),
+            "pending_remaining": int(result.get("pending_remaining") or 0),
+            "trading_hours_deferred": bool(result.get("trading_hours_deferred", False)),
+        }
+        return JSONResponse(status_code=200, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})
 
 

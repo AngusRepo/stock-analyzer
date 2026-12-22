@@ -888,9 +888,19 @@ def test_f8_dual_partial_and_horizon_windows_plus_head_of_line_isolation() -> No
         assert "unindexed_table" in res["weekend_reload_required_tables"]
         assert store.get("f-hol-1-scan").state == "dirty_recorded"
         assert store.get("f-hol-1-scan").error_class == "needs_weekend_reload"
-        # Entry 2 converged completely despite Entry 1 failing EXPLAIN!
+        # Entry 2 converged its hot windows & small tables despite Entry 1 failing EXPLAIN!
+        # Per CR r5 F2 (§15-2), unscoped `kv_lost` on `meta_shadow_decisions` (off-window retention table)
+        # repairs the dual-partial-index window AND records `needs_weekend_reload` in outbox + reconcile_queue_v1!
         assert res["table_dirty_processed"] == 1
-        assert store.get("f-hol-2-ok").state == "reconciled"
+        assert store.get("f-hol-2-ok").state == "dirty_recorded"
+        assert store.get("f-hol-2-ok").error_class == "needs_weekend_reload"
+        assert "meta_shadow_decisions" in res["weekend_reload_required_tables"]
+        rq_wr = {
+            r[0] for r in pg.conn.execute(
+                "SELECT table_name FROM sv_mirror__reconcile_queue_v1 WHERE state='needs_weekend_reload'"
+            ).fetchall()
+        }
+        assert {"unindexed_table", "meta_shadow_decisions"}.issubset(rq_wr)
         meta_rows = pg.conn.execute("SELECT decision_id FROM learning__meta_shadow_decisions ORDER BY decision_id").fetchall()
         assert meta_rows == [("d1",), ("d2",)]  # d_stale deleted, both NULL & NOT NULL branches synced!
         hz_rows = pg.conn.execute("SELECT stock_id, horizon_days FROM learning__price_horizon_label_rejections_v2").fetchall()
@@ -1963,6 +1973,19 @@ def test_f1_and_s14_11_all_145_learning_tables_real_schema_d1_hard_limits() -> N
         "active8_oof_predictions",
         "allocator_ev_oof_snapshots",
         "l4_oof_predictions",
+        # CR r5 F2 (§15-2): The 11 `large_ge_20k` off-window-mutable tables repair their hot window
+        # (verified 0 SCAN / 0 TEMP B-TREE above) AND return `needs_weekend_reload` when unscoped!
+        "canonical_selection_labels_v4",
+        "canonical_selection_outcomes_v1",
+        "meta_shadow_decisions",
+        "persona_opinions",
+        "predictions",
+        "price_horizon_labels_v1",
+        "price_horizon_labels_v2",
+        "selection_reference_snapshots_v1",
+        "strategy_candidate_contexts",
+        "strategy_decision_log",
+        "strategy_label_matrix_v4",
     }
     now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
     d1_lim = _D1HardLimitsReader(sq)
@@ -1988,7 +2011,7 @@ def test_f1_and_s14_11_all_145_learning_tables_real_schema_d1_hard_limits() -> N
                 raise AssertionError(f"unexpected outcome={outcome} for {tname}")
 
         assert set(weekend_tables) == explicit_weekend_tables, f"Unexpected weekend tables: {set(weekend_tables) - explicit_weekend_tables}"
-        assert len(reconciled_tables) == 142
+        assert len(reconciled_tables) == 131
         assert d1_lim.max_cols_seen <= 100
 
         # Prove F1(b) keyset pagination on 1,250 same-day rows (0 TEMP B-TREE, 0 duplicates, 0 drops!):
@@ -2378,3 +2401,765 @@ def test_s14_2_list_weekend_reload_and_purge_preserves_unresolved_markers(store_
     finally:
         if ops_conn is not None:
             ops_conn.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CR r5 + SPEC §15 Regression & Verification Suite (F1–F5, S1, S3, S4)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_r6_f1_dynamic_window_estimation_step2b_and_step3_and_run_cap_attempts() -> None:
+    """CR r5 F1: Dynamic window estimation (PG COUNT + D1 probe, NO hardcoded table list)
+    routes large-window tables (`strategy_label_matrix_v4`, `strategy_decision_log`) to solo pass
+    in BOTH Step 2b (`reconcile_queue_v1`) and Step 3 (ops outbox), defers when smaller tables ran,
+    and increments `attempts` on `run_cap` so smaller tables are NEVER starved!
+    """
+    real_catalog = catchup.load_table_catalog()
+    # Verify neither table relies on hardcoded `DEFAULT_LARGE_WINDOW_ESTIMATES`!
+    assert real_catalog["strategy_label_matrix_v4"].estimated_window_rows == 0
+    assert real_catalog["strategy_decision_log"].estimated_window_rows == 0
+
+    store = InMemoryOutboxStore()
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        # Create minimal schema matching real `strategy_label_matrix_v4` + `strategy_decision_log` + `small_full`
+        learning_conn.executescript(
+            """
+            CREATE TABLE strategy_label_matrix_v4 (
+              id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val TEXT NOT NULL
+            );
+            CREATE INDEX idx_slm_date ON strategy_label_matrix_v4(signal_date);
+            CREATE TABLE strategy_decision_log (
+              decision_id TEXT PRIMARY KEY, date TEXT NOT NULL, val TEXT NOT NULL
+            );
+            CREATE INDEX idx_sdl_date ON strategy_decision_log(date);
+            CREATE TABLE small_full (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__strategy_label_matrix_v4 (
+              id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val TEXT NOT NULL
+            );
+            CREATE TABLE learning__strategy_decision_log (
+              decision_id TEXT PRIMARY KEY, date TEXT NOT NULL, val TEXT NOT NULL
+            );
+            """
+        )
+        # Seed 250 rows in window (> regular cap 200, <= solo cap 1,000!) for BOTH tables
+        slm_rows = [(i + 1, "2026-12-19", f"v_{i}") for i in range(250)]
+        sdl_rows = [(f"d_{i:04d}", "2026-12-19", f"s_{i}") for i in range(250)]
+        learning_conn.executemany("INSERT INTO strategy_label_matrix_v4 VALUES (?, ?, ?)", slm_rows)
+        pg.conn.executemany("INSERT INTO learning__strategy_label_matrix_v4 VALUES (?, ?, ?)", slm_rows[:248])  # 2 missing!
+        learning_conn.executemany("INSERT INTO strategy_decision_log VALUES (?, ?, ?)", sdl_rows)
+        pg.conn.executemany("INSERT INTO learning__strategy_decision_log VALUES (?, ?, ?)", sdl_rows[:248])  # 2 missing!
+        learning_conn.execute("INSERT INTO small_full VALUES (1, 'small_ok')")
+        learning_conn.commit()
+        pg.conn.commit()
+
+        cat = {
+            "strategy_label_matrix_v4": catchup.TableCatchupMeta(
+                table="strategy_label_matrix_v4",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "signal_date", "val"),
+                estimated_rows=50_000,
+                estimated_window_rows=0,  # Zero static hint -> MUST detect dynamically!
+                keyrange_mode="date_lookback",
+                keyrange_column="signal_date",
+                keyrange_window_days=14,
+                keyrange_index_columns=("signal_date",),
+                keyrange_index_descs=(False,),
+            ),
+            "strategy_decision_log": catchup.TableCatchupMeta(
+                table="strategy_decision_log",
+                catchup_class="full",
+                pk_columns=("decision_id",),
+                all_columns=("decision_id", "date", "val"),
+                estimated_rows=50_000,
+                estimated_window_rows=0,  # Zero static hint -> MUST detect dynamically!
+                keyrange_mode="date_lookback",
+                keyrange_column="date",
+                keyrange_window_days=45,
+                keyrange_index_columns=("date",),
+                keyrange_index_descs=(False,),
+            ),
+            "small_full": catchup.TableCatchupMeta(
+                table="small_full",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "label"),
+                estimated_rows=10,
+            ),
+        }
+
+        # 1) Step 2b (`reconcile_queue_v1`) with `strategy_decision_log` (> cap 200, <= solo 1000) ->
+        #    MUST run solo pass (NOT stop at 200!) and repair all 250 rows in PG!
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) "
+            "VALUES ('strategy_decision_log', NULL, 'rowcount_mismatch', ?, 'pending')",
+            (now_str,),
+        )
+        pg.conn.commit()
+        r_rq = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+            max_rows_read_per_run=200,
+            large_table_solo_max_rows_read=1_000,
+        )
+        # Must NOT stop with rows_read_breaker! Hot window all 250 rows repaired!
+        assert r_rq["status"] != "stopped", f"F1 regression: Step 2b stalled at regular cap: {r_rq}"
+        assert r_rq["rows_read"] == 250
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__strategy_decision_log").fetchone()[0] == 250
+
+        # 2) Step 3 (ops outbox) with `small_full` + `strategy_label_matrix_v4` (in-window post-replay):
+        #    Pass A reconciles `small_full` and DEFERS `strategy_label_matrix_v4`;
+        #    Pass B runs `strategy_label_matrix_v4` solo under 1,000 cap -> all 250 rows repaired!
+        enqueue_outbox_entry(
+            store, flush_id="f-small-a", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(minutes=2)),
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-slm-b", source="worker", kind="table_dirty",
+            tables=["strategy_label_matrix_v4"], entry_count=1,
+            error_class=catchup.POST_REPLAY_IN_WINDOW_ERROR_CLASS,
+            created_at=now_str,
+        )
+        r_a = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+            max_rows_read_per_run=200,
+            large_table_solo_max_rows_read=1_000,
+        )
+        assert r_a["status"] == "ok"
+        assert store.get("f-small-a").state == "reconciled"
+        assert store.get("f-slm-b").state == "pending"  # Deferred cleanly for solo pass
+
+        r_b = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+            max_rows_read_per_run=200,
+            large_table_solo_max_rows_read=1_000,
+        )
+        assert r_b["status"] == "ok"
+        assert r_b["rows_read"] == 250
+        assert store.get("f-slm-b").state == "reconciled"
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__strategy_label_matrix_v4").fetchone()[0] == 250
+
+        # 3) Fallback safety: if an unestimated table DOES trip `run_cap`, `attempts` MUST increment
+        #    so on the next pass a 0-attempt small table runs BEFORE it (never permanently stalled)!
+        learning_conn.execute("INSERT INTO small_full VALUES (2, 'not_starved_after_cap')")
+        learning_conn.commit()
+        enqueue_outbox_entry(
+            store, flush_id="f-surprise-cap", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=format_utc_ts(now - timedelta(minutes=5)),
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-small-behind", source="worker", kind="table_dirty",
+            tables=["small_full"], entry_count=1, error_class="kv_lost",
+            created_at=now_str,
+        )
+        base_r = d1_reader.SqliteLearningD1Reader(learning_conn)
+        trip_once = {"done": False}
+
+        class _TripCapFirst:
+            def explain(self, sql: str, params: Any) -> list[dict[str, Any]]:
+                return base_r.explain(sql, params)
+            def query(self, sql: str, params: Any) -> d1_reader.D1QueryResult:
+                res = base_r.query(sql, params)
+                if not trip_once["done"]:
+                    trip_once["done"] = True
+                    return d1_reader.D1QueryResult(rows=res.rows, rows_read=999)
+                return res
+
+        r_cap = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=_TripCapFirst(),
+            table_catalog=cat,
+            now_utc=now,
+            max_rows_read_per_run=200,
+        )
+        assert r_cap["status"] == "stopped"
+        assert r_cap["error_class"] == "rows_read_breaker"
+        # CRITICAL F1 assertion: attempts MUST be 1 (NOT 0!) so backoff protects remaining items!
+        assert store.get("f-surprise-cap").attempts == 1
+        assert store.get("f-surprise-cap").error_class == "rows_read_breaker"
+
+        # Immediately on next pass (10s later < 60s backoff), `f-small-behind` (0 attempts) runs and reconciles!
+        r_after = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=base_r,
+            table_catalog=cat,
+            now_utc=now + timedelta(seconds=10),
+            max_rows_read_per_run=200,
+        )
+        assert r_after["status"] == "ok"
+        assert store.get("f-small-behind").state == "reconciled"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r6_f2_off_window_update_delete_scoped_pk_batch_and_unbounded_escalation() -> None:
+    """CR r5 F2 (SPEC §15-2):
+    1. `strategyLearning.ts:5117` UPDATE on old date `2026-11-10` (outside 14d window):
+       `apply.py` extracts bounded date scope -> Step 2b reconciles exact `2026-11-10` -> PG updated!
+    2. `predictions` cold-archive DELETE (250 rows via `json_each(?)` expected JSON):
+       `apply.py` extracts `pk_batch` (250 PKs) -> Step 2b deletes all 250 stale rows in PG!
+    3. Unbounded `DELETE FROM predictions WHERE prediction_date < ?` (no expected JSON):
+       `apply.py` marks `needs_weekend_reload` directly (NEVER `reconciled`)!
+    4. Unscoped outbox `table_dirty` on `predictions` (off-window table):
+       repairs hot window AND marks `needs_weekend_reload` + mirrors to `reconcile_queue_v1`!
+    5. Small `<20k` tables (`model_champion_pointers`, `s12_replay_trade_outcomes`) with old corrupted rows:
+       full-table PK reconcile repairs the old rows and returns `reconciled`!
+    """
+    from pg_mirror import apply as pg_apply
+
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    now_str = format_utc_ts(now)
+
+    # 1) Test `apply.extract_dml_reconcile_scope` on real `strategyLearning.ts:5117` UPDATE SQL
+    sl_sql = """
+      UPDATE strategy_label_matrix_v4
+         SET production_owner=?,
+             challenger_affinity=CASE
+               WHEN evaluable=1 AND strategy_hit=1
+               THEN ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3)
+               ELSE 0
+             END,
+             challenger_affinity_version=?
+       WHERE signal_date=? AND producer_run_id=?
+         AND strategy_id=? AND strategy_version=?
+    """
+    scope_sl, state_sl = pg_apply.extract_dml_reconcile_scope(
+        sl_sql,
+        [1, 100.0, "v2", "2026-11-10", "run_old", "s1", "1.0"],
+        "strategy_label_matrix_v4",
+    )
+    assert state_sl == "pending"
+    assert scope_sl == {
+        "op": "update",
+        "date_col": "signal_date",
+        "min_date": "2026-11-10",
+        "max_date": "2026-11-10",
+    }
+
+    # 2) Test `apply.extract_dml_reconcile_scope` on real `retentionExactRows.ts` 250-row cold-archive DELETE
+    expected_250 = [
+        {"__cursor_key": 1000 + i, "__archive_date": "2026-08-01", "id": 1000 + i, "stock_id": 2330, "prediction_date": "2026-08-01"}
+        for i in range(250)
+    ]
+    ret_sql = """
+      WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)),
+      matched AS MATERIALIZED (
+        SELECT "predictions".rowid AS row_key FROM "predictions" JOIN expected
+          ON "predictions".rowid=json_extract(expected.value, '$.__cursor_key')
+         WHERE "predictions"."prediction_date" < ?
+      )
+      DELETE FROM "predictions" WHERE rowid IN (SELECT row_key FROM matched)
+    """
+    scope_ret, state_ret = pg_apply.extract_dml_reconcile_scope(
+        ret_sql,
+        [json.dumps(expected_250), "2026-11-01"],
+        "predictions",
+    )
+    assert state_ret == "pending"
+    assert scope_ret is not None and scope_ret["op"] == "delete"
+    assert len(scope_ret["pk_batch"]) == 250
+    assert scope_ret["pk_batch"][0] == {"id": 1000}
+
+    # 3) Unbounded DELETE (`prediction_date < ?` without expected JSON) -> MUST be `needs_weekend_reload`!
+    scope_unb, state_unb = pg_apply.extract_dml_reconcile_scope(
+        "DELETE FROM predictions WHERE prediction_date < ?",
+        ["2026-11-01"],
+        "predictions",
+    )
+    assert state_unb == "needs_weekend_reload"
+    assert scope_unb == {"op": "delete", "unbounded": True}
+
+    # End-to-end catch-up verification of (1), (2), (4), (5)!
+    store = InMemoryOutboxStore()
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        learning_conn.executescript(
+            """
+            CREATE TABLE strategy_label_matrix_v4 (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE INDEX idx_slm_date ON strategy_label_matrix_v4(signal_date);
+            CREATE TABLE predictions (id INTEGER PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE INDEX idx_pred_date ON predictions(prediction_date);
+            CREATE TABLE model_champion_pointers (role TEXT PRIMARY KEY, model_id TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE INDEX idx_mcp_upd ON model_champion_pointers(updated_at DESC);
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__strategy_label_matrix_v4 (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE TABLE learning__predictions (id INTEGER PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE TABLE learning__model_champion_pointers (role TEXT PRIMARY KEY, model_id TEXT NOT NULL, updated_at TEXT NOT NULL);
+            """
+        )
+        # Seed (1): 2026-11-10 (40 days old > 14d window) updated in D1, stale in PG
+        learning_conn.execute("INSERT INTO strategy_label_matrix_v4 VALUES (1, '2026-11-10', 'NEW_AFFINITY')")
+        pg.conn.execute("INSERT INTO learning__strategy_label_matrix_v4 VALUES (1, '2026-11-10', 'OLD_AFFINITY')")
+        # Seed (2): 250 rows deleted in D1 on 2026-08-01, still sitting in PG! Plus 1 hot row on 2026-12-19.
+        learning_conn.execute("INSERT INTO predictions VALUES (9999, '2026-12-19', 'hot_new')")
+        pg.conn.executemany(
+            "INSERT INTO learning__predictions VALUES (?, '2026-08-01', 'cold_stale')",
+            [(1000 + i,) for i in range(250)],
+        )
+        pg.conn.execute("INSERT INTO learning__predictions VALUES (9999, '2026-12-19', 'hot_old')")
+        # Seed (5): model_champion_pointers old row corrupted in PG (updated_at 6 months ago)
+        learning_conn.execute("INSERT INTO model_champion_pointers VALUES ('prod', 'm_good', '2026-06-01 00:00:00')")
+        pg.conn.execute("INSERT INTO learning__model_champion_pointers VALUES ('prod', 'm_corrupt', '2026-06-01 00:00:00')")
+
+        # Enqueue scoped Step 2b rows for (1) and (2)
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) VALUES (?, ?, ?, ?, 'pending')",
+            ("strategy_label_matrix_v4", json.dumps(scope_sl), "round_unsupported", now_str),
+        )
+        pg.conn.execute(
+            "INSERT INTO sv_mirror__reconcile_queue_v1(table_name, key_json, reason, enqueued_at, state) VALUES (?, ?, ?, ?, 'pending')",
+            ("predictions", json.dumps(scope_ret), "rowcount_mismatch", now_str),
+        )
+        learning_conn.commit()
+        pg.conn.commit()
+
+        cat = {
+            "strategy_label_matrix_v4": catchup.TableCatchupMeta(
+                table="strategy_label_matrix_v4", catchup_class="full", pk_columns=("id",),
+                all_columns=("id", "signal_date", "val"), estimated_rows=50_000,
+                keyrange_mode="date_lookback", keyrange_column="signal_date", keyrange_window_days=14,
+                keyrange_index_columns=("signal_date",), keyrange_index_descs=(False,),
+            ),
+            "predictions": catchup.TableCatchupMeta(
+                table="predictions", catchup_class="full", pk_columns=("id",),
+                all_columns=("id", "prediction_date", "val"), estimated_rows=50_000,
+                keyrange_mode="date_lookback", keyrange_column="prediction_date", keyrange_window_days=35,
+                keyrange_index_columns=("prediction_date",), keyrange_index_descs=(False,),
+            ),
+            "model_champion_pointers": catchup.TableCatchupMeta(
+                table="model_champion_pointers", catchup_class="updated_at", pk_columns=("role",),
+                all_columns=("role", "model_id", "updated_at"), updated_at_column="updated_at",
+                updated_at_indexed=True, updated_at_index_columns=("updated_at",),
+                updated_at_index_descs=(True,), estimated_rows=0,
+            ),
+        }
+
+        # Enqueue unscoped outbox `table_dirty` for (4) predictions and (5) model_champion_pointers
+        enqueue_outbox_entry(
+            store, flush_id="f-pred-unscoped", source="worker", kind="table_dirty",
+            tables=["predictions"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        enqueue_outbox_entry(
+            store, flush_id="f-mcp-old", source="worker", kind="table_dirty",
+            tables=["model_champion_pointers"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+
+        res = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now,
+        )
+        # (1) 2026-11-10 updated in PG!
+        assert pg.conn.execute("SELECT val FROM learning__strategy_label_matrix_v4 WHERE id=1").fetchone()[0] == "NEW_AFFINITY"
+        # (2) All 250 cold rows deleted from PG, hot row updated!
+        assert pg.conn.execute("SELECT COUNT(*) FROM learning__predictions WHERE prediction_date='2026-08-01'").fetchone()[0] == 0
+        assert pg.conn.execute("SELECT val FROM learning__predictions WHERE id=9999").fetchone()[0] == "hot_new"
+        # (4) Unscoped `predictions` outbox entry marked `needs_weekend_reload` + mirrored to reconcile_queue_v1!
+        assert store.get("f-pred-unscoped").state == "dirty_recorded"
+        assert store.get("f-pred-unscoped").error_class == "needs_weekend_reload"
+        assert "predictions" in res["weekend_reload_required_tables"]
+        # (5) Small `model_champion_pointers` repaired old row and marked `reconciled`!
+        assert pg.conn.execute("SELECT model_id FROM learning__model_champion_pointers WHERE role='prod'").fetchone()[0] == "m_good"
+        assert store.get("f-mcp-old").state == "reconciled"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r6_f3_append_only_mid_table_gap_no_rowid_write_and_text_cursor() -> None:
+    """CR r5 F3 (SPEC §15-1):
+    1. `<= 20,000` append_only table with mid-table missing rows (legacy_rowid jumped) inserts ONLY
+       missing rows (`ON CONFLICT DO NOTHING`), NEVER updates existing rows, NEVER writes D1 rowid!
+    2. `> 20,000` append_only path uses cursor incremental WITHOUT writing D1 rowid into legacy_rowid.
+    3. `s12_replay_cold_rewards_v1` (WITHOUT ROWID, TEXT PK cursor) NEVER calls `int()` on text cursor!
+    """
+    store = InMemoryOutboxStore()
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        learning_conn.executescript(
+            """
+            CREATE TABLE learning_retention_releases_v1 (artifact_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE s12_replay_cold_rewards_v1 (
+              artifact_id TEXT NOT NULL,
+              signal_date TEXT NOT NULL,
+              outcome_known_date TEXT NOT NULL,
+              engine_signature TEXT NOT NULL,
+              samples INTEGER NOT NULL,
+              PRIMARY KEY (artifact_id, signal_date, outcome_known_date, engine_signature)
+            ) WITHOUT ROWID;
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__learning_retention_releases_v1 (
+              legacy_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+              artifact_id TEXT UNIQUE NOT NULL,
+              payload TEXT NOT NULL
+            );
+            CREATE TRIGGER lrr_no_update BEFORE UPDATE ON learning__learning_retention_releases_v1
+            BEGIN SELECT RAISE(ABORT, 'immutable_update'); END;
+            CREATE TABLE learning__s12_replay_cold_rewards_v1 (
+              artifact_id TEXT NOT NULL,
+              signal_date TEXT NOT NULL,
+              outcome_known_date TEXT NOT NULL,
+              engine_signature TEXT NOT NULL,
+              samples INTEGER NOT NULL,
+              PRIMARY KEY (artifact_id, signal_date, outcome_known_date, engine_signature)
+            );
+            """
+        )
+        # Seed D1 with 5 rows; PG has rows 1, 2, 5 (rows 3 & 4 missing in the middle, AND legacy_rowid jumped to 100!)
+        for i in range(1, 6):
+            learning_conn.execute("INSERT INTO learning_retention_releases_v1 VALUES (?, ?)", (f"art_{i}", f"p_{i}"))
+        pg.conn.execute("INSERT INTO learning__learning_retention_releases_v1(legacy_rowid, artifact_id, payload) VALUES (1, 'art_1', 'p_1')")
+        pg.conn.execute("INSERT INTO learning__learning_retention_releases_v1(legacy_rowid, artifact_id, payload) VALUES (2, 'art_2', 'p_2')")
+        pg.conn.execute("INSERT INTO learning__learning_retention_releases_v1(legacy_rowid, artifact_id, payload) VALUES (100, 'art_5', 'p_5')")
+
+        # Seed text-cursor WITHOUT ROWID table (`s12_replay_cold_rewards_v1`)
+        for aid in ("art_alpha", "art_beta", "art_gamma"):
+            learning_conn.execute(
+                "INSERT INTO s12_replay_cold_rewards_v1 VALUES (?, '2026-12-01', '2026-12-10', 'eng_v1', 42)",
+                (aid,),
+            )
+        pg.conn.execute(
+            "INSERT INTO learning__s12_replay_cold_rewards_v1 VALUES ('art_alpha', '2026-12-01', '2026-12-10', 'eng_v1', 42)"
+        )
+        learning_conn.commit()
+        pg.conn.commit()
+
+        cat = {
+            "learning_retention_releases_v1": catchup.TableCatchupMeta(
+                table="learning_retention_releases_v1", catchup_class="append_only",
+                pk_columns=("artifact_id",), all_columns=("artifact_id", "payload"),
+                d1_rowid_column="_rowid_", pg_rowid_column="legacy_rowid",
+                without_rowid=False, leading_pk_is_text=True, estimated_rows=5,
+            ),
+            "s12_replay_cold_rewards_v1": catchup.TableCatchupMeta(
+                table="s12_replay_cold_rewards_v1", catchup_class="append_only",
+                pk_columns=("artifact_id", "signal_date", "outcome_known_date", "engine_signature"),
+                all_columns=("artifact_id", "signal_date", "outcome_known_date", "engine_signature", "samples"),
+                d1_rowid_column="artifact_id", pg_rowid_column="artifact_id",
+                without_rowid=True, leading_pk_is_text=True, estimated_rows=3,
+            ),
+        }
+
+        enqueue_outbox_entry(
+            store, flush_id="f-ao-small", source="worker", kind="table_dirty",
+            tables=["learning_retention_releases_v1", "s12_replay_cold_rewards_v1"],
+            entry_count=2, error_class="kv_lost", created_at=now_str,
+        )
+        res = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now,
+        )
+        assert res["status"] == "ok"
+        assert store.get("f-ao-small").state == "reconciled"
+        pg_arts = [r[0] for r in pg.conn.execute("SELECT artifact_id FROM learning__learning_retention_releases_v1 ORDER BY artifact_id").fetchall()]
+        assert pg_arts == ["art_1", "art_2", "art_3", "art_4", "art_5"]
+        # Verify legacy_rowid was NOT overwritten with D1's rowids 3 & 4 (AUTOINCREMENT generated > 100!)
+        new_rids = [r[0] for r in pg.conn.execute("SELECT legacy_rowid FROM learning__learning_retention_releases_v1 WHERE artifact_id IN ('art_3','art_4')").fetchall()]
+        assert all(rid > 100 for rid in new_rids), f"F3 violation: D1 rowid leaked into legacy_rowid: {new_rids}"
+        pg_rew = [r[0] for r in pg.conn.execute("SELECT artifact_id FROM learning__s12_replay_cold_rewards_v1 ORDER BY artifact_id").fetchall()]
+        assert pg_rew == ["art_alpha", "art_beta", "art_gamma"]
+
+        # Also test `> 20k` text-cursor path (`small_table_threshold=1`) on `s12_replay_cold_rewards_v1`!
+        learning_conn.execute(
+            "INSERT INTO s12_replay_cold_rewards_v1 VALUES ('art_zeta', '2026-12-01', '2026-12-10', 'eng_v1', 99)"
+        )
+        learning_conn.commit()
+        enqueue_outbox_entry(
+            store, flush_id="f-ao-text-gt20k", source="worker", kind="table_dirty",
+            tables=["s12_replay_cold_rewards_v1"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        res_gt = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now, small_table_threshold=1,
+        )
+        assert res_gt["status"] == "ok"
+        pg_rew2 = [r[0] for r in pg.conn.execute("SELECT artifact_id FROM learning__s12_replay_cold_rewards_v1 ORDER BY artifact_id").fetchall()]
+        assert pg_rew2 == ["art_alpha", "art_beta", "art_gamma", "art_zeta"]
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r6_f4_immutable_table_is_distinct_from_and_p0001_escalation() -> None:
+    """CR r5 F4 (SPEC §15-5):
+    1. Identical existing rows on an immutable table (`BEFORE UPDATE` trigger) do NOT trigger UPDATE
+       thanks to `IS DISTINCT FROM`, so missing rows ARE inserted and table reconciles cleanly!
+    2. When an existing row genuinely differs and hits `P0001`, catch-up immediately marks
+       `needs_weekend_reload` and mirrors into `sv_mirror.reconcile_queue_v1`!
+    """
+    store = InMemoryOutboxStore()
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        learning_conn.executescript(
+            "CREATE TABLE l4_opb_arm_replay_v1 (run_id TEXT PRIMARY KEY, val TEXT);"
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__l4_opb_arm_replay_v1 (run_id TEXT PRIMARY KEY, val TEXT);
+            CREATE TRIGGER l4_no_update BEFORE UPDATE ON learning__l4_opb_arm_replay_v1
+            BEGIN SELECT RAISE(ABORT, 'l4_opb_arm_replay_v1_no_update'); END;
+            """
+        )
+        # Seed identical row r1 (with NULL!) + r2 + missing r3 in D1
+        learning_conn.executemany(
+            "INSERT INTO l4_opb_arm_replay_v1 VALUES (?, ?)",
+            [("r1", None), ("r2", "same"), ("r3", "new_row")],
+        )
+        pg.conn.executemany(
+            "INSERT INTO learning__l4_opb_arm_replay_v1 VALUES (?, ?)",
+            [("r1", None), ("r2", "same")],
+        )
+        learning_conn.commit()
+        pg.conn.commit()
+
+        cat = {
+            "l4_opb_arm_replay_v1": catchup.TableCatchupMeta(
+                table="l4_opb_arm_replay_v1", catchup_class="full",
+                pk_columns=("run_id",), all_columns=("run_id", "val"), estimated_rows=3,
+            ),
+        }
+        enqueue_outbox_entry(
+            store, flush_id="f-imm-same", source="worker", kind="table_dirty",
+            tables=["l4_opb_arm_replay_v1"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        res_ok = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now,
+        )
+        assert res_ok["status"] == "ok"
+        assert store.get("f-imm-same").state == "reconciled"
+        assert [r[0] for r in pg.conn.execute("SELECT run_id FROM learning__l4_opb_arm_replay_v1 ORDER BY run_id").fetchall()] == ["r1", "r2", "r3"]
+
+        # Now mutate D1 row r2 to genuinely differ from PG -> trigger fires -> simulate PG `P0001`!
+        learning_conn.execute("UPDATE l4_opb_arm_replay_v1 SET val='DIFFERENT' WHERE run_id='r2'")
+        learning_conn.commit()
+
+        class _P0001Error(RuntimeError):
+            sqlstate = "P0001"
+
+        class _P0001PgProxy:
+            def cursor(self) -> Any:
+                real_cur = pg.cursor()
+                class _Cur:
+                    def __enter__(self) -> "_Cur":
+                        real_cur.__enter__()
+                        return self
+                    def __exit__(self, *a: Any) -> None:
+                        real_cur.__exit__(*a)
+                    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+                        try:
+                            real_cur.execute(sql, params)
+                        except sqlite3.IntegrityError as exc:
+                            if "l4_opb_arm_replay_v1_no_update" in str(exc):
+                                raise _P0001Error("immutable") from None
+                            raise
+                    def fetchone(self) -> Any:
+                        return real_cur.fetchone()
+                    def fetchall(self) -> list[Any]:
+                        return real_cur.fetchall()
+                    @property
+                    def rowcount(self) -> int:
+                        return real_cur.rowcount
+                return _Cur()
+            def commit(self) -> None:
+                pg.commit()
+            def rollback(self) -> None:
+                pg.rollback()
+
+        enqueue_outbox_entry(
+            store, flush_id="f-imm-diff", source="worker", kind="table_dirty",
+            tables=["l4_opb_arm_replay_v1"], entry_count=1, error_class="kv_lost", created_at=now_str,
+        )
+        res_diff = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=_P0001PgProxy(),
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat, now_utc=now,
+        )
+        assert res_diff["status"] == "degraded"
+        assert "l4_opb_arm_replay_v1" in res_diff["weekend_reload_required_tables"]
+        assert store.get("f-imm-diff").state == "dirty_recorded"
+        assert store.get("f-imm-diff").error_class == "needs_weekend_reload"
+        # F5 single source of truth: mirrored to `sv_mirror.reconcile_queue_v1`!
+        rq_rows = pg.conn.execute(
+            "SELECT table_name, state, reason FROM sv_mirror__reconcile_queue_v1 WHERE state='needs_weekend_reload'"
+        ).fetchall()
+        assert any(r[0] == "l4_opb_arm_replay_v1" and r[1] == "needs_weekend_reload" for r in rq_rows)
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r6_f5_and_s4_outbox_weekend_reload_mirrors_to_reconcile_queue_and_protects_key_dirty() -> None:
+    """CR r5 F5 (SPEC §15-3) & S4:
+    Outbox `key_dirty` with `invalid_key_dirty_pk` marks outbox `error_class='needs_weekend_reload'`
+    (protected from 30-day purge!) AND mirrors a `state='needs_weekend_reload'` row into
+    `sv_mirror.reconcile_queue_v1` so `#750` & `#751` see it from one source of truth!
+    """
+    store, ops_conn = _make_store("ops_sqlite")
+    learning_conn = _create_learning_sqlite()
+    pg = FakePgConnection()
+    try:
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        enqueue_outbox_entry(
+            store, flush_id="f-kd-badpk", source="worker", kind="key_dirty",
+            tables=["small_full"], keys=[{"table": "small_full", "pk": "not_a_dict"}],
+            entry_count=1, error_class="rowcount_mismatch", created_at=format_utc_ts(now),
+        )
+        res = catchup.run(
+            {}, outbox_store=store, apply_fn=lambda _: {"status": "applied"},
+            hmac_keys=[CROSS_LANG_KEY], pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=_table_catalog(), now_utc=now,
+        )
+        assert res["status"] == "degraded"
+        assert "small_full" in res["weekend_reload_required_tables"]
+        entry = store.get("f-kd-badpk")
+        assert entry is not None and entry.state == "dirty_recorded" and entry.error_class == "needs_weekend_reload"
+        # S4: Survives 60-day purge & appears in `list_weekend_reload()`!
+        store.purge(now + timedelta(days=60), header_retention_days=30)
+        assert store.get("f-kd-badpk") is not None
+        assert [e.flush_id for e in store.list_weekend_reload()] == ["f-kd-badpk"]
+        # F5: Mirrored in `sv_mirror.reconcile_queue_v1` with root-cause reason!
+        rq = pg.conn.execute(
+            "SELECT table_name, state, reason FROM sv_mirror__reconcile_queue_v1 WHERE state='needs_weekend_reload'"
+        ).fetchall()
+        assert rq == [("small_full", "needs_weekend_reload", "invalid_key_dirty_pk")]
+    finally:
+        learning_conn.close()
+        pg.close()
+        if ops_conn is not None:
+            ops_conn.close()
+
+
+def test_r6_s1_and_s3_explain_template_cache_and_http_429_separation() -> None:
+    """CR r5 S3 (SPEC §15-7):
+    1. `GuardedD1Reader` caches EXPLAIN per `(table, sql)` template within one run (5 pages -> 1 EXPLAIN).
+    2. `RemoteLearningD1Reader` separates Cloudflare API HTTP 429 (`D1RateLimit429Error`,
+       `error_class='d1_http_429_rate_limited'`, `retry_after_seconds=300`) from D1 DB overload 7429
+       (`D1OverloadStopError`, `error_class='d1_overload_7429'`), both zero-retry (1 HTTP call)!
+    """
+    sq = sqlite3.connect(":memory:")
+    sq.execute("CREATE TABLE t_cache (id INTEGER PRIMARY KEY, v TEXT)")
+    sq.executemany("INSERT INTO t_cache VALUES (?, ?)", [(i, f"v_{i}") for i in range(1, 26)])
+    sq.commit()
+
+    explain_calls = 0
+    base = d1_reader.SqliteLearningD1Reader(sq)
+
+    class _CountingReader:
+        def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+            nonlocal explain_calls
+            explain_calls += 1
+            return base.explain(sql, params)
+        def query(self, sql: str, params: Sequence[Any]) -> d1_reader.D1QueryResult:
+            return base.query(sql, params)
+
+    guarded = d1_reader.GuardedD1Reader(_CountingReader(), max_rows_read_per_run=10_000)
+    sql = 'SELECT "id", "v" FROM "t_cache" WHERE "id" > ? ORDER BY "id" ASC LIMIT ?'
+    for cursor in (0, 5, 10, 15, 20):
+        rows = guarded.query_guarded(sql, [cursor, 5], table_name="t_cache", estimated_rows_read=5)
+        assert len(rows) == 5
+    assert explain_calls == 1, f"S3 EXPLAIN cache failed: expected 1 EXPLAIN for 5 pages, got {explain_calls}"
+    assert guarded.explain_checks == 1
+    assert guarded.explain_cache_hits == 4
+    sq.close()
+
+    # 2) Separate Cloudflare API HTTP 429 vs D1 DB overload 7429 (both 1 attempt only)
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+            self.text = json.dumps(body)
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    calls_429 = 0
+    def post_api_429(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float) -> _FakeResp:
+        nonlocal calls_429
+        calls_429 += 1
+        return _FakeResp(429, {"success": False, "errors": [{"code": 971, "message": "Too Many Requests"}]}, {"Retry-After": "300"})
+
+    r_429 = d1_reader.RemoteLearningD1Reader(
+        database_id="db-1", account_id="acct-1", api_token="tok-1", http_post=post_api_429
+    )
+    with pytest.raises(d1_reader.D1RateLimit429Error) as exc_429:
+        r_429.query("SELECT 1", [])
+    assert calls_429 == 1
+    assert exc_429.value.error_class == "d1_http_429_rate_limited"
+    assert exc_429.value.retry_after_seconds == 300
+
+    calls_7429 = 0
+    def post_db_7429(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float) -> _FakeResp:
+        nonlocal calls_7429
+        calls_7429 += 1
+        return _FakeResp(429, {"success": False, "errors": [{"code": 7429, "message": "D1 DB is overloaded"}]})
+
+    r_7429 = d1_reader.RemoteLearningD1Reader(
+        database_id="db-1", account_id="acct-1", api_token="tok-1", http_post=post_db_7429
+    )
+    with pytest.raises(d1_reader.D1OverloadStopError) as exc_7429:
+        r_7429.query("SELECT 1", [])
+    assert calls_7429 == 1
+    assert not isinstance(exc_7429.value, d1_reader.D1RateLimit429Error)
+    assert exc_7429.value.error_class == "d1_overload_7429"
+

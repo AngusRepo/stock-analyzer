@@ -59,6 +59,7 @@ from pg_mirror.d1_reader import (
     CatchupError,
     D1OverloadStopError,
     D1QueryResult,
+    D1RateLimit429Error,
     ExplainGateError,
     GuardedD1Reader,
     LearningD1ReaderProtocol,
@@ -95,22 +96,47 @@ DEFAULT_QUEUE_RETRY_BACKOFF_SECONDS = (60, 120, 240, 480, 960)
 DEFAULT_SMALL_TABLE_ROW_THRESHOLD = 20_000
 DEFAULT_SMALL_TABLE_PAGE_SIZE = 1_000
 DEFAULT_UPDATED_AT_LOOKBACK_MINUTES = 10
-DEFAULT_PAGE_SIZE = 500
+DEFAULT_PAGE_SIZE = 1_500  # S3 (§15-7): larger pages + EXPLAIN template cache cut D1 HTTP calls ~80%
 DEFAULT_PARTS_IN_PROGRESS_GRACE_SECONDS = 300  # F5: 5m grace for header-before-parts writes
 DEFAULT_HORIZON_VALUES: tuple[int, ...] = (1, 3, 5, 10, 20)
 POISON_RECONCILE_PREFIX = "poison_reconcile:"
 REPLAY_RECONCILE_PREFIX = "replay_reconcile:"
 SOLO_LARGE_RECONCILE_PREFIX = "solo_large_reconcile:"
 RQ_RETRY_TRACKER_PREFIX = "rq_retry:"
+POST_REPLAY_IN_WINDOW_ERROR_CLASS = "post_replay_reconcile_in_window"
 CATCHUP_ADVISORY_LOCK_KEY = 5810014
 RELOAD_LEASE_KV_KEY = "pg_mirror:reload_lease:v1:learning"
 ROUTING_KV_KEY = "db:routing:v1:learning"
 DUAL_WRITE_MODE = "dual_write_read_d1"
 D1_ONLY_MODE = "d1_only"
 DEFAULT_LARGE_TABLE_SOLO_MAX_ROWS_READ = 1_000_000  # SPEC §14-10
-DEFAULT_LARGE_WINDOW_ESTIMATES: dict[str, int] = {
-    "strategy_decision_log": 730_000,  # 12/20 prod 45d measurement (SPEC §14-10)
-}
+SOLO_LARGE_TRIGGER_RATIO = 0.85  # CR r5 F1: trigger solo pass when estimated window >= 85% of regular cap (e.g. 170k/200k)
+MAX_PK_BATCH_QUERY_SIZE = 50  # F2: batched IN (...) lookup size (<= 50 bound params/query)
+DEFAULT_LARGE_WINDOW_ESTIMATES: dict[str, int] = {}  # CR r5 F1: dynamic PG/D1 COUNT estimation replaces hardcoded list
+
+# CR r5 F2 (§15-2): Tables with documented cold-archive/retention DELETE, historical rebuild/backfill,
+# repair, or neutral-relabel/scrub touching dates older than `window_days` (from S1-0 overrides + learning.sql).
+# Unscoped outbox `table_dirty` on these tables (when bounded-window only, >= 20k rows) MUST NOT mark `reconciled`.
+OFF_WINDOW_MUTATION_TABLES: frozenset[str] = frozenset({
+    "strategy_label_matrix_v4",
+    "strategy_decision_log",
+    "predictions",
+    "price_horizon_labels_v2",
+    "canonical_selection_outcomes_v1",
+    "price_horizon_labels_v1",
+    "selection_reference_snapshots_v1",
+    "meta_shadow_decisions",
+    "canonical_selection_labels_v4",
+    "strategy_candidate_contexts",
+    "persona_opinions",
+    "s12_replay_trade_outcomes",
+    "allocator_ev_feature_snapshots",
+    "price_horizon_label_rejections_v1",
+    "active8_oof_predictions",
+    "allocator_ev_oof_snapshots",
+    "l4_oof_predictions",
+    "model_champion_pointers",
+})
 
 # F4-5: Job timeout ceilings from `deploy_ml_controller.sh` + 600s safety buffer.
 INFLIGHT_TIMEOUT_BUFFER_SECONDS = 600
@@ -273,6 +299,7 @@ class TableCatchupMeta:
     d1_rowid_column: str | None = None        # D1 column ('rowid' or integer PK alias)
     pg_rowid_column: str | None = None        # PG column ('legacy_rowid' or integer PK alias)
     without_rowid: bool = False
+    leading_pk_is_text: bool = False
     updated_at_column: str | None = None
     updated_at_indexed: bool = True
     updated_at_index_columns: tuple[str, ...] = ()
@@ -422,6 +449,9 @@ def load_table_catalog(
 
             if not pk_cols and not without_rowid:
                 pk_cols = ("legacy_rowid",)
+            pk_type_map = {str(r[1]): str(r[2] or "").upper() for r in col_info}
+            leading_pk_type = pk_type_map.get(pk_cols[0], "") if pk_cols else ""
+            leading_pk_is_text = bool(pk_cols) and ("INT" not in leading_pk_type and "REAL" not in leading_pk_type and "NUM" not in leading_pk_type and leading_pk_type != "")
 
             upd_cols = ((cls_entry.get("evidence") or {}).get("updated_at_columns") or [])
             upd_col = str(upd_cols[0]) if upd_cols else ("updated_at" if "updated_at" in all_cols else None)
@@ -507,6 +537,7 @@ def load_table_catalog(
                 d1_rowid_column=d1_rowid_col,
                 pg_rowid_column=pg_rowid_col,
                 without_rowid=without_rowid,
+                leading_pk_is_text=leading_pk_is_text,
                 updated_at_column=upd_col,
                 updated_at_indexed=upd_indexed,
                 updated_at_index_columns=ua_idx_cols,
@@ -552,8 +583,14 @@ def pg_upsert_rows(
     pk_columns: Sequence[str],
     columns: Sequence[str],
     rows: Sequence[Mapping[str, Any]],
+    do_nothing: bool = False,
 ) -> int:
-    """Upsert D1 row images into PG `schema.table` (D1 is authoritative in Stage 1)."""
+    """Upsert D1 row images into PG `schema.table` (D1 is authoritative in Stage 1).
+
+    SPEC §15-5 (CR r5 F4): Uses `ON CONFLICT (...) DO UPDATE SET ... WHERE col IS DISTINCT FROM EXCLUDED.col`
+    so identical rows NEVER fire `BEFORE UPDATE` immutability triggers (`l4_opb_arm_replay_*`, `ipo_shadow_*`).
+    SPEC §15-1 (CR r5 F3): `do_nothing=True` inserts ONLY missing rows for `append_only` tables.
+    """
     if not rows:
         return 0
     safe_schema = _safe_ident(schema)
@@ -567,16 +604,21 @@ def pg_upsert_rows(
     placeholders = ", ".join(["%s"] * len(safe_cols))
     pk_list = ", ".join(f'"{c}"' for c in safe_pks)
     non_pk_cols = [c for c in safe_cols if c not in safe_pks]
-    if non_pk_cols:
+    if non_pk_cols and not do_nothing:
         update_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
-        conflict_action = f"DO UPDATE SET {update_clause}"
+        distinct_clause = " OR ".join(
+            f'"sv_t"."{c}" IS DISTINCT FROM EXCLUDED."{c}"' for c in non_pk_cols
+        )
+        sql = (
+            f'INSERT INTO "{safe_schema}"."{safe_table}" AS "sv_t" ({col_list}) '
+            f"VALUES ({placeholders}) ON CONFLICT ({pk_list}) DO UPDATE SET {update_clause} "
+            f"WHERE {distinct_clause}"
+        )
     else:
-        conflict_action = "DO NOTHING"
-
-    sql = (
-        f'INSERT INTO "{safe_schema}"."{safe_table}" ({col_list}) '
-        f"VALUES ({placeholders}) ON CONFLICT ({pk_list}) {conflict_action}"
-    )
+        sql = (
+            f'INSERT INTO "{safe_schema}"."{safe_table}" ({col_list}) '
+            f"VALUES ({placeholders}) ON CONFLICT ({pk_list}) DO NOTHING"
+        )
     count = 0
     with pg_conn.cursor() as cur:
         for row in rows:
@@ -607,14 +649,100 @@ def pg_delete_by_pk(
     return deleted
 
 
-def pg_max_rowid(pg_conn: Any, *, schema: str, table: str, rowid_column: str) -> int | None:
+def pg_max_cursor(pg_conn: Any, *, schema: str, table: str, column: str) -> Any:
+    """Return `MAX(column)` preserving native int/str cursor type without forcing `int()` (SPEC §15-1, F3)."""
     safe_schema = _safe_ident(schema)
     safe_table = _safe_ident(table)
-    safe_col = _safe_ident(rowid_column)
+    safe_col = _safe_ident(column)
     with pg_conn.cursor() as cur:
         cur.execute(f'SELECT MAX("{safe_col}") FROM "{safe_schema}"."{safe_table}"')
         row = cur.fetchone()
-    return int(row[0]) if row and row[0] is not None else None
+    return row[0] if row and row[0] is not None else None
+
+
+def pg_max_rowid(pg_conn: Any, *, schema: str, table: str, rowid_column: str) -> Any:
+    """Backward-compatible alias for `pg_max_cursor` (safe for both int and text cursors)."""
+    val = pg_max_cursor(pg_conn, schema=schema, table=table, column=rowid_column)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return val
+
+
+def pg_count_where(
+    pg_conn: Any,
+    *,
+    schema: str,
+    table: str,
+    where_sql: str = "",
+    params: Sequence[Any] = (),
+) -> int | None:
+    """Indexed PG window row count (0 D1 rows_read) for F1 dynamic large-window estimation."""
+    if pg_conn is None:
+        return None
+    safe_schema = _safe_ident(schema)
+    safe_table = _safe_ident(table)
+    sql = f'SELECT COUNT(*) FROM "{safe_schema}"."{safe_table}"'
+    if where_sql:
+        sql = f"{sql} WHERE {where_sql}"
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        _safe_rollback(pg_conn)
+        return None
+
+
+def pg_record_weekend_reload(
+    pg_conn: Any,
+    *,
+    table_name: str,
+    reason: str,
+    enqueued_at: str,
+    outbox_flush_id: str | None = None,
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
+) -> bool:
+    """Mirror ops outbox `needs_weekend_reload` into `sv_mirror.reconcile_queue_v1` (SPEC §15-3, F5).
+
+    Ensures `#750` parity (`reload_pending`) and `#751` gap reload observe a single source of truth
+    without separately querying ops D1 outbox.
+    """
+    if pg_conn is None:
+        return False
+    safe_schema = _safe_ident(mirror_schema)
+    safe_reason = (reason or "needs_weekend_reload")[:64]
+    key_json = (
+        json.dumps({"outbox_flush_id": outbox_flush_id}, separators=(",", ":"), ensure_ascii=False)
+        if outbox_flush_id
+        else None
+    )
+    try:
+        with pg_conn.cursor() as cur:
+            if key_json is not None:
+                cur.execute(
+                    f'SELECT id FROM "{safe_schema}"."reconcile_queue_v1" '
+                    "WHERE table_name = %s AND key_json = %s AND state = 'needs_weekend_reload' LIMIT 1",
+                    (table_name, key_json),
+                )
+                if cur.fetchone():
+                    return True
+            cur.execute(
+                f'INSERT INTO "{safe_schema}"."reconcile_queue_v1" '
+                "(table_name, key_json, reason, enqueued_at, state) "
+                "VALUES (%s, %s, %s, %s, 'needs_weekend_reload')",
+                (table_name, key_json, safe_reason, enqueued_at),
+            )
+        pg_conn.commit()
+        return True
+    except Exception as exc:
+        _safe_rollback(pg_conn)
+        logger.error(
+            "[pg_mirror.catchup] pg_record_weekend_reload_failed table=%s error_class=%s",
+            table_name,
+            _safe_sqlstate_class(exc),
+        )
+        return False
 
 
 def pg_fetch_pks_where(
@@ -878,18 +1006,73 @@ def _enqueue_poison_reconcile(
     )
 
 
+def _payload_is_window_safe(
+    payload_obj: Mapping[str, Any] | None,
+    tables: Sequence[str],
+    catalog: Mapping[str, TableCatchupMeta],
+    now_utc: datetime,
+) -> bool:
+    """Return True iff every UPDATE/DELETE entry in a replayed payload is proven within each table's window (F2)."""
+    if not isinstance(payload_obj, Mapping):
+        return False
+    raw_entries = payload_obj.get("entries")
+    if not isinstance(raw_entries, list):
+        return False
+    from pg_mirror import apply as pg_apply  # type: ignore[import-not-found]
+
+    now_u = now_utc.astimezone(timezone.utc)
+    for item in raw_entries:
+        if not isinstance(item, Mapping):
+            return False
+        sql = str(item.get("sql") or "")
+        verb = pg_apply.first_effective_sql_token(pg_apply._advance_to_main_statement(sql))
+        if verb not in ("update", "delete"):
+            continue
+        params = [pg_apply.normalize_param(v) for v in (item.get("params") or [])]
+        hint_tables = pg_apply.extract_table_hints(sql) or tuple(tables)
+        for tbl in hint_tables:
+            if tbl not in OFF_WINDOW_MUTATION_TABLES:
+                continue
+            meta = catalog.get(tbl)
+            if meta is None or not meta.keyrange_window_days or meta.keyrange_window_days <= 0:
+                return False
+            scope, state = pg_apply.extract_dml_reconcile_scope(sql, params, tbl, table_pks=meta.pk_columns)
+            if state != "pending" or not isinstance(scope, Mapping):
+                return False
+            min_d = scope.get("min_date")
+            if not isinstance(min_d, str) or not min_d.strip():
+                return False
+            is_ts = meta.keyrange_mode == "timestamp_lookback"
+            win_start_dt = now_u - timedelta(days=meta.keyrange_window_days)
+            win_start = format_utc_ts(win_start_dt) if is_ts else win_start_dt.strftime("%Y-%m-%d")
+            cmp_min = min_d.strip()[:19] if is_ts else min_d.strip()[:10]
+            if cmp_min < win_start:
+                return False
+    return True
+
+
 def _enqueue_post_replay_reconcile(
     outbox_store: OutboxStore,
     entry: OutboxEntry,
     now_str: str,
+    *,
+    payload_obj: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, TableCatchupMeta] | None = None,
+    now_utc: datetime | None = None,
 ) -> None:
-    """Enqueue `table_dirty` reconcile after EVERY successful payload replay (G9 / §12-4).
+    """Enqueue `table_dirty` reconcile after EVERY successful payload replay (G9 / §12-4, CR r5 F2).
 
     Guarantees an older replayed payload can NEVER leave stale values in PG over newer
     writes already present in D1, without depending on `flush_seq`.
     """
     if not entry.tables:
         return
+    in_window = (
+        payload_obj is not None
+        and catalog is not None
+        and now_utc is not None
+        and _payload_is_window_safe(payload_obj, entry.tables, catalog, now_utc)
+    )
     enqueue_outbox_entry(
         outbox_store,
         flush_id=_replay_reconcile_flush_id(entry.flush_id),
@@ -897,7 +1080,7 @@ def _enqueue_post_replay_reconcile(
         kind="table_dirty",
         tables=entry.tables,
         entry_count=max(1, len(entry.tables)),
-        error_class="post_replay_reconcile",
+        error_class=POST_REPLAY_IN_WINDOW_ERROR_CLASS if in_window else "post_replay_reconcile",
         created_at=entry.created_at or now_str,
     )
 
@@ -954,6 +1137,7 @@ def _reconcile_single_key(
             pk_columns=safe_pks,
             columns=meta.all_columns,
             rows=rows,
+            do_nothing=(meta.catchup_class == "append_only"),
         )
         return "upserted"
     pg_delete_by_pk(
@@ -964,6 +1148,120 @@ def _reconcile_single_key(
         pk_values=pk_dict,
     )
     return "deleted"
+
+
+def _reconcile_pk_batch(
+    *,
+    guarded_d1: GuardedD1Reader,
+    pg_conn: Any,
+    learning_schema: str,
+    meta: TableCatchupMeta,
+    pk_batch: Sequence[Mapping[str, Any]],
+) -> str:
+    """Reconcile an explicit list of PKs (`<= 250`, e.g. retention cold-archive DELETE / UPDATE, SPEC §15-2 F2).
+
+    Batches single-column PK lookups (`WHERE pk IN (?, ...)`, <= 50 params/query) to minimize D1 HTTP calls.
+    Returns `'reconciled'` or `'needs_weekend_reload'` (if immutable trigger `P0001` rejects update/delete).
+    """
+    if not pk_batch:
+        return "needs_weekend_reload"
+    safe_table = _safe_ident(meta.table)
+    safe_pks = [_safe_ident(c) for c in meta.pk_columns]
+    cols_sql = ", ".join(f'"{_safe_ident(c)}"' for c in meta.all_columns)
+
+    # Fast batched path for single-column explicit PKs (e.g. predictions.id, strategy_decision_log.decision_id).
+    if len(safe_pks) == 1 and all(isinstance(item, Mapping) and safe_pks[0] in item for item in pk_batch):
+        pk_col = safe_pks[0]
+        pk_vals = [item[pk_col] for item in pk_batch]
+        try:
+            for i in range(0, len(pk_vals), MAX_PK_BATCH_QUERY_SIZE):
+                chunk = pk_vals[i : i + MAX_PK_BATCH_QUERY_SIZE]
+                q_marks = ", ".join("?" for _ in chunk)
+                sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE "{pk_col}" IN ({q_marks})'
+                rows = guarded_d1.query_guarded(
+                    sql,
+                    chunk,
+                    table_name=safe_table,
+                    estimated_rows_read=max(1, len(chunk)),
+                    allow_small_table_scan=False,
+                )
+                found_vals = {r[pk_col] for r in rows}
+                if rows:
+                    pg_upsert_rows(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=safe_pks,
+                        columns=meta.all_columns,
+                        rows=rows,
+                        do_nothing=(meta.catchup_class == "append_only"),
+                    )
+                for missing_v in chunk:
+                    if missing_v not in found_vals:
+                        pg_delete_by_pk(
+                            pg_conn,
+                            schema=learning_schema,
+                            table=safe_table,
+                            pk_columns=safe_pks,
+                            pk_values={pk_col: missing_v},
+                        )
+            return "reconciled"
+        except Exception as exc:
+            if _safe_sqlstate_class(exc) == "pg_P0001":
+                _safe_rollback(pg_conn)
+                return "needs_weekend_reload"
+            raise
+
+    # General path: composite PKs or `_rowid_` fallback.
+    try:
+        for item in pk_batch:
+            if not isinstance(item, Mapping):
+                return "needs_weekend_reload"
+            if all(pk in item for pk in safe_pks):
+                _reconcile_single_key(
+                    guarded_d1=guarded_d1,
+                    pg_conn=pg_conn,
+                    learning_schema=learning_schema,
+                    meta=meta,
+                    pk_dict=item,
+                )
+            elif "_rowid_" in item and not meta.without_rowid:
+                rid = item["_rowid_"]
+                sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE _rowid_ = ? LIMIT 1'
+                rows = guarded_d1.query_guarded(
+                    sql,
+                    [rid],
+                    table_name=safe_table,
+                    estimated_rows_read=1,
+                    allow_small_table_scan=False,
+                )
+                if rows:
+                    pg_upsert_rows(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=safe_pks,
+                        columns=meta.all_columns,
+                        rows=rows,
+                        do_nothing=(meta.catchup_class == "append_only"),
+                    )
+                else:
+                    pg_rid_col = _safe_ident(meta.resolved_pg_rowid_col())
+                    pg_delete_by_pk(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=(pg_rid_col,),
+                        pk_values={pg_rid_col: rid},
+                    )
+            else:
+                return "needs_weekend_reload"
+        return "reconciled"
+    except Exception as exc:
+        if _safe_sqlstate_class(exc) == "pg_P0001":
+            _safe_rollback(pg_conn)
+            return "needs_weekend_reload"
+        raise
 
 
 def _build_null_safe_eq_clause(cols: Sequence[str], vals: Sequence[Any]) -> tuple[str, list[Any]]:
@@ -985,6 +1283,7 @@ def _paginate_indexed_range_d1(
     meta: TableCatchupMeta,
     range_col: str,
     cutoff_val: Any,
+    upper_val: Any = None,
     prefix_where_sql: str = "",
     prefix_params: Sequence[Any] = (),
     page_size: int = DEFAULT_PAGE_SIZE,
@@ -992,7 +1291,8 @@ def _paginate_indexed_range_d1(
     index_descs: Sequence[bool] | None = None,
     index_unique: bool = False,
 ) -> list[dict[str, Any]]:
-    """Paginate ALL rows matching `[prefix_where AND] range_col >= cutoff_val` via exact SQLite index order (F1(b), F4-3).
+    """Paginate ALL rows matching `[prefix_where AND] range_col >= cutoff_val [AND range_col <= upper_val]`
+    via exact SQLite index order (F1(b), F4-3, CR r5 F2).
 
     Follows the actual index column order (`index_columns`, `index_descs`) so SQLite emits
     0 `SCAN` and 0 `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` — never re-reading an entire
@@ -1002,6 +1302,8 @@ def _paginate_indexed_range_d1(
     safe_col = _safe_ident(range_col)
     cols_sql = ", ".join(f'"{_safe_ident(c)}"' for c in meta.all_columns)
     prefix = f"{prefix_where_sql} AND " if prefix_where_sql else ""
+    upper_sql = f' AND "{safe_col}" <= ?' if upper_val is not None else ""
+    upper_params: list[Any] = [upper_val] if upper_val is not None else []
     all_rows: list[dict[str, Any]] = []
 
     raw_idx_cols = tuple(_safe_ident(c) for c in (index_columns or (safe_col,)))
@@ -1053,11 +1355,11 @@ def _paginate_indexed_range_d1(
     if raw_idx_descs[0] and not any(raw_idx_descs[1:]):
         first_sql = (
             f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ?'
+            f'WHERE {prefix}"{safe_col}" >= ?{upper_sql} ORDER BY {order_sql} LIMIT ?'
         )
         page = guarded_d1.query_guarded(
             first_sql,
-            [*prefix_params, cutoff_val, page_size],
+            [*prefix_params, cutoff_val, *upper_params, page_size],
             table_name=safe_table,
             estimated_rows_read=page_size,
             allow_small_table_scan=False,
@@ -1142,11 +1444,11 @@ def _paginate_indexed_range_d1(
     if not any(raw_idx_descs):
         first_sql = (
             f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ?'
+            f'WHERE {prefix}"{safe_col}" >= ?{upper_sql} ORDER BY {order_sql} LIMIT ?'
         )
         page = guarded_d1.query_guarded(
             first_sql,
-            [*prefix_params, cutoff_val, page_size],
+            [*prefix_params, cutoff_val, *upper_params, page_size],
             table_name=safe_table,
             estimated_rows_read=page_size,
             allow_small_table_scan=False,
@@ -1163,17 +1465,17 @@ def _paginate_indexed_range_d1(
                 if len(raw_idx_cols) == 1:
                     next_sql = (
                         f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-                        f'WHERE {prefix}"{safe_col}" > ? ORDER BY {order_sql} LIMIT ?'
+                        f'WHERE {prefix}"{safe_col}" > ?{upper_sql} ORDER BY {order_sql} LIMIT ?'
                     )
-                    next_params = [*prefix_params, last_vals[0], page_size]
+                    next_params = [*prefix_params, last_vals[0], *upper_params, page_size]
                 else:
                     kt = ", ".join(f'"{c}"' for c in raw_idx_cols)
                     qt = ", ".join("?" for _ in raw_idx_cols)
                     next_sql = (
                         f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-                        f'WHERE {prefix}({kt}) > ({qt}) ORDER BY {order_sql} LIMIT ?'
+                        f'WHERE {prefix}({kt}) > ({qt}){upper_sql} ORDER BY {order_sql} LIMIT ?'
                     )
-                    next_params = [*prefix_params, *last_vals, page_size]
+                    next_params = [*prefix_params, *last_vals, *upper_params, page_size]
                 page = guarded_d1.query_guarded(
                     next_sql,
                     next_params,
@@ -1191,11 +1493,11 @@ def _paginate_indexed_range_d1(
                     cmp_params = [] if last_vals[j] is None else [last_vals[j]]
                     next_sql = (
                         f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-                        f'WHERE {prefix}{peq_part}{cmp_sql} ORDER BY {order_sql} LIMIT ?'
+                        f'WHERE {prefix}{peq_part}{cmp_sql}{upper_sql} ORDER BY {order_sql} LIMIT ?'
                     )
                     page = guarded_d1.query_guarded(
                         next_sql,
-                        [*prefix_params, *peq_params, *cmp_params, page_size],
+                        [*prefix_params, *peq_params, *cmp_params, *upper_params, page_size],
                         table_name=safe_table,
                         estimated_rows_read=page_size,
                         allow_small_table_scan=False,
@@ -1209,11 +1511,11 @@ def _paginate_indexed_range_d1(
     while True:
         sql = (
             f'SELECT {select_prefix}{cols_sql} FROM "{safe_table}" '
-            f'WHERE {prefix}"{safe_col}" >= ? ORDER BY {order_sql} LIMIT ? OFFSET ?'
+            f'WHERE {prefix}"{safe_col}" >= ?{upper_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?'
         )
         page = guarded_d1.query_guarded(
             sql,
-            [*prefix_params, cutoff_val, page_size, offset],
+            [*prefix_params, cutoff_val, *upper_params, page_size, offset],
             table_name=safe_table,
             estimated_rows_read=max(page_size, offset + page_size),
             allow_small_table_scan=False,
@@ -1296,11 +1598,13 @@ def _paginate_full_table_d1(
     if not safe_pks:
         return [], True
     order_sql = ", ".join(f'"{c}" ASC' for c in safe_pks)
+    first_lower: Any = "" if (meta.leading_pk_is_text or meta.without_rowid) else -9_223_372_036_854_775_808
     last_pk: tuple[Any, ...] | None = None
     while True:
         if last_pk is None:
-            sql = f'SELECT {cols_sql} FROM "{safe_table}" ORDER BY {order_sql} LIMIT ?'
-            params: list[Any] = [page_size]
+            # Always bind leading PK lower bound so SQLite uses PRIMARY KEY SEARCH (never table SCAN)!
+            sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE "{safe_pks[0]}" >= ? ORDER BY {order_sql} LIMIT ?'
+            params: list[Any] = [first_lower, page_size]
         elif len(safe_pks) == 1:
             sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE "{safe_pks[0]}" > ? ORDER BY {order_sql} LIMIT ?'
             params = [last_pk[0], page_size]
@@ -1397,6 +1701,250 @@ def _build_keyrange_branches(
     return None
 
 
+def _estimate_table_window_rows(
+    *,
+    pg_conn: Any,
+    learning_reader: LearningD1ReaderProtocol | None,
+    learning_schema: str,
+    meta: TableCatchupMeta,
+    anchor_dt: datetime,
+    solo_trigger_rows: int,
+    cache: dict[tuple[str, str], int],
+) -> tuple[int, int]:
+    """Dynamically estimate rows in `meta`'s keyrange window before starting reconcile (CR r5 F1).
+
+    Returns `(estimated_window_rows, probe_d1_rows_read)`:
+      1. Returns immediately if catalog `estimated_window_rows` already >= `solo_trigger_rows` (0 D1 reads).
+      2. Queries PG indexed `COUNT(*)` across branches (0 D1 rows_read — catches `strategy_label_matrix_v4`
+         and `strategy_decision_log` with ZERO D1 cost in production!).
+      3. Only when PG count < `solo_trigger_rows` (e.g. PG empty/lagging), runs a lightweight
+         EXPLAIN-gated D1 covering-index probe (`LIMIT solo_trigger+1` for small test caps, or
+         min/max date seek + 1-2 day bounded count extrapolation for 200k prod caps).
+    """
+    if not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days:
+        return max(0, int(meta.estimated_window_rows)), 0
+
+    branches = _build_keyrange_branches(meta, anchor_dt)
+    if not branches:
+        return max(0, int(meta.estimated_window_rows)), 0
+
+    cutoff_key = str(branches[0][5])
+    cache_key = (meta.table, cutoff_key)
+    if cache_key in cache:
+        return cache[cache_key], 0
+
+    best_est = max(0, int(meta.estimated_window_rows))
+    if best_est >= solo_trigger_rows:
+        cache[cache_key] = best_est
+        return best_est, 0
+
+    # 1. PG indexed COUNT(*) across branches (0 D1 rows_read).
+    pg_total = 0
+    pg_ok = True
+    for _, _, pg_where, pg_params, _, _ in branches:
+        cnt = pg_count_where(
+            pg_conn,
+            schema=learning_schema,
+            table=meta.table,
+            where_sql=pg_where,
+            params=pg_params,
+        )
+        if cnt is None:
+            pg_ok = False
+            break
+        pg_total += cnt
+    if pg_ok and pg_total > best_est:
+        best_est = pg_total
+    if best_est >= solo_trigger_rows:
+        cache[cache_key] = best_est
+        return best_est, 0
+
+    # 2. Lightweight D1 indexed probe when PG count < solo_trigger_rows.
+    probe_rows_read = 0
+    if learning_reader is None or meta.estimated_rows < DEFAULT_SMALL_TABLE_ROW_THRESHOLD:
+        cache[cache_key] = best_est
+        return best_est, 0
+
+    safe_table = _safe_ident(meta.table)
+    d1_est = 0
+    try:
+        for d1_prefix, d1_prefix_params, _, _, range_col, cutoff in branches:
+            safe_col = _safe_ident(range_col)
+            prefix = f"{d1_prefix} AND " if d1_prefix else ""
+            if solo_trigger_rows <= 20_000:
+                probe_limit = max(1, int(solo_trigger_rows) + 1)
+                probe_sql = (
+                    f'SELECT COUNT(*) AS cnt FROM ('
+                    f'SELECT 1 FROM "{safe_table}" WHERE {prefix}"{safe_col}" >= ? LIMIT ?'
+                    f")"
+                )
+                probe_params = [*d1_prefix_params, cutoff, probe_limit]
+                plan = learning_reader.explain(probe_sql, probe_params)
+                if plan and not explain_plan_has_scan(plan):
+                    res = learning_reader.query(probe_sql, probe_params)
+                    probe_rows_read += max(0, int(res.rows_read))
+                    if res.rows:
+                        d1_est += int(res.rows[0].get("cnt") or 0)
+            else:
+                # Production scale (200k): 2 index seeks (min/max date, 1 row each) + 1-day bounded count.
+                min_sql = (
+                    f'SELECT "{safe_col}" AS v FROM "{safe_table}" '
+                    f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" ASC LIMIT 1'
+                )
+                max_sql = (
+                    f'SELECT "{safe_col}" AS v FROM "{safe_table}" '
+                    f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" DESC LIMIT 1'
+                )
+                min_params = [*d1_prefix_params, cutoff]
+                min_plan = learning_reader.explain(min_sql, min_params)
+                if not min_plan or explain_plan_has_scan(min_plan):
+                    continue
+                min_res = learning_reader.query(min_sql, min_params)
+                probe_rows_read += max(0, int(min_res.rows_read))
+                if not min_res.rows or min_res.rows[0].get("v") is None:
+                    continue
+                min_v = str(min_res.rows[0]["v"])
+
+                max_res = learning_reader.query(max_sql, min_params)
+                probe_rows_read += max(0, int(max_res.rows_read))
+                max_v = str(max_res.rows[0]["v"]) if (max_res.rows and max_res.rows[0].get("v") is not None) else min_v
+
+                day_sql = (
+                    f'SELECT COUNT(*) AS cnt FROM ('
+                    f'SELECT 1 FROM "{safe_table}" WHERE {prefix}"{safe_col}" = ? LIMIT 50001'
+                    f")"
+                )
+                day_params = [*d1_prefix_params, max_v]
+                day_plan = learning_reader.explain(day_sql, day_params)
+                if not day_plan or explain_plan_has_scan(day_plan):
+                    continue
+                day_res = learning_reader.query(day_sql, day_params)
+                probe_rows_read += max(0, int(day_res.rows_read))
+                max_day_cnt = int(day_res.rows[0].get("cnt") or 0) if day_res.rows else 0
+                if min_v == max_v:
+                    d1_est += max_day_cnt
+                else:
+                    try:
+                        d0 = datetime.strptime(min_v[:10], "%Y-%m-%d").date()
+                        d1 = datetime.strptime(max_v[:10], "%Y-%m-%d").date()
+                        cal_days = max(1, (d1 - d0).days + 1)
+                        est_active_days = max(2, min(cal_days, int(round(cal_days * 5 / 7)) + 1))
+                    except ValueError:
+                        est_active_days = max(2, int(meta.keyrange_window_days or 14))
+                    d1_est += max_day_cnt * est_active_days
+    except D1OverloadStopError:
+        raise
+    except Exception:
+        # Estimation probe errors never abort catch-up; real reconcile enforces strict gates.
+        pass
+
+    final_est = max(best_est, d1_est)
+    cache[cache_key] = final_est
+    return final_est, probe_rows_read
+
+
+def _reconcile_explicit_date_range(
+    *,
+    guarded_d1: GuardedD1Reader,
+    pg_conn: Any,
+    learning_schema: str,
+    meta: TableCatchupMeta,
+    date_col: str,
+    min_date: str,
+    max_date: str,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> str:
+    """Reconcile an exact bounded `[min_date, max_date]` slice from an unsupported/mismatched UPDATE/DELETE (SPEC §15-2, F2).
+
+    Only runs when `date_col` is backed by a verified index on `meta`; otherwise returns `'needs_weekend_reload'`.
+    """
+    safe_table = _safe_ident(meta.table)
+    safe_col = _safe_ident(date_col)
+
+    # Verify `date_col` is actually indexed on this table (never allow a table SCAN!).
+    idx_cols: Sequence[str] | None = None
+    idx_descs: Sequence[bool] | None = None
+    idx_unique = False
+    branches: list[tuple[str, tuple[Any, ...], str, tuple[Any, ...]]] = []
+
+    if meta.keyrange_column == safe_col and meta.keyrange_mode != "cohort_keyrange":
+        idx_cols = meta.keyrange_index_columns or None
+        idx_descs = meta.keyrange_index_descs or None
+        idx_unique = meta.keyrange_index_unique
+        mode = meta.keyrange_mode or "date_lookback"
+        if mode == "date_lookback_dual_partial_index":
+            pcol = _safe_ident(meta.partial_null_column or "counterfactual_reward")
+            branches = [
+                (f'"{pcol}" IS NULL', (), f'"{pcol}" IS NULL AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (min_date, max_date)),
+                (f'"{pcol}" IS NOT NULL', (), f'"{pcol}" IS NOT NULL AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (min_date, max_date)),
+            ]
+        elif mode == "horizon_date_lookback":
+            for h in (meta.horizon_values or DEFAULT_HORIZON_VALUES):
+                branches.append(
+                    ('"horizon_days" = ?', (int(h),), f'"horizon_days" = %s AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (int(h), min_date, max_date))
+                )
+        else:
+            branches = [("", (), f'"{safe_col}" >= %s AND "{safe_col}" <= %s', (min_date, max_date))]
+    elif meta.updated_at_indexed and meta.updated_at_column == safe_col:
+        idx_cols = meta.updated_at_index_columns or None
+        idx_descs = meta.updated_at_index_descs or None
+        idx_unique = meta.updated_at_index_unique
+        branches = [("", (), f'"{safe_col}" >= %s AND "{safe_col}" <= %s', (min_date, max_date))]
+    else:
+        return "needs_weekend_reload"
+
+    try:
+        for d1_prefix, d1_prefix_params, pg_where, pg_params in branches:
+            pg_pks_before = pg_fetch_pks_where(
+                pg_conn,
+                schema=learning_schema,
+                table=safe_table,
+                pk_columns=meta.pk_columns,
+                where_sql=pg_where,
+                params=pg_params,
+            )
+            branch_rows = _paginate_indexed_range_d1(
+                guarded_d1=guarded_d1,
+                meta=meta,
+                range_col=safe_col,
+                cutoff_val=min_date,
+                upper_val=max_date,
+                prefix_where_sql=d1_prefix,
+                prefix_params=d1_prefix_params,
+                page_size=page_size,
+                index_columns=idx_cols,
+                index_descs=idx_descs,
+                index_unique=idx_unique,
+            )
+            d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in branch_rows}
+            if branch_rows:
+                pg_upsert_rows(
+                    pg_conn,
+                    schema=learning_schema,
+                    table=safe_table,
+                    pk_columns=meta.pk_columns,
+                    columns=meta.all_columns,
+                    rows=branch_rows,
+                    do_nothing=(meta.catchup_class == "append_only"),
+                )
+            for stale_pk in pg_pks_before - d1_pks:
+                pk_map = dict(zip(meta.pk_columns, stale_pk))
+                if not _d1_pk_exists(guarded_d1, meta, pk_map):
+                    pg_delete_by_pk(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=meta.pk_columns,
+                        pk_values=pk_map,
+                    )
+        return "reconciled"
+    except Exception as exc:
+        if _safe_sqlstate_class(exc) == "pg_P0001":
+            _safe_rollback(pg_conn)
+            return "needs_weekend_reload"
+        raise
+
+
 def _reconcile_table_dirty(
     *,
     guarded_d1: GuardedD1Reader,
@@ -1409,53 +1957,235 @@ def _reconcile_table_dirty(
     small_table_page_size: int = DEFAULT_SMALL_TABLE_PAGE_SIZE,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     diff_date_range: tuple[str | None, str | None] | None = None,
+    allow_off_window_reconciled: bool = False,
 ) -> str:
-    """Reconcile a single dirty table per SPEC §4.2 step 3 & §11-5/§12-1/§12-7/§12-9.
+    """Reconcile a single dirty table per SPEC §4.2, §11-5, §12-1, §12-7, §12-9, §15-1, §15-2, §15-5.
 
     Returns `'reconciled'` or `'needs_weekend_reload'`.
     """
     safe_table = _safe_ident(meta.table)
     cols_sql = ", ".join(f'"{_safe_ident(c)}"' for c in meta.all_columns)
 
+    # ── SPEC §15-1 (CR r5 F3): `append_only` ──────────────────────────────────
     if meta.catchup_class == "append_only":
+        has_real_pk = bool(meta.pk_columns) and meta.pk_columns != ("legacy_rowid",)
+        # Path A: <= 20,000 rows -> full PK comparison, INSERT ONLY missing rows (`ON CONFLICT DO NOTHING`),
+        # NEVER write D1 `_rowid_` / `legacy_rowid` and NEVER update existing rows (avoids `P0001` & skips gaps!).
+        if has_real_pk and meta.estimated_rows <= small_table_threshold:
+            pg_pks_before = pg_fetch_all_pks(
+                pg_conn, schema=learning_schema, table=safe_table, pk_columns=meta.pk_columns
+            )
+            try:
+                rows, exceeded = _paginate_full_table_d1(
+                    guarded_d1=guarded_d1,
+                    meta=meta,
+                    page_size=small_table_page_size,
+                    max_rows=small_table_threshold + 1,
+                )
+            except RowsReadCircuitBreakerError as exc:
+                if exc.breaker_scope == "single_stmt":
+                    return "needs_weekend_reload"
+                raise
+            if not exceeded:
+                d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in rows}
+                missing_rows = [
+                    r for r in rows if tuple(r[c] for c in meta.pk_columns) not in pg_pks_before
+                ]
+                if missing_rows:
+                    try:
+                        pg_upsert_rows(
+                            pg_conn,
+                            schema=learning_schema,
+                            table=safe_table,
+                            pk_columns=meta.pk_columns,
+                            columns=meta.all_columns,
+                            rows=missing_rows,
+                            do_nothing=True,
+                        )
+                    except Exception as exc:
+                        if _safe_sqlstate_class(exc) == "pg_P0001":
+                            _safe_rollback(pg_conn)
+                            return "needs_weekend_reload"
+                        raise
+                if pg_pks_before - d1_pks:
+                    logger.warning(
+                        "[pg_mirror.catchup] append_only_extra_pg_rows_needs_weekend_reload table=%s extra=%d",
+                        safe_table,
+                        len(pg_pks_before - d1_pks),
+                    )
+                    return "needs_weekend_reload"
+                return "reconciled"
+
+        # Path B: > 20,000 rows (or synthetic legacy_rowid PK) -> cursor incremental without writing D1 rowid
+        # on real-PK tables and without calling `int()` on text cursors (e.g. `s12_replay_cold_rewards_v1`).
         d1_col = _safe_ident(meta.resolved_d1_rowid_col())
         pg_col = _safe_ident(meta.resolved_pg_rowid_col())
-        pg_max = pg_max_rowid(pg_conn, schema=learning_schema, table=safe_table, rowid_column=pg_col)
-        cursor = pg_max if pg_max is not None else -9_223_372_036_854_775_808
-        select_extra = f'"{d1_col}" AS "{pg_col}", ' if d1_col != pg_col else ""
+        include_pg_rowid = (d1_col != pg_col) and (
+            pg_col in meta.all_columns or meta.pk_columns == ("legacy_rowid",)
+        )
         upsert_cols = (
             tuple(meta.all_columns) + (pg_col,)
-            if (d1_col != pg_col and pg_col not in meta.all_columns)
+            if (include_pg_rowid and pg_col not in meta.all_columns)
             else tuple(meta.all_columns)
         )
+        pg_max = pg_max_cursor(pg_conn, schema=learning_schema, table=safe_table, column=pg_col)
+        if meta.without_rowid and len(meta.pk_columns) > 1:
+            safe_pks = [_safe_ident(c) for c in meta.pk_columns]
+            order_sql = ", ".join(f'"{c}" ASC' for c in safe_pks)
+            pk_tuple = ", ".join(f'"{c}"' for c in safe_pks)
+            q_tuple = ", ".join("?" for _ in safe_pks)
+            first_lower: Any = "" if meta.leading_pk_is_text else -9_223_372_036_854_775_808
+            last_pk: tuple[Any, ...] | None = None
+            while True:
+                if last_pk is None:
+                    start_bound = pg_max if pg_max is not None else first_lower
+                    sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE "{safe_pks[0]}" >= ? ORDER BY {order_sql} LIMIT ?'
+                    params: list[Any] = [start_bound, page_size]
+                else:
+                    sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE ({pk_tuple}) > ({q_tuple}) ORDER BY {order_sql} LIMIT ?'
+                    params = [*last_pk, page_size]
+                rows = guarded_d1.query_guarded(
+                    sql,
+                    params,
+                    table_name=safe_table,
+                    estimated_rows_read=page_size,
+                    allow_small_table_scan=False,
+                )
+                if not rows:
+                    break
+                try:
+                    pg_upsert_rows(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=meta.pk_columns,
+                        columns=meta.all_columns,
+                        rows=rows,
+                        do_nothing=True,
+                    )
+                except Exception as exc:
+                    if _safe_sqlstate_class(exc) == "pg_P0001":
+                        _safe_rollback(pg_conn)
+                        return "needs_weekend_reload"
+                    raise
+                last_pk = tuple(rows[-1][c] for c in safe_pks)
+                if len(rows) < page_size:
+                    break
+            return "reconciled"
+
+        cursor: Any = pg_max
+        cursor_is_text = (
+            (d1_col == (meta.pk_columns[0] if meta.pk_columns else ""))
+            and (meta.leading_pk_is_text or isinstance(pg_max, str))
+        )
         while True:
-            sql = (
-                f'SELECT {select_extra}{cols_sql} FROM "{safe_table}" '
-                f'WHERE "{d1_col}" > ? ORDER BY "{d1_col}" ASC LIMIT ?'
-            )
-            rows = guarded_d1.query_guarded(
+            if cursor is None:
+                init_bound: Any = "" if cursor_is_text else -9_223_372_036_854_775_808
+                sql = (
+                    f'SELECT "{d1_col}" AS "__sv_cursor__", {cols_sql} FROM "{safe_table}" '
+                    f'WHERE "{d1_col}" >= ? ORDER BY "{d1_col}" ASC LIMIT ?'
+                )
+                params = [init_bound, page_size]
+            else:
+                sql = (
+                    f'SELECT "{d1_col}" AS "__sv_cursor__", {cols_sql} FROM "{safe_table}" '
+                    f'WHERE "{d1_col}" > ? ORDER BY "{d1_col}" ASC LIMIT ?'
+                )
+                params = [cursor, page_size]
+            raw_rows = guarded_d1.query_guarded(
                 sql,
-                [cursor, page_size],
+                params,
                 table_name=safe_table,
                 estimated_rows_read=page_size,
                 allow_small_table_scan=False,
             )
-            if not rows:
+            if not raw_rows:
                 break
-            pg_upsert_rows(
-                pg_conn,
-                schema=learning_schema,
-                table=safe_table,
-                pk_columns=meta.pk_columns,
-                columns=upsert_cols,
-                rows=rows,
-            )
-            cursor = int(rows[-1][pg_col if d1_col != pg_col else d1_col])
-            if len(rows) < page_size:
+            insert_rows: list[dict[str, Any]] = []
+            for r in raw_rows:
+                clean = {k: v for k, v in r.items() if k != "__sv_cursor__"}
+                if include_pg_rowid:
+                    clean[pg_col] = r["__sv_cursor__"]
+                insert_rows.append(clean)
+            try:
+                pg_upsert_rows(
+                    pg_conn,
+                    schema=learning_schema,
+                    table=safe_table,
+                    pk_columns=meta.pk_columns,
+                    columns=upsert_cols,
+                    rows=insert_rows,
+                    do_nothing=True,
+                )
+            except Exception as exc:
+                if _safe_sqlstate_class(exc) == "pg_P0001":
+                    _safe_rollback(pg_conn)
+                    return "needs_weekend_reload"
+                raise
+            cursor = raw_rows[-1]["__sv_cursor__"]
+            if len(raw_rows) < page_size:
                 break
         return "reconciled"
 
+    def _reconcile_small_full_table() -> tuple[bool, str]:
+        """Try full-table PK reconcile for `< small_table_threshold` tables. Returns `(handled, outcome)`."""
+        pg_pks_before = pg_fetch_all_pks(
+            pg_conn, schema=learning_schema, table=safe_table, pk_columns=meta.pk_columns
+        )
+        try:
+            rows, exceeded = _paginate_full_table_d1(
+                guarded_d1=guarded_d1,
+                meta=meta,
+                page_size=small_table_page_size,
+                max_rows=small_table_threshold,
+            )
+        except RowsReadCircuitBreakerError as exc:
+            if exc.breaker_scope == "single_stmt":
+                return True, "needs_weekend_reload"
+            raise
+        if exceeded:
+            return False, "exceeded"
+        d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in rows}
+        if rows:
+            try:
+                pg_upsert_rows(
+                    pg_conn,
+                    schema=learning_schema,
+                    table=safe_table,
+                    pk_columns=meta.pk_columns,
+                    columns=meta.all_columns,
+                    rows=rows,
+                )
+            except Exception as exc:
+                if _safe_sqlstate_class(exc) == "pg_P0001":
+                    _safe_rollback(pg_conn)
+                    return True, "needs_weekend_reload"
+                raise
+        for stale_pk in pg_pks_before - d1_pks:
+            pk_map = dict(zip(meta.pk_columns, stale_pk))
+            if not _d1_pk_exists(guarded_d1, meta, pk_map):
+                try:
+                    pg_delete_by_pk(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=meta.pk_columns,
+                        pk_values=pk_map,
+                    )
+                except Exception as exc:
+                    if _safe_sqlstate_class(exc) == "pg_P0001":
+                        _safe_rollback(pg_conn)
+                        return True, "needs_weekend_reload"
+                    raise
+        return True, "reconciled"
+
     if meta.catchup_class == "updated_at":
+        # CR r5 F2: Small (<20k) off-window-mutable updated_at tables (e.g. `model_champion_pointers`)
+        # do full-table PK reconciliation so stale/corrupted old rows outside 10m lookback are repaired!
+        if meta.table in OFF_WINDOW_MUTATION_TABLES and meta.estimated_rows < small_table_threshold:
+            handled, full_outcome = _reconcile_small_full_table()
+            if handled:
+                return full_outcome
         # CR r4 F1(a): Only use `WHERE updated_at >= ?` when an actual index leads on `updated_at_column`.
         # The 45 unindexed small updated_at tables use indexed PK/`_rowid_` pagination (0 SCAN, §12-7);
         # large unindexed tables (>=20k rows) escalate to `needs_weekend_reload`.
@@ -1473,14 +2203,26 @@ def _reconcile_table_dirty(
                 index_unique=meta.updated_at_index_unique,
             )
             if rows:
-                pg_upsert_rows(
-                    pg_conn,
-                    schema=learning_schema,
-                    table=safe_table,
-                    pk_columns=meta.pk_columns,
-                    columns=meta.all_columns,
-                    rows=rows,
+                try:
+                    pg_upsert_rows(
+                        pg_conn,
+                        schema=learning_schema,
+                        table=safe_table,
+                        pk_columns=meta.pk_columns,
+                        columns=meta.all_columns,
+                        rows=rows,
+                    )
+                except Exception as exc:
+                    if _safe_sqlstate_class(exc) == "pg_P0001":
+                        _safe_rollback(pg_conn)
+                        return "needs_weekend_reload"
+                    raise
+            if meta.table in OFF_WINDOW_MUTATION_TABLES and not allow_off_window_reconciled:
+                logger.warning(
+                    "[pg_mirror.catchup] off_window_table_unscoped_needs_weekend_reload table=%s",
+                    safe_table,
                 )
+                return "needs_weekend_reload"
             return "reconciled"
         if meta.estimated_rows >= small_table_threshold:
             logger.warning(
@@ -1489,50 +2231,15 @@ def _reconcile_table_dirty(
                 meta.estimated_rows,
             )
             return "needs_weekend_reload"
-        pg_pks_before = pg_fetch_all_pks(pg_conn, schema=learning_schema, table=safe_table, pk_columns=meta.pk_columns)
-        try:
-            rows, exceeded = _paginate_full_table_d1(
-                guarded_d1=guarded_d1,
-                meta=meta,
-                page_size=small_table_page_size,
-                max_rows=small_table_threshold,
-            )
-        except RowsReadCircuitBreakerError as exc:
-            if exc.breaker_scope == "single_stmt":
-                logger.warning(
-                    "[pg_mirror.catchup] unindexed_updated_at_single_stmt_breaker_weekend_reload table=%s",
-                    safe_table,
-                )
-                return "needs_weekend_reload"
-            raise
-        if exceeded:
-            logger.warning(
-                "[pg_mirror.catchup] unindexed_updated_at_exceeded_threshold_weekend_reload table=%s threshold=%d",
-                safe_table,
-                small_table_threshold,
-            )
-            return "needs_weekend_reload"
-        d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in rows}
-        if rows:
-            pg_upsert_rows(
-                pg_conn,
-                schema=learning_schema,
-                table=safe_table,
-                pk_columns=meta.pk_columns,
-                columns=meta.all_columns,
-                rows=rows,
-            )
-        for stale_pk in pg_pks_before - d1_pks:
-            pk_map = dict(zip(meta.pk_columns, stale_pk))
-            if not _d1_pk_exists(guarded_d1, meta, pk_map):
-                pg_delete_by_pk(
-                    pg_conn,
-                    schema=learning_schema,
-                    table=safe_table,
-                    pk_columns=meta.pk_columns,
-                    pk_values=pk_map,
-                )
-        return "reconciled"
+        handled, full_outcome = _reconcile_small_full_table()
+        if handled:
+            return full_outcome
+        logger.warning(
+            "[pg_mirror.catchup] unindexed_updated_at_exceeded_threshold_weekend_reload table=%s threshold=%d",
+            safe_table,
+            small_table_threshold,
+        )
+        return "needs_weekend_reload"
 
     # catchup_class == "full"
     # G3 (§11-5 / §12-1): Check whether marker timestamp or `#750` weekly diff range falls
@@ -1563,6 +2270,14 @@ def _reconcile_table_dirty(
                 )
                 return "needs_weekend_reload"
 
+        # CR r5 F2: Medium/small tables with pre-registered keyrange override (e.g. `s12_replay_trade_outcomes`
+        # at 16,587 rows, `allocator_ev_feature_snapshots` <20k) reconcile FULL table while `< 20,000` rows so
+        # out-of-window rows are repaired completely! Once >= 20,000 rows they fall into the bounded-window path.
+        if meta.estimated_rows < small_table_threshold and diff_date_range is None:
+            handled, full_outcome = _reconcile_small_full_table()
+            if handled:
+                return full_outcome
+
         # Anchor query cutoff from the marker's own timestamp (clamped <= now_utc, §12-1).
         anchor_dt = min(marked_u, now_u)
         branches = _build_keyrange_branches(meta, anchor_dt)
@@ -1592,25 +2307,46 @@ def _reconcile_table_dirty(
                 )
                 d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in branch_rows}
                 if branch_rows:
-                    pg_upsert_rows(
-                        pg_conn,
-                        schema=learning_schema,
-                        table=safe_table,
-                        pk_columns=meta.pk_columns,
-                        columns=meta.all_columns,
-                        rows=branch_rows,
-                    )
-                for stale_pk in pg_pks_before - d1_pks:
-                    pk_map = dict(zip(meta.pk_columns, stale_pk))
-                    # G6 extra safety: confirm row is still absent in D1 before deleting from PG.
-                    if not _d1_pk_exists(guarded_d1, meta, pk_map):
-                        pg_delete_by_pk(
+                    try:
+                        pg_upsert_rows(
                             pg_conn,
                             schema=learning_schema,
                             table=safe_table,
                             pk_columns=meta.pk_columns,
-                            pk_values=pk_map,
+                            columns=meta.all_columns,
+                            rows=branch_rows,
                         )
+                    except Exception as exc:
+                        if _safe_sqlstate_class(exc) == "pg_P0001":
+                            _safe_rollback(pg_conn)
+                            return "needs_weekend_reload"
+                        raise
+                for stale_pk in pg_pks_before - d1_pks:
+                    pk_map = dict(zip(meta.pk_columns, stale_pk))
+                    # G6 extra safety: confirm row is still absent in D1 before deleting from PG.
+                    if not _d1_pk_exists(guarded_d1, meta, pk_map):
+                        try:
+                            pg_delete_by_pk(
+                                pg_conn,
+                                schema=learning_schema,
+                                table=safe_table,
+                                pk_columns=meta.pk_columns,
+                                pk_values=pk_map,
+                            )
+                        except Exception as exc:
+                            if _safe_sqlstate_class(exc) == "pg_P0001":
+                                _safe_rollback(pg_conn)
+                                return "needs_weekend_reload"
+                            raise
+            # CR r5 F2 (§15-2): Unscoped `table_dirty` on an off-window-mutable table (cold archive,
+            # historical rebuild/relabel) repairs the hot window above, then STILL returns
+            # `needs_weekend_reload` so out-of-window mutations are NEVER silently marked `reconciled`!
+            if meta.table in OFF_WINDOW_MUTATION_TABLES and not allow_off_window_reconciled:
+                logger.warning(
+                    "[pg_mirror.catchup] off_window_table_unscoped_needs_weekend_reload table=%s",
+                    safe_table,
+                )
+                return "needs_weekend_reload"
             return "reconciled"
 
     if meta.keyrange_mode == "cohort_keyrange":
@@ -1628,54 +2364,16 @@ def _reconcile_table_dirty(
         )
         return "needs_weekend_reload"
 
-    # G5 (§12-7) + G6 (§12-9): Paginate full table without keyrange at 1,000 rows/page
-    # via indexed PK/`_rowid_` cursor; take PG PK snapshot BEFORE reading D1; if this table
-    # exceeds `small_table_threshold` or trips single-stmt breaker, isolate ONLY this table!
-    pg_pks_before = pg_fetch_all_pks(pg_conn, schema=learning_schema, table=safe_table, pk_columns=meta.pk_columns)
-    try:
-        rows, exceeded = _paginate_full_table_d1(
-            guarded_d1=guarded_d1,
-            meta=meta,
-            page_size=small_table_page_size,
-            max_rows=small_table_threshold,
-        )
-    except RowsReadCircuitBreakerError as exc:
-        if exc.breaker_scope == "single_stmt":
-            logger.warning(
-                "[pg_mirror.catchup] small_table_single_stmt_breaker_isolated table=%s",
-                safe_table,
-            )
-            return "needs_weekend_reload"
-        raise
-    if exceeded:
-        logger.warning(
-            "[pg_mirror.catchup] small_table_exceeded_threshold table=%s rows=%d",
-            safe_table,
-            len(rows),
-        )
-        return "needs_weekend_reload"
-
-    d1_pks = {tuple(r[c] for c in meta.pk_columns) for r in rows}
-    if rows:
-        pg_upsert_rows(
-            pg_conn,
-            schema=learning_schema,
-            table=safe_table,
-            pk_columns=meta.pk_columns,
-            columns=meta.all_columns,
-            rows=rows,
-        )
-    for stale_pk in pg_pks_before - d1_pks:
-        pk_map = dict(zip(meta.pk_columns, stale_pk))
-        if not _d1_pk_exists(guarded_d1, meta, pk_map):
-            pg_delete_by_pk(
-                pg_conn,
-                schema=learning_schema,
-                table=safe_table,
-                pk_columns=meta.pk_columns,
-                pk_values=pk_map,
-            )
-    return "reconciled"
+    # G5 (§12-7) + G6 (§12-9) + F4 (§15-5): Paginate full table without keyrange at 1,000 rows/page.
+    handled, full_outcome = _reconcile_small_full_table()
+    if handled:
+        return full_outcome
+    logger.warning(
+        "[pg_mirror.catchup] small_table_exceeded_threshold table=%s threshold=%d",
+        safe_table,
+        small_table_threshold,
+    )
+    return "needs_weekend_reload"
 
 
 # ── Core catch-up execution engine ────────────────────────────────────────────
@@ -2053,10 +2751,16 @@ def _run_catchup_locked(
                 resolved_at=now_str,
                 delete_parts=True,
             )
-            # G9 (§12-4): Always enqueue table_dirty reconcile after successful replay using the
-            # payload's own `created_at` so an older replayed payload can never leave stale values
-            # over newer D1 writes (without requiring `flush_seq`).
-            _enqueue_post_replay_reconcile(outbox_store, entry, now_str)
+            # G9 (§12-4) + CR r5 F2 (§15-2): Always enqueue table_dirty reconcile after successful replay
+            # using the payload's own `created_at`, flagging in-window safety when proven from payload entries.
+            _enqueue_post_replay_reconcile(
+                outbox_store,
+                entry,
+                now_str,
+                payload_obj=payload_obj,
+                catalog=catalog,
+                now_utc=now,
+            )
             result.replayed += 1
             if apply_status == "duplicate":
                 result.replayed_duplicates += 1
@@ -2123,9 +2827,132 @@ def _run_catchup_locked(
         sleep_fn=sleep_fn,
     )
     extra_solo_rows_read = 0
+    solo_pass_used = False
+    window_est_cache: dict[tuple[str, str], int] = {}
+    solo_trigger_rows = max(1, int(max_rows_read_per_run * SOLO_LARGE_TRIGGER_RATIO))
+    solo_cap = max(max_rows_read_per_run, int(large_table_solo_max_rows_read))
+
+    def _is_large_window_table(meta: TableCatchupMeta, marked_dt: datetime) -> bool:
+        nonlocal extra_solo_rows_read
+        if not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days:
+            return False
+        anchor_dt = min(marked_dt.astimezone(timezone.utc), now)
+        est, probe_rr = _estimate_table_window_rows(
+            pg_conn=pg_conn,
+            learning_reader=learning_reader,
+            learning_schema=learning_schema,
+            meta=meta,
+            anchor_dt=anchor_dt,
+            solo_trigger_rows=solo_trigger_rows,
+            cache=window_est_cache,
+        )
+        if probe_rr > 0:
+            guarded_d1.total_rows_read += probe_rr
+        return est >= solo_trigger_rows
+
+    def _run_solo_large_reconcile(
+        *,
+        meta: TableCatchupMeta,
+        marked_dt: datetime,
+        diff_date_range: tuple[str | None, str | None] | None = None,
+        allow_off_window_reconciled: bool = False,
+        explicit_date_scope: tuple[str, str, str] | None = None,
+    ) -> tuple[str, str | None]:
+        """Shared dedicated solo-pass executor for BOTH Step 2b and Step 3 (CR r5 F1, SPEC §14-10).
+
+        Returns `(outcome, transient_err_class)` where `outcome` is one of:
+          - `'reconciled'`
+          - `'needs_weekend_reload'`
+          - `'transient_error'`
+        Re-raises `D1OverloadStopError` / `D1RateLimit429Error` immediately.
+        """
+        nonlocal extra_solo_rows_read, solo_pass_used
+        solo_pass_used = True
+        solo_guarded = GuardedD1Reader(
+            reader=learning_reader,
+            max_rows_read_per_run=solo_cap,
+            slow_query_threshold_sec=slow_query_threshold_sec,
+            slow_query_cooldown_sec=slow_query_cooldown_sec,
+            sleep_fn=sleep_fn,
+        )
+        try:
+            if explicit_date_scope is not None:
+                d_col, d_min, d_max = explicit_date_scope
+                out = _reconcile_explicit_date_range(
+                    guarded_d1=solo_guarded,
+                    pg_conn=pg_conn,
+                    learning_schema=learning_schema,
+                    meta=meta,
+                    date_col=d_col,
+                    min_date=d_min,
+                    max_date=d_max,
+                )
+            else:
+                out = _reconcile_table_dirty(
+                    guarded_d1=solo_guarded,
+                    pg_conn=pg_conn,
+                    learning_schema=learning_schema,
+                    meta=meta,
+                    marked_at_utc=marked_dt,
+                    now_utc=now,
+                    small_table_page_size=small_table_page_size,
+                    small_table_threshold=small_table_threshold,
+                    diff_date_range=diff_date_range,
+                    allow_off_window_reconciled=allow_off_window_reconciled,
+                )
+            extra_solo_rows_read += solo_guarded.total_rows_read
+            return out, None
+        except D1OverloadStopError:
+            extra_solo_rows_read += solo_guarded.total_rows_read
+            raise
+        except RowsReadCircuitBreakerError:
+            _safe_rollback(pg_conn)
+            extra_solo_rows_read += solo_guarded.total_rows_read
+            return "needs_weekend_reload", "rows_read_breaker"
+        except ExplainGateError as exc:
+            _safe_rollback(pg_conn)
+            extra_solo_rows_read += solo_guarded.total_rows_read
+            result.isolated_errors += 1
+            return "needs_weekend_reload", exc.error_class
+        except Exception as exc:
+            _safe_rollback(pg_conn)
+            extra_solo_rows_read += solo_guarded.total_rows_read
+            err_cls = _safe_sqlstate_class(exc)
+            if err_cls == "pg_P0001":
+                return "needs_weekend_reload", err_cls
+            result.isolated_errors += 1
+            return "transient_error", err_cls
+
+    def _record_outbox_weekend_reload(
+        entry: OutboxEntry,
+        tables: Sequence[str],
+        *,
+        reason: str,
+        next_attempts: int,
+    ) -> None:
+        """Mark outbox terminal `needs_weekend_reload` AND mirror to `sv_mirror.reconcile_queue_v1` (SPEC §15-3 F5, S4)."""
+        for t in tables:
+            if t not in result.weekend_reload_required_tables:
+                result.weekend_reload_required_tables.append(t)
+            pg_record_weekend_reload(
+                pg_conn,
+                table_name=t,
+                reason=reason,
+                enqueued_at=now_str,
+                outbox_flush_id=entry.flush_id,
+                mirror_schema=mirror_schema,
+            )
+        outbox_store.mark(
+            entry.flush_id,
+            state="dirty_recorded",
+            error_class="needs_weekend_reload",
+            attempts=next_attempts,
+            last_attempt_at=now_str,
+            resolved_at=now_str,
+        )
 
     try:
-        # ── Step 2a: Outbox `kind='key_dirty'` (G7 backoff + 5-attempt escalation) ─
+        # ── Step 2a: Outbox `kind='key_dirty'` (G7 backoff + 5-attempt escalation + F5 + S4) ─
         key_candidates = outbox_store.list_pending(limit=max_batch * 2, kind="key_dirty")
         key_ready = [e for e in key_candidates if _backoff_ready(e, now, queue_retry_backoff_seconds)][:max_batch]
         for entry in key_ready:
@@ -2170,6 +2997,22 @@ def _run_catchup_locked(
                     raise
                 except RowsReadCircuitBreakerError as exc:
                     if exc.breaker_scope == "run_cap":
+                        _safe_rollback(pg_conn)
+                        next_att = entry.attempts + 1
+                        if next_att >= queue_max_attempts:
+                            _record_outbox_weekend_reload(
+                                entry,
+                                failed_tables or [tname],
+                                reason="rows_read_breaker",
+                                next_attempts=next_att,
+                            )
+                        else:
+                            outbox_store.mark(
+                                entry.flush_id,
+                                error_class="rows_read_breaker",
+                                attempts=next_att,
+                                last_attempt_at=now_str,
+                            )
                         raise
                     _safe_rollback(pg_conn)
                     isolated_err_class = "needs_weekend_reload"
@@ -2187,7 +3030,10 @@ def _run_catchup_locked(
                 except Exception as exc:
                     _safe_rollback(pg_conn)
                     isolated_err_class = _safe_sqlstate_class(exc)
-                    result.isolated_errors += 1
+                    if isolated_err_class == "pg_P0001":
+                        deterministic_weekend = True
+                    else:
+                        result.isolated_errors += 1
                     if tname not in failed_tables:
                         failed_tables.append(tname)
                     logger.error(
@@ -2216,16 +3062,13 @@ def _run_catchup_locked(
             elif isolated_err_class is not None:
                 next_attempts = entry.attempts + 1
                 if deterministic_weekend or next_attempts >= queue_max_attempts:
-                    for t in failed_tables:
-                        if t not in result.weekend_reload_required_tables:
-                            result.weekend_reload_required_tables.append(t)
-                    outbox_store.mark(
-                        entry.flush_id,
-                        state="dirty_recorded",
-                        error_class="needs_weekend_reload" if next_attempts >= queue_max_attempts else isolated_err_class,
-                        attempts=next_attempts,
-                        last_attempt_at=now_str,
-                        resolved_at=now_str,
+                    # F5 + S4: Always mark outbox `error_class='needs_weekend_reload'` (protected from 30d purge)
+                    # AND mirror root-cause reason into `sv_mirror.reconcile_queue_v1` (single source of truth).
+                    _record_outbox_weekend_reload(
+                        entry,
+                        failed_tables or entry.tables,
+                        reason=isolated_err_class,
+                        next_attempts=next_attempts,
                     )
                 else:
                     # G7 (§12-8): Keep pending with exponential backoff; fresh 0-attempt items run first.
@@ -2247,7 +3090,7 @@ def _run_catchup_locked(
                 result.reconciled += 1
                 logger.info("[pg_mirror.catchup] key_dirty_reconciled flush_id=%s keys=%d", entry.flush_id, len(entry.keys or []))
 
-        # ── Step 2b: PG `sv_mirror.reconcile_queue_v1` (G3, G5, G7, G8, §12-5/§12-8) ─
+        # ── Step 2b: PG `sv_mirror.reconcile_queue_v1` (F1 shared solo pass, F2 scoped UPDATE/DELETE, G3/G5/G7/G8) ─
         raw_queue_items = pg_fetch_pending_reconcile_queue(pg_conn, mirror_schema=mirror_schema, limit=max_batch * 2)
         ready_queue_items: list[tuple[int, dict[str, Any]]] = []
         for q_item in raw_queue_items:
@@ -2257,16 +3100,13 @@ def _run_catchup_locked(
             ready_queue_items.append((tracker.attempts if tracker is not None else 0, q_item))
         ready_queue_items.sort(key=lambda pair: (pair[0], pair[1]["id"]))
 
-        reconciled_ids: list[Any] = []
-        ignored_ids: list[Any] = []
-        weekend_reload_ids: list[Any] = []
         for _prev_attempts, q_item in ready_queue_items[:max_batch]:
             qid = q_item["id"]
             tname = q_item["table_name"]
             meta = catalog.get(tname)
             key_obj = q_item["key"]
             if not meta:
-                ignored_ids.append(qid)
+                pg_mark_reconcile_queue_state(pg_conn, [qid], state="ignored", mirror_schema=mirror_schema)
                 result.quarantined_unknown_tables += 1
                 logger.error(
                     "[pg_mirror.catchup] quarantined_unknown_table queue_id=%s table=%s",
@@ -2274,7 +3114,16 @@ def _run_catchup_locked(
                     tname,
                 )
                 continue
+
+            # F2 (§15-2): Unbounded UPDATE/DELETE enqueued in reconcile_queue_v1 -> immediately `needs_weekend_reload`.
+            if isinstance(key_obj, Mapping) and key_obj.get("unbounded") is True:
+                pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                if tname not in result.weekend_reload_required_tables:
+                    result.weekend_reload_required_tables.append(tname)
+                continue
+
             try:
+                # 1. Explicit single-PK dict
                 if isinstance(key_obj, Mapping) and all(pk in key_obj for pk in meta.pk_columns):
                     _reconcile_single_key(
                         guarded_d1=guarded_d1,
@@ -2283,73 +3132,161 @@ def _run_catchup_locked(
                         meta=meta,
                         pk_dict=key_obj,
                     )
-                    reconciled_ids.append(qid)
+                    pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
                     result.reconcile_queue_processed += 1
-                else:
-                    enqueued_dt = parse_utc_ts(q_item.get("enqueued_at")) or now
-                    diff_range = _extract_diff_date_range(key_obj, q_item.get("reason") or "")
-                    outcome = _reconcile_table_dirty(
+                    continue
+
+                # 2. F2 (§15-2): Explicit `pk_batch` (<= 250 PKs, e.g. retention cold-archive DELETE / UPDATE)
+                if isinstance(key_obj, Mapping) and isinstance(key_obj.get("pk_batch"), list):
+                    pk_outcome = _reconcile_pk_batch(
                         guarded_d1=guarded_d1,
                         pg_conn=pg_conn,
                         learning_schema=learning_schema,
                         meta=meta,
-                        marked_at_utc=enqueued_dt,
-                        now_utc=now,
-                        small_table_page_size=small_table_page_size,
-                        small_table_threshold=small_table_threshold,
-                        diff_date_range=diff_range,
+                        pk_batch=key_obj["pk_batch"],
                     )
-                    if outcome == "reconciled":
-                        reconciled_ids.append(qid)
+                    if pk_outcome == "reconciled":
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
                         result.reconcile_queue_processed += 1
                     else:
-                        # G7 (§12-5 / §12-8): Immediately transition non-converging queue row to
-                        # `needs_weekend_reload` so 100 cohort/out-of-window rows never starve newer rows!
-                        weekend_reload_ids.append(qid)
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
                         if tname not in result.weekend_reload_required_tables:
                             result.weekend_reload_required_tables.append(tname)
+                    continue
+
+                # 3. F2 (§15-2): Explicit bounded `[min_date, max_date]` UPDATE/DELETE scope from `apply.py`
+                if (
+                    isinstance(key_obj, Mapping)
+                    and key_obj.get("op") in ("update", "delete")
+                    and isinstance(key_obj.get("date_col"), str)
+                    and isinstance(key_obj.get("min_date"), str)
+                    and isinstance(key_obj.get("max_date"), str)
+                ):
+                    date_col = str(key_obj["date_col"]).strip()
+                    min_d = str(key_obj["min_date"]).strip()
+                    max_d = str(key_obj["max_date"]).strip()
+                    range_outcome = _reconcile_explicit_date_range(
+                        guarded_d1=guarded_d1,
+                        pg_conn=pg_conn,
+                        learning_schema=learning_schema,
+                        meta=meta,
+                        date_col=date_col,
+                        min_date=min_d,
+                        max_date=max_d,
+                    )
+                    if range_outcome == "reconciled":
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
+                        result.reconcile_queue_processed += 1
+                    else:
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                        if tname not in result.weekend_reload_required_tables:
+                            result.weekend_reload_required_tables.append(tname)
+                    continue
+
+                # 4. Table-level reconcile_queue_v1 entry — shared F1 dynamic large-window solo pass!
+                enqueued_dt = parse_utc_ts(q_item.get("enqueued_at")) or now
+                diff_range = _extract_diff_date_range(key_obj, q_item.get("reason") or "")
+                is_large = _is_large_window_table(meta, enqueued_dt)
+                if is_large:
+                    if guarded_d1.total_rows_read > 0 or extra_solo_rows_read > 0:
+                        logger.info(
+                            "[pg_mirror.catchup] rq_large_table_deferred_for_solo_pass queue_id=%s table=%s",
+                            qid,
+                            tname,
+                        )
+                        continue
+                    solo_outcome, solo_err = _run_solo_large_reconcile(
+                        meta=meta,
+                        marked_dt=enqueued_dt,
+                        diff_date_range=diff_range,
+                        allow_off_window_reconciled=False,
+                    )
+                    if solo_outcome == "reconciled":
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
+                        result.reconcile_queue_processed += 1
+                    elif solo_outcome == "needs_weekend_reload":
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                        if tname not in result.weekend_reload_required_tables:
+                            result.weekend_reload_required_tables.append(tname)
+                    else:
+                        next_attempts = _record_rq_retry_attempt(
+                            outbox_store, qid, tname, solo_err or "pg_transient_error", now_str
+                        )
+                        if next_attempts >= queue_max_attempts:
+                            pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                            if tname not in result.weekend_reload_required_tables:
+                                result.weekend_reload_required_tables.append(tname)
+                    break
+
+                outcome = _reconcile_table_dirty(
+                    guarded_d1=guarded_d1,
+                    pg_conn=pg_conn,
+                    learning_schema=learning_schema,
+                    meta=meta,
+                    marked_at_utc=enqueued_dt,
+                    now_utc=now,
+                    small_table_page_size=small_table_page_size,
+                    small_table_threshold=small_table_threshold,
+                    diff_date_range=diff_range,
+                )
+                if outcome == "reconciled":
+                    pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
+                    result.reconcile_queue_processed += 1
+                else:
+                    pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                    if tname not in result.weekend_reload_required_tables:
+                        result.weekend_reload_required_tables.append(tname)
             except D1OverloadStopError:
                 raise
             except RowsReadCircuitBreakerError as exc:
-                if exc.breaker_scope == "run_cap":
-                    raise
                 _safe_rollback(pg_conn)
-                weekend_reload_ids.append(qid)
+                if exc.breaker_scope == "run_cap":
+                    # CR r5 F1: ALWAYS record attempts on run_cap so this item backs off and NEVER starves smaller tables!
+                    next_attempts = _record_rq_retry_attempt(outbox_store, qid, tname, "rows_read_breaker", now_str)
+                    if next_attempts >= queue_max_attempts:
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                        if tname not in result.weekend_reload_required_tables:
+                            result.weekend_reload_required_tables.append(tname)
+                    raise
+                pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
                 if tname not in result.weekend_reload_required_tables:
                     result.weekend_reload_required_tables.append(tname)
             except ExplainGateError:
                 _safe_rollback(pg_conn)
                 result.isolated_errors += 1
-                weekend_reload_ids.append(qid)
+                pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
                 if tname not in result.weekend_reload_required_tables:
                     result.weekend_reload_required_tables.append(tname)
                 logger.error("[pg_mirror.catchup] reconcile_queue_explain_isolated queue_id=%s table=%s", qid, tname)
             except Exception as exc:
                 _safe_rollback(pg_conn)
                 err_cls = _safe_sqlstate_class(exc)
-                result.isolated_errors += 1
-                next_attempts = _record_rq_retry_attempt(outbox_store, qid, tname, err_cls, now_str)
-                if next_attempts >= queue_max_attempts:
-                    weekend_reload_ids.append(qid)
+                if err_cls == "pg_P0001":
+                    pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
                     if tname not in result.weekend_reload_required_tables:
                         result.weekend_reload_required_tables.append(tname)
-                logger.error(
-                    "[pg_mirror.catchup] reconcile_queue_pg_isolated queue_id=%s table=%s attempts=%d error_class=%s",
-                    qid,
-                    tname,
-                    next_attempts,
-                    err_cls,
-                )
-        if reconciled_ids:
-            pg_mark_reconcile_queue_state(pg_conn, reconciled_ids, state="reconciled", mirror_schema=mirror_schema)
-        if ignored_ids:
-            pg_mark_reconcile_queue_state(pg_conn, ignored_ids, state="ignored", mirror_schema=mirror_schema)
-        if weekend_reload_ids:
-            pg_mark_reconcile_queue_state(pg_conn, weekend_reload_ids, state="needs_weekend_reload", mirror_schema=mirror_schema)
+                else:
+                    result.isolated_errors += 1
+                    next_attempts = _record_rq_retry_attempt(outbox_store, qid, tname, err_cls, now_str)
+                    if next_attempts >= queue_max_attempts:
+                        pg_mark_reconcile_queue_state(pg_conn, [qid], state="needs_weekend_reload", mirror_schema=mirror_schema)
+                        if tname not in result.weekend_reload_required_tables:
+                            result.weekend_reload_required_tables.append(tname)
+                    logger.error(
+                        "[pg_mirror.catchup] reconcile_queue_pg_isolated queue_id=%s table=%s attempts=%d error_class=%s",
+                        qid,
+                        tname,
+                        next_attempts,
+                        err_cls,
+                    )
 
-        # ── Step 3: Outbox `kind='table_dirty'` (G3, G5, G6, G7, G8, G9, F10) ──
-        dirty_candidates = outbox_store.list_pending(limit=max_batch * 2, kind="table_dirty")
-        dirty_entries = [e for e in dirty_candidates if _backoff_ready(e, now, queue_retry_backoff_seconds)][:max_batch]
+        # ── Step 3: Outbox `kind='table_dirty'` (F1 dynamic solo pass, F2, F3, F4, F5, G3..G9, F10) ──
+        if not solo_pass_used:
+            dirty_candidates = outbox_store.list_pending(limit=max_batch * 2, kind="table_dirty")
+            dirty_entries = [e for e in dirty_candidates if _backoff_ready(e, now, queue_retry_backoff_seconds)][:max_batch]
+        else:
+            dirty_entries = []
+
         for entry in dirty_entries:
             if entry.malformed_reason is not None:
                 outbox_store.mark(
@@ -2363,6 +3300,7 @@ def _run_catchup_locked(
                 continue
 
             marked_dt = parse_utc_ts(entry.created_at) or now
+            allow_off_window = entry.error_class == POST_REPLAY_IN_WINDOW_ERROR_CLASS
 
             # F4-5: Pending `inflight` marker MUST be skipped while the W3 job is still within timeout.
             if entry.error_class == "inflight":
@@ -2396,12 +3334,11 @@ def _run_catchup_locked(
                 )
                 continue
 
-            # SPEC §14-10: Large-window single-table solo pass (up to `large_table_solo_max_rows_read` = 1,000,000)
-            # during non-trading hours. If other tables already ran in this pass, defer so it gets a clean solo pass.
+            # CR r5 F1 + SPEC §14-10: Dynamically detect large-window tables via PG COUNT / D1 probe
+            # (replaces static `DEFAULT_LARGE_WINDOW_ESTIMATES`).
             large_window_tables = [
                 t for t in known_tables
-                if catalog[t].estimated_window_rows > max_rows_read_per_run
-                and catalog[t].keyrange_mode != "cohort_keyrange"
+                if _is_large_window_table(catalog[t], marked_dt)
             ]
             if len(known_tables) == 1 and len(large_window_tables) == 1 and not unknown_tables:
                 if guarded_d1.total_rows_read > 0 or extra_solo_rows_read > 0:
@@ -2413,59 +3350,12 @@ def _run_catchup_locked(
                     continue
                 solo_table = large_window_tables[0]
                 solo_meta = catalog[solo_table]
-                solo_cap = max(max_rows_read_per_run, int(large_table_solo_max_rows_read))
-                solo_guarded = GuardedD1Reader(
-                    reader=learning_reader,
-                    max_rows_read_per_run=solo_cap,
-                    slow_query_threshold_sec=slow_query_threshold_sec,
-                    slow_query_cooldown_sec=slow_query_cooldown_sec,
-                    sleep_fn=sleep_fn,
+                solo_outcome, solo_err = _run_solo_large_reconcile(
+                    meta=solo_meta,
+                    marked_dt=marked_dt,
+                    allow_off_window_reconciled=allow_off_window,
                 )
-                solo_reconciled = False
-                solo_needs_weekend = False
-                solo_transient_err: str | None = None
-                try:
-                    solo_outcome = _reconcile_table_dirty(
-                        guarded_d1=solo_guarded,
-                        pg_conn=pg_conn,
-                        learning_schema=learning_schema,
-                        meta=solo_meta,
-                        marked_at_utc=marked_dt,
-                        now_utc=now,
-                        small_table_page_size=small_table_page_size,
-                        small_table_threshold=small_table_threshold,
-                    )
-                    if solo_outcome == "reconciled":
-                        solo_reconciled = True
-                    else:
-                        solo_needs_weekend = True
-                except D1OverloadStopError:
-                    extra_solo_rows_read += solo_guarded.total_rows_read
-                    raise
-                except RowsReadCircuitBreakerError:
-                    _safe_rollback(pg_conn)
-                    solo_needs_weekend = True
-                except ExplainGateError:
-                    _safe_rollback(pg_conn)
-                    result.isolated_errors += 1
-                    solo_needs_weekend = True
-                    logger.error(
-                        "[pg_mirror.catchup] table_dirty_explain_isolated flush_id=%s table=%s",
-                        entry.flush_id,
-                        solo_table,
-                    )
-                except Exception as exc:
-                    _safe_rollback(pg_conn)
-                    solo_transient_err = _safe_sqlstate_class(exc)
-                    result.isolated_errors += 1
-                    logger.error(
-                        "[pg_mirror.catchup] table_dirty_pg_isolated flush_id=%s table=%s error_class=%s",
-                        entry.flush_id,
-                        solo_table,
-                        solo_transient_err,
-                    )
-                extra_solo_rows_read += solo_guarded.total_rows_read
-                if solo_reconciled:
+                if solo_outcome == "reconciled":
                     outbox_store.mark(
                         entry.flush_id,
                         state="reconciled",
@@ -2485,37 +3375,29 @@ def _run_catchup_locked(
                         "[pg_mirror.catchup] large_table_solo_reconciled flush_id=%s table=%s rows_read=%d cap=%d",
                         entry.flush_id,
                         solo_table,
-                        solo_guarded.total_rows_read,
+                        extra_solo_rows_read,
                         solo_cap,
                     )
-                elif solo_needs_weekend:
-                    if solo_table not in result.weekend_reload_required_tables:
-                        result.weekend_reload_required_tables.append(solo_table)
-                    outbox_store.mark(
-                        entry.flush_id,
-                        state="dirty_recorded",
-                        error_class="needs_weekend_reload",
-                        attempts=entry.attempts + 1,
-                        last_attempt_at=now_str,
-                        resolved_at=now_str,
+                elif solo_outcome == "needs_weekend_reload":
+                    _record_outbox_weekend_reload(
+                        entry,
+                        [solo_table],
+                        reason=solo_err or "needs_weekend_reload",
+                        next_attempts=entry.attempts + 1,
                     )
                 else:
                     next_attempts = entry.attempts + 1
                     if next_attempts >= queue_max_attempts:
-                        if solo_table not in result.weekend_reload_required_tables:
-                            result.weekend_reload_required_tables.append(solo_table)
-                        outbox_store.mark(
-                            entry.flush_id,
-                            state="dirty_recorded",
-                            error_class="needs_weekend_reload",
-                            attempts=next_attempts,
-                            last_attempt_at=now_str,
-                            resolved_at=now_str,
+                        _record_outbox_weekend_reload(
+                            entry,
+                            [solo_table],
+                            reason=solo_err or "pg_transient_error",
+                            next_attempts=next_attempts,
                         )
                     else:
                         outbox_store.mark(
                             entry.flush_id,
-                            error_class=solo_transient_err or "pg_transient_error",
+                            error_class=solo_err or "pg_transient_error",
                             attempts=next_attempts,
                             last_attempt_at=now_str,
                         )
@@ -2543,6 +3425,7 @@ def _run_catchup_locked(
             all_known_reconciled = True
             reconciled_tables_in_entry = 0
             needs_weekend_tables: list[str] = []
+            needs_weekend_reason: str = "needs_weekend_reload"
             transient_error_class: str | None = None
             transient_tables: list[str] = []
             for tname in known_tables:
@@ -2557,6 +3440,7 @@ def _run_catchup_locked(
                         now_utc=now,
                         small_table_page_size=small_table_page_size,
                         small_table_threshold=small_table_threshold,
+                        allow_off_window_reconciled=allow_off_window,
                     )
                     if outcome == "reconciled":
                         reconciled_tables_in_entry += 1
@@ -2564,27 +3448,39 @@ def _run_catchup_locked(
                         all_known_reconciled = False
                         if tname not in needs_weekend_tables:
                             needs_weekend_tables.append(tname)
-                        if tname not in result.weekend_reload_required_tables:
-                            result.weekend_reload_required_tables.append(tname)
                 except D1OverloadStopError:
                     raise
                 except RowsReadCircuitBreakerError as exc:
-                    if exc.breaker_scope == "run_cap":
-                        raise
                     _safe_rollback(pg_conn)
+                    if exc.breaker_scope == "run_cap":
+                        # CR r5 F1: ALWAYS increment attempts on run_cap so backoff lets small tables run first!
+                        next_att = entry.attempts + 1
+                        if next_att >= queue_max_attempts:
+                            _record_outbox_weekend_reload(
+                                entry,
+                                [tname],
+                                reason="rows_read_breaker",
+                                next_attempts=next_att,
+                            )
+                        else:
+                            outbox_store.mark(
+                                entry.flush_id,
+                                error_class="rows_read_breaker",
+                                attempts=next_att,
+                                last_attempt_at=now_str,
+                            )
+                        raise
                     all_known_reconciled = False
+                    needs_weekend_reason = "rows_read_breaker"
                     if tname not in needs_weekend_tables:
                         needs_weekend_tables.append(tname)
-                    if tname not in result.weekend_reload_required_tables:
-                        result.weekend_reload_required_tables.append(tname)
-                except ExplainGateError:
+                except ExplainGateError as exc:
                     _safe_rollback(pg_conn)
                     all_known_reconciled = False
                     result.isolated_errors += 1
+                    needs_weekend_reason = exc.error_class
                     if tname not in needs_weekend_tables:
                         needs_weekend_tables.append(tname)
-                    if tname not in result.weekend_reload_required_tables:
-                        result.weekend_reload_required_tables.append(tname)
                     logger.error(
                         "[pg_mirror.catchup] table_dirty_explain_isolated flush_id=%s table=%s",
                         entry.flush_id,
@@ -2593,15 +3489,21 @@ def _run_catchup_locked(
                 except Exception as exc:
                     _safe_rollback(pg_conn)
                     all_known_reconciled = False
-                    transient_error_class = _safe_sqlstate_class(exc)
-                    result.isolated_errors += 1
-                    if tname not in transient_tables:
-                        transient_tables.append(tname)
+                    err_cls = _safe_sqlstate_class(exc)
+                    if err_cls == "pg_P0001":
+                        needs_weekend_reason = err_cls
+                        if tname not in needs_weekend_tables:
+                            needs_weekend_tables.append(tname)
+                    else:
+                        transient_error_class = err_cls
+                        result.isolated_errors += 1
+                        if tname not in transient_tables:
+                            transient_tables.append(tname)
                     logger.error(
                         "[pg_mirror.catchup] table_dirty_pg_isolated flush_id=%s table=%s error_class=%s",
                         entry.flush_id,
                         tname,
-                        transient_error_class,
+                        err_cls,
                     )
 
             if all_known_reconciled and not unknown_tables:
@@ -2642,31 +3544,25 @@ def _run_catchup_locked(
                     unknown_tables,
                 )
             elif needs_weekend_tables:
-                outbox_store.mark(
-                    entry.flush_id,
-                    state="dirty_recorded",
-                    error_class="needs_weekend_reload",
-                    attempts=entry.attempts + 1,
-                    last_attempt_at=now_str,
-                    resolved_at=now_str,
+                # F5 (§15-3): Mirror outbox `needs_weekend_reload` into `sv_mirror.reconcile_queue_v1`.
+                _record_outbox_weekend_reload(
+                    entry,
+                    needs_weekend_tables,
+                    reason=needs_weekend_reason,
+                    next_attempts=entry.attempts + 1,
                 )
                 if reconciled_tables_in_entry > 0:
                     result.table_dirty_processed += 1
             else:
-                # G7 (§12-8): Transient PG failure -> exponential backoff up to `queue_max_attempts` (5),
-                # then escalate to terminal `dirty_recorded` / `needs_weekend_reload` + alert!
+                # G7 (§12-8) + F5 (§15-3): Transient PG failure -> exponential backoff up to `queue_max_attempts` (5),
+                # then escalate to terminal `dirty_recorded` / `needs_weekend_reload` + `reconcile_queue_v1`!
                 next_attempts = entry.attempts + 1
                 if next_attempts >= queue_max_attempts:
-                    for t in transient_tables:
-                        if t not in result.weekend_reload_required_tables:
-                            result.weekend_reload_required_tables.append(t)
-                    outbox_store.mark(
-                        entry.flush_id,
-                        state="dirty_recorded",
-                        error_class="needs_weekend_reload",
-                        attempts=next_attempts,
-                        last_attempt_at=now_str,
-                        resolved_at=now_str,
+                    _record_outbox_weekend_reload(
+                        entry,
+                        transient_tables,
+                        reason=transient_error_class or "pg_transient_error",
+                        next_attempts=next_attempts,
                     )
                 else:
                     outbox_store.mark(

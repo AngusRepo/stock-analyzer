@@ -155,9 +155,20 @@ export async function evaluateIntradayExitAlerts(
 
   const nowMs = paperExecutionNow()
   const signalDate = await previousTradingSession(twTodayStr, closed)
-  const planCache = new Map<string, ReturnType<typeof activatedPlan>>()
-  const loadActivatedPlan = (date: string) => {
-    if (!planCache.has(date)) planCache.set(date, activatedPlan(env, date))
+  type PlanLoadOutcome =
+    | { ok: true; value: Awaited<ReturnType<typeof activatedPlan>> }
+    | { ok: false }
+  const planCache = new Map<string, Promise<PlanLoadOutcome>>()
+  const loadActivatedPlan = (date: string): Promise<PlanLoadOutcome> => {
+    if (!planCache.has(date)) {
+      planCache.set(date, (async (): Promise<PlanLoadOutcome> => {
+        try {
+          return { ok: true, value: await activatedPlan(env, date) }
+        } catch {
+          return { ok: false }
+        }
+      })())
+    }
     return planCache.get(date)!
   }
 
@@ -259,7 +270,14 @@ export async function evaluateIntradayExitAlerts(
         continue
       }
 
-      const found = await loadActivatedPlan(signalDate)
+      const loaded = await loadActivatedPlan(signalDate)
+      if (!loaded.ok) {
+        item.status = 'NO_DATA'
+        item.no_data_reason = 'ehat_plan_read_failed'
+        items.push(item)
+        continue
+      }
+      const found = loaded.value
       if (!found) {
         item.status = 'NO_DATA'
         item.no_data_reason = 'ehat_plan_missing'
@@ -334,7 +352,12 @@ export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr
 
     const stateKey = `intraday:rescore:state:${item.symbol}:${twTodayStr}`
     const cooldownKey = `intraday:rescore-cooldown:${item.symbol}:${twTodayStr}`
-    const prev = await env.KV.get(stateKey, 'json') as AlertStateRecord | null
+    let prev: AlertStateRecord | null = null
+    try {
+      prev = await env.KV.get(stateKey, 'json') as AlertStateRecord | null
+    } catch {
+      prev = null
+    }
 
     if (item.status === 'HOLD') {
       if (prev?.status !== 'HOLD') {
@@ -344,7 +367,11 @@ export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr
           updated_at: nowIso,
           execution_policy: 'observe_only',
         }
-        await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
+        try {
+          await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
+        } catch {
+          // Best-effort state write; never abort remaining symbols.
+        }
       }
       continue
     }
@@ -352,17 +379,27 @@ export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr
     const statusChanged = prev?.status !== item.status
       || (item.status === 'EXIT_PENDING' && (prev?.exit_reason ?? null) !== (item.exit_reason ?? null))
     if (!statusChanged) continue
-    if (await env.KV.get(cooldownKey)) continue
+    let onCooldown = false
+    try {
+      onCooldown = Boolean(await env.KV.get(cooldownKey))
+    } catch {
+      continue
+    }
+    if (onCooldown) continue
 
     notifyItems.push(item)
-    await env.KV.put(cooldownKey, nowIso, { expirationTtl: cooldownTtl })
     const record: AlertStateRecord = {
       status: item.status,
       exit_reason: item.exit_reason,
       updated_at: nowIso,
       execution_policy: 'observe_only',
     }
-    await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
+    try {
+      await env.KV.put(cooldownKey, nowIso, { expirationTtl: cooldownTtl })
+      await env.KV.put(stateKey, JSON.stringify(record), { expirationTtl: 86_400 })
+    } catch {
+      // Best-effort KV update; never abort remaining symbols or Discord alert delivery.
+    }
   }
 
   if (notifyItems.length > 0 && (env as any).DISCORD_WEBHOOK_URL) {

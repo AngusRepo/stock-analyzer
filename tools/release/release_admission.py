@@ -40,7 +40,6 @@ MANIFEST_PATHS = tuple('ml-controller/services/' + name for name in MANIFESTS)
 GRANT_PREFIX = 'ml:active8:paper_runtime_approval:v1:'
 # native_execution_identity() inputs besides its pipeline members (see new_grant's old_parts).
 NATIVE_HOST = 'ml-controller/services/native_paper_sandbox.py'
-NATIVE_RESCORE = 'ml-controller/routers/intraday.py'
 NATIVE_ENTRY = 'worker/src/node-runner/nativePaperJobMain.ts'  # Dockerfile esbuild entry
 NATIVE_RUNNER_DIR = 'worker/src/node-runner/'
 
@@ -279,10 +278,12 @@ def native_identity_inputs(blobs: GitBlobs, rev: str, bundle: bool) -> set[str]:
     host = blobs.read(rev, NATIVE_HOST)
     if host is None:
         raise RuntimeError('native_host_missing:' + rev)
+    host_text = host.decode('utf-8')
     inputs = {NATIVE_HOST}
-    if b'routers/intraday.py' in host:
-        inputs.add(NATIVE_RESCORE)
-    inputs |= {'ml-controller/services/' + name for name in native_pipeline_members(host.decode('utf-8'))}
+    rescore_path = live_native_rescore_path(host_text)
+    if rescore_path:
+        inputs.add(rescore_path)
+    inputs |= {'ml-controller/services/' + name for name in native_pipeline_members(host_text)}
     if bundle:
         inputs |= ts_closure(lambda path: blobs.read(rev, path), NATIVE_ENTRY)
     return inputs
@@ -382,7 +383,6 @@ def native_parts(native):
 
 def live_native_pipeline_names(sandbox_source: bytes) -> tuple[str, ...]:
     """Pipeline member names, in order, from a native_paper_sandbox.py source's native_execution_identity."""
-    import ast
     tree = ast.parse(sandbox_source)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == 'native_execution_identity':
@@ -393,6 +393,25 @@ def live_native_pipeline_names(sandbox_source: bytes) -> tuple[str, ...]:
                     if names and len(names) == len(sub.generators[0].iter.elts):
                         return names
     raise RuntimeError('live_native_pipeline_names_unparseable')
+
+
+def live_native_rescore_path(sandbox_source: str | bytes) -> str | None:
+    """Repo path of the optional legacy `rescore` member hashed by native_execution_identity(), or None."""
+    tree = ast.parse(sandbox_source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == 'native_execution_identity':
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Dict):
+                    for key, value in zip(sub.keys, sub.values):
+                        if isinstance(key, ast.Constant) and key.value == 'rescore':
+                            for inner in ast.walk(value):
+                                if (isinstance(inner, ast.Constant) and isinstance(inner.value, str)
+                                        and inner.value.endswith('.py')):
+                                    rel = inner.value.lstrip('/')
+                                    return rel if rel.startswith('ml-controller/') else 'ml-controller/' + rel
+                            raise RuntimeError('live_native_rescore_path_unparseable')
+            return None
+    return None
 
 
 def changed(before, after):
@@ -478,8 +497,9 @@ def new_grant(source: Path, out: Path, expected_live: str, *, prior_bundle: byte
         name: sha(git(source, 'show', f'{expected_live}:ml-controller/services/{name}', raw=True))
         for name in live_native_pipeline_names(live_sandbox)}
     old_parts['private_host'] = sha(live_sandbox)
-    if b'routers/intraday.py' in live_sandbox:
-        old_parts['rescore'] = sha(git(source, 'show', f'{expected_live}:ml-controller/routers/intraday.py', raw=True))
+    rescore_path = live_native_rescore_path(live_sandbox)
+    if rescore_path:
+        old_parts['rescore'] = sha(git(source, 'show', f'{expected_live}:{rescore_path}', raw=True))
     else:
         old_parts.pop('rescore', None)
     live_behavior = json.loads(git(source, 'show', f'{expected_live}:{MANIFEST_PATHS[0]}', raw=True))

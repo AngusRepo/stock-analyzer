@@ -581,3 +581,114 @@ test('paper orders, positions, accounts and settlements are bit-identical before
     f.close()
   }
 })
+
+test('activatedPlan failure does not abort runIntradayRescore: pending_exit still notifies while affected holdings become NO_DATA (ehat_plan_read_failed)', async () => {
+  // Case A: corrupted payload_json causes activatedPlan JSON.parse to throw
+  {
+    const f = createFixture({
+      today: '2026-12-22',
+      quotes: { '2330': { last: 105 }, '2317': { last: 102 } },
+    })
+    try {
+      f.addPosition('2330', {
+        policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+        pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+      })
+      f.addPosition('2317', { policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98 })
+      f.addPlan('plan-corrupt', '2026-12-21', '{not-valid-json')
+
+      const ev = await f.runScoped(() => evaluateIntradayExitAlerts(f.env, f.today, f.cfg))
+      const bySym = new Map(ev.items.map(i => [i.symbol, i]))
+      assert.equal(bySym.get('2330')!.status, 'EXIT_PENDING')
+      assert.equal(bySym.get('2317')!.status, 'NO_DATA')
+      assert.equal(bySym.get('2317')!.no_data_reason, 'ehat_plan_read_failed')
+
+      const summary = await f.runScoped(() => runIntradayRescore(f.env, '0 2 * * 1-5', f.today))
+      assert.equal(summary, '2 positions: 1 EXIT_PENDING, 0 EHAT_NEGATIVE, 0 HOLD, 1 NO_DATA')
+      assert.equal(f.discordMessages.length, 1)
+      assert.match(f.discordMessages[0], /待出場 2330/)
+      assert.doesNotMatch(f.discordMessages[0], /2317/)
+      assert.match(f.discordMessages[0], /待出場 1、Ê 轉負 0、續抱 0、無資料 1/)
+    } finally {
+      f.close()
+    }
+  }
+
+  // Case B: D1 query failure on l4_portfolio_plans_v1 (table dropped / DB error)
+  {
+    const f = createFixture({
+      today: '2026-12-22',
+      quotes: { '2330': { last: 105 }, '2317': { last: 102 }, '2454': { last: 103 } },
+    })
+    try {
+      f.addPosition('2330', {
+        policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+        pendingExit: { reason: 'swing_hard_stop_8', notBeforeMs: Date.parse('2026-12-22T10:00:00+08:00') },
+      })
+      f.addPosition('2317', { policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98 })
+      f.addPosition('2454', { policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98 })
+      f.sql.exec('DROP TABLE l4_portfolio_plans_v1')
+
+      const ev = await f.runScoped(() => evaluateIntradayExitAlerts(f.env, f.today, f.cfg))
+      const bySym = new Map(ev.items.map(i => [i.symbol, i]))
+      assert.equal(bySym.get('2330')!.status, 'EXIT_PENDING')
+      assert.equal(bySym.get('2317')!.status, 'NO_DATA')
+      assert.equal(bySym.get('2317')!.no_data_reason, 'ehat_plan_read_failed')
+      assert.equal(bySym.get('2454')!.status, 'NO_DATA')
+      assert.equal(bySym.get('2454')!.no_data_reason, 'ehat_plan_read_failed')
+
+      const summary = await f.runScoped(() => runIntradayRescore(f.env, '0 2 * * 1-5', f.today))
+      assert.equal(summary, '3 positions: 1 EXIT_PENDING, 0 EHAT_NEGATIVE, 0 HOLD, 2 NO_DATA')
+      assert.equal(f.discordMessages.length, 1)
+      assert.match(f.discordMessages[0], /待出場 2330/)
+    } finally {
+      f.close()
+    }
+  }
+})
+
+test('per-symbol KV read error in runIntradayRescore does not abort evaluation or notifications for other symbols', async () => {
+  // Case A: stateKey has corrupt JSON for 2330 (heals & still notifies), cooldownKey throws for 2317 (skips cleanly), 2454 notifies normally
+  const f = createFixture({
+    today: '2026-12-22',
+    quotes: { '2330': { last: 105 }, '2317': { last: 105 }, '2454': { last: 105 } },
+  })
+  try {
+    f.addPosition('2330', {
+      policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+      pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+    })
+    f.addPosition('2317', {
+      policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+      pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+    })
+    f.addPosition('2454', {
+      policy: SWING_POLICY_VERSION, entryDate: '2026-12-15', entryPrice: 100, entryOrLow: 98,
+      pendingExit: { reason: 'swing_ehat_decay', notBeforeMs: Date.parse('2026-12-23T09:05:00+08:00') },
+    })
+
+    // Corrupt stateKey JSON for 2330
+    f.kvStore.set(`intraday:rescore:state:2330:${f.today}`, { value: '{corrupt-json', expiresAtMs: null })
+    // Inject KV read throw on cooldownKey for 2317
+    const originalGet = f.env.KV.get.bind(f.env.KV)
+    ;(f.env.KV as any).get = async (key: string, type?: string) => {
+      if (key === `intraday:rescore-cooldown:2317:${f.today}`) {
+        throw new Error('simulated KV read timeout')
+      }
+      return originalGet(key, type as any)
+    }
+
+    const summary = await f.runScoped(() => runIntradayRescore(f.env, '0 2 * * 1-5', f.today))
+    assert.equal(summary, '3 positions: 3 EXIT_PENDING, 0 EHAT_NEGATIVE, 0 HOLD, 0 NO_DATA')
+    assert.equal(f.discordMessages.length, 1)
+    assert.match(f.discordMessages[0], /待出場 2330/)
+    assert.doesNotMatch(f.discordMessages[0], /待出場 2317/)
+    assert.match(f.discordMessages[0], /待出場 2454/)
+
+    // 2330's corrupt stateKey was self-healed to valid JSON
+    const healed = JSON.parse(f.kvStore.get(`intraday:rescore:state:2330:${f.today}`)!.value)
+    assert.equal(healed.status, 'EXIT_PENDING')
+  } finally {
+    f.close()
+  }
+})

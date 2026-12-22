@@ -4,20 +4,6 @@
 # Every entry MUST carry a valid `remove after YYYY-MM-DD` date; expired entries (today > date in Asia/Taipei) block the CI gate.
 # Entries listed here that now pass are reported under "known failures now passing" (non-blocking until expired).
 
-# --- Skipped on controller CI (py3.11; vendor/tabpack requires py>=3.12 PEP 695; board#172 2027-01 train) ---
-controller: tests.test_tabpack_core16::test_actual_upstream_factory_only_changes_search_count_for_each_seed # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[amp] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[ensemble] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[epochs] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[optimizer] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[patience] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[sampler] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[width] # board#235 skipped-dead-code (board#172); remove after 2027-01-03
-
-# --- Deferred service pyarrow/numpy compatibility (pin reverted per CR until prod Modal image freeze verified) ---
-service: tests.test_active8_official_core::test_native_sequence_models_full_capacity_forward_gradient_and_roundtrip[PatchTST-1] # board#235 deferred-pending-modal-pyarrow-freeze; remove after 2026-12-31
-service: tests.test_nf_full_fit_window_scope::test_missing_constructor_enforcement_is_rejected_before_fit # board#235 deferred-pending-modal-pyarrow-freeze; remove after 2026-12-31
-
 # --- Remaining pre-existing failures requiring production-code changes (follow-up board#555 & board#628) ---
 controller: tests.test_nav_l3_daily_publication::test_daily_publication_and_retry_use_original_transaction_and_receipt # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31
 controller: tests.test_nav_l3_daily_publication::test_committed_but_unreadable_is_not_success # board#235 needs-production-change (follow-up board#555; expiry extended 12-14 pending #555 decision); remove after 2026-12-31

@@ -32,6 +32,7 @@ TW = gate.TW
 Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql, params) -> rows
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
 ReadManifest = Callable[[str], Mapping[str, Any]]
+ReadMergedAt = Callable[[str], str]
 
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
@@ -68,6 +69,65 @@ def _default_read_manifest(commit: str) -> Mapping[str, Any]:
         text=True,
     )
     return json.loads(raw)
+
+
+def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
+    refs = (main_ref,) if main_ref is not None else ("refs/remotes/origin/main", "refs/heads/main")
+    for ref in refs:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    raise RuntimeError("main_ref_not_found")
+
+
+def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+    """Return the ISO-8601 committer timestamp when commit entered main's first-parent line."""
+    if not gate._is_git_sha(commit):
+        raise ValueError(f"bad_manifest_commit:{commit}")
+    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    commit_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        text=True,
+    ).strip()
+    is_anc = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit_sha, main_sha],
+        check=False,
+    )
+    if is_anc.returncode != 0:
+        raise RuntimeError(f"commit_not_merged_into_main:{commit_sha}")
+    if commit_sha == main_sha:
+        introducing_sha = commit_sha
+    else:
+        fp = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
+            text=True,
+        ).splitlines()
+        anc = set(
+            subprocess.check_output(
+                ["git", "-C", str(repo), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
+                text=True,
+            ).splitlines()
+        )
+        on_spine = [h for h in fp if h in anc]
+        if not on_spine:
+            raise RuntimeError(f"merge_commit_not_found:{commit_sha}")
+        earliest = on_spine[-1]
+        p1 = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{earliest}^1"],
+            text=True,
+        ).strip()
+        introducing_sha = commit_sha if p1 == commit_sha else earliest
+    merged_at = subprocess.check_output(
+        ["git", "-C", str(repo), "show", "-s", "--format=%cI", introducing_sha],
+        text=True,
+    ).strip()
+    gate._tz_datetime(merged_at, "merged_at")
+    return merged_at
 
 
 def _day_minus(day: str, days: int) -> str:
@@ -109,10 +169,12 @@ class Collector:
         now: datetime,
         signal: Mapping[str, Any] | None = None,
         read_manifest: ReadManifest | None = None,
+        read_merged_at: ReadMergedAt | None = None,
     ) -> None:
         self.policy, self.manual, self.signal = policy, manual, signal
         self._query, self._kv, self.now = query, kv_get, now
         self._read_manifest: ReadManifest = read_manifest if read_manifest is not None else _default_read_manifest
+        self._read_merged_at: ReadMergedAt = read_merged_at if read_merged_at is not None else _default_read_merged_at
         self.gaps: list[str] = []
         self._timeline_checked = False
         self._verified_timeline: list[dict[str, Any]] | None = None
@@ -186,12 +248,14 @@ class Collector:
             eff = row["effective_from"]
             commit = row.get("manifest_commit")
             auth = row.get("authorization")
-            if not gate._is_git_sha(commit) or not _non_empty_str(auth):
+            if "merged_at" in row or not gate._is_git_sha(commit) or not _non_empty_str(auth):
                 self.gaps.append(f"release_timeline_unverified:{eff}")
                 unverified_any = True
                 continue
             try:
                 manifest = self._read_manifest(commit)
+                merged_at = self._read_merged_at(commit)
+                gate._tz_datetime(merged_at, "merged_at")
             except Exception:  # noqa: BLE001
                 self.gaps.append(f"release_timeline_unverified:{eff}")
                 unverified_any = True
@@ -205,7 +269,9 @@ class Collector:
                 self.gaps.append(f"release_timeline_unverified:{eff}")
                 unverified_any = True
                 continue
-            verified.append(dict(row))
+            verified_row = dict(row)
+            verified_row["merged_at"] = merged_at
+            verified.append(verified_row)
         if unverified_any:
             self._timeline_error = "release_timeline_malformed"
             return None, self._timeline_error

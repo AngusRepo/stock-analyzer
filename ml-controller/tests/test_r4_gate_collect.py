@@ -6,7 +6,9 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -75,6 +77,11 @@ DEFAULT_MANIFESTS = {
         "execution_owner_version": "native-v8",
         "authorization": "Wei 2026-11-23 AQ: go on v8",
     },
+}
+
+DEFAULT_MERGED_AT = {
+    COMMIT_1: "2026-10-31T18:00:00+08:00",
+    COMMIT_2: "2026-11-22T18:00:00+08:00",
 }
 
 DDL = {
@@ -194,7 +201,19 @@ def _fake_read_manifest(manifests=None):
     return _read
 
 
-def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=None, calendar_start="default"):
+def _fake_read_merged_at(merged_times=None):
+    store = DEFAULT_MERGED_AT if merged_times is None else merged_times
+
+    def _read(commit: str) -> str:
+        if commit not in store:
+            raise RuntimeError(f"commit not merged into main: {commit}")
+        return store[commit]
+
+    return _read
+
+
+def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=None, read_merged_at=None,
+             calendar_start="default"):
     world = world or World()
     collector = collect.Collector(
         policy=POLICY,
@@ -204,6 +223,7 @@ def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=N
         kv_get=world.kv_get,
         now=now,
         read_manifest=read_manifest if read_manifest is not None else _fake_read_manifest(),
+        read_merged_at=read_merged_at if read_merged_at is not None else _fake_read_merged_at(),
     )
     start_arg = START if calendar_start == "default" else calendar_start
     return collector.collect(start_arg), collector, world
@@ -224,7 +244,7 @@ def test_a_full_collection_meets_every_gate_except_the_undefined_t3_counter():
     assert evidence["as_of"] == WINDOW[-1] and len(evidence["paper_days"]) == 20
     assert evidence["ad_hoc_closures"] == [{"date": TYPHOON, "wei_confirmed": True, "reason": "typhoon closure"}]
     assert evidence["paper_days"][0]["identity"] == SLICE_A_ID
-    assert evidence["release_timeline"] == [RELEASE]
+    assert evidence["release_timeline"] == [{**RELEASE, "merged_at": DEFAULT_MERGED_AT[COMMIT_1]}]
     assert "release_timeline (grant/owner/authorization, verified against manifest_commit)" in evidence["collector"]["manual_fields"]
     assert all(set(d["health"].values()) == {0} for d in evidence["paper_days"])
     receipt = _gate(evidence)
@@ -477,6 +497,7 @@ def test_main_writes_the_bundle(tmp_path, monkeypatch):
     world = World()
     monkeypatch.setattr(collect, "_live_sources", lambda: (world.query, world.kv_get))
     monkeypatch.setattr(collect, "_default_read_manifest", _fake_read_manifest())
+    monkeypatch.setattr(collect, "_default_read_merged_at", _fake_read_merged_at())
 
     class Clock(datetime):
         @classmethod
@@ -639,6 +660,7 @@ def test_main_refuses_a_non_finite_value(tmp_path, monkeypatch):
     world.kv["trading:live_config"] = '{"mode": "paper", "x": NaN}'
     monkeypatch.setattr(collect, "_live_sources", lambda: (world.query, world.kv_get))
     monkeypatch.setattr(collect, "_default_read_manifest", _fake_read_manifest())
+    monkeypatch.setattr(collect, "_default_read_merged_at", _fake_read_merged_at())
     manual, out, policy = tmp_path / "m.json", tmp_path / "e.json", tmp_path / "p.json"
     manual.write_text(json.dumps(_manual()))
     policy.write_text(json.dumps(POLICY))
@@ -673,3 +695,167 @@ def test_release_timeline_owner_or_grant_mismatch_voids_entire_timeline(mismatch
     assert evidence["release_timeline"] == []
     assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
     assert any("release_timeline_malformed" in g for g in collector.gaps)
+
+
+# ---- Card #901: release_timeline[].merged_at from git, never hand-filled -----
+
+
+@pytest.mark.parametrize("manual_merged_at", ["2026-10-31T18:00:00+08:00", "2099-01-01T00:00:00+08:00", None, ""])
+def test_card_901_manual_merged_at_is_rejected_and_voids_timeline(manual_merged_at):
+    hand_filled = {**RELEASE, "merged_at": manual_merged_at}
+    evidence, collector, _ = _collect(manual=_manual(release_timeline=[hand_filled]))
+    assert evidence["release_timeline"] == []
+    assert evidence["paper_days"] == []
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+
+
+def test_card_901_unmerged_or_naive_merged_at_fails_closed():
+    # Commit missing from merged_at lookup (not merged into main).
+    evidence, collector, _ = _collect(read_merged_at=_fake_read_merged_at({}))
+    assert evidence["release_timeline"] == []
+    assert evidence["paper_days"] == []
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+
+    # Naive timestamp without timezone offset must also fail closed.
+    evidence2, collector2, _ = _collect(read_merged_at=_fake_read_merged_at({COMMIT_1: "2026-10-31T18:00:00"}))
+    assert evidence2["release_timeline"] == []
+    assert evidence2["paper_days"] == []
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector2.gaps
+
+
+def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args: str, date_iso: str | None = None) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        if date_iso is not None:
+            env["GIT_AUTHOR_DATE"] = date_iso
+            env["GIT_COMMITTER_DATE"] = date_iso
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env).strip()
+
+    _git("init", "-b", "main")
+    (repo / "f.txt").write_text("v0\n")
+    _git("add", "f.txt")
+    _git("commit", "-m", "initial on main", date_iso="2026-12-01T10:00:00+08:00")
+    c0 = _git("rev-parse", "HEAD")
+
+    # Side branch commit C1 committed at 14:00, merged into main via merge commit M1 at 19:30.
+    _git("checkout", "-b", "release/train-1")
+    (repo / "f.txt").write_text("v1\n")
+    _git("add", "f.txt")
+    _git("commit", "-m", "manifest repin", date_iso="2026-12-10T14:00:00+08:00")
+    c1 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/train-1", "-m", "Merge PR #101", date_iso="2026-12-10T19:30:00+08:00")
+    m1 = _git("rev-parse", "HEAD")
+
+    # Nested merge: pr-branch -> train-2 (15:00) -> main (20:15).
+    _git("checkout", "-b", "pr/nested")
+    (repo / "g.txt").write_text("nested\n")
+    _git("add", "g.txt")
+    _git("commit", "-m", "nested pr", date_iso="2026-12-11T12:00:00+08:00")
+    c_nested = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "release/train-2", "main")
+    _git("merge", "--no-ff", "pr/nested", "-m", "merge pr into train", date_iso="2026-12-11T15:00:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/train-2", "-m", "Merge PR #102", date_iso="2026-12-11T20:15:00+08:00")
+
+    # Subsequent direct commit on main (C2 at 2026-12-12T09:00:00+08:00).
+    (repo / "h.txt").write_text("v2\n")
+    _git("add", "h.txt")
+    _git("commit", "-m", "direct commit on main", date_iso="2026-12-12T09:00:00+08:00")
+    c2 = _git("rev-parse", "HEAD")
+
+    # Unmerged side branch commit (never merged into main).
+    _git("checkout", "-b", "unmerged")
+    (repo / "u.txt").write_text("unmerged\n")
+    _git("add", "u.txt")
+    _git("commit", "-m", "unmerged work", date_iso="2026-12-12T10:00:00+08:00")
+    c_unmerged = _git("rev-parse", "HEAD")
+
+    assert collect._default_read_merged_at(c0, repo=repo) == "2026-12-01T10:00:00+08:00"
+    assert collect._default_read_merged_at(c1, repo=repo) == "2026-12-10T19:30:00+08:00"
+    assert collect._default_read_merged_at(m1, repo=repo) == "2026-12-10T19:30:00+08:00"
+    assert collect._default_read_merged_at(c_nested, repo=repo) == "2026-12-11T20:15:00+08:00"
+    assert collect._default_read_merged_at(c2, repo=repo) == "2026-12-12T09:00:00+08:00"
+    with pytest.raises(RuntimeError, match="commit_not_merged_into_main"):
+        collect._default_read_merged_at(c_unmerged, repo=repo)
+
+
+def test_card_901_collector_merged_at_enforces_pre_merge_in_gate_check():
+    # End-to-end: collector populates release_timeline[].merged_at from git lookup,
+    # and r4_gate_check enforces answered_at < merged_at on the bridged execution_owner_version change.
+    change_day = "2026-11-23"
+    later = {
+        **RELEASE,
+        "effective_from": change_day,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": COMMIT_2,
+        "authorization": "Wei 2026-11-23 AQ: go on v8",
+    }
+    from_dec = {k: SLICE_A_ID[k] for k in POLICY["paper"]["decision_identity_fields"]}
+    to_dec = {**from_dec, "execution_owner_version": "native-v8"}
+    suites = {
+        "worker": {"sha": COMMIT_2, "tests": 100, "pass": 100, "fail": 0, "skipped": 0,
+                   "base_sha": COMMIT_1, "new_failures": []},
+        "controller": {"sha": COMMIT_2, "passed": 100, "failed": 0, "errors": 0, "skipped": 0,
+                       "base_sha": COMMIT_1, "new_failures": []},
+    }
+    body = {
+        "schema_version": "d12-replay-receipt-v1",
+        "generated_at": "2026-11-22T16:00:00+08:00",
+        "effective_paper_day": change_day,
+        "approval_option": "核准上車 (Recommended)",
+        "release": {"grant_key": later["grant_key"], "main_sha": COMMIT_2},
+        "from_identity": from_dec,
+        "to_identity": to_dec,
+        "from_identity_sha256": gate.sha256_of(from_dec),
+        "to_identity_sha256": gate.sha256_of(to_dec),
+        "changed_fields": ["execution_owner_version"],
+        "replays": [{
+            "kind": "native_execution_attest",
+            "from_release_sha": COMMIT_1,
+            "to_release_sha": COMMIT_2,
+            "native_identity_changes": ["worker/src/lib/riskChecks/p7Streak.ts"],
+            "suites": suites,
+            "metrics": gate.attest_metrics(suites),
+        }],
+    }
+    sha = gate.sha256_of(body)
+
+    def _entry(answered_at: str) -> dict:
+        return {
+            "receipt": body,
+            "receipt_sha256": sha,
+            "wei_confirmation": {
+                "aq_question": f"Approve v8? receipt_sha256={sha}",
+                "aq_options": ["核准上車 (Recommended)", "暫緩"],
+                "aq_answer": "核准上車 (Recommended)",
+                "answered_at": answered_at,
+                "aq_ref": "output/aq-v8.md",
+            },
+        }
+
+    # Answered at 17:30 < merged_at 18:00 -> G1 PASS.
+    ev_ok, _, _ = _collect(
+        manual=_manual(release_timeline=[RELEASE, later], d12_replay_receipts=[_entry("2026-11-22T17:30:00+08:00")]),
+    )
+    assert ev_ok["release_timeline"][1]["merged_at"] == DEFAULT_MERGED_AT[COMMIT_2]
+    assert _gate(ev_ok)["gates"]["G1_identity"]["status"] == "PASS"
+
+    # Answered at 18:05 > merged_at 18:00 -> G1 FAIL with not_before_merge.
+    ev_late, _, _ = _collect(
+        manual=_manual(release_timeline=[RELEASE, later], d12_replay_receipts=[_entry("2026-11-22T18:05:00+08:00")]),
+    )
+    g1_late = _gate(ev_late)["gates"]["G1_identity"]
+    assert g1_late["status"] == "FAIL"
+    assert g1_late["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"

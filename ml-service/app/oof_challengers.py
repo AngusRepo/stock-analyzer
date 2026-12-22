@@ -29,4 +29,6 @@ def challenger_metric(partial) -> dict:
     return {"status": "ready", "oos_ic": partial.get("oos_ic"),
             "oof_artifact": artifact.get("path"), "artifact_checksum": artifact.get("payload_checksum"),
             # A lifecycle slot resolves its model per fold; E2 accumulates OOF by this name.
-            **({"model": partial["model"]} if partial.get("model") else {})}
+            **({"model": partial["model"]} if partial.get("model") else {}),
+            **({"metadata_path": str(partial["metadata_path"])}
+               if str(partial.get("metadata_path") or "").strip() else {})}

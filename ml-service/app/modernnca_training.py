@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
@@ -212,6 +213,13 @@ def train_modernnca_universal(
 
     deployment_fit = None
     if full_fit:
+        is_release = (
+            payload.get("release_training_contract") is not None
+            or str(payload.get("candidate_type") or "").strip() == "oof_full_fit_release"
+            or payload.get("fold_early_stop_epochs") is not None
+        )
+        if is_release and "full_fit_epochs" in payload:
+            raise ValueError("modernnca_release_full_fit_epochs_forbidden")
         scope = row_mask(payload, dates, label_known_dates)
         fit_rows = np.flatnonzero(usable & scope)
         deployment_fit = validate_full_history(
@@ -316,11 +324,16 @@ def train_modernnca_universal(
         if bucket is not None
         else {"gcs_prefix": gcs_prefix, "local": True}
     )
+    source_sha = str(os.environ.get("STOCKVISION_SOURCE_SHA") or "").strip().lower()
+    valid_source_sha = len(source_sha) == 40 and all(c in "0123456789abcdef" for c in source_sha)
+    if save and not valid_source_sha:
+        raise RuntimeError("stockvision_source_sha_missing_or_invalid")
     metadata = attach_prep_lineage_aliases({
         "schema_version": "modernnca_formal_artifact_v1",
         "artifact_schema": fam.ARTIFACT_SCHEMA,
         "version": version,
         "model_name": MODEL_NAME,
+        **({"producer_source_sha": source_sha} if valid_source_sha else {}),
         "model_type": "learned_tabular_modernnca",
         "family": "tabular_neural",
         "input_contract_version": fam.INPUT_CONTRACT_VERSION,

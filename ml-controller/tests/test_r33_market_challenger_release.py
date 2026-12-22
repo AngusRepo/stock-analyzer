@@ -23,10 +23,24 @@ CANDIDATES = roster.model_order(model_profiles(schema_version=R33_PROFILE), comp
 
 
 def _contract(models=None):
+    from services.r33_full_fit_epochs import applicable_aliases, median_full_fit_epochs
+    effective = list(CANDIDATES) if models is None else list(models)
+    aliases = applicable_aliases(effective)
+    vals = [3, 4, 4, 5, 6, 7, 9]
+    dep = ({
+        a: {
+            "fold_values": list(vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": median_full_fit_epochs(vals),
+        }
+        for a in aliases
+    } if aliases else None)
     return build_release_training_contract(
         run_date="2026-12-06", dataset_snapshot={"business_date": "2026-12-06", "snapshot_id": "s:2026-12-06"},
         producer_source_sha="0123456789abcdef0123456789abcdef01234567", model_profile_schema_version=R33_PROFILE,
-        **({} if models is None else {"models": models}))
+        **({} if models is None else {"models": models}),
+        **({} if dep is None else {"deployment_epochs": dep}))
 
 
 def _s(*names):

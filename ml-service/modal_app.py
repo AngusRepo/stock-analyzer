@@ -932,9 +932,9 @@ def retrain_orchestrator(payload: dict) -> dict:
         from services.active8_release_training_contract import (
             RELEASE_ARTIFACT_LIFECYCLE_TARGETS,
             RELEASE_TRAIN_GROUPS,
+            release_model_payload_from_contract,
             validate_release_training_contract,
         )
-        from services.active8_release_model_profiles import release_model_payload
 
         verified_release_contract = validate_release_training_contract(release_training_contract)
         if str(verified_release_contract.get("run_date") or "") != str(run_date or ""):
@@ -949,10 +949,11 @@ def retrain_orchestrator(payload: dict) -> dict:
             "models": verified_release_contract["models"],
             "configuration_selection": verified_release_contract["configuration_selection"],
             "validation": verified_release_contract["validation"],
+            **({"deployment_epochs": verified_release_contract["deployment_epochs"]}
+               if "deployment_epochs" in verified_release_contract else {}),
         }
     def _release_model_payload(model_name):
-        return release_model_payload(model_name,
-            schema_version=verified_release_contract["model_profile_schema_version"])
+        return release_model_payload_from_contract(verified_release_contract, model_name)
 
     artifact_lifecycle_contracts = payload.get("artifact_lifecycle_contracts") or {}
     if artifact_lifecycle_targets:
@@ -4516,6 +4517,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "test_samples": tracking.get("oos_samples"),
                 "oof_artifact": oof_artifact.get("path"),
                 "artifact_checksum": oof_artifact.get("payload_checksum"),
+                **({"metadata_path": str(partial["metadata_path"])}
+                   if str(partial.get("metadata_path") or "").strip() else {}),
                 **coverage,
             }
         from app.oof_forward_source_contract import assess_fold_forward_sources

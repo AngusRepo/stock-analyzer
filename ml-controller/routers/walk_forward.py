@@ -1359,6 +1359,7 @@ async def dispatch_oof_full_fit_training(
     release_models=None,
     selection_stamp: dict[str, Any] | None = None,
     full_fit_producer: Literal["modal", "colab"] | None = None,
+    deployment_epochs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from services.external_producer import (
         full_fit_terminal_path,
@@ -1397,6 +1398,26 @@ async def dispatch_oof_full_fit_training(
     if plan["status"] != "ready":
         return plan
 
+    from services import r33_full_fit_epochs
+    resolved_deployment_epochs: dict[str, dict[str, Any]] | None = None
+    if r33_full_fit_epochs.applicable_aliases(plan["release_models"]):
+        epoch_min_folds = max(
+            int(OOF_PROMOTION_MIN_FOLDS),
+            int(_oof_training_min_folds(str(plan.get("model_profile_schema_version") or manifest.get("model_profile_schema_version") or R33_PROFILE))),
+        )
+        recomputed = await asyncio.to_thread(
+            r33_full_fit_epochs.resolve_fold_early_stop_epochs,
+            manifest,
+            plan["release_models"],
+            r33_full_fit_epochs.bucket_json_reader(bucket),
+            min_folds=epoch_min_folds,
+        )
+        if deployment_epochs is not None and deployment_epochs != recomputed:
+            raise ValueError("r33_full_fit_epochs_dispatch_mismatch")
+        resolved_deployment_epochs = recomputed
+    elif deployment_epochs:
+        raise ValueError("r33_full_fit_epochs_unexpected")
+
     def _registry_complete(registry: dict[str, Any] | None) -> bool:
         if candidate_only:
             from services.r33_monthly_lifecycle import candidate_registry_complete
@@ -1408,7 +1429,9 @@ async def dispatch_oof_full_fit_training(
             # Seven independent candidates for Wei; no learned ensemble or alias rows.
             from services.r33_monthly_lifecycle import register_candidates
             return register_candidates(rows, release_models=plan["release_models"], expected_run_id=run_id,
-                                       selection_stamp=selection_stamp)
+                                       selection_stamp=selection_stamp,
+                                       deployment_epochs=resolved_deployment_epochs,
+                                       bucket=bucket)
         return _materialize_completed_oof_release_aliases(
             manifest=manifest,
             registry_rows=rows,
@@ -2193,6 +2216,7 @@ async def dispatch_oof_full_fit_training(
         promotion_eligible_models=plan["promotion_eligible_models"],
         oof_promotion_evidence=plan["promotion_evidence"],
         full_fit_producer=effective_producer,
+        **({"deployment_epochs": resolved_deployment_epochs} if resolved_deployment_epochs else {}),
     )
     result = await trigger_universal_retrain(request, request=None)
     if not isinstance(result, dict):

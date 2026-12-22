@@ -497,7 +497,26 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  let holdingPoll = await pollIntradayStopLoss(env, baseCb)
+  // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
+  // for this minute (never swallow global lease_lost or paper_execution_scope errors).
+  let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
+  try {
+    holdingPoll = await pollIntradayStopLoss(env, baseCb)
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+    console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
+    await recordPaperExecutionEvent(env, {
+      tradeDate: today,
+      side: 'sell',
+      eventType: 'paper_order',
+      status: 'error',
+      reason: 'poll_intraday_stop_loss_failed',
+      detail: { stage: 'poll_intraday_stop_loss', error: msg },
+      source: 'run_intraday_check',
+    }).catch(() => {})
+    holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
+  }
   // After the buy window, cancelled pending rows no longer carry a plan reference.
   // Holding exits have already checked their own L4 target; do not revalidate a buy batch.
   if (cfg.l4Distribution && minutesSinceOpen < (paperSwingOwner ? SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1 : 265)) {

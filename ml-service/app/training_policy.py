@@ -430,24 +430,35 @@ def active8_family_feature_contract(
             "atomic_cohort_required": False,
             "timesfm_l175_sidecar_required": False,
         }
-    if model == "ModernNCA":
+    if model in ("ModernNCA", "ModernNCA_MKT16O"):
+        is_o = model == "ModernNCA_MKT16O"
         return {
             "schema_version": ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION,
             "model": model,
-            "family_schema": "modernnca_pool_rg_bank_v1",
-            "input_semantics": "family_feature_pool_mkt16_daily_rank_gauss_bank",
-            "release_id": "modernnca_chipfund21_mkt16_rg_v1",
+            "family_schema": "modernnca_pool_rg_bank_mkt16o_v1" if is_o else "modernnca_pool_rg_bank_v1",
+            "input_semantics": (
+                "family_feature_pool_mkt16o_daily_rank_gauss_bank"
+                if is_o
+                else "family_feature_pool_mkt16_daily_rank_gauss_bank"
+            ),
+            "release_id": "modernnca_chipfund21_mkt16o_rg_v1" if is_o else "modernnca_chipfund21_mkt16_rg_v1",
             "release_cohort": [model],
             "atomic_cohort_required": False,
             "timesfm_l175_sidecar_required": False,
         }
-    if model in ("MASTER", "MASTER_RESID3"):
+    if model in ("MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"):
+        is_o = model.endswith("_MKT16O")
+        schema_id = "master_28ch_t20_mkt16o_v1" if is_o else "master_28ch_t20_mkt16_v1"
         return {
             "schema_version": ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION,
             "model": model,
-            "family_schema": "master_28ch_t20_mkt16_v1",
-            "input_semantics": "cross_stock_temporal_28ch_t20_mkt16_gate",
-            "release_id": "master_28ch_t20_mkt16_v1",
+            "family_schema": schema_id,
+            "input_semantics": (
+                "cross_stock_temporal_28ch_t20_mkt16o_gate"
+                if is_o
+                else "cross_stock_temporal_28ch_t20_mkt16_gate"
+            ),
+            "release_id": schema_id,
             "release_cohort": [model],
             "atomic_cohort_required": False,
             "timesfm_l175_sidecar_required": False,
@@ -832,6 +843,13 @@ def build_model_feature_policy_metadata(
         if list(feature_names) != expected:
             raise ValueError("approved_full131_feature_inventory_mismatch")
         metadata.update(feature_policy_type="formal131_full_tabular", feature_source="prep.full_formal131", selection_required=False, note="Explicit 131-column version; legacy 137 artifacts remain separate.")
+    elif variant_alias and model_name == "ModernNCA":
+        from .variant_challengers import expected_feature_names, variant_base
+        base_family, _variant, _transform = variant_base(variant_alias)
+        if base_family != model_name:
+            raise ValueError(f"variant_challenger_base_model_mismatch:{variant_alias}:{model_name}")
+        if list(feature_names) != expected_feature_names(variant_alias):
+            raise ValueError("approved_full131_feature_inventory_mismatch")
     if feature_release_mode == MARKET_CONDITIONER_RELEASE_MODE:
         from .market_conditioner import LIFECYCLE_SLOTS, arm_feature_names
         arms = {slot["payload_config"]["market_conditioner_arm"] for slot in LIFECYCLE_SLOTS.values()}

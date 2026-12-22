@@ -62,6 +62,8 @@ def test_the_market_aliases_are_the_fold_slots_and_their_base_families():
     # Data variants are servable challengers but have no market_conditioner arm slot.
     assert set(R33_CHALLENGER_MODELS) - set(R33_MARKET_CHALLENGER_MODELS) == {
         "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
+        "LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O",
+        "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O",
     }
     for name in ("LightGBM", "TabM", "GNN", "LightGBM_MKT1", "lightgbm_mkt0", "LightGBM_MKT18", "TabM_MKT18",
                  "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "LightGBM_NOETF"):
@@ -377,10 +379,13 @@ def test_master_and_master_resid3_precheck_uses_full_prep_to_signal_date_max_and
     a pre-trigger mkt16 coverage early report."""
     import copy
     from tests.test_market_conditioner_extra import sessions
+    from tests.test_market_conditioner_official_flow import _official_fixture
 
     monkeypatch.setattr(mc, "BULL_MIN_ELIGIBLE", 20)
     all_sessions = sessions(150)
     blocks, cut = _blocks(all_sessions)
+    off_bucket, off_prep, _am_sha, _net_sha = _official_fixture(list(cut))
+    blocks = {**blocks, "official_flow": mc.build_official_flow_block(off_bucket, off_prep)}
     prep_days = list(cut[-60:])
     through = prep_days[-6]  # 5 sessions before signal_date_max (mirrors full-fit maturity tail)
     prep = {
@@ -435,6 +440,7 @@ def test_r33_master_mkt16_report_cli_warns_and_exits_2_on_tail_gap_without_gcs_w
     import json
     from pathlib import Path
     from tests.test_market_conditioner_extra import sessions
+    from tests.test_market_conditioner_official_flow import _official_fixture
 
     cli_path = Path(__file__).resolve().parents[2] / "tools" / "r33_master_mkt16_report.py"
     spec = importlib.util.spec_from_file_location("r33_master_mkt16_report", cli_path)
@@ -445,6 +451,8 @@ def test_r33_master_mkt16_report_cli_warns_and_exits_2_on_tail_gap_without_gcs_w
     monkeypatch.setattr(mc, "BULL_MIN_ELIGIBLE", 20)
     all_sessions = sessions(150)
     blocks, cut = _blocks(all_sessions)
+    off_bucket, off_prep, _am_sha, _net_sha = _official_fixture(list(cut))
+    blocks = {**blocks, "official_flow": mc.build_official_flow_block(off_bucket, off_prep)}
     prep_days = list(cut[-60:])
     through = prep_days[-6]
 

@@ -245,6 +245,9 @@ def test_controller_variant_feature_counts_match_ml_service_and_release_attestat
         "notech": 54,
         "chipfund": 37,
         "h20": 145,
+        "notech_mkt16o": 54,
+        "chipfund_mkt16o": 37,
+        "h20_mkt16o": 145,
     }
 
     profiles = challenger_profiles(schema_version=R33_PROFILE)

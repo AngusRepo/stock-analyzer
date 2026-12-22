@@ -86,6 +86,10 @@ def _model_spec(name: str, schema: str) -> dict[str, str]:
         family, arm = R33_CHALLENGER_BASE[name]
         spec = _model_spec(family, schema)
         if name in R33_VARIANT_CHALLENGER_BASE:  # a data variant: the base family's columns, fewer rows
+            if family == "MASTER" and arm in ("mkt16o", "resid3_mkt16o"):
+                base_schema = "master_28ch_t20_mkt16o_v1"
+                return {**spec, "feature_schema": f"variant_{arm}_over_{base_schema}",
+                        "challenger_base": family, "data_variant": arm}
             return {**spec, "feature_schema": f"variant_{arm}_over_{spec['feature_schema']}",
                     "challenger_base": family, "data_variant": arm}
         return {**spec, "feature_schema": f"market_conditioner_{arm}_over_{spec['feature_schema']}",

@@ -1303,7 +1303,7 @@ def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sea
     assert tuple(R33_CHALLENGER_MODELS) == ALIASES
     assert seen["precheck_payloads"] == [{
         "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
-        "through": "2026-10-23", "aliases": [*ALIASES, "MASTER", "MASTER_RESID3"]}]
+        "through": "2026-10-23", "aliases": [*ALIASES, "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]}]
     # Base family MASTER is NEVER refused by precheck (Wei 11/29); MASTER_RESID3 uses its own full-prep result.
     assert "MASTER" not in seen["selection_kwargs"]["block_precheck"]
     assert seen["selection_kwargs"]["block_precheck"] == {

@@ -309,15 +309,20 @@ def test_r33_monthly_lifecycle_mkt16_precheck_propagation_and_c6_guard(monkeypat
     })
     assert tail_refusals == {"MASTER_RESID3": tail_reason}
 
-    # 2c. Pre-trigger master_mkt16_coverage_early_report surfaces MASTER full-prep tail gap upfront
+    # 2c. Pre-trigger master_mkt16_coverage_early_report surfaces MASTER full-prep tail gap upfront (P + O)
     async def _fake_precheck(payload):
-        assert payload["aliases"] == ["MASTER", "MASTER_RESID3"]
+        assert payload["aliases"] == ["MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]
         return {
             "schema_version": life.BLOCK_PRECHECK_SCHEMA,
             "through": payload["through"],
             "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"],
             "gcs_bucket": "b",
-            "results": {"MASTER": tail_reason, "MASTER_RESID3": tail_reason},
+            "results": {
+                "MASTER": tail_reason,
+                "MASTER_RESID3": tail_reason,
+                "MASTER_MKT16O": None,
+                "MASTER_RESID3_MKT16O": None,
+            },
         }
 
     monkeypatch.setattr(life, "BLOCK_PRECHECK_CALL", _fake_precheck)
@@ -404,11 +409,14 @@ def test_wei_1220_aq1_master_disable_only_disables_base_family_and_challenger_en
     assert "MASTER_RESID3" in plan_a["challenger_models"]
     assert "MASTER_RESID3" in plan_a["release_models"]
 
-    # (b) R33_FAMILY_DISABLED=MASTER + R33_OOF_CHALLENGER_MODELS excluding master_resid3 -> absent from all 3
+    # (b) R33_FAMILY_DISABLED=MASTER + R33_OOF_CHALLENGER_MODELS excluding MASTER variants -> absent from all 3
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
     active_slots = [slot for slot in R33_CHALLENGER_SLOTS if slot not in R33_RETIRED_CHALLENGER_SLOTS]
-    non_master_slots = [slot for slot in active_slots if slot != "master_resid3"]
-    assert len(non_master_slots) == len(active_slots) - 1 and "master_resid3" not in non_master_slots
-    assert {"et_mkt16o", "et_mkt18o"} <= set(non_master_slots)
+    master_variant_slots = [slot for slot in active_slots if R33_CHALLENGER_BASE[R33_CHALLENGER_SLOTS[slot]][0] == "MASTER"]
+    non_master_slots = [slot for slot in active_slots if slot not in master_variant_slots]
+    assert len(non_master_slots) == len(active_slots) - len(master_variant_slots)
+    assert set(master_variant_slots) == {"master_resid3", "master_mkt16o", "master_resid3_mkt16o"}
+    assert {"et_mkt16o", "et_mkt18o", "lgbm_notech_mkt16o", "lgbm_chipfund_mkt16o", "lgbm_h20_mkt16o", "modernnca_mkt16o"} <= set(non_master_slots)
     # Fail-closed runbook drift guard (PR #755 r2 F2): docs/R33_MONTHLY_LIFECYCLE.md explicit list must match roster.
     import re
     from pathlib import Path

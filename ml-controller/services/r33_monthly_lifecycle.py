@@ -245,8 +245,18 @@ def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, b
     return None
 
 
-MASTER_PRECHECK_ALIASES: tuple[str, ...] = ("MASTER", "MASTER_RESID3")
+MASTER_PRECHECK_ALIASES: tuple[str, ...] = (
+    "MASTER",
+    "MASTER_RESID3",
+    "MASTER_MKT16O",
+    "MASTER_RESID3_MKT16O",
+)
 MKT16_COVERAGE_EARLY_REPORT_SCHEMA = "r33-mkt16-coverage-early-report-v1"
+
+
+def _transform_step_set(transform: str) -> frozenset[str]:
+    """Split a '+'-joined variant transform spec into exact step tokens (never substring match)."""
+    return frozenset(step.strip() for step in str(transform or "").split("+") if step.strip())
 
 
 def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[str, str]:
@@ -254,10 +264,11 @@ def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[s
 
     - Wei 2026-11-29 rule: base families (including MASTER) are NEVER refused by block precheck
       (a missing mkt16 block fails closed at release full-fit rather than silently dropping MASTER).
-    - Wei 2026-12-20 AQ2: MASTER_RESID3 is checked directly by N13 over the full prep range
-      [signal_date_min, signal_date_max], NOT proxied by ExtraTrees_MKT16's shorter [start, through] range.
-    - Tree mkt16 data variants (LightGBM_NOTECH/CHIPFUND/H20, whose transforms declare `market_block:mkt16`)
-      inherit ExtraTrees_MKT16's [start, through] refusal; LightGBM_NOETF has no market block.
+    - Wei 2026-12-20 AQ2 & #747 PR-2b: MASTER_RESID3, MASTER_MKT16O, and MASTER_RESID3_MKT16O are
+      checked directly by N13 over the full prep range [signal_date_min, signal_date_max].
+    - Data variants whose transform declares exact step `market_block:mkt16` inherit
+      `ExtraTrees_MKT16`'s refusal; variants declaring exact step `market_block:mkt16o` inherit
+      `ExtraTrees_MKT16O`'s refusal (exact token match: `mkt16o` NEVER matches `mkt16`).
     """
     from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
     from services.alpha_model_roster import R33_MODELS, R33_VARIANT_CHALLENGER_BASE
@@ -268,21 +279,27 @@ def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[s
         for alias, reason in (results or {}).items()
         if reason is not None and alias not in base_families
     }
-    mkt16_tree_failure = refusals.get("ExtraTrees_MKT16")
-    if mkt16_tree_failure is not None:
-        for alias, (_family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
-            transform = VARIANT_DATA_TRANSFORMS.get(variant, "")
-            if "market_block:mkt16" in transform:
-                refusals.setdefault(alias, mkt16_tree_failure)
+    for proxy_alias, required_step in (
+        ("ExtraTrees_MKT16", "market_block:mkt16"),
+        ("ExtraTrees_MKT16O", "market_block:mkt16o"),
+    ):
+        arm_failure = refusals.get(proxy_alias)
+        if arm_failure is not None:
+            for alias, (_family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
+                steps = _transform_step_set(VARIANT_DATA_TRANSFORMS.get(variant, ""))
+                if required_step in steps:
+                    refusals.setdefault(alias, arm_failure)
     return refusals
 
 
 def _build_master_mkt16_early_report(manifest: dict, *, through: str, results: dict[str, str | None]) -> dict:
-    """Summarize MASTER / MASTER_RESID3 full-prep mkt16 coverage status from an N13 precheck receipt."""
+    """Summarize MASTER / MASTER_RESID3 (P & O) full-prep coverage status from an N13 precheck receipt."""
     prep = manifest.get("prep_manifest") if isinstance(manifest.get("prep_manifest"), dict) else {}
     snapshot = release_prep_snapshot(manifest)
     master_reason = results.get("MASTER")
     master_resid3_reason = results.get("MASTER_RESID3")
+    master_mkt16o_reason = results.get("MASTER_MKT16O")
+    master_resid3_mkt16o_reason = results.get("MASTER_RESID3_MKT16O")
     return {
         "schema_version": MKT16_COVERAGE_EARLY_REPORT_SCHEMA,
         "prep_manifest_checksum": snapshot["manifest_checksum"] or None,
@@ -292,6 +309,9 @@ def _build_master_mkt16_early_report(manifest: dict, *, through: str, results: d
         "master_would_fail_closed": master_reason is not None,
         "master_reason": master_reason,
         "master_resid3_reason": master_resid3_reason,
+        "master_o_would_fail_closed": master_mkt16o_reason is not None,
+        "master_mkt16o_reason": master_mkt16o_reason,
+        "master_resid3_mkt16o_reason": master_resid3_mkt16o_reason,
     }
 
 

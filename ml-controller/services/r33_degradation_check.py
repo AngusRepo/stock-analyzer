@@ -22,6 +22,7 @@ import io
 import json
 import math
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ from services.r33_calibration_job import crossfit_expected_excess, measured_hori
 from services.r33_isotonic_calibration import checksum as canonical_checksum
 from services.r33_monthly_lifecycle import validated_round_trip_cost
 from services.r33_oof_checks import _hac_bounds
+from services.r33_paired_stats import benjamini_hochberg, hac_mean_se, hac_t_one_sided_p
 
 SCHEMA = "r33-l3-nonregression-series-v1"
 DIAGNOSTICS_SCHEMA = "r33-l3-nonregression-diagnostics-v1"
@@ -40,7 +42,13 @@ PROVENANCE_SCHEMA = "r33-l3-nonregression-provenance-v1"
 KIND = "l3_monthly_nonregression"
 AUTO_PROMOTION_PREFIX = "r33/auto_promotion"
 DEFAULT_AUTO_PROMOTION_POLICY_PATH = Path(__file__).resolve().parent / "r33_auto_promotion_policy.json"
-NEUTRALIZER_COLUMNS: tuple[str, ...] = ("return_5d", "l1_return20d", "BETA_60")
+PREP_NEUTRALIZER_COLUMNS: tuple[str, ...] = ("return_5d", "l1_return20d")
+MARKET_BETA_COLUMN = "beta_mkt_60d"
+MARKET_BETA_WINDOW = 60
+MARKET_BETA_MIN_OBS = 40
+NEUTRALIZER_COLUMNS: tuple[str, ...] = (*PREP_NEUTRALIZER_COLUMNS, MARKET_BETA_COLUMN)
+VALID_RECIPE_NET_EXCESS_INSUFFICIENT: tuple[str, ...] = ("undetermined",)
+HAC_PARITY_TOLERANCE = 1e-12
 MIN_RESIDUAL_IC_POOL_ROWS = 6
 MIN_RESIDUAL_STD = 1e-12
 CHECKS = ("composition", "recipe")
@@ -98,10 +106,14 @@ def _validate_threshold_block(block: dict[str, Any]) -> dict[str, Any]:
         "min_paired_days" in block
         and "hac_level" in block
         and (has_min_upper_bound or has_min_upper)
+        and "recipe_bh_q" in block
+        and "recipe_net_excess_insufficient" in block
     ):
         raise ValueError(f"policy_missing_{KIND}_thresholds")
     raw_days = block["min_paired_days"]
     raw_hac = block["hac_level"]
+    raw_bh_q = block["recipe_bh_q"]
+    raw_insuff = block["recipe_net_excess_insufficient"]
     if has_min_upper_bound and has_min_upper:
         a = block["min_upper_bound"]
         b = block["min_upper"]
@@ -125,17 +137,30 @@ def _validate_threshold_block(block: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(raw_hac, (int, float))
         or isinstance(raw_upper, bool)
         or not isinstance(raw_upper, (int, float))
+        or isinstance(raw_bh_q, bool)
+        or not isinstance(raw_bh_q, (int, float))
+        or not isinstance(raw_insuff, str)
     ):
         raise ValueError(f"policy_invalid_{KIND}_thresholds")
     min_days = int(raw_days)
     min_upper = float(raw_upper)
     hac_level = float(raw_hac)
-    if min_days < 2 or not math.isfinite(min_upper) or not (0.0 < hac_level < 1.0):
+    recipe_bh_q = float(raw_bh_q)
+    if (
+        min_days < 2
+        or not math.isfinite(min_upper)
+        or not (0.0 < hac_level < 1.0)
+        or not math.isfinite(recipe_bh_q)
+        or not (0.0 < recipe_bh_q <= 1.0)
+        or raw_insuff not in VALID_RECIPE_NET_EXCESS_INSUFFICIENT
+    ):
         raise ValueError(f"policy_invalid_{KIND}_thresholds")
     return {
         "min_paired_days": min_days,
         "min_upper_bound": min_upper,
         "hac_level": hac_level,
+        "recipe_bh_q": recipe_bh_q,
+        "recipe_net_excess_insufficient": raw_insuff,
     }
 
 
@@ -430,7 +455,7 @@ def residual_ic_daily(
     *,
     factor_columns: tuple[str, ...] = NEUTRALIZER_COLUMNS,
 ) -> dict[str, float]:
-    """Daily residual rank IC neutralized on (return_5d, l1_return20d, BETA_60)."""
+    """Daily residual rank IC neutralized on (return_5d, l1_return20d, beta_mkt_60d)."""
     series, _ = _residual_ic_daily_detailed(table, factors, factor_columns=factor_columns)
     return series
 
@@ -490,56 +515,137 @@ def paired_series(new: dict[str, float], old: dict[str, float]) -> list[dict[str
     return days
 
 
+def compute_market_beta_60d(
+    prices: pl.DataFrame,
+    *,
+    dates: set[str] | None = None,
+    window: int = MARKET_BETA_WINDOW,
+    min_obs: int = MARKET_BETA_MIN_OBS,
+) -> pl.DataFrame:
+    """Compute 60-trading-day market beta (beta_mkt_60d) from adjusted close prices.
+
+    Definition (Wei 12/22 AQ / SPEC A3):
+    - Per-stock daily return: adj_close[t] / adj_close[t-1] - 1 over that stock's valid priced days.
+    - Equal-weighted market daily return: cross-sectional mean of daily returns across all stocks on date t.
+    - Rolling window: stock's latest `window` (60) priced return days, requiring at least `min_obs` (40)
+      paired observations, cov(ret1d, mkt_ret1d, ddof=0) / var(mkt_ret1d, ddof=0).
+    - Insufficient observations or near-zero market variance -> null (cross-sectional z-score maps to 0.0).
+    """
+    empty_schema = {"prediction_date": pl.String, "symbol": pl.String, MARKET_BETA_COLUMN: pl.Float64}
+    if prices is None or prices.height == 0:
+        return pl.DataFrame(schema=empty_schema)
+    date_col = "date" if "date" in prices.columns else "prediction_date"
+    price_col = "adj_close" if "adj_close" in prices.columns else "close"
+    if date_col not in prices.columns or "symbol" not in prices.columns or price_col not in prices.columns:
+        raise ValueError(f"market_beta_price_columns_missing:{date_col},symbol,{price_col}")
+
+    clean = (
+        prices.select(
+            pl.col(date_col).cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+            pl.col("symbol").cast(pl.String).alias("symbol"),
+            pl.col(price_col).cast(pl.Float64, strict=False).alias("_px"),
+        )
+        .filter(pl.col("_px").is_finite() & (pl.col("_px") > 0.0))
+        .unique(subset=["symbol", "prediction_date"], keep="last")
+        .sort(["symbol", "prediction_date"])
+        .with_columns(
+            (pl.col("_px") / pl.col("_px").shift(1).over("symbol") - 1.0).alias("ret1d"),
+        )
+        .filter(pl.col("ret1d").is_finite())
+    )
+    if clean.height == 0:
+        return pl.DataFrame(schema=empty_schema)
+
+    mkt = (
+        clean.group_by("prediction_date")
+        .agg(pl.col("ret1d").mean().alias("mkt_ret1d"))
+        .filter(pl.col("mkt_ret1d").is_finite())
+    )
+    paired = (
+        clean.join(mkt, on="prediction_date", how="inner")
+        .sort(["symbol", "prediction_date"])
+        .with_columns(
+            pl.rolling_cov(
+                pl.col("ret1d"),
+                pl.col("mkt_ret1d"),
+                window_size=int(window),
+                min_samples=int(min_obs),
+                ddof=0,
+            )
+            .over("symbol")
+            .alias("_cov"),
+            pl.col("mkt_ret1d")
+            .rolling_var(
+                window_size=int(window),
+                min_samples=int(min_obs),
+                ddof=0,
+            )
+            .over("symbol")
+            .alias("_var"),
+        )
+        .with_columns(
+            pl.when(pl.col("_var").is_finite() & (pl.col("_var") > MIN_RESIDUAL_STD))
+            .then(pl.col("_cov") / pl.col("_var"))
+            .otherwise(None)
+            .cast(pl.Float64)
+            .alias(MARKET_BETA_COLUMN)
+        )
+        .select("prediction_date", "symbol", MARKET_BETA_COLUMN)
+    )
+    if dates is not None:
+        wanted = sorted({str(d)[:10] for d in dates})
+        paired = paired.filter(pl.col("prediction_date").is_in(wanted))
+    return paired
+
+
+def attach_market_beta(
+    prep_factors: pl.DataFrame,
+    beta_frame: pl.DataFrame,
+) -> pl.DataFrame:
+    """Attach beta_mkt_60d onto prep neutralizer factors (return_5d, l1_return20d)."""
+    base = prep_factors
+    if MARKET_BETA_COLUMN in base.columns:
+        base = base.drop(MARKET_BETA_COLUMN)
+    beta_sel = beta_frame.select(
+        pl.col("prediction_date").cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+        pl.col("symbol").cast(pl.String).alias("symbol"),
+        pl.col(MARKET_BETA_COLUMN).cast(pl.Float64).alias(MARKET_BETA_COLUMN),
+    )
+    joined = base.join(beta_sel, on=["prediction_date", "symbol"], how="left")
+    return joined.select("prediction_date", "symbol", *NEUTRALIZER_COLUMNS)
+
+
 def price_derived_neutralizers(
     prices: pl.DataFrame,
     *,
     rev_window: int = 5,
     mom_window: int = 20,
-    beta_window: int = 60,
-    min_beta_obs: int = 30,
+    beta_window: int = MARKET_BETA_WINDOW,
+    min_beta_obs: int = MARKET_BETA_MIN_OBS,
 ) -> pl.DataFrame:
-    """Price-derived rev5 / mom20 / beta60 neutralizers for arm_eval diagnostic cross-check only.
+    """Price-derived rev5 / mom20 / beta_mkt_60d neutralizers for arm_eval diagnostic cross-check only.
 
-    Never used for the formal receipt series (which uses the sealed cohort prep feature panel).
+    Never used for the formal receipt series (which uses prep return_5d/l1_return20d + sealed adj_close beta_mkt_60d).
     """
     date_col = "date" if "date" in prices.columns else "prediction_date"
+    price_col = "adj_close" if "adj_close" in prices.columns else "close"
     df = (
         prices.select(
             pl.col(date_col).cast(pl.String).str.slice(0, 10).alias("prediction_date"),
             pl.col("symbol").cast(pl.String).alias("symbol"),
-            pl.col("close").cast(pl.Float64).alias("close"),
+            pl.col(price_col).cast(pl.Float64, strict=False).alias("_px"),
         )
+        .filter(pl.col("_px").is_finite() & (pl.col("_px") > 0.0))
+        .unique(subset=["symbol", "prediction_date"], keep="last")
         .sort(["symbol", "prediction_date"])
         .with_columns(
-            (pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0).alias("ret1d"),
-            (pl.col("close") / pl.col("close").shift(rev_window).over("symbol") - 1.0).alias("return_5d"),
-            (pl.col("close") / pl.col("close").shift(mom_window).over("symbol") - 1.0).alias("l1_return20d"),
+            (pl.col("_px") / pl.col("_px").shift(rev_window).over("symbol") - 1.0).alias("return_5d"),
+            (pl.col("_px") / pl.col("_px").shift(mom_window).over("symbol") - 1.0).alias("l1_return20d"),
         )
+        .select("prediction_date", "symbol", "return_5d", "l1_return20d")
     )
-    mkt = (
-        df.group_by("prediction_date")
-        .agg(pl.col("ret1d").mean().alias("mkt_ret1d"))
-        .sort("prediction_date")
-    )
-    df = df.join(mkt, on="prediction_date", how="left").sort(["symbol", "prediction_date"])
-    df = df.with_columns(
-        pl.rolling_cov(
-            pl.col("ret1d"),
-            pl.col("mkt_ret1d"),
-            window_size=beta_window,
-            min_samples=min_beta_obs,
-        ).over("symbol").alias("_cov"),
-        pl.col("mkt_ret1d").rolling_var(
-            window_size=beta_window,
-            min_samples=min_beta_obs,
-        ).over("symbol").alias("_var"),
-    ).with_columns(
-        pl.when(pl.col("_var").is_finite() & (pl.col("_var") > MIN_RESIDUAL_STD))
-        .then(pl.col("_cov") / pl.col("_var"))
-        .otherwise(None)
-        .alias("BETA_60")
-    )
-    return df.select("prediction_date", "symbol", *NEUTRALIZER_COLUMNS)
+    beta = compute_market_beta_60d(prices, window=beta_window, min_obs=min_beta_obs)
+    return attach_market_beta(df, beta)
 
 
 def _crosscheck_summary(
@@ -585,12 +691,202 @@ def _crosscheck_summary(
     }
 
 
+def evaluate_nonregression_series(
+    series_items: list[dict[str, Any]],
+    *,
+    hac_level: float,
+    min_upper_bound: float,
+    min_paired_days: int,
+    recipe_bh_q: float,
+    recipe_net_excess_insufficient: str,
+) -> dict[str, Any]:
+    """Single shared v2 non-regression evaluator called by both producer diagnostics and r33_switch verifier.
+
+    Decision order (SPEC Part A / A1):
+    1. Composition (2 series): n < min_paired_days -> insufficient_days (reject); HAC upper < min_upper_bound -> block.
+    2. Recipe residual_ic: n < min_paired_days -> insufficient_days (reject).
+    3. Recipe net_excess: n < min_paired_days (including 0 or 1 day) -> status='undetermined', excluded from BH.
+    4. Remaining (tested) recipe series enter ONE Benjamini-Hochberg family:
+       one-sided p via r33_paired_stats.hac_t_one_sided_p(alternative='less'), then benjamini_hochberg(q).
+       Any rejected -> block.
+    5. Zero recipe series (all new members) -> exempt from recipe check; composition still gates cutover.
+    """
+    validated = _validate_threshold_block(
+        {
+            "hac_level": hac_level,
+            "min_upper_bound": min_upper_bound,
+            "min_paired_days": min_paired_days,
+            "recipe_bh_q": recipe_bh_q,
+            "recipe_net_excess_insufficient": recipe_net_excess_insufficient,
+        }
+    )
+    hac_lvl = validated["hac_level"]
+    min_upper = validated["min_upper_bound"]
+    min_days = validated["min_paired_days"]
+    bh_q = validated["recipe_bh_q"]
+    insuff_policy = validated["recipe_net_excess_insufficient"]
+
+    z_lvl = NormalDist().inv_cdf(hac_lvl)
+    metrics: list[dict[str, Any]] = []
+    blocking: list[str] = []
+    undetermined: list[str] = []
+    raw_upper_below_zero: list[str] = []
+    insufficient_days: list[dict[str, Any]] = []
+    recipe_p_map: dict[str, float] = {}
+    parity_entries: list[dict[str, Any]] = []
+
+    for item in series_items:
+        check = item["check"]
+        member = item["member"]
+        metric = item["metric"]
+        days = item.get("days") or []
+        vals = [float(row["diff"]) for row in days]
+        n = len(vals)
+        label = f"{check}:{member if member is not None else '-'}:{metric}"
+        mean_val = float(sum(vals) / n) if n > 0 else None
+        upper_val: float | None = None
+        if n >= 2:
+            upper_val = hac_upper_bound(vals, level=hac_lvl)
+            mean_ps, se_ps, _ = hac_mean_se(vals)
+            ps_upper = float(mean_ps + z_lvl * se_ps)
+            parity_entries.append(
+                {
+                    "label": label,
+                    "n": n,
+                    "hac_oof_upper": upper_val,
+                    "hac_paired_stats_upper": ps_upper,
+                    "abs_diff": float(abs(upper_val - ps_upper)),
+                }
+            )
+
+        entry: dict[str, Any] = {
+            "check": check,
+            "member": member,
+            "metric": metric,
+            "n": n,
+            "mean": mean_val,
+            "hac90_upper": upper_val,
+            "p_value": None,
+            "p_adj": None,
+            "bh_rejected": False,
+            "status": "tested",
+        }
+
+        if check == "composition":
+            if n < min_days:
+                entry["status"] = "insufficient_days"
+                insufficient_days.append(
+                    {
+                        "label": label,
+                        "check": check,
+                        "member": member,
+                        "metric": metric,
+                        "n": n,
+                        "min_paired_days": min_days,
+                    }
+                )
+            else:
+                shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                entry["p_value"] = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                if upper_val is not None and upper_val < min_upper:
+                    blocking.append(label)
+        elif check == "recipe":
+            if metric == "residual_ic":
+                if n < min_days:
+                    entry["status"] = "insufficient_days"
+                    insufficient_days.append(
+                        {
+                            "label": label,
+                            "check": check,
+                            "member": member,
+                            "metric": metric,
+                            "n": n,
+                            "min_paired_days": min_days,
+                        }
+                    )
+                else:
+                    shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                    p_val = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                    entry["p_value"] = p_val
+                    recipe_p_map[label] = p_val
+            elif metric == "net_excess":
+                if n < min_days:
+                    if insuff_policy == "undetermined":
+                        entry["status"] = "undetermined"
+                        undetermined.append(label)
+                    else:
+                        entry["status"] = "insufficient_days"
+                        insufficient_days.append(
+                            {
+                                "label": label,
+                                "check": check,
+                                "member": member,
+                                "metric": metric,
+                                "n": n,
+                                "min_paired_days": min_days,
+                            }
+                        )
+                else:
+                    shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                    p_val = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                    entry["p_value"] = p_val
+                    recipe_p_map[label] = p_val
+            else:
+                raise ValueError(f"nonregression_unknown_metric:{metric}")
+        else:
+            raise ValueError(f"nonregression_unknown_check:{check}")
+
+        metrics.append(entry)
+
+    bh_res = benjamini_hochberg(recipe_p_map, q=bh_q)
+    for entry in metrics:
+        if entry["check"] != "recipe" or entry["status"] != "tested":
+            continue
+        label = f"recipe:{entry['member']}:{entry['metric']}"
+        bh_item = bh_res["items"][label]
+        entry["p_adj"] = float(bh_item["p_adj"])
+        entry["bh_rejected"] = bool(bh_item["rejected"])
+        if entry["bh_rejected"]:
+            blocking.append(label)
+        elif entry["hac90_upper"] is not None and entry["hac90_upper"] < min_upper:
+            raw_upper_below_zero.append(label)
+
+    return {
+        "metrics": metrics,
+        "blocking": blocking,
+        "undetermined": undetermined,
+        "raw_upper_below_zero": raw_upper_below_zero,
+        "insufficient_days": insufficient_days,
+        "would_block_cutover": bool(blocking),
+        "bh": {
+            "q": float(bh_res["q"]),
+            "m": int(bh_res["m"]),
+            "cutoff_rank": int(bh_res["cutoff_rank"]),
+            "cutoff_p": bh_res["cutoff_p"],
+            "rejected": list(bh_res["rejected"]),
+        },
+        "hac_parity": {
+            "status": "computed" if parity_entries else "not_evaluated",
+            "max_abs_diff": max(e["abs_diff"] for e in parity_entries) if parity_entries else None,
+            "tolerance": HAC_PARITY_TOLERANCE,
+            "within_tolerance": (
+                all(e["abs_diff"] <= HAC_PARITY_TOLERANCE for e in parity_entries)
+                if parity_entries
+                else None
+            ),
+            "per_series": parity_entries,
+        },
+    }
+
+
 def diagnostics(
     series_payload: dict[str, Any],
     *,
     hac_level: float | None = None,
     min_paired_days: int | None = None,
     min_upper_bound: float | None = None,
+    recipe_bh_q: float | None = None,
+    recipe_net_excess_insufficient: str | None = None,
     drop_details: dict[tuple[str, str | None, str], dict[str, Any]] | None = None,
     composition_meta: dict[str, Any] | None = None,
     recipe_members: dict[str, Any] | None = None,
@@ -599,50 +895,108 @@ def diagnostics(
 ) -> dict[str, Any]:
     """Build sidecar diagnostics.json (not included in series.json receipt payload)."""
     series_list = series_payload.get("series") or []
+    threshold_args = (
+        hac_level,
+        min_paired_days,
+        min_upper_bound,
+        recipe_bh_q,
+        recipe_net_excess_insufficient,
+    )
+    any_threshold = any(v is not None for v in threshold_args)
+    all_thresholds = all(v is not None for v in threshold_args)
+    if any_threshold and not all_thresholds:
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+
     per_series: list[dict[str, Any]] = []
     blocking_series: list[dict[str, Any]] = []
-    below_min_days: list[dict[str, Any]] = []
+    blocking_labels: list[str] = []
+    undetermined_labels: list[str] = []
+    raw_upper_below_zero: list[str] = []
+    insufficient_days: list[dict[str, Any]] = []
+    bh_summary: dict[str, Any] | None = None
+    hac_parity: dict[str, Any] = {
+        "status": "not_evaluated",
+        "max_abs_diff": None,
+        "tolerance": HAC_PARITY_TOLERANCE,
+        "within_tolerance": None,
+        "per_series": [],
+    }
+    would_block: bool | None = None
 
-    for item in series_list:
-        check = item["check"]
-        member = item["member"]
-        metric = item["metric"]
-        days = item.get("days") or []
-        vals = [float(row["diff"]) for row in days]
-        n = len(vals)
-        mean_val = float(sum(vals) / n) if n > 0 else None
-        upper_val: float | None = None
-        if hac_level is not None and n >= 2:
-            upper_val = hac_upper_bound(vals, level=hac_level)
-        key = (check, member, metric)
-        drops = (drop_details or {}).get(key)
-        entry: dict[str, Any] = {
-            "check": check,
-            "member": member,
-            "metric": metric,
-            "n": n,
-            "mean": mean_val,
-            "hac90_upper": upper_val,
-            "dropped": drops,
-        }
-        if min_paired_days is not None and n < int(min_paired_days):
-            below_min_days.append({"check": check, "member": member, "metric": metric, "n": n})
-            entry["below_min_paired_days"] = True
-        if min_upper_bound is not None and upper_val is not None and upper_val < float(min_upper_bound):
-            blocking_series.append(
+    if all_thresholds:
+        evaluated = evaluate_nonregression_series(
+            series_list,
+            hac_level=float(hac_level),
+            min_upper_bound=float(min_upper_bound),
+            min_paired_days=int(min_paired_days),
+            recipe_bh_q=float(recipe_bh_q),
+            recipe_net_excess_insufficient=str(recipe_net_excess_insufficient),
+        )
+        blocking_labels = list(evaluated["blocking"])
+        undetermined_labels = list(evaluated["undetermined"])
+        raw_upper_below_zero = list(evaluated["raw_upper_below_zero"])
+        insufficient_days = list(evaluated["insufficient_days"])
+        bh_summary = dict(evaluated["bh"])
+        hac_parity = dict(evaluated["hac_parity"])
+        would_block = bool(evaluated["would_block_cutover"])
+        blocking_set = set(blocking_labels)
+        insufficient_set = {item["label"] for item in insufficient_days}
+
+        for m in evaluated["metrics"]:
+            check = m["check"]
+            member = m["member"]
+            metric = m["metric"]
+            label = f"{check}:{member if member is not None else '-'}:{metric}"
+            drops = (drop_details or {}).get((check, member, metric))
+            entry: dict[str, Any] = {
+                **m,
+                "dropped": drops,
+            }
+            if label in insufficient_set:
+                entry["below_min_paired_days"] = True
+            if label in blocking_set:
+                entry["blocks_cutover"] = True
+                blocking_series.append(
+                    {
+                        "check": check,
+                        "member": member,
+                        "metric": metric,
+                        "n": m["n"],
+                        "mean": m["mean"],
+                        "hac90_upper": m["hac90_upper"],
+                        "p_value": m["p_value"],
+                        "p_adj": m["p_adj"],
+                        "bh_rejected": m["bh_rejected"],
+                    }
+                )
+            per_series.append(entry)
+    else:
+        for item in series_list:
+            check = item["check"]
+            member = item["member"]
+            metric = item["metric"]
+            days = item.get("days") or []
+            vals = [float(row["diff"]) for row in days]
+            n = len(vals)
+            mean_val = float(sum(vals) / n) if n > 0 else None
+            drops = (drop_details or {}).get((check, member, metric))
+            per_series.append(
                 {
                     "check": check,
                     "member": member,
                     "metric": metric,
                     "n": n,
                     "mean": mean_val,
-                    "hac90_upper": upper_val,
+                    "hac90_upper": None,
+                    "p_value": None,
+                    "p_adj": None,
+                    "bh_rejected": False,
+                    "status": "unevaluated",
+                    "dropped": drops,
                 }
             )
-            entry["blocks_cutover"] = True
-        per_series.append(entry)
 
-    policy_evaluated = hac_level is not None and min_upper_bound is not None
+    policy_evaluated = all_thresholds
     out_notes = list(notes or [])
     recipe_series_count = sum(1 for item in series_list if item.get("check") == "recipe")
     if recipe_series_count == 0:
@@ -662,11 +1016,22 @@ def diagnostics(
             "hac_level": float(hac_level) if hac_level is not None else None,
             "min_paired_days": int(min_paired_days) if min_paired_days is not None else None,
             "min_upper_bound": float(min_upper_bound) if min_upper_bound is not None else None,
+            "recipe_bh_q": float(recipe_bh_q) if recipe_bh_q is not None else None,
+            "recipe_net_excess_insufficient": recipe_net_excess_insufficient,
         },
         "series": per_series,
-        "would_block_cutover": bool(blocking_series) if policy_evaluated else None,
+        "would_block_cutover": would_block,
+        "blocking": blocking_labels,
         "blocking_series": blocking_series,
-        "below_min_paired_days": below_min_days,
+        "undetermined": undetermined_labels,
+        "raw_upper_below_zero": raw_upper_below_zero,
+        "insufficient_days": insufficient_days,
+        "below_min_paired_days": [
+            {"check": x["check"], "member": x["member"], "metric": x["metric"], "n": x["n"]}
+            for x in insufficient_days
+        ],
+        "bh": bh_summary,
+        "hac_parity": hac_parity,
         "composition": composition_meta or {},
         "recipe_members": recipe_members or {},
         "crosscheck_arm_eval": crosscheck_arm_eval if crosscheck_arm_eval is not None else {"status": "not_provided"},
@@ -712,6 +1077,8 @@ def build_series(
     hac_level: float | None = None,
     min_paired_days: int | None = None,
     min_upper_bound: float | None = None,
+    recipe_bh_q: float | None = None,
+    recipe_net_excess_insufficient: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build ADDENDUM §C series payload and sidecar diagnostics.json."""
     cohort = str(cohort_id or "").strip()
@@ -894,6 +1261,8 @@ def build_series(
         hac_level=hac_level,
         min_paired_days=min_paired_days,
         min_upper_bound=min_upper_bound,
+        recipe_bh_q=recipe_bh_q,
+        recipe_net_excess_insufficient=recipe_net_excess_insufficient,
         drop_details=drop_details,
         composition_meta=composition_meta,
         recipe_members=recipe_members,
@@ -912,7 +1281,7 @@ def load_prep_neutralizer_factors(
     prep_gcs_prefix: str,
     *,
     dates: set[str] | None = None,
-    columns: tuple[str, ...] = NEUTRALIZER_COLUMNS,
+    columns: tuple[str, ...] = PREP_NEUTRALIZER_COLUMNS,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Load only the neutralizer columns from a checksum-verified canonical adjusted prep prefix.
 
@@ -1009,6 +1378,148 @@ def load_prep_neutralizer_factors(
     return frame, receipt
 
 
+def load_cohort_adj_close(
+    bucket: Any,
+    sequence_gcs_prefix: str,
+    *,
+    end_date: str,
+    storage_client: Any = None,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Load checksum-verified adjusted close prices from a cohort's sealed daily_price capture.
+
+    Reads `<sequence_gcs_prefix>/prep/sequence_manifest.json` (verified via `_sealed_manifest`),
+    resolves `adj_close.parquet` and its expected SHA-256 from `daily_price` lane `source_uri`,
+    verifies the SHA-256 fail-closed, and loads all available trading sessions up to `end_date`
+    (strictly causal; includes >= 60 prior sessions before the first OOF date so `beta_mkt_60d`
+    is populated from day 1). Never calls `load_raw_open_close`.
+    """
+    from services.training_source_preflight import _sealed_manifest
+
+    prefix = str(sequence_gcs_prefix or "").strip().rstrip("/")
+    if not prefix:
+        raise ValueError("sequence_gcs_prefix_required")
+    end_iso = str(end_date or "").strip()[:10]
+    if len(end_iso) != 10:
+        raise ValueError("adj_close_end_date_invalid")
+
+    sequence = _sealed_manifest(bucket, prefix, "sequence_manifest.json", compact=True)
+    daily = [
+        x for x in (sequence.get("lane_reports") or [])
+        if isinstance(x, dict) and x.get("lane") == "daily_price"
+    ]
+    if len(daily) != 1:
+        raise ValueError("r33_adj_close_daily_price_provenance_missing")
+    source = daily[0].get("source_uri")
+    if not isinstance(source, dict):
+        raise ValueError("r33_adj_close_source_uri_invalid")
+    capture_id = str(source.get("capture_id") or "").strip()
+    if not capture_id:
+        raise ValueError("r33_adj_close_capture_id_missing")
+    close_uri = source.get("close")
+    if not isinstance(close_uri, str) or not close_uri.startswith("gs://"):
+        raise ValueError("r33_adj_close_uri_invalid")
+    checksums = source.get("checksums")
+    expected_sha = checksums.get("adj_close") if isinstance(checksums, dict) else None
+    if not _is_sha256(expected_sha):
+        raise ValueError("r33_adj_close_checksum_missing")
+
+    without_scheme = close_uri[len("gs://") :]
+    parts = without_scheme.split("/", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("r33_adj_close_uri_invalid")
+    uri_bucket, close_obj_path = parts
+    price_root = close_obj_path.rsplit("/", 1)[0] if "/" in close_obj_path else ""
+    adj_close_path = f"{price_root}/adj_close.parquet" if price_root else "adj_close.parquet"
+
+    bucket_name = getattr(bucket, "name", None)
+    if bucket_name is None or bucket_name == uri_bucket:
+        target_bucket = bucket
+    elif storage_client is not None:
+        target_bucket = storage_client.bucket(uri_bucket)
+    else:
+        from google.cloud import storage
+
+        target_bucket = storage.Client().bucket(uri_bucket)
+
+    raw = target_bucket.blob(adj_close_path).download_as_bytes()
+    actual_sha = _sha256_bytes(raw)
+    if actual_sha != expected_sha:
+        raise ValueError(f"r33_adj_close_checksum_mismatch:{adj_close_path}")
+
+    wide = pl.read_parquet(io.BytesIO(raw))
+    if "date" not in wide.columns:
+        raise ValueError(f"r33_adj_close_date_column_missing:{adj_close_path}")
+    wide = (
+        wide.with_columns(pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"))
+        .filter(pl.col("date") <= end_iso)
+        .sort("date")
+    )
+    long_df = (
+        wide.unpivot(index="date", variable_name="symbol", value_name="adj_close")
+        .with_columns(pl.col("adj_close").cast(pl.Float64, strict=False))
+        .filter(pl.col("adj_close").is_finite() & (pl.col("adj_close") > 0.0))
+    )
+    trading_dates = sorted(long_df["date"].unique().to_list()) if long_df.height else []
+    receipt = {
+        "sequence_gcs_prefix": prefix,
+        "sequence_manifest_path": f"{prefix}/prep/sequence_manifest.json",
+        "sequence_manifest_checksum": sequence["manifest_checksum"],
+        "capture_id": capture_id,
+        "adj_close_path": adj_close_path,
+        "adj_close_sha256": actual_sha,
+        "date_min": trading_dates[0] if trading_dates else None,
+        "date_max": trading_dates[-1] if trading_dates else None,
+        "trading_days": len(trading_dates),
+        "rows_loaded": int(long_df.height),
+    }
+    return long_df, receipt
+
+
+_FORBIDDEN_PROVENANCE_KEYS = frozenset(
+    {"bucket", "bucket_name", "gcs_bucket", "project", "project_id", "gcp_project", "account", "service_account", "email"}
+)
+
+
+def assert_provenance_sanitized(
+    payload: dict[str, Any],
+    *,
+    bucket_name: str | None = None,
+    project_id: str | None = None,
+) -> None:
+    """Fail-closed guard ensuring provenance contains no bucket, project, account, gs:// URI, or local home path."""
+    if not isinstance(payload, dict):
+        raise ValueError("provenance_invalid_root")
+    forbidden_tokens: list[tuple[str, str]] = [
+        ("gs://", "gcs_uri"),
+        (".iam.gserviceaccount.com", "service_account"),
+        ("/Users/", "local_home_path"),
+        ("/home/", "local_home_path"),
+        ("C:\\Users\\", "local_home_path"),
+    ]
+    if bucket_name and len(str(bucket_name).strip()) >= 3:
+        b = str(bucket_name).strip()
+        if b not in {str(payload.get("new_cohort_id") or ""), str(payload.get("prev_cohort_id") or "")}:
+            forbidden_tokens.append((b, "bucket_name"))
+    if project_id and len(str(project_id).strip()) >= 3:
+        forbidden_tokens.append((str(project_id).strip(), "project_id"))
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if str(k).lower() in _FORBIDDEN_PROVENANCE_KEYS:
+                    raise ValueError(f"provenance_forbidden_key:{path}.{k}")
+                _walk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+        elif isinstance(obj, str):
+            for token, reason in forbidden_tokens:
+                if token in obj:
+                    raise ValueError(f"provenance_forbidden_content:{reason}:{path}")
+
+    _walk(payload, "$")
+
+
 def load_pool_from_json(
     path: str | Path,
     *,
@@ -1029,7 +1540,7 @@ def load_pool_from_json(
     if expected_membership_sha256 and membership_sha != expected_membership_sha256:
         raise ValueError(f"pool_membership_sha256_mismatch:{membership_sha}!={expected_membership_sha256}")
     return pool, {
-        "source": f"local_json:{p}",
+        "source": f"local_json:{p.name}",
         "days": len(pool),
         "rows": int(sum(len(s) for s in pool.values())),
         "membership_sha256": membership_sha,
@@ -1088,7 +1599,7 @@ def _load_serving_model_order(
         raw = serving_snapshot.read_bytes()
         payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
         return extract_serving_model_order(payload), {
-            "source": f"file:{serving_snapshot}",
+            "source": f"file:{serving_snapshot.name}",
             "sha256": _sha256_bytes(raw),
         }
 
@@ -1116,13 +1627,13 @@ def _load_serving_model_order(
 
             target_bucket = storage.Client().bucket(target_bucket_name)
         payload, sha = _read_gcs_json(target_bucket, blob_path)
-        return extract_serving_model_order(payload), {"source": source, "sha256": sha}
+        return extract_serving_model_order(payload), {"source": f"gcs:{blob_path}", "sha256": sha}
 
     local_path = Path(source)
     if local_path.is_file():
         raw = local_path.read_bytes()
         payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
-        return extract_serving_model_order(payload), {"source": f"file:{local_path}", "sha256": _sha256_bytes(raw)}
+        return extract_serving_model_order(payload), {"source": f"file:{local_path.name}", "sha256": _sha256_bytes(raw)}
 
     payload, sha = _read_gcs_json(bucket, source.lstrip("/"))
     return extract_serving_model_order(payload), {"source": f"gcs:{source.lstrip('/')}", "sha256": sha}
@@ -1163,7 +1674,7 @@ def _resolve_policy_thresholds(
         raise ValueError("nonregression_policy_required")
     if isinstance(policy, (str, Path)):
         thresholds, sha = load_l3_policy_thresholds(policy)
-        return thresholds, sha, str(policy)
+        return thresholds, sha, Path(policy).name
     if isinstance(policy, dict):
         thresholds = extract_nonregression_thresholds(policy)
         return thresholds, canonical_checksum(policy), None
@@ -1294,15 +1805,36 @@ def build_for_cohort(
         if actual_new_sha != sealed_pool_sha:
             raise ValueError(f"pool_membership_sha256_mismatch:{actual_new_sha}!={sealed_pool_sha}")
 
-    new_factors, new_prep_receipt = load_prep_neutralizer_factors(
+    new_prep_factors, new_prep_receipt = load_prep_neutralizer_factors(
         gcs, new_manifest["prep_gcs_prefix"], dates=set(new_dates)
     )
-    prev_factors, prev_prep_receipt = load_prep_neutralizer_factors(
+    prev_prep_factors, prev_prep_receipt = load_prep_neutralizer_factors(
         gcs, prev_manifest["prep_gcs_prefix"], dates=set(prev_dates)
     )
 
-    arm_eval_new = price_derived_neutralizers(new_prices) if new_prices is not None and new_prices.height else None
-    arm_eval_prev = price_derived_neutralizers(prev_prices) if prev_prices is not None and prev_prices.height else None
+    new_adj_close, new_adj_close_receipt = load_cohort_adj_close(
+        gcs,
+        new_manifest.get("sequence_gcs_prefix"),
+        end_date=new_dates[-1],
+        storage_client=storage_client,
+    )
+    prev_adj_close, prev_adj_close_receipt = load_cohort_adj_close(
+        gcs,
+        prev_manifest.get("sequence_gcs_prefix"),
+        end_date=prev_dates[-1],
+        storage_client=storage_client,
+    )
+    new_beta = compute_market_beta_60d(new_adj_close, dates=set(new_dates))
+    prev_beta = compute_market_beta_60d(prev_adj_close, dates=set(prev_dates))
+    new_factors = attach_market_beta(new_prep_factors, new_beta)
+    prev_factors = attach_market_beta(prev_prep_factors, prev_beta)
+
+    arm_eval_new = (
+        price_derived_neutralizers(new_adj_close) if new_adj_close is not None and new_adj_close.height else None
+    )
+    arm_eval_prev = (
+        price_derived_neutralizers(prev_adj_close) if prev_adj_close is not None and prev_adj_close.height else None
+    )
 
     series_payload, diag_payload = build_series(
         cohort_id=new_id,
@@ -1322,6 +1854,8 @@ def build_for_cohort(
         hac_level=l3_policy["hac_level"] if l3_policy else None,
         min_paired_days=l3_policy["min_paired_days"] if l3_policy else None,
         min_upper_bound=l3_policy["min_upper_bound"] if l3_policy else None,
+        recipe_bh_q=l3_policy["recipe_bh_q"] if l3_policy else None,
+        recipe_net_excess_insufficient=l3_policy["recipe_net_excess_insufficient"] if l3_policy else None,
     )
 
     return {
@@ -1352,6 +1886,8 @@ def build_for_cohort(
             "prev_manifest_checksum": prev_manifest.get("manifest_checksum"),
             "new_prep": new_prep_receipt,
             "prev_prep": prev_prep_receipt,
+            "new_adj_close": new_adj_close_receipt,
+            "prev_adj_close": prev_adj_close_receipt,
             "new_prices": new_price_receipt,
             "prev_prices": prev_price_receipt,
             "pool": pool_receipt,
@@ -1361,6 +1897,10 @@ def build_for_cohort(
         "policy_thresholds": l3_policy,
         "policy_sha256": policy_sha,
         "would_block_cutover": diag_payload.get("would_block_cutover"),
+        "blocking": diag_payload.get("blocking", []),
         "blocking_series": diag_payload.get("blocking_series", []),
+        "undetermined": diag_payload.get("undetermined", []),
+        "raw_upper_below_zero": diag_payload.get("raw_upper_below_zero", []),
+        "insufficient_days": diag_payload.get("insufficient_days", []),
         "recipe_members": diag_payload.get("recipe_members", {}),
     }

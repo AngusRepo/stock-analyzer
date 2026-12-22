@@ -98,7 +98,7 @@ def _make_synthetic_universe(
                     "symbol": sym,
                     "return_5d": float(f_ret5[s_idx]),
                     "l1_return20d": float(f_ret20[s_idx]),
-                    "BETA_60": float(f_beta[s_idx]),
+                    "beta_mkt_60d": float(f_beta[s_idx]),
                 }
             )
             price_rows.append(
@@ -214,7 +214,7 @@ def test_residual_ic_neutralizer_linear_combination_is_zero_or_dropped():
                     "symbol": sym,
                     "return_5d": f5,
                     "l1_return20d": float(np.sin(i)),
-                    "BETA_60": 1.0 + 0.1 * float(np.cos(i)),
+                    "beta_mkt_60d": 1.0 + 0.1 * float(np.cos(i)),
                 }
             )
     table_exact = pool_score_table(pl.DataFrame(oof_rows), pool, models=("LightGBM",))
@@ -253,7 +253,7 @@ def test_residual_ic_neutralizer_linear_combination_is_zero_or_dropped():
                     "symbol": sym,
                     "return_5d": float(f_odd[i]),
                     "l1_return20d": 0.0,
-                    "BETA_60": 1.0,
+                    "beta_mkt_60d": 1.0,
                 }
             )
     from scipy.stats import spearmanr as _spearmanr
@@ -338,6 +338,8 @@ def test_build_series_composition_recipe_new_member_and_identical_members():
         hac_level=0.90,
         min_paired_days=20,
         min_upper_bound=0.0,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
 
     # Strictly ADDENDUM §C keys only (no metrics, no provenance).
@@ -372,6 +374,8 @@ def test_build_series_composition_recipe_new_member_and_identical_members():
         hac_level=0.90,
         min_paired_days=20,
         min_upper_bound=0.0,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
     comp_same = [s for s in series_same["series"] if s["check"] == "composition"]
     assert len(comp_same) == 2
@@ -407,6 +411,8 @@ def test_all_new_members_zero_recipe_series_and_diagnostics_note():
         hac_level=0.90,
         min_paired_days=20,
         min_upper_bound=0.0,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
     rec = [s for s in series_payload["series"] if s["check"] == "recipe"]
     assert rec == []
@@ -425,6 +431,8 @@ def test_all_new_members_zero_recipe_series_and_diagnostics_note():
         hac_level=0.90,
         min_upper=0.0,
         min_paired_days=20,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
     assert verified["recipe_members"] == []
     assert verified["members_without_recipe"] == ["ALSTM"]
@@ -530,6 +538,8 @@ def test_identical_reused_fold_diff_zero_and_flagged():
         hac_level=0.90,
         min_paired_days=20,
         min_upper_bound=0.0,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
     for item in series_payload["series"]:
         assert len(item["days"]) > 0
@@ -549,7 +559,7 @@ def test_hac_parity_matches_reference_formula_within_1e12():
         ref = _reference_hac_upper(vals, level=level)
         assert abs(got - ref) <= 1e-12
 
-    # Also verify diagnostics() delegates exact HAC level without drift (catches M4).
+    # Also verify diagnostics() delegates exact HAC level without drift (catches M4) and records hac_parity (D6).
     series_payload = {
         "kind": "l3_monthly_nonregression",
         "cohort_id": "cohort-hac",
@@ -564,9 +574,19 @@ def test_hac_parity_matches_reference_formula_within_1e12():
         ],
     }
     vals25 = [row["diff"] for row in series_payload["series"][0]["days"]]
-    diag = dc.diagnostics(series_payload, hac_level=0.90, min_paired_days=20, min_upper_bound=0.0)
+    diag = dc.diagnostics(
+        series_payload,
+        hac_level=0.90,
+        min_paired_days=20,
+        min_upper_bound=0.0,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
+    )
     expected = _reference_hac_upper(vals25, level=0.90)
     assert abs(diag["series"][0]["hac90_upper"] - expected) <= 1e-12
+    assert diag["hac_parity"]["status"] == "computed"
+    assert diag["hac_parity"]["within_tolerance"] is True
+    assert diag["hac_parity"]["max_abs_diff"] <= 1e-12
     # Must differ from 0.95 level so M4 cannot hide.
     assert abs(expected - _reference_hac_upper(vals25, level=0.95)) > 1e-6
 
@@ -614,7 +634,7 @@ def test_pr557_format_compatibility_build_l3_and_verify_d12_receipt(tmp_path: Pa
         model_signal_strength={"LightGBM": 0.7, "ExtraTrees": 0.65},
     )
     cost = _gate_cost_receipt()["round_trip_cost"]
-    l3_policy, _ = dc.load_l3_policy_thresholds(policy_path)
+    l3_policy, _ = dc.load_l3_policy_thresholds(dc.DEFAULT_AUTO_PROMOTION_POLICY_PATH)
     series_payload, diag = dc.build_series(
         cohort_id="cohort-pr557-compat",
         lifecycle_receipt_sha256="f" * 64,
@@ -629,6 +649,8 @@ def test_pr557_format_compatibility_build_l3_and_verify_d12_receipt(tmp_path: Pa
         hac_level=l3_policy["hac_level"],
         min_paired_days=l3_policy["min_paired_days"],
         min_upper_bound=l3_policy["min_upper_bound"],
+        recipe_bh_q=l3_policy["recipe_bh_q"],
+        recipe_net_excess_insufficient=l3_policy["recipe_net_excess_insufficient"],
     )
     assert diag["would_block_cutover"] is False
     assert diag["below_min_paired_days"] == []
@@ -728,10 +750,16 @@ class _FakeBlob:
         self._store = store
         self.name = name
 
+    def exists(self) -> bool:
+        return self.name in self._store
+
     def download_as_bytes(self) -> bytes:
         if self.name not in self._store:
             raise FileNotFoundError(self.name)
         return self._store[self.name]
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
 
     def upload_from_string(self, data: bytes | str, content_type: str = "", if_generation_match=None) -> None:
         if if_generation_match == 0 and self.name in self._store:
@@ -749,7 +777,7 @@ class _FakeBucket:
 
 
 def _put_prep_fixture(store: dict[str, bytes], prefix: str, factors: pl.DataFrame) -> None:
-    feature_names = ["other_feat", "return_5d", "l1_return20d", "BETA_60"]
+    feature_names = ["other_feat", "return_5d", "l1_return20d"]
     fn_path = f"{prefix}/prep/feature_names.json"
     store[fn_path] = json.dumps(feature_names).encode("utf-8")
 
@@ -759,7 +787,6 @@ def _put_prep_fixture(store: dict[str, bytes], prefix: str, factors: pl.DataFram
             np.zeros(n, dtype=np.float64),
             factors["return_5d"].to_numpy().astype(np.float64),
             factors["l1_return20d"].to_numpy().astype(np.float64),
-            factors["BETA_60"].to_numpy().astype(np.float64),
         ]
     )
     buf = io.BytesIO()
@@ -786,6 +813,89 @@ def _put_prep_fixture(store: dict[str, bytes], prefix: str, factors: pl.DataFram
     store[f"{prefix}/prep/manifest.json"] = json.dumps(manifest).encode("utf-8")
 
 
+def _put_adj_close_fixture(
+    store: dict[str, bytes],
+    seq_prefix: str,
+    prices: pl.DataFrame,
+    *,
+    capture_id: str = "cap-1",
+    bucket_name: str = "fake-bucket",
+    prepend_days: int = 65,
+    seed: int = 101,
+) -> str:
+    """Populate a sealed sequence_manifest.json and wide adj_close.parquet with lookback history."""
+    rng = np.random.default_rng(seed)
+    syms = sorted(prices["symbol"].cast(pl.String).unique().to_list())
+    oof_dates = sorted(prices["date"].cast(pl.String).str.slice(0, 10).unique().to_list())
+    first_dt = date.fromisoformat(oof_dates[0])
+    # Generate prepend_days trading sessions strictly prior to first_dt.
+    prior_days: list[str] = []
+    cur = first_dt - timedelta(days=1)
+    while len(prior_days) < prepend_days:
+        if cur.weekday() < 5:
+            prior_days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    prior_days.reverse()
+
+    wide_oof = (
+        prices.select(
+            pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"),
+            pl.col("symbol").cast(pl.String).alias("symbol"),
+            pl.col("close").cast(pl.Float64).alias("adj_close"),
+        )
+        .pivot(on="symbol", index="date", values="adj_close")
+        .sort("date")
+    )
+    all_dates = prior_days + wide_oof["date"].to_list()
+    mkt_prior = rng.normal(0.0004, 0.012, size=prepend_days)
+    cols: dict[str, Any] = {"date": all_dates}
+    for s_idx, sym in enumerate(syms):
+        oof_vals = wide_oof[sym].to_numpy().astype(float)
+        # Walk backwards smoothly from oof_vals[0] so there is no artificial jump on day 0.
+        beta_s = 0.7 + 0.6 * (s_idx / max(len(syms) - 1, 1))
+        rets_prior = beta_s * mkt_prior + rng.normal(0.0, 0.006, size=prepend_days)
+        prior_vals = np.empty(prepend_days, dtype=float)
+        px = float(oof_vals[0])
+        for k in range(prepend_days - 1, -1, -1):
+            px = px / (1.0 + float(rets_prior[k]))
+            prior_vals[k] = px
+        cols[sym] = np.concatenate([prior_vals, oof_vals]).tolist()
+
+    wide_full = pl.DataFrame(cols)
+    buf = io.BytesIO()
+    wide_full.write_parquet(buf)
+    raw_pq = buf.getvalue()
+    pq_sha = hashlib.sha256(raw_pq).hexdigest()
+    adj_close_obj = f"captures/{capture_id}/raw/daily_price_full_vintage/adj_close.parquet"
+    store[adj_close_obj] = raw_pq
+
+    unsigned = {
+        "status": "ready",
+        "output_gcs_prefix": seq_prefix,
+        "lane_reports": [
+            {
+                "lane": "daily_price",
+                "source_uri": {
+                    "capture_id": capture_id,
+                    "close": f"gs://{bucket_name}/{adj_close_obj}",
+                    "open": f"gs://{bucket_name}/captures/{capture_id}/raw/daily_price_full_vintage/adj_open.parquet",
+                    "checksums": {"adj_close": pq_sha, "adj_open": "0" * 64},
+                },
+            }
+        ],
+    }
+    seq_manifest = {
+        **unsigned,
+        "manifest_checksum": hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+    store[f"{seq_prefix}/prep/sequence_manifest.json"] = json.dumps(
+        seq_manifest, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return pq_sha
+
+
 def test_load_prep_neutralizer_factors_and_checksum_failure():
     _, fac, _, _ = _make_synthetic_universe(n_days=10, n_stocks=8, models=("LightGBM",), seed=61)
     store: dict[str, bytes] = {}
@@ -795,7 +905,7 @@ def test_load_prep_neutralizer_factors_and_checksum_failure():
     dates = set(sorted(set(fac["prediction_date"].to_list()))[:3])
     loaded, receipt = dc.load_prep_neutralizer_factors(bucket, "prep/run-1", dates=dates)
     assert loaded.height == 3 * 8
-    assert receipt["columns"] == ["return_5d", "l1_return20d", "BETA_60"]
+    assert receipt["columns"] == ["return_5d", "l1_return20d"]
 
     # Tamper batch bytes -> must fail-closed on checksum mismatch.
     store["prep/run-1/prep/batch_0.npz"] = b"corrupted"
@@ -807,16 +917,28 @@ def test_cli_run_build_writes_three_files_and_upload_is_write_once(tmp_path: Pat
     oof_new, fac_new, pool, prices = _make_synthetic_universe(
         n_days=30, n_stocks=20, models=("LightGBM", "ExtraTrees"), seed=71
     )
-    oof_prev, fac_prev, _, _ = _make_synthetic_universe(
+    oof_prev, fac_prev, _, prev_prices = _make_synthetic_universe(
         n_days=30, n_stocks=20, models=("LightGBM", "ExtraTrees"), seed=73
     )
     store: dict[str, bytes] = {}
     _put_prep_fixture(store, "prep/new", fac_new)
     _put_prep_fixture(store, "prep/prev", fac_prev)
+    _put_adj_close_fixture(store, "seq/new", prices, capture_id="cap-new", seed=111)
+    _put_adj_close_fixture(store, "seq/prev", prev_prices, capture_id="cap-prev", seed=113)
 
     pool_sha = canonical_checksum({d: sorted(s) for d, s in sorted(pool.items())})
-    new_manifest = {**_sample_manifest(), "prep_gcs_prefix": "prep/new", "manifest_checksum": "1" * 64}
-    prev_manifest = {**_sample_manifest(), "prep_gcs_prefix": "prep/prev", "manifest_checksum": "2" * 64}
+    new_manifest = {
+        **_sample_manifest(),
+        "prep_gcs_prefix": "prep/new",
+        "sequence_gcs_prefix": "seq/new",
+        "manifest_checksum": "1" * 64,
+    }
+    prev_manifest = {
+        **_sample_manifest(),
+        "prep_gcs_prefix": "prep/prev",
+        "sequence_gcs_prefix": "seq/prev",
+        "manifest_checksum": "2" * 64,
+    }
 
     new_bundle = {
         "cohort_id": "c-new",
@@ -842,7 +964,7 @@ def test_cli_run_build_writes_three_files_and_upload_is_write_once(tmp_path: Pat
     def _fake_load_cohort(bucket, bundle):
         if bundle["cohort_id"] == "c-new":
             return new_manifest, oof_new, prices, {"source": "fake-new"}
-        return prev_manifest, oof_prev, prices, {"source": "fake-prev"}
+        return prev_manifest, oof_prev, prev_prices, {"source": "fake-prev"}
 
     monkeypatch.setattr(cli_mod, "_load_cohort_oof", _fake_load_cohort)
 
@@ -869,10 +991,13 @@ def test_cli_run_build_writes_three_files_and_upload_is_write_once(tmp_path: Pat
     assert prov_doc["oof_end"] == sorted(set(oof_new["prediction_date"].to_list()))[-1]
     assert prov_doc["new_bundle_sha256"] == series_doc["lifecycle_receipt_sha256"]
     assert diag_doc["policy"]["evaluated"] is False
+    assert res["exit_code"] == 0
+    assert res["uploaded_provenance_path"] == "r33/auto_promotion/c-new/nonregression_provenance.json"
     assert res["uploaded_path"] == "r33/auto_promotion/c-new/nonregression_series.json"
+    assert res["uploaded_provenance_path"] in store
     assert res["uploaded_path"] in store
 
-    # Second upload with if_generation_match=0 must fail-closed.
+    # Second upload with if_generation_match=0: provenance matches identically, series still fails write-once.
     with pytest.raises(FileExistsError):
         cli_mod.run_build(
             bucket=bucket,
@@ -905,24 +1030,34 @@ def _make_cohort_store_fixture(
         seed=new_seed,
     )
     if identical_oof:
-        oof_prev, fac_prev = oof_new.clone(), fac_new.clone()
+        oof_prev, fac_prev, prev_prices = oof_new.clone(), fac_new.clone(), prices.clone()
     else:
-        oof_prev, fac_prev, _, _ = _make_synthetic_universe(
+        oof_prev, fac_prev, _, prev_prices = _make_synthetic_universe(
             n_days=n_days, n_stocks=20, models=prev_models, seed=prev_seed
         )
     store: dict[str, bytes] = {}
     _put_prep_fixture(store, "prep/new", fac_new)
     _put_prep_fixture(store, "prep/prev", fac_prev)
+    _put_adj_close_fixture(store, "seq/new", prices, capture_id="cap-new", seed=121)
+    _put_adj_close_fixture(
+        store,
+        "seq/prev",
+        prev_prices,
+        capture_id="cap-new" if identical_oof else "cap-prev",
+        seed=121 if identical_oof else 123,
+    )
 
     pool_sha = canonical_checksum({d: sorted(s) for d, s in sorted(pool.items())})
     new_manifest = {
         **_sample_manifest(**(new_manifest_overrides or {})),
         "prep_gcs_prefix": "prep/new",
+        "sequence_gcs_prefix": "seq/new",
         "manifest_checksum": "1" * 64,
     }
     prev_manifest = {
         **_sample_manifest(**(prev_manifest_overrides or {})),
         "prep_gcs_prefix": "prep/prev",
+        "sequence_gcs_prefix": "seq/prev",
         "manifest_checksum": "2" * 64,
     }
     new_bundle = {
@@ -958,6 +1093,8 @@ def _sample_auto_promo_policy(
     hac_level: float = 0.90,
     min_upper_bound: float = 0.0,
     min_paired_days: int = 20,
+    recipe_bh_q: float = 0.10,
+    recipe_net_excess_insufficient: str = "undetermined",
     nested_key: str = "l3_monthly_nonregression",
 ) -> dict:
     return {
@@ -968,47 +1105,171 @@ def _sample_auto_promo_policy(
                 "hac_level": hac_level,
                 "min_upper_bound": min_upper_bound,
                 "min_paired_days": min_paired_days,
+                "recipe_bh_q": recipe_bh_q,
+                "recipe_net_excess_insufficient": recipe_net_excess_insufficient,
             }
         },
     }
 
 
 def test_extract_and_load_policy_thresholds_supports_auto_promo_and_r4_v2(tmp_path: Path):
+    expected_v2 = {
+        "hac_level": 0.90,
+        "min_upper_bound": 0.0,
+        "min_paired_days": 20,
+        "recipe_bh_q": 0.10,
+        "recipe_net_excess_insufficient": "undetermined",
+    }
     for key in ("l3_monthly_nonregression", "nonregression"):
         pol = _sample_auto_promo_policy(nested_key=key)
-        assert dc.extract_nonregression_thresholds(pol) == {
-            "hac_level": 0.90,
-            "min_upper_bound": 0.0,
-            "min_paired_days": 20,
-        }
+        assert dc.extract_nonregression_thresholds(pol) == expected_v2
         p = tmp_path / f"policy_{key}.json"
         p.write_text(json.dumps(pol), encoding="utf-8")
         loaded, sha = dc.load_l3_policy_thresholds(p)
-        assert loaded == {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}
+        assert loaded == expected_v2
         assert len(sha) == 64
 
     # Flat thresholds inside policy["thresholds"] and direct threshold dict (also min_upper alias).
     assert dc.extract_nonregression_thresholds(
-        {"thresholds": {"hac_level": 0.90, "min_upper": -0.01, "min_paired_days": 15}}
-    ) == {"hac_level": 0.90, "min_upper_bound": -0.01, "min_paired_days": 15}
+        {
+            "thresholds": {
+                "hac_level": 0.90,
+                "min_upper": -0.01,
+                "min_paired_days": 15,
+                "recipe_bh_q": 0.10,
+                "recipe_net_excess_insufficient": "undetermined",
+            }
+        }
+    ) == {
+        "hac_level": 0.90,
+        "min_upper_bound": -0.01,
+        "min_paired_days": 15,
+        "recipe_bh_q": 0.10,
+        "recipe_net_excess_insufficient": "undetermined",
+    }
     assert dc.extract_nonregression_thresholds(
-        {"d12_replay": {"thresholds": {"l3_monthly_nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}}}}
-    ) == {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}
+        {
+            "d12_replay": {
+                "thresholds": {
+                    "l3_monthly_nonregression": {
+                        "hac_level": 0.90,
+                        "min_upper_bound": 0.0,
+                        "min_paired_days": 20,
+                        "recipe_bh_q": 0.10,
+                        "recipe_net_excess_insufficient": "undetermined",
+                    }
+                }
+            }
+        }
+    ) == expected_v2
 
-    # Fail-closed on missing, invalid types, bools, NaN, out-of-range, or ambiguous definitions.
+    # Fail-closed on missing (including missing recipe_bh_q or recipe_net_excess_insufficient), invalid types,
+    # bools, NaN, out-of-range, or ambiguous definitions.
     for bad in (
         {},
         {"thresholds": {}},
-        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0}}},
-        {"thresholds": {"nonregression": {"hac_level": 1.0, "min_upper_bound": 0.0, "min_paired_days": 20}}},
-        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": float("nan"), "min_paired_days": 20}}},
-        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 1}}},
-        {"thresholds": {"nonregression": {"hac_level": True, "min_upper_bound": 0.0, "min_paired_days": 20}}},
-        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": True}}},
+        {"thresholds": {"nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20}}},
         {
             "thresholds": {
-                "l3_monthly_nonregression": {"hac_level": 0.90, "min_upper_bound": 0.0, "min_paired_days": 20},
-                "nonregression": {"hac_level": 0.95, "min_upper_bound": 0.0, "min_paired_days": 20},
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.10,
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 1.0,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": float("nan"),
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 1,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": True,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": True,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.0,
+                    "recipe_net_excess_insufficient": "undetermined",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "nonregression": {
+                    "hac_level": 0.90,
+                    "min_upper_bound": 0.0,
+                    "min_paired_days": 20,
+                    "recipe_bh_q": 0.10,
+                    "recipe_net_excess_insufficient": "reject",
+                }
+            }
+        },
+        {
+            "thresholds": {
+                "l3_monthly_nonregression": expected_v2,
+                "nonregression": {**expected_v2, "hac_level": 0.95},
             }
         },
     ):
@@ -1098,6 +1359,8 @@ def test_wei_1205_item15_all_five_cases_via_build_for_cohort():
         hac_level=0.90,
         min_upper=0.0,
         min_paired_days=20,
+        recipe_bh_q=0.10,
+        recipe_net_excess_insufficient="undetermined",
     )
     assert rec_all_new["recipe_status"] == "exempt_no_prior_oof"
     assert rec_all_new["recipe_members"] == []
@@ -1308,84 +1571,35 @@ def test_build_for_cohort_error_classification_not_found_vs_transient_and_integr
             )
 
 
-def test_script_thin_wrapper_output_byte_identical_to_main(tmp_path: Path, monkeypatch):
-    """Card #841 AC #1: thin wrapper script output is byte-identical to origin/main script on the same fixture.
-
-    NOTE (CR r1 S2): This comparison loads the pre-refactor script from ``origin/main`` and is
-    only meaningful prior to merging PR #780 into ``main``; after merge, ``origin/main`` is the
-    thin wrapper itself so this test becomes a self-consistency check.
-    """
-    try:
-        main_src = subprocess.check_output(
-            ["git", "show", "origin/main:ml-controller/scripts/build_l3_nonregression_series.py"],
-            cwd=str(_REPO_ROOT),
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        pytest.skip("origin/main:ml-controller/scripts/build_l3_nonregression_series.py unavailable")
-
-    main_script = tmp_path / "main_build_l3_nonregression_series.py"
-    main_script.write_text(main_src, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("main_build_l3_nonregression_series", main_script)
-    main_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(main_mod)
-
+def test_script_thin_wrapper_matches_service_entrypoint_output(tmp_path: Path, monkeypatch):
+    """Thin wrapper CLI output matches services.r33_degradation_check.build_for_cohort byte-for-byte."""
     bucket, pool, loader = _make_cohort_store_fixture(new_seed=91, prev_seed=97)
     pool_json = tmp_path / "pool.json"
     pool_json.write_text(json.dumps({d: sorted(s) for d, s in sorted(pool.items())}), encoding="utf-8")
 
-    # Use r4-gate-policy-v2 shape so both origin/main and thin wrapper parse the exact same policy file.
-    policy_path = tmp_path / "policy.json"
-    policy_path.write_text(
-        json.dumps(
-            {
-                "d12_replay": {
-                    "thresholds": {
-                        "l3_monthly_nonregression": {
-                            "hac_level": 0.90,
-                            "min_upper_bound": 0.0,
-                            "min_paired_days": 20,
-                        }
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(main_mod, "_ML_CONTROLLER", _ML_CONTROLLER)
-    monkeypatch.setattr(main_mod, "_load_cohort_oof", loader)
     monkeypatch.setattr(cli_mod, "_load_cohort_oof", loader)
 
-    out_main = tmp_path / "out_main"
-    out_new = tmp_path / "out_new"
-    main_mod.run_build(
+    out_dir = tmp_path / "out_cli"
+    summary = cli_mod.run_build(
         bucket=bucket,
         new_cohort="c-new",
         prev_cohort="c-prev",
         serving_model_order_source="prev-bundle",
-        out_dir=out_main,
-        policy_path=policy_path,
+        out_dir=out_dir,
+        policy_path=dc.DEFAULT_AUTO_PROMOTION_POLICY_PATH,
         pool_json_path=pool_json,
         upload=False,
     )
-    cli_mod.run_build(
-        bucket=bucket,
-        new_cohort="c-new",
-        prev_cohort="c-prev",
-        serving_model_order_source="prev-bundle",
-        out_dir=out_new,
-        policy_path=policy_path,
+    direct = dc.build_for_cohort(
+        "c-new",
+        "c-prev",
+        "prev-bundle",
+        gcs=bucket,
+        policy=dc.DEFAULT_AUTO_PROMOTION_POLICY_PATH,
         pool_json_path=pool_json,
-        upload=False,
+        cohort_loader=loader,
     )
-
-    assert (out_new / "series.json").read_bytes() == (out_main / "series.json").read_bytes()
-    assert (out_new / "diagnostics.json").read_bytes() == (out_main / "diagnostics.json").read_bytes()
-    prov_main = json.loads((out_main / "provenance.json").read_text(encoding="utf-8"))
-    prov_new = json.loads((out_new / "provenance.json").read_text(encoding="utf-8"))
-    for d in (prov_main, prov_new):
-        d.pop("generated_at", None)
-        d.pop("program", None)
-    assert prov_new == prov_main
+    assert json.loads((out_dir / "series.json").read_text(encoding="utf-8")) == direct["series"]
+    assert json.loads((out_dir / "diagnostics.json").read_text(encoding="utf-8")) == direct["diagnostics"]
+    assert summary["blocking"] == direct["blocking"]
+    assert summary["undetermined"] == direct["undetermined"]

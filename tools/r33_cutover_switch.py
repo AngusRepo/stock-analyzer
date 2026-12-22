@@ -312,6 +312,41 @@ def _load_nonregression_thresholds(args):
     return thresholds
 
 
+def _live_bundle_serving_models(bucket, live_cohort_id: str) -> list[str]:
+    """Fail-closed extraction of live serving model list from the live cohort's sealed bundle.json."""
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+    from services.r33_degradation_check import extract_serving_model_order
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    live_bundle_path = f'{BUNDLE_PREFIX}/{live_cohort_id}/bundle.json'
+    blob = bucket.blob(live_bundle_path)
+    try:
+        if hasattr(blob, 'exists') and not blob.exists():
+            raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path)
+        live_bundle = json.loads(blob.download_as_bytes().decode('utf-8'))
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path) from exc
+    if not isinstance(live_bundle, dict):
+        raise RuntimeError('r33_switch:live_bundle_serving_models_invalid')
+
+    cal_order = (live_bundle.get('calibration') or {}).get('model_order')
+    art_dict = live_bundle.get('artifacts')
+    cal_models = list(extract_serving_model_order(live_bundle)) if cal_order else None
+    art_models = (
+        list(validate_r33_roster(r33_slot_order(list(art_dict.keys()))))
+        if isinstance(art_dict, dict) and art_dict
+        else None
+    )
+    if cal_models is not None and art_models is not None and cal_models != art_models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_mismatch')
+    models = cal_models if cal_models is not None else art_models
+    if not models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_missing')
+    return models
+
+
 def prepare(args):
     _require_clean_checkout()
     from runtime_context import load_environment
@@ -349,6 +384,8 @@ def prepare(args):
         bucket.blob(bundle['oof_checks']['path']).download_as_bytes(), bundle)
     nonregression_sha256 = getattr(args, 'nonregression_sha256', None)
     nonregression_raw = None
+    nonregression_provenance_raw = None
+    live_serving_models = None
     nonregression_thresholds = None
     if pointers[0]['cohort_id'] != bundle['cohort_id']:
         nonregression_thresholds = _load_nonregression_thresholds(args)
@@ -365,6 +402,17 @@ def prepare(args):
             raise
         except Exception as exc:
             raise RuntimeError('r33_switch:nonregression_receipt_missing:' + nr_path) from exc
+        prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+        prov_blob = bucket.blob(prov_path)
+        try:
+            if hasattr(prov_blob, 'exists') and not prov_blob.exists():
+                raise RuntimeError('r33_switch:nonregression_provenance_missing:' + prov_path)
+            nonregression_provenance_raw = prov_blob.download_as_bytes()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError('r33_switch:nonregression_provenance_missing:' + prov_path) from exc
+        live_serving_models = _live_bundle_serving_models(bucket, pointers[0]['cohort_id'])
         nr_record = r33_switch.check_nonregression_receipt(
             nonregression_raw,
             expected_sha256=nonregression_sha256,
@@ -374,13 +422,29 @@ def prepare(args):
             hac_level=nonregression_thresholds['hac_level'],
             min_upper=nonregression_thresholds['min_upper_bound'],
             min_paired_days=nonregression_thresholds['min_paired_days'],
+            recipe_bh_q=nonregression_thresholds['recipe_bh_q'],
+            recipe_net_excess_insufficient=nonregression_thresholds['recipe_net_excess_insufficient'],
         )
+        nr_prov = r33_switch.check_nonregression_provenance(
+            nonregression_provenance_raw,
+            series_sha256=nr_record['sha256'],
+            cohort_id=bundle['cohort_id'],
+            prev_cohort_id=pointers[0]['cohort_id'],
+            serving_models=live_serving_models,
+        )
+        nr_record['provenance'] = nr_prov
         _save(out / 'nonregression.json', nr_record, exclusive=True)
         print(json.dumps({
             'nonregression_path': nr_record['path'],
             'nonregression_sha256': nr_record['sha256'],
+            'provenance_path': nr_prov['path'],
+            'provenance_sha256': nr_prov['sha256'],
+            'prev_cohort_id': nr_prov['prev_cohort_id'],
+            'serving_models': nr_prov['serving_models'],
             'would_block_cutover': nr_record['would_block_cutover'],
             'blocking': nr_record['blocking'],
+            'undetermined': nr_record['undetermined'],
+            'raw_upper_below_zero': nr_record['raw_upper_below_zero'],
             'members_without_recipe': nr_record['members_without_recipe'],
             'metrics': nr_record['metrics'],
         }, ensure_ascii=False))
@@ -442,6 +506,7 @@ def prepare(args):
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
         config_changes=config_changes, nonregression_receipt=nonregression_raw,
         nonregression_sha256=nonregression_sha256, nonregression_thresholds=nonregression_thresholds,
+        nonregression_provenance=nonregression_provenance_raw, live_serving_models=live_serving_models,
         probability_table=probability_table)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')

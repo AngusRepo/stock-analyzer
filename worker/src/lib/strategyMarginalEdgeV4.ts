@@ -3,6 +3,11 @@ import {
   STRATEGY_FORMAL_LABELER_VERSIONS,
 } from './strategySpec'
 import { navOwnsStrategyReplacement, legacyAtomicPromotionGuard } from './strategyAtomicNavReceipt'
+import {
+  createLearningReadPacer,
+  type LearningReadPacingOptions,
+  type LearningReadPacingStats,
+} from './learningReadPacing'
 
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION_V6 = 'strategy-marginal-edge-v6'
 export const STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION = 'strategy-marginal-edge-v7'
@@ -18,9 +23,6 @@ const EDGE_LOOKBACK_CALENDAR_DAYS = 540
 // same keyset cursor, so memory and response size stay bounded. Rows and their
 // order do not depend on the bound.
 const EDGE_DATE_ROW_BOUND = 30_000
-// Back-to-back pages filled learning-db's 10-second budget on 2026-11-06 (690
-// pages an hour). A pause between queries, now one per date, spreads that load.
-const EDGE_PAGE_PAUSE_MS = 200
 const T_PLUS_OUTCOME_HORIZON_TRADING_DAYS = 5
 const REPLACEMENT_HAC_LAG = T_PLUS_OUTCOME_HORIZON_TRADING_DAYS - 1
 const MIN_EFFECTIVE_PAIRED_DATES = 30
@@ -1169,86 +1171,109 @@ export async function loadStrategyMarginalEdgeSource(
   asOfDate: string,
   startDate: string,
   canonicalRunIds: Record<string, string> | undefined,
-  options: { pagePauseMs?: number; dateRowBound?: number } = {},
-): Promise<{ source: StrategyOutcomeStream; queries: number }> {
-  const pagePauseMs = options.pagePauseMs ?? EDGE_PAGE_PAUSE_MS
+  options: {
+    pagePauseMs?: number
+    dateRowBound?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+  } = {},
+): Promise<{ source: StrategyOutcomeStream; queries: number; pacing: LearningReadPacingStats }> {
   const rowBound = Math.max(1, Math.floor(options.dateRowBound ?? EDGE_DATE_ROW_BOUND))
   const formalLabelerPlaceholders = STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')
   const source = new StrategyOutcomeStream()
-  let queries = 0
+  const pacer = createLearningReadPacer({
+    ...options.pacing,
+    stage: 'marginal_edge',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
   const canonicalOwners = Object.entries(canonicalRunIds ?? {})
     .filter(([signalDate, producerRunId]) => (
       signalDate >= startDate && signalDate <= asOfDate && producerRunId.trim().length > 0
     ))
     .sort(([left], [right]) => left.localeCompare(right))
-  for (const [signalDate, producerRunId] of canonicalOwners) {
-    let cursorSymbol = ''
-    let cursorStrategyId = ''
-    let cursorStrategyVersion = ''
-    for (;;) {
-      if (queries > 0 && pagePauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pagePauseMs))
-      queries += 1
-      const page = await db.prepare(`
-        SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
-               m.family_id, m.production_owner, m.strategy_hit,
-               l.absolute_return_net, l.residual_return_net
-          FROM strategy_label_matrix_v4 m
-          JOIN strategy_label_matrix_runs_v4 mr
-            ON mr.producer_run_id=m.producer_run_id
-           AND mr.signal_date=m.signal_date
-           AND mr.status='ready'
-           AND mr.labeler_version IN (${formalLabelerPlaceholders})
-           AND m.labeler_version=mr.labeler_version
-          JOIN canonical_selection_labels_v4 l
-            ON l.signal_date=m.signal_date
-           AND l.symbol=m.symbol
-           AND l.producer_run_id=m.producer_run_id
-           AND l.label_schema_version='canonical-strategy-selection-label-v4'
-         WHERE m.signal_date=?
-           AND m.producer_run_id=?
-           AND l.outcome_known_date <= ?
-           AND m.strategy_status IN ('active', 'candidate')
-           AND EXISTS (
-             SELECT 1 FROM strategy_spec_registry eligible_owner
-              WHERE eligible_owner.strategy_id=m.strategy_id
-                AND eligible_owner.version=m.strategy_version
-                AND eligible_owner.owner_type='strategy'
-                AND eligible_owner.status IN ('active','candidate')
-                AND eligible_owner.promotion_status <> 'retired'
-                AND eligible_owner.variant_id NOT LIKE 's12_%'
-           )
-           AND (m.symbol, m.strategy_id, m.strategy_version) > (?, ?, ?)
-         ORDER BY m.symbol, m.strategy_id, m.strategy_version
-         LIMIT ?
-      `).bind(
-        ...STRATEGY_FORMAL_LABELER_VERSIONS,
-        signalDate, producerRunId, asOfDate,
-        cursorSymbol, cursorStrategyId, cursorStrategyVersion,
-        rowBound,
-      ).all<OutcomeCell>()
-      const rows = page.results ?? []
-      source.append(rows)
-      if (rows.length < rowBound) break
-      const last = rows.at(-1)!
-      cursorSymbol = last.symbol
-      cursorStrategyId = last.strategy_id
-      cursorStrategyVersion = last.strategy_version
+  let completed = false
+  try {
+    for (const [signalDate, producerRunId] of canonicalOwners) {
+      let cursorSymbol = ''
+      let cursorStrategyId = ''
+      let cursorStrategyVersion = ''
+      for (;;) {
+        const page = await pacer.runPage(() => db.prepare(`
+          SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
+                 m.family_id, m.production_owner, m.strategy_hit,
+                 l.absolute_return_net, l.residual_return_net
+            FROM strategy_label_matrix_v4 m
+            JOIN strategy_label_matrix_runs_v4 mr
+              ON mr.producer_run_id=m.producer_run_id
+             AND mr.signal_date=m.signal_date
+             AND mr.status='ready'
+             AND mr.labeler_version IN (${formalLabelerPlaceholders})
+             AND m.labeler_version=mr.labeler_version
+            JOIN canonical_selection_labels_v4 l
+              ON l.signal_date=m.signal_date
+             AND l.symbol=m.symbol
+             AND l.producer_run_id=m.producer_run_id
+             AND l.label_schema_version='canonical-strategy-selection-label-v4'
+           WHERE m.signal_date=?
+             AND m.producer_run_id=?
+             AND l.outcome_known_date <= ?
+             AND m.strategy_status IN ('active', 'candidate')
+             AND EXISTS (
+               SELECT 1 FROM strategy_spec_registry eligible_owner
+                WHERE eligible_owner.strategy_id=m.strategy_id
+                  AND eligible_owner.version=m.strategy_version
+                  AND eligible_owner.owner_type='strategy'
+                  AND eligible_owner.status IN ('active','candidate')
+                  AND eligible_owner.promotion_status <> 'retired'
+                  AND eligible_owner.variant_id NOT LIKE 's12_%'
+             )
+             AND (m.symbol, m.strategy_id, m.strategy_version) > (?, ?, ?)
+           ORDER BY m.symbol, m.strategy_id, m.strategy_version
+           LIMIT ?
+        `).bind(
+          ...STRATEGY_FORMAL_LABELER_VERSIONS,
+          signalDate, producerRunId, asOfDate,
+          cursorSymbol, cursorStrategyId, cursorStrategyVersion,
+          rowBound,
+        ).all<OutcomeCell>())
+        const rows = page.results ?? []
+        source.append(rows)
+        if (rows.length < rowBound) break
+        const last = rows.at(-1)!
+        cursorSymbol = last.symbol
+        cursorStrategyId = last.strategy_id
+        cursorStrategyVersion = last.strategy_version
+      }
     }
+    completed = true
+  } finally {
+    pacer.finish(completed ? 'ok' : 'error')
   }
-  return { source, queries }
+  const pacing = pacer.stats()
+  return { source, queries: pacing.queries, pacing }
 }
 
 export async function refreshStrategyMarginalEdgeV4(
   db: D1Database,
   asOfDate: string,
-  options: { allowPromotion?: boolean; canonicalRunIds?: Record<string, string>; pagePauseMs?: number } = {},
+  options: {
+    allowPromotion?: boolean
+    canonicalRunIds?: Record<string, string>
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+  } = {},
 ): Promise<{ runId: string; status: 'shadow' | 'promoted'; sampleDates: number; eligibleStrategies: number }> {
   const asOfMs = Date.parse(`${asOfDate}T00:00:00Z`)
   if (!Number.isFinite(asOfMs)) throw new Error(`invalid_strategy_edge_as_of_date:${asOfDate}`)
   const startDate = new Date(asOfMs - EDGE_LOOKBACK_CALENDAR_DAYS * 86_400_000).toISOString().slice(0, 10)
   const { source } = await loadStrategyMarginalEdgeSource(db, asOfDate, startDate, options.canonicalRunIds, {
     pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+    pacing: options.pacing,
   })
+  await options.assertLease?.()
   const cells = source.cells
   const fingerprint = source.finish()
   const edges = evaluateStrategyMarginalEdgesV4(cells)
@@ -1373,6 +1398,7 @@ export async function refreshStrategyMarginalEdgeV4(
     }
   }
   const candidateQuality = eligible.reduce((sum, row) => sum + row.productionWeightRaw, 0)
+  await options.assertLease?.()
 
   await db.prepare(`
     INSERT INTO strategy_marginal_edge_runs_v4 (

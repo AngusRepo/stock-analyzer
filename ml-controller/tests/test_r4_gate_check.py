@@ -1145,7 +1145,7 @@ def test_b2_reproduction_error_bound_to_stored_policy_identity_and_nonempty():
 
 @pytest.mark.parametrize("kwargs, expected_reason", [
     ({"days_n": 2}, "over_threshold:min_days_compared"),
-    ({"repro": 2e-9}, "over_threshold:max_reproduction_error"),
+    ({"repro": 1.1e-5}, "over_threshold:max_reproduction_error"),
     ({"max_linf": 0.006}, "over_threshold:max_weight_linf"),
     ({"names_added": ["2330"]}, "over_threshold:name_set_changes"),
     ({"refusal_mismatch": True}, "over_threshold:plan_refusal_mismatches"),
@@ -1329,3 +1329,66 @@ def test_m4_l3_series_last_day_must_precede_effective_paper_day(offset_days):
     ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
     g1 = _run(ev)["gates"]["G1_identity"]
     assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:series"
+
+
+# ---- Card #894 (Wei 2026-12-22 AQ: max_reproduction_error 1e-9 -> 1e-5) ------
+
+
+_PREV_V2_APPROVED_SHA = "c9dcf1bb05e883b6fa0458935f77d62308639e4fbce70ff41f1caed9d27b319e"
+
+
+@pytest.mark.parametrize("repro_err", [5.9e-7, 9.9e-6])
+def test_card_894_reproduction_error_within_1e5_passes_g1(repro_err):
+    ev = _allocator_change_ev([_allocator_replay(repro=repro_err)])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "PASS" and g1["trading_days"] == 20
+
+
+@pytest.mark.parametrize("repro_err", [1.1e-5, 0.0526])
+def test_card_894_reproduction_error_above_1e5_fails_g1(repro_err):
+    ev = _allocator_change_ev([_allocator_replay(repro=repro_err)])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "over_threshold:max_reproduction_error"
+
+
+def test_card_894_old_approved_sha_rejected_with_new_policy(tmp_path, monkeypatch):
+    # Direct evaluate() with previous approved sha must fail the policy gate.
+    receipt = gate.evaluate(REPO_POLICY, _evidence(), NOW, _PREV_V2_APPROVED_SHA)
+    assert receipt["overall"] == "FAIL"
+    assert receipt["gates"]["policy"]["status"] == "FAIL"
+    assert receipt["gates"]["policy"]["error"] == "EvidenceError:policy_sha256_not_the_approved_one"
+
+    # CLI with old approved sha file + old expected sha paired with new policy must also fail.
+    monkeypatch.setattr(gate, "datetime", _EvidenceDayClock)
+    old_approved = tmp_path / "old_approved_sha256"
+    old_approved.write_text(_PREV_V2_APPROVED_SHA + "\n", encoding="utf-8")
+    monkeypatch.setattr(gate, "DEFAULT_APPROVED_SHA", old_approved)
+    evidence = tmp_path / "evidence.json"
+    evidence.write_text(json.dumps(_evidence()))
+    out = tmp_path / "receipt.json"
+    rc = gate.main([
+        "--evidence", str(evidence),
+        "--policy", str(ROOT / "docs/live/r4_gate_policy_v2.json"),
+        "--out", str(out),
+        "--expected-policy-sha256", _PREV_V2_APPROVED_SHA,
+    ])
+    assert rc == 1
+    cli_receipt = json.loads(out.read_text())
+    assert cli_receipt["overall"] == "FAIL"
+    assert cli_receipt["gates"]["policy"]["status"] == "FAIL"
+    assert cli_receipt["gates"]["policy"]["error"] == "EvidenceError:policy_sha256_not_the_approved_one"
+
+
+def test_card_894_policy_v2_only_max_reproduction_error_changed():
+    assert REPO_POLICY["d12_replay"]["thresholds"]["allocator_archive"]["max_reproduction_error"] == 1e-5
+    assert REPO_POLICY["paper"]["count_floor"] == "2026-12-21"
+    assert REPO_POLICY["calendar"]["official_closures"] == ["2026-12-25", "2027-01-01"]
+
+    reverted = copy.deepcopy(REPO_POLICY)
+    reverted["d12_replay"]["thresholds"]["allocator_archive"]["max_reproduction_error"] = 1e-9
+    assert gate.sha256_of(reverted) == _PREV_V2_APPROVED_SHA
+
+    approved = (ROOT / "docs/live/r4_gate_policy_v2.approved_sha256").read_text().strip()
+    assert approved == gate.sha256_of(REPO_POLICY)
+    assert approved != _PREV_V2_APPROVED_SHA

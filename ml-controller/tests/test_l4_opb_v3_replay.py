@@ -485,9 +485,12 @@ class ReplayBucket:
                     bucket.values[path] = (bucket.serial, raw.encode())
         return Blob()
 
-    def state(self, day):
+    def state(self, day, context_identity=None):
         from services.active8_daily_dispatch_guard import _replay_path
-        return json.loads(self.values[_replay_path(day)][1])
+        if context_identity is None:
+            from services.l4_opb_replay_dispatch import current_context_identity
+            context_identity = current_context_identity({'l4Distribution': LIVE})
+        return json.loads(self.values[_replay_path(day, context_identity)][1])
 
 
 class ListPage:
@@ -580,25 +583,31 @@ def test_dispatch_only_starts_a_job_execution_that_the_daily_guard_ignores():
     from services import active8_daily_dispatch_guard as guard
     provider, Client = replay_provider()
     v3, bucket = {'l4Distribution': LIVE}, ReplayBucket()
+    live_ctx = dispatch.current_context_identity(v3)
     out = dispatch.dispatch_independent_replay('2026-11-19', jobs=Client(), config=v3, bucket=bucket)
-    assert out == {'status': 'spawned', 'business_date': '2026-11-19', 'execution_id': 'opb-1'}
+    assert out == {'status': 'spawned', 'business_date': '2026-11-19', 'execution_id': 'opb-1',
+                   'context_identity': live_ctx}
     env, = provider.run_calls
     assert env['OOF_MATERIALIZE_MODE'] == 'opb_arm_replay' and env[dispatch.JOB_DATE_ENV] == '2026-11-19'
+    assert env[dispatch.JOB_CONTEXT_ENV] == live_ctx
     # active8_daily_dispatch_guard matches executions on CADENCE == 'daily' AND END_DATE == day only.
     assert env['OOF_MATERIALIZE_CADENCE'] != 'daily' and 'OOF_MATERIALIZE_END_DATE' not in env
     assert env[guard.REPLAY_CLAIM_ENV] == bucket.state('2026-11-19')['claim_id']
     assert 'OOF_MATERIALIZE_DISPATCH_CLAIM_ID' not in env          # never matched by the daily fence
     assert bucket.state('2026-11-19')['status'] == 'dispatched' and bucket.state('2026-11-19')['started'] == 1
+    assert bucket.state('2026-11-19')['context_identity'] == live_ctx
     # Another execution of the job runs (the OOF daily): refused, and the sequence is returned.
     other, OtherClient = replay_provider(busy=True)
     busy_bucket = ReplayBucket()
     assert dispatch.dispatch_independent_replay('2026-11-19', jobs=OtherClient(), config=v3, bucket=busy_bucket) == \
-        {'status': 'busy', 'business_date': '2026-11-19', 'active_execution': 'oof-1'}
+        {'status': 'busy', 'business_date': '2026-11-19', 'active_execution': 'oof-1', 'context_identity': live_ctx}
     assert other.run_calls == [] and busy_bucket.state('2026-11-19')['started'] == 0
     assert guard.REPLAY_CADENCE == dispatch.JOB_CADENCE and guard.REPLAY_DATE_ENV == dispatch.JOB_DATE_ENV
-    # The fence lives next to the daily one (same bucket and prefix), as its own object.
-    assert guard._replay_path('2026-11-19').startswith('operations/active8-daily-dispatch/v1/2026-11-19/')
-    assert guard._replay_path('2026-11-19') != 'operations/active8-daily-dispatch/v1/2026-11-19/state.json'
+    assert guard.REPLAY_CONTEXT_ENV == dispatch.JOB_CONTEXT_ENV
+    # The fence lives next to the daily one (same bucket and prefix), as its own object per fingerprint.
+    assert guard._replay_path('2026-11-19', live_ctx).startswith('operations/active8-daily-dispatch/v1/2026-11-19/')
+    assert guard._replay_path('2026-11-19', live_ctx) != 'operations/active8-daily-dispatch/v1/2026-11-19/state.json'
+    assert guard._replay_path('2026-11-19', live_ctx) != guard._replay_path('2026-11-19', 'f' * 64)
 
 
 def test_two_concurrent_entries_never_start_more_than_the_cap_nor_two_at_once():
@@ -627,7 +636,9 @@ def test_the_probe_toctou_case_starts_one_not_two():
     from concurrent.futures import ThreadPoolExecutor
     from services import l4_opb_replay_dispatch as dispatch
     day = '2026-11-27'
-    replay_env = {'OOF_MATERIALIZE_CADENCE': dispatch.JOB_CADENCE, dispatch.JOB_DATE_ENV: day}
+    live_ctx = dispatch.current_context_identity({'l4Distribution': LIVE})
+    replay_env = {'OOF_MATERIALIZE_CADENCE': dispatch.JOB_CADENCE, dispatch.JOB_DATE_ENV: day,
+                  dispatch.JOB_CONTEXT_ENV: live_ctx}
     provider, Client = replay_provider(rendezvous=Rendezvous())
     provider.executions = [provider.execution(f'old{n}', replay_env) for n in range(3)]
     bucket = ReplayBucket()
@@ -646,7 +657,9 @@ def test_the_cap_waits_for_the_last_execution_and_claims_fail_closed(monkeypatch
     from services import l4_opb_replay_dispatch as dispatch
     from services import active8_daily_dispatch_guard as guard
     v3, day = {'l4Distribution': LIVE}, '2026-11-19'
-    replay_env = lambda d: {'OOF_MATERIALIZE_CADENCE': dispatch.JOB_CADENCE, dispatch.JOB_DATE_ENV: d}
+    live_ctx = dispatch.current_context_identity(v3)
+    replay_env = lambda d, ctx=live_ctx: {'OOF_MATERIALIZE_CADENCE': dispatch.JOB_CADENCE, dispatch.JOB_DATE_ENV: d,
+                                          dispatch.JOB_CONTEXT_ENV: ctx}
     provider, Client = replay_provider()
     old = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)          # 23:00 TW on 11/18: before the day
     provider.executions = [
@@ -658,9 +671,11 @@ def test_the_cap_waits_for_the_last_execution_and_claims_fail_closed(monkeypatch
     run = lambda **kw: dispatch.dispatch_independent_replay(day, jobs=Client(), config=v3, bucket=bucket, **kw)
     assert run()['status'] == 'spawned' and bucket.state(day)['started'] == 4
     for _ in range(3):                                               # the 4th still runs
-        assert run() == {'status': 'busy', 'business_date': day, 'active_execution': 'opb-7'}
+        assert run() == {'status': 'busy', 'business_date': day, 'active_execution': 'opb-7',
+                         'context_identity': live_ctx}
     provider.finish_all()
-    assert run() == {'status': 'capped', 'business_date': day, 'executions': dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE}
+    assert run() == {'status': 'capped', 'business_date': day, 'executions': dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE,
+                     'context_identity': live_ctx}
     assert len(provider.run_calls) == 1
     # A RunJob error keeps the claim (it may have started one): busy until it expires,
     # then the next sequence number; the lost one stays counted.
@@ -831,10 +846,11 @@ def test_no_replay_starts_once_tonights_window_closed_until_the_next_oof_daily_m
               datetime(2026, 11, 29, 1, 54, 59, tzinfo=TW)]
     attempt = int(scheduler_job('premarket-evidence-watchdog')['attemptDeadline'].rstrip('s'))
     closed += [t + timedelta(seconds=s) for t in premarket for s in (0, 5, attempt)]
+    live_ctx = dispatch.current_context_identity({'l4Distribution': LIVE})
     for at in closed:
         out, provider, bucket = ask_replay(at)
         assert out == {'status': 'skipped', 'business_date': day, 'reason': 'outside_window',
-                       'job_running': False, 'active_execution': None}, at
+                       'context_identity': live_ctx, 'job_running': False, 'active_execution': None}, at
         assert provider.run_calls == [] and bucket.values == {}
     # The rule is `now + (max_retries + 1) x timeout > last tick - margin` with the job's own values.
     edge = ticks[-1] - timedelta(seconds=dispatch.REPLAY_WINDOW_MARGIN_SECONDS + run)
@@ -960,10 +976,11 @@ def test_a_closed_window_still_says_whether_the_job_runs():
     provider.executions = ([provider.execution(f'done-{n}', {}) for n in range(150)]
                            + [provider.execution('oof-1', {'OOF_MATERIALIZE_CADENCE': 'daily'}, running=True)])
     bucket = ReplayBucket()
+    live_ctx = dispatch.current_context_identity({'l4Distribution': LIVE})
     out = dispatch.dispatch_independent_replay('2026-11-27', jobs=Client(), config={'l4Distribution': LIVE},
                                                bucket=bucket, now=late)
     assert out == {'status': 'skipped', 'business_date': '2026-11-27', 'reason': 'outside_window',
-                   'job_running': True, 'active_execution': 'oof-1'}
+                   'context_identity': live_ctx, 'job_running': True, 'active_execution': 'oof-1'}
     assert provider.run_calls == [] and bucket.values == {} and len(provider.list_calls) == 2
     provider, Client = replay_provider()
 
@@ -973,7 +990,7 @@ def test_a_closed_window_still_says_whether_the_job_runs():
     out = dispatch.dispatch_independent_replay('2026-11-27', jobs=Blind(), config={'l4Distribution': LIVE},
                                                bucket=ReplayBucket(), now=late)
     assert out == {'status': 'skipped', 'business_date': '2026-11-27', 'reason': 'outside_window',
-                   'job_running': None, 'active_execution': None} and provider.run_calls == []
+                   'context_identity': live_ctx, 'job_running': None, 'active_execution': None} and provider.run_calls == []
 
 
 def test_the_closed_window_lookup_requests_each_page_with_what_is_left_of_the_deadline(monkeypatch):
@@ -2181,4 +2198,140 @@ def test_signal_date_index_migration_eliminates_scan_and_preserves_prod_search_p
     legacy = db.execute(q_legacy, ('2026-09-01',)).fetchall()
     assert len(actual) == 1045
     assert canon(actual) == canon(legacy)
+
+
+def test_board824_per_fingerprint_daily_cap_and_context_route(monkeypatch):
+    """Board #824 PR-1: daily 4-execution cap is tracked per (business_date, context_identity);
+    a fingerprint change on the same business date gets a fresh 4-execution cap while still
+    refusing concurrent executions across fingerprints."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers import l4_distribution as routes
+    from services import l4_opb_replay_dispatch as dispatch
+
+    day = '2026-12-18'
+    cfg_a = {'l4Distribution': deepcopy(LIVE)}
+    cfg_b = {'l4Distribution': deepcopy(LIVE)}
+    cfg_b['l4Distribution']['artifact'] = {**cfg_b['l4Distribution']['artifact'], 'model_checksum': '9' * 64}
+    ctx_a = dispatch.current_context_identity(cfg_a)
+    ctx_b = dispatch.current_context_identity(cfg_b)
+    assert ctx_a != ctx_b and len(ctx_a) == 64 and len(ctx_b) == 64
+
+    provider, Client = replay_provider()
+    bucket = ReplayBucket()
+    # Exhaust ctx_a's 4 executions on `day`.
+    for i in range(dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE):
+        out = dispatch.dispatch_independent_replay(day, jobs=Client(), config=cfg_a, bucket=bucket)
+        assert out['status'] == 'spawned' and out['context_identity'] == ctx_a
+        if i == dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE - 1:
+            # While ctx_a's 4th execution is still running, ctx_b gets `busy` without spending its own cap.
+            busy_b = dispatch.dispatch_independent_replay(day, jobs=Client(), config=cfg_b, bucket=bucket)
+            assert busy_b['status'] == 'busy' and busy_b['context_identity'] == ctx_b
+            assert bucket.state(day, ctx_b)['started'] == 0
+        provider.finish_all()
+    capped_a = dispatch.dispatch_independent_replay(day, jobs=Client(), config=cfg_a, bucket=bucket)
+    assert capped_a == {'status': 'capped', 'business_date': day, 'executions': 4, 'context_identity': ctx_a}
+
+    # Switch fingerprint to ctx_b on the SAME business date: ctx_b gets its own full 4 executions.
+    for _ in range(dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE):
+        out = dispatch.dispatch_independent_replay(day, jobs=Client(), config=cfg_b, bucket=bucket)
+        assert out['status'] == 'spawned' and out['context_identity'] == ctx_b
+        provider.finish_all()
+    capped_b = dispatch.dispatch_independent_replay(day, jobs=Client(), config=cfg_b, bucket=bucket)
+    assert capped_b == {'status': 'capped', 'business_date': day, 'executions': 4, 'context_identity': ctx_b}
+    assert len(provider.run_calls) == 2 * dispatch.MAX_EXECUTIONS_PER_BUSINESS_DATE
+
+    # GET /l4_distribution/opb-arm-replay/context returns live v3 fingerprint or v2 skipped.
+    assert dispatch.resolve_replay_context(config=cfg_a) == {'status': 'ok', 'context_identity': ctx_a}
+    assert dispatch.resolve_replay_context(config={'l4Distribution': V2_POLICY}) == {
+        'status': 'skipped', 'reason': 'policy_not_v3', 'context_identity': None,
+    }
+    monkeypatch.setattr(dispatch, 'resolve_replay_context',
+                        lambda *, deadline=None: {'status': 'ok', 'context_identity': ctx_a})
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app)
+    assert client.get('/l4_distribution/opb-arm-replay/context').json() == {'status': 'ok', 'context_identity': ctx_a}
+
+
+def test_board824_receipt_migration_0088_indexed_lookup_and_pre0088_fallback():
+    """Board #824 PR-1: migration 0088 adds context_identity + composite index; Worker and
+    controller receipt queries run with 0 SCAN / 0 TEMP B-TREE; pre-0088 DB still accepts receipts."""
+    import sqlite3
+    from pathlib import Path
+    from services import l4_opb_replay_dispatch as dispatch
+
+    migrations_dir = Path(__file__).resolve().parents[2] / 'worker/domain-migrations/learning'
+    ctx_a, ctx_b = 'a' * 64, 'b' * 64
+
+    # 1) Full schema (0075 + 0077 + 0088)
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    for name in ('0075_l4_opb_arm_replay_v2.sql', '0077_l4_opb_arm_replay_runs_warm_start.sql',
+                 '0088_l4_opb_arm_replay_runs_context_identity.sql'):
+        db.executescript((migrations_dir / name).read_text(encoding='utf-8'))
+
+    class SqliteLearning:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def query(self, sql, params):
+            return [dict(r) for r in self.conn.execute(sql, params)]
+
+        def batch_execute(self, statements):
+            for sql, params in statements:
+                self.conn.execute(sql, params)
+
+    learning = SqliteLearning(db)
+    dispatch.write_run_receipt(learning, business_date='2026-12-18', execution_id='exec-a1',
+                               result={'status': 'ok', 'progress': 10}, context_identity=ctx_a)
+    assert dispatch._prior_executions(learning, '2026-12-18', context_identity=ctx_a) == 1
+    assert dispatch._prior_executions(learning, '2026-12-18', context_identity=ctx_b) == 0
+
+    for sql, params in (
+        ('SELECT * FROM l4_opb_arm_replay_runs_v1 WHERE business_date=? AND context_identity=? '
+         'ORDER BY finished_at DESC LIMIT 1', ('2026-12-18', ctx_a)),
+        ('SELECT COUNT(*) AS n FROM l4_opb_arm_replay_runs_v1 WHERE business_date=? AND context_identity=?',
+         ('2026-12-18', ctx_b)),
+    ):
+        plan = [r['detail'] for r in db.execute('EXPLAIN QUERY PLAN ' + sql, params)]
+        assert all('SCAN' not in line.upper() for line in plan), plan
+        assert all('TEMP B-TREE' not in line.upper() for line in plan), plan
+        assert any('idx_l4_opb_arm_replay_runs_v1_context_finished' in line for line in plan), plan
+
+    # 2) Pre-0088 DB (only 0075 + 0077): write_run_receipt falls back cleanly without crashing.
+    pre_db = sqlite3.connect(':memory:')
+    pre_db.row_factory = sqlite3.Row
+    for name in ('0075_l4_opb_arm_replay_v2.sql', '0077_l4_opb_arm_replay_runs_warm_start.sql'):
+        pre_db.executescript((migrations_dir / name).read_text(encoding='utf-8'))
+    pre_learning = SqliteLearning(pre_db)
+    dispatch.write_run_receipt(pre_learning, business_date='2026-12-18', execution_id='exec-pre',
+                               result={'status': 'ok', 'progress': 5}, context_identity=ctx_a)
+    rows = pre_learning.query('SELECT * FROM l4_opb_arm_replay_runs_v1 WHERE business_date=?', ['2026-12-18'])
+    assert len(rows) == 1 and rows[0]['progress'] == 5 and 'context_identity' not in rows[0]
+
+
+def test_board824_deferred_summary_tags_business_date_and_fingerprint_prefix():
+    """Board #824 Item 3: opb_replay_deferred carries @<business_date>:<fp8> when known."""
+    import oof_materialize_job_main as job
+
+    fp = '1a2b3c4d' + '0' * 56
+    assert job._opb_attention({
+        'status': 'ok', 'business_date': '2026-12-18', 'context_identity': fp,
+        'deferred_dates': ['2026-11-01', '2026-11-02'],
+    }) == 'attention=opb_replay_deferred:2@2026-12-18:1a2b3c4d'
+    assert job._opb_attention({
+        'status': 'ok', 'business_date': '2026-12-18', 'deferred_dates': ['2026-11-01'],
+    }) == 'attention=opb_replay_deferred:1@2026-12-18'
+    assert job._opb_attention({
+        'status': 'ok', 'deferred_dates': ['2026-11-01'],
+    }) == 'attention=opb_replay_deferred:1'
+    nightly = job._summary('run-1', {
+        'status': 'success',
+        'opb_arm_replay': {
+            'status': 'ok', 'business_date': '2026-12-18', 'context_identity': fp,
+            'deferred_dates': ['2026-11-01'] * 44,
+        },
+    }, mode='daily')
+    assert 'attention=opb_replay_deferred:44@2026-12-18:1a2b3c4d' in nightly
 

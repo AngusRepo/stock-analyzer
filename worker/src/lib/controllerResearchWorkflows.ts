@@ -586,6 +586,8 @@ export async function runActive8OofLifecycle(
               runFailed: Boolean(m.run_failed),
               capped: Boolean(m.capped),
               warm: parseWarmStart(m.warm_start == null ? null : JSON.stringify(m.warm_start)),
+              businessDate: typeof m.business_date === 'string' ? m.business_date : runDate,
+              contextIdentity: typeof m.context_identity === 'string' ? m.context_identity : null,
             }).trim()
           }
         } catch {

@@ -83,6 +83,19 @@ def monthly_training_closure(checksum: str):
         raise HTTPException(409, str(exc)) from exc
 
 
+@router.get('/opb-arm-replay/context')
+async def opb_arm_replay_context():
+    """Return the active OPB v3 context_identity so the Worker can bind completion markers."""
+    import asyncio
+    import time
+    from services.l4_opb_replay_dispatch import CONFIG_DEADLINE_SECONDS, resolve_replay_context
+    deadline = time.monotonic() + CONFIG_DEADLINE_SECONDS
+    try:
+        return await asyncio.to_thread(resolve_replay_context, deadline=deadline)
+    except Exception as exc:
+        raise HTTPException(503, f'opb_arm_replay_context_failed:{type(exc).__name__}') from exc
+
+
 class OpbArmReplayRequest(BaseModel):
     business_date: str = Field(pattern=r'^\d{4}-\d{2}-\d{2}$')
 

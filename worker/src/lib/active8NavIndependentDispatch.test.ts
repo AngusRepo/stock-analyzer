@@ -118,7 +118,10 @@ test('a pipeline that has not succeeded parks the daily job instead of dispatchi
   const original = globalThis.fetch
   globalThis.fetch = async (url: any) => {
     // The OPB arm replay is booked on its own when the job is not dispatched (2026-11-19).
-    if (String(url).endsWith('/l4_distribution/opb-arm-replay')) { replays++; return Response.json({ status: 'spawned', execution_id: 'r' }) }
+    if (String(url).endsWith('/l4_distribution/opb-arm-replay/context')) {
+      return Response.json({ status: 'ok', context_identity: 'a'.repeat(64) })
+    }
+    if (String(url).endsWith('/l4_distribution/opb-arm-replay')) { replays++; return Response.json({ status: 'spawned', execution_id: 'r', context_identity: 'a'.repeat(64) }) }
     calls++; return Response.json({ status: 'spawned' })
   }
   let stage: {status: string; last_error: string | null} | null = null
@@ -149,12 +152,15 @@ test('sealed nightly phase blocks watchdog before Cloud Run and resumes after pu
   const kv = new Map<string, string>()
   const original = globalThis.fetch
   globalThis.fetch = async (url: any) => {
+    if (String(url).endsWith('/l4_distribution/opb-arm-replay/context')) {
+      return Response.json({ status: 'ok', context_identity: 'a'.repeat(64) })
+    }
     if (String(url).endsWith('/l4_distribution/opb-arm-replay')) {
       replays++
       // The job finishes after this tick returns and leaves its run receipt.
       runReceipt = { status: 'ok', complete: 1, failed_dates_json: '[]', deferred_dates_json: '[]',
-        rejected_dates_json: '["2026-09-24"]', finished_at: '2026-10-02T18:10:00Z' }
-      return Response.json({ status: 'spawned', execution_id: 'r' })
+        rejected_dates_json: '["2026-09-24"]', finished_at: '2026-10-02T18:10:00Z', context_identity: 'a'.repeat(64) }
+      return Response.json({ status: 'spawned', execution_id: 'r', context_identity: 'a'.repeat(64) })
     }
     calls++; return Response.json({ status: 'spawned' })
   }

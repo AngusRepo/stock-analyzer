@@ -117,6 +117,16 @@ from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
 MARKET_CHALLENGER_ARTIFACT_NAMES = frozenset(_CHALLENGER_BASE)
 PRODUCTION_ARTIFACT_EXTENSIONS.update({
     alias: PRODUCTION_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
+# C13 Stage 1 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
+# extensions for tree families while PRODUCTION_ARTIFACT_EXTENSIONS / model_artifact_path stay unchanged.
+ALLOWED_ARTIFACT_EXTENSIONS: dict[str, frozenset[str]] = {
+    model: frozenset({ext}) for model, ext in PRODUCTION_ARTIFACT_EXTENSIONS.items()
+}
+ALLOWED_ARTIFACT_EXTENSIONS["LightGBM"] = frozenset({"joblib", "txt"})
+ALLOWED_ARTIFACT_EXTENSIONS["ExtraTrees"] = frozenset({"joblib", "npz"})
+ALLOWED_ARTIFACT_EXTENSIONS.update({
+    alias: ALLOWED_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()
+})
 PRODUCTION_ARTIFACT_MODEL_NAMES = frozenset(PRODUCTION_ARTIFACT_EXTENSIONS)
 ACTIVE8_ARTIFACT_MODEL_NAMES = PRODUCTION_ARTIFACT_MODEL_NAMES - {"TimesFM"}
 # The legacy zero-weight per-model shadow slots (live shadow / observation selection) are the
@@ -222,7 +232,7 @@ def artifact_extension_blocker(row: dict[str, Any]) -> dict[str, Any] | None:
     model_name = str(row.get("model_name") or "").strip()
     if not model_name or not is_production_artifact_model(model_name):
         return None
-    expected_ext = PRODUCTION_ARTIFACT_EXTENSIONS.get(model_name)
+    allowed_exts = ALLOWED_ARTIFACT_EXTENSIONS.get(model_name)
     artifact_path = str(row.get("artifact_path") or "").strip()
     if not artifact_path:
         return {
@@ -232,11 +242,14 @@ def artifact_extension_blocker(row: dict[str, Any]) -> dict[str, Any] | None:
             "severity": "blocker",
         }
     actual_ext = artifact_path.rsplit(".", 1)[-1].lower() if "." in artifact_path else ""
-    if expected_ext and actual_ext != expected_ext:
+    if allowed_exts and actual_ext not in allowed_exts:
+        sorted_exts = sorted(allowed_exts)
+        expected_label = "|".join(sorted_exts)
+        expected_suffixes = " or ".join(f".{ext}" for ext in sorted_exts)
         return {
-            "code": f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_ext}",
+            "code": f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_label}",
             "label": "Artifact extension does not match the production runtime",
-            "next_action": f"Use a {model_name} artifact ending in .{expected_ext}, or retrain/register a compatible artifact.",
+            "next_action": f"Use a {model_name} artifact ending in {expected_suffixes}, or retrain/register a compatible artifact.",
             "severity": "blocker",
         }
     return None

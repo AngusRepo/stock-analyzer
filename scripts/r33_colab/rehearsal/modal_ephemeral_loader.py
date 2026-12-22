@@ -326,23 +326,41 @@ def resolve_verified_image_id(
     return lock_image_id
 
 
-def _resolve_fixture_keys_and_matrix(
+def _resolve_fixture_scope(
     fixture_payload: Mapping[str, Any],
     *,
     alias: str,
-    metadata: Mapping[str, Any],
-) -> tuple[list[str], list[str], np.ndarray]:
-    """Extract aligned `(dates, symbols, X_matrix)` from the serving fixture (fail-closed)."""
+) -> tuple[Mapping[str, Any], list[str], list[str]]:
+    """Extract per-alias fixture scope and aligned `(dates, symbols)` (fail-closed)."""
     if not isinstance(fixture_payload, Mapping) or not fixture_payload:
         raise ValueError(f"serving_fixture_empty:{alias}")
 
     per_alias = fixture_payload.get("by_alias")
-    scoped = per_alias.get(alias) if isinstance(per_alias, Mapping) and isinstance(per_alias.get(alias), Mapping) else fixture_payload
+    scoped = (
+        per_alias.get(alias)
+        if isinstance(per_alias, Mapping) and isinstance(per_alias.get(alias), Mapping)
+        else fixture_payload
+    )
 
-    symbols_raw = scoped.get("symbols") or scoped.get("keys") or fixture_payload.get("symbols") or fixture_payload.get("keys")
+    symbols_raw = (
+        scoped.get("symbols")
+        or scoped.get("keys")
+        or (
+            scoped.get("serving_window", {}).get("symbols")
+            if isinstance(scoped.get("serving_window"), Mapping)
+            else None
+        )
+        or (
+            [p.get("symbol") or p.get("stock_id") for p in scoped["payloads"]]
+            if isinstance(scoped.get("payloads"), list) and scoped.get("payloads")
+            else None
+        )
+        or fixture_payload.get("symbols")
+        or fixture_payload.get("keys")
+    )
     if not isinstance(symbols_raw, list) or len(symbols_raw) < MIN_SERVING_FIXTURE_ROWS:
         raise ValueError(f"serving_fixture_symbols_invalid:{alias}")
-    symbols = [str(s).strip() for s in symbols_raw]
+    symbols = [str(s or "").strip() for s in symbols_raw]
     if any(not s for s in symbols):
         raise ValueError(f"serving_fixture_blank_symbol:{alias}")
 
@@ -352,11 +370,32 @@ def _resolve_fixture_keys_and_matrix(
             raise ValueError(f"serving_fixture_dates_length_mismatch:{alias}")
         dates = [str(d)[:10] for d in dates_raw]
     else:
-        as_of = str(scoped.get("as_of") or fixture_payload.get("as_of") or "").strip()[:10]
+        sw = scoped.get("serving_window") if isinstance(scoped.get("serving_window"), Mapping) else {}
+        as_of = str(
+            scoped.get("signal_date")
+            or scoped.get("as_of")
+            or sw.get("signal_date")
+            or fixture_payload.get("signal_date")
+            or fixture_payload.get("as_of")
+            or ""
+        ).strip()[:10]
         if not as_of:
             raise ValueError(f"serving_fixture_dates_or_as_of_missing:{alias}")
         dates = [as_of] * len(symbols)
 
+    return scoped, dates, symbols
+
+
+def _resolve_tabular_matrix(
+    scoped: Mapping[str, Any],
+    fixture_payload: Mapping[str, Any],
+    *,
+    alias: str,
+    metadata: Mapping[str, Any],
+    expected_rows: int,
+    expected_feature_names: Sequence[str] | None = None,
+) -> tuple[np.ndarray, list[str] | None]:
+    """Extract and column-align a finite 2D float32 feature matrix for tabular models (fail-closed)."""
     raw_features = scoped.get("features")
     if raw_features is None:
         raw_features = fixture_payload.get("features")
@@ -365,26 +404,48 @@ def _resolve_fixture_keys_and_matrix(
 
     feature_names_fixture = scoped.get("feature_names") or fixture_payload.get("feature_names")
     x_arr = np.asarray(raw_features, dtype=np.float32)
-    if x_arr.ndim != 2 or x_arr.shape[0] != len(symbols) or x_arr.shape[1] < 1:
+    if x_arr.ndim != 2 or x_arr.shape[0] != expected_rows or x_arr.shape[1] < 1:
         raise ValueError(f"serving_fixture_features_shape_invalid:{alias}:{x_arr.shape}")
 
-    # Align columns by feature_names if both fixture and artifact metadata specify them.
-    meta_feature_names = metadata.get("feature_names")
-    if (
-        isinstance(feature_names_fixture, list)
-        and isinstance(meta_feature_names, list)
-        and meta_feature_names
-        and len(feature_names_fixture) == x_arr.shape[1]
-    ):
-        index_by_name = {str(name): idx for idx, name in enumerate(feature_names_fixture)}
-        missing_cols = [str(c) for c in meta_feature_names if str(c) not in index_by_name]
+    target_feature_names = (
+        list(expected_feature_names)
+        if expected_feature_names is not None and len(expected_feature_names) > 0
+        else (metadata.get("feature_names") if isinstance(metadata.get("feature_names"), list) else None)
+    )
+    resolved_names: list[str] | None = (
+        [str(c) for c in feature_names_fixture]
+        if isinstance(feature_names_fixture, list) and len(feature_names_fixture) == x_arr.shape[1]
+        else None
+    )
+    if resolved_names is not None and target_feature_names:
+        index_by_name = {name: idx for idx, name in enumerate(resolved_names)}
+        missing_cols = [str(c) for c in target_feature_names if str(c) not in index_by_name]
         if missing_cols:
             raise ValueError(f"serving_fixture_missing_model_features:{alias}:{missing_cols[:5]}")
-        col_idx = [index_by_name[str(c)] for c in meta_feature_names]
+        col_idx = [index_by_name[str(c)] for c in target_feature_names]
         x_arr = x_arr[:, col_idx]
+        resolved_names = [str(c) for c in target_feature_names]
 
     if not bool(np.all(np.isfinite(x_arr))):
         raise ValueError(f"serving_fixture_non_finite_features:{alias}")
+    return x_arr, resolved_names
+
+
+def _resolve_fixture_keys_and_matrix(
+    fixture_payload: Mapping[str, Any],
+    *,
+    alias: str,
+    metadata: Mapping[str, Any],
+) -> tuple[list[str], list[str], np.ndarray]:
+    """Extract aligned `(dates, symbols, X_matrix)` from the serving fixture (fail-closed)."""
+    scoped, dates, symbols = _resolve_fixture_scope(fixture_payload, alias=alias)
+    x_arr, _ = _resolve_tabular_matrix(
+        scoped,
+        fixture_payload,
+        alias=alias,
+        metadata=metadata,
+        expected_rows=len(symbols),
+    )
     return dates, symbols, x_arr
 
 
@@ -408,36 +469,64 @@ def _extract_v3_invariants_from_loaded(
     weights_only_loaded: bool | None,
     feature_count_loaded: int | None,
     fixture_payload: Mapping[str, Any],
+    scoped_fixture: Mapping[str, Any] | None = None,
+    history_sessions_loaded: int | None = None,
 ) -> dict[str, Any]:
     """Extract V3 table invariants directly from loaded model/checkpoint objects and metadata."""
     invariants: dict[str, Any] = {}
     if feature_count_loaded is not None:
         invariants["feature_count"] = int(feature_count_loaded)
 
-    # ModernNCA (#12): read retrieval bank rows and recompute sha256 directly from loaded bank tensor.
+    cp_meta = (
+        checkpoint_payload.get("metadata")
+        if isinstance(checkpoint_payload, Mapping) and isinstance(checkpoint_payload.get("metadata"), Mapping)
+        else {}
+    )
+
+    # ModernNCA (#12): read retrieval bank rows and sha256 directly from loaded ModernNCA seeds[] or bank tensor.
     if isinstance(checkpoint_payload, Mapping):
-        bank_obj = None
-        for key in ("bank_x", "retrieval_bank", "bank", "context_x"):
-            val = checkpoint_payload.get(key)
-            if val is not None:
-                bank_obj = val
-                break
-        if bank_obj is not None:
-            if hasattr(bank_obj, "detach"):
-                bank_arr = np.ascontiguousarray(bank_obj.detach().cpu().numpy())
-            else:
-                bank_arr = np.ascontiguousarray(np.asarray(bank_obj))
-            if bank_arr.ndim >= 1:
-                invariants["bank_rows"] = int(bank_arr.shape[0])
-                computed_bank_sha = hashlib.sha256(bank_arr.tobytes()).hexdigest()
-                declared_bank_sha = str(
-                    checkpoint_payload.get("bank_sha256") or metadata.get("bank_sha256") or ""
-                ).strip().lower().removeprefix("sha256:")
-                if declared_bank_sha and declared_bank_sha != computed_bank_sha:
-                    raise RuntimeError(
-                        f"modernnca_bank_sha256_mismatch:{alias}:declared={declared_bank_sha}:actual={computed_bank_sha}"
-                    )
-                invariants["bank_sha256"] = computed_bank_sha
+        seeds_list = checkpoint_payload.get("seeds")
+        if (
+            isinstance(seeds_list, list)
+            and seeds_list
+            and isinstance(seeds_list[0], Mapping)
+            and seeds_list[0].get("x_bank") is not None
+        ):
+            first_bank = seeds_list[0]["x_bank"]
+            bank_rows = int(first_bank.shape[0]) if hasattr(first_bank, "shape") else len(first_bank)
+            invariants["bank_rows"] = bank_rows
+            # `modernnca_family.load_artifact_bytes` already verified `_compute_bank_sha256(seeds) == bank_sha256`.
+            declared_bank_sha = str(
+                checkpoint_payload.get("bank_sha256")
+                or cp_meta.get("bank_sha256")
+                or metadata.get("bank_sha256")
+                or ""
+            ).strip().lower().removeprefix("sha256:")
+            if declared_bank_sha:
+                invariants["bank_sha256"] = declared_bank_sha
+        else:
+            bank_obj = None
+            for key in ("bank_x", "retrieval_bank", "bank", "context_x"):
+                val = checkpoint_payload.get(key)
+                if val is not None:
+                    bank_obj = val
+                    break
+            if bank_obj is not None:
+                if hasattr(bank_obj, "detach"):
+                    bank_arr = np.ascontiguousarray(bank_obj.detach().cpu().numpy())
+                else:
+                    bank_arr = np.ascontiguousarray(np.asarray(bank_obj))
+                if bank_arr.ndim >= 1:
+                    invariants["bank_rows"] = int(bank_arr.shape[0])
+                    computed_bank_sha = hashlib.sha256(bank_arr.tobytes()).hexdigest()
+                    declared_bank_sha = str(
+                        checkpoint_payload.get("bank_sha256") or metadata.get("bank_sha256") or ""
+                    ).strip().lower().removeprefix("sha256:")
+                    if declared_bank_sha and declared_bank_sha != computed_bank_sha:
+                        raise RuntimeError(
+                            f"modernnca_bank_sha256_mismatch:{alias}:declared={declared_bank_sha}:actual={computed_bank_sha}"
+                        )
+                    invariants["bank_sha256"] = computed_bank_sha
 
     if weights_only_loaded is not None:
         invariants["weights_only_loaded"] = bool(weights_only_loaded)
@@ -445,21 +534,31 @@ def _extract_v3_invariants_from_loaded(
     # Schema / contract fields from loaded checkpoint or verified metadata.
     art_schema = (
         (checkpoint_payload.get("artifact_schema") if isinstance(checkpoint_payload, Mapping) else None)
+        or (checkpoint_payload.get("schema_version") if isinstance(checkpoint_payload, Mapping) else None)
+        or cp_meta.get("artifact_schema")
         or metadata.get("artifact_schema")
+        or metadata.get("schema_version")
     )
     if art_schema:
         invariants["artifact_schema"] = str(art_schema)
 
     panel_contract = (
         (checkpoint_payload.get("panel_contract") if isinstance(checkpoint_payload, Mapping) else None)
+        or (checkpoint_payload.get("input_contract_version") if isinstance(checkpoint_payload, Mapping) else None)
+        or cp_meta.get("panel_contract")
+        or cp_meta.get("input_contract_version")
         or metadata.get("panel_contract")
+        or metadata.get("input_contract_version")
     )
     if panel_contract:
         invariants["panel_contract"] = str(panel_contract)
 
     hist_sessions = (
-        (checkpoint_payload.get("history_sessions") if isinstance(checkpoint_payload, Mapping) else None)
+        history_sessions_loaded
+        or (checkpoint_payload.get("history_sessions") if isinstance(checkpoint_payload, Mapping) else None)
+        or cp_meta.get("history_sessions")
         or metadata.get("history_sessions")
+        or (scoped_fixture.get("history_sessions") if isinstance(scoped_fixture, Mapping) else None)
         or fixture_payload.get("history_sessions")
     )
     if hist_sessions is not None:
@@ -468,7 +567,11 @@ def _extract_v3_invariants_from_loaded(
     # Variant / MASTER / RG / H20 / official_flow metadata checks.
     if isinstance(metadata.get("variant_metadata"), Mapping) and bool(metadata["variant_metadata"]):
         invariants["variant_metadata_verified"] = True
-    elif metadata.get("data_variant") or metadata.get("label_transform"):
+    elif (
+        metadata.get("data_variant")
+        or metadata.get("label_transform")
+        or (isinstance(checkpoint_payload, Mapping) and checkpoint_payload.get("target"))
+    ):
         invariants["variant_metadata_verified"] = True
 
     if (
@@ -477,10 +580,15 @@ def _extract_v3_invariants_from_loaded(
     ):
         invariants["master_metadata_verified"] = True
 
-    if isinstance(metadata.get("transform_receipt"), Mapping) and bool(metadata["transform_receipt"]):
+    if (
+        (isinstance(metadata.get("transform_receipt"), Mapping) and bool(metadata["transform_receipt"]))
+        or (isinstance(checkpoint_payload, Mapping) and isinstance(checkpoint_payload.get("transform_config"), Mapping))
+    ):
         invariants["transform_receipt_verified"] = True
-    if metadata.get("rg_universe_complete") is True or (
-        isinstance(metadata.get("rg_universe"), Mapping) and metadata["rg_universe"].get("complete") is True
+    if (
+        metadata.get("rg_universe_complete") is True
+        or cp_meta.get("rg_universe_complete") is True
+        or (isinstance(metadata.get("rg_universe"), Mapping) and metadata["rg_universe"].get("complete") is True)
     ):
         invariants["rg_universe_complete"] = True
 
@@ -502,18 +610,224 @@ def _extract_v3_invariants_from_loaded(
     return invariants
 
 
-def _run_torch_checkpoint_forward(
+def _infer_timexer_variant(
+    *,
+    metadata: Mapping[str, Any],
+    artifact_bytes: bytes,
+) -> str:
+    """Resolve TimeXer variant (`price|exo137|price131|exo131`) from metadata or safe checkpoint."""
+    tx_meta = metadata.get("timexer") if isinstance(metadata.get("timexer"), Mapping) else {}
+    explicit = str(tx_meta.get("variant") or metadata.get("variant") or "").strip()
+    if explicit in {"price", "exo137", "price131", "exo131"}:
+        return explicit
+
+    from app.formal_feature_contract import FEATURE131_SEMANTIC, timexer_semantic  # noqa: PLC0415
+    from app.torch_safe_load import load_torch_checkpoint_safe  # noqa: PLC0415
+
+    ckpt = load_torch_checkpoint_safe(io.BytesIO(artifact_bytes), map_location="cpu")
+    if not isinstance(ckpt, Mapping):
+        raise RuntimeError("timexer_checkpoint_not_dict")
+    settings = ckpt.get("settings")
+    exogenous = ckpt.get("exogenous")
+    if not isinstance(settings, Mapping) or type(exogenous) is not bool:
+        raise RuntimeError("timexer_checkpoint_missing_settings_or_exogenous")
+    new_schema = timexer_semantic(dict(settings)) == FEATURE131_SEMANTIC
+    if exogenous:
+        return "exo131" if new_schema else "exo137"
+    return "price131" if new_schema else "price"
+
+
+def _run_torch_serving_forward(
     *,
     alias: str,
     base_family: str,
-    payload: Mapping[str, Any],
+    artifact_bytes: bytes,
+    actual_sha256: str,
     metadata: Mapping[str, Any],
-    x_arr: np.ndarray,
+    scoped: Mapping[str, Any],
     fixture_payload: Mapping[str, Any],
+    dates: list[str],
+    symbols: list[str],
     device: str,
-) -> tuple[np.ndarray, int | None, str]:
-    """Instantiate live SHA torch model from `weights_only=True` checkpoint and run real forward pass."""
-    import torch
+) -> tuple[np.ndarray, int | None, str, dict[str, Any] | None, int | None]:
+    """Load real `.pt` artifact via live SHA serving modules (`weights_only=True`) and run serving forward."""
+    import torch  # noqa: PLC0415
+    from app.torch_safe_load import load_torch_checkpoint_safe  # noqa: PLC0415
+
+    # 1. ModernNCA: live `app.modernnca_family.load_artifact_bytes` + `predict_bundle` (seeds[] structure).
+    if base_family == "ModernNCA":
+        try:
+            from app import modernnca_family  # type: ignore[import-not-found]  # noqa: PLC0415
+        except ImportError as exc:
+            raise RuntimeError(f"serving_module_not_merged:{alias}:app.modernnca_family") from exc
+        bundle = modernnca_family.load_artifact_bytes(
+            artifact_bytes,
+            expected_checksum="sha256:" + actual_sha256,
+        )
+        bundle_feats = [str(c) for c in (bundle.get("feature_names") or ())]
+        x_arr, feat_names = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=metadata,
+            expected_rows=len(symbols),
+            expected_feature_names=bundle_feats or None,
+        )
+        scores = np.asarray(
+            modernnca_family.predict_bundle(
+                bundle,
+                x_arr,
+                feature_names=feat_names,
+                device=device,
+            ),
+            dtype=np.float64,
+        ).reshape(-1)
+        return (
+            scores,
+            len(bundle_feats) or int(x_arr.shape[1]),
+            "app.modernnca_family.load_artifact_bytes+predict_bundle",
+            bundle,
+            None,
+        )
+
+    # 2. MASTER / MASTER_RESID3: live `app.master_family.load_artifact_bytes` + `predict_serving_universe` (seeds[]).
+    if base_family == "MASTER":
+        try:
+            from app import master_family  # type: ignore[import-not-found]  # noqa: PLC0415
+        except ImportError as exc:
+            raise RuntimeError(f"serving_module_not_merged:{alias}:app.master_family") from exc
+        bundle = master_family.load_artifact_bytes(
+            artifact_bytes,
+            expected_checksum="sha256:" + actual_sha256,
+        )
+        raw_sw = scoped.get("serving_window")
+        if isinstance(raw_sw, Mapping):
+            serving_window = dict(raw_sw)
+            if "x_seq" not in serving_window:
+                raise ValueError(f"master_serving_window_missing_x_seq:{alias}")
+            serving_window["x_seq"] = np.asarray(serving_window["x_seq"], dtype=np.float32)
+            serving_window.setdefault("signal_date", dates[0])
+            serving_window.setdefault("symbols", list(symbols))
+            if serving_window.get("base_mkt2") is not None:
+                serving_window["base_mkt2"] = np.asarray(serving_window["base_mkt2"], dtype=np.float32)
+        else:
+            raw_x_seq = scoped.get("x_seq") if scoped.get("x_seq") is not None else fixture_payload.get("x_seq")
+            if raw_x_seq is None:
+                raise ValueError(f"master_serving_window_missing:{alias}")
+            serving_window = {
+                "signal_date": dates[0],
+                "symbols": list(symbols),
+                "x_seq": np.asarray(raw_x_seq, dtype=np.float32),
+            }
+            if scoped.get("base_mkt2") is not None:
+                serving_window["base_mkt2"] = np.asarray(scoped["base_mkt2"], dtype=np.float32)
+
+        raw_mkt16 = scoped.get("mkt16_vec")
+        mkt16_vec = np.asarray(raw_mkt16, dtype=np.float32) if raw_mkt16 is not None else None
+        results, _m_receipt = master_family.predict_serving_universe(
+            bundle,
+            serving_window,
+            blocks=scoped.get("blocks"),
+            conditioner=scoped.get("conditioner"),
+            mkt16_vec=mkt16_vec,
+            device=device,
+        )
+        by_sym = {str(r.get("symbol") or ""): r for r in results if isinstance(r, Mapping)}
+        ordered_scores: list[float] = []
+        for sym in symbols:
+            row = by_sym.get(sym)
+            if not row or row.get("available") is not True or row.get("raw_score") is None:
+                err = row.get("error") if isinstance(row, Mapping) else "missing"
+                raise RuntimeError(f"master_serving_prediction_failed:{alias}:{sym}:{err}")
+            ordered_scores.append(float(row["raw_score"]))
+        x_seq_arr = serving_window["x_seq"]
+        hist_sessions = int(x_seq_arr.shape[1]) if x_seq_arr.ndim == 3 else None
+        feat_cnt = int(x_seq_arr.shape[2]) if x_seq_arr.ndim == 3 else None
+        return (
+            np.asarray(ordered_scores, dtype=np.float64),
+            feat_cnt,
+            "app.master_family.load_artifact_bytes+predict_serving_universe",
+            bundle,
+            hist_sessions,
+        )
+
+    # 3. TimeXer: live `app.timexer_runtime.load_checkpoint` + `predict_inputs` (or `predict_asof`).
+    if base_family == "TimeXer":
+        from app.timexer_runtime import load_checkpoint, predict_asof, predict_inputs  # noqa: PLC0415
+
+        expected_variant = _infer_timexer_variant(metadata=metadata, artifact_bytes=artifact_bytes)
+        model, settings = load_checkpoint(
+            artifact_bytes,
+            expected_checksum="sha256:" + actual_sha256,
+            expected_variant=expected_variant,
+            device=device,
+        )
+        raw_inputs = scoped.get("timexer_inputs")
+        if raw_inputs is None:
+            raw_inputs = fixture_payload.get("timexer_inputs")
+        if raw_inputs is not None:
+            parsed_inputs: list[tuple[np.ndarray, float, float, float]] = []
+            for item in raw_inputs:
+                if isinstance(item, Mapping):
+                    vals = np.asarray(item["values"], dtype=np.float32)
+                    parsed_inputs.append((vals, float(item["mean"]), float(item["scale"]), float(item["last_price"])))
+                else:
+                    vals = np.asarray(item[0], dtype=np.float32)
+                    parsed_inputs.append((vals, float(item[1]), float(item[2]), float(item[3])))
+            if len(parsed_inputs) != len(symbols):
+                raise ValueError(
+                    f"timexer_inputs_row_count_mismatch:{alias}:inputs={len(parsed_inputs)}:symbols={len(symbols)}"
+                )
+            scores = np.asarray(predict_inputs(model, parsed_inputs, device=device), dtype=np.float64).reshape(-1)
+            feat_cnt = int(parsed_inputs[0][0].shape[-1]) if parsed_inputs else None
+            return (
+                scores,
+                feat_cnt,
+                "app.timexer_runtime.load_checkpoint+predict_inputs",
+                {"settings": settings, "variant": expected_variant},
+                int(settings.get("seq_len")) if settings.get("seq_len") is not None else None,
+            )
+
+        raw_histories = scoped.get("histories")
+        raw_feat_histories = scoped.get("feature_histories")
+        raw_calendar = scoped.get("calendar")
+        if isinstance(raw_histories, Mapping) and isinstance(raw_feat_histories, Mapping) and raw_calendar is not None:
+            exogenous = expected_variant in {"exo137", "exo131"}
+            histories = {str(k): (v[0], v[1]) for k, v in raw_histories.items()}
+            feat_histories = {
+                str(k): (v[0], np.asarray(v[1], dtype=np.float32)) for k, v in raw_feat_histories.items()
+            }
+            preds = predict_asof(
+                model,
+                settings=settings,
+                exogenous=exogenous,
+                histories=histories,
+                feature_histories=feat_histories,
+                calendar=list(raw_calendar),
+                symbols=list(symbols),
+                signal_date=dates[0],
+                device=device,
+            )
+            by_sym = {str(r.get("symbol") or ""): r for r in preds}
+            ordered_scores = []
+            for sym in symbols:
+                row = by_sym.get(sym)
+                if not row or row.get("available") is not True or row.get("raw_score") is None:
+                    raise RuntimeError(f"timexer_predict_asof_unavailable:{alias}:{sym}:{row.get('reason') if row else 'missing'}")
+                ordered_scores.append(float(row["raw_score"]))
+            return (
+                np.asarray(ordered_scores, dtype=np.float64),
+                None,
+                "app.timexer_runtime.load_checkpoint+predict_asof",
+                {"settings": settings, "variant": expected_variant},
+                int(settings.get("seq_len")) if settings.get("seq_len") is not None else None,
+            )
+        raise ValueError(f"timexer_fixture_inputs_missing:{alias}")
+
+    # Load standard single-state_dict torch checkpoint strictly via weights_only=True.
+    payload = load_torch_checkpoint_safe(io.BytesIO(artifact_bytes), map_location="cpu")
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"torch_checkpoint_not_dict:{alias}")
 
     state_dict = payload.get("state_dict")
     if not isinstance(state_dict, Mapping) or not state_dict:
@@ -522,114 +836,215 @@ def _run_torch_checkpoint_forward(
     architecture = payload.get("architecture")
     if not isinstance(architecture, Mapping):
         architecture = metadata.get("architecture") if isinstance(metadata.get("architecture"), Mapping) else {}
+    embedded_meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+    effective_meta = {**dict(embedded_meta), **dict(metadata)}
 
-    # 1. TabM / TabM_MKT* via live SHA app.tabm_batch_runtime
+    # 4. TabM / TabM_MKT* via live SHA `app.tabm_batch_runtime.predict_tabm_scores`
     if base_family == "TabM":
-        from app.tabm_batch_runtime import TabMArtifact, _build_tabm_ranker, predict_tabm_scores
+        from app.tabm_batch_runtime import TabMArtifact, _build_tabm_ranker, predict_tabm_scores  # noqa: PLC0415
 
-        model = _build_tabm_ranker(dict(architecture), dict(metadata))
+        x_arr, _ = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=effective_meta,
+            expected_rows=len(symbols),
+        )
+        model = _build_tabm_ranker(dict(architecture), effective_meta)
         model.load_state_dict(state_dict)
         model.eval()
         art = TabMArtifact(
             model=model,
-            metadata=dict(metadata),
-            source_path=str(metadata.get("artifact_path") or alias),
-            version=str(metadata.get("version") or "rehearsal"),
+            metadata=effective_meta,
+            source_path=str(effective_meta.get("artifact_path") or alias),
+            version=str(effective_meta.get("version") or "rehearsal"),
         )
         scores = np.asarray(predict_tabm_scores(art, features=x_arr), dtype=np.float64).reshape(-1)
         feat_count = int(architecture.get("n_features") or architecture.get("input_dim") or x_arr.shape[1])
-        return scores, feat_count, "app.tabm_batch_runtime.predict_tabm_scores"
+        return scores, feat_count, "app.tabm_batch_runtime.predict_tabm_scores", payload, None
 
-    # 2. GNN via live SHA app.gnn_batch_runtime
+    # 5. GNN via live SHA `app.gnn_batch_runtime.predict_graphsage_scores` (applies feature_standardization & real graph!)
     if base_family == "GNN":
-        from app.gnn_batch_runtime import _build_graphsage_ranker
+        from app.gnn_batch_runtime import (  # noqa: PLC0415
+            GraphSAGEArtifact,
+            _build_graphsage_ranker,
+            predict_graphsage_scores,
+        )
 
-        model = _build_graphsage_ranker(dict(architecture)).to(device)
+        x_arr, _ = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=effective_meta,
+            expected_rows=len(symbols),
+        )
+        model = _build_graphsage_ranker(dict(architecture))
         model.load_state_dict(state_dict)
         model.eval()
-        n_nodes = x_arr.shape[0]
-        raw_edges = fixture_payload.get("edge_index")
-        if raw_edges is not None:
-            edge_index = torch.tensor(raw_edges, dtype=torch.long, device=device)
-        else:
-            idx = torch.arange(n_nodes, dtype=torch.long, device=device)
-            edge_index = torch.stack([idx, idx], dim=0)
-        with torch.inference_mode():
-            out = model(torch.from_numpy(x_arr).to(device), edge_index)
-        scores = out.detach().cpu().numpy().astype(np.float64).reshape(-1)
+        art = GraphSAGEArtifact(
+            model=model,
+            metadata=effective_meta,
+            source_path=str(effective_meta.get("artifact_path") or alias),
+            version=str(effective_meta.get("version") or "rehearsal"),
+        )
+        price_series = scoped.get("price_series") or fixture_payload.get("price_series") or []
+        context_records = scoped.get("context_records")
+        if context_records is None:
+            context_records = fixture_payload.get("context_records")
+        scores_arr, _graph_report = predict_graphsage_scores(
+            art,
+            node_features=x_arr,
+            price_series=list(price_series),
+            context_records=list(context_records) if context_records is not None else None,
+        )
+        scores = np.asarray(scores_arr, dtype=np.float64).reshape(-1)
         feat_count = int(architecture.get("n_features") or architecture.get("input_dim") or x_arr.shape[1])
-        return scores, feat_count, "app.gnn_batch_runtime._build_graphsage_ranker"
+        return scores, feat_count, "app.gnn_batch_runtime.predict_graphsage_scores", payload, None
 
-    # 3. ALSTM via live SHA app.alstm_family
+    # 6. ALSTM via live SHA `app.alstm_family.predict_payloads` (applies checkpoint `input_normalization`!)
     if base_family == "ALSTM":
-        from app.alstm_family import build_model as build_alstm_model
+        from app import alstm_family as fam  # noqa: PLC0415
 
-        cfg = payload.get("config") if isinstance(payload.get("config"), Mapping) else dict(architecture)
-        model = build_alstm_model(dict(cfg)).to(device)
-        model.load_state_dict(state_dict)
-        model.eval()
-        with torch.inference_mode():
-            out = model(torch.from_numpy(x_arr).to(device))
-        scores = out.detach().cpu().numpy().astype(np.float64).reshape(-1)
-        return scores, int(x_arr.shape[1]), "app.alstm_family.build_model"
-
-    # 4. TimeXer via live SHA app.timexer_runtime
-    if base_family == "TimeXer":
-        from app.timexer_runtime import official_model
-
-        settings = payload.get("settings")
-        exogenous = payload.get("exogenous")
-        if isinstance(settings, Mapping) and isinstance(exogenous, bool):
-            model = official_model(dict(settings), exogenous).to(device)
-            model.load_state_dict(state_dict, strict=True)
-            model.eval()
-            raw_seq = fixture_payload.get("timexer_sequences")
-            if raw_seq is None:
-                raise RuntimeError(f"timexer_fixture_sequences_missing:{alias}")
-            seq_t = torch.from_numpy(np.asarray(raw_seq, dtype=np.float32)).to(device)
-            with torch.inference_mode():
-                out = model(seq_t, None, None, None)[:, -1, 0]
-            scores = out.detach().cpu().numpy().astype(np.float64).reshape(-1)
-            return scores, int(seq_t.shape[-1]), "app.timexer_runtime.official_model"
-
-    # 5. ModernNCA via live SHA app.modernnca_family (merged on 12/23 D6)
-    if base_family == "ModernNCA":
-        try:
-            from app import modernnca_family  # type: ignore[import-not-found]
-        except ImportError:
-            modernnca_family = None
-        if modernnca_family is not None and hasattr(modernnca_family, "load_and_predict"):
-            scores = np.asarray(
-                modernnca_family.load_and_predict(payload, metadata, x_arr, device=device),
-                dtype=np.float64,
-            ).reshape(-1)
-            return scores, int(x_arr.shape[1]), "app.modernnca_family.load_and_predict"
-
-    # 6. MASTER / MASTER_RESID3 via live SHA app.master_family (merged on 12/23 D6)
-    if base_family == "MASTER":
-        try:
-            from app import master_family  # type: ignore[import-not-found]
-        except ImportError:
-            master_family = None
-        if master_family is not None and hasattr(master_family, "load_and_predict"):
-            scores = np.asarray(
-                master_family.load_and_predict(payload, metadata, x_arr, device=device),
-                dtype=np.float64,
-            ).reshape(-1)
-            return scores, int(x_arr.shape[1]), "app.master_family.load_and_predict"
-
-    # 7. Explicit self-contained linear torch checkpoint (used by real torch_safe_load offline tests & simple probes)
-    if str(architecture.get("type") or "").lower() == "torch_linear_v1":
-        in_features = int(architecture.get("n_features") or x_arr.shape[1])
-        model = torch.nn.Linear(in_features, 1).to(device)
+        raw_cfg = payload.get("config") if isinstance(payload.get("config"), Mapping) else architecture
+        model_cfg = {k: raw_cfg[k] for k in ("d_feat", "hidden_size", "num_layers", "dropout") if k in raw_cfg}
+        model = fam.build_model(model_cfg).to(device)
         model.load_state_dict(state_dict, strict=True)
         model.eval()
+
+        norm = payload.get("input_normalization")
+        if not isinstance(norm, Mapping):
+            norm = effective_meta.get("input_normalization") if isinstance(effective_meta.get("input_normalization"), Mapping) else {}
+        expected_width = fam.N_FIELDS * fam.SEQ_LEN
+        if len(norm.get("median") or []) != expected_width or len(norm.get("scale") or []) != expected_width:
+            raise RuntimeError(f"alstm_serving_normalization_missing:{alias}")
+
+        alstm_payloads = (
+            scoped.get("payloads")
+            or scoped.get("alstm_payloads")
+            or fixture_payload.get("alstm_payloads")
+        )
+        if isinstance(alstm_payloads, list) and alstm_payloads:
+            results, _receipt = fam.predict_payloads(
+                model,
+                dict(norm),
+                alstm_payloads,
+                signal_date=dates[0],
+                device=device,
+            )
+            by_sym = {str(r.get("symbol") or ""): r for r in results}
+            ordered_scores = []
+            for sym in symbols:
+                row = by_sym.get(sym)
+                if not row or row.get("available") is not True or row.get("raw_score") is None:
+                    err = row.get("error") if isinstance(row, Mapping) else "missing"
+                    raise RuntimeError(f"alstm_predict_payloads_failed:{alias}:{sym}:{err}")
+                ordered_scores.append(float(row["raw_score"]))
+            return (
+                np.asarray(ordered_scores, dtype=np.float64),
+                expected_width,
+                "app.alstm_family.predict_payloads",
+                payload,
+                fam.SEQ_LEN,
+            )
+
+        # Fallback only if caller supplied pre-built raw Alpha360 360-dim windows: still apply exact Windows normalization!
+        x_arr, _ = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=effective_meta,
+            expected_rows=len(symbols),
+        )
+        if x_arr.shape[1] != expected_width:
+            raise ValueError(f"alstm_window_width_invalid:{alias}:actual={x_arr.shape[1]}:expected={expected_width}")
+        med_t = torch.from_numpy(np.asarray(norm["median"], dtype=np.float64)).float().to(device)
+        scale_t = torch.from_numpy(np.asarray(norm["scale"], dtype=np.float64)).float().to(device)
+        x_t = (torch.from_numpy(x_arr).to(device) - med_t) / scale_t
+        x_t = torch.nan_to_num(torch.clamp(x_t, -fam.NORM_CLIP, fam.NORM_CLIP), nan=0.0)
         with torch.inference_mode():
-            out = model(torch.from_numpy(x_arr).to(device)).reshape(-1)
-        scores = out.detach().cpu().numpy().astype(np.float64)
-        return scores, in_features, "app.torch_safe_load.load_torch_checkpoint_safe"
+            out = model(x_t)
+        scores = out.detach().cpu().numpy().astype(np.float64).reshape(-1)
+        return scores, expected_width, "app.alstm_family.build_model+input_normalization", payload, fam.SEQ_LEN
 
     raise RuntimeError(f"unsupported_torch_serving_loader:{alias}:base_family={base_family}")
+
+
+def _run_nf_serving_forward(
+    *,
+    alias: str,
+    base_family: str,
+    artifact_bytes: bytes,
+    metadata: Mapping[str, Any],
+    scoped: Mapping[str, Any],
+    fixture_payload: Mapping[str, Any],
+    dates: list[str],
+    symbols: list[str],
+) -> tuple[np.ndarray, Any, str]:
+    """Load real NeuralForecast `.zip` artifact and run live `_predict_horizon_by_id_with_column`."""
+    import pandas as pd  # noqa: PLC0415
+    from app.neuralforecast_sequence_runtime import (  # noqa: PLC0415
+        DEFAULT_PRED_LEN,
+        DEFAULT_SEQ_LEN,
+        SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1,
+        _predict_horizon_by_id_with_column,
+        _series_list_to_calendar_df_rows,
+        _series_list_to_df_rows,
+        resolve_sequence_window_semantic,
+    )
+    from app.nf_artifact_safe import load_nf_artifact_safe  # noqa: PLC0415
+
+    model_obj = load_nf_artifact_safe(artifact_bytes)
+    if model_obj is None:
+        raise RuntimeError(f"nf_artifact_load_failed:{alias}")
+
+    raw_nf = scoped.get("nf_dataframe")
+    if raw_nf is None:
+        raw_nf = fixture_payload.get("nf_dataframe")
+    raw_series = scoped.get("series_list")
+    if raw_series is None:
+        raw_series = fixture_payload.get("series_list")
+
+    if raw_nf is not None:
+        df = raw_nf.copy() if isinstance(raw_nf, pd.DataFrame) else pd.DataFrame(raw_nf)
+    elif isinstance(raw_series, list) and raw_series:
+        window_semantic = resolve_sequence_window_semantic(dict(metadata))
+        seq_len = int(metadata.get("seq_len") or DEFAULT_SEQ_LEN)
+        if window_semantic == SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1:
+            rows, eval_rows = _series_list_to_calendar_df_rows(
+                raw_series,
+                seq_len=seq_len,
+                signal_date=dates[0],
+            )
+        else:
+            rows, eval_rows = _series_list_to_df_rows(raw_series, seq_len=seq_len)
+        row_errs = [r for r in eval_rows if r.get("error")]
+        if row_errs:
+            raise ValueError(f"nf_series_list_invalid:{alias}:{row_errs[0]}")
+        df = pd.DataFrame(rows)
+    else:
+        raise ValueError(f"nf_serving_fixture_dataframe_missing:{alias}")
+
+    required_cols = {"unique_id", "ds", "y"}
+    if not required_cols.issubset(set(df.columns)):
+        raise ValueError(f"nf_dataframe_missing_columns:{alias}:{sorted(required_cols - set(df.columns))}")
+    df = df.copy()
+    df["unique_id"] = df["unique_id"].astype(str)
+    if not pd.api.types.is_integer_dtype(df["ds"]) and not pd.api.types.is_datetime64_any_dtype(df["ds"]):
+        df["ds"] = pd.to_datetime(df["ds"])
+
+    pred_len = int(metadata.get("pred_len") or getattr(model_obj, "h", None) or DEFAULT_PRED_LEN)
+    horizon_idx = int(scoped.get("horizon_idx") or scoped.get("horizon_used") or pred_len)
+    pred_by_id, _pred_col = _predict_horizon_by_id_with_column(
+        model_obj,
+        df,
+        horizon_idx=horizon_idx,
+        model_name=base_family,
+    )
+    missing_uids = [s for s in symbols if s not in pred_by_id]
+    if missing_uids:
+        raise RuntimeError(f"nf_predictions_missing_symbols:{alias}:{missing_uids[:5]}")
+    raw_scores = np.asarray([float(pred_by_id[s]) for s in symbols], dtype=np.float64)
+    return raw_scores, model_obj, "app.neuralforecast_sequence_runtime._predict_horizon_by_id_with_column"
 
 
 def _load_serving_in_modal_container(
@@ -719,18 +1134,26 @@ def _load_serving_in_modal_container(
     fixture_payload = request_item.get("fixture_payload")
     if not isinstance(fixture_payload, Mapping):
         raise ValueError(f"serving_fixture_missing:{alias}")
-    dates, symbols, x_arr = _resolve_fixture_keys_and_matrix(fixture_payload, alias=alias, metadata=metadata)
+    scoped, dates, symbols = _resolve_fixture_scope(fixture_payload, alias=alias)
 
     lower_name = artifact_filename.lower()
     checkpoint_payload: dict[str, Any] | None = None
     weights_only_loaded: bool | None = None
     feature_count_loaded: int | None = None
+    history_sessions_loaded: int | None = None
     model_obj: Any = None
     loaded_via = ""
 
     if lower_name.endswith((".txt", ".npz", ".joblib")):
         from app.artifact_runtime_versions import load_tree_artifact_with_health  # noqa: PLC0415
 
+        x_arr, _ = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=metadata,
+            expected_rows=len(symbols),
+        )
         model_obj, health = load_tree_artifact_with_health(
             io.BytesIO(artifact_bytes),
             artifact_name=artifact_filename,
@@ -750,36 +1173,39 @@ def _load_serving_in_modal_container(
 
     elif lower_name.endswith((".pt", ".pth")):
         import torch  # noqa: PLC0415
-        from app.torch_safe_load import load_torch_checkpoint_safe  # noqa: PLC0415
 
         device = "cuda" if (compute_tier == "gpu_l4" and torch.cuda.is_available()) else "cpu"
-        loaded_obj = load_torch_checkpoint_safe(io.BytesIO(artifact_bytes), map_location=device)
-        if not isinstance(loaded_obj, dict):
-            raise RuntimeError(f"torch_checkpoint_not_dict:{alias}")
-        weights_only_loaded = True
-        checkpoint_payload = loaded_obj
-        raw_scores, feature_count_loaded, loaded_via = _run_torch_checkpoint_forward(
+        (
+            raw_scores,
+            feature_count_loaded,
+            loaded_via,
+            checkpoint_payload,
+            history_sessions_loaded,
+        ) = _run_torch_serving_forward(
             alias=alias,
             base_family=base_family,
-            payload=loaded_obj,
+            artifact_bytes=artifact_bytes,
+            actual_sha256=actual_sha256,
             metadata=metadata,
-            x_arr=x_arr,
+            scoped=scoped,
             fixture_payload=fixture_payload,
+            dates=dates,
+            symbols=symbols,
             device=device,
         )
+        weights_only_loaded = True
 
     elif lower_name.endswith(".zip"):
-        from app.nf_artifact_safe import load_nf_artifact_safe  # noqa: PLC0415
-
-        model_obj = load_nf_artifact_safe(artifact_bytes)
-        if model_obj is None:
-            raise RuntimeError(f"nf_artifact_load_failed:{alias}")
-        nf_df = fixture_payload.get("nf_dataframe")
-        if nf_df is None:
-            raise ValueError(f"nf_serving_fixture_dataframe_missing:{alias}")
-        preds = model_obj.predict(nf_df)
-        raw_scores = np.asarray(preds, dtype=np.float64).reshape(-1)
-        loaded_via = "app.nf_artifact_safe.load_nf_artifact_safe"
+        raw_scores, model_obj, loaded_via = _run_nf_serving_forward(
+            alias=alias,
+            base_family=base_family,
+            artifact_bytes=artifact_bytes,
+            metadata=metadata,
+            scoped=scoped,
+            fixture_payload=fixture_payload,
+            dates=dates,
+            symbols=symbols,
+        )
 
     else:
         raise ValueError(f"unsupported_artifact_extension:{alias}:{artifact_filename}")
@@ -800,6 +1226,8 @@ def _load_serving_in_modal_container(
         weights_only_loaded=weights_only_loaded,
         feature_count_loaded=feature_count_loaded,
         fixture_payload=fixture_payload,
+        scoped_fixture=scoped,
+        history_sessions_loaded=history_sessions_loaded,
     )
 
     elapsed_s = round(max(1e-6, time.monotonic() - started), 6)
@@ -1046,10 +1474,23 @@ def run_ephemeral_modal_load(
             if not math.isfinite(elapsed_s) or elapsed_s <= 0.0:
                 raise ValueError(f"modal_remote_elapsed_s_invalid:{alias}:{elapsed_s}")
 
+            scoped_fx = (
+                serving_fixture.get("by_alias", {}).get(alias)
+                if isinstance(serving_fixture.get("by_alias"), Mapping)
+                else None
+            )
+            alias_syms = (
+                (scoped_fx.get("symbols") or scoped_fx.get("keys"))
+                if isinstance(scoped_fx, Mapping)
+                else None
+            )
+            alias_expected_rows = (
+                len(alias_syms) if isinstance(alias_syms, list) and alias_syms else expected_fixture_rows
+            )
             forward_payload = _validate_remote_forward_output(
                 remote_res.get("forward_output"),
                 alias=alias,
-                expected_rows=expected_fixture_rows,
+                expected_rows=alias_expected_rows,
             )
 
             # Compute actual cost from REAL elapsed time (NEVER fallback to estimated cost!).

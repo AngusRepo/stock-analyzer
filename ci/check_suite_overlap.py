@@ -40,6 +40,11 @@ ALLOWED_OVERLAPS: dict[str, tuple[frozenset[str], str]] = {
         "-k test_m7_torch_whitelist_subset_of_pytorch_weights_only_allowed_globals "
         "with REQUIRE_TORCH_CONTRACT_TEST=1; r33_colab does not install torch and skips it.",
     ),
+    "scripts/r33_colab/rehearsal/tests/test_modal_loader_serving_parity.py": (
+        frozenset({"r33_colab", "service"}),
+        "service installs CPU torch/modal/neuralforecast and runs all rehearsal serving parity tests "
+        "with REQUIRE_REHEARSAL_SERVICE_TESTS=1; r33_colab does not install torch/modal and skips them.",
+    ),
 }
 
 PYTEST_OPTS_WITH_VALUE = frozenset({

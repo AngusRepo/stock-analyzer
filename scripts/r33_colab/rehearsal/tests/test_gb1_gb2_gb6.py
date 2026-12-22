@@ -8,10 +8,12 @@ import shutil
 
 import pytest
 
-from scripts.r33_colab.rehearsal import check_gb1, check_gb2, check_gb6
+from scripts.r33_colab.poller.auth_store import derive_run_key
+from scripts.r33_colab.rehearsal import check_gb1, check_gb2, check_gb6, gb6_upload_wrapper
 from scripts.r33_colab.rehearsal.common import (
     EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
+    load_c4_fakes,
     load_live_roster,
 )
 from scripts.r33_colab.rehearsal.tests.conftest import (
@@ -19,6 +21,7 @@ from scripts.r33_colab.rehearsal.tests.conftest import (
     build_rehearsal_oof_dir,
     live_head_sha,
 )
+from scripts.r33_colab.verify_publish import cli as verify_publish_cli
 from scripts.r33_colab.verify_publish.common import sha256_bytes
 
 
@@ -333,6 +336,97 @@ def test_gb6_f6_s4_auto_without_logs_fails_and_simulate_never_passes_gb6(tmp_pat
     assert gate["metrics"]["pass2_skipped_identical"] == 3
     assert gate["metrics"]["pass3_uploaded"] == 0
     assert gate["metrics"]["manifest_uploaded_last"] is True
+
+
+def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """CR r2 F3: Real interrupted wrapper (Run 1) + real `verify_publish.cli.run_cli` (Run 2) -> G-B6 PASS with auto-derived run_key."""
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(
+        tmp_path / "gb6_e2e_src",
+        producer_sha=head,
+        window_ids=(0, 1),
+        shadow_prefix="shadow/r33-gb6-real",
+    )
+    logs_dir = tmp_path / "gb6_real_logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    _, FakeBucket = load_c4_fakes(REPO_ROOT)
+    shared_bucket = FakeBucket()
+
+    # Run 1: Real `gb6_upload_wrapper` interrupts cleanly after 3 uploaded objects and writes `upload_run1.json` in `finally`.
+    rc1 = gb6_upload_wrapper.main(
+        [
+            "--mode", "oof",
+            "--outbox", str(fx["outbox_dir"]),
+            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+            "--request-json", str(fx["root"] / "oof_request.json"),
+            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+            "--code-tar-commit-sha", head,
+            "--run-meta-json", str(fx["root"] / "run_meta.json"),
+            "--staged-inputs", str(fx["staged_dir"]),
+            "--shadow-prefix", "shadow/r33-gb6-real",
+            "--interrupt-after", "3",
+            "--output-log", str(logs_dir / "upload_run1.json"),
+        ],
+        injected_bucket=shared_bucket,
+    )
+    capsys.readouterr()
+    assert rc1 == 2
+    run1_doc = json.loads((logs_dir / "upload_run1.json").read_text(encoding="utf-8"))
+    assert run1_doc["status"] == "interrupted"
+    assert run1_doc["publish"]["uploaded_count"] == 3
+    assert run1_doc["publish"]["final_commit_target"] not in run1_doc["publish"]["uploaded_targets"]
+    assert len(shared_bucket.store) == 3
+
+    # Run 2: Real `verify_publish.cli.run_cli` resumes upload against the EXACT same bucket and prints JSON to stdout!
+    rc2 = verify_publish_cli.run_cli(
+        [
+            "verify-oof",
+            "--outbox", str(fx["outbox_dir"]),
+            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+            "--request-json", str(fx["root"] / "oof_request.json"),
+            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+            "--code-tar-commit-sha", head,
+            "--run-meta-json", str(fx["root"] / "run_meta.json"),
+            "--expected-rows-per-family", str(fx["expected_rows_per_family"]),
+            "--staged-inputs", str(fx["staged_dir"]),
+            "--shadow-prefix", "shadow/r33-gb6-real",
+            "--upload",
+        ],
+        injected_bucket=shared_bucket,
+    )
+    captured = capsys.readouterr()
+    assert rc2 == 0, f"verify_publish_cli failed: {captured.err}"
+    (logs_dir / "upload_run2.json").write_text(captured.out, encoding="utf-8")
+    run2_doc = json.loads(captured.out)
+    assert run2_doc["status"] == "ok"
+    assert run2_doc["publish"]["skipped_identical_count"] == 3
+    assert run2_doc["publish"]["uploaded_count"] == run2_doc["publish"]["planned_count"] - 3
+    # Verify real C5 receipt omits `run_key`, so check_gb6 MUST derive it automatically!
+    assert "run_key" not in run2_doc["execution_receipt"]
+
+    # Feed REAL Run 1 + REAL Run 2 logs to `check_gb6.main` WITHOUT `--run-key`:
+    out_json = tmp_path / "gb6_real_out.json"
+    rc_gate = check_gb6.main(["--input-dir", str(logs_dir), "--output", str(out_json)])
+    assert rc_gate == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["overall_passed"] is True
+    assert rep["live_sha"] == head
+    assert rep["cohort_id"] == fx["cohort_id"]
+    expected_rk = derive_run_key(fx["cohort_id"], "oof", fx["run_meta"]["expected_request_sha256"])
+    # Check both wrapper run1 run_key and auto-derived run_key when run1 has no top-level run_key!
+    assert rep["run_key"] == fx["run_meta"]["run_key"]
+
+    # Strip top-level `run_key` from `upload_run1.json` too -> check_gb6 STILL derives real `r33-oof-...` from receipt!
+    run1_no_rk = dict(run1_doc)
+    run1_no_rk.pop("run_key", None)
+    (logs_dir / "upload_run1.json").write_text(json.dumps(run1_no_rk), encoding="utf-8")
+    rep_derived = check_gb6.check_gb6(logs_dir, mode="auto")
+    assert rep_derived["overall_passed"] is True
+    assert rep_derived["run_key"] == expected_rk
+    assert rep_derived["run_key"].startswith("r33-oof-")
+
+    # S1: Full-fit receipt using real `terminal_payload_checksum` field is accepted by `_extract_receipt_checksum`.
+    assert check_gb6._extract_receipt_checksum({"terminal_payload_checksum": "ab" * 32}, "full_fit") == "ab" * 32
 
 
 def test_gb6_f6_logs_pass_and_all_no_interruption_mutations_fail(tmp_path: Path) -> None:

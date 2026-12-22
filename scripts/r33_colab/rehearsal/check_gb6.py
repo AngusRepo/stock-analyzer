@@ -23,6 +23,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
 
+from scripts.r33_colab.poller.auth_store import derive_run_key
 from scripts.r33_colab.verify_publish.common import ExecutionMetadata, sha256_bytes
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 from scripts.r33_colab.verify_publish.publisher import (
@@ -106,10 +107,24 @@ def _is_valid_receipt_target(target_path: str, run_mode: str) -> bool:
 
 def _extract_receipt_checksum(rec: Mapping[str, Any], run_mode: str) -> str:
     if run_mode == "full_fit":
-        val = rec.get("terminal_checksum") or rec.get("manifest_checksum")
+        val = rec.get("terminal_payload_checksum") or rec.get("terminal_checksum") or rec.get("manifest_checksum")
     else:
         val = rec.get("manifest_checksum")
     return str(val or "").strip().lower()
+
+
+def _derive_receipt_run_key(rec: Mapping[str, Any] | None, run_mode: str) -> str | None:
+    """Derive canonical `run_key` from a real C5 `execution_receipt` when `--run-key` is omitted (CR r2 F3)."""
+    if not isinstance(rec, Mapping):
+        return None
+    cid = str(rec.get("cohort_id") or "").strip()
+    req_sha = str(rec.get("request_sha256") or "").strip().lower()
+    if not cid or len(req_sha) != 64 or run_mode not in {"oof", "full_fit"}:
+        return None
+    try:
+        return derive_run_key(cid, "oof" if run_mode == "oof" else "full_fit", req_sha)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
@@ -207,7 +222,9 @@ def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
         or run1.get("cohort_id"),
         "run_key": (r2_rec.get("run_key") if isinstance(r2_rec, dict) else None)
         or run2.get("run_key")
-        or run1.get("run_key"),
+        or run1.get("run_key")
+        or _derive_receipt_run_key(r2_rec if isinstance(r2_rec, dict) else None, run_mode)
+        or _derive_receipt_run_key(r1_rec if isinstance(r1_rec, dict) else None, run_mode),
     }
 
     passed = not failures

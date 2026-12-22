@@ -1,17 +1,21 @@
 """Rehearsal report aggregator: merges gate JSONs into REPORT.md with plain-language first sentence.
 
-Implements board#888 + SPEC §5.3 / SUBCARDS C8-C10 reporting contract and CR r1 fix F3:
+Implements board#888 + SPEC §5.3 / SUBCARDS C8-C10 reporting contract, CR r1 F3, and CR r2 F2:
 - By default requires ALL 11 rehearsal gates:
     G-B1, G-B2, G-B3, G-B4, G-B5, G-B6, G-C1, G-C2, G-C3, G-C4, D7
   (NEVER reports "全部通過" when only 1 gate JSON is supplied or when G-C1 is absent!).
 - Whenever G-C1 is missing, explicitly states "還缺 G-C1，不能判定 Part 2" and marks `part2_decidable=False`.
 - Duplicate gate appearance (even if both are PASS!) -> FAIL-CLOSED (`duplicate_gate:<gate>`).
-- Rehearsal coherence & freshness checks on EVERY gate JSON:
-    * Required provenance: valid 40-hex `live_sha`, non-empty `cohort_id`, non-empty `run_key`,
-      and valid ISO-8601 `generated_at`.
-    * All gate JSONs MUST belong to the same rehearsal (`live_sha`, `cohort_id`, `run_key` identical).
-    * Timestamp span across gates MUST be <= `max_span_hours` (default 168 h / 7 d) and every gate
-      MUST be within `max_age_hours` (default 336 h / 14 d) of `now` (catches stale 2026-01-01 files!).
+- 3-group rehearsal provenance & freshness checks (CR r2 F2):
+    * Group 1 — OOF gates (`G-B1`..`G-B6`): identical `live_sha`, `cohort_id`, and valid `r33-oof-` `run_key`.
+    * Group 2 — Full-fit gates (`G-C2`, `G-C3`, `G-C4`, `D7`): identical `live_sha` and `cohort_id` matching
+      Group 1 (`G-B`); `G-C2..G-C4` share an identical valid `r33-ff-` `run_key`, and `D7` carries either
+      that same `r33-ff-` key or its own separate valid `r33-ff-` `run_key` if opened as a separate request.
+    * Group 3 — Historical December baseline (`G-C1`): matched explicitly against caller-supplied
+      `--gc1-sha` / `--gc1-cohort` (12月 SHA & 12月 cohort per SPEC §5.3), NOT compared against live
+      `G-B`/`G-C2..G-C4`/`D7` identity and NOT counted in the 7-day cross-gate timestamp span.
+    * Live gate timestamp span (all gates except `G-C1`) MUST be <= `max_span_hours` (default 168 h / 7 d),
+      and every gate JSON MUST be within `max_age_hours` (default 336 h / 14 d) of `now`.
 - Strict boolean check on `passed` (`isinstance(val, bool)` — never accepts string `"true"`).
 - Outputs `REPORT.md` where:
   1. The VERY FIRST LINE is a plain-language zh-TW verdict (白話結論).
@@ -22,9 +26,10 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Sequence
 
@@ -51,10 +56,27 @@ DEFAULT_EXPECTED_GATES: tuple[str, ...] = (
     "D7",
 )
 
+OOF_GROUP_GATES: frozenset[str] = frozenset({"G-B1", "G-B2", "G-B3", "G-B4", "G-B5", "G-B6"})
+FULL_FIT_GROUP_GATES: frozenset[str] = frozenset({"G-C2", "G-C3", "G-C4"})
+D7_GATE: str = "D7"
+GC1_GATE: str = "G-C1"
+LIVE_REHEARSAL_GATES: frozenset[str] = OOF_GROUP_GATES | FULL_FIT_GROUP_GATES | {D7_GATE}
+
+_RUN_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$")
+
 _GATE_ORDER: tuple[str, ...] = DEFAULT_EXPECTED_GATES
-DEFAULT_MAX_SPAN_HOURS: float = 168.0  # 7 days across C8-C10 rehearsal window
+DEFAULT_MAX_SPAN_HOURS: float = 168.0  # 7 days across live C8-C10 rehearsal window (excluding G-C1)
 DEFAULT_MAX_AGE_HOURS: float = 336.0   # 14 days freshness ceiling
 _MAX_FUTURE_SKEW_SECONDS: float = 600.0
+
+
+def _is_valid_run_key(value: str, *, required_prefix: str | None = None) -> bool:
+    clean = str(value or "").strip()
+    if not _RUN_KEY_RE.fullmatch(clean):
+        return False
+    if required_prefix is not None and not clean.startswith(required_prefix):
+        return False
+    return True
 
 
 def _gate_sort_key(gate_name: str) -> tuple[int, str]:
@@ -98,6 +120,8 @@ def merge_gate_reports(
     input_dir: Path | None = None,
     gate_json_paths: Sequence[Path] | None = None,
     expected_gates: Sequence[str] | None = None,
+    gc1_expected_sha: str | None = None,
+    gc1_expected_cohort: str | None = None,
     title: str = "R33 Colab 演練報告",
     max_span_hours: float = DEFAULT_MAX_SPAN_HOURS,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
@@ -106,9 +130,9 @@ def merge_gate_reports(
     """Merge gate JSONs into `(summary_dict, report_markdown)`.
 
     Fail-closed on: missing expected gates (defaults to all 11 gates incl. G-C1),
-    duplicate gates, missing/conflicting rehearsal provenance (`live_sha`, `cohort_id`,
-    `run_key`), stale or out-of-window `generated_at`, unreadable JSON, wrong schema,
-    or any failed gate.
+    duplicate gates, missing/conflicting 3-group rehearsal provenance (`G-B` OOF,
+    `G-C2..G-C4/D7` full-fit, and `G-C1` December baseline), stale or out-of-window
+    `generated_at`, unreadable JSON, wrong schema, or any failed gate.
     """
     ref_now = (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
     effective_expected: tuple[str, ...] = (
@@ -143,10 +167,15 @@ def merge_gate_reports(
     inferred_notes: list[str] = []
     source_files: list[str] = []
 
+    # Per-group provenance accumulators (CR r2 F2).
     live_shas: dict[str, str] = {}
-    cohort_ids: dict[str, str] = {}
-    run_keys: dict[str, str] = {}
-    timestamps: list[tuple[str, datetime]] = []
+    live_cohorts: dict[str, str] = {}
+    oof_run_keys: dict[str, str] = {}
+    ff_run_keys: dict[str, str] = {}
+    d7_run_keys: dict[str, str] = {}
+    gc1_shas: dict[str, str] = {}
+    gc1_cohorts: dict[str, str] = {}
+    live_timestamps: list[tuple[str, datetime]] = []
 
     for fp in files:
         if not fp.is_file():
@@ -165,31 +194,25 @@ def merge_gate_reports(
             errors.append(f"empty_gates_in_file:{fp.name}")
             continue
 
-        # F3: Strict provenance checks on every gate JSON (live_sha, cohort_id, run_key, generated_at).
+        # Strict provenance checks on every gate JSON (live_sha, cohort_id, run_key, generated_at).
         doc_live_sha = str(doc.get("live_sha") or "").strip().lower()
         doc_cohort = str(doc.get("cohort_id") or "").strip()
         doc_run_key = str(doc.get("run_key") or "").strip()
         doc_ts = _parse_iso_utc(doc.get("generated_at"))
 
-        if not is_hex40(doc_live_sha):
+        sha_ok = is_hex40(doc_live_sha)
+        if not sha_ok:
             errors.append(f"missing_or_invalid_live_sha:{fp.name}")
-        else:
-            live_shas[fp.name] = doc_live_sha
 
         if not doc_cohort:
             errors.append(f"missing_cohort_id:{fp.name}")
-        else:
-            cohort_ids[fp.name] = doc_cohort
 
         if not doc_run_key:
             errors.append(f"missing_run_key:{fp.name}")
-        else:
-            run_keys[fp.name] = doc_run_key
 
         if doc_ts is None:
             errors.append(f"missing_or_invalid_generated_at:{fp.name}")
         else:
-            timestamps.append((fp.name, doc_ts))
             age_hours = (ref_now - doc_ts).total_seconds() / 3600.0
             if age_hours > max_age_hours:
                 errors.append(
@@ -199,6 +222,7 @@ def merge_gate_reports(
                 errors.append(f"future_gate_timestamp:{fp.name}:{doc.get('generated_at')}")
 
         source_files.append(fp.name)
+        file_has_live_gate = False
         for g in raw_gates:
             if not isinstance(g, dict) or "gate" not in g or "passed" not in g:
                 errors.append(f"malformed_gate_row:{fp.name}")
@@ -206,42 +230,114 @@ def merge_gate_reports(
             if not isinstance(g.get("passed"), bool):
                 errors.append(f"invalid_passed_type:{fp.name}:{g.get('gate')}:{type(g.get('passed')).__name__}")
                 continue
+            gate_name = str(g["gate"])
             row = dict(g)
             row["_source_file"] = fp.name
             gate_rows.append(row)
+
+            key_tag = f"{fp.name}:{gate_name}"
+            if gate_name == GC1_GATE:
+                if sha_ok:
+                    gc1_shas[key_tag] = doc_live_sha
+                if doc_cohort:
+                    gc1_cohorts[key_tag] = doc_cohort
+                if doc_run_key and not _is_valid_run_key(doc_run_key):
+                    errors.append(f"invalid_run_key_format:{key_tag}:{doc_run_key}")
+            else:
+                file_has_live_gate = True
+                if sha_ok:
+                    live_shas[key_tag] = doc_live_sha
+                if doc_cohort:
+                    live_cohorts[key_tag] = doc_cohort
+                if gate_name in OOF_GROUP_GATES:
+                    if doc_run_key:
+                        if not _is_valid_run_key(doc_run_key, required_prefix="r33-oof-"):
+                            errors.append(f"oof_run_key_invalid:{key_tag}:{doc_run_key}")
+                        else:
+                            oof_run_keys[key_tag] = doc_run_key
+                elif gate_name in FULL_FIT_GROUP_GATES:
+                    if doc_run_key:
+                        if not _is_valid_run_key(doc_run_key, required_prefix="r33-ff-"):
+                            errors.append(f"full_fit_run_key_invalid:{key_tag}:{doc_run_key}")
+                        else:
+                            ff_run_keys[key_tag] = doc_run_key
+                elif gate_name == D7_GATE:
+                    if doc_run_key:
+                        if not _is_valid_run_key(doc_run_key, required_prefix="r33-ff-"):
+                            errors.append(f"d7_run_key_invalid:{key_tag}:{doc_run_key}")
+                        else:
+                            d7_run_keys[key_tag] = doc_run_key
+                else:
+                    if doc_run_key and not _is_valid_run_key(doc_run_key):
+                        errors.append(f"invalid_run_key_format:{key_tag}:{doc_run_key}")
+
+        if file_has_live_gate and doc_ts is not None:
+            live_timestamps.append((fp.name, doc_ts))
+
         for note in doc.get("inferred_notes") or ():
             clean_note = str(note).strip()
             if clean_note:
                 inferred_notes.append(clean_note)
 
-    # F3: Cross-file rehearsal coherence checks (same live_sha, cohort_id, run_key, and bounded time span).
-    unique_shas = sorted(set(live_shas.values()))
-    unique_cohorts = sorted(set(cohort_ids.values()))
-    unique_run_keys = sorted(set(run_keys.values()))
-    if len(unique_shas) > 1:
-        errors.append(f"live_sha_mismatch_across_gates:{','.join(unique_shas)}")
-    if len(unique_cohorts) > 1:
-        errors.append(f"cohort_id_mismatch_across_gates:{','.join(unique_cohorts)}")
-    if len(unique_run_keys) > 1:
-        errors.append(f"run_key_mismatch_across_gates:{','.join(unique_run_keys)}")
+    # CR r2 F2: 3-group cross-file rehearsal coherence checks:
+    # 1. Live gates (G-B1..G-B6, G-C2, G-C3, G-C4, D7) MUST share one live_sha and one cohort_id.
+    unique_live_shas = sorted(set(live_shas.values()))
+    unique_live_cohorts = sorted(set(live_cohorts.values()))
+    if len(unique_live_shas) > 1:
+        errors.append(f"live_sha_mismatch_across_gates:{','.join(unique_live_shas)}")
+    if len(unique_live_cohorts) > 1:
+        errors.append(f"cohort_id_mismatch_across_gates:{','.join(unique_live_cohorts)}")
 
-    if len(timestamps) >= 2:
-        min_ts = min(ts for _, ts in timestamps)
-        max_ts = max(ts for _, ts in timestamps)
+    # 2. OOF gates (G-B1..G-B6) MUST share one `r33-oof-` run_key; Full-fit gates (G-C2..G-C4)
+    #    MUST share one `r33-ff-` run_key; D7 may either match G-C2..G-C4 or carry its own valid `r33-ff-` run_key.
+    unique_oof_keys = sorted(set(oof_run_keys.values()))
+    unique_ff_keys = sorted(set(ff_run_keys.values()))
+    unique_d7_keys = sorted(set(d7_run_keys.values()))
+    if len(unique_oof_keys) > 1:
+        errors.append(f"oof_run_key_mismatch_across_gb_gates:{','.join(unique_oof_keys)}")
+    if len(unique_ff_keys) > 1:
+        errors.append(f"full_fit_run_key_mismatch_across_gc_gates:{','.join(unique_ff_keys)}")
+
+    # 3. G-C1 (December baseline): verified explicitly against caller-provided --gc1-sha and --gc1-cohort,
+    #    NOT compared against live SHA/cohort and NOT included in live 7-day timestamp span.
+    seen_gates = {str(r["gate"]) for r in gate_rows}
+    unique_gc1_shas = sorted(set(gc1_shas.values()))
+    unique_gc1_cohorts = sorted(set(gc1_cohorts.values()))
+    if GC1_GATE in seen_gates:
+        exp_gc1_sha = str(gc1_expected_sha or "").strip().lower()
+        exp_gc1_cohort = str(gc1_expected_cohort or "").strip()
+        if not exp_gc1_sha:
+            errors.append("gc1_expected_sha_required")
+        elif not is_hex40(exp_gc1_sha):
+            errors.append(f"gc1_expected_sha_invalid:{exp_gc1_sha}")
+        elif unique_gc1_shas != [exp_gc1_sha]:
+            errors.append(
+                f"gc1_live_sha_mismatch:actual={','.join(unique_gc1_shas) or '<missing>'}:expected={exp_gc1_sha}"
+            )
+        if not exp_gc1_cohort:
+            errors.append("gc1_expected_cohort_required")
+        elif unique_gc1_cohorts != [exp_gc1_cohort]:
+            errors.append(
+                f"gc1_cohort_id_mismatch:actual={','.join(unique_gc1_cohorts) or '<missing>'}:expected={exp_gc1_cohort}"
+            )
+
+    # 4. Timestamp span check over live gates only (G-C1 excluded per CR r2 F2).
+    if len(live_timestamps) >= 2:
+        min_ts = min(ts for _, ts in live_timestamps)
+        max_ts = max(ts for _, ts in live_timestamps)
         span_hours = (max_ts - min_ts).total_seconds() / 3600.0
         if span_hours > max_span_hours:
             errors.append(
                 f"rehearsal_timestamp_span_exceeded:span_h={round(span_hours, 2)}:max_h={max_span_hours}"
             )
 
-    # F3: Duplicate gate appearance ALWAYS fails closed (even if both rows are PASS!).
+    # Duplicate gate appearance ALWAYS fails closed (even if both rows are PASS!).
     gate_counts = Counter(str(r["gate"]) for r in gate_rows)
     duplicate_gates = sorted(g for g, cnt in gate_counts.items() if cnt > 1)
     for dup in duplicate_gates:
         errors.append(f"duplicate_gate:{dup}:count={gate_counts[dup]}")
 
-    # F3: Check expected gates coverage (defaults to all 11 gates incl. G-C1).
-    seen_gates = {str(r["gate"]) for r in gate_rows}
+    # Check expected gates coverage (defaults to all 11 gates incl. G-C1).
     missing_expected: list[str] = []
     for g_name in effective_expected:
         if g_name not in seen_gates:
@@ -328,9 +424,14 @@ def merge_gate_reports(
     verified_rows = [r for r in gate_rows if r.get("evidence_level", EVIDENCE_VERIFIED) == EVIDENCE_VERIFIED]
     inferred_rows = [r for r in gate_rows if r.get("evidence_level") == EVIDENCE_INFERRED]
 
-    resolved_live_sha = unique_shas[0] if len(unique_shas) == 1 else None
-    resolved_cohort = unique_cohorts[0] if len(unique_cohorts) == 1 else None
-    resolved_run_key = unique_run_keys[0] if len(unique_run_keys) == 1 else None
+    resolved_live_sha = unique_live_shas[0] if len(unique_live_shas) == 1 else None
+    resolved_cohort = unique_live_cohorts[0] if len(unique_live_cohorts) == 1 else None
+    resolved_oof_run_key = unique_oof_keys[0] if len(unique_oof_keys) == 1 else None
+    resolved_ff_run_key = unique_ff_keys[0] if len(unique_ff_keys) == 1 else None
+    resolved_d7_run_key = unique_d7_keys[0] if len(unique_d7_keys) == 1 else None
+    resolved_gc1_sha = unique_gc1_shas[0] if len(unique_gc1_shas) == 1 else None
+    resolved_gc1_cohort = unique_gc1_cohorts[0] if len(unique_gc1_cohorts) == 1 else None
+    resolved_run_key = resolved_oof_run_key or resolved_ff_run_key or resolved_d7_run_key
 
     md_lines: list[str] = [
         first_sentence,
@@ -339,7 +440,17 @@ def merge_gate_reports(
         "",
         f"- 產生時間（UTC）：`{ref_now.isoformat()}`",
         f"- 整體判定：**{'PASS' if overall_passed else 'FAIL'}**（通過 {len(passed_rows)} / {total}）",
-        f"- 演練身分：live_sha=`{resolved_live_sha or '<mismatch/missing>'}`、cohort=`{resolved_cohort or '<mismatch/missing>'}`、run_key=`{resolved_run_key or '<mismatch/missing>'}`",
+        (
+            f"- 演練身分（G-B / G-C2–C4 / D7）：live_sha=`{resolved_live_sha or '<mismatch/missing>'}`、"
+            f"cohort=`{resolved_cohort or '<mismatch/missing>'}`、"
+            f"oof_run_key=`{resolved_oof_run_key or '<none/mismatch>'}`、"
+            f"ff_run_key=`{resolved_ff_run_key or '<none/mismatch>'}`"
+            + (f"、d7_run_key=`{resolved_d7_run_key}`" if resolved_d7_run_key else "")
+        ),
+        (
+            f"- G-C1 基準身分（12 月）：sha=`{resolved_gc1_sha or '<missing>'}`、"
+            f"cohort=`{resolved_gc1_cohort or '<missing>'}`"
+        ),
         f"- Part 2 可否判定：{'是' if part2_decidable else '否（還缺 G-C1，不能判定 Part 2）' if gc1_missing_notice else '否'}",
         f"- 來源檔案數：{len(source_files)}",
         "",
@@ -395,6 +506,11 @@ def merge_gate_reports(
         "live_sha": resolved_live_sha,
         "cohort_id": resolved_cohort,
         "run_key": resolved_run_key,
+        "oof_run_key": resolved_oof_run_key,
+        "full_fit_run_key": resolved_ff_run_key,
+        "d7_run_key": resolved_d7_run_key,
+        "gc1_live_sha": resolved_gc1_sha,
+        "gc1_cohort_id": resolved_gc1_cohort,
         "part2_decidable": part2_decidable,
         "gc1_present": gc1_present,
         "expected_gates": list(effective_expected),
@@ -429,7 +545,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated expected gates (defaults to all 11 gates: G-B1..G-B6,G-C1,G-C2..G-C4,D7)",
     )
-    parser.add_argument("--max-span-hours", type=float, default=DEFAULT_MAX_SPAN_HOURS, help="Max allowed time span across gate JSONs (hours)")
+    parser.add_argument(
+        "--gc1-sha",
+        default=None,
+        help="Expected 40-hex December baseline SHA for G-C1 (required when G-C1 is present)",
+    )
+    parser.add_argument(
+        "--gc1-cohort",
+        default=None,
+        help="Expected December baseline cohort_id for G-C1 (required when G-C1 is present)",
+    )
+    parser.add_argument("--max-span-hours", type=float, default=DEFAULT_MAX_SPAN_HOURS, help="Max allowed time span across live gate JSONs excluding G-C1 (hours)")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Max allowed age of any gate JSON (hours)")
     parser.add_argument("--title", default="R33 Colab 演練報告", help="Report title")
     return parser
@@ -446,6 +572,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         input_dir=args.input_dir,
         gate_json_paths=args.gate_json,
         expected_gates=expected,
+        gc1_expected_sha=args.gc1_sha,
+        gc1_expected_cohort=args.gc1_cohort,
         title=args.title,
         max_span_hours=args.max_span_hours,
         max_age_hours=args.max_age_hours,

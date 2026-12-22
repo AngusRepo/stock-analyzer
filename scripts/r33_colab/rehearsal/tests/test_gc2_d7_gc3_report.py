@@ -2,21 +2,23 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 from typing import Any
 
 import numpy as np
 import pytest
 
+from scripts.r33_colab.poller.auth_store import derive_run_key
 from scripts.r33_colab.rehearsal import (
+    check_gb1,
+    check_gb2,
+    check_gb6,
     check_gc2_d7,
     check_gc3,
+    gb6_upload_wrapper,
     modal_ephemeral_loader,
     report,
 )
@@ -44,14 +46,24 @@ from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
     resolve_verified_image_id,
     run_ephemeral_modal_load,
 )
-from scripts.r33_colab.rehearsal.report import DEFAULT_EXPECTED_GATES
+from scripts.r33_colab.rehearsal.report import (
+    DEFAULT_EXPECTED_GATES,
+    FULL_FIT_GROUP_GATES,
+    OOF_GROUP_GATES,
+)
 from scripts.r33_colab.rehearsal.tests.conftest import (
+    DEFAULT_TEST_COHORT_ID,
+    DEFAULT_TEST_D7_RUN_KEY,
+    DEFAULT_TEST_FF_RUN_KEY,
+    DEFAULT_TEST_OOF_RUN_KEY,
     DEFAULT_TEST_RUN_KEY,
     REPO_ROOT,
     build_gc2_d7_fixture,
+    build_rehearsal_oof_dir,
     live_head_sha,
     make_forward_json_payload,
 )
+from scripts.r33_colab.verify_publish import cli as verify_publish_cli
 
 
 # ---------------------------------------------------------------------------
@@ -291,152 +303,6 @@ def test_f1_modal_ephemeral_loader_actually_loads_and_forwards_real_artifacts(tm
     assert et_rec["cost_usd"] == compute_modal_cost_usd(elapsed_s=et_rec["elapsed_s"], requires_gpu=False)
     assert et_rec["cost_usd"] < 0.05
     assert receipt["total_cost_usd"] == pytest.approx(et_rec["cost_usd"] + et16_rec["cost_usd"])
-
-
-def test_f1_torch_weights_only_and_real_modal_zero_function_collision_isolated(tmp_path: Path) -> None:
-    """Run real PyTorch `weights_only=True` ModernNCA forward + real `modal.App` zero-collision check
-    in an isolated subprocess (ZERO Modal network calls, zero sys.modules side effects on shim tests)."""
-    script = f"""
-from contextlib import contextmanager
-import hashlib, io, json, warnings
-from pathlib import Path
-import numpy as np
-import torch
-import modal
-
-from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
-    CPU_FUNCTION_NAME,
-    GPU_FUNCTION_NAME,
-    _load_serving_in_modal_cpu,
-    _load_serving_in_modal_gpu,
-    compute_modal_cost_usd,
-    resolve_verified_image_id,
-    run_ephemeral_modal_load,
-)
-
-repo_root = Path({str(REPO_ROOT)!r})
-work = Path({str(tmp_path)!r})
-
-# 1. Real local modal.App construction (NO .run(), NO network): prove ZERO function name collision!
-image_id = resolve_verified_image_id(repo_root=repo_root)
-real_app = modal.App("stockvision-r33-ephemeral-collision-test")
-dep_image = modal.Image.from_id(image_id)
-with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    cpu_h = real_app.function(name=CPU_FUNCTION_NAME, image=dep_image, cpu=2, timeout=300)(_load_serving_in_modal_cpu)
-    gpu_h = real_app.function(name=GPU_FUNCTION_NAME, image=dep_image, gpu="L4", cpu=2, timeout=300)(_load_serving_in_modal_gpu)
-collisions = [w for w in caught if "collision" in str(w.message).lower() or "overrid" in str(w.message).lower()]
-assert collisions == [], f"Unexpected collision warnings: {{collisions}}"
-assert cpu_h is not gpu_h
-assert CPU_FUNCTION_NAME in repr(cpu_h)
-assert GPU_FUNCTION_NAME in repr(gpu_h)
-
-# 2. Real PyTorch .pt checkpoint loaded via app.torch_safe_load (weights_only=True) with 8192-row bank!
-torch.manual_seed(42)
-rng = np.random.default_rng(42)
-n_rows, n_feat = 10, 4
-x = rng.normal(0.0, 1.0, size=(n_rows, n_feat)).astype(np.float32)
-linear = torch.nn.Linear(n_feat, 1)
-with torch.inference_mode():
-    expected_preds = linear(torch.from_numpy(x)).reshape(-1).numpy().astype(np.float64)
-bank_x = torch.zeros((8192, n_feat), dtype=torch.float32)
-bank_sha = hashlib.sha256(np.ascontiguousarray(bank_x.numpy()).tobytes()).hexdigest()
-
-buf = io.BytesIO()
-torch.save({{
-    "architecture": {{"type": "torch_linear_v1", "n_features": n_feat}},
-    "state_dict": linear.state_dict(),
-    "bank_x": bank_x,
-    "bank_sha256": bank_sha,
-}}, buf)
-pt_bytes = buf.getvalue()
-in_dir = work / "torch_in"
-(in_dir / "artifacts").mkdir(parents=True, exist_ok=True)
-(in_dir / "artifacts" / "ModernNCA.pt").write_bytes(pt_bytes)
-(in_dir / "artifacts" / "ModernNCA.meta.json").write_text(json.dumps({{
-    "model_name": "ModernNCA",
-    "version": "v-test",
-    "checksum": "sha256:" + hashlib.sha256(pt_bytes).hexdigest(),
-    "rg_universe_complete": True,
-    "bank_sha256": bank_sha,
-}}), encoding="utf-8")
-symbols = [f"{{2300 + i:04d}}" for i in range(n_rows)]
-(in_dir / "load_manifest.json").write_text(json.dumps({{
-    "artifacts": {{
-        "ModernNCA": {{
-            "artifact_path": "artifacts/ModernNCA.pt",
-            "metadata_path": "artifacts/ModernNCA.meta.json",
-            "estimated_cost_usd": 0.40,
-        }}
-    }},
-    "serving_fixture": {{
-        "as_of": "2026-12-04",
-        "symbols": symbols,
-        "features": x.tolist(),
-    }},
-}}), encoding="utf-8")
-
-class _Img:
-    def env(self, _m): return self
-    def add_local_dir(self, _l, *, remote_path): return self
-
-class _App:
-    def __init__(self, _n):
-        self.fns = []
-        self.called = []
-    @contextmanager
-    def run(self): yield
-    def function(self, **kw):
-        def _dec(fn):
-            name = kw.get("name") or fn.__name__
-            assert name not in self.fns
-            self.fns.append(name)
-            class _H:
-                def remote(_self, p):
-                    self.called.append(name)
-                    return fn(p)
-            return _H()
-        return _dec
-
-class _Mod:
-    class Image:
-        @staticmethod
-        def from_id(_id): return _Img()
-    def __init__(self): self.app = None
-    def App(self, n):
-        self.app = _App(n)
-        return self.app
-
-fake = _Mod()
-out_dir = work / "torch_out"
-rec = run_ephemeral_modal_load(
-    input_dir=in_dir,
-    output_dir=out_dir,
-    card_id="704",
-    candidates=("ModernNCA",),
-    repo_root=repo_root,
-    modal_module=fake,
-)
-assert fake.app.called == [GPU_FUNCTION_NAME]
-fwd = json.loads((out_dir / "modal_forward" / "ModernNCA.json").read_text(encoding="utf-8"))
-np.testing.assert_allclose(fwd["raw_scores"], expected_preds, rtol=0.0, atol=1e-6)
-r_nca = rec["receipts"]["ModernNCA"]
-assert r_nca["weights_only_loaded"] is True
-assert r_nca["invariants"]["bank_rows"] == 8192
-assert r_nca["invariants"]["bank_sha256"] == bank_sha
-assert r_nca["cost_usd"] == compute_modal_cost_usd(elapsed_s=r_nca["elapsed_s"], requires_gpu=True)
-assert r_nca["cost_usd"] < 0.05
-"""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{REPO_ROOT}:{REPO_ROOT / 'ml-controller'}:{REPO_ROOT / 'ml-service'}"
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, f"Isolated F1 torch/modal check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_f1_mutations_missing_artifact_and_incomplete_remote_result_fail_closed(tmp_path: Path) -> None:
@@ -997,12 +863,23 @@ def _write_gate_file(
     metrics: dict[str, Any] | None = None,
     inferred_notes: list[str] | None = None,
     live_sha: str | None = None,
-    cohort_id: str = "c-rehearsal-20261224",
-    run_key: str = DEFAULT_TEST_RUN_KEY,
+    cohort_id: str = DEFAULT_TEST_COHORT_ID,
+    run_key: str | None = None,
     generated_at: str | None = None,
 ) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     ts = generated_at or datetime.now(timezone.utc).isoformat()
+    if run_key is None:
+        if gate in OOF_GROUP_GATES:
+            eff_rk = DEFAULT_TEST_OOF_RUN_KEY
+        elif gate in FULL_FIT_GROUP_GATES:
+            eff_rk = DEFAULT_TEST_FF_RUN_KEY
+        elif gate == "D7":
+            eff_rk = DEFAULT_TEST_D7_RUN_KEY
+        else:
+            eff_rk = derive_run_key(cohort_id, "oof", "d" * 64)
+    else:
+        eff_rk = run_key
     rep = build_gate_report(
         script=f"check_{gate.lower().replace('-', '')}",
         input_dir=folder,
@@ -1018,7 +895,7 @@ def _write_gate_file(
         inferred_notes=inferred_notes or (),
         live_sha=live_sha if live_sha is not None else live_head_sha(),
         cohort_id=cohort_id,
-        run_key=run_key,
+        run_key=eff_rk,
         generated_at=ts,
     )
     target = folder / filename
@@ -1026,22 +903,92 @@ def _write_gate_file(
     return target
 
 
-def test_report_pass_all_11_default_gates_and_verified_inferred_separation(tmp_path: Path) -> None:
-    gates_dir = tmp_path / "gates_all11"
+def _write_realistic_11_gates(
+    gates_dir: Path,
+    *,
+    live_sha: str | None = None,
+    live_cohort: str = DEFAULT_TEST_COHORT_ID,
+    dec_sha: str = "d" * 40,
+    dec_cohort: str = "active8-oof-v5-r33-dec2026-baseline",
+    now: datetime | None = None,
+    gc1_age_days: int = 10,
+) -> dict[str, Any]:
+    """Write all 11 passing gates using real `derive_run_key` OOF/FF/D7 keys + distinct Dec G-C1 baseline."""
+    ref_now = now or datetime.now(timezone.utc)
+    eff_live_sha = live_sha or live_head_sha()
+    oof_rk = derive_run_key(live_cohort, "oof", "1" * 64)
+    ff_rk = derive_run_key(live_cohort, "full_fit", "2" * 64)
+    d7_rk = derive_run_key(live_cohort, "full_fit", "3" * 64)
+    gc1_rk = derive_run_key(dec_cohort, "oof", "4" * 64)
+
     for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
-        _write_gate_file(
-            gates_dir,
-            f"{idx:02d}_{g}.json",
-            gate=g,
-            metrics={"checked": True},
-            inferred_notes=["推估 1 月月訓 Part 2 約需 3-10 CU。"] if g == "G-C2" else None,
-        )
+        if g == "G-C1":
+            _write_gate_file(
+                gates_dir,
+                f"{idx:02d}_{g}.json",
+                gate=g,
+                live_sha=dec_sha,
+                cohort_id=dec_cohort,
+                run_key=gc1_rk,
+                generated_at=(ref_now - timedelta(days=gc1_age_days)).isoformat(),
+                metrics={"checked": True},
+            )
+        elif g in OOF_GROUP_GATES:
+            _write_gate_file(
+                gates_dir,
+                f"{idx:02d}_{g}.json",
+                gate=g,
+                live_sha=eff_live_sha,
+                cohort_id=live_cohort,
+                run_key=oof_rk,
+                generated_at=(ref_now - timedelta(days=2)).isoformat(),
+                metrics={"checked": True},
+            )
+        elif g in FULL_FIT_GROUP_GATES:
+            _write_gate_file(
+                gates_dir,
+                f"{idx:02d}_{g}.json",
+                gate=g,
+                live_sha=eff_live_sha,
+                cohort_id=live_cohort,
+                run_key=ff_rk,
+                generated_at=(ref_now - timedelta(hours=4)).isoformat(),
+                metrics={"checked": True},
+                inferred_notes=["推估 1 月月訓 Part 2 約需 3-10 CU。"] if g == "G-C2" else None,
+            )
+        else:  # D7
+            _write_gate_file(
+                gates_dir,
+                f"{idx:02d}_{g}.json",
+                gate=g,
+                live_sha=eff_live_sha,
+                cohort_id=live_cohort,
+                run_key=d7_rk,
+                generated_at=(ref_now - timedelta(hours=2)).isoformat(),
+                metrics={"checked": True},
+            )
+    return {
+        "live_sha": eff_live_sha,
+        "live_cohort": live_cohort,
+        "dec_sha": dec_sha,
+        "dec_cohort": dec_cohort,
+        "oof_rk": oof_rk,
+        "ff_rk": ff_rk,
+        "d7_rk": d7_rk,
+    }
+
+
+def test_report_pass_all_11_default_gates_with_real_3group_provenance(tmp_path: Path) -> None:
+    """CR r2 F2 positive test: real OOF `r33-oof-`, FF `r33-ff-`, separate D7 `r33-ff-`, and Dec G-C1 (10d older) PASS!"""
+    gates_dir = tmp_path / "gates_all11"
+    meta = _write_realistic_11_gates(gates_dir, gc1_age_days=10)
 
     out_md = tmp_path / "REPORT.md"
     out_sum = tmp_path / "summary.json"
-    # Default CLI WITHOUT --expected-gates requires all 11 gates incl. G-C1!
     rc = report.main([
         "--input-dir", str(gates_dir),
+        "--gc1-sha", meta["dec_sha"],
+        "--gc1-cohort", meta["dec_cohort"],
         "--output", str(out_md),
         "--summary-json", str(out_sum),
     ])
@@ -1053,6 +1000,13 @@ def test_report_pass_all_11_default_gates_and_verified_inferred_separation(tmp_p
     assert summary["total_count"] == 11
     assert summary["part2_decidable"] is True
     assert summary["gc1_present"] is True
+    assert summary["live_sha"] == meta["live_sha"]
+    assert summary["cohort_id"] == meta["live_cohort"]
+    assert summary["oof_run_key"] == meta["oof_rk"]
+    assert summary["full_fit_run_key"] == meta["ff_rk"]
+    assert summary["d7_run_key"] == meta["d7_rk"]
+    assert summary["gc1_live_sha"] == meta["dec_sha"]
+    assert summary["gc1_cohort_id"] == meta["dec_cohort"]
 
     md_text = out_md.read_text(encoding="utf-8")
     first_line = md_text.splitlines()[0]
@@ -1063,7 +1017,84 @@ def test_report_pass_all_11_default_gates_and_verified_inferred_separation(tmp_p
     assert "推估 1 月月訓 Part 2 約需 3-10 CU。" in md_text[md_text.index("## 【推論】"):]
 
 
+def test_report_f2_3group_provenance_mutations_fail(tmp_path: Path) -> None:
+    """CR r2 F2 negative tests: swapping ANY gate to another rehearsal's cohort/SHA/wrong run_key prefix MUST FAIL."""
+    # 1. Swap G-B3, G-C2, D7, or G-C1 cohort to another rehearsal -> MUST FAIL!
+    for idx, target_gate in ((2, "G-B3"), (7, "G-C2"), (10, "D7"), (6, "G-C1")):
+        d = tmp_path / f"mut_cohort_{target_gate}"
+        meta = _write_realistic_11_gates(d)
+        fp = d / f"{idx:02d}_{target_gate}.json"
+        doc = json.loads(fp.read_text(encoding="utf-8"))
+        doc["cohort_id"] = "other-unrelated-rehearsal-cohort"
+        fp.write_text(json.dumps(doc), encoding="utf-8")
+        summary, _ = report.merge_gate_reports(
+            input_dir=d,
+            gc1_expected_sha=meta["dec_sha"],
+            gc1_expected_cohort=meta["dec_cohort"],
+        )
+        assert summary["overall_passed"] is False, f"Swapping cohort on {target_gate} must fail"
+        assert summary["part2_decidable"] is False
+
+    # 2. G-C2 uses OOF `r33-oof-` run_key instead of `r33-ff-` -> MUST FAIL!
+    d_bad_prefix = tmp_path / "mut_ff_prefix"
+    meta = _write_realistic_11_gates(d_bad_prefix)
+    gc2_fp = d_bad_prefix / "07_G-C2.json"
+    doc = json.loads(gc2_fp.read_text(encoding="utf-8"))
+    doc["run_key"] = meta["oof_rk"]
+    gc2_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum_prefix, _ = report.merge_gate_reports(
+        input_dir=d_bad_prefix,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum_prefix["overall_passed"] is False
+    assert any("full_fit_run_key_invalid" in e for e in sum_prefix["errors"])
+
+    # 3. G-C3 has a different `r33-ff-` run_key than G-C2 -> MUST FAIL!
+    d_ff_mismatch = tmp_path / "mut_ff_mismatch"
+    meta = _write_realistic_11_gates(d_ff_mismatch)
+    gc3_fp = d_ff_mismatch / "08_G-C3.json"
+    doc = json.loads(gc3_fp.read_text(encoding="utf-8"))
+    doc["run_key"] = derive_run_key(meta["live_cohort"], "full_fit", "9" * 64)
+    gc3_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum_ff_mm, _ = report.merge_gate_reports(
+        input_dir=d_ff_mismatch,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum_ff_mm["overall_passed"] is False
+    assert any("full_fit_run_key_mismatch_across_gc_gates" in e for e in sum_ff_mm["errors"])
+
+    # 4. Omitting `--gc1-sha` / `--gc1-cohort` when G-C1 is present -> MUST FAIL!
+    d_no_gc1_args = tmp_path / "mut_no_gc1_args"
+    _write_realistic_11_gates(d_no_gc1_args)
+    sum_no_args, _ = report.merge_gate_reports(input_dir=d_no_gc1_args)
+    assert sum_no_args["overall_passed"] is False
+    assert "gc1_expected_sha_required" in sum_no_args["errors"]
+    assert "gc1_expected_cohort_required" in sum_no_args["errors"]
+
+    # 5. Live gates spanning > 7 days (G-B1 9 days before G-C4) -> MUST FAIL (G-C1 at 10d is allowed, live >7d is NOT)!
+    d_live_span = tmp_path / "mut_live_span"
+    ref_now = datetime.now(timezone.utc)
+    meta = _write_realistic_11_gates(d_live_span, now=ref_now, gc1_age_days=10)
+    gb1_fp = d_live_span / "00_G-B1.json"
+    doc = json.loads(gb1_fp.read_text(encoding="utf-8"))
+    doc["generated_at"] = (ref_now - timedelta(days=9)).isoformat()
+    gb1_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum_span, _ = report.merge_gate_reports(
+        input_dir=d_live_span,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+        now=ref_now,
+    )
+    assert sum_span["overall_passed"] is False
+    assert any("rehearsal_timestamp_span_exceeded" in e for e in sum_span["errors"])
+
+
 def test_report_f3_all_false_pass_mutations_fail(tmp_path: Path) -> None:
+    dec_sha = "d" * 40
+    dec_cohort = "active8-oof-v5-r33-dec2026-baseline"
+
     # F3-1: Only 1 gate JSON (G-B1 PASS) with default args -> MUST FAIL (never "全部 1/1 通過")!
     d_one = tmp_path / "f3_one"
     _write_gate_file(d_one, "gb1.json", gate="G-B1", metrics={"actual_artifact_count": 161})
@@ -1086,30 +1117,54 @@ def test_report_f3_all_false_pass_mutations_fail(tmp_path: Path) -> None:
 
     # F3-3: All 11 gates PASS, but G-B1 generated_at is stale 2026-01-01 -> MUST FAIL!
     d_stale = tmp_path / "f3_stale"
-    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
-        ts = "2026-01-01T00:00:00+00:00" if g == "G-B1" else None
-        _write_gate_file(d_stale, f"{idx:02d}_{g}.json", gate=g, generated_at=ts)
-    sum3, _ = report.merge_gate_reports(input_dir=d_stale)
+    meta = _write_realistic_11_gates(d_stale, dec_sha=dec_sha, dec_cohort=dec_cohort)
+    gb1_fp = d_stale / "00_G-B1.json"
+    doc = json.loads(gb1_fp.read_text(encoding="utf-8"))
+    doc["generated_at"] = "2026-01-01T00:00:00+00:00"
+    gb1_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum3, _ = report.merge_gate_reports(
+        input_dir=d_stale,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
     assert sum3["overall_passed"] is False
     assert any("stale_gate_timestamp" in e for e in sum3["errors"])
     assert any("rehearsal_timestamp_span_exceeded" in e for e in sum3["errors"])
 
     # F3-4: Duplicate G-B1 (both PASS: artifact_count=161 vs artifact_count=7) -> MUST FAIL!
     d_dup = tmp_path / "f3_dup"
-    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
-        _write_gate_file(d_dup, f"{idx:02d}_{g}.json", gate=g, metrics={"actual_artifact_count": 161})
-    _write_gate_file(d_dup, "99_G-B1_dup.json", gate="G-B1", metrics={"actual_artifact_count": 7})
-    sum4, _ = report.merge_gate_reports(input_dir=d_dup)
+    meta = _write_realistic_11_gates(d_dup, dec_sha=dec_sha, dec_cohort=dec_cohort)
+    _write_gate_file(
+        d_dup,
+        "99_G-B1_dup.json",
+        gate="G-B1",
+        live_sha=meta["live_sha"],
+        cohort_id=meta["live_cohort"],
+        run_key=meta["oof_rk"],
+        metrics={"actual_artifact_count": 7},
+    )
+    sum4, _ = report.merge_gate_reports(
+        input_dir=d_dup,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
     assert sum4["overall_passed"] is False
     assert "G-B1" in sum4["duplicate_gates"]
     assert any("duplicate_gate:G-B1" in e for e in sum4["errors"])
 
-    # F3-5: Mismatched live_sha across gates -> MUST FAIL!
+    # F3-5: Mismatched live_sha across live gates -> MUST FAIL!
     d_sha = tmp_path / "f3_sha"
+    meta = _write_realistic_11_gates(d_sha, dec_sha=dec_sha, dec_cohort=dec_cohort)
     other_sha = "a" * 40 if live_head_sha() != "a" * 40 else "b" * 40
-    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
-        _write_gate_file(d_sha, f"{idx:02d}_{g}.json", gate=g, live_sha=other_sha if g == "G-B2" else None)
-    sum5, _ = report.merge_gate_reports(input_dir=d_sha)
+    gb2_fp = d_sha / "01_G-B2.json"
+    doc = json.loads(gb2_fp.read_text(encoding="utf-8"))
+    doc["live_sha"] = other_sha
+    gb2_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum5, _ = report.merge_gate_reports(
+        input_dir=d_sha,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
     assert sum5["overall_passed"] is False
     assert any("live_sha_mismatch_across_gates" in e for e in sum5["errors"])
 
@@ -1128,3 +1183,164 @@ def test_report_f3_all_false_pass_mutations_fail(tmp_path: Path) -> None:
     sum7, _ = report.merge_gate_reports(input_dir=d_str, expected_gates=["G-B1"])
     assert sum7["overall_passed"] is False
     assert any("unreadable_gate_json" in e for e in sum7["errors"])
+
+
+def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CR r2 S2: End-to-end chain from real upload wrapper + real verify_publish CLI -> real gate checkers -> report.py."""
+    head = live_head_sha()
+    live_cohort = DEFAULT_TEST_COHORT_ID
+    dec_sha = "d" * 40
+    dec_cohort = "active8-oof-v5-r33-dec2026-baseline"
+
+    # 1. Build a real rehearsal OOF outbox and derive its exact OOF run_key!
+    fx = build_rehearsal_oof_dir(
+        tmp_path / "e2e_oof",
+        cohort_id=live_cohort,
+        producer_sha=head,
+        shadow_prefix="shadow/r33-e2e",
+    )
+    real_oof_rk = derive_run_key(live_cohort, "oof", fx["run_meta"]["expected_request_sha256"])
+    fx["run_meta"]["run_key"] = real_oof_rk
+    (fx["root"] / "run_meta.json").write_text(json.dumps(fx["run_meta"], sort_keys=True), encoding="utf-8")
+
+    gates_dir = tmp_path / "e2e_gates"
+    gates_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2. Real G-B1 CLI -> gates_dir/00_G-B1.json
+    assert check_gb1.main([
+        "--input-dir", str(fx["root"]),
+        "--live-sha", head,
+        "--output", str(gates_dir / "00_G-B1.json"),
+    ]) == 0
+
+    # 3. Real G-B6 upload Run 1 (wrapper, interrupt=3) + Run 2 (real verify_publish CLI) -> check_gb6 CLI (NO --run-key!)
+    _, FakeBucket = load_c4_fakes(REPO_ROOT)
+    bucket = FakeBucket()
+    gb6_logs = tmp_path / "e2e_gb6_logs"
+    rc1 = gb6_upload_wrapper.main(
+        [
+            "--mode", "oof",
+            "--outbox", str(fx["outbox_dir"]),
+            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+            "--request-json", str(fx["root"] / "oof_request.json"),
+            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+            "--code-tar-commit-sha", head,
+            "--run-meta-json", str(fx["root"] / "run_meta.json"),
+            "--staged-inputs", str(fx["staged_dir"]),
+            "--shadow-prefix", "shadow/r33-e2e",
+            "--interrupt-after", "3",
+            "--output-log", str(gb6_logs / "upload_run1.json"),
+        ],
+        injected_bucket=bucket,
+    )
+    capsys.readouterr()
+    assert rc1 == 2
+    rc2 = verify_publish_cli.run_cli(
+        [
+            "verify-oof",
+            "--outbox", str(fx["outbox_dir"]),
+            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+            "--request-json", str(fx["root"] / "oof_request.json"),
+            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+            "--code-tar-commit-sha", head,
+            "--run-meta-json", str(fx["root"] / "run_meta.json"),
+            "--expected-rows-per-family", str(fx["expected_rows_per_family"]),
+            "--staged-inputs", str(fx["staged_dir"]),
+            "--shadow-prefix", "shadow/r33-e2e",
+            "--upload",
+        ],
+        injected_bucket=bucket,
+    )
+    captured = capsys.readouterr()
+    assert rc2 == 0, f"verify_publish_cli failed: {captured.err}"
+    (gb6_logs / "upload_run2.json").write_text(captured.out, encoding="utf-8")
+    assert check_gb6.main([
+        "--input-dir", str(gb6_logs),
+        "--output", str(gates_dir / "05_G-B6.json"),
+    ]) == 0
+
+    # 4. Real G-C2 & D7 CLIs with real full-fit `derive_run_key`s
+    real_ff_rk = derive_run_key(live_cohort, "full_fit", "7" * 64)
+    real_d7_rk = derive_run_key(live_cohort, "full_fit", "8" * 64)
+    gc2_dir = build_gc2_d7_fixture(
+        tmp_path / "e2e_gc2",
+        aliases=V3_REQUIRED_ALIASES,
+        card_id="704",
+        live_sha=head,
+        cohort_id=live_cohort,
+        run_key=real_ff_rk,
+    )
+    assert check_gc2_d7.main([
+        "--input-dir", str(gc2_dir),
+        "--gate", "G-C2",
+        "--output", str(gates_dir / "07_G-C2.json"),
+    ]) == 0
+
+    d7_dir = build_gc2_d7_fixture(
+        tmp_path / "e2e_d7",
+        aliases=D7_REQUIRED_NEW_ALIASES,
+        card_id="726",
+        live_sha=head,
+        cohort_id=live_cohort,
+        run_key=real_d7_rk,
+    )
+    assert check_gc2_d7.main([
+        "--input-dir", str(d7_dir),
+        "--gate", "D7",
+        "--output", str(gates_dir / "10_D7.json"),
+    ]) == 0
+
+    # 5. Populate remaining gates (G-B2..G-B5, G-C3, G-C4, and Dec G-C1) with matching real keys
+    for g_name, fn, rk in (
+        ("G-B2", "01_G-B2.json", real_oof_rk),
+        ("G-B3", "02_G-B3.json", real_oof_rk),
+        ("G-B4", "03_G-B4.json", real_oof_rk),
+        ("G-B5", "04_G-B5.json", real_oof_rk),
+        ("G-C3", "08_G-C3.json", real_ff_rk),
+        ("G-C4", "09_G-C4.json", real_ff_rk),
+    ):
+        _write_gate_file(gates_dir, fn, gate=g_name, live_sha=head, cohort_id=live_cohort, run_key=rk)
+    _write_gate_file(
+        gates_dir,
+        "06_G-C1.json",
+        gate="G-C1",
+        live_sha=dec_sha,
+        cohort_id=dec_cohort,
+        run_key=derive_run_key(dec_cohort, "oof", "f" * 64),
+        generated_at=(datetime.now(timezone.utc) - timedelta(days=9)).isoformat(),
+    )
+
+    # 6. Merge via real `report.main` -> MUST PASS 11/11 with `part2_decidable=True`!
+    out_md = tmp_path / "E2E_REPORT.md"
+    out_sum = tmp_path / "e2e_summary.json"
+    rc_rep = report.main([
+        "--input-dir", str(gates_dir),
+        "--gc1-sha", dec_sha,
+        "--gc1-cohort", dec_cohort,
+        "--output", str(out_md),
+        "--summary-json", str(out_sum),
+    ])
+    assert rc_rep == 0
+    summary = json.loads(out_sum.read_text(encoding="utf-8"))
+    assert summary["overall_passed"] is True
+    assert summary["part2_decidable"] is True
+    assert summary["passed_count"] == 11
+    assert summary["oof_run_key"] == real_oof_rk
+    assert summary["full_fit_run_key"] == real_ff_rk
+    assert summary["d7_run_key"] == real_d7_rk
+
+    # 7. Mutate G-B6 cohort to a different rehearsal -> `report.main` MUST FAIL!
+    gb6_fp = gates_dir / "05_G-B6.json"
+    gb6_doc = json.loads(gb6_fp.read_text(encoding="utf-8"))
+    gb6_doc["cohort_id"] = "stale-other-rehearsal-cohort"
+    gb6_fp.write_text(json.dumps(gb6_doc), encoding="utf-8")
+    rc_fail = report.main([
+        "--input-dir", str(gates_dir),
+        "--gc1-sha", dec_sha,
+        "--gc1-cohort", dec_cohort,
+        "--output", str(tmp_path / "FAIL_REPORT.md"),
+    ])
+    assert rc_fail == 1

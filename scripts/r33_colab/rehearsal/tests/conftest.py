@@ -22,6 +22,7 @@ for _p in (str(REPO_ROOT), str(CONTROLLER_DIR), str(SERVICE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from scripts.r33_colab.poller.auth_store import derive_run_key
 from scripts.r33_colab.rehearsal.common import load_live_roster, resolve_git_head_sha
 from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
     V3_REQUIRED_ALIASES,
@@ -40,7 +41,11 @@ from scripts.r33_colab.verify_publish.tests.conftest import (
 )
 
 DEFAULT_TEST_LOCK_SHA256 = "1" * 64
-DEFAULT_TEST_RUN_KEY = "rk-rehearsal-test-20261224"
+DEFAULT_TEST_COHORT_ID = "active8-oof-v5-r33-2026-01-19-2026-11-27-tr60-te21"
+DEFAULT_TEST_OOF_RUN_KEY = derive_run_key(DEFAULT_TEST_COHORT_ID, "oof", "a" * 64)
+DEFAULT_TEST_FF_RUN_KEY = derive_run_key(DEFAULT_TEST_COHORT_ID, "full_fit", "b" * 64)
+DEFAULT_TEST_D7_RUN_KEY = derive_run_key(DEFAULT_TEST_COHORT_ID, "full_fit", "c" * 64)
+DEFAULT_TEST_RUN_KEY = DEFAULT_TEST_OOF_RUN_KEY
 
 
 def live_head_sha() -> str:

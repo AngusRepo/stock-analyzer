@@ -31,6 +31,7 @@
 |---|---|
 | R33 月訓 capture（S0–S6）、OOF 8h 恢復、PIT 認證、`l3_monthly_nonregression`、`R33_OOF_CHALLENGERS_DISABLED=1` | [docs/R33_MONTHLY_LIFECYCLE.md](docs/R33_MONTHLY_LIFECYCLE.md) |
 | `stockvision-monitoring` CD 條件與 rollback 陷阱 | [docs/runbooks/cd-monitoring-worker.md](docs/runbooks/cd-monitoring-worker.md) |
+| controller＋Modal CD 回滾表、Modal `requires_reconciliation` 與 `mode=reconcile` 收尾程序（`#61`） | [docs/runbooks/cd-controller-rollback.md](docs/runbooks/cd-controller-rollback.md) |
 | `shioaji-proxy`／`shioaji-research` CD 切班與 rollback 規則 | [docs/runbooks/cd-shioaji.md](docs/runbooks/cd-shioaji.md) |
 | NAV 冷儲存（GCS Object Hold + D1 熱釋放 rollback 陷阱） | [docs/runbooks/nav-cold-storage.md](docs/runbooks/nav-cold-storage.md) |
 | W-REL release 排程與告警 runbook（`#566` 確認留存中） | [docs/runbooks/2026-10-31-wrel-release-operations.md](docs/runbooks/2026-10-31-wrel-release-operations.md) |

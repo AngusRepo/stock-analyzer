@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { secondMomentumPasses, assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY } from './paperSecondBreakout'
 import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
-import { previousAtrTR, applyAtrOnce } from './paperAtrOnce'
+import { applyAtrOnce } from './paperAtrOnce'
+import { atrPriorWarmupFromTrs, buildAtrPriorWarmupFromBars } from './atrPriorWarmup'
 import { assessSwingEntry, type SwingEntryInput } from './paperSwingPolicy'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import fixtures from './paperSecondBreakout.cases.fixture.json'
 const MIN=60_000, date='2026-10-15',open=Date.parse(date+'T09:00:00+08:00')
+const ZERO_PRIOR=atrPriorWarmupFromTrs([0,0,0,0],'research_kbars','2026-10-14',100)
 function input(values:number[]):SwingEntryInput {
   const bars=values.flatMap((close,n)=>Array.from({length:5},(_,i)=>({startMs:open+(n*5+i)*MIN,open:close,high:close,low:close,close,volume:100})))
   return {tradeDate:date,nowMs:open+values.length*5*MIN,label:'start',bars,benchmarkBars:bars.map(b=>({...b,open:100,high:100,low:100,close:100})),
@@ -22,17 +24,17 @@ function actual(symbol:keyof typeof fixtures,clock:string):SwingEntryInput {
 test('R2b: 0050 below MA60 still allows the second breakout and its authorization',()=>{
  const below=(x:SwingEntryInput)=>({...x,benchmarkPriorCloses:x.benchmarkPriorCloses.map((r,i,a)=>({...r,close:i===a.length-1?100:101}))})
  const x=below(input([100,100,100,100,102,104]))
- const s=assessSecondBreakout(x,0)
+ const s=assessSecondBreakout(x,ZERO_PRIOR)
  assert.equal(s.status,'passed');assert.equal(s.triggerKind,'second');assert.equal(s.triggerMs,open+25*MIN)
- assert.deepEqual(s,assessSecondBreakout(input([100,100,100,100,102,104]),0))
+ assert.deepEqual(s,assessSecondBreakout(input([100,100,100,100,102,104]),ZERO_PRIOR))
  const auth=authorizeSecondBreakout({...x,nowMs:open+25*MIN+1},s).authorization
  assert.equal(auth?.action,'pass');assert.equal(auth?.conditions?.ma60,false);assert.ok(auth!.ma60!>100)
 })
 test('first strong remains unchanged; first weak waits and later S uses recomputed ATR',()=>{
- const strong=input([100,100,100,101]);const r=assessSecondBreakout(strong,0)
+ const strong=input([100,100,100,101]);const r=assessSecondBreakout(strong,ZERO_PRIOR)
  assert.equal(r.triggerKind,'first');assert.equal(r.triggerMs,open+20*MIN)
- assert.equal(assessSecondBreakout(input([100,100,100,100]),0).status,'weak_waiting')
- const s=assessSecondBreakout(input([100,100,100,100,102,104]),0)
+ assert.equal(assessSecondBreakout(input([100,100,100,100]),ZERO_PRIOR).status,'weak_waiting')
+ const s=assessSecondBreakout(input([100,100,100,100,102,104]),ZERO_PRIOR)
  assert.equal(s.triggerKind,'second');assert.equal(s.triggerMs,open+25*MIN)
  assert.equal(s.atr5,.4);assert.equal(s.delta,2);assert.equal(s.priorHigh,100)
  assert.equal(s.signals.at(-1)?.legacyWouldBuy,false)
@@ -40,22 +42,22 @@ test('first strong remains unchanged; first weak waits and later S uses recomput
 test('all intervening HIGHs count, current/future highs excluded, no equality or tick buffer',()=>{
  const x=input([100,100,100,100,99,103,104]);x.bars[20].high=103
  x.bars[30].high=105
- const r=assessSecondBreakout(x,0)
+ const r=assessSecondBreakout(x,ZERO_PRIOR)
  const equality=r.signals.find(s=>s.signalMs===open+30*MIN)!
  assert.equal(equality.rWouldTrigger,true);assert.equal(equality.priorHigh,103);assert.equal(equality.newHigh,false)
  assert.equal(r.triggerMs,open+35*MIN);assert.equal(r.priorHigh,103)
- assert.equal(assessSecondBreakout({...x,bars:[...x.bars,{...x.bars[0],startMs:open+35*MIN,high:999}]},0).triggerMs,r.triggerMs)
+ assert.equal(assessSecondBreakout({...x,bars:[...x.bars,{...x.bars[0],startMs:open+35*MIN,high:999}]},ZERO_PRIOR).triggerMs,r.triggerMs)
 })
 test('missing evidence fails closed and first warmup cannot shift first signal',()=>{
  const x=input([100,100,100,100,102])
  assert.equal(assessSecondBreakout(x).reason,'swing_atr_warmup_missing')
  x.benchmarkBars=x.benchmarkBars.filter(b=>b.startMs!==open+19*MIN)
- assert.equal(assessSecondBreakout(x,0).status,'unknown')
+ assert.equal(assessSecondBreakout(x,ZERO_PRIOR).status,'unknown')
 })
 test('start/end labels agree and execution price guards remain independent',()=>{
  const x=input([100,100,100,100,102]);x.quote.price=109
- const r=assessSecondBreakout(x,0)
- assert.deepEqual(assessSecondBreakout({...x,label:'end',bars:x.bars.map(b=>({...b,startMs:b.startMs+MIN})),benchmarkBars:x.benchmarkBars.map(b=>({...b,startMs:b.startMs+MIN}))},0),r)
+ const r=assessSecondBreakout(x,ZERO_PRIOR)
+ assert.deepEqual(assessSecondBreakout({...x,label:'end',bars:x.bars.map(b=>({...b,startMs:b.startMs+MIN})),benchmarkBars:x.benchmarkBars.map(b=>({...b,startMs:b.startMs+MIN}))},ZERO_PRIOR),r)
  assert.equal(applyAtrOnce(assessSwingEntry(x),r).action,'defer')
  const saved=authorizeSecondBreakout(x,r)
  const next={nowMs:x.nowMs+MIN,price:109,observedAtMs:x.nowMs+MIN,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000}
@@ -66,7 +68,7 @@ test('start/end labels agree and execution price guards remain independent',()=>
 })
 test('shared recovery keeps signal/ceiling; expired, stale and unobserved signals cannot buy',()=>{
  for(const values of [[100,100,100,101],[100,100,100,100,102]]) {
-  const x=input(values),r=authorizeSecondBreakout(x,assessSecondBreakout(x,0))
+  const x=input(values),r=authorizeSecondBreakout(x,assessSecondBreakout(x,ZERO_PRIOR))
   const now=x.nowMs+29*MIN,decision=recoverSecondBreakout(r,{nowMs:now,price:101,observedAtMs:now,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})!
   assert.equal(decision.action,'pass');assert.equal(decision.signalMs,x.nowMs)
   const auth=swingExecutionAuthorization(decision)!
@@ -74,19 +76,19 @@ test('shared recovery keeps signal/ceiling; expired, stale and unobserved signal
   assert.equal(swingExecutionRejection(auth,{nowMs:now,fillPrice:104,limitPrice:103,limitUp:110}),'swing_chase_limit')
   assert.equal(recoverSecondBreakout(r,{nowMs:x.nowMs+30*MIN,price:101,observedAtMs:x.nowMs+30*MIN,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})?.reason,'swing_recovery_expired')
   // R14: a first observation after the trigger minute still authorizes, but only before the original deadline.
-  const late=authorizeSecondBreakout({...x,nowMs:x.nowMs+MIN},assessSecondBreakout(x,0)).authorization
+  const late=authorizeSecondBreakout({...x,nowMs:x.nowMs+MIN},assessSecondBreakout(x,ZERO_PRIOR)).authorization
   assert.ok(late);assert.equal(late.submitUntilMs,x.nowMs+30*MIN);assert.equal(late.signalMs,x.nowMs)
-  assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs+30*MIN},assessSecondBreakout(x,0)).authorization,undefined)
-  assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs-1},assessSecondBreakout(x,0)).authorization,undefined)
+  assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs+30*MIN},assessSecondBreakout(x,ZERO_PRIOR)).authorization,undefined)
+  assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs-1},assessSecondBreakout(x,ZERO_PRIOR)).authorization,undefined)
  }
  assert.equal(recoveryDeadline(date,open+260*MIN,null),open+261*MIN)
  assert.equal(secondBreakoutEnabled('2026-10-14'),false);assert.equal(secondBreakoutEnabled(date),true)
 })
 test('durable weak -> passed is atomic, monotonic, restart-safe and account/date isolated',async()=>{
  const f=l4NativeFixture();try {
-  const db=f.env.PAPER_DB,weak=assessSecondBreakout(input([100,100,100,100]),0),x=input([100,100,100,100,102])
+  const db=f.env.PAPER_DB,weak=assessSecondBreakout(input([100,100,100,100]),ZERO_PRIOR),x=input([100,100,100,100,102])
   await latchSecondBreakout(db,1,date,'X',weak)
-  const passed=authorizeSecondBreakout(x,assessSecondBreakout(x,0))
+  const passed=authorizeSecondBreakout(x,assessSecondBreakout(x,ZERO_PRIOR))
   await Promise.all([latchSecondBreakout(db,1,date,'X',passed),latchSecondBreakout(db,1,date,'X',weak)])
   const restored=await readSecondBreakout(db,1,date,'X')
   assert.equal(restored?.status,'passed');assert.deepEqual(restored?.authorization,passed.authorization)
@@ -104,9 +106,9 @@ test('4991 actual bars: first 09:35 weak; 10:35 strong and 490 > 489',()=>{
  assert.equal(r.close,490);assert.equal(r.priorHigh,489);assert.equal(r.delta,5);assert.ok(Math.abs(r.threshold!-3.9)<1e-10)
 })
 test('2337 actual bars: 09:20 equality is R only, 09:25 strict new high is S',()=>{
- const f=fixtures['2337'],tr=previousAtrTR(f.priorBars,f.previousSession,f.previousClose,f.previousClose)
- assert.ok(tr!=null)
- const r=assessSecondBreakout(actual('2337','09:30'),tr)
+ const f=fixtures['2337'],prior=buildAtrPriorWarmupFromBars(f.priorBars,f.previousSession,f.previousClose,f.previousClose,'research_kbars')
+ assert.ok(prior!=null)
+ const r=assessSecondBreakout(actual('2337','09:30'),prior)
  assert.equal(r.firstSignalMs,Date.parse('2026-10-14T09:20:00+08:00'))
  assert.equal(r.signals[0].rWouldTrigger,false)
  const equality=r.signals.find(s=>s.signalMs===Date.parse('2026-10-14T09:25:00+08:00'))!
@@ -128,7 +130,7 @@ test('momentum equality and epsilon boundary remain strict, no threshold search'
 
 test('R14 replay: 4991 and 2337 first observed late are authorized until the original deadline; 6994 never',()=>{
  for(const [symbol,trigger,clock,deadline] of [['4991','10:40','10:41','11:10'],['2337','09:30','09:31','10:00']] as const) {
-  const evidence=assessSecondBreakout(actual(symbol,clock),symbol==='2337'?previousAtrTR(fixtures['2337'].priorBars,fixtures['2337'].previousSession,fixtures['2337'].previousClose,fixtures['2337'].previousClose)!:undefined)
+  const evidence=assessSecondBreakout(actual(symbol,clock),symbol==='2337'?buildAtrPriorWarmupFromBars(fixtures['2337'].priorBars,fixtures['2337'].previousSession,fixtures['2337'].previousClose,fixtures['2337'].previousClose,'research_kbars'):undefined)
   const triggerMs=Date.parse(`2026-10-14T${trigger}:00+08:00`),deadlineMs=Date.parse(`2026-10-14T${deadline}:00+08:00`)
   assert.equal(evidence.triggerMs,triggerMs)
   // Observed 5 minutes after the trigger (e.g. the trigger-bar minute was missed): still authorized.
@@ -145,7 +147,7 @@ test('R14 replay: 4991 and 2337 first observed late are authorized until the ori
 test('R14: a passed signal latched without authorization (plan arrived late) is authorized once, never replaced',async()=>{
  const f=l4NativeFixture();try {
   const db=f.env.PAPER_DB,x=input([100,100,100,101])
-  const unauthorized=authorizeSecondBreakout({...x,planReady:false},assessSecondBreakout(x,0))
+  const unauthorized=authorizeSecondBreakout({...x,planReady:false},assessSecondBreakout(x,ZERO_PRIOR))
   assert.equal(unauthorized.authorization,undefined)
   const latched=await latchSecondBreakout(db,1,date,'X',unauthorized)
   assert.equal(latched.status,'passed');assert.equal(latched.authorization,undefined)
@@ -173,8 +175,8 @@ test('R14: a passed signal latched without authorization (plan arrived late) is 
   assert.ok((await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline-1,null)).authorization)
  } finally {f.close()}
 })
-test('#729 T9/T10/T11 SecondBreakout: timestamp priorHigh, partial/skipped leading blocks, and short-warmup guard', () => {
-  // T9: 09:00 and 09:01 proven trade-free; 09:15 (first minute of first signal block) spikes to 104.
+test('#729 T9/T10/T11 & #738 T6 SecondBreakout: timestamp priorHigh, k=3 multi-block warmup, and prior-day high isolation', () => {
+  // T9 (k=4): 09:00 and 09:01 proven trade-free; 09:15 (first minute of first signal block) spikes to 104.
   // Second signal at 09:25 closes 103 (strong momentum, but <= priorHigh 104 -> must NOT trigger).
   // Third signal at 09:30 closes 105 (> priorHigh 104 -> triggers at 09:30 with priorHigh=104).
   const full = input([100, 100, 100, 101, 103, 105])
@@ -183,7 +185,7 @@ test('#729 T9/T10/T11 SecondBreakout: timestamp priorHigh, partial/skipped leadi
     return b
   })
   const proven2 = [open, open + MIN]
-  const t9 = assessSecondBreakout({ ...full, bars: delayedBars, provenNoTradeMinutes: proven2 }, 0)
+  const t9 = assessSecondBreakout({ ...full, bars: delayedBars, provenNoTradeMinutes: proven2 }, ZERO_PRIOR)
   assert.equal(t9.firstSignalMs, open + 20 * MIN)
   const at0925 = t9.signals.find((s) => s.signalMs === open + 25 * MIN)!
   assert.equal(at0925.priorHigh, 104, 'priorHigh must use timestamp window [09:15, 09:20), not slice index')
@@ -193,22 +195,64 @@ test('#729 T9/T10/T11 SecondBreakout: timestamp priorHigh, partial/skipped leadi
   assert.equal(t9.triggerKind, 'second')
   assert.equal(t9.triggerMs, open + 30 * MIN)
   assert.equal(t9.priorHigh, 104)
+  assert.deepEqual(t9.warmup, { priorBlocks: 1, priorCloses: 0, deltaBase: 'session_close3', source: 'research_kbars' })
 
   // T11: unproven missing 09:00-09:01 fails closed.
-  assert.equal(assessSecondBreakout({ ...full, bars: delayedBars }, 0).reason, 'swing_atr_first_signal_evidence_missing')
+  assert.equal(assessSecondBreakout({ ...full, bars: delayedBars }, ZERO_PRIOR).reason, 'swing_atr_first_signal_evidence_missing')
 
-  // T10: 09:00-09:04 all proven trade-free, first signal at 09:20 -> unknown / swing_atr_warmup_missing, not weak_waiting.
+  // T10 (#738 expected behavior change from #729 r3): 09:00-09:04 proven trade-free (k=3), 09:20 first signal
+  // resolves with multi-block prior warmup; stays unknown/warmup_missing without prior.
   const proven5 = Array.from({ length: 5 }, (_, i) => open + i * MIN)
   const delayed5 = input([100, 100, 100, 101]).bars.filter((b) => b.startMs >= open + 5 * MIN)
-  const t10 = assessSecondBreakout({ ...input([100, 100, 100, 101]), bars: delayed5, provenNoTradeMinutes: proven5 }, 0)
-  assert.equal(t10.status, 'unknown')
-  assert.equal(t10.reason, 'swing_atr_warmup_missing')
-  assert.equal(t10.delta, undefined)
+  const t10Resolved = assessSecondBreakout({ ...input([100, 100, 100, 101]), bars: delayed5, provenNoTradeMinutes: proven5 }, ZERO_PRIOR)
+  assert.equal(t10Resolved.status, 'passed')
+  assert.equal(t10Resolved.triggerKind, 'first')
+  assert.equal(t10Resolved.triggerMs, open + 20 * MIN)
+  assert.deepEqual(t10Resolved.warmup, { priorBlocks: 2, priorCloses: 0, deltaBase: 'first_block_open', source: 'research_kbars' })
+
+  const t10Missing = assessSecondBreakout({ ...input([100, 100, 100, 101]), bars: delayed5, provenNoTradeMinutes: proven5 })
+  assert.equal(t10Missing.status, 'unknown')
+  assert.equal(t10Missing.reason, 'swing_atr_warmup_missing')
+
+  // #738 T6: SecondBreakout at k=3 (09:00-09:04 proven trade-free), first signal 09:20 weak_waiting,
+  // second signal 09:25 equality (101 <= priorHigh 101 -> blocked), third signal 09:30 breaks 101 -> passed.
+  // Huge prior-day TRs/prices never contaminate today's priorHigh.
+  const sbBase = input([100, 100, 100, 100.2, 101.0, 103.0])
+  const sbBars = sbBase.bars.filter((b) => b.startMs >= open + 5 * MIN).map((b) => {
+    if (b.startMs === open + 15 * MIN) return { ...b, high: 101.0 }
+    return b
+  })
+  const hugePrior = atrPriorWarmupFromTrs([50, 50, 1.0, 1.0], 'shioaji_ticks', '2026-10-14', 100)
+  const t6 = assessSecondBreakout({ ...sbBase, bars: sbBars, provenNoTradeMinutes: proven5 }, hugePrior)
+  assert.equal(t6.firstSignalMs, open + 20 * MIN)
+  assert.equal(t6.signals[0].rWouldTrigger, false)
+  const eq = t6.signals.find((s) => s.signalMs === open + 25 * MIN)!
+  assert.equal(eq.priorHigh, 101.0, 'priorHigh must look only at today blocks, never prior-day warmup')
+  assert.equal(eq.newHigh, false)
+  assert.equal(eq.sWouldTrigger, false)
+  assert.equal(t6.status, 'passed')
+  assert.equal(t6.triggerKind, 'second')
+  assert.equal(t6.triggerMs, open + 30 * MIN)
+  assert.equal(t6.priorHigh, 101.0)
+  assert.deepEqual(t6.warmup, { priorBlocks: 2, priorCloses: 0, deltaBase: 'first_block_open', source: 'shioaji_ticks' })
+
+  // #738 T6 (k=2 -> second signal k=3): delayed 10m (09:00-09:09), first signal 09:20 weak_waiting (k=2),
+  // second signal 09:25 (k=3) still uses 2 prior TRs + firstOpen and triggers!
+  const proven10 = Array.from({ length: 10 }, (_, i) => open + i * MIN)
+  const sb2Base = input([100, 100, 100, 100.2, 103.0])
+  const sb2Bars = sb2Base.bars.filter((b) => b.startMs >= open + 10 * MIN)
+  const t6k2 = assessSecondBreakout({ ...sb2Base, bars: sb2Bars, provenNoTradeMinutes: proven10 }, atrPriorWarmupFromTrs([50, 1.0, 1.0, 1.0], 'research_kbars'))
+  assert.equal(t6k2.firstSignalMs, open + 20 * MIN)
+  assert.equal(t6k2.status, 'passed')
+  assert.equal(t6k2.triggerKind, 'second')
+  assert.equal(t6k2.triggerMs, open + 25 * MIN)
+  assert.equal(t6k2.priorHigh, 100.2)
+  assert.deepEqual(t6k2.warmup, { priorBlocks: 3, priorCloses: 0, deltaBase: 'first_block_open', source: 'research_kbars' })
 })
 
 test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal off the bar minute until its deadline',()=>{
  const triggerMs=open+20*MIN
- const saved={...assessSecondBreakout(input([100,100,100,101]),0),triggerMs}
+ const saved={...assessSecondBreakout(input([100,100,100,101]),ZERO_PRIOR),triggerMs}
  assert.equal(saved.status,'passed');assert.equal(saved.authorization,undefined)
  // Open from the trigger until the original deadline (exclusive), whatever the bar minute.
  assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,triggerMs+7*MIN+30_000,null),true)
@@ -240,7 +284,7 @@ test('L4-FILL-WINDOW-EXTEND 2072 11/27: past the 09:50 recovery deadline only a 
   const shift=signalMs-x.nowMs
   const shifted={...x,nowMs:signalMs,bars:x.bars.map(b=>({...b,startMs:b.startMs+shift})),benchmarkBars:x.benchmarkBars.map(b=>({...b,startMs:b.startMs+shift})),
     quote:{price:101,observedAtMs:signalMs}}
-  const saved=authorizeSecondBreakout(shifted,assessSecondBreakout(shifted,0))
+  const saved=authorizeSecondBreakout(shifted,assessSecondBreakout(shifted,ZERO_PRIOR))
   assert.equal(saved.authorization?.submitUntilMs,Date.parse(day+'T09:50:00+08:00'))
   const at=(clock:string,extra:object={})=>{const nowMs=Date.parse(day+'T'+clock+':00+08:00')
     return recoverSecondBreakout(saved,{nowMs,price:101,observedAtMs:nowMs,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000,...extra})}

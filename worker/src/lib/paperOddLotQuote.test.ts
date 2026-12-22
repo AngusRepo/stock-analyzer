@@ -8,6 +8,7 @@ import { pollIntradayStopLoss } from './paperExitTasks'
 import { checkL4RotationGate } from './l4RotationGate'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { assessSecondBreakout, authorizeSecondBreakout } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 import { L4_ENTRY_CONTINUATION_UNTIL_NOTE } from './l4EntryContinuation'
@@ -162,7 +163,7 @@ test('ROTGATE-ODDLOT-QUOTE: an odd-lot remainder is prepared on the broker odd-l
     previousClose: 100, benchmarkPreviousClose: 100, previousSession: '2026-10-15',
     benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
     quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true }
-  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, { tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
     pendingBuys: [{ symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100, ml_stop_loss: null, ml_target1: null, ml_target2: null,
@@ -255,7 +256,7 @@ async function runRotationLotScenario(opts: RotationLotScenario) {
     previousClose: 100, benchmarkPreviousClose: 100, previousSession: '2026-10-15',
     benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
     quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true }
-  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, { tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
     pendingBuys: [{ symbol: '2327', name: 'fixture', signal: 'HOLD', confidence: .5, ml_entry_price: 100, ml_stop_loss: null, ml_target1: null, ml_target2: null,

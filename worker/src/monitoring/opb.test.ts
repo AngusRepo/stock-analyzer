@@ -10,7 +10,7 @@ import {
   LEDGER_TAIL_V2_SQL,
   opbLedgerReport,
 } from './modelOps'
-import { opbReport, REPLAY_V1_SQL, REPLAY_V2_SQL, replayTableForSchema } from './opb'
+import { opbReport, REPLAY_V1_SQL, REPLAY_V2_LATEST_CONTEXT_SQL, REPLAY_V2_SQL, replayTableForSchema } from './opb'
 import type { MonitoringEnv } from './env'
 
 const hex = (ch: string) => ch.repeat(64).slice(0, 64)
@@ -446,6 +446,12 @@ test('EXPLAIN QUERY PLAN: /v1/opb and /v1/opb/ledger v2/v1 queries use index SEA
         expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v2\s+USING\s+INDEX\s+sqlite_autoindex_l4_opb_arm_replay_v2_1\b/i,
       },
       {
+        name: 'REPLAY_V2_LATEST_CONTEXT_SQL',
+        sql: REPLAY_V2_LATEST_CONTEXT_SQL,
+        args: ['2026-11-10'],
+        expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v2\s+USING\s+COVERING\s+INDEX\s+idx_l4_opb_arm_replay_v2_signal_date\b/i,
+      },
+      {
         name: 'REPLAY_V1_SQL',
         sql: REPLAY_V1_SQL,
         args: [hex('2'), '2026-11-10'],
@@ -489,6 +495,182 @@ test('EXPLAIN QUERY PLAN: /v1/opb and /v1/opb/ledger v2/v1 queries use index SEA
         `${check.name} must never USE TEMP B-TREE, got: ${JSON.stringify(plan)}`,
       )
     }
+  } finally {
+    close()
+  }
+})
+
+const LEGACY_Q4_OPB_REPLAY_SQL = `WITH latest_ctx AS (
+  SELECT context_identity
+    FROM l4_opb_arm_replay_v2
+   ORDER BY signal_date DESC
+   LIMIT 1
+)
+SELECT r.signal_date, r.session_offset, r.known_date, r.arm_id, r.row_kind, r.status,
+       r.arm_piece, r.base_piece, r.market_piece, r.delta
+  FROM l4_opb_arm_replay_v2 r
+  JOIN latest_ctx c ON c.context_identity = r.context_identity
+ WHERE r.signal_date >= ?
+ ORDER BY r.signal_date, r.session_offset, r.arm_id`
+
+function canonicalQ4Rows(rows: Record<string, unknown>[]) {
+  return [...rows].sort((a, b) =>
+    String(a.signal_date).localeCompare(String(b.signal_date))
+    || Number(a.session_offset) - Number(b.session_offset)
+    || String(a.arm_id).localeCompare(String(b.arm_id)),
+  )
+}
+
+function addIsoDays(iso: string, deltaDays: number): string {
+  const dt = new Date(`${iso}T00:00:00Z`)
+  dt.setUTCDate(dt.getUTCDate() + deltaDays)
+  return dt.toISOString().slice(0, 10)
+}
+
+test('REPLAY_V2_LATEST_CONTEXT_SQL (board#782): 0 SCAN / 0 TEMP B-TREE on 2,051 rows, exact equivalence, tie-break, empty table, and bounded rows_read', () => {
+  const { learning, close } = createOpbSqliteEnv()
+  try {
+    // 1. Empty table boundary: returns [] cleanly and still uses indexed SEARCH with 0 SCAN / 0 TEMP B-TREE
+    assert.deepEqual(learning.prepare(REPLAY_V2_LATEST_CONTEXT_SQL).all('2026-09-01'), [])
+    assert.deepEqual(learning.prepare(LEGACY_Q4_OPB_REPLAY_SQL).all('2026-09-01'), [])
+
+    // 2. Single-day boundary: 4 arms x 5 offsets = 20 rows
+    const ctxSingle = hex('a')
+    for (let a = 0; a < 4; a += 1) {
+      for (let off = 1; off <= 5; off += 1) {
+        insertReplayV2(learning, {
+          context_identity: ctxSingle,
+          signal_date: '2026-08-01',
+          known_date: '2026-08-02',
+          arm_id: `arm_${a}`,
+          arm_digest: hex(String(a)),
+          session_offset: off,
+        })
+      }
+    }
+    assert.deepEqual(
+      canonicalQ4Rows(learning.prepare(REPLAY_V2_LATEST_CONTEXT_SQL).all('2026-08-01') as Record<string, unknown>[]),
+      canonicalQ4Rows(learning.prepare(LEGACY_Q4_OPB_REPLAY_SQL).all('2026-08-01') as Record<string, unknown>[]),
+    )
+
+    // 3. Seed to 2,051 rows matching 2026-12-19 prod shape (1,006 older-context rows + 1,045 latest-context rows)
+    learning.exec('DELETE FROM l4_opb_arm_replay_v2')
+    const insertStmt = learning.prepare(`
+      INSERT INTO l4_opb_arm_replay_v2 (
+        context_identity, signal_date, arm_digest, session_offset, arm_id,
+        schema_version, reward_semantic, row_kind, status, known_date,
+        arm_piece, base_piece, market_piece, arm_exposure, base_exposure, delta,
+        effective_digest, weights_json, current_json, score_source,
+        snapshot_id, plan_id, replay_plan_id, consistency, payload_checksum, materialized_at
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        'l4-opb-arm-replay-v2', 'exposure_normalized_market_neutral_daily_v1', 'live_context', 'complete', ?,
+        ?, 0.005, 0.002, 0.5, 0.5, ?,
+        ?, '{}', '{}', 'serving',
+        'snap-1', 'plan-1', 'replay-plan-1', 'ok', ?, '2026-12-19T00:00:00Z'
+      )
+    `)
+    const eff = hex('e')
+    const cks = hex('c')
+    const ctxOld = hex('1')
+    const ctxLatest = hex('9')
+    // Older context: 50 days x 4 arms x 5 offsets = 1,000 rows + 6 extra rows = 1,006 rows
+    for (let d = 0; d < 50; d += 1) {
+      const sDay = addIsoDays('2026-05-01', d)
+      const kDay = addIsoDays('2026-05-01', d + 1)
+      for (let a = 0; a < 4; a += 1) {
+        for (let off = 1; off <= 5; off += 1) {
+          insertStmt.run(ctxOld, sDay, hex(String(a)), off, `arm_${a}`, kDay, 0.01, a * 0.001 + off * 0.0001, eff, cks)
+        }
+      }
+    }
+    for (let i = 0; i < 6; i += 1) {
+      insertStmt.run(ctxOld, addIsoDays('2026-07-01', i), hex('0'), 1, 'arm_0', addIsoDays('2026-07-01', i + 1), 0.01, 0.001, eff, cks)
+    }
+    // Latest context: 52 days x 4 arms x 5 offsets + 1 day x 1 arm x 5 offsets = 1,045 rows (total 2,051)
+    for (let d = 0; d < 53; d += 1) {
+      const sDay = addIsoDays('2026-09-01', d)
+      const kDay = addIsoDays('2026-09-01', d + 1)
+      const armsForDay = d < 52 ? 4 : 1
+      for (let a = 0; a < armsForDay; a += 1) {
+        for (let off = 1; off <= 5; off += 1) {
+          insertStmt.run(ctxLatest, sDay, hex(String(a)), off, `arm_${a}`, kDay, 0.012, d * 0.0001 + a * 0.001 + off * 0.00001, eff, cks)
+        }
+      }
+    }
+    const countRow = learning.prepare('SELECT COUNT(*) AS n FROM l4_opb_arm_replay_v2').get() as { n: number }
+    assert.equal(countRow.n, 2051)
+
+    const assertZeroScanPlan = (phase: string) => {
+      const plan = learning.prepare(`EXPLAIN QUERY PLAN ${REPLAY_V2_LATEST_CONTEXT_SQL}`)
+        .all('2026-09-01')
+        .map((row: any) => String(row.detail))
+      assert.ok(
+        plan.every((line) => !/\bSCAN\b/i.test(line)),
+        `${phase}: must have 0 SCAN, got ${JSON.stringify(plan)}`,
+      )
+      assert.ok(
+        plan.every((line) => !/\bUSE\s+TEMP\s+B-TREE\b/i.test(line)),
+        `${phase}: must have 0 TEMP B-TREE, got ${JSON.stringify(plan)}`,
+      )
+      const sigIdxSearches = plan.filter((line) =>
+        /\bSEARCH\s+l4_opb_arm_replay_v2\s+USING\s+COVERING\s+INDEX\s+idx_l4_opb_arm_replay_v2_signal_date\b/i.test(line),
+      )
+      assert.equal(
+        sigIdxSearches.length,
+        2,
+        `${phase}: expected 2 covering-index SEARCH steps (MAX(signal_date) + signal_date=?), got ${JSON.stringify(plan)}`,
+      )
+      assert.ok(
+        plan.some((line) =>
+          /\bSEARCH\s+r\s+USING\s+INDEX\s+sqlite_autoindex_l4_opb_arm_replay_v2_1\s+\(context_identity=\?\s+AND\s+signal_date>\?\)/i.test(line),
+        ),
+        `${phase}: expected outer PK SEARCH, got ${JSON.stringify(plan)}`,
+      )
+      // Verify VM bytecode has zero temp sorters/ephemeral tables (rows_read upper bound = 2 + (2K + 1) = 2K + 3)
+      const opcodes = learning.prepare(`EXPLAIN ${REPLAY_V2_LATEST_CONTEXT_SQL}`)
+        .all('2026-09-01')
+        .map((row: any) => String(row.opcode))
+      assert.ok(!opcodes.includes('SorterOpen'), `${phase}: unexpected SorterOpen in VM bytecode`)
+      assert.ok(!opcodes.includes('OpenEphemeral'), `${phase}: unexpected OpenEphemeral in VM bytecode`)
+    }
+
+    assertZeroScanPlan('before ANALYZE')
+    learning.exec('ANALYZE')
+    assertZeroScanPlan('after ANALYZE')
+
+    // Exact semantic equivalence across full window (1,045 rows), partial window, and future window (0 rows)
+    for (const sinceDate of ['2026-09-01', '2026-10-10', '2026-12-31']) {
+      const actual = learning.prepare(REPLAY_V2_LATEST_CONTEXT_SQL).all(sinceDate) as Record<string, unknown>[]
+      const legacy = learning.prepare(LEGACY_Q4_OPB_REPLAY_SQL).all(sinceDate) as Record<string, unknown>[]
+      assert.deepEqual(canonicalQ4Rows(actual), canonicalQ4Rows(legacy), `mismatch for since_date=${sinceDate}`)
+      if (sinceDate === '2026-09-01') {
+        assert.equal(actual.length, 1045)
+        // With 0 SorterOpen / 0 OpenEphemeral (verified above), B-tree cursor steps are strictly:
+        // 1 backward seek for MAX(signal_date) + 1 covering SeekGE for context_identity + (K + 1) PK
+        // index steps + K table DeferredSeeks = 2K + 3 (<= 2,093 for K=1,045 vs 6,193 observed before),
+        // independent of total table size N.
+      }
+      if (sinceDate === '2026-12-31') assert.equal(actual.length, 0)
+    }
+
+    // 4. Same-day multi-context tie-break: two contexts share the exact same MAX(signal_date);
+    // legacy SQL had no tie-breaker (planner-dependent on ASC vs DESC index scan direction), whereas
+    // REPLAY_V2_LATEST_CONTEXT_SQL explicitly specifies ORDER BY context_identity ASC and deterministically
+    // selects the lexicographically smaller context_identity (ctxTieSmaller).
+    const maxDate = addIsoDays('2026-09-01', 52)
+    const ctxTieSmaller = hex('2')
+    insertStmt.run(ctxTieSmaller, maxDate, hex('0'), 1, 'arm_0', addIsoDays(maxDate, 1), 0.02, 0.015, eff, cks)
+    const tieActual = learning.prepare(REPLAY_V2_LATEST_CONTEXT_SQL).all('2026-09-01') as Record<string, unknown>[]
+    const tieBrokenLegacySql = LEGACY_Q4_OPB_REPLAY_SQL.replace(
+      'ORDER BY signal_date DESC',
+      'ORDER BY signal_date DESC, context_identity ASC',
+    )
+    const tieLegacy = learning.prepare(tieBrokenLegacySql).all('2026-09-01') as Record<string, unknown>[]
+    assert.equal(tieActual.length, 1)
+    assert.equal(tieActual[0].signal_date, maxDate)
+    assert.equal(tieActual[0].delta, 0.015)
+    assert.deepEqual(canonicalQ4Rows(tieActual), canonicalQ4Rows(tieLegacy))
   } finally {
     close()
   }

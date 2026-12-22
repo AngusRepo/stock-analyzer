@@ -113,6 +113,24 @@ def test_finlab_daily_window_writer_keeps_trailing_sessions(tmp_path):
     assert not (tmp_path / "raw/chip_pit_window/volume.parquet").exists()  # volume belongs to daily_price
 
 
+def test_finlab_daily_window_writer_includes_21st_and_excludes_22nd_trailing_session(tmp_path):
+    import pandas as pd
+    from tools import finlab_v4_remote_backfill as finlab
+    days = pd.bdate_range("2026-09-01", periods=30)
+    frame = pd.DataFrame({"2330": range(30)}, index=days.rename("date"), dtype=float)
+    end_day = str(days[-2].date())
+    expected_21st = str(days[-2 - cp.WINDOW].date())
+    excluded_22nd = str(days[-2 - cp.CAPTURE_WINDOW_SESSIONS].date())
+    finlab.write_chip_pit_window({"margin_balance": frame}, lane="chip_diversity",
+                                 run_dir=tmp_path, end_date=end_day)
+    out = pl.read_parquet(tmp_path / "raw/chip_pit_window/margin_balance.parquet")
+    dates = [str(d)[:10] for d in out["date"].to_list()]
+    assert len(dates) == cp.CAPTURE_WINDOW_SESSIONS
+    assert min(dates) == expected_21st and max(dates) == end_day
+    assert expected_21st in dates and excluded_22nd not in dates
+    assert dates == [str(d.date()) for d in days[-2 - cp.WINDOW:-1]]
+
+
 def test_bulk_capture_is_rule_presumed_and_gaps_are_reported():
     bucket = _Bucket()
     _capture(bucket, "bulk", ["2023-07-03", "2023-07-04"], _utc("2026-07-02", "08:00"))

@@ -294,3 +294,109 @@ def test_load_panel_rejects_a_panel_built_under_another_cutoff():
     bucket.store["chip-pit/v1/features/b/manifest.json"] = json.dumps(manifest).encode()
     with pytest.raises(ValueError, match="contract_mismatch"):
         cp.load_panel(bucket, "chip-pit/v1/features/b/manifest.json")
+
+
+def _sessions(count, start="2026-07-01"):
+    day = datetime.fromisoformat(start).date()
+    out = []
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day.isoformat())
+        day += timedelta(days=1)
+    return out
+
+
+def _observed_lending_obs(days, anchors, *, late_day=None, late_at=None, omit_day=None):
+    obs = rule_obs(days)
+    frames = [
+        class_frame("lending", [d], 1000.0 + i * 10.0, cp.BASIS_OBSERVED,
+                    late_at if d == late_day else anchors[d], capture=f"c{i}")
+        for i, d in enumerate(days) if d != omit_day
+    ]
+    obs["lending"] = cp.merge_observations(frames, "lending")[0]
+    return obs
+
+
+def test_window_waits_when_21st_trailing_row_arrives_late():
+    sessions = _sessions(46)
+    s, s_next = sessions[44], sessions[45]
+    s_minus_20 = sessions[44 - cp.WINDOW]
+    s_minus_21 = sessions[44 - cp.WINDOW - 1]
+    anchors = {d: tw(d, "22:40") for d in sessions}
+    obs = _observed_lending_obs(sessions, anchors, late_day=s_minus_20, late_at=tw(s, "23:30"))
+    panel, _ = cp.build_feature_panel(obs, sessions, anchors)
+    cp.validate_panel(panel)
+    got = dict(zip(panel["signal_date"].to_list(), panel["chip_lending_data_date"].to_list()))
+    # Every data_date in s-20..s includes the late 21st row in its rolling_max(WINDOW + 1) window.
+    assert got[s] != s and got[s] < s_minus_20 and got[s] == s_minus_21
+    assert all(got[d] == s_minus_21 for d in sessions[44 - cp.WINDOW:45])
+    row_s = panel.filter(pl.col("signal_date") == s).row(0, named=True)
+    assert row_s["chip_sbl_sell_bal_chg_20"] is not None
+    # Once cutoff(s+1) passes the late arrival time, signal s+1 uses s+1.
+    assert got[s_next] == s_next
+    row_next = panel.filter(pl.col("signal_date") == s_next).row(0, named=True)
+    assert row_next["chip_sbl_sell_bal_chg_20"] == pytest.approx((1000.0 + 45 * 10.0) / (1000.0 + 25 * 10.0) - 1)
+
+
+def test_window_ignores_late_22nd_trailing_row():
+    days = _sessions(45)
+    s = days[-1]
+    s_minus_21 = days[-1 - cp.WINDOW - 1]
+    anchors = {d: tw(d, "22:40") for d in days}
+    obs = _observed_lending_obs(days, anchors, late_day=s_minus_21, late_at=tw(s, "23:30"))
+    panel, _ = cp.build_feature_panel(obs, days, anchors)
+    cp.validate_panel(panel)
+    row_s = panel.filter(pl.col("signal_date") == s).row(0, named=True)
+    # s's 21-row window is s-20..s and does not include s-21.
+    assert row_s["chip_lending_data_date"] == s
+    assert row_s["chip_sbl_sell_bal_chg_20"] == pytest.approx((1000.0 + 44 * 10.0) / (1000.0 + 24 * 10.0) - 1)
+
+
+def test_late_21st_row_keeps_panel_valid_and_pre_gap_signals_unchanged():
+    sessions = _sessions(46)
+    s = sessions[44]
+    s_minus_20 = sessions[44 - cp.WINDOW]
+    anchors = {d: tw(d, "22:40") for d in sessions}
+    panel_late, _ = cp.build_feature_panel(
+        _observed_lending_obs(sessions, anchors, late_day=s_minus_20, late_at=tw(s, "23:30")),
+        sessions, anchors,
+    )
+    panel_omit, _ = cp.build_feature_panel(
+        _observed_lending_obs(sessions, anchors, omit_day=s_minus_20),
+        sessions, anchors,
+    )
+    cp.validate_panel(panel_late)
+    cp.validate_panel(panel_omit)
+    assert panel_late.filter(pl.col("signal_date") <= s_minus_20).equals(
+        panel_omit.filter(pl.col("signal_date") <= s_minus_20)
+    )
+    # Before arrival (signal_date <= s), the late row never leaks into any selected data_date.
+    assert panel_late.filter(pl.col("signal_date") <= s)["chip_lending_data_date"].max() < s_minus_20
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "board#212: chip_pit.py:191-225 computes shift(20) and rolling_max(WINDOW+1) over present obs rows "
+        "without calendar-gap blocking; omitting s-20 lets signals s-19..s emit same-day rows, whereas a late "
+        "s-20 retroactively blocks signals s-19..s back to s-21"
+    ),
+)
+def test_late_21st_row_does_not_retroactively_change_signals_before_arrival():
+    sessions = _sessions(46)
+    s = sessions[44]
+    s_minus_20 = sessions[44 - cp.WINDOW]
+    anchors = {d: tw(d, "22:40") for d in sessions}
+    panel_late, _ = cp.build_feature_panel(
+        _observed_lending_obs(sessions, anchors, late_day=s_minus_20, late_at=tw(s, "23:30")),
+        sessions, anchors,
+    )
+    panel_omit, _ = cp.build_feature_panel(
+        _observed_lending_obs(sessions, anchors, omit_day=s_minus_20),
+        sessions, anchors,
+    )
+    cp.validate_panel(panel_late)
+    cp.validate_panel(panel_omit)
+    assert panel_late.filter(pl.col("signal_date") <= s).equals(
+        panel_omit.filter(pl.col("signal_date") <= s)
+    )

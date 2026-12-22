@@ -41,6 +41,11 @@ import time
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
+from scripts.r33_colab.shim.run_job import (
+    TREE_BASE_FAMILIES,
+    has_alpha_model_roster,
+    load_alpha_model_roster,
+)
 from .ledger import (
     CuCheckResult,
     DualCuMeter,
@@ -91,53 +96,131 @@ DEFAULT_PRODUCER_RUNTIME = "colab-l4"
 STAGE_BUCKET_RECEIPT_FILENAME = "STAGE_RECEIPT.json"
 STAGE_BUCKET_RECEIPT_SCHEMA_VERSION = "r33-colab-stage-bucket-receipt-v1"
 
-# Canonical family -> slug mapping aligned with `ml-service/app/oof_artifact_recovery.py`
-# and `ml-service/app/alpha_model_roster.py`.
-FAMILY_MODEL_SLUGS: Mapping[str, str] = {
-    "XGBoost": "xgboost",
-    "ExtraTrees": "extratrees",
-    "LightGBM": "lightgbm",
-    "TabM": "tabm",
-    "GNN": "gnn",
-    "DLinear": "dlinear",
-    "PatchTST": "patchtst",
-    "iTransformer": "itransformer",
-    "TimeXer": "timexer",
-    "ALSTM": "alstm",
-}
-DEFAULT_REQUIRED_FAMILIES: tuple[str, ...] = (
-    "LightGBM",
-    "ExtraTrees",
-    "TabM",
-    "GNN",
-    "TimeXer",
-    "PatchTST",
-    "iTransformer",
-    "ALSTM",
+def _derive_family_model_slugs_from_roster(roster: Any) -> dict[str, str]:
+    families = tuple(
+        dict.fromkeys(
+            (
+                *(getattr(roster, "LEGACY_MODELS", ()) or ()),
+                *(getattr(roster, "TIMEXER_MODELS", ()) or ()),
+                *(getattr(roster, "R33_MODELS", ()) or ()),
+                *(getattr(roster, "R33_FAMILY_ADDITIONS", ()) or ()),
+                *sorted(getattr(roster, "SUPPORTED_MODELS", ()) or ()),
+            )
+        )
+    )
+    return {str(name).strip(): str(name).strip().lower().replace("-", "_") for name in families if str(name or "").strip()}
+
+
+def derive_required_models_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive `(required_families, required_challengers)` dynamically from `alpha_model_roster.py`.
+
+    Uses `R33_MODELS`, `R33_CHALLENGER_BASE`, and `R33_VARIANT_CHALLENGER_BASE`, ordered via
+    `r33_slot_order` so runner matches controller's testable candidate family 1:1 (board#803).
+    """
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    raw_models = tuple(str(m).strip() for m in (getattr(roster_mod, "R33_MODELS", ()) or ()) if str(m or "").strip())
+    if not raw_models:
+        raise ValueError("alpha_model_roster_r33_models_empty")
+    challenger_base = getattr(roster_mod, "R33_CHALLENGER_BASE", None)
+    variant_base = getattr(roster_mod, "R33_VARIANT_CHALLENGER_BASE", {})
+    if not isinstance(challenger_base, Mapping) or not isinstance(variant_base, Mapping):
+        raise ValueError("alpha_model_roster_invalid_challenger_base")
+    slot_order_fn = getattr(roster_mod, "r33_slot_order")
+    combined_challengers = tuple(
+        dict.fromkeys(
+            str(k).strip()
+            for k in (*challenger_base.keys(), *variant_base.keys())
+            if str(k or "").strip()
+        )
+    )
+    families = tuple(slot_order_fn(raw_models))
+    challengers = tuple(slot_order_fn(combined_challengers)) if combined_challengers else ()
+    return families, challengers
+
+
+def derive_required_candidates_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Return the full R33 candidate list (`R33_MODELS` + challengers) in canonical `r33_slot_order`."""
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    families, challengers = derive_required_models_from_roster(roster=roster_mod)
+    slot_order_fn = getattr(roster_mod, "r33_slot_order")
+    return tuple(slot_order_fn((*families, *challengers)))
+
+
+def derive_challenger_slot_map_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Derive challenger slot key -> canonical challenger model name mapping from `alpha_model_roster.py`."""
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    raw_slots = getattr(roster_mod, "R33_CHALLENGER_SLOTS", None)
+    if not isinstance(raw_slots, Mapping):
+        raise ValueError("alpha_model_roster_invalid_challenger_slots")
+    return {
+        str(slot).strip(): str(model).strip()
+        for slot, model in raw_slots.items()
+        if str(slot or "").strip() and str(model or "").strip()
+    }
+
+
+def resolve_challenger_slot_to_model(
+    raw_name: str,
+    *,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Resolve challenger slot key (e.g. `lgbm_notech`), canonical name, or canonical slug to model name.
+
+    Fails closed with `ValueError` if `raw_name` cannot be mapped in `alpha_model_roster.py`.
+    """
+    name = str(raw_name or "").strip()
+    if not name:
+        raise ValueError("empty_challenger_slot_or_model")
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    slot_map = derive_challenger_slot_map_from_roster(roster=roster_mod)
+    _, known_challengers = derive_required_models_from_roster(roster=roster_mod)
+    known_challenger_set = set(known_challengers)
+    slug_to_challenger = {m.lower().replace("-", "_"): m for m in known_challengers}
+    if name in slot_map:
+        resolved = slot_map[name]
+        if resolved not in known_challenger_set:
+            raise ValueError(f"challenger_slot_target_not_in_roster:{name}->{resolved}")
+        return resolved
+    if name in known_challenger_set:
+        return name
+    if name in slug_to_challenger:
+        return slug_to_challenger[name]
+    raise ValueError(f"unknown_challenger_slot:{name}")
+
+
+# Dynamically derived from `alpha_model_roster.py` (single source of truth with controller, board#803).
+_DEFAULT_ALPHA_ROSTER = load_alpha_model_roster()
+FAMILY_MODEL_SLUGS: Mapping[str, str] = _derive_family_model_slugs_from_roster(_DEFAULT_ALPHA_ROSTER)
+DEFAULT_REQUIRED_FAMILIES, DEFAULT_REQUIRED_CHALLENGERS = derive_required_models_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
 )
-# 7 R33 challengers from `ml-service/app/alpha_model_roster.py:R33_CHALLENGER_MODELS` (SPEC §9 / F4).
-DEFAULT_REQUIRED_CHALLENGERS: tuple[str, ...] = (
-    "LightGBM_MKT0",
-    "ExtraTrees_MKT0",
-    "ExtraTrees_MKT9",
-    "ExtraTrees_MKT16",
-    "TabM_MKT9",
-    "ExtraTrees_MKT18",
-    "LightGBM_NOETF",
+DEFAULT_REQUIRED_CANDIDATES: tuple[str, ...] = derive_required_candidates_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
 )
-CHALLENGER_SLOT_TO_MODEL: Mapping[str, str] = {
-    "lgbm_mkt0": "LightGBM_MKT0",
-    "et_mkt0": "ExtraTrees_MKT0",
-    "et_mkt9": "ExtraTrees_MKT9",
-    "et_mkt16": "ExtraTrees_MKT16",
-    "tabm_mkt9": "TabM_MKT9",
-    "et_mkt18": "ExtraTrees_MKT18",
-    "lgbm_noetf": "LightGBM_NOETF",
-}
-TREE_MODELS: frozenset[str] = frozenset({"XGBoost", "ExtraTrees", "LightGBM"})
-SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer"})
-DENSE_SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer", "TimeXer"})
-NON_TREE_METADATA_MODELS: frozenset[str] = frozenset({"TabM", "GNN", "ALSTM", "DLinear"})
+CHALLENGER_SLOT_TO_MODEL: Mapping[str, str] = derive_challenger_slot_map_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
+)
+TREE_MODELS: frozenset[str] = TREE_BASE_FAMILIES
+SEQUENCE_MODELS: frozenset[str] = frozenset(getattr(_DEFAULT_ALPHA_ROSTER, "NEURALFORECAST_MODELS", ()))
+DENSE_SEQUENCE_MODELS: frozenset[str] = SEQUENCE_MODELS | frozenset({"TimeXer"})
+NON_TREE_METADATA_MODELS: frozenset[str] = frozenset(
+    m
+    for m in getattr(_DEFAULT_ALPHA_ROSTER, "SUPPORTED_MODELS", ())
+    if m not in TREE_MODELS and m not in DENSE_SEQUENCE_MODELS
+)
 
 # Default C1 pinned venv interpreter relative path under `remote_root` (never system Py3.13 python).
 DEFAULT_VENV_PYTHON_REL = "venv/bin/python"
@@ -484,14 +567,16 @@ class RunnerConfig:
 
     @property
     def resolved_allowed_outbox_prefixes(self) -> tuple[str, ...]:
-        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2)."""
+        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2, `board#803`)."""
         if self.allowed_outbox_prefixes is not None:
             return tuple(self.allowed_outbox_prefixes)
+        roster_repo = self.repo_root if has_alpha_model_roster(self.repo_root) else None
         return derive_allowed_outbox_prefixes_from_shim(
             run_mode=self.run_mode,
             cohort_id=self.cohort_id,
             prep_prefix=self.prep_prefix,
             window_ids=self.window_ids,
+            repo_root=roster_repo,
         )
 
 
@@ -833,45 +918,95 @@ def build_frozen_shim_tar(
 
 def resolve_required_oof_models_from_request(
     request_payload: Mapping[str, Any],
+    *,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Derive `(required_families, required_challengers)` dynamically from `oof_request.json` (F4)."""
+    """Derive `(required_families, required_challengers)` dynamically from `oof_request.json` (F4, board#803).
+
+    Resolves challenger slot names via `alpha_model_roster.py` and fails closed on any unrecognized
+    family name or unmappable challenger slot.
+    """
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    default_families, default_challengers = derive_required_models_from_roster(roster=roster_mod)
+    slot_map = derive_challenger_slot_map_from_roster(roster=roster_mod)
+    known_challengers = set(default_challengers)
+    slug_to_challenger = {m.lower().replace("-", "_"): m for m in default_challengers}
+    known_families = (
+        set(getattr(roster_mod, "SUPPORTED_MODELS", ()) or ())
+        | set(getattr(roster_mod, "LEGACY_MODELS", ()) or ())
+        | set(getattr(roster_mod, "TIMEXER_MODELS", ()) or ())
+        | set(getattr(roster_mod, "R33_MODELS", ()) or ())
+        | set(getattr(roster_mod, "R33_FAMILY_ADDITIONS", ()) or ())
+    )
+
     raw_expected = request_payload.get("expected_models") or request_payload.get("required_models")
     if isinstance(raw_expected, (list, tuple)) and raw_expected:
         fams: list[str] = []
         challs: list[str] = []
-        known_challs = set(DEFAULT_REQUIRED_CHALLENGERS)
         for item in raw_expected:
             name = str(item or "").strip()
             if not name:
                 continue
-            if name in CHALLENGER_SLOT_TO_MODEL:
-                challs.append(CHALLENGER_SLOT_TO_MODEL[name])
-            elif name in known_challs or "_" in name:
+            if name in slot_map:
+                resolved = slot_map[name]
+                if resolved not in known_challengers:
+                    raise ValueError(f"challenger_slot_target_not_in_roster:{name}->{resolved}")
+                challs.append(resolved)
+            elif name in known_challengers:
                 challs.append(name)
-            else:
+            elif name in slug_to_challenger:
+                challs.append(slug_to_challenger[name])
+            elif name in known_families:
                 fams.append(name)
+            else:
+                raise ValueError(f"unknown_oof_model_or_slot:{name}")
         return (
-            tuple(dict.fromkeys(fams)) or DEFAULT_REQUIRED_FAMILIES,
+            tuple(dict.fromkeys(fams)) or default_families,
             tuple(dict.fromkeys(challs)),
         )
 
     raw_models = request_payload.get("models")
-    families = (
-        tuple(str(m).strip() for m in raw_models if str(m or "").strip())
-        if isinstance(raw_models, (list, tuple)) and raw_models
-        else DEFAULT_REQUIRED_FAMILIES
-    )
-    raw_slots = request_payload.get("challenger_slots") or request_payload.get("challengers")
-    if isinstance(raw_slots, (list, tuple)):
+    if raw_models is None:
+        raw_models = request_payload.get("model_set")
+    if isinstance(raw_models, (list, tuple)) and raw_models:
+        resolved_fams: list[str] = []
+        for item in raw_models:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            if name not in known_families:
+                raise ValueError(f"unknown_oof_family:{name}")
+            resolved_fams.append(name)
+        families = tuple(dict.fromkeys(resolved_fams)) or default_families
+    else:
+        families = default_families
+
+    raw_slots = request_payload.get("challenger_slots")
+    if raw_slots is None:
+        raw_slots = request_payload.get("challengers")
+    if raw_slots is not None:
+        if not isinstance(raw_slots, (list, tuple)):
+            raise ValueError("invalid_challenger_slots_type")
         challengers = tuple(
             dict.fromkeys(
-                CHALLENGER_SLOT_TO_MODEL.get(str(s).strip(), str(s).strip())
+                resolve_challenger_slot_to_model(str(s), roster=roster_mod)
                 for s in raw_slots
                 if str(s or "").strip()
             )
         )
+    elif request_payload.get("challenger_models_disabled") is True:
+        challengers = ()
+    elif isinstance(request_payload.get("challenger_models"), (list, tuple)) and request_payload["challenger_models"]:
+        challengers = tuple(
+            dict.fromkeys(
+                resolve_challenger_slot_to_model(str(s), roster=roster_mod)
+                for s in request_payload["challenger_models"]
+                if str(s or "").strip()
+            )
+        )
     else:
-        challengers = DEFAULT_REQUIRED_CHALLENGERS
+        challengers = default_challengers
     return families, challengers
 
 
@@ -921,14 +1056,17 @@ def select_oof_resume_artifacts(
     window_ids: Sequence[int] = (0, 1, 2, 3, 4, 5, 6),
     require_recovery_evidence: bool = True,
     allowed_outbox_prefixes: Iterable[str] | None = None,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
 ) -> OofResumePlan:
-    """Select ONLY complete OOF windows (8 families + 7 challengers + recovery evidence) for resume staging.
+    """Select ONLY complete OOF windows (all roster families + challengers + recovery evidence) for resume staging.
 
-    Per SPEC §4, §9 & F4:
+    Per SPEC §4, §9, F4 & board#803:
     - Complete windows MUST have:
         1. All `required_families` `.npz` files present and non-empty.
-        2. All `required_challengers` `.npz` files present and non-empty (e.g. `extratrees_mkt0.npz`,
-           `lightgbm_noetf.npz`) so `recover_completed_oof_windows` never skips a window missing challengers.
+        2. All `required_challengers` `.npz` files present and non-empty (slot keys are resolved
+           to canonical model names via `alpha_model_roster.py` and fail closed if unmappable)
+           so `recover_completed_oof_windows` never skips a window missing challengers.
         3. When `require_recovery_evidence=True`, all recovery metadata / dense sequence evidence files
            (`frozen_models/<slug>/metadata_<c>-w<id>.json`, `universal/<slug>/metadata_<c>-w<id>.json`,
            and `timexer.evidence.json` / sequence evidence) present.
@@ -939,7 +1077,15 @@ def select_oof_resume_artifacts(
     if not required_families:
         raise ValueError("required_families_must_be_non_empty")
     required_family_list = tuple(str(m).strip() for m in required_families if str(m or "").strip())
-    required_challenger_list = tuple(str(m).strip() for m in required_challengers if str(m or "").strip())
+    if not required_family_list:
+        raise ValueError("required_families_must_be_non_empty")
+    required_challenger_list = tuple(
+        dict.fromkeys(
+            resolve_challenger_slot_to_model(str(m), roster=roster, repo_root=repo_root)
+            for m in required_challengers
+            if str(m or "").strip()
+        )
+    )
     all_required_models = (*required_family_list, *required_challenger_list)
     required_slugs = tuple(dict.fromkeys(model_slug(m) for m in all_required_models))
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
@@ -1948,11 +2094,13 @@ class R33ColabRunner:
                 validated.append(cleaned_p)
             frozen = tuple(validated)
         else:
+            roster_repo = self.config.repo_root if has_alpha_model_roster(self.config.repo_root) else None
             frozen = derive_allowed_outbox_prefixes_from_shim(
                 run_mode=self.config.run_mode,
                 cohort_id=self.config.cohort_id,
                 prep_prefix=req_prep_prefix,
                 window_ids=req_window_ids,
+                repo_root=roster_repo,
             )
 
         allowlist_sha = compute_allowed_outbox_prefixes_sha256(frozen)
@@ -4051,6 +4199,7 @@ class R33ColabRunner:
 
         # 5. Compute resume plan (F4: complete windows + recovery evidence for OOF; S6/F2: auto-resolve ONLY from bound request).
         if self.config.run_mode == "oof":
+            roster_repo = self.config.repo_root if has_alpha_model_roster(self.config.repo_root) else None
             eff_families = self.config.required_families
             eff_challengers = self.config.required_challengers
             if (
@@ -4058,7 +4207,10 @@ class R33ColabRunner:
                 and eff_families == DEFAULT_REQUIRED_FAMILIES
                 and eff_challengers == DEFAULT_REQUIRED_CHALLENGERS
             ):
-                eff_families, eff_challengers = resolve_required_oof_models_from_request(bound_request_payload)
+                eff_families, eff_challengers = resolve_required_oof_models_from_request(
+                    bound_request_payload,
+                    repo_root=roster_repo,
+                )
             resume_plan = select_oof_resume_artifacts(
                 self.config.outbox_dir,
                 cohort_id=self.config.cohort_id,
@@ -4068,6 +4220,7 @@ class R33ColabRunner:
                 window_ids=self.config.window_ids,
                 require_recovery_evidence=self.config.require_recovery_evidence,
                 allowed_outbox_prefixes=frozen_allowed_outbox_prefixes,
+                repo_root=roster_repo,
             )
         else:
             resume_plan = select_full_fit_resume_artifacts()

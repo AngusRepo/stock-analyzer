@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 import sys
+import types
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -20,41 +22,14 @@ from .exceptions import SchedulerConfigError
 from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
 from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB, normalize_mem_map
 
-# Non-tree model slugs with verified code-level writes to `universal/<slug>/`
-# (SA #781 Issue 2). Tree families remain restricted to `<prep_prefix>/<slug>/`.
-NON_TREE_UNIVERSAL_SLUGS: tuple[str, ...] = (
-    "alstm",
-    "dlinear",
-    "gnn",
-    "itransformer",
-    "patchtst",
-    "tabm",
-    "tabm_mkt9",
-    "timexer",
-    "timesfm",
-)
-_NON_TREE_UNIVERSAL_SLUG_SET: frozenset[str] = frozenset(NON_TREE_UNIVERSAL_SLUGS)
+_DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[3]
+_ROSTER_MODULE_CACHE: dict[tuple[str, int, int], types.ModuleType] = {}
 
-DEFAULT_MODEL_SLUGS: tuple[str, ...] = (
-    "lightgbm",
-    "extratrees",
-    "xgboost",
-    "tabm",
-    "gnn",
-    "dlinear",
-    "patchtst",
-    "itransformer",
-    "timexer",
-    "alstm",
-    "timesfm",
-    "lightgbm_mkt0",
-    "extratrees_mkt0",
-    "extratrees_mkt9",
-    "extratrees_mkt16",
-    "extratrees_mkt18",
-    "tabm_mkt9",
-    "lightgbm_noetf",
-)
+# Tree base families remain restricted to `<prep_prefix>/<slug>/` (never `universal/<slug>/`
+# under nested prep_prefix), aligned with `ml-service/app/oof_artifact_recovery.py:TREE_MODELS`.
+TREE_BASE_FAMILIES: frozenset[str] = frozenset({"XGBoost", "ExtraTrees", "LightGBM"})
+# Non-alpha L2 feature sidecar written to `universal/timesfm/` (`model_serving_contract.py`).
+L2_SIDECAR_UNIVERSAL_SLUGS: tuple[str, ...] = ("timesfm",)
 
 FORBIDDEN_WRITABLE_SLUGS: frozenset[str] = frozenset({"serving", "registry"})
 FORBIDDEN_WRITABLE_PREFIXES: tuple[str, ...] = (
@@ -62,6 +37,138 @@ FORBIDDEN_WRITABLE_PREFIXES: tuple[str, ...] = (
     "universal/registry/",
     "market_regime/",
 )
+
+
+def _model_name_to_slug(name: str) -> str:
+    return str(name or "").strip().lower().replace("-", "_")
+
+
+def _find_alpha_model_roster_path(repo_root: Path | None = None) -> Path | None:
+    root = Path(repo_root).resolve() if repo_root is not None else _DEFAULT_REPO_ROOT
+    candidates = (
+        root / "ml-controller" / "services" / "alpha_model_roster.py",
+        root / "ml-service" / "app" / "alpha_model_roster.py",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def has_alpha_model_roster(repo_root: Path | None = None) -> bool:
+    """Return True iff `repo_root` contains `alpha_model_roster.py`."""
+    return _find_alpha_model_roster_path(repo_root) is not None
+
+
+def load_alpha_model_roster(repo_root: Path | None = None) -> types.ModuleType:
+    """Load `alpha_model_roster.py` from `repo_root` without mutating `sys.path` (fail-closed)."""
+    roster_path = _find_alpha_model_roster_path(repo_root)
+    if roster_path is None:
+        root = Path(repo_root).resolve() if repo_root is not None else _DEFAULT_REPO_ROOT
+        raise FileNotFoundError(f"alpha_model_roster_not_found:{root}")
+
+    st = roster_path.stat()
+    cache_key = (str(roster_path), st.st_mtime_ns, st.st_size)
+    cached = _ROSTER_MODULE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    spec = importlib.util.spec_from_file_location("_r33_colab_alpha_model_roster", roster_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"alpha_model_roster_spec_invalid:{roster_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _ROSTER_MODULE_CACHE[cache_key] = mod
+    return mod
+
+
+def derive_model_slugs_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive `(default_model_slugs, non_tree_universal_slugs)` dynamically from `alpha_model_roster.py`.
+
+    - Every base family (`LEGACY_MODELS`, `TIMEXER_MODELS`, `R33_MODELS`, `R33_FAMILY_ADDITIONS`,
+      `SUPPORTED_MODELS`) and every challenger (`R33_CHALLENGER_BASE`, `R33_VARIANT_CHALLENGER_BASE`)
+      plus L2 sidecars (`L2_SIDECAR_UNIVERSAL_SLUGS`) is included in `default_model_slugs`.
+    - Non-tree base families (base family not in `TREE_BASE_FAMILIES`), challengers whose base
+      family is non-tree (e.g. `TabM_MKT9`, `MASTER_RESID3`), and L2 sidecars (`timesfm`) are
+      included in `non_tree_universal_slugs` so they can write/download under `universal/<slug>/`.
+    - Tree families and tree-based challengers remain restricted to `<prep_prefix>/<slug>/`.
+    """
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+
+    base_families = tuple(
+        dict.fromkeys(
+            (
+                *(getattr(roster_mod, "LEGACY_MODELS", ()) or ()),
+                *(getattr(roster_mod, "TIMEXER_MODELS", ()) or ()),
+                *(getattr(roster_mod, "R33_MODELS", ()) or ()),
+                *(getattr(roster_mod, "R33_FAMILY_ADDITIONS", ()) or ()),
+                *sorted(getattr(roster_mod, "SUPPORTED_MODELS", ()) or ()),
+            )
+        )
+    )
+    if not base_families:
+        raise ValueError("alpha_model_roster_empty_base_families")
+
+    challenger_base_raw = getattr(roster_mod, "R33_CHALLENGER_BASE", None)
+    variant_base_raw = getattr(roster_mod, "R33_VARIANT_CHALLENGER_BASE", {})
+    if not isinstance(challenger_base_raw, Mapping) or not isinstance(variant_base_raw, Mapping):
+        raise ValueError("alpha_model_roster_invalid_challenger_base")
+    challenger_base: dict[str, Any] = dict(challenger_base_raw)
+    challenger_base.update(variant_base_raw)
+
+    default_slugs: list[str] = []
+    non_tree_slugs: set[str] = set()
+
+    def _validate_slug(slug: str) -> str:
+        clean = _model_name_to_slug(slug)
+        if (
+            not clean
+            or clean in FORBIDDEN_WRITABLE_SLUGS
+            or "/" in clean
+            or "\\" in clean
+            or ".." in clean
+        ):
+            raise ValueError(f"forbidden_model_slug:{clean}")
+        return clean
+
+    for family in base_families:
+        fam_name = str(family or "").strip()
+        if not fam_name:
+            continue
+        slug = _validate_slug(fam_name)
+        default_slugs.append(slug)
+        if fam_name not in TREE_BASE_FAMILIES:
+            non_tree_slugs.add(slug)
+
+    for sidecar in L2_SIDECAR_UNIVERSAL_SLUGS:
+        slug = _validate_slug(sidecar)
+        default_slugs.append(slug)
+        non_tree_slugs.add(slug)
+
+    for alias, base_spec in challenger_base.items():
+        alias_name = str(alias or "").strip()
+        if not alias_name:
+            continue
+        if not isinstance(base_spec, (tuple, list)) or not base_spec or not str(base_spec[0] or "").strip():
+            raise ValueError(f"invalid_challenger_base_spec:{alias_name}")
+        base_family = str(base_spec[0]).strip()
+        slug = _validate_slug(alias_name)
+        default_slugs.append(slug)
+        if base_family not in TREE_BASE_FAMILIES:
+            non_tree_slugs.add(slug)
+
+    return tuple(dict.fromkeys(default_slugs)), tuple(sorted(non_tree_slugs))
+
+
+# Derived dynamically from `alpha_model_roster.py` (board#803, SA #781 Issue 2).
+# Tree families remain restricted to `<prep_prefix>/<slug>/`; non-tree families & non-tree
+# challengers additionally allow `universal/<slug>/`.
+DEFAULT_MODEL_SLUGS, NON_TREE_UNIVERSAL_SLUGS = derive_model_slugs_from_roster()
+_NON_TREE_UNIVERSAL_SLUG_SET: frozenset[str] = frozenset(NON_TREE_UNIVERSAL_SLUGS)
 
 
 def _load_json_file(path: Path) -> Any:
@@ -134,18 +241,31 @@ def default_writable_prefixes(
     prep_prefix: str = "universal",
     window_ids: Sequence[int] = (),
     model_slugs: Sequence[str] = (),
+    repo_root: Path | None = None,
+    roster: Any | None = None,
 ) -> tuple[str, ...]:
     """Single-source-of-truth writable GCS prefix whitelist shared by C2 shim and C3 runner.
 
     Allows `<prep_prefix>/<slug>/` for all model families and additionally allows
-    `universal/<slug>/` ONLY for verified non-tree model families (`NON_TREE_UNIVERSAL_SLUGS`),
-    while strictly forbidding `universal/serving/`, `universal/registry/`, and `market_regime/`.
+    `universal/<slug>/` ONLY for verified non-tree model families derived from
+    `alpha_model_roster.py` (`NON_TREE_UNIVERSAL_SLUGS`), while strictly forbidding
+    `universal/serving/`, `universal/registry/`, and `market_regime/`.
     """
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
     if not clean_prep:
         clean_prep = "universal"
     if _is_forbidden_prep_prefix(clean_prep):
         raise ValueError("forbidden_prep_prefix")
+
+    if roster is not None or repo_root is not None:
+        base_default_slugs, base_non_tree_slugs = derive_model_slugs_from_roster(
+            roster=roster,
+            repo_root=repo_root,
+        )
+    else:
+        base_default_slugs = DEFAULT_MODEL_SLUGS
+        base_non_tree_slugs = NON_TREE_UNIVERSAL_SLUGS
+    non_tree_slug_set = frozenset(base_non_tree_slugs)
 
     prefixes: list[str] = [
         f"walk_forward/oof_cohorts/{cohort_id}/",
@@ -162,7 +282,7 @@ def default_writable_prefixes(
     for wid in wids:
         prefixes.append(f"walk_forward/w{int(wid)}/")
 
-    for slug in (*DEFAULT_MODEL_SLUGS, *model_slugs):
+    for slug in (*base_default_slugs, *model_slugs):
         clean_slug = str(slug or "").strip().lower().replace("-", "_")
         if not clean_slug:
             continue
@@ -174,7 +294,7 @@ def default_writable_prefixes(
         ):
             raise ValueError(f"forbidden_model_slug:{clean_slug}")
         prefixes.append(f"{clean_prep}/{clean_slug}/")
-        if clean_slug in _NON_TREE_UNIVERSAL_SLUG_SET:
+        if clean_slug in non_tree_slug_set:
             prefixes.append(f"universal/{clean_slug}/")
 
     if run_mode == "full_fit":
@@ -248,6 +368,7 @@ def run_shim_job(
         cohort_id=cohort_id,
         prep_prefix=prep_prefix,
         window_ids=req_window_ids,
+        repo_root=Path(repo_root),
     )
     bucket_name, bucket_source = resolve_staged_prep_bucket(Path(staged_dir), prep_prefix)
     normalized_mem_map = normalize_mem_map(mem_map)

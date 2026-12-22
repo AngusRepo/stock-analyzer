@@ -35,10 +35,12 @@ from typing import AbstractSet, Any, Callable, Iterable, Mapping, Protocol, Sequ
 import uuid
 from zoneinfo import ZoneInfo
 
+from pg_mirror import catchup as pg_catchup
 from pg_mirror.d1_reader import (
     CatchupError,
     D1OverloadStopError,
     D1QueryResult,
+    D1SqlError,
     ExplainGateError,
     GuardedD1Reader,
     LearningD1ReaderProtocol,
@@ -47,6 +49,12 @@ from pg_mirror.d1_reader import (
     SqliteLearningD1Reader,
     explain_plan_has_scan,
     is_overload_7429_error,
+)
+from pg_mirror.reload_pending import (
+    ReloadPendingReadError,
+    query_active_reload_pending_marker,
+    query_needs_weekend_reload_tables,
+    query_reload_pending_state,
 )
 
 logger = logging.getLogger("pg_mirror.parity")
@@ -58,18 +66,29 @@ CHECKSUM_ALGORITHM = "canonical-sha256-v1"
 # PG16 forbids `pg_*` user schema names (SQLSTATE 42939 ReservedName); aligned with S1-3 `pg_mirror_schema.sql`.
 DEFAULT_MIRROR_SCHEMA = "sv_mirror"
 
-# ── SPEC §4.3 / §9a Q2 / B2 / B6 / E2 defaults ───────────────────────────────
+# ── SPEC §4.3 / §9a Q2 / §14-8..11 / B2 / B6 / E2 defaults ───────────────────
 DEFAULT_DAILY_WINDOW_DAYS = 3
 DEFAULT_L2_SAMPLE_SIZE = 200
 DEFAULT_CLOCK_TOLERANCE_SECONDS = 2.0
 DEFAULT_SMALL_TABLE_ROW_THRESHOLD = 20_000
 DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS = 200_000
-DEFAULT_MAX_ROWS_READ_PER_RUN = 200_000
+# SPEC §14-8 & §14-9: daily cap = 1,000,000; weekly cap = 10,000,000 (fixed).
+DEFAULT_MAX_ROWS_READ_PER_RUN = 1_000_000
 DEFAULT_WEEKLY_MAX_ROWS_READ_PER_RUN = 10_000_000
 DEFAULT_SLOW_QUERY_THRESHOLD_SEC = 5.0
 DEFAULT_SLOW_QUERY_COOLDOWN_SEC = 60.0
 DEFAULT_L2_PK_FETCH_LIMIT = 50_000
-DEFAULT_WEEKLY_PAGE_SIZE = 5_000
+# CR r4 F1 / SPEC §14-11: Cloudflare D1 hard cap is 100 result columns per SELECT.
+D1_MAX_RESULT_COLUMNS = 100
+DEFAULT_L1_MAX_COLUMNS_PER_QUERY = 90
+# CR r4 F2 / SPEC §14-11: Cloudflare D1 hard cap is 50 MB per response; cap weekly pages at
+# <= 1,000 rows and adaptively target <= 20 MB per page so wide JSON tables never trip code 7500.
+D1_MAX_RESPONSE_BYTES = 50 * 1024 * 1024
+DEFAULT_WEEKLY_PAGE_SIZE = 1_000
+MAX_WEEKLY_PAGE_SIZE = 1_000
+MIN_WEEKLY_PAGE_SIZE = 10
+WEEKLY_PROBE_PAGE_SIZE = 50
+TARGET_WEEKLY_PAGE_BYTES = 20 * 1024 * 1024
 DEFAULT_HORIZON_VALUES: tuple[int, ...] = (1, 3, 5, 10, 20, 60)
 
 EXIT_OK = 0
@@ -159,6 +178,11 @@ DEFAULT_KEYRANGE_OVERRIDES_CANDIDATES: tuple[Path, ...] = (
     Path("/app/scripts/cloudsql/catchup_keyrange_overrides.json"),
 )
 DEFAULT_KEYRANGE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+DEFAULT_LEARNING_INVENTORY_CANDIDATES: tuple[Path, ...] = (
+    _APP_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json",
+    _REPO_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json",
+    Path("/app/scripts/cloudsql/learning_writer_inventory.json"),
+)
 DEFAULT_SMALL_TABLES_ALLOWLIST_PATH = Path(__file__).resolve().with_name("small_tables_allowlist.json")
 DEFAULT_TYPE_OVERRIDES_PATH = _REPO_ROOT / "scripts" / "cloudsql" / "type_overrides.json"
 
@@ -447,7 +471,10 @@ class ParityRunReport:
     elapsed_sec: float = 0.0
     diff_tables: list[str] = field(default_factory=list)
     skipped_tables: list[str] = field(default_factory=list)
+    missing_tables: list[str] = field(default_factory=list)
     weekly_diff_direction: str | None = None
+    reload_pending: dict[str, Any] | None = None
+    acceptance: bool = False
     results: list[LayerResult] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -456,6 +483,8 @@ class ParityRunReport:
         diff_truncated = max(0, len(self.diff_tables) - len(capped_diff))
         capped_skipped = self.skipped_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
         skipped_truncated = max(0, len(self.skipped_tables) - len(capped_skipped))
+        capped_missing = self.missing_tables[:MAX_DIFF_TABLES_IN_SUMMARY]
+        missing_truncated = max(0, len(self.missing_tables) - len(capped_missing))
         return {
             "schema": PARITY_REPORT_SCHEMA,
             "run_id": self.run_id,
@@ -479,7 +508,11 @@ class ParityRunReport:
             "diff_tables_truncated": diff_truncated,
             "skipped_tables": capped_skipped,
             "skipped_tables_truncated": skipped_truncated,
+            "missing_tables": capped_missing,
+            "missing_tables_truncated": missing_truncated,
             "weekly_diff_direction": self.weekly_diff_direction,
+            "reload_pending": self.reload_pending,
+            "acceptance": bool(self.acceptance),
             "scope_note": "second_line_verification_only_markers_are_primary",
             "layers": [
                 {
@@ -586,6 +619,40 @@ def load_small_tables_allowlist(
             raise OverridesMissingError("overrides_missing")
         return frozenset()
     return frozenset(str(t) for t in items if isinstance(t, str) and _IDENT_RE.fullmatch(t))
+
+
+def resolve_learning_inventory_path(path: str | Path | None = None) -> Path | None:
+    if path is not None:
+        p = Path(path)
+        return p if p.is_file() else None
+    for candidate in DEFAULT_LEARNING_INVENTORY_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_expected_learning_tables(
+    path: str | Path | None = None,
+    *,
+    required: bool = True,
+) -> frozenset[str]:
+    """Load canonical S1-0 expected learning table list (145 tables, CR r4 F3)."""
+    resolved = resolve_learning_inventory_path(path)
+    raw = _read_json_mapping(resolved, required=required)
+    written = raw.get("written_learning_tables")
+    unwritten = raw.get("unwritten_learning_tables")
+    if not isinstance(written, list) or not isinstance(unwritten, list):
+        if required:
+            raise OverridesMissingError("overrides_missing")
+        return frozenset()
+    tables = frozenset(
+        str(t)
+        for t in (*written, *unwritten)
+        if isinstance(t, str) and _IDENT_RE.fullmatch(t) and t not in _SYSTEM_TABLES
+    )
+    if required and not tables:
+        raise OverridesMissingError("overrides_missing")
+    return tables
 
 
 def load_type_overrides(path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -1385,6 +1452,29 @@ def _stream_checksum_from_rows(
     )
 
 
+def _estimate_rows_json_bytes(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Estimate serialized D1 JSON payload size in bytes for adaptive weekly page sizing (CR r4 F2)."""
+    if not rows:
+        return 0
+    return len(json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def compute_weekly_adaptive_page_size(
+    avg_row_bytes: float,
+    *,
+    max_page_size: int = MAX_WEEKLY_PAGE_SIZE,
+    min_page_size: int = MIN_WEEKLY_PAGE_SIZE,
+    target_page_bytes: int = TARGET_WEEKLY_PAGE_BYTES,
+) -> int:
+    """Compute byte-safe weekly page size capped at <= 1,000 rows and targeting <= 20 MB (CR r4 F2)."""
+    cap = max(1, min(int(max_page_size), MAX_WEEKLY_PAGE_SIZE))
+    floor = max(1, min(int(min_page_size), cap))
+    if not math.isfinite(avg_row_bytes) or avg_row_bytes <= 0:
+        return cap
+    by_bytes = int(target_page_bytes // max(1.0, avg_row_bytes))
+    return max(floor, min(cap, by_bytes))
+
+
 def compute_sqlite_table_checksum(
     d1_reader: GuardedD1Reader,
     spec: TableParitySpec,
@@ -1393,13 +1483,21 @@ def compute_sqlite_table_checksum(
     max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
     capture_clock_values: bool = False,
     window_date_col: str | None = None,
+    target_page_bytes: int = TARGET_WEEKLY_PAGE_BYTES,
 ) -> TableChecksumResult:
-    """Compute canonical full-table SHA-256 checksum on SQLite / D1 in PK order (E2 keyset)."""
+    """Compute canonical full-table SHA-256 checksum on SQLite / D1 in PK order (E2 keyset, F2 byte-safe)."""
     select_cols = ", ".join(_q(c.name) for c in spec.columns)
     order_sql = _pk_order_clause(spec, dialect="sqlite")
     pk_cols = spec.pk_columns
     col_map = spec.column_map
     can_keyset = bool(pk_cols)
+
+    # CR r4 F2: hard-cap page size at <= 1,000 rows; start with a safe probe page (<= 50 rows)
+    # and adaptively size subsequent pages to stay <= target_page_bytes (20 MB << D1 50 MB limit).
+    eff_cap = max(1, min(int(page_size), MAX_WEEKLY_PAGE_SIZE))
+    min_page = min(MIN_WEEKLY_PAGE_SIZE, eff_cap)
+    cur_page_size = min(eff_cap, WEEKLY_PROBE_PAGE_SIZE)
+    max_avg_row_bytes = 0.0
 
     all_rows: list[dict[str, Any]] = []
     last_pk: tuple[Any, ...] | None = None
@@ -1414,7 +1512,7 @@ def compute_sqlite_table_checksum(
                     f"SELECT {select_cols} FROM {_q(spec.name)} "
                     f"WHERE {_q(pk0)} {coll} > ? ORDER BY {order_sql} LIMIT ?"
                 )
-                params: tuple[Any, ...] = (last_pk[0], int(page_size))
+                params: tuple[Any, ...] = (last_pk[0], int(cur_page_size))
             else:
                 # Lexicographic disjunction preserves exact COLLATE BINARY order on composite PKs.
                 disjuncts: list[str] = []
@@ -1434,32 +1532,54 @@ def compute_sqlite_table_checksum(
                     f"SELECT {select_cols} FROM {_q(spec.name)} "
                     f"WHERE {' OR '.join(disjuncts)} ORDER BY {order_sql} LIMIT ?"
                 )
-                params = (*key_params, int(page_size))
+                params = (*key_params, int(cur_page_size))
         elif can_keyset:
             sql = f"SELECT {select_cols} FROM {_q(spec.name)} ORDER BY {order_sql} LIMIT ?"
-            params = (int(page_size),)
+            params = (int(cur_page_size),)
         else:
             sql = f"SELECT {select_cols} FROM {_q(spec.name)} ORDER BY {order_sql} LIMIT ? OFFSET ?"
-            params = (int(page_size), int(offset))
+            params = (int(cur_page_size), int(offset))
 
-        res = _d1_query(
-            d1_reader,
-            sql,
-            params,
-            allow_scan=True,
-            table_name=spec.name,
-        )
+        try:
+            res = _d1_query(
+                d1_reader,
+                sql,
+                params,
+                allow_scan=True,
+                table_name=spec.name,
+            )
+        except D1SqlError:
+            # CR r4 F2: On sudden wide-row spike hitting D1 50 MB limit (code 7500), halve page size
+            # and retry the exact same keyset cursor (never retries 7429 overload).
+            if cur_page_size <= 1:
+                raise
+            cur_page_size = max(1, cur_page_size // 2)
+            eff_cap = min(eff_cap, cur_page_size)
+            continue
+
         if not res.rows:
             break
         all_rows.extend(res.rows)
         if len(all_rows) > max_rows:
             raise ParityError("weekly_checksum_row_limit_exceeded")
-        if len(res.rows) < page_size:
+        if len(res.rows) < cur_page_size:
             break
         if can_keyset:
             last_pk = _pk_tuple(res.rows[-1], pk_cols)
         else:
             offset += len(res.rows)
+
+        # Dynamically adapt next page size from observed serialized JSON row width (F2).
+        page_bytes = _estimate_rows_json_bytes(res.rows)
+        avg_row = page_bytes / max(1, len(res.rows))
+        if avg_row > max_avg_row_bytes:
+            max_avg_row_bytes = avg_row
+        cur_page_size = compute_weekly_adaptive_page_size(
+            max_avg_row_bytes,
+            max_page_size=eff_cap,
+            min_page_size=min_page,
+            target_page_bytes=target_page_bytes,
+        )
     return _stream_checksum_from_rows(
         spec,
         all_rows,
@@ -1681,61 +1801,96 @@ def run_table_l0(
     )
 
 
-# ── L1: A7 per-column distribution within window ─────────────────────────────
-def _build_l1_select_sql(spec: TableParitySpec, *, dialect: str) -> str:
-    parts: list[str] = ["COUNT(*) AS __row_count"]
+# ── L1: A7 per-column distribution within window (F1: <= 100 result cols/query) ──
+def _l1_column_exprs(idx: int, col: ColumnSpec, *, dialect: str) -> list[str]:
+    qc = _q(col.name)
+    parts: list[str] = [
+        f"COUNT({qc}) AS __c{idx}_non_null",
+        f"SUM(CASE WHEN {qc} IS NULL THEN 1 ELSE 0 END) AS __c{idx}_null",
+    ]
+    if col.pg_type == "DOUBLE PRECISION":
+        if dialect == "sqlite":
+            nan_cond = f"(typeof({qc}) = 'text' AND lower(trim({qc})) IN ('nan','+nan','-nan'))"
+            inf_cond = (
+                f"((typeof({qc}) = 'real' AND ({qc} > 1e308 OR {qc} < -1e308)) "
+                f"OR (typeof({qc}) = 'text' AND lower(trim({qc})) IN "
+                f"('inf','+inf','-inf','infinity','+infinity','-infinity','__sv_pos_inf__','__sv_neg_inf__')))"
+            )
+            finite_expr = f"CASE WHEN typeof({qc}) IN ('integer','real') AND {qc} <= 1e308 AND {qc} >= -1e308 THEN {qc} END"
+        else:
+            nan_cond = f"({qc} = 'NaN'::double precision)"
+            inf_cond = f"({qc} = 'Infinity'::double precision OR {qc} = '-Infinity'::double precision)"
+            finite_expr = (
+                f"CASE WHEN {qc} IS NOT NULL AND {qc} <> 'NaN'::double precision "
+                f"AND {qc} <> 'Infinity'::double precision AND {qc} <> '-Infinity'::double precision THEN {qc} END"
+            )
+        parts.append(f"SUM(CASE WHEN {nan_cond} THEN 1 ELSE 0 END) AS __c{idx}_nan")
+        parts.append(f"SUM(CASE WHEN {inf_cond} THEN 1 ELSE 0 END) AS __c{idx}_inf")
+        parts.append(f"SUM({finite_expr}) AS __c{idx}_sum")
+        parts.append(f"MIN({finite_expr}) AS __c{idx}_min")
+        parts.append(f"MAX({finite_expr}) AS __c{idx}_max")
+    elif col.pg_type == "BIGINT":
+        parts.append(f"SUM({qc}) AS __c{idx}_sum")
+        parts.append(f"MIN({qc}) AS __c{idx}_min")
+        parts.append(f"MAX({qc}) AS __c{idx}_max")
+    elif col.pg_type == "BYTEA":
+        len_fn = "length" if dialect == "sqlite" else "octet_length"
+        parts.append(f"SUM({len_fn}({qc})) AS __c{idx}_sum")
+    elif col.pg_type == "BOOLEAN":
+        parts.append(f"SUM(CASE WHEN {qc} THEN 1 ELSE 0 END) AS __c{idx}_sum")
+    elif col.pg_type != "JSONB":
+        # TEXT / TIMESTAMP / TIMESTAMPTZ
+        parts.append(f"MIN({qc}) AS __c{idx}_min")
+        parts.append(f"MAX({qc}) AS __c{idx}_max")
+    return parts
+
+
+def _build_l1_select_chunks(
+    spec: TableParitySpec,
+    *,
+    dialect: str,
+    max_result_cols: int = DEFAULT_L1_MAX_COLUMNS_PER_QUERY,
+) -> list[tuple[str, tuple[int, ...], int]]:
+    """Split L1 aggregate SELECT into chunks strictly <= D1's 100-column result limit (CR r4 F1 / §14-11).
+
+    Returns list of `(select_sql, column_indices_in_chunk, result_col_count)`.
+    Chunk 0 always includes `__row_count` and `__pk_distinct`.
+    """
+    cap = max(10, min(int(max_result_cols), D1_MAX_RESULT_COLUMNS))
+    header_parts: list[str] = ["COUNT(*) AS __row_count"]
     if len(spec.pk_columns) == 1:
-        parts.append(f"COUNT(DISTINCT {_q(spec.pk_columns[0])}) AS __pk_distinct")
-    else:
+        header_parts.append(f"COUNT(DISTINCT {_q(spec.pk_columns[0])}) AS __pk_distinct")
+    elif len(spec.pk_columns) > 1:
         pk_args = ", ".join(_q(pk) for pk in spec.pk_columns)
         if dialect == "sqlite":
-            parts.append(f"COUNT(DISTINCT json_array({pk_args})) AS __pk_distinct")
+            header_parts.append(f"COUNT(DISTINCT json_array({pk_args})) AS __pk_distinct")
         else:
-            parts.append(f"COUNT(DISTINCT ({pk_args})) AS __pk_distinct")
+            header_parts.append(f"COUNT(DISTINCT ({pk_args})) AS __pk_distinct")
+    else:
+        header_parts.append("COUNT(*) AS __pk_distinct")
+
+    chunks: list[tuple[str, tuple[int, ...], int]] = []
+    cur_parts: list[str] = list(header_parts)
+    cur_indices: list[int] = []
 
     for idx, col in enumerate(spec.columns):
-        qc = _q(col.name)
-        parts.append(f"COUNT({qc}) AS __c{idx}_non_null")
-        parts.append(f"SUM(CASE WHEN {qc} IS NULL THEN 1 ELSE 0 END) AS __c{idx}_null")
+        col_parts = _l1_column_exprs(idx, col, dialect=dialect)
+        if cur_parts and (len(cur_parts) + len(col_parts) > cap):
+            chunks.append((", ".join(cur_parts), tuple(cur_indices), len(cur_parts)))
+            cur_parts = []
+            cur_indices = []
+        cur_parts.extend(col_parts)
+        cur_indices.append(idx)
 
-        if col.pg_type == "DOUBLE PRECISION":
-            if dialect == "sqlite":
-                nan_cond = f"(typeof({qc}) = 'text' AND lower(trim({qc})) IN ('nan','+nan','-nan'))"
-                inf_cond = (
-                    f"((typeof({qc}) = 'real' AND ({qc} > 1e308 OR {qc} < -1e308)) "
-                    f"OR (typeof({qc}) = 'text' AND lower(trim({qc})) IN "
-                    f"('inf','+inf','-inf','infinity','+infinity','-infinity','__sv_pos_inf__','__sv_neg_inf__')))"
-                )
-                finite_expr = f"CASE WHEN typeof({qc}) IN ('integer','real') AND {qc} <= 1e308 AND {qc} >= -1e308 THEN {qc} END"
-            else:
-                nan_cond = f"({qc} = 'NaN'::double precision)"
-                inf_cond = f"({qc} = 'Infinity'::double precision OR {qc} = '-Infinity'::double precision)"
-                finite_expr = (
-                    f"CASE WHEN {qc} IS NOT NULL AND {qc} <> 'NaN'::double precision "
-                    f"AND {qc} <> 'Infinity'::double precision AND {qc} <> '-Infinity'::double precision THEN {qc} END"
-                )
-            parts.append(f"SUM(CASE WHEN {nan_cond} THEN 1 ELSE 0 END) AS __c{idx}_nan")
-            parts.append(f"SUM(CASE WHEN {inf_cond} THEN 1 ELSE 0 END) AS __c{idx}_inf")
-            parts.append(f"SUM({finite_expr}) AS __c{idx}_sum")
-            parts.append(f"MIN({finite_expr}) AS __c{idx}_min")
-            parts.append(f"MAX({finite_expr}) AS __c{idx}_max")
-        elif col.pg_type == "BIGINT":
-            parts.append(f"SUM({qc}) AS __c{idx}_sum")
-            parts.append(f"MIN({qc}) AS __c{idx}_min")
-            parts.append(f"MAX({qc}) AS __c{idx}_max")
-        elif col.pg_type == "BYTEA":
-            len_fn = "length" if dialect == "sqlite" else "octet_length"
-            parts.append(f"SUM({len_fn}({qc})) AS __c{idx}_sum")
-        elif col.pg_type == "BOOLEAN":
-            if dialect == "sqlite":
-                parts.append(f"SUM(CASE WHEN {qc} THEN 1 ELSE 0 END) AS __c{idx}_sum")
-            else:
-                parts.append(f"SUM(CASE WHEN {qc} THEN 1 ELSE 0 END) AS __c{idx}_sum")
-        elif col.pg_type != "JSONB":
-            # TEXT / TIMESTAMP / TIMESTAMPTZ
-            parts.append(f"MIN({qc}) AS __c{idx}_min")
-            parts.append(f"MAX({qc}) AS __c{idx}_max")
-    return ", ".join(parts)
+    if cur_parts:
+        chunks.append((", ".join(cur_parts), tuple(cur_indices), len(cur_parts)))
+    return chunks
+
+
+def _build_l1_select_sql(spec: TableParitySpec, *, dialect: str) -> str:
+    """Backward-compat helper returning chunk 0 SQL (use `_build_l1_select_chunks` for wide tables)."""
+    chunks = _build_l1_select_chunks(spec, dialect=dialect)
+    return chunks[0][0] if chunks else "COUNT(*) AS __row_count, COUNT(*) AS __pk_distinct"
 
 
 def _merge_sum(cur_val: Any, new_val: Any) -> Any:
@@ -1755,8 +1910,9 @@ def _query_l1_side(
     pg_conn: Any = None,
     learning_schema: str = "learning",
     allow_scan: bool = False,
+    max_result_cols: int = DEFAULT_L1_MAX_COLUMNS_PER_QUERY,
 ) -> tuple[dict[str, Any], int]:
-    select_sql = _build_l1_select_sql(spec, dialect=dialect)
+    chunks = _build_l1_select_chunks(spec, dialect=dialect, max_result_cols=max_result_cols)
     tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
 
     total_rows = 0
@@ -1768,38 +1924,41 @@ def _query_l1_side(
     rows_read = 0
 
     for where_sql, params in branches:
-        sql = f"SELECT {select_sql} FROM {tbl} {where_sql}".strip()
-        if dialect == "sqlite":
-            assert d1_reader is not None
-            res = _d1_query(
-                d1_reader,
-                sql,
-                params,
-                allow_scan=allow_scan,
-                table_name=spec.name,
-            )
-            rows_read += res.rows_read
-            row = res.rows[0] if res.rows else {}
-        else:
-            rows = _pg_query_dicts(pg_conn, sql, params)
-            row = rows[0] if rows else {}
+        for chunk_idx, (select_sql, col_indices, _res_cols) in enumerate(chunks):
+            sql = f"SELECT {select_sql} FROM {tbl} {where_sql}".strip()
+            if dialect == "sqlite":
+                assert d1_reader is not None
+                res = _d1_query(
+                    d1_reader,
+                    sql,
+                    params,
+                    allow_scan=allow_scan,
+                    table_name=spec.name,
+                )
+                rows_read += res.rows_read
+                row = res.rows[0] if res.rows else {}
+            else:
+                rows = _pg_query_dicts(pg_conn, sql, params)
+                row = rows[0] if rows else {}
 
-        total_rows += int(row.get("__row_count") or 0)
-        # Disjoint branches (e.g. IS NULL vs IS NOT NULL partial indexes) sum distinct PKs cleanly.
-        pk_distinct += int(row.get("__pk_distinct") or 0)
-        for idx, col in enumerate(spec.columns):
-            st = col_stats[col.name]
-            st["non_null"] += int(row.get(f"__c{idx}_non_null") or 0)
-            st["null"] += int(row.get(f"__c{idx}_null") or 0)
-            if col.pg_type == "DOUBLE PRECISION":
-                st["nan"] += int(row.get(f"__c{idx}_nan") or 0)
-                st["inf"] += int(row.get(f"__c{idx}_inf") or 0)
-            if f"__c{idx}_sum" in row:
-                st["sum"] = _merge_sum(st["sum"], row.get(f"__c{idx}_sum"))
-            if f"__c{idx}_min" in row:
-                st["min"] = _merge_min(st["min"], row.get(f"__c{idx}_min"))
-            if f"__c{idx}_max" in row:
-                st["max"] = _merge_max(st["max"], row.get(f"__c{idx}_max"))
+            if chunk_idx == 0:
+                total_rows += int(row.get("__row_count") or 0)
+                # Disjoint branches (e.g. IS NULL vs IS NOT NULL partial indexes) sum distinct PKs cleanly.
+                pk_distinct += int(row.get("__pk_distinct") or 0)
+            for idx in col_indices:
+                col = spec.columns[idx]
+                st = col_stats[col.name]
+                st["non_null"] += int(row.get(f"__c{idx}_non_null") or 0)
+                st["null"] += int(row.get(f"__c{idx}_null") or 0)
+                if col.pg_type == "DOUBLE PRECISION":
+                    st["nan"] += int(row.get(f"__c{idx}_nan") or 0)
+                    st["inf"] += int(row.get(f"__c{idx}_inf") or 0)
+                if f"__c{idx}_sum" in row:
+                    st["sum"] = _merge_sum(st["sum"], row.get(f"__c{idx}_sum"))
+                if f"__c{idx}_min" in row:
+                    st["min"] = _merge_min(st["min"], row.get(f"__c{idx}_min"))
+                if f"__c{idx}_max" in row:
+                    st["max"] = _merge_max(st["max"], row.get(f"__c{idx}_max"))
 
     return {"row_count": total_rows, "pk_distinct": pk_distinct, "columns": col_stats}, rows_read
 
@@ -2547,6 +2706,7 @@ def run_parity(
     max_tables: int | None = None,
     time_budget_sec: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    expected_tables: AbstractSet[str] | None = None,
 ) -> ParityRunReport:
     """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables.
 
@@ -2554,6 +2714,13 @@ def run_parity(
     `max_tables`, `time_budget_sec`, and cumulative `rows_read_so_far` / `max_rows_read_total`
     (SPEC §11-2 / §12-2) so Worker triggers stay safely under Cloud Scheduler 300s deadline while
     enforcing the cross-segment rows_read cap (`budget_exhausted`).
+
+    CR r4 F3 & SPEC §14-5 (F4):
+      - `expected_tables` / empty `table_specs` / `tables_checked == 0` fail closed (`status='error'`,
+        `acceptance=False`) — zero tables checked NEVER reports `status='ok'`.
+      - Queries `<mirror_schema>.parity_runs_v1` (`__reload_pending__`/`__kill_switch__`) and
+        `<mirror_schema>.reconcile_queue_v1` (`state='needs_weekend_reload'`) fail-closed; whenever
+        `reload_pending` is non-null, `acceptance` is forced `False`.
     """
     t_start = clock_fn()
     norm_mode = (mode or "daily").strip().lower()
@@ -2596,16 +2763,48 @@ def run_parity(
         run_date=eff_run_date,
         mode=norm_mode,
         tables_total=len(ordered_specs),
+        acceptance=False,
     )
 
     if norm_mode == "weekly" and eff_enforce_mw and is_saturday_maintenance_window(now):
         report.status = "stopped"
         report.error_class = "saturday_maintenance_window"
+        report.acceptance = False
         report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.warning(
             "[pg_mirror.parity] weekly_deferred_maintenance run_id=%s run_date=%s",
             eff_run_id,
             eff_run_date,
+        )
+        return report
+
+    # CR r4 F4 (SPEC §14-5): Fail-closed reload_pending check (shared helper matching #751).
+    report.reload_pending = query_reload_pending_state(pg_conn, mirror_schema=mirror_schema)
+
+    # CR r4 F3: Validate S1-0 expected tables & reject empty discovery (0 tables MUST NEVER be `ok`).
+    if expected_tables is not None:
+        actual_names = {s.name for s in ordered_specs}
+        missing = sorted(t for t in expected_tables if t not in actual_names)
+        if missing:
+            report.missing_tables = missing
+            report.error_class = "missing_tables"
+            logger.error(
+                "[pg_mirror.parity] expected_tables_missing run_id=%s mode=%s missing_count=%d",
+                eff_run_id,
+                norm_mode,
+                len(missing),
+            )
+
+    if len(ordered_specs) == 0:
+        report.status = "error"
+        report.error_class = report.error_class or "missing_tables"
+        report.acceptance = False
+        report.elapsed_sec = max(0.0, clock_fn() - t_start)
+        logger.error(
+            "[pg_mirror.parity] zero_tables_discovered run_id=%s mode=%s error_class=%s",
+            eff_run_id,
+            norm_mode,
+            report.error_class,
         )
         return report
 
@@ -2634,6 +2833,7 @@ def run_parity(
         report.error_class = "budget_exhausted"
         report.exit_code = EXIT_ROWS_READ_BREAKER
         report.complete = False
+        report.acceptance = False
         report.next_cursor = cursor_clean
         report.rows_read = 0
         report.elapsed_sec = max(0.0, clock_fn() - t_start)
@@ -2878,6 +3078,7 @@ def run_parity(
         report.error_class = exc.error_class
         report.exit_code = exc.exit_code
         report.complete = False
+        report.acceptance = False
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
@@ -2899,6 +3100,7 @@ def run_parity(
             report.error_class = "rows_read_2x_estimate_exceeded"
         report.exit_code = EXIT_ROWS_READ_BREAKER
         report.complete = False
+        report.acceptance = False
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
@@ -2919,6 +3121,7 @@ def run_parity(
         report.error_class = exc.error_class
         report.exit_code = exc.exit_code
         report.complete = False
+        report.acceptance = False
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
@@ -2945,6 +3148,14 @@ def run_parity(
         report.status = "error"
     elif not report.complete:
         report.status = "partial"
+    elif report.tables_total == 0 or report.missing_tables:
+        # CR r4 F3: Missing expected tables or empty discovery MUST fail closed.
+        report.status = "error"
+        report.error_class = "missing_tables"
+    elif report.tables_checked == 0 and (cursor_clean is None or len(active_specs) > 0):
+        # CR r4 F3: Zero tables checked MUST NEVER report `status='ok'`.
+        report.status = "error"
+        report.error_class = "zero_tables_checked"
     elif report.diff_count > 0:
         report.status = "diff"
         report.error_class = "parity_diff_detected"
@@ -2960,14 +3171,28 @@ def run_parity(
     else:
         report.status = "ok"
 
+    # CR r4 F3 & F4 (SPEC §14-5): acceptance is strictly fail-closed.
+    report.acceptance = bool(
+        report.status == "ok"
+        and report.complete
+        and report.diff_count == 0
+        and report.tables_checked > 0
+        and not report.missing_tables
+        and report.reload_pending is None
+        and report.error_class is None
+    )
+
     logger.info(
-        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s complete=%s tables_checked=%d tables_skipped=%d diff_count=%d rows_read=%d explain_verified=%d elapsed_s=%.2f",
+        "[pg_mirror.parity] run_complete run_id=%s mode=%s status=%s complete=%s acceptance=%s reload_pending=%s tables_checked=%d tables_skipped=%d missing_tables=%d diff_count=%d rows_read=%d explain_verified=%d elapsed_s=%.2f",
         eff_run_id,
         norm_mode,
         report.status,
         report.complete,
+        report.acceptance,
+        report.reload_pending is not None,
         report.tables_checked,
         report.tables_skipped,
+        len(report.missing_tables),
         report.diff_count,
         report.rows_read,
         report.explain_plans_verified,
@@ -2984,19 +3209,21 @@ def run(
     table_specs: Sequence[TableParitySpec] | None = None,
     overrides_path: str | Path | None = None,
     small_tables_allowlist_path: str | Path | None = None,
+    inventory_path: str | Path | None = None,
+    read_routing_kv: Callable[[str], Any] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Router entrypoint called by `routers/pg_mirror_ops.py` `/internal/pg-mirror/learning/parity`."""
     body = dict(payload or {})
     mode = str(body.get("mode") or "daily").strip().lower()
     if mode not in {"daily", "weekly"}:
-        return {"status": "failed", "error_class": "invalid_mode"}
+        return {"status": "failed", "error_class": "invalid_mode", "acceptance": False, "reload_pending": None}
 
     run_date_raw = body.get("run_date")
     if run_date_raw is not None:
         run_date = str(run_date_raw).strip()
         if not _DATE_RE.fullmatch(run_date):
-            return {"status": "failed", "error_class": "invalid_run_date"}
+            return {"status": "failed", "error_class": "invalid_run_date", "acceptance": False, "reload_pending": None}
     else:
         run_date = None
 
@@ -3004,66 +3231,107 @@ def run(
     run_id = str(run_id_raw).strip()[:128] if run_id_raw else None
     tables_filter = body.get("tables")
     if tables_filter is not None and not isinstance(tables_filter, list):
-        return {"status": "failed", "error_class": "invalid_tables_filter"}
+        return {"status": "failed", "error_class": "invalid_tables_filter", "acceptance": False, "reload_pending": None}
 
     cursor_raw = body.get("cursor")
     cursor: str | None = None
     if cursor_raw is not None and str(cursor_raw).strip():
         cursor = str(cursor_raw).strip()
         if not _IDENT_RE.fullmatch(cursor):
-            return {"status": "failed", "error_class": "invalid_cursor"}
+            return {"status": "failed", "error_class": "invalid_cursor", "acceptance": False, "reload_pending": None}
 
     max_tables: int | None = None
     if body.get("max_tables") is not None:
         try:
             max_tables = _parse_strict_int(body["max_tables"])
             if max_tables <= 0:
-                return {"status": "failed", "error_class": "invalid_max_tables"}
+                return {"status": "failed", "error_class": "invalid_max_tables", "acceptance": False, "reload_pending": None}
         except ValueError:
-            return {"status": "failed", "error_class": "invalid_max_tables"}
+            return {"status": "failed", "error_class": "invalid_max_tables", "acceptance": False, "reload_pending": None}
 
     time_budget_sec: float | None = None
     if body.get("time_budget_sec") is not None:
         try:
             if isinstance(body["time_budget_sec"], bool):
-                return {"status": "failed", "error_class": "invalid_time_budget_sec"}
+                return {"status": "failed", "error_class": "invalid_time_budget_sec", "acceptance": False, "reload_pending": None}
             time_budget_sec = float(body["time_budget_sec"])
             if not math.isfinite(time_budget_sec) or time_budget_sec <= 0:
-                return {"status": "failed", "error_class": "invalid_time_budget_sec"}
+                return {"status": "failed", "error_class": "invalid_time_budget_sec", "acceptance": False, "reload_pending": None}
         except (TypeError, ValueError):
-            return {"status": "failed", "error_class": "invalid_time_budget_sec"}
+            return {"status": "failed", "error_class": "invalid_time_budget_sec", "acceptance": False, "reload_pending": None}
 
     rows_read_so_far = 0
     if body.get("rows_read_so_far") is not None:
         try:
             rows_read_so_far = _parse_strict_int(body["rows_read_so_far"])
             if rows_read_so_far < 0:
-                return {"status": "failed", "error_class": "invalid_rows_read_so_far"}
+                return {"status": "failed", "error_class": "invalid_rows_read_so_far", "acceptance": False, "reload_pending": None}
         except ValueError:
-            return {"status": "failed", "error_class": "invalid_rows_read_so_far"}
+            return {"status": "failed", "error_class": "invalid_rows_read_so_far", "acceptance": False, "reload_pending": None}
 
     max_rows_read_total: int | None = None
     if body.get("max_rows_read_total") is not None:
         try:
             max_rows_read_total = _parse_strict_int(body["max_rows_read_total"])
             if max_rows_read_total <= 0:
-                return {"status": "failed", "error_class": "invalid_max_rows_read_total"}
+                return {"status": "failed", "error_class": "invalid_max_rows_read_total", "acceptance": False, "reload_pending": None}
         except ValueError:
-            return {"status": "failed", "error_class": "invalid_max_rows_read_total"}
+            return {"status": "failed", "error_class": "invalid_max_rows_read_total", "acceptance": False, "reload_pending": None}
 
-    # Fail-closed F2 / §11-4 check before opening DB connections when table_specs not injected.
+    # SPEC §14-7: Read `db:routing:v1:learning` BEFORE opening PG or reading D1!
+    # Fail-closed: `d1_only` / absent -> `skipped_routing_off` (0 D1 reads, 0 PG writes, acceptance=False);
+    # KV read failure -> `routing_kv_read_failed` (acceptance=False).
+    check_routing = (d1_reader is None and pg_conn is None) or (read_routing_kv is not None)
+    if check_routing:
+        try:
+            routing_mode = pg_catchup._read_learning_routing_mode(read_routing_kv)
+        except Exception:
+            logger.error("[pg_mirror.parity] routing_kv_read_failed mode=%s", mode)
+            return {
+                "status": "error",
+                "error_class": "routing_kv_read_failed",
+                "acceptance": False,
+                "reload_pending": None,
+                "tables_checked": 0,
+                "diff_count": 0,
+                "rows_read": 0,
+            }
+        if routing_mode != pg_catchup.DUAL_WRITE_MODE:
+            logger.info(
+                "[pg_mirror.parity] skipped_routing_off mode=%s routing_mode=%s",
+                mode,
+                routing_mode,
+            )
+            return {
+                "status": "skipped_routing_off",
+                "error_class": None,
+                "acceptance": False,
+                "reload_pending": None,
+                "tables_checked": 0,
+                "diff_count": 0,
+                "rows_read": 0,
+            }
+
+    # Fail-closed F2 / §11-4 & F3 check before opening DB connections when table_specs not injected.
     preloaded_overrides: dict[str, dict[str, Any]] | None = None
     preloaded_small: frozenset[str] | None = None
+    preloaded_expected: frozenset[str] | None = None
     if table_specs is None:
         try:
             preloaded_overrides = load_keyrange_overrides(overrides_path, required=True)
             preloaded_small = load_small_tables_allowlist(small_tables_allowlist_path, required=True)
+            if tables_filter:
+                preloaded_expected = frozenset(str(t).strip() for t in tables_filter if str(t).strip())
+            else:
+                preloaded_expected = load_expected_learning_tables(inventory_path, required=True)
         except OverridesMissingError:
             logger.error("[pg_mirror.parity] overrides_missing_abort mode=%s", mode)
             return {
                 "status": "error",
                 "error_class": "overrides_missing",
                 "exit_code": EXIT_OVERRIDES_MISSING,
+                "acceptance": False,
+                "reload_pending": None,
                 "tables_checked": 0,
                 "diff_count": 0,
                 "rows_read": 0,
@@ -3104,6 +3372,7 @@ def run(
             cursor=cursor,
             max_tables=max_tables,
             time_budget_sec=time_budget_sec,
+            expected_tables=preloaded_expected,
         )
         return report.to_dict()
     finally:

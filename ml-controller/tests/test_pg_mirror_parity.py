@@ -987,10 +987,14 @@ class TestHardGatesComplianceAndRouterContract(unittest.TestCase):
             self.assertGreater(res["rows_read"], 0)
 
             bad_mode = parity.run({"mode": "hourly"})
-            self.assertEqual(bad_mode, {"status": "failed", "error_class": "invalid_mode"})
+            self.assertEqual(bad_mode["status"], "failed")
+            self.assertEqual(bad_mode["error_class"], "invalid_mode")
+            self.assertFalse(bad_mode["acceptance"])
 
             bad_date = parity.run({"mode": "daily", "run_date": "2026/12/20"})
-            self.assertEqual(bad_date, {"status": "failed", "error_class": "invalid_run_date"})
+            self.assertEqual(bad_date["status"], "failed")
+            self.assertEqual(bad_date["error_class"], "invalid_run_date")
+            self.assertFalse(bad_date["acceptance"])
         finally:
             d1_conn.close()
             pg_raw.close()
@@ -1467,10 +1471,14 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
             # Invalid / negative rows_read_so_far or max_rows_read_total -> fail closed
             for bad in (-1, "not_an_int", True):
                 res_bad = parity.run({"mode": "daily", "rows_read_so_far": bad})
-                self.assertEqual(res_bad, {"status": "failed", "error_class": "invalid_rows_read_so_far"})
+                self.assertEqual(res_bad["status"], "failed")
+                self.assertEqual(res_bad["error_class"], "invalid_rows_read_so_far")
+                self.assertFalse(res_bad["acceptance"])
             for bad_cap in (0, -100, False, "abc"):
                 res_bad_cap = parity.run({"mode": "daily", "max_rows_read_total": bad_cap})
-                self.assertEqual(res_bad_cap, {"status": "failed", "error_class": "invalid_max_rows_read_total"})
+                self.assertEqual(res_bad_cap["status"], "failed")
+                self.assertEqual(res_bad_cap["error_class"], "invalid_max_rows_read_total")
+                self.assertFalse(res_bad_cap["acceptance"])
         finally:
             d1_conn.close()
             pg_raw.close()
@@ -1560,7 +1568,18 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
             "diff_tables_truncated": 0,
             "skipped_tables": ["orphan_tbl"],
             "skipped_tables_truncated": 0,
+            "missing_tables": ["absent_tbl"],
+            "missing_tables_truncated": 0,
             "weekly_diff_direction": "pg_extra",
+            "reload_pending": {
+                "active": True,
+                "marker_run_id": "act-01",
+                "enable_at": "2026-12-26T00:00:00Z",
+                "needs_weekend_reload_tables": ["predictions"],
+                "needs_weekend_reload_truncated": 0,
+                "read_error": None,
+            },
+            "acceptance": False,
             "raw_sql_forbidden": sentinel,
         }
         with (
@@ -1584,9 +1603,479 @@ class TestCrR1FixesF1ToF4(unittest.TestCase):
         self.assertEqual(body["rows_read"], 35_000)
         self.assertEqual(body["tables_checked"], 40)
         self.assertEqual(body["diff_tables"], ["predictions"])
+        self.assertEqual(body["missing_tables"], ["absent_tbl"])
         self.assertEqual(body["weekly_diff_direction"], "pg_extra")
+        self.assertIs(body["acceptance"], False)
+        self.assertEqual(body["reload_pending"]["marker_run_id"], "act-01")
         self.assertNotIn("raw_sql_forbidden", body)
         self.assertNotIn(sentinel, resp.text)
+
+
+class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
+    """Comprehensive tests for CR r4 F1-F5 & SPEC §14-5/7/8/9/11."""
+
+    def test_f1_all_145_real_tables_respect_d1_100_col_limit_and_like_50b_cap(self) -> None:
+        """CR r4 F1 + SPEC §14-11: every L1 chunk on all 145 real learning.sql tables <= 100 cols
+        (enforced with sqlite3.SQLITE_LIMIT_COLUMN=100), 0 SCAN, and all LIKE/GLOB patterns <= 50 bytes."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            expected_tables = parity.load_expected_learning_tables(required=True)
+            self.assertEqual(len(expected_tables), 145)
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            raw_specs = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides=ov, small_tables_allowlist=sm
+            )
+            self.assertEqual(len(raw_specs), 145)
+            self.assertEqual({s.name for s in raw_specs}, set(expected_tables))
+            # Simulate post-ANALYZE PG where allowlisted small tables have known reltuples < 20_000
+            import dataclasses
+            specs = [
+                dataclasses.replace(
+                    s,
+                    estimated_rows=0,
+                    allow_small_table_scan=True,
+                    window=s.window or parity.WindowSpec(mode="full_small_table"),
+                )
+                if s.name in sm
+                else s
+                for s in raw_specs
+            ]
+
+            # Verify every single table's L1 chunking respects <= 100 D1 column limit (<= 90 safety cap)
+            multi_chunk_tables: list[str] = []
+            max_chunk_cols = 0
+            for spec in specs:
+                chunks = parity._build_l1_select_chunks(spec, dialect="sqlite")
+                self.assertGreaterEqual(len(chunks), 1, f"{spec.name} produced 0 L1 chunks")
+                if len(chunks) > 1:
+                    multi_chunk_tables.append(spec.name)
+                for _sel_sql, _col_idxs, n_cols in chunks:
+                    max_chunk_cols = max(max_chunk_cols, n_cols)
+                    self.assertLessEqual(
+                        n_cols,
+                        parity.D1_MAX_RESULT_COLUMNS,
+                        f"{spec.name} L1 chunk exceeded D1 100-column limit: {n_cols}",
+                    )
+                    self.assertLessEqual(n_cols, parity.DEFAULT_L1_MAX_COLUMNS_PER_QUERY)
+
+            # Confirm the >= 22 wide tables actually triggered multi-chunk splitting
+            self.assertGreaterEqual(len(multi_chunk_tables), 22)
+            self.assertLessEqual(max_chunk_cols, parity.DEFAULT_L1_MAX_COLUMNS_PER_QUERY)
+
+            # Enforce hard SQLite 100-column limit matching Cloudflare D1
+            d1_conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, parity.D1_MAX_RESULT_COLUMNS)
+
+            # Spy reader verifying LIKE/GLOB pattern lengths <= 50 bytes (§14-11)
+            class _D1HardLimitSpyReader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    super().__init__(conn)
+                    self.queries_executed = 0
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.queries_executed += 1
+                    # Check any literal LIKE/GLOB pattern in SQL or params is <= 50 bytes
+                    for m in re.finditer(r"\b(?:LIKE|GLOB)\s+'([^']*)'", sql, flags=re.IGNORECASE):
+                        if len(m.group(1).encode("utf-8")) > 50:
+                            raise AssertionError(f"LIKE/GLOB literal exceeded 50 bytes: {m.group(1)!r}")
+                    if re.search(r"\b(?:LIKE|GLOB)\s+\?", sql, flags=re.IGNORECASE):
+                        for p in params:
+                            if isinstance(p, str) and len(p.encode("utf-8")) > 50:
+                                raise AssertionError(f"LIKE/GLOB bind param exceeded 50 bytes: {len(p.encode('utf-8'))}")
+                    return super().query(sql, params)
+
+            spy_reader = _D1HardLimitSpyReader(d1_conn)
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=spy_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r5-145-full-daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                expected_tables=expected_tables,
+            )
+            self.assertEqual(rep.status, "ok", f"145-table daily failed: err={rep.error_class} skipped={rep.skipped_tables}")
+            self.assertTrue(rep.acceptance)
+            self.assertEqual(rep.tables_checked + rep.tables_skipped, 145)
+            self.assertGreaterEqual(rep.tables_checked, 135)
+            self.assertEqual(rep.missing_tables, [])
+            self.assertEqual(rep.diff_count, 0)
+            self.assertGreater(rep.explain_plans_verified, 400)
+
+            # Also execute weekly mode across ALL 145 real tables under SQLITE_LIMIT_COLUMN=100
+            rep_weekly = parity.run_parity(
+                table_specs=specs,
+                d1_reader=spy_reader,
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="r5-145-full-weekly",
+                run_date="2026-12-26",
+                now_utc=datetime(2026, 12, 26, 0, 30, 0, tzinfo=timezone.utc),
+                expected_tables=expected_tables,
+            )
+            self.assertEqual(rep_weekly.status, "ok")
+            self.assertTrue(rep_weekly.acceptance)
+            self.assertEqual(rep_weekly.tables_checked, 145)
+            self.assertEqual(rep_weekly.tables_skipped, 0)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f1_wide_table_chunk_2_mutation_detected_under_100_col_limit(self) -> None:
+        """CR r4 F1: mutating a numeric column in L1 chunk #2 (>45th column) on a 60-col wide table is detected."""
+        num_cols = ", ".join(f"m{i} REAL" for i in range(60))
+        ddl = (
+            f"CREATE TABLE wide_metrics ("
+            f"id INTEGER PRIMARY KEY, trade_date TEXT NOT NULL, {num_cols});"
+            f"CREATE INDEX idx_wide_metrics_date ON wide_metrics(trade_date);"
+        )
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(d1_conn)
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl)
+            pg_raw.executescript(ddl)
+            vals = [1, "2026-12-20"] + [float(i + 1) for i in range(60)]
+            ph = ", ".join(["?"] * len(vals))
+            d1_conn.execute(f"INSERT INTO wide_metrics VALUES ({ph})", vals)
+            pg_vals = list(vals)
+            pg_vals[2 + 55] = 999.5  # mutate m55 (lives in chunk #3)
+            pg_raw.execute(f"INSERT INTO wide_metrics VALUES ({ph})", pg_vals)
+            d1_conn.commit()
+            pg_raw.commit()
+
+            d1_conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, parity.D1_MAX_RESULT_COLUMNS)
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["wide_metrics"])
+            chunks = parity._build_l1_select_chunks(specs[0], dialect="sqlite")
+            self.assertGreaterEqual(len(chunks), 3)
+            for _sel_sql, _col_idxs, n_cols in chunks:
+                self.assertLessEqual(n_cols, parity.D1_MAX_RESULT_COLUMNS)
+
+            l1 = parity.run_table_l1(
+                specs[0],
+                d1_reader=pg_d1_reader.GuardedD1Reader(pg_d1_reader.SqliteLearningD1Reader(d1_conn)),
+                pg_conn=_PgShimConnection(pg_raw),
+                run_id="wide-l1-diff",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(l1.status, "diff")
+            self.assertGreaterEqual(l1.diff_count, 1)
+            self.assertTrue(
+                any(d.get("column") == "m55" for d in l1.metrics["diff_summary"]),
+                f"Expected m55 diff in {l1.metrics['diff_summary']}",
+            )
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f2_weekly_checksum_caps_page_size_and_adapts_under_simulated_d1_response_byte_limit(self) -> None:
+        """CR r4 F2 + SPEC §14-11: weekly page size capped <= 1,000, probes <= 50 rows, adapts to bytes,
+        and halves on D1SqlError (code 7500) without skipping or duplicating keyset rows."""
+        self.assertLessEqual(parity.DEFAULT_WEEKLY_PAGE_SIZE, 1_000)
+        self.assertEqual(parity.MAX_WEEKLY_PAGE_SIZE, 1_000)
+
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(d1_conn)
+            _create_mirror_tables(pg_raw)
+            ddl = "CREATE TABLE wide_json_blobs (id INTEGER PRIMARY KEY, payload TEXT);"
+            d1_conn.executescript(ddl)
+            pg_raw.executescript(ddl)
+            # 120 rows where each row has an ~8 KB JSON string (~960 KB total).
+            # Simulate a strict 80 KB D1 response cap (analogous to 50 MB in prod for multi-MB JSON rows).
+            for i in range(1, 121):
+                blob = json.dumps({"idx": i, "pad": ("x" * 7800) + str(i)})
+                d1_conn.execute("INSERT INTO wide_json_blobs (id, payload) VALUES (?, ?)", (i, blob))
+                pg_raw.execute("INSERT INTO wide_json_blobs (id, payload) VALUES (?, ?)", (i, blob))
+            d1_conn.commit()
+            pg_raw.commit()
+
+            class _ByteCappedD1Reader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection, max_bytes: int) -> None:
+                    super().__init__(conn)
+                    self.max_bytes = max_bytes
+                    self.observed_limits: list[int] = []
+                    self.oversize_rejects = 0
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "LIMIT ?" in sql and params:
+                        self.observed_limits.append(int(params[-1]))
+                    res = super().query(sql, params)
+                    est = parity._estimate_rows_json_bytes(res.rows)
+                    if est > self.max_bytes:
+                        self.oversize_rejects += 1
+                        raise parity.D1SqlError("d1_sql_error")
+                    return res
+
+            # Even if caller passes page_size=5000 (old buggy value), helper clamps to <= 1000 & probes 50 -> halves to <= 10!
+            capped_reader = _ByteCappedD1Reader(d1_conn, max_bytes=80_000)
+            guarded = pg_d1_reader.GuardedD1Reader(capped_reader, max_rows_read_per_run=1_000_000)
+            spec = parity.discover_table_specs_from_sqlite(d1_conn, tables=["wide_json_blobs"])[0]
+            d1_ck = parity.compute_sqlite_table_checksum(guarded, spec, page_size=5_000)
+            pg_ck = parity.compute_pg_table_checksum(
+                _PgShimConnection(pg_raw), spec, learning_schema="learning", page_size=50
+            )
+            self.assertEqual(d1_ck.row_count, 120)
+            self.assertEqual(pg_ck.row_count, 120)
+            self.assertEqual(d1_ck.checksum, pg_ck.checksum)
+            self.assertTrue(all(lim <= parity.MAX_WEEKLY_PAGE_SIZE for lim in capped_reader.observed_limits))
+            # First query must be the <= 50-row probe (NOT 5,000!)
+            self.assertLessEqual(capped_reader.observed_limits[0], parity.WEEKLY_PROBE_PAGE_SIZE)
+            self.assertGreaterEqual(capped_reader.oversize_rejects, 1)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f3_zero_tables_or_missing_expected_tables_never_reports_ok(self) -> None:
+        """CR r4 F3: empty specs, missing expected tables, or 0 tables_checked MUST fail closed."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            # 1) Empty table_specs -> error / missing_tables / acceptance=False
+            rep_empty = parity.run_parity(
+                table_specs=[],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+            )
+            self.assertEqual(rep_empty.status, "error")
+            self.assertEqual(rep_empty.error_class, "missing_tables")
+            self.assertFalse(rep_empty.acceptance)
+
+            # 2) Missing expected table -> error / missing_tables / acceptance=False
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["predictions"])
+            rep_missing = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+                expected_tables={"predictions", "composite_labels"},
+            )
+            self.assertEqual(rep_missing.status, "error")
+            self.assertEqual(rep_missing.error_class, "missing_tables")
+            self.assertEqual(rep_missing.missing_tables, ["composite_labels"])
+            self.assertFalse(rep_missing.acceptance)
+
+            # 3) All tables skipped (0 tables_checked) -> error / zero_tables_checked / acceptance=False
+            d1_conn.execute("CREATE TABLE unindexed_large (id INTEGER PRIMARY KEY, note TEXT)")
+            pg_raw.execute("CREATE TABLE unindexed_large (id INTEGER PRIMARY KEY, note TEXT)")
+            d1_conn.commit()
+            pg_raw.commit()
+            unindexed_spec = parity.TableParitySpec(
+                name="unindexed_large",
+                pk_columns=("id",),
+                columns=(
+                    parity.ColumnSpec("id", "BIGINT", is_pk=True),
+                    parity.ColumnSpec("note", "TEXT"),
+                ),
+                window=None,
+                allow_small_table_scan=False,
+            )
+            rep_zero = parity.run_parity(
+                table_specs=[unindexed_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+            )
+            self.assertEqual(rep_zero.tables_checked, 0)
+            self.assertEqual(rep_zero.status, "error")
+            self.assertEqual(rep_zero.error_class, "zero_tables_checked")
+            self.assertFalse(rep_zero.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f4_reload_pending_and_needs_weekend_reload_gate_acceptance_fail_closed(self) -> None:
+        """CR r4 F4 (SPEC §14-5): reload_pending active, needs_weekend_reload, or PG read error forces acceptance=False."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["predictions"])
+            pg_shim = _PgShimConnection(pg_raw)
+
+            # 1) Clean state -> reload_pending is None, acceptance=True
+            rep_clean = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=pg_shim,
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_clean.status, "ok")
+            self.assertIsNone(rep_clean.reload_pending)
+            self.assertTrue(rep_clean.acceptance)
+
+            # 2) Active __reload_pending__ marker -> status='ok' yet reload_pending active & acceptance=False
+            pg_raw.execute(
+                "INSERT INTO parity_runs_v1 (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                "VALUES (?, ?, '__reload_pending__', 'L0', ?, 0, 'ok')",
+                ("act-01", "2026-12-20", json.dumps({"event": "reload_pending", "enable_at": "2026-12-20T05:00:00Z"})),
+            )
+            pg_raw.commit()
+            rep_pending = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=pg_shim,
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_pending.status, "ok")
+            self.assertIsNotNone(rep_pending.reload_pending)
+            self.assertEqual(rep_pending.reload_pending["marker_run_id"], "act-01")
+            self.assertFalse(rep_pending.acceptance)
+
+            # 3) Clear marker (cleared_at >= enable_at) -> acceptance returns to True
+            pg_raw.execute(
+                "INSERT INTO parity_runs_v1 (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                "VALUES (?, ?, '__reload_pending__', 'L0', ?, 0, 'ok')",
+                ("clear-01", "2026-12-20", json.dumps({"event": "reload_pending_cleared", "cleared_at": "2026-12-20T06:00:00Z"})),
+            )
+            pg_raw.commit()
+            rep_cleared = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=pg_shim,
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_cleared.status, "ok")
+            self.assertIsNone(rep_cleared.reload_pending)
+            self.assertTrue(rep_cleared.acceptance)
+
+            # 4) Unresolved needs_weekend_reload in reconcile_queue_v1 -> acceptance=False
+            pg_raw.execute(
+                "INSERT INTO reconcile_queue_v1 (table_name, key_json, reason, enqueued_at, state) "
+                "VALUES ('predictions', NULL, 'big_table_reload', '2026-12-20T05:00:00Z', 'needs_weekend_reload')"
+            )
+            pg_raw.commit()
+            rep_wk = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=pg_shim,
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_wk.status, "ok")
+            self.assertIsNotNone(rep_wk.reload_pending)
+            self.assertEqual(rep_wk.reload_pending["needs_weekend_reload_tables"], ["predictions"])
+            self.assertFalse(rep_wk.acceptance)
+
+            # 5) Malformed __reload_pending__ missing enable_at -> fail-closed read_error & acceptance=False
+            pg_raw.execute("DELETE FROM reconcile_queue_v1")
+            pg_raw.execute(
+                "INSERT INTO parity_runs_v1 (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                "VALUES (?, ?, '__reload_pending__', 'L0', ?, 0, 'ok')",
+                ("bad-01", "2026-12-21", json.dumps({"event": "reload_pending"})),
+            )
+            pg_raw.commit()
+            rep_bad = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=pg_shim,
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertIsNotNone(rep_bad.reload_pending)
+            self.assertEqual(rep_bad.reload_pending["read_error"], "reload_pending_missing_enable_at")
+            self.assertFalse(rep_bad.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f5_spec14_routing_gate_caps_and_7500_table_isolation(self) -> None:
+        """CR r4 F5 (SPEC §14-7/8/9/11): d1_only skips with 0 reads/writes; KV fail stops fail-closed;
+        daily cap=1M / weekly cap=10M; D1 7500 isolates to 1 table (NOT 7429 overload)."""
+        self.assertEqual(parity.DEFAULT_MAX_ROWS_READ_PER_RUN, 1_000_000)
+        self.assertEqual(parity.DEFAULT_WEEKLY_MAX_ROWS_READ_PER_RUN, 10_000_000)
+
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["composite_labels", "predictions"])
+
+            class _CountingReader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    super().__init__(conn)
+                    self.calls = 0
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.calls += 1
+                    return super().query(sql, params)
+
+            # 1) d1_only -> 0 D1 reads, 0 PG writes, status='skipped_routing_off', acceptance=False
+            r_off = _CountingReader(d1_conn)
+            res_off = parity.run(
+                {"mode": "daily", "run_date": "2026-12-20"},
+                d1_reader=r_off,
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=specs,
+                read_routing_kv=lambda _k: json.dumps({"mode": "d1_only"}),
+            )
+            self.assertEqual(res_off["status"], "skipped_routing_off")
+            self.assertFalse(res_off["acceptance"])
+            self.assertEqual(r_off.calls, 0)
+            self.assertEqual(pg_raw.execute("SELECT COUNT(*) FROM parity_runs_v1").fetchone()[0], 0)
+
+            # 2) KV read error -> fail-closed routing_kv_read_failed, 0 D1 reads, acceptance=False
+            def _boom(_k: str) -> str:
+                raise RuntimeError("kv_unavailable")
+
+            res_err = parity.run(
+                {"mode": "daily", "run_date": "2026-12-20"},
+                d1_reader=r_off,
+                pg_conn=_PgShimConnection(pg_raw),
+                table_specs=specs,
+                read_routing_kv=_boom,
+            )
+            self.assertEqual(res_err["status"], "error")
+            self.assertEqual(res_err["error_class"], "routing_kv_read_failed")
+            self.assertFalse(res_err["acceptance"])
+            self.assertEqual(r_off.calls, 0)
+
+            # 3) D1 code 7500 (`D1SqlError`) on table 1 isolates to table 1 while table 2 still completes!
+            class _Sql7500OnCompositeReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "composite_labels" in sql and not sql.lstrip().upper().startswith("EXPLAIN"):
+                        raise parity.D1SqlError("d1_sql_error")
+                    return super().query(sql, params)
+
+            rep_7500 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_Sql7500OnCompositeReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_7500.status, "error")
+            self.assertEqual(rep_7500.error_class, "d1_sql_error")
+            self.assertNotEqual(rep_7500.error_class, "d1_overload_7429")
+            # predictions (table 2) was NOT aborted by composite_labels' 7500 error!
+            self.assertEqual(rep_7500.tables_checked, 1)
+            self.assertEqual(rep_7500.tables_skipped, 1)
+            self.assertEqual(rep_7500.skipped_tables, ["composite_labels"])
+            self.assertFalse(rep_7500.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
 
 
 if __name__ == "__main__":

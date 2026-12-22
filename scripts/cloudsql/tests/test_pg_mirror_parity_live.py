@@ -665,6 +665,131 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)
 
+    def test_5_live_pg16_f4_reload_pending_and_f1_wide_table_l1_chunks(self) -> None:
+        """CR r4 F1 + F4 live PG16 E2E: wide 60-col table L1 chunking under SQLITE_LIMIT_COLUMN=100 vs real PG16,
+        plus real `sv_mirror.parity_runs_v1` `__reload_pending__` -> acceptance=False -> cleared -> acceptance=True."""
+        sqlite_conn, pg_conn = self._setup_dual_dbs()
+        try:
+            # 1) Create a 60-column DOUBLE PRECISION wide table (>100 L1 expressions without chunking!) on BOTH engines
+            col_defs_sqlite = ", ".join(f"m{i} REAL" for i in range(60))
+            col_defs_pg = ", ".join(f"m{i} DOUBLE PRECISION" for i in range(60))
+            sqlite_conn.executescript(
+                f"CREATE TABLE wide_live_metrics ("
+                f"id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, {col_defs_sqlite});"
+                f"CREATE INDEX idx_wide_live_metrics_date ON wide_live_metrics(signal_date);"
+            )
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'CREATE TABLE "{self.learning_schema}"."wide_live_metrics" ('
+                    f'id BIGINT PRIMARY KEY, signal_date TEXT NOT NULL, {col_defs_pg})'
+                )
+                cur.execute(
+                    f'CREATE INDEX idx_wide_live_metrics_date ON "{self.learning_schema}"."wide_live_metrics"(signal_date)'
+                )
+            vals = [1, "2026-12-20"] + [float(i + 1) * 0.5 for i in range(60)]
+            ph_sqlite = ", ".join(["?"] * len(vals))
+            ph_pg = ", ".join(["%s"] * len(vals))
+            sqlite_conn.execute(f"INSERT INTO wide_live_metrics VALUES ({ph_sqlite})", vals)
+            sqlite_conn.commit()
+            with pg_conn.cursor() as cur:
+                cur.execute(f'INSERT INTO "{self.learning_schema}"."wide_live_metrics" VALUES ({ph_pg})', vals)
+            pg_conn.commit()
+
+            # Enforce hard D1 100-column SQLite limit!
+            sqlite_conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, parity.D1_MAX_RESULT_COLUMNS)
+            specs = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides={
+                    "wide_live_metrics": {
+                        "window_mode": "date_lookback",
+                        "window_column": "signal_date",
+                        "window_days": 3,
+                    }
+                },
+                tables=["wide_live_metrics"],
+            )
+            chunks = parity._build_l1_select_chunks(specs[0], dialect="sqlite")
+            self.assertGreaterEqual(len(chunks), 3)
+            for _sel, _idxs, n_cols in chunks:
+                self.assertLessEqual(n_cols, parity.D1_MAX_RESULT_COLUMNS)
+
+            now_utc = datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc)
+            rep_ok = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-f1-f4-ok",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_ok.status, "ok")
+            self.assertIsNone(rep_ok.reload_pending)
+            self.assertTrue(rep_ok.acceptance)
+
+            # 2) Insert active `__reload_pending__` marker in real PG16 `sv_mirror.parity_runs_v1` -> acceptance=False
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.mirror_schema}"."parity_runs_v1" '
+                    "(run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                    "VALUES (%s, %s, '__reload_pending__', 'L0', %s, 0, 'ok')",
+                    (
+                        "live-act-01",
+                        "2026-12-20",
+                        json.dumps({"event": "reload_pending", "enable_at": "2026-12-20T05:00:00Z"}),
+                    ),
+                )
+            pg_conn.commit()
+            rep_pending = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-f1-f4-pending",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_pending.status, "ok")
+            self.assertIsNotNone(rep_pending.reload_pending)
+            self.assertEqual(rep_pending.reload_pending["marker_run_id"], "live-act-01")
+            self.assertFalse(rep_pending.acceptance)
+
+            # 3) Insert `reload_pending_cleared` -> acceptance returns to True
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.mirror_schema}"."parity_runs_v1" '
+                    "(run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                    "VALUES (%s, %s, '__reload_pending__', 'L0', %s, 0, 'ok')",
+                    (
+                        "live-clear-01",
+                        "2026-12-20",
+                        json.dumps({"event": "reload_pending_cleared", "cleared_at": "2026-12-20T06:00:00Z"}),
+                    ),
+                )
+            pg_conn.commit()
+            rep_cleared = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-f1-f4-cleared",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_cleared.status, "ok")
+            self.assertIsNone(rep_cleared.reload_pending)
+            self.assertTrue(rep_cleared.acceptance)
+        finally:
+            sqlite_conn.close()
+            self._cleanup_pg_schemas(pg_conn)
+
 
 if __name__ == "__main__":
     unittest.main()

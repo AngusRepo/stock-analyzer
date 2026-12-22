@@ -14,8 +14,10 @@ import {
   writePgMirrorParitySummary,
 } from './pgMirrorParitySummary'
 import {
+  PG_MIRROR_DUAL_WRITE_MODE,
   PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
   PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL,
+  PG_MIRROR_ROUTING_KV_KEY,
   pgMirrorParityStateKvKey,
   runPgMirrorParityTask,
   type PgMirrorParityKvState,
@@ -57,7 +59,15 @@ class MemoryKv {
   }
 }
 
-function makeWorkerEnv(kv: MemoryKv, enqueued: Array<{ msg: any; opts: any }> = []): any {
+function makeWorkerEnv(
+  kv: MemoryKv,
+  enqueued: Array<{ msg: any; opts: any }> = [],
+  opts: { routingMode?: string | null } = {},
+): any {
+  const mode = opts.routingMode === undefined ? PG_MIRROR_DUAL_WRITE_MODE : opts.routingMode
+  if (mode !== null && !kv.store.has(PG_MIRROR_ROUTING_KV_KEY)) {
+    kv.store.set(PG_MIRROR_ROUTING_KV_KEY, { value: JSON.stringify({ mode }) })
+  }
   return {
     KV: kv as unknown as KVNamespace,
     ML_CONTROLLER_URL: 'https://controller.example.test',
@@ -246,7 +256,7 @@ test('N2 + N3: 2-segment cumulative rows_read > cap writes budget_exhausted summ
         complete: false,
         next_cursor: 'predictions',
         tables_checked: 60,
-        rows_read: 120_000,
+        rows_read: 600_000,
         diff_count: 0,
       }), { status: 200 })
     }
@@ -256,7 +266,7 @@ test('N2 + N3: 2-segment cumulative rows_read > cap writes budget_exhausted summ
       complete: false,
       next_cursor: 'strategy_decision_log',
       tables_checked: 20,
-      rows_read: 85_000,
+      rows_read: 450_000,
       diff_count: 0,
     }), { status: 200 })
   }
@@ -276,15 +286,16 @@ test('N2 + N3: 2-segment cumulative rows_read > cap writes budget_exhausted summ
       fetchImpl,
       maxRowsReadTotal: PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
     }),
-    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=205000/,
+    /mode=daily.*status=budget_exhausted.*error_class=budget_exhausted.*rows_read=1050000/,
   )
 
   const readBack = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 30) * 1000 })
   assert.equal(readBack.state, 'stopped')
   assert.ok(readBack.summary)
   assert.equal(readBack.summary.error_class, 'budget_exhausted')
-  assert.equal(readBack.summary.rows_read, 205_000)
+  assert.equal(readBack.summary.rows_read, 1_050_000)
   assert.equal(readBack.summary.tables_checked, 80)
+  assert.equal(readBack.summary.acceptance, false)
   assert.equal(kv.store.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY)?.ttl, PG_MIRROR_PARITY_DAILY_TTL_SECONDS)
 })
 
@@ -620,8 +631,8 @@ test('P1 (§13-1): continuation terminal diff does not rethrow, duplicate delive
   }
 })
 
-test('P2 (§13-2): daily sends 200k cap while weekly sends 10M cap so >400k predictions COUNT does not starve trailing tables', async () => {
-  // 1) Daily sends 200,000 by default and trips budget_exhausted on >200k
+test('P2 (§14-8/§14-9): daily sends 1M cap while weekly sends 10M cap so >400k predictions COUNT does not starve trailing tables', async () => {
+  // 1) Daily sends 1,000,000 by default (§14-8) and trips budget_exhausted on >1M
   const kvDaily = new MemoryKv()
   const envDaily = makeWorkerEnv(kvDaily)
   const dailyPayloads: Array<Record<string, unknown>> = []
@@ -632,7 +643,7 @@ test('P2 (§13-2): daily sends 200k cap while weekly sends 10M cap so >400k pred
       complete: true,
       next_cursor: null,
       tables_checked: 10,
-      rows_read: 250_000,
+      rows_read: 1_050_000,
       diff_count: 0,
     }), { status: 200 })
   }
@@ -641,7 +652,7 @@ test('P2 (§13-2): daily sends 200k cap while weekly sends 10M cap so >400k pred
     /mode=daily.*status=budget_exhausted/,
   )
   assert.equal(dailyPayloads[0].max_rows_read_total, PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL)
-  assert.equal(dailyPayloads[0].max_rows_read_total, 200_000)
+  assert.equal(dailyPayloads[0].max_rows_read_total, 1_000_000)
 
   // 2) Weekly sends 10,000,000 by default: segment 1 reads predictions (>400k rows!) -> partial (NO breaker!),
   //    segment 2 finishes tables alphabetically AFTER `predictions` and writes `pg_mirror:parity:v1:weekly`!
@@ -716,4 +727,191 @@ test('P2 (§13-2): daily sends 200k cap while weekly sends 10M cap so >400k pred
   assert.equal(weeklyReadBack.summary.tables_checked, 145)
   assert.equal(weeklyReadBack.summary.rows_read, 800_000)
   assert.equal(weeklyReadBack.summary.diff_count, 0)
+  assert.equal(weeklyReadBack.summary.acceptance, true)
+})
+
+test('CR r4 F3: zero tables_checked or missing_tables MUST fail closed (error + acceptance=false, never ok)', async () => {
+  // 1) Controller returns ok with tables_checked=0 -> Worker flips to error/zero_tables_checked
+  const kvZero = new MemoryKv()
+  const envZero = makeWorkerEnv(kvZero)
+  const zeroFetch: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'ok',
+    complete: true,
+    next_cursor: null,
+    tables_checked: 0,
+    diff_count: 0,
+    rows_read: 0,
+  }), { status: 200 })
+
+  await assert.rejects(
+    () => runPgMirrorParityTask(envZero, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: zeroFetch }),
+    /status=error.*error_class=zero_tables_checked/,
+  )
+  const zeroSummary = await readPgMirrorParitySummary(kvZero as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 10) * 1000 })
+  assert.equal(zeroSummary.state, 'error')
+  assert.equal(zeroSummary.summary?.error_class, 'zero_tables_checked')
+  assert.equal(zeroSummary.summary?.acceptance, false)
+
+  // 2) Controller returns missing_tables=['predictions'] -> Worker flips to error/missing_tables
+  const kvMissing = new MemoryKv()
+  const envMissing = makeWorkerEnv(kvMissing)
+  const missingFetch: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'ok',
+    complete: true,
+    next_cursor: null,
+    tables_checked: 144,
+    missing_tables: ['predictions'],
+    diff_count: 0,
+    rows_read: 1000,
+  }), { status: 200 })
+
+  await assert.rejects(
+    () => runPgMirrorParityTask(envMissing, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: missingFetch }),
+    /status=error.*error_class=missing_tables/,
+  )
+  const missingSummary = await readPgMirrorParitySummary(kvMissing as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 10) * 1000 })
+  assert.equal(missingSummary.state, 'error')
+  assert.equal(missingSummary.summary?.error_class, 'missing_tables')
+  assert.deepEqual(missingSummary.summary?.missing_tables, ['predictions'])
+  assert.equal(missingSummary.summary?.acceptance, false)
+})
+
+test('CR r4 F4 (§14-5): reload_pending in ANY segment forces acceptance=false across entire run & in fail-closed parser', async () => {
+  const kv = new MemoryKv()
+  const env = makeWorkerEnv(kv)
+  let callIdx = 0
+  const fetchImpl: typeof fetch = async () => {
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 70,
+        diff_count: 0,
+        rows_read: 10_000,
+        reload_pending: {
+          active: true,
+          marker_run_id: 'activate-2026-12-26',
+          enable_at: '2026-12-26T00:00:00Z',
+          needs_weekend_reload_tables: ['cohort_t'],
+          needs_weekend_reload_truncated: 0,
+          read_error: null,
+        },
+        acceptance: false,
+      }), { status: 200 })
+    }
+    // Segment 2 has reload_pending=null and status=ok, but segment 1's reload_pending MUST stick!
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 75,
+      diff_count: 0,
+      rows_read: 12_000,
+      reload_pending: null,
+      acceptance: true,
+    }), { status: 200 })
+  }
+
+  await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl })
+  const res2 = await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS + 15, fetchImpl })
+  assert.match(res2, /status=complete.*acceptance=false/)
+
+  const summaryRes = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 30) * 1000 })
+  assert.equal(summaryRes.state, 'ok')
+  assert.ok(summaryRes.summary)
+  assert.equal(summaryRes.summary.acceptance, false)
+  assert.ok(summaryRes.summary.reload_pending)
+  assert.equal(summaryRes.summary.reload_pending.marker_run_id, 'activate-2026-12-26')
+  assert.deepEqual(summaryRes.summary.reload_pending.needs_weekend_reload_tables, ['cohort_t'])
+
+  // Fail-closed parser refuses forged acceptance=true when reload_pending is non-null or tables_checked === 0
+  const forgedReload = parsePgMirrorParitySummary(
+    JSON.stringify({ ...summaryRes.summary, acceptance: true }),
+    'daily',
+    { nowMs: (TEST_TS + 30) * 1000 },
+  )
+  assert.equal(forgedReload.state, 'ok')
+  assert.equal(forgedReload.summary?.acceptance, false)
+
+  const forgedZero = parsePgMirrorParitySummary(
+    JSON.stringify({ ...summaryRes.summary, reload_pending: null, tables_checked: 0, acceptance: true }),
+    'daily',
+    { nowMs: (TEST_TS + 30) * 1000 },
+  )
+  assert.equal(forgedZero.state, 'ok')
+  assert.equal(forgedZero.summary?.acceptance, false)
+})
+
+test('CR r4 F5 (§14-7 & #748 F3): d1_only skips with 0 fetches + summary skipped_routing_off/acceptance=false; KV read failure fails closed; HTTP 200 error continues & finalizes error summary', async () => {
+  // 1) d1_only -> 0 fetches, writes skipped_routing_off summary with acceptance=false
+  const kvOff = new MemoryKv()
+  kvOff.store.set(PG_MIRROR_ROUTING_KV_KEY, { value: JSON.stringify({ mode: 'd1_only' }) })
+  const envOff = makeWorkerEnv(kvOff, [], { routingMode: null })
+  let offCalls = 0
+  const offFetch: typeof fetch = async () => {
+    offCalls += 1
+    return new Response('{}', { status: 200 })
+  }
+  const offRes = await runPgMirrorParityTask(envOff, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: offFetch })
+  assert.match(offRes, /status=skipped_routing_off.*acceptance=false/)
+  assert.equal(offCalls, 0)
+  const offSummary = await readPgMirrorParitySummary(kvOff as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 10) * 1000 })
+  assert.equal(offSummary.state, 'skipped_routing_off')
+  assert.equal(offSummary.summary?.acceptance, false)
+  assert.equal(offSummary.summary?.error_class, null)
+
+  // 2) Routing KV read failure -> throws routing_kv_read_failed, writes error summary (acceptance=false)
+  const kvBad = new MemoryKv()
+  kvBad.store.set(PG_MIRROR_ROUTING_KV_KEY, { value: '{corrupt-json' })
+  const envBad = makeWorkerEnv(kvBad, [], { routingMode: null })
+  await assert.rejects(
+    () => runPgMirrorParityTask(envBad, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: offFetch }),
+    /error_class=routing_kv_read_failed/,
+  )
+  const badSummary = await readPgMirrorParitySummary(kvBad as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 10) * 1000 })
+  assert.equal(badSummary.state, 'error')
+  assert.equal(badSummary.summary?.error_class, 'routing_kv_read_failed')
+  assert.equal(badSummary.summary?.acceptance, false)
+
+  // 3) Inherit #748 F3: HTTP 200 status=error + next_cursor continues to segment 2 and writes final KV summary status=error
+  const kvErr = new MemoryKv()
+  const envErr = makeWorkerEnv(kvErr)
+  let errCalls = 0
+  const errFetch: typeof fetch = async () => {
+    errCalls += 1
+    if (errCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'error',
+        error_class: 'd1_sql_error',
+        complete: false,
+        next_cursor: 'predictions',
+        tables_checked: 69,
+        tables_skipped: 1,
+        diff_count: 0,
+        rows_read: 5_000,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 75,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 6_000,
+    }), { status: 200 })
+  }
+  const e1 = await runPgMirrorParityTask(envErr, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: errFetch })
+  assert.match(e1, /status=partial.*had_error=1.*error_class=d1_sql_error/)
+  await assert.rejects(
+    () => runPgMirrorParityTask(envErr, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS + 10, fetchImpl: errFetch }),
+    /status=error.*error_class=d1_sql_error/,
+  )
+  const errSummary = await readPgMirrorParitySummary(kvErr as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 20) * 1000 })
+  assert.equal(errSummary.state, 'error')
+  assert.equal(errSummary.summary?.error_class, 'd1_sql_error')
+  assert.equal(errSummary.summary?.tables_checked, 144)
+  assert.equal(errSummary.summary?.acceptance, false)
 })

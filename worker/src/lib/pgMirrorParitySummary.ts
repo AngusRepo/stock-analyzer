@@ -17,7 +17,7 @@
  */
 
 export type PgMirrorParityMode = 'daily' | 'weekly'
-export type PgMirrorParitySummaryStatus = 'ok' | 'diff' | 'error' | 'stopped'
+export type PgMirrorParitySummaryStatus = 'ok' | 'diff' | 'error' | 'stopped' | 'skipped_routing_off'
 export type PgMirrorWeeklyDiffDirection = 'pg_extra' | 'pg_missing' | 'mixed' | 'checksum_only'
 
 export const PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION = 1 as const
@@ -34,8 +34,17 @@ const SAFE_TABLE_NAME_RE = /^[a-z0-9_]{1,64}$/
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const VALID_MODES = new Set<PgMirrorParityMode>(['daily', 'weekly'])
-const VALID_STATUSES = new Set<PgMirrorParitySummaryStatus>(['ok', 'diff', 'error', 'stopped'])
+const VALID_STATUSES = new Set<PgMirrorParitySummaryStatus>(['ok', 'diff', 'error', 'stopped', 'skipped_routing_off'])
 const VALID_DIRECTIONS = new Set<PgMirrorWeeklyDiffDirection>(['pg_extra', 'pg_missing', 'mixed', 'checksum_only'])
+
+export interface PgMirrorReloadPendingSummary {
+  active: true
+  marker_run_id: string | null
+  enable_at: string | null
+  needs_weekend_reload_tables: string[]
+  needs_weekend_reload_truncated: number
+  read_error: string | null
+}
 
 export interface PgMirrorParitySummaryV1 {
   schema_version: 1
@@ -55,7 +64,11 @@ export interface PgMirrorParitySummaryV1 {
   diff_tables_truncated: number
   skipped_tables: string[]
   skipped_tables_truncated: number
+  missing_tables: string[]
+  missing_tables_truncated: number
   weekly_diff_direction: PgMirrorWeeklyDiffDirection | null
+  reload_pending: PgMirrorReloadPendingSummary | null
+  acceptance: boolean
 }
 
 export interface PgMirrorParitySummaryInput {
@@ -76,7 +89,11 @@ export interface PgMirrorParitySummaryInput {
   diff_tables_truncated?: unknown
   skipped_tables?: unknown
   skipped_tables_truncated?: unknown
+  missing_tables?: unknown
+  missing_tables_truncated?: unknown
   weekly_diff_direction?: unknown
+  reload_pending?: unknown
+  acceptance?: unknown
 }
 
 export type PgMirrorParityReadResult =
@@ -169,6 +186,72 @@ export function mergeWeeklyDiffDirection(
   return p === n ? p : 'mixed'
 }
 
+export function sanitizeReloadPending(raw: unknown): PgMirrorReloadPendingSummary | null {
+  if (raw === null || raw === undefined || raw === false) return null
+  if (raw === true || typeof raw !== 'object' || Array.isArray(raw)) {
+    // Fail-closed: any non-null truthy/malformed reload_pending blocks acceptance.
+    return {
+      active: true,
+      marker_run_id: null,
+      enable_at: null,
+      needs_weekend_reload_tables: [],
+      needs_weekend_reload_truncated: 0,
+      read_error: 'reload_pending_malformed',
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const markerRunId = typeof obj.marker_run_id === 'string' && SAFE_RUN_ID_RE.test(obj.marker_run_id.trim())
+    ? obj.marker_run_id.trim()
+    : null
+  const enableRaw = typeof obj.enable_at === 'string' ? obj.enable_at.trim() : ''
+  const enableMs = enableRaw ? Date.parse(enableRaw) : Number.NaN
+  const enableAt = Number.isFinite(enableMs) ? new Date(enableMs).toISOString() : null
+  const weekendList = sanitizeTableNameList(
+    obj.needs_weekend_reload_tables,
+    obj.needs_weekend_reload_truncated,
+  )
+  const readError = sanitizeParityErrorClass(obj.read_error)
+  if (
+    obj.active === false
+    && markerRunId === null
+    && weekendList.items.length === 0
+    && weekendList.truncated === 0
+    && readError === null
+  ) {
+    return null
+  }
+  return {
+    active: true,
+    marker_run_id: markerRunId,
+    enable_at: enableAt,
+    needs_weekend_reload_tables: weekendList.items,
+    needs_weekend_reload_truncated: weekendList.truncated,
+    read_error: readError,
+  }
+}
+
+export function mergeReloadPending(
+  prev: PgMirrorReloadPendingSummary | null | undefined,
+  nextRaw: unknown,
+): PgMirrorReloadPendingSummary | null {
+  const p = prev ? sanitizeReloadPending(prev) : null
+  const n = sanitizeReloadPending(nextRaw)
+  if (!p) return n
+  if (!n) return p
+  const mergedTables = sanitizeTableNameList(
+    [...p.needs_weekend_reload_tables, ...n.needs_weekend_reload_tables],
+    p.needs_weekend_reload_truncated + n.needs_weekend_reload_truncated,
+  )
+  return {
+    active: true,
+    marker_run_id: n.marker_run_id ?? p.marker_run_id,
+    enable_at: n.enable_at ?? p.enable_at,
+    needs_weekend_reload_tables: mergedTables.items,
+    needs_weekend_reload_truncated: mergedTables.truncated,
+    read_error: p.read_error ?? n.read_error,
+  }
+}
+
 /**
  * Construct a strictly allowlisted v1 parity summary object safe for KV storage.
  */
@@ -190,12 +273,25 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
   if ((status === 'error' || status === 'stopped') && error_class === null) {
     error_class = 'unknown_error'
   }
-  if (status === 'ok') {
+  if (status === 'ok' || status === 'skipped_routing_off') {
     error_class = null
   }
 
+  const tables_checked = safeNonNegativeInt(input.tables_checked)
+  const diff_count = safeNonNegativeInt(input.diff_count)
   const diffList = sanitizeTableNameList(input.diff_tables, input.diff_tables_truncated)
   const skippedList = sanitizeTableNameList(input.skipped_tables, input.skipped_tables_truncated)
+  const missingList = sanitizeTableNameList(input.missing_tables, input.missing_tables_truncated)
+  const reload_pending = sanitizeReloadPending(input.reload_pending)
+
+  // CR r4 F3 & F4 (SPEC §14-5, §14-7): fail-closed acceptance gate.
+  const acceptance = status === 'ok'
+    && diff_count === 0
+    && tables_checked > 0
+    && missingList.items.length === 0
+    && missingList.truncated === 0
+    && reload_pending === null
+    && input.acceptance !== false
 
   return {
     schema_version: PG_MIRROR_PARITY_SUMMARY_SCHEMA_VERSION,
@@ -205,17 +301,21 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
     finished_at,
     status,
     error_class,
-    tables_checked: safeNonNegativeInt(input.tables_checked),
+    tables_checked,
     tables_skipped: safeNonNegativeInt(input.tables_skipped),
     tables_with_diff: safeNonNegativeInt(input.tables_with_diff),
-    diff_count: safeNonNegativeInt(input.diff_count),
+    diff_count,
     reconcile_enqueued: safeNonNegativeInt(input.reconcile_enqueued),
     rows_read: safeNonNegativeInt(input.rows_read),
     diff_tables: diffList.items,
     diff_tables_truncated: diffList.truncated,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
+    missing_tables: missingList.items,
+    missing_tables_truncated: missingList.truncated,
     weekly_diff_direction: mode === 'weekly' ? sanitizeWeeklyDiffDirection(input.weekly_diff_direction) : null,
+    reload_pending,
+    acceptance,
   }
 }
 
@@ -325,13 +425,24 @@ export function parsePgMirrorParitySummary(
   }
 
   const skippedList = sanitizeTableNameList(obj.skipped_tables, obj.skipped_tables_truncated)
+  const missingList = sanitizeTableNameList(obj.missing_tables, obj.missing_tables_truncated)
+  const reloadPending = 'reload_pending' in obj ? sanitizeReloadPending(obj.reload_pending) : null
+  const rawAcceptance = typeof obj.acceptance === 'boolean' ? obj.acceptance : true
+  const status = obj.status as PgMirrorParitySummaryStatus
+  const acceptance = status === 'ok'
+    && (obj.diff_count as number) === 0
+    && (obj.tables_checked as number) > 0
+    && missingList.items.length === 0
+    && missingList.truncated === 0
+    && reloadPending === null
+    && rawAcceptance
   const summary: PgMirrorParitySummaryV1 = {
     schema_version: 1,
     mode: expectedMode,
     run_id: obj.run_id,
     run_date: obj.run_date,
     finished_at: new Date(finishedMs).toISOString(),
-    status: obj.status as PgMirrorParitySummaryStatus,
+    status,
     error_class: obj.error_class as string | null,
     tables_checked: obj.tables_checked as number,
     tables_skipped: obj.tables_skipped as number,
@@ -343,7 +454,11 @@ export function parsePgMirrorParitySummary(
     diff_tables_truncated: obj.diff_tables_truncated as number,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
+    missing_tables: missingList.items,
+    missing_tables_truncated: missingList.truncated,
     weekly_diff_direction: sanitizeWeeklyDiffDirection(obj.weekly_diff_direction),
+    reload_pending: reloadPending,
+    acceptance,
   }
   return { state: summary.status, reason: null, summary }
 }

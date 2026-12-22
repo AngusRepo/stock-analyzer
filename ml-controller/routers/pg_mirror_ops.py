@@ -280,7 +280,11 @@ async def trigger_learning_parity(
             "diff_tables_truncated",
             "skipped_tables",
             "skipped_tables_truncated",
+            "missing_tables",
+            "missing_tables_truncated",
             "weekly_diff_direction",
+            "reload_pending",
+            "acceptance",
         ):
             if key in result:
                 content[key] = result[key]

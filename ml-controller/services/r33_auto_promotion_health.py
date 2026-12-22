@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from services.paired_nav_journal import digest
@@ -44,44 +45,225 @@ VALID_STATUSES = frozenset({
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ARTIFACT_CHECKSUM_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SQLITE_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
 
 _PIPELINE_SUCCESS_STATUSES = frozenset({"success", "ok", "completed", "passed"})
 _PIPELINE_WAIT_STATUSES = frozenset({"pending", "waiting", "running", "triggered", "in_progress", "not_started"})
 _PIPELINE_FAILURE_STATUSES = frozenset({"error", "failed", "failure", "blocked", "aborted"})
 
-# Error tokens / stages positively attributable to the newly promoted R33 bundle or cutover.
-# Upstream data/screener failures (e.g. r33_rank_pool_empty, r33_rank_pool_no_scored_rows,
-# r33_rank_pool_screener_run_mismatch) are deliberately excluded so they stay inconclusive.
-_ATTRIBUTABLE_ERROR_TOKENS = (
+# Transient / platform infrastructure error patterns. Checked BEFORE any attributable code
+# or stage match so timeouts, HTTP 5xx/429, and network/connection glitches always stay
+# inconclusive (Wei 12/05 #6: never rollback a healthy bundle on infra outage).
+TRANSIENT_INFRA_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:^|[^a-z0-9])"
+        r"(?:[a-z0-9_]*timeout[a-z0-9_]*|timed?\s*out|deadline[\s_]+exceeded)"
+        r"(?:$|[^a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![0-9a-f])(?:http[\s_:/-]*)?(?:500|502|503|504|429)(?![0-9a-f])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:"
+        r"service[\s_]+unavailable|bad[\s_]+gateway|gateway[\s_]+timeout|"
+        r"internal[\s_]+server[\s_]+error|too[\s_]+many[\s_]+requests|rate[\s_]+limit(?:ed)?|"
+        r"connection[\s_]*(?:error|refused|reset|aborted|closed|timed?\s*out)|"
+        r"connecterror|connectionreseterror|connectionrefusederror|connectionabortederror|"
+        r"remoteprotocolerror|brokenpipeerror|networkerror|network[\s_]+unreachable|"
+        r"temporary[\s_]+failure[\s_]+in[\s_]+name[\s_]+resolution|"
+        r"name[\s_]+or[\s_]+service[\s_]+not[\s_]+known|dns[\s_]+(?:error|failure)|"
+        r"ssl[\s_]+error|eof[\s_]+occurred|socket[\s_]+error|modal_connection_error"
+        r")\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Exact, complete error codes raised in this repository that positively attribute a serving
+# or cutover failure to the newly promoted R33 bundle (no broad prefix tokens or filenames).
+ATTRIBUTABLE_ERROR_CODES: frozenset[str] = frozenset({
+    # ml-controller/services/r33_serving_inputs.py
     "r33_model_missing_for_day",
+    # ml-controller/services/r33_rank_pool.py (upstream empty/no_scored/screener_run excluded)
     "r33_rank_pool_l3_identity_mismatch",
     "r33_rank_pool_lineage_mismatch",
     "r33_rank_pool_artifact_version_mismatch",
     "r33_rank_pool_contract_mismatch",
     "r33_rank_pool_checksum_invalid",
+    "r33_rank_pool_predictions_checksum_invalid",
     "r33_rank_pool_evidence_mismatch",
-    "r33_bundle_",
-    "r33_ensemble_",
-    "r33_serving_",
-    "r33_cutover_",
-    "active8_paper_operator_approval_",
+    # ml-controller/services/r33_ensemble.py
+    "r33_ensemble_artifact_set_checksum",
+    "r33_ensemble_contract",
+    "r33_ensemble_payload_checksum",
+    "r33_rank_evidence_calibration_mismatch",
+    # ml-controller/services/r33_crossfit_serving.py
+    "r33_serving_calibration_not_crossfit",
+    "r33_serving_calibration_source_mismatch",
+    "r33_serving_curve_invalid",
+    "r33_serving_estimator_unknown",
+    "r33_serving_score_quantiles_invalid",
+    "r33_calibration_payload_checksum_invalid",
+    "r33_calibration_payload_contract_invalid",
+    # ml-controller/services/r33_switch.py
+    "serving_curve_sanity_failed",
+    "serving_table_not_the_ensemble_table",
+    # ml-controller/services/r33_forward_projection.py
+    "l4_forward_r33_bundle_missing",
+    "l4_forward_r33_identity_mismatch",
+    "l4_forward_r33_roster_disagreement",
+    "l4_forward_r33_feature_invalid",
+    # ml-controller/services/active8_paper_admission.py
+    "active8_paper_operator_approval_missing_changed_or_revoked",
+    "active8_paper_r33_identity_mismatch",
+    "active8_paper_runtime_approval_invalid",
+    "active8_paper_runtime_execution_identity_invalid",
+    "active8_paper_runtime_source_identity_invalid",
+    "active8_paper_serving_approval_changed",
+    "active8_paper_serving_source_changed",
+    # ml-controller/services/active8_nav_adoption.py & model_serving_resolver.py & registry
     "active8_nav_serving_snapshot_mismatch",
     "active8_nav_strategy_l3_identity_mismatch",
+    "active8_nav_serving_artifact_missing",
+    "active8_nav_serving_base_identity_mismatch",
+    "active8_nav_serving_commit_unverified",
+    "active8_nav_serving_decision_invalid",
+    "active8_nav_serving_original_review_mismatch",
+    "active8_nav_serving_pointer_ambiguous",
+    "active8_nav_serving_receipt_invalid",
+    "active8_nav_serving_source_changed",
+    "active8_nav_serving_source_or_time_invalid",
+    "active8_nav_serving_structure_invalid",
+    "active8_nav_serving_bundle_missing_for_model_pointer",
+    "active8_nav_serving_bundle_missing_for_readiness",
+    "active8_nav_serving_authority_missing",
+    "active8_nav_serving_pointer_changed",
+    "active8_nav_serving_grant_not_original",
+    "active8_nav_current_configuration_changed_or_unverified",
+    "active8_nav_current_configuration_unverified",
+    "active8_bundle_atomic_readback_mismatch",
+    "active8_bundle_current_base_pointer_version_mismatch",
+    "artifact_integrity_checksum_invalid",
+    "artifact_integrity_checksum_missing",
+    "immutable_artifact_identity_conflict",
+    # ml-controller/services/strategy_ab.py
+    "strategy_ab_l3_identity_mismatch",
+    # ml-service/app/* serving artifact & score contract errors
     "missing_registry_artifact",
-    "artifact_checksum_",
-    "artifact_load_failed",
-    "model_artifact_load",
-    "serving_calibration",
-    "l3_identity_mismatch",
-    "l3_identity_changed",
-)
-_ATTRIBUTABLE_STAGES = frozenset({
-    "r33_serving",
-    "r33_rank_pool",
-    "model_serving_resolver",
-    "l3_bundle_validation",
-    "artifact_load",
+    "invalid_artifact_checksum",
+    "artifact_checksum_mismatch",
+    "artifact checksum mismatch",
+    "artifact checksum missing",
+    "artifact feature compatibility failed",
+    "timexer_artifact_checksum_mismatch",
+    "active8_base_score_non_finite",
+    "r33_feature_input_non_finite",
+    "batch_contract_failed",
+    "pit_contract_version_serving_mismatch",
+    "variant_challenger_serving_artifact_mismatch",
+    "variant_challenger_release_artifact_missing",
+    "market_conditioner_serving_artifact_arm_mismatch",
+    "market_conditioner_serving_feature_names_mismatch",
+    "market_challenger_release_artifact_missing",
+    "model_pool_resolution_failed",
+    "frozen artifact identity incomplete",
 })
+
+_ATTRIBUTABLE_CODE_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (code, re.compile(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", re.IGNORECASE))
+    for code in sorted(ATTRIBUTABLE_ERROR_CODES)
+)
+
+# Explicit upstream/platform error codes that are NEVER bundle-attributable.
+NON_ATTRIBUTABLE_UPSTREAM_CODES: frozenset[str] = frozenset({
+    "r33_rank_pool_empty",
+    "r33_rank_pool_no_scored_rows",
+    "r33_rank_pool_screener_run_mismatch",
+})
+
+# Platform / upstream reason codes that can appear in r33-serving-coverage
+# ``model_errors_by_model`` / ``row_errors_by_reason`` (produced by ``feature_gap_row`` /
+# ``row_error_code`` / ``modal_client``) and are unrelated to the promoted model bundle.
+PLATFORM_MODEL_GAP_REASON_CODES: frozenset[str] = frozenset({
+    "modal_function_timeout",
+    "modal_timeout",
+    "modal_connection_error",
+    "modal_function_call_id_invalid",
+    "functiontimeouterror",
+    "timeouterror",
+    "readtimeout",
+    "connecttimeout",
+    "pooltimeout",
+    "writetimeout",
+    "connectionerror",
+    "connecterror",
+    "connectionreseterror",
+    "connectionrefusederror",
+    "connectionabortederror",
+    "brokenpipeerror",
+    "remoteprotocolerror",
+    "networkerror",
+    "serviceunavailable",
+    "gatewaytimeout",
+    "badgateway",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "http_500",
+    "http_502",
+    "http_503",
+    "http_504",
+    "http_429",
+    "d1_timeout",
+    "gcs_timeout",
+    "upstream_timeout",
+    "feature_row_absent",
+    "feature_context_failed",
+    "predict_batch_v2 chunk error",
+    "predict_batch_v2 returned invalid payload",
+})
+
+PLATFORM_MODEL_GAP_REASON_PREFIXES: tuple[str, ...] = (
+    "feature_context_failed.",
+    "modal_function_timeout.",
+    "modal_timeout.",
+)
+
+# Explicit bundle-attributable model-gap reasons in coverage logs (always fail_attributable).
+# Any unknown reason not listed in PLATFORM_MODEL_GAP_REASON_CODES/PREFIXES also fails closed
+# as fail_attributable.
+BUNDLE_MODEL_GAP_REASON_CODES: frozenset[str] = frozenset({
+    "active8_base_score_non_finite",
+    "r33_feature_input_non_finite",
+    "artifact_checksum_mismatch",
+    "artifact checksum mismatch",
+    "artifact checksum missing",
+    "artifact_integrity_checksum_invalid",
+    "artifact_integrity_checksum_missing",
+    "invalid_artifact_checksum",
+    "missing_registry_artifact",
+    "timexer_artifact_checksum_mismatch",
+    "batch_contract_failed",
+    "pit_contract_version_serving_mismatch",
+    "artifact feature compatibility failed",
+    "variant_challenger_serving_artifact_mismatch",
+    "variant_challenger_release_artifact_missing",
+    "market_conditioner_serving_artifact_arm_mismatch",
+    "market_conditioner_serving_feature_names_mismatch",
+    "market_challenger_release_artifact_missing",
+    "r33_rank_pool_artifact_version_mismatch",
+    "r33_rank_pool_contract_mismatch",
+    "r33_rank_pool_checksum_invalid",
+    "r33_rank_pool_l3_identity_mismatch",
+    "r33_rank_pool_lineage_mismatch",
+    "not found in gcs",
+    "model_pool_resolution_failed",
+    "frozen artifact identity incomplete",
+})
+
 # Unscored reasons in r33_serving_inputs.stale_inputs that come purely from upstream market bars.
 _UPSTREAM_STALE_REASONS = frozenset({"stale", "no_bars", "bad_bar_date", "last_bar"})
 
@@ -122,6 +304,24 @@ def _safe_digest(value: Any) -> str | None:
 
 def _is_iso_date(value: Any) -> bool:
     return isinstance(value, str) and _ISO_DATE_RE.fullmatch(value) is not None
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 or SQLite ``datetime('now')`` UTC timestamp into a UTC-aware datetime."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _SQLITE_TS_RE.fullmatch(text) is None:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        # SQLite datetime('now') / CURRENT_TIMESTAMP has no tz suffix and is always UTC.
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _validate_step_states(step_states: Any, *, expected_value: str) -> tuple[bool, list[str], dict[str, Any]]:
@@ -504,15 +704,24 @@ def h1(
 def _parse_coverage_rows(
     coverage_rows: Any,
     *,
-    effective_signal_date: str | None,
+    effective_signal_date: str,
+    cutover_completed_dt: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Extract the latest valid post-cutover ``r33-serving-coverage-v1`` meta dict."""
+    """Extract the latest valid post-cutover ``r33-serving-coverage-v1`` meta dict.
+
+    When ``cutover_completed_dt`` is supplied (SPEC §14-6(b), Wei 12/22 AQ first-night
+    inclusion), any coverage row with ``created_at > cutover_completed_dt`` is accepted
+    even if its ``signal_date`` precedes ``effective_signal_date`` (e.g., cutover completed
+    at D 20:30 TW and the first evening pipeline ran at D 21:45 TW with ``signal_date == D``).
+    Rows without a parseable ``created_at`` fall back to ``signal_date >= effective_signal_date``.
+    """
     diag: dict[str, Any] = {
         "total_rows": 0,
         "ignored_other_cron_rows": 0,
         "malformed_rows": 0,
         "pre_cutover_rows": 0,
         "post_cutover_rows": 0,
+        "filter_mode": "cutover_completed_at" if cutover_completed_dt is not None else "effective_signal_date",
     }
     if coverage_rows is None:
         return None, diag
@@ -546,10 +755,12 @@ def _parse_coverage_rows(
             else:
                 diag["malformed_rows"] += 1
                 continue
-            created_at = str(row.get("created_at") or "")
+            created_at_raw = row.get("created_at")
+            created_at = str(created_at_raw or "")
         else:
             meta = row
-            created_at = ""
+            created_at_raw = row.get("created_at")
+            created_at = str(created_at_raw or "")
 
         if not isinstance(meta, dict) or meta.get("schema_version") != COVERAGE_SCHEMA:
             diag["malformed_rows"] += 1
@@ -560,12 +771,22 @@ def _parse_coverage_rows(
             diag["malformed_rows"] += 1
             continue
 
-        if effective_signal_date is not None and signal_date < effective_signal_date:
+        row_ts = _parse_utc_timestamp(created_at_raw)
+        if cutover_completed_dt is not None:
+            if row_ts is not None:
+                if row_ts <= cutover_completed_dt:
+                    diag["pre_cutover_rows"] += 1
+                    continue
+            elif signal_date < effective_signal_date:
+                diag["pre_cutover_rows"] += 1
+                continue
+        elif signal_date < effective_signal_date:
             diag["pre_cutover_rows"] += 1
             continue
 
+        sort_ts = row_ts.isoformat() if row_ts is not None else created_at
         diag["post_cutover_rows"] += 1
-        candidates.append(((signal_date, created_at, idx), meta))
+        candidates.append(((signal_date, sort_ts, idx), meta))
 
     if not candidates:
         return None, diag
@@ -581,23 +802,32 @@ def _parse_plan_head(plan_head: Any) -> tuple[dict[str, Any] | None, str | None]
     if not isinstance(plan_head, dict):
         return None, "malformed"
 
+    merged: dict[str, Any]
     if "l3_identity" in plan_head:
-        return plan_head, None
-
-    payload_json = plan_head.get("payload_json")
-    if isinstance(payload_json, dict):
-        merged = {**plan_head, **payload_json}
-        return merged, None
-    if isinstance(payload_json, str):
-        try:
-            parsed = json.loads(payload_json, parse_constant=_reject_json_constant)
-        except (ValueError, json.JSONDecodeError):
+        merged = plan_head
+    elif "payload_json" in plan_head:
+        payload_json = plan_head.get("payload_json")
+        if isinstance(payload_json, dict):
+            merged = {**plan_head, **payload_json}
+        elif isinstance(payload_json, str):
+            try:
+                parsed = json.loads(payload_json, parse_constant=_reject_json_constant)
+            except (ValueError, json.JSONDecodeError):
+                return None, "malformed_payload_json"
+            if not isinstance(parsed, dict):
+                return None, "malformed_payload_json"
+            merged = {**plan_head, **parsed}
+        else:
             return None, "malformed_payload_json"
-        if not isinstance(parsed, dict):
-            return None, "malformed_payload_json"
-        return {**plan_head, **parsed}, None
+        if merged.get("created_at") is None and plan_head.get("created_at") is not None:
+            merged["created_at"] = plan_head["created_at"]
+    else:
+        return None, "missing_l3_identity"
 
-    return plan_head, None
+    if merged.get("l3_identity") is None:
+        return merged, "missing_l3_identity"
+
+    return merged, None
 
 
 def _normalize_pipeline_status(pipeline_status: Any) -> dict[str, Any]:
@@ -608,6 +838,7 @@ def _normalize_pipeline_status(pipeline_status: Any) -> dict[str, Any]:
             "error": None,
             "stage": None,
             "run_date": None,
+            "completed_at": None,
             "attributable_to_bundle": None,
             "text_blob": "",
         }
@@ -622,6 +853,7 @@ def _normalize_pipeline_status(pipeline_status: Any) -> dict[str, Any]:
         "error": None,
         "stage": None,
         "run_date": None,
+        "completed_at": None,
         "attributable_to_bundle": None,
         "text_blob": "",
     }
@@ -656,6 +888,9 @@ def _classify_pipeline_dict(ps: dict[str, Any]) -> dict[str, Any]:
     run_date = ps.get("run_date") or ps.get("signal_date")
     run_date_norm = run_date if _is_iso_date(run_date) else None
 
+    completed_raw = ps.get("completed_at") or ps.get("finished_at") or ps.get("updated_at") or ps.get("created_at")
+    completed_at = completed_raw if _parse_utc_timestamp(completed_raw) is not None else None
+
     explicit_attr = ps.get("attributable_to_bundle")
     attr_flag = explicit_attr if isinstance(explicit_attr, bool) else None
 
@@ -665,27 +900,125 @@ def _classify_pipeline_dict(ps: dict[str, Any]) -> dict[str, Any]:
         "error": ps.get("error") or ps.get("error_code") or ps.get("reason"),
         "stage": stage_norm,
         "run_date": run_date_norm,
+        "completed_at": completed_at,
         "attributable_to_bundle": attr_flag,
         "text_blob": text_blob,
     }
 
 
+def _is_transient_infra_error(text: str) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) is not None for pattern in TRANSIENT_INFRA_ERROR_PATTERNS)
+
+
+def _match_attributable_error_code(text: str) -> str | None:
+    if not text:
+        return None
+    for code, pattern in _ATTRIBUTABLE_CODE_REGEXES:
+        if pattern.search(text) is not None:
+            return code
+    return None
+
+
+def _is_platform_model_gap_reason(reason: Any) -> bool:
+    """Return True iff a coverage model-gap reason code is purely platform/upstream."""
+    if not isinstance(reason, str):
+        return False
+    norm = reason.strip().lower()
+    if not norm:
+        return False
+    if norm in BUNDLE_MODEL_GAP_REASON_CODES:
+        return False
+    if norm in PLATFORM_MODEL_GAP_REASON_CODES:
+        return True
+    if any(norm.startswith(prefix) for prefix in PLATFORM_MODEL_GAP_REASON_PREFIXES):
+        return True
+    return False
+
+
 def _is_pipeline_failure_attributable(ps_info: dict[str, Any]) -> tuple[bool, str | None]:
-    """Determine if a pipeline failure without coverage can be positively attributed to the new bundle."""
+    """Determine if a pipeline failure without coverage can be positively attributed to the new bundle.
+
+    Precedence (Wei 12/05 #6 + CR r1 F3):
+      1. Explicit caller boolean ``attributable_to_bundle``.
+      2. Transient / infra patterns (timeout, 5xx/429, connection/network) -> NEVER attributable.
+      3. Known upstream data/screener codes -> NEVER attributable.
+      4. Exact repo-raised attributable error codes -> attributable.
+      5. Unknown / unattributed errors -> inconclusive (never rollback without proof).
+    """
     if ps_info["attributable_to_bundle"] is True:
         return True, "explicit_attributable_flag"
     if ps_info["attributable_to_bundle"] is False:
         return False, "explicit_non_attributable_flag"
 
-    lowered = ps_info["text_blob"].lower()
-    for token in _ATTRIBUTABLE_ERROR_TOKENS:
-        if token in lowered:
-            return True, f"error_token:{token}"
+    text_blob = ps_info["text_blob"]
+    if _is_transient_infra_error(text_blob):
+        return False, "transient_infra_error"
 
-    if ps_info["stage"] in _ATTRIBUTABLE_STAGES:
-        return True, f"stage:{ps_info['stage']}"
+    lowered = text_blob.lower()
+    for code in NON_ATTRIBUTABLE_UPSTREAM_CODES:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", lowered):
+            return False, f"upstream_code:{code}"
+
+    matched_code = _match_attributable_error_code(text_blob)
+    if matched_code is not None:
+        return True, f"error_code:{matched_code}"
 
     return False, None
+
+
+def _stale_unscored_count(meta: dict[str, Any]) -> int:
+    unscored_by_reason = meta.get("unscored_by_reason")
+    if not isinstance(unscored_by_reason, dict):
+        return 0
+    total = 0
+    for key, count in unscored_by_reason.items():
+        if (
+            isinstance(key, str)
+            and (key in _UPSTREAM_STALE_REASONS or key.startswith("last_bar"))
+            and type(count) is int
+            and count > 0
+        ):
+            total += count
+    return total
+
+
+def _sample_texts_contain_bundle_defect(meta: dict[str, Any]) -> list[str]:
+    """Scan ``row_errors`` / ``model_errors_sample`` for wrapped bundle-attributable codes."""
+    found: set[str] = set()
+    for field in ("row_errors", "model_errors_sample"):
+        sample = meta.get(field)
+        if not isinstance(sample, dict):
+            continue
+        for raw_text in sample.values():
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                continue
+            segments = raw_text.split("; ") if field == "model_errors_sample" else [raw_text]
+            for segment in segments:
+                if not segment.strip() or _is_transient_infra_error(segment):
+                    continue
+                matched = _match_attributable_error_code(segment)
+                if matched is not None and matched != "r33_model_missing_for_day":
+                    found.add(matched)
+    return sorted(found)
+
+
+def _all_model_errors_are_platform(model_errors_by_model: Any, meta: dict[str, Any]) -> bool:
+    """Return True if ``model_errors_by_model`` is empty OR contains exclusively platform reasons."""
+    if not isinstance(model_errors_by_model, dict) or not any(model_errors_by_model.values()):
+        return True
+    if _sample_texts_contain_bundle_defect(meta):
+        return False
+    for per_model in model_errors_by_model.values():
+        if not isinstance(per_model, dict):
+            return False
+        for reason, count in per_model.items():
+            if type(count) is not int or count <= 0:
+                continue
+            if not _is_platform_model_gap_reason(reason):
+                return False
+    return True
 
 
 def _is_pure_upstream_data_outage(meta: dict[str, Any]) -> tuple[bool, str | None]:
@@ -693,9 +1026,10 @@ def _is_pure_upstream_data_outage(meta: dict[str, Any]) -> tuple[bool, str | Non
 
     Cases:
       1. ``pool_rows == 0`` (screener / upstream pool completely empty).
-      2. ``pool_rows > 0`` and ``pool_scored_rows == 0``, with NO ``model_errors_by_model``
-         and EVERY unscored row attributed exclusively to upstream bar staleness
-         (``stale`` / ``no_bars`` / ``bad_bar_date`` / ``last_bar``).
+      2. ``pool_rows > 0`` and ``pool_scored_rows == 0``, EVERY unscored row is attributed
+         exclusively to upstream bar staleness (``stale`` / ``no_bars`` / ``bad_bar_date`` /
+         ``last_bar``), and ``model_errors_by_model`` contains NO bundle-attributable or
+         unknown errors (pure platform errors do NOT disqualify an upstream outage).
     """
     pool_rows = meta.get("pool_rows")
     if type(pool_rows) is int and pool_rows == 0:
@@ -715,11 +1049,120 @@ def _is_pure_upstream_data_outage(meta: dict[str, Any]) -> tuple[bool, str | Non
             isinstance(k, str) and (k in _UPSTREAM_STALE_REASONS or k.startswith("last_bar"))
             for k in unscored_by_reason
         )
-        and (not isinstance(model_errors_by_model, dict) or not any(model_errors_by_model.values()))
+        and _all_model_errors_are_platform(model_errors_by_model, meta)
     ):
         return True, "all_pool_rows_stale_upstream_bars"
 
     return False, None
+
+
+def _classify_missing_models_outage(
+    meta: dict[str, Any],
+    models_fully_missing: list[str],
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Classify whether ``models_fully_missing`` is 100% caused by platform/upstream errors.
+
+    Returns ``(is_pure_platform_outage, platform_reason_codes, diagnostic_dict)``.
+    Any bundle-attributable reason (checksum, schema, artifact version, non-finite score),
+    any unknown reason, or any unexplained missing model keeps ``is_pure_platform_outage=False``
+    so H2 fails closed as ``fail_attributable``.
+    """
+    model_errors_by_model = meta.get("model_errors_by_model")
+    row_errors_by_reason = meta.get("row_errors_by_reason")
+    by_model = meta.get("by_model")
+    pool_rows = meta.get("pool_rows")
+    stale_count = _stale_unscored_count(meta)
+
+    bundle_sample_hits = _sample_texts_contain_bundle_defect(meta)
+    row_bundle_reasons: list[str] = []
+    if isinstance(row_errors_by_reason, dict):
+        for reason, count in row_errors_by_reason.items():
+            if type(count) is int and count > 0 and isinstance(reason, str):
+                if reason.strip().lower() in BUNDLE_MODEL_GAP_REASON_CODES:
+                    row_bundle_reasons.append(reason)
+
+    has_any_model_errors = (
+        isinstance(model_errors_by_model, dict)
+        and any(isinstance(v, dict) and any(type(c) is int and c > 0 for c in v.values()) for v in model_errors_by_model.values())
+    )
+
+    # Check if row_errors_by_reason alone is a clean, complete platform outage fallback
+    # (only used when model_errors_by_model is completely empty).
+    row_fallback_reasons: list[str] = []
+    row_fallback_total = 0
+    row_fallback_valid = False
+    if not has_any_model_errors and isinstance(row_errors_by_reason, dict) and row_errors_by_reason:
+        all_row_platform = True
+        for reason, count in row_errors_by_reason.items():
+            if type(count) is not int or count <= 0:
+                continue
+            if _is_platform_model_gap_reason(reason):
+                row_fallback_reasons.append(reason.strip().lower())
+                row_fallback_total += count
+            else:
+                all_row_platform = False
+                break
+        if all_row_platform and row_fallback_reasons and not bundle_sample_hits:
+            row_fallback_valid = True
+
+    platform_reasons_seen: set[str] = set()
+    non_platform_by_model: dict[str, list[str]] = {}
+    unexplained_models: list[str] = []
+    underexplained_models: dict[str, dict[str, int]] = {}
+
+    for model_name in models_fully_missing:
+        expected_missing = 0
+        if isinstance(by_model, dict) and isinstance(by_model.get(model_name), dict):
+            m_missing = by_model[model_name].get("missing")
+            if type(m_missing) is int and m_missing > 0:
+                expected_missing = m_missing
+        if expected_missing == 0 and type(pool_rows) is int and pool_rows > 0:
+            expected_missing = pool_rows
+
+        per_model = model_errors_by_model.get(model_name) if isinstance(model_errors_by_model, dict) else None
+        if isinstance(per_model, dict) and any(type(c) is int and c > 0 for c in per_model.values()):
+            model_non_platform: list[str] = []
+            model_platform_count = 0
+            for reason, count in per_model.items():
+                if type(count) is not int or count <= 0:
+                    continue
+                if _is_platform_model_gap_reason(reason):
+                    platform_reasons_seen.add(reason.strip().lower())
+                    model_platform_count += count
+                else:
+                    model_non_platform.append(str(reason))
+            if model_non_platform:
+                non_platform_by_model[model_name] = sorted(model_non_platform)
+            elif expected_missing > 0 and (model_platform_count + stale_count) < expected_missing:
+                underexplained_models[model_name] = {
+                    "expected_missing": expected_missing,
+                    "platform_error_count": model_platform_count,
+                    "stale_unscored_count": stale_count,
+                }
+        elif row_fallback_valid and expected_missing > 0 and (row_fallback_total + stale_count) >= expected_missing:
+            platform_reasons_seen.update(row_fallback_reasons)
+        else:
+            unexplained_models.append(model_name)
+
+    is_pure_platform = (
+        bool(models_fully_missing)
+        and bool(platform_reasons_seen)
+        and not non_platform_by_model
+        and not unexplained_models
+        and not underexplained_models
+        and not bundle_sample_hits
+        and not row_bundle_reasons
+    )
+    diag = {
+        "is_platform_outage": is_pure_platform,
+        "platform_reasons": sorted(platform_reasons_seen),
+        "non_platform_by_model": non_platform_by_model,
+        "unexplained_models": unexplained_models,
+        "underexplained_models": underexplained_models,
+        "bundle_sample_hits": bundle_sample_hits,
+        "row_bundle_reasons": sorted(row_bundle_reasons),
+    }
+    return is_pure_platform, sorted(platform_reasons_seen), diag
 
 
 def _validate_wait_budget(
@@ -782,25 +1225,37 @@ def h2(
     pipeline_status: dict[str, Any] | str | None,
     max_wait_trading_days: int | None = None,
     waited_trading_days: int | None = None,
+    cutover_completed_at: str | None = None,
 ) -> dict[str, Any]:
-    """H2 (post-pipeline health check, SPEC §5 P2-H / TP §D / Wei 12/05 #6).
+    """H2 (post-pipeline health check, SPEC §5 P2-H / §14-6(b) / TP §D / Wei 12/05 #6).
 
     Five structural conditions on post-cutover ``r33-serving-coverage`` + L4 ``plan_head``:
-      1. ``models_fully_missing`` is empty.
-      2. ``day_aborted`` is ``False``.
+      1. ``models_fully_missing`` is empty (unless 100% explained by upstream/platform outage).
+      2. ``day_aborted`` is ``False`` (unless triggered solely by upstream/platform outage).
       3. ``set(by_model.keys()) == set(model_order)`` (keys match; ``write_coverage_log``
          serializes JSON with ``sort_keys=True``).
       4. ``set(uninformative_models) & set(model_order) == set()``.
-      5. L4 ``plan_head``'s ``l3_identity`` equals the new pointer ``l3_identity``.
+      5. L4 ``plan_head``'s ``l3_identity`` equals the new pointer ``l3_identity``
+         (missing/stale/malformed plan_head -> ``inconclusive``; post-cutover identity
+         mismatch -> ``fail_attributable``).
 
     ``max_wait_trading_days`` (policy-owned, Q3) and ``waited_trading_days`` are optional
     keyword parameters with no hardcoded numeric default in code.
+
+    ``cutover_completed_at`` (optional ISO-8601 / SQLite UTC timestamp, SPEC §14-6(b) Wei
+    12/22 AQ first-night inclusion) enables evaluating the first evening pipeline run after
+    cutover completes even when its ``signal_date`` precedes ``effective_signal_date``.
     """
     budget = _validate_wait_budget(
         max_wait_trading_days=max_wait_trading_days,
         waited_trading_days=waited_trading_days,
     )
-    evidence: dict[str, Any] = {"check": "h2", "is_trading_day": is_trading_day, "wait_budget": budget}
+    evidence: dict[str, Any] = {
+        "check": "h2",
+        "is_trading_day": is_trading_day,
+        "wait_budget": budget,
+        "cutover_completed_at": cutover_completed_at,
+    }
 
     # Non-trading day -> wait immediately (market closed / holiday).
     if type(is_trading_day) is not bool:
@@ -808,7 +1263,14 @@ def h2(
     if is_trading_day is False:
         return _result(STATUS_WAIT, ["non_trading_day"], evidence)
 
-    # Validate packet inputs.
+    # Validate optional cutover_completed_at timestamp (fail closed as inconclusive if malformed).
+    cutover_completed_dt: datetime | None = None
+    if cutover_completed_at is not None:
+        cutover_completed_dt = _parse_utc_timestamp(cutover_completed_at)
+        if cutover_completed_dt is None:
+            return _result(STATUS_INCONCLUSIVE, ["invalid_cutover_completed_at"], evidence)
+
+    # Validate packet inputs (S2: effective_signal_date must be present and valid).
     if not isinstance(packet, dict):
         evidence["packet_valid"] = False
         return _result(STATUS_INCONCLUSIVE, ["invalid_packet"], evidence)
@@ -818,9 +1280,12 @@ def h2(
     effective_signal_date = _extract_effective_signal_date(packet)
     evidence["effective_signal_date"] = effective_signal_date
 
-    if order_err is not None or id_err is not None or expected_model_order is None or expected_l3_identity is None:
+    packet_errors = [e for e in (order_err, id_err) if e is not None]
+    if effective_signal_date is None:
+        packet_errors.append("packet_effective_signal_date_invalid")
+    if packet_errors or expected_model_order is None or expected_l3_identity is None or effective_signal_date is None:
         evidence["packet_valid"] = False
-        evidence["packet_errors"] = [e for e in (order_err, id_err) if e is not None]
+        evidence["packet_errors"] = packet_errors
         return _result(STATUS_INCONCLUSIVE, ["invalid_packet"], evidence)
 
     evidence["packet_valid"] = True
@@ -829,11 +1294,27 @@ def h2(
 
     # Parse inputs.
     ps_info = _normalize_pipeline_status(pipeline_status)
+    ps_completed_dt = _parse_utc_timestamp(ps_info["completed_at"])
+    if cutover_completed_dt is not None:
+        if ps_completed_dt is not None:
+            pipeline_is_pre_cutover = ps_completed_dt <= cutover_completed_dt
+        elif ps_info["run_date"] is not None:
+            pipeline_is_pre_cutover = ps_info["run_date"] < cutover_completed_dt.date().isoformat()
+        else:
+            pipeline_is_pre_cutover = False
+    else:
+        pipeline_is_pre_cutover = (
+            ps_info["run_date"] is not None
+            and ps_info["run_date"] < effective_signal_date
+        )
+
     evidence["pipeline_status"] = {
         "raw_status": ps_info["raw_status"],
         "category": ps_info["category"],
         "stage": ps_info["stage"],
         "run_date": ps_info["run_date"],
+        "completed_at": ps_info["completed_at"],
+        "pre_cutover": pipeline_is_pre_cutover,
         "error": ps_info["error"],
         "attributable_to_bundle": ps_info["attributable_to_bundle"],
     }
@@ -841,25 +1322,42 @@ def h2(
     coverage_meta, cov_diag = _parse_coverage_rows(
         coverage_rows,
         effective_signal_date=effective_signal_date,
+        cutover_completed_dt=cutover_completed_dt,
     )
     evidence["coverage_scan"] = cov_diag
 
     parsed_plan, plan_parse_err = _parse_plan_head(plan_head)
     plan_signal_date = parsed_plan.get("signal_date") if isinstance(parsed_plan, dict) else None
     plan_l3_identity = parsed_plan.get("l3_identity") if isinstance(parsed_plan, dict) else None
-    plan_is_pre_cutover = (
-        effective_signal_date is not None
-        and _is_iso_date(plan_signal_date)
-        and plan_signal_date < effective_signal_date
+    plan_ts = (
+        _parse_utc_timestamp(
+            parsed_plan.get("created_at")
+            or parsed_plan.get("updated_at")
+            or parsed_plan.get("generated_at")
+        )
+        if isinstance(parsed_plan, dict)
+        else None
     )
+    if cutover_completed_dt is not None:
+        if plan_ts is not None:
+            plan_is_pre_cutover = plan_ts <= cutover_completed_dt
+        elif coverage_meta is not None and _is_iso_date(plan_signal_date) and plan_signal_date >= coverage_meta["signal_date"]:
+            plan_is_pre_cutover = False
+        else:
+            plan_is_pre_cutover = _is_iso_date(plan_signal_date) and plan_signal_date < effective_signal_date
+    else:
+        plan_is_pre_cutover = _is_iso_date(plan_signal_date) and plan_signal_date < effective_signal_date
+
     evidence["plan_head"] = {
         "present": parsed_plan is not None,
         "parse_error": plan_parse_err,
         "signal_date": plan_signal_date,
+        "created_at": parsed_plan.get("created_at") if isinstance(parsed_plan, dict) else None,
         "pre_cutover": plan_is_pre_cutover,
         "l3_identity": plan_l3_identity,
         "l3_identity_match": (
-            isinstance(plan_l3_identity, dict)
+            plan_parse_err is None
+            and isinstance(plan_l3_identity, dict)
             and plan_l3_identity == expected_l3_identity
             and not plan_is_pre_cutover
         ),
@@ -871,6 +1369,7 @@ def h2(
         # that is directly attributable to the cutover / serving resolution.
         if (
             parsed_plan is not None
+            and plan_parse_err is None
             and not plan_is_pre_cutover
             and plan_l3_identity is not None
             and plan_l3_identity != expected_l3_identity
@@ -881,6 +1380,9 @@ def h2(
                 evidence,
             )
 
+        if pipeline_is_pre_cutover:
+            return _apply_wait_budget(STATUS_WAIT, ["pipeline_not_completed"], evidence, budget)
+
         if ps_info["category"] == "failed":
             is_attr, attr_basis = _is_pipeline_failure_attributable(ps_info)
             evidence["attribution"] = {"attributable": is_attr, "basis": attr_basis}
@@ -888,11 +1390,7 @@ def h2(
                 return _result(STATUS_FAIL_ATTRIBUTABLE, ["pipeline_failed_attributable"], evidence)
             return _apply_wait_budget(STATUS_INCONCLUSIVE, ["pipeline_failed_unrelated"], evidence, budget)
 
-        if ps_info["category"] == "wait" or (
-            effective_signal_date is not None
-            and ps_info["run_date"] is not None
-            and ps_info["run_date"] < effective_signal_date
-        ):
+        if ps_info["category"] == "wait":
             return _apply_wait_budget(STATUS_WAIT, ["pipeline_not_completed"], evidence, budget)
 
         if cov_diag["malformed_rows"] > 0:
@@ -914,6 +1412,22 @@ def h2(
     uninformative_models = coverage_meta.get("uninformative_models")
 
     pure_upstream_outage, upstream_basis = _is_pure_upstream_data_outage(coverage_meta)
+    platform_outage_ok = False
+    platform_outage_reasons: list[str] = []
+    platform_outage_diag: dict[str, Any] = {
+        "is_platform_outage": False,
+        "platform_reasons": [],
+        "non_platform_by_model": {},
+        "unexplained_models": [],
+        "underexplained_models": {},
+        "bundle_sample_hits": [],
+        "row_bundle_reasons": [],
+    }
+    if isinstance(models_fully_missing, list) and models_fully_missing and not pure_upstream_outage:
+        platform_outage_ok, platform_outage_reasons, platform_outage_diag = _classify_missing_models_outage(
+            coverage_meta,
+            models_fully_missing,
+        )
 
     attributable_reasons: list[str] = []
     inconclusive_reasons: list[str] = []
@@ -924,6 +1438,10 @@ def h2(
     elif models_fully_missing:
         if pure_upstream_outage:
             inconclusive_reasons.append(f"upstream_data_outage:{upstream_basis}")
+        elif platform_outage_ok:
+            inconclusive_reasons.append(
+                "platform_model_outage:" + ",".join(platform_outage_reasons)
+            )
         else:
             attributable_reasons.append("models_fully_missing")
 
@@ -934,6 +1452,11 @@ def h2(
         if pure_upstream_outage:
             if not any(r.startswith("upstream_data_outage:") for r in inconclusive_reasons):
                 inconclusive_reasons.append(f"upstream_data_outage:{upstream_basis}")
+        elif platform_outage_ok:
+            if not any(r.startswith("platform_model_outage:") for r in inconclusive_reasons):
+                inconclusive_reasons.append(
+                    "platform_model_outage:" + ",".join(platform_outage_reasons)
+                )
         else:
             attributable_reasons.append("day_aborted")
 
@@ -971,8 +1494,11 @@ def h2(
         "uninformative_in_roster": uninformative_in_roster,
         "pool_rows": coverage_meta.get("pool_rows"),
         "pool_scored_rows": coverage_meta.get("pool_scored_rows"),
+        "row_errors_by_reason": coverage_meta.get("row_errors_by_reason"),
+        "model_errors_by_model": coverage_meta.get("model_errors_by_model"),
         "pure_upstream_outage": pure_upstream_outage,
         "upstream_outage_basis": upstream_basis,
+        "platform_outage": platform_outage_diag,
     }
 
     # Condition 5: L4 plan head l3_identity == new pointer
@@ -992,19 +1518,19 @@ def h2(
     if attributable_reasons:
         return _result(STATUS_FAIL_ATTRIBUTABLE, attributable_reasons, evidence)
 
-    # Pure upstream outage or malformed coverage fields -> inconclusive (Wei #6: no rollback).
+    # Pure upstream/platform outage or malformed coverage fields -> inconclusive (Wei #6: no rollback).
     if inconclusive_reasons:
         return _apply_wait_budget(STATUS_INCONCLUSIVE, inconclusive_reasons, evidence, budget)
 
-    # Check pipeline completion and Condition 5 when plan_head is missing/stale.
-    if ps_info["category"] == "failed":
+    # Check pipeline completion and Condition 5 when plan_head is missing/stale/malformed.
+    if ps_info["category"] == "failed" and not pipeline_is_pre_cutover:
         is_attr, attr_basis = _is_pipeline_failure_attributable(ps_info)
         evidence["attribution"] = {"attributable": is_attr, "basis": attr_basis}
         if is_attr:
             return _result(STATUS_FAIL_ATTRIBUTABLE, ["pipeline_failed_attributable"], evidence)
         return _apply_wait_budget(STATUS_INCONCLUSIVE, ["pipeline_failed_unrelated"], evidence, budget)
 
-    if ps_info["category"] == "wait":
+    if ps_info["category"] == "wait" or pipeline_is_pre_cutover:
         return _apply_wait_budget(STATUS_WAIT, ["pipeline_not_completed"], evidence, budget)
 
     if ps_info["category"] != "success":
@@ -1020,6 +1546,7 @@ def h2(
             if plan_stale
             else "plan_head_missing"
         )
-        return _result(STATUS_FAIL_ATTRIBUTABLE, [reason], evidence)
+        # F2 (Wei #6): absent/stale/malformed L4 plan is not proof of a bundle defect -> inconclusive.
+        return _apply_wait_budget(STATUS_INCONCLUSIVE, [reason], evidence, budget)
 
     return _result(STATUS_PASS, [], evidence)

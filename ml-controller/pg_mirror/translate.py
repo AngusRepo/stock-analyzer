@@ -36,6 +36,7 @@ Security & correctness guarantees (fail-closed):
 from __future__ import annotations
 
 import base64
+import datetime as _dt
 import functools
 import json
 import math
@@ -105,7 +106,6 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "json_valid",
         "json_type",
         "json_array_length",
-        "json_object",
         "json_each",
     }
 )
@@ -146,6 +146,122 @@ _INTERVAL_MODIFIER_RE = re.compile(
 _SAFE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+# F13: Strict ISO-8601 validator matching sv_compat.julianday (rejects 2026-02-30, julian numbers, 24:00:00, 10:00)
+_ISO_DATETIME_RE = re.compile(
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2}(?:\.[0-9]+)?))?(Z|[+-][0-9]{2}:[0-9]{2})?)?$"
+)
+_JSON_PATH_ARRAY_RE = re.compile(r"^\$\[([0-9]+)\]$")
+
+
+def _validate_iso_datetime_str(raw: str) -> bool:
+    """Return True iff `raw` is a valid ISO-8601 date/datetime where SQLite and PG sv_compat agree."""
+    cleaned = raw.strip()
+    m = _ISO_DATETIME_RE.match(cleaned)
+    if not m:
+        return False
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        _dt.date(y, mo, d)
+    except ValueError:
+        return False
+    if m.group(4) is not None:
+        h = int(m.group(4))
+        mi = int(m.group(5))
+        s = float(m.group(6)) if m.group(6) is not None else 0.0
+        if h > 23 or mi > 59 or s >= 60.0:
+            return False
+    tz = m.group(7)
+    if tz is not None and tz.upper() != "Z":
+        tz_h = int(tz[1:3])
+        tz_m = int(tz[4:6])
+        if tz_h > 23 or tz_m > 59:
+            return False
+    return True
+
+
+def _eval_simple_json_path(doc: Any, jpath: str) -> tuple[bool, Any]:
+    """Evaluate sv_compat.json_extract path (`$`, `$[N]`, `$.a.b`). Returns `(supported, value)`."""
+    if jpath == "$":
+        return True, doc
+    m_arr = _JSON_PATH_ARRAY_RE.match(jpath)
+    if m_arr:
+        idx = int(m_arr.group(1))
+        if not isinstance(doc, list) or idx >= len(doc):
+            return True, None
+        return True, doc[idx]
+    if not jpath.startswith("$."):
+        return False, None
+    parts = jpath[2:].split(".")
+    if any(not p or "[" in p or "]" in p for p in parts):
+        return False, None
+    cur = doc
+    for part in parts:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return True, None
+    return True, cur
+
+
+def _validate_json_extracted_value(val: Any, target_pg_type: str | None, *, explicit_cast: bool) -> None:
+    """Enforce F13/F12 soundness on values extracted by json_extract()."""
+    if val is None:
+        return
+    if isinstance(val, bool):
+        raise _UnsupportedSQL("json_extract_bool_or_composite_unsupported")
+    if isinstance(val, (list, dict)):
+        raise _UnsupportedSQL("json_extract_bool_or_composite_unsupported")
+    if target_pg_type == "BIGINT":
+        if isinstance(val, int):
+            return
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise _UnsupportedSQL("non_integral_for_bigint")
+            if not explicit_cast and not val.is_integer():
+                raise _UnsupportedSQL("non_integral_for_bigint")
+            if abs(val) > 9007199254740991:
+                raise _UnsupportedSQL("non_integral_for_bigint")
+            return
+        # String values like '0x10', 'inf', '1_0', 'abc' diverge when cast to BIGINT
+        raise _UnsupportedSQL("text_to_numeric_cast_unsupported")
+    if target_pg_type == "DOUBLE PRECISION":
+        if isinstance(val, (int, float)):
+            if isinstance(val, float) and not math.isfinite(val):
+                raise _UnsupportedSQL("invalid_float_param")
+            return
+        raise _UnsupportedSQL("text_to_numeric_cast_unsupported")
+
+
+def _validate_json_each_doc(parsed_doc: Any, target_pg_type: str | None) -> None:
+    """Enforce F13 soundness on json_each() container elements."""
+    if parsed_doc is None:
+        return
+    if isinstance(parsed_doc, list):
+        items = parsed_doc
+    elif isinstance(parsed_doc, dict):
+        items = list(parsed_doc.values())
+    else:
+        raise _UnsupportedSQL("json_each_non_container_unsupported")
+    for item in items:
+        if isinstance(item, bool):
+            raise _UnsupportedSQL("json_each_boolean_unsupported")
+        if target_pg_type == "BIGINT":
+            if item is None:
+                continue
+            if isinstance(item, int):
+                continue
+            if isinstance(item, float) and math.isfinite(item) and item.is_integer():
+                continue
+            raise _UnsupportedSQL("non_integral_for_bigint")
+        elif target_pg_type == "DOUBLE PRECISION":
+            if item is None:
+                continue
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise _UnsupportedSQL("invalid_float_param")
+                continue
+            raise _UnsupportedSQL("invalid_float_param")
 
 _MAX_GLOB_PATTERN_LEN = 4096
 _MAX_SQL_LEN = 2 * 1024 * 1024  # 2 MiB hard guard
@@ -560,42 +676,30 @@ def normalize_param(value: Any, pg_type: str | None = None) -> Any:
             s = value.strip()
             if _INT_STR_RE.match(s):
                 return int(s)
-            if _FLOAT_STR_RE.match(s):
-                raise _UnsupportedSQL("non_integral_for_bigint")
-            return value
-        return value
+            # F8 / F13: Reject non-integral floats AND hex/underscore/inf/junk strings ('0x10', '1_0', 'inf')
+            raise _UnsupportedSQL("non_integral_for_bigint")
+        raise _UnsupportedSQL("invalid_bigint_param")
 
     if pg_type == "DOUBLE PRECISION":
         if isinstance(value, (int, float)):
             return float(value)
         if isinstance(value, str):
             s = value.strip()
-            if s in ("Infinity", "+Infinity"):
-                return float("inf")
-            if s == "-Infinity":
-                return float("-inf")
+            # F13: Only allow plain decimal/scientific numeric strings; reject 'inf'/'Infinity'/'0x10'/'1_0'
+            # (tagged {"__pg_mirror_type__": "infinity"} is already decoded to float('inf') above).
             if _FLOAT_STR_RE.match(s):
-                return float(s)
-            return value
-        return value
+                fval = float(s)
+                if math.isfinite(fval):
+                    return fval
+            raise _UnsupportedSQL("invalid_float_param")
+        raise _UnsupportedSQL("invalid_float_param")
 
     if pg_type == "TEXT":
+        # F11: D1 binds JS numbers as REAL (`5` -> `'5.0'`), whereas PG renders `'5'` and matches
+        # `text_col = ?` / `IN (?)` differently. TEXT targets accept ONLY str (and None above).
         if isinstance(value, str):
             return value
-        if isinstance(value, int):
-            return str(value)
-        if isinstance(value, float):
-            if math.isinf(value):
-                return "Infinity" if value > 0 else "-Infinity"
-            rendered = str(value)
-            # F9: SQLite formats large/tiny floats differently from Python/PG scientific notation
-            # (e.g. 1e16 -> SQLite '10000000000000000.0' vs PG '1e+16'). Fail closed.
-            if "e" in rendered or "E" in rendered:
-                raise _UnsupportedSQL("scientific_float_for_text")
-            return rendered
-        if isinstance(value, bytes):
-            return value.decode("utf-8", errors="strict")
-        return str(value)
+        raise _UnsupportedSQL("non_string_param_for_text")
 
     if pg_type == "BYTEA":
         if isinstance(value, bytes):
@@ -809,6 +913,18 @@ class _Expr:
     raw_number: str | None = None  # non-None if numeric literal
     is_null_literal: bool = False
     is_json_extract: bool = False
+    # F10 / F11 / F12 / F13 provenance & semantic-parity guards:
+    contains_sum: bool = False
+    is_float_literal: bool = False
+    has_untyped_param: bool = False
+    is_additive: bool = False
+    is_bitwise: bool = False
+    is_json_each_value: bool = False
+    json_each_alias: str | None = None
+    json_each_scope: Any = None  # _Scope | None
+    json_extract_source_alias: str | None = None
+    json_extract_path: str | None = None
+    json_extract_static_values: tuple[Any, ...] | None = None
 
 
 class _ParamCollector:
@@ -896,6 +1012,10 @@ class _Scope:
         # alias -> canonical rendered qualifier (e.g. 'learning.predictions' or 'p' or '_je')
         self.qualifiers: dict[str, str] = {}
         self.has_json_each: bool = False
+        self.json_each_aliases: set[str] = set()
+        self.json_each_docs: dict[str, Any] = {}
+        self.pending_json_extract_checks: list[tuple[str, str, str | None, bool]] = []
+        self.pending_json_each_value_casts: list[tuple[str, str]] = []
         self.excluded_table: TableSchema | None = None
         self.qualify_unqualified_target: str | None = None
 
@@ -916,6 +1036,81 @@ class _Scope:
         self.sources[key] = {"key": "TEXT", "value": "TEXT"}
         self.qualifiers[key] = key
         self.has_json_each = True
+        self.json_each_aliases.add(key)
+
+    def _run_json_extract_check(
+        self,
+        alias: str,
+        jpath: str,
+        target_pg_type: str | None,
+        *,
+        explicit_cast: bool,
+    ) -> None:
+        parsed_doc = self.json_each_docs.get(alias)
+        if parsed_doc is None:
+            return
+        items = parsed_doc if isinstance(parsed_doc, list) else list(parsed_doc.values())
+        for item in items:
+            supported, val = _eval_simple_json_path(item, jpath)
+            if not supported:
+                raise _UnsupportedSQL("unsupported_json_path")
+            _validate_json_extracted_value(val, target_pg_type, explicit_cast=explicit_cast)
+
+    def register_json_extract_check(
+        self,
+        alias: str,
+        jpath: str,
+        target_pg_type: str | None,
+        *,
+        explicit_cast: bool,
+    ) -> None:
+        if alias in self.json_each_docs:
+            self._run_json_extract_check(alias, jpath, target_pg_type, explicit_cast=explicit_cast)
+        else:
+            self.pending_json_extract_checks.append((alias, jpath, target_pg_type, explicit_cast))
+
+    def register_json_each_value_cast(self, alias: str, target_pg_type: str) -> None:
+        if alias in self.json_each_docs:
+            _validate_json_each_doc(self.json_each_docs[alias], target_pg_type)
+        else:
+            self.pending_json_each_value_casts.append((alias, target_pg_type))
+
+    def bind_json_each_doc(self, alias: str, parsed_doc: Any) -> None:
+        key = alias.lower()
+        _validate_json_each_doc(parsed_doc, None)
+        self.json_each_docs[key] = parsed_doc
+        for a, jpath, tgt, exp_cast in self.pending_json_extract_checks:
+            if a == key:
+                self._run_json_extract_check(a, jpath, tgt, explicit_cast=exp_cast)
+        for a, tgt in self.pending_json_each_value_casts:
+            if a == key:
+                _validate_json_each_doc(parsed_doc, tgt)
+
+    def resolve_qualified_with_meta(self, qualifier: str, col: str) -> tuple[str, str, str | None, _Scope | None]:
+        q = qualifier.lower()
+        c = col.lower()
+        rendered, pg_t = self.resolve_qualified(qualifier, col)
+        cur: _Scope | None = self
+        while cur is not None:
+            if q in cur.sources:
+                if q in cur.json_each_aliases and c == "value":
+                    return rendered, pg_t, q, cur
+                return rendered, pg_t, None, None
+            cur = cur.parent
+        return rendered, pg_t, None, None
+
+    def resolve_unqualified_with_meta(self, col: str) -> tuple[str, str, str | None, _Scope | None]:
+        c = col.lower()
+        rendered, pg_t = self.resolve_unqualified(col)
+        cur: _Scope | None = self
+        while cur is not None:
+            matches = [src_key for src_key, cols in cur.sources.items() if c in cols]
+            if matches:
+                if len(matches) == 1 and matches[0] in cur.json_each_aliases and c == "value":
+                    return rendered, pg_t, matches[0], cur
+                return rendered, pg_t, None, None
+            cur = cur.parent
+        return rendered, pg_t, None, None
 
     def resolve_qualified(self, qualifier: str, col: str) -> tuple[str, str]:
         q = qualifier.lower()
@@ -994,6 +1189,12 @@ def _format_interval_modifier(mod: str) -> str:
 
 
 def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) -> str:
+    """Coerce an expression to `target_pg_type` using a strict equivalence allowlist (CR F12).
+
+    Every non-whitelisted `(expr.pg_type, target_pg_type)` pair (e.g. DOUBLE PRECISION -> BIGINT,
+    DOUBLE PRECISION -> TEXT, TEXT -> BIGINT/DOUBLE PRECISION, BIGINT -> TEXT, untyped -> any)
+    fails closed as `unsupported` instead of falling through to PG implicit coercion.
+    """
     if expr.is_null_literal:
         return "NULL"
     if expr.is_param and expr.param_slot is not None:
@@ -1001,14 +1202,35 @@ def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) ->
         return f"${expr.param_slot}::{target_pg_type.lower()}"
     if expr.pg_type == target_pg_type:
         return expr.sql
-    if expr.is_json_extract and target_pg_type == "BIGINT":
-        return f"trunc(({expr.sql})::numeric)::bigint"
-    if expr.is_json_extract and target_pg_type == "DOUBLE PRECISION":
+    # Exact IEEE-754 int64 -> float64 promotion (e.g. integer literal 0 or BIGINT column -> REAL column)
+    if expr.pg_type == "BIGINT" and target_pg_type == "DOUBLE PRECISION":
         return f"({expr.sql})::double precision"
-    if expr.pg_type == "TEXT" and target_pg_type == "BIGINT":
-        return f"trunc(({expr.sql})::numeric)::bigint"
-    if expr.pg_type == "TEXT" and target_pg_type == "DOUBLE PRECISION":
+    # Verified json_extract() numeric extraction (values validated as pure JSON numbers, never bool/array/hex/inf)
+    if expr.is_json_extract and target_pg_type in ("BIGINT", "DOUBLE PRECISION"):
+        if expr.json_extract_source_alias is not None and expr.json_each_scope is not None and expr.json_extract_path is not None:
+            expr.json_each_scope.register_json_extract_check(
+                expr.json_extract_source_alias,
+                expr.json_extract_path,
+                target_pg_type,
+                explicit_cast=False,
+            )
+        elif expr.json_extract_static_values is not None:
+            for v in expr.json_extract_static_values:
+                _validate_json_extracted_value(v, target_pg_type, explicit_cast=False)
+        else:
+            raise _UnsupportedSQL("unsupported_type_coercion")
+        if target_pg_type == "BIGINT":
+            return f"trunc(({expr.sql})::numeric)::bigint"
         return f"({expr.sql})::double precision"
+    # Verified json_each() scalar value coerced to BIGINT/DOUBLE PRECISION (e.g. `part_no IN (SELECT value FROM json_each(?))`)
+    if expr.is_json_each_value and expr.json_each_alias is not None and expr.json_each_scope is not None:
+        if target_pg_type == "BIGINT":
+            expr.json_each_scope.register_json_each_value_cast(expr.json_each_alias, "BIGINT")
+            return f"trunc(({expr.sql})::numeric)::bigint"
+        if target_pg_type == "DOUBLE PRECISION":
+            expr.json_each_scope.register_json_each_value_cast(expr.json_each_alias, "DOUBLE PRECISION")
+            return f"({expr.sql})::double precision"
+    # Exact 3-valued SQLite boolean parity (NULL -> NULL, true -> 1/'1'/1.0, false -> 0/'0'/0.0)
     if expr.pg_type == "BOOLEAN" and target_pg_type == "BIGINT":
         return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN 1::bigint ELSE 0::bigint END)"
     if expr.pg_type == "BOOLEAN" and target_pg_type == "TEXT":
@@ -1016,7 +1238,8 @@ def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) ->
         return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN '1'::text ELSE '0'::text END)"
     if expr.pg_type == "BOOLEAN" and target_pg_type == "DOUBLE PRECISION":
         return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN 1.0::double precision ELSE 0.0::double precision END)"
-    return expr.sql
+    # F12: Fail closed — no fallback `return expr.sql` for unproved type coercions
+    raise _UnsupportedSQL("unsupported_type_coercion")
 
 
 # ---------------------------------------------------------------------------
@@ -1045,6 +1268,7 @@ class _Parser:
         self.injected_identity: bool = False
         self._json_each_seq = 0
         self._in_receipt_changes_guard: bool = False
+        self._last_select_proj_types: list[str | None] = []
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self.pos + offset
@@ -2034,6 +2258,7 @@ class _Parser:
         # Now rewind to proj_start and parse projection items in exact left-to-right param order!
         self.pos = proj_start
         proj_rendered: list[str] = []
+        proj_types: list[str | None] = []
         for idx, (s_idx, e_idx) in enumerate(proj_slices):
             self.pos = s_idx
             target_t = target_col_types[idx] if target_col_types is not None else None
@@ -2042,6 +2267,7 @@ class _Parser:
                     raise _UnsupportedSQL("insert_select_star_unsupported")
                 self._advance()
                 proj_rendered.append("*")
+                proj_types.append(None)
             else:
                 expr = self._parse_expr(select_scope, expected_type=target_t, in_select=True)
                 alias = self._parse_optional_select_alias()
@@ -2053,6 +2279,7 @@ class _Parser:
                     else expr.sql
                 )
                 proj_rendered.append(f"{rendered_expr} AS {alias}" if alias else rendered_expr)
+                proj_types.append(target_t if target_t is not None else expr.pg_type)
             if idx < len(proj_slices) - 1:
                 self._expect_punc(",")
 
@@ -2120,6 +2347,7 @@ class _Parser:
         if self._peek().kind == "WORD" and self._peek().upper in ("UNION", "INTERSECT", "EXCEPT"):
             raise _UnsupportedSQL("compound_select_unsupported")
 
+        self._last_select_proj_types = proj_types
         return f"SELECT {distinct_sql}{', '.join(proj_rendered)}{from_sql}{where_sql}{group_sql}{having_sql}{order_sql}{limit_sql}"
 
     def _prescan_from_into_scope(self, select_scope: _Scope) -> None:
@@ -2283,21 +2511,43 @@ class _Parser:
             self._expect_punc("(")
             arg = self._parse_expr(select_scope, expected_type="TEXT", in_select=True)
             self._expect_punc(")")
-            alias = self._parse_optional_alias(stop_kw)
-            if alias is None:
+            explicit_alias = self._parse_optional_alias(stop_kw)
+            if explicit_alias is None:
                 self._json_each_seq += 1
                 alias = "_je" if self._json_each_seq == 1 else f"_je{self._json_each_seq}"
+                scope_key = "_je"
+            else:
+                alias = explicit_alias
+                scope_key = explicit_alias.lower()
             arg_sql = _cast_expr_sql(arg, "TEXT", self.params)
+            # F13: Inspect JSON payload at translation time; reject dynamic sources, booleans,
+            # and non-container payloads fail-closed, and validate all pending json_extract/value casts.
+            raw_json_str: str | None
+            if arg.is_null_literal:
+                raw_json_str = None
+            elif arg.raw_string is not None:
+                raw_json_str = arg.raw_string
+            elif arg.is_param and arg.param_slot is not None:
+                raw_val = self.params.slot_value(arg.param_slot)
+                if raw_val is None:
+                    raw_json_str = None
+                elif isinstance(raw_val, str):
+                    raw_json_str = raw_val
+                else:
+                    raise _UnsupportedSQL("non_string_param_for_text", table=self.primary_table)
+            else:
+                raise _UnsupportedSQL("json_each_dynamic_source_unsupported", table=self.primary_table)
+            parsed_doc: Any = None
+            if raw_json_str is not None:
+                try:
+                    parsed_doc = json.loads(raw_json_str)
+                except Exception as exc:
+                    raise _UnsupportedSQL("invalid_json_param", table=self.primary_table) from exc
+            select_scope.bind_json_each_doc(scope_key, parsed_doc)
             # Detect object vs array json_each usage: if param/literal is JSON object or `.key` is
             # referenced in this SELECT, use jsonb_each_text(doc) AS alias(key, value); otherwise
             # use jsonb_array_elements_text(doc) AS alias(value).
-            is_object = False
-            if arg.raw_string is not None and arg.raw_string.lstrip().startswith("{"):
-                is_object = True
-            elif arg.is_param and arg.param_slot is not None:
-                val = self.params._out_params[arg.param_slot - 1]
-                if isinstance(val, str) and val.lstrip().startswith("{"):
-                    is_object = True
+            is_object = isinstance(parsed_doc, dict)
             if not is_object:
                 # Look ahead within the enclosing query for `<alias>.key`
                 scan = self.pos
@@ -2407,7 +2657,7 @@ class _Parser:
         return self._parse_comparison(scope, expected_type=expected_type, in_select=in_select)
 
     def _parse_comparison(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
-        left = self._parse_additive(scope, expected_type=expected_type, in_select=in_select)
+        left = self._parse_bitwise(scope, expected_type=expected_type, in_select=in_select)
 
         # IS [NOT] NULL / IS [NOT] expr
         if self._match_kw("IS"):
@@ -2415,10 +2665,21 @@ class _Parser:
             if self._match_kw("NULL"):
                 lsql = left.sql
                 if left.is_param and left.param_slot is not None and left.pg_type is None:
-                    lsql = _cast_expr_sql(left, "TEXT", self.params)
+                    raw_v = self.params.slot_value(left.param_slot)
+                    if raw_v is None or isinstance(raw_v, str):
+                        null_check_type = "TEXT"
+                    elif isinstance(raw_v, int):
+                        null_check_type = "BIGINT"
+                    elif isinstance(raw_v, float):
+                        null_check_type = "DOUBLE PRECISION"
+                    elif isinstance(raw_v, bytes):
+                        null_check_type = "BYTEA"
+                    else:
+                        null_check_type = "TEXT"
+                    lsql = _cast_expr_sql(left, null_check_type, self.params)
                 op = "IS NOT NULL" if neg else "IS NULL"
                 return _Expr(sql=f"{lsql} {op}", pg_type="BOOLEAN", is_boolean=True)
-            right = self._parse_additive(scope, expected_type=left.pg_type, in_select=in_select)
+            right = self._parse_bitwise(scope, expected_type=left.pg_type, in_select=in_select)
             lsql, rsql = self._align_binary_types(left, right)
             op = "IS DISTINCT FROM" if neg else "IS NOT DISTINCT FROM"
             return _Expr(sql=f"{lsql} {op} {rsql}", pg_type="BOOLEAN", is_boolean=True)
@@ -2454,19 +2715,19 @@ class _Parser:
             return _Expr(sql=f"{left.sql} {op} ({', '.join(in_items)})", pg_type="BOOLEAN", is_boolean=True)
 
         if self._match_kw("BETWEEN"):
-            low = self._parse_additive(scope, expected_type=left.pg_type, in_select=in_select)
+            low = self._parse_bitwise(scope, expected_type=left.pg_type, in_select=in_select)
             self._expect_kw("AND")
-            high = self._parse_additive(scope, expected_type=left.pg_type, in_select=in_select)
+            high = self._parse_bitwise(scope, expected_type=left.pg_type, in_select=in_select)
             low_sql = _cast_expr_sql(low, left.pg_type, self.params) if left.pg_type else low.sql
             high_sql = _cast_expr_sql(high, left.pg_type, self.params) if left.pg_type else high.sql
             op = "NOT BETWEEN" if negated else "BETWEEN"
             return _Expr(sql=f"{left.sql} {op} {low_sql} AND {high_sql}", pg_type="BOOLEAN", is_boolean=True)
 
         if self._match_kw("LIKE"):
-            pat = self._parse_additive(scope, expected_type="TEXT", in_select=in_select)
+            pat = self._parse_bitwise(scope, expected_type="TEXT", in_select=in_select)
             pat_sql = _cast_expr_sql(pat, "TEXT", self.params)
             if self._match_kw("ESCAPE"):
-                esc = self._parse_additive(scope, expected_type="TEXT", in_select=in_select)
+                esc = self._parse_bitwise(scope, expected_type="TEXT", in_select=in_select)
                 esc_sql = f" ESCAPE {_cast_expr_sql(esc, 'TEXT', self.params)}"
             else:
                 # SQLite LIKE has no default escape character, whereas PG ILIKE defaults to '\'
@@ -2489,7 +2750,7 @@ class _Parser:
             inferred_rhs = left.pg_type
             if inferred_rhs == "BOOLEAN":
                 inferred_rhs = "BIGINT"
-            right = self._parse_additive(scope, expected_type=inferred_rhs, in_select=in_select)
+            right = self._parse_bitwise(scope, expected_type=inferred_rhs, in_select=in_select)
             lsql, rsql = self._align_binary_types(left, right)
             return _Expr(sql=f"{lsql} {op} {rsql}", pg_type="BOOLEAN", is_boolean=True)
 
@@ -2571,10 +2832,13 @@ class _Parser:
         """Align operands for numeric arithmetic (+, -, *, /, %, |, &).
 
         - Rejects TEXT operands (e.g. `1 + 2 || '5'` parsed as `1 + (2 || '5')`, F9) fail-closed.
+        - Rejects float literals in arithmetic (F13: PG treats decimal literals as NUMERIC vs SQLite REAL).
         - Infers untyped `?` parameter type from its actual runtime value instead of forcing BIGINT (F8).
         """
         if left.pg_type == "TEXT" or right.pg_type == "TEXT":
             raise _UnsupportedSQL("text_in_numeric_arithmetic", table=self.primary_table)
+        if left.is_float_literal or right.is_float_literal:
+            raise _UnsupportedSQL("float_literal_arithmetic_unsupported", table=self.primary_table)
         lsql, rsql = left.sql, right.sql
         ltype, rtype = left.pg_type, right.pg_type
         if left.is_param and ltype is None:
@@ -2585,19 +2849,47 @@ class _Parser:
             rsql = _cast_expr_sql(right, rtype, self.params)
         return lsql, rsql, ltype, rtype
 
+    def _parse_bitwise(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
+        """F13: Separate bitwise `|`/`&` layer; reject mixing with `+`/`-` (precedence differs vs PG)."""
+        left = self._parse_additive(scope, expected_type=expected_type, in_select=in_select)
+        while self._peek().kind == "OP" and self._peek().value in ("|", "&"):
+            op = self._advance().value
+            right = self._parse_additive(scope, expected_type=None, in_select=in_select)
+            if left.is_additive or right.is_additive:
+                raise _UnsupportedSQL("bitwise_additive_mix_unsupported", table=self.primary_table)
+            lsql, rsql, ltype, rtype = self._align_arithmetic_operands(left, right)
+            if ltype != "BIGINT" or rtype != "BIGINT":
+                raise _UnsupportedSQL("bitwise_non_bigint_unsupported", table=self.primary_table)
+            left = _Expr(
+                sql=f"({lsql} {op} {rsql})",
+                pg_type="BIGINT",
+                contains_sum=left.contains_sum or right.contains_sum,
+                has_untyped_param=left.has_untyped_param or right.has_untyped_param,
+                is_bitwise=True,
+            )
+        return left
+
     def _parse_additive(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
         left = self._parse_multiplicative(scope, expected_type=expected_type, in_select=in_select)
-        while self._peek().kind == "OP" and self._peek().value in ("+", "-", "|", "&"):
+        while self._peek().kind == "OP" and self._peek().value in ("+", "-"):
             op = self._advance().value
             # F8: Do not force RHS `?` to inherit LHS BIGINT in arithmetic; infer from runtime value
             right = self._parse_multiplicative(scope, expected_type=None, in_select=in_select)
+            if left.is_bitwise or right.is_bitwise:
+                raise _UnsupportedSQL("bitwise_additive_mix_unsupported", table=self.primary_table)
             lsql, rsql, ltype, rtype = self._align_arithmetic_operands(left, right)
             res_type = (
                 "DOUBLE PRECISION"
                 if "DOUBLE PRECISION" in (ltype, rtype)
                 else (ltype or rtype)
             )
-            left = _Expr(sql=f"({lsql} {op} {rsql})", pg_type=res_type)
+            left = _Expr(
+                sql=f"({lsql} {op} {rsql})",
+                pg_type=res_type,
+                contains_sum=left.contains_sum or right.contains_sum,
+                has_untyped_param=left.has_untyped_param or right.has_untyped_param,
+                is_additive=True,
+            )
         return left
 
     def _parse_multiplicative(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
@@ -2606,13 +2898,25 @@ class _Parser:
             op = self._advance().value
             # F8: Do not force RHS `?` to inherit LHS BIGINT in arithmetic; infer from runtime value
             right = self._parse_concat(scope, expected_type=None, in_select=in_select)
+            if op in ("/", "%"):
+                # F13: PG SUM(BIGINT) returns NUMERIC, so SUM(int)/COUNT(*) or SUM(int)/2 does decimal division vs SQLite int division
+                if left.contains_sum or right.contains_sum:
+                    raise _UnsupportedSQL("sum_in_division_unsupported", table=self.primary_table)
+                # F11: D1 binds JSON numbers as REAL, so int_col / ? yields float in D1 vs int in PG
+                if left.is_param or right.is_param or left.has_untyped_param or right.has_untyped_param:
+                    raise _UnsupportedSQL("param_in_div_mod_unsupported", table=self.primary_table)
             lsql, rsql, ltype, rtype = self._align_arithmetic_operands(left, right)
             res_type = (
                 "DOUBLE PRECISION"
                 if "DOUBLE PRECISION" in (ltype, rtype)
                 else (ltype or rtype)
             )
-            left = _Expr(sql=f"({lsql} {op} {rsql})", pg_type=res_type)
+            left = _Expr(
+                sql=f"({lsql} {op} {rsql})",
+                pg_type=res_type,
+                contains_sum=left.contains_sum or right.contains_sum,
+                has_untyped_param=left.has_untyped_param or right.has_untyped_param,
+            )
         return left
 
     def _parse_concat(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
@@ -2621,18 +2925,24 @@ class _Parser:
         while self._peek().kind == "OP" and self._peek().value == "||":
             self._advance()
             right = self._parse_unary(scope, expected_type="TEXT", in_select=in_select)
+            if left.pg_type == "DOUBLE PRECISION" or right.pg_type == "DOUBLE PRECISION":
+                raise _UnsupportedSQL("unsupported_type_coercion", table=self.primary_table)
             if left.is_param or left.pg_type == "BOOLEAN":
                 lsql = _cast_expr_sql(left, "TEXT", self.params)
-            elif left.pg_type != "TEXT" and not left.is_null_literal:
+            elif left.pg_type == "BIGINT":
                 lsql = f"({left.sql})::text"
-            else:
+            elif left.pg_type == "TEXT" or left.is_null_literal:
                 lsql = left.sql
+            else:
+                raise _UnsupportedSQL("unsupported_type_coercion", table=self.primary_table)
             if right.is_param or right.pg_type == "BOOLEAN":
                 rsql = _cast_expr_sql(right, "TEXT", self.params)
-            elif right.pg_type != "TEXT" and not right.is_null_literal:
+            elif right.pg_type == "BIGINT":
                 rsql = f"({right.sql})::text"
-            else:
+            elif right.pg_type == "TEXT" or right.is_null_literal:
                 rsql = right.sql
+            else:
+                raise _UnsupportedSQL("unsupported_type_coercion", table=self.primary_table)
             left = _Expr(sql=f"({lsql} || {rsql})", pg_type="TEXT")
         return left
 
@@ -2644,7 +2954,13 @@ class _Parser:
             if op == "+":
                 # SQLite unary '+' (index-suppression or numeric no-op)
                 return inner
-            return _Expr(sql=f"({op}{inner.sql})", pg_type=inner.pg_type)
+            return _Expr(
+                sql=f"({op}{inner.sql})",
+                pg_type=inner.pg_type,
+                contains_sum=inner.contains_sum,
+                is_float_literal=inner.is_float_literal,
+                has_untyped_param=inner.has_untyped_param,
+            )
         return self._parse_primary(scope, expected_type=expected_type, in_select=in_select)
 
     def _parse_primary(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
@@ -2656,7 +2972,12 @@ class _Parser:
             if self._peek().kind == "WORD" and self._peek().upper == "SELECT":
                 sub_sql = self._parse_select(parent_scope=scope)
                 self._expect_punc(")")
-                return _Expr(sql=f"({sub_sql})", pg_type=expected_type)
+                sub_type = (
+                    self._last_select_proj_types[0]
+                    if len(self._last_select_proj_types) == 1 and self._last_select_proj_types[0] is not None
+                    else expected_type
+                )
+                return _Expr(sql=f"({sub_sql})", pg_type=sub_type)
             inner = self._parse_expr(scope, expected_type=expected_type, in_select=in_select)
             self._expect_punc(")")
             return _Expr(
@@ -2664,6 +2985,17 @@ class _Parser:
                 pg_type=inner.pg_type,
                 is_boolean=inner.is_boolean,
                 is_json_extract=inner.is_json_extract,
+                contains_sum=inner.contains_sum,
+                is_float_literal=inner.is_float_literal,
+                has_untyped_param=inner.has_untyped_param or inner.is_param,
+                is_additive=inner.is_additive,
+                is_bitwise=inner.is_bitwise,
+                is_json_each_value=inner.is_json_each_value,
+                json_each_alias=inner.json_each_alias,
+                json_each_scope=inner.json_each_scope,
+                json_extract_source_alias=inner.json_extract_source_alias,
+                json_extract_path=inner.json_extract_path,
+                json_extract_static_values=inner.json_extract_static_values,
             )
 
         # Bind parameter ? / ?NNN
@@ -2676,8 +3008,9 @@ class _Parser:
                     pg_type=expected_type,
                     is_param=True,
                     param_slot=slot,
+                    has_untyped_param=True,
                 )
-            return _Expr(sql=f"${slot}", pg_type=None, is_param=True, param_slot=slot)
+            return _Expr(sql=f"${slot}", pg_type=None, is_param=True, param_slot=slot, has_untyped_param=True)
 
         # Literals
         if tok.kind == "STRING":
@@ -2686,8 +3019,9 @@ class _Parser:
 
         if tok.kind == "NUMBER":
             self._advance()
-            ntype = "DOUBLE PRECISION" if ("." in tok.value or "e" in tok.value.lower()) else "BIGINT"
-            return _Expr(sql=tok.value, pg_type=ntype, raw_number=tok.value)
+            is_flt = "." in tok.value or "e" in tok.value.lower()
+            ntype = "DOUBLE PRECISION" if is_flt else "BIGINT"
+            return _Expr(sql=tok.value, pg_type=ntype, raw_number=tok.value, is_float_literal=is_flt)
 
         if tok.kind == "WORD":
             up = tok.upper
@@ -2739,13 +3073,27 @@ class _Parser:
                     raise _UnsupportedSQL("schema_qualified_function_not_allowed")
                 if self._peek().kind == "PUNC" and self._peek().value == ".":
                     raise _UnsupportedSQL("schema_prefix_not_allowed")
-                rendered, col_pg_type = scope.resolve_qualified(qual_tok.value, col_tok.value)
-                return _Expr(sql=rendered, pg_type=col_pg_type)
+                rendered, col_pg_type, je_alias, je_scope = scope.resolve_qualified_with_meta(
+                    qual_tok.value, col_tok.value
+                )
+                return _Expr(
+                    sql=rendered,
+                    pg_type=col_pg_type,
+                    is_json_each_value=je_alias is not None,
+                    json_each_alias=je_alias,
+                    json_each_scope=je_scope,
+                )
 
             # Unqualified column reference
             self._advance()
-            rendered, col_pg_type = scope.resolve_unqualified(tok.value)
-            return _Expr(sql=rendered, pg_type=col_pg_type)
+            rendered, col_pg_type, je_alias, je_scope = scope.resolve_unqualified_with_meta(tok.value)
+            return _Expr(
+                sql=rendered,
+                pg_type=col_pg_type,
+                is_json_each_value=je_alias is not None,
+                json_each_alias=je_alias,
+                json_each_scope=je_scope,
+            )
 
         # Quoted identifier column (or table.col)
         if tok.kind == "QIDENT":
@@ -2758,11 +3106,25 @@ class _Parser:
                 col_tok = self._read_ident_raw()
                 if self._peek().kind == "PUNC" and self._peek().value in ("(", "."):
                     raise _UnsupportedSQL("schema_prefix_not_allowed")
-                rendered, col_pg_type = scope.resolve_qualified(qual_tok.value, col_tok.value)
-                return _Expr(sql=rendered, pg_type=col_pg_type)
+                rendered, col_pg_type, je_alias, je_scope = scope.resolve_qualified_with_meta(
+                    qual_tok.value, col_tok.value
+                )
+                return _Expr(
+                    sql=rendered,
+                    pg_type=col_pg_type,
+                    is_json_each_value=je_alias is not None,
+                    json_each_alias=je_alias,
+                    json_each_scope=je_scope,
+                )
             self._advance()
-            rendered, col_pg_type = scope.resolve_unqualified(tok.value)
-            return _Expr(sql=rendered, pg_type=col_pg_type)
+            rendered, col_pg_type, je_alias, je_scope = scope.resolve_unqualified_with_meta(tok.value)
+            return _Expr(
+                sql=rendered,
+                pg_type=col_pg_type,
+                is_json_each_value=je_alias is not None,
+                json_each_alias=je_alias,
+                json_each_scope=je_scope,
+            )
 
         raise _UnsupportedSQL("unexpected_expression_token")
 
@@ -2799,6 +3161,8 @@ class _Parser:
             parts.append(base_expr.sql)
 
         result_type: str | None = expected_type
+        branch_types: set[str] = set()
+        contains_sum = False
         when_count = 0
         while self._match_kw("WHEN"):
             when_count += 1
@@ -2810,8 +3174,10 @@ class _Parser:
                 self._in_receipt_changes_guard = prev_guard
             self._expect_kw("THEN")
             then_expr = self._parse_expr(scope, expected_type=expected_type, in_select=in_select)
-            if result_type is None and then_expr.pg_type is not None:
-                result_type = then_expr.pg_type
+            if then_expr.contains_sum:
+                contains_sum = True
+            if not then_expr.is_null_literal and then_expr.pg_type is not None:
+                branch_types.add(then_expr.pg_type)
             then_sql = (
                 _cast_expr_sql(then_expr, expected_type, self.params)
                 if expected_type
@@ -2821,16 +3187,30 @@ class _Parser:
         if when_count == 0:
             raise _UnsupportedSQL("case_without_when")
         if self._match_kw("ELSE"):
-            else_expr = self._parse_expr(scope, expected_type=expected_type or result_type, in_select=in_select)
+            else_hint = expected_type
+            if else_hint is None and len(branch_types) == 1:
+                else_hint = next(iter(branch_types))
+            else_expr = self._parse_expr(scope, expected_type=else_hint, in_select=in_select)
+            if else_expr.contains_sum:
+                contains_sum = True
+            if not else_expr.is_null_literal and else_expr.pg_type is not None:
+                branch_types.add(else_expr.pg_type)
             else_sql = (
                 _cast_expr_sql(else_expr, expected_type, self.params)
                 if expected_type
                 else else_expr.sql
             )
             parts.append(f"ELSE {else_sql}")
+        if result_type is None and branch_types:
+            if len(branch_types) == 1:
+                result_type = next(iter(branch_types))
+            elif branch_types <= {"BIGINT", "DOUBLE PRECISION"}:
+                result_type = "DOUBLE PRECISION"
+            else:
+                raise _UnsupportedSQL("mixed_case_branch_types", table=self.primary_table)
         self._expect_kw("END")
         parts.append("END")
-        return _Expr(sql=" ".join(parts), pg_type=result_type)
+        return _Expr(sql=" ".join(parts), pg_type=result_type, contains_sum=contains_sum)
 
     def _parse_cast(self, scope: _Scope, *, in_select: bool) -> _Expr:
         self._expect_kw("CAST")
@@ -2842,12 +3222,53 @@ class _Parser:
             t_parts.append(self._advance().upper)
         raw_type = " ".join(t_parts)
         pg_target = CAST_TYPE_MAP.get(raw_type)
-        if pg_target is None:
+        if pg_target is None or pg_target == "NUMERIC":
             raise _UnsupportedSQL("unsupported_cast_type")
         self._expect_punc(")")
-        if pg_target == "BIGINT" and (inner.is_json_extract or inner.pg_type in ("TEXT", "DOUBLE PRECISION")):
-            return _Expr(sql=f"trunc(({inner.sql})::numeric)::bigint", pg_type="BIGINT")
-        return _Expr(sql=f"CAST({inner.sql} AS {pg_target})", pg_type=pg_target)
+        if inner.is_null_literal:
+            return _Expr(sql=f"CAST(NULL AS {pg_target})", pg_type=pg_target)
+        if inner.is_param and inner.param_slot is not None:
+            raw_v = self.params.slot_value(inner.param_slot)
+            if pg_target in ("BIGINT", "DOUBLE PRECISION") and isinstance(raw_v, str):
+                # F13: Reject CAST(? AS INTEGER/REAL) on string params ('0x10', 'inf', '1_0', etc.)
+                raise _UnsupportedSQL("text_to_numeric_cast_unsupported", table=self.primary_table)
+            if pg_target == "TEXT" and isinstance(raw_v, (int, float, bool, bytes)):
+                raise _UnsupportedSQL("non_string_param_for_text", table=self.primary_table)
+            cast_sql = _cast_expr_sql(inner, pg_target, self.params)
+            return _Expr(sql=cast_sql, pg_type=pg_target)
+        if inner.is_json_extract and pg_target in ("BIGINT", "DOUBLE PRECISION"):
+            if (
+                inner.json_extract_source_alias is not None
+                and inner.json_each_scope is not None
+                and inner.json_extract_path is not None
+            ):
+                inner.json_each_scope.register_json_extract_check(
+                    inner.json_extract_source_alias,
+                    inner.json_extract_path,
+                    pg_target,
+                    explicit_cast=True,
+                )
+            elif inner.json_extract_static_values is not None:
+                for v in inner.json_extract_static_values:
+                    _validate_json_extracted_value(v, pg_target, explicit_cast=True)
+            else:
+                raise _UnsupportedSQL("text_to_numeric_cast_unsupported", table=self.primary_table)
+            if pg_target == "BIGINT":
+                return _Expr(sql=f"trunc(({inner.sql})::numeric)::bigint", pg_type="BIGINT")
+            return _Expr(sql=f"({inner.sql})::double precision", pg_type="DOUBLE PRECISION")
+        if inner.pg_type == pg_target:
+            return _Expr(sql=f"CAST({inner.sql} AS {pg_target})", pg_type=pg_target, contains_sum=inner.contains_sum)
+        if pg_target == "DOUBLE PRECISION" and inner.pg_type == "BIGINT":
+            return _Expr(sql=f"CAST({inner.sql} AS DOUBLE PRECISION)", pg_type="DOUBLE PRECISION", contains_sum=inner.contains_sum)
+        if pg_target == "TEXT" and inner.pg_type == "BIGINT":
+            return _Expr(sql=f"CAST({inner.sql} AS TEXT)", pg_type="TEXT")
+        if pg_target == "TEXT" and inner.pg_type == "BOOLEAN":
+            return _Expr(sql=_cast_expr_sql(inner, "TEXT", self.params), pg_type="TEXT")
+        if pg_target in ("BIGINT", "DOUBLE PRECISION") and inner.pg_type == "TEXT":
+            # F13: Text column/literal cast to numeric diverges on '0x10', 'inf', '1_0', '12abc', ''
+            raise _UnsupportedSQL("text_to_numeric_cast_unsupported", table=self.primary_table)
+        # F12/F13: Reject all other unproved CAST conversions (e.g. DOUBLE PRECISION -> BIGINT/TEXT)
+        raise _UnsupportedSQL("unsupported_cast_type", table=self.primary_table)
 
     # ------------------------------------------------------------------
     # Whitelisted Function Translation
@@ -2904,10 +3325,8 @@ class _Parser:
             return "TEXT"
         if fn == "json_object" and arg_idx % 2 == 0:
             return "TEXT"
-        if fn in ("coalesce", "ifnull", "nullif", "greatest", "least", "max", "min"):
+        if fn in ("coalesce", "ifnull", "nullif"):
             return expected_type
-        if fn == "round":
-            return "DOUBLE PRECISION" if arg_idx == 0 else "BIGINT"
         return None
 
     def _render_whitelisted_function(
@@ -2923,12 +3342,22 @@ class _Parser:
                 raise _UnsupportedSQL("invalid_function_arity")
             if len(args) < 2:
                 raise _UnsupportedSQL("invalid_function_arity")
-            inferred = expected_type or next((a.pg_type for a in args if a.pg_type is not None), None)
+            arg_types = {a.pg_type for a in args if not a.is_null_literal and a.pg_type is not None}
+            if expected_type is not None:
+                inferred: str | None = expected_type
+            elif arg_types == {"BIGINT", "DOUBLE PRECISION"}:
+                inferred = "DOUBLE PRECISION"
+            else:
+                inferred = next((a.pg_type for a in args if a.pg_type is not None), None)
             rendered_args = [
                 _cast_expr_sql(a, inferred, self.params) if inferred else a.sql
                 for a in args
             ]
-            return _Expr(sql=f"COALESCE({', '.join(rendered_args)})", pg_type=inferred)
+            return _Expr(
+                sql=f"COALESCE({', '.join(rendered_args)})",
+                pg_type=inferred,
+                contains_sum=any(a.contains_sum for a in args),
+            )
 
         if fn == "nullif":
             if len(args) != 2:
@@ -2936,7 +3365,11 @@ class _Parser:
             inferred = expected_type or args[0].pg_type or args[1].pg_type
             a0 = _cast_expr_sql(args[0], inferred, self.params) if inferred else args[0].sql
             a1 = _cast_expr_sql(args[1], inferred, self.params) if inferred else args[1].sql
-            return _Expr(sql=f"NULLIF({a0}, {a1})", pg_type=inferred)
+            return _Expr(
+                sql=f"NULLIF({a0}, {a1})",
+                pg_type=inferred,
+                contains_sum=args[0].contains_sum or args[1].contains_sum,
+            )
 
         if fn in ("max", "min", "greatest", "least"):
             if len(args) == 1 and fn in ("max", "min"):
@@ -2947,7 +3380,28 @@ class _Parser:
             if len(args) < 2 or distinct_arg:
                 raise _UnsupportedSQL("invalid_function_arity")
             pg_fn = "GREATEST" if fn in ("max", "greatest") else "LEAST"
-            inferred = expected_type or next((a.pg_type for a in args if a.pg_type is not None), None)
+            # F13: Mixed-type MAX/MIN (e.g. MAX(int, '0')) diverges because SQLite compares storage
+            # classes (TEXT > NUM), whereas PG coerces types. Reject incompatible arg types fail-closed.
+            arg_types: set[str] = set()
+            for a in args:
+                if a.is_null_literal:
+                    continue
+                if a.pg_type is not None:
+                    arg_types.add(a.pg_type)
+                elif a.is_param and a.param_slot is not None:
+                    rv = self.params.slot_value(a.param_slot)
+                    if isinstance(rv, str):
+                        arg_types.add("TEXT")
+                    elif isinstance(rv, int):
+                        arg_types.add("BIGINT")
+                    elif isinstance(rv, float):
+                        arg_types.add("DOUBLE PRECISION")
+            if len(arg_types) > 1 and not (arg_types <= {"BIGINT", "DOUBLE PRECISION"}):
+                raise _UnsupportedSQL("mixed_type_minmax_unsupported", table=self.primary_table)
+            if arg_types == {"BIGINT", "DOUBLE PRECISION"}:
+                inferred = "DOUBLE PRECISION"
+            else:
+                inferred = expected_type or next((a.pg_type for a in args if a.pg_type is not None), None)
             rendered_args = [
                 _cast_expr_sql(a, inferred, self.params) if inferred else a.sql
                 for a in args
@@ -2994,8 +3448,12 @@ class _Parser:
         if fn == "sum":
             if len(args) != 1:
                 raise _UnsupportedSQL("invalid_function_arity")
+            # F10 (SPEC §14-4): SQLite SUM(REAL) uses Kahan-compensated summation whereas PG uses
+            # plain IEEE addition, causing bit-level weekly checksum diffs. Only BIGINT SUM is allowed.
+            if args[0].pg_type != "BIGINT":
+                raise _UnsupportedSQL("sum_non_bigint_unsupported", table=self.primary_table)
             dist = "DISTINCT " if distinct_arg else ""
-            return _Expr(sql=f"SUM({dist}{args[0].sql})", pg_type=args[0].pg_type or "DOUBLE PRECISION")
+            return _Expr(sql=f"SUM({dist}{args[0].sql})", pg_type="BIGINT", contains_sum=True)
 
         # Clock / Date / Time functions (SPEC §3.4 & §5 A9)
         if fn == "datetime":
@@ -3013,11 +3471,69 @@ class _Parser:
                 raise _UnsupportedSQL("invalid_function_arity")
             d0 = _cast_expr_sql(args[0], "TEXT", self.params)
             d1 = _cast_expr_sql(args[1], "TEXT", self.params)
-            return _Expr(
-                sql=f"sv_compat.json_extract({d0}, {d1})",
-                pg_type="TEXT",
-                is_json_extract=True,
-            )
+            # F13: Validate JSON path and extracted values so booleans (1/0 vs 'true'/'false')
+            # and arrays/objects ('[1,2]' vs '[1, 2]') never slip through silently.
+            jpath: str | None
+            if args[1].raw_string is not None:
+                jpath = args[1].raw_string
+            elif args[1].is_param and args[1].param_slot is not None:
+                pv = self.params.slot_value(args[1].param_slot)
+                jpath = pv if isinstance(pv, str) else None
+            else:
+                raise _UnsupportedSQL("unsupported_json_path", table=self.primary_table)
+
+            if args[0].is_json_each_value and args[0].json_each_alias is not None and args[0].json_each_scope is not None:
+                if jpath is not None:
+                    args[0].json_each_scope.register_json_extract_check(
+                        args[0].json_each_alias,
+                        jpath,
+                        None,
+                        explicit_cast=False,
+                    )
+                return _Expr(
+                    sql=f"sv_compat.json_extract({d0}, {d1})",
+                    pg_type="TEXT",
+                    is_json_extract=True,
+                    json_extract_source_alias=args[0].json_each_alias,
+                    json_extract_path=jpath,
+                    json_each_scope=args[0].json_each_scope,
+                )
+
+            if args[0].is_null_literal:
+                return _Expr(
+                    sql=f"sv_compat.json_extract({d0}, {d1})",
+                    pg_type="TEXT",
+                    is_json_extract=True,
+                    json_extract_static_values=(),
+                )
+            if args[0].raw_string is not None or (args[0].is_param and args[0].param_slot is not None):
+                raw_doc = (
+                    args[0].raw_string
+                    if args[0].raw_string is not None
+                    else self.params.slot_value(args[0].param_slot)
+                )
+                static_vals: tuple[Any, ...] = ()
+                if raw_doc is not None and jpath is not None:
+                    if not isinstance(raw_doc, str):
+                        raise _UnsupportedSQL("non_string_param_for_text", table=self.primary_table)
+                    try:
+                        parsed = json.loads(raw_doc)
+                    except Exception as exc:
+                        raise _UnsupportedSQL("invalid_json_param", table=self.primary_table) from exc
+                    supported, extracted = _eval_simple_json_path(parsed, jpath)
+                    if not supported:
+                        raise _UnsupportedSQL("unsupported_json_path", table=self.primary_table)
+                    _validate_json_extracted_value(extracted, None, explicit_cast=False)
+                    static_vals = (extracted,)
+                return _Expr(
+                    sql=f"sv_compat.json_extract({d0}, {d1})",
+                    pg_type="TEXT",
+                    is_json_extract=True,
+                    json_extract_static_values=static_vals,
+                )
+
+            # Table column JSON cannot be proven free of booleans/arrays at translation time -> fail closed
+            raise _UnsupportedSQL("json_extract_table_column_unsupported", table=self.primary_table)
 
         if fn == "json_valid":
             if len(args) != 1:
@@ -3037,24 +3553,29 @@ class _Parser:
             d0 = _cast_expr_sql(args[0], "TEXT", self.params)
             return _Expr(sql=f"sv_compat.json_array_length({d0})", pg_type="BIGINT")
 
-        if fn == "json_object":
-            if len(args) % 2 != 0:
-                raise _UnsupportedSQL("invalid_function_arity")
-            rendered_pairs: list[str] = []
-            for idx, arg in enumerate(args):
-                if idx % 2 == 0:
-                    rendered_pairs.append(_cast_expr_sql(arg, "TEXT", self.params))
-                else:
-                    if arg.is_param and arg.pg_type is None:
-                        rendered_pairs.append(_cast_expr_sql(arg, "TEXT", self.params))
-                    else:
-                        rendered_pairs.append(arg.sql)
-            return _Expr(
-                sql=f"jsonb_build_object({', '.join(rendered_pairs)})::text",
-                pg_type="TEXT",
-            )
-
         raise _UnsupportedSQL("function_not_whitelisted")
+
+    def _validate_datetime_arg(self, arg: _Expr) -> None:
+        """F13: Validate literal/param date()/datetime()/julianday() inputs strictly against ISO-8601.
+
+        Rejects SQLite-specific rollovers/formats that diverge in PG sv_compat:
+        `'2026-02-30'`, julian numbers (`2461030.5` / `'2461030.5'`), `'24:00:00'`, `'10:00'`.
+        """
+        if arg.is_null_literal:
+            return
+        if arg.raw_number is not None:
+            raise _UnsupportedSQL("unsupported_datetime_value", table=self.primary_table)
+        if arg.raw_string is not None:
+            if not _validate_iso_datetime_str(arg.raw_string):
+                raise _UnsupportedSQL("unsupported_datetime_value", table=self.primary_table)
+            return
+        if arg.is_param and arg.param_slot is not None:
+            val = self.params.slot_value(arg.param_slot)
+            if val is None:
+                return
+            if not isinstance(val, str) or not _validate_iso_datetime_str(val):
+                raise _UnsupportedSQL("unsupported_datetime_value", table=self.primary_table)
+            return
 
     def _render_datetime_func(self, args: list[_Expr]) -> _Expr:
         if len(args) == 0:
@@ -3070,6 +3591,7 @@ class _Parser:
                 ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
             return _Expr(sql=f"to_char({ts_expr}, 'YYYY-MM-DD HH24:MI:SS')", pg_type="TEXT")
         if len(args) >= 1:
+            self._validate_datetime_arg(args[0])
             a0 = _cast_expr_sql(args[0], "TEXT", self.params)
             ts_expr = f"(({a0})::timestamptz AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
@@ -3099,6 +3621,7 @@ class _Parser:
                 ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
             return _Expr(sql=f"to_char({ts_expr}, 'YYYY-MM-DD')", pg_type="TEXT")
         if len(args) >= 1:
+            self._validate_datetime_arg(args[0])
             a0 = _cast_expr_sql(args[0], "TEXT", self.params)
             ts_expr = f"(({a0})::timestamptz AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
@@ -3137,6 +3660,7 @@ class _Parser:
                 sql="((EXTRACT(EPOCH FROM (statement_timestamp() AT TIME ZONE 'UTC')) / 86400.0) + 2440587.5)",
                 pg_type="DOUBLE PRECISION",
             )
+        self._validate_datetime_arg(args[0])
         a0 = _cast_expr_sql(args[0], "TEXT", self.params)
         return _Expr(sql=f"sv_compat.julianday({a0})", pg_type="DOUBLE PRECISION")
 

@@ -526,14 +526,19 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         pred_del_case = next(c for c in self.corpus["cases"] if c["id"] == "retention_exact_delete_predictions")
         meta_del_case = next(c for c in self.corpus["cases"] if c["id"] == "retention_exact_delete_meta_shadow_decisions")
 
-        # 1. Real 3-statement predictions drain batch in one group -> ALL 3 ok, receipt inherits prev_changes=1 from DELETE
+        # 1. Real 3-statement predictions drain batch in one group:
+        #    F10: entry 0 (prediction_cold_stats_sql with SUM(REAL)) fails closed with table='prediction_cold_stats_v1';
+        #    entries 1 & 2 stay ok, and receipt inherits prev_changes=1 from DELETE!
         entries_pred = [
             {"seq": 1, "group": "batch-pred-1", "sql": pred_cold_sql, "params": ["[10]"], "d1_meta": {"changes": 1, "last_row_id": 0}},
             {"seq": 2, "group": "batch-pred-1", "sql": pred_del_case["input_sql"], "params": pred_del_case["input_params"], "d1_meta": {"changes": 1, "last_row_id": 0}},
             {"seq": 3, "group": "batch-pred-1", "sql": receipt_sql, "params": ["art-1", "chk-1", "predictions", 1, 1], "d1_meta": {"changes": 1, "last_row_id": 1}},
         ]
         out_pred = translate_flush_entries(entries_pred, schema=self.schema)
-        self.assertEqual([r.status for r in out_pred], ["ok", "ok", "ok"])
+        self.assertEqual([r.status for r in out_pred], ["unsupported", "ok", "ok"])
+        self.assertEqual(out_pred[0].reason, "sum_non_bigint_unsupported")
+        self.assertEqual(out_pred[0].table, "prediction_cold_stats_v1")
+        self.assertEqual(out_pred[0].tables, ("prediction_cold_stats_v1",))
         # Receipt bound prev_changes=1 from entry 2
         self.assertEqual(out_pred[2].statements[0].params[3], 1)
 
@@ -736,6 +741,7 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
             "pg_ls_dir",
             "pg_terminate_backend",
             "json_patch",
+            "json_object",
             "round",
         ):
             self.assertNotIn(dangerous, ALLOWED_FUNCTIONS)
@@ -780,9 +786,9 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         self.assertEqual(r_int_ok.status, "ok")
         self.assertEqual(r_int_ok.statements[0].params[3], 2)
 
-        # F8 arithmetic: CAST(... AS INTEGER) * float_param binds DOUBLE PRECISION (never forced to BIGINT)
+        # F8 arithmetic: BIGINT col * float_param binds DOUBLE PRECISION (never forced to BIGINT)
         r_mul = translate_dml(
-            "UPDATE persona_opinions SET trust_strength = CAST(trust_reason AS INTEGER) * ? WHERE date = ? AND symbol = ?",
+            "UPDATE persona_opinions SET trust_strength = trust_is_window_dress * ? WHERE date = ? AND symbol = ?",
             [0.25, "2026-12-20", "2330"],
             schema=self.schema,
         )
@@ -832,8 +838,8 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
                 ["p", "learning", sci, "2026-12-20"],
                 schema=self.schema,
             )
-            self.assertEqual(rs.status, "unsupported", f"Scientific float {sci} for TEXT must be unsupported")
-            self.assertEqual(rs.reason, "scientific_float_for_text")
+            self.assertEqual(rs.status, "unsupported", f"Non-str float {sci} for TEXT must be unsupported")
+            self.assertEqual(rs.reason, "non_string_param_for_text")
 
         r_bool = translate_dml(
             "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, (1=1), ?)",
@@ -843,6 +849,117 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
         self.assertEqual(r_bool.status, "ok")
         self.assertIn("'1'::text", r_bool.statements[0].sql)
         self.assertIn("'0'::text", r_bool.statements[0].sql)
+
+    def test_f10_f11_f12_f13_semantic_fail_closed_guards(self) -> None:
+        """CR r6 F10–F13 (SPEC §14-4): every SQLite vs PG16 semantic divergence fails closed."""
+        # F10: SUM(REAL) / SUM(CASE ... REAL) / SUM(?) must be unsupported; SUM(CASE ... 1 ELSE 0) stays ok
+        for bad_sum_sql, bad_params in (
+            (
+                "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_err_sum, archived_rows) "
+                "SELECT stock_id, model_name, SUM(price_error_pct), COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+                [],
+            ),
+            (
+                "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_err_sum, archived_rows) "
+                "SELECT stock_id, model_name, SUM(CASE WHEN direction_correct IN (0,1) THEN price_error_pct END), COUNT(*) "
+                "FROM predictions GROUP BY stock_id, model_name",
+                [],
+            ),
+            (
+                "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) "
+                "SELECT stock_id, model_name, SUM(?), COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+                [1],
+            ),
+        ):
+            r = translate_dml(bad_sum_sql, bad_params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", bad_sum_sql)
+            self.assertEqual(r.reason, "sum_non_bigint_unsupported")
+            self.assertEqual(r.table, "prediction_cold_stats_v1")
+            self.assertEqual(r.tables, ("prediction_cold_stats_v1",))
+
+        r_sum_int_ok = translate_dml(
+            "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) "
+            "SELECT stock_id, model_name, SUM(CASE WHEN direction_correct IN (0,1) THEN 1 ELSE 0 END), COUNT(*) "
+            "FROM predictions GROUP BY stock_id, model_name",
+            [],
+            schema=self.schema,
+        )
+        self.assertEqual(r_sum_int_ok.status, "ok")
+
+        # F11: TEXT targets reject numeric/bool params; `/` and `%` reject bare/untyped params
+        for bad_text_sql, bad_text_params in (
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p", "learning", 5, "2026-12-20"]),
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p", "learning", 5.0, "2026-12-20"]),
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p", "learning", True, "2026-12-20"]),
+            ("DELETE FROM data_domain_cutover_probe_canary WHERE payload = ?", [5]),
+            ("DELETE FROM data_domain_cutover_probe_canary WHERE payload IN (?, ?)", ["ok", 5]),
+        ):
+            r = translate_dml(bad_text_sql, bad_text_params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"F11 TEXT param leaked: {bad_text_sql}")
+            self.assertEqual(r.reason, "non_string_param_for_text")
+            self.assertEqual(r.table, "data_domain_cutover_probe_canary")
+
+        for div_sql, div_params in (
+            ("UPDATE model_accuracy SET correct_count = total_count / ? WHERE id = ?", [2, 1]),
+            ("UPDATE model_accuracy SET correct_count = ? / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE model_accuracy SET correct_count = (?) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE model_accuracy SET correct_count = total_count % ? WHERE id = ?", [2, 1]),
+        ):
+            r = translate_dml(div_sql, div_params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"F11 div/mod param leaked: {div_sql}")
+            self.assertEqual(r.reason, "param_in_div_mod_unsupported")
+            self.assertEqual(r.table, "model_accuracy")
+
+        # F12: Strict `_cast_expr_sql` allowlist (no silent DOUBLE->BIGINT, DOUBLE->TEXT, BIGINT->TEXT, TEXT->BIGINT)
+        for coerce_sql in (
+            "UPDATE model_accuracy SET correct_count = accuracy WHERE id = ?",
+            "UPDATE model_accuracy SET correct_count = 1.5 WHERE id = ?",
+            "UPDATE model_accuracy SET model_name = accuracy WHERE id = ?",
+            "UPDATE model_accuracy SET model_name = total_count WHERE id = ?",
+            "UPDATE model_accuracy SET total_count = model_name WHERE id = ?",
+            "UPDATE model_accuracy SET correct_count = (SELECT accuracy FROM model_accuracy WHERE id = 1) WHERE id = ?",
+        ):
+            r = translate_dml(coerce_sql, [1], schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"F12 unallowed coercion leaked: {coerce_sql}")
+            self.assertEqual(r.reason, "unsupported_type_coercion")
+            self.assertEqual(r.table, "model_accuracy")
+
+        # F13: All remaining semantic divergence rejections
+        f13_cases = [
+            ("INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / COUNT(*), COUNT(*) FROM predictions GROUP BY stock_id, model_name", [], "sum_in_division_unsupported"),
+            ("INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / 2, COUNT(*) FROM predictions GROUP BY stock_id, model_name", [], "sum_in_division_unsupported"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = json_object('a', 1) WHERE probe_id = ?", ["p"], "function_not_whitelisted"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = json_extract('{\"a\":true}', '$.a') WHERE probe_id = ?", ["p"], "json_extract_bool_or_composite_unsupported"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = json_extract('{\"a\":[1,2]}', '$.a') WHERE probe_id = ?", ["p"], "json_extract_bool_or_composite_unsupported"),
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.b'), '2026-12-20' FROM json_each(?)", ['[{"b":true}]'], "json_extract_bool_or_composite_unsupported"),
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.a'), '2026-12-20' FROM json_each(?)", ['[{"a":[1,2]}]'], "json_extract_bool_or_composite_unsupported"),
+            ("INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', value, '2026-12-20' FROM json_each(?)", ["[true, false]"], "json_each_boolean_unsupported"),
+            ("UPDATE model_accuracy SET total_count = 1 | 2 + 3 WHERE id = ?", [1], "bitwise_additive_mix_unsupported"),
+            ("UPDATE model_accuracy SET total_count = 1 + 2 & 3 WHERE id = ?", [1], "bitwise_additive_mix_unsupported"),
+            ("UPDATE model_accuracy SET accuracy = accuracy + 0.1 WHERE id = ?", [1], "float_literal_arithmetic_unsupported"),
+            ("UPDATE model_accuracy SET accuracy = total_count * 0.25 WHERE id = ?", [1], "float_literal_arithmetic_unsupported"),
+            ("UPDATE persona_opinions SET trust_is_window_dress = CAST(trust_reason AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+            ("UPDATE persona_opinions SET trust_is_window_dress = CAST('0x10' AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+            ("UPDATE persona_opinions SET trust_strength = CAST('inf' AS REAL) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+            ("UPDATE persona_opinions SET trust_is_window_dress = CAST('1_0' AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+            ("UPDATE persona_opinions SET trust_is_window_dress = ? WHERE date = ? AND symbol = ?", ["0x10", "2026-12-20", "2330"], "non_integral_for_bigint"),
+            ("UPDATE persona_opinions SET trust_strength = ? WHERE date = ? AND symbol = ?", ["inf", "2026-12-20", "2330"], "invalid_float_param"),
+            ("UPDATE persona_opinions SET trust_is_window_dress = ? WHERE date = ? AND symbol = ?", ["1_0", "2026-12-20", "2330"], "non_integral_for_bigint"),
+            ("UPDATE model_accuracy SET total_count = MAX(total_count, '0') WHERE id = ?", [1], "mixed_type_minmax_unsupported"),
+            ("UPDATE model_accuracy SET total_count = MAX(total_count, ?) WHERE id = ?", ["0", 1], "mixed_type_minmax_unsupported"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?", ["2026-02-30", "p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = date(2461030.5) WHERE probe_id = ?", ["p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?", ["2461030.5", "p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = datetime(?) WHERE probe_id = ?", ["24:00:00", "p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = datetime(?) WHERE probe_id = ?", ["2026-12-20 24:00:00", "p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?", ["10:00", "p"], "unsupported_datetime_value"),
+            ("UPDATE data_domain_cutover_probe_canary SET payload = datetime(?) WHERE probe_id = ?", ["10:00", "p"], "unsupported_datetime_value"),
+        ]
+        for sql, params, expected_reason in f13_cases:
+            r = translate_dml(sql, params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"F13 case leaked: {sql}")
+            self.assertEqual(r.reason, expected_reason, f"F13 reason mismatch for {sql}: got {r.reason}")
+            self.assertIsNotNone(r.table, f"F13 unsupported missing table for {sql}")
 
 
 @pytest.mark.live_pg
@@ -1091,7 +1208,7 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
             nparams = len(re.findall(r"\?\d*", no_str))
             res = translate_dml(
                 item["sql"],
-                [1] * nparams,
+                [None] * nparams,
                 d1_meta={"last_row_id": 1, "changes": 1},
                 schema=self.schema,
             )
@@ -1168,8 +1285,13 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
             scon.close()
 
         # 2. PG16 execution via translate_flush_entries
+        # F10: prediction_cold_stats_sql uses SUM(REAL) -> returns unsupported with table='prediction_cold_stats_v1'
+        # so S1-3/S1-4 queues it for keyrange catch-up, while the exact DELETE and receipt INSERT stay ok!
         translated = translate_flush_entries(batch_entries, schema=self.schema)
-        self.assertEqual([r.status for r in translated], ["ok", "ok", "ok"])
+        self.assertEqual([r.status for r in translated], ["unsupported", "ok", "ok"])
+        self.assertEqual(translated[0].reason, "sum_non_bigint_unsupported")
+        self.assertEqual(translated[0].table, "prediction_cold_stats_v1")
+        self.assertEqual(translated[0].tables, ("prediction_cold_stats_v1",))
 
         with self.psycopg.connect(self.dsn) as pconn:
             with pconn.cursor() as cur:
@@ -1181,32 +1303,36 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
                     self.assertEqual(sres.status, "ok")
                     for stmt in sres.statements:
                         rcur.execute(stmt.sql, stmt.params)
-                for tres in translated:
+                for tres in translated[1:]:
                     for stmt in tres.statements:
                         rcur.execute(stmt.sql, stmt.params)
             with pconn.cursor(row_factory=self.psycopg.rows.dict_row) as cur:
                 cur.execute("SELECT * FROM learning.predictions ORDER BY id")
                 pg_pred = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
-                cur.execute("SELECT * FROM learning.prediction_cold_stats_v1 ORDER BY stock_id, model_name")
-                pg_cold = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
                 cur.execute("SELECT * FROM learning.learning_retention_releases_v1 ORDER BY artifact_id")
                 pg_rec = [{k: v for k, v in dict(r).items() if k != "legacy_rowid"} for r in cur.fetchall()]
             pconn.rollback()
 
         _assert_rows_parity(self, "f2_drain_predictions", sq_pred, pg_pred, [])
-        _assert_rows_parity(self, "f2_drain_prediction_cold_stats", sq_cold, pg_cold, ["updated_at"])
         _assert_rows_parity(self, "f2_drain_receipt", sq_rec, pg_rec, ["released_at"])
         self.assertEqual(len(pg_pred), 1)
-        self.assertEqual(len(pg_cold), 1)
+        self.assertEqual(len(sq_cold), 1)
         self.assertEqual(pg_rec[0]["row_count"], 1)
 
-    def test_10_f8_f9_dual_run_parity_pg16(self) -> None:
-        """F8 + F9 live PG16 dual-run assertions: CAST(... AS INTEGER) * 0.25 -> 2.5,
-        ORDER BY nullable ASC NULLS FIRST / DESC NULLS LAST, and boolean -> TEXT '1'/'0'/NULL."""
-        c_mul = next(c for c in self.corpus["cases"] if c["id"] == "f8_mul_cast_int_by_float_param_parity")
+    def test_10_f8_f9_f10_dual_run_parity_pg16(self) -> None:
+        """F8 + F9 + F10 live PG16 dual-run assertions: BIGINT * 0.25 -> 2.5,
+        ORDER BY nullable ASC NULLS FIRST / DESC NULLS LAST, boolean -> TEXT '1'/'0'/NULL,
+        and SUM(CASE ... 1 ELSE 0) integer summation parity."""
+        c_mul = next(c for c in self.corpus["cases"] if c["id"] == "f8_mul_bigint_by_float_param_parity")
         s_mul, p_mul = self._run_dual_case(c_mul)
         _assert_rows_parity(self, c_mul["id"], s_mul, p_mul, [])
         self.assertAlmostEqual(p_mul[0]["trust_strength"], 2.5)
+
+        c_sum = next(c for c in self.corpus["cases"] if c["id"] == "f10_sum_bigint_case_parity")
+        s_sum, p_sum = self._run_dual_case(c_sum)
+        _assert_rows_parity(self, c_sum["id"], s_sum, p_sum, ["updated_at"])
+        self.assertEqual(p_sum[0]["d_total"], 2)
+        self.assertEqual(p_sum[0]["d_correct"], 1)
 
         c_asc = next(c for c in self.corpus["cases"] if c["id"] == "f9_order_by_nullable_asc_limit_1")
         s_asc, p_asc = self._run_dual_case(c_asc)

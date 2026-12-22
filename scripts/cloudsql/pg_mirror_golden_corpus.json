@@ -1,7 +1,7 @@
 {
   "schema_version": "stockvision-pg-mirror-corpus-v1",
   "target_schema": "learning",
-  "case_count": 102,
+  "case_count": 132,
   "cases": [
     {
       "id": "a3_or_ignore_conflict_noop",
@@ -724,13 +724,13 @@
     {
       "id": "a8_bool_nan_and_affinity_coercion",
       "category": "a8_types",
-      "description": "A8: bool->1/0, NaN->NULL, integral float->BIGINT, numeric string->BIGINT/REAL, int->TEXT",
+      "description": "A8: bool->1/0, NaN->NULL, integral float->BIGINT, numeric string->BIGINT/REAL (F11: TEXT takes str only)",
       "setup_sqlite_sql": [],
       "input_sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       "input_params": [
         101,
         "2330",
-        12345,
+        "12345",
         "2026-12",
         10.0,
         true,
@@ -949,23 +949,23 @@
       ]
     },
     {
-      "id": "f8_mul_cast_int_by_float_param_parity",
+      "id": "f8_mul_bigint_by_float_param_parity",
       "category": "a8_types",
-      "description": "F8: CAST(text_col AS INTEGER) * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
+      "description": "F8: BIGINT col * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
       "setup_sqlite_sql": [
         {
-          "sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, trust_reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, trust_is_window_dress, created_at) VALUES (?, ?, ?, ?, ?, ?)",
           "params": [
             "2026-12-20",
             "2330",
             "bull",
             0.0,
-            "10",
+            10,
             "2026-12-20 00:00:00"
           ]
         }
       ],
-      "input_sql": "UPDATE persona_opinions SET trust_strength = CAST(trust_reason AS INTEGER) * ? WHERE date = ? AND symbol = ?",
+      "input_sql": "UPDATE persona_opinions SET trust_strength = trust_is_window_dress * ? WHERE date = ? AND symbol = ?",
       "input_params": [
         0.25,
         "2026-12-20",
@@ -982,7 +982,7 @@
       "expected_injected_identity": false,
       "expected_pg_statements": [
         {
-          "sql": "UPDATE learning.persona_opinions SET trust_strength = (trunc((trust_reason)::numeric)::bigint * $1::double precision) WHERE (date = $2::text AND symbol = $3::text)",
+          "sql": "UPDATE learning.persona_opinions SET trust_strength = (trust_is_window_dress * $1::double precision) WHERE (date = $2::text AND symbol = $3::text)",
           "params": [
             0.25,
             "2026-12-20",
@@ -1002,12 +1002,114 @@
           "symbol": "2330",
           "trust_signal": "bull",
           "trust_strength": 2.5,
-          "trust_reason": "10",
-          "trust_is_window_dress": 0,
+          "trust_reason": null,
+          "trust_is_window_dress": 10,
           "retail_signal": null,
           "retail_strength": null,
           "retail_reason": null,
           "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "f10_sum_bigint_case_parity",
+      "category": "a8_types",
+      "description": "F10: SUM(CASE WHEN ... THEN 1 ELSE 0 END) (BIGINT arg) stays ok with exact SQLite/PG16 parity",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO predictions (id, stock_id, model_name, prediction_date, direction_correct, generated_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)",
+          "params": [
+            501,
+            2330,
+            "lgbm",
+            "2026-05-01",
+            1,
+            "2026-05-01 00:00:00",
+            "2026-05-01 00:00:00",
+            502,
+            2330,
+            "lgbm",
+            "2026-05-02",
+            0,
+            "2026-05-02 00:00:00",
+            "2026-05-02 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, archived_rows) SELECT p.stock_id, p.model_name, SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), COUNT(*) FROM predictions p GROUP BY p.stock_id, p.model_name",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "prediction_cold_stats_v1",
+      "expected_tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "expected_read_tables": [
+        "predictions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, archived_rows) SELECT p.stock_id, p.model_name, SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), COUNT(*) FROM learning.predictions AS p GROUP BY p.stock_id, p.model_name",
+          "params": []
+        }
+      ],
+      "verify_table": "prediction_cold_stats_v1",
+      "verify_order_by": [
+        "stock_id",
+        "model_name"
+      ],
+      "clock_columns": [
+        "updated_at"
+      ],
+      "expected_rows": [
+        {
+          "stock_id": 2330,
+          "model_name": "lgbm",
+          "d_total": 2,
+          "d_correct": 1,
+          "d_err_sum": null,
+          "d_err_n": 0,
+          "d_low_total": 0,
+          "d_low_correct": 0,
+          "d_high_total": 0,
+          "d_high_correct": 0,
+          "d_win_sum": null,
+          "d_win_n": 0,
+          "d_loss_sum": null,
+          "d_loss_n": 0,
+          "d_pnl_sum": null,
+          "d_pnl_n": 0,
+          "d_r_sum": null,
+          "d_r_n": 0,
+          "d_gross_profit": null,
+          "d_gross_loss": null,
+          "d_hit_target": 0,
+          "d_hit_stop": 0,
+          "t_total": 0,
+          "t_wins": 0,
+          "t_losses": 0,
+          "t_pnl_sum": null,
+          "t_win_sum": null,
+          "t_loss_sum": null,
+          "t_max": null,
+          "t_min": null,
+          "t_gross_profit": null,
+          "t_gross_loss": null,
+          "t_r_sum": null,
+          "t_r_n": 0,
+          "t_hit_t1": 0,
+          "t_hit_t2": 0,
+          "t_hit_stop": 0,
+          "t_expired": 0,
+          "t_mfe_sum": null,
+          "t_mfe_n": 0,
+          "t_mae_sum": null,
+          "t_mae_n": 0,
+          "label_v4_violations": 0,
+          "archived_rows": 2,
+          "updated_at": "<UTC_CLOCK>"
         }
       ]
     },
@@ -4163,75 +4265,15 @@
     {
       "id": "retention_prediction_cold_stats_rollup",
       "category": "retention_batch_companion",
-      "description": "F1 batch companion: verbatim TS 41-column predictionColdStatsStatement with existing row conflict (verifies ON CONFLICT DO UPDATE unqualified target column qualification, predictions.rowid->id, ABS(), MAX/MIN)",
-      "setup_sqlite_sql": [
-        {
-          "sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, d_err_sum, d_err_n, t_total, t_wins, t_pnl_sum, t_max, t_min, archived_rows, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          "params": [
-            2330,
-            "lgbm",
-            3,
-            2,
-            0.04,
-            2,
-            2,
-            1,
-            0.03,
-            0.04,
-            null,
-            3,
-            "2026-12-19 00:00:00"
-          ]
-        },
-        {
-          "sql": "INSERT INTO predictions (id, stock_id, model_name, prediction_date, direction_correct, price_error_pct, market_risk_level, actual_return_pct, trade_pnl_pct, trade_pnl_r, trade_outcome, max_favorable_pct, max_adverse_pct, verification_label_schema_version, verification_label_end_date, verification_label_known_date, generated_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          "params": [
-            10,
-            2330,
-            "lgbm",
-            "2026-05-01",
-            1,
-            0.02,
-            "green",
-            0.06,
-            0.05,
-            1.5,
-            "hit_target1",
-            0.08,
-            -0.01,
-            "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
-            "2026-05-08",
-            "2026-05-09",
-            "2026-05-01 00:00:00",
-            "2026-05-01 00:00:00",
-            11,
-            2330,
-            "lgbm",
-            "2026-05-02",
-            0,
-            0.03,
-            "red",
-            -0.05,
-            -0.04,
-            -1.0,
-            "hit_stop",
-            0.01,
-            -0.06,
-            "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
-            "2026-05-01",
-            "2026-05-02",
-            "2026-05-01 00:00:00",
-            "2026-05-01 00:00:00"
-          ]
-        }
-      ],
+      "description": "F10 (SPEC §14-4): verbatim TS 41-column predictionColdStatsStatement uses SUM(REAL) (SQLite Kahan summation vs PG plain IEEE addition) -> must return unsupported with table='prediction_cold_stats_v1'",
+      "setup_sqlite_sql": [],
       "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, d_err_sum, d_err_n, d_low_total, d_low_correct, d_high_total, d_high_correct, d_win_sum, d_win_n, d_loss_sum, d_loss_n, d_pnl_sum, d_pnl_n, d_r_sum, d_r_n, d_gross_profit, d_gross_loss, d_hit_target, d_hit_stop, t_total, t_wins, t_losses, t_pnl_sum, t_win_sum, t_loss_sum, t_max, t_min, t_gross_profit, t_gross_loss, t_r_sum, t_r_n, t_hit_t1, t_hit_t2, t_hit_stop, t_expired, t_mfe_sum, t_mfe_n, t_mae_sum, t_mae_n, label_v4_violations, archived_rows)\n    SELECT p.stock_id, p.model_name, SUM(CASE WHEN p.direction_correct IN (0,1) THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN p.price_error_pct END), COUNT(CASE WHEN p.direction_correct IN (0,1) THEN p.price_error_pct END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.market_risk_level IN ('green','yellow') THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.market_risk_level IN ('green','yellow') THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.market_risk_level IN ('red','black') THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.market_risk_level IN ('red','black') THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.direction_correct=1 THEN p.actual_return_pct END), COUNT(CASE WHEN p.direction_correct IN (0,1) AND p.direction_correct=1 THEN p.actual_return_pct END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.direction_correct=0 THEN p.actual_return_pct END), COUNT(CASE WHEN p.direction_correct IN (0,1) AND p.direction_correct=0 THEN p.actual_return_pct END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN p.trade_pnl_pct END), COUNT(CASE WHEN p.direction_correct IN (0,1) THEN p.trade_pnl_pct END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN p.trade_pnl_r END), COUNT(CASE WHEN p.direction_correct IN (0,1) THEN p.trade_pnl_r END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct ELSE 0 END END), SUM(CASE WHEN p.direction_correct IN (0,1) THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), SUM(CASE WHEN p.direction_correct IN (0,1) AND (p.trade_outcome='hit_target1' OR p.trade_outcome='hit_target2') THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0,1) AND p.trade_outcome='hit_stop' THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct < 0 THEN 1 ELSE 0 END), SUM(p.trade_pnl_pct), SUM(CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct END), SUM(CASE WHEN p.trade_pnl_pct < 0 THEN p.trade_pnl_pct END), MAX(p.trade_pnl_pct), MIN(p.trade_pnl_pct), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct ELSE 0 END END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.trade_pnl_r END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.trade_pnl_r END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL AND p.trade_outcome='hit_target1' THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL AND p.trade_outcome='hit_target2' THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL AND p.trade_outcome='hit_stop' THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL AND p.trade_outcome='expired' THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_favorable_pct END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_favorable_pct END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_adverse_pct END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_adverse_pct END), SUM(CASE WHEN p.verification_label_schema_version='next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4' AND (p.prediction_date IS NULL OR p.verification_label_end_date < p.prediction_date OR p.verification_label_known_date <= p.prediction_date) THEN 1 ELSE 0 END), COUNT(*)\n      FROM predictions p\n     WHERE p.rowid IN (SELECT value FROM json_each(?))\n     GROUP BY p.stock_id, p.model_name\n    ON CONFLICT(stock_id, model_name) DO UPDATE SET\n      d_total=d_total+excluded.d_total,\n      d_correct=d_correct+excluded.d_correct,\n      d_err_sum=CASE WHEN d_err_sum IS NULL THEN excluded.d_err_sum WHEN excluded.d_err_sum IS NULL THEN d_err_sum ELSE d_err_sum+excluded.d_err_sum END,\n      d_err_n=d_err_n+excluded.d_err_n,\n      d_low_total=d_low_total+excluded.d_low_total,\n      d_low_correct=d_low_correct+excluded.d_low_correct,\n      d_high_total=d_high_total+excluded.d_high_total,\n      d_high_correct=d_high_correct+excluded.d_high_correct,\n      d_win_sum=CASE WHEN d_win_sum IS NULL THEN excluded.d_win_sum WHEN excluded.d_win_sum IS NULL THEN d_win_sum ELSE d_win_sum+excluded.d_win_sum END,\n      d_win_n=d_win_n+excluded.d_win_n,\n      d_loss_sum=CASE WHEN d_loss_sum IS NULL THEN excluded.d_loss_sum WHEN excluded.d_loss_sum IS NULL THEN d_loss_sum ELSE d_loss_sum+excluded.d_loss_sum END,\n      d_loss_n=d_loss_n+excluded.d_loss_n,\n      d_pnl_sum=CASE WHEN d_pnl_sum IS NULL THEN excluded.d_pnl_sum WHEN excluded.d_pnl_sum IS NULL THEN d_pnl_sum ELSE d_pnl_sum+excluded.d_pnl_sum END,\n      d_pnl_n=d_pnl_n+excluded.d_pnl_n,\n      d_r_sum=CASE WHEN d_r_sum IS NULL THEN excluded.d_r_sum WHEN excluded.d_r_sum IS NULL THEN d_r_sum ELSE d_r_sum+excluded.d_r_sum END,\n      d_r_n=d_r_n+excluded.d_r_n,\n      d_gross_profit=CASE WHEN d_gross_profit IS NULL THEN excluded.d_gross_profit WHEN excluded.d_gross_profit IS NULL THEN d_gross_profit ELSE d_gross_profit+excluded.d_gross_profit END,\n      d_gross_loss=CASE WHEN d_gross_loss IS NULL THEN excluded.d_gross_loss WHEN excluded.d_gross_loss IS NULL THEN d_gross_loss ELSE d_gross_loss+excluded.d_gross_loss END,\n      d_hit_target=d_hit_target+excluded.d_hit_target,\n      d_hit_stop=d_hit_stop+excluded.d_hit_stop,\n      t_total=t_total+excluded.t_total,\n      t_wins=t_wins+excluded.t_wins,\n      t_losses=t_losses+excluded.t_losses,\n      t_pnl_sum=CASE WHEN t_pnl_sum IS NULL THEN excluded.t_pnl_sum WHEN excluded.t_pnl_sum IS NULL THEN t_pnl_sum ELSE t_pnl_sum+excluded.t_pnl_sum END,\n      t_win_sum=CASE WHEN t_win_sum IS NULL THEN excluded.t_win_sum WHEN excluded.t_win_sum IS NULL THEN t_win_sum ELSE t_win_sum+excluded.t_win_sum END,\n      t_loss_sum=CASE WHEN t_loss_sum IS NULL THEN excluded.t_loss_sum WHEN excluded.t_loss_sum IS NULL THEN t_loss_sum ELSE t_loss_sum+excluded.t_loss_sum END,\n      t_max=CASE WHEN t_max IS NULL THEN excluded.t_max WHEN excluded.t_max IS NULL THEN t_max ELSE max(t_max,excluded.t_max) END,\n      t_min=CASE WHEN t_min IS NULL THEN excluded.t_min WHEN excluded.t_min IS NULL THEN t_min ELSE min(t_min,excluded.t_min) END,\n      t_gross_profit=CASE WHEN t_gross_profit IS NULL THEN excluded.t_gross_profit WHEN excluded.t_gross_profit IS NULL THEN t_gross_profit ELSE t_gross_profit+excluded.t_gross_profit END,\n      t_gross_loss=CASE WHEN t_gross_loss IS NULL THEN excluded.t_gross_loss WHEN excluded.t_gross_loss IS NULL THEN t_gross_loss ELSE t_gross_loss+excluded.t_gross_loss END,\n      t_r_sum=CASE WHEN t_r_sum IS NULL THEN excluded.t_r_sum WHEN excluded.t_r_sum IS NULL THEN t_r_sum ELSE t_r_sum+excluded.t_r_sum END,\n      t_r_n=t_r_n+excluded.t_r_n,\n      t_hit_t1=t_hit_t1+excluded.t_hit_t1,\n      t_hit_t2=t_hit_t2+excluded.t_hit_t2,\n      t_hit_stop=t_hit_stop+excluded.t_hit_stop,\n      t_expired=t_expired+excluded.t_expired,\n      t_mfe_sum=CASE WHEN t_mfe_sum IS NULL THEN excluded.t_mfe_sum WHEN excluded.t_mfe_sum IS NULL THEN t_mfe_sum ELSE t_mfe_sum+excluded.t_mfe_sum END,\n      t_mfe_n=t_mfe_n+excluded.t_mfe_n,\n      t_mae_sum=CASE WHEN t_mae_sum IS NULL THEN excluded.t_mae_sum WHEN excluded.t_mae_sum IS NULL THEN t_mae_sum ELSE t_mae_sum+excluded.t_mae_sum END,\n      t_mae_n=t_mae_n+excluded.t_mae_n,\n      label_v4_violations=label_v4_violations+excluded.label_v4_violations,\n      archived_rows=archived_rows+excluded.archived_rows,\n      updated_at=CURRENT_TIMESTAMP",
       "input_params": [
         "[10, 11]"
       ],
       "d1_meta": null,
-      "expected_status": "ok",
-      "expected_reason": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_non_bigint_unsupported",
       "expected_table": "prediction_cold_stats_v1",
       "expected_tables": [
         "prediction_cold_stats_v1"
@@ -4240,76 +4282,16 @@
         "predictions"
       ],
       "expected_injected_identity": false,
-      "expected_pg_statements": [
-        {
-          "sql": "INSERT INTO learning.prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, d_err_sum, d_err_n, d_low_total, d_low_correct, d_high_total, d_high_correct, d_win_sum, d_win_n, d_loss_sum, d_loss_n, d_pnl_sum, d_pnl_n, d_r_sum, d_r_n, d_gross_profit, d_gross_loss, d_hit_target, d_hit_stop, t_total, t_wins, t_losses, t_pnl_sum, t_win_sum, t_loss_sum, t_max, t_min, t_gross_profit, t_gross_loss, t_r_sum, t_r_n, t_hit_t1, t_hit_t2, t_hit_stop, t_expired, t_mfe_sum, t_mfe_n, t_mae_sum, t_mae_n, label_v4_violations, archived_rows) SELECT p.stock_id, p.model_name, SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.price_error_pct END), COUNT(CASE WHEN p.direction_correct IN (0, 1) THEN p.price_error_pct END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.market_risk_level IN ('green', 'yellow')) THEN 1 ELSE 0 END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.market_risk_level IN ('green', 'yellow')) THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.market_risk_level IN ('red', 'black')) THEN 1 ELSE 0 END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.market_risk_level IN ('red', 'black')) THEN p.direction_correct ELSE 0 END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.direction_correct = 1) THEN p.actual_return_pct END), COUNT(CASE WHEN (p.direction_correct IN (0, 1) AND p.direction_correct = 1) THEN p.actual_return_pct END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.direction_correct = 0) THEN p.actual_return_pct END), COUNT(CASE WHEN (p.direction_correct IN (0, 1) AND p.direction_correct = 0) THEN p.actual_return_pct END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.trade_pnl_pct END), COUNT(CASE WHEN p.direction_correct IN (0, 1) THEN p.trade_pnl_pct END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.trade_pnl_r END), COUNT(CASE WHEN p.direction_correct IN (0, 1) THEN p.trade_pnl_r END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct ELSE 0 END END), SUM(CASE WHEN p.direction_correct IN (0, 1) THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND ((p.trade_outcome = 'hit_target1' OR p.trade_outcome = 'hit_target2'))) THEN 1 ELSE 0 END), SUM(CASE WHEN (p.direction_correct IN (0, 1) AND p.trade_outcome = 'hit_stop') THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct < 0 THEN 1 ELSE 0 END), SUM(p.trade_pnl_pct), SUM(CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct END), SUM(CASE WHEN p.trade_pnl_pct < 0 THEN p.trade_pnl_pct END), MAX(p.trade_pnl_pct), MIN(p.trade_pnl_pct), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN CASE WHEN p.trade_pnl_pct > 0 THEN p.trade_pnl_pct ELSE 0 END END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN CASE WHEN p.trade_pnl_pct < 0 THEN ABS(p.trade_pnl_pct) ELSE 0 END END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.trade_pnl_r END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.trade_pnl_r END), SUM(CASE WHEN (p.trade_pnl_pct IS NOT NULL AND p.trade_outcome = 'hit_target1') THEN 1 ELSE 0 END), SUM(CASE WHEN (p.trade_pnl_pct IS NOT NULL AND p.trade_outcome = 'hit_target2') THEN 1 ELSE 0 END), SUM(CASE WHEN (p.trade_pnl_pct IS NOT NULL AND p.trade_outcome = 'hit_stop') THEN 1 ELSE 0 END), SUM(CASE WHEN (p.trade_pnl_pct IS NOT NULL AND p.trade_outcome = 'expired') THEN 1 ELSE 0 END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_favorable_pct END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_favorable_pct END), SUM(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_adverse_pct END), COUNT(CASE WHEN p.trade_pnl_pct IS NOT NULL THEN p.max_adverse_pct END), SUM(CASE WHEN (p.verification_label_schema_version = 'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4' AND (((p.prediction_date IS NULL OR p.verification_label_end_date < p.prediction_date) OR p.verification_label_known_date <= p.prediction_date))) THEN 1 ELSE 0 END), COUNT(*) FROM learning.predictions AS p WHERE p.id IN (SELECT trunc((value)::numeric)::bigint FROM jsonb_array_elements_text(($1::text)::jsonb) AS _je(value)) GROUP BY p.stock_id, p.model_name ON CONFLICT (stock_id, model_name) DO UPDATE SET d_total = (learning.prediction_cold_stats_v1.d_total + EXCLUDED.d_total), d_correct = (learning.prediction_cold_stats_v1.d_correct + EXCLUDED.d_correct), d_err_sum = CASE WHEN learning.prediction_cold_stats_v1.d_err_sum IS NULL THEN EXCLUDED.d_err_sum WHEN EXCLUDED.d_err_sum IS NULL THEN learning.prediction_cold_stats_v1.d_err_sum ELSE (learning.prediction_cold_stats_v1.d_err_sum + EXCLUDED.d_err_sum) END, d_err_n = (learning.prediction_cold_stats_v1.d_err_n + EXCLUDED.d_err_n), d_low_total = (learning.prediction_cold_stats_v1.d_low_total + EXCLUDED.d_low_total), d_low_correct = (learning.prediction_cold_stats_v1.d_low_correct + EXCLUDED.d_low_correct), d_high_total = (learning.prediction_cold_stats_v1.d_high_total + EXCLUDED.d_high_total), d_high_correct = (learning.prediction_cold_stats_v1.d_high_correct + EXCLUDED.d_high_correct), d_win_sum = CASE WHEN learning.prediction_cold_stats_v1.d_win_sum IS NULL THEN EXCLUDED.d_win_sum WHEN EXCLUDED.d_win_sum IS NULL THEN learning.prediction_cold_stats_v1.d_win_sum ELSE (learning.prediction_cold_stats_v1.d_win_sum + EXCLUDED.d_win_sum) END, d_win_n = (learning.prediction_cold_stats_v1.d_win_n + EXCLUDED.d_win_n), d_loss_sum = CASE WHEN learning.prediction_cold_stats_v1.d_loss_sum IS NULL THEN EXCLUDED.d_loss_sum WHEN EXCLUDED.d_loss_sum IS NULL THEN learning.prediction_cold_stats_v1.d_loss_sum ELSE (learning.prediction_cold_stats_v1.d_loss_sum + EXCLUDED.d_loss_sum) END, d_loss_n = (learning.prediction_cold_stats_v1.d_loss_n + EXCLUDED.d_loss_n), d_pnl_sum = CASE WHEN learning.prediction_cold_stats_v1.d_pnl_sum IS NULL THEN EXCLUDED.d_pnl_sum WHEN EXCLUDED.d_pnl_sum IS NULL THEN learning.prediction_cold_stats_v1.d_pnl_sum ELSE (learning.prediction_cold_stats_v1.d_pnl_sum + EXCLUDED.d_pnl_sum) END, d_pnl_n = (learning.prediction_cold_stats_v1.d_pnl_n + EXCLUDED.d_pnl_n), d_r_sum = CASE WHEN learning.prediction_cold_stats_v1.d_r_sum IS NULL THEN EXCLUDED.d_r_sum WHEN EXCLUDED.d_r_sum IS NULL THEN learning.prediction_cold_stats_v1.d_r_sum ELSE (learning.prediction_cold_stats_v1.d_r_sum + EXCLUDED.d_r_sum) END, d_r_n = (learning.prediction_cold_stats_v1.d_r_n + EXCLUDED.d_r_n), d_gross_profit = CASE WHEN learning.prediction_cold_stats_v1.d_gross_profit IS NULL THEN EXCLUDED.d_gross_profit WHEN EXCLUDED.d_gross_profit IS NULL THEN learning.prediction_cold_stats_v1.d_gross_profit ELSE (learning.prediction_cold_stats_v1.d_gross_profit + EXCLUDED.d_gross_profit) END, d_gross_loss = CASE WHEN learning.prediction_cold_stats_v1.d_gross_loss IS NULL THEN EXCLUDED.d_gross_loss WHEN EXCLUDED.d_gross_loss IS NULL THEN learning.prediction_cold_stats_v1.d_gross_loss ELSE (learning.prediction_cold_stats_v1.d_gross_loss + EXCLUDED.d_gross_loss) END, d_hit_target = (learning.prediction_cold_stats_v1.d_hit_target + EXCLUDED.d_hit_target), d_hit_stop = (learning.prediction_cold_stats_v1.d_hit_stop + EXCLUDED.d_hit_stop), t_total = (learning.prediction_cold_stats_v1.t_total + EXCLUDED.t_total), t_wins = (learning.prediction_cold_stats_v1.t_wins + EXCLUDED.t_wins), t_losses = (learning.prediction_cold_stats_v1.t_losses + EXCLUDED.t_losses), t_pnl_sum = CASE WHEN learning.prediction_cold_stats_v1.t_pnl_sum IS NULL THEN EXCLUDED.t_pnl_sum WHEN EXCLUDED.t_pnl_sum IS NULL THEN learning.prediction_cold_stats_v1.t_pnl_sum ELSE (learning.prediction_cold_stats_v1.t_pnl_sum + EXCLUDED.t_pnl_sum) END, t_win_sum = CASE WHEN learning.prediction_cold_stats_v1.t_win_sum IS NULL THEN EXCLUDED.t_win_sum WHEN EXCLUDED.t_win_sum IS NULL THEN learning.prediction_cold_stats_v1.t_win_sum ELSE (learning.prediction_cold_stats_v1.t_win_sum + EXCLUDED.t_win_sum) END, t_loss_sum = CASE WHEN learning.prediction_cold_stats_v1.t_loss_sum IS NULL THEN EXCLUDED.t_loss_sum WHEN EXCLUDED.t_loss_sum IS NULL THEN learning.prediction_cold_stats_v1.t_loss_sum ELSE (learning.prediction_cold_stats_v1.t_loss_sum + EXCLUDED.t_loss_sum) END, t_max = CASE WHEN learning.prediction_cold_stats_v1.t_max IS NULL THEN EXCLUDED.t_max WHEN EXCLUDED.t_max IS NULL THEN learning.prediction_cold_stats_v1.t_max ELSE (CASE WHEN (learning.prediction_cold_stats_v1.t_max IS NULL OR EXCLUDED.t_max IS NULL) THEN NULL ELSE GREATEST(learning.prediction_cold_stats_v1.t_max, EXCLUDED.t_max) END) END, t_min = CASE WHEN learning.prediction_cold_stats_v1.t_min IS NULL THEN EXCLUDED.t_min WHEN EXCLUDED.t_min IS NULL THEN learning.prediction_cold_stats_v1.t_min ELSE (CASE WHEN (learning.prediction_cold_stats_v1.t_min IS NULL OR EXCLUDED.t_min IS NULL) THEN NULL ELSE LEAST(learning.prediction_cold_stats_v1.t_min, EXCLUDED.t_min) END) END, t_gross_profit = CASE WHEN learning.prediction_cold_stats_v1.t_gross_profit IS NULL THEN EXCLUDED.t_gross_profit WHEN EXCLUDED.t_gross_profit IS NULL THEN learning.prediction_cold_stats_v1.t_gross_profit ELSE (learning.prediction_cold_stats_v1.t_gross_profit + EXCLUDED.t_gross_profit) END, t_gross_loss = CASE WHEN learning.prediction_cold_stats_v1.t_gross_loss IS NULL THEN EXCLUDED.t_gross_loss WHEN EXCLUDED.t_gross_loss IS NULL THEN learning.prediction_cold_stats_v1.t_gross_loss ELSE (learning.prediction_cold_stats_v1.t_gross_loss + EXCLUDED.t_gross_loss) END, t_r_sum = CASE WHEN learning.prediction_cold_stats_v1.t_r_sum IS NULL THEN EXCLUDED.t_r_sum WHEN EXCLUDED.t_r_sum IS NULL THEN learning.prediction_cold_stats_v1.t_r_sum ELSE (learning.prediction_cold_stats_v1.t_r_sum + EXCLUDED.t_r_sum) END, t_r_n = (learning.prediction_cold_stats_v1.t_r_n + EXCLUDED.t_r_n), t_hit_t1 = (learning.prediction_cold_stats_v1.t_hit_t1 + EXCLUDED.t_hit_t1), t_hit_t2 = (learning.prediction_cold_stats_v1.t_hit_t2 + EXCLUDED.t_hit_t2), t_hit_stop = (learning.prediction_cold_stats_v1.t_hit_stop + EXCLUDED.t_hit_stop), t_expired = (learning.prediction_cold_stats_v1.t_expired + EXCLUDED.t_expired), t_mfe_sum = CASE WHEN learning.prediction_cold_stats_v1.t_mfe_sum IS NULL THEN EXCLUDED.t_mfe_sum WHEN EXCLUDED.t_mfe_sum IS NULL THEN learning.prediction_cold_stats_v1.t_mfe_sum ELSE (learning.prediction_cold_stats_v1.t_mfe_sum + EXCLUDED.t_mfe_sum) END, t_mfe_n = (learning.prediction_cold_stats_v1.t_mfe_n + EXCLUDED.t_mfe_n), t_mae_sum = CASE WHEN learning.prediction_cold_stats_v1.t_mae_sum IS NULL THEN EXCLUDED.t_mae_sum WHEN EXCLUDED.t_mae_sum IS NULL THEN learning.prediction_cold_stats_v1.t_mae_sum ELSE (learning.prediction_cold_stats_v1.t_mae_sum + EXCLUDED.t_mae_sum) END, t_mae_n = (learning.prediction_cold_stats_v1.t_mae_n + EXCLUDED.t_mae_n), label_v4_violations = (learning.prediction_cold_stats_v1.label_v4_violations + EXCLUDED.label_v4_violations), archived_rows = (learning.prediction_cold_stats_v1.archived_rows + EXCLUDED.archived_rows), updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
-          "params": [
-            "[10, 11]"
-          ]
-        }
-      ],
-      "verify_table": "prediction_cold_stats_v1",
-      "verify_order_by": [
-        "stock_id",
-        "model_name"
-      ],
-      "clock_columns": [
-        "updated_at"
-      ],
-      "expected_rows": [
-        {
-          "stock_id": 2330,
-          "model_name": "lgbm",
-          "d_total": 5,
-          "d_correct": 3,
-          "d_err_sum": 0.09,
-          "d_err_n": 4,
-          "d_low_total": 1,
-          "d_low_correct": 1,
-          "d_high_total": 1,
-          "d_high_correct": 0,
-          "d_win_sum": 0.06,
-          "d_win_n": 1,
-          "d_loss_sum": -0.05,
-          "d_loss_n": 1,
-          "d_pnl_sum": 0.010000000000000002,
-          "d_pnl_n": 2,
-          "d_r_sum": 0.5,
-          "d_r_n": 2,
-          "d_gross_profit": 0.05,
-          "d_gross_loss": 0.04,
-          "d_hit_target": 1,
-          "d_hit_stop": 1,
-          "t_total": 4,
-          "t_wins": 2,
-          "t_losses": 1,
-          "t_pnl_sum": 0.04,
-          "t_win_sum": 0.05,
-          "t_loss_sum": -0.04,
-          "t_max": 0.05,
-          "t_min": -0.04,
-          "t_gross_profit": 0.05,
-          "t_gross_loss": 0.04,
-          "t_r_sum": 0.5,
-          "t_r_n": 2,
-          "t_hit_t1": 1,
-          "t_hit_t2": 0,
-          "t_hit_stop": 1,
-          "t_expired": 0,
-          "t_mfe_sum": 0.09,
-          "t_mfe_n": 2,
-          "t_mae_sum": -0.06999999999999999,
-          "t_mae_n": 2,
-          "label_v4_violations": 1,
-          "archived_rows": 5,
-          "updated_at": "<UTC_CLOCK>"
-        }
-      ]
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
     },
     {
       "id": "retention_meta_shadow_cold_stats_override",
       "category": "retention_batch_companion",
-      "description": "F1 batch companion override + Suggestion 2: verbatim TS meta_shadow_cold_stats_v1 fails closed with write-target table only in tables",
+      "description": "F1/F10 batch companion override: verbatim TS meta_shadow_cold_stats_v1 fails closed with write-target table only in tables",
       "setup_sqlite_sql": [],
       "input_sql": "INSERT INTO meta_shadow_cold_stats_v1\n      (policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at)\n    SELECT policy_id,\n           COUNT(*) AS archived_samples,\n           COUNT(counterfactual_reward) AS reward_count,\n           COALESCE(SUM(counterfactual_reward), 0) AS reward_sum,\n           MAX(created_at) AS latest_decision_at,\n           CURRENT_TIMESTAMP\n      FROM meta_shadow_decisions\n     WHERE rowid IN (SELECT value FROM json_each(?))\n     GROUP BY policy_id\n    ON CONFLICT(policy_id) DO UPDATE SET\n      archived_samples = meta_shadow_cold_stats_v1.archived_samples + excluded.archived_samples,\n      reward_count = meta_shadow_cold_stats_v1.reward_count + excluded.reward_count,\n      reward_sum = meta_shadow_cold_stats_v1.reward_sum + excluded.reward_sum,\n      latest_decision_at = CASE\n        WHEN meta_shadow_cold_stats_v1.latest_decision_at IS NULL THEN excluded.latest_decision_at\n        WHEN excluded.latest_decision_at IS NULL THEN meta_shadow_cold_stats_v1.latest_decision_at\n        WHEN excluded.latest_decision_at > meta_shadow_cold_stats_v1.latest_decision_at THEN excluded.latest_decision_at\n        ELSE meta_shadow_cold_stats_v1.latest_decision_at\n      END,\n      updated_at = CURRENT_TIMESTAMP",
       "input_params": [
@@ -4317,7 +4299,7 @@
       ],
       "d1_meta": null,
       "expected_status": "unsupported",
-      "expected_reason": "forbidden_identifier",
+      "expected_reason": "sum_non_bigint_unsupported",
       "expected_table": "meta_shadow_cold_stats_v1",
       "expected_tables": [
         "meta_shadow_cold_stats_v1"
@@ -5437,7 +5419,7 @@
     {
       "id": "f9_scientific_float_to_text_unsupported",
       "category": "unsupported_syntax",
-      "description": "Unsupported SQL construct fails closed (scientific_float_for_text)",
+      "description": "Unsupported SQL construct fails closed (non_string_param_for_text)",
       "setup_sqlite_sql": [],
       "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
       "input_params": [
@@ -5448,7 +5430,722 @@
       ],
       "d1_meta": null,
       "expected_status": "unsupported",
-      "expected_reason": "scientific_float_for_text",
+      "expected_reason": "non_string_param_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f10_sum_real_column_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (sum_non_bigint_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_err_sum, archived_rows) SELECT stock_id, model_name, SUM(price_error_pct), COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_non_bigint_unsupported",
+      "expected_table": "prediction_cold_stats_v1",
+      "expected_tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "expected_read_tables": [
+        "predictions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f10_sum_param_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (sum_non_bigint_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(?), COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_non_bigint_unsupported",
+      "expected_table": "prediction_cold_stats_v1",
+      "expected_tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "expected_read_tables": [
+        "predictions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_int_param_to_text_insert_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_string_param_for_text)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+      "input_params": [
+        "p-11a",
+        "learning",
+        5,
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_string_param_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_float_param_to_text_insert_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_string_param_for_text)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+      "input_params": [
+        "p-11b",
+        "learning",
+        5.0,
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_string_param_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_int_param_to_text_where_eq_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_string_param_for_text)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload = ?",
+      "input_params": [
+        5
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_string_param_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_int_param_to_text_where_in_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_string_param_for_text)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM data_domain_cutover_probe_canary WHERE payload IN (?, ?)",
+      "input_params": [
+        "ok",
+        5
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_string_param_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_div_untyped_param_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (param_in_div_mod_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET correct_count = total_count / ? WHERE id = ?",
+      "input_params": [
+        2,
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "param_in_div_mod_unsupported",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f11_mod_untyped_param_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (param_in_div_mod_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET correct_count = total_count % ? WHERE id = ?",
+      "input_params": [
+        2,
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "param_in_div_mod_unsupported",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f12_double_col_to_bigint_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_type_coercion)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET correct_count = accuracy WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_type_coercion",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f12_double_col_to_text_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_type_coercion)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET model_name = accuracy WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_type_coercion",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f12_bigint_col_to_text_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_type_coercion)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET model_name = total_count WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_type_coercion",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_sum_int_div_count_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (sum_in_division_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / COUNT(*), COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_in_division_unsupported",
+      "expected_table": "prediction_cold_stats_v1",
+      "expected_tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "expected_read_tables": [
+        "predictions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_sum_int_div_2_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (sum_in_division_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / 2, COUNT(*) FROM predictions GROUP BY stock_id, model_name",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "sum_in_division_unsupported",
+      "expected_table": "prediction_cold_stats_v1",
+      "expected_tables": [
+        "prediction_cold_stats_v1"
+      ],
+      "expected_read_tables": [
+        "predictions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_json_object_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = json_object('a', 1) WHERE probe_id = ?",
+      "input_params": [
+        "p"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_json_extract_bool_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (json_extract_bool_or_composite_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.b'), '2026-12-20' FROM json_each(?)",
+      "input_params": [
+        "[{\"b\":true}]"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "json_extract_bool_or_composite_unsupported",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_json_extract_array_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (json_extract_bool_or_composite_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.a'), '2026-12-20' FROM json_each(?)",
+      "input_params": [
+        "[{\"a\":[1,2]}]"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "json_extract_bool_or_composite_unsupported",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_json_extract_table_col_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (json_extract_table_column_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM parameter_candidate_evidence WHERE candidate_id = ? AND json_extract(evidence_json, '$.validation_run_id') = ?",
+      "input_params": [
+        "c1",
+        "r1"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "json_extract_table_column_unsupported",
+      "expected_table": "parameter_candidate_evidence",
+      "expected_tables": [
+        "parameter_candidate_evidence"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_json_each_bool_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (json_each_boolean_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', value, '2026-12-20' FROM json_each(?)",
+      "input_params": [
+        "[true, false]"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "json_each_boolean_unsupported",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_bitwise_additive_mix_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (bitwise_additive_mix_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET total_count = 1 | 2 + 3 WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "bitwise_additive_mix_unsupported",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_float_literal_arithmetic_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (float_literal_arithmetic_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET accuracy = accuracy + 0.1 WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "float_literal_arithmetic_unsupported",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_cast_text_col_to_int_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (text_to_numeric_cast_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE persona_opinions SET trust_is_window_dress = CAST(trust_reason AS INTEGER) WHERE date = ? AND symbol = ?",
+      "input_params": [
+        "2026-12-20",
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "text_to_numeric_cast_unsupported",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_cast_hex_0x10_to_int_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (text_to_numeric_cast_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE persona_opinions SET trust_is_window_dress = CAST('0x10' AS INTEGER) WHERE date = ? AND symbol = ?",
+      "input_params": [
+        "2026-12-20",
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "text_to_numeric_cast_unsupported",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_cast_inf_to_real_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (text_to_numeric_cast_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE persona_opinions SET trust_strength = CAST('inf' AS REAL) WHERE date = ? AND symbol = ?",
+      "input_params": [
+        "2026-12-20",
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "text_to_numeric_cast_unsupported",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_cast_underscore_1_0_to_int_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (text_to_numeric_cast_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE persona_opinions SET trust_is_window_dress = CAST('1_0' AS INTEGER) WHERE date = ? AND symbol = ?",
+      "input_params": [
+        "2026-12-20",
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "text_to_numeric_cast_unsupported",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_max_int_and_text_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (mixed_type_minmax_unsupported)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE model_accuracy SET total_count = MAX(total_count, '0') WHERE id = ?",
+      "input_params": [
+        1
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "mixed_type_minmax_unsupported",
+      "expected_table": "model_accuracy",
+      "expected_tables": [
+        "model_accuracy"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_date_feb30_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_value)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?",
+      "input_params": [
+        "2026-02-30",
+        "p"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_value",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_date_julian_num_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_value)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = date(2461030.5) WHERE probe_id = ?",
+      "input_params": [
+        "p"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_value",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_datetime_2400_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_value)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = datetime(?) WHERE probe_id = ?",
+      "input_params": [
+        "24:00:00",
+        "p"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_value",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f13_date_time_only_1000_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_value)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?",
+      "input_params": [
+        "10:00",
+        "p"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_value",
       "expected_table": "data_domain_cutover_probe_canary",
       "expected_tables": [
         "data_domain_cutover_probe_canary"

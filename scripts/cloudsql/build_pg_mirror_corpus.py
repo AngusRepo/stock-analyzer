@@ -288,7 +288,7 @@ def measure_static_coverage(
         total_static += 1
         no_str = re.sub(r"'(?:''|[^'])*'", "''", item["sql"])
         nparams = len(re.findall(r"\?\d*", no_str))
-        dummy_params = [1] * nparams
+        dummy_params = [None] * nparams
         res = translate_dml(
             item["sql"],
             dummy_params,
@@ -301,7 +301,14 @@ def measure_static_coverage(
             reason = res.reason or "unsupported"
             disposition = (
                 "known_dirty_catchup_keyrange"
-                if reason in ("function_not_whitelisted", "forbidden_identifier", "missing_d1_prev_changes")
+                if reason in (
+                    "function_not_whitelisted",
+                    "forbidden_identifier",
+                    "missing_d1_prev_changes",
+                    "sum_non_bigint_unsupported",
+                    "json_extract_table_column_unsupported",
+                    "unsupported_type_coercion",
+                )
                 else "dynamic_fragment_excluded"
             )
             overrides.append(
@@ -826,7 +833,7 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         _build_case(
             case_id="a8_bool_nan_and_affinity_coercion",
             category="a8_types",
-            description="A8: bool->1/0, NaN->NULL, integral float->BIGINT, numeric string->BIGINT/REAL, int->TEXT",
+            description="A8: bool->1/0, NaN->NULL, integral float->BIGINT, numeric string->BIGINT/REAL (F11: TEXT takes str only)",
             input_sql=(
                 "INSERT INTO model_accuracy "
                 "(id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) "
@@ -835,7 +842,7 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
             input_params=[
                 101,
                 "2330",         # string -> BIGINT 2330
-                12345,          # int -> TEXT '12345'
+                "12345",        # F11: TEXT column strictly takes str
                 "2026-12",
                 10.0,           # integral float -> BIGINT 10
                 True,           # bool True -> BIGINT 1
@@ -904,30 +911,65 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         )
     )
 
-    # F8: CAST(text_col AS INTEGER) * float_param must infer DOUBLE PRECISION for `?` (not BIGINT -> 0)
+    # F8: BIGINT column * float_param must infer DOUBLE PRECISION for `?` (not BIGINT -> 0)
     cases.append(
         _build_case(
-            case_id="f8_mul_cast_int_by_float_param_parity",
+            case_id="f8_mul_bigint_by_float_param_parity",
             category="a8_types",
-            description="F8: CAST(text_col AS INTEGER) * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
+            description="F8: BIGINT col * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
             setup_sqlite_sql=[
                 {
                     "sql": (
                         "INSERT INTO persona_opinions "
-                        "(date, symbol, trust_signal, trust_strength, trust_reason, created_at) "
+                        "(date, symbol, trust_signal, trust_strength, trust_is_window_dress, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)"
                     ),
-                    "params": ["2026-12-20", "2330", "bull", 0.0, "10", "2026-12-20 00:00:00"],
+                    "params": ["2026-12-20", "2330", "bull", 0.0, 10, "2026-12-20 00:00:00"],
                 }
             ],
             input_sql=(
                 "UPDATE persona_opinions "
-                "SET trust_strength = CAST(trust_reason AS INTEGER) * ? "
+                "SET trust_strength = trust_is_window_dress * ? "
                 "WHERE date = ? AND symbol = ?"
             ),
             input_params=[0.25, "2026-12-20", "2330"],
             verify_table="persona_opinions",
             verify_order_by=["date", "symbol"],
+            schema=schema,
+        )
+    )
+
+    # F10: SUM(CASE ... 1 ELSE 0) integer summation remains supported with exact PG16 parity
+    cases.append(
+        _build_case(
+            case_id="f10_sum_bigint_case_parity",
+            category="a8_types",
+            description="F10: SUM(CASE WHEN ... THEN 1 ELSE 0 END) (BIGINT arg) stays ok with exact SQLite/PG16 parity",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO predictions "
+                        "(id, stock_id, model_name, prediction_date, direction_correct, generated_at, created_at) VALUES "
+                        "(?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        501, 2330, "lgbm", "2026-05-01", 1, "2026-05-01 00:00:00", "2026-05-01 00:00:00",
+                        502, 2330, "lgbm", "2026-05-02", 0, "2026-05-02 00:00:00", "2026-05-02 00:00:00",
+                    ],
+                }
+            ],
+            input_sql=(
+                "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, d_correct, archived_rows) "
+                "SELECT p.stock_id, p.model_name, "
+                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN p.direction_correct IN (0, 1) THEN p.direction_correct ELSE 0 END), "
+                "COUNT(*) "
+                "FROM predictions p GROUP BY p.stock_id, p.model_name"
+            ),
+            input_params=[],
+            verify_table="prediction_cold_stats_v1",
+            verify_order_by=["stock_id", "model_name"],
+            clock_columns=["updated_at"],
             schema=schema,
         )
     )
@@ -1922,66 +1964,33 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         )
     )
 
-    # F1 batch companion #2: verbatim TS 41-column predictionColdStatsStatement (exercises ON CONFLICT DO UPDATE unqualified column qualification!)
+    # F10 batch companion #2: verbatim TS 41-column predictionColdStatsStatement uses SUM(REAL) -> must fail closed!
     cases.append(
         _build_case(
             case_id="retention_prediction_cold_stats_rollup",
             category="retention_batch_companion",
             description=(
-                "F1 batch companion: verbatim TS 41-column predictionColdStatsStatement with existing row conflict "
-                "(verifies ON CONFLICT DO UPDATE unqualified target column qualification, predictions.rowid->id, ABS(), MAX/MIN)"
+                "F10 (SPEC §14-4): verbatim TS 41-column predictionColdStatsStatement uses SUM(REAL) "
+                "(SQLite Kahan summation vs PG plain IEEE addition) -> must return unsupported with table='prediction_cold_stats_v1'"
             ),
-            setup_sqlite_sql=[
-                {
-                    "sql": (
-                        "INSERT INTO prediction_cold_stats_v1 "
-                        "(stock_id, model_name, d_total, d_correct, d_err_sum, d_err_n, t_total, t_wins, "
-                        "t_pnl_sum, t_max, t_min, archived_rows, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    "params": [
-                        2330, "lgbm", 3, 2, 0.04, 2, 2, 1, 0.03, 0.04, None, 3, "2026-12-19 00:00:00",
-                    ],
-                },
-                {
-                    "sql": (
-                        "INSERT INTO predictions "
-                        "(id, stock_id, model_name, prediction_date, direction_correct, price_error_pct, "
-                        "market_risk_level, actual_return_pct, trade_pnl_pct, trade_pnl_r, trade_outcome, "
-                        "max_favorable_pct, max_adverse_pct, verification_label_schema_version, "
-                        "verification_label_end_date, verification_label_known_date, generated_at, created_at) VALUES "
-                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), "
-                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    "params": [
-                        10, 2330, "lgbm", "2026-05-01", 1, 0.02, "green", 0.06, 0.05, 1.5, "hit_target1",
-                        0.08, -0.01, "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
-                        "2026-05-08", "2026-05-09", ts_old, ts_old,
-                        11, 2330, "lgbm", "2026-05-02", 0, 0.03, "red", -0.05, -0.04, -1.0, "hit_stop",
-                        0.01, -0.06, "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4",
-                        "2026-05-01", "2026-05-02", ts_old, ts_old,
-                    ],
-                },
-            ],
             input_sql=captured_ts["prediction_cold_stats_sql"],
             input_params=[json.dumps([10, 11])],
-            verify_table="prediction_cold_stats_v1",
-            verify_order_by=["stock_id", "model_name"],
-            clock_columns=["updated_at"],
+            expected_status="unsupported",
+            expected_reason="sum_non_bigint_unsupported",
             schema=schema,
         )
     )
 
-    # F1 batch companion #3: verbatim TS meta_shadow_cold_stats_v1 override (write-target table ONLY in tables; source in read_tables)
+    # F1/F10 batch companion #3: verbatim TS meta_shadow_cold_stats_v1 override (write-target table ONLY in tables; source in read_tables)
     cases.append(
         _build_case(
             case_id="retention_meta_shadow_cold_stats_override",
             category="retention_batch_companion",
-            description="F1 batch companion override + Suggestion 2: verbatim TS meta_shadow_cold_stats_v1 fails closed with write-target table only in tables",
+            description="F1/F10 batch companion override: verbatim TS meta_shadow_cold_stats_v1 fails closed with write-target table only in tables",
             input_sql=captured_ts["meta_shadow_cold_stats_sql"],
             input_params=[json.dumps([1, 2])],
             expected_status="unsupported",
-            expected_reason="forbidden_identifier",
+            expected_reason="sum_non_bigint_unsupported",
             schema=schema,
         )
     )
@@ -2107,7 +2116,40 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         ("f9_date_month_modifier_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '+1 month'), ?)", ["p-m1", "learning", "2026-12-20"], "unsupported_datetime_modifier"),
         ("f9_date_year_modifier_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '-1 year'), ?)", ["p-y1", "learning", "2026-12-20"], "unsupported_datetime_modifier"),
         ("f9_concat_plus_precedence_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, 1 + 2 || '5', ?)", ["p-c1", "learning", "2026-12-20"], "text_in_numeric_arithmetic"),
-        ("f9_scientific_float_to_text_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p-s1", "learning", 1e16, "2026-12-20"], "scientific_float_for_text"),
+        ("f9_scientific_float_to_text_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p-s1", "learning", 1e16, "2026-12-20"], "non_string_param_for_text"),
+        # F10 (SPEC §14-4): SUM(REAL) / SUM(untyped param) diverges from SQLite Kahan summation
+        ("f10_sum_real_column_unsupported", "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_err_sum, archived_rows) SELECT stock_id, model_name, SUM(price_error_pct), COUNT(*) FROM predictions GROUP BY stock_id, model_name", [], "sum_non_bigint_unsupported"),
+        ("f10_sum_param_unsupported", "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(?), COUNT(*) FROM predictions GROUP BY stock_id, model_name", [1], "sum_non_bigint_unsupported"),
+        # F11 (SPEC §14-4): Non-string params to TEXT targets & untyped params in `/` / `%`
+        ("f11_int_param_to_text_insert_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p-11a", "learning", 5, "2026-12-20"], "non_string_param_for_text"),
+        ("f11_float_param_to_text_insert_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p-11b", "learning", 5.0, "2026-12-20"], "non_string_param_for_text"),
+        ("f11_int_param_to_text_where_eq_unsupported", "DELETE FROM data_domain_cutover_probe_canary WHERE payload = ?", [5], "non_string_param_for_text"),
+        ("f11_int_param_to_text_where_in_unsupported", "DELETE FROM data_domain_cutover_probe_canary WHERE payload IN (?, ?)", ["ok", 5], "non_string_param_for_text"),
+        ("f11_div_untyped_param_unsupported", "UPDATE model_accuracy SET correct_count = total_count / ? WHERE id = ?", [2, 1], "param_in_div_mod_unsupported"),
+        ("f11_mod_untyped_param_unsupported", "UPDATE model_accuracy SET correct_count = total_count % ? WHERE id = ?", [2, 1], "param_in_div_mod_unsupported"),
+        # F12 (SPEC §14-4): Strict `_cast_expr_sql` allowlist (no silent fallback)
+        ("f12_double_col_to_bigint_unsupported", "UPDATE model_accuracy SET correct_count = accuracy WHERE id = ?", [1], "unsupported_type_coercion"),
+        ("f12_double_col_to_text_unsupported", "UPDATE model_accuracy SET model_name = accuracy WHERE id = ?", [1], "unsupported_type_coercion"),
+        ("f12_bigint_col_to_text_unsupported", "UPDATE model_accuracy SET model_name = total_count WHERE id = ?", [1], "unsupported_type_coercion"),
+        # F13 (SPEC §14-4): Remaining SQLite vs PG16 semantic divergences
+        ("f13_sum_int_div_count_unsupported", "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / COUNT(*), COUNT(*) FROM predictions GROUP BY stock_id, model_name", [], "sum_in_division_unsupported"),
+        ("f13_sum_int_div_2_unsupported", "INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, d_total, archived_rows) SELECT stock_id, model_name, SUM(direction_correct) / 2, COUNT(*) FROM predictions GROUP BY stock_id, model_name", [], "sum_in_division_unsupported"),
+        ("f13_json_object_unsupported", "UPDATE data_domain_cutover_probe_canary SET payload = json_object('a', 1) WHERE probe_id = ?", ["p"], "function_not_whitelisted"),
+        ("f13_json_extract_bool_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.b'), '2026-12-20' FROM json_each(?)", ['[{"b":true}]'], "json_extract_bool_or_composite_unsupported"),
+        ("f13_json_extract_array_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', json_extract(value, '$.a'), '2026-12-20' FROM json_each(?)", ['[{"a":[1,2]}]'], "json_extract_bool_or_composite_unsupported"),
+        ("f13_json_extract_table_col_unsupported", "DELETE FROM parameter_candidate_evidence WHERE candidate_id = ? AND json_extract(evidence_json, '$.validation_run_id') = ?", ["c1", "r1"], "json_extract_table_column_unsupported"),
+        ("f13_json_each_bool_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'p', 'learning', value, '2026-12-20' FROM json_each(?)", ["[true, false]"], "json_each_boolean_unsupported"),
+        ("f13_bitwise_additive_mix_unsupported", "UPDATE model_accuracy SET total_count = 1 | 2 + 3 WHERE id = ?", [1], "bitwise_additive_mix_unsupported"),
+        ("f13_float_literal_arithmetic_unsupported", "UPDATE model_accuracy SET accuracy = accuracy + 0.1 WHERE id = ?", [1], "float_literal_arithmetic_unsupported"),
+        ("f13_cast_text_col_to_int_unsupported", "UPDATE persona_opinions SET trust_is_window_dress = CAST(trust_reason AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+        ("f13_cast_hex_0x10_to_int_unsupported", "UPDATE persona_opinions SET trust_is_window_dress = CAST('0x10' AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+        ("f13_cast_inf_to_real_unsupported", "UPDATE persona_opinions SET trust_strength = CAST('inf' AS REAL) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+        ("f13_cast_underscore_1_0_to_int_unsupported", "UPDATE persona_opinions SET trust_is_window_dress = CAST('1_0' AS INTEGER) WHERE date = ? AND symbol = ?", ["2026-12-20", "2330"], "text_to_numeric_cast_unsupported"),
+        ("f13_max_int_and_text_unsupported", "UPDATE model_accuracy SET total_count = MAX(total_count, '0') WHERE id = ?", [1], "mixed_type_minmax_unsupported"),
+        ("f13_date_feb30_unsupported", "UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?", ["2026-02-30", "p"], "unsupported_datetime_value"),
+        ("f13_date_julian_num_unsupported", "UPDATE data_domain_cutover_probe_canary SET payload = date(2461030.5) WHERE probe_id = ?", ["p"], "unsupported_datetime_value"),
+        ("f13_datetime_2400_unsupported", "UPDATE data_domain_cutover_probe_canary SET payload = datetime(?) WHERE probe_id = ?", ["24:00:00", "p"], "unsupported_datetime_value"),
+        ("f13_date_time_only_1000_unsupported", "UPDATE data_domain_cutover_probe_canary SET payload = date(?) WHERE probe_id = ?", ["10:00", "p"], "unsupported_datetime_value"),
         ("unsup_empty_sql", "   ", [], "empty_sql"),
     ]
     for cid, isql, iparams, ereason in unsupported_cases:

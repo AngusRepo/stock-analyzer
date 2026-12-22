@@ -13,14 +13,16 @@ import pytest
 from scripts import build_r33_research_retention as cli
 from services import alpha_model_roster as roster
 from services.r33_calibration_job import pool_score_table
-from services.r33_isotonic_calibration import checksum as canonical_checksum
+from services.r33_isotonic_calibration import PAVA_TIE_RULE, checksum as canonical_checksum
 from services.r33_research_retention import (
     SCHEMA,
     _arbitrary_pool_score_table,
     _day_ic_and_net,
+    _read_gcs_json_optional,
     build_retention_report_from_gcs,
     classify_arm_retention,
     evaluate_arms_retention,
+    load_research_arms_for_cohort,
     load_retention_policy,
     retention_report_gcs_path,
     upload_retention_report_write_once,
@@ -292,6 +294,7 @@ def test_evaluate_arms_retention_keep_drop_unclear_and_prod_s_baseline():
     assert roster.R33_SLOT_ORDER == saved_slot_order
     assert report["schema_version"] == SCHEMA
     assert report["report_only"] is True
+    assert report["pava_tie_rule"] == PAVA_TIE_RULE
     assert report["keep_add_baseline"]["kind"] == "prod_s"
     assert report["keep_add_baseline"]["models"] == ["LightGBM", "ExtraTrees"]
 
@@ -649,6 +652,7 @@ def test_cli_run_build_end_to_end_and_pool_sha_guard(tmp_path: Path, monkeypatch
 
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["report_only"] is True
+    assert written["pava_tie_rule"] == PAVA_TIE_RULE
     assert written["thresholds"]["source"] == "policy_file"
     assert written["thresholds"]["policy_sha256"] is not None
     assert written["provenance"]["inputs"]["pool"]["membership_sha256"] == pool_sha
@@ -682,3 +686,387 @@ def test_cli_run_build_end_to_end_and_pool_sha_guard(tmp_path: Path, monkeypatch
             pool_json_path=bad_pool_json,
             upload=False,
         )
+
+
+# --------------------------------------------------------------------------- F1 fail-closed GCS & empty-arm guards
+class _FaultyBucket(_FakeBucket):
+    def __init__(self, store: dict[str, bytes], *, errors: dict[str, Exception], name: str = "test-bucket"):
+        super().__init__(store, name=name)
+        self.errors = dict(errors)
+
+    def blob(self, path: str):
+        bucket = self
+        base_blob = super().blob(path)
+
+        class _Blob:
+            def exists(self) -> bool:
+                if path in bucket.errors:
+                    from google.api_core.exceptions import NotFound
+
+                    if isinstance(bucket.errors[path], NotFound):
+                        return False
+                    raise bucket.errors[path]
+                return base_blob.exists()
+
+            def download_as_bytes(self) -> bytes:
+                bucket.reads.append(path)
+                if path in bucket.errors:
+                    raise bucket.errors[path]
+                return base_blob.download_as_bytes()
+
+            def upload_from_string(self, data, *, content_type=None, if_generation_match=None):
+                return base_blob.upload_from_string(
+                    data,
+                    content_type=content_type,
+                    if_generation_match=if_generation_match,
+                )
+
+        return _Blob()
+
+
+def test_read_gcs_json_optional_only_swallows_not_found():
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    # 1. FileNotFoundError and google.api_core.exceptions.NotFound return None.
+    b_missing = _FaultyBucket(
+        {},
+        errors={"a/not_found.json": NotFound("404 No such object")},
+    )
+    assert _read_gcs_json_optional(b_missing, "a/absent.json") is None
+    assert _read_gcs_json_optional(b_missing, "a/not_found.json") is None
+
+    # 2. 503 ServiceUnavailable propagates.
+    b_503 = _FaultyBucket(
+        {},
+        errors={"a/run.json": ServiceUnavailable("503 backend unavailable")},
+    )
+    with pytest.raises(ServiceUnavailable):
+        _read_gcs_json_optional(b_503, "a/run.json")
+
+    # 3. TimeoutError propagates.
+    b_timeout = _FaultyBucket(
+        {},
+        errors={"a/run.json": TimeoutError("gcs read timed out")},
+    )
+    with pytest.raises(TimeoutError):
+        _read_gcs_json_optional(b_timeout, "a/run.json")
+
+    # 4. Corrupt JSON propagates JSONDecodeError.
+    b_bad_json = _FakeBucket({"a/run.json": b"{corrupt json"})
+    with pytest.raises(json.JSONDecodeError):
+        _read_gcs_json_optional(b_bad_json, "a/run.json")
+
+    # 5. Non-object JSON (list / null) fails closed.
+    b_non_obj = _FakeBucket({"a/list.json": b'["not", "dict"]', "a/null.json": b"null"})
+    with pytest.raises(ValueError, match="gcs_json_invalid_object"):
+        _read_gcs_json_optional(b_non_obj, "a/list.json")
+    with pytest.raises(ValueError, match="gcs_json_invalid_object"):
+        _read_gcs_json_optional(b_non_obj, "a/null.json")
+
+
+def test_empty_or_unreadable_research_arms_fail_closed_with_zero_uploads(tmp_path: Path, monkeypatch):
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    oof, _, pool = _cohort()
+    cohort_id = "c-2026-12-formal-no-research"
+    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+    dates = sorted(set(oof["prediction_date"].to_numpy().astype(str)))
+    pool_slice = {d: sorted(pool[d]) for d in sorted(pool) if dates[0] <= d <= dates[-1]}
+    pool_sha = canonical_checksum(pool_slice)
+
+    pool_json = tmp_path / "pool.json"
+    pool_json.write_text(json.dumps({d: sorted(s) for d, s in sorted(pool.items())}), encoding="utf-8")
+    policy_json = tmp_path / "policy.json"
+    policy_json.write_text(
+        json.dumps({"thresholds": {"bh_q": 0.10, "hac_level": 0.90, "min_paired_days": 10}}),
+        encoding="utf-8",
+    )
+
+    base_store = {
+        f"r33/monthly_candidates/{cohort_id}/bundle.json": json.dumps(
+            {
+                "cohort_id": cohort_id,
+                "manifest_path": manifest_path,
+                "calibration": {"model_order": ["LightGBM", "ExtraTrees"]},
+            }
+        ).encode("utf-8"),
+        f"r33/monthly_candidates/{cohort_id}/oof_checks.json": json.dumps(
+            {
+                "gate_cost": {"commission": 0.001425, "tax": 0.003, "round_trip_cost": 0.00585},
+                "pool": {"membership_sha256": pool_sha},
+            }
+        ).encode("utf-8"),
+    }
+    manifest_obj = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": "d" * 64,
+        "sequence_gcs_prefix": "seq/p",
+        "windows": [{"window_id": i} for i in range(4)],
+    }
+    monkeypatch.setattr(cli, "load_verified_oof_manifest", lambda path, bucket, require_formal_lineage=True: (manifest_obj, "m"))
+    monkeypatch.setattr(cli, "load_oof_prediction_rows", lambda manifest, bucket: [{"prediction_date": d} for d in dates])
+    monkeypatch.setattr(cli, "load_raw_open_close", lambda bucket, prefix, start: (pl.DataFrame(), {"source": "fake"}))
+    monkeypatch.setattr(cli, "entry_limit_up_rows", lambda prices: pl.DataFrame())
+    monkeypatch.setattr(cli, "oof_frame", lambda preds, lim: oof)
+    monkeypatch.setattr(cli, "candidate_oof", lambda manifest, bucket, family: (oof, {}, (0, 0)))
+
+    run_json_path = f"research_ab/{cohort_id}/run.json"
+    cases = [
+        ("missing_run_json", dict(base_store), {run_json_path: NotFound("404")}, ValueError, f"research_arms_empty:{cohort_id}"),
+        ("empty_arms_list", {**base_store, run_json_path: json.dumps({"arms": []}).encode("utf-8")}, {}, ValueError, f"research_arms_empty:{cohort_id}"),
+        ("run_json_503", dict(base_store), {run_json_path: ServiceUnavailable("503")}, ServiceUnavailable, "503"),
+        ("run_json_timeout", dict(base_store), {run_json_path: TimeoutError("timed out")}, TimeoutError, "timed out"),
+        ("run_json_corrupt", {**base_store, run_json_path: b"{not-json"}, {}, json.JSONDecodeError, None),
+    ]
+
+    for label, store, errors, exc_type, match in cases:
+        bucket = _FaultyBucket(store, errors=errors)
+        out_path = tmp_path / f"report_{label}.json"
+        with pytest.raises(exc_type, match=match):
+            cli.run_build(
+                bucket=bucket,
+                cohort_id=cohort_id,
+                prod_s_source="cohort-bundle",
+                out_path=out_path,
+                policy_path=policy_json,
+                pool_json_path=pool_json,
+                upload=True,
+            )
+        assert not out_path.exists(), f"{label}: local output must not be written on failure"
+        assert bucket.writes == [], f"{label}: write-once GCS path must not be uploaded on failure"
+
+    # Direct load_research_arms_for_cohort, evaluate_arms_retention, and upload_retention_report_write_once fail closed.
+    with pytest.raises(ValueError, match=f"research_arms_empty:{cohort_id}"):
+        load_research_arms_for_cohort(
+            bucket=_FaultyBucket({}, errors={run_json_path: NotFound("404")}),
+            manifest=manifest_obj,
+            family_oof=oof,
+        )
+    with pytest.raises(ValueError, match=f"research_arms_empty:{cohort_id}"):
+        load_research_arms_for_cohort(
+            bucket=_FakeBucket({run_json_path: json.dumps({"arms": []}).encode("utf-8")}),
+            manifest=manifest_obj,
+            family_oof=oof,
+        )
+    with pytest.raises(ValueError, match=f"research_run_arms_invalid:{cohort_id}"):
+        load_research_arms_for_cohort(
+            bucket=_FakeBucket({run_json_path: json.dumps({"arms": "not-a-list"}).encode("utf-8")}),
+            manifest=manifest_obj,
+            family_oof=oof,
+        )
+    with pytest.raises(ValueError, match=f"research_arms_empty:{cohort_id}"):
+        evaluate_arms_retention(
+            cohort_id=cohort_id,
+            candidate_oof=oof,
+            prod_s=("LightGBM", "ExtraTrees"),
+            arms_data={},
+            pool_by_date=pool,
+            round_trip_cost=0.00585,
+            bh_q=0.10,
+            hac_level=0.90,
+            min_paired_days=10,
+        )
+    empty_bucket = _FakeBucket({})
+    with pytest.raises(ValueError, match=f"research_arms_empty:{cohort_id}"):
+        upload_retention_report_write_once(
+            empty_bucket,
+            cohort_id=cohort_id,
+            report={"summary": {"total_arms": 0}, "arms": {}},
+        )
+    assert empty_bucket.writes == []
+
+
+def test_receipt_503_timeout_and_corrupt_json_fail_closed_even_on_later_fold():
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    oof, _, _ = _cohort()
+    cohort_id = "c-2026-12"
+    manifest = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": "e" * 64,
+        "windows": [{"window_id": i} for i in range(4)],
+    }
+    tabm = oof.filter(pl.col("model_name") == "TabM")
+    scores = {
+        fold: tabm.filter(pl.col("fold_id") == fold)["target_return"].to_numpy()
+        for fold in sorted(tabm["fold_id"].unique().to_list())
+    }
+    valid_store = {
+        f"research_ab/{cohort_id}/run.json": json.dumps({"arms": ["TabM_GOOD"]}).encode("utf-8"),
+        **_arm_gcs_objects(oof, cohort_id=cohort_id, alias="TabM_GOOD", base="TabM", scores_by_fold=scores),
+    }
+
+    # Fault on fold w2 (after w0 already provided base_model) must STILL propagate!
+    w2_receipt = f"research_ab/{cohort_id}/receipts/tabm_good/w2.json"
+
+    with pytest.raises(ServiceUnavailable):
+        load_research_arms_for_cohort(
+            bucket=_FaultyBucket(valid_store, errors={w2_receipt: ServiceUnavailable("503 on w2 receipt")}),
+            manifest=manifest,
+            family_oof=oof,
+        )
+
+    with pytest.raises(TimeoutError):
+        load_research_arms_for_cohort(
+            bucket=_FaultyBucket(valid_store, errors={w2_receipt: TimeoutError("timeout on w2 receipt")}),
+            manifest=manifest,
+            family_oof=oof,
+        )
+
+    corrupt_store = {**valid_store, w2_receipt: b"{broken receipt"}
+    with pytest.raises(json.JSONDecodeError):
+        load_research_arms_for_cohort(
+            bucket=_FakeBucket(corrupt_store),
+            manifest=manifest,
+            family_oof=oof,
+        )
+
+    # Legitimate 404 NotFound on w2 receipt still yields an incomplete arm (not a crash).
+    missing_w2_store = {k: v for k, v in valid_store.items() if k != w2_receipt}
+    loaded = load_research_arms_for_cohort(
+        bucket=_FaultyBucket(missing_w2_store, errors={w2_receipt: NotFound("404 w2 missing")}),
+        manifest=manifest,
+        family_oof=oof,
+    )
+    assert loaded["TabM_GOOD"]["base_model"] == "TabM"
+    assert loaded["TabM_GOOD"]["ready_folds"] == 3
+    assert loaded["TabM_GOOD"]["failed_folds"] == ["w2"]
+
+
+def test_pava_tie_rule_recorded_and_validated():
+    oof, _, pool = _cohort()
+    tabm = oof.filter(pl.col("model_name") == "TabM")
+    folds_ok = {f"w{i}": {"status": "ready"} for i in range(4)}
+    arms_data = {
+        "TabM_SAME": {
+            "base_model": "TabM",
+            "frame": _make_arm_frame(tabm, alias="TabM_SAME", scores=tabm["raw_score"].to_numpy()),
+            "folds": folds_ok,
+            "failed_folds": [],
+            "ready_folds": 4,
+            "total_folds": 4,
+        }
+    }
+
+    rep_default = evaluate_arms_retention(
+        cohort_id="c-pava",
+        candidate_oof=oof,
+        prod_s=("LightGBM", "ExtraTrees"),
+        arms_data=arms_data,
+        pool_by_date=pool,
+        round_trip_cost=0.00585,
+        bh_q=0.10,
+        hac_level=0.90,
+        min_paired_days=10,
+    )
+    assert rep_default["pava_tie_rule"] == PAVA_TIE_RULE
+
+    rep_legacy = evaluate_arms_retention(
+        cohort_id="c-pava",
+        candidate_oof=oof,
+        prod_s=("LightGBM", "ExtraTrees"),
+        arms_data=arms_data,
+        pool_by_date=pool,
+        round_trip_cost=0.00585,
+        bh_q=0.10,
+        hac_level=0.90,
+        min_paired_days=10,
+        pava_tie_rule="sequential_v0",
+    )
+    assert rep_legacy["pava_tie_rule"] == "sequential_v0"
+
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        evaluate_arms_retention(
+            cohort_id="c-pava",
+            candidate_oof=oof,
+            prod_s=("LightGBM", "ExtraTrees"),
+            arms_data=arms_data,
+            pool_by_date=pool,
+            round_trip_cost=0.00585,
+            bh_q=0.10,
+            hac_level=0.90,
+            min_paired_days=10,
+            pava_tie_rule="unknown_rule",
+        )
+
+
+def test_cli_main_exits_nonzero_and_skips_upload_when_run_json_missing_or_503(tmp_path: Path, monkeypatch):
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    oof, _, pool = _cohort()
+    cohort_id = "c-2026-12-cli"
+    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+    dates = sorted(set(oof["prediction_date"].to_numpy().astype(str)))
+    pool_slice = {d: sorted(pool[d]) for d in sorted(pool) if dates[0] <= d <= dates[-1]}
+    pool_sha = canonical_checksum(pool_slice)
+
+    pool_json = tmp_path / "pool.json"
+    pool_json.write_text(json.dumps({d: sorted(s) for d, s in sorted(pool.items())}), encoding="utf-8")
+    policy_json = tmp_path / "policy.json"
+    policy_json.write_text(
+        json.dumps({"thresholds": {"bh_q": 0.10, "hac_level": 0.90, "min_paired_days": 10}}),
+        encoding="utf-8",
+    )
+    base_store = {
+        f"r33/monthly_candidates/{cohort_id}/bundle.json": json.dumps(
+            {
+                "cohort_id": cohort_id,
+                "manifest_path": manifest_path,
+                "calibration": {"model_order": ["LightGBM", "ExtraTrees"]},
+            }
+        ).encode("utf-8"),
+        f"r33/monthly_candidates/{cohort_id}/oof_checks.json": json.dumps(
+            {
+                "gate_cost": {"commission": 0.001425, "tax": 0.003, "round_trip_cost": 0.00585},
+                "pool": {"membership_sha256": pool_sha},
+            }
+        ).encode("utf-8"),
+    }
+    manifest_obj = {
+        "cohort_id": cohort_id,
+        "manifest_checksum": "f" * 64,
+        "sequence_gcs_prefix": "seq/p",
+        "windows": [{"window_id": i} for i in range(4)],
+    }
+    monkeypatch.setattr(cli, "load_verified_oof_manifest", lambda path, bucket, require_formal_lineage=True: (manifest_obj, "m"))
+    monkeypatch.setattr(cli, "load_oof_prediction_rows", lambda manifest, bucket: [{"prediction_date": d} for d in dates])
+    monkeypatch.setattr(cli, "load_raw_open_close", lambda bucket, prefix, start: (pl.DataFrame(), {"source": "fake"}))
+    monkeypatch.setattr(cli, "entry_limit_up_rows", lambda prices: pl.DataFrame())
+    monkeypatch.setattr(cli, "oof_frame", lambda preds, lim: oof)
+    monkeypatch.setattr(cli, "candidate_oof", lambda manifest, bucket, family: (oof, {}, (0, 0)))
+
+    run_json_path = f"research_ab/{cohort_id}/run.json"
+    for label, err, exc_type in (
+        ("not_found", NotFound("404"), ValueError),
+        ("http_503", ServiceUnavailable("503"), ServiceUnavailable),
+    ):
+        fake_bucket = _FaultyBucket(base_store, errors={run_json_path: err})
+
+        class _FakeClient:
+            def bucket(self, _name: str):
+                return fake_bucket
+
+        import google.cloud.storage as gcs_storage
+
+        monkeypatch.setattr(gcs_storage, "Client", lambda: _FakeClient())
+        out_path = tmp_path / f"cli_{label}.json"
+        with pytest.raises(exc_type):
+            cli.main(
+                [
+                    "--cohort",
+                    cohort_id,
+                    "--prod-s-source",
+                    "cohort-bundle",
+                    "--out",
+                    str(out_path),
+                    "--policy",
+                    str(policy_json),
+                    "--pool-json",
+                    str(pool_json),
+                    "--bucket",
+                    "test-bucket",
+                    "--upload",
+                ]
+            )
+        assert not out_path.exists()
+        assert fake_bucket.writes == []

@@ -39,7 +39,7 @@ from scipy.stats import rankdata, spearmanr
 
 from services.alpha_model_roster import r33_slot_order, validate_r33_roster
 from services.r33_calibration_job import crossfit_expected_excess, measured_horizon
-from services.r33_isotonic_calibration import VARIANTS as SCORE_VARIANTS
+from services.r33_isotonic_calibration import PAVA_TIE_RULE, PAVA_TIE_RULES, VARIANTS as SCORE_VARIANTS
 from services.r33_paired_stats import benjamini_hochberg, paired_diff_stats
 from services.r33_research_ab import RESEARCH_PREFIX, arm_rows, cohort_prefix
 from services.r33_roster_selection import challenger_frame
@@ -247,14 +247,19 @@ def _arbitrary_pool_score_table(
     }
 
 
-def _day_ic_and_net(table: dict[str, Any], round_trip_cost: float) -> tuple[dict[str, float], dict[str, float]]:
+def _day_ic_and_net(
+    table: dict[str, Any],
+    round_trip_cost: float,
+    *,
+    pava_tie_rule: str = PAVA_TIE_RULE,
+) -> tuple[dict[str, float], dict[str, float]]:
     """Per-day pool Spearman IC and C2 net-of-cost (matching r33_oof_checks._score_checks)."""
     ic: dict[str, float] = {}
     for day, rows in table["day_rows"].items():
         val = float(spearmanr(table["score"][rows], table["excess"][rows])[0])
         if math.isfinite(val):
             ic[str(day)] = val
-    predicted, _ = crossfit_expected_excess(table)
+    predicted, _ = crossfit_expected_excess(table, tie_rule=pava_tie_rule)
     net: dict[str, float] = {}
     for day, rows in table["day_rows"].items():
         picks = table["excess"][rows][predicted[rows] > round_trip_cost]
@@ -275,6 +280,7 @@ def _score_keep_replace(
     round_trip_cost: float,
     hac_level: float,
     min_paired_days: int,
+    pava_tie_rule: str = PAVA_TIE_RULE,
 ) -> dict[str, Any]:
     """Compare research arm alone vs its original formal family on common (prediction_date, symbol) keys."""
     if not base_oof.height:
@@ -292,8 +298,8 @@ def _score_keep_replace(
 
     base_table = _arbitrary_pool_score_table(base_common, pool_by_date, models=(base_model,))
     arm_table = _arbitrary_pool_score_table(arm_common, pool_by_date, models=(alias,))
-    base_ic, base_net = _day_ic_and_net(base_table, round_trip_cost)
-    arm_ic, arm_net = _day_ic_and_net(arm_table, round_trip_cost)
+    base_ic, base_net = _day_ic_and_net(base_table, round_trip_cost, pava_tie_rule=pava_tie_rule)
+    arm_ic, arm_net = _day_ic_and_net(arm_table, round_trip_cost, pava_tie_rule=pava_tie_rule)
 
     ic_diff = paired_diff_stats(arm_ic, base_ic, hac_level=hac_level, min_days=min_paired_days)
     net_diff = paired_diff_stats(arm_net, base_net, hac_level=hac_level, min_days=min_paired_days)
@@ -317,6 +323,7 @@ def _score_keep_add(
     round_trip_cost: float,
     hac_level: float,
     min_paired_days: int,
+    pava_tie_rule: str = PAVA_TIE_RULE,
 ) -> dict[str, Any]:
     """Compare equal-weight mean_z ensemble (prod_S U {arm}) vs prod_S."""
     if alias in prod_s_models:
@@ -343,7 +350,7 @@ def _score_keep_add(
     combined = pl.concat([prod_s_oof, aligned_arm], how="vertical")
     trial_models = (*prod_s_models, alias)
     trial_table = _arbitrary_pool_score_table(combined, pool_by_date, models=trial_models)
-    trial_ic, trial_net = _day_ic_and_net(trial_table, round_trip_cost)
+    trial_ic, trial_net = _day_ic_and_net(trial_table, round_trip_cost, pava_tie_rule=pava_tie_rule)
 
     ic_diff = paired_diff_stats(trial_ic, prod_s_ic, hac_level=hac_level, min_days=min_paired_days)
     net_diff = paired_diff_stats(trial_net, prod_s_net, hac_level=hac_level, min_days=min_paired_days)
@@ -478,6 +485,7 @@ def evaluate_arms_retention(
     bh_q: float,
     hac_level: float,
     min_paired_days: int,
+    pava_tie_rule: str = PAVA_TIE_RULE,
     manifest_checksum: str | None = None,
     thresholds_meta: dict[str, Any] | None = None,
     baseline_source: dict[str, Any] | None = None,
@@ -491,6 +499,10 @@ def evaluate_arms_retention(
     cohort = str(cohort_id or "").strip()
     if not cohort or "/" in cohort:
         raise ValueError("research_retention_cohort_id_invalid")
+    if not arms_data:
+        raise ValueError(f"research_arms_empty:{cohort}")
+    if pava_tie_rule not in PAVA_TIE_RULES:
+        raise ValueError("r33_calibration_pava_tie_rule_unknown")
     cost = _validate_positive_cost(round_trip_cost)
     thresholds = _validate_thresholds(
         bh_q=bh_q,
@@ -511,7 +523,7 @@ def evaluate_arms_retention(
 
     prod_s_oof = candidate_oof.filter(pl.col("model_name").is_in(list(prod_s_models)))
     prod_s_table = _arbitrary_pool_score_table(prod_s_oof, pool_by_date, models=prod_s_models)
-    prod_s_ic, prod_s_net = _day_ic_and_net(prod_s_table, cost)
+    prod_s_ic, prod_s_net = _day_ic_and_net(prod_s_table, cost, pava_tie_rule=pava_tie_rule)
 
     # First pass: evaluate paired replace and add stats for every arm.
     per_arm_raw: dict[str, dict[str, Any]] = {}
@@ -566,6 +578,7 @@ def evaluate_arms_retention(
             round_trip_cost=cost,
             hac_level=thresholds["hac_level"],
             min_paired_days=thresholds["min_paired_days"],
+            pava_tie_rule=pava_tie_rule,
         )
         add_block = _score_keep_add(
             prod_s_oof=prod_s_oof,
@@ -578,6 +591,7 @@ def evaluate_arms_retention(
             round_trip_cost=cost,
             hac_level=thresholds["hac_level"],
             min_paired_days=thresholds["min_paired_days"],
+            pava_tie_rule=pava_tie_rule,
         )
 
         rep_ic = replace_block.get("ic_diff") or {}
@@ -719,6 +733,7 @@ def evaluate_arms_retention(
             **thresholds,
         },
         "round_trip_cost": cost,
+        "pava_tie_rule": pava_tie_rule,
         "bh": {
             "q": thresholds["bh_q"],
             "family_scope": "all_testable_candidates_replace_and_add",
@@ -743,14 +758,34 @@ def evaluate_arms_retention(
     }
 
 
+def _not_found_exceptions() -> tuple[type[BaseException], ...]:
+    excs: list[type[BaseException]] = [FileNotFoundError]
+    for mod_name in ("google.api_core.exceptions", "google.cloud.exceptions"):
+        try:
+            mod = __import__(mod_name, fromlist=["NotFound"])
+            cls = getattr(mod, "NotFound", None)
+            if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in excs:
+                excs.append(cls)
+        except Exception:
+            continue
+    return tuple(excs)
+
+
 def _read_gcs_json_optional(bucket: Any, path: str) -> dict[str, Any] | None:
+    """Read a JSON object from GCS; return None ONLY on NotFound / FileNotFoundError.
+
+    Transient GCS errors (503, timeouts, permission errors) and corrupt/non-object JSON
+    always propagate so callers fail closed instead of silently producing empty reports.
+    """
     blob = bucket.blob(path)
-    if hasattr(blob, "exists") and not blob.exists():
-        return None
     try:
-        return json.loads(blob.download_as_bytes().decode("utf-8").lstrip("\ufeff"))
-    except Exception:
+        raw = blob.download_as_bytes()
+    except _not_found_exceptions():
         return None
+    parsed = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"gcs_json_invalid_object:{path}")
+    return parsed
 
 
 def load_research_arms_for_cohort(
@@ -764,22 +799,35 @@ def load_research_arms_for_cohort(
 
     Reuses `r33_research_ab.arm_rows` so prefix isolation, SHA-256 verification, safe NPZ loading,
     and fold_id verification stay single-owner.
+    Fail-closed: non-NotFound GCS/JSON errors propagate for both `run.json` and fold receipts,
+    and an empty resolved arm list raises `ValueError("research_arms_empty:<cohort>")`.
     """
     cohort_id = str(manifest["cohort_id"])
     prefix = cohort_prefix(cohort_id)
-    run = _read_gcs_json_optional(bucket, f"{prefix}/run.json") or {}
-    names = list(dict.fromkeys(aliases or run.get("arms") or []))
+    explicit_aliases = list(dict.fromkeys(str(a).strip() for a in (aliases or ()) if str(a).strip()))
+    if explicit_aliases:
+        names = explicit_aliases
+    else:
+        run = _read_gcs_json_optional(bucket, f"{prefix}/run.json")
+        if run is None:
+            raise ValueError(f"research_arms_empty:{cohort_id}")
+        raw_arms = run.get("arms")
+        if raw_arms is not None and not isinstance(raw_arms, list):
+            raise ValueError(f"research_run_arms_invalid:{cohort_id}")
+        names = list(dict.fromkeys(str(a).strip() for a in (raw_arms or ()) if str(a).strip()))
+        if not names:
+            raise ValueError(f"research_arms_empty:{cohort_id}")
+
     folds = [f"w{w['window_id']}" for w in (manifest.get("windows") or [])]
 
     loaded: dict[str, dict[str, Any]] = {}
     for alias in names:
-        rows, status = arm_rows(bucket, cohort_id, alias, folds)
         base_model = None
         for fold in folds:
-            receipt = _read_gcs_json_optional(bucket, f"{prefix}/receipts/{alias.lower()}/{fold}.json") or {}
-            base_model = receipt.get("compare_to") or receipt.get("base_model")
-            if base_model:
-                break
+            receipt = _read_gcs_json_optional(bucket, f"{prefix}/receipts/{alias.lower()}/{fold}.json")
+            if receipt is not None and not base_model:
+                base_model = receipt.get("compare_to") or receipt.get("base_model")
+        rows, status = arm_rows(bucket, cohort_id, alias, folds)
         failed_folds = sorted(fold for fold, info in status.items() if info.get("status") != "ready")
         ready_folds = sum(1 for info in status.values() if info.get("status") == "ready")
         frame = challenger_frame(rows, family_oof) if (rows and base_model and family_oof.height) else None
@@ -807,6 +855,7 @@ def build_retention_report_from_gcs(
     hac_level: float,
     min_paired_days: int,
     aliases: Sequence[str] | None = None,
+    pava_tie_rule: str = PAVA_TIE_RULE,
     thresholds_meta: dict[str, Any] | None = None,
     baseline_source: dict[str, Any] | None = None,
     generated_at: str | None = None,
@@ -828,6 +877,7 @@ def build_retention_report_from_gcs(
         bh_q=bh_q,
         hac_level=hac_level,
         min_paired_days=min_paired_days,
+        pava_tie_rule=pava_tie_rule,
         manifest_checksum=manifest.get("manifest_checksum"),
         thresholds_meta=thresholds_meta,
         baseline_source=baseline_source,
@@ -844,11 +894,23 @@ def upload_retention_report_write_once(
     """Write-once upload (if_generation_match=0) to research_ab/<cohort>/retention_report.json.
 
     Never writes outside `research_ab/<cohort>/retention_report.json`.
+    Refuses empty 0-arm reports so write-once paths cannot be permanently occupied by empty output.
     Returns `(gcs_path, sha256_hex)`.
     """
     gcs_path = retention_report_gcs_path(cohort_id)
     if not gcs_path.startswith(f"{RESEARCH_PREFIX}/"):
         raise ValueError(f"retention_report_path_outside_research_prefix:{gcs_path}")
+    arms = report.get("arms") if isinstance(report, Mapping) else None
+    summary = report.get("summary") if isinstance(report, Mapping) else None
+    total_arms = (summary or {}).get("total_arms") if isinstance(summary, Mapping) else None
+    if (
+        not isinstance(arms, Mapping)
+        or not arms
+        or isinstance(total_arms, bool)
+        or not isinstance(total_arms, int)
+        or total_arms <= 0
+    ):
+        raise ValueError(f"research_arms_empty:{str(cohort_id or '').strip()}")
     body = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     bucket.blob(gcs_path).upload_from_string(
         body,

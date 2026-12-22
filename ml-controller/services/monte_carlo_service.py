@@ -10,6 +10,7 @@ This number decides if the strategy can go live with real money.
 Data source: D1 paper_daily_snapshots or complete backtest portfolio NAV evidence.
 """
 import hashlib
+import math
 import os
 import json
 import logging
@@ -51,8 +52,41 @@ def _d1_api(domain: D1DataDomain) -> str:
 # ── Simulation Parameters ─────────────────────────────────────────────────────
 DEFAULT_N_SIMULATIONS = 1000
 MIN_FULL_TAIL_RISK_TRADES = 30
-TW_BUY_FEE = 0.001425
-TW_SELL_FEE = 0.004425
+
+
+def _validate_fee_rate(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 <= float(value) < 1.0)
+    ):
+        raise ValueError(f"trading_config_fees_invalid:{name}")
+    return float(value)
+
+
+def resolve_trading_fee_rates(trading_config: dict | None = None) -> tuple[float, float]:
+    """Return full (buy_fee, sell_fee) from merged trading:config.fees; fail closed if missing/invalid.
+
+    buy_fee = commission, sell_fee = commission + tax (matches l4_allocation_contract.py:178-179
+    and r33_monthly_lifecycle.py:32-37). commissionDiscountFactor is intentionally excluded.
+    """
+    if trading_config is None:
+        from services.trading_config_loader import load_merged_trading_config_with_contract
+
+        trading_config = load_merged_trading_config_with_contract().config
+    if not isinstance(trading_config, dict):
+        raise ValueError("trading_config_fees_missing")
+    fees = trading_config.get("fees")
+    if not isinstance(fees, dict):
+        raise ValueError("trading_config_fees_missing")
+    if "commission" not in fees or "tax" not in fees:
+        raise ValueError("trading_config_fees_missing")
+    commission = _validate_fee_rate(fees["commission"], "commission")
+    tax = _validate_fee_rate(fees["tax"], "tax")
+    buy_fee = _validate_fee_rate(commission, "buy_fee")
+    sell_fee = _validate_fee_rate(commission + tax, "sell_fee")
+    return buy_fee, sell_fee
 
 
 @dataclass
@@ -154,11 +188,18 @@ class PairingResult:
     quality_detail: str = ""
 
 
-def _validate_and_pair_orders(orders: list[dict]) -> PairingResult:
+def _validate_and_pair_orders(
+    orders: list[dict],
+    *,
+    buy_fee: float,
+    sell_fee: float,
+) -> PairingResult:
     """
     Pre-validate data integrity then FIFO pair.
     Returns trades + data quality report so caller can decide whether to proceed.
     """
+    buy_fee = _validate_fee_rate(buy_fee, "buy_fee")
+    sell_fee = _validate_fee_rate(sell_fee, "sell_fee")
     result = PairingResult(trades=[], total_orders=len(orders), dirty_symbols=[])
 
     # Group orders by symbol
@@ -211,8 +252,8 @@ def _validate_and_pair_orders(orders: list[dict]) -> PairingResult:
                     lot["remaining"] -= sold
                     shares_to_sell -= sold
 
-                    buy_cost = lot["price"] * (1 + TW_BUY_FEE)
-                    sell_net = sell_price * (1 - TW_SELL_FEE)
+                    buy_cost = lot["price"] * (1 + buy_fee)
+                    sell_net = sell_price * (1 - sell_fee)
                     profit_ratio = (sell_net - buy_cost) / buy_cost
 
                     result.trades.append({

@@ -741,9 +741,16 @@ async def run_pbo_analysis(
             if not orders:
                 return {"error": "No paper orders found", "status": "failed"}
 
-            # Reuse FIFO pairing from monte_carlo_service
-            from services.monte_carlo_service import _validate_and_pair_orders
-            pairing = _validate_and_pair_orders(orders)
+            # Reuse FIFO pairing from monte_carlo_service with fees from merged trading:config.fees
+            from services.monte_carlo_service import _validate_and_pair_orders, resolve_trading_fee_rates
+
+            buy_fee, sell_fee = resolve_trading_fee_rates()
+            logger.info(
+                "[PBO] fees loaded from trading:config.fees: buy_fee=%.6f sell_fee=%.6f",
+                buy_fee,
+                sell_fee,
+            )
+            pairing = _validate_and_pair_orders(orders, buy_fee=buy_fee, sell_fee=sell_fee)
             if pairing.data_quality == "DIRTY":
                 return {
                     "error": "Paper orders data too dirty",

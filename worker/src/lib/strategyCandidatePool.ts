@@ -17,6 +17,7 @@ import type { AlphaFrameworkBucket, AlphaFrameworkRegime } from './tradingConfig
 import { assertOwnerCanOwn } from './strategyOwnerFreeze'
 import { buildMultiStrategyPleRoutingPlan, type StrategyPortfolioMetrics } from './multiStrategyPleRouter'
 import type { StrategySimilarityGraphEvidence } from './strategyPortfolioMetrics'
+import { compareFiniteDesc } from './finiteDescCompare'
 
 export const STRATEGY_CANDIDATE_POOL_VERSION = 'strategy-candidate-pool-v1'
 export const ADAPTIVE_STRATEGY_POLICY_VERSION = 'adaptive-strategy-policy-v1'
@@ -1121,7 +1122,7 @@ export function buildStrategyCandidatePools<T extends StrategyCandidatePoolCandi
           } satisfies RawStrategyMatch
         })
         .filter((entry): entry is RawStrategyMatch => entry != null)
-        .sort((a, b) => b.strategy_score - a.strategy_score)
+        .sort((a, b) => compareFiniteDesc(a.strategy_score, b.strategy_score, a.candidate.symbol, b.candidate.symbol))
       const strictMatchCount = strictMatches.length
       const adaptivePolicy = resolveAdaptiveRuntimePolicy({
         spec,
@@ -1190,7 +1191,7 @@ export function buildStrategyCandidatePools<T extends StrategyCandidatePoolCandi
             } satisfies RawStrategyMatch
           })
           .filter((entry): entry is RawStrategyMatch => entry != null)
-          .sort((a, b) => b.strategy_score - a.strategy_score)
+          .sort((a, b) => compareFiniteDesc(a.strategy_score, b.strategy_score, a.candidate.symbol, b.candidate.symbol))
         entries = nearMatches
           .slice(0, Math.min(quota, costBudget))
           .map((match, index) => entryFromMatch(match, index, 'shadow_near_match'))
@@ -1208,7 +1209,7 @@ export function buildStrategyCandidatePools<T extends StrategyCandidatePoolCandi
             } satisfies RawStrategyMatch
           })
           .filter((entry): entry is RawStrategyMatch => entry != null)
-          .sort((a, b) => b.strategy_score - a.strategy_score)
+          .sort((a, b) => compareFiniteDesc(a.strategy_score, b.strategy_score, a.candidate.symbol, b.candidate.symbol))
         entries = nearMatches
           .slice(0, Math.min(quota, costBudget))
           .map((match, index) => entryFromMatch(match, index, 'shadow_near_match'))
@@ -1311,7 +1312,9 @@ export function mergeStrategyCandidatePools<T extends StrategyCandidatePoolCandi
     }
   }
 
-  const ordered = [...bestBySymbol.values()].sort((a, b) => b.strategy_score - a.strategy_score)
+  const ordered = [...bestBySymbol.values()].sort((a, b) =>
+    compareFiniteDesc(a.strategy_score, b.strategy_score, a.candidate.symbol, b.candidate.symbol),
+  )
   const strategyCap = Math.max(1, Math.floor(capacity.mlQueueCap * policy.maxOneStrategyShare))
   const strategyUsage = new Map<string, number>()
   const industryUsage = new Map<string, number>()

@@ -1328,3 +1328,93 @@ test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain 
     ops.close(); market.close()
   }
 })
+
+test('Card #631 O-1 ops-funnel scheduler: 4x26-round nightly throughput, PAUSED, C-9 pre-01:00 TW, zero d1_heavy_maintenance lease collision', () => {
+  const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
+  const wrangler = readFileSync('wrangler.toml', 'utf8')
+  const roundsCap = Number(/^RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX = "(\d+)"$/m.exec(wrangler)?.[1])
+  assert.ok(Number.isInteger(roundsCap) && roundsCap >= 26, `wrangler RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX (${roundsCap}) must allow 26 rounds`)
+
+  const job = manifest.jobs.find((j: any) => j.id === 'retention-hot-window-drain-ops-funnel')
+  assert.ok(job, 'retention-hot-window-drain-ops-funnel must exist in manifest')
+  assert.equal(job.desiredState, 'PAUSED', 'must remain PAUSED until M1-c pilot & Wei go')
+  assert.equal(job.task, 'retention-hot-window-drain')
+  assert.equal(job.schedule, '0,17,32,50 16 * * *')
+  assert.equal(job.timeZone ?? manifest.timeZone, 'UTC')
+  assert.equal(job.attemptDeadline, '300s')
+
+  const q = new URLSearchParams(job.query)
+  assert.equal(q.get('policies'), 'ops_funnel_hot_v1')
+  assert.equal(q.get('datasets'), 'screener_funnel_items')
+  assert.equal(q.get('confirm_drain'), RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)
+  assert.equal(q.get('pilot'), null)
+  const limit = Number(q.get('limit_per_dataset'))
+  const maxRounds = Number(q.get('max_rounds'))
+  const budgetMs = Number(q.get('budget_ms'))
+  assert.equal(limit, 250)
+  assert.equal(maxRounds, 26)
+  assert.ok(maxRounds <= roundsCap, `max_rounds=${maxRounds} must not exceed RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX=${roundsCap}`)
+  assert.equal(budgetMs, 120_000)
+
+  const expand = (field: string, minVal: number, maxVal: number): number[] =>
+    [...new Set(field.split(',').flatMap((part) => {
+      const [range, stepRaw] = part.split('/')
+      const step = stepRaw ? Number(stepRaw) : 1
+      const [lo, hi] = range === '*' ? [minVal, maxVal] : range.split('-').map(Number)
+      const end = hi === undefined ? lo : hi
+      const out: number[] = []
+      for (let v = lo; v <= end; v += step) out.push(v)
+      return out
+    }))].sort((a, b) => a - b)
+
+  const parseDeadlineMin = (raw: string | undefined): number => {
+    const m = /^(\d+)s$/.exec(String(raw ?? manifest.governance.defaults.attemptDeadline))
+    return Math.ceil((m ? Number(m[1]) : 300) / 60)
+  }
+
+  const twStarts = (cron: string, tz: string): number[] => {
+    const parts = cron.trim().split(/\s+/)
+    if (parts.length !== 5 || !/^[\d*,\-/]+$/.test(parts[0])) return []
+    const shift = tz === 'Asia/Taipei' ? 0 : 8
+    const mins = expand(parts[0], 0, 59)
+    const hrs = expand(parts[1], 0, 23)
+    return hrs.flatMap((h) => mins.map((m) => (((h + shift) % 24) * 60 + m))).sort((a, b) => a - b)
+  }
+
+  const opsStarts = twStarts(job.schedule, job.timeZone ?? manifest.timeZone)
+  const opsDuration = parseDeadlineMin(job.attemptDeadline)
+  assert.deepEqual(opsStarts, [0, 17, 32, 50], 'O-1 must run 4 times/night at TW 00:00, 00:17, 00:32, 00:50')
+  assert.equal(opsStarts.length * maxRounds * limit, 26_000, 'nightly capacity must be 26,000 rows (4 x 26 x 250)')
+
+  // C-9: every pass (including full 300s attemptDeadline) stays inside 00:00-01:00 TW and outside trading/maint windows.
+  for (const s of opsStarts) {
+    assert.ok(s >= 0 && s + opsDuration <= 60, `O-1 pass [${s}, ${s + opsDuration}) must finish before 01:00 TW (C-9)`)
+  }
+
+  // Zero overlap on global d1_heavy_maintenance lease with EVERY other heavy maintenance job (ENABLED or PAUSED),
+  // parsed directly from D1_HEAVY_MAINTENANCE_TASKS in adminTriggerWorkerDomainTasks.ts, evaluated on circular 24h TW clock.
+  const adminSrc = readFileSync('src/lib/adminTriggerWorkerDomainTasks.ts', 'utf8')
+  const heavyStart = adminSrc.indexOf('const D1_HEAVY_MAINTENANCE_TASKS = new Set([')
+  const heavyEnd = adminSrc.indexOf('])', heavyStart)
+  assert.ok(heavyStart >= 0 && heavyEnd > heavyStart, 'D1_HEAVY_MAINTENANCE_TASKS must be present in adminTriggerWorkerDomainTasks.ts')
+  const heavyTasks = new Set(
+    [...adminSrc.slice(heavyStart, heavyEnd).matchAll(/'([^']+)'/g)].map((m) => m[1]),
+  )
+  assert.ok(heavyTasks.has('retention-hot-window-drain'), 'retention-hot-window-drain must be in D1_HEAVY_MAINTENANCE_TASKS')
+  const overlaps24h = (s1: number, e1: number, s2: number, e2: number) =>
+    [-1440, 0, 1440].some((d) => s1 + d < e2 && e1 + d > s2)
+
+  for (const other of manifest.jobs) {
+    if (other.id === job.id || !heavyTasks.has(other.task)) continue
+    const otherStarts = twStarts(other.schedule, other.timeZone ?? manifest.timeZone)
+    const otherDuration = parseDeadlineMin(other.attemptDeadline)
+    for (const os of opsStarts) {
+      for (const ps of otherStarts) {
+        assert.ok(
+          !overlaps24h(os, os + opsDuration, ps, ps + otherDuration),
+          `O-1 [${os}, ${os + opsDuration}) TW collides on d1_heavy_maintenance lease with ${other.id} [${ps}, ${ps + otherDuration}) TW`,
+        )
+      }
+    }
+  }
+})

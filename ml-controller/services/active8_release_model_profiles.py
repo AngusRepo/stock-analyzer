@@ -418,6 +418,7 @@ VARIANT_DATA_TRANSFORMS = {
     "h20_mkt16o": "label_horizon:20+market_block:mkt16o+feature_pool:all131+daily_rank_gauss",
     "mkt16o": "market_block:mkt16o",
     "resid3_mkt16o": "label_resid3+market_block:mkt16o",
+    "noetf_crash": "exclude_etf+stock_block:crash_state_v1",
 }
 # Feature counts for tabular data-variant challengers (a test pins this equal to
 # ml-service variant_challengers.expected_feature_names).
@@ -429,6 +430,7 @@ VARIANT_FEATURE_COUNTS = {
     "notech_mkt16o": 54,
     "chipfund_mkt16o": 37,
     "h20_mkt16o": 145,
+    "noetf_crash": 132,
 }
 VARIANT_ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 

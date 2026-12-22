@@ -685,3 +685,83 @@ def test_oof_r5d_stamps_producer_signs_checksum_and_rejects_conflicting_producer
         with pytest.raises(VerificationError) as exc_bad:
             _run_verify(fx_bad)
         assert exc_bad.value.code == "oof_manifest_producer_invalid"
+
+
+# Card #805 A8: LightGBM_NOETF_CRASH excludes ETF rows via transform-chain check; missing 1 row or extra ETF row fails.
+def test_oof_a8_noetf_crash_accepts_non_etf_rows_and_rejects_missing_or_etf_rows(tmp_path: Path):
+    import numpy as np
+    from services.active8_oof_cohort_materializer import (
+        FEATURE_IMPUTATION_SEMANTIC_VERSION,
+        TARGET_SEMANTIC_VERSION,
+    )
+    from .conftest import make_npz_bytes
+
+    slots = {"lgbm_noetf": "LightGBM_NOETF", "lgbm_noetf_crash": "LightGBM_NOETF_CRASH"}
+    fx_ok = build_oof_outbox_fixture(tmp_path / "ok", challenger_slots=slots)
+    verified = _run_verify(fx_ok)
+    assert verified.rows_per_challenger["LightGBM_NOETF_CRASH"] == 18
+    assert verified.rows_per_challenger["LightGBM_NOETF_CRASH"] == verified.rows_per_challenger["LightGBM_NOETF"]
+
+    # Missing 1 non-ETF row in fold w0 -> MUST reject with oof_insufficient_row_coverage
+    fx_miss = build_oof_outbox_fixture(tmp_path / "missing_one_row", challenger_slots=slots)
+    manifest_m = copy.deepcopy(fx_miss["manifest"])
+    art_rel_m = manifest_m["windows"][0]["challenger_metrics"]["lgbm_noetf_crash"]["oof_artifact"]
+    with np.load(fx_miss["outbox_dir"] / art_rel_m, allow_pickle=False) as orig:
+        dates_m = orig["dates"].tolist()[:-1]
+        syms_m = orig["symbols"].tolist()[:-1]
+    raw_m = make_npz_bytes(
+        cohort_id=manifest_m["cohort_id"],
+        fold_id="w0",
+        model_name="LightGBM_NOETF_CRASH",
+        dates=dates_m,
+        symbols=syms_m,
+        feature_semantic=manifest_m["prep_manifest"]["feature_semantic_version"],
+        imputation_semantic=FEATURE_IMPUTATION_SEMANTIC_VERSION,
+        target_semantic=TARGET_SEMANTIC_VERSION,
+        producer_source_sha=PRODUCER_SHA,
+        producer_runtime=fx_miss["vm_manifest"]["files"][art_rel_m]["producer_runtime"],
+        train_label_known_max="2026-06-25",
+        seed=901,
+    )
+    (fx_miss["outbox_dir"] / art_rel_m).write_bytes(raw_m)
+    sha_m = sha256_bytes(raw_m)
+    fx_miss["vm_manifest"]["files"][art_rel_m]["sha256"] = sha_m
+    manifest_m["windows"][0]["challenger_metrics"]["lgbm_noetf_crash"]["artifact_checksum"] = sha_m
+    resign_oof_manifest(fx_miss, manifest_m)
+    with pytest.raises(VerificationError) as exc_miss:
+        _run_verify(fx_miss)
+    assert exc_miss.value.code == "oof_insufficient_row_coverage"
+    assert exc_miss.value.details["model"] == "LightGBM_NOETF_CRASH"
+    assert exc_miss.value.details["missing_count"] == 1
+
+    # Extra ETF row ("0050") in fold w0 -> MUST reject with oof_insufficient_row_coverage
+    fx_etf = build_oof_outbox_fixture(tmp_path / "extra_etf_row", challenger_slots=slots)
+    manifest_e = copy.deepcopy(fx_etf["manifest"])
+    art_rel_e = manifest_e["windows"][0]["challenger_metrics"]["lgbm_noetf_crash"]["oof_artifact"]
+    with np.load(fx_etf["outbox_dir"] / art_rel_e, allow_pickle=False) as orig:
+        dates_e = orig["dates"].tolist() + [orig["dates"].tolist()[0]]
+        syms_e = orig["symbols"].tolist() + ["0050"]
+    raw_e = make_npz_bytes(
+        cohort_id=manifest_e["cohort_id"],
+        fold_id="w0",
+        model_name="LightGBM_NOETF_CRASH",
+        dates=dates_e,
+        symbols=syms_e,
+        feature_semantic=manifest_e["prep_manifest"]["feature_semantic_version"],
+        imputation_semantic=FEATURE_IMPUTATION_SEMANTIC_VERSION,
+        target_semantic=TARGET_SEMANTIC_VERSION,
+        producer_source_sha=PRODUCER_SHA,
+        producer_runtime=fx_etf["vm_manifest"]["files"][art_rel_e]["producer_runtime"],
+        train_label_known_max="2026-06-25",
+        seed=902,
+    )
+    (fx_etf["outbox_dir"] / art_rel_e).write_bytes(raw_e)
+    sha_e = sha256_bytes(raw_e)
+    fx_etf["vm_manifest"]["files"][art_rel_e]["sha256"] = sha_e
+    manifest_e["windows"][0]["challenger_metrics"]["lgbm_noetf_crash"]["artifact_checksum"] = sha_e
+    resign_oof_manifest(fx_etf, manifest_e)
+    with pytest.raises(VerificationError) as exc_etf:
+        _run_verify(fx_etf)
+    assert exc_etf.value.code == "oof_insufficient_row_coverage"
+    assert exc_etf.value.details["model"] == "LightGBM_NOETF_CRASH"
+    assert exc_etf.value.details["extra_count"] == 1

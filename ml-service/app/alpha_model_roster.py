@@ -66,6 +66,7 @@ R33_VARIANT_CHALLENGER_BASE = {
     "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
     "MASTER_MKT16O": ("MASTER", "mkt16o"),
     "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
+    "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash"),
 }
 R33_CHALLENGER_BASE.update(R33_VARIANT_CHALLENGER_BASE)
 R33_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
@@ -84,6 +85,7 @@ R33_CHALLENGER_SLOTS = {
     "modernnca_mkt16o": "ModernNCA_MKT16O",
     "master_mkt16o": "MASTER_MKT16O",
     "master_resid3_mkt16o": "MASTER_RESID3_MKT16O",
+    "lgbm_noetf_crash": "LightGBM_NOETF_CRASH",
 }
 # Retired slots (Wei 2026-12-06: no longer trained, candidates, released or served). A cohort trained before
 # (2026-12) still holds their fold OOF in challenger_metrics and names them in its sealed selection receipt;

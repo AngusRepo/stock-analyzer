@@ -625,6 +625,123 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                 pg_conn.commit()
                 learning_conn.close()
 
+    def test_5_live_pg16_r7_f6_late_107d_upsert_never_silently_reconciled(self) -> None:
+        """CR r6 F6 Live PG16 E2E: D1 has NEW_V2 on a 107d-old row; late outbox replays stale OLD_V1
+        via `INSERT ... ON CONFLICT DO UPDATE` -> PG16 gets OLD_V1 -> catch-up MUST flag
+        `needs_weekend_reload` in BOTH outbox and `sv_mirror.reconcile_queue_v1` (NEVER `reconciled`!)."""
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        old_107d = "2026-09-04"
+        recent_2d = "2026-12-18"
+        store = InMemoryOutboxStore()
+        learning_conn = sqlite3.connect(":memory:")
+        learning_conn.executescript(
+            """
+            CREATE TABLE predictions (id INTEGER PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE INDEX idx_pred_date ON predictions(prediction_date);
+            """
+        )
+        learning_conn.execute("INSERT INTO predictions VALUES (42, ?, 'NEW_V2')", (old_107d,))
+        learning_conn.execute("INSERT INTO predictions VALUES (100, ?, 'HOT_V2')", (recent_2d,))
+        learning_conn.commit()
+
+        cat = {
+            "predictions": catchup.TableCatchupMeta(
+                table="predictions",
+                catchup_class="full",
+                pk_columns=("id",),
+                all_columns=("id", "prediction_date", "val"),
+                estimated_rows=50_000,
+                keyrange_mode="date_lookback",
+                keyrange_column="prediction_date",
+                keyrange_window_days=35,
+                keyrange_index_columns=("prediction_date",),
+                keyrange_index_descs=(False,),
+                off_window_mutable=True,
+            ),
+        }
+
+        with self.psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+            try:
+                self._setup_pg_schemas(pg_conn)
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        f'CREATE TABLE "{self.learning_schema}"."predictions" '
+                        "(id BIGINT PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL)"
+                    )
+                    cur.execute(
+                        f'CREATE INDEX idx_pred_date_live ON "{self.learning_schema}"."predictions"(prediction_date)'
+                    )
+                    cur.execute(
+                        f'INSERT INTO "{self.learning_schema}"."predictions" VALUES (42, %s, %s), (100, %s, %s)',
+                        (old_107d, "NEW_V2", recent_2d, "HOT_V2"),
+                    )
+                pg_conn.commit()
+
+                late_payload = {
+                    "flush_id": "live-f6-107d-upsert",
+                    "source": "worker",
+                    "entries": [{
+                        "seq": 1,
+                        "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+                        "params": [42, old_107d, "OLD_V1"],
+                    }],
+                }
+                enqueue_outbox_entry(
+                    store,
+                    flush_id="live-f6-107d-upsert",
+                    source="worker",
+                    kind="payload",
+                    tables=["predictions"],
+                    entry_count=1,
+                    error_class="timeout",
+                    created_at=now_str,
+                    payload_text=json.dumps(late_payload),
+                    hmac_key=TEST_HMAC_KEY,
+                )
+
+                def _apply_live_pg_upsert(payload_obj: dict[str, Any]) -> dict[str, Any]:
+                    rid, pdate, val = payload_obj["entries"][0]["params"]
+                    with pg_conn.cursor() as cur:
+                        cur.execute(
+                            f'INSERT INTO "{self.learning_schema}"."predictions" (id, prediction_date, val) '
+                            "VALUES (%s, %s, %s) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
+                            (rid, pdate, val),
+                        )
+                    pg_conn.commit()
+                    return {"status": "applied", "error_class": None}
+
+                res = catchup.run(
+                    {"trigger_id": "live-r7-f6"},
+                    outbox_store=store,
+                    apply_fn=_apply_live_pg_upsert,
+                    hmac_keys=(TEST_HMAC_KEY.encode("utf-8"),),
+                    pg_conn=pg_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat,
+                    learning_schema=self.learning_schema,
+                    now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+                )
+                self.assertEqual(res["status"], "degraded")
+                self.assertIn("predictions", res["weekend_reload_required_tables"])
+                rec = store.get(catchup._replay_reconcile_flush_id("live-f6-107d-upsert"))
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec.state, "dirty_recorded")
+                self.assertEqual(rec.error_class, "needs_weekend_reload")
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT table_name, state FROM sv_mirror.reconcile_queue_v1 "
+                        "WHERE table_name = 'predictions' AND state = 'needs_weekend_reload'"
+                    )
+                    self.assertIsNotNone(cur.fetchone())
+            finally:
+                with pg_conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.learning_schema}" CASCADE')
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.mirror_schema}" CASCADE')
+                pg_conn.commit()
+                learning_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

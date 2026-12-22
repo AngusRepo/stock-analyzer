@@ -3163,3 +3163,290 @@ def test_r6_s1_and_s3_explain_template_cache_and_http_429_separation() -> None:
     assert not isinstance(exc_7429.value, d1_reader.D1RateLimit429Error)
     assert exc_7429.value.error_class == "d1_overload_7429"
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CR r6 Withdrawal + SPEC 12/22 Addendum (F6 & S7)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_r7_f6_overwriting_insert_window_safety_and_do_nothing() -> None:
+    """CR r6 F6 (SPEC 12/22 #3):
+    1. 107-day-old `INSERT ... ON CONFLICT DO UPDATE`, `INSERT OR REPLACE`, `REPLACE INTO`,
+       `INSERT ... SELECT`, missing column list, unresolvable expression, or mixed multi-row
+       with one old row MUST return `False` from `_payload_is_window_safe` and MUST NOT be marked `reconciled`.
+    2. In-window overwriting INSERTs (`<= window_days`) return `True` and reconcile cleanly.
+    3. Pure `INSERT ... ON CONFLICT DO NOTHING` / `INSERT OR IGNORE` (even 107 days old) remain safe (`True`).
+    4. E2E replay: D1 has NEW value, late outbox replays 107-day-old stale upsert payload ->
+       catch-up MUST report `degraded` + `needs_weekend_reload` in BOTH outbox and `reconcile_queue_v1`
+       (NEVER silently leave stale value in PG and mark `reconciled`!).
+    """
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    now_str = format_utc_ts(now)
+    old_107d = "2026-09-04"   # 107 days before 2026-12-20 (> 35d predictions window!)
+    recent_2d = "2026-12-18"  # inside 35d predictions window
+
+    cat = {
+        "predictions": catchup.TableCatchupMeta(
+            table="predictions",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id", "prediction_date", "val"),
+            estimated_rows=50_000,
+            keyrange_mode="date_lookback",
+            keyrange_column="prediction_date",
+            keyrange_window_days=35,
+            keyrange_index_columns=("prediction_date",),
+            keyrange_index_descs=(False,),
+            off_window_mutable=True,
+        ),
+    }
+
+    # 1a. 107-day-old INSERT ... ON CONFLICT DO UPDATE -> False
+    p_upsert_old = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+            "params": [42, old_107d, "OLD_V1"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_upsert_old, ["predictions"], cat, now) is False
+
+    # 1b. 107-day-old INSERT OR REPLACE -> False
+    p_replace_old = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT OR REPLACE INTO predictions (id, prediction_date, val) VALUES (?, ?, ?)",
+            "params": [42, old_107d, "OLD_V1"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_replace_old, ["predictions"], cat, now) is False
+
+    # 1c. 107-day-old REPLACE INTO -> False
+    p_replace_into_old = {
+        "entries": [{
+            "seq": 1,
+            "sql": f"REPLACE INTO predictions (id, prediction_date, val) VALUES (42, '{old_107d}', 'OLD_V1')",
+            "params": [],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_replace_into_old, ["predictions"], cat, now) is False
+
+    # 1d. Mixed multi-row upsert (1 recent + 1 old) -> False
+    p_multi_mixed = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?), (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val=EXCLUDED.val",
+            "params": [1, recent_2d, "OK", 2, old_107d, "STALE"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_multi_mixed, ["predictions"], cat, now) is False
+
+    # 1e. Unprovable overwriting INSERTs (INSERT ... SELECT / missing col list / non-ISO expr) -> False (fail-closed)
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT OR REPLACE INTO predictions SELECT * FROM predictions", "params": []}]},
+        ["predictions"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT OR REPLACE INTO predictions VALUES (?, ?, ?)", "params": [1, recent_2d, "v"]}]},
+        ["predictions"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, date('now'), ?) ON CONFLICT(id) DO UPDATE SET val=EXCLUDED.val", "params": [1, "v"]}]},
+        ["predictions"], cat, now,
+    ) is False
+
+    # 2. In-window overwriting INSERTs -> True
+    p_upsert_recent = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?), (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+            "params": [10, recent_2d, "R1", 11, "2026-12-19", "R2"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_upsert_recent, ["predictions"], cat, now) is True
+
+    # 3. Pure INSERT ... ON CONFLICT DO NOTHING / INSERT OR IGNORE (even 107d old!) -> True (cannot overwrite)
+    p_do_nothing_old = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "params": [42, old_107d, "OLD_V1"],
+        }],
+    }
+    p_or_ignore_old = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT OR IGNORE INTO predictions (id, prediction_date, val) VALUES (?, ?, ?)",
+            "params": [42, old_107d, "OLD_V1"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_do_nothing_old, ["predictions"], cat, now) is True
+    assert catchup._payload_is_window_safe(p_or_ignore_old, ["predictions"], cat, now) is True
+
+    # 4. E2E replay verification: D1 has NEW_V2 on 107d-old row; late outbox replays stale OLD_V1 upsert!
+    store = InMemoryOutboxStore()
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        learning_conn.executescript(
+            """
+            CREATE TABLE predictions (id INTEGER PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL);
+            CREATE INDEX idx_pred_date ON predictions(prediction_date);
+            """
+        )
+        pg.conn.executescript(
+            "CREATE TABLE learning__predictions (id INTEGER PRIMARY KEY, prediction_date TEXT NOT NULL, val TEXT NOT NULL);"
+        )
+        # D1 & PG both initially have NEW_V2 on 107d-old row (id=42), plus hot row (id=100)
+        learning_conn.execute("INSERT INTO predictions VALUES (42, ?, 'NEW_V2')", (old_107d,))
+        learning_conn.execute("INSERT INTO predictions VALUES (100, ?, 'HOT_V2')", (recent_2d,))
+        pg.conn.execute("INSERT INTO learning__predictions VALUES (42, ?, 'NEW_V2')", (old_107d,))
+        pg.conn.execute("INSERT INTO learning__predictions VALUES (100, ?, 'HOT_V2')", (recent_2d,))
+        learning_conn.commit()
+        pg.conn.commit()
+
+        # Enqueue signed outbox payload with stale 107d-old upsert overwriting id=42 -> OLD_V1
+        late_payload = {
+            "flush_id": "f-late-107d-upsert",
+            "source": "worker",
+            "entries": [{
+                "seq": 1,
+                "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+                "params": [42, old_107d, "OLD_V1"],
+            }],
+        }
+        enqueue_outbox_entry(
+            store,
+            flush_id="f-late-107d-upsert",
+            source="worker",
+            kind="payload",
+            tables=["predictions"],
+            entry_count=1,
+            error_class="timeout",
+            created_at=now_str,
+            payload_text=json.dumps(late_payload),
+            hmac_key=CROSS_LANG_KEY,
+        )
+
+        def _fake_apply_stale(payload_obj: dict[str, Any]) -> dict[str, Any]:
+            # Simulate PG executing the late stale upsert -> overwrites PG id=42 to OLD_V1!
+            entry0 = payload_obj["entries"][0]
+            rid, pdate, val = entry0["params"]
+            pg.conn.execute(
+                "INSERT INTO learning__predictions (id, prediction_date, val) VALUES (?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+                (rid, pdate, val),
+            )
+            pg.conn.commit()
+            return {"status": "applied", "error_class": None}
+
+        res = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=_fake_apply_stale,
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+        )
+        reconcile_fid = catchup._replay_reconcile_flush_id("f-late-107d-upsert")
+        rec_entry = store.get(reconcile_fid)
+        assert rec_entry is not None
+        # CRITICAL F6 assertion: MUST NEVER be marked `reconciled` while stale OLD_V1 sits outside the 35d window!
+        assert rec_entry.state == "dirty_recorded"
+        assert rec_entry.error_class == "needs_weekend_reload"
+        assert res["status"] == "degraded"
+        assert "predictions" in res["weekend_reload_required_tables"]
+        rq_wr = pg.conn.execute(
+            "SELECT table_name, state FROM sv_mirror__reconcile_queue_v1 WHERE state='needs_weekend_reload'"
+        ).fetchall()
+        assert ("predictions", "needs_weekend_reload") in rq_wr
+
+        # Contrast: pure `INSERT ... ON CONFLICT DO NOTHING` (107d old) DOES NOT overwrite PG -> safely `reconciled`!
+        pg.conn.execute("UPDATE learning__predictions SET val='NEW_V2' WHERE id=42")
+        pg.conn.execute("DELETE FROM sv_mirror__reconcile_queue_v1")
+        pg.conn.commit()
+        dn_payload = {
+            "flush_id": "f-late-107d-donothing",
+            "source": "worker",
+            "entries": [{
+                "seq": 1,
+                "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                "params": [42, old_107d, "OLD_V1"],
+            }],
+        }
+        enqueue_outbox_entry(
+            store,
+            flush_id="f-late-107d-donothing",
+            source="worker",
+            kind="payload",
+            tables=["predictions"],
+            entry_count=1,
+            error_class="timeout",
+            created_at=now_str,
+            payload_text=json.dumps(dn_payload),
+            hmac_key=CROSS_LANG_KEY,
+        )
+
+        def _fake_apply_donothing(payload_obj: dict[str, Any]) -> dict[str, Any]:
+            rid, pdate, val = payload_obj["entries"][0]["params"]
+            pg.conn.execute(
+                "INSERT INTO learning__predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (rid, pdate, val),
+            )
+            pg.conn.commit()
+            return {"status": "applied", "error_class": None}
+
+        res_dn = catchup.run(
+            {},
+            outbox_store=store,
+            apply_fn=_fake_apply_donothing,
+            hmac_keys=[CROSS_LANG_KEY],
+            pg_conn=pg,
+            learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+            table_catalog=cat,
+            now_utc=now,
+        )
+        assert res_dn["status"] == "ok"
+        assert pg.conn.execute("SELECT val FROM learning__predictions WHERE id=42").fetchone()[0] == "NEW_V2"
+        dn_rec = store.get(catchup._replay_reconcile_flush_id("f-late-107d-donothing"))
+        assert dn_rec is not None and dn_rec.state == "reconciled"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r7_s7_off_window_mutation_tables_derived_from_overrides_json(tmp_path: Path) -> None:
+    """CR r6 S7: `OFF_WINDOW_MUTATION_TABLES` & `TableCatchupMeta.off_window_mutable` are derived
+    directly from `catchup_keyrange_overrides.json` (single source of truth; adapts automatically to #784 updates!).
+    """
+    # 1. Default repo overrides match expected off-window tables without hardcoding in catchup.py
+    derived = catchup.load_off_window_mutation_tables()
+    assert {"predictions", "strategy_decision_log", "strategy_label_matrix_v4", "meta_shadow_decisions", "active8_oof_predictions"}.issubset(derived)
+    assert "small_full" not in derived
+
+    # 2. Custom overrides JSON (simulating #784 window_days=127/190/365 + a new table) is honored dynamically!
+    custom_ov_path = tmp_path / "catchup_keyrange_overrides.json"
+    orig_ov_path = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+    ov_doc = json.loads(orig_ov_path.read_text(encoding="utf-8"))
+    ov_doc["tables"]["price_horizon_labels_v2"]["window_days"] = 127
+    ov_doc["tables"]["meta_shadow_decisions"]["window_days"] = 365
+    ov_doc["tables"]["strategy_learning_head"] = {
+        "catchup_class": "full",
+        "scale_tier": "large_ge_20k",
+        "window_mode": "date_lookback",
+        "window_column": "updated_at",
+        "window_days": 90,
+        "where_evidence": ["retention delete"],
+    }
+    custom_ov_path.write_text(json.dumps(ov_doc), encoding="utf-8")
+
+    custom_derived = catchup.load_off_window_mutation_tables(keyrange_overrides_path=custom_ov_path)
+    assert "strategy_learning_head" in custom_derived
+    custom_cat = catchup.load_table_catalog(keyrange_overrides_path=custom_ov_path)
+    assert custom_cat["price_horizon_labels_v2"].keyrange_window_days == 127
+    assert custom_cat["meta_shadow_decisions"].keyrange_window_days == 365
+    assert custom_cat["strategy_learning_head"].off_window_mutable is True
+    assert custom_cat["model_champion_pointers"].off_window_mutable is True
+
+

@@ -8,7 +8,7 @@
 
 | 部署單位 | CD 自動回滾行為 | 人工回滾／收尾方式與注意事項 | 程式依據（`path:line`） |
 |---|---|---|---|
-| **Worker**（`stockvision-worker`） | 無自動回滾；僅於部署後驗證 `/api/health` 與 `riskConfigNeedsRepair` | 以 `wrangler rollback <version>` 退回上一版 version ID。**注意**：(1) 會將 `worker/wrangler.toml` 的 `[vars]` 一併退回（部署未使用 `keep_vars`），且會產生新 version ID、重置 version-scoped 狀態；(2) 若未在 `main` 上 revert，下次檢查 Worker 的 CD run 會因 `live..HEAD` 有差異而覆蓋回 `main` HEAD；(3) Live Worker 落後於 release commit 時會擋住 controller rollout | `.github/workflows/deploy-cloudflare.yml:166-205`、`scripts/deploy_worker_with_provenance.mjs:109-113`、`worker/wrangler.toml:105-142`、`tools/deploy_units.py:8-9,33-36`、`tools/release/release_rollout.py:192-219` |
+| **Worker**（`stockvision-worker`） | 無自動回滾；僅於部署後驗證 `/api/health` 與 `riskConfigNeedsRepair` | 以 `wrangler rollback <version>` 退回上一版 version ID。**注意**：(1) 會將 `worker/wrangler.toml` 的 `[vars]` 一併退回（部署未使用 `keep_vars`），live 會變回舊的 version ID，綁在目前 version 上的狀態不會跟過去；(2) 若未在 `main` 上 revert，下次檢查 Worker 的 CD run 會因 `live..HEAD` 有差異而覆蓋回 `main` HEAD；(3) Live Worker 落後於 release commit 時會擋住 controller rollout | `.github/workflows/deploy-cloudflare.yml:166-205`、`scripts/deploy_worker_with_provenance.mjs:109-113`、`worker/wrangler.toml:105-142`、`tools/deploy_units.py:8-9,33-36`、`tools/release/release_rollout.py:192-219` |
 | **Pages**（`stockvision-frontend`） | 無自動回滾；僅驗證 `production-provenance.json` 的 `sourceSha` | 於 Cloudflare Pages 退回上一個 deployment，或在 `main` 上 revert 後由 `deploy-cloudflare.yml` 重新部署。僅在 Cloudflare 退版而未 revert `main` 時，下一次偵測到 `live..HEAD` 變更 Pages 輸入的 CD run 會覆蓋回 `main` HEAD | `.github/workflows/deploy-cloudflare.yml:217-243`、`scripts/deploy_pages_with_provenance.mjs:78-103`、`tools/deploy_units.py:8-9,33-36,114-119` |
 | **Monitoring Worker**（`stockvision-monitoring`） | 無自動回滾；Decide 失敗不擋 Worker／Pages，最後於 `Verify monitoring Worker` 變紅 | 於 `worker/` 執行 `wrangler rollback <version> --config wrangler.monitoring.toml`，或在 `main` 上 revert。**注意**：CD 不會固定 rollback，任何 Worker 或 Pages 部署都會檢查 monitoring 並覆蓋回 `main` HEAD；永久退版請在 `main` revert | `.github/workflows/deploy-cloudflare.yml:134-147,206-216,316-333`、`scripts/deploy_monitoring_worker_with_provenance.mjs:40-50,102`、`docs/runbooks/cd-monitoring-worker.md:19-23` |
 | **Controller Cloud Run service**（`ml-controller`） | `rollout()` 失敗時自動：(1) 將 100% traffic 切回 `rollback['service_revision']`；(2) 以 `source_restore_flags()` 建立 `<suffix>-rb` revision 還原 template（原 digest image、source env 與 labels）；(3) 透過 `serve_restored_revision()` 將 100% traffic 導向 `-rb` 使 `latestReadyRevisionName` 與 serving revision 一致並驗證 `/health`；(4) 移除本次 attempt 的臨時 `--tag` | 若自動回滾中途受阻，先確認無併行變更後以 `gcloud run services update-traffic ml-controller --region=asia-east1 --to-revisions=<previous-revision>=100` 切回流量，並確保 service template 與 `latestReadyRevisionName` 皆與 serving revision 一致（避免 Retired `-rb` 擋下一次 admission 或 `reconcile`） | `tools/release/release_rollout.py:326-344,352-364,395-400,986-1006,1043-1080`、`tools/release/release_admission.py:119-139` |
@@ -62,8 +62,8 @@
 | `workflow_dispatch` 欄位 | 填法 | 說明與程式依據 |
 |---|---|---|
 | `mode` | `reconcile` | 跳過 `plan`／`gateway-plan`／`shioaji-plan`，直接執行 `reverify` job（`.github/workflows/deploy-controller.yml:30-32,76,256,308,497`） |
-| `sha` | `<40-hex commit SHA>` | 失敗／未 reconcile attempt 的完整 40 碼 release commit SHA（留空預設取當前 `main` HEAD，若 `main` 已前進務必填寫；`release.py:744-745` 強制 40 碼 hex；`.github/workflows/deploy-controller.yml:39-42,290`） |
-| `attempt` | `gh-<run-id>-<run-attempt>` | 失敗 run 的 attempt ID（可從失敗 job 的 `Alert on an unreconciled rollout` summary 或 receipt 路徑取得；同 SHA 若有多個 attempt 必填，否則 `fetch_attempt()` 報 `rollout_attempt_ambiguous_pass_--attempt`；`.github/workflows/deploy-controller.yml:43-46`、`tools/release/release.py:219-229,393-397`） |
+| `sha` | `<40-hex commit SHA>` | 失敗／未 reconcile attempt 的完整 40 碼 release commit SHA（留空預設取當前 `main` HEAD，若 `main` 已前進務必填寫；`tools/release/release.py:744-745` 強制 40 碼 hex；`.github/workflows/deploy-controller.yml:39-42,290`） |
+| `attempt` | `gh-<run-id>-<run-attempt>`（手動 release 為 `local-<UTC 時間>`） | 失敗 run 的 attempt ID（可從失敗 job 的 `Alert on an unreconciled rollout` summary 或 receipt 路徑取得；手動 release 產生的 attempt 格式為 `local-<UTC 時間>` 且沒有 `Alert on an unreconciled rollout` 步驟，只能直接查 receipt；同 SHA 若有多個 attempt 必填，否則 `fetch_attempt()` 報 `rollout_attempt_ambiguous_pass_--attempt`；`.github/workflows/deploy-controller.yml:43-46`、`tools/release/release.py:219-229,393-397`） |
 | `units` | 維持預設 `changed` | `reverify` job 不讀 `units`（`.github/workflows/deploy-controller.yml:256`） |
 
 - **必要核准**：`reverify` job 綁定 GitHub **`production` environment**，需 Wei 核准後才會執行（`.github/workflows/deploy-controller.yml:258`）。
@@ -74,8 +74,11 @@
 
 1. `reconcile` 只解除封鎖，**不會**消除 controller 與 Modal 的 SHA 落差（`verify_pipeline_runtime` 仍會失敗）。
 2. 先排除原本導致 rollout 失敗的根因（在 `main` 上 fix-forward 或 revert 問題 PR；若是短暫性錯誤則確認條件已恢復）。
-3. 觸發一次完整的 `deploy-controller.yml` 部署（`main` 有新 commit push 時自動觸發，或若 `main` 未前進可手動 `workflow_dispatch` 選 `mode=deploy`、`units=controller`；`tools/release/release.py:200-216`），經 Wei 核准 `production` environment。
-4. 這次 rollout 讀取前次 Modal prior 時，因失敗 SHA 沒有 `current.json`，`rollout_prior()` 會自動走 `receipts.unreleased_modal(tag)` 抓回該失敗 attempt 已驗證的 `modal-release.json` 與 `bootstrap-verification.json`，並經 `prior_bootstrap()` 與 `trust_anchors.json` 交叉驗證（`tools/release/release.py:330-334`、`tools/release/release_receipts.py:189-208`、`tools/release/release_rollout.py:458-474,784-794`）。
+3. 依改動類型觸發一次完整的 controller 部署（經 Wei 核准 `production` environment；注意晚間約 22:00 TW 後送出可能被 submit window 擋下，須等 00:10 TW 後再送）：
+   - **fix-forward（`main` 有新 commit 觸及 controller 輸入且屬 `reuse`）**：push 至 `main` 時 `deploy-controller.yml` 會自動觸發（`tools/release/release.py:200-216`）。
+   - **revert，或 `main` 未前進**：controller 已退回舊 SHA，revert 後 `live..HEAD` 淨 diff 不含 controller 輸入，`plan()` 預設 `units=changed` 會輸出 `controller=false` 而跳過部署；必須手動觸發 `deploy-controller.yml` `workflow_dispatch`，填 **`mode=deploy`、`units=controller`**（`tools/release/release.py:213-216`）。
+   - **含 `new-grant`（identity 變更）**：CD `plan` job 會直接拒絕（`.github/workflows/deploy-controller.yml:111-121`），必須走手動 release 流程。
+4. 這次 rollout 讀取前次 Modal prior 時，因失敗 SHA 沒有 `current.json`，`rollout_prior()` 會自動走 `receipts.unreleased_modal(tag)` 抓回該失敗 attempt 已驗證的 `modal-release.json` 與 `bootstrap-verification.json`，並經 `prior_bootstrap()` 與 `trust_anchors.json` 交叉驗證（`tools/release/release.py:330-334`、`tools/release/release_receipts.py:189-208`、`tools/release/release_rollout.py:458-474,784-794`）。若前次 rollout 在 Modal deploy 之後、`modal-release.json` 寫入之前即被中斷，`unreleased_modal()` 會回傳空值並使下次 rollout 停在 `previous_modal_and_bootstrap_receipts_required_seed_receipt_store`（`tools/release/release_rollout.py:458-462`）；遇到此錯誤請立刻停手並通知 owner 處理，不要手動重跑 `modal deploy`。
 5. 部署並通過 `Verify` 後，`ml-controller`、10 個 jobs 與 Modal `stockvision-ml` 全數對齊至同一個新 SHA，並寫入 `<new-sha>/current.json`（`tools/release/release.py:422-484`），`verify_pipeline_runtime` 恢復通過。
 
 ---
@@ -86,7 +89,7 @@
 
 1. **CD 沒有這條路徑**：現行 rollout 回滾程式只呼叫 `modal app rollback`（`tools/release/release_rollout.py:1037-1038`），不會也不曾以舊 SHA 重跑 `modal deploy`。
 2. **會直接破壞下一次 rollout 的 `prior_bootstrap` 時間綁定**：下一次 controller rollout 的 `rollout_prior()` 會讀 `modal app history stockvision-ml --json` 最新一筆的 `Tag` 與 `Time deployed`，並要求其與 receipt store 內該 SHA 的 `modal-release.json` `completed_at` 差距在 **300 秒以內**（`tools/release/release.py:330-337`、`tools/release/release_rollout.py:467-470`）。若在 CD 外手動用舊 SHA 重跑 `modal deploy`，Modal 的 `Time deployed` 會變成當下時間，而舊 SHA 的 `modal-release.json` 仍保留舊的 `completed_at`，兩者相差超過 300 秒，導致下一次 CD rollout 必定 fail-closed（`bootstrap_receipt_deployment_time_mismatch`，`tools/release/release_rollout.py:469-470`）。
-3. **違背 `main` HEAD 單向推進契約**：`deploy-controller.yml` 與 `release.py` 僅允許部署 `origin/main` tip（`.github/workflows/deploy-controller.yml:152-159,216`、`tools/release/release.py:201-205`）。要退回舊邏輯，應在 `main` 上 `git revert` 產生新 commit，再依 §2.3 完成 `reconcile` 與正向部署。
+3. **違背 `main` HEAD 單向推進契約**：`deploy-controller.yml` 與 `release.py` 僅允許部署 `origin/main` tip（`.github/workflows/deploy-controller.yml:152-159,216`、`tools/release/release.py:201-205`）。要退回舊邏輯，應在 `main` 上 `git revert` 產生新 commit，再依 §2.3 完成 `reconcile` 並以手動 `workflow_dispatch`（`mode=deploy`、`units=controller`）執行正向部署（若含 `new-grant` 則走手動 release）。
 
 ---
 
@@ -102,9 +105,12 @@
      - 階段收據：`gs://<receipt bucket>/release-receipts/<sha>/<attempt>/rollout/controller-release.json`
      - 即時進度複本（每次 `save(..., durable=True)` 立刻寫入，即使 runner 被 kill 也留存）：`gs://<receipt bucket>/release-receipts/<sha>/<attempt>/rollout/progress/*-controller-release.json`（`tools/release/release_rollout.py:99-110,886,991,1082-1083`）
    - 判讀欄位（以最新一份 `controller-release.json` 為準，對應 `tools/release/release_receipts.py:118-136`）：
-     - `status == "staging"`（runner 中途被取消或逾時）→ **需要 reconcile**。
+     - `status == "staging"`（runner 在切完流量後、寫入 `verified` 之前被取消或逾時）→ **先查 live 狀態再分流，切勿未查即退版**：
+       1. `ml-controller`、10 個 jobs 與 Modal `stockvision-ml` 全已在新 SHA → **不應退版也不應跑 `reconcile`**（`reconcile` 會報 `reconcile_live_state_not_coherent`），改執行 `deploy-controller.yml` `workflow_dispatch` 選 **`mode=verify`** 並填同一組 `sha`／`attempt`（`.github/workflows/deploy-controller.yml:15-16`、`tools/release/release.py:433-434,503-513`），補驗並寫入 `current.json`。
+       2. `ml-controller` 與 10 個 jobs 全在舊 SHA → 執行 **`mode=reconcile`**（§2.3 步驟 B）。
+       3. 部分在新、部分在舊（混合狀態）→ 經 Wei 核准後先人工對齊至舊 SHA，再執行 **`mode=reconcile`**。
      - `status == "failed"` 且 `rollback_status != "verified"`（典型值為 `rollback_status == "requires_reconciliation"`）→ **需要 reconcile**。
      - `status == "failed"` 且 `rollback_status == "verified"`（例如失敗發生在 Modal deploy 之前，且 Cloud Run 全部回滾驗證通過）→ **不需要 reconcile**。
-     - `status == "verified"` → **不需要 reconcile**。
+     - `status == "verified"` → **不需要 reconcile**（若 `Verify` 步驟在寫入 `current.json` 前失敗，改用同一組 `sha`／`attempt` 執行 **`mode=verify`** 補寫 `current.json`；`.github/workflows/deploy-controller.yml:15-16`、`tools/release/release.py:433-434`）。
    - 同時確認是否已存在 reconcile 結案收據：`gs://<receipt bucket>/release-receipts/<sha>/<attempt>/reconcile/reconciliation.json` 且其中 `status == "reconciled"`（`tools/release/release_receipts.py:35,144-145,163-167`）。若已存在，代表該 attempt 已完成 reconcile，不需重複執行。
    - 若要決定是否需先人工修 Cloud Run 再跑 `reconcile`，同時查看同份 `controller-release.json` 的 `post_rollback_state.status`（`aligned` 可直接跑 `reconcile`；`mismatch`／`unknown` 需先依 `mismatches`／`read_errors` 處理）與 `rollback_errors`（`tools/release/release_rollout.py:425,433-436`）。

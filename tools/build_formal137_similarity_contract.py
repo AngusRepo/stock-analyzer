@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import os
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -277,26 +278,36 @@ def build_similarity_contract(
     return summary, rows, pair_rows
 
 
+def _same_target_file(candidate: Path, protected: Path) -> bool:
+    if candidate.resolve() == protected.resolve():
+        return True
+    if candidate.exists() and protected.exists():
+        try:
+            return os.path.samefile(candidate, protected)
+        except OSError:
+            return False
+    return False
+
+
 def _assert_not_overwriting_v1(
-    json_path: Path,
-    csv_path: Path,
-    pairs_path: Path,
-    *,
+    *output_paths: Path,
     allow_v1_overwrite: bool,
 ) -> None:
     if allow_v1_overwrite:
         return
-    protected = {
-        V1_CONTRACT_JSON.resolve(),
-        V1_CONTRACT_CSV.resolve(),
-        V1_PAIRS_CSV.resolve(),
-    }
-    for candidate in (json_path, csv_path, pairs_path):
-        if candidate.resolve() in protected:
-            raise ValueError(
-                f"refusing_to_overwrite_v1_similarity_artifact:{candidate} "
-                "(use --target pymoo with a new window suffix or --allow-v1-overwrite)"
-            )
+    protected = (
+        V1_CONTRACT_JSON,
+        V1_CONTRACT_CSV,
+        V1_PAIRS_CSV,
+        REGISTRY,
+    )
+    for candidate in output_paths:
+        for target in protected:
+            if _same_target_file(candidate, target):
+                raise ValueError(
+                    f"refusing_to_overwrite_v1_similarity_artifact:{candidate} "
+                    "(use --target pymoo with a new window suffix or --allow-v1-overwrite)"
+                )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -322,14 +333,15 @@ def main(argv: list[str] | None = None) -> int:
         if (args.window_start and args.window_end)
         else ""
     )
-    suffix = args.output_suffix.strip().lstrip("_") or window_suffix or ("pymoo_v1" if args.target == "pymoo" else "20260617")
+    suffix = args.output_suffix.strip().lstrip("_") or window_suffix or ("v1" if args.target == "pymoo" else "20260617")
+    csv_suffix = suffix[len("pymoo_"):] if args.target == "pymoo" and suffix.startswith("pymoo_") else suffix
     if args.target == "pymoo":
         registry_path = Path(args.registry) if args.registry else PYMOO_REGISTRY
-        pairwise_path = Path(args.pairwise) if args.pairwise else (OUT_DIR / f"unified179_pairwise_similarity_long_{suffix}.csv")
-        backtest_path = Path(args.backtest) if args.backtest else (OUT_DIR / f"unified179_feature_backtest_report_{suffix}.csv")
+        pairwise_path = Path(args.pairwise) if args.pairwise else (OUT_DIR / f"unified179_pairwise_similarity_long_{csv_suffix}.csv")
+        backtest_path = Path(args.backtest) if args.backtest else (OUT_DIR / f"unified179_feature_backtest_report_{csv_suffix}.csv")
         json_path = Path(args.output_json) if args.output_json else PYMOO_CONTRACT_JSON
-        csv_path = Path(args.output_csv) if args.output_csv else (OUT_DIR / f"formal137_feature_similarity_contract_pymoo_{suffix}.csv")
-        pairs_path = Path(args.output_pairs_csv) if args.output_pairs_csv else (OUT_DIR / f"formal137_pairwise_similarity_long_pymoo_{suffix}.csv")
+        csv_path = Path(args.output_csv) if args.output_csv else (OUT_DIR / f"formal137_feature_similarity_contract_pymoo_{csv_suffix}.csv")
+        pairs_path = Path(args.output_pairs_csv) if args.output_pairs_csv else (OUT_DIR / f"formal137_pairwise_similarity_long_pymoo_{csv_suffix}.csv")
         schema_version = args.schema_version or "stockvision-formal137-similarity-contract-pymoo-v1"
     else:
         registry_path = Path(args.registry) if args.registry else REGISTRY

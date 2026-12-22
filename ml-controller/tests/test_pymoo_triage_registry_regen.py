@@ -6,6 +6,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -172,7 +173,7 @@ def _build_fixture_t0_inputs(tmp_path: Path) -> dict[str, Path]:
     }
 
 
-def test_build_registry_and_similarity_refuse_to_overwrite_v1(tmp_path):
+def test_build_registry_and_similarity_refuse_to_overwrite_v1(tmp_path, monkeypatch):
     reg_builder = _load(TOOLS / "build_unified_feature_registry.py", "stockvision_test_reg_builder")
     sim_builder = _load(TOOLS / "build_formal137_similarity_contract.py", "stockvision_test_sim_builder")
 
@@ -181,6 +182,56 @@ def test_build_registry_and_similarity_refuse_to_overwrite_v1(tmp_path):
 
     with pytest.raises(ValueError, match="refusing_to_overwrite_v1_similarity_artifact"):
         sim_builder.main(["--target", "v1"])
+
+    # S1: hardlink, symlink, case-variant (case-insensitive FS), and --output-summary pointing to v1 must all be blocked.
+    fake_v1_dir = tmp_path / "v1_guard"
+    fake_v1_dir.mkdir(parents=True, exist_ok=True)
+    fake_v1 = fake_v1_dir / "unified_feature_registry_v1.json"
+    fake_v1.write_text('{"sentinel":"v1"}', encoding="utf-8")
+    fake_v1_summary = fake_v1_dir / "unified_feature_registry_v1_summary.json"
+    fake_v1_summary.write_text('{"sentinel":"v1_summary"}', encoding="utf-8")
+    monkeypatch.setattr(reg_builder, "V1_REGISTRY_PATH", fake_v1)
+    monkeypatch.setattr(reg_builder, "V1_SUMMARY_PATH", fake_v1_summary)
+
+    # Hardlink to v1
+    hardlink_v1 = fake_v1_dir / "hardlink_to_v1.json"
+    os.link(fake_v1, hardlink_v1)
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_feature_registry"):
+        reg_builder._assert_not_overwriting_v1(hardlink_v1, tmp_path / "ok_summary.json", allow_v1_overwrite=False)
+
+    # Symlink to v1
+    symlink_v1 = fake_v1_dir / "symlink_to_v1.json"
+    symlink_v1.symlink_to(fake_v1)
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_feature_registry"):
+        reg_builder._assert_not_overwriting_v1(symlink_v1, tmp_path / "ok_summary.json", allow_v1_overwrite=False)
+
+    # --output-summary targeting v1 registry or v1 summary
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_feature_registry"):
+        reg_builder._assert_not_overwriting_v1(tmp_path / "ok_reg.json", fake_v1, allow_v1_overwrite=False)
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_feature_registry"):
+        reg_builder._assert_not_overwriting_v1(tmp_path / "ok_reg.json", fake_v1_summary, allow_v1_overwrite=False)
+
+    # Case-variant filename on case-insensitive FS (e.g. macOS APFS)
+    upper_v1 = fake_v1_dir / "UNIFIED_FEATURE_REGISTRY_V1.JSON"
+    if upper_v1.exists():
+        with pytest.raises(ValueError, match="refusing_to_overwrite_v1_feature_registry"):
+            reg_builder._assert_not_overwriting_v1(upper_v1, tmp_path / "ok_summary.json", allow_v1_overwrite=False)
+
+    # Similarity contract hardlink + registry protection
+    fake_sim_v1 = fake_v1_dir / "formal137_similarity_contract_v1.json"
+    fake_sim_v1.write_text('{"sentinel":"sim_v1"}', encoding="utf-8")
+    monkeypatch.setattr(sim_builder, "V1_CONTRACT_JSON", fake_sim_v1)
+    monkeypatch.setattr(sim_builder, "REGISTRY", fake_v1)
+    sim_hardlink = fake_v1_dir / "sim_hardlink.json"
+    os.link(fake_sim_v1, sim_hardlink)
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_similarity_artifact"):
+        sim_builder._assert_not_overwriting_v1(
+            sim_hardlink, tmp_path / "ok.csv", tmp_path / "ok_pairs.csv", allow_v1_overwrite=False
+        )
+    with pytest.raises(ValueError, match="refusing_to_overwrite_v1_similarity_artifact"):
+        sim_builder._assert_not_overwriting_v1(
+            tmp_path / "ok.json", tmp_path / "ok.csv", fake_v1, allow_v1_overwrite=False
+        )
 
     merge_tool = _load(TOOLS / "merge_unified179_feature_backtest_report.py", "stockvision_test_merge_tool")
     with pytest.raises(ValueError, match="refusing_to_overwrite_20260617_baseline_with_new_window"):
@@ -199,6 +250,115 @@ def test_build_registry_and_similarity_refuse_to_overwrite_v1(tmp_path):
             "--output-suffix", "20260617",
             "--output-dir", str(tmp_path),
         ])
+
+
+def test_f1_missing_or_empty_prune_and_pairwise_artifacts_fail_closed(tmp_path):
+    """F1 regression + mutation guard: missing/empty prune decision or pairwise summary MUST fail closed."""
+    fx = _build_fixture_t0_inputs(tmp_path)
+    reg_builder = _load(TOOLS / "build_unified_feature_registry.py", "stockvision_test_reg_builder")
+
+    out_reg = tmp_path / "out_reg.json"
+    out_summary = tmp_path / "out_summary.json"
+
+    # 1. Missing prune decision CSV -> must raise FileNotFoundError (never silently resurrect drops).
+    with pytest.raises(FileNotFoundError, match="missing_prune_decision_csv"):
+        reg_builder.main([
+            "--target", "pymoo",
+            "--window-start", "2021-06-01",
+            "--window-end", "2025-07-31",
+            "--strategy95-mapping", str(fx["mapping"]),
+            "--ml106-best", str(fx["ml_best"]),
+            "--overlap-pairs", str(fx["overlap_pairs"]),
+            "--pairwise-summary", str(fx["pairwise_summary"]),
+            "--output-registry", str(out_reg),
+            "--output-summary", str(out_summary),
+        ])
+    assert not out_reg.exists()
+
+    # 2. Header-only (empty) prune decision CSV -> must raise ValueError.
+    empty_prune = tmp_path / "empty_prune.csv"
+    empty_prune.write_text("feature_id,recommended_status,reasons\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty_prune_decision_csv"):
+        reg_builder.main([
+            "--target", "pymoo",
+            "--window-start", "2022-01-01",
+            "--window-end", "2025-08-05",
+            "--strategy95-mapping", str(fx["mapping"]),
+            "--ml106-best", str(fx["ml_best"]),
+            "--overlap-pairs", str(fx["overlap_pairs"]),
+            "--prune-decision", str(empty_prune),
+            "--pairwise-summary", str(fx["pairwise_summary"]),
+            "--output-registry", str(out_reg),
+            "--output-summary", str(out_summary),
+        ])
+
+    # 3. Missing pairwise summary JSON -> must raise FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="missing_pairwise_summary_json"):
+        reg_builder.main([
+            "--target", "pymoo",
+            "--window-start", "2022-01-01",
+            "--window-end", "2025-08-05",
+            "--strategy95-mapping", str(fx["mapping"]),
+            "--ml106-best", str(fx["ml_best"]),
+            "--overlap-pairs", str(fx["overlap_pairs"]),
+            "--prune-decision", str(fx["prune_decision"]),
+            "--pairwise-summary", str(tmp_path / "does_not_exist_summary.json"),
+            "--output-registry", str(out_reg),
+            "--output-summary", str(out_summary),
+        ])
+
+    # 4. Empty or malformed pairwise summary JSON -> must raise ValueError.
+    empty_pw = tmp_path / "empty_pairwise.json"
+    empty_pw.write_text("   ", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty_pairwise_summary_json"):
+        reg_builder.main([
+            "--target", "pymoo",
+            "--window-start", "2022-01-01",
+            "--window-end", "2025-08-05",
+            "--strategy95-mapping", str(fx["mapping"]),
+            "--ml106-best", str(fx["ml_best"]),
+            "--overlap-pairs", str(fx["overlap_pairs"]),
+            "--prune-decision", str(fx["prune_decision"]),
+            "--pairwise-summary", str(empty_pw),
+            "--output-registry", str(out_reg),
+            "--output-summary", str(out_summary),
+        ])
+
+    malformed_pw = tmp_path / "malformed_pairwise.json"
+    malformed_pw.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid_pairwise_summary_json"):
+        reg_builder.main([
+            "--target", "pymoo",
+            "--window-start", "2022-01-01",
+            "--window-end", "2025-08-05",
+            "--strategy95-mapping", str(fx["mapping"]),
+            "--ml106-best", str(fx["ml_best"]),
+            "--overlap-pairs", str(fx["overlap_pairs"]),
+            "--prune-decision", str(fx["prune_decision"]),
+            "--pairwise-summary", str(malformed_pw),
+            "--output-registry", str(out_reg),
+            "--output-summary", str(out_summary),
+        ])
+
+
+def test_s3_v1_target_reproduces_committed_v1_byte_identically_and_s4_no_pymoo_double_prefix(tmp_path):
+    """S3: --target v1 reproduces unified_feature_registry_v1.json byte-for-byte. S4: no _pymoo_pymoo_ filename."""
+    v1_path = ROOT / "data" / "feature_registry" / "unified_feature_registry_v1.json"
+    reg_builder = _load(TOOLS / "build_unified_feature_registry.py", "stockvision_test_reg_builder")
+
+    rebuilt_v1 = tmp_path / "rebuilt_v1.json"
+    rebuilt_v1_summary = tmp_path / "rebuilt_v1_summary.json"
+    assert reg_builder.main([
+        "--target", "v1",
+        "--output-registry", str(rebuilt_v1),
+        "--output-summary", str(rebuilt_v1_summary),
+    ]) == 0
+    assert hashlib.sha256(rebuilt_v1.read_bytes()).hexdigest() == hashlib.sha256(v1_path.read_bytes()).hexdigest()
+
+    # S4: verify default pymoo similarity CSV filenames do not repeat _pymoo_pymoo_.
+    sim_src = (TOOLS / "build_formal137_similarity_contract.py").read_text(encoding="utf-8")
+    assert '"pymoo_v1"' not in sim_src
+    assert 'csv_suffix = suffix[len("pymoo_"):]' in sim_src
 
 
 def test_fixture_pymoo_registry_and_similarity_pipeline_end_to_end(tmp_path):
@@ -233,6 +393,9 @@ def test_fixture_pymoo_registry_and_similarity_pipeline_end_to_end(tmp_path):
     assert reg["summary"]["evidence_watch_count"] == 1
     assert reg["summary"]["drop_research_candidate_count"] == 1
     assert reg["policy"]["formal_pool"] == "4 = 3 core_prior + 1 evidence_watch"
+    # F1 provenance: finlab701 fallback to v1 baseline is explicitly flagged in source_files.
+    assert reg["source_files"]["finlab701_audits_provenance"] == "reused_v1_baseline_non_eligible_lineage"
+    assert reg["source_files"]["finlab701_triage_provenance"] == "reused_v1_baseline_non_eligible_lineage"
 
     out_sim_json = tmp_path / "data" / "feature_registry" / "formal137_similarity_contract_pymoo_v1.json"
     out_sim_csv = tmp_path / "output" / "formal137_feature_similarity_contract_pymoo_20220101_20250805.csv"
@@ -376,20 +539,58 @@ def test_runtime_consumers_follow_monthly_mining_config_feature_pool_contract(tm
         ns["_resolve_similarity_pairs_relpath"](bad_cfg)
 
 
+def _build_synthetic_26_active_d1_export(path: Path, feature_ids: list[str]) -> list[str]:
+    """Build a synthetic wrangler D1 JSON export of 26 active strategies (each resolving >= 1 factor)."""
+    assert len(feature_ids) >= 26
+    rows: list[dict[str, Any]] = []
+    active_ids: list[str] = []
+    for idx in range(26):
+        sid = f"active_prod_strategy_{idx + 1:02d}"
+        fid = feature_ids[idx]
+        active_ids.append(sid)
+        rows.append({
+            "strategy_id": sid,
+            "status": "active",
+            "thresholds_json": json.dumps({
+                "minPrice": 10,
+                "featureRefs": {
+                    "weightedScore": {
+                        "min": 0.55,
+                        "terms": [
+                            {"featureRef": fid, "signal": f"factorSignals.{fid}", "weight": 1.0},
+                        ],
+                    }
+                },
+            }),
+        })
+    path.write_text(json.dumps([{"results": rows, "success": True}], indent=2), encoding="utf-8")
+    return active_ids
+
+
 def test_t14_audit_clean_windows_diff_table_and_0081_active_drop_guard(tmp_path):
     audit_mod = _load(TOOLS / "audit_pymoo_triage_registry.py", "stockvision_test_audit_pymoo")
     v1_path = ROOT / "data" / "feature_registry" / "unified_feature_registry_v1.json"
     v1_reg = json.loads(v1_path.read_text(encoding="utf-8"))
 
-    # Clone v1 and make one safe role change (non-active feature core_prior -> evidence_watch).
-    refs = audit_mod.collect_active_and_0081_feature_refs(
-        active_spec_paths=[
-            ROOT / "output" / "finlab_strategy_backtests" / "current_runtime_23_strategy_specs.json",
-            ROOT / "data" / "strategy_specs" / "smrc_vwap_reclaim_v1_active.json",
-        ]
+    eligible_pool = [
+        row["feature_id"]
+        for row in v1_reg["features"]
+        if row.get("selector_role") == "core_prior"
+        and row.get("origin_pool") in {"strategy95", "ml106"}
+    ]
+    # Build a synthetic 26-active-strategy D1 export (simulating M1-c's prod export).
+    active_26_path = tmp_path / "active_26_d1_export.json"
+    active_26_ids = _build_synthetic_26_active_d1_export(active_26_path, eligible_pool[:26])
+    strategy_26_factor = eligible_pool[25]
+
+    collected = audit_mod.collect_active_and_0081_audit_inputs(
+        active_spec_paths=[active_26_path],
+        known_feature_ids={row["feature_id"] for row in v1_reg["features"]},
     )
+    refs = collected["refs_by_strategy"]
     assert audit_mod.STRATEGY_0081_ID in refs
     assert {"KLOW2", "advance_ratio", "CNTD_20", "KSFT"} <= refs[audit_mod.STRATEGY_0081_ID]
+    assert len(collected["observed_active_ids"]) == 26
 
     all_active_fids = {fid for fids in refs.values() for fid in fids}
     safe_target = next(
@@ -425,21 +626,23 @@ def test_t14_audit_clean_windows_diff_table_and_0081_active_drop_guard(tmp_path)
     clean_cfg_path = tmp_path / "clean_config.json"
     clean_cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
 
+    # Clean audit with all 26 active strategies + expected_active_ids -> passed=True.
     report = audit_mod.run_audit(
         v1_registry_path=v1_path,
         new_registry_path=pymoo_clean_path,
         mining_config_path=clean_cfg_path,
         t0_windows_path=t0_windows_path,
-        active_spec_paths=[
-            ROOT / "output" / "finlab_strategy_backtests" / "current_runtime_23_strategy_specs.json",
-            ROOT / "data" / "strategy_specs" / "smrc_vwap_reclaim_v1_active.json",
-        ],
+        active_spec_paths=[active_26_path],
+        expected_active_count=26,
+        expected_active_ids=active_26_ids,
     )
     assert report["passed"] is True
     assert report["v1_ml_pin"]["passed"] is True
     assert report["triage_windows_check"]["all_clean"] is True
     assert report["triage_windows_check"]["window_count"] == 2
     assert report["active_and_0081_drop_guard"]["halt_for_claude_review"] is False
+    assert report["active_and_0081_drop_guard"]["observed_active_strategy_count"] == 26
+    assert report["active_and_0081_drop_guard"]["active_strategies_with_zero_factors"] == []
     assert report["active_and_0081_drop_guard"]["checked_0081_included"] is True
     assert [r["feature_id"] for r in report["diff"]["role_changed"]] == [safe_target]
     assert report["diff"]["transition_counts"] == {"core_prior->evidence_watch": 1}
@@ -455,6 +658,8 @@ def test_t14_audit_clean_windows_diff_table_and_0081_active_drop_guard(tmp_path)
         new_registry_path=pymoo_clean_path,
         mining_config_path=dirty_cfg_path,
         t0_windows_path=t0_windows_path,
+        active_spec_paths=[active_26_path],
+        expected_active_count=26,
     )
     assert dirty_report["passed"] is False
     assert dirty_report["triage_windows_check"]["all_clean"] is False
@@ -474,8 +679,180 @@ def test_t14_audit_clean_windows_diff_table_and_0081_active_drop_guard(tmp_path)
         new_registry_path=drop_0081_path,
         mining_config_path=clean_cfg_path,
         t0_windows_path=t0_windows_path,
+        active_spec_paths=[active_26_path],
+        expected_active_count=26,
     )
     assert drop_report["passed"] is False
     assert drop_report["active_and_0081_drop_guard"]["halt_for_claude_review"] is True
     offenders = drop_report["active_and_0081_drop_guard"]["dropped_active_or_0081_factors"]
     assert any(o["strategy_id"] == audit_mod.STRATEGY_0081_ID and o["feature_id"] == "KLOW2" for o in offenders)
+
+    # Mutation check 3 (F2): dropping the 26th active strategy's factor (absent from June's 12) MUST halt.
+    pymoo_drop_26 = json.loads(json.dumps(pymoo_clean))
+    for row in pymoo_drop_26["features"]:
+        if row["feature_id"] == strategy_26_factor:
+            row["selector_role"] = "drop_research_candidate"
+            row["active_pool_status"] = "drop_research_candidate"
+            row["eligible_for_alpha_mining"] = False
+    drop_26_path = tmp_path / "drop_26_reg.json"
+    drop_26_path.write_text(json.dumps(pymoo_drop_26), encoding="utf-8")
+    drop_26_report = audit_mod.run_audit(
+        v1_registry_path=v1_path,
+        new_registry_path=drop_26_path,
+        mining_config_path=clean_cfg_path,
+        t0_windows_path=t0_windows_path,
+        active_spec_paths=[active_26_path],
+        expected_active_count=26,
+    )
+    assert drop_26_report["passed"] is False
+    assert drop_26_report["active_and_0081_drop_guard"]["halt_for_claude_review"] is True
+    assert any(
+        o["strategy_id"] == "active_prod_strategy_26" and o["feature_id"] == strategy_26_factor
+        for o in drop_26_report["active_and_0081_drop_guard"]["dropped_active_or_0081_factors"]
+    )
+
+
+def test_f2_and_s2_audit_drop_guard_fails_closed_on_missing_specs_undercoverage_zero_factors_and_missing_t0(tmp_path):
+    """F2 + S2 regression tests: missing --active-specs raises; <26 active halts; 0-factor active halts; missing --t0-windows fails."""
+    audit_mod = _load(TOOLS / "audit_pymoo_triage_registry.py", "stockvision_test_audit_pymoo")
+    v1_path = ROOT / "data" / "feature_registry" / "unified_feature_registry_v1.json"
+    v1_reg = json.loads(v1_path.read_text(encoding="utf-8"))
+
+    pymoo_path = tmp_path / "pymoo_reg.json"
+    pymoo_path.write_text(json.dumps(v1_reg), encoding="utf-8")
+
+    t0_windows_path = tmp_path / "T0_windows.json"
+    t0_windows_path.write_text(json.dumps({
+        "runs": [
+            {"run_date": "2027-01-02", "train_end": "2025-08-05", "validation_start": "2025-09-12"},
+        ]
+    }), encoding="utf-8")
+
+    cfg = json.loads((ROOT / "data" / "feature_registry" / "pymoo_monthly_mining_config_v1.json").read_text(encoding="utf-8"))
+    cfg["research_protocol"]["feature_triage_window"] = {"start": "2022-01-01", "end": "2025-08-05"}
+    clean_cfg_path = tmp_path / "clean_config.json"
+    clean_cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # 1. Non-existent --active-specs MUST raise FileNotFoundError (never silently skip).
+    with pytest.raises(FileNotFoundError, match="active_spec_path_not_found"):
+        audit_mod.main([
+            "--new-registry", str(pymoo_path),
+            "--mining-config", str(clean_cfg_path),
+            "--t0-windows", str(t0_windows_path),
+            "--active-specs", str(tmp_path / "nonexistent_active_specs.json"),
+            "--expected-active-count", "26",
+        ])
+
+    # 2. Missing --expected-active-count / --expected-active-ids MUST fail closed.
+    with pytest.raises(SystemExit) as exc_missing_expected:
+        audit_mod.main([
+            "--new-registry", str(pymoo_path),
+            "--mining-config", str(clean_cfg_path),
+            "--t0-windows", str(t0_windows_path),
+        ])
+    assert exc_missing_expected.value.code != 0
+
+    with pytest.raises(ValueError, match="expected_active_count_or_ids_required"):
+        audit_mod.run_audit(
+            v1_registry_path=v1_path,
+            new_registry_path=pymoo_path,
+            mining_config_path=clean_cfg_path,
+            t0_windows_path=t0_windows_path,
+            active_spec_paths=[ROOT / "data" / "strategy_specs" / "smrc_vwap_reclaim_v1_active.json"],
+        )
+
+    # 3. S2: missing --t0-windows MUST fail closed (CLI exits non-zero; API raises ValueError).
+    with pytest.raises(SystemExit) as exc_missing_t0:
+        audit_mod.main([
+            "--new-registry", str(pymoo_path),
+            "--mining-config", str(clean_cfg_path),
+            "--expected-active-count", "26",
+        ])
+    assert exc_missing_t0.value.code != 0
+
+    with pytest.raises(ValueError, match="t0_windows_path_required"):
+        audit_mod.run_audit(
+            v1_registry_path=v1_path,
+            new_registry_path=pymoo_path,
+            mining_config_path=clean_cfg_path,
+            t0_windows_path=None,  # type: ignore[arg-type]
+            active_spec_paths=[ROOT / "data" / "strategy_specs" / "smrc_vwap_reclaim_v1_active.json"],
+            expected_active_count=1,
+        )
+
+    # 4. Default June specs (12 active, including 5 stock_tech_s* with 0 resolved registry factors) vs expected 26 -> MUST halt!
+    rc = audit_mod.main([
+        "--new-registry", str(pymoo_path),
+        "--mining-config", str(clean_cfg_path),
+        "--t0-windows", str(t0_windows_path),
+        "--expected-active-count", "26",
+        "--output-json", str(tmp_path / "june_under_audit.json"),
+    ])
+    assert rc == 1
+    june_report = json.loads((tmp_path / "june_under_audit.json").read_text(encoding="utf-8"))
+    assert june_report["passed"] is False
+    guard = june_report["active_and_0081_drop_guard"]
+    assert guard["halt_for_claude_review"] is True
+    assert guard["observed_active_strategy_count"] == 12
+    assert guard["expected_active_strategy_count"] == 26
+    assert "active_strategy_coverage_mismatch" in guard["halt_reasons"]
+    assert "active_strategies_with_zero_factors" in guard["halt_reasons"]
+    assert "stock_tech_s01_55d_trend_volume_breakout_v1" in guard["active_strategies_with_zero_factors"]
+
+    # 5. Even when count matches (e.g. 2 == 2), an active strategy resolving 0 factors MUST be listed and halt!
+    zero_factor_specs = tmp_path / "two_specs_one_zero.json"
+    zero_factor_specs.write_text(json.dumps([
+        {
+            "id": "active_with_factor",
+            "status": "active",
+            "thresholds": {"minCloseAboveMa20Pct": 0.01},
+        },
+        {
+            "id": "active_zero_factor_unmapped",
+            "status": "active",
+            "thresholds": {
+                "minPrice": 10,
+                "dsl": {"all": [{"signal": "technicalIndicators.unknownCustomScore", "op": ">=", "value": 1}]},
+            },
+        },
+    ]), encoding="utf-8")
+    zero_report = audit_mod.run_audit(
+        v1_registry_path=v1_path,
+        new_registry_path=pymoo_path,
+        mining_config_path=clean_cfg_path,
+        t0_windows_path=t0_windows_path,
+        active_spec_paths=[zero_factor_specs],
+        expected_active_ids=["active_with_factor", "active_zero_factor_unmapped"],
+    )
+    assert zero_report["passed"] is False
+    z_guard = zero_report["active_and_0081_drop_guard"]
+    assert z_guard["halt_for_claude_review"] is True
+    assert z_guard["active_strategies_with_zero_factors"] == ["active_zero_factor_unmapped"]
+    assert z_guard["active_strategies_with_zero_factors_details"] == [
+        {"strategy_id": "active_zero_factor_unmapped", "unmapped_signals": ["technicalIndicators.unknownCustomScore"]}
+    ]
+    assert z_guard["halt_reasons"] == ["active_strategies_with_zero_factors"]
+
+    # 6. Expected active IDs file mismatch MUST list missing/unexpected IDs and halt.
+    expected_ids_file = tmp_path / "expected_ids.json"
+    expected_ids_file.write_text(json.dumps(["active_with_factor", "missing_prod_strategy_99"]), encoding="utf-8")
+    one_good_spec = tmp_path / "one_good_spec.json"
+    one_good_spec.write_text(json.dumps([
+        {
+            "id": "active_with_factor",
+            "status": "active",
+            "thresholds": {"minCloseAboveMa20Pct": 0.01},
+        },
+    ]), encoding="utf-8")
+    rc_mismatch = audit_mod.main([
+        "--new-registry", str(pymoo_path),
+        "--mining-config", str(clean_cfg_path),
+        "--t0-windows", str(t0_windows_path),
+        "--active-specs", str(one_good_spec),
+        "--expected-active-ids", str(expected_ids_file),
+        "--output-json", str(tmp_path / "id_mismatch.json"),
+    ])
+    assert rc_mismatch == 1
+    mismatch_report = json.loads((tmp_path / "id_mismatch.json").read_text(encoding="utf-8"))
+    assert mismatch_report["active_and_0081_drop_guard"]["missing_expected_active_ids"] == ["missing_prod_strategy_99"]
+    assert mismatch_report["active_and_0081_drop_guard"]["halt_for_claude_review"] is True

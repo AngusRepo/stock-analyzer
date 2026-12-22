@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -18,6 +19,7 @@ TRIAGE_INPUTS = triage_paths()  # window from pymoo_monthly_mining_config_v1 res
 TRIAGE = ROOT / "output" / "feature_universe_triage"
 REGISTRY_DIR = ROOT / "data" / "feature_registry"
 V1_REGISTRY_PATH = REGISTRY_DIR / "unified_feature_registry_v1.json"
+V1_SUMMARY_PATH = TRIAGE / "unified_feature_registry_v1_summary.json"
 PYMOO_REGISTRY_PATH = REGISTRY_DIR / "unified_feature_registry_pymoo_v1.json"
 PYMOO_SUMMARY_PATH = TRIAGE / "unified_feature_registry_pymoo_v1_summary.json"
 
@@ -82,10 +84,35 @@ def _bool_for_status(status: str) -> bool:
 def _load_prune_decisions(
     prune_decision_path: Path = PRUNE_DECISION,
     pairwise_summary_path: Path = PAIRWISE_SUMMARY,
+    *,
+    require_non_empty: bool = True,
 ) -> tuple[dict[str, dict[str, str]], set[str]]:
-    decisions = {row["feature_id"]: row for row in _read_csv_optional(prune_decision_path) if row.get("feature_id")}
+    if require_non_empty:
+        if not prune_decision_path.exists():
+            raise FileNotFoundError(f"missing_prune_decision_csv:{prune_decision_path}")
+        prune_rows = _read_csv(prune_decision_path)
+    else:
+        prune_rows = _read_csv_optional(prune_decision_path)
+
+    decisions = {row["feature_id"]: row for row in prune_rows if row.get("feature_id")}
+    if require_non_empty:
+        if not decisions:
+            raise ValueError(f"empty_prune_decision_csv:{prune_decision_path}")
+        if not any(str(row.get("recommended_status") or "").strip() for row in decisions.values()):
+            raise ValueError(f"invalid_prune_decision_csv_missing_recommended_status:{prune_decision_path}")
+
     missing_panels: set[str] = set()
-    if pairwise_summary_path.exists():
+    if require_non_empty:
+        if not pairwise_summary_path.exists():
+            raise FileNotFoundError(f"missing_pairwise_summary_json:{pairwise_summary_path}")
+        raw_summary = pairwise_summary_path.read_text(encoding="utf-8-sig")
+        if not raw_summary.strip():
+            raise ValueError(f"empty_pairwise_summary_json:{pairwise_summary_path}")
+        summary = json.loads(raw_summary)
+        if not isinstance(summary, dict) or "missing_features" not in summary or not isinstance(summary["missing_features"], list):
+            raise ValueError(f"invalid_pairwise_summary_json:{pairwise_summary_path}")
+        missing_panels = {str(item) for item in summary.get("missing_features") or []}
+    elif pairwise_summary_path.exists():
         summary = json.loads(pairwise_summary_path.read_text(encoding="utf-8-sig"))
         missing_panels = {str(item) for item in summary.get("missing_features") or []}
     return decisions, missing_panels
@@ -222,6 +249,8 @@ def build_registry(
     schema_version: str = "stockvision-unified-feature-registry-v1",
     triage_window_meta: dict[str, str] | None = None,
     consumer_scope: str | None = None,
+    require_prune_artifacts: bool = True,
+    reused_baseline_sources: set[str] | None = None,
 ) -> dict[str, Any]:
     strategy_rows = _read_csv(strategy95_mapping)
     ml_rows = _read_csv(ml106_best)
@@ -229,7 +258,11 @@ def build_registry(
     finlab_audits = _read_csv_optional(finlab701_audits) if finlab701_audits is not None else []
     finlab_triage_rows = _read_csv_optional(finlab701_triage) if finlab701_triage is not None else []
     finlab_triage = {row["api_key"]: row for row in finlab_triage_rows if row.get("api_key")}
-    prune_decisions, missing_panels = _load_prune_decisions(prune_decision, pairwise_summary)
+    prune_decisions, missing_panels = _load_prune_decisions(
+        prune_decision,
+        pairwise_summary,
+        require_non_empty=require_prune_artifacts,
+    )
 
     max_corr_by_ml: dict[str, float] = {}
     for row in pair_rows:
@@ -385,11 +418,17 @@ def build_registry(
     evidence_watch_count = selector_role_counts.get("evidence_watch", 0)
     drop_count = selector_role_counts.get("drop_research_candidate", 0)
     formal_candidate_count = core_prior_count + evidence_watch_count
+    is_v1_compat = consumer_scope is None and triage_window_meta is None
+    excluded_pool_text = (
+        "42 drop_research_candidate features are removed from selector, ML, PLE and pymoo candidate paths."
+        if is_v1_compat
+        else f"{drop_count} drop_research_candidate features are removed from selector, ML, PLE and pymoo candidate paths."
+    )
     policy: dict[str, Any] = {
         "source_of_truth": "pymoo_alpha_mining_feature_registry" if consumer_scope == "pymoo_alpha_mining_only" else "single_unified_feature_registry",
         "formal_pool": f"{formal_candidate_count} = {core_prior_count} core_prior + {evidence_watch_count} evidence_watch",
         "audit_lineage_pool": "179 strategy95+ml106 deduped features remains audit lineage only.",
-        "excluded_pool": f"{drop_count} drop_research_candidate features are removed from selector, ML, PLE and pymoo candidate paths.",
+        "excluded_pool": excluded_pool_text,
         "base_pool": "strategy95_and_ml106_after_cross_pool_dedupe",
         "supplement_pool": "finlab701_triage_transform_candidates_not_active_until_materialized",
         "dedupe_contract": "Feature pruning first removes high-correlation weak duplicates and weak low-coverage panels. The remaining formal pool has selector_role=core_prior or evidence_watch; evidence_watch may enter pymoo combinations with lower prior, but is not a direct challenger seed.",
@@ -415,6 +454,11 @@ def build_registry(
         "prune_decision": _rel(prune_decision),
         "pairwise_summary": _rel(pairwise_summary),
     }
+    reused = reused_baseline_sources or set()
+    if "finlab701_audits" in reused and source_files["finlab701_audits"] is not None:
+        source_files["finlab701_audits_provenance"] = "reused_v1_baseline_non_eligible_lineage"
+    if "finlab701_triage" in reused and source_files["finlab701_triage"] is not None:
+        source_files["finlab701_triage_provenance"] = "reused_v1_baseline_non_eligible_lineage"
 
     return {
         "schema_version": schema_version,
@@ -437,13 +481,32 @@ def build_registry(
     }
 
 
-def _assert_not_overwriting_v1(registry_path: Path, *, allow_v1_overwrite: bool) -> None:
-    if not allow_v1_overwrite and registry_path.resolve() == V1_REGISTRY_PATH.resolve():
-        raise ValueError(
-            "refusing_to_overwrite_v1_feature_registry: "
-            "unified_feature_registry_v1.json is pinned by ML formal137; "
-            "write a pymoo-only registry (e.g. --target pymoo -> unified_feature_registry_pymoo_v1.json)"
-        )
+def _same_target_file(candidate: Path, protected: Path) -> bool:
+    if candidate.resolve() == protected.resolve():
+        return True
+    if candidate.exists() and protected.exists():
+        try:
+            return os.path.samefile(candidate, protected)
+        except OSError:
+            return False
+    return False
+
+
+def _assert_not_overwriting_v1(
+    *output_paths: Path,
+    allow_v1_overwrite: bool,
+) -> None:
+    if allow_v1_overwrite:
+        return
+    protected = (V1_REGISTRY_PATH, V1_SUMMARY_PATH)
+    for candidate in output_paths:
+        for target in protected:
+            if _same_target_file(candidate, target):
+                raise ValueError(
+                    f"refusing_to_overwrite_v1_feature_registry:{candidate} "
+                    "(unified_feature_registry_v1.json and its summary are pinned by ML formal137; "
+                    "write a pymoo-only registry e.g. --target pymoo -> unified_feature_registry_pymoo_v1.json)"
+                )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -487,15 +550,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     ml106_best = Path(args.ml106_best) if args.ml106_best else inputs["ml106_best"]
     overlap_pairs = Path(args.overlap_pairs) if args.overlap_pairs else inputs["overlap_pairs"]
+    reused_baseline_sources: set[str] = set()
     if args.finlab701_audits:
         finlab701_audits: Path | None = Path(args.finlab701_audits)
+        if not finlab701_audits.exists():
+            raise FileNotFoundError(f"missing_finlab701_audits_csv:{finlab701_audits}")
     elif inputs["augment701_audits"].exists():
         finlab701_audits = inputs["augment701_audits"]
     else:
         # T0-3 does not re-run finlab701 (all finlab701 rows have eligible_for_alpha_mining=False);
-        # retain baseline lineage rows when a window-specific augment701 audit is absent.
+        # retain baseline lineage rows when a window-specific augment701 audit is absent and mark provenance.
         finlab701_audits = FINLAB701_AUDITS if FINLAB701_AUDITS.exists() else None
-    finlab701_triage = Path(args.finlab701_triage) if args.finlab701_triage else (FINLAB701_TRIAGE if FINLAB701_TRIAGE.exists() else None)
+        if finlab701_audits is not None and (args.target == "pymoo" or window_overridden):
+            reused_baseline_sources.add("finlab701_audits")
+
+    suffixed_finlab_triage = TRIAGE / f"finlab701_triage_best_by_field_{suffix}.csv"
+    if args.finlab701_triage:
+        finlab701_triage: Path | None = Path(args.finlab701_triage)
+        if not finlab701_triage.exists():
+            raise FileNotFoundError(f"missing_finlab701_triage_csv:{finlab701_triage}")
+    elif window_overridden and suffixed_finlab_triage.exists():
+        finlab701_triage = suffixed_finlab_triage
+    else:
+        finlab701_triage = FINLAB701_TRIAGE if FINLAB701_TRIAGE.exists() else None
+        if finlab701_triage is not None and (args.target == "pymoo" or window_overridden):
+            reused_baseline_sources.add("finlab701_triage")
+
     prune_decision = (
         Path(args.prune_decision)
         if args.prune_decision
@@ -512,13 +592,17 @@ def main(argv: list[str] | None = None) -> int:
         summary_path = Path(args.output_summary) if args.output_summary else PYMOO_SUMMARY_PATH
         schema_version = args.schema_version or "stockvision-unified-feature-registry-pymoo-v1"
         consumer_scope: str | None = "pymoo_alpha_mining_only"
+        triage_window_meta: dict[str, str] | None = {"start": start, "end": end}
     else:
         registry_path = Path(args.output_registry) if args.output_registry else V1_REGISTRY_PATH
-        summary_path = Path(args.output_summary) if args.output_summary else (TRIAGE / "unified_feature_registry_v1_summary.json")
+        summary_path = Path(args.output_summary) if args.output_summary else V1_SUMMARY_PATH
         schema_version = args.schema_version or "stockvision-unified-feature-registry-v1"
         consumer_scope = None
+        triage_window_meta = {"start": start, "end": end} if window_overridden else None
+        if not window_overridden:
+            reused_baseline_sources.clear()
 
-    _assert_not_overwriting_v1(registry_path, allow_v1_overwrite=args.allow_v1_overwrite)
+    _assert_not_overwriting_v1(registry_path, summary_path, allow_v1_overwrite=args.allow_v1_overwrite)
 
     registry = build_registry(
         strategy95_mapping=strategy95_mapping,
@@ -529,8 +613,10 @@ def main(argv: list[str] | None = None) -> int:
         prune_decision=prune_decision,
         pairwise_summary=pairwise_summary,
         schema_version=schema_version,
-        triage_window_meta={"start": start, "end": end},
+        triage_window_meta=triage_window_meta,
         consumer_scope=consumer_scope,
+        require_prune_artifacts=True,
+        reused_baseline_sources=reused_baseline_sources,
     )
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.parent.mkdir(parents=True, exist_ok=True)

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import sys
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -156,19 +157,109 @@ def _extract_dsl_signals(node: Any) -> list[str]:
     return signals
 
 
-def collect_active_and_0081_feature_refs(
+def _unpack_spec_records(raw: Any) -> list[dict[str, Any]]:
+    """Support spec arrays, single spec objects, and wrangler/D1 export wrappers."""
+    if isinstance(raw, list):
+        records: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("results"), list):
+                records.extend(r for r in item["results"] if isinstance(r, dict))
+            elif isinstance(item, dict):
+                records.append(item)
+        return records
+    if isinstance(raw, dict):
+        for key in ("results", "strategies", "specs", "rows"):
+            if isinstance(raw.get(key), list):
+                return [r for r in raw[key] if isinstance(r, dict)]
+        return [raw]
+    raise ValueError("unrecognized_active_specs_payload")
+
+
+def _parse_json_maybe(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+    return value
+
+
+def _resolve_signal(
+    sig: str,
+    signal_map: dict[str, str],
+    known_feature_ids: set[str] | None,
+) -> str | None:
+    fid = signal_map.get(sig)
+    if fid:
+        return fid
+    if known_feature_ids and sig.startswith("factorSignals."):
+        candidate = sig[len("factorSignals."):]
+        if candidate in known_feature_ids:
+            return candidate
+        if f"l1_{candidate}" in known_feature_ids:
+            return f"l1_{candidate}"
+    return None
+
+
+def _extract_feature_refs_from_block(
+    value: dict[str, Any],
+    found: set[str],
+    unmapped_signals: set[str],
+    signal_map: dict[str, str],
+    known_feature_ids: set[str] | None = None,
+) -> None:
+    weighted = value.get("weightedScore") if isinstance(value.get("weightedScore"), dict) else {}
+    for term in weighted.get("terms") or []:
+        if not isinstance(term, dict):
+            continue
+        if term.get("featureRef"):
+            found.add(str(term["featureRef"]).strip())
+        elif term.get("signal"):
+            sig = str(term["signal"]).strip()
+            fid = _resolve_signal(sig, signal_map, known_feature_ids)
+            if fid:
+                found.add(fid)
+            else:
+                unmapped_signals.add(sig)
+    for block in ("all", "any", "not"):
+        for cond in value.get(block) or []:
+            if not isinstance(cond, dict):
+                continue
+            if cond.get("featureRef"):
+                found.add(str(cond["featureRef"]).strip())
+            elif cond.get("signal"):
+                sig = str(cond["signal"]).strip()
+                fid = _resolve_signal(sig, signal_map, known_feature_ids)
+                if fid:
+                    found.add(fid)
+                else:
+                    unmapped_signals.add(sig)
+
+
+def collect_active_and_0081_audit_inputs(
     *,
-    ref_contract_path: Path = STRATEGY_REF_CONTRACT_PATH,
+    ref_contract_path: Path | None = STRATEGY_REF_CONTRACT_PATH,
     active_spec_paths: list[Path] | None = None,
-) -> dict[str, set[str]]:
-    """Collect feature_ids referenced by 0081 and active strategies from contract + spec JSONs."""
+    known_feature_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Collect feature_ids, observed active IDs, and unmapped signals from active spec JSONs + ref contract.
+
+    Fail-closed on missing files: any missing path in active_spec_paths (or ref_contract_path) raises FileNotFoundError.
+    """
     ref_builder = _load_module(TOOLS_DIR / "build_strategy_feature_ref_contract.py", "stockvision_audit_ref_builder")
     direct_map: dict[str, str] = getattr(ref_builder, "DIRECT_THRESHOLD_SIGNAL", {})
     signal_map: dict[str, str] = getattr(ref_builder, "SIGNAL_TO_FEATURE_ID", {})
 
     by_strategy: dict[str, set[str]] = {}
+    observed_active_ids: set[str] = set()
+    unmapped_signals_by_strategy: dict[str, set[str]] = {}
 
-    if ref_contract_path.exists():
+    if ref_contract_path is not None:
+        if not ref_contract_path.exists():
+            raise FileNotFoundError(f"ref_contract_not_found:{ref_contract_path}")
         contract = _load_json(ref_contract_path)
         for row in contract.get("refs") or []:
             if not isinstance(row, dict):
@@ -183,9 +274,9 @@ def collect_active_and_0081_feature_refs(
     spec_paths = list(active_spec_paths or [])
     for spec_path in spec_paths:
         if not spec_path.exists():
-            continue
+            raise FileNotFoundError(f"active_spec_path_not_found:{spec_path}")
         raw = _load_json(spec_path)
-        specs = raw if isinstance(raw, list) else [raw]
+        specs = _unpack_spec_records(raw)
         for spec in specs:
             if not isinstance(spec, dict):
                 continue
@@ -193,62 +284,113 @@ def collect_active_and_0081_feature_refs(
             status = str(spec.get("status") or "active").strip().lower()
             if not sid:
                 continue
+            is_active = status == "active"
+            if is_active:
+                observed_active_ids.add(sid)
             # Always include 0081 regardless of status field in historical exports; include active strategies.
-            if status != "active" and sid != STRATEGY_0081_ID:
+            if not is_active and sid != STRATEGY_0081_ID:
                 continue
-            thresholds = spec.get("thresholds")
-            if isinstance(thresholds, str):
-                try:
-                    thresholds = json.loads(thresholds)
-                except json.JSONDecodeError:
-                    thresholds = {}
+
+            thresholds = _parse_json_maybe(
+                spec.get("thresholds") if spec.get("thresholds") is not None else spec.get("thresholds_json")
+            )
             if not isinstance(thresholds, dict):
                 thresholds = {}
 
             found: set[str] = set()
+            unmapped: set[str] = set()
             for key, value in thresholds.items():
                 if key in direct_map:
                     sig = direct_map[key]
+                    if sig.startswith("runtime_gate."):
+                        continue
                     fid = signal_map.get(sig)
                     if fid:
                         found.add(fid)
+                    else:
+                        unmapped.add(sig)
                 elif key in {"minTechnicalIndicators", "maxTechnicalIndicators", "minFactorSignals", "maxFactorSignals"} and isinstance(value, dict):
                     prefix = "technicalIndicators" if "Technical" in key else "factorSignals"
                     for nested_key in value:
                         fid = signal_map.get(f"{prefix}.{nested_key}") or (nested_key if prefix == "factorSignals" else None)
                         if fid:
                             found.add(fid)
+                        else:
+                            unmapped.add(f"{prefix}.{nested_key}")
                 elif key == "featureRefs" and isinstance(value, dict):
-                    weighted = value.get("weightedScore") if isinstance(value.get("weightedScore"), dict) else {}
-                    for term in weighted.get("terms") or []:
-                        if isinstance(term, dict) and term.get("featureRef"):
-                            found.add(str(term["featureRef"]).strip())
-                    for block in ("all", "any", "not"):
-                        for cond in value.get(block) or []:
-                            if isinstance(cond, dict) and cond.get("featureRef"):
-                                found.add(str(cond["featureRef"]).strip())
-                elif key in {"dsl", "ruleDsl"}:
-                    for sig in _extract_dsl_signals(value):
-                        fid = signal_map.get(sig)
+                    _extract_feature_refs_from_block(value, found, unmapped, signal_map, known_feature_ids)
+                elif key in {"dsl", "ruleDsl", "rule_dsl"}:
+                    parsed_dsl = _parse_json_maybe(value)
+                    for sig in _extract_dsl_signals(parsed_dsl):
+                        fid = _resolve_signal(sig, signal_map, known_feature_ids)
                         if fid:
                             found.add(fid)
-            if isinstance(spec.get("ruleDsl"), dict):
-                for sig in _extract_dsl_signals(spec["ruleDsl"]):
-                    fid = signal_map.get(sig)
-                    if fid:
-                        found.add(fid)
-            if found:
-                by_strategy.setdefault(sid, set()).update(found)
+                        else:
+                            unmapped.add(sig)
 
-    return by_strategy
+            for top_dsl_key in ("ruleDsl", "rule_dsl", "dsl"):
+                if spec.get(top_dsl_key) is not None:
+                    parsed_top = _parse_json_maybe(spec.get(top_dsl_key))
+                    for sig in _extract_dsl_signals(parsed_top):
+                        fid = _resolve_signal(sig, signal_map, known_feature_ids)
+                        if fid:
+                            found.add(fid)
+                        else:
+                            unmapped.add(sig)
+
+            if isinstance(spec.get("featureRefs"), dict):
+                _extract_feature_refs_from_block(spec["featureRefs"], found, unmapped, signal_map, known_feature_ids)
+
+            by_strategy.setdefault(sid, set()).update(found)
+            if unmapped:
+                unmapped_signals_by_strategy.setdefault(sid, set()).update(unmapped)
+
+    return {
+        "refs_by_strategy": by_strategy,
+        "observed_active_ids": sorted(observed_active_ids),
+        "unmapped_signals_by_strategy": {
+            sid: sorted(sigs) for sid, sigs in sorted(unmapped_signals_by_strategy.items())
+        },
+    }
+
+
+def collect_active_and_0081_feature_refs(
+    *,
+    ref_contract_path: Path | None = STRATEGY_REF_CONTRACT_PATH,
+    active_spec_paths: list[Path] | None = None,
+) -> dict[str, set[str]]:
+    """Collect feature_ids referenced by 0081 and active strategies from contract + spec JSONs."""
+    return collect_active_and_0081_audit_inputs(
+        ref_contract_path=ref_contract_path,
+        active_spec_paths=active_spec_paths,
+    )["refs_by_strategy"]
 
 
 def check_active_and_0081_drops(
     v1_registry: dict[str, Any],
     new_registry: dict[str, Any],
     refs_by_strategy: dict[str, set[str]],
+    *,
+    observed_active_ids: Collection[str],
+    expected_active_count: int | None = None,
+    expected_active_ids: Collection[str] | None = None,
+    unmapped_signals_by_strategy: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Fail closed if any factor used by 0081 or active strategies is changed to drop/ineligible."""
+    """Fail closed if any factor used by 0081 or active strategies is dropped, OR if active coverage is incomplete."""
+    expected_id_set = (
+        {str(x).strip() for x in expected_active_ids if str(x).strip()}
+        if expected_active_ids is not None
+        else None
+    )
+    if expected_active_count is None and not expected_id_set:
+        raise ValueError("expected_active_count_or_ids_required")
+    if expected_active_count is not None and expected_active_count <= 0:
+        raise ValueError("expected_active_count_must_be_positive")
+    if expected_active_ids is not None and not expected_id_set:
+        raise ValueError("expected_active_ids_empty")
+
+    observed_active_set = {str(x).strip() for x in observed_active_ids if str(x).strip()}
+
     v1_map = _feature_map(v1_registry)
     new_map = _feature_map(new_registry)
 
@@ -285,13 +427,53 @@ def check_active_and_0081_drops(
                 preexisting_non_eligible.append(entry)
 
     has_0081 = STRATEGY_0081_ID in refs_by_strategy and bool(refs_by_strategy[STRATEGY_0081_ID])
+    zero_factor_active_ids = sorted(sid for sid in observed_active_set if not refs_by_strategy.get(sid))
+    unmapped_map = unmapped_signals_by_strategy or {}
+
+    if expected_id_set is not None:
+        missing_expected_active_ids = sorted(expected_id_set - observed_active_set)
+        unexpected_active_ids = sorted(observed_active_set - expected_id_set)
+        effective_expected_count = expected_active_count if expected_active_count is not None else len(expected_id_set)
+        coverage_mismatch = bool(
+            missing_expected_active_ids
+            or unexpected_active_ids
+            or len(observed_active_set) != effective_expected_count
+        )
+    else:
+        missing_expected_active_ids = []
+        unexpected_active_ids = []
+        effective_expected_count = int(expected_active_count)  # validated positive above
+        coverage_mismatch = len(observed_active_set) != effective_expected_count
+
+    halt_reasons: list[str] = []
+    if offenders:
+        halt_reasons.append("dropped_active_or_0081_factors")
+    if not has_0081:
+        halt_reasons.append("missing_0081_factors")
+    if coverage_mismatch:
+        halt_reasons.append("active_strategy_coverage_mismatch")
+    if zero_factor_active_ids:
+        halt_reasons.append("active_strategies_with_zero_factors")
+
     return {
         "checked_strategy_count": len(refs_by_strategy),
+        "observed_active_strategy_count": len(observed_active_set),
+        "observed_active_strategy_ids": sorted(observed_active_set),
+        "expected_active_strategy_count": effective_expected_count,
+        "expected_active_strategy_ids": sorted(expected_id_set) if expected_id_set is not None else None,
+        "missing_expected_active_ids": missing_expected_active_ids,
+        "unexpected_active_ids": unexpected_active_ids,
+        "active_strategies_with_zero_factors": zero_factor_active_ids,
+        "active_strategies_with_zero_factors_details": [
+            {"strategy_id": sid, "unmapped_signals": unmapped_map.get(sid, [])}
+            for sid in zero_factor_active_ids
+        ],
         "checked_0081_included": has_0081,
         "checked_0081_feature_count": len(refs_by_strategy.get(STRATEGY_0081_ID, set())),
         "dropped_active_or_0081_factors": offenders,
         "preexisting_non_eligible_factors": preexisting_non_eligible,
-        "halt_for_claude_review": bool(offenders) or not has_0081,
+        "halt_reasons": halt_reasons,
+        "halt_for_claude_review": bool(halt_reasons),
     }
 
 
@@ -407,38 +589,98 @@ def render_diff_markdown(audit: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _load_expected_active_ids(raw_items: list[str]) -> list[str]:
+    """Load expected active strategy IDs from JSON/text file path(s) or comma-separated IDs."""
+    ids: list[str] = []
+    for raw in raw_items:
+        item = raw.strip()
+        if not item:
+            continue
+        candidate = Path(item)
+        looks_like_file = item.endswith((".json", ".txt", ".csv")) or "/" in item or "\\" in item
+        if candidate.exists() and candidate.is_file():
+            if candidate.suffix.lower() == ".json":
+                payload = _load_json(candidate)
+                if isinstance(payload, list):
+                    for entry in payload:
+                        if isinstance(entry, str) and entry.strip():
+                            ids.append(entry.strip())
+                        elif isinstance(entry, dict):
+                            sid = str(entry.get("id") or entry.get("strategy_id") or "").strip()
+                            if sid:
+                                ids.append(sid)
+                elif isinstance(payload, dict):
+                    for key in ("active_ids", "strategy_ids", "ids", "results"):
+                        if isinstance(payload.get(key), list):
+                            for entry in payload[key]:
+                                if isinstance(entry, str) and entry.strip():
+                                    ids.append(entry.strip())
+                                elif isinstance(entry, dict):
+                                    sid = str(entry.get("id") or entry.get("strategy_id") or "").strip()
+                                    if sid:
+                                        ids.append(sid)
+                            break
+                    else:
+                        raise ValueError(f"unrecognized_expected_active_ids_json:{candidate}")
+                else:
+                    raise ValueError(f"unrecognized_expected_active_ids_json:{candidate}")
+            else:
+                for line in candidate.read_text(encoding="utf-8-sig").splitlines():
+                    cleaned = line.strip()
+                    if cleaned and not cleaned.startswith("#"):
+                        ids.append(cleaned)
+        elif looks_like_file:
+            raise FileNotFoundError(f"expected_active_ids_file_not_found:{candidate}")
+        else:
+            ids.extend(part.strip() for part in item.split(",") if part.strip())
+    return sorted(set(ids))
+
+
 def run_audit(
     *,
     v1_registry_path: Path = V1_REGISTRY_PATH,
     new_registry_path: Path,
     mining_config_path: Path,
-    t0_windows_path: Path | None = None,
-    ref_contract_path: Path = STRATEGY_REF_CONTRACT_PATH,
+    t0_windows_path: Path,
+    ref_contract_path: Path | None = STRATEGY_REF_CONTRACT_PATH,
     active_spec_paths: list[Path] | None = None,
+    expected_active_count: int | None = None,
+    expected_active_ids: Collection[str] | None = None,
     declaration_path: Path = MARKET_CONDITIONER_PATH,
 ) -> dict[str, Any]:
+    if t0_windows_path is None:
+        raise ValueError("t0_windows_path_required")
+    if not t0_windows_path.exists():
+        raise FileNotFoundError(f"t0_windows_not_found:{t0_windows_path}")
+
     v1_reg = _load_json(v1_registry_path)
     new_reg = _load_json(new_registry_path)
     config = _load_json(mining_config_path)
     protocol = config.get("research_protocol") if isinstance(config.get("research_protocol"), dict) else {}
 
     diff = compute_registry_diff(v1_reg, new_reg)
-    refs = collect_active_and_0081_feature_refs(
+    known_fids = set(_feature_map(v1_reg)) | set(_feature_map(new_reg))
+    collected = collect_active_and_0081_audit_inputs(
         ref_contract_path=ref_contract_path,
         active_spec_paths=active_spec_paths,
+        known_feature_ids=known_fids,
     )
-    drop_guard = check_active_and_0081_drops(v1_reg, new_reg, refs)
+    drop_guard = check_active_and_0081_drops(
+        v1_reg,
+        new_reg,
+        collected["refs_by_strategy"],
+        observed_active_ids=collected["observed_active_ids"],
+        expected_active_count=expected_active_count,
+        expected_active_ids=expected_active_ids,
+        unmapped_signals_by_strategy=collected["unmapped_signals_by_strategy"],
+    )
     v1_pin = check_v1_ml_pin(v1_registry_path, declaration_path)
-    triage_check = (
-        check_triage_windows_clean(protocol, _load_json(t0_windows_path))
-        if t0_windows_path is not None
-        else None
-    )
+    triage_check = check_triage_windows_clean(protocol, _load_json(t0_windows_path))
 
     passed = (
         v1_pin["passed"]
         and not drop_guard["halt_for_claude_review"]
-        and (triage_check is None or triage_check["all_clean"])
+        and triage_check["all_clean"]
     )
     return {
         "schema_version": "stockvision-pymoo-triage-registry-audit-v1",
@@ -455,24 +697,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--v1-registry", default=str(V1_REGISTRY_PATH))
     parser.add_argument("--new-registry", required=True)
     parser.add_argument("--mining-config", default=str(DATA_DIR / "pymoo_monthly_mining_config_v1.json"))
-    parser.add_argument("--t0-windows", default="", help="Path to T0_windows.json (optional if T0-2 not yet run).")
+    parser.add_argument("--t0-windows", required=True, help="Path to T0_windows.json (required to verify clean triage windows).")
     parser.add_argument("--ref-contract", default=str(STRATEGY_REF_CONTRACT_PATH))
-    parser.add_argument("--active-specs", action="append", default=[], help="Additional active strategy spec JSON path(s).")
+    parser.add_argument("--active-specs", action="append", default=[], help="Active strategy spec JSON path(s); raises if any path is missing.")
+    parser.add_argument("--expected-active-count", type=int, default=None, help="Required expected count of active strategies (e.g. 26 from M1-c export).")
+    parser.add_argument("--expected-active-ids", action="append", default=[], help="Required expected active strategy IDs (JSON/txt file path or comma-separated IDs).")
     parser.add_argument("--declaration", default=str(MARKET_CONDITIONER_PATH))
     parser.add_argument("--output-json", default="")
     parser.add_argument("--output-md", default="")
     args = parser.parse_args(argv)
 
-    spec_paths = [Path(p) for p in args.active_specs] if args.active_specs else [
-        p for p in (DEFAULT_RUNTIME_SPECS_PATH, SMRC_ACTIVE_SPEC_PATH) if p.exists()
-    ]
+    expected_ids = _load_expected_active_ids(args.expected_active_ids) if args.expected_active_ids else None
+    if args.expected_active_count is None and not expected_ids:
+        parser.error("must provide --expected-active-count or --expected-active-ids")
+
+    spec_paths = (
+        [Path(p) for p in args.active_specs]
+        if args.active_specs
+        else [DEFAULT_RUNTIME_SPECS_PATH, SMRC_ACTIVE_SPEC_PATH]
+    )
     audit = run_audit(
         v1_registry_path=Path(args.v1_registry),
         new_registry_path=Path(args.new_registry),
         mining_config_path=Path(args.mining_config),
-        t0_windows_path=Path(args.t0_windows) if args.t0_windows else None,
-        ref_contract_path=Path(args.ref_contract),
+        t0_windows_path=Path(args.t0_windows),
+        ref_contract_path=Path(args.ref_contract) if args.ref_contract else None,
         active_spec_paths=spec_paths,
+        expected_active_count=args.expected_active_count,
+        expected_active_ids=expected_ids,
         declaration_path=Path(args.declaration),
     )
     if args.output_json:

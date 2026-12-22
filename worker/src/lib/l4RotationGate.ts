@@ -23,6 +23,7 @@ import { calcCommission, calcTax } from './paperTradeMath'
 import { riskNameCap } from './riskPositionSizing'
 import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryContinuation'
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
+import { l4ExecutionTargetValue, minOrderTopUpBudget } from './l4PortfolioPlan'
 
 export type RotationSkipStage =
   | 'replacement_entry_not_allowed'
@@ -78,6 +79,87 @@ export function summarizeRotationGateBookTelemetry(
     quote_age_ms: observed.length === 1 ? (observed[0].quote_age_ms ?? null) : null,
     skip_stage: skipStages.length === 1 ? skipStages[0] : null,
   }
+}
+
+export interface L4RotationReplacementSizingInput {
+  plan: Pick<L4PortfolioPlan, 'nav_at_decision' | 'constraints'>
+  targetWeight: number
+  nav: number
+  afterValue: number
+  availableCash: number
+  dailyBuyLimit: number
+  dailySpent: number
+  groupBudget: number[]
+  heldShares: number
+  lastPrice: number
+  askPrice: number | null | undefined
+  configuredSingleNameCap: number
+  greenTargetExposure: number
+  targetExposurePct: number | null | undefined
+  halt: boolean
+  newBuyNameScale?: number | null
+  minPositionValue: number
+  commissionRate: number
+  minCommission: number
+  continuationRemainingShares?: number | null
+}
+
+/**
+ * Pure replacement-leg budget & share simulation shared by checkL4RotationGate and parity tests (board#741 v1.2).
+ * Uses the exact same `l4ExecutionTargetValue` and `minOrderTopUpBudget` helpers as `paperEntryTasks.ts`.
+ */
+export function simulateL4RotationReplacementSizing(input: L4RotationReplacementSizingInput): {
+  nameCap: number
+  targetValue: number
+  budget: number
+  headroom: number
+  quantity: number
+  lotType: 'board_lot' | 'odd_lot'
+  executableShares: number
+} {
+  const minPositionValue = input.minPositionValue
+  const nameCap = riskNameCap({
+    configuredSingleNameCap: input.configuredSingleNameCap,
+    greenTargetExposure: input.greenTargetExposure,
+    totalExposure: input.targetExposurePct,
+    halt: input.halt,
+    newBuyScale: input.newBuyNameScale ?? 1,
+    newBuyMinValue: { minPositionValue, nav: input.nav },
+  })
+  const targetValue = l4ExecutionTargetValue({
+    plan: input.plan,
+    target: { weight: input.targetWeight },
+    nav: input.nav,
+    nameCap,
+    hardNameCap: input.configuredSingleNameCap,
+    minPositionValue,
+  })
+  const accountRoom = [
+    ...input.groupBudget,
+    Math.min(input.plan.constraints.exposure_cap, input.targetExposurePct ?? 0) * input.nav - input.afterValue,
+    (input.availableCash - input.minCommission) / (1 + input.commissionRate),
+    (input.dailyBuyLimit - input.dailySpent - input.minCommission) / (1 + input.commissionRate),
+  ]
+  const heldValue = input.heldShares * input.lastPrice
+  const rawBudget = Math.min(targetValue - heldValue, ...accountRoom)
+  const headroom = input.configuredSingleNameCap >= 0
+    ? Math.max(0, Math.min(input.configuredSingleNameCap * input.nav - heldValue, ...accountRoom))
+    : 0
+  const ask = input.askPrice != null && input.askPrice > 0 ? input.askPrice : null
+  const isNewBuy = input.heldShares <= 0 && input.continuationRemainingShares == null
+  const budget = isNewBuy && ask != null
+    ? minOrderTopUpBudget({ budget: rawBudget, minPositionValue, limitPrice: ask, askPrice: ask, headroom })
+    : rawBudget
+  let quantity = ask != null ? Math.floor(budget / ask) : 0
+  if (input.continuationRemainingShares != null) quantity = Math.min(quantity, input.continuationRemainingShares)
+  const oddLotOnly = input.continuationRemainingShares != null && input.continuationRemainingShares < 1000
+  const lotType: 'board_lot' | 'odd_lot' = oddLotOnly || quantity < 1000 ? 'odd_lot' : 'board_lot'
+  const executableShares = (!input.heldShares && budget < minPositionValue) || quantity < 1
+    ? 0
+    : lotType === 'board_lot'
+      ? Math.floor(quantity / 1000) * 1000
+      : Math.min(999, quantity)
+  return { nameCap, targetValue, budget, headroom, quantity, lotType, executableShares }
 }
 /** Fraction in [0, 1] of sealed rotation credits covered by confirmed fills plus unexpired prepared buys. */
 export function rotationCreditCoverage(
@@ -201,17 +283,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       .map(g=>g.effective_cap*nav-after.filter(p=>g.symbols.includes(p.symbol)).reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0))
     // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top,
     // down to the minimum order on this leg's NAV and no further (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買).
-    const nameCap=riskNameCap({configuredSingleNameCap:riskCfg.position.maxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
-      totalExposure:risk.targetExposurePct,halt:risk.halt,newBuyScale:risk.newBuyNameScale??1,
-      newBuyMinValue:{minPositionValue:cfg.position.minPositionValue,nav}})
-    const computeBudget=(lastPrice:number)=>Math.min(...groupBudget,(Math.min(plan.execution_review.weights[replacement],nameCap)*nav-(held?.shares??0)*lastPrice),
-      Math.min(plan.constraints.exposure_cap,risk.targetExposurePct??0)*nav-afterValue,
-      (available-cfg.fees.minCommission)/(1+cfg.fees.commission),(cfg.position.dailyBuyLimit-spent-cfg.fees.minCommission)/(1+cfg.fees.commission))
+    // board#741 v1.2: share the exact l4ExecutionTargetValue + minOrderTopUpBudget sizing with paperEntryTasks.ts.
+    const minPositionValue=cfg.position.minPositionValue ?? 30_000
     const rawSharesForBook=(b:{last:number;ask?:number})=>{
-      const bgt=computeBudget(b.last)
-      let qty=b.ask!=null && b.ask>0 ? Math.floor(bgt/b.ask) : 0
-      if(continuation)qty=Math.min(qty,continuation.remainingShares)
-      return {budget:bgt,quantity:qty}
+      const sized=simulateL4RotationReplacementSizing({
+        plan,targetWeight:plan.execution_review!.weights[replacement]??0,nav,afterValue,
+        availableCash:available,dailyBuyLimit:cfg.position.dailyBuyLimit,dailySpent:spent,groupBudget,
+        heldShares:held?.shares??0,lastPrice:b.last,askPrice:b.ask,
+        configuredSingleNameCap:riskCfg.position.maxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
+        targetExposurePct:risk.targetExposurePct,halt:risk.halt,newBuyNameScale:risk.newBuyNameScale??1,
+        minPositionValue,commissionRate:cfg.fees.commission,minCommission:cfg.fees.minCommission,
+        continuationRemainingShares:continuation?.remainingShares??null,
+      })
+      return {budget:sized.budget,quantity:sized.quantity}
     }
     const readExecBook=async(lot:'board_lot'|'odd_lot')=>{
       const b=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lot})).get(replacement)

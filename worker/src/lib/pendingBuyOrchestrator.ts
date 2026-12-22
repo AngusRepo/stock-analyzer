@@ -604,12 +604,13 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     const marketPriceBySymbol = new Map(marketPriceRows.map((row) => [row.symbol, row]))
     const actualL4Account=activeL4Plan ? await (await import('./l4AccountContext')).captureL4AccountContext(env,sourceRecoDate) : null
     if (actualL4Account && !actualL4Account.complete) throw new Error('l4_morning_account_incomplete')
+    const minPositionValue = cfg.position.minPositionValue ?? 30_000
     const targetBuyGap = (row: BuyRecommendationRow) => {
       if (!activeL4Plan || !actualL4Account) return true
       const held=actualL4Account.holdings.find(position=>position.symbol===row.symbol)
       const price=held?.price ?? Number(marketPriceBySymbol.get(row.symbol)?.close)
       return Number.isFinite(price) && price>0 && l4HasTargetBuyGap(activeL4Plan,row.symbol,
-        {nav:actualL4Account.nav,shares:held?.shares ?? 0,price})
+        {nav:actualL4Account.nav,shares:held?.shares ?? 0,price,minPositionValue})
     }
     if (l4PolicyV2) {
       const nonExecutable = (coreRecommendationRows ?? [])

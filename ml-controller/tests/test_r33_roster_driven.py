@@ -164,6 +164,75 @@ def test_verify_serving_configuration_ignores_the_echo_but_not_other_drift(monke
         verify_serving_configuration({"configuration": {}}, approval)
 
 
+def test_without_roster_echo_matches_legacy_and_echo_free_configurations():
+    """K20 Q7 Option B (board#198): a legacy grant with echo fields matches a post-B config without them."""
+    from services.active8_paper_admission import runtime_configuration_identity, without_roster_echo
+    eight = list(TIMEXER_MODELS)
+    with_echo = _configuration(eight, eight)
+    without_echo = {
+        "trading_config": {"x": 1},
+        "risk_config": {},
+        "native_execution_policy": {"frozen_kv": {"ml:adaptive_params": {"meta_layer": {"confidence_delta": 0.1}}}},
+    }
+    assert without_roster_echo(with_echo) == without_roster_echo(without_echo)
+    assert runtime_configuration_identity(with_echo) == runtime_configuration_identity(without_echo)
+
+
+def test_option_b_deploy_and_rollback_order_compatibility(monkeypatch):
+    """K20 Q7 Option B (board#198): old adaptive + new controller AND new adaptive + main verifier both pass."""
+    from services import active8_nav_adoption
+    from services.active8_paper_admission import verify_serving_configuration
+    from services.adaptive import compute_adaptive_params
+
+    computed = compute_adaptive_params(
+        risk_score=50,
+        risk_level="yellow",
+        accuracy_30d=0.55,
+        rows_30d=[],
+        rows_90d=[],
+        losses_5d=0,
+        total_5d=2,
+        current_version=5,
+        regime="sideways",
+        regime_as_of_date="2026-12-21",
+        regime_source="hmm",
+        alpha_model_order=list(R33_MODELS),
+    )
+    meta_new = deepcopy(computed["meta_layer"])
+    assert "alpha_vote_models" not in meta_new
+    assert "formal_layer3_slots" not in meta_new
+    assert computed["ml_confidence_hook"]["active_models"] == list(R33_MODELS)
+
+    meta_old = {
+        **deepcopy(meta_new),
+        "alpha_vote_models": list(TIMEXER_MODELS),
+        "formal_layer3_slots": list(TIMEXER_MODELS),
+    }
+    cfg_old = {"trading_config": {"x": 1}, "risk_config": {"cap": 0.2},
+               "native_execution_policy": {"frozen_kv": {"ml:adaptive_params": {"meta_layer": meta_old}}}}
+    cfg_new = {"trading_config": {"x": 1}, "risk_config": {"cap": 0.2},
+               "native_execution_policy": {"frozen_kv": {"ml:adaptive_params": {"meta_layer": meta_new}}}}
+
+    # Direction 1: old adaptive (with echo) + new controller (grant already echo-free) -> passes both verifiers.
+    monkeypatch.setattr(active8_nav_adoption, "current_execution_configuration", lambda: deepcopy(cfg_old))
+    assert verify_serving_configuration({"configuration": {}}, {"configuration": cfg_new}) == cfg_old
+    assert active8_nav_adoption.verify_current_configuration(cfg_new) == cfg_old
+
+    # Direction 2: new adaptive (echo-free) + main verifier holding legacy grant (with echo) -> passes both verifiers.
+    monkeypatch.setattr(active8_nav_adoption, "current_execution_configuration", lambda: deepcopy(cfg_new))
+    assert verify_serving_configuration({"configuration": {}}, {"configuration": cfg_old}) == cfg_new
+    assert active8_nav_adoption.verify_current_configuration(cfg_old) == cfg_new
+
+    # Real policy drift in meta_layer still fails closed.
+    drifted = deepcopy(cfg_new)
+    drifted["native_execution_policy"]["frozen_kv"]["ml:adaptive_params"]["meta_layer"]["meta_optimizers"] = ["Tampered"]
+    monkeypatch.setattr(active8_nav_adoption, "current_execution_configuration", lambda: deepcopy(drifted))
+    with pytest.raises(RuntimeError, match="active8_nav_current_configuration_changed_or_unverified"):
+        verify_serving_configuration({"configuration": {}}, {"configuration": cfg_old})
+    with pytest.raises(RuntimeError, match="active8_nav_current_configuration_changed_or_unverified"):
+        active8_nav_adoption.verify_current_configuration(cfg_old)
+
+
 def _table(scores, excess, days=8):
     n = len(scores)
     per = n // days

@@ -24,10 +24,20 @@ test('vote and diagnostic denominator stays eight with TimeXer and stale DLinear
 })
 
 
-test('adaptive normalization preserves the published TimeXer roster', () => {
-  const result=normalizeAdaptiveParams({meta_layer:{alpha_vote_models:TIMEXER_ALPHA_MODELS}})
-  assert.deepEqual(result.meta_layer?.formal_layer3_slots,TIMEXER_ALPHA_MODELS)
-  assert.throws(()=>normalizeAdaptiveParams({meta_layer:{alpha_vote_models:[...TIMEXER_ALPHA_MODELS,'DLinear']}}))
+test('adaptive normalization drops legacy meta_layer roster echo fields without throwing and preserves ml_confidence_hook', () => {
+  const legacy = normalizeAdaptiveParams({
+    ml_confidence_hook: { active_models: [...TIMEXER_ALPHA_MODELS], model_quality_30d: 0.62 },
+    meta_layer: { alpha_vote_models: TIMEXER_ALPHA_MODELS, formal_layer3_slots: TIMEXER_ALPHA_MODELS },
+  } as any)
+  assert.equal('alpha_vote_models' in legacy.meta_layer, false)
+  assert.equal('formal_layer3_slots' in legacy.meta_layer, false)
+  assert.deepEqual((legacy.ml_confidence_hook as any)?.active_models, TIMEXER_ALPHA_MODELS)
+  // Even a stale/invalid legacy roster echo in KV must be silently discarded rather than failing reads.
+  const staleEcho = normalizeAdaptiveParams({
+    meta_layer: { alpha_vote_models: [...TIMEXER_ALPHA_MODELS, 'DLinear'], formal_layer3_slots: ['Unknown'] },
+  } as any)
+  assert.equal('alpha_vote_models' in staleEcho.meta_layer, false)
+  assert.equal('formal_layer3_slots' in staleEcho.meta_layer, false)
 })
 test('an R33 roster is any non-empty TimeXer-slot-ordered subset without DLinear (Q3: no minimum)', async () => {
   const core4=['LightGBM','ExtraTrees','TabM','GNN']

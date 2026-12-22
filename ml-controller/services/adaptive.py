@@ -582,7 +582,6 @@ def compute_adaptive_params(
             "regime_source": regime_source,
         },
         "meta_layer": {
-            "alpha_vote_models": ml_confidence_hook["active_models"],
             "state_space_overlays": STATE_SPACE_OVERLAYS,
             "meta_optimizers": META_OPTIMIZERS,
             "adaptive_components": {
